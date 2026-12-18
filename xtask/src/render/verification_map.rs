@@ -1,7 +1,7 @@
 // name: xtask/src/render/verification_map.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Write-only Markdown and Mermaid renderer for `docs/architecture/VERIFICATION_MAP.md`
+//! Write-only Markdown and Mermaid renderer for `docs/maps/VERIFICATION_MAP.md`
 //! derived strictly from [`crate::envelope`] declarative specifications.
 
 use std::fs;
@@ -48,7 +48,7 @@ fn format_coverage_cell(state: CoverageState) -> &'static str {
     }
 }
 
-/// Renders the auto-generated `docs/architecture/VERIFICATION_MAP.md` directly from
+/// Renders the auto-generated `docs/maps/VERIFICATION_MAP.md` directly from
 /// [`INVARIANT_OBLIGATIONS`], [`GLOBAL_IGNORE_ALLOWLIST`], and [`EXTERNAL_TOOL_CONTRACTS`].
 pub fn render_verification_map_md(repo_root: &Path) -> String {
     let version = read_workspace_version(repo_root);
@@ -191,7 +191,7 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
     out
 }
 
-/// Verifies that `docs/architecture/VERIFICATION_MAP.md` exists and matches live envelope state
+/// Verifies that `docs/maps/VERIFICATION_MAP.md` exists and matches live envelope state
 /// exactly, failing closed if missing or stale.
 pub fn check_verification_map_freshness(repo_root: &Path) -> Vec<String> {
     let map_path = repo_root.join(VERIFICATION_MAP_REL_PATH);

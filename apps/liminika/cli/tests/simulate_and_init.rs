@@ -17,8 +17,8 @@ use liminika_cli::{
 use liminika_platform_crypto::{AuditedCryptoProvider, pack_lmnk_bytes_to_lmnkp};
 use liminika_runtime::{
     HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder,
-    compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_host_bounds,
-    default_host_residual,
+    compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -247,8 +247,8 @@ space parent_hub {\n\
     let bp = compile_spec_to_blueprint(
         &doc,
         "unfold_fault.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .unwrap();
     let repro = simulate_blueprint_events(&bp, &report.minimal_counterexample).unwrap();
@@ -312,8 +312,8 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     let (_, _, clean_graph) = compile_lmnk_source_to_graph(
         tainted_spec,
         LMNKP_ENTRY_SOURCE,
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect("compile tainted spec");
     let canonical_manifest = format!(
@@ -366,8 +366,8 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     let (_, _, pub_graph) = compile_lmnk_source_to_graph(
         clean_spec,
         LMNKP_ENTRY_SOURCE,
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect("compile clean spec");
     let clean_manifest = format!(

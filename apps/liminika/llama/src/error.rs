@@ -152,7 +152,7 @@ impl std::error::Error for HttpError {}
 
 /// Top-level sanitized error returned across `liminika-llama` boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BridgeError {
+pub enum LlamaClientError {
     /// Non-loopback host, hostname/DNS input, port `0`, or malformed numeric endpoint rejected.
     DisallowedEndpoint,
     /// Invalid request parameter (e.g., empty target path, control chars, invalid budget).
@@ -184,21 +184,21 @@ pub enum BridgeError {
     FailClosedAborted,
 }
 
-impl From<HttpError> for BridgeError {
+impl From<HttpError> for LlamaClientError {
     #[inline]
     fn from(err: HttpError) -> Self {
         Self::Http(err)
     }
 }
 
-impl From<JsonError> for BridgeError {
+impl From<JsonError> for LlamaClientError {
     #[inline]
     fn from(err: JsonError) -> Self {
         Self::Json(err)
     }
 }
 
-impl From<std::io::Error> for BridgeError {
+impl From<std::io::Error> for LlamaClientError {
     #[inline]
     fn from(err: std::io::Error) -> Self {
         match err.kind() {
@@ -208,15 +208,15 @@ impl From<std::io::Error> for BridgeError {
     }
 }
 
-impl From<liminika_runtime::NetPortError> for BridgeError {
+impl From<liminika_runtime::NetError> for LlamaClientError {
     #[inline]
-    fn from(err: liminika_runtime::NetPortError) -> Self {
+    fn from(err: liminika_runtime::NetError) -> Self {
         match err {
-            liminika_runtime::NetPortError::InvalidEndpoint => Self::DisallowedEndpoint,
-            liminika_runtime::NetPortError::DeadlineExceeded => Self::TurnDeadlineExceeded,
-            liminika_runtime::NetPortError::EgressDenied => Self::FailClosedAborted,
-            liminika_runtime::NetPortError::ConnectFailed(kind)
-            | liminika_runtime::NetPortError::Io(kind) => match kind {
+            liminika_runtime::NetError::InvalidEndpoint => Self::DisallowedEndpoint,
+            liminika_runtime::NetError::DeadlineExceeded => Self::TurnDeadlineExceeded,
+            liminika_runtime::NetError::EgressDenied => Self::FailClosedAborted,
+            liminika_runtime::NetError::ConnectFailed(kind)
+            | liminika_runtime::NetError::Io(kind) => match kind {
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Self::ReadTimeout,
                 other => Self::Io { kind: other },
             },
@@ -225,31 +225,31 @@ impl From<liminika_runtime::NetPortError> for BridgeError {
     }
 }
 
-impl fmt::Display for BridgeError {
+impl fmt::Display for LlamaClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::DisallowedEndpoint => {
                 f.write_str("disallowed endpoint (strict numeric loopback + non-zero port only)")
             }
-            Self::InvalidRequest => f.write_str("invalid bridge request parameters"),
+            Self::InvalidRequest => f.write_str("invalid llama client request parameters"),
             Self::ConfinedDialectUnsupported => f.write_str(
                 "confined request requires native /completion dialect unless permanent-taint opt-in is enabled",
             ),
-            Self::Http(err) => write!(f, "bridge http error: {err}"),
-            Self::Json(err) => write!(f, "bridge json error: {err}"),
-            Self::ReadTimeout => f.write_str("bridge transport read timeout"),
-            Self::TurnDeadlineExceeded => f.write_str("bridge turn deadline exceeded"),
+            Self::Http(err) => write!(f, "llama client http error: {err}"),
+            Self::Json(err) => write!(f, "llama client json error: {err}"),
+            Self::ReadTimeout => f.write_str("llama client transport read timeout"),
+            Self::TurnDeadlineExceeded => f.write_str("llama client turn deadline exceeded"),
             Self::RetryBudgetExhausted { last_status } => {
                 write!(
                     f,
-                    "bridge retry budget exhausted (last status {last_status})"
+                    "llama client retry budget exhausted (last status {last_status})"
                 )
             }
-            Self::Io { kind } => write!(f, "bridge transport io error ({kind:?})"),
-            Self::InvalidTopology => f.write_str("bridge kernel topology rejected fail-closed"),
-            Self::FailClosedAborted => f.write_str("bridge aborted fail-closed"),
+            Self::Io { kind } => write!(f, "llama client transport io error ({kind:?})"),
+            Self::InvalidTopology => f.write_str("llama client kernel topology rejected fail-closed"),
+            Self::FailClosedAborted => f.write_str("llama client aborted fail-closed"),
         }
     }
 }
 
-impl std::error::Error for BridgeError {}
+impl std::error::Error for LlamaClientError {}

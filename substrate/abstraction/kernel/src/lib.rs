@@ -12,8 +12,7 @@
 //! - [`trace`]: Energy-conserving [`EnergyTrace`] and half-life [`attenuate_by_age`].
 //! - [`contact`]: Parameter-free [`ContactLens`] ephemeral channel projection over
 //!   [`UnclassifiedInput`].
-//! - [`junction`]: 3-mode junction resolution (`VerifiedLink` / `ProvisionalLink` / `SyntheticPair`)
-//!   and clearances.
+//! - [`junction`]: Verified dynamic junction resolution ([`VerifiedLink`]) and clearances.
 //! - [`lane_select`]: Single-lane safe routing with 3-Way Turn-Taint TCAM and egress confinement.
 //! - [`step`]: Single-path [`step_kernel`] / [`step_kernel_validated`] pipeline with O(1) nominal
 //!   early return.
@@ -28,7 +27,7 @@ pub mod bound;
 pub mod contact;
 /// Single ledger of irreducible kernel invariants.
 pub mod invariants;
-/// Three-mode dynamic junction resolution (`VerifiedLink`, `ProvisionalLink`, `SyntheticPair`).
+/// Verified dynamic junction resolution (`VerifiedLink`, `JunctionPolicy`).
 pub mod junction;
 /// Single-lane safe routing, 3-Way Turn-Taint TCAM, and egress confinement.
 pub mod lane_select;

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Production LOC hotspot reporting, live Mermaid workspace DAG rendering, and
-//! `docs/architecture/ARCHITECTURE_MAP.md` generation and freshness checks.
+//! `docs/maps/ARCHITECTURE_MAP.md` generation and freshness checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -305,7 +305,7 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
     render_mermaid_from_summaries(&summaries)
 }
 
-/// Renders the auto-generated `docs/architecture/ARCHITECTURE_MAP.md` Markdown report directly
+/// Renders the auto-generated `docs/maps/ARCHITECTURE_MAP.md` Markdown report directly
 /// from live workspace manifests, source files, and `Cargo.lock`.
 pub fn render_architecture_map_md(repo_root: &Path) -> String {
     let summaries = collect_crate_summaries(repo_root);
@@ -417,7 +417,7 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
     out
 }
 
-/// Verifies that `docs/architecture/ARCHITECTURE_MAP.md` exists and matches live workspace state
+/// Verifies that `docs/maps/ARCHITECTURE_MAP.md` exists and matches live workspace state
 /// exactly, failing closed if missing or stale.
 pub fn check_architecture_map_freshness(repo_root: &Path) -> Vec<String> {
     let map_path = repo_root.join(ARCHITECTURE_MAP_REL_PATH);

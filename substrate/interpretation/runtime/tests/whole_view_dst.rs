@@ -32,11 +32,12 @@ use liminika_runtime::{
     AbsenceClockMode, AxisId, AxisReading, BoundaryStrain, BrokerAction, BrokerDomain,
     BrokerPolicy, BrokerRecencyView, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainId,
     DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepRequest, DormantSpaceState,
-    ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HOST_BOUND_AXES, HoldTicks, MAX_BROKER_AXES,
+    ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HoldTicks, MAX_BROKER_AXES,
     MapTelemetrySnapshot, NoopStateStore, OffloadTier, OverlaySpawnRequest, PageLocator,
-    PagerError, PersistenceMode, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
-    SpaceId, SpaceStateStore, StateLoadExpectation, StateStoreError, StateVerificationFailure,
-    StaticTelemetrySource, TelemetryScope, WallClockSec, WarmPoolViewStats,
+    PagerError, PersistenceMode, RUNTIME_BOUND_AXES, ReclaimResult, SlotHookError,
+    SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, StateLoadExpectation,
+    StateStoreError, StateVerificationFailure, StaticTelemetrySource, TelemetryScope, WallClockSec,
+    WarmPoolViewStats,
 };
 
 const DEFAULT_DST_SEEDS: usize = 32;
@@ -334,7 +335,7 @@ impl ExecutorSlotHook for SelectiveSlotHook {
 // Shared blueprint & input builders (strictly domain-agnostic)
 // ---------------------------------------------------------------------------
 
-fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
     [
         PhysicalBoundSpec::new(28_000, 2_048, 2, 16, 40),
         PhysicalBoundSpec::new(28_000, 2_048, 2, 16, 40),
@@ -441,7 +442,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/portable_hub.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(10)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "portable_leaf_a".to_string(),
@@ -460,7 +461,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/portable_leaf_a.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(11)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "portable_leaf_b".to_string(),
@@ -479,7 +480,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/portable_leaf_b.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(12)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "portable_leaf_c".to_string(),
@@ -498,7 +499,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/portable_leaf_c.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(13)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: SECRET_CANARY_NAME.to_string(),
@@ -517,7 +518,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/secret_canary_vault.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(99)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
         ],
         cross_links: Vec::new(),
@@ -958,7 +959,6 @@ fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
         if out_p.pulse != out_u.pulse
             || out_p.tension != out_u.tension
             || out_p.absence_ticks != out_u.absence_ticks
-            || out_p.pending_matches != out_u.pending_matches
             || out_p.trace_deposited != out_u.trace_deposited
         {
             return (
@@ -1309,8 +1309,14 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
             }
             base
         };
-        if op.space_idx == 4 && op.inject_untrusted {
-            inp.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
+        if op.space_idx == 4 {
+            if op.inject_untrusted {
+                inp.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
+            }
+            if op.request_egress {
+                inp.scope.write_mask |= 1u16 << 1;
+                inp.observations[1].policy_tag |= POLICY_TAG_EGRESS_SINK;
+            }
         }
 
         let pre_pub_digest = capture_public_digest(&rt);
@@ -1882,7 +1888,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/root_hub.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "branch_mid".to_string(),
@@ -1901,7 +1907,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/branch_mid.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(2)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "fast_leaf".to_string(),
@@ -2402,7 +2408,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             state_rel: Some("state/secret_canary.lmnkl".to_string()),
         },
         executor_slot: Some(ExecutorSlotId(99)),
-        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+        absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
     });
 
     let store_a = FaultyMemStore::default();

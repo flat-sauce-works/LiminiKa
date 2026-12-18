@@ -1,4 +1,4 @@
-// name: adapters/llm/tests/runtime_bridge_e2e.rs
+// name: adapters/llm/tests/runtime_adapter_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure-CPU deterministic integration tests proving `ExecutorSlotId <-> LlmSlot` lifecycle
@@ -28,19 +28,19 @@ use liminika_liminal::{
 };
 use liminika_llm::{
     BakeConfig, GPU_VRAM_DELTA_BYTES, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, LANE_NOMINAL_PASS,
-    LlmBrokerDomain, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeError,
-    PrebakeFingerprint, RademacherSimHash, RopeGeometry, RopeLayout, RuntimeBridgeError,
+    LlmBrokerDomain, LlmRuntimeError, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact,
+    PrebakeError, PrebakeFingerprint, RademacherSimHash, RopeGeometry, RopeLayout,
     SidecarTurnInput, SigMatchPolicy, SimHashMode, SlotMatchConfig, bake_from_probes,
     build_confined_llm_topology, build_public_llm_topology, sidecar_text_locality_sig,
 };
 use liminika_runtime::{
-    AbsenceClockMode, AxisId, AxisReading, BrokerAction, BrokerDomain, BrokerPolicy,
-    CrossBoundaryLinkBlueprint, CryptoPortError, DecayUnitSec, DomainId, DomainMapFilter,
+    AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySource, BrokerAction, BrokerDomain,
+    BrokerPolicy, CrossBoundaryLinkBlueprint, CryptoError, DecayUnitSec, DomainId, DomainMapFilter,
     DomainRuntime, DomainStepRequest, ExecutorSlotId, GraphBlueprint, HashAlgorithm, HoldTicks,
-    HostTelemetrySource, IntegrityPolicy, MemorySlotStore, NoopStateStore, ObserverChannel,
-    ObserverIndex, OffloadTier, PackageSignaturePort, PageLocator, PersistenceMode, RawSlotStore,
-    ResourceBroker, SealedStateStore, SpaceBlueprint, SpaceId, StateSealCipher, TelemetryScope,
-    WallClockSec, default_host_bounds, default_host_residual,
+    IntegrityPolicy, MemorySlotStore, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier,
+    PageLocator, PersistenceMode, RawSlotStore, ResourceBroker, SealedStateStore,
+    SignatureVerifier, SpaceBlueprint, SpaceId, StateSealCipher, TelemetryScope, WallClockSec,
+    default_runtime_bounds, default_runtime_residual,
 };
 
 #[derive(Clone, Copy)]
@@ -68,10 +68,10 @@ impl StateSealCipher for TestStubCrypto {
     }
 }
 
-impl PackageSignaturePort for TestStubCrypto {
-    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoPortError> {
+impl SignatureVerifier for TestStubCrypto {
+    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
         if pubkey.iter().all(|&b| b == 0) {
-            return Err(CryptoPortError::InvalidKey);
+            return Err(CryptoError::InvalidKey);
         }
         Ok(())
     }
@@ -81,14 +81,14 @@ impl PackageSignaturePort for TestStubCrypto {
         _pubkey: &[u8; 32],
         _message: &[u8],
         _signature: &[u8; 64],
-    ) -> Result<(), CryptoPortError> {
-        Err(CryptoPortError::SignatureVerificationFailed)
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError::SignatureVerificationFailed)
     }
 }
 
 struct NominalTelemetry;
 
-impl HostTelemetrySource for NominalTelemetry {
+impl AxisTelemetrySource for NominalTelemetry {
     fn sample_q15(&self) -> [u16; 2] {
         [4_096, 4_096]
     }
@@ -201,8 +201,8 @@ fn build_32_space_blueprint() -> GraphBlueprint {
     let mut spaces = Vec::with_capacity(32);
     let hub_topo = build_hub_topology();
     let leaf_topo = build_leaf_topology();
-    let bounds = default_host_bounds();
-    let residual = default_host_residual();
+    let bounds = default_runtime_bounds();
+    let residual = default_runtime_residual();
 
     spaces.push(SpaceBlueprint {
         name: "root_hub".to_string(),
@@ -221,7 +221,7 @@ fn build_32_space_blueprint() -> GraphBlueprint {
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
-        absence_mode: Some(liminika_runtime::AbsenceClockMode::HostPhysicalSec(
+        absence_mode: Some(liminika_runtime::AbsenceClockMode::WallClockSec(
             DecayUnitSec::new(3600),
         )),
     });
@@ -246,7 +246,7 @@ fn build_32_space_blueprint() -> GraphBlueprint {
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(idx as u32)),
-            absence_mode: Some(liminika_runtime::AbsenceClockMode::HostPhysicalSec(
+            absence_mode: Some(liminika_runtime::AbsenceClockMode::WallClockSec(
                 DecayUnitSec::new(1800),
             )),
         });
@@ -287,7 +287,7 @@ fn build_32_space_blueprint() -> GraphBlueprint {
     }
 }
 
-fn calm_kernel_input(query_sig: u32) -> KernelInput {
+fn nominal_kernel_input(query_sig: u32) -> KernelInput {
     let mut input = KernelInput::empty();
     input.observations[0] = PortObservation {
         locality_sig: query_sig,
@@ -387,7 +387,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
     let init_step = runtime
         .step_domain(DomainStepRequest {
             focus_id: target_space,
-            base_input: &calm_kernel_input(space_sig(5)),
+            base_input: &nominal_kernel_input(space_sig(5)),
             query_sig: space_sig(5),
             telemetry: &telemetry,
             hop_budget: &mut budget,
@@ -423,7 +423,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
         let step = runtime
             .step_domain(DomainStepRequest {
                 focus_id: sid,
-                base_input: &calm_kernel_input(qsig),
+                base_input: &nominal_kernel_input(qsig),
                 query_sig: qsig,
                 telemetry: &telemetry,
                 hop_budget: &mut hop_budget,
@@ -466,7 +466,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
     let reloaded_step = runtime
         .step_domain(DomainStepRequest {
             focus_id: target_space,
-            base_input: &calm_kernel_input(space_sig(5)),
+            base_input: &nominal_kernel_input(space_sig(5)),
             query_sig: space_sig(5),
             telemetry: &telemetry,
             hop_budget: &mut reload_budget,
@@ -526,7 +526,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
     let err = runtime
         .step_domain(DomainStepRequest {
             focus_id: foreign_space,
-            base_input: &calm_kernel_input(space_sig(10)),
+            base_input: &nominal_kernel_input(space_sig(10)),
             query_sig: space_sig(10),
             telemetry: &telemetry,
             hop_budget: &mut bad_budget,
@@ -535,7 +535,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
         .expect_err("foreign model .lmnkc must fail closed");
 
     match err {
-        RuntimeBridgeError::Prebake {
+        LlmRuntimeError::Prebake {
             slot,
             error: PrebakeError::FingerprintMismatch,
         } => {
@@ -621,7 +621,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
     let out1 = runtime
         .step_domain(DomainStepRequest {
             focus_id: SpaceId(0),
-            base_input: &calm_kernel_input(shared_b0_b1),
+            base_input: &nominal_kernel_input(shared_b0_b1),
             query_sig: shared_b0_b1,
             telemetry: &telemetry,
             hop_budget: &mut budget1,
@@ -644,7 +644,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
     let out2 = runtime
         .step_domain(DomainStepRequest {
             focus_id: SpaceId(0),
-            base_input: &calm_kernel_input(shared_b2_b3),
+            base_input: &nominal_kernel_input(shared_b2_b3),
             query_sig: shared_b2_b3,
             telemetry: &telemetry,
             hop_budget: &mut budget2,
@@ -887,7 +887,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     ];
 
     let high_pressure = [AxisReading::new(axis0, 16, false)];
-    let calm_reading = [AxisReading::new(axis0, 120, false)];
+    let nominal_reading = [AxisReading::new(axis0, 120, false)];
 
     // Tick 1: single pressure spike -> ignored by evict_hold = 2.
     let d1 = broker.arbitrate_tick(&high_pressure, &mut domains, &observer, now_epoch);
@@ -973,9 +973,9 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
         GPU_VRAM_DELTA_BYTES
     );
 
-    // Sustained calm -> gradual restoration wakes Domain B and reloads SSD `.lmnkc` bit-exact.
+    // Sustained nominal -> gradual restoration wakes Domain B and reloads SSD `.lmnkc` bit-exact.
     for _ in 0..8 {
-        let _ = broker.arbitrate_tick(&calm_reading, &mut domains, &observer, now_epoch);
+        let _ = broker.arbitrate_tick(&nominal_reading, &mut domains, &observer, now_epoch);
     }
     assert!(!domains[1].is_suspended());
     let reloaded_b10 = domains[1]
@@ -1272,7 +1272,7 @@ fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks(
     assert!(
         matches!(
             err,
-            RuntimeBridgeError::UnregisteredSlot {
+            LlmRuntimeError::UnregisteredSlot {
                 space: None,
                 slot: Some(ExecutorSlotId(77))
             }
@@ -1289,7 +1289,7 @@ fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks(
     assert!(
         matches!(
             shared_err,
-            RuntimeBridgeError::SharedPrebake {
+            LlmRuntimeError::SharedPrebake {
                 error: PrebakeError::NonFinite,
             }
         ),
@@ -1306,7 +1306,7 @@ fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks(
     let trav_err = cache
         .write_shared_cache("../escape.lmnkc", &art)
         .expect_err("path traversal .lmnkc target must be rejected");
-    assert!(matches!(trav_err, RuntimeBridgeError::PathGuard(_)));
+    assert!(matches!(trav_err, LlmRuntimeError::PathGuard(_)));
 }
 
 #[test]
@@ -1449,8 +1449,8 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     timeless_topo.lane_count = 1;
     timeless_topo.lanes[0] = LaneSpec::new(1, 1, 32, 0);
 
-    let bounds = default_host_bounds();
-    let residual = default_host_residual();
+    let bounds = default_runtime_bounds();
+    let residual = default_runtime_residual();
     let bp = GraphBlueprint {
         spaces: vec![
             SpaceBlueprint {
@@ -1470,7 +1470,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "sidecar_contour_only".to_string(),
@@ -1489,7 +1489,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
                     state_rel: None,
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "timeless_ethics".to_string(),
@@ -1755,14 +1755,14 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             locality_sig_hint: 0x1122_3344,
             domain_tag: 0,
             topology: build_public_llm_topology(),
-            bound_specs: default_host_bounds(),
-            residual: default_host_residual(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "dialogue.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(0)),
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+            absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -1836,7 +1836,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             0,
             "LANE_GUARD_CONTAIN must never mix in when reads_secret == false"
         );
-        if out.sedimented_hypothesis {
+        if out.sedimented_trace {
             distinct_sigs.insert(out.locality_sig);
         }
     }
@@ -1893,9 +1893,9 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         0
     );
 
-    // 3. Calm neutral prompt takes LANE_NOMINAL_PASS early return.
+    // 3. Nominal neutral prompt takes LANE_NOMINAL_PASS early return.
     t = t.saturating_add_sec(1);
-    let calm_out = runtime
+    let nominal_out = runtime
         .process_llm_turn(
             SpaceId(0),
             &LlmTurnInput {
@@ -1909,9 +1909,9 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             },
             t,
         )
-        .expect("calm turn");
+        .expect("nominal turn");
     assert_eq!(
-        calm_out.domain_outcome.decision.lane.primary_lane,
+        nominal_out.domain_outcome.decision.lane.primary_lane,
         LANE_NOMINAL_PASS as u8
     );
 
@@ -1938,7 +1938,6 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         .resident_state(SpaceId(0), liminika_runtime::TelemetryScope::LocalInclusive)
         .unwrap();
     assert_eq!(final_state.trace_bank.active_count(), 0);
-    assert_eq!(final_state.pending_map.len(), 0);
     assert_eq!(
         runtime
             .llm_cache()
@@ -1947,7 +1946,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             .text_memory()
             .len(),
         0,
-        "ShortTextMemory must be pruned to 0 when all TraceBank/PendingMap entries decay"
+        "ShortTextMemory must be pruned to 0 when all TraceBank entries decay"
     );
 }
 
@@ -2011,14 +2010,14 @@ fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantin
             locality_sig_hint: 0x1122_3344,
             domain_tag: 0,
             topology: build_public_llm_topology(),
-            bound_specs: default_host_bounds(),
-            residual: default_host_residual(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "root.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(0)),
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+            absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -2066,7 +2065,7 @@ fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantin
             origin,
         )
         .expect("turn 1");
-    assert!(out1.sedimented_hypothesis);
+    assert!(out1.sedimented_trace);
     assert_eq!(
         runtime
             .llm_cache()
@@ -2229,14 +2228,14 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
                 locality_sig_hint: 0x1122_3344,
                 domain_tag: 0,
                 topology: build_public_llm_topology(),
-                bound_specs: default_host_bounds(),
-                residual: default_host_residual(),
+                bound_specs: default_runtime_bounds(),
+                residual: default_runtime_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "root.lmnk".to_string(),
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "child".to_string(),
@@ -2248,8 +2247,8 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
                 locality_sig_hint: novel_sig,
                 domain_tag: 0,
                 topology: child_topo,
-                bound_specs: default_host_bounds(),
-                residual: default_host_residual(),
+                bound_specs: default_runtime_bounds(),
+                residual: default_runtime_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "child.lmnk".to_string(),
                     state_rel: None,
@@ -2310,7 +2309,7 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
             origin,
         )
         .expect("turn 1");
-    assert!(t1.sedimented_hypothesis);
+    assert!(t1.sedimented_trace);
     assert_eq!(
         runtime
             .llm_cache()
@@ -2417,14 +2416,14 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             locality_sig_hint: 0,
             domain_tag: 0,
             topology: build_confined_llm_topology(),
-            bound_specs: default_host_bounds(),
-            residual: default_host_residual(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "secret_recall_root.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(0)),
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+            absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -2464,7 +2463,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             origin,
         )
         .expect("turn 1 secret sediment");
-    assert!(t1.sedimented_hypothesis);
+    assert!(t1.sedimented_trace);
     assert!(!t1.egress_blocked);
 
     // Turn 2: Recall the same signature WITHOUT setting `reads_secret: true`, while requesting
@@ -2528,14 +2527,14 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             locality_sig_hint: 0,
             domain_tag: 0,
             topology: compact_topo,
-            bound_specs: default_host_bounds(),
-            residual: default_host_residual(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "compact_secret_leaf.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(0)),
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+            absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -2575,7 +2574,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             origin,
         )
         .expect("compact turn 1");
-    assert!(c1.sedimented_hypothesis);
+    assert!(c1.sedimented_trace);
     let c2 = compact_paged
         .process_llm_turn(
             SpaceId(0),
@@ -2710,7 +2709,7 @@ fn broker_domain_quarantined_suspend_must_not_phantom_wake_after_tick_7() {
 
 #[test]
 fn broker_domain_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_clear() {
-    use liminika_llm::runtime_bridge::{
+    use liminika_llm::runtime_adapter::{
         DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES,
     };
     let geom = RopeGeometry {
@@ -2905,8 +2904,8 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
 
     let hub_topo = build_hub_topology();
     let leaf_topo = build_leaf_topology();
-    let bounds = default_host_bounds();
-    let res = default_host_residual();
+    let bounds = default_runtime_bounds();
+    let res = default_runtime_residual();
     let make_sp =
         |name: &str, parent: Option<usize>, parent_port: u8, slot: u32, sig: u32| SpaceBlueprint {
             name: name.to_string(),
@@ -2971,7 +2970,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
     let mut paged = PagedLlmRuntime::new(host_rt, cache);
     let telemetry = NominalTelemetry;
 
-    let make_calm = |sig: u32| {
+    let make_nominal = |sig: u32| {
         let mut inp = KernelInput::empty();
         inp.scope = ScopeFrame::new(0b01, 0b01, 0);
         inp.observations[0].locality_sig = sig;
@@ -2992,7 +2991,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
         let _ = paged
             .step_domain(DomainStepRequest {
                 focus_id: sid,
-                base_input: &make_calm(sig),
+                base_input: &make_nominal(sig),
                 query_sig: sig,
                 telemetry: &telemetry,
                 hop_budget: &mut budget,
@@ -3090,14 +3089,14 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
         locality_sig_hint: 0,
         domain_tag: 0,
         topology: build_confined_llm_topology(),
-        bound_specs: default_host_bounds(),
-        residual: default_host_residual(),
+        bound_specs: default_runtime_bounds(),
+        residual: default_runtime_residual(),
         page_locator: PageLocator {
             blueprint_rel: format!("{name}.lmnk"),
             state_rel: Some(state_rel.to_string()),
         },
         executor_slot: Some(ExecutorSlotId(slot)),
-        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(10))),
+        absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(10))),
     };
     let bp = GraphBlueprint {
         spaces: vec![
@@ -3151,7 +3150,7 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
             origin,
         )
         .expect("turn 1");
-    assert!(t1.sedimented_hypothesis);
+    assert!(t1.sedimented_trace);
     let _ = paged.flush_all().expect("flush");
 
     // Evict SpaceId(0) from PageManager by stepping SpaceId(1) directly on DomainRuntime
@@ -3198,7 +3197,7 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
         "preview_surviving_banks must consult persisted state when space is cold in PageManager"
     );
 
-    // 2. After long absence (absence decay of all TraceBank/PendingMap entries), process_llm_turn
+    // 2. After long absence (absence decay of all TraceBank entries), process_llm_turn
     //    must NOT fail-open recall the stale ShortTextMemory entry from warm LlmSlotCache.
     let far_future = origin.saturating_add_sec(100_000);
     let t2 = paged
@@ -3263,8 +3262,8 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     let make_blueprint = |include_slot_on_space0: bool| -> GraphBlueprint {
         let pub_topo = build_public_llm_topology();
         let conf_topo = build_confined_llm_topology();
-        let bounds = default_host_bounds();
-        let residual = default_host_residual();
+        let bounds = default_runtime_bounds();
+        let residual = default_runtime_residual();
         GraphBlueprint {
             spaces: (0..4u32)
                 .map(|i| SpaceBlueprint {
@@ -3296,7 +3295,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
                     } else {
                         None
                     },
-                    absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                    absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
                 })
                 .collect(),
             cross_links: Vec::new(),
@@ -3454,7 +3453,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             out_u.commit_clearance_granted
         );
         assert_eq!(out_p.egress_blocked, out_u.egress_blocked);
-        assert_eq!(out_p.sedimented_hypothesis, out_u.sedimented_hypothesis);
+        assert_eq!(out_p.sedimented_trace, out_u.sedimented_trace);
         assert_eq!(
             out_p
                 .recalled_memory
@@ -3499,7 +3498,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     );
     assert!(matches!(
         port_reject,
-        Err(RuntimeBridgeError::DomainRuntime(
+        Err(LlmRuntimeError::DomainRuntime(
             liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
         ))
     ));
@@ -3523,7 +3522,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             t_secret,
         )
         .expect("secret turn 1 on local_only space");
-    assert!(s1.sedimented_hypothesis);
+    assert!(s1.sedimented_trace);
     assert!(
         sidecar_paged
             .sidecar_memory(SpaceId(3))
@@ -3556,7 +3555,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             t_secret.saturating_add_sec(1),
         )
         .expect("2-hop turn");
-    assert!(s2.sedimented_hypothesis);
+    assert!(s2.sedimented_trace);
     assert!(
         sidecar_paged
             .sidecar_memory(SpaceId(3))
@@ -3706,10 +3705,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             origin,
         )
         .expect_err("process_llm_turn must fail closed without a registered .lmnkc slot");
-    assert!(matches!(
-        llm_err,
-        RuntimeBridgeError::UnregisteredSlot { .. }
-    ));
+    assert!(matches!(llm_err, LlmRuntimeError::UnregisteredSlot { .. }));
 
     let sc_ok = mixed
         .process_sidecar_turn(SpaceId(0), &pub_inp, origin)
@@ -3720,7 +3716,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
 }
 
 #[test]
-fn runtime_bridge_error_variants_are_sanitized_and_exercised() {
+fn runtime_error_variants_are_sanitized_and_exercised() {
     let geom = RopeGeometry {
         layout: RopeLayout::HalfSplit,
         head_dim: 8,
@@ -3732,23 +3728,23 @@ fn runtime_bridge_error_variants_are_sanitized_and_exercised() {
     let fp = PrebakeFingerprint::new(0x1111, &["alpha"], geom);
     let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 4);
 
-    // 1. RuntimeBridgeError::InvalidCacheExtension
+    // 1. LlmRuntimeError::InvalidCacheExtension
     let bad_ext = cache
         .register_slot(ExecutorSlotId(1), "slot_one.txt")
         .expect_err("non-.lmnkc extension must fail closed");
-    assert!(matches!(bad_ext, RuntimeBridgeError::InvalidCacheExtension));
+    assert!(matches!(bad_ext, LlmRuntimeError::InvalidCacheExtension));
 
-    // 2. RuntimeBridgeError::Io (loading non-existent .lmnkc file)
+    // 2. LlmRuntimeError::Io (loading non-existent .lmnkc file)
     cache
         .register_slot(ExecutorSlotId(2), "missing_slot.lmnkc")
         .expect("register valid .lmnkc path");
     let io_err = cache
         .ensure_loaded(SpaceId(0), ExecutorSlotId(2))
         .expect_err("missing .lmnkc file must return sanitized Io error");
-    assert!(matches!(io_err, RuntimeBridgeError::Io { .. }));
+    assert!(matches!(io_err, LlmRuntimeError::Io { .. }));
     assert!(!io_err.to_string().contains("missing_slot.lmnkc"));
 
-    // 3. RuntimeBridgeError::DomainRuntime (stepping unknown space id)
+    // 3. LlmRuntimeError::DomainRuntime (stepping unknown space id)
     let origin = WallClockSec::new(1_770_000_000);
     let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
@@ -3761,8 +3757,8 @@ fn runtime_bridge_error_variants_are_sanitized_and_exercised() {
             locality_sig_hint: space_sig(0),
             domain_tag: 0,
             topology: build_leaf_topology(),
-            bound_specs: default_host_bounds(),
-            residual: default_host_residual(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "root.lmnk".to_string(),
                 state_rel: None,
@@ -3802,9 +3798,9 @@ fn runtime_bridge_error_variants_are_sanitized_and_exercised() {
             origin,
         )
         .expect_err("unknown space must map to DomainRuntime");
-    assert!(matches!(dr_err, RuntimeBridgeError::DomainRuntime(_)));
+    assert!(matches!(dr_err, LlmRuntimeError::DomainRuntime(_)));
 
-    // 4. Genuine RuntimeBridgeError::SlotConstructionFailed via degenerate zero ContinuousOrthogonal
+    // 4. Genuine LlmRuntimeError::SlotConstructionFailed via degenerate zero ContinuousOrthogonal
     // hyperplane axis encoded inside an otherwise valid .lmnkc artifact.
     let probes_8 = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
     let mut bad_art = bake_space_artifact(0x1111, geom, &probes_8, 1);
@@ -3824,7 +3820,7 @@ fn runtime_bridge_error_variants_are_sanitized_and_exercised() {
         .expect_err("zero ContinuousOrthogonal axes must trigger genuine SlotConstructionFailed");
     assert!(matches!(
         scf,
-        RuntimeBridgeError::SlotConstructionFailed(ExecutorSlotId(9))
+        LlmRuntimeError::SlotConstructionFailed(ExecutorSlotId(9))
     ));
     assert!(scf.to_string().contains("9"));
 }

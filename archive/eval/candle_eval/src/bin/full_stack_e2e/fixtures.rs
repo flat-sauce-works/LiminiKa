@@ -16,9 +16,9 @@ use liminika_liminal::{
     PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 use liminika_runtime::{
-    DecayUnitSec, ExecutorSlotId, GraphBlueprint, HostTelemetrySource, PageLocator, SpaceBlueprint,
+    AxisTelemetrySource, DecayUnitSec, ExecutorSlotId, GraphBlueprint, PageLocator, SpaceBlueprint,
 };
-use liminika_runtime::{default_host_bounds, default_host_residual};
+use liminika_runtime::{default_runtime_bounds, default_runtime_residual};
 
 /// Grounded corpus anchor text groups parsed from fixture files.
 #[derive(Debug, Clone)]
@@ -431,8 +431,8 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> GraphBlueprint {
     assert!(n_spaces >= 1, "n_spaces must be >= 1");
     let hub_topo = build_hub_topology();
     let leaf_topo = build_leaf_topology();
-    let bounds = default_host_bounds();
-    let residual = default_host_residual();
+    let bounds = default_runtime_bounds();
+    let residual = default_runtime_residual();
 
     // First determine which parent indices will actually own children so hubs vs leaves match.
     let mut parent_of: Vec<Option<(usize, u8)>> = Vec::with_capacity(n_spaces);
@@ -464,7 +464,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> GraphBlueprint {
         let is_hub = idx == 0 || has_children[idx];
         let is_depth_le_1 = parent.is_none() || parent == Some(0);
         let absence_mode = if is_depth_le_1 {
-            Some(liminika_runtime::AbsenceClockMode::HostPhysicalSec(
+            Some(liminika_runtime::AbsenceClockMode::WallClockSec(
                 DecayUnitSec::new(600),
             ))
         } else {
@@ -508,7 +508,7 @@ pub struct LiveHostTelemetry {
     pub latency_load_q15: u16,
 }
 
-impl HostTelemetrySource for LiveHostTelemetry {
+impl AxisTelemetrySource for LiveHostTelemetry {
     fn sample_q15(&self) -> [u16; 2] {
         [self.vram_load_q15, self.latency_load_q15]
     }
@@ -518,7 +518,7 @@ impl HostTelemetrySource for LiveHostTelemetry {
     }
 }
 
-/// Builds a calm `Lv.1 KernelInput` carrying `query_sig` on anchor port 0.
+/// Builds a nominal `Lv.1 KernelInput` carrying `query_sig` on anchor port 0.
 pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
     let mut input = KernelInput::empty();
     input.observations[0] = PortObservation {

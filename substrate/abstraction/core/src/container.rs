@@ -33,9 +33,8 @@ use crate::invariants::{
     HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS,
     SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH, SEC_OFF_OFFSET, SECTION_ENTRY_BYTES,
     SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH,
-    SECTION_KIND_KERNEL_STATE, SECTION_KIND_PENDING_MAP, SECTION_KIND_SIGNATURE,
-    SECTION_KIND_TRACE_BANK, SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES,
-    U64_BYTES,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK,
+    SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES,
 };
 
 /// Fail-closed error codes returned by container encoding and parsing.
@@ -127,8 +126,8 @@ const fn align_up_64(value: usize) -> Option<usize> {
 }
 
 /// Returns `true` iff `kind` obeys the Container v3 (`0x0000_0900`) section namespace contract:
-/// - `0x0000..=0x00FF`: strict canonical core section IDs (`1`, `2`, `3`, `6`; `4`/`5` reserved)
-/// - `0x0100..=0xFEFF`: open custom host namespace
+/// - `0x0000..=0x00FF`: strict canonical core section IDs (`1`, `2`, `6`; `3`/`4`/`5` reserved)
+/// - `0x0100..=0xFEFF`: open custom runtime namespace
 /// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01`, `0xFF02`, `0xFF03`) only.
 #[inline(always)]
 #[must_use]
@@ -136,10 +135,7 @@ pub const fn is_valid_section_kind(kind: u16) -> bool {
     if kind <= SECTION_NS_STRICT_MAX {
         matches!(
             kind,
-            SECTION_KIND_TRACE_BANK
-                | SECTION_KIND_BOUND_BANK
-                | SECTION_KIND_PENDING_MAP
-                | SECTION_KIND_KERNEL_STATE
+            SECTION_KIND_TRACE_BANK | SECTION_KIND_BOUND_BANK | SECTION_KIND_KERNEL_STATE
         )
     } else if kind >= SECTION_NS_SECURITY_MIN {
         matches!(

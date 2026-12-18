@@ -31,7 +31,7 @@ const PKZIP_FLAG_UTF8: u16 = 0x0800;
 const PKZIP_ZIP64_EXTRA_ID: u16 = 0x0001;
 
 #[derive(Debug, Clone)]
-pub(crate) struct PendingEntry {
+pub(crate) struct StagedZipEntry {
     pub(crate) name: String,
     pub(crate) payload: Vec<u8>,
     pub(crate) align_64: bool,
@@ -39,8 +39,8 @@ pub(crate) struct PendingEntry {
 
 /// Serializes `primary` followed by `extra` into a deterministic PKZIP Store-only byte buffer.
 pub(crate) fn build_zip_from_slices(
-    primary: &[PendingEntry],
-    extra: &[PendingEntry],
+    primary: &[StagedZipEntry],
+    extra: &[StagedZipEntry],
 ) -> Result<Vec<u8>, LmnkPackageError> {
     struct BuiltRecord<'a> {
         name: &'a str,

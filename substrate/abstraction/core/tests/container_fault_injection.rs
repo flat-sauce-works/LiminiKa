@@ -295,7 +295,7 @@ fn scale_vector_and_scale_authorized_match_independent_i64_reference() {
         assert_eq!(got.q7, exp_q7, "iter={iter}: q7 diverged from i64 ref");
     }
 
-    // Verify `scale_authorized` refuses fail-closed when paired with calm, vetoed, or faulted
+    // Verify `scale_authorized` refuses fail-closed when paired with nominal, vetoed, or faulted
     // `KernelDecision` instances (even if a valid `Clearance<Action>` witness is borrowed from a
     // clean active turn).
     let mut topo = SpaceTopology::empty();

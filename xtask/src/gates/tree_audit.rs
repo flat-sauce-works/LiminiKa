@@ -70,8 +70,8 @@ pub fn passport_template_for_dir(crate_dir: &str) -> String {
         )
     } else if crate_dir.starts_with("platform/") {
         (
-            "platform_bridge",
-            "platform_bridge",
+            "platform_layer",
+            "platform_layer",
             "Register in `xtask/src/envelope/workspace.rs` (`WORKSPACE_CRATES`) and root \
              `Cargo.toml` `[workspace].members`.",
         )
@@ -1264,7 +1264,7 @@ mod tests {
             v.contains("unclassified manifest")
                 && v.contains("platform/rogue")
                 && v.contains("[package.metadata.liminika]")
-                && v.contains("role = \"platform_bridge\"")
+                && v.contains("role = \"platform_layer\"")
                 && v.contains("unsafe_policy = \"forbid\"")
         }));
         assert!(

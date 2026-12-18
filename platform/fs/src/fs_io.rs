@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use liminika_runtime::FileAclEnforcer;
 use liminika_runtime::{
-    AclEnforceError, CryptoPortError, IntegrityFailureKind, PathGuardError, RawSlotStore,
-    StorageError, TempNonceSource, scrub_vec_capacity,
+    AclEnforceError, CryptoError, IntegrityFailureKind, PathGuardError, RawSlotStore, StorageError,
+    TempNonceSource, scrub_vec_capacity,
 };
 
 use crate::path_guard::{
@@ -81,6 +81,7 @@ const UNIX_O_NOFOLLOW: i32 = 0;
 /// Structured fail-closed error returned by `liminika-platform-fs` operations (`Copy`, zero raw
 /// strings or host paths).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LocalFileIoError {
     /// Path failed Track A or Track B validation or traversed a symlink/reparse point.
     PathGuard(PathGuardError),
@@ -126,8 +127,8 @@ impl From<AclEnforceError> for LocalFileIoError {
     }
 }
 
-impl From<CryptoPortError> for LocalFileIoError {
-    fn from(_: CryptoPortError) -> Self {
+impl From<CryptoError> for LocalFileIoError {
+    fn from(_: CryptoError) -> Self {
         Self::NonceFailed
     }
 }

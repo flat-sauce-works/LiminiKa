@@ -15,8 +15,8 @@ use std::io::Cursor;
 use liminika_kernel::{PhysicalBoundSpec, ValidatedTopology};
 use liminika_liminal::{POLICY_TAG_SECRET, PolicyTag, RESTRICT_NO_EGRESS};
 use liminika_llama::{
-    ArbiterAction, ArbiterConfig, ArbiterSession, BridgeError, CompletionResumeMode, FinishReason,
-    InferenceDialect, LlamaSidecarClient, LoopbackEndpoint, MAX_ARBITER_REWINDS,
+    ArbiterAction, ArbiterConfig, ArbiterSession, CompletionResumeMode, FinishReason,
+    InferenceDialect, LlamaClientError, LlamaSidecarClient, LoopbackEndpoint, MAX_ARBITER_REWINDS,
     PORT_GROUNDED_ANCHOR, PublicCompletionRequest, SidecarClientConfig, StreamArbiter,
     StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, compute_entropy_and_margin,
     default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
@@ -276,8 +276,8 @@ impl StreamTransport for ArbiterMockTransport {
         body: &[u8],
         dialect: InferenceDialect,
         max_response_bytes: usize,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError> {
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
         self.captured_bodies
             .push(String::from_utf8_lossy(body).into_owned());
         let raw = self.responses.pop_front().expect("scripted response");
@@ -297,7 +297,7 @@ impl StreamTransport for ArbiterMockTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         _slot_id: u32,
-    ) -> Result<u16, BridgeError> {
+    ) -> Result<u16, LlamaClientError> {
         Ok(200)
     }
 }

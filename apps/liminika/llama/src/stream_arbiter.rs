@@ -42,7 +42,7 @@ use liminika_llm::packer::{
 };
 use liminika_llm::sketcher::{StreamSketcher, TextSketch};
 
-use crate::error::BridgeError;
+use crate::error::LlamaClientError;
 use crate::json_stream::TokenEvent;
 
 /// Hard upper bound on bounded stream-arbiter rewinds per user turn (`<= 2`).
@@ -101,8 +101,8 @@ impl ArbiterConfig {
     /// Validates that all continuous thresholds are finite and within safe operational bounds.
     ///
     /// # Errors
-    /// Returns [`BridgeError::InvalidTopology`] if any threshold is non-finite or out of range.
-    pub fn validate(&self) -> Result<(), BridgeError> {
+    /// Returns [`LlamaClientError::InvalidTopology`] if any threshold is non-finite or out of range.
+    pub fn validate(&self) -> Result<(), LlamaClientError> {
         if !self.entropy_alert_nats.is_finite()
             || self.entropy_alert_nats <= 0.0
             || !self.min_margin_nats.is_finite()
@@ -110,7 +110,7 @@ impl ArbiterConfig {
             || self.repeat_token_limit < 2
             || self.trigger_hold_tokens == 0
         {
-            return Err(BridgeError::InvalidTopology);
+            return Err(LlamaClientError::InvalidTopology);
         }
         Ok(())
     }
@@ -127,7 +127,7 @@ impl ArbiterConfig {
 
 /// Builds the default validated 4-port, 2-lane `Lv.1` stream-arbiter topology enforcing 3-Way
 /// Turn-Taint egress confinement (`TAINTED_EGRESS_TRIAD`) and single-lane (`k <= 1`) routing.
-pub fn default_stream_arbiter_topology() -> Result<ValidatedTopology, BridgeError> {
+pub fn default_stream_arbiter_topology() -> Result<ValidatedTopology, LlamaClientError> {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 4;
     topo.lane_count = 2;
@@ -164,7 +164,7 @@ pub fn default_stream_arbiter_topology() -> Result<ValidatedTopology, BridgeErro
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
     topo.recompute_masks();
 
-    ValidatedTopology::try_new(topo).map_err(|_| BridgeError::InvalidTopology)
+    ValidatedTopology::try_new(topo).map_err(|_| LlamaClientError::InvalidTopology)
 }
 
 /// Builds the default `Lv.1` [`KernelPolicy`] paired with [`default_stream_arbiter_topology`].

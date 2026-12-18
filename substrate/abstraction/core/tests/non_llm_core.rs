@@ -6,26 +6,22 @@
 //!   leakage, monotonic headroom contraction, scale-monotonic non-saturation sweep)
 //! - Test 2: 3-axis physical telemetry `BoundBank` + long-term `TraceBank` (spike/recovery,
 //!   decay, pinned floor/eviction protection, energy-conserving recall)
-//! - Test 3: `PendingMap` cross-turn weak-signal discovery (`SyntheticPair` -> quiet decay turns ->
-//!   future `Actual` match -> `ProvisionalLink` -> `Action` clearance while `Commit` stays refused,
-//!   plus automatic reaping of expired hypotheses)
+//! - Test 3: 3-section reversible paging roundtrip (`KernelState`, `BoundBank`, `TraceBank`)
 
 use liminika_core::{
-    BoundBank, PendingEntry, PendingMap, TraceBank, TraceDeposit, VECTOR_LEN, scale_authorized,
+    BoundBank, TraceBank, TraceDeposit, VECTOR_LEN, is_valid_section_kind, scale_authorized,
     scale_vector_64_q7,
 };
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, ContactLens, FULL_SIG_MASK, JunctionPolicy, KernelInput,
-    KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH,
-    LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
-    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ProjectedChannel, ResidualPolicy,
-    SYNTH_DOMAIN_BIT, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, match_synthetic_pair,
-    project_port_input, step_kernel, unclassified_input,
+    ContactLens, FULL_SIG_MASK, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
-    POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 #[test]
@@ -69,22 +65,22 @@ fn test1_kernel_to_scaler_nominal_skip_zero_veto_leakage_and_monotonic_scaling()
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_000, 1_024, 3, 8, 32),
         residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
-        contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+        contact_lens: ContactLens::open(0x11_22_33_44, 0),
         junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
 
     // 1. Nominal turn triggers early return -> composer skips completely (`None`).
-    let mut calm_state = KernelState::new(4_096, 0);
-    let mut calm_in = KernelInput::empty();
-    calm_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 3);
-    calm_in.load_sample_q15 = 4_096;
-    calm_in.lane_scores_q7 = [80, 0, 0, 0, 0, 0, 0, 0];
-    calm_in.observations[3].lacuna_code = Lacuna::Interior.code();
-    calm_in.observations[3].confidence_q7 = 100;
-    let calm_dec = step_kernel(&topo, &policy, &mut calm_state, &calm_in);
-    assert!(calm_dec.early_nominal_return);
-    assert!(calm_dec.action_clearance().is_none());
+    let mut nominal_state = KernelState::new(4_096, 0);
+    let mut nominal_in = KernelInput::empty();
+    nominal_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 3);
+    nominal_in.load_sample_q15 = 4_096;
+    nominal_in.lane_scores_q7 = [80, 0, 0, 0, 0, 0, 0, 0];
+    nominal_in.observations[3].lacuna_code = Lacuna::Interior.code();
+    nominal_in.observations[3].confidence_q7 = 100;
+    let nominal_dec = step_kernel(&topo, &policy, &mut nominal_state, &nominal_in);
+    assert!(nominal_dec.early_nominal_return);
+    assert!(nominal_dec.action_clearance().is_none());
 
     // 2. 3-Way Turn-Taint attack turn: Lane 1 (egress sentinel +127) is vetoed while Lane 0
     //    is legally adopted as the single best safe lane -> composed output must equal +40 (0-bit leak).
@@ -110,7 +106,7 @@ fn test1_kernel_to_scaler_nominal_skip_zero_veto_leakage_and_monotonic_scaling()
         .action_clearance()
         .expect("verified anchor junction must mint Action clearance");
     // Even presenting a foreign Action clearance against a nominal decision fails closed (`None`).
-    assert!(scale_authorized(full_clearance, &calm_dec, &lane_vecs).is_none());
+    assert!(scale_authorized(full_clearance, &nominal_dec, &lane_vecs).is_none());
     let full_vec = scale_authorized(full_clearance, &full_dec, &lane_vecs).unwrap();
     // Single best safe lane (Lane 0: +40) at full headroom stays exact +40 with zero egress leakage.
     for &v in &full_vec.q7 {
@@ -273,98 +269,11 @@ fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
 }
 
 #[test]
-fn test3_pending_map_cross_turn_discovery_and_expiration() {
-    let policy = JunctionPolicy::with_egress_triad();
-    let shared_sig = 0x55_66_77_88u32;
-    let lens = ContactLens::open(shared_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
-    let sensor_spec = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-        0,
-        PORT_ROLE_TEMPORAL,
-    );
+fn test3_reserved_section_kind_3_rejected_and_three_section_reversible_paging() {
+    assert!(!is_valid_section_kind(3));
+    assert!(!is_valid_section_kind(4));
+    assert!(!is_valid_section_kind(5));
 
-    // Turn t = 1: Two weak Predicted anomaly sensors form a refined SyntheticPair (SYNTH_DOMAIN_BIT)
-    // and enter PendingMap because no calibrated Actual reference has arrived yet.
-    let mut obs_a = PortObservation::unobserved();
-    obs_a.lacuna_code = Lacuna::Exterior.code();
-    obs_a.confidence_q7 = 64;
-    obs_a.conflict_q7 = 40;
-    obs_a.locality_sig = 0x55_66_00_00;
-
-    let mut obs_b = PortObservation::unobserved();
-    obs_b.lacuna_code = Lacuna::Exterior.code();
-    obs_b.confidence_q7 = 60;
-    obs_b.deficit_q7 = 30;
-    obs_b.locality_sig = 0x55_66_77_00;
-
-    let mut budget = StepBudget::new(6);
-    let ProjectedChannel::Predicted(pred_a) = project_port_input(
-        &lens,
-        &unclassified_input(0, sensor_spec, obs_a),
-        &mut budget,
-    )
-    .unwrap() else {
-        panic!("expected Predicted sensor A");
-    };
-    let ProjectedChannel::Predicted(pred_b) = project_port_input(
-        &lens,
-        &unclassified_input(1, sensor_spec, obs_b),
-        &mut budget,
-    )
-    .unwrap() else {
-        panic!("expected Predicted sensor B");
-    };
-
-    let echo = match_synthetic_pair(&pred_a, &pred_b, &policy).unwrap();
-    let synth = echo.synthesize_predicted(&mut budget, 2).unwrap();
-    assert_ne!(synth.raw().channel_id & SYNTH_DOMAIN_BIT, 0);
-
-    let mut horizon: PendingMap<8> = PendingMap::empty();
-    assert!(horizon.retain_predicted(synth, liminika_liminal::LogicalEpoch::new(1)));
-    assert_eq!(horizon.len(), 1);
-
-    // Turns t = 2..=4: Quiet unrelated turns decay energy without losing the hypothesis.
-    for _ in 0..3 {
-        assert_eq!(horizon.tick_decay(2), 0);
-    }
-    assert_eq!(horizon.len(), 1);
-    let energy_after_decay = horizon.get(0).unwrap().retention.trace.level_q7;
-    assert!(energy_after_decay < synth.raw().energy_q7 && energy_after_decay > 0);
-
-    // Turn t = 5: A calibrated Actual anchor arrives on matching cut channels -> cross-turn match.
-    let anchor = ChannelFace::actual(
-        4,
-        ChannelMaskSpec::new(synth.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        RESTRICT_PINNED,
-        110,
-        shared_sig,
-    )
-    .unwrap();
-    let hit = horizon.probe_actual(&anchor, &policy).unwrap();
-    assert_eq!(hit.created_epoch, liminika_liminal::LogicalEpoch::new(1));
-    assert_eq!(hit.remaining_energy_q7, energy_after_decay);
-    assert_eq!(hit.link.info().link_energy_q7, energy_after_decay);
-    assert!(horizon.is_empty());
-
-    // Explicit verification grants Action clearance while Commit stays refused (UNTRUSTED_IN).
-    let verified = hit.link.verify(64, &policy).unwrap();
-    assert!(verified.mint_action_clearance(&policy).is_some());
-    assert!(verified.mint_commit_clearance(&policy).is_none());
-
-    // Expiration proof: a hypothesis left unattended decays to 0 and never false-triggers later.
-    assert!(horizon.retain_predicted(synth, liminika_liminal::LogicalEpoch::new(10)));
-    let mut reaped_total = 0usize;
-    for _ in 0..64 {
-        reaped_total += horizon.tick_decay(2);
-    }
-    assert_eq!(reaped_total, 1);
-    assert!(horizon.is_empty());
-    assert!(horizon.probe_actual(&anchor, &policy).is_none());
-}
-
-#[test]
-fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 2;
     topo.ports[0] = PortSpec::new(
@@ -386,13 +295,12 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     let policy = KernelPolicy {
         bound_spec: spec0,
         residual: ResidualPolicy::new(KernelMode::Residual, 2, 4, 2),
-        contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+        contact_lens: ContactLens::open(0x12_34_56_78, 0),
         junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 8,
     };
 
-    // 1. Run all four state sections into non-trivial active states (fault latch, headroom contraction,
-    //    trace aging/emission, horizon decay, residual trace accumulation).
+    // 1. Run all three state sections into non-trivial active states.
     let mut kstate_live = KernelState::new(8_000, 2);
     let mut input = KernelInput::empty();
     input.scope = ScopeFrame::new(0b10, 0b11, 0);
@@ -433,18 +341,7 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
         .recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 20, 0, 0)
         .unwrap();
 
-    let mut budget = StepBudget::new(4);
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0b0000_0100, MIN_OVERLAP_BITS).unwrap();
-    let pred = ChannelFace::actual(7, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78)
-        .unwrap()
-        .abstract_upward(&mut budget, 2)
-        .unwrap();
-    let mut hmap_live: PendingMap<4> = PendingMap::empty();
-    assert!(hmap_live.retain_predicted(pred, kstate_live.epoch_id));
-    let _ = hmap_live.tick_decay(2);
-    let _ = hmap_live.tick_decay(2);
-
-    // 2. Page-out -> verified fail-closed page-in across all four state sections.
+    // 2. Page-out -> verified fail-closed page-in across all three state sections.
     let mut kstate_restored = KernelState::from_verified_parts(
         kstate_live.epoch_id,
         kstate_live.resource_bound,
@@ -457,24 +354,10 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     for i in 0..4 {
         assert!(tbank_restored.restore_slot(i, *tbank_live.get(i).unwrap()));
     }
-    let mut hmap_restored: PendingMap<4> = PendingMap::empty();
-    for i in 0..4 {
-        if let Some(entry) = hmap_live.get(i) {
-            let face = ChannelFace::<Predicted>::from_raw_verified(entry.face.into_raw()).unwrap();
-            let rebuilt = PendingEntry::from_verified_parts(
-                face,
-                entry.retention.trace,
-                entry.retention.created_epoch,
-            )
-            .unwrap();
-            assert!(hmap_restored.restore_entry(i, rebuilt));
-        }
-    }
 
     assert_eq!(kstate_restored, kstate_live);
     assert_eq!(bbank_restored, bbank_live);
     assert_eq!(tbank_restored, tbank_live);
-    assert_eq!(hmap_restored, hmap_live);
 
     // 3. Continued execution on original and restored state sections must match bit-for-bit.
     input.load_sample_q15 = 10_000;
@@ -491,20 +374,4 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
 
     assert_eq!(tbank_live.decay_all(2), tbank_restored.decay_all(2));
     assert_eq!(tbank_live, tbank_restored);
-
-    assert_eq!(hmap_live.tick_decay(2), hmap_restored.tick_decay(2));
-    let anchor = ChannelFace::actual(
-        9,
-        shape,
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        RESTRICT_PINNED,
-        100,
-        0x12_34_56_78,
-    )
-    .unwrap();
-    assert_eq!(
-        hmap_live.probe_actual(&anchor, &policy.junction_policy),
-        hmap_restored.probe_actual(&anchor, &policy.junction_policy)
-    );
-    assert_eq!(hmap_live, hmap_restored);
 }

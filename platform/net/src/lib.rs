@@ -1,7 +1,7 @@
 // name: platform/net/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Frozen physical loopback-only network capability bridge (`liminika-platform-net`, `Rank 2`).
+//! Frozen physical loopback-only network capability layer (`liminika-platform-net`, `Rank 2`).
 //!
 //! Confines numeric loopback endpoint validation (`127.0.0.0/8` / `[::1]`) and physical
 //! `std::net::TcpStream` connections into one zero-dependency crate strictly over

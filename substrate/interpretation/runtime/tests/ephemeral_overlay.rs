@@ -32,10 +32,11 @@ use liminika_liminal::{
 use liminika_runtime::{
     AbsenceClockMode, BOUNDARY_STRAIN_MAX, BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain,
     DEVIATION_WINDOW_BITS, DecayUnitSec, DomainMapFilter, DomainRuntime, DomainStepRequest,
-    DormantSpaceState, GraphBlueprint, HOST_BOUND_AXES, MAX_EPHEMERAL_OVERLAYS, NoopStateStore,
-    ObserverIndex, OverlayError, OverlayHandle, OverlaySpawnRequest, PageLocator, PersistenceMode,
-    SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError, StaticTelemetrySource,
-    TelemetryScope, TopologyGraph, WallClockSec, is_deviation_pulse, pulse_deviation_energy,
+    DormantSpaceState, GraphBlueprint, MAX_EPHEMERAL_OVERLAYS, NoopStateStore, ObserverIndex,
+    OverlayError, OverlayHandle, OverlaySpawnRequest, PageLocator, PersistenceMode,
+    RUNTIME_BOUND_AXES, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
+    StaticTelemetrySource, TelemetryScope, TopologyGraph, WallClockSec, is_deviation_pulse,
+    pulse_deviation_energy,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -66,7 +67,7 @@ impl SpaceStateStore for MemStore {
     }
 }
 
-fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
     [
         PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
         PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
@@ -148,7 +149,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/pub_hub.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::DISABLED)),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
             },
             SpaceBlueprint {
                 name: "pub_leaf_a".to_string(),
@@ -167,7 +168,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/pub_leaf_a.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::DISABLED)),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
             },
             SpaceBlueprint {
                 name: "pub_leaf_b".to_string(),
@@ -186,7 +187,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/pub_leaf_b.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::DISABLED)),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
             },
             SpaceBlueprint {
                 name: "local_vault".to_string(),
@@ -205,7 +206,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                     state_rel: Some("state/local_vault.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::DISABLED)),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
             },
         ],
         cross_links: Vec::new(),
@@ -248,8 +249,8 @@ fn mint_commit(
         PolicyTag::NONE
     };
     let restrict_b = if ephemeral { RESTRICT_EPHEMERAL } else { 0 };
-    let a = ChannelFace::actual(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-    let b = ChannelFace::actual(2, shape, tag_b, restrict_b, 100, 0).unwrap();
+    let a = ChannelFace::new(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
+    let b = ChannelFace::new(2, shape, tag_b, restrict_b, 100, 0).unwrap();
     let link = match_verified(&a, &b, &policy).unwrap();
     link.mint_commit_clearance_at(&policy, epoch)
         .expect("trusted commit clearance")

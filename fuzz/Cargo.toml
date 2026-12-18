@@ -84,8 +84,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "bridge_llama_parser"
-path = "fuzz_targets/bridge_llama_parser.rs"
+name = "llama_wire_parser"
+path = "fuzz_targets/llama_wire_parser.rs"
 test = false
 doc = false
 bench = false

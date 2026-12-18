@@ -33,7 +33,7 @@ use crate::domain_map::{
     render_static_domain_map_mermaid_scoped,
 };
 use crate::path_policy::{PathGuardError, PathSyntaxReason, validate_archive_relative_path};
-use crate::telemetry::HOST_BOUND_AXES;
+use crate::telemetry::RUNTIME_BOUND_AXES;
 
 /// Unique dense index identifying one space inside a [`TopologyGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -108,15 +108,15 @@ pub struct SpaceBlueprint {
     pub domain_tag: u16,
     /// Immutable flat 16-port / 8-lane topology of this space.
     pub topology: SpaceTopology,
-    /// Turn-cadence physical bound specifications for [`HOST_BOUND_AXES`].
-    pub bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
+    /// Turn-cadence physical bound specifications for [`RUNTIME_BOUND_AXES`].
+    pub bound_specs: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
     /// Residual trace operating mode (`Strict` vs `Residual`) and decay parameters.
     pub residual: ResidualPolicy,
     /// Backing storage locator for `.lmnk` / `.lmnkl`.
     pub page_locator: PageLocator,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
-    /// Optional per-space absence decay clock mode (`HostPhysicalSec` strictly at
+    /// Optional per-space absence decay clock mode (`WallClockSec` strictly at
     /// `depth <= 1`; `ParentTurns` at any `Temporal` depth; disabled for `Timeless`).
     pub absence_mode: Option<AbsenceClockMode>,
 }
@@ -240,7 +240,7 @@ pub enum GraphError {
     UntrustedMutationClearance,
     /// Distinct [`SpaceTopology`] templates exceeded the `u16` intern table limit (`65,535`).
     TopologyTemplateOverflow,
-    /// Space declared an absence clock incompatible with its tree depth (`HostPhysicalSec` at
+    /// Space declared an absence clock incompatible with its tree depth (`WallClockSec` at
     /// `depth >= 2`) or temporal ontology (`Timeless` with non-disabled absence decay).
     InvalidAbsenceClock {
         /// Offending space index.
@@ -574,7 +574,7 @@ impl TopologyGraph {
             if sp.temporal_kind == TemporalKind::Timeless {
                 if sp
                     .absence_mode
-                    .is_some_and(|m| !m.is_disabled() || m.is_host_physical_sec())
+                    .is_some_and(|m| !m.is_disabled() || m.is_wall_clock_sec())
                 {
                     return Err(GraphError::InvalidAbsenceClock {
                         space_index: u,
@@ -586,7 +586,7 @@ impl TopologyGraph {
                 if depths[u] >= 2
                     && sp
                         .absence_mode
-                        .is_some_and(AbsenceClockMode::is_host_physical_sec)
+                        .is_some_and(AbsenceClockMode::is_wall_clock_sec)
                 {
                     return Err(GraphError::InvalidAbsenceClock {
                         space_index: u,
@@ -1403,7 +1403,7 @@ fn append_absence_mode_digest(buf: &mut Vec<u8>, mode: AbsenceClockMode) {
             buf.push(0);
             buf.extend_from_slice(&n.to_le_bytes());
         }
-        AbsenceClockMode::HostPhysicalSec(u) => {
+        AbsenceClockMode::WallClockSec(u) => {
             buf.push(1);
             buf.extend_from_slice(&u.to_le_bytes());
         }

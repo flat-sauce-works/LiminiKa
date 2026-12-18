@@ -76,12 +76,12 @@ fn parse_cargo_lock(text: &str) -> Vec<LockPackage> {
     pkgs
 }
 
-fn check_isolated_bridge_lockfile(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+fn check_isolated_workspace_lockfile(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
     let mut violations = Vec::new();
     let rel_lock = format!("{}/Cargo.lock", spec.dir);
     let Ok(text) = fs::read_to_string(repo_root.join(&rel_lock)) else {
         violations.push(format!(
-            "Lockfile gate: missing isolated bridge lockfile `{rel_lock}`"
+            "Lockfile gate: missing isolated workspace lockfile `{rel_lock}`"
         ));
         return violations;
     };
@@ -227,15 +227,15 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     }
 
     for spec in WORKSPACE_CRATES.iter().filter(|s| !s.is_root_member) {
-        violations.extend(check_isolated_bridge_lockfile(repo_root, spec));
+        violations.extend(check_isolated_workspace_lockfile(repo_root, spec));
     }
     violations
 }
 
-/// Checks lockfile external-dependency policy for a single workspace or bridge crate.
+/// Checks lockfile external-dependency policy for a single workspace crate.
 pub fn check_single_crate_lockfile_policy(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
     if !spec.is_root_member {
-        return check_isolated_bridge_lockfile(repo_root, spec);
+        return check_isolated_workspace_lockfile(repo_root, spec);
     }
     let mut violations = Vec::new();
     let lock_path = repo_root.join("Cargo.lock");
@@ -342,9 +342,9 @@ pub fn check_single_crate_dag(repo_root: &Path, tree: &RepoTree, spec: &CrateSpe
     if !src_dir.is_dir() {
         return violations;
     }
-    let bridge_prefix = spec
+    let adapter_prefix = spec
         .runtime_feature_isolation
-        .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
+        .map(|iso| format!("{}/src/{}/", spec.dir, iso.adapter_subdir));
     let lib_rel = format!("{}/src/lib.rs", spec.dir);
 
     for rs_file in walk_rs_files(&src_dir) {
@@ -381,10 +381,10 @@ pub fn check_single_crate_dag(repo_root: &Path, tree: &RepoTree, spec: &CrateSpe
         }
 
         if let Some(iso) = spec.runtime_feature_isolation {
-            let in_bridge = bridge_prefix
+            let in_adapter = adapter_prefix
                 .as_deref()
                 .is_some_and(|prefix| rel.starts_with(prefix));
-            if in_bridge {
+            if in_adapter {
                 continue;
             }
             if rel == lib_rel {
@@ -392,12 +392,12 @@ pub fn check_single_crate_dag(repo_root: &Path, tree: &RepoTree, spec: &CrateSpe
                 continue;
             }
             for (offset, ident) in iter_idents(&code) {
-                if iso.non_bridge_forbidden_idents.contains(&ident) {
+                if iso.non_adapter_forbidden_idents.contains(&ident) {
                     let lineno = line_number_at(&code, offset);
                     violations.push(format!(
                         "Adapter feature-isolation gate: {rel}:{lineno}: `{ident}` is only \
                          allowed in `{}/` and feature-gated `lib.rs`",
-                        iso.bridge_subdir
+                        iso.adapter_subdir
                     ));
                 }
             }

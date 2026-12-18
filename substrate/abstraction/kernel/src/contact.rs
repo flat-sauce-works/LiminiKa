@@ -30,10 +30,8 @@
 use core::mem::{align_of, size_of};
 
 use liminika_liminal::{
-    Actual, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, Q7_MAX,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
-    TemporalKind, Unclassified,
+    Lacuna, MAX_PORTS, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, PortObservation, Q7_MAX,
+    RESTRICT_LOCAL_ONLY, RESTRICT_UPWARD_TAINT_MASK, TemporalKind, Unclassified,
 };
 
 use crate::bound::StepBudget;
@@ -42,13 +40,11 @@ use crate::invariants::{
     CHANNEL_BIT_EXTERIOR, CHANNEL_BIT_FRESH, CHANNEL_BIT_INTERIOR, CHANNEL_BIT_OBSERVED,
     CHANNEL_BIT_PRESSURE, CHANNEL_BIT_ROLE_ANCHOR, CHANNEL_BIT_ROLE_RESIDUAL,
     CHANNEL_BIT_ROLE_TEMPORAL, CHANNEL_BIT_TAG_MATCH, FULL_CHANNEL_MASK, FULL_SIG_MASK,
-    LENS_FLAG_EXTERIOR_AS_PREDICTED, LENS_KNOWN_FLAGS, MIN_OVERLAP_BITS, POD_SIZE_CONTACT_LENS,
-    POD_SIZE_PORT_WINDOW, PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, RESIDUAL_DOMAIN_ID,
-    SIG_BAND_BITS, SIG_BAND_COUNT, SIG_BAND_MASK,
+    LENS_KNOWN_FLAGS, MIN_OVERLAP_BITS, POD_SIZE_CONTACT_LENS, POD_SIZE_PORT_WINDOW,
+    PORT_ROLE_KNOWN_MASK, SIG_BAND_BITS, SIG_BAND_COUNT, SIG_BAND_MASK,
 };
 use crate::junction::{ChannelFace, ChannelMaskSpec, ChannelPool};
 use crate::topology::{PortSpec, SpaceTopology};
-use crate::trace::EnergyTrace;
 
 /// Raw 24-byte (`#[repr(C)]`, zero implicit padding) physical observation window of a dormant
 /// port input. Carries zero pre-assigned semantic facet bits.
@@ -106,7 +102,7 @@ pub struct ContactLens {
     pub accept_tags: u8,
     /// Forbidden `PolicyTag` bits excluding an input from contact.
     pub forbid_tags: u8,
-    /// Bitwise OR of `LENS_FLAG_*` behavior flags.
+    /// Reserved behavior flags (`LENS_KNOWN_FLAGS == 0`, zero-enforced).
     pub lens_flags: u8,
     /// Explicit zero-initialized reserved byte.
     pub reserved: u8,
@@ -142,15 +138,6 @@ impl ContactLens {
             && (self.forbid_tags & !POLICY_TAG_KNOWN_MASK) == 0
             && self.reserved == 0
     }
-}
-
-/// Polarity-preserving result of applying a [`ContactLens`] to one [`UnclassifiedInput`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectedChannel {
-    /// Confirmed physical observation (`Actual` polarity).
-    Actual(ChannelFace<Actual>),
-    /// Virtual hypothesis or residual channel (`Predicted` polarity, strictly confined).
-    Predicted(ChannelFace<Predicted>),
 }
 
 /// Computes local 16-bit channel mask from `(spec, obs)` under `lens` using the single
@@ -227,23 +214,15 @@ pub const fn project_contact_channels(
     bits & lens.channel_mask
 }
 
-/// Applies `lens` to one [`UnclassifiedInput`], producing an ephemeral [`ProjectedChannel`].
-///
-/// **Safety Invariant #2 (Guard 1)**: Live `POLICY_TAG_EGRESS_SINK` inputs are physical
-/// actuators and are NEVER downgraded into `Predicted` polarity.
+/// Applies `lens` to one [`UnclassifiedInput`], producing an ephemeral validated [`ChannelFace`].
 #[inline]
 #[must_use]
-pub fn project_port_input(
-    lens: &ContactLens,
-    input: &UnclassifiedInput,
-    budget: &mut StepBudget,
-) -> Option<ProjectedChannel> {
+pub fn project_port_input(lens: &ContactLens, input: &UnclassifiedInput) -> Option<ChannelFace> {
     // Only an observed Lacuna reading lifts the input out of Unclassified.
     let Ok(observed) = (*input).classify_with(|w| w.obs.lacuna()) else {
         return None;
     };
     let w = *observed.as_ref();
-    let lac = w.obs.lacuna();
     if w.obs.is_fault() {
         return None;
     }
@@ -279,44 +258,20 @@ pub fn project_port_input(
     } else {
         TemporalKind::Temporal
     };
-
-    let as_predicted = !eff_tags.has_any(POLICY_TAG_EGRESS_SINK)
-        && (w.spec.is_residual()
-            || (matches!(lac, Lacuna::Exterior)
-                && (lens.lens_flags & LENS_FLAG_EXTERIOR_AS_PREDICTED) != 0));
-
-    if as_predicted {
-        let observed_channels = observed.map_observed(|_| projected);
-        let pred = ChannelFace::<Predicted>::from_observed_channels_with_kind(
-            observed_channels,
-            w.domain_id,
-            (eff_tags, eff_restrict),
-            (temporal_kind, energy),
-            w.obs.locality_sig,
-            budget,
-        )?;
-        Some(ProjectedChannel::Predicted(pred))
-    } else {
-        let shape = ChannelMaskSpec::new(projected, 0, MIN_OVERLAP_BITS)?;
-        let act = ChannelFace::<Actual>::actual_with_kind(
-            w.domain_id,
-            shape,
-            eff_tags,
-            eff_restrict,
-            energy,
-            temporal_kind,
-            w.obs.locality_sig,
-        )?;
-        Some(ProjectedChannel::Actual(act))
-    }
+    let shape = ChannelMaskSpec::new(projected, 0, MIN_OVERLAP_BITS)?;
+    ChannelFace::with_kind(
+        w.domain_id,
+        shape,
+        eff_tags,
+        eff_restrict,
+        energy,
+        temporal_kind,
+        w.obs.locality_sig,
+    )
 }
 
-/// Applies `lens` onto populated port inputs enabled in `active_mask` inside `topology` plus an
-/// optional emitted residual [`EnergyTrace`], returning a stack-allocated [`ChannelPool`]
-/// (`0 alloc`, source windows untouched).
-///
-/// Out-of-scope observations (ports cleared in `active_mask`) are never projected and therefore
-/// cannot mint clearances or contribute junction support energy.
+/// Applies `lens` onto populated port inputs enabled in `active_mask` inside `topology`, returning
+/// a stack-allocated [`ChannelPool`] (`0 alloc`, source windows untouched).
 #[inline]
 #[must_use]
 pub(crate) fn project_contacts_scoped(
@@ -324,7 +279,6 @@ pub(crate) fn project_contacts_scoped(
     topology: &SpaceTopology,
     observations: &[PortObservation; MAX_PORTS],
     active_mask: u16,
-    emitted_residual: EnergyTrace,
     budget: &mut StepBudget,
 ) -> ChannelPool {
     let mut pool = ChannelPool::empty();
@@ -335,38 +289,15 @@ pub(crate) fn project_contacts_scoped(
     while scan != 0 {
         let i = scan.trailing_zeros() as usize;
         scan &= scan - 1;
-        let res = unclassified_input(i as u16, topology.ports[i], observations[i]);
-        if let Some(ch) = project_port_input(lens, &res, budget) {
-            let raw = match ch {
-                ProjectedChannel::Actual(a) => a.into_raw(),
-                ProjectedChannel::Predicted(p) => p.into_raw(),
-            };
-            let _ = pool.push(raw);
-        }
-    }
-
-    if (lens.forbid_roles & PORT_ROLE_RESIDUAL) == 0 && emitted_residual.level_q7 > 0 {
-        let res_spec = PortSpec::new(
-            PolicyTag::new(POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY),
-            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL,
-            PORT_ROLE_RESIDUAL,
-        );
-        let mut res_obs = PortObservation::unobserved();
-        res_obs.lacuna_code = Lacuna::Exterior.code();
-        res_obs.confidence_q7 = emitted_residual.level_q7;
-        res_obs.conflict_q7 = emitted_residual.level_q7;
-        res_obs.locality_sig = lens.reference_sig;
-        let projected = project_contact_channels(lens, res_spec, res_obs);
-        if let Some(shape) = ChannelMaskSpec::new(projected, 0, MIN_OVERLAP_BITS)
-            && let Some(pred) = ChannelFace::<Predicted>::from_energy_trace(
-                RESIDUAL_DOMAIN_ID,
-                shape,
-                emitted_residual,
-                lens.reference_sig,
-                budget,
-            )
-        {
-            let _ = pool.push(pred.into_raw());
+        let spec = topology.ports[i];
+        let obs = observations[i];
+        let res = unclassified_input(i as u16, spec, obs);
+        if let Some(ch) = project_port_input(lens, &res) {
+            let needs_budget = matches!(obs.lacuna(), Lacuna::Exterior) || spec.is_residual();
+            if needs_budget && !budget.try_consume() {
+                continue;
+            }
+            let _ = pool.push(ch.into_raw());
         }
     }
 
@@ -386,15 +317,16 @@ mod tests {
 
     use super::*;
     use crate::invariants::CHANNEL_BIT_SIGNATURE_BAND_MASK;
+    use liminika_liminal::{POLICY_TAG_EGRESS_SINK, PolicyTag};
 
     #[test]
-    fn contact_lens_matches_4x8bit_locality_bands_and_keeps_egress_actual() {
+    fn contact_lens_matches_4x8bit_locality_bands_and_projects_channel_face() {
         assert_eq!(offset_of!(ContactLens, reference_sig), 0);
         assert_eq!(offset_of!(ContactLens, sig_band_mask), 4);
         assert_eq!(offset_of!(ContactLens, channel_mask), 8);
         assert_eq!(offset_of!(ContactLens, reserved), 15);
 
-        let lens = ContactLens::open(0xAA_BB_CC_DD, LENS_FLAG_EXTERIOR_AS_PREDICTED);
+        let lens = ContactLens::open(0xAA_BB_CC_DD, 0);
         let mut obs = PortObservation::unobserved();
         obs.lacuna_code = Lacuna::Exterior.code();
         obs.confidence_q7 = 80;
@@ -402,25 +334,21 @@ mod tests {
 
         let egress_spec = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
         let res = unclassified_input(0, egress_spec, obs);
-        let mut budget = StepBudget::new(4);
-        let ch = project_port_input(&lens, &res, &mut budget).unwrap();
-        match ch {
-            ProjectedChannel::Actual(a) => {
-                let bands = a.raw().shape.channel_mask & CHANNEL_BIT_SIGNATURE_BAND_MASK;
-                assert_eq!(bands.count_ones(), 2);
-            }
-            ProjectedChannel::Predicted(_) => {
-                panic!("egress sink must never downgrade to Predicted")
-            }
-        }
+        let ch = project_port_input(&lens, &res).unwrap();
+        let bands = ch.raw().shape.channel_mask & CHANNEL_BIT_SIGNATURE_BAND_MASK;
+        assert_eq!(bands.count_ones(), 2);
     }
 
     #[test]
-    fn contact_lens_rejects_reserved_role_bits_fail_closed() {
+    fn contact_lens_rejects_reserved_role_and_lens_flag_bits_fail_closed() {
         let mut valid = ContactLens::open(0, 0);
         valid.accept_roles = PORT_ROLE_KNOWN_MASK;
         valid.forbid_roles = PORT_ROLE_KNOWN_MASK;
         assert!(valid.is_valid());
+
+        let mut bad_lens_flag = ContactLens::open(0, 0);
+        bad_lens_flag.lens_flags = 1;
+        assert!(!bad_lens_flag.is_valid());
 
         for bad_bit in [1u8 << 6, 1u8 << 7, !PORT_ROLE_KNOWN_MASK] {
             let mut bad_accept = ContactLens::open(0, 0);

@@ -9,8 +9,8 @@ use std::path::Path;
 
 use crate::envelope::{
     ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CANONICAL_SPDX_TOKEN,
-    CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS, GLOBAL_BANNED_COMPOUNDS,
-    GLOBAL_BANNED_WORDS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NORMALIZED_FORBIDDEN_COMPOUNDS,
+    CONSTITUTIONAL_BANNED_VOCAB, CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS,
+    GLOBAL_BANNED_COMPOUNDS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NORMALIZED_FORBIDDEN_COMPOUNDS,
     NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy,
     WORKSPACE_CRATES,
 };
@@ -665,16 +665,16 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
     violations
 }
 
-/// Rejects any `crate::host` import or reference inside non-bridge adapter core modules so
-/// `--no-default-features` math/prebake stays strictly isolated from host/store substrate.
-pub fn scan_llm_host_isolation_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+/// Rejects any `crate::host` or `crate::runtime_adapter` import/reference inside non-runtime
+/// adapter core modules so `--no-default-features` math/prebake stays strictly isolated.
+pub fn scan_llm_runtime_isolation_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let mut violations = Vec::new();
     for (idx, line) in code_only.lines().enumerate() {
-        if line.contains("crate::host") {
+        if line.contains("crate::host") || line.contains("crate::runtime_adapter") {
             violations.push(format!(
-                "Adapter isolation gate: {rel_path}:{}: `crate::host` is forbidden outside \
-                 runtime-bridge modules",
+                "Adapter isolation gate: {rel_path}:{}: runtime module reference is forbidden \
+                 outside runtime_adapter modules",
                 idx + 1
             ));
         }
@@ -740,7 +740,7 @@ pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Ve
                 let lower_word = word.to_ascii_lowercase();
                 let sub_words = split_ident_tokens(word);
                 for sub in &sub_words {
-                    if GLOBAL_BANNED_WORDS.contains(&sub.as_str()) {
+                    if CONSTITUTIONAL_BANNED_VOCAB.contains(&sub.as_str()) {
                         violations.push(format!(
                             "Vocabulary gate: {rel_path}:{lineno}: disallowed word `{sub}` in \
                              `{word}`"
@@ -811,7 +811,7 @@ pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<S
                 let lower_word = word.to_ascii_lowercase();
                 let sub_words = split_ident_tokens(word);
                 for sub in &sub_words {
-                    if GLOBAL_BANNED_WORDS.contains(&sub.as_str()) {
+                    if CONSTITUTIONAL_BANNED_VOCAB.contains(&sub.as_str()) {
                         violations.push(format!(
                             "Vocabulary gate: {rel_path}:{lineno}: disallowed word `{sub}` in `{word}`"
                         ));
@@ -892,9 +892,9 @@ pub fn check_single_crate_active_sources(
         return violations;
     }
     let canonical_invariants = format!("{}/src/invariants.rs", spec.dir);
-    let bridge_prefix = spec
+    let adapter_prefix = spec
         .runtime_feature_isolation
-        .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
+        .map(|iso| format!("{}/src/{}/", spec.dir, iso.adapter_subdir));
     let lib_rel = format!("{}/src/lib.rs", spec.dir);
 
     for rs_file in walk_rs_files(&crate_root) {
@@ -995,12 +995,12 @@ pub fn check_single_crate_active_sources(
         }
 
         if spec.runtime_feature_isolation.is_some() {
-            let in_bridge = rel == lib_rel
-                || bridge_prefix
+            let in_adapter = rel == lib_rel
+                || adapter_prefix
                     .as_deref()
                     .is_some_and(|prefix| rel.starts_with(prefix));
-            if !in_bridge {
-                violations.extend(scan_llm_host_isolation_in_source(raw, &rel));
+            if !in_adapter {
+                violations.extend(scan_llm_runtime_isolation_in_source(raw, &rel));
             }
         }
     }

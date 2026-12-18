@@ -5,7 +5,7 @@
 //! kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 //!
 //! Design guarantees:
-//! - **13 `extern "C"` exports** covering handshake, single-path spatial kernel, three in-place
+//! - **12 `extern "C"` exports** covering handshake, single-path spatial kernel, two in-place
 //!   fixed-capacity state banks, and `LMNK` Container v3 (`0x0000_0900`) binary containers.
 //! - **Zero heap allocation** and **zero opaque handles** (caller owns all fixed-size POD storage).
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
@@ -33,7 +33,7 @@ pub mod container;
 pub(crate) mod ffi_ptr;
 /// Single-path spatial kernel FFI exports.
 pub mod kernel;
-/// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `PendingMap`).
+/// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`).
 pub mod state_banks;
 /// Canonical `0x0000_0900` C-ABI constants, status codes, and zero-padding POD layouts.
 pub mod types;
@@ -42,7 +42,7 @@ pub use self::container::{
     lmnk_container_find_section, lmnk_container_verify, lmnk_container_write,
 };
 pub use self::kernel::{lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_validate};
-pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_pending_map_step, lmnk_trace_bank_step};
+pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_trace_bank_step};
 pub use self::types::*;
 
 const ABI_VERSION_CSTR: &CStr = c"0.9.0";
@@ -198,7 +198,7 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             size_kernel_state: size_of::<KernelState>() as u32,
             size_trace_bank: size_of::<LmnkTraceBank>() as u32,
             size_bound_bank: size_of::<LmnkBoundBank>() as u32,
-            size_pending_map: size_of::<LmnkPendingMap>() as u32,
+            reserved_slot: 0,
             size_bound_summary: size_of::<BoundSummary>() as u32,
             reserved: [0; 2],
         };

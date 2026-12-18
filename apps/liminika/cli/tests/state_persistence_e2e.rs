@@ -1,13 +1,13 @@
-// name: apps/liminika/cli/tests/store_integration.rs
+// name: apps/liminika/cli/tests/state_persistence_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Disk-backed persistence and cryptographic integrity integration proofs over
 //! `liminika-runtime` + `platform/{fs,crypto}`:
-//! 1. 100-generation absence decay + Ed25519-signed `.lmnkl` restart roundtrip via `LocalStateStore`
+//! 1. 100-generation absence decay + Ed25519-signed `.lmnkl` restart roundtrip via `TestSealedStore`
 //!    + wall-clock absence decay + clock-rollback safety + `.corrupt` quarantine.
-//! 2. `LocalStateStore` ephemeral persistence hard-denial.
-//! 3. 4-section epoch mismatch (`HostMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
-//! 4. End-to-end `DomainRuntime` wired to `Box::new(LocalStateStore)` restart roundtrip.
+//! 2. `TestSealedStore` ephemeral persistence hard-denial.
+//! 3. 3-section epoch mismatch (`SpaceStateMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
+//! 4. End-to-end `DomainRuntime` wired to `Box::new(TestSealedStore)` restart roundtrip.
 
 mod common;
 
@@ -15,11 +15,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use liminika_core::{BoundBank, PendingMap, TraceBank, TraceDeposit};
+use liminika_core::{BoundBank, TraceBank, TraceDeposit};
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK,
-    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
-    ResidualPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, StepBudget,
+    TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
@@ -34,15 +34,15 @@ use liminika_platform_fs::{
 };
 use liminika_runtime::{
     DecayUnitSec, DomainRuntime, DomainStepRequest, DormantSpaceState, GraphBlueprint,
-    HOST_BOUND_AXES, HOST_META_FLAG_EVER_CONFIDENTIAL, HOST_META_FLAG_LOCAL_ONLY, HOST_PENDING_CAP,
-    HOST_TRACE_CAP, HostMeta, IntegrityPolicy, LMNKL_SCHEMA_VERSION, PageLocator, PathGuardError,
-    PathSyntaxReason, PersistenceMode, SpaceBlueprint, SpaceId, StateIoError, StateLoadExpectation,
-    StaticTelemetrySource, WallClockSec, compute_topology_crc32,
+    IntegrityPolicy, LMNKL_SCHEMA_VERSION, PageLocator, PathGuardError, PathSyntaxReason,
+    PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, STATE_META_FLAG_EVER_CONFIDENTIAL,
+    STATE_META_FLAG_LOCAL_ONLY, SpaceBlueprint, SpaceId, SpaceStateMeta, StateIoError,
+    StateLoadExpectation, StaticTelemetrySource, WallClockSec, compute_topology_crc32,
 };
 
-use common::LocalStateStore;
+use common::TestSealedStore;
 
-fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
     [
         PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
         PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
@@ -96,7 +96,7 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     let root_dir = unique_temp_dir("evap100");
     let kp = SigningKeyPair::generate().expect("keygen");
     let verifying_key = kp.verifying_key();
-    let store = LocalStateStore::new(
+    let store = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireSignature(verifying_key),
@@ -110,7 +110,7 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     let _ = bbank.observe_all(&[30_000, 10_000], &[false, true]);
     assert!(bbank.summary().has_ceiling_or_fault());
 
-    let mut tbank: TraceBank<HOST_TRACE_CAP> = TraceBank::empty();
+    let mut tbank: TraceBank<RUNTIME_TRACE_CAP> = TraceBank::empty();
     let _ = tbank.deposit(TraceDeposit {
         id: 1,
         locality_sig: 0xAA_BB_CC_DD,
@@ -144,24 +144,15 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
         amount_q7: 40,
         floor_q7: 0,
     });
-    let mut hmap: PendingMap<HOST_PENDING_CAP> = PendingMap::empty();
-    let mut budget = StepBudget::new(4);
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let pred = ChannelFace::actual(7, shape, PolicyTag::NONE, 0, 50, 0x55_66_77_88)
-        .unwrap()
-        .abstract_upward(&mut budget, 2)
-        .unwrap();
-    assert!(hmap.retain_predicted(pred, LogicalEpoch::new(100)));
-    let _ = hmap.tick_decay(2);
 
     let mut kstate = KernelState::new(8_000, 0);
     kstate.epoch_id = LogicalEpoch::new(100);
     kstate.residual_trace.deposit(32);
 
     let live = DormantSpaceState {
-        meta: HostMeta {
+        meta: SpaceStateMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
-            origin_flags: HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL,
+            origin_flags: STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL,
             logical_epoch_id: LogicalEpoch::new(100),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::new(60),
@@ -174,7 +165,6 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
         kernel_state: kstate,
         trace_bank: tbank,
         bound_bank: bbank,
-        pending_map: hmap,
     };
 
     let expect_ok = StateLoadExpectation {
@@ -230,16 +220,16 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     let topo_crc = compute_topology_crc32(&topo);
     let bounds = default_bounds();
 
-    // 1. Ephemeral LocalStateStore refuses disk persistence.
-    let eph_store = LocalStateStore::new(
+    // 1. Ephemeral TestSealedStore refuses disk persistence.
+    let eph_store = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Ephemeral,
         IntegrityPolicy::AllowUnsigned,
     );
     let mut state = DormantSpaceState {
-        meta: HostMeta {
+        meta: SpaceStateMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
-            origin_flags: HOST_META_FLAG_LOCAL_ONLY,
+            origin_flags: STATE_META_FLAG_LOCAL_ONLY,
             logical_epoch_id: LogicalEpoch::new(9),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
@@ -252,7 +242,6 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         kernel_state: KernelState::new(0, 0),
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(bounds, [0, 0]).unwrap(),
-        pending_map: PendingMap::empty(),
     };
     assert_eq!(
         eph_store
@@ -261,7 +250,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         StateIoError::EphemeralPersistDenied
     );
 
-    // 2. 4-section epoch mismatch (HostMeta vs KernelState) fails closed on `.lmnkl` decode.
+    // 2. 3-section epoch mismatch (SpaceStateMeta vs KernelState) fails closed on `.lmnkl` decode.
     state.kernel_state.epoch_id = LogicalEpoch::new(10);
     let encoded = encode_lmnkl(&state, None).expect("encode mismatched fixture");
     assert!(matches!(
@@ -277,7 +266,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         Err(StateIoError::InvalidSectionPayload(_))
     ));
 
-    // 3. PageManager wired to Box<LocalStateStore> flushes and reloads cleanly across restart.
+    // 3. PageManager wired to Box<TestSealedStore> flushes and reloads cleanly across restart.
     let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "root".to_string(),
@@ -296,7 +285,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
                 state_rel: Some("local/root.lmnkl".to_string()),
             },
             executor_slot: None,
-            absence_mode: Some(liminika_runtime::AbsenceClockMode::HostPhysicalSec(
+            absence_mode: Some(liminika_runtime::AbsenceClockMode::WallClockSec(
                 DecayUnitSec::new(60),
             )),
         }],
@@ -304,7 +293,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     };
     let kp = SigningKeyPair::generate().expect("keygen");
     let vk = kp.verifying_key();
-    let store1 = LocalStateStore::new(
+    let store1 = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireSignature(vk),
@@ -340,7 +329,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     assert_eq!(runtime1.flush_all().expect("flush"), 1);
     assert!(root_dir.join("local/root.lmnkl").exists());
 
-    let store2 = LocalStateStore::new(
+    let store2 = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireSignature(vk),
@@ -375,7 +364,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
 #[test]
 fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
     let root_dir = unique_temp_dir("atomic_tmp_guard");
-    let store = LocalStateStore::new(
+    let store = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
@@ -388,9 +377,9 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
         let mut pulse = BoundaryPulse::zeroed();
         pulse.epoch_id = LogicalEpoch::new(epoch);
         DormantSpaceState {
-            meta: HostMeta {
+            meta: SpaceStateMeta {
                 schema_version: LMNKL_SCHEMA_VERSION,
-                origin_flags: HOST_META_FLAG_LOCAL_ONLY,
+                origin_flags: STATE_META_FLAG_LOCAL_ONLY,
                 logical_epoch_id: LogicalEpoch::new(epoch),
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
                 decay_unit_sec: DecayUnitSec::DISABLED,
@@ -403,7 +392,6 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
             kernel_state: ks,
             trace_bank: TraceBank::empty(),
             bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
-            pending_map: PendingMap::empty(),
         }
     };
     let expect_local = StateLoadExpectation {
@@ -464,7 +452,7 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
 #[test]
 fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
     let root_dir = unique_temp_dir("corrupt_symlink_guard");
-    let store = LocalStateStore::new(
+    let store = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
@@ -476,9 +464,9 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
     let mut pulse = BoundaryPulse::zeroed();
     pulse.epoch_id = LogicalEpoch::new(3);
     let state = DormantSpaceState {
-        meta: HostMeta {
+        meta: SpaceStateMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
-            origin_flags: HOST_META_FLAG_LOCAL_ONLY,
+            origin_flags: STATE_META_FLAG_LOCAL_ONLY,
             logical_epoch_id: LogicalEpoch::new(3),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
@@ -491,7 +479,6 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
         kernel_state: ks,
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
-        pending_map: PendingMap::empty(),
     };
     let mismatch_expect = StateLoadExpectation {
         topology_crc32: topo_crc ^ 0xFFFF,
@@ -593,9 +580,9 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
     ks.epoch_id = LogicalEpoch::new(4);
 
     let state = DormantSpaceState {
-        meta: HostMeta {
+        meta: SpaceStateMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
-            origin_flags: HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL,
+            origin_flags: STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL,
             logical_epoch_id: LogicalEpoch::new(4),
             last_active_unix_sec: WallClockSec::new(1_770_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
@@ -608,7 +595,6 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         kernel_state: ks,
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(bounds, [0, 0]).unwrap(),
-        pending_map: PendingMap::empty(),
     };
     assert!(state.has_confidential_markers());
 
@@ -646,7 +632,7 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         .expect("local_only space accepts confidential state");
     assert!(ok.has_confidential_markers());
 
-    let store = LocalStateStore::new(
+    let store = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,

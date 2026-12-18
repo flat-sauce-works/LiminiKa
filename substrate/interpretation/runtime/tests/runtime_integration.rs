@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/tests/host_integration.rs
+// name: substrate/interpretation/runtime/tests/runtime_integration.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure in-memory, zero-filesystem integration proofs for `liminika-runtime`:
@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use liminika_core::{BoundBank, PendingMap, TraceBank, TraceDeposit};
+use liminika_core::{BoundBank, TraceBank, TraceDeposit};
 use liminika_kernel::{
     ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, KernelState,
     LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
@@ -33,14 +33,14 @@ use liminika_liminal::{
 use liminika_runtime::{
     AbsenceClockMode, DecayUnitSec, DomainRuntime, DomainRuntimeError, DomainStepRequest,
     DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, GraphError,
-    HOST_BOUND_AXES, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator,
-    PageManager, PagerError, PersistenceMode, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
-    SpaceId, SpaceStateStore, StateLoadExpectation, StateStoreError, StateVerificationFailure,
-    StaticTelemetrySource, TelemetryScope, TopologyGraph, WallClockSec, compute_topology_crc32,
-    validate_archive_relative_path,
+    LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator, PageManager, PagerError, PersistenceMode,
+    RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
+    SpaceId, SpaceStateMeta, SpaceStateStore, StateLoadExpectation, StateStoreError,
+    StateVerificationFailure, StaticTelemetrySource, TelemetryScope, TopologyGraph, WallClockSec,
+    compute_topology_crc32, validate_archive_relative_path,
 };
 
-fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
     [
         PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
         PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
@@ -425,7 +425,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
                     state_rel: Some("local/root.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "sub_a".to_string(),
@@ -444,7 +444,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
                     state_rel: Some("local/sub_a.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
             },
         ],
         cross_links: Vec::new(),
@@ -680,7 +680,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
     // NoopStateStore physically refuses persistence.
     let eph_store = NoopStateStore::new();
     let dummy_state = DormantSpaceState {
-        meta: HostMeta {
+        meta: SpaceStateMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
             origin_flags: 0,
             logical_epoch_id: LogicalEpoch::ZERO,
@@ -695,7 +695,6 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         kernel_state: KernelState::new(0, 0),
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(bounds, [0, 0]).unwrap(),
-        pending_map: PendingMap::empty(),
     };
     assert_eq!(
         eph_store
@@ -767,13 +766,13 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
     let policy = JunctionPolicy::with_egress_triad();
     let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
     let trusted_a =
-        ChannelFace::actual(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
+        ChannelFace::new(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
     let untrusted_b =
-        ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
+        ChannelFace::new(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
     let untrusted_link = match_verified(&trusted_a, &untrusted_b, &policy).unwrap();
     assert!(untrusted_link.mint_commit_clearance(&policy).is_none());
 
-    let trusted_b = ChannelFace::actual(3, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
+    let trusted_b = ChannelFace::new(3, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
     let verified_link = match_verified(&trusted_a, &trusted_b, &policy).unwrap();
     let commit_clearance = verified_link
         .mint_commit_clearance(&policy)
@@ -859,7 +858,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
-        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(86_400))),
+        absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(86_400))),
     });
 
     for i in 0..15usize {
@@ -885,7 +884,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 state_rel: None,
             },
             executor_slot: None,
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(3_600))),
+            absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(3_600))),
         });
     }
 
@@ -1072,7 +1071,7 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
     let bounds = default_bounds();
     let bbank = BoundBank::new(bounds, [4_000, 4_000]).unwrap();
 
-    let mut tbank: TraceBank<HOST_TRACE_CAP> = TraceBank::empty();
+    let mut tbank: TraceBank<RUNTIME_TRACE_CAP> = TraceBank::empty();
     let _ = tbank.deposit(TraceDeposit {
         id: 1,
         locality_sig: 0xAA_BB_CC_DD,
@@ -1095,7 +1094,7 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
     assert_eq!(kstate.epoch_id.next(), LogicalEpoch::MAX);
     kstate.residual_trace.deposit(40);
     let mut disabled_state = DormantSpaceState {
-        meta: HostMeta {
+        meta: SpaceStateMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
             origin_flags: 0,
             logical_epoch_id: LogicalEpoch::MAX,
@@ -1110,7 +1109,6 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
         kernel_state: kstate,
         trace_bank: tbank,
         bound_bank: bbank,
-        pending_map: PendingMap::empty(),
     };
     assert_eq!(
         disabled_state.apply_absence_decay(WallClockSec::new(u64::MAX), 2, 4),
@@ -1807,8 +1805,8 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     let policy = JunctionPolicy::with_egress_triad();
     let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
     let trusted_a =
-        ChannelFace::actual(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
-    let trusted_b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
+        ChannelFace::new(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
+    let trusted_b = ChannelFace::new(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
     let verified_link = match_verified(&trusted_a, &trusted_b, &policy).unwrap();
 
     // Failed blueprint audit must not notify on_slot_evicted and must leave residents intact.

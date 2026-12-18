@@ -1,7 +1,7 @@
 // name: substrate/interpretation/runtime/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure in-memory, domain-agnostic host runtime substrate (`liminika-runtime`, `Lv.3`,
+//! Pure in-memory, domain-agnostic runtime substrate (`liminika-runtime`, `Lv.3`,
 //! executor-agnostic, `#![forbid(unsafe_code)]`, `0` external deps, `0` `std::fs`,
 //! WASM-compatible).
 //!
@@ -13,9 +13,9 @@
 //! - [`state_store`]: Pure in-memory persistence boundary ([`DormantSpaceState`],
 //!   [`SpaceStateStore`], [`NoopStateStore`]).
 //! - [`integrity_codec`]: Pure `R1` canonical cryptographic integrity transcript framing over
-//!   [`StateSealCipher`], [`PackageSignaturePort`], and [`KeyProvider`].
+//!   [`StateSealCipher`], [`SignatureVerifier`], and [`KeyProvider`].
 //! - [`state_io`]: Pure `R1` `.lmnkl` v3 codec and generic port-backed [`SealedStateStore`].
-//! - [`spec_bridge`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
+//! - [`spec_compiler`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
 //!   [`TopologyGraph`].
 //! - [`package`]: Pure `R1` PKZIP Store-only `.lmnkp` package builder and verifier.
 //! - [`telemetry`]: Hardware/domain physical telemetry trait feeding `Lv.2 BoundBank`.
@@ -23,8 +23,8 @@
 //!   [`DynamicSpaceTable`] + `Clearance<Commit>` mutation gate + CSR subtrees & cross-links.
 //! - [`pager`]: Virtual-memory on-demand [`PageManager`] scaling `16 -> 256 -> 4,096` spaces
 //!   over an injected `Box<dyn SpaceStateStore>`.
-//! - [`clock`]: Two-axis host clocks (`WallClockSec`, `DecayUnitSec`, `AbsenceClockMode`,
-//!   `HostPhysicalClock`) and broker duration (`HoldTicks`) primitives.
+//! - [`clock`]: Two-axis runtime clocks (`WallClockSec`, `DecayUnitSec`, `AbsenceClockMode`,
+//!   `MonotonicWallClock`) and broker duration (`HoldTicks`) primitives.
 //! - [`observer_index`]: Unified `16 B` epoch header + Tier 2 warm pool [`ObserverIndex`] +
 //!   heartbeat-resistant deviation windows.
 //! - [`domain_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], two-plane
@@ -41,7 +41,7 @@
 
 /// Generic telemetry-driven pressure gradient and single-broker contention arbiter.
 pub mod broker;
-/// Host wall-clock, two-axis absence clock, and broker duration primitives.
+/// Runtime wall-clock, two-axis absence clock, and broker duration primitives.
 pub mod clock;
 /// Time-aware typed domain telemetry SSOT, `O(K)` spatial filters, and two-mode Mermaid views.
 pub mod domain_map;
@@ -59,15 +59,15 @@ pub mod pager;
 pub mod path_policy;
 /// Pure `R1` abstract capability ports, affine permits, and `Copy` zero-`String` error types.
 pub mod ports;
-/// Single unified host execution gateway (`DomainRuntime`).
+/// Single unified runtime execution gateway (`DomainRuntime`).
 pub mod runtime;
 /// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `TopologyGraph`.
-pub mod spec_bridge;
+pub mod spec_compiler;
 /// Pure `R1` `.lmnkl` v3 codec and generic port-backed `SealedStateStore`.
 pub mod state_io;
 /// Pure in-memory persistence boundary (`DormantSpaceState`, `SpaceStateStore`, `NoopStateStore`).
 pub mod state_store;
-/// Domain-agnostic host physical telemetry source trait.
+/// Domain-agnostic physical telemetry source trait.
 pub mod telemetry;
 /// Immutable structural `TopologyGraph` SSOT, separated `DynamicSpaceTable`, and Mermaid export.
 pub mod topology_graph;
@@ -96,7 +96,7 @@ pub use self::pager::*;
 pub use self::path_policy::*;
 pub use self::ports::*;
 pub use self::runtime::*;
-pub use self::spec_bridge::*;
+pub use self::spec_compiler::*;
 pub use self::state_io::*;
 pub use self::state_store::*;
 pub use self::telemetry::*;

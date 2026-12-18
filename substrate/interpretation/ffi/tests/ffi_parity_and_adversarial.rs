@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 13 `0x0000_0900` C-ABI
+//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 12 `0x0000_0900` C-ABI
 //! exports (`NULL`, unaligned raw byte-array `+1` pointers without creating invalid references,
 //! bad `struct_size`, invalid discriminants, corrupt states, small buffers, and 1-bit tamper).
 
@@ -12,23 +12,22 @@ use core::ptr;
 use liminika_core::{
     BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
     CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_SIGNATURE,
-    CONTAINER_VERSION_V09, PendingMap, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_CONTENT_HASH,
+    CONTAINER_VERSION_V09, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_CONTENT_HASH,
     SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, TraceBank,
     TraceDeposit,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
-    ChannelFace, ChannelFaceRaw, ChannelMaskSpec, ContactLens, JUNCTION_POLARITY_ACTUAL,
-    JUNCTION_POLARITY_PREDICTED, JunctionPolicy, KERNEL_MODE_STRICT, KernelInput, KernelMode,
-    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+    ContactLens, JunctionPolicy, KERNEL_MODE_STRICT, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, PORT_ROLE_ANCHOR,
+    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    step_kernel,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_TRIGGER_FAULT, PolicyTag, Predicted,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame, TagClause,
+    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT,
+    PULSE_FLAG_NOMINAL_RETURN, PULSE_TRIGGER_FAULT, PolicyTag, RESTRICT_LOCAL_ONLY,
+    RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -131,7 +130,7 @@ fn handshake_exports_and_adversarial_checks() {
     assert_eq!(info.size_kernel_state, 20);
     assert_eq!(info.size_trace_bank, 256);
     assert_eq!(info.size_bound_bank, 132);
-    assert_eq!(info.size_pending_map, 512);
+    assert_eq!(info.reserved_slot, 0);
     assert_eq!(info.size_bound_summary, 8);
     assert_eq!(info.reserved, [0; 2]);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_ALLOC_CORE, 0);
@@ -525,86 +524,6 @@ fn state_banks_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
         unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) },
         LMNK_ERR_INVALID_ARGUMENT
     );
-
-    // 3. PendingMap<16>
-    let mut hmap = LmnkPendingMap::default();
-    let mut rust_hmap = PendingMap::<16>::empty();
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let pred_raw = ChannelFaceRaw {
-        channel_id: 7,
-        polarity: JUNCTION_POLARITY_PREDICTED,
-        depth: 1,
-        shape,
-        policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-        restrict_mask: RESTRICT_EPHEMERAL,
-        energy_q7: 48,
-        temporal_kind: 0,
-        source_sig: 0xAABB_CCDD,
-    };
-    let pred_face = ChannelFace::<Predicted>::from_raw_verified(pred_raw).unwrap();
-    let mut hp = LmnkPendingMapStepParams {
-        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-        op: LMNK_PENDING_OP_RETAIN,
-        epoch_id: 77,
-        face: pred_raw,
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        decay_shift: 2,
-        reserved: [0; 3],
-    };
-    let mut hr = LmnkPendingMapStepResult {
-        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
-        ..Default::default()
-    };
-    assert_eq!(
-        // SAFETY: Valid aligned pointers.
-        unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) },
-        LMNK_OK
-    );
-    assert!(rust_hmap.retain_predicted(pred_face, LogicalEpoch::new(77)));
-    assert_eq!(hr.active_count as usize, rust_hmap.len());
-
-    // Corrupt slot occupancy (2 > 1) rejected fail-closed.
-    hmap.slots[0].occupied = 2;
-    hp.op = LMNK_PENDING_OP_DECAY;
-    assert_eq!(
-        // SAFETY: Testing corrupt occupied flag detection.
-        unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) },
-        LMNK_ERR_INVALID_STATE
-    );
-    hmap.slots[0].occupied = 1;
-
-    hp.op = LMNK_PENDING_OP_PROBE;
-    hp.face = ChannelFaceRaw {
-        channel_id: 9,
-        polarity: JUNCTION_POLARITY_ACTUAL,
-        depth: 0,
-        shape,
-        policy_tag: PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        restrict_mask: 0,
-        energy_q7: 100,
-        temporal_kind: 0,
-        source_sig: 0xAABB_CCDD,
-    };
-    assert_eq!(
-        // SAFETY: Valid aligned pointers.
-        unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) },
-        LMNK_OK
-    );
-    let actual = ChannelFace::actual(
-        9,
-        shape,
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        0,
-        100,
-        0xAABB_CCDD,
-    )
-    .unwrap();
-    let rust_hit = rust_hmap
-        .probe_actual(&actual, &hp.junction_policy)
-        .unwrap();
-    assert_eq!(hr.found, 1);
-    assert_eq!(hr.match_info, *rust_hit.link.info());
-    assert_eq!(hr.created_epoch, rust_hit.created_epoch.raw());
 }
 
 #[test]
@@ -613,7 +532,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     let sec_b3 = [0x33u8; 32];
     let sec_sha = [0x44u8; 32];
     let sec_sig = [0x55u8; 64];
-    let sec_custom = b"custom-host-ext";
+    let sec_custom = b"custom-runtime-ext";
 
     let inputs = [
         LmnkSectionInput {
@@ -1082,49 +1001,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         LMNK_ERR_INVALID_ARGUMENT
     );
 
-    // 6. PendingMap INIT into uninit map + uninit result, plus overlap rejection.
-    let mut hmap_uninit = MaybeUninit::<LmnkPendingMap>::uninit();
-    let hp_init = LmnkPendingMapStepParams {
-        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-        op: LMNK_PENDING_OP_INIT,
-        epoch_id: 0,
-        face: ChannelFaceRaw::empty(),
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        decay_shift: 1,
-        reserved: [0; 3],
-    };
-    let mut hr_uninit = MaybeUninit::<LmnkPendingMapStepResult>::uninit();
-    // SAFETY: Initialize only the leading `struct_size` field of `hr_uninit`.
-    unsafe {
-        ptr::addr_of_mut!((*hr_uninit.as_mut_ptr()).struct_size)
-            .write(size_of::<LmnkPendingMapStepResult>() as u32);
-    }
-    assert_eq!(
-        // SAFETY: All pointers are valid, aligned, and non-overlapping.
-        unsafe {
-            lmnk_pending_map_step(hmap_uninit.as_mut_ptr(), &hp_init, hr_uninit.as_mut_ptr())
-        },
-        LMNK_OK
-    );
-    // SAFETY: `lmnk_pending_map_step(INIT)` initialized both outputs.
-    let mut hmap = unsafe { hmap_uninit.assume_init() };
-    // SAFETY: `hr_uninit` was initialized by `lmnk_pending_map_step`.
-    let hr = unsafe { hr_uninit.assume_init() };
-    assert_eq!(hr.active_count, 0);
-    let hmap_ptr = ptr::from_mut(&mut hmap);
-    assert_eq!(
-        // SAFETY: Testing fail-closed overlap rejection between `map_inout` and `result_out`.
-        unsafe {
-            lmnk_pending_map_step(
-                hmap_ptr,
-                &hp_init,
-                hmap_ptr.cast::<LmnkPendingMapStepResult>(),
-            )
-        },
-        LMNK_ERR_INVALID_ARGUMENT
-    );
-
-    // 7. Container write/verify/find into completely uninitialized buffers and output structs.
+    // 5. Container write/verify/find into completely uninitialized buffers and output structs.
     let payload = [0x5Au8; 17];
     let sec_in = LmnkSectionInput {
         payload: payload.as_ptr(),
@@ -1304,24 +1181,7 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
         },
         LMNK_ERR_STRUCT_SIZE
     );
-    // 5. Undersized LmnkPendingMapStepParams.
-    let mut hmap_uninit = MaybeUninit::<LmnkPendingMap>::uninit();
-    let mut hres = LmnkPendingMapStepResult {
-        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
-        ..Default::default()
-    };
-    assert_eq!(
-        // SAFETY: `tiny_ptr` is 8-byte aligned and readable for 4-byte leading `struct_size`.
-        unsafe {
-            lmnk_pending_map_step(
-                hmap_uninit.as_mut_ptr(),
-                tiny_ptr.cast::<LmnkPendingMapStepParams>(),
-                &mut hres,
-            )
-        },
-        LMNK_ERR_STRUCT_SIZE
-    );
-    // 6. Undersized LmnkContainerWriteParams.
+    // 5. Undersized LmnkContainerWriteParams.
     let mut cbuf = [0u8; 128];
     let mut written = 0usize;
     assert_eq!(
@@ -1339,8 +1199,8 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
         LMNK_ERR_STRUCT_SIZE
     );
 
-    // FFI-P1-2: Uninitialized `LmnkTraceBank` and `LmnkPendingMap` passed with invalid op or
-    // invalid op-specific arguments must fail before creating `&mut` references (zero Miri UB).
+    // FFI-P1-2: Uninitialized `LmnkTraceBank` passed with invalid op or invalid op-specific
+    // arguments must fail before creating `&mut` references (zero Miri UB).
     let bad_trace_op = LmnkTraceBankStepParams {
         struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
         op: 99,
@@ -1360,37 +1220,6 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
     assert_eq!(
         // SAFETY: Testing fail-closed rejection on invalid deposit amount before deref.
         unsafe { lmnk_trace_bank_step(tbank_uninit.as_mut_ptr(), &bad_trace_arg, &mut tres) },
-        LMNK_ERR_INVALID_ARGUMENT
-    );
-
-    let bad_horizon_op = LmnkPendingMapStepParams {
-        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-        op: 99,
-        epoch_id: 0,
-        face: ChannelFaceRaw::empty(),
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        decay_shift: 1,
-        reserved: [0; 3],
-    };
-    assert_eq!(
-        // SAFETY: Testing fail-closed rejection on invalid op before dereferencing `hmap_uninit`.
-        unsafe { lmnk_pending_map_step(hmap_uninit.as_mut_ptr(), &bad_horizon_op, &mut hres) },
-        LMNK_ERR_INVALID_ARGUMENT
-    );
-    let mut bad_face = ChannelFaceRaw::empty();
-    bad_face.polarity = 0xFF; // invalid polarity discriminant
-    let bad_horizon_arg = LmnkPendingMapStepParams {
-        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-        op: LMNK_PENDING_OP_RETAIN,
-        epoch_id: 1,
-        face: bad_face,
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        decay_shift: 1,
-        reserved: [0; 3],
-    };
-    assert_eq!(
-        // SAFETY: Testing fail-closed rejection on invalid ChannelFaceRaw polarity before deref.
-        unsafe { lmnk_pending_map_step(hmap_uninit.as_mut_ptr(), &bad_horizon_arg, &mut hres) },
         LMNK_ERR_INVALID_ARGUMENT
     );
 

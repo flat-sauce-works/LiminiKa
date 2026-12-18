@@ -22,10 +22,10 @@ use liminika_llm::diagnostics::{
 use liminika_llm::packer::{PackCandidate, ScopedPackOutcome};
 use liminika_runtime::{AxisId, AxisReading};
 
-use crate::error::{BridgeError, HttpError};
-use crate::host_bridge::latency_sample_to_axis_reading;
+use crate::error::{HttpError, LlamaClientError};
 use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
 use crate::json_stream::TokenEvent;
+use crate::runtime_telemetry::latency_sample_to_axis_reading;
 use crate::stream_arbiter::{ArbiterAction, StreamArbiter};
 use crate::wire::{
     ConfinedAuthToken, ConfinedWireBody, InferenceDialect, LoopbackConfinedRequest,
@@ -85,16 +85,16 @@ pub trait StreamTransport {
         body: &[u8],
         dialect: InferenceDialect,
         max_response_bytes: usize,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError>;
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError>;
 
     /// Sends a `POST` request with optional [`ConfinedAuthToken`] bearer header and streams decoded
     /// [`TokenEvent`] chunks to `on_event` (defaults to [`Self::execute_sse_post`]).
     fn execute_sse_post_with_auth(
         &mut self,
         params: SsePostParams<'_>,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError> {
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
         self.execute_sse_post(
             params.endpoint,
             params.path,
@@ -110,7 +110,7 @@ pub trait StreamTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-    ) -> Result<u16, BridgeError>;
+    ) -> Result<u16, LlamaClientError>;
 
     /// Sends a `POST /slots/{slot_id}?action=erase` control call with optional
     /// [`ConfinedAuthToken`] bearer header (defaults to [`Self::post_slot_erase`]).
@@ -119,7 +119,7 @@ pub trait StreamTransport {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
-    ) -> Result<u16, BridgeError> {
+    ) -> Result<u16, LlamaClientError> {
         let _ = auth;
         self.post_slot_erase(endpoint, slot_id)
     }
@@ -362,7 +362,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         &mut self,
         request: &PublicCompletionRequest,
         sink: &mut S,
-    ) -> Result<PublicTurnResult, BridgeError> {
+    ) -> Result<PublicTurnResult, LlamaClientError> {
         let force_no_cache = self.kv_tainted_by_confined;
         let (text, attempts, timing) = if self.auth_token.is_some() {
             let wire_body = request.encode_confined_wire_body(force_no_cache)?;
@@ -419,11 +419,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         &mut self,
         request: &LoopbackConfinedRequest,
         sink: &mut S,
-    ) -> Result<ConfinedTurnResult, BridgeError> {
+    ) -> Result<ConfinedTurnResult, LlamaClientError> {
         if request.dialect == InferenceDialect::OpenAiChatCompletions
             && !request.allow_unverified_openai_dialect
         {
-            return Err(BridgeError::ConfinedDialectUnsupported);
+            return Err(LlamaClientError::ConfinedDialectUnsupported);
         }
         let body = request.encode_confined_body()?;
 
@@ -508,7 +508,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         arbiter: &mut StreamArbiter,
         token_counter: F,
         sink: &mut S,
-    ) -> Result<PublicTurnResult, BridgeError>
+    ) -> Result<PublicTurnResult, LlamaClientError>
     where
         F: Fn(&str) -> usize,
         S: EventSink,
@@ -516,7 +516,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         if !arbiter.downward().scope().is_public_only()
             || arbiter.upward().is_confined_source_active()
         {
-            return Err(BridgeError::InvalidRequest);
+            return Err(LlamaClientError::InvalidRequest);
         }
         arbiter.reset_for_new_turn();
         let mut active_req = base_request.clone();
@@ -538,7 +538,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let payload = match (&plain_body, &confined_body) {
                 (Some(b), _) => OutboundPayload::Plain(b),
                 (_, Some(c)) => OutboundPayload::Confined(c),
-                (None, None) => return Err(BridgeError::InvalidRequest),
+                (None, None) => return Err(LlamaClientError::InvalidRequest),
             };
             let mut retry_idx = 0u8;
             let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
@@ -576,13 +576,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 );
                 match res {
                     Ok(t) => break (accumulated, pending_repack, fail_closed, t),
-                    Err(BridgeError::Http(HttpError::HttpStatus { status }))
+                    Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
                         if matches!(status, 429 | 503) =>
                     {
                         if retry_idx >= max_retries {
                             let _ =
                                 self.record_latency(None, None, true, PackScope::PublicOnly, sink);
-                            return Err(BridgeError::RetryBudgetExhausted {
+                            return Err(LlamaClientError::RetryBudgetExhausted {
                                 last_status: status,
                             });
                         }
@@ -605,7 +605,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             );
 
             if fail_closed {
-                return Err(BridgeError::FailClosedAborted);
+                return Err(LlamaClientError::FailClosedAborted);
             }
             if let Some(repack_hint) = pending_repack {
                 rewinds_performed = rewinds_performed.saturating_add(1);
@@ -617,7 +617,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     sink,
                 );
                 let ScopedPackOutcome::Public { context, .. } = repacked else {
-                    return Err(BridgeError::InvalidRequest);
+                    return Err(LlamaClientError::InvalidRequest);
                 };
                 active_req.packed_context = Some(context);
                 if self.config.resume_mode == CompletionResumeMode::AppendPartialPrefix
@@ -648,8 +648,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         path: &str,
         payload: OutboundPayload<'_>,
         dialect: InferenceDialect,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError> {
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
         let bytes = match payload {
             OutboundPayload::Plain(b) => b,
             // CONFINEMENT: Sole wire-bytes declassification gateway in `client.rs`; transmitted
@@ -688,7 +688,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         dialect: InferenceDialect,
         scope: PackScope,
         sink: &mut S,
-    ) -> Result<(String, u8, TransportTurnTiming), BridgeError> {
+    ) -> Result<(String, u8, TransportTurnTiming), LlamaClientError> {
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
         let scrub_on_err = scope == PackScope::LocalInclusive;
         let mut attempt = 0u8;
@@ -703,12 +703,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             });
             match res {
                 Ok(timing) => return Ok((text.into_string(), attempt, timing)),
-                Err(BridgeError::Http(HttpError::HttpStatus { status }))
+                Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
                     if matches!(status, 429 | 503) =>
                 {
                     if attempt > max_retries {
                         let _ = self.record_latency(None, None, true, scope, sink);
-                        return Err(BridgeError::RetryBudgetExhausted {
+                        return Err(LlamaClientError::RetryBudgetExhausted {
                             last_status: status,
                         });
                     }

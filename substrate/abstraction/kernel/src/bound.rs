@@ -40,7 +40,7 @@ pub struct PhysicalBoundSpec {
     pub floor_q15: u16,
     /// Integer EMA shift (`1..=6`, guaranteed `±1 LSB` progress toward sample).
     pub ema_shift: u8,
-    /// Calm headroom recovery step per turn in Q0.7 (`1..=128`).
+    /// Nominal headroom recovery step per turn in Q0.7 (`1..=128`).
     pub recovery_q7: u8,
     /// Minimum Q0.7 headroom required to authorize irreversible actions (`0..=128`).
     pub min_headroom_q7: u8,

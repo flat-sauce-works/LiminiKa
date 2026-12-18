@@ -610,10 +610,10 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
         .iter()
         .map(|s| extract_extern_c_fns(s).len())
         .sum();
-    if exported_count < 13 {
+    if exported_count < 12 {
         violations.push(format!(
-            "Boundary coverage (C-ABI exports): expected >= 13 exports in crates/ffi/src/, \
-             extracted {exported_count}"
+            "Boundary coverage (C-ABI exports): expected >= 12 exports in \
+             substrate/interpretation/ffi/src/, extracted {exported_count}"
         ));
     }
     violations.extend(audit_ffi_c_abi_dual_coverage_sources(

@@ -138,7 +138,7 @@ impl DeepRopeSteerer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{LANE_MEMORY_STEER, build_confined_llm_topology};
+    use crate::kernel_adapter::{LANE_MEMORY_STEER, build_confined_llm_topology};
     use crate::math::{RopeGeometry, RopeLayout};
     use crate::pooling::{
         BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,

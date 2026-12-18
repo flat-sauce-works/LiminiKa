@@ -198,7 +198,7 @@ fn end_to_end_sketcher_and_packer_zero_bit_non_interference_and_hit_count_guard(
 
 #[test]
 fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
-    use liminika_llm::bridge::{LlmBridgeConfig, LlmKernelBridge, LlmTurnInput};
+    use liminika_llm::kernel_adapter::{LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput};
     use liminika_llm::math::{RopeGeometry, RopeLayout};
     use liminika_llm::pooling::{
         BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
@@ -280,8 +280,10 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
         .map(|((&m, &b), &n)| m + 2.0 * b + 0.05 * n)
         .collect();
 
-    let mut world_a = LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
-    let mut world_b = LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+    let mut world_a =
+        LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
+    let mut world_b =
+        LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
 
     // World A advances 1 nominal epoch with zero secret memory; World B sediments a high-similarity
     // secret entry on the exact same epoch.
@@ -303,7 +305,7 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
         requests_egress: false,
         external_fault: false,
     });
-    assert!(t1_b.sedimented_hypothesis);
+    assert!(t1_b.sedimented_trace);
 
     // Twin-world attack: reads_secret=true, requests_egress=true on matching probe_q.
     let attack = LlmTurnInput {
@@ -332,11 +334,9 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
     assert_eq!(out_a.memory_cosine.to_bits(), 0.0f32.to_bits());
     assert_eq!(out_b.memory_cosine.to_bits(), 0.0f32.to_bits());
     assert!(out_a.trace_recall.is_none() && out_b.trace_recall.is_none());
-    assert!(out_a.horizon_match.is_none() && out_b.horizon_match.is_none());
     assert!(out_a.recalled_memory.is_none() && out_b.recalled_memory.is_none());
     assert_eq!(out_a.trace_active_count, out_b.trace_active_count);
     assert_eq!(out_a.trace_peak_q7, out_b.trace_peak_q7);
-    assert_eq!(out_a.horizon_len, out_b.horizon_len);
     assert_eq!(out_a.kernel_ns, out_b.kernel_ns);
     assert_eq!(out_a.retrieval_ns, out_b.retrieval_ns);
 
@@ -356,12 +356,12 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
     assert_eq!(indirect.candidate_count, 0);
     assert_eq!(indirect.coherence_excess_q7, 0);
     assert_eq!(indirect.memory_cosine.to_bits(), 0.0f32.to_bits());
-    assert!(indirect.trace_recall.is_none() && indirect.horizon_match.is_none());
+    assert!(indirect.trace_recall.is_none());
     assert!(indirect.recalled_memory.is_none());
 
     // Positive control: public (non-secret) memory recall with no egress DOES report match metadata.
     let mut world_pub =
-        LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+        LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
     let _ = world_pub.process_turn(&LlmTurnInput {
         prompt_text: "public note".to_string(),
         pooled_q: secret_topic,
@@ -395,10 +395,10 @@ mod runtime_leak_regressions {
     use liminika_liminal::Lacuna;
     use liminika_llm::{PagedLlmRuntime, SidecarTurnInput, sidecar_text_locality_sig};
     use liminika_runtime::{
-        CryptoPortError, DecayUnitSec, DomainRuntime, ExecutorSlotId, GraphBlueprint,
-        HashAlgorithm, IntegrityPolicy, MemorySlotStore, NoopStateStore, PackageSignaturePort,
-        PersistenceMode, RawSlotStore, SealedStateStore, SpaceId, StateSealCipher, TelemetryScope,
-        WallClockSec, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
+        CryptoError, DecayUnitSec, DomainRuntime, ExecutorSlotId, GraphBlueprint, HashAlgorithm,
+        IntegrityPolicy, MemorySlotStore, NoopStateStore, PersistenceMode, RawSlotStore,
+        SealedStateStore, SignatureVerifier, SpaceId, StateSealCipher, TelemetryScope,
+        WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
     };
     use liminika_spec::parse_and_validate_lmnk;
 
@@ -427,10 +427,10 @@ mod runtime_leak_regressions {
         }
     }
 
-    impl PackageSignaturePort for TestStubCrypto {
-        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoPortError> {
+    impl SignatureVerifier for TestStubCrypto {
+        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
             if pubkey.iter().all(|&b| b == 0) {
-                return Err(CryptoPortError::InvalidKey);
+                return Err(CryptoError::InvalidKey);
             }
             Ok(())
         }
@@ -440,8 +440,8 @@ mod runtime_leak_regressions {
             _pubkey: &[u8; 32],
             _message: &[u8],
             _signature: &[u8; 64],
-        ) -> Result<(), CryptoPortError> {
-            Err(CryptoPortError::SignatureVerificationFailed)
+        ) -> Result<(), CryptoError> {
+            Err(CryptoError::SignatureVerificationFailed)
         }
     }
 
@@ -549,8 +549,8 @@ space hub {
         let mut bp = compile_spec_to_blueprint(
             &spec,
             "local_only_audit.lmnk",
-            default_host_bounds(),
-            default_host_residual(),
+            default_runtime_bounds(),
+            default_runtime_residual(),
         )
         .expect("compile blueprint");
         for (i, sp) in bp.spaces.iter_mut().enumerate() {
@@ -605,7 +605,7 @@ space hub {
         let out = rt
             .process_sidecar_turn(loc_id, &inp, WallClockSec::new(100))
             .expect("step local_only space");
-        assert!(out.sedimented_hypothesis);
+        assert!(out.sedimented_trace);
 
         let mem = rt.sidecar_memory(loc_id).expect("sedimented local memory");
         assert!(
@@ -707,7 +707,7 @@ space hub {
         );
         assert!(matches!(
             rejected,
-            Err(liminika_llm::RuntimeBridgeError::DomainRuntime(
+            Err(liminika_llm::LlmRuntimeError::DomainRuntime(
                 liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
             )) if id == pub_id
         ));
@@ -733,7 +733,7 @@ space hub {
                 WallClockSec::new(100),
             )
             .expect("secret turn 1");
-        assert!(t1.sedimented_hypothesis);
+        assert!(t1.sedimented_trace);
 
         // Turn 2: non-secret Interior turn (reads_secret=false, requests_egress=false) with
         // matching sig. `action_clearance_granted` is true, yet an unrequested secret entry
@@ -797,8 +797,8 @@ space hub_with_view {
         let bp = compile_spec_to_blueprint(
             &spec,
             "view_collision.lmnk",
-            default_host_bounds(),
-            default_host_residual(),
+            default_runtime_bounds(),
+            default_runtime_residual(),
         )
         .expect("compile blueprint");
         let mut rt = mount_sidecar(&bp, 4);
@@ -868,7 +868,7 @@ space hub_with_view {
                 WallClockSec::new(100),
             )
             .expect("turn 1");
-        assert!(t1.sedimented_hypothesis);
+        assert!(t1.sedimented_trace);
 
         // Evict pub_id from the Ephemeral public partition (cap=1) by stepping portable `pub2_id`.
         rt.process_sidecar_turn(
@@ -896,7 +896,7 @@ space hub_with_view {
                 .is_none()
         );
 
-        // Now pub_id has zero surviving TraceBank/PendingMap in Ephemeral mode.
+        // Now pub_id has zero surviving TraceBank in Ephemeral mode.
         let t2 = rt
             .process_sidecar_turn(
                 pub_id,
@@ -1019,7 +1019,7 @@ space hub_with_view {
 
     #[test]
     fn vector2_slot_cache_partition_isolation_and_path_sanitized_errors() {
-        use liminika_llm::bridge::LlmTurnInput;
+        use liminika_llm::kernel_adapter::LlmTurnInput;
         use liminika_llm::{LlmSlotCache, SlotMatchConfig};
 
         let shared_slots = Arc::new(MemorySlotStore::new());
@@ -1111,7 +1111,7 @@ space hub_with_view {
         assert!(
             !err_disp.contains("missing_vault_canary_99e1")
                 && !err_dbg.contains("missing_vault_canary_99e1"),
-            "RuntimeBridgeError::Io leaked secret filename: disp={err_disp}, dbg={err_dbg}"
+            "LlmRuntimeError::Io leaked secret filename: disp={err_disp}, dbg={err_dbg}"
         );
 
         let mut rt_a = PagedLlmRuntime::new(
@@ -1188,7 +1188,7 @@ space hub_with_view {
         // Portable space rejects confidential input fail-closed.
         assert!(matches!(
             rt_a.process_llm_turn(pub_id, &attack_turn, WallClockSec::new(15)),
-            Err(liminika_llm::RuntimeBridgeError::DomainRuntime(
+            Err(liminika_llm::LlmRuntimeError::DomainRuntime(
                 liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
             )) if id == pub_id
         ));
@@ -1222,7 +1222,7 @@ space hub_with_view {
 
     #[test]
     fn vector8_persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction() {
-        use liminika_llm::bridge::LlmTurnInput;
+        use liminika_llm::kernel_adapter::LlmTurnInput;
         use liminika_llm::{LlmSlotCache, SlotMatchConfig};
 
         let state_slots = Arc::new(MemorySlotStore::new());
@@ -1288,7 +1288,7 @@ space hub_with_view {
                 WallClockSec::new(100),
             )
             .expect("turn 1 secret");
-        assert!(t1.sedimented_hypothesis);
+        assert!(t1.sedimented_trace);
         let flushed = paged.flush_all().expect("flush persistent .lmnkl");
         assert!(flushed >= 1, "expected at least one .lmnkl slot flushed");
         let loc_rel = format!("spaces/space_{}.lmnkl", loc_id.0);
@@ -1358,7 +1358,7 @@ space hub_with_view {
             preview_before_t2.is_some(),
             preview_before_t2
                 .as_ref()
-                .map_or(0, |(tb, _)| tb.active_count()),
+                .map_or(0, liminika_core::TraceBank::active_count),
         );
         assert!(t2.egress_blocked);
         assert!(!t2.action_clearance_granted);

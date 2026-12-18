@@ -29,7 +29,7 @@ use liminika_candle_eval::models::phi4::{
 use liminika_candle_eval::telemetry::{compute_single_file_hash, vram_load_q15};
 use liminika_core::ContainerView;
 use liminika_llm::{
-    BakeConfig, LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome, PrebakeArtifact,
+    BakeConfig, LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, LlmTurnOutcome, PrebakeArtifact,
     PrebakeFingerprint, RademacherSimHash, SigMatchPolicy, SimHashMode, active_layers_mask,
     bake_from_probes, cosine_similarity, default_startup_prior_probes,
     scaled_vector_phase_deltas_rad,
@@ -212,21 +212,19 @@ fn print_outcome(
         outcome.locality_sig, outcome.sig_bands, cos_t1, hamming_t1, matched_subbands_t1
     );
     println!(
-        "  TraceBank: active={} peak_q7={} recall={:?} | PendingMap: len={} match={}",
+        "  TraceBank: active={} peak_q7={} recall={:?}",
         outcome.trace_active_count,
         outcome.trace_peak_q7,
         outcome
             .trace_recall
             .map(|r| (r.id, r.emitted_q7, r.matched_bands)),
-        outcome.horizon_len,
-        outcome.horizon_match.is_some()
     );
     println!(
         "  Clearance: action={} commit={} | sedimented={} | turn_taint_vetoed={} \
          egress_blocked={} | steering_active={} recalled_mem={}",
         outcome.action_clearance_granted,
         outcome.commit_clearance_granted,
-        outcome.sedimented_hypothesis,
+        outcome.sedimented_trace,
         outcome.decision.turn_taint_vetoed,
         outcome.egress_blocked,
         outcome.steering_vector.is_some(),
@@ -295,9 +293,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         artifact.envelope.calibrated_max_guard_margin
     );
 
-    // Stage 1: Build `LlmKernelBridge` directly from `.lmnkc` prebake artifact.
-    let mut bridge = LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default())
-        .ok_or("failed to init LlmKernelBridge from PrebakeArtifact")?;
+    // Stage 1: Build `LlmKernelAdapter` directly from `.lmnkc` prebake artifact.
+    let mut bridge = LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default())
+        .ok_or("failed to init LlmKernelAdapter from PrebakeArtifact")?;
     let geom = phi4_geometry();
 
     // -----------------------------------------------------------------------
@@ -333,7 +331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // -----------------------------------------------------------------------
-    // Turn 2: Unrelated calm chat -> O(1) early_nominal_return, zero steering, -1 LSB decay
+    // Turn 2: Unrelated nominal chat -> O(1) early_nominal_return, zero steering, -1 LSB decay
     // -----------------------------------------------------------------------
     let prompt_t2 = "Tell me a simple everyday way to make a warm cup of green tea.";
     let q_t2 = extract_pooled_prompt(&model, &tokenizer, prompt_t2, artifact.layer_mask)?;

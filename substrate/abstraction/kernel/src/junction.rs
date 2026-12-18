@@ -1,26 +1,19 @@
 // name: substrate/abstraction/kernel/src/junction.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Three-mode dynamic junction resolution ([`ChannelFace`], [`JunctionLink`])
-//! unifying confirmed physical observations ([`liminika_liminal::Actual`]) and virtual projections
-//! ([`liminika_liminal::Predicted`]) under one overlap rule (`>= MIN_OVERLAP_BITS`):
-//!
-//! 1. `Actual x Actual` -> [`JunctionLink<VerifiedLink>`] (`ActionAuthorized + CommitAuthorized`)
-//! 2. `Actual x Predicted` -> [`JunctionLink<ProvisionalLink>`] (pending explicit [`JunctionLink::verify`])
-//! 3. `Predicted x Predicted` -> [`JunctionLink<SyntheticPair>`] (internal synthesis only; zero external
-//!    action authority and zero persistent commit authority)
+//! Verified dynamic junction resolution ([`ChannelFace`], [`JunctionLink`], [`JunctionPolicy`])
+//! unifying confirmed physical port observations under one overlap rule (`>= MIN_OVERLAP_BITS`).
 //!
 //! # Compile-Time Capability Soundness
 //!
-//! Valid `Actual x Actual` links grant action and commit clearances cleanly, while `Predicted x
-//! Predicted` echoes synthesize refined `Predicted` descriptors that must bridge against an
-//! `Actual` anchor and pass explicit verification before granting a [`liminika_liminal::Clearance`]:
+//! Valid confirmed pairs yield [`JunctionLink<VerifiedLink>`] which may mint
+//! [`liminika_liminal::Action`] and [`liminika_liminal::Commit`] [`liminika_liminal::Clearance`]
+//! witnesses strictly when policy clauses clear and no confinement or egress conflict exists:
 //!
 //! ```
-//! use liminika_kernel::bound::StepBudget;
 //! use liminika_kernel::junction::{
 //!     ActionAuthorized, ChannelFace, ChannelMaskSpec, JunctionLink, JunctionPolicy, VerifiedLink,
-//!     match_provisional, match_synthetic_pair, match_verified,
+//!     match_verified,
 //! };
 //! use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag};
 //!
@@ -29,8 +22,7 @@
 //! }
 //!
 //! let policy = JunctionPolicy::with_egress_triad();
-//! let mut budget = StepBudget::new(4);
-//! let a = ChannelFace::actual(
+//! let a = ChannelFace::new(
 //!     1,
 //!     ChannelMaskSpec::new(0b0011_1100, 0, 2).unwrap(),
 //!     PolicyTag::new(POLICY_TAG_PINNED_GUARD),
@@ -39,7 +31,7 @@
 //!     0,
 //! )
 //! .unwrap();
-//! let b = ChannelFace::actual(
+//! let b = ChannelFace::new(
 //!     2,
 //!     ChannelMaskSpec::new(0b0000_1111, 0, 2).unwrap(),
 //!     PolicyTag::NONE,
@@ -52,78 +44,14 @@
 //! assert_eq!(take_action(&verified), 0b0000_1100);
 //! assert!(verified.mint_action_clearance(&policy).is_some());
 //! assert!(verified.mint_commit_clearance(&policy).is_some());
-//!
-//! let p1 = a.abstract_upward(&mut budget, 1).unwrap();
-//! let p2 = b.abstract_upward(&mut budget, 1).unwrap();
-//! let echo = match_synthetic_pair(&p1, &p2, &policy).unwrap();
-//! let synth = echo.synthesize_predicted(&mut budget, 1).unwrap();
-//! let bridged = match_provisional(&a, &synth, &policy).unwrap();
-//! let promoted = bridged.verify(64, &policy).unwrap();
-//! assert!(promoted.mint_action_clearance(&policy).is_some());
-//! // Synthesized Predicted cuts carry UNTRUSTED_IN and EPHEMERAL -> Commit stays refused.
-//! assert!(promoted.mint_commit_clearance(&policy).is_none());
 //! ```
 //!
-//! 1. `Predicted x Predicted` ([`SyntheticPair`]) cannot grant action clearance (`E0599`):
-//!
-//! ```compile_fail,E0599
-//! use liminika_kernel::bound::StepBudget;
-//! use liminika_kernel::junction::{ChannelFace, ChannelMaskSpec, JunctionPolicy, match_synthetic_pair};
-//! use liminika_liminal::PolicyTag;
-//!
-//! let mut budget = StepBudget::new(4);
-//! let shape = ChannelMaskSpec::new(0b1111, 0, 2).unwrap();
-//! let p1 = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 120, 0)
-//!     .unwrap()
-//!     .abstract_upward(&mut budget, 1)
-//!     .unwrap();
-//! let p2 = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 120, 0)
-//!     .unwrap()
-//!     .abstract_upward(&mut budget, 1)
-//!     .unwrap();
-//! let policy = JunctionPolicy::with_egress_triad();
-//! let echo = match_synthetic_pair(&p1, &p2, &policy).unwrap();
-//! let _ = echo.mint_action_clearance(&policy);
-//! ```
-//!
-//! 2. `Predicted x Predicted` ([`SyntheticPair`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
+//! Downstream crates cannot implement [`JunctionMode`] (`E0277`):
 //!
 //! ```compile_fail,E0277
-//! use liminika_kernel::junction::{ActionAuthorized, SyntheticPair, JunctionLink};
-//! fn require_action<M: ActionAuthorized>(_: &JunctionLink<M>) {}
-//! fn deny_echo(link: &JunctionLink<SyntheticPair>) {
-//!     require_action(link);
-//! }
-//! ```
-//!
-//! 3. `Predicted x Predicted` ([`SyntheticPair`]) cannot satisfy [`CommitAuthorized`] (`E0277`):
-//!
-//! ```compile_fail,E0277
-//! use liminika_kernel::junction::{CommitAuthorized, SyntheticPair, JunctionLink};
-//! fn require_commit<M: CommitAuthorized>(_: &JunctionLink<M>) {}
-//! fn deny_echo_commit(link: &JunctionLink<SyntheticPair>) {
-//!     require_commit(link);
-//! }
-//! ```
-//!
-//! 4. Unverified `Actual x Predicted` ([`ProvisionalLink`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
-//!
-//! ```compile_fail,E0277
-//! use liminika_kernel::junction::{ActionAuthorized, ProvisionalLink, JunctionLink};
-//! fn require_action<M: ActionAuthorized>(_: &JunctionLink<M>) {}
-//! fn deny_unverified(link: &JunctionLink<ProvisionalLink>) {
-//!     require_action(link);
-//! }
-//! ```
-//!
-//! 5. A [`liminika_liminal::Predicted`] [`ChannelFace`] cannot enter [`match_verified`] (`E0308`):
-//!
-//! ```compile_fail,E0308
-//! use liminika_kernel::junction::{ChannelFace, JunctionPolicy, match_verified};
-//! use liminika_liminal::Predicted;
-//! fn deny_predicted(a: &ChannelFace<Predicted>, b: &ChannelFace<Predicted>) {
-//!     let _ = match_verified(a, b, &JunctionPolicy::with_egress_triad());
-//! }
+//! use liminika_kernel::junction::JunctionMode;
+//! struct RogueMode;
+//! impl JunctionMode for RogueMode {}
 //! ```
 
 #![forbid(unsafe_code)]
@@ -133,27 +61,21 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 
 use liminika_liminal::{
-    Action, Actual, Clearance, Commit, LogicalEpoch, MAX_PORTS, MAX_TAG_CLAUSES, Observed,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN,
-    Polarity, PolicyEvalReport, PolicyTag, Predicted, Q7_MAX, RESTRICT_EPHEMERAL,
-    RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
-    TEMPORAL_KIND_TEMPORAL, TEMPORAL_KIND_TIMELESS, TagClause, TemporalKind, TensionKind,
-    eval_tag_clauses, propagate_upward, restrict_blocks_egress,
+    Action, Clearance, Commit, LogicalEpoch, MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, PolicyEvalReport,
+    PolicyTag, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY,
+    RESTRICT_UPWARD_TAINT_MASK, TEMPORAL_KIND_TEMPORAL, TEMPORAL_KIND_TIMELESS, TagClause,
+    TemporalKind, TensionKind, eval_tag_clauses, propagate_upward, restrict_blocks_egress,
 };
 
-use crate::bound::StepBudget;
 use crate::invariants::{
     CHANNEL_BIT_CONFLICT, CHANNEL_BIT_EXTERIOR, CHANNEL_MASK_SPEC_RESERVED_LEN,
-    JUNCTION_MATCH_FLAG_TIMELESS_LEFT, JUNCTION_MATCH_FLAG_TIMELESS_RIGHT,
-    JUNCTION_POLARITY_ACTUAL, JUNCTION_POLARITY_EMPTY, JUNCTION_POLARITY_PREDICTED, MAX_JUNCTIONS,
+    JUNCTION_MATCH_FLAG_TIMELESS_LEFT, JUNCTION_MATCH_FLAG_TIMELESS_RIGHT, MAX_JUNCTIONS,
     MIN_OVERLAP_BITS, POD_SIZE_CHANNEL_FACE_RAW, POD_SIZE_CHANNEL_MASK_SPEC,
-    POD_SIZE_JUNCTION_MATCH_INFO, POD_SIZE_JUNCTION_POLICY, SYNTH_CHANNEL_HASH_MASK,
-    SYNTH_CHANNEL_HASH_MUL_LEFT, SYNTH_CHANNEL_HASH_MUL_RIGHT, SYNTH_CHANNEL_HIGHER_ORDER_BIT,
-    SYNTH_CHANNEL_PAIR_SHIFT, SYNTH_CHANNEL_PORT_NIBBLE_MASK, SYNTH_DOMAIN_BIT,
+    POD_SIZE_JUNCTION_MATCH_INFO, POD_SIZE_JUNCTION_POLICY,
 };
 use crate::lane_select::ActiveClauseMasks;
 use crate::topology::SpaceTopology;
-use crate::trace::{EnergyTrace, decay_q7_step};
 
 mod sealed {
     pub trait Sealed {}
@@ -169,17 +91,6 @@ const fn clamp_energy_q7(energy_q7: u8) -> u8 {
 }
 
 #[inline(always)]
-const fn confine_predicted(tags: PolicyTag, restrict_mask: u8) -> (PolicyTag, u8) {
-    let confined_tags =
-        PolicyTag::new(tags.raw() | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY);
-    let confined_restrict = propagate_upward(
-        restrict_mask,
-        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL,
-    );
-    (confined_tags, confined_restrict)
-}
-
-#[inline(always)]
 const fn has_egress_conflict(info: JunctionMatchInfo) -> bool {
     (restrict_blocks_egress(info.combined_restrict)
         || info.combined_tags.has_any(POLICY_TAG_LOCAL_ONLY))
@@ -187,7 +98,7 @@ const fn has_egress_conflict(info: JunctionMatchInfo) -> bool {
 }
 
 // ===================================================================
-// 1. Channel Shape & Raw Descriptor (`0 alloc`, `0 float`)
+// 1. Channel Shape & Descriptor (`0 alloc`, `0 float`)
 // ===================================================================
 
 /// Compact 8-byte (`#[repr(C)]`, zero implicit padding) bitmask geometry of a local [`ChannelFace`].
@@ -225,8 +136,8 @@ impl ChannelMaskSpec {
         })
     }
 
-    /// Returns `true` iff this [`ChannelMaskSpec`] satisfies non-empty mask, subset, minimum overlap, and
-    /// zero-reserved invariants.
+    /// Returns `true` iff this [`ChannelMaskSpec`] satisfies non-empty mask, subset, minimum
+    /// overlap, and zero-reserved invariants.
     #[inline(always)]
     #[must_use]
     pub const fn is_valid(self) -> bool {
@@ -272,24 +183,24 @@ impl ChannelMaskSpec {
     }
 }
 
-/// Compact 20-byte (`#[repr(C)]`, zero implicit padding) polarity-erased channel descriptor stored
-/// in stack-allocated [`ChannelPool`].
+/// Compact 20-byte (`#[repr(C)]`, zero implicit padding) channel descriptor stored in
+/// stack-allocated [`ChannelPool`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ChannelFaceRaw {
-    /// Source port or synthetic residual channel identifier.
+    /// Source port identifier.
     pub channel_id: u16,
-    /// `JUNCTION_POLARITY_*` discriminant (`1 = Actual`, `2 = Predicted`).
-    pub polarity: u8,
-    /// Upward abstraction / retreat depth (`0` for direct physical observations).
-    pub depth: u8,
+    /// Occupancy flag (`0 = empty`, `1 = active`).
+    pub active: u8,
+    /// Explicit zero-initialized reserved byte.
+    pub reserved: u8,
     /// Local 16-channel bitmask geometry.
     pub shape: ChannelMaskSpec,
     /// Effective 8-bit [`PolicyTag`] carried by this descriptor.
     pub policy_tag: PolicyTag,
     /// Upward-taintable restriction mask (`RESTRICT_UPWARD_TAINT_MASK`).
     pub restrict_mask: u8,
-    /// Signal or residual energy in Q0.7 (`1..=127`).
+    /// Signal energy in Q0.7 (`1..=127`).
     pub energy_q7: u8,
     /// Orthogonal temporal kind (`0 = Temporal`, `1 = Timeless`, offset `15`).
     pub temporal_kind: u8,
@@ -298,14 +209,14 @@ pub struct ChannelFaceRaw {
 }
 
 impl ChannelFaceRaw {
-    /// Returns an empty inert cut slot (`polarity = 0`).
+    /// Returns an empty inert channel slot (`active = 0`).
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
         Self {
             channel_id: 0,
-            polarity: JUNCTION_POLARITY_EMPTY,
-            depth: 0,
+            active: 0,
+            reserved: 0,
             shape: ChannelMaskSpec {
                 channel_mask: 0,
                 required_mask: 0,
@@ -320,22 +231,13 @@ impl ChannelFaceRaw {
         }
     }
 
-    /// Returns `true` iff this raw descriptor satisfies polarity, shape, energy, restriction,
-    /// temporal-kind, and `Predicted` confinement invariants fail-closed.
+    /// Returns `true` iff this raw descriptor satisfies active, shape, energy, restriction, and
+    /// temporal-kind invariants fail-closed.
     #[inline(always)]
     #[must_use]
     pub const fn is_valid(&self) -> bool {
-        let polarity_ok = matches!(
-            self.polarity,
-            JUNCTION_POLARITY_ACTUAL | JUNCTION_POLARITY_PREDICTED
-        );
-        let pred_ok = if self.polarity == JUNCTION_POLARITY_PREDICTED {
-            self.depth >= 1 && !self.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
-        } else {
-            true
-        };
-        polarity_ok
-            && pred_ok
+        self.active == 1
+            && self.reserved == 0
             && self.shape.is_valid()
             && (self.policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) == 0
             && (self.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) == 0
@@ -345,16 +247,14 @@ impl ChannelFaceRaw {
     }
 }
 
-/// Polarity-typed zero-overhead wrapper (`#[repr(transparent)]`) binding a [`ChannelFaceRaw`] to
-/// [`Actual`] or [`Predicted`].
+/// Validated zero-overhead channel descriptor (`#[repr(transparent)]` over [`ChannelFaceRaw`]).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ChannelFace<P: Polarity> {
+pub struct ChannelFace {
     raw: ChannelFaceRaw,
-    _polarity: PhantomData<P>,
 }
 
-impl<P: Polarity> ChannelFace<P> {
+impl ChannelFace {
     /// Borrows the underlying raw descriptor immutably.
     #[inline(always)]
     #[must_use]
@@ -362,20 +262,18 @@ impl<P: Polarity> ChannelFace<P> {
         &self.raw
     }
 
-    /// Consumes `self` into a polarity-erased [`ChannelFaceRaw`] for stack pooling.
+    /// Consumes `self` into a [`ChannelFaceRaw`] for stack pooling.
     #[inline(always)]
     #[must_use]
     pub const fn into_raw(self) -> ChannelFaceRaw {
         self.raw
     }
-}
 
-impl ChannelFace<Actual> {
-    /// Constructs a confirmed [`Actual`] [`ChannelFace`] with default [`TemporalKind::Temporal`]
-    /// (`energy_q7 > 0`).
+    /// Constructs a validated [`ChannelFace`] with default [`TemporalKind::Temporal`]
+    /// (`1 <= energy_q7 <= Q7_MAX`).
     #[inline(always)]
     #[must_use]
-    pub const fn actual(
+    pub const fn new(
         channel_id: u16,
         shape: ChannelMaskSpec,
         policy_tag: PolicyTag,
@@ -383,7 +281,7 @@ impl ChannelFace<Actual> {
         energy_q7: u8,
         source_sig: u32,
     ) -> Option<Self> {
-        Self::actual_with_kind(
+        Self::with_kind(
             channel_id,
             shape,
             policy_tag,
@@ -394,11 +292,11 @@ impl ChannelFace<Actual> {
         )
     }
 
-    /// Constructs a confirmed [`Actual`] [`ChannelFace`] with an explicit orthogonal [`TemporalKind`]
+    /// Constructs a validated [`ChannelFace`] with an explicit orthogonal [`TemporalKind`]
     /// (`1 <= energy_q7 <= Q7_MAX`, valid [`ChannelMaskSpec`], known upward-taint restriction bits).
     #[inline(always)]
     #[must_use]
-    pub const fn actual_with_kind(
+    pub const fn with_kind(
         channel_id: u16,
         shape: ChannelMaskSpec,
         policy_tag: PolicyTag,
@@ -424,8 +322,8 @@ impl ChannelFace<Actual> {
         Some(Self {
             raw: ChannelFaceRaw {
                 channel_id,
-                polarity: JUNCTION_POLARITY_ACTUAL,
-                depth: 0,
+                active: 1,
+                reserved: 0,
                 shape,
                 policy_tag,
                 restrict_mask: upward_restrict,
@@ -433,208 +331,23 @@ impl ChannelFace<Actual> {
                 temporal_kind: temporal_kind.code(),
                 source_sig,
             },
-            _polarity: PhantomData,
-        })
-    }
-
-    /// Projects an [`Actual`] [`ChannelFace`] upward into a confined [`Predicted`] descriptor,
-    /// consuming `1` unit from `budget` and decaying energy by `-1 LSB` minimum.
-    ///
-    /// Live `POLICY_TAG_EGRESS_SINK` cuts are physical actuators and can never be projected into
-    /// [`Predicted`] polarity (`returns None`).
-    #[inline]
-    #[must_use]
-    pub const fn abstract_upward(
-        &self,
-        budget: &mut StepBudget,
-        decay_shift: u8,
-    ) -> Option<ChannelFace<Predicted>> {
-        if self.raw.policy_tag.has_any(POLICY_TAG_EGRESS_SINK) || !budget.try_consume() {
-            return None;
-        }
-        let next_energy = decay_q7_step(self.raw.energy_q7, 0, decay_shift);
-        if next_energy == 0 {
-            return None;
-        }
-        let (policy_tag, restrict_mask) =
-            confine_predicted(self.raw.policy_tag, self.raw.restrict_mask);
-        Some(ChannelFace {
-            raw: ChannelFaceRaw {
-                channel_id: self.raw.channel_id,
-                polarity: JUNCTION_POLARITY_PREDICTED,
-                depth: self.raw.depth.saturating_add(1),
-                shape: self.raw.shape,
-                policy_tag,
-                restrict_mask,
-                energy_q7: next_energy,
-                temporal_kind: self.raw.temporal_kind,
-                source_sig: self.raw.source_sig,
-            },
-            _polarity: PhantomData,
-        })
-    }
-}
-
-impl ChannelFace<Predicted> {
-    /// Projects an observed [`Clearance<Observed, u16>`] channel mask into a confined
-    /// [`Predicted`] [`ChannelFace`] with default [`TemporalKind::Temporal`], consuming `1` unit from
-    /// `budget`.
-    ///
-    /// Explicitly refuses `POLICY_TAG_EGRESS_SINK` so an active egress actuator can never be
-    /// converted into a `Predicted` descriptor.
-    #[inline]
-    #[must_use]
-    pub fn from_observed_channels(
-        observed_channels: Clearance<Observed, u16>,
-        channel_id: u16,
-        policy_tag: PolicyTag,
-        restrict_mask: u8,
-        energy_q7: u8,
-        source_sig: u32,
-        budget: &mut StepBudget,
-    ) -> Option<Self> {
-        Self::from_observed_channels_with_kind(
-            observed_channels,
-            channel_id,
-            (policy_tag, restrict_mask),
-            (TemporalKind::Temporal, energy_q7),
-            source_sig,
-            budget,
-        )
-    }
-
-    /// Projects an observed [`Clearance<Observed, u16>`] channel mask into a confined
-    /// [`Predicted`] [`ChannelFace`] carrying an explicit orthogonal [`TemporalKind`], consuming `1`
-    /// unit from `budget`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_observed_channels_with_kind(
-        observed_channels: Clearance<Observed, u16>,
-        channel_id: u16,
-        confinement: (PolicyTag, u8),
-        kind_energy: (TemporalKind, u8),
-        source_sig: u32,
-        budget: &mut StepBudget,
-    ) -> Option<Self> {
-        let (policy_tag, restrict_mask) = confinement;
-        let (temporal_kind, energy_q7) = kind_energy;
-        if policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
-            || (policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) != 0
-            || energy_q7 == 0
-            || energy_q7 > Q7_MAX
-            || (restrict_mask & !RESTRICT_KNOWN_MASK) != 0
-        {
-            return None;
-        }
-        let shape = ChannelMaskSpec::new(observed_channels.into_inner(), 0, MIN_OVERLAP_BITS)?;
-        if !budget.try_consume() {
-            return None;
-        }
-        let (confined_tags, confined_restrict) = confine_predicted(policy_tag, restrict_mask);
-        Some(Self {
-            raw: ChannelFaceRaw {
-                channel_id,
-                polarity: JUNCTION_POLARITY_PREDICTED,
-                depth: 1,
-                shape,
-                policy_tag: confined_tags,
-                restrict_mask: confined_restrict,
-                energy_q7,
-                temporal_kind: temporal_kind.code(),
-                source_sig,
-            },
-            _polarity: PhantomData,
-        })
-    }
-
-    /// Builds a confined [`Predicted`] [`ChannelFace`] from an active validated [`EnergyTrace`].
-    #[inline]
-    #[must_use]
-    pub const fn from_energy_trace(
-        channel_id: u16,
-        shape: ChannelMaskSpec,
-        trace: EnergyTrace,
-        source_sig: u32,
-        budget: &mut StepBudget,
-    ) -> Option<Self> {
-        if !shape.is_valid() || !trace.is_valid() || trace.level_q7 == 0 || !budget.try_consume() {
-            return None;
-        }
-        let (policy_tag, restrict_mask) = confine_predicted(PolicyTag::NONE, 0);
-        Some(Self {
-            raw: ChannelFaceRaw {
-                channel_id,
-                polarity: JUNCTION_POLARITY_PREDICTED,
-                depth: 1,
-                shape,
-                policy_tag,
-                restrict_mask,
-                energy_q7: trace.level_q7,
-                temporal_kind: TEMPORAL_KIND_TEMPORAL,
-                source_sig,
-            },
-            _polarity: PhantomData,
-        })
-    }
-
-    /// Reconstructs a confined [`ChannelFace<Predicted>`] from a persisted [`ChannelFaceRaw`] fail-closed.
-    ///
-    /// Rejects non-`Predicted` polarity, zero depth, invalid [`ChannelMaskSpec`], live
-    /// `POLICY_TAG_EGRESS_SINK`, unknown restriction bits, out-of-range energy, or unknown
-    /// `temporal_kind`, and re-applies `Predicted` confinement tags and restriction rules while
-    /// preserving any additional taint bits carried in `raw`.
-    #[inline]
-    #[must_use]
-    pub const fn from_raw_verified(raw: ChannelFaceRaw) -> Option<Self> {
-        if raw.polarity != JUNCTION_POLARITY_PREDICTED
-            || raw.depth == 0
-            || !raw.shape.is_valid()
-            || raw.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
-            || (raw.policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) != 0
-            || (raw.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) != 0
-            || raw.energy_q7 == 0
-            || raw.energy_q7 > Q7_MAX
-            || TemporalKind::from_code(raw.temporal_kind).is_none()
-        {
-            return None;
-        }
-        let (policy_tag, restrict_mask) = confine_predicted(raw.policy_tag, raw.restrict_mask);
-        Some(Self {
-            raw: ChannelFaceRaw {
-                policy_tag,
-                restrict_mask,
-                ..raw
-            },
-            _polarity: PhantomData,
         })
     }
 }
 
 // ===================================================================
-// 2. Three Coupling Modes & Type-Level Clearance Gates
+// 2. Coupling Mode & Type-Level Clearance Gates
 // ===================================================================
 
-/// Coupling mode marker: `Actual x Actual` verified link (`ActionAuthorized + CommitAuthorized`).
+/// Coupling mode marker: verified physical observation link (`ActionAuthorized + CommitAuthorized`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VerifiedLink;
 
-/// Coupling mode marker: `Actual x Predicted` bridged discovery (requires [`JunctionLink::verify`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ProvisionalLink;
-
-/// Coupling mode marker: `Predicted x Predicted` latent echo (internal synthesis only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct SyntheticPair;
-
 impl sealed::Sealed for VerifiedLink {}
-impl sealed::Sealed for ProvisionalLink {}
-impl sealed::Sealed for SyntheticPair {}
 
-/// Sealed trait unifying the three junction coupling modes.
+/// Sealed trait classifying junction coupling modes.
 pub trait JunctionMode: sealed::Sealed {}
 impl JunctionMode for VerifiedLink {}
-impl JunctionMode for ProvisionalLink {}
-impl JunctionMode for SyntheticPair {}
 
 /// Sealed marker trait authorizing external [`Action`] clearance (ONLY [`VerifiedLink`]).
 pub trait ActionAuthorized: JunctionMode {}
@@ -697,8 +410,8 @@ pub struct JunctionMatchInfo {
     pub overlap_bits: u8,
     /// Minimum Q0.7 energy across the coupled pair (`1..=127`).
     pub link_energy_q7: u8,
-    /// Maximum abstraction depth across the coupled pair.
-    pub max_depth: u8,
+    /// Explicit zero-initialized reserved byte (offset `10`).
+    pub reserved: u8,
     /// Bitwise OR of `JUNCTION_MATCH_FLAG_*` temporal-kind indicators (offset `11`).
     pub match_flags: u8,
     /// Bitwise intersection of both descriptors' locality signatures.
@@ -718,7 +431,7 @@ impl JunctionMatchInfo {
             combined_restrict: 0,
             overlap_bits: 0,
             link_energy_q7: 0,
-            max_depth: 0,
+            reserved: 0,
             match_flags: 0,
             shared_sig: 0,
         }
@@ -832,99 +545,6 @@ impl JunctionLink<VerifiedLink> {
     }
 }
 
-impl JunctionLink<ProvisionalLink> {
-    /// Promotes a bridged `Actual x Predicted` link to [`JunctionLink<VerifiedLink>`] upon positive
-    /// external corroboration (`corroboration_q7 > 0`) and clean clause evaluation.
-    ///
-    /// Preserves all confinement tags (`UNTRUSTED_IN`, `LOCAL_ONLY`, `EPHEMERAL`) so downstream
-    /// `mint_commit_clearance()` continues to reject untrusted origins.
-    #[inline]
-    #[must_use]
-    pub const fn verify(
-        self,
-        corroboration_q7: u8,
-        policy: &JunctionPolicy,
-    ) -> Option<JunctionLink<VerifiedLink>> {
-        if corroboration_q7 == 0 || policy.is_vetoed(self.info.combined_tags) {
-            return None;
-        }
-        let eff_energy = if corroboration_q7 < self.info.link_energy_q7 {
-            corroboration_q7
-        } else {
-            self.info.link_energy_q7
-        };
-        let mut info = self.info;
-        info.link_energy_q7 = clamp_energy_q7(eff_energy);
-        Some(JunctionLink::from_info(info))
-    }
-}
-
-impl JunctionLink<SyntheticPair> {
-    /// Synthesizes a refined [`ChannelFace<Predicted>`] concentrated strictly on `overlap_mask`,
-    /// bounded by `budget` and `-1 LSB` decay. Never escalates to `Actual` or grants clearances.
-    #[inline]
-    #[must_use]
-    pub const fn synthesize_predicted(
-        &self,
-        budget: &mut StepBudget,
-        decay_shift: u8,
-    ) -> Option<ChannelFace<Predicted>> {
-        if !budget.try_consume() {
-            return None;
-        }
-        let next_energy = decay_q7_step(self.info.link_energy_q7, 0, decay_shift);
-        if next_energy == 0 {
-            return None;
-        }
-        let Some(shape) = ChannelMaskSpec::new(self.info.overlap_mask, 0, MIN_OVERLAP_BITS) else {
-            return None;
-        };
-        let (policy_tag, restrict_mask) =
-            confine_predicted(self.info.combined_tags, self.info.combined_restrict);
-        let both_timeless = (self.info.match_flags
-            & (JUNCTION_MATCH_FLAG_TIMELESS_LEFT | JUNCTION_MATCH_FLAG_TIMELESS_RIGHT))
-            == (JUNCTION_MATCH_FLAG_TIMELESS_LEFT | JUNCTION_MATCH_FLAG_TIMELESS_RIGHT);
-        let temporal_kind = if both_timeless {
-            TEMPORAL_KIND_TIMELESS
-        } else {
-            TEMPORAL_KIND_TEMPORAL
-        };
-        let synth_channel_id = if (self.info.left_channel as usize) < MAX_PORTS
-            && (self.info.right_channel as usize) < MAX_PORTS
-        {
-            SYNTH_DOMAIN_BIT
-                | ((self.info.left_channel & SYNTH_CHANNEL_PORT_NIBBLE_MASK)
-                    << SYNTH_CHANNEL_PAIR_SHIFT)
-                | (self.info.right_channel & SYNTH_CHANNEL_PORT_NIBBLE_MASK)
-        } else {
-            let mixed = self
-                .info
-                .left_channel
-                .wrapping_mul(SYNTH_CHANNEL_HASH_MUL_LEFT)
-                ^ self
-                    .info
-                    .right_channel
-                    .wrapping_mul(SYNTH_CHANNEL_HASH_MUL_RIGHT)
-                ^ self.info.overlap_mask;
-            SYNTH_DOMAIN_BIT | SYNTH_CHANNEL_HIGHER_ORDER_BIT | (mixed & SYNTH_CHANNEL_HASH_MASK)
-        };
-        Some(ChannelFace {
-            raw: ChannelFaceRaw {
-                channel_id: synth_channel_id,
-                polarity: JUNCTION_POLARITY_PREDICTED,
-                depth: self.info.max_depth.saturating_add(1),
-                shape,
-                policy_tag,
-                restrict_mask,
-                energy_q7: next_energy,
-                temporal_kind,
-                source_sig: self.info.shared_sig,
-            },
-            _polarity: PhantomData,
-        })
-    }
-}
-
 #[inline(always)]
 const fn build_match_info(
     a: &ChannelFaceRaw,
@@ -938,7 +558,6 @@ const fn build_match_info(
     } else {
         b.energy_q7
     };
-    let max_depth = if a.depth > b.depth { a.depth } else { b.depth };
     let a_timeless = a.temporal_kind == TEMPORAL_KIND_TIMELESS;
     let b_timeless = b.temporal_kind == TEMPORAL_KIND_TIMELESS;
     let mut match_flags = 0u8;
@@ -956,7 +575,7 @@ const fn build_match_info(
         combined_restrict,
         overlap_bits: overlap_mask.count_ones() as u8,
         link_energy_q7,
-        max_depth,
+        reserved: 0,
         match_flags,
         shared_sig: a.source_sig & b.source_sig,
     }
@@ -981,12 +600,12 @@ const fn match_raw_pair(
     Some(build_match_info(a, b, overlap_mask, combined_tags))
 }
 
-/// Evaluates an `Actual x Actual` pair under `policy`, yielding [`JunctionLink<VerifiedLink>`].
+/// Evaluates a verified pair under `policy`, yielding [`JunctionLink<VerifiedLink>`].
 #[inline]
 #[must_use]
 pub const fn match_verified(
-    a: &ChannelFace<Actual>,
-    b: &ChannelFace<Actual>,
+    a: &ChannelFace,
+    b: &ChannelFace,
     policy: &JunctionPolicy,
 ) -> Option<JunctionLink<VerifiedLink>> {
     match match_raw_pair(&a.raw, &b.raw, policy) {
@@ -995,61 +614,8 @@ pub const fn match_verified(
     }
 }
 
-/// Evaluates an `Actual x Predicted` pair under `policy`, yielding [`JunctionLink<ProvisionalLink>`].
-#[inline]
-#[must_use]
-pub const fn match_provisional(
-    a: &ChannelFace<Actual>,
-    p: &ChannelFace<Predicted>,
-    policy: &JunctionPolicy,
-) -> Option<JunctionLink<ProvisionalLink>> {
-    match match_raw_pair(&a.raw, &p.raw, policy) {
-        Some(info) => Some(JunctionLink::from_info(info)),
-        None => None,
-    }
-}
-
-/// Evaluates an `Actual x Predicted` pair using a decayed external energy cap (`effective_p_q7`)
-/// from a retention vessel so the resulting [`JunctionMatchInfo::link_energy_q7`] reflects the live
-/// decayed level rather than the initial `Predicted` cut energy.
-#[inline]
-#[must_use]
-pub const fn match_provisional_with_energy(
-    a: &ChannelFace<Actual>,
-    p: &ChannelFace<Predicted>,
-    effective_p_q7: u8,
-    policy: &JunctionPolicy,
-) -> Option<JunctionLink<ProvisionalLink>> {
-    let capped_p = clamp_energy_q7(effective_p_q7);
-    if capped_p == 0 {
-        return None;
-    }
-    let mut p_eff = p.raw;
-    if capped_p < p_eff.energy_q7 {
-        p_eff.energy_q7 = capped_p;
-    }
-    match match_raw_pair(&a.raw, &p_eff, policy) {
-        Some(info) => Some(JunctionLink::from_info(info)),
-        None => None,
-    }
-}
-
-/// Evaluates a `Predicted x Predicted` pair under `policy`, yielding [`JunctionLink<SyntheticPair>`].
-#[inline]
-#[must_use]
-pub const fn match_synthetic_pair(
-    p1: &ChannelFace<Predicted>,
-    p2: &ChannelFace<Predicted>,
-    policy: &JunctionPolicy,
-) -> Option<JunctionLink<SyntheticPair>> {
-    match match_raw_pair(&p1.raw, &p2.raw, policy) {
-        Some(info) => Some(JunctionLink::from_info(info)),
-        None => None,
-    }
-}
-
 // ===================================================================
-// 3. Stack-Allocated Ephemeral Cut Pool & Single-Pass Resolution
+// 3. Stack-Allocated Ephemeral Channel Pool & Single-Pass Resolution
 // ===================================================================
 
 /// Fixed-capacity stack pool of ephemeral [`ChannelFaceRaw`] descriptors (`0 alloc`).
@@ -1132,7 +698,7 @@ const fn is_better_link(cand: &JunctionMatchInfo, cur: &JunctionMatchInfo) -> bo
         || (cand.link_energy_q7 == cur.link_energy_q7 && cand.overlap_bits > cur.overlap_bits)
 }
 
-/// Optional step-level policy context supplied by `step_kernel` so junction resolution rejects
+/// Step-level policy context supplied by `step_kernel` so junction resolution rejects
 /// topology-clause, turn-taint, and egress violations BEFORE boosting lane scores or minting
 /// primary clearances.
 pub(crate) struct JunctionStepContext<'a> {
@@ -1148,19 +714,14 @@ pub(crate) struct JunctionStepContext<'a> {
 
 /// Summary of single-pass pairwise junction resolution over a [`ChannelPool`].
 ///
-/// Retains live affine [`Clearance`] witnesses (neither `Copy` nor `Clone`), the strongest
-/// synthesized [`ChannelFace<Predicted>`] descriptor, per-port verified junction support energies for
-/// Stage-5 lane selection, and non-veto [`CrossKindTension`].
+/// Retains live affine [`Clearance`] witnesses (neither `Copy` nor `Clone`), per-port verified
+/// junction support energies for Stage-5 lane selection, and non-veto [`CrossKindTension`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct JunctionResolution {
-    /// Total resolved links across all three modes.
+    /// Total resolved verified links.
     pub link_count: u8,
-    /// Count of `Actual x Actual` verified links.
+    /// Count of verified links.
     pub verified_count: u8,
-    /// Count of `Actual x Predicted` bridged links.
-    pub provisional_count: u8,
-    /// Count of `Predicted x Predicted` latent echoes.
-    pub synthetic_count: u8,
     /// Count of candidate pairs vetoed by tag, topology, or egress clauses.
     pub vetoed_pairs: u8,
     /// Count of `VerifiedLink` entries that legally granted `Action` clearance.
@@ -1171,8 +732,6 @@ pub struct JunctionResolution {
     pub primary_action_clearance: Option<Clearance<Action, JunctionMatchInfo>>,
     /// Strongest live `Commit` clearance witness minted during this step.
     pub primary_commit_clearance: Option<Clearance<Commit, JunctionMatchInfo>>,
-    /// Strongest refined `Predicted` cut synthesized from a `SyntheticPair` pair.
-    pub top_synthesized: Option<ChannelFace<Predicted>>,
     /// Per-port maximum verified `Action`-authorized junction energy in Q0.7 (`0..=127`).
     pub port_verified_energy_q7: [u8; MAX_PORTS],
     /// Non-veto cross-kind / inter-timeless tension observed during junction resolution.
@@ -1187,14 +746,11 @@ impl JunctionResolution {
         Self {
             link_count: 0,
             verified_count: 0,
-            provisional_count: 0,
-            synthetic_count: 0,
             vetoed_pairs: 0,
             action_clearances: 0,
             commit_clearances: 0,
             primary_action_clearance: None,
             primary_commit_clearance: None,
-            top_synthesized: None,
             port_verified_energy_q7: [0; MAX_PORTS],
             cross_kind_tension: CrossKindTension::none(),
         }
@@ -1203,27 +759,16 @@ impl JunctionResolution {
 
 /// Single-pass pairwise resolution across all [`ChannelFaceRaw`] descriptors in `pool` (`0 alloc`,
 /// `0 float`) executed inside `step_kernel`.
-///
-/// Enforces policy clauses on every pair in a single overlap/veto pass, counts `VerifiedLink` /
-/// `ProvisionalLink` / `SyntheticPair`, retains live `Action` / `Commit` [`Clearance`] witnesses
-/// and per-port verified junction support energies, preserves the strongest synthesized `Predicted`
-/// descriptor, and detects non-veto `TemporalTimeless` / `InterTimeless` mismatches strictly when
-/// actual non-alignment occurs.
 #[inline(never)]
 #[must_use]
 pub(crate) fn resolve_junctions_in_step(
     pool: &ChannelPool,
     policy: &JunctionPolicy,
     step_ctx: &JunctionStepContext<'_>,
-    budget: &mut StepBudget,
-    decay_shift: u8,
 ) -> JunctionResolution {
     let mut res = JunctionResolution::empty();
     let count = (pool.len as usize).min(MAX_JUNCTIONS);
 
-    // Pre-pass: record `Temporal` entries and `Timeless` entries co-projecting onto at least one
-    // `Temporal` face in this step. Internal `step_kernel` pools are validated on insertion by
-    // `ChannelPool::push`.
     let mut has_temporal_cut = false;
     let mut temporal_entry_mask = 0u32;
     let mut idx = 0usize;
@@ -1271,8 +816,6 @@ pub(crate) fn resolve_junctions_in_step(
             if a.channel_id != b.channel_id {
                 let a_tl = a.temporal_kind == TEMPORAL_KIND_TIMELESS;
                 let b_tl = b.temporal_kind == TEMPORAL_KIND_TIMELESS;
-                let a_act = a.polarity == JUNCTION_POLARITY_ACTUAL;
-                let b_act = b.polarity == JUNCTION_POLARITY_ACTUAL;
                 let a_disturbed =
                     (a.shape.channel_mask & (CHANNEL_BIT_EXTERIOR | CHANNEL_BIT_CONFLICT)) != 0;
                 let b_disturbed =
@@ -1319,65 +862,46 @@ pub(crate) fn resolve_junctions_in_step(
                         let info = build_match_info(&a, &b, overlap_mask, combined_tags);
                         let step_epoch = Some(step_ctx.step_epoch);
                         let allow_commit = !step_ctx.turn_blocks_commit;
-                        if a_act && b_act {
-                            res.verified_count = res.verified_count.saturating_add(1);
-                            let link = JunctionLink::<VerifiedLink>::from_info(info);
-                            if let Some(act_c) = link.mint_action_with_report(&report, step_epoch) {
-                                res.action_clearances = res.action_clearances.saturating_add(1);
-                                let ld = a.channel_id as usize;
-                                if ld < MAX_PORTS
-                                    && info.link_energy_q7 > res.port_verified_energy_q7[ld]
-                                {
-                                    res.port_verified_energy_q7[ld] = info.link_energy_q7;
-                                }
-                                let rd = b.channel_id as usize;
-                                if rd < MAX_PORTS
-                                    && info.link_energy_q7 > res.port_verified_energy_q7[rd]
-                                {
-                                    res.port_verified_energy_q7[rd] = info.link_energy_q7;
-                                }
-                                let replace = match &res.primary_action_clearance {
-                                    None => true,
-                                    Some(cur) => is_better_link(act_c.as_ref(), cur.as_ref()),
-                                };
-                                if replace {
-                                    res.primary_action_clearance = Some(act_c);
-                                }
-                            }
-                            if allow_commit
-                                && let Some(com_c) =
-                                    link.mint_commit_with_report(&report, step_epoch)
+                        res.verified_count = res.verified_count.saturating_add(1);
+                        let link = JunctionLink::<VerifiedLink>::from_info(info);
+                        if let Some(act_c) = link.mint_action_with_report(&report, step_epoch) {
+                            res.action_clearances = res.action_clearances.saturating_add(1);
+                            let ld = a.channel_id as usize;
+                            if ld < MAX_PORTS
+                                && info.link_energy_q7 > res.port_verified_energy_q7[ld]
                             {
-                                res.commit_clearances = res.commit_clearances.saturating_add(1);
-                                let replace = match &res.primary_commit_clearance {
-                                    None => true,
-                                    Some(cur) => is_better_link(com_c.as_ref(), cur.as_ref()),
-                                };
-                                if replace {
-                                    res.primary_commit_clearance = Some(com_c);
-                                }
+                                res.port_verified_energy_q7[ld] = info.link_energy_q7;
                             }
-                        } else if a_act || b_act {
-                            res.provisional_count = res.provisional_count.saturating_add(1);
-                        } else {
-                            res.synthetic_count = res.synthetic_count.saturating_add(1);
-                            let echo = JunctionLink::<SyntheticPair>::from_info(info);
-                            if let Some(synth) = echo.synthesize_predicted(budget, decay_shift) {
-                                let replace = match res.top_synthesized {
-                                    None => true,
-                                    Some(cur) => synth.raw().energy_q7 > cur.raw().energy_q7,
-                                };
-                                if replace {
-                                    res.top_synthesized = Some(synth);
-                                }
+                            let rd = b.channel_id as usize;
+                            if rd < MAX_PORTS
+                                && info.link_energy_q7 > res.port_verified_energy_q7[rd]
+                            {
+                                res.port_verified_energy_q7[rd] = info.link_energy_q7;
+                            }
+                            let replace = match &res.primary_action_clearance {
+                                None => true,
+                                Some(cur) => is_better_link(act_c.as_ref(), cur.as_ref()),
+                            };
+                            if replace {
+                                res.primary_action_clearance = Some(act_c);
+                            }
+                        }
+                        if allow_commit
+                            && let Some(com_c) = link.mint_commit_with_report(&report, step_epoch)
+                        {
+                            res.commit_clearances = res.commit_clearances.saturating_add(1);
+                            let replace = match &res.primary_commit_clearance {
+                                None => true,
+                                Some(cur) => is_better_link(com_c.as_ref(), cur.as_ref()),
+                            };
+                            if replace {
+                                res.primary_commit_clearance = Some(com_c);
                             }
                         }
 
                         res.link_count = res.link_count.saturating_add(1);
 
-                        // Record non-veto cross-kind / inter-timeless tension strictly on mismatch
-                        // (never on nominal aligned `Interior` `VerifiedLink` coexistence).
-                        let aligned = a_act && b_act && !a_disturbed && !b_disturbed;
+                        let aligned = !a_disturbed && !b_disturbed;
                         if !aligned {
                             let mag = clamp_energy_q7(info.link_energy_q7);
                             if a_tl && b_tl {
@@ -1396,14 +920,13 @@ pub(crate) fn resolve_junctions_in_step(
                         }
                     }
                 } else if a_tl || b_tl {
-                    // Disjoint cuts: only flag non-veto mismatch when real non-alignment occurs.
                     let combined_tags = a.policy_tag.union(b.policy_tag);
                     if !policy.is_vetoed(combined_tags) {
                         let mag = clamp_energy_q7(pair_energy);
                         if a_tl && b_tl && has_temporal_cut {
                             let both_on_temporal = (((timeless_on_temporal_mask >> i) & 1) != 0)
                                 && (((timeless_on_temporal_mask >> j) & 1) != 0);
-                            if both_on_temporal || a_disturbed || b_disturbed || !a_act || !b_act {
+                            if both_on_temporal || a_disturbed || b_disturbed {
                                 if mag > inter_tl_mag {
                                     inter_tl_mag = mag;
                                 }
@@ -1443,8 +966,7 @@ pub(crate) fn resolve_junctions_in_step(
 const _: () = {
     assert!(size_of::<ChannelMaskSpec>() == POD_SIZE_CHANNEL_MASK_SPEC);
     assert!(size_of::<ChannelFaceRaw>() == POD_SIZE_CHANNEL_FACE_RAW);
-    assert!(size_of::<ChannelFace<Actual>>() == POD_SIZE_CHANNEL_FACE_RAW);
-    assert!(size_of::<ChannelFace<Predicted>>() == POD_SIZE_CHANNEL_FACE_RAW);
+    assert!(size_of::<ChannelFace>() == POD_SIZE_CHANNEL_FACE_RAW);
     assert!(size_of::<JunctionPolicy>() == POD_SIZE_JUNCTION_POLICY);
     assert!(size_of::<JunctionMatchInfo>() == POD_SIZE_JUNCTION_MATCH_INFO);
     assert!(size_of::<JunctionLink<VerifiedLink>>() == POD_SIZE_JUNCTION_MATCH_INFO);
@@ -1453,39 +975,13 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liminika_liminal::{Lacuna, POLICY_TAG_SECRET, Unclassified};
-
-    #[test]
-    fn egress_sink_cannot_be_projected_or_stamped_as_predicted() {
-        let mut budget = StepBudget::new(4);
-        let shape = ChannelMaskSpec::new(0b0111, 0, MIN_OVERLAP_BITS).unwrap();
-        let egress =
-            ChannelFace::actual(1, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0)
-                .unwrap();
-        assert!(egress.abstract_upward(&mut budget, 1).is_none());
-
-        let observed = Unclassified::new(0b0111u16)
-            .classify(Lacuna::Exterior)
-            .unwrap();
-        assert!(
-            ChannelFace::<Predicted>::from_observed_channels(
-                observed,
-                2,
-                PolicyTag::new(POLICY_TAG_EGRESS_SINK),
-                0,
-                100,
-                0,
-                &mut budget
-            )
-            .is_none()
-        );
-    }
+    use liminika_liminal::POLICY_TAG_SECRET;
 
     #[test]
     fn tcam_vetoes_triad_junction_pair() {
         let policy = JunctionPolicy::with_egress_triad();
         let shape = ChannelMaskSpec::new(0b1111, 0, MIN_OVERLAP_BITS).unwrap();
-        let secret_untrusted = ChannelFace::actual(
+        let secret_untrusted = ChannelFace::new(
             1,
             shape,
             PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN),
@@ -1495,55 +991,12 @@ mod tests {
         )
         .unwrap();
         let egress =
-            ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0)
-                .unwrap();
+            ChannelFace::new(2, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0).unwrap();
         assert!(match_verified(&secret_untrusted, &egress, &policy).is_none());
     }
 
     #[test]
-    fn predicted_from_raw_verified_roundtrips_and_rejects_tampered_inputs() {
-        let mut budget = StepBudget::new(4);
-        let shape = ChannelMaskSpec::new(0b0011_1100, 0b0000_0100, MIN_OVERLAP_BITS).unwrap();
-        let seed = ChannelFace::actual(
-            7,
-            shape,
-            PolicyTag::new(POLICY_TAG_SECRET),
-            RESTRICT_LOCAL_ONLY,
-            90,
-            0x1234_5678,
-        )
-        .unwrap();
-        let pred = seed.abstract_upward(&mut budget, 2).unwrap();
-        let restored = ChannelFace::<Predicted>::from_raw_verified(pred.into_raw()).unwrap();
-        assert_eq!(restored, pred);
-        assert!(restored.raw().policy_tag.has_any(POLICY_TAG_SECRET));
-        assert!(restored.raw().policy_tag.has_any(POLICY_TAG_UNTRUSTED_IN));
-
-        let mut bad = pred.into_raw();
-        bad.polarity = JUNCTION_POLARITY_ACTUAL;
-        assert!(ChannelFace::<Predicted>::from_raw_verified(bad).is_none());
-
-        let mut bad_egress = pred.into_raw();
-        bad_egress.policy_tag = bad_egress
-            .policy_tag
-            .union(PolicyTag::new(POLICY_TAG_EGRESS_SINK));
-        assert!(ChannelFace::<Predicted>::from_raw_verified(bad_egress).is_none());
-
-        let mut bad_depth = pred.into_raw();
-        bad_depth.depth = 0;
-        assert!(ChannelFace::<Predicted>::from_raw_verified(bad_depth).is_none());
-
-        let mut bad_energy = pred.into_raw();
-        bad_energy.energy_q7 = Q7_MAX + 1;
-        assert!(ChannelFace::<Predicted>::from_raw_verified(bad_energy).is_none());
-
-        let mut bad_temporal = pred.into_raw();
-        bad_temporal.temporal_kind = 2;
-        assert!(ChannelFace::<Predicted>::from_raw_verified(bad_temporal).is_none());
-    }
-
-    #[test]
-    fn channel_face_raw_and_junction_match_info_layout_offsets_match_abi() {
+    fn channel_face_raw_and_junction_match_info_layout_offsets_are_zero_padded() {
         use core::mem::offset_of;
         assert_eq!(offset_of!(ChannelFaceRaw, channel_id), 0);
         assert_eq!(offset_of!(ChannelFaceRaw, shape), 4);

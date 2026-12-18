@@ -1,7 +1,7 @@
 // name: platform/process/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Frozen physical child-process capability bridge (`liminika-platform-process`, `Rank 2`).
+//! Frozen physical child-process capability layer (`liminika-platform-process`, `Rank 2`).
 //!
 //! Confines verified child-process spawning and Windows System32 owner-only ACL enforcement
 //! (`whoami.exe` + `icacls.exe`) into one zero-dependency crate strictly over `R1 liminika-runtime`:

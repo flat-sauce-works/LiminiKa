@@ -1,7 +1,7 @@
 // name: platform/fs/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Frozen physical local filesystem capability bridge (`liminika-platform-fs`, `Rank 2`).
+//! Frozen physical local filesystem capability layer (`liminika-platform-fs`, `Rank 2`).
 //!
 //! Confines local filesystem syscalls, symlink/NTFS reparse guards, `PathOpenGuard`, and atomic
 //! temporary-file replacement into one zero-dependency crate strictly over `R1 liminika-runtime`:

@@ -25,8 +25,8 @@ sha2.workspace = true
 zeroize.workspace = true
 
 [package.metadata.liminika]
-role = "platform_bridge"
-envelope_profile = "platform_bridge"
+role = "platform_layer"
+envelope_profile = "platform_layer"
 unsafe_policy = "forbid"
 
 [lints]

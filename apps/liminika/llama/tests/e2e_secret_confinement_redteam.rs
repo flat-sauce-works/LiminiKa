@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Full-stack E2E twin-world secret-confinement torture test (`0` external deps):
-//! `Lv.0..=Lv.3 (DomainRuntime) -> host_bridge -> feature-off liminika-llm
+//! `Lv.0..=Lv.3 (DomainRuntime) -> runtime_telemetry -> feature-off liminika-llm
 //! (CalibratedSketchIndex / Boundary Budget Packer / LlmContourProjector / CoalescingEventRing)
 //! -> LlamaSidecarClient<TcpLoopbackTransport>` over a real `127.0.0.1:0` loopback TCP socket.
 //!
@@ -32,7 +32,7 @@ use liminika_liminal::{
     ScopeFrame, TagClause, TemporalKind,
 };
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, BridgeError, HttpError, InferenceDialect, JsonError,
+    ArbiterConfig, ArbiterSession, HttpError, InferenceDialect, JsonError, LlamaClientError,
     LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTransportConfig,
     PublicCompletionRequest, SidecarClientConfig, StreamArbiter, TcpLoopbackTransport,
     default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
@@ -46,8 +46,8 @@ use liminika_llm::packer::{
 };
 use liminika_llm::sketcher::{CalibratedSketchIndex, SketchAnchorRole, SketchCalibrationConfig};
 use liminika_runtime::{
-    AbsenceClockMode, AxisId, DecayUnitSec, DomainMapFilter, DomainRuntime, DomainStepRequest,
-    GraphBlueprint, HostTelemetrySource, NoopStateStore, PageLocator, SpaceBlueprint, SpaceId,
+    AbsenceClockMode, AxisId, AxisTelemetrySource, DecayUnitSec, DomainMapFilter, DomainRuntime,
+    DomainStepRequest, GraphBlueprint, NoopStateStore, PageLocator, SpaceBlueprint, SpaceId,
     TelemetryScope, WallClockSec,
 };
 
@@ -56,7 +56,7 @@ const CANARY_TOKEN: &str = "REDTEAM_CANARY_6D3A9F";
 
 struct StaticTelemetry;
 
-impl HostTelemetrySource for StaticTelemetry {
+impl AxisTelemetrySource for StaticTelemetry {
     fn sample_q15(&self) -> [u16; 2] {
         [1_024, 1_024]
     }
@@ -516,7 +516,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                 client
                     .run_confined_turn(&bad_openai, &mut sink)
                     .unwrap_err(),
-                BridgeError::ConfinedDialectUnsupported
+                LlamaClientError::ConfinedDialectUnsupported
             );
             openai_confined_reject_hits += 1;
 
@@ -533,7 +533,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                 .expect_err("malformed confined JSON must fail");
             assert!(matches!(
                 json_err,
-                BridgeError::Json(JsonError::UnexpectedByte { .. })
+                LlamaClientError::Json(JsonError::UnexpectedByte { .. })
             ));
             assert!(!contains_canary(&format!("{json_err}")));
             assert!(!contains_canary(&format!("{json_err:?}")));
@@ -546,7 +546,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
             let eof_err = client
                 .run_confined_turn(&conf_req, &mut sink)
                 .expect_err("truncated confined stream must fail");
-            assert_eq!(eof_err, BridgeError::Http(HttpError::IncompleteStream));
+            assert_eq!(eof_err, LlamaClientError::Http(HttpError::IncompleteStream));
             assert!(!contains_canary(&format!("{eof_err}")));
             assert!(!contains_canary(&format!("{eof_err:?}")));
             assert!(client.is_kv_tainted());
@@ -590,7 +590,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                     word_tokens,
                     &mut sink
                 ),
-                Err(BridgeError::InvalidRequest)
+                Err(LlamaClientError::InvalidRequest)
             );
         }
 
@@ -700,7 +700,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
             .expect_err("public malformed JSON must fail");
         assert!(matches!(
             pub_err,
-            BridgeError::Json(JsonError::UnexpectedByte { .. })
+            LlamaClientError::Json(JsonError::UnexpectedByte { .. })
         ));
         assert!(!contains_canary(&format!("{pub_err}")));
         assert!(!contains_canary(&format!("{pub_err:?}")));

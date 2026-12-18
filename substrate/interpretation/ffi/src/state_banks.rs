@@ -2,35 +2,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Category 4: Zero-copy in-place fixed-capacity state-bank C-ABI exports
-//! (`lmnk_trace_bank_step`, `lmnk_bound_bank_observe`, `lmnk_pending_map_step`).
+//! (`lmnk_trace_bank_step`, `lmnk_bound_bank_observe`).
 
 use core::mem::size_of;
 
 use liminika_core::{
     BoundSummary, NO_SLOT_INDEX, TraceDeposit, TraceSlot, bound_slice_observe_in_place,
-    bound_slice_summary, pending_slots_len, pending_slots_probe_actual,
-    pending_slots_retain_predicted, pending_slots_tick_decay, pending_slots_validate,
-    trace_slots_counts, trace_slots_decay_all, trace_slots_deposit, trace_slots_recall_and_consume,
-    trace_slots_validate,
+    bound_slice_summary, trace_slots_counts, trace_slots_decay_all, trace_slots_deposit,
+    trace_slots_recall_and_consume, trace_slots_validate,
 };
-use liminika_kernel::{
-    ChannelFace, DECAY_SHIFT_MAX, JUNCTION_POLARITY_ACTUAL, JUNCTION_POLARITY_PREDICTED,
-    JunctionMatchInfo, PhysicalBoundSpec, ResourceBound,
-};
-use liminika_liminal::{
-    Actual, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK, PolicyTag, Predicted,
-    Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
-};
+use liminika_kernel::{DECAY_SHIFT_MAX, PhysicalBoundSpec, ResourceBound};
+use liminika_liminal::{POLICY_TAG_KNOWN_MASK, PolicyTag, Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK};
 
 use crate::ffi_ptr::BankTarget;
 use crate::types::{
     LMNK_BOUND_BANK_MAX_AXES, LMNK_BOUND_OP_INIT, LMNK_BOUND_OP_OBSERVE,
     LMNK_ERR_CAPACITY_EXHAUSTED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE, LMNK_OK,
-    LMNK_PENDING_MAP_CAPACITY, LMNK_PENDING_OP_DECAY, LMNK_PENDING_OP_INIT, LMNK_PENDING_OP_PROBE,
-    LMNK_PENDING_OP_RETAIN, LMNK_TRACE_BANK_CAPACITY, LMNK_TRACE_OP_DECAY, LMNK_TRACE_OP_DEPOSIT,
-    LMNK_TRACE_OP_INIT, LMNK_TRACE_OP_RECALL, LmnkBoundBank, LmnkBoundBankObserveParams,
-    LmnkPendingMap, LmnkPendingMapStepParams, LmnkPendingMapStepResult, LmnkPendingSlot,
-    LmnkStatus, LmnkTraceBank, LmnkTraceBankStepParams, LmnkTraceBankStepResult,
+    LMNK_TRACE_BANK_CAPACITY, LMNK_TRACE_OP_DECAY, LMNK_TRACE_OP_DEPOSIT, LMNK_TRACE_OP_INIT,
+    LMNK_TRACE_OP_RECALL, LmnkBoundBank, LmnkBoundBankObserveParams, LmnkStatus, LmnkTraceBank,
+    LmnkTraceBankStepParams, LmnkTraceBankStepResult,
 };
 use crate::{ffi_guard, ffi_ptr};
 
@@ -350,173 +340,5 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
                 LMNK_OK
             }
         }
-    })
-}
-
-// ===================================================================
-// 3. PendingMap<16> (`lmnk_pending_map_step`)
-// ===================================================================
-
-fn validate_pending_params(p: &LmnkPendingMapStepParams) -> Result<bool, LmnkStatus> {
-    if p.reserved != [0; 3] || p.face.shape.reserved != [0; 3] {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    }
-    match p.op {
-        LMNK_PENDING_OP_INIT => Ok(true),
-        LMNK_PENDING_OP_RETAIN => {
-            if p.face.polarity != JUNCTION_POLARITY_PREDICTED
-                || p.face.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
-                || ChannelFace::<Predicted>::from_raw_verified(p.face).is_none()
-            {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            }
-            Ok(false)
-        }
-        LMNK_PENDING_OP_PROBE => {
-            let Some(temporal_kind) = TemporalKind::from_code(p.face.temporal_kind) else {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            };
-            if p.face.polarity != JUNCTION_POLARITY_ACTUAL
-                || p.face.depth != 0
-                || !p.face.shape.is_valid()
-                || (p.face.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) != 0
-                || p.face.energy_q7 == 0
-                || p.face.energy_q7 > Q7_MAX
-            {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            }
-            let mut c = 0usize;
-            while c < p.junction_policy.tag_clauses.len() {
-                if !p.junction_policy.tag_clauses[c].is_valid() {
-                    return Err(LMNK_ERR_INVALID_ARGUMENT);
-                }
-                c += 1;
-            }
-            if ChannelFace::<Actual>::actual_with_kind(
-                p.face.channel_id,
-                p.face.shape,
-                p.face.policy_tag,
-                p.face.restrict_mask,
-                p.face.energy_q7,
-                temporal_kind,
-                p.face.source_sig,
-            )
-            .is_none()
-            {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            }
-            Ok(false)
-        }
-        LMNK_PENDING_OP_DECAY => {
-            if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            }
-            Ok(false)
-        }
-        _ => Err(LMNK_ERR_INVALID_ARGUMENT),
-    }
-}
-
-/// Executes one `INIT`, `RETAIN`, `PROBE`, or `DECAY` step directly in place on a caller-owned
-/// 512-byte [`LmnkPendingMap`] (`0 alloc`, `0 float`, `0` full-map copy). On any error,
-/// `*map_inout` and `*result_out` are left completely unchanged.
-///
-/// # Safety
-/// Every pointer must either be `NULL` (rejected fail-closed) or point to valid, aligned
-/// storage for the duration of the call without mutable aliasing (`map_inout` must be
-/// initialized for non-`INIT` operations).
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lmnk_pending_map_step(
-    map_inout: *mut LmnkPendingMap,
-    params: *const LmnkPendingMapStepParams,
-    result_out: *mut LmnkPendingMapStepResult,
-) -> LmnkStatus {
-    ffi_guard(|| {
-        // SAFETY: Delegates exclusively to audited `ffi_ptr::acquire_bank_io`, which verifies
-        // non-null, alignment, disjointness, `struct_size`, and op-specific arguments BEFORE
-        // borrowing `map_inout` as initialized `MutRef` (or write-only `OutSlot` on `INIT`).
-        let (p_ref, target, out_slot) = match unsafe {
-            ffi_ptr::acquire_bank_io(map_inout, params, result_out, true, validate_pending_params)
-        } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        let p = p_ref.get();
-        let mut out = LmnkPendingMapStepResult {
-            struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
-            match_info: JunctionMatchInfo::empty(),
-            created_epoch: 0,
-            active_count: 0,
-            reclaimed_count: 0,
-            found: 0,
-            retained: 0,
-            remaining_energy_q7: 0,
-            reserved: 0,
-            reserved_tail: [0; 2],
-        };
-
-        let mut map_ref = match target {
-            BankTarget::Init(init_slot) => {
-                init_slot.write(LmnkPendingMap {
-                    slots: [LmnkPendingSlot::empty(); LMNK_PENDING_MAP_CAPACITY],
-                });
-                out_slot.write(out);
-                return LMNK_OK;
-            }
-            BankTarget::Live(live) => live,
-        };
-        let map_pod = map_ref.get_mut();
-        if !pending_slots_validate(&map_pod.slots) {
-            return LMNK_ERR_INVALID_STATE;
-        }
-
-        match p.op {
-            LMNK_PENDING_OP_RETAIN => {
-                let Some(pred) = ChannelFace::<Predicted>::from_raw_verified(p.face) else {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                };
-                let retained = pending_slots_retain_predicted(
-                    &mut map_pod.slots,
-                    pred,
-                    LogicalEpoch::new(p.epoch_id),
-                );
-                out.active_count = pending_slots_len(&map_pod.slots) as u16;
-                out.retained = u8::from(retained);
-            }
-            LMNK_PENDING_OP_PROBE => {
-                let Some(temporal_kind) = TemporalKind::from_code(p.face.temporal_kind) else {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                };
-                let Some(actual) = ChannelFace::<Actual>::actual_with_kind(
-                    p.face.channel_id,
-                    p.face.shape,
-                    p.face.policy_tag,
-                    p.face.restrict_mask,
-                    p.face.energy_q7,
-                    temporal_kind,
-                    p.face.source_sig,
-                ) else {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                };
-                if let Some(hit) =
-                    pending_slots_probe_actual(&mut map_pod.slots, &actual, &p.junction_policy)
-                {
-                    out.match_info = *hit.link.info();
-                    out.created_epoch = hit.created_epoch.raw();
-                    out.found = 1;
-                    out.remaining_energy_q7 = hit.remaining_energy_q7;
-                }
-                out.active_count = pending_slots_len(&map_pod.slots) as u16;
-            }
-            LMNK_PENDING_OP_DECAY => {
-                let reclaimed = pending_slots_tick_decay(&mut map_pod.slots, p.decay_shift);
-                out.active_count = pending_slots_len(&map_pod.slots) as u16;
-                out.reclaimed_count = reclaimed as u16;
-            }
-            _ => return LMNK_ERR_INVALID_ARGUMENT,
-        }
-        out_slot.write(out);
-        LMNK_OK
     })
 }

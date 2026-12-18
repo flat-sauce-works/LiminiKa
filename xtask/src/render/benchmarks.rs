@@ -460,7 +460,7 @@ mod tests {
             "environment": "Ryzen 5 7600, +avx2,+fma",
             "columns": ["Metric", "Value", "Hit Ratio"],
             "rows": [
-                ["step_kernel (calm)", "83.60 ns", [100, 100]],
+                ["step_kernel (nominal)", "83.60 ns", [100, 100]],
                 ["step_kernel (dynamic)", "279.90 ns", [17, 19]]
             ],
             "notes": ["Unfavorable regression preserved verbatim."]

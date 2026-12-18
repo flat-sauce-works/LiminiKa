@@ -30,8 +30,8 @@ pub const fn pack_pulse_state(lacuna_code: u8, clearance_code: u8) -> u8 {
 ///
 /// All-zero memory represents an inert, unobserved, zero-force pulse. Members are laid out in
 /// strictly descending alignment order (`u32` -> `u16`/`i16` -> `u8`) with zero implicit padding.
-/// The final `14` bytes (starting at offset `50`, with a 4-byte aligned sub-tail at `52..64` and
-/// an 8-byte aligned tail at `56..64`) are reserved and must remain zero.
+/// The final `16` bytes (starting at 8-byte aligned offset `48..64`) are reserved and must remain
+/// zero.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryPulse {
@@ -83,21 +83,17 @@ pub struct BoundaryPulse {
     pub conflict_q7: u8,
     /// Emitted consumptive residual energy in Q0.7 (`0..=127`, offset `42`).
     pub residual_q7: u8,
-    /// Count of `Actual x Actual` verified junction links (offset `43`).
+    /// Count of verified junction links (offset `43`).
     pub verified_link_count: u8,
-    /// Count of `Actual x Predicted` provisional junction links (offset `44`).
-    pub provisional_link_count: u8,
-    /// Count of `Predicted x Predicted` synthetic pair couplings (offset `45`).
-    pub synthetic_pair_count: u8,
-    /// Remaining discrete exploration budget units at step end (offset `46`).
+    /// Remaining discrete exploration budget units at step end (offset `44`).
     pub budget_remaining: u8,
-    /// Effective output confidence in Q0.7 (`0..=128`, offset `47`).
+    /// Effective output confidence in Q0.7 (`0..=128`, offset `45`).
     pub confidence_q7: u8,
-    /// Non-veto boundary tension magnitude in Q0.7 (`0..=127`, offset `48`).
+    /// Non-veto boundary tension magnitude in Q0.7 (`0..=127`, offset `46`).
     pub tension_q7: u8,
-    /// Active `TENSION_KIND_*` discriminant (`0..=5`, offset `49`).
+    /// Active `TENSION_KIND_*` discriminant (`0..=5`, offset `47`).
     pub tension_kind: u8,
-    /// Zero-initialized reserved tail bytes (offset `50..64`).
+    /// Zero-initialized reserved tail bytes (offset `48..64`).
     pub reserved: [u8; PULSE_RESERVED_LEN],
 }
 
@@ -139,8 +135,6 @@ impl BoundaryPulse {
             conflict_q7: 0,
             residual_q7: 0,
             verified_link_count: 0,
-            provisional_link_count: 0,
-            synthetic_pair_count: 0,
             budget_remaining: 0,
             confidence_q7: 0,
             tension_q7: 0,
@@ -264,10 +258,11 @@ mod tests {
         assert_eq!(offset_of!(BoundaryPulse, state_code), 37);
         assert_eq!(offset_of!(BoundaryPulse, headroom_q7), 39);
         assert_eq!(offset_of!(BoundaryPulse, verified_link_count), 43);
-        assert_eq!(offset_of!(BoundaryPulse, confidence_q7), 47);
-        assert_eq!(offset_of!(BoundaryPulse, tension_q7), 48);
-        assert_eq!(offset_of!(BoundaryPulse, tension_kind), 49);
-        assert_eq!(offset_of!(BoundaryPulse, reserved), 50);
+        assert_eq!(offset_of!(BoundaryPulse, budget_remaining), 44);
+        assert_eq!(offset_of!(BoundaryPulse, confidence_q7), 45);
+        assert_eq!(offset_of!(BoundaryPulse, tension_q7), 46);
+        assert_eq!(offset_of!(BoundaryPulse, tension_kind), 47);
+        assert_eq!(offset_of!(BoundaryPulse, reserved), 48);
         assert_eq!(
             offset_of!(BoundaryPulse, reserved) + PULSE_RESERVED_LEN,
             ATOMIC_FRAME_BYTES

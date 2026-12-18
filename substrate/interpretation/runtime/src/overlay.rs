@@ -17,7 +17,7 @@
 //! - **Zero disk persistence & zero-residue `delete_state`**: unpromoted overlays never write to
 //!   [`crate::SpaceStateStore`] or `.lmnkl`. Explicit disposal or
 //!   [`liminika_kernel::EnergyTrace`] decay to `0` scrubs every transient state struct
-//!   (`KernelState`, `TraceBank`, `PendingMap`, `BoundBank`, `BoundaryPulse`, `EnergyTrace`) with
+//!   (`KernelState`, `TraceBank`, `BoundBank`, `BoundaryPulse`, `EnergyTrace`) with
 //!   `core::hint::black_box`, releases the slot, and advances the slot's monotonic generation so
 //!   prior handles fail closed with [`OverlayError::StaleHandle`].
 //! - **Quarantined `Clearance<Commit>` promotion**: promotion requires consuming an affine,
@@ -29,11 +29,10 @@
 use core::hint::black_box;
 use std::fmt;
 
-use liminika_core::{BoundBank, PendingMap, TraceBank, TraceDeposit};
+use liminika_core::{BoundBank, TraceBank, TraceDeposit};
 use liminika_kernel::{
     ContactLens, EnergyTrace, JunctionMatchInfo, JunctionPolicy, KernelInput, KernelPolicy,
-    KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, PhysicalBoundSpec, ResidualPolicy,
-    ValidatedTopologyRef, step_kernel_validated,
+    KernelState, PhysicalBoundSpec, ResidualPolicy, ValidatedTopologyRef, step_kernel_validated,
 };
 use liminika_liminal::{
     BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS, POLICY_TAG_LOCAL_ONLY,
@@ -42,8 +41,8 @@ use liminika_liminal::{
 };
 
 use crate::domain_map::{BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain};
-use crate::state_store::{HOST_PENDING_CAP, HOST_TRACE_CAP};
-use crate::telemetry::{HOST_BOUND_AXES, HostTelemetrySource};
+use crate::state_store::RUNTIME_TRACE_CAP;
+use crate::telemetry::{AxisTelemetrySource, RUNTIME_BOUND_AXES};
 use crate::topology_graph::{SpaceId, TopologyGraph};
 
 /// Maximum concurrent `local_only` ephemeral overlays permitted inside one [`OverlayPool`] (`16`).
@@ -305,9 +304,8 @@ struct OverlayTransientState {
     energy: EnergyTrace,
     decay_shift: u8,
     kernel_state: KernelState,
-    trace_bank: TraceBank<HOST_TRACE_CAP>,
-    pending_map: PendingMap<HOST_PENDING_CAP>,
-    bound_bank: BoundBank<HOST_BOUND_AXES>,
+    trace_bank: TraceBank<RUNTIME_TRACE_CAP>,
+    bound_bank: BoundBank<RUNTIME_BOUND_AXES>,
     last_pulse: BoundaryPulse,
     observed_prior_epoch: LogicalEpoch,
     step_count: u32,
@@ -317,7 +315,7 @@ struct OverlayTransientState {
 impl OverlayTransientState {
     fn new(
         anchor_space: SpaceId,
-        bound_bank: BoundBank<HOST_BOUND_AXES>,
+        bound_bank: BoundBank<RUNTIME_BOUND_AXES>,
         initial_energy_q7: u8,
         decay_shift: u8,
         locality_sig: u32,
@@ -331,7 +329,6 @@ impl OverlayTransientState {
             decay_shift: decay_shift.min(7),
             kernel_state: KernelState::new(0, 0),
             trace_bank: TraceBank::empty(),
-            pending_map: PendingMap::empty(),
             bound_bank,
             last_pulse: BoundaryPulse::zeroed(),
             observed_prior_epoch,
@@ -349,10 +346,9 @@ impl OverlayTransientState {
         self.decay_shift = 0;
         self.kernel_state = KernelState::new(0, 0);
         self.trace_bank = TraceBank::empty();
-        self.pending_map = PendingMap::empty();
         if let Some(clean) = BoundBank::new(
-            [PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40); HOST_BOUND_AXES],
-            [0; HOST_BOUND_AXES],
+            [PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40); RUNTIME_BOUND_AXES],
+            [0; RUNTIME_BOUND_AXES],
         ) {
             self.bound_bank = clean;
         }
@@ -366,7 +362,6 @@ impl OverlayTransientState {
         let _ = black_box(&self.bound_bank);
         let _ = black_box(&self.last_pulse);
         let _ = black_box(&self.trace_bank);
-        let _ = black_box(&self.pending_map);
         let _ = black_box(&self.observed_prior_epoch);
         let _ = black_box(&self.step_count);
         let _ = black_box(&self.locality_sig);
@@ -416,11 +411,11 @@ const fn next_generation(current: u32) -> u32 {
 
 pub(crate) struct OverlayStepParams<'a> {
     pub(crate) topology: ValidatedTopologyRef<'a>,
-    pub(crate) bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
+    pub(crate) bound_specs: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
     pub(crate) residual: ResidualPolicy,
     pub(crate) domain_tag: u16,
     pub(crate) base_input: &'a KernelInput,
-    pub(crate) telemetry: &'a dyn HostTelemetrySource,
+    pub(crate) telemetry: &'a dyn AxisTelemetrySource,
     pub(crate) prior_view_obs: PortObservation,
     pub(crate) prior_epoch: LogicalEpoch,
 }
@@ -537,7 +532,7 @@ impl OverlayPool {
         &mut self,
         graph: &TopologyGraph,
         local_strain: BoundaryStrain,
-        bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
+        bound_specs: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
         prior_epoch: LogicalEpoch,
         req: OverlaySpawnRequest,
     ) -> Result<OverlayHandle, OverlayError> {
@@ -553,7 +548,7 @@ impl OverlayPool {
                 required: req.min_strain_threshold,
             });
         }
-        let Some(bound_bank) = BoundBank::new(bound_specs, [0; HOST_BOUND_AXES]) else {
+        let Some(bound_bank) = BoundBank::new(bound_specs, [0; RUNTIME_BOUND_AXES]) else {
             return Err(OverlayError::UnknownAnchorSpace(req.anchor_space));
         };
         let Some((slot_idx, slot)) = self
@@ -638,7 +633,7 @@ impl OverlayPool {
         let policy = KernelPolicy {
             bound_spec: params.bound_specs[bn_idx],
             residual: params.residual,
-            contact_lens: ContactLens::open(st.locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            contact_lens: ContactLens::open(st.locality_sig, 0),
             junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
@@ -649,12 +644,6 @@ impl OverlayPool {
         decision.pulse.taint_restrict_mask |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
 
         let _ = st.trace_bank.decay_all(params.residual.decay_shift);
-        let _ = st.pending_map.tick_decay(params.residual.decay_shift);
-        if let Some(synth) = decision.junctions.top_synthesized {
-            let _ = st
-                .pending_map
-                .retain_predicted(synth, st.kernel_state.epoch_id);
-        }
         if !decision.pulse.is_fault()
             && (decision.pulse.pulse_flags & PULSE_FLAG_OBSERVED) != 0
             && decision.pulse.locality_sig != 0
@@ -707,7 +696,6 @@ impl OverlayPool {
         for slot in self.slots.iter_mut() {
             let should_delete = if let Some(st) = slot.state.as_mut() {
                 let _ = st.trace_bank.decay_all(st.decay_shift);
-                let _ = st.pending_map.tick_decay(st.decay_shift);
                 st.energy.decay(st.decay_shift, 0);
                 st.energy.level_q7 == 0
             } else {
@@ -872,7 +860,7 @@ mod tests {
                     state_rel: None,
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::DISABLED)),
+                absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
             }],
             cross_links: Vec::new(),
         };
@@ -906,8 +894,8 @@ mod tests {
 
         let policy = JunctionPolicy::with_egress_triad();
         let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let a = ChannelFace::actual(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-        let b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
+        let a = ChannelFace::new(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
+        let b = ChannelFace::new(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
         let link = match_verified(&a, &b, &policy).unwrap();
         let commit = link
             .mint_commit_clearance_at(&policy, LogicalEpoch::new(1))
@@ -942,8 +930,8 @@ mod tests {
         };
         let policy = JunctionPolicy::with_egress_triad();
         let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let a = ChannelFace::actual(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-        let b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
+        let a = ChannelFace::new(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
+        let b = ChannelFace::new(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
 
         let total_promotions = MAX_PROMOTED_OVERLAY_RECORDS + 36;
         for step in 1..=(total_promotions as u32) {

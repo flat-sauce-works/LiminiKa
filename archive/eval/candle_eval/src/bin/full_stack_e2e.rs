@@ -40,7 +40,7 @@ use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
     DecayUnitSec, DomainRuntime, DomainStepRequest, ExecutorSlotId, GraphBlueprint, HashAlgorithm,
     IntegrityPolicy, LmnkPackageError, SpaceId, TopologyGraph, VerifyingPublicKey, WallClockSec,
-    compile_spec_to_blueprint, default_host_bounds, default_host_residual,
+    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
     pack_lmnk_bytes_to_lmnkp_with_port, verify_lmnkp_with_port,
 };
 use liminika_spec::parse_and_validate_lmnk;
@@ -553,10 +553,10 @@ pub(crate) fn mount_paged_runtime(
     Ok(PagedLlmRuntime::new(domain_runtime, llm_cache))
 }
 
-pub(crate) fn find_space_id(atlas: &TopologyGraph, target_name: &str) -> Result<SpaceId, String> {
-    for idx in 0..atlas.len() {
+pub(crate) fn find_space_id(graph: &TopologyGraph, target_name: &str) -> Result<SpaceId, String> {
+    for idx in 0..graph.len() {
         let sid = SpaceId(idx as u32);
-        if atlas.name(sid) == Some(target_name) {
+        if graph.name(sid) == Some(target_name) {
             return Ok(sid);
         }
     }
@@ -691,8 +691,8 @@ fn run_proof1_paired_accuracy(
     let full_bp = compile_spec_to_blueprint(
         &full_doc,
         "full_stack_e2e.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )?;
     let full_atlas = TopologyGraph::from_blueprint(&full_bp)?;
 
@@ -758,7 +758,7 @@ fn run_proof1_paired_accuracy(
         verified_pkg.integrity.algorithm
     );
     let (portable_bp, portable_graph) =
-        verified_pkg.rebuild_graph(default_host_bounds(), default_host_residual())?;
+        verified_pkg.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
     if portable_graph.public_base_crc32() != full_atlas.public_base_crc32() {
         return Err(format!(
             "public_base_crc32 mismatch: full=0x{:08X} pkg=0x{:08X}",

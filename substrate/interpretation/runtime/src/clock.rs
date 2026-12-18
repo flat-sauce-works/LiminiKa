@@ -1,7 +1,8 @@
 // name: substrate/interpretation/runtime/src/clock.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Host-layer zero-overhead (`#[repr(transparent)]`) wall-clock and broker duration primitives.
+//! Runtime-layer zero-overhead (`#[repr(transparent)]`) wall-clock and broker duration
+//! primitives.
 //!
 //! Wall-clock time ([`WallClockSec`], [`DecayUnitSec`]) and broker hysteresis duration
 //! ([`HoldTicks`]) are strictly confined to `liminika-runtime` (`Lv.3`) and cannot be confused at
@@ -10,7 +11,7 @@
 //!
 //! # Compile-Time Cross-Layer Unit Isolation
 //!
-//! A host [`WallClockSec`] cannot be passed where a clockless [`liminika_liminal::LogicalEpoch`]
+//! A runtime [`WallClockSec`] cannot be passed where a clockless [`liminika_liminal::LogicalEpoch`]
 //! is required (`E0308`):
 //!
 //! ```compile_fail,E0308
@@ -27,7 +28,7 @@
 use std::fmt;
 use std::mem::{align_of, size_of};
 
-/// Host wall-clock timestamp in UNIX seconds (`#[repr(transparent)]`, `8` bytes).
+/// Runtime wall-clock timestamp in UNIX seconds (`#[repr(transparent)]`, `8` bytes).
 ///
 /// Confined strictly to `Lv.3 liminika-runtime`. Never truncated silently to `u32`.
 #[repr(transparent)]
@@ -125,7 +126,7 @@ impl fmt::Display for WallClockSec {
     }
 }
 
-/// Host wall-clock decay step unit in seconds (`#[repr(transparent)]`, `4` bytes).
+/// Runtime wall-clock decay step unit in seconds (`#[repr(transparent)]`, `4` bytes).
 ///
 /// `DecayUnitSec::DISABLED` (`0`) disables wall-clock absence decay for deterministic
 /// execution.
@@ -230,15 +231,15 @@ impl fmt::Display for HoldTicks {
 ///
 /// - [`AbsenceClockMode::ParentTurns`]: discrete parent step-turn interval (`0` disables
 ///   decay). Permitted at any `Temporal` depth and **mandatory** for `depth >= 2`.
-/// - [`AbsenceClockMode::HostPhysicalSec`]: depth-0 host physical wall-clock interval
+/// - [`AbsenceClockMode::WallClockSec`]: depth-0 physical wall-clock interval
 ///   (`DecayUnitSec::DISABLED` disables decay). Strictly restricted to `depth <= 1`
 ///   so deeper subspaces never drift out of sync with their parent's discrete epoch clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbsenceClockMode {
     /// Absence decay measured in discrete parent step turns (`0` disables decay).
     ParentTurns(u32),
-    /// Absence decay measured in depth-0 host physical seconds (strictly `depth <= 1`).
-    HostPhysicalSec(DecayUnitSec),
+    /// Absence decay measured in depth-0 physical wall-clock seconds (strictly `depth <= 1`).
+    WallClockSec(DecayUnitSec),
 }
 
 impl Default for AbsenceClockMode {
@@ -258,15 +259,15 @@ impl AbsenceClockMode {
     pub const fn is_disabled(self) -> bool {
         match self {
             Self::ParentTurns(turns) => turns == 0,
-            Self::HostPhysicalSec(unit) => unit.is_disabled(),
+            Self::WallClockSec(unit) => unit.is_disabled(),
         }
     }
 
-    /// Returns `true` when this clock mode uses host physical wall-clock seconds.
+    /// Returns `true` when this clock mode uses physical wall-clock seconds.
     #[inline(always)]
     #[must_use]
-    pub const fn is_host_physical_sec(self) -> bool {
-        matches!(self, Self::HostPhysicalSec(_))
+    pub const fn is_wall_clock_sec(self) -> bool {
+        matches!(self, Self::WallClockSec(_))
     }
 
     /// Computes bounded absence ticks for [`AbsenceClockMode::ParentTurns`] from `delta_parent`
@@ -283,8 +284,8 @@ impl AbsenceClockMode {
         }
     }
 
-    /// Computes bounded absence ticks for [`AbsenceClockMode::HostPhysicalSec`] from host wall
-    /// clock timestamps (`0` for disabled or non-`HostPhysicalSec` modes).
+    /// Computes bounded absence ticks for [`AbsenceClockMode::WallClockSec`] from wall-clock
+    /// timestamps (`0` for disabled or non-`WallClockSec` modes).
     #[inline(always)]
     #[must_use]
     pub const fn physical_sec_ticks(
@@ -294,22 +295,22 @@ impl AbsenceClockMode {
         max_ticks: u32,
     ) -> u32 {
         match self {
-            Self::HostPhysicalSec(unit) => now.decay_ticks_since(last_active, unit, max_ticks),
+            Self::WallClockSec(unit) => now.decay_ticks_since(last_active, unit, max_ticks),
             Self::ParentTurns(_) => 0,
         }
     }
 }
 
-/// Depth-0 host physical wall-clock anchor with monotonic NTP rollback protection (`high_water`)
+/// Depth-0 monotonic physical wall-clock anchor with NTP rollback protection (`high_water`)
 /// projecting relative uptime seconds into a `u32` epoch (`~136` years without truncation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HostPhysicalClock {
+pub struct MonotonicWallClock {
     origin_unix_sec: WallClockSec,
     high_water_unix_sec: WallClockSec,
 }
 
-impl HostPhysicalClock {
-    /// Initializes a depth-0 [`HostPhysicalClock`] anchored at `origin_unix_sec`.
+impl MonotonicWallClock {
+    /// Initializes a depth-0 [`MonotonicWallClock`] anchored at `origin_unix_sec`.
     #[inline(always)]
     #[must_use]
     pub const fn new(origin_unix_sec: WallClockSec) -> Self {
@@ -326,7 +327,7 @@ impl HostPhysicalClock {
         self.origin_unix_sec
     }
 
-    /// Returns the monotonic high-water host timestamp observed so far.
+    /// Returns the monotonic high-water timestamp observed so far.
     #[inline(always)]
     #[must_use]
     pub const fn high_water(self) -> WallClockSec {
@@ -353,7 +354,7 @@ impl HostPhysicalClock {
         self.high_water_unix_sec.elapsed_since(earlier)
     }
 
-    /// Observes a host wall-clock reading `now_unix_sec`, updating the monotonic high-water mark
+    /// Observes a wall-clock reading `now_unix_sec`, updating the monotonic high-water mark
     /// safely against NTP rollbacks and returning `(physical_sec_epoch, delta_physical_sec)`.
     #[inline(always)]
     pub fn observe(&mut self, now_unix_sec: WallClockSec) -> (u32, u64) {

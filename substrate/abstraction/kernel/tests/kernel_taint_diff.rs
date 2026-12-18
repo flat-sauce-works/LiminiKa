@@ -87,7 +87,7 @@ fn configured_iters() -> usize {
 
 #[derive(Debug, Default)]
 struct KernelDiffHitCounts {
-    calm_return: usize,
+    nominal_return: usize,
     dynamic_step: usize,
     triad_veto: usize,
     egress_block: usize,
@@ -99,7 +99,7 @@ struct KernelDiffHitCounts {
 impl KernelDiffHitCounts {
     fn assert_all_hit(&self) -> Result<(), String> {
         let checks = [
-            ("calm_return", self.calm_return),
+            ("nominal_return", self.nominal_return),
             ("dynamic_step", self.dynamic_step),
             ("triad_veto", self.triad_veto),
             ("egress_block", self.egress_block),
@@ -389,7 +389,7 @@ fn naive_reference_verify(
 
     // 6. Nominal early-return non-masking invariant.
     if dec.early_nominal_return {
-        hits.calm_return += 1;
+        hits.nominal_return += 1;
         if (dec.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) == 0 {
             return Err("early_nominal_return=true without PULSE_FLAG_NOMINAL_RETURN".to_string());
         }
@@ -806,15 +806,15 @@ fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
         };
         let mut st = KernelState::new(8_000, floor);
         st.residual_trace.deposit(60);
-        let mut calm_in = KernelInput::empty();
-        calm_in.scope = ScopeFrame::new(0b1, 0b1, 0);
-        calm_in.load_sample_q15 = 8_000;
-        calm_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
-        calm_in.observations[0].confidence_q7 = 100;
+        let mut nominal_in = KernelInput::empty();
+        nominal_in.scope = ScopeFrame::new(0b1, 0b1, 0);
+        nominal_in.load_sample_q15 = 8_000;
+        nominal_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        nominal_in.observations[0].confidence_q7 = 100;
 
         let mut nominal_reached = false;
         for _ in 0..32 {
-            let d = step_kernel(&topo, &policy, &mut st, &calm_in);
+            let d = step_kernel(&topo, &policy, &mut st, &nominal_in);
             if d.early_nominal_return {
                 nominal_reached = true;
                 break;

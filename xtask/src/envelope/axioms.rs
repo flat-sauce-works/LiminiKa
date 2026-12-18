@@ -279,19 +279,19 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         type_name: "ShortTextEntry",
         forbid_derives: true,
         move_only: false,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/bridge.rs"),
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/kernel_adapter.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "LlmTurnInput",
         forbid_derives: true,
         move_only: false,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/bridge.rs"),
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/kernel_adapter.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "SidecarTurnInput",
         forbid_derives: true,
         move_only: false,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/runtime_bridge/mod.rs"),
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/runtime_adapter/mod.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "SigningKeyPair",

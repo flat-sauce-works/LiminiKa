@@ -10,12 +10,11 @@ use std::fmt::Write as _;
 
 use liminika_platform_crypto::verify_lmnkp_bytes;
 use liminika_runtime::{
-    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, DecayUnitSec,
-    DomainMapFilter, DomainRuntime, DomainRuntimeError, EXT_CACHE, EXT_LOCAL_STATE, GraphBlueprint,
-    HostTelemetrySource, IntegrityPolicy, LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE,
-    LmnkPackageError, NoopStateStore, SimulationProbe, SpaceId, SpecCompileError, TopologyGraph,
-    VerifiedPackage, WallClockSec, compile_spec_to_blueprint, default_host_bounds,
-    default_host_residual,
+    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, AxisTelemetrySource,
+    DecayUnitSec, DomainMapFilter, DomainRuntime, DomainRuntimeError, EXT_CACHE, EXT_LOCAL_STATE,
+    GraphBlueprint, IntegrityPolicy, LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE, LmnkPackageError,
+    NoopStateStore, SimulationProbe, SpaceId, SpecCompileError, TopologyGraph, VerifiedPackage,
+    WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -37,7 +36,7 @@ const SIM_LRU_CAPACITY: usize = 32;
 /// Deterministic static host telemetry source used during pure in-memory simulation.
 struct SimTelemetrySource([u16; 2]);
 
-impl HostTelemetrySource for SimTelemetrySource {
+impl AxisTelemetrySource for SimTelemetrySource {
     fn sample_q15(&self) -> [u16; 2] {
         self.0
     }
@@ -980,8 +979,12 @@ pub fn simulate_lmnk_source(
     max_steps: usize,
 ) -> Result<SimulationReport, SpecCompileError> {
     let doc = parse_and_validate_lmnk(source)?;
-    let bp =
-        compile_spec_to_blueprint(&doc, label, default_host_bounds(), default_host_residual())?;
+    let bp = compile_spec_to_blueprint(
+        &doc,
+        label,
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )?;
     let graph = TopologyGraph::from_blueprint(&bp)?;
     let schedule = build_default_schedule(&graph, max_steps);
     simulate_blueprint_events(&bp, &schedule)
@@ -1000,7 +1003,8 @@ pub fn simulate_lmnkp_bytes(
 ) -> Result<(VerifiedPackage, SimulationReport), LmnkPackageError> {
     let verified = verify_lmnkp_bytes(bytes, policy)?;
     let seal = verify_lmnkp_public_seal(&verified);
-    let (bp, graph) = verified.rebuild_graph(default_host_bounds(), default_host_residual())?;
+    let (bp, graph) =
+        verified.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
     let schedule = build_default_schedule(&graph, max_steps);
     let mut report = simulate_blueprint_events(&bp, &schedule)?;
     if !seal.passed && report.violation.is_none() {

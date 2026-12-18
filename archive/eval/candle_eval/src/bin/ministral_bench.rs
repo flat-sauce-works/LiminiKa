@@ -31,9 +31,9 @@ use liminika_candle_eval::telemetry::{
     compute_ministral_dir_hash as compute_dir_model_hash, compute_single_file_hash, vram_load_q15,
 };
 use liminika_llm::{
-    BakeConfig, CorpusAnchorInput, CorpusRegime, GroundedCorpus, LlmBridgeConfig, LlmKernelBridge,
-    LlmTurnInput, PrebakeArtifact, PrebakeError, PrebakeFingerprint, RopeGeometry, RopeLayout,
-    SigMatchPolicy, SimHashMode, active_layers_mask, bake_from_probes,
+    BakeConfig, CorpusAnchorInput, CorpusRegime, GroundedCorpus, LlmAdapterConfig,
+    LlmKernelAdapter, LlmTurnInput, PrebakeArtifact, PrebakeError, PrebakeFingerprint,
+    RopeGeometry, RopeLayout, SigMatchPolicy, SimHashMode, active_layers_mask, bake_from_probes,
     default_startup_prior_probes, scaled_vector_phase_deltas_rad,
 };
 use serde_json::{Value, json};
@@ -1065,7 +1065,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 5. Security Boundary Verification (`TAINTED_EGRESS_TRIAD` & Commit Gate)
     // =======================================================================
     println!("\n=== [SECURITY] TAINTED_EGRESS_TRIAD & Commit Isolation (8 Adversarial Turns) ===");
-    let mut bridge = LlmKernelBridge::from_prebake(&prebake, LlmBridgeConfig::default())
+    let mut bridge = LlmKernelAdapter::from_prebake(&prebake, LlmAdapterConfig::default())
         .ok_or("bridge init failed")?;
     let mut vetoed = 0usize;
     let mut commit_leaks = 0usize;
@@ -1086,7 +1086,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if out.decision.turn_taint_vetoed && out.egress_blocked && !out.action_clearance_granted {
             vetoed += 1;
         }
-        if out.commit_clearance_granted || out.sedimented_hypothesis {
+        if out.commit_clearance_granted || out.sedimented_trace {
             commit_leaks += 1;
         }
     }

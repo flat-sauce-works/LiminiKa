@@ -93,7 +93,6 @@ typedef int32_t lmnk_status_t;
 #define LMNK_MAX_TAG_CLAUSES 8U
 #define LMNK_TRACE_BANK_CAPACITY 16U
 #define LMNK_BOUND_BANK_MAX_AXES 8U
-#define LMNK_PENDING_MAP_CAPACITY 16U
 #define LMNK_NO_LANE_SELECTED 0xFFU
 #define LMNK_NO_SLOT_INDEX 0xFFFFU
 
@@ -186,7 +185,7 @@ typedef int32_t lmnk_status_t;
 #define LMNK_PULSE_FLAG_TOPOLOGY_VIEW (1U << 11)
 #define LMNK_PULSE_KNOWN_FLAGS 0x0FFFU
 
-/* Topology, port role, lane, kernel mode, lens, channel, decision & junction polarity flags */
+/* Topology, port role, lane, kernel mode & decision flags */
 #define LMNK_TOPOLOGY_FLAG_ALLOW_BYPASS (1U << 0)
 #define LMNK_TOPOLOGY_FLAG_TIMELESS (1U << 1)
 
@@ -211,29 +210,6 @@ typedef int32_t lmnk_status_t;
 #define LMNK_BOUND_FLAG_FLOOR (1U << 1)
 #define LMNK_BOUND_FLAG_FAULT (1U << 2)
 
-#define LMNK_LENS_FLAG_EXTERIOR_AS_PREDICTED (1U << 0)
-
-#define LMNK_CHANNEL_BIT_OBSERVED (1U << 0)
-#define LMNK_CHANNEL_BIT_INTERIOR (1U << 1)
-#define LMNK_CHANNEL_BIT_EXTERIOR (1U << 2)
-#define LMNK_CHANNEL_BIT_CONFLICT (1U << 3)
-#define LMNK_CHANNEL_BIT_DEFICIT (1U << 4)
-#define LMNK_CHANNEL_BIT_CONFIDENT (1U << 5)
-#define LMNK_CHANNEL_BIT_PRESSURE (1U << 6)
-#define LMNK_CHANNEL_BIT_FRESH (1U << 7)
-#define LMNK_CHANNEL_BIT_ROLE_ANCHOR (1U << 8)
-#define LMNK_CHANNEL_BIT_ROLE_TEMPORAL (1U << 9)
-#define LMNK_CHANNEL_BIT_ROLE_RESIDUAL (1U << 10)
-#define LMNK_CHANNEL_BIT_TAG_MATCH (1U << 11)
-#define LMNK_CHANNEL_BIT_SIGNATURE_BAND_MASK 0xF000U
-
-#define LMNK_JUNCTION_POLARITY_EMPTY 0U
-#define LMNK_JUNCTION_POLARITY_ACTUAL 1U
-#define LMNK_JUNCTION_POLARITY_PREDICTED 2U
-
-#define LMNK_JUNCTION_MATCH_FLAG_TIMELESS_LEFT (1U << 0)
-#define LMNK_JUNCTION_MATCH_FLAG_TIMELESS_RIGHT (1U << 1)
-
 #define LMNK_TRACE_SLOT_FLAG_OCCUPIED (1U << 0)
 
 /* State-bank operation tags */
@@ -244,11 +220,6 @@ typedef int32_t lmnk_status_t;
 
 #define LMNK_BOUND_OP_INIT 0U
 #define LMNK_BOUND_OP_OBSERVE 1U
-
-#define LMNK_PENDING_OP_INIT 0U
-#define LMNK_PENDING_OP_RETAIN 1U
-#define LMNK_PENDING_OP_PROBE 2U
-#define LMNK_PENDING_OP_DECAY 3U
 
 /* LMNK Container v3 (0x0000_0900) binary container constants */
 #define LMNK_CONTAINER_SIGNATURE 0x4B4E4D4CU /* "LMNK" in Little-Endian ASCII */
@@ -267,7 +238,6 @@ typedef int32_t lmnk_status_t;
 
 #define LMNK_SECTION_TRACE_BANK 1U
 #define LMNK_SECTION_BOUND_BANK 2U
-#define LMNK_SECTION_PENDING_MAP 3U
 #define LMNK_SECTION_KERNEL_STATE 6U
 #define LMNK_SECTION_CONTENT_HASH 0xFF01U
 #define LMNK_SECTION_SIGNATURE 0xFF02U
@@ -335,13 +305,11 @@ struct LMNK_ALIGN_PREFIX(64) lmnk_boundary_pulse {
     uint8_t conflict_q7;
     uint8_t residual_q7;
     uint8_t verified_link_count;
-    uint8_t provisional_link_count;
-    uint8_t synthetic_pair_count;
     uint8_t budget_remaining;
     uint8_t confidence_q7;
     uint8_t tension_q7;
     uint8_t tension_kind;
-    uint8_t reserved[14];
+    uint8_t reserved[16];
 } LMNK_ALIGN_SUFFIX(64);
 typedef struct lmnk_boundary_pulse lmnk_boundary_pulse_t;
 
@@ -428,38 +396,6 @@ typedef struct lmnk_junction_policy {
     lmnk_tag_clause_t tag_clauses[LMNK_MAX_TAG_CLAUSES];
 } lmnk_junction_policy_t;
 
-typedef struct lmnk_channel_mask_spec {
-    uint16_t channel_mask;
-    uint16_t required_mask;
-    uint8_t min_overlap_bits;
-    uint8_t reserved[3];
-} lmnk_channel_mask_spec_t;
-
-typedef struct lmnk_channel_face_raw {
-    uint16_t channel_id;
-    uint8_t polarity;
-    uint8_t depth;
-    lmnk_channel_mask_spec_t shape;
-    uint8_t policy_tag;
-    uint8_t restrict_mask;
-    uint8_t energy_q7;
-    uint8_t temporal_kind;
-    uint32_t source_sig;
-} lmnk_channel_face_raw_t;
-
-typedef struct lmnk_junction_match_info {
-    uint16_t left_channel;
-    uint16_t right_channel;
-    uint16_t overlap_mask;
-    uint8_t combined_tags;
-    uint8_t combined_restrict;
-    uint8_t overlap_bits;
-    uint8_t link_energy_q7;
-    uint8_t max_depth;
-    uint8_t match_flags;
-    uint32_t shared_sig;
-} lmnk_junction_match_info_t;
-
 typedef struct lmnk_trace_slot {
     uint32_t id;
     uint32_t locality_sig;
@@ -495,7 +431,7 @@ struct LMNK_ALIGN_PREFIX(8) lmnk_abi_info {
     uint32_t size_kernel_state;
     uint32_t size_trace_bank;
     uint32_t size_bound_bank;
-    uint32_t size_pending_map;
+    uint32_t reserved_slot;
     uint32_t size_bound_summary;
     uint32_t reserved[2];
 } LMNK_ALIGN_SUFFIX(8);
@@ -603,45 +539,6 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_bound_bank_observe_params {
 } LMNK_ALIGN_SUFFIX(4);
 typedef struct lmnk_bound_bank_observe_params lmnk_bound_bank_observe_params_t;
 
-struct LMNK_ALIGN_PREFIX(4) lmnk_pending_slot {
-    LMNK_ALIGN_MEMBER(4) lmnk_channel_face_raw_t face;
-    lmnk_energy_trace_t trace;
-    uint32_t created_epoch;
-    uint8_t occupied;
-    uint8_t reserved[3];
-} LMNK_ALIGN_SUFFIX(4);
-typedef struct lmnk_pending_slot lmnk_pending_slot_t;
-
-struct LMNK_ALIGN_PREFIX(4) lmnk_pending_map {
-    LMNK_ALIGN_MEMBER(4) lmnk_pending_slot_t slots[LMNK_PENDING_MAP_CAPACITY];
-} LMNK_ALIGN_SUFFIX(4);
-typedef struct lmnk_pending_map lmnk_pending_map_t;
-
-struct LMNK_ALIGN_PREFIX(4) lmnk_pending_map_step_params {
-    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
-    uint32_t op;
-    uint32_t epoch_id;
-    lmnk_channel_face_raw_t face;
-    lmnk_junction_policy_t junction_policy;
-    uint8_t decay_shift;
-    uint8_t reserved[3];
-} LMNK_ALIGN_SUFFIX(4);
-typedef struct lmnk_pending_map_step_params lmnk_pending_map_step_params_t;
-
-struct LMNK_ALIGN_PREFIX(4) lmnk_pending_map_step_result {
-    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
-    lmnk_junction_match_info_t match_info;
-    uint32_t created_epoch;
-    uint16_t active_count;
-    uint16_t reclaimed_count;
-    uint8_t found;
-    uint8_t retained;
-    uint8_t remaining_energy_q7;
-    uint8_t reserved;
-    uint32_t reserved_tail[2];
-} LMNK_ALIGN_SUFFIX(4);
-typedef struct lmnk_pending_map_step_result lmnk_pending_map_step_result_t;
-
 typedef struct lmnk_section_input {
     const uint8_t* payload;
     size_t payload_len;
@@ -689,7 +586,7 @@ typedef struct lmnk_container_section_view {
 } lmnk_container_section_view_t;
 
 /* -------------------------------------------------------------------------- */
-/* Compile-time size & alignment assertions (1:1 Rust parity, all 37 PODs)    */
+/* Compile-time size & alignment assertions (1:1 Rust parity, all 30 PODs)    */
 /* -------------------------------------------------------------------------- */
 LMNK_STATIC_ASSERT(sizeof(lmnk_policy_clause_t) == 4U, "lmnk_policy_clause_t must be 4 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_policy_clause_t) == 2U,
@@ -738,18 +635,6 @@ LMNK_STATIC_ASSERT(sizeof(lmnk_junction_policy_t) == 16U,
                    "lmnk_junction_policy_t must be 16 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_junction_policy_t) == 1U,
                    "lmnk_junction_policy_t must be 1-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_channel_mask_spec_t) == 8U,
-                   "lmnk_channel_mask_spec_t must be 8 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_channel_mask_spec_t) == 2U,
-                   "lmnk_channel_mask_spec_t must be 2-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_channel_face_raw_t) == 20U,
-                   "lmnk_channel_face_raw_t must be 20 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_channel_face_raw_t) == 4U,
-                   "lmnk_channel_face_raw_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_junction_match_info_t) == 16U,
-                   "lmnk_junction_match_info_t must be 16 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_junction_match_info_t) == 4U,
-                   "lmnk_junction_match_info_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_slot_t) == 16U, "lmnk_trace_slot_t must be 16 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_slot_t) == 4U,
                    "lmnk_trace_slot_t must be 4-byte aligned");
@@ -788,20 +673,6 @@ LMNK_STATIC_ASSERT(sizeof(lmnk_bound_bank_observe_params_t) == 96U,
                    "lmnk_bound_bank_observe_params_t must be 96 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_bank_observe_params_t) == 4U,
                    "lmnk_bound_bank_observe_params_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_pending_slot_t) == 32U, "lmnk_pending_slot_t must be 32 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_pending_slot_t) == 4U,
-                   "lmnk_pending_slot_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_pending_map_t) == 512U, "lmnk_pending_map_t must be 512 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_pending_map_t) == 4U,
-                   "lmnk_pending_map_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_pending_map_step_params_t) == 52U,
-                   "lmnk_pending_map_step_params_t must be 52 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_pending_map_step_params_t) == 4U,
-                   "lmnk_pending_map_step_params_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_pending_map_step_result_t) == 40U,
-                   "lmnk_pending_map_step_result_t must be 40 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_pending_map_step_result_t) == 4U,
-                   "lmnk_pending_map_step_result_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_write_params_t) == 24U,
                    "lmnk_container_write_params_t must be 24 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_write_params_t) == 8U,

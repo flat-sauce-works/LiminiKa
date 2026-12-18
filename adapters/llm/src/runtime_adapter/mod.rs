@@ -1,14 +1,14 @@
-// name: adapters/llm/src/runtime_bridge/mod.rs
+// name: adapters/llm/src/runtime_adapter/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle bridge synchronizing
+//! Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle adapter synchronizing
 //! `liminika-runtime` [`liminika_runtime::DomainRuntime`] (single state SSOT) and
 //! [`liminika_runtime::ResourceBroker`] contention arbitration with a shared-model, byte-budgeted
 //! CPU-RAM LRU <-> `.lmnkc` [`LlmSlotCache`].
 //!
 //! # Single State SSOT & Hybrid Two-Layer Boundary
 //! - `DomainRuntime` is the **sole authoritative owner** of per-space kernel state (`KernelState`,
-//!   `BoundBank`, `TraceBank`, `PendingMap`, epoch clocks, and `MapTelemetryIndex`).
+//!   `BoundBank`, `TraceBank`, epoch clocks, and `MapTelemetryIndex`).
 //! - [`LlmSlot`] holds strictly model-side calibration artifacts (`Arc<PrebakeArtifact>`,
 //!   `Arc<SimHashEncoder>`) and lightweight text lookup memory (`ShortTextMemory`) — zero
 //!   duplicated kernel state banks.
@@ -21,7 +21,7 @@
 
 mod broker_domain;
 mod slot_cache;
-mod turn_bridge;
+mod turn_pipeline;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,10 +37,12 @@ use liminika_runtime::{
     PathGuardError, SpaceId, TelemetryScope, TopologyGraph, WallClockSec,
 };
 
-use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmTurnInput, ShortTextEntry, ShortTextMemory};
 use crate::confinement::{PackScope, REDACTED_LABEL, TextSensitivity, scrub_string_capacity};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::diagnostics::{DiagnosticEventCode, SanitizedEvent};
+use crate::kernel_adapter::{
+    DEFAULT_MEMORY_CAPACITY, LlmTurnInput, ShortTextEntry, ShortTextMemory,
+};
 use crate::packer::BudgetHint;
 use crate::prebake::PrebakeError;
 use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
@@ -50,9 +52,9 @@ pub use self::broker_domain::{
     MAX_RESTORE_RETRIES,
 };
 pub use self::slot_cache::{LlmSlot, LlmSlotCache, LlmSlotStats, SlotMatchConfig};
-pub use self::turn_bridge::sidecar_text_locality_sig;
+pub use self::turn_pipeline::sidecar_text_locality_sig;
 
-use self::turn_bridge::{
+use self::turn_pipeline::{
     SlotSyncHook, TurnControlFlags, TurnTelemetrySource, build_topology_turn_input,
     prepare_sidecar_features, prepare_turn_features,
 };
@@ -61,10 +63,10 @@ use self::turn_bridge::{
 pub const GPU_VRAM_DELTA_BYTES: usize = 0;
 
 impl SanitizedEvent {
-    /// Constructs a [`SanitizedEvent`] directly from host [`SpaceId`] and [`TelemetryScope`].
+    /// Constructs a [`SanitizedEvent`] directly from runtime [`SpaceId`] and [`TelemetryScope`].
     #[inline]
     #[must_use]
-    pub const fn from_host_scope(
+    pub const fn from_telemetry_scope(
         space_id: SpaceId,
         epoch: liminika_liminal::LogicalEpoch,
         lacuna: Lacuna,
@@ -91,7 +93,7 @@ impl From<TelemetryScope> for PackScope {
 }
 
 impl BudgetHint {
-    /// Tightens headroom and minimal-context hints from a host [`AxisTelemetrySnapshot`].
+    /// Tightens headroom and minimal-context hints from a runtime [`AxisTelemetrySnapshot`].
     #[inline]
     #[must_use]
     pub const fn with_axis_telemetry(mut self, snapshot: &AxisTelemetrySnapshot) -> Self {
@@ -132,7 +134,7 @@ pub const MAX_FOCUS_FLOOR_SLOTS: usize = 2;
 
 /// Structured fail-closed error returned by [`LlmSlotCache`] and [`PagedLlmRuntime`].
 #[derive(Debug)]
-pub enum RuntimeBridgeError {
+pub enum LlmRuntimeError {
     /// Underlying `liminika-runtime` [`DomainRuntime`] failure.
     DomainRuntime(DomainRuntimeError),
     /// Confined SSD path guard rejection.
@@ -170,7 +172,7 @@ pub enum RuntimeBridgeError {
     },
 }
 
-impl fmt::Display for RuntimeBridgeError {
+impl fmt::Display for LlmRuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DomainRuntime(e) => write!(f, "domain runtime error: {e}"),
@@ -209,21 +211,21 @@ impl fmt::Display for RuntimeBridgeError {
     }
 }
 
-impl std::error::Error for RuntimeBridgeError {}
+impl std::error::Error for LlmRuntimeError {}
 
-impl From<DomainRuntimeError> for RuntimeBridgeError {
+impl From<DomainRuntimeError> for LlmRuntimeError {
     fn from(e: DomainRuntimeError) -> Self {
         Self::DomainRuntime(e)
     }
 }
 
-impl From<PagerError> for RuntimeBridgeError {
+impl From<PagerError> for LlmRuntimeError {
     fn from(e: PagerError) -> Self {
         Self::DomainRuntime(DomainRuntimeError::Pager(e))
     }
 }
 
-impl From<PathGuardError> for RuntimeBridgeError {
+impl From<PathGuardError> for LlmRuntimeError {
     fn from(e: PathGuardError) -> Self {
         Self::PathGuard(e)
     }
@@ -281,7 +283,7 @@ pub struct PagedLlmTurnOutcome {
     /// `true` when `TAINTED_EGRESS_TRIAD` or scope egress confinement blocked egress.
     pub egress_blocked: bool,
     /// `true` when a novel non-vetoed turn sedimented a fragment into `DomainRuntime` + text memory.
-    pub sedimented_hypothesis: bool,
+    pub sedimented_trace: bool,
     /// Recalled text fragment strictly gated by `Action` clearance and non-secret confinement.
     pub recalled_memory: Option<ShortTextEntry>,
     /// Resident space count inside [`DomainRuntime`] after this turn.
@@ -396,7 +398,7 @@ pub struct PagedLlmSidecarOutcome {
     /// `true` when `TAINTED_EGRESS_TRIAD` or scope egress confinement blocked egress.
     pub egress_blocked: bool,
     /// `true` when a novel non-vetoed turn sedimented a fragment into `DomainRuntime` + sidecar memory.
-    pub sedimented_hypothesis: bool,
+    pub sedimented_trace: bool,
     /// Recalled text fragment strictly gated by `Action` clearance and non-secret confinement.
     pub recalled_memory: Option<ShortTextEntry>,
     /// Resident space count inside [`DomainRuntime`] after this turn.
@@ -485,8 +487,8 @@ impl PagedLlmRuntime {
     /// Flushes all dirty persistent spaces in [`DomainRuntime`] to the backing state store.
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] in ephemeral mode or on backing store I/O failure.
-    pub fn flush_all(&mut self) -> Result<usize, RuntimeBridgeError> {
+    /// Returns [`LlmRuntimeError`] in ephemeral mode or on backing store I/O failure.
+    pub fn flush_all(&mut self) -> Result<usize, LlmRuntimeError> {
         Ok(self.runtime.flush_all()?)
     }
 
@@ -510,13 +512,13 @@ impl PagedLlmRuntime {
     /// evictions into [`LlmSlotCache`].
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] if clearance validation, graph auditing, or flush fails.
+    /// Returns [`LlmRuntimeError`] if clearance validation, graph auditing, or flush fails.
     pub fn commit_topology_mutation(
         &mut self,
         clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &GraphBlueprint,
         default_decay: DecayUnitSec,
-    ) -> Result<(), RuntimeBridgeError> {
+    ) -> Result<(), LlmRuntimeError> {
         let mut sync = SlotSyncHook {
             graph: Arc::clone(self.runtime.graph()),
             cache: &mut self.llm_cache,
@@ -562,12 +564,12 @@ impl PagedLlmRuntime {
     /// and emit a full [`LlmContourDirective`] with `steered = None`.
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] on runtime fault or fail-closed `.lmnkc` cache load error
+    /// Returns [`LlmRuntimeError`] on runtime fault or fail-closed `.lmnkc` cache load error
     /// (such as [`PrebakeError::FingerprintMismatch`]).
     pub fn step_domain(
         &mut self,
         req: DomainStepRequest<'_>,
-    ) -> Result<PagedLlmStepOutcome, RuntimeBridgeError> {
+    ) -> Result<PagedLlmStepOutcome, LlmRuntimeError> {
         self.step_domain_inner(req, None)
     }
 
@@ -598,7 +600,7 @@ impl PagedLlmRuntime {
         &mut self,
         req: DomainStepRequest<'_>,
         preloaded_slot: Option<ExecutorSlotId>,
-    ) -> Result<PagedLlmStepOutcome, RuntimeBridgeError> {
+    ) -> Result<PagedLlmStepOutcome, LlmRuntimeError> {
         let prev_focus_floor = self.llm_cache.focus_floor();
         let primary_slot = self
             .runtime
@@ -664,14 +666,14 @@ impl PagedLlmRuntime {
     /// (`lane_scores_q7 = [0; MAX_LANES]`) to [`Self::step_domain`].
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] if `space_id` is unknown, lacks a bound slot, `.lmnkc`
+    /// Returns [`LlmRuntimeError`] if `space_id` is unknown, lacks a bound slot, `.lmnkc`
     /// loading fails, or [`DomainRuntime::step_domain`] returns an error.
     pub fn process_llm_turn(
         &mut self,
         space_id: SpaceId,
         input: &LlmTurnInput,
         now_unix_sec: WallClockSec,
-    ) -> Result<PagedLlmTurnOutcome, RuntimeBridgeError> {
+    ) -> Result<PagedLlmTurnOutcome, LlmRuntimeError> {
         let node = *self
             .runtime
             .graph()
@@ -687,7 +689,7 @@ impl PagedLlmRuntime {
             .ok_or(PagerError::UnknownSpace(space_id))?;
         let slot_id = node
             .executor_slot
-            .ok_or(RuntimeBridgeError::UnregisteredSlot {
+            .ok_or(LlmRuntimeError::UnregisteredSlot {
                 space: Some(space_id),
                 slot: None,
             })?;
@@ -790,7 +792,7 @@ impl PagedLlmRuntime {
         };
 
         let mut recalled_memory = None;
-        let mut sedimented_hypothesis = false;
+        let mut sedimented_trace = false;
         let record_epoch = step_out.domain_outcome.pulse.epoch_id;
         let record_id = if step_out.domain_outcome.pulse.locality_sig != 0 {
             step_out.domain_outcome.pulse.locality_sig
@@ -800,8 +802,7 @@ impl PagedLlmRuntime {
         let should_sediment = !step_out.domain_outcome.decision.turn_taint_vetoed
             && !faulted
             && !egress_blocked
-            && matches!(prep.input_lacuna, Lacuna::Exterior)
-            && step_out.domain_outcome.pending_matches == 0;
+            && matches!(prep.input_lacuna, Lacuna::Exterior);
         let space_is_confined = TextSensitivity::from_policy(
             node.transitive_tags,
             node.transitive_restrict,
@@ -839,11 +840,10 @@ impl PagedLlmRuntime {
                 .runtime
                 .resident_state(space_id, TelemetryScope::LocalInclusive)
             {
-                slot.text_memory_mut()
-                    .prune_stale(&state.trace_bank, &state.pending_map);
+                slot.text_memory_mut().prune_stale(&state.trace_bank);
             }
             if should_sediment {
-                sedimented_hypothesis = slot.text_memory().by_id(record_id).is_some();
+                sedimented_trace = slot.text_memory().by_id(record_id).is_some();
             }
         }
 
@@ -867,7 +867,7 @@ impl PagedLlmRuntime {
             action_clearance_granted,
             commit_clearance_granted,
             egress_blocked,
-            sedimented_hypothesis,
+            sedimented_trace,
             recalled_memory,
             resident_spaces: step_out.resident_spaces,
             resident_llm_slots: step_out.resident_llm_slots,
@@ -883,14 +883,14 @@ impl PagedLlmRuntime {
     /// while keeping `.lmnkc` cache residency and GPU VRAM growth at strictly `0 B`.
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] if `space_id` is unknown or [`DomainRuntime::step_domain`]
+    /// Returns [`LlmRuntimeError`] if `space_id` is unknown or [`DomainRuntime::step_domain`]
     /// fails.
     pub fn process_sidecar_turn(
         &mut self,
         space_id: SpaceId,
         input: &SidecarTurnInput,
         now_unix_sec: WallClockSec,
-    ) -> Result<PagedLlmSidecarOutcome, RuntimeBridgeError> {
+    ) -> Result<PagedLlmSidecarOutcome, LlmRuntimeError> {
         let node = *self
             .runtime
             .graph()
@@ -955,7 +955,7 @@ impl PagedLlmRuntime {
         );
 
         let mut recalled_memory = None;
-        let mut sedimented_hypothesis = false;
+        let mut sedimented_trace = false;
         let record_epoch = domain_outcome.pulse.epoch_id;
         let record_id = if domain_outcome.pulse.locality_sig != 0 {
             domain_outcome.pulse.locality_sig
@@ -965,8 +965,7 @@ impl PagedLlmRuntime {
         let should_sediment = !domain_outcome.decision.turn_taint_vetoed
             && !faulted
             && !egress_blocked
-            && matches!(prep.input_lacuna, Lacuna::Exterior)
-            && domain_outcome.pending_matches == 0;
+            && matches!(prep.input_lacuna, Lacuna::Exterior);
         let space_is_confined = TextSensitivity::from_policy(
             node.transitive_tags,
             node.transitive_restrict,
@@ -1008,10 +1007,10 @@ impl PagedLlmRuntime {
                 .runtime
                 .resident_state(space_id, TelemetryScope::LocalInclusive)
             {
-                mem.prune_stale(&state.trace_bank, &state.pending_map);
+                mem.prune_stale(&state.trace_bank);
             }
             if should_sediment {
-                sedimented_hypothesis = mem.by_id(record_id).is_some();
+                sedimented_trace = mem.by_id(record_id).is_some();
             }
             prune_empty = mem.is_empty();
         }
@@ -1030,7 +1029,7 @@ impl PagedLlmRuntime {
             action_clearance_granted,
             commit_clearance_granted,
             egress_blocked,
-            sedimented_hypothesis,
+            sedimented_trace,
             recalled_memory,
             resident_spaces,
             resident_llm_slots,

@@ -261,11 +261,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-04",
         slug: "no-std-zero-float-wasm",
-        title: "`#![no_std]`, Zero-Float, Zero-std::fs, and 6-Crate WASM Portability",
-        scope: "Lv.0..=Lv.3 + Projection",
+        title: "`#![no_std]`, Zero-Float, Zero-std::fs, and 7-Crate WASM Portability",
+        scope: "Lv.0..=Lv.3 + Adapters",
         failure_symptom: concat!(
-            "Float literal/type, std::fs import, or non-WASM API leaks into core/spec/host/",
-            "projection crates."
+            "Float literal/type, std::fs import, or non-WASM API leaks into substrate/ or ",
+            "adapters/ crates."
         ),
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {
@@ -310,7 +310,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-05",
         slug: "forbid-unsafe-ffi-miri",
-        title: "11/12 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
+        title: "14/15 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
         scope: "Workspace + FFI",
         failure_symptom: concat!(
             "Unapproved unsafe block appears outside substrate/interpretation/ffi or FFI exhibits UB/aliasing ",
@@ -378,12 +378,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "substrate/abstraction/core/tests/zero_alloc_and_bench.rs",
-                fn_name: "test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations",
+                fn_name: "test4_lv1_to_lv2_pipeline_and_state_banks_perform_zero_heap_allocations",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "substrate/interpretation/ffi/tests/zero_alloc.rs",
-                fn_name: "all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths",
+                fn_name: "all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -468,7 +468,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                file: "adapters/llm/tests/runtime_adapter_e2e.rs",
                 fn_name: "paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress",
                 allow_ignored: false,
             },
@@ -622,7 +622,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "substrate/interpretation/runtime/tests/host_integration.rs",
+                file: "substrate/interpretation/runtime/tests/runtime_integration.rs",
                 fn_name: "pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit",
                 allow_ignored: false,
             },
@@ -663,7 +663,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "substrate/interpretation/runtime/tests/host_integration.rs",
+                file: "substrate/interpretation/runtime/tests/runtime_integration.rs",
                 fn_name: "test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled",
                 allow_ignored: false,
             },
@@ -699,12 +699,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                file: "adapters/llm/tests/runtime_adapter_e2e.rs",
                 fn_name: "broker_domain_quarantined_suspend_must_not_phantom_wake_after_tick_7",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                file: "adapters/llm/tests/runtime_adapter_e2e.rs",
                 fn_name: "paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borrow_conflict",
                 allow_ignored: false,
             },
@@ -767,12 +767,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "apps/liminika/cli/tests/store_integration.rs",
+                file: "apps/liminika/cli/tests/state_persistence_e2e.rs",
                 fn_name: "local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "apps/liminika/cli/tests/store_integration.rs",
+                file: "apps/liminika/cli/tests/state_persistence_e2e.rs",
                 fn_name: "corrupt_quarantine_refuses_symlink_reparse_or_directory_destination",
                 allow_ignored: false,
             },
@@ -782,12 +782,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "apps/liminika/cli/tests/fault_injection_store.rs",
+                file: "apps/liminika/cli/tests/state_fault_injection.rs",
                 fn_name: "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "apps/liminika/cli/tests/store_integration.rs",
+                file: "apps/liminika/cli/tests/state_persistence_e2e.rs",
                 fn_name: "confidential_lmnkl_downgrade_barrier_integration_roundtrip",
                 allow_ignored: false,
             },
@@ -824,7 +824,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "apps/liminika/cli/tests/fault_injection_store.rs",
+                file: "apps/liminika/cli/tests/state_fault_injection.rs",
                 fn_name: "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed",
                 allow_ignored: false,
             },
@@ -859,7 +859,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-17",
         slug: "ffi-c-abi-parity",
-        title: "13-Export C11/C++20 C-ABI (0x0000_0900) Rust Parity & UB Freedom",
+        title: "C11/C++20 C-ABI (0x0000_0900) Rust Parity & UB Freedom",
         scope: "Lv.3 FFI + C/C++",
         failure_symptom: concat!(
             "C/C++ header layout drifts from Rust ABI, FFI decision diverges from Rust ",
@@ -900,7 +900,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "substrate/interpretation/ffi/tests/ffi_abi_diff.rs",
-                fn_name: "inv17_ffi_c_abi_13_export_differential_and_adversarial_sweep",
+                fn_name: "inv17_ffi_c_abi_export_differential_and_adversarial_sweep",
                 allow_ignored: false,
             },
             VerificationAnchor::FuzzTarget {
@@ -953,12 +953,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                file: "adapters/llm/tests/runtime_adapter_e2e.rs",
                 fn_name: "single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_steerer",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                file: "adapters/llm/tests/runtime_adapter_e2e.rs",
                 fn_name: "sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference",
                 allow_ignored: false,
             },
@@ -987,12 +987,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "substrate/interpretation/runtime/tests/host_integration.rs",
+                file: "substrate/interpretation/runtime/tests/runtime_integration.rs",
                 fn_name: "test1_4096_space_on_demand_paging_budget_and_trust_boundary",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                file: "adapters/llm/tests/runtime_adapter_e2e.rs",
                 fn_name: "shared_arc_prebake_deduplicates_model_profile_across_512_spaces",
                 allow_ignored: false,
             },
@@ -1214,7 +1214,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::FuzzTarget {
-                file: "fuzz/fuzz_targets/bridge_llama_parser.rs",
+                file: "fuzz/fuzz_targets/llama_wire_parser.rs",
             },
             VerificationAnchor::CiJob {
                 job_id: "rust-check-matrix",

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure `R1` canonical cryptographic integrity transcript framing and verification over
-//! [`StateSealCipher`], [`PackageSignaturePort`], and [`KeyProvider`] (`0` external deps,
+//! [`StateSealCipher`], [`SignatureVerifier`], and [`KeyProvider`] (`0` external deps,
 //! `0 std::fs`, `0 unsafe`, WASM-compatible).
 //!
 //! Defines the domain-separated container (`0xFF01`/`0xFF02`/`0xFF03`) and `.lmnkp` archive
@@ -21,7 +21,7 @@ use liminika_core::{
 use crate::clock::WallClockSec;
 use crate::path_policy::PathGuardError;
 use crate::ports::{
-    CryptoPortError, HashAlgorithm, IntegrityFailureKind, KeyProvider, PackageSignaturePort,
+    CryptoError, HashAlgorithm, IntegrityFailureKind, KeyProvider, SignatureVerifier,
     StateSealCipher, StorageError,
 };
 
@@ -167,13 +167,13 @@ impl From<PathGuardError> for IntegrityError {
     }
 }
 
-impl From<CryptoPortError> for IntegrityError {
-    fn from(e: CryptoPortError) -> Self {
+impl From<CryptoError> for IntegrityError {
+    fn from(e: CryptoError) -> Self {
         match e {
-            CryptoPortError::RngFailed => Self::RngFailed,
-            CryptoPortError::InvalidKey => Self::InvalidKey,
-            CryptoPortError::SignatureVerificationFailed => Self::SignatureVerificationFailed,
-            CryptoPortError::MalformedPayload => Self::MalformedPayload,
+            CryptoError::RngFailed => Self::RngFailed,
+            CryptoError::InvalidKey => Self::InvalidKey,
+            CryptoError::SignatureVerificationFailed => Self::SignatureVerificationFailed,
+            CryptoError::MalformedPayload => Self::MalformedPayload,
         }
     }
 }
@@ -217,7 +217,7 @@ impl VerifyingPublicKey {
     /// Returns [`IntegrityError::InvalidKey`] if `bytes` fails curve or weak-key validation.
     pub fn from_bytes_with_port(
         bytes: [u8; PUBLIC_KEY_BYTES],
-        sig_port: &dyn PackageSignaturePort,
+        sig_port: &dyn SignatureVerifier,
     ) -> Result<Self, IntegrityError> {
         sig_port.validate_public_key(&bytes)?;
         Ok(Self(bytes))
@@ -229,7 +229,7 @@ impl VerifyingPublicKey {
     /// Returns [`IntegrityError::InvalidKey`] if length is not `32` or key validation fails.
     pub fn from_slice_with_port(
         bytes: &[u8],
-        sig_port: &dyn PackageSignaturePort,
+        sig_port: &dyn SignatureVerifier,
     ) -> Result<Self, IntegrityError> {
         let arr: [u8; PUBLIC_KEY_BYTES] =
             bytes.try_into().map_err(|_| IntegrityError::InvalidKey)?;
@@ -508,7 +508,7 @@ pub fn verify_container_integrity_with_port(
     bytes: &[u8],
     policy: &IntegrityPolicy,
     cipher: &dyn StateSealCipher,
-    sig_port: &dyn PackageSignaturePort,
+    sig_port: &dyn SignatureVerifier,
 ) -> Result<IntegrityReport, IntegrityError> {
     let view = ContainerView::parse(bytes)?;
     let header = view.header();
@@ -617,7 +617,7 @@ pub fn verify_archive_entries_integrity_with_port(
     entries: &[(&str, &[u8])],
     policy: &IntegrityPolicy,
     cipher: &dyn StateSealCipher,
-    sig_port: &dyn PackageSignaturePort,
+    sig_port: &dyn SignatureVerifier,
 ) -> Result<IntegrityReport, IntegrityError> {
     let mut embedded_sha256: Option<[u8; CONTENT_HASH_BYTES]> = None;
     let mut embedded_blake3: Option<[u8; CONTENT_HASH_BYTES]> = None;
@@ -690,7 +690,7 @@ fn finalize_integrity_verification(
     embedded_hash: Option<[u8; CONTENT_HASH_BYTES]>,
     embedded_signature: Option<[u8; SIGNATURE_BYTES]>,
     policy: &IntegrityPolicy,
-    sig_port: &dyn PackageSignaturePort,
+    sig_port: &dyn SignatureVerifier,
 ) -> Result<IntegrityReport, IntegrityError> {
     if embedded_signature.is_some() && embedded_hash.is_none() {
         return Err(IntegrityError::SignatureWithoutContentHash);
@@ -735,7 +735,7 @@ fn finalize_integrity_verification(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::CryptoPortError;
+    use crate::ports::CryptoError;
 
     struct StubCrypto;
 
@@ -759,17 +759,17 @@ mod tests {
         }
     }
 
-    impl PackageSignaturePort for StubCrypto {
+    impl SignatureVerifier for StubCrypto {
         fn verify_strict(
             &self,
             _public_key: &[u8; 32],
             _message: &[u8],
             _signature: &[u8; 64],
-        ) -> Result<(), CryptoPortError> {
+        ) -> Result<(), CryptoError> {
             Ok(())
         }
 
-        fn validate_public_key(&self, _public_key: &[u8; 32]) -> Result<(), CryptoPortError> {
+        fn validate_public_key(&self, _public_key: &[u8; 32]) -> Result<(), CryptoError> {
             Ok(())
         }
     }

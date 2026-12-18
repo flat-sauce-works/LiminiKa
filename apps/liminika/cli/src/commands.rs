@@ -33,8 +33,8 @@ use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
     EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError, IntegrityPolicy, KeyProvider,
     LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PathGuardError, SpecCompileError, TelemetryScope,
-    TopologyGraph, VerifyingPublicKey, compile_spec_to_blueprint, default_host_bounds,
-    default_host_residual, digest_to_hex, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
+    TopologyGraph, VerifyingPublicKey, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual, digest_to_hex, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
 };
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 
@@ -771,7 +771,12 @@ fn cmd_check<W: Write>(
         parsed
     };
     let rel = blueprint_rel_label(input);
-    let bp = compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_residual())?;
+    let bp = compile_spec_to_blueprint(
+        &doc,
+        &rel,
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )?;
     let graph = TopologyGraph::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     let local_count = (0..graph.len())
@@ -838,6 +843,7 @@ fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, IntegrityError> 
             Err(IntegrityError::Io(std::io::ErrorKind::PermissionDenied))
         }
         Err(LocalFileIoError::Io { kind }) => Err(IntegrityError::Io(kind)),
+        Err(_) => Err(IntegrityError::Io(std::io::ErrorKind::Other)),
     };
     scrub_vec_capacity(&mut raw);
     key
@@ -853,6 +859,7 @@ fn load_verifying_key_file(path: &Path) -> Result<VerifyingPublicKey, IntegrityE
             IntegrityError::Io(std::io::ErrorKind::PermissionDenied)
         }
         LocalFileIoError::Io { kind } => IntegrityError::Io(kind),
+        _ => IntegrityError::Io(std::io::ErrorKind::Other),
     })?;
     validate_verifying_key_slice(&buf)
 }
@@ -865,6 +872,7 @@ fn map_fs_err_for_key(err: LocalFileIoError) -> IntegrityError {
         LocalFileIoError::AlreadyExists => IntegrityError::Io(std::io::ErrorKind::AlreadyExists),
         LocalFileIoError::Acl(_) => IntegrityError::Io(std::io::ErrorKind::PermissionDenied),
         LocalFileIoError::Io { kind } => IntegrityError::Io(kind),
+        _ => IntegrityError::Io(std::io::ErrorKind::Other),
     }
 }
 
@@ -1030,7 +1038,8 @@ fn cmd_verify<W: Write>(
     }
 
     let verified = verify_lmnkp(bytes, &policy)?;
-    let (_bp, graph) = verified.rebuild_graph(default_host_bounds(), default_host_residual())?;
+    let (_bp, graph) =
+        verified.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
     let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
 
     if json {
@@ -1081,7 +1090,12 @@ fn cmd_inspect<W: Write>(
         parsed
     };
     let rel = blueprint_rel_label(input);
-    let bp = compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_residual())?;
+    let bp = compile_spec_to_blueprint(
+        &doc,
+        &rel,
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )?;
     let graph = TopologyGraph::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     if json {
@@ -1311,12 +1325,7 @@ fn map_local_file_io_err(path: &Path, err: LocalFileIoError) -> CliError {
             "refusing to overwrite existing '{}' (pass `--force` to replace)",
             path.display()
         )),
-        LocalFileIoError::LimitExceeded
-        | LocalFileIoError::NonceFailed
-        | LocalFileIoError::Acl(_)
-        | LocalFileIoError::Io { .. } => {
-            CliError::Io(format!("cannot write '{}': {err}", path.display()))
-        }
+        _ => CliError::Io(format!("cannot write '{}': {err}", path.display())),
     }
 }
 

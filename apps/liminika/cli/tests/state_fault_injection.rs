@@ -1,8 +1,8 @@
-// name: apps/liminika/cli/tests/fault_injection_store.rs
+// name: apps/liminika/cli/tests/state_fault_injection.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! SQLite-style real-byte fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation, and
-//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` v3 (`LocalStateStore`) and
+//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` v3 (`TestSealedStore`) and
 //! `.lmnkp` (`pack_lmnk_to_lmnkp` / `verify_lmnkp`), plus full error-variant boundary matrices for
 //! `IntegrityError`, `LmnkPackageError`, `SpecCompileError`, `StateIoError`, and
 //! `PathGuardError::InvalidUtf8`.
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_core::{
-    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, PendingMap,
+    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError,
     SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, encode_container, required_container_len,
 };
 use liminika_kernel::{
@@ -34,17 +34,17 @@ use liminika_platform_crypto::{
 };
 use liminika_platform_fs::validate_local_output_path;
 use liminika_runtime::{
-    DecayUnitSec, DormantSpaceState, HOST_BOUND_AXES, HOST_META_FLAG_LOCAL_ONLY, HOST_PENDING_CAP,
-    HOST_TRACE_CAP, HashAlgorithm, HostMeta, IntegrityError, IntegrityPolicy, LMNKL_SCHEMA_VERSION,
-    LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, PathGuardError, PersistenceMode,
-    SpaceStateStore, SpecCompileError, StateIoError, StateLoadExpectation, StateStoreError,
-    WallClockSec, compile_lmnk_source_to_graph, compile_spec_to_blueprint, compute_topology_crc32,
-    default_host_bounds, default_host_residual, digest_to_hex,
+    DecayUnitSec, DormantSpaceState, HashAlgorithm, IntegrityError, IntegrityPolicy,
+    LMNKL_SCHEMA_VERSION, LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, PathGuardError,
+    PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, STATE_META_FLAG_LOCAL_ONLY,
+    SpaceStateMeta, SpaceStateStore, SpecCompileError, StateIoError, StateLoadExpectation,
+    StateStoreError, WallClockSec, compile_lmnk_source_to_graph, compile_spec_to_blueprint,
+    compute_topology_crc32, default_runtime_bounds, default_runtime_residual, digest_to_hex,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
 use common::{
-    LocalStateStore, load_lmnkp_from_path, load_verifying_key_raw_file, pack_lmnk_to_lmnkp,
+    TestSealedStore, load_lmnkp_from_path, load_verifying_key_raw_file, pack_lmnk_to_lmnkp,
     seal_container_sections_with_hash,
 };
 
@@ -85,14 +85,14 @@ fn sample_topology() -> SpaceTopology {
 fn sample_dormant_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
     let mut kernel_state = KernelState::new(8_000, 0);
     kernel_state.epoch_id = LogicalEpoch::new(epoch);
-    let bounds: [PhysicalBoundSpec; HOST_BOUND_AXES] = default_host_bounds();
+    let bounds: [PhysicalBoundSpec; RUNTIME_BOUND_AXES] = default_runtime_bounds();
     let bound_bank = BoundBank::new(bounds, [8_000, 8_000]).unwrap();
     let mut pulse = BoundaryPulse::zeroed();
     pulse.epoch_id = LogicalEpoch::new(epoch);
     DormantSpaceState {
-        meta: HostMeta {
+        meta: SpaceStateMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
-            origin_flags: HOST_META_FLAG_LOCAL_ONLY,
+            origin_flags: STATE_META_FLAG_LOCAL_ONLY,
             logical_epoch_id: LogicalEpoch::new(epoch),
             last_active_unix_sec: WallClockSec::new(1_760_000_000 + u64::from(epoch)),
             decay_unit_sec: DecayUnitSec::new(60),
@@ -103,9 +103,8 @@ fn sample_dormant_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
             last_pulse: pulse,
         },
         kernel_state,
-        trace_bank: TraceBank::<HOST_TRACE_CAP>::empty(),
+        trace_bank: TraceBank::<RUNTIME_TRACE_CAP>::empty(),
         bound_bank,
-        pending_map: PendingMap::<HOST_PENDING_CAP>::empty(),
     }
 }
 
@@ -165,7 +164,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         is_local_only: true,
     };
     let store =
-        LocalStateStore::new(dir.clone(), PersistenceMode::Persistent, policy).with_signing_key(kp);
+        TestSealedStore::new(dir.clone(), PersistenceMode::Persistent, policy).with_signing_key(kp);
     let rel = "state/space_a.lmnkl";
     store
         .save_state(rel, &state)
@@ -233,7 +232,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         hits.lmnkl_bitrot_all_bytes += 1;
     }
 
-    // 5. Disk-level corrupt write into target file fails closed through `LocalStateStore::load_state`.
+    // 5. Disk-level corrupt write into target file fails closed through `TestSealedStore::load_state`.
     let mut disk_corrupt = valid_bytes;
     disk_corrupt[66] ^= 0x01; // SectionEntry::flags bit
     fs::write(&target_file, &disk_corrupt).expect("write corrupt disk state");
@@ -407,7 +406,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     ));
     let dir_as_state = dir.join("dir_as_state.lmnkl");
     fs::create_dir_all(&dir_as_state).expect("create directory at state path");
-    let state_store = LocalStateStore::new(
+    let state_store = TestSealedStore::new(
         dir.clone(),
         PersistenceMode::Persistent,
         IntegrityPolicy::AllowUnsigned,
@@ -421,8 +420,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let bad_spec_err = compile_lmnk_source_to_graph(
         "space bad { role = anchor",
         "bad.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect_err("syntax error maps to SpecCompileError::Spec");
     assert!(matches!(bad_spec_err, SpecCompileError::Spec(_)));
@@ -432,7 +431,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let graph_err = compile_lmnk_source_to_graph(
         "space root { role = anchor }\n",
         "bad_pol.lmnk",
-        default_host_bounds(),
+        default_runtime_bounds(),
         bad_res,
     )
     .expect_err("invalid residual policy maps to SpecCompileError::Graph");
@@ -447,8 +446,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let pp_err = compile_spec_to_blueprint(
         &bad_parent_doc,
         "pp.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect_err("unknown parent maps to InvalidParentPortBinding");
     assert!(matches!(
@@ -468,8 +467,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let lim_err = compile_spec_to_blueprint(
         &full_doc,
         "limit.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect_err("17 ports must trigger SpecCompileError::TopologyLimit");
     assert!(matches!(lim_err, SpecCompileError::TopologyLimit { .. }));
@@ -526,8 +525,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let (_, _, res_graph) = compile_lmnk_source_to_graph(
         &res_spec,
         "source.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect("compile res_spec");
     let pub_crc = res_graph.public_base_crc32();

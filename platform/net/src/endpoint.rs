@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use liminika_runtime::NetPortError;
+use liminika_runtime::NetError;
 
 /// Validated numeric loopback IP address (`0 std::net` value representation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,11 +32,11 @@ impl LoopbackEndpoint {
     /// Constructs a validated `127.0.0.1:<port>` endpoint (`port != 0`).
     ///
     /// # Errors
-    /// Returns [`NetPortError::InvalidEndpoint`] when `port == 0`.
+    /// Returns [`NetError::InvalidEndpoint`] when `port == 0`.
     #[inline]
-    pub const fn ipv4_loopback(port: u16) -> Result<Self, NetPortError> {
+    pub const fn ipv4_loopback(port: u16) -> Result<Self, NetError> {
         if port == 0 {
-            return Err(NetPortError::InvalidEndpoint);
+            return Err(NetError::InvalidEndpoint);
         }
         Ok(Self {
             host: LoopbackHost::V4([127, 0, 0, 1]),
@@ -47,11 +47,11 @@ impl LoopbackEndpoint {
     /// Constructs a validated `[::1]:<port>` endpoint (`port != 0`).
     ///
     /// # Errors
-    /// Returns [`NetPortError::InvalidEndpoint`] when `port == 0`.
+    /// Returns [`NetError::InvalidEndpoint`] when `port == 0`.
     #[inline]
-    pub const fn ipv6_loopback(port: u16) -> Result<Self, NetPortError> {
+    pub const fn ipv6_loopback(port: u16) -> Result<Self, NetError> {
         if port == 0 {
-            return Err(NetPortError::InvalidEndpoint);
+            return Err(NetError::InvalidEndpoint);
         }
         Ok(Self {
             host: LoopbackHost::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
@@ -62,9 +62,9 @@ impl LoopbackEndpoint {
     /// Parses a literal numeric loopback endpoint (`127.x.y.z:<port>` or `[::1]:<port>`).
     ///
     /// # Errors
-    /// Returns [`NetPortError::InvalidEndpoint`] on hostnames, schemes, port `0`, LAN/public IPs,
+    /// Returns [`NetError::InvalidEndpoint`] on hostnames, schemes, port `0`, LAN/public IPs,
     /// or control bytes.
-    pub fn parse_numeric_loopback(raw: &str) -> Result<Self, NetPortError> {
+    pub fn parse_numeric_loopback(raw: &str) -> Result<Self, NetError> {
         if raw.is_empty()
             || raw
                 .bytes()
@@ -72,12 +72,12 @@ impl LoopbackEndpoint {
             || raw.contains('/')
             || raw.contains('@')
         {
-            return Err(NetPortError::InvalidEndpoint);
+            return Err(NetError::InvalidEndpoint);
         }
 
         if let Some(rest) = raw.strip_prefix('[') {
             let Some((ip_part, port_part)) = rest.split_once("]:") else {
-                return Err(NetPortError::InvalidEndpoint);
+                return Err(NetError::InvalidEndpoint);
             };
             let port = parse_nonzero_port(port_part)?;
             let v6 = parse_ipv6_loopback_literal(ip_part)?;
@@ -88,10 +88,10 @@ impl LoopbackEndpoint {
         }
 
         let Some((ip_part, port_part)) = raw.rsplit_once(':') else {
-            return Err(NetPortError::InvalidEndpoint);
+            return Err(NetError::InvalidEndpoint);
         };
         if ip_part.contains(':') {
-            return Err(NetPortError::InvalidEndpoint);
+            return Err(NetError::InvalidEndpoint);
         }
         let port = parse_nonzero_port(port_part)?;
         let v4 = parse_ipv4_loopback_literal(ip_part)?;
@@ -137,23 +137,21 @@ impl fmt::Display for LoopbackEndpoint {
     }
 }
 
-fn parse_nonzero_port(raw: &str) -> Result<u16, NetPortError> {
+fn parse_nonzero_port(raw: &str) -> Result<u16, NetError> {
     if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(NetPortError::InvalidEndpoint);
+        return Err(NetError::InvalidEndpoint);
     }
     if raw.len() > 1 && raw.starts_with('0') {
-        return Err(NetPortError::InvalidEndpoint);
+        return Err(NetError::InvalidEndpoint);
     }
-    let port = raw
-        .parse::<u16>()
-        .map_err(|_| NetPortError::InvalidEndpoint)?;
+    let port = raw.parse::<u16>().map_err(|_| NetError::InvalidEndpoint)?;
     if port == 0 {
-        return Err(NetPortError::InvalidEndpoint);
+        return Err(NetError::InvalidEndpoint);
     }
     Ok(port)
 }
 
-fn parse_ipv4_loopback_literal(raw: &str) -> Result<[u8; 4], NetPortError> {
+fn parse_ipv4_loopback_literal(raw: &str) -> Result<[u8; 4], NetError> {
     let mut octets = [0u8; 4];
     let mut count = 0usize;
     for part in raw.split('.') {
@@ -163,25 +161,23 @@ fn parse_ipv4_loopback_literal(raw: &str) -> Result<[u8; 4], NetPortError> {
             || !part.bytes().all(|b| b.is_ascii_digit())
             || (part.len() > 1 && part.starts_with('0'))
         {
-            return Err(NetPortError::InvalidEndpoint);
+            return Err(NetError::InvalidEndpoint);
         }
-        octets[count] = part
-            .parse::<u8>()
-            .map_err(|_| NetPortError::InvalidEndpoint)?;
+        octets[count] = part.parse::<u8>().map_err(|_| NetError::InvalidEndpoint)?;
         count += 1;
     }
     if count != 4 || octets[0] != 127 {
-        return Err(NetPortError::InvalidEndpoint);
+        return Err(NetError::InvalidEndpoint);
     }
     Ok(octets)
 }
 
-fn parse_ipv6_loopback_literal(raw: &str) -> Result<[u8; 16], NetPortError> {
+fn parse_ipv6_loopback_literal(raw: &str) -> Result<[u8; 16], NetError> {
     if raw == "::1" || raw == "0:0:0:0:0:0:0:1" || raw == "0000:0000:0000:0000:0000:0000:0000:0001"
     {
         return Ok([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     }
-    Err(NetPortError::InvalidEndpoint)
+    Err(NetError::InvalidEndpoint)
 }
 
 #[cfg(test)]
@@ -226,17 +222,17 @@ mod tests {
         ] {
             assert_eq!(
                 LoopbackEndpoint::parse_numeric_loopback(bad),
-                Err(NetPortError::InvalidEndpoint),
+                Err(NetError::InvalidEndpoint),
                 "expected rejection for `{bad}`"
             );
         }
         assert_eq!(
             LoopbackEndpoint::ipv4_loopback(0),
-            Err(NetPortError::InvalidEndpoint)
+            Err(NetError::InvalidEndpoint)
         );
         assert_eq!(
             LoopbackEndpoint::ipv6_loopback(0),
-            Err(NetPortError::InvalidEndpoint)
+            Err(NetError::InvalidEndpoint)
         );
     }
 }

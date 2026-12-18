@@ -10,8 +10,7 @@
 use liminika_core::{ScaledVector64, VECTOR_LEN};
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
-    KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, MAX_LANES, PhysicalBoundSpec, ResidualPolicy,
-    SpaceTopology, step_kernel,
+    KernelState, MAX_LANES, PhysicalBoundSpec, ResidualPolicy, SpaceTopology, step_kernel,
 };
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, POLICY_TAG_LOCAL_ONLY,
@@ -19,11 +18,11 @@ use liminika_liminal::{
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
 };
 
-use crate::bridge::{
+use crate::contour::{LlmContourDirective, LlmContourProjector};
+use crate::kernel_adapter::{
     LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, PORT_ANCHOR, PORT_RESIDUAL, PORT_SECRET,
     PORT_USER_INPUT, build_confined_llm_topology,
 };
-use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::math::{
     RopeGeometry, compute_procrustes_phase_deltas_rad, cosine_similarity, quantize_phase_deltas_q7,
 };
@@ -288,7 +287,7 @@ impl GroundedCorpus {
         let policy = KernelPolicy {
             bound_spec,
             residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
-            contact_lens: ContactLens::open(0, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            contact_lens: ContactLens::open(0, 0),
             junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 16,
         };
@@ -745,7 +744,7 @@ impl GroundedCorpus {
 
         // `Unobserved` takes the exact O(1) `early_nominal_return = true` path with zero lane score
         // overrides; active regimes enter Stage 4 so verified junction support drives Stage 5 lanes.
-        self.policy.contact_lens = ContactLens::open(locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
+        self.policy.contact_lens = ContactLens::open(locality_sig, 0);
         self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
         let decision = step_kernel(&self.topology, &self.policy, &mut self.state, &k_in);
 
@@ -937,7 +936,7 @@ mod tests {
         assert_eq!(r_int.decision.lane.primary_lane, LANE_MEMORY_STEER as u8);
         assert_eq!(r_int.decision.lane.active_lane_mask, 1 << LANE_MEMORY_STEER);
         assert_eq!(
-            r_int.decision.lane.active_lane_mask & (1 << crate::bridge::LANE_NOMINAL_PASS),
+            r_int.decision.lane.active_lane_mask & (1 << crate::kernel_adapter::LANE_NOMINAL_PASS),
             0
         );
         assert_ne!(

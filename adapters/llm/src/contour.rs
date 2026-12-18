@@ -10,7 +10,7 @@
 //!   numeric thresholds, and zero prompt text templates.
 //! - Available under `--no-default-features` (`0` host/store/spec dependencies) for lightweight
 //!   external sidecar runtimes (e.g., `llama.cpp` server loops); when the `runtime` feature is
-//!   enabled, `runtime_bridge` extends [`LlmContourProjector`] with `project_from_outcome`.
+//!   enabled, `runtime_adapter` extends [`LlmContourProjector`] with `project_from_outcome`.
 //! - Reflects live `Clearance<Action>` / `Clearance<Commit>` witness presence strictly as read-only
 //!   booleans; never mints, clones, or bypasses core clearances.
 
@@ -248,9 +248,9 @@ mod tests {
     use super::*;
     use liminika_kernel::{
         ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
-        LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec,
-        PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
-        ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+        LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
+        TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
     };
     use liminika_liminal::{
         AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
@@ -329,12 +329,7 @@ mod tests {
         in_nom.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
         in_nom.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_nom.observations[1] = obs(LACUNA_CODE_INTERIOR, sig, 64, 0);
-        let dec_nom = step_kernel(
-            &topo,
-            &sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            &mut st_nom,
-            &in_nom,
-        );
+        let dec_nom = step_kernel(&topo, &sidecar_policy(sig, 0), &mut st_nom, &in_nom);
         let dir_nom = LlmContourProjector::project_from_decision(&dec_nom);
         assert!(dir_nom.nominal_bypass);
         assert!(!dir_nom.action_authorized);
@@ -349,7 +344,7 @@ mod tests {
         let mut in_gap = KernelInput::empty();
         in_gap.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
         in_gap.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
-        let single_lane_policy = sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
+        let single_lane_policy = sidecar_policy(sig, 0);
         let dec_gap = step_kernel(&topo, &single_lane_policy, &mut st_gap, &in_gap);
         let dir_gap = LlmContourProjector::project_from_decision(&dec_gap);
         assert!(!dir_gap.nominal_bypass);
@@ -406,12 +401,7 @@ mod tests {
         in_veto.observations[1] = obs(LACUNA_CODE_EXTERIOR, sig, 90, 20);
         in_veto.observations[2] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_veto.observations[3] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
-        let dec_veto = step_kernel(
-            &topo,
-            &sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            &mut st_veto,
-            &in_veto,
-        );
+        let dec_veto = step_kernel(&topo, &sidecar_policy(sig, 0), &mut st_veto, &in_veto);
         let dir_veto = LlmContourProjector::project_from_decision(&dec_veto);
         assert!(dir_veto.policy_vetoed);
         assert!(dir_veto.containment_required);

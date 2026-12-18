@@ -1,4 +1,4 @@
-// name: adapters/llm/src/runtime_bridge/broker_domain.rs
+// name: adapters/llm/src/runtime_adapter/broker_domain.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! [`BrokerDomain`] adapter binding [`LlmSlotCache`] to `liminika-runtime`'s single

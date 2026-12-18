@@ -1408,7 +1408,14 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let run_ea05 = is_active(EnvelopeAxiomId::Ea05NonVacuousProofWitness);
 
     // 1. Parse every active `.rs` file once into the shared `RepoTree` cache and fail closed on
-    //    any syntax/delimiter error + Axiom EA-05 bare `compile_fail` doctests.
+    //    any syntax/delimiter error + Axiom EA-05 bare `compile_fail` doctests + overdue migrations.
+    if run_ea05 {
+        let ws_ver = crate::scanner::read_workspace_version(repo_root);
+        violations.extend(crate::gates::excisions::audit_excision_lifecycle(
+            crate::envelope::EXCISIONS,
+            &ws_ver,
+        ));
+    }
     for file in &tree.files {
         let rel = file.rel.as_str();
         if !rel.ends_with(".rs") {

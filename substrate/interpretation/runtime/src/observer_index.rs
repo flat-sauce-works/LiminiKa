@@ -1163,9 +1163,9 @@ mod tests {
         // Even with exact 0-epoch residual, an UNTRUSTED_IN junction still cannot mint Commit.
         let policy = JunctionPolicy::with_egress_triad();
         let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let a = ChannelFace::actual(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-        let b = ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0)
-            .unwrap();
+        let a = ChannelFace::new(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
+        let b =
+            ChannelFace::new(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
         let link = match_verified(&a, &b, &policy).unwrap();
         assert!(link.mint_commit_clearance(&policy).is_none());
     }

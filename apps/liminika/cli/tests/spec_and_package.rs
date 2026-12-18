@@ -1,7 +1,7 @@
 // name: apps/liminika/cli/tests/spec_and_package.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Integration proofs for structure-only `.lmnk` spec (`liminika-spec`), `spec_bridge`,
+//! Integration proofs for structure-only `.lmnk` spec (`liminika-spec`), `spec_compiler`,
 //! `.lmnkp` triple hard-reject packer/verifier, SHA-256 / BLAKE3 + Ed25519 integrity, and
 //! validation of all `examples/spec/*.lmnk` blueprints.
 
@@ -28,13 +28,13 @@ use liminika_runtime::{
     GraphBlueprint, GraphError, HashAlgorithm, IntegrityError, IntegrityPolicy,
     IntegrityTrustLevel, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder, LmnkPackageError,
     LmnkPackageOwned, PageLocator, SpaceBlueprint, TopologyGraph, WallClockSec,
-    compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_host_bounds,
-    default_host_residual, digest_to_hex,
+    compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual, digest_to_hex,
 };
 use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
 
 use common::{
-    LocalStateStore, load_lmnkp_from_path, pack_lmnk_to_lmnkp, seal_container_sections,
+    TestSealedStore, load_lmnkp_from_path, pack_lmnk_to_lmnkp, seal_container_sections,
     seal_container_sections_with_hash,
 };
 
@@ -111,8 +111,8 @@ space hub_root {{
     let (_doc_full, _bp_full, graph_full) = compile_lmnk_source_to_graph(
         &src,
         LMNKP_ENTRY_SOURCE,
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect("compile full graph");
     assert_eq!(graph_full.len(), 3);
@@ -150,7 +150,7 @@ space hub_root {{
 
         // Rebuilt portable Graph must match original full Graph `public_base_crc32()` bit-for-bit.
         let (_bp_portable, graph_portable) = verified
-            .rebuild_graph(default_host_bounds(), default_host_residual())
+            .rebuild_graph(default_runtime_bounds(), default_runtime_residual())
             .expect("rebuild portable graph");
         assert_eq!(graph_portable.len(), 2);
         assert_eq!(
@@ -252,8 +252,8 @@ space local_parent {
                 locality_sig_hint: 0,
                 domain_tag: 0,
                 topology: topo,
-                bound_specs: default_host_bounds(),
-                residual: default_host_residual(),
+                bound_specs: default_runtime_bounds(),
+                residual: default_runtime_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "local.lmnk".to_string(),
                     state_rel: None,
@@ -271,8 +271,8 @@ space local_parent {
                 locality_sig_hint: 0,
                 domain_tag: 0,
                 topology: topo,
-                bound_specs: default_host_bounds(),
-                residual: default_host_residual(),
+                bound_specs: default_runtime_bounds(),
+                residual: default_runtime_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "portable.lmnk".to_string(),
                     state_rel: None,
@@ -409,8 +409,8 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
         let (_doc, _bp, graph_full) = compile_lmnk_source_to_graph(
             &src,
             LMNKP_ENTRY_SOURCE,
-            default_host_bounds(),
-            default_host_residual(),
+            default_runtime_bounds(),
+            default_runtime_residual(),
         )
         .unwrap_or_else(|e| panic!("failed to compile {}: {e}", path.display()));
 
@@ -420,7 +420,7 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
             let verified = verify_lmnkp(pkg, &policy)
                 .unwrap_or_else(|e| panic!("failed to verify {} ({algo}): {e}", path.display()));
             let (_bp_p, graph_p) = verified
-                .rebuild_graph(default_host_bounds(), default_host_residual())
+                .rebuild_graph(default_runtime_bounds(), default_runtime_residual())
                 .expect("rebuild example graph");
             assert_eq!(
                 graph_p.public_base_crc32(),
@@ -591,9 +591,13 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
         "examples/spec/hierarchy_timescale.lmnk",
     ] {
         let src = fs::read_to_string(root.join(rel)).expect("read example .lmnk");
-        let (_doc, bp, _graph) =
-            compile_lmnk_source_to_graph(&src, rel, default_host_bounds(), default_host_residual())
-                .expect("compile example .lmnk");
+        let (_doc, bp, _graph) = compile_lmnk_source_to_graph(
+            &src,
+            rel,
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("compile example .lmnk");
 
         let mut rt = DomainRuntime::new(
             &bp,
@@ -748,8 +752,8 @@ space root {
     let (_doc, bp, _graph) = compile_lmnk_source_to_graph(
         src,
         "parity.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect("compile parity .lmnk");
 
@@ -768,7 +772,7 @@ space root {
     };
 
     let run_workload = |dir: &Path, lru_cap: usize| {
-        let store = LocalStateStore::new(
+        let store = TestSealedStore::new(
             dir.to_path_buf(),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
@@ -979,15 +983,15 @@ space hub {
     let (_, _, full_graph) = compile_lmnk_source_to_graph(
         spec_local_first,
         "local_first.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect("compile full graph");
     let (_, _, det_graph) = compile_lmnk_source_to_graph(
         &detached_doc.render_canonical(),
         "local_first.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect("compile detached graph");
     assert_eq!(
@@ -1177,22 +1181,22 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
         let bp_a = compile_spec_to_blueprint(
             &doc_a,
             "a.lmnk",
-            default_host_bounds(),
-            default_host_residual(),
+            default_runtime_bounds(),
+            default_runtime_residual(),
         )
         .expect("compile a");
         let bp_b = compile_spec_to_blueprint(
             &doc_b,
             "b.lmnk",
-            default_host_bounds(),
-            default_host_residual(),
+            default_runtime_bounds(),
+            default_runtime_residual(),
         )
         .expect("compile b");
         let bp_det = compile_spec_to_blueprint(
             &det_a,
             "det.lmnk",
-            default_host_bounds(),
-            default_host_residual(),
+            default_runtime_bounds(),
+            default_runtime_residual(),
         )
         .expect("compile detached");
 

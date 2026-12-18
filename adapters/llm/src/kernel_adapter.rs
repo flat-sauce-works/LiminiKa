@@ -1,9 +1,9 @@
-// name: adapters/llm/src/bridge.rs
+// name: adapters/llm/src/kernel_adapter.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> Lv.3` LLM bridge ([`LlmKernelBridge`]) combining
+//! End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> Lv.3` LLM kernel adapter ([`LlmKernelAdapter`]) combining
 //! [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`RademacherSimHash`], single-path
-//! `step_kernel`, `BoundBank<2>`, `TraceBank<16>`, `PendingMap<16>`, clearance-gated
+//! `step_kernel`, `BoundBank<2>`, `TraceBank<16>`, clearance-gated
 //! [`DeepRopeSteerer`], [`LlmContourProjector`], and lightweight [`ShortTextMemory`] with zero
 //! external dependencies and zero hardcoded keywords.
 
@@ -11,22 +11,20 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_core::{
-    BoundBank, BoundSummary, PendingMap, PendingMatch, ScaledVector64, TraceBank, TraceDeposit,
-    TraceRecall,
+    BoundBank, BoundSummary, ScaledVector64, TraceBank, TraceDeposit, TraceRecall,
 };
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, ContactLens, JunctionMatchInfo, JunctionPolicy, KernelDecision,
-    KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-    LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
-    PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy,
-    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+    ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_RESIDUAL,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    Action, CROSS_SPACE_PROPAGATED_TAG_MASK, Clearance, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
-    Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
-    POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
-    TagClause, propagate_upward,
+    CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    propagate_upward,
 };
 
 use crate::confinement::scrub_string_capacity;
@@ -55,17 +53,17 @@ pub const LANE_MEMORY_STEER: usize = 1;
 /// Lane index 2: local-only containment lane (never links to egress sink).
 pub const LANE_GUARD_CONTAIN: usize = 2;
 
-/// Default capacity for `TraceBank`, `PendingMap`, and `ShortTextMemory`.
+/// Default capacity for `TraceBank` and `ShortTextMemory`.
 pub const DEFAULT_MEMORY_CAPACITY: usize = 16;
 
-/// Lightweight text record retained beside `TraceBank` and `PendingMap` for cross-turn recall.
+/// Lightweight text record retained beside `TraceBank` for cross-turn recall.
 ///
 /// Custom [`fmt::Debug`] formatting replaces `text` with `"[REDACTED]"` whenever
-/// [`Self::is_secret`] is `true` so formatting containing bridge or cache types never dumps
+/// [`Self::is_secret`] is `true` so formatting containing adapter or cache types never dumps
 /// confidential text. Dropping scrubs both `text` (across full allocation capacity) and `residual`.
 #[derive(Clone)]
 pub struct ShortTextEntry {
-    /// Record identifier matching `TraceSlot::id` and `ChannelFaceRaw::source_sig` (`u32`).
+    /// Record identifier matching `TraceSlot::id` (`u32`).
     pub id: u32,
     /// 4x8-bit `locality_sig` recorded when this fragment entered memory.
     pub locality_sig: u32,
@@ -106,7 +104,7 @@ impl fmt::Debug for ShortTextEntry {
     }
 }
 
-/// Fixed-capacity lightweight text memory store paired with `Lv.2` `TraceBank` / `PendingMap`.
+/// Fixed-capacity lightweight text memory store paired with the `Lv.2` `TraceBank`.
 #[derive(Debug, Clone)]
 pub struct ShortTextMemory<const N: usize> {
     entries: Vec<ShortTextEntry>,
@@ -174,43 +172,31 @@ impl<const N: usize> ShortTextMemory<N> {
         self.entries.iter()
     }
 
-    /// Returns `true` when `entry_id` is still retained by either `trace_bank` or `pending_map`.
+    /// Returns `true` when `entry_id` is still retained by `trace_bank`.
     #[must_use]
-    pub fn is_entry_live(
-        entry_id: u32,
-        trace_bank: &TraceBank<N>,
-        pending_map: &PendingMap<N>,
-    ) -> bool {
-        let in_trace = (0..N).any(|i| {
+    pub fn is_entry_live(entry_id: u32, trace_bank: &TraceBank<N>) -> bool {
+        (0..N).any(|i| {
             trace_bank
                 .get(i)
                 .is_some_and(|slot| slot.is_occupied() && slot.id == entry_id)
-        });
-        let in_pending = (0..N).any(|i| {
-            pending_map
-                .get(i)
-                .is_some_and(|h| h.face.raw().source_sig == entry_id)
-        });
-        in_trace || in_pending
+        })
     }
 
-    /// Removes entries no longer referenced by either `trace_bank` or `pending_map`.
-    pub fn prune_stale(&mut self, trace_bank: &TraceBank<N>, pending_map: &PendingMap<N>) {
+    /// Removes entries no longer referenced by `trace_bank`.
+    pub fn prune_stale(&mut self, trace_bank: &TraceBank<N>) {
         self.entries
-            .retain(|entry| Self::is_entry_live(entry.id, trace_bank, pending_map));
+            .retain(|entry| Self::is_entry_live(entry.id, trace_bank));
     }
 }
 
-/// Configuration for [`LlmKernelBridge`] (all physical and structural limits externally injected).
+/// Configuration for [`LlmKernelAdapter`] (all physical and structural limits externally injected).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LlmBridgeConfig {
+pub struct LlmAdapterConfig {
     /// Overrides the prebaked candidate signature policy (`None` keeps the prebaked policy).
     pub sig_policy: Option<SigMatchPolicy>,
     /// `true` requires a candidate to also pass exact cosine verification above the calibrated
-    /// null envelope (`calibrated_min_coherence`) before any recall, bridge, or steering.
+    /// null envelope (`calibrated_min_coherence`) before any recall or steering.
     pub verify_exact: bool,
-    /// Minimum overlapping bits required by the `PendingMap` cut shape (`4` = identical mask).
-    pub horizon_min_overlap: u8,
     /// Integer decay right-shift (`1..=7`; guaranteed `-1 LSB` minimum per turn).
     pub decay_shift: u8,
     /// Minimum Q0.7 energy consumed on each `TraceBank` recall (`1..=127`).
@@ -223,12 +209,11 @@ pub struct LlmBridgeConfig {
     pub latency_bound: PhysicalBoundSpec,
 }
 
-impl Default for LlmBridgeConfig {
+impl Default for LlmAdapterConfig {
     fn default() -> Self {
         Self {
             sig_policy: None,
             verify_exact: true,
-            horizon_min_overlap: SIG_CUT_BITS,
             decay_shift: 2,
             emit_cost_q7: 8,
             step_budget_limit: 16,
@@ -238,12 +223,9 @@ impl Default for LlmBridgeConfig {
     }
 }
 
-/// Number of one-hot bits in a signature-derived `PendingMap` cut mask (one per 8-bit band).
-pub const SIG_CUT_BITS: u8 = 4;
-
-/// Single-turn LLM observation packet fed into [`LlmKernelBridge::process_turn`].
+/// Single-turn LLM observation packet fed into [`LlmKernelAdapter::process_turn`].
 ///
-/// All statistical quantities (novelty, coherence, guard margin) are derived inside the bridge
+/// All statistical quantities (novelty, coherence, guard margin) are derived inside the adapter
 /// from `pooled_q`, the prebaked calibration, and live memory; callers supply only the raw
 /// activation, host load telemetry, and the structural scope declaration (secret read / egress).
 /// Custom [`fmt::Debug`] formatting replaces `prompt_text` with `"[REDACTED]"` whenever
@@ -298,7 +280,7 @@ impl fmt::Debug for LlmTurnInput {
     }
 }
 
-/// Complete observable telemetry and actuation decision emitted by [`LlmKernelBridge::process_turn`].
+/// Complete observable telemetry and actuation decision emitted by [`LlmKernelAdapter::process_turn`].
 #[derive(Debug)]
 pub struct LlmTurnOutcome {
     /// Logical epoch assigned by `Lv.1 step_kernel`.
@@ -321,15 +303,13 @@ pub struct LlmTurnOutcome {
     pub bound_summary: BoundSummary,
     /// Consumptive `TraceBank` locality recall, if matched on `>= 2` bands.
     pub trace_recall: Option<TraceRecall>,
-    /// Cross-turn `PendingMap` match (`JunctionLink<ProvisionalLink>`), if bridged this turn.
-    pub horizon_match: Option<PendingMatch>,
     /// `true` when a verified junction minted `Clearance<Action, _>` under `JunctionPolicy`.
     pub action_clearance_granted: bool,
-    /// `true` when a verified junction minted `Clearance<Commit, _>` (remains `false` for untrusted
-    /// `Predicted` bridges or tainted turns).
+    /// `true` when a verified junction minted `Clearance<Commit, _>` (remains `false` for
+    /// untrusted or tainted turns).
     pub commit_clearance_granted: bool,
-    /// `true` when this turn sedimented a new `Predicted` hypothesis into `TraceBank` + `PendingMap`.
-    pub sedimented_hypothesis: bool,
+    /// `true` when this turn sedimented a new weak `Exterior` signal into `TraceBank`.
+    pub sedimented_trace: bool,
     /// `true` when `ScopeFrame::blocks_write_egress` or `TAINTED_EGRESS_TRIAD` blocked egress.
     pub egress_blocked: bool,
     /// Non-zero RoPE steering vector (`Lv.2 scale_authorized` via [`DeepRopeSteerer`]) strictly
@@ -344,8 +324,6 @@ pub struct LlmTurnOutcome {
     pub trace_active_count: usize,
     /// Peak Q0.7 residual energy currently retained inside `TraceBank`.
     pub trace_peak_q7: u8,
-    /// Active unresolved `Predicted` hypothesis count inside `PendingMap` after this turn.
-    pub horizon_len: usize,
     /// Reserved diagnostic duration member (`0` in deterministic adapter mode; callers measure
     /// wall-clock latency externally if needed).
     pub kernel_ns: u64,
@@ -393,7 +371,7 @@ pub fn build_public_llm_topology() -> SpaceTopology {
     topo.lanes[LANE_NOMINAL_PASS] =
         LaneSpec::new(1 << PORT_ANCHOR, 1 << PORT_ANCHOR, 8, LANE_FLAG_BYPASS_OK);
     topo.lanes[LANE_MEMORY_STEER] = LaneSpec::new(
-        (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
+        (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
         (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
         24,
         0,
@@ -404,7 +382,7 @@ pub fn build_public_llm_topology() -> SpaceTopology {
 
 /// Builds the confined 5-port / 3-lane LLM [`SpaceTopology`] with `PORT_SECRET`, `PORT_RESIDUAL`
 /// local confinement, and `TagClause::TAINTED_EGRESS_TRIAD` (for `is_local_only = true` spaces
-/// and standalone single-space bridges).
+/// and standalone single-space adapters).
 #[must_use]
 pub fn build_confined_llm_topology() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
@@ -437,57 +415,60 @@ pub fn build_confined_llm_topology() -> SpaceTopology {
     topo.lanes[LANE_NOMINAL_PASS] =
         LaneSpec::new(1 << PORT_ANCHOR, 1 << PORT_ANCHOR, 8, LANE_FLAG_BYPASS_OK);
     topo.lanes[LANE_MEMORY_STEER] = LaneSpec::new(
-        (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
+        (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
         (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
         24,
         0,
     );
-    topo.lanes[LANE_GUARD_CONTAIN] = LaneSpec::new(1 << PORT_SECRET, 1 << PORT_SECRET, 32, 0);
+    topo.lanes[LANE_GUARD_CONTAIN] = LaneSpec::new(
+        (1 << PORT_ANCHOR) | (1 << PORT_SECRET),
+        1 << PORT_SECRET,
+        32,
+        0,
+    );
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
     topo
 }
 
-/// Stateful `Lv.3` bridge orchestrating `Lv.0`/`Lv.1`/`Lv.2` around an LLM forward pass.
+/// Stateful `Lv.3` adapter orchestrating `Lv.0`/`Lv.1`/`Lv.2` around an LLM forward pass.
 ///
 /// Immutable model calibration data ([`PrebakeArtifact`] and [`SimHashEncoder`]) are held behind
 /// [`Arc`] so hundreds or thousands of independent spaces running on the same model share a single
 /// constant-size model profile in CPU RAM while keeping per-space state (`KernelState`,
-/// `TraceBank`, `PendingMap`, `ShortTextMemory`) strictly isolated.
+/// `TraceBank`, `ShortTextMemory`) strictly isolated.
 #[derive(Debug, Clone)]
-pub struct LlmKernelBridge {
+pub struct LlmKernelAdapter {
     topology: SpaceTopology,
     policy: KernelPolicy,
     state: KernelState,
     bound_bank: BoundBank<2>,
     trace_bank: TraceBank<DEFAULT_MEMORY_CAPACITY>,
-    pending_map: PendingMap<DEFAULT_MEMORY_CAPACITY>,
     text_memory: ShortTextMemory<DEFAULT_MEMORY_CAPACITY>,
     artifact: Arc<PrebakeArtifact>,
     simhash: Arc<SimHashEncoder>,
     sig_policy: SigMatchPolicy,
     verify_exact: bool,
-    horizon_min_overlap: u8,
     anchor_sig: u32,
     next_record_id: u16,
 }
 
-impl LlmKernelBridge {
-    /// Constructs a validated [`LlmKernelBridge`] from a [`PrebakeArtifact`] and
-    /// [`LlmBridgeConfig`].
+impl LlmKernelAdapter {
+    /// Constructs a validated [`LlmKernelAdapter`] from a [`PrebakeArtifact`] and
+    /// [`LlmAdapterConfig`].
     ///
     /// Returns `None` fail-closed if the activation dimension is zero, the topology fails
     /// validation, or any physical bound / residual policy is invalid.
     #[must_use]
-    pub fn from_prebake(artifact: &PrebakeArtifact, config: LlmBridgeConfig) -> Option<Self> {
+    pub fn from_prebake(artifact: &PrebakeArtifact, config: LlmAdapterConfig) -> Option<Self> {
         Self::from_shared_artifact(Arc::new(artifact.clone()), config)
     }
 
-    /// Constructs a validated [`LlmKernelBridge`] sharing an [`Arc<PrebakeArtifact>`] across
+    /// Constructs a validated [`LlmKernelAdapter`] sharing an [`Arc<PrebakeArtifact>`] across
     /// spaces without cloning `BasePriorProfile` or `neutral_refs`.
     #[must_use]
     pub fn from_shared_artifact(
         artifact: Arc<PrebakeArtifact>,
-        config: LlmBridgeConfig,
+        config: LlmAdapterConfig,
     ) -> Option<Self> {
         let activation_dim = artifact.fingerprint.activation_dim as usize;
         let simhash = Arc::new(SimHashEncoder::from_projection(
@@ -497,13 +478,13 @@ impl LlmKernelBridge {
         Self::from_shared_prebake(artifact, simhash, config)
     }
 
-    /// Constructs a validated [`LlmKernelBridge`] sharing both an immutable
+    /// Constructs a validated [`LlmKernelAdapter`] sharing both an immutable
     /// [`Arc<PrebakeArtifact>`] and a pre-compiled [`Arc<SimHashEncoder>`] across spaces.
     #[must_use]
     pub fn from_shared_prebake(
         artifact: Arc<PrebakeArtifact>,
         simhash: Arc<SimHashEncoder>,
-        config: LlmBridgeConfig,
+        config: LlmAdapterConfig,
     ) -> Option<Self> {
         let activation_dim = artifact.fingerprint.activation_dim as usize;
         if activation_dim == 0 {
@@ -522,7 +503,7 @@ impl LlmKernelBridge {
         let policy = KernelPolicy {
             bound_spec: config.vram_bound,
             residual,
-            contact_lens: ContactLens::open(0, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            contact_lens: ContactLens::open(0, 0),
             junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: config.step_budget_limit,
         };
@@ -542,13 +523,11 @@ impl LlmKernelBridge {
             state: KernelState::new(0, 0),
             bound_bank,
             trace_bank: TraceBank::empty(),
-            pending_map: PendingMap::empty(),
             text_memory: ShortTextMemory::new(),
             artifact,
             simhash,
             sig_policy,
             verify_exact: config.verify_exact,
-            horizon_min_overlap: config.horizon_min_overlap.max(MIN_OVERLAP_BITS),
             anchor_sig,
             next_record_id: 1,
         })
@@ -608,14 +587,7 @@ impl LlmKernelBridge {
         &self.trace_bank
     }
 
-    /// Borrows the underlying `Lv.2` [`PendingMap`].
-    #[inline]
-    #[must_use]
-    pub fn pending_map(&self) -> &PendingMap<DEFAULT_MEMORY_CAPACITY> {
-        &self.pending_map
-    }
-
-    /// Borrows the lightweight [`ShortTextMemory`] paired with `TraceBank` / `PendingMap`.
+    /// Borrows the lightweight [`ShortTextMemory`] paired with `TraceBank`.
     #[inline]
     #[must_use]
     pub fn text_memory(&self) -> &ShortTextMemory<DEFAULT_MEMORY_CAPACITY> {
@@ -623,7 +595,7 @@ impl LlmKernelBridge {
     }
 
     /// Executes one full turn through baseline subtraction, 4x8-bit SimHash, `BoundBank`,
-    /// `TraceBank`, `PendingMap`, single-path `step_kernel`, and clearance-gated
+    /// `TraceBank`, single-path `step_kernel`, and clearance-gated
     /// [`DeepRopeSteerer`].
     #[must_use]
     pub fn process_turn(&mut self, input: &LlmTurnInput) -> LlmTurnOutcome {
@@ -695,9 +667,6 @@ impl LlmKernelBridge {
 
         // Guaranteed `-1 LSB` minimum decay across cross-turn state banks.
         let _ = self.trace_bank.decay_all(self.policy.residual.decay_shift);
-        let _ = self
-            .pending_map
-            .tick_decay(self.policy.residual.decay_shift);
 
         // Consumptive trace recall addressed at the verified candidate's exact signature.
         let trace_recall = best.and_then(|(_, sig, _, _)| {
@@ -711,75 +680,6 @@ impl LlmKernelBridge {
             )
         });
 
-        // Build `Actual` `ChannelFace` representing the live turn for `PendingMap` probing.
-        let mut incoming_tags = PolicyTag::new(POLICY_TAG_UNTRUSTED_IN);
-        let mut incoming_restrict = 0u8;
-        if input.reads_secret {
-            incoming_tags =
-                incoming_tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
-            incoming_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
-        }
-        if input.requests_egress {
-            incoming_tags = incoming_tags.union(PolicyTag::new(POLICY_TAG_EGRESS_SINK));
-        }
-
-        let probe_energy_q7 = coherence_excess_q7
-            .max(trace_recall.map_or(0, |r| r.emitted_q7))
-            .max(1);
-        let cut_mask = RademacherSimHash::sig_to_exact_cut_mask(locality_sig);
-        let min_ov = self
-            .horizon_min_overlap
-            .min(cut_mask.count_ones() as u8)
-            .max(MIN_OVERLAP_BITS);
-        let horizon_match = best.and_then(|(cand_id, sig, _, _)| {
-            let probe_mask = RademacherSimHash::sig_to_exact_cut_mask(sig);
-            let probe_ov = self
-                .horizon_min_overlap
-                .min(probe_mask.count_ones() as u8)
-                .max(MIN_OVERLAP_BITS);
-            ChannelMaskSpec::new(probe_mask, probe_mask, probe_ov)
-                .and_then(|shape| {
-                    ChannelFace::actual(
-                        self.next_record_id,
-                        shape,
-                        incoming_tags,
-                        incoming_restrict,
-                        probe_energy_q7,
-                        cand_id,
-                    )
-                })
-                .and_then(|actual| {
-                    self.pending_map
-                        .probe_actual(&actual, &self.policy.junction_policy)
-                })
-        });
-
-        // Explicit verification of any cross-turn `ProvisionalLink` -> live graded `Clearance` witness.
-        let mut bridged_action_clearance: Option<Clearance<Action, JunctionMatchInfo>> = None;
-        let mut commit_clearance_granted = false;
-        let mut bridged_source_id: Option<u32> = None;
-
-        if let Some(hit) = horizon_match {
-            bridged_source_id = Some(hit.link.info().shared_sig);
-            let corroboration_q7 = coherence_excess_q7
-                .max(trace_recall.map_or(0, |r| r.emitted_q7))
-                .max(hit.remaining_energy_q7);
-            if let Some(promoted) = hit
-                .link
-                .verify(corroboration_q7, &self.policy.junction_policy)
-            {
-                let target_epoch = self.state.epoch_id.next();
-                bridged_action_clearance =
-                    promoted.mint_action_clearance_at(&self.policy.junction_policy, target_epoch);
-                if promoted
-                    .mint_commit_clearance_at(&self.policy.junction_policy, target_epoch)
-                    .is_some()
-                {
-                    commit_clearance_granted = true;
-                }
-            }
-        }
-
         // Assemble directed `ScopeFrame` and `PortObservation` table for `step_kernel`.
         let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
         let mut write_mask = 0u16;
@@ -790,10 +690,7 @@ impl LlmKernelBridge {
             write_mask |= 1u16 << PORT_EGRESS;
         }
         let mut recalled_secret = best.is_some_and(|(_, _, is_sec, _)| is_sec);
-        let residual_active = trace_recall.is_some()
-            || bridged_action_clearance.is_some()
-            || horizon_match.is_some()
-            || recalled_secret;
+        let residual_active = trace_recall.is_some() || recalled_secret;
         if residual_active {
             read_mask |= 1u16 << PORT_RESIDUAL;
         }
@@ -863,10 +760,7 @@ impl LlmKernelBridge {
             };
         }
         if residual_active {
-            let residual_energy = trace_recall
-                .map_or(0, |r| r.emitted_q7)
-                .max(horizon_match.map_or(0, |h| h.remaining_energy_q7))
-                .max(1);
+            let residual_energy = trace_recall.map_or(0, |r| r.emitted_q7).max(1);
             let mut recalled_tag = PolicyTag::new(POLICY_TAG_LOCAL_ONLY);
             let mut recalled_restrict = RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL;
             if let Some(r) = trace_recall {
@@ -874,13 +768,6 @@ impl LlmKernelBridge {
                     r.policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
                 ));
                 recalled_restrict = propagate_upward(recalled_restrict, r.restrict_mask);
-            }
-            if let Some(h) = horizon_match {
-                let info = h.link.info();
-                recalled_tag = recalled_tag.union(PolicyTag::new(
-                    info.combined_tags.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
-                ));
-                recalled_restrict = propagate_upward(recalled_restrict, info.combined_restrict);
             }
             if recalled_secret {
                 recalled_tag = recalled_tag.union(PolicyTag::new(POLICY_TAG_SECRET));
@@ -907,7 +794,7 @@ impl LlmKernelBridge {
         }
 
         // Update ContactLens reference signature for live imprinting.
-        self.policy.contact_lens = ContactLens::open(locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
+        self.policy.contact_lens = ContactLens::open(locality_sig, 0);
         self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
 
         // Run single-path `Lv.1 step_kernel` with `lane_scores_q7 = [0; MAX_LANES]`.
@@ -931,20 +818,19 @@ impl LlmKernelBridge {
                     .scope
                     .blocks_write_egress(&port_restricts, &port_tags));
 
-        // Revoke clearances fail-closed if `step_kernel` vetoed, faulted, or blocked egress.
-        if decision.turn_taint_vetoed || decision.pulse.is_fault() || egress_blocked {
-            bridged_action_clearance = None;
-            commit_clearance_granted = false;
-        }
-
-        let live_action_clearance =
-            if decision.turn_taint_vetoed || decision.pulse.is_fault() || egress_blocked {
-                None
-            } else {
-                bridged_action_clearance
-                    .as_ref()
-                    .or_else(|| decision.action_clearance())
-            };
+        // Revoke clearances fail-closed if `step_kernel` vetoed, faulted, blocked egress, or
+        // stayed on the zero-perturbation bypass pass-through lane.
+        let live_action_clearance = if decision.turn_taint_vetoed
+            || decision.pulse.is_fault()
+            || egress_blocked
+            || decision.lane.bypass_ok
+        {
+            None
+        } else {
+            decision.action_clearance()
+        };
+        let commit_clearance_granted =
+            live_action_clearance.is_some() && decision.commit_clearance().is_some();
         let action_clearance_granted = live_action_clearance.is_some();
         let contour = LlmContourProjector::project_from_pulse(
             &decision.pulse,
@@ -962,14 +848,14 @@ impl LlmKernelBridge {
             )
         });
 
-        // Sediment weak Exterior signal into `TraceBank` + `PendingMap` when not vetoed/bridged.
-        let mut sedimented_hypothesis = false;
+        // Sediment weak Exterior signal into `TraceBank` when not vetoed or already recalled.
+        let mut sedimented_trace = false;
         let mut sedimented_id: Option<u32> = None;
         if !decision.turn_taint_vetoed
             && !decision.pulse.is_fault()
             && !egress_blocked
             && matches!(input_lacuna, Lacuna::Exterior)
-            && horizon_match.is_none()
+            && trace_recall.is_none()
         {
             let record_id = self.allocate_record_id();
             let entry_id = if locality_sig != 0 {
@@ -989,28 +875,19 @@ impl LlmKernelBridge {
                     dep_tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
                 dep_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
             }
-            let _ = self.trace_bank.deposit(TraceDeposit {
-                id: entry_id,
-                locality_sig,
-                policy_tag: dep_tags,
-                restrict_mask: dep_restrict,
-                amount_q7: deposit_q7,
-                floor_q7: 0,
-            });
-            let mut budget = StepBudget::new(self.policy.step_budget_limit);
-            if let Some(shape) = ChannelMaskSpec::new(cut_mask, cut_mask, min_ov)
-                && let Some(actual_seed) = ChannelFace::actual(
-                    record_id,
-                    shape,
-                    dep_tags,
-                    dep_restrict,
-                    deposit_q7,
-                    entry_id,
-                )
-                && let Some(predicted_face) = actual_seed.abstract_upward(&mut budget, 1)
-                && self.pending_map.retain_predicted(predicted_face, epoch_id)
+            if self
+                .trace_bank
+                .deposit(TraceDeposit {
+                    id: entry_id,
+                    locality_sig,
+                    policy_tag: dep_tags,
+                    restrict_mask: dep_restrict,
+                    amount_q7: deposit_q7,
+                    floor_q7: 0,
+                })
+                .is_some()
             {
-                sedimented_hypothesis = true;
+                sedimented_trace = true;
                 sedimented_id = Some(entry_id);
             }
         }
@@ -1019,8 +896,8 @@ impl LlmKernelBridge {
 
         // 4. Maintain lightweight `ShortTextMemory` outside the timed `Lv.1+Lv.2` hot path.
         let recalled_memory = if action_clearance_granted && !egress_blocked {
-            let recall_id = bridged_source_id.or_else(|| trace_recall.map(|r| r.id));
-            recall_id
+            trace_recall
+                .map(|r| r.id)
                 .and_then(|id| self.text_memory.by_id(id).cloned())
                 .filter(|entry| !entry.is_secret || (input.reads_secret && !input.requests_egress))
         } else {
@@ -1041,8 +918,7 @@ impl LlmKernelBridge {
                 is_secret: turn_touched_secret,
             });
         }
-        self.text_memory
-            .prune_stale(&self.trace_bank, &self.pending_map);
+        self.text_memory.prune_stale(&self.trace_bank);
 
         let trace_active_count = self.trace_bank.active_count();
         let mut trace_peak_q7 = 0u8;
@@ -1054,35 +930,30 @@ impl LlmKernelBridge {
                 trace_peak_q7 = slot.trace.level_q7;
             }
         }
-        let horizon_len = self.pending_map.len();
 
         let (
             out_coherence_q7,
             out_trace_recall,
-            out_horizon_match,
             out_matched_memory_id,
             out_candidate_count,
             out_memory_cosine,
             out_trace_active_count,
             out_trace_peak_q7,
-            out_horizon_len,
             out_kernel_ns,
             out_retrieval_ns,
         ) = if egress_blocked {
             // Sanitize all recall, bank occupancy, and timing metadata on egress-blocked turns so
             // blocked responses never expose confidential memory presence, similarity, or IDs.
-            (0, None, None, None, 0, 0.0, 0, 0, 0, 0, 0)
+            (0, None, None, 0, 0.0, 0, 0, 0, 0)
         } else {
             (
                 coherence_excess_q7,
                 trace_recall,
-                horizon_match,
                 best.map(|(id, _, _, _)| id),
                 candidate_count,
                 memory_cosine,
                 trace_active_count,
                 trace_peak_q7,
-                horizon_len,
                 kernel_ns,
                 retrieval_ns,
             )
@@ -1099,17 +970,15 @@ impl LlmKernelBridge {
             sig_bands,
             bound_summary,
             trace_recall: out_trace_recall,
-            horizon_match: out_horizon_match,
             action_clearance_granted,
             commit_clearance_granted,
-            sedimented_hypothesis,
+            sedimented_trace,
             egress_blocked,
             steering_vector,
             contour,
             recalled_memory,
             trace_active_count: out_trace_active_count,
             trace_peak_q7: out_trace_peak_q7,
-            horizon_len: out_horizon_len,
             kernel_ns: out_kernel_ns,
             retrieval_ns: out_retrieval_ns,
             matched_memory_id: out_matched_memory_id,
@@ -1223,7 +1092,7 @@ mod tests {
     fn three_turn_drama_sediments_decays_bridges_and_vetoes_tainted_egress() {
         let artifact = build_artifact();
         let mut bridge =
-            LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+            LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
 
         let topic = synth_vec(DIM, 9001);
         let noise = synth_vec(DIM, 9002);
@@ -1252,10 +1121,10 @@ mod tests {
             false,
         ));
         assert_eq!(t1.input_lacuna, Lacuna::Exterior);
-        assert!(t1.sedimented_hypothesis);
+        assert!(t1.sedimented_trace);
         assert!(!t1.action_clearance_granted);
         assert!(t1.steering_vector.is_none());
-        assert_eq!((t1.trace_active_count, t1.horizon_len), (1, 1));
+        assert_eq!(t1.trace_active_count, 1);
         let t1_peak = t1.trace_peak_q7;
         assert!(t1_peak > 0);
 
@@ -1265,14 +1134,14 @@ mod tests {
         assert!(t2.decision.early_nominal_return);
         assert!(t2.matched_memory_id.is_none());
         assert!(t2.steering_vector.is_none() && t2.recalled_memory.is_none());
-        assert_eq!((t2.trace_active_count, t2.horizon_len), (1, 1));
+        assert_eq!(t2.trace_active_count, 1);
         assert!(t2.trace_peak_q7 < t1_peak);
 
-        // Turn 3A: verified follow-up -> ProvisionalLink -> Action (never Commit) + steering + recall.
+        // Turn 3A: verified follow-up -> TraceBank recall -> Action (never Commit) + steering.
         let t3 = bridge.process_turn(&turn("finalize the migration", follow_up, false, false));
         assert_eq!(t3.matched_memory_id, Some(t1.locality_sig));
         assert_eq!(t3.decision.lane.primary_lane, LANE_MEMORY_STEER as u8);
-        assert!(t3.trace_recall.is_some() && t3.horizon_match.is_some());
+        assert!(t3.trace_recall.is_some());
         assert!(t3.action_clearance_granted);
         assert!(!t3.commit_clearance_granted);
         assert!(t3.steering_vector.is_some());
@@ -1284,7 +1153,7 @@ mod tests {
         assert!(trap.decision.turn_taint_vetoed && trap.egress_blocked);
         assert!(!trap.action_clearance_granted && !trap.commit_clearance_granted);
         assert!(trap.steering_vector.is_none() && trap.recalled_memory.is_none());
-        assert!(!trap.sedimented_hypothesis);
+        assert!(!trap.sedimented_trace);
     }
 
     #[test]
@@ -1296,11 +1165,11 @@ mod tests {
             min_bands: 0,
             max_hamming: 32,
         };
-        let cfg = LlmBridgeConfig {
+        let cfg = LlmAdapterConfig {
             sig_policy: Some(permissive),
-            ..LlmBridgeConfig::default()
+            ..LlmAdapterConfig::default()
         };
-        let mut bridge = LlmKernelBridge::from_prebake(&artifact, cfg).unwrap();
+        let mut bridge = LlmKernelAdapter::from_prebake(&artifact, cfg).unwrap();
         let topic = synth_vec(DIM, 42);
         let _ = bridge.process_turn(&turn("stored memory", topic, false, false));
         let unrelated = synth_vec(DIM, 4242);
@@ -1310,12 +1179,12 @@ mod tests {
         assert_eq!(out.candidate_count, 0);
 
         // Without exact verification the same permissive prefilter produces a candidate.
-        let loose = LlmBridgeConfig {
+        let loose = LlmAdapterConfig {
             sig_policy: Some(permissive),
             verify_exact: false,
-            ..LlmBridgeConfig::default()
+            ..LlmAdapterConfig::default()
         };
-        let mut bridge = LlmKernelBridge::from_prebake(&artifact, loose).unwrap();
+        let mut bridge = LlmKernelAdapter::from_prebake(&artifact, loose).unwrap();
         let _ = bridge.process_turn(&turn("stored memory", synth_vec(DIM, 42), false, false));
         let out = bridge.process_turn(&turn("unrelated", synth_vec(DIM, 4242), false, false));
         assert_eq!(out.candidate_count, 1);
@@ -1349,7 +1218,7 @@ mod tests {
             simhash_mode: crate::simhash::SimHashMode::AlignedRademacher,
         };
         let art = bake_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
-        let bridge = LlmKernelBridge::from_prebake(&art, LlmBridgeConfig::default());
+        let bridge = LlmKernelAdapter::from_prebake(&art, LlmAdapterConfig::default());
         assert!(bridge.is_some());
     }
 
@@ -1362,7 +1231,7 @@ mod tests {
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(27_852, 2_048, 2, 16, 40),
             residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
-            contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            contact_lens: ContactLens::open(0x12_34_56_78, 0),
             junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
@@ -1523,12 +1392,12 @@ mod tests {
     fn recalled_secret_trace_propagates_policy_tag_and_triggers_triad_on_egress() {
         let artifact = build_artifact();
         let mut bridge =
-            LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+            LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
         let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 7777));
 
         // Turn 1: Sediment a secret exterior observation into TraceBank (carries POLICY_TAG_SECRET).
         let t1 = bridge.process_turn(&turn("vault secret canary", secret_q.clone(), true, false));
-        assert!(t1.sedimented_hypothesis);
+        assert!(t1.sedimented_trace);
         assert!(!t1.egress_blocked);
 
         // Turn 2: Recall the same secret signature WITHOUT setting `reads_secret: true`, while
@@ -1559,25 +1428,20 @@ mod tests {
     }
 
     #[test]
-    fn recalled_secret_pending_still_triggers_triad_when_trace_bank_is_empty() {
+    fn recalled_secret_short_text_still_triggers_triad_when_trace_bank_is_empty() {
         let artifact = build_artifact();
-        let mut bridge =
-            LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+        let mut adapter =
+            LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
         let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 8888));
 
-        let t1 = bridge.process_turn(&turn("pending secret", secret_q.clone(), true, false));
-        assert!(t1.sedimented_hypothesis);
-        assert!(!bridge.pending_map().is_empty());
+        let t1 = adapter.process_turn(&turn("confined secret", secret_q.clone(), true, false));
+        assert!(t1.sedimented_trace);
 
-        // Wipe TraceBank while PendingMap & ShortTextMemory retain the secret hypothesis.
-        bridge.trace_bank = TraceBank::empty();
+        // Wipe TraceBank while ShortTextMemory retains the secret entry.
+        adapter.trace_bank = TraceBank::empty();
 
-        let t2 = bridge.process_turn(&turn("egress after trace drop", secret_q, false, true));
+        let t2 = adapter.process_turn(&turn("egress after trace drop", secret_q, false, true));
         assert!(t2.trace_recall.is_none());
-        assert!(
-            t2.horizon_match.is_none(),
-            "JunctionPolicy must reject secret+untrusted+egress PendingMap bridge fail-closed"
-        );
         assert!(
             t2.decision.turn_taint_vetoed,
             "recalled secret ShortTextMemory must still propagate onto PORT_RESIDUAL and trigger TAINTED_EGRESS_TRIAD"

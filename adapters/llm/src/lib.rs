@@ -14,7 +14,7 @@
 //!   [`liminika_core::scale_authorized`] over a verified `.lmnkc` [`PrebakeArtifact`].
 //!
 //! # Feature Flags
-//! - `runtime` *(enabled by default)*: Enables `runtime_bridge` (`LlmSlotCache`,
+//! - `runtime` *(enabled by default)*: Enables `runtime_adapter` (`LlmSlotCache`,
 //!   `LlmBrokerDomain`, single-SSOT `PagedLlmRuntime` over `liminika_runtime::DomainRuntime`) and
 //!   re-exports `runtime` and `spec`.
 //! - `--no-default-features`: Builds the pure zero-runtime contour/steerer/math/prebake core
@@ -23,8 +23,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> adapter` standalone LLM bridge and lightweight text memory.
-pub mod bridge;
 /// Type-level secret text confinement (`PublicText`, `ConfinedText`, `BoundaryTextItem`, `PackScope`).
 pub mod confinement;
 /// Pure `.lmnkc`-free contour projection (`LlmContourProjector`, `LlmContourDirective`).
@@ -34,6 +32,9 @@ pub mod corpus;
 /// Pure I/O-less string-free diagnostic events (`EventSink`, `CoalescingEventRing`) and latency
 /// pressure hysteresis filtering (`LatencyPressureFilter`).
 pub mod diagnostics;
+/// End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> adapter` standalone LLM kernel adapter and lightweight
+/// text memory.
+pub mod kernel_adapter;
 /// Pure safe `f32` geometry, Procrustes phase deltas, and norm-preserving RoPE steering.
 pub mod math;
 /// Model-side deterministic CKA layer selection.
@@ -44,10 +45,10 @@ pub mod packer;
 pub mod pooling;
 /// Disposable compiled calibration cache codec (`.lmnkc`) and deterministic bake routine.
 pub mod prebake;
-/// Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle bridge (`LlmSlotCache`, `LlmBrokerDomain`,
+/// Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle adapter (`LlmSlotCache`, `LlmBrokerDomain`,
 /// `PagedLlmRuntime` over single-SSOT `DomainRuntime`) at `0 B` GPU VRAM delta.
 #[cfg(feature = "runtime")]
-pub mod runtime_bridge;
+pub mod runtime_adapter;
 /// Deterministic 4x8-bit Rademacher SimHash encoder for `PortObservation::locality_sig`.
 pub mod simhash;
 /// Calibrated multi-scale `Text / Stream Sketcher` with stratified OOD null rejection.
@@ -61,23 +62,22 @@ pub use liminika_runtime as runtime;
 #[cfg(feature = "runtime")]
 pub use liminika_spec as spec;
 
-pub use self::bridge::*;
 pub use self::confinement::*;
 pub use self::contour::*;
 pub use self::corpus::*;
 pub use self::diagnostics::*;
+pub use self::kernel_adapter::*;
 pub use self::math::*;
 pub use self::model_adapter::*;
 pub use self::packer::*;
 pub use self::pooling::*;
 pub use self::prebake::*;
 #[cfg(feature = "runtime")]
-pub use self::runtime_bridge::{
-    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot,
-    LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
+pub use self::runtime_adapter::{
+    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmRuntimeError,
+    LlmSlot, LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
     MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmSidecarOutcome, PagedLlmStepOutcome,
-    PagedLlmTurnOutcome, RuntimeBridgeError, SidecarTurnInput, SlotMatchConfig,
-    sidecar_text_locality_sig,
+    PagedLlmTurnOutcome, SidecarTurnInput, SlotMatchConfig, sidecar_text_locality_sig,
 };
 pub use self::simhash::*;
 pub use self::sketcher::*;
@@ -87,12 +87,8 @@ pub use self::steerer::*;
 ///
 /// External applications may import `use liminika_llm::prelude::*;` for common runtime and
 /// adapter types, or import individual modules (`liminika_llm::contour`, `liminika_llm::steerer`,
-/// `liminika_llm::bridge`, `liminika_llm::runtime`, `liminika_llm::spec`) directly.
+/// `liminika_llm::kernel_adapter`, `liminika_llm::runtime`, `liminika_llm::spec`) directly.
 pub mod prelude {
-    pub use crate::bridge::{
-        LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome, ShortTextEntry,
-        ShortTextMemory,
-    };
     pub use crate::confinement::{
         BoundaryTextItem, ConfinedText, PackScope, PublicText, REDACTED_LABEL, TextSensitivity,
     };
@@ -104,6 +100,10 @@ pub mod prelude {
     pub use crate::diagnostics::{
         CoalescedEvent, CoalescingEventRing, DiagnosticEventCode, EventSink, LatencyPressureConfig,
         LatencyPressureFilter, LatencyPressureSample, SanitizedEvent,
+    };
+    pub use crate::kernel_adapter::{
+        LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, LlmTurnOutcome, ShortTextEntry,
+        ShortTextMemory,
     };
     pub use crate::math::{
         RopeGeometry, RopeLayout, apply_rope_phase_deltas_f32, scaled_vector_phase_deltas_rad,
@@ -122,12 +122,12 @@ pub mod prelude {
         bake_from_probes_with_layer_mask,
     };
     #[cfg(feature = "runtime")]
-    pub use crate::runtime_bridge::{
-        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot,
-        LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
-        MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmSidecarOutcome, PagedLlmStepOutcome,
-        PagedLlmTurnOutcome, RuntimeBridgeError, SidecarTurnInput, SlotMatchConfig,
-        sidecar_text_locality_sig,
+    pub use crate::runtime_adapter::{
+        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain,
+        LlmRuntimeError, LlmSlot, LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS,
+        MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES, PagedLlmRuntime,
+        PagedLlmSidecarOutcome, PagedLlmStepOutcome, PagedLlmTurnOutcome, SidecarTurnInput,
+        SlotMatchConfig, sidecar_text_locality_sig,
     };
     pub use crate::simhash::{SigMatchPolicy, SimHashEncoder, SimHashMode};
     pub use crate::sketcher::{
@@ -140,15 +140,15 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use liminika_runtime::{
         AbsenceClockMode, AxisId, AxisReading, AxisTelemetryEntry, AxisTelemetrySnapshot,
-        BrokerDomain, BrokerPolicy, BrokerRecencyView, DecayUnitSec, DomainId, DomainMapFilter,
-        DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest, DomainWholeView,
-        ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HoldTicks, HostTelemetrySource,
+        AxisTelemetrySource, BrokerDomain, BrokerPolicy, BrokerRecencyView, DecayUnitSec, DomainId,
+        DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest,
+        DomainWholeView, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HoldTicks,
         IntegrityPolicy, MapTelemetrySnapshot, MemorySlotStore, NoopStateStore, ObserverIndex,
         PageLocator, PageManager, PersistenceMode, PulseVisibility, RawSlotStore, ResourceBroker,
         SealedStateStore, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
         SpaceStateStore, TelemetryScope, TopologyGraph, WallClockSec, WarmPoolViewStats,
-        compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_host_bounds,
-        default_host_residual,
+        compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_runtime_bounds,
+        default_runtime_residual,
     };
     #[cfg(feature = "runtime")]
     pub use liminika_spec::{SpecDocument, parse_and_validate_lmnk};

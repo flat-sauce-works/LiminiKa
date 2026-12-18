@@ -112,7 +112,7 @@ mod tests {
         has_non_test_code_compact, scan_adapter_vocabulary_in_source,
         scan_disallowed_clearance_grant_in_source, scan_disallowed_clippy_allow_in_source,
         scan_disallowed_unsafe_in_source, scan_ffi_boundary_source, scan_float_usage_in_source,
-        scan_invariants_ledger_source, scan_llm_host_isolation_in_source,
+        scan_invariants_ledger_source, scan_llm_runtime_isolation_in_source,
         scan_magic_numbers_in_source, scan_pure_lut_source, scan_pure_vocabulary_in_source,
         scan_raw_cjk_in_source,
     };
@@ -281,16 +281,20 @@ mod tests {
         );
 
         let bad_host = "use crate::host::AnchorPager;\npub fn f() {}\n";
-        let hhits = scan_llm_host_isolation_in_source(bad_host, "adapters/llm/src/bridge.rs");
+        let hhits =
+            scan_llm_runtime_isolation_in_source(bad_host, "adapters/llm/src/kernel_adapter.rs");
         assert!(hhits.iter().any(|h| h.contains("Adapter isolation gate")));
 
         let adapter_ok = "// Apply RoPE token steering with head_dim.\npub fn rope_step() {}\n";
         assert!(
-            scan_adapter_vocabulary_in_source(adapter_ok, "adapters/llm/src/bridge.rs").is_empty()
+            scan_adapter_vocabulary_in_source(adapter_ok, "adapters/llm/src/kernel_adapter.rs")
+                .is_empty()
         );
         let adapter_bad = "// Prevent hallucination in Meta-OS.\npub fn bad() {}\n";
         assert!(
-            scan_adapter_vocabulary_in_source(adapter_bad, "adapters/llm/src/bridge.rs").len() >= 2
+            scan_adapter_vocabulary_in_source(adapter_bad, "adapters/llm/src/kernel_adapter.rs")
+                .len()
+                >= 2
         );
     }
 
@@ -642,9 +646,9 @@ mod tests {
 
         let ok_lib = concat!(
             "#[cfg(feature=\"runtime\")]\n",
-            "pub mod runtime_bridge;\n",
+            "pub mod runtime_adapter;\n",
             "#[cfg(feature = \"runtime\")]\n",
-            "pub use liminika_runtime as host;\n",
+            "pub use liminika_runtime as rt;\n",
         );
         assert!(
             scan_adapter_lib_feature_gates(
@@ -654,7 +658,7 @@ mod tests {
             )
             .is_empty()
         );
-        let bad_lib = "pub mod runtime_bridge;\npub use liminika_runtime as host;\n";
+        let bad_lib = "pub mod runtime_adapter;\npub use liminika_runtime as rt;\n";
         assert_eq!(
             scan_adapter_lib_feature_gates(
                 bad_lib,
@@ -666,8 +670,8 @@ mod tests {
         );
         let crossed_lib = concat!(
             "#[cfg(feature = \"runtime\")]\n",
-            "pub mod runtime_bridge;\n",
-            "pub use liminika_runtime as host;\n",
+            "pub mod runtime_adapter;\n",
+            "pub use liminika_runtime as rt;\n",
         );
         assert_eq!(
             scan_adapter_lib_feature_gates(

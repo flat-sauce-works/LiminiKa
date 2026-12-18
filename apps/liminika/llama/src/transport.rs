@@ -10,7 +10,7 @@ use liminika_platform_net::{
 };
 
 use crate::client::{SsePostParams, StreamTransport, TransportTurnTiming};
-use crate::error::BridgeError;
+use crate::error::LlamaClientError;
 use crate::http::{
     StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty_with_auth,
     write_http_post_request_with_auth,
@@ -43,8 +43,8 @@ impl StreamTransport for TcpLoopbackTransport {
         body: &[u8],
         dialect: InferenceDialect,
         max_response_bytes: usize,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError> {
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
         self.execute_sse_post_with_auth(
             SsePostParams {
                 endpoint,
@@ -61,8 +61,8 @@ impl StreamTransport for TcpLoopbackTransport {
     fn execute_sse_post_with_auth(
         &mut self,
         params: SsePostParams<'_>,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError> {
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
         let cfg = self.connector.config();
         let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms);
         let mut stream = self.connector.connect(params.endpoint)?;
@@ -88,7 +88,7 @@ impl StreamTransport for TcpLoopbackTransport {
             params.max_response_bytes,
             |ev| {
                 if stopwatch.is_expired() {
-                    return Err(BridgeError::TurnDeadlineExceeded);
+                    return Err(LlamaClientError::TurnDeadlineExceeded);
                 }
                 if !ev.is_done_marker {
                     let (total_ms, delta_ms) = stopwatch.mark_tick_ms();
@@ -108,10 +108,10 @@ impl StreamTransport for TcpLoopbackTransport {
 
         let summary = match result {
             Ok(s) => s,
-            Err(BridgeError::Io {
+            Err(LlamaClientError::Io {
                 kind: std::io::ErrorKind::Other,
             }) if stopwatch.is_expired() => {
-                return Err(BridgeError::TurnDeadlineExceeded);
+                return Err(LlamaClientError::TurnDeadlineExceeded);
             }
             Err(err) => return Err(err),
         };
@@ -131,7 +131,7 @@ impl StreamTransport for TcpLoopbackTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-    ) -> Result<u16, BridgeError> {
+    ) -> Result<u16, LlamaClientError> {
         self.post_slot_erase_with_auth(endpoint, slot_id, None)
     }
 
@@ -140,7 +140,7 @@ impl StreamTransport for TcpLoopbackTransport {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
-    ) -> Result<u16, BridgeError> {
+    ) -> Result<u16, LlamaClientError> {
         let mut stream = self.connector.connect(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");
         write_http_post_empty_with_auth(&mut stream, endpoint, &path, auth)?;

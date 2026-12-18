@@ -1,7 +1,7 @@
-// name: apps/liminika/llama/src/host_bridge.rs
+// name: apps/liminika/llama/src/runtime_telemetry.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Thin interpretation helpers bridging `liminika-runtime` telemetry types with `--no-default-features`
+//! Thin interpretation helpers adapting `liminika-runtime` telemetry types with `--no-default-features`
 //! `liminika-llm` pure adapter types (`0 std::net`, `0 unsafe`, `0` external deps).
 
 use liminika_liminal::Q7_UNIT;
@@ -20,7 +20,7 @@ pub const fn telemetry_scope_to_pack_scope(scope: TelemetryScope) -> PackScope {
     }
 }
 
-/// Tightens a pure-adapter [`BudgetHint`] from an observed host [`AxisTelemetrySnapshot`].
+/// Tightens a pure-adapter [`BudgetHint`] from an observed runtime [`AxisTelemetrySnapshot`].
 #[inline]
 #[must_use]
 pub const fn tighten_budget_with_axis_telemetry(
@@ -52,7 +52,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bridges_host_telemetry_and_latency_samples_without_store_deps() {
+    fn adapts_runtime_telemetry_and_latency_samples_without_store_deps() {
         assert_eq!(
             telemetry_scope_to_pack_scope(TelemetryScope::PublicOnly),
             PackScope::PublicOnly

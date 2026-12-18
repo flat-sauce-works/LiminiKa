@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 
 use liminika_llama::{
-    BridgeError, ConfinedAuthToken, FinishReason, HttpError, InferenceDialect, JsonError,
+    ConfinedAuthToken, FinishReason, HttpError, InferenceDialect, JsonError, LlamaClientError,
     LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, PublicCompletionRequest,
     SidecarClientConfig, SsePostParams, StreamControl, StreamTransport, TokenEvent,
     TransportTurnTiming, parse_sse_json_event, read_http_control_status, stream_http_sse,
@@ -43,8 +43,8 @@ impl StreamTransport for ReplayTransport {
         body: &[u8],
         dialect: InferenceDialect,
         max_response_bytes: usize,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError> {
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
         self.execute_sse_post_with_auth(
             SsePostParams {
                 endpoint,
@@ -61,8 +61,8 @@ impl StreamTransport for ReplayTransport {
     fn execute_sse_post_with_auth(
         &mut self,
         params: SsePostParams<'_>,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError> {
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
         let mut wire = Vec::new();
         write_http_post_request_with_auth(
             &mut wire,
@@ -76,7 +76,7 @@ impl StreamTransport for ReplayTransport {
         let raw = self
             .sse_responses
             .pop_front()
-            .ok_or(BridgeError::ReadTimeout)?;
+            .ok_or(LlamaClientError::ReadTimeout)?;
         let mut cursor = Cursor::new(raw);
         let summary = stream_http_sse(
             &mut cursor,
@@ -95,7 +95,7 @@ impl StreamTransport for ReplayTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-    ) -> Result<u16, BridgeError> {
+    ) -> Result<u16, LlamaClientError> {
         self.post_slot_erase_with_auth(endpoint, slot_id, None)
     }
 
@@ -104,7 +104,7 @@ impl StreamTransport for ReplayTransport {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
-    ) -> Result<u16, BridgeError> {
+    ) -> Result<u16, LlamaClientError> {
         let path = format!("/slots/{slot_id}?action=erase");
         let mut wire = Vec::new();
         write_http_post_empty_with_auth(&mut wire, endpoint, &path, auth)?;
@@ -112,7 +112,7 @@ impl StreamTransport for ReplayTransport {
         let raw = self
             .erase_responses
             .pop_front()
-            .ok_or(BridgeError::ReadTimeout)?;
+            .ok_or(LlamaClientError::ReadTimeout)?;
         let mut cursor = Cursor::new(raw);
         read_http_control_status(&mut cursor)
     }
@@ -224,14 +224,14 @@ fn replay_six_real_llama_server_dialects_and_fail_closed_anomalies() {
     let erase_redirect = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/\r\n\r\n";
     assert_eq!(
         read_http_control_status(&mut Cursor::new(&erase_redirect[..])),
-        Err(BridgeError::Http(HttpError::RedirectRejected {
+        Err(LlamaClientError::Http(HttpError::RedirectRejected {
             status: 302
         }))
     );
     let erase_trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"id_slot\":0}";
     assert_eq!(
         read_http_control_status(&mut Cursor::new(&erase_trunc[..])),
-        Err(BridgeError::Http(HttpError::IncompleteStream))
+        Err(LlamaClientError::Http(HttpError::IncompleteStream))
     );
 
     // 4. Anomaly rejection: duplicate `id_slot`/`slot_id`, negative `slot_id: -1` fails latch clear,
@@ -295,7 +295,7 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
         "tok-\u{00E9}",
     ] {
         let err = ConfinedAuthToken::new(bad).expect_err("invalid auth token must fail closed");
-        assert_eq!(err, BridgeError::Http(HttpError::HeaderInjection));
+        assert_eq!(err, LlamaClientError::Http(HttpError::HeaderInjection));
         assert!(!format!("{err:?}").contains(bad) || bad.is_empty());
     }
 

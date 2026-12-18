@@ -16,16 +16,16 @@ use liminika_liminal::{
     ScopeFrame, TagClause, TemporalKind,
 };
 use liminika_runtime::{
-    AxisId, AxisReading, BrokerDomain, DecayUnitSec, DomainId, DomainMapFilter, DomainRuntime,
-    DomainStepRequest, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HostTelemetrySource,
-    MapTelemetryIndex, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier, PageLocator,
-    PulseVisibility, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
-    TelemetryPulseUpdate, TelemetryScope, WallClockSec,
+    AxisId, AxisReading, AxisTelemetrySource, BrokerDomain, DecayUnitSec, DomainId,
+    DomainMapFilter, DomainRuntime, DomainStepRequest, ExecutorSlotHook, ExecutorSlotId,
+    GraphBlueprint, MapTelemetryIndex, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier,
+    PageLocator, PulseVisibility, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
+    SpaceId, TelemetryPulseUpdate, TelemetryScope, WallClockSec,
 };
 
 struct StaticTelemetrySource([u16; 2]);
 
-impl HostTelemetrySource for StaticTelemetrySource {
+impl AxisTelemetrySource for StaticTelemetrySource {
     fn sample_q15(&self) -> [u16; 2] {
         self.0
     }

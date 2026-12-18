@@ -20,8 +20,8 @@ crate-type = ["rlib"]
 liminika-runtime = { version = "0.9.0", path = "../../substrate/interpretation/runtime" }
 
 [package.metadata.liminika]
-role = "platform_bridge"
-envelope_profile = "platform_bridge"
+role = "platform_layer"
+envelope_profile = "platform_layer"
 unsafe_policy = "forbid"
 
 [lints]

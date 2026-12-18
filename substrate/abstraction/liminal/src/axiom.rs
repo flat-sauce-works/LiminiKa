@@ -1,9 +1,9 @@
 // name: substrate/abstraction/liminal/src/axiom.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Core type-level boundary primitives of `Lv.0`: observation [`Polarity`] ([`Actual`] vs
-//! [`Predicted`]), four-state [`Lacuna`] classification, the unvalidated [`Unclassified`] carrier,
-//! and graded [`Clearance`] witnesses.
+//! Core type-level boundary primitives of `Lv.0`: four-state [`Lacuna`] classification, the
+//! unvalidated [`Unclassified`] carrier, [`TemporalKind`], [`TensionKind`], and graded
+//! [`Clearance`] witnesses.
 //!
 //! An incoming value starts wrapped in [`Unclassified`], which prevents direct borrowing or
 //! unwrapping before classification. Classifying it with an observed [`Lacuna`] reading
@@ -87,27 +87,7 @@
 //! }
 //! ```
 //!
-//! 5. A downstream type cannot add a [`Polarity`] (`E0277`):
-//!
-//! ```compile_fail,E0277
-//! use liminika_liminal::Polarity;
-//! struct Third;
-//! impl Polarity for Third {
-//!     const IS_ACTUAL: bool = true;
-//! }
-//! ```
-//!
-//! 6. A [`Predicted`] descriptor cannot be passed where an [`Actual`] descriptor is required (`E0308`):
-//!
-//! ```compile_fail,E0308
-//! use core::marker::PhantomData;
-//! use liminika_liminal::{Actual, Polarity, Predicted};
-//! struct Face<P: Polarity>(PhantomData<P>);
-//! fn needs_actual(_: Face<Actual>) {}
-//! needs_actual(Face::<Predicted>(PhantomData));
-//! ```
-//!
-//! 7. Downstream code cannot forge [`crate::policy::PolicyEvalReport`] via struct literal (`E0451`):
+//! 5. Downstream code cannot forge [`crate::policy::PolicyEvalReport`] via struct literal (`E0451`):
 //!
 //! ```compile_fail,E0451
 //! use liminika_liminal::PolicyEvalReport;
@@ -121,7 +101,7 @@
 //! };
 //! ```
 //!
-//! 8. Downstream code cannot mutate a vetoed [`crate::policy::PolicyEvalReport`] (`E0616`):
+//! 6. Downstream code cannot mutate a vetoed [`crate::policy::PolicyEvalReport`] (`E0616`):
 //!
 //! ```compile_fail,E0616
 //! use liminika_liminal::{
@@ -133,7 +113,7 @@
 //! report.status = 1;
 //! ```
 //!
-//! 9. An [`Unclassified`] value cannot be borrowed directly via `as_ref()` (`E0599`):
+//! 7. An [`Unclassified`] value cannot be borrowed directly via `as_ref()` (`E0599`):
 //!
 //! ```compile_fail,E0599
 //! use liminika_liminal::Unclassified;
@@ -141,7 +121,7 @@
 //! let _ = raw.as_ref();
 //! ```
 //!
-//! 10. An [`Unclassified`] value cannot be unwrapped directly via `into_inner()` (`E0599`):
+//! 8. An [`Unclassified`] value cannot be unwrapped directly via `into_inner()` (`E0599`):
 //!
 //! ```compile_fail,E0599
 //! use liminika_liminal::Unclassified;
@@ -168,38 +148,11 @@ mod sealed {
 }
 
 // ===================================================================
-// 1. Observation Polarity (`Actual` / `Predicted`)
+// 1. Temporal Kind & Tension Kind
 // ===================================================================
 
-/// Type-level polarity marker for a descriptor derived from a live physical observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Actual;
-
-/// Type-level polarity marker for a virtual descriptor projected from a hypothesis or residual.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Predicted;
-
-impl sealed::Sealed for Actual {}
-impl sealed::Sealed for Predicted {}
-
-/// Sealed marker trait unifying the two observation polarities (`Actual` and `Predicted`).
-pub trait Polarity: sealed::Sealed {
-    /// Returns `true` iff this polarity is [`Actual`].
-    const IS_ACTUAL: bool;
-}
-
-impl Polarity for Actual {
-    const IS_ACTUAL: bool = true;
-}
-
-impl Polarity for Predicted {
-    const IS_ACTUAL: bool = false;
-}
-
-/// Ontological temporal axis orthogonal to [`Polarity`] (`Actual`/`Predicted`).
-///
-/// Separates time-bearing concrete domains (`Temporal`) from passive clockless abstractions
-/// (`Timeless`) without conflating them with epistemic safety.
+/// Ontological temporal axis separating time-bearing concrete domains (`Temporal`) from passive
+/// clockless abstractions (`Timeless`) without conflating them with epistemic safety.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TemporalKind {
@@ -633,7 +586,7 @@ impl<T> Clearance<Commit, T> {
 /// in pure safe Rust while remaining strictly sound under Miri Strict Provenance. Because this
 /// primitive intentionally uses zero `unsafe`, inline assembly, or volatile pointers, it provides
 /// best-effort compiler-barrier zeroization rather than a formal hardware/LLVM volatile-store
-/// guarantee (cryptographic key material in `crates/store` additionally uses `zeroize`).
+/// guarantee (cryptographic key material in `platform/crypto` additionally uses `zeroize`).
 ///
 /// # Examples
 ///

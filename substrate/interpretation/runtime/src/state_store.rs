@@ -3,7 +3,7 @@
 
 //! Pure in-memory persistence boundary (`0` external deps, `0` `std::fs`, WASM-compatible).
 //!
-//! Defines [`HostMeta`], [`DormantSpaceState`] (with safe wall-clock absence decay),
+//! Defines [`SpaceStateMeta`], [`DormantSpaceState`] (with safe wall-clock absence decay),
 //! [`PersistenceMode`], [`StateStoreError`], the [`SpaceStateStore`] storage boundary trait, and
 //! [`NoopStateStore`] for volatile / WASM / in-memory execution.
 //!
@@ -12,40 +12,41 @@
 
 use std::fmt;
 
-use liminika_core::{BoundBank, PendingMap, TraceBank};
+use liminika_core::{BoundBank, TraceBank};
 use liminika_kernel::KernelState;
 use liminika_liminal::{
-    BoundaryPulse, LogicalEpoch, PENDING_MAP_CAPACITY, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
-    PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, TRACE_BANK_CAPACITY,
-    restrict_blocks_egress, scrub_bytes_in_place,
+    BoundaryPulse, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, TRACE_BANK_CAPACITY, restrict_blocks_egress,
+    scrub_bytes_in_place,
 };
 
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
-use crate::telemetry::HOST_BOUND_AXES;
+use crate::telemetry::RUNTIME_BOUND_AXES;
 
-/// Host custom section ID `0x0100`: `.lmnkl` host metadata and dormant `64 B` [`BoundaryPulse`].
-pub const SECTION_HOST_META: u16 = 0x0100;
+/// Runtime custom section ID `0x0100`: `.lmnkl` space state metadata and dormant `64 B`
+/// [`BoundaryPulse`].
+pub const SECTION_SPACE_STATE_META: u16 = 0x0100;
 
-/// Current `.lmnkl` host metadata schema version (`3`, `112 B` with `origin_flags` and
+/// Current `.lmnkl` space state metadata schema version (`3`, `112 B` with `origin_flags` and
 /// `space_binding_crc32`).
 pub const LMNKL_SCHEMA_VERSION: u32 = 3;
 
-/// `HostMeta::origin_flags` bit `0`: space originated from a `local_only` space (irreversible).
-pub const HOST_META_FLAG_LOCAL_ONLY: u32 = 1 << 0;
+/// `SpaceStateMeta::origin_flags` bit `0`: space originated from a `local_only` space
+/// (irreversible).
+pub const STATE_META_FLAG_LOCAL_ONLY: u32 = 1 << 0;
 
-/// `HostMeta::origin_flags` bit `1`: monotonic latch set permanently once any confidential input,
-/// pulse, trace, or pending entry has been recorded on this state snapshot.
-pub const HOST_META_FLAG_EVER_CONFIDENTIAL: u32 = 1 << 1;
+/// `SpaceStateMeta::origin_flags` bit `1`: monotonic latch set permanently once any confidential
+/// input, pulse, or trace entry has been recorded on this state snapshot.
+pub const STATE_META_FLAG_EVER_CONFIDENTIAL: u32 = 1 << 1;
 
-/// Known valid bitmask for [`HostMeta::origin_flags`] (bits `2..31` fail closed if non-zero).
-pub const HOST_META_KNOWN_FLAGS: u32 = HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL;
+/// Known valid bitmask for [`SpaceStateMeta::origin_flags`] (bits `2..31` fail closed if
+/// non-zero).
+pub const STATE_META_KNOWN_FLAGS: u32 =
+    STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL;
 
 /// Default stack capacity of [`TraceBank`] persisted inside `.lmnkl` (`TRACE_BANK_CAPACITY = 16`).
-pub const HOST_TRACE_CAP: usize = TRACE_BANK_CAPACITY;
-
-/// Default stack capacity of [`PendingMap`] persisted inside `.lmnkl` (`PENDING_MAP_CAPACITY = 16`).
-pub const HOST_PENDING_CAP: usize = PENDING_MAP_CAPACITY;
+pub const RUNTIME_TRACE_CAP: usize = TRACE_BANK_CAPACITY;
 
 /// Upper cap on absence decay ticks applied on reload (`255`).
 pub const MAX_ABSENCE_TICKS: u32 = 255;
@@ -93,14 +94,15 @@ pub fn scrub_string_capacity(s: &mut String) {
     scrub_vec_capacity(&mut bytes);
 }
 
-/// Host-only metadata stored in section `0x0100` of a `.lmnkl` v3 local state container (`112 B`).
+/// Space state metadata stored in section `0x0100` of a `.lmnkl` v3 local state container
+/// (`112 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HostMeta {
-    /// Host metadata schema version ([`LMNKL_SCHEMA_VERSION`] = `3`).
+pub struct SpaceStateMeta {
+    /// Space state metadata schema version ([`LMNKL_SCHEMA_VERSION`] = `3`).
     pub schema_version: u32,
     /// Logical epoch identifier mirrored from [`KernelState::epoch_id`].
     pub logical_epoch_id: LogicalEpoch,
-    /// Host wall-clock timestamp in Unix seconds when this state was last active.
+    /// Wall-clock timestamp in Unix seconds when this state was last active.
     pub last_active_unix_sec: WallClockSec,
     /// Seconds per absence decay tick (`DecayUnitSec::DISABLED` disables decay).
     pub decay_unit_sec: DecayUnitSec,
@@ -110,8 +112,8 @@ pub struct HostMeta {
     pub last_seen_parent_epoch: LogicalEpoch,
     /// Recent 32-parent-turn co-activity bitmask persisted across process restarts.
     pub phase_window_bits: u32,
-    /// Monotonic origin and confidentiality latch flags ([`HOST_META_FLAG_LOCAL_ONLY`] and
-    /// [`HOST_META_FLAG_EVER_CONFIDENTIAL`]; unknown bits rejected fail-closed).
+    /// Monotonic origin and confidentiality latch flags ([`STATE_META_FLAG_LOCAL_ONLY`] and
+    /// [`STATE_META_FLAG_EVER_CONFIDENTIAL`]; unknown bits rejected fail-closed).
     pub origin_flags: u32,
     /// Structural space-identity binding CRC32 over `(LMNKL-BIND-V3, space_name, parent_name,
     /// is_local_only, ascii_lowercase(state_rel))` defeating cross-space `.lmnkl` swaps.
@@ -120,26 +122,25 @@ pub struct HostMeta {
     pub last_pulse: BoundaryPulse,
 }
 
-/// Complete persisted four-section dormant state for one space.
+/// Complete persisted three-section dormant state for one space (`KernelState`, `TraceBank`,
+/// `BoundBank`) paired with `0x0100` [`SpaceStateMeta`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DormantSpaceState {
-    /// Host metadata and dormant `BoundaryPulse`.
-    pub meta: HostMeta,
+    /// Space state metadata and dormant `BoundaryPulse`.
+    pub meta: SpaceStateMeta,
     /// `Lv.1` persistent cross-turn kernel state.
     pub kernel_state: KernelState,
     /// `Lv.2` long-term consumptive decay memory bank.
-    pub trace_bank: TraceBank<HOST_TRACE_CAP>,
+    pub trace_bank: TraceBank<RUNTIME_TRACE_CAP>,
     /// `Lv.2` multi-axis physical resource bound bank.
-    pub bound_bank: BoundBank<HOST_BOUND_AXES>,
-    /// `Lv.2` cross-turn unresolved `Predicted` hypothesis map.
-    pub pending_map: PendingMap<HOST_PENDING_CAP>,
+    pub bound_bank: BoundBank<RUNTIME_BOUND_AXES>,
 }
 
 impl DormantSpaceState {
     /// Overwrites every member of this dormant snapshot with zeroed defaults and passes the result
     /// through [`core::hint::black_box`] to discourage dead-store elimination (`0 unsafe`).
     pub fn zero_scrub(&mut self) {
-        self.meta = HostMeta {
+        self.meta = SpaceStateMeta {
             schema_version: 0,
             logical_epoch_id: LogicalEpoch::ZERO,
             last_active_unix_sec: WallClockSec::new(0),
@@ -154,22 +155,20 @@ impl DormantSpaceState {
         self.kernel_state = KernelState::default();
         self.trace_bank = TraceBank::empty();
         if let Some(zeroed_bounds) = BoundBank::new(
-            [liminika_kernel::PhysicalBoundSpec::new(1, 0, 1, 1, 1); HOST_BOUND_AXES],
-            [0; HOST_BOUND_AXES],
+            [liminika_kernel::PhysicalBoundSpec::new(1, 0, 1, 1, 1); RUNTIME_BOUND_AXES],
+            [0; RUNTIME_BOUND_AXES],
         ) {
             self.bound_bank = zeroed_bounds;
         }
-        self.pending_map = PendingMap::empty();
         let _ = core::hint::black_box(&mut self.meta);
         let _ = core::hint::black_box(&mut self.kernel_state);
         let _ = core::hint::black_box(&mut self.trace_bank);
         let _ = core::hint::black_box(&mut self.bound_bank);
-        let _ = core::hint::black_box(&mut self.pending_map);
     }
 
     /// Applies `ticks` (capped at [`MAX_ABSENCE_TICKS`]) of absence decay across
-    /// [`TraceBank`], [`PendingMap`], and [`KernelState::residual_trace`], returning the exact
-    /// tick count applied (`0..=255`).
+    /// [`TraceBank`] and [`KernelState::residual_trace`], returning the exact tick count applied
+    /// (`0..=255`).
     ///
     /// `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to decay.
     pub fn apply_absence_ticks(
@@ -181,7 +180,6 @@ impl DormantSpaceState {
         let clamped = ticks.min(MAX_ABSENCE_TICKS);
         for _ in 0..clamped {
             let _ = self.trace_bank.decay_all(decay_shift);
-            let _ = self.pending_map.tick_decay(decay_shift);
             self.kernel_state
                 .residual_trace
                 .decay(decay_shift, residual_floor_q7);
@@ -193,7 +191,7 @@ impl DormantSpaceState {
     /// of decay ticks applied (`0..=255`).
     ///
     /// - Unstepped spaces (`meta.logical_epoch_id == LogicalEpoch::ZERO`) always apply `0` ticks.
-    /// - [`AbsenceClockMode::HostPhysicalSec`] uses depth-0 host physical seconds (NTP-safe).
+    /// - [`AbsenceClockMode::WallClockSec`] uses depth-0 physical wall-clock seconds (NTP-safe).
     /// - [`AbsenceClockMode::ParentTurns`] uses discrete elapsed parent step turns.
     /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to decay.
     pub fn apply_absence_for_mode(
@@ -208,7 +206,7 @@ impl DormantSpaceState {
             return 0;
         }
         let ticks = match mode {
-            AbsenceClockMode::HostPhysicalSec(_) => mode.physical_sec_ticks(
+            AbsenceClockMode::WallClockSec(_) => mode.physical_sec_ticks(
                 now_unix_sec,
                 self.meta.last_active_unix_sec,
                 MAX_ABSENCE_TICKS,
@@ -218,7 +216,7 @@ impl DormantSpaceState {
             }
         };
         let applied = self.apply_absence_ticks(ticks, decay_shift, residual_floor_q7);
-        if applied > 0 && mode.is_host_physical_sec() {
+        if applied > 0 && mode.is_wall_clock_sec() {
             self.meta.last_active_unix_sec =
                 self.meta.last_active_unix_sec.high_water(now_unix_sec);
         }
@@ -251,16 +249,16 @@ impl DormantSpaceState {
     }
 
     /// Returns `true` when this dormant snapshot carries any persisted confidential or
-    /// `local_only` marker (`HOST_META_FLAG_LOCAL_ONLY`, `HOST_META_FLAG_EVER_CONFIDENTIAL`,
+    /// `local_only` marker (`STATE_META_FLAG_LOCAL_ONLY`, `STATE_META_FLAG_EVER_CONFIDENTIAL`,
     /// `POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or
-    /// `RESTRICT_NO_EGRESS`) inside `meta`, `meta.last_pulse`, occupied `trace_bank` slots, or
-    /// active `pending_map` entries.
+    /// `RESTRICT_NO_EGRESS`) inside `meta`, `meta.last_pulse`, or occupied `trace_bank` slots.
     #[must_use]
     pub fn has_confidential_markers(&self) -> bool {
         const CONF_TAGS: u8 = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
         const CONF_RESTRICT: u8 = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
 
-        if (self.meta.origin_flags & (HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL))
+        if (self.meta.origin_flags
+            & (STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL))
             != 0
         {
             return true;
@@ -272,24 +270,12 @@ impl DormantSpaceState {
         {
             return true;
         }
-        for idx in 0..HOST_TRACE_CAP {
+        for idx in 0..RUNTIME_TRACE_CAP {
             if let Some(slot) = self.trace_bank.get(idx)
                 && slot.is_occupied()
                 && (slot.policy_tag.has_any(CONF_TAGS)
                     || restrict_blocks_egress(slot.restrict_mask)
                     || (slot.restrict_mask & CONF_RESTRICT) != 0)
-            {
-                return true;
-            }
-        }
-        // Every `Predicted` entry in `PendingMap` unconditionally carries `POLICY_TAG_LOCAL_ONLY |
-        // RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL` from `Lv.1`
-        // `confine_predicted()` to prevent speculative egress; only `POLICY_TAG_SECRET` indicates
-        // secret content inside a `PendingMap` entry (while `local_only` spaces always set
-        // `HOST_META_FLAG_LOCAL_ONLY` in `meta.origin_flags`).
-        for idx in 0..HOST_PENDING_CAP {
-            if let Some(entry) = self.pending_map.get(idx)
-                && entry.face.raw().policy_tag.has_any(POLICY_TAG_SECRET)
             {
                 return true;
             }
@@ -328,7 +314,7 @@ pub enum StateVerificationFailure {
     IntegrityFailed,
     /// Container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT` flags.
     MissingLocalSnapshotFlags,
-    /// Host metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`3`).
+    /// Space state metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`3`).
     UnsupportedSchema,
     /// Persisted `topology_crc32` disagreed with the active blueprint topology.
     TopologyCrcMismatch,
@@ -336,7 +322,7 @@ pub enum StateVerificationFailure {
     SpaceBindingCrcMismatch,
     /// Attempted to downgrade-load a `local_only` or ever-confidential snapshot into a public space.
     ConfidentialDowngradeDenied,
-    /// Unknown `origin_flags` bits or non-zero reserved bytes were present in `HostMeta` v3.
+    /// Unknown `origin_flags` bits or non-zero reserved bytes were present in `SpaceStateMeta` v3.
     ReservedBitsNonZero,
     /// Required section was absent, truncated, or failed `Lv.1`/`Lv.2` SSOT restore invariants.
     InvalidSectionPayload,
@@ -494,7 +480,7 @@ mod tests {
             restrict_mask: RESTRICT_LOCAL_ONLY,
         });
         let mut state = DormantSpaceState {
-            meta: HostMeta {
+            meta: SpaceStateMeta {
                 schema_version: LMNKL_SCHEMA_VERSION,
                 logical_epoch_id: LogicalEpoch::new(42),
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
@@ -502,18 +488,17 @@ mod tests {
                 topology_crc32: 0x1234_5678,
                 last_seen_parent_epoch: LogicalEpoch::new(7),
                 phase_window_bits: 0xFFFF,
-                origin_flags: HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL,
+                origin_flags: STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL,
                 space_binding_crc32: 0x8765_4321,
                 last_pulse: pulse,
             },
             kernel_state: KernelState::new(12_000, 10),
             trace_bank,
             bound_bank: BoundBank::new(
-                [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); HOST_BOUND_AXES],
-                [5_000; HOST_BOUND_AXES],
+                [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); RUNTIME_BOUND_AXES],
+                [5_000; RUNTIME_BOUND_AXES],
             )
             .expect("valid bound specs"),
-            pending_map: PendingMap::empty(),
         };
         assert!(state.has_confidential_markers());
         state.zero_scrub();

@@ -18,7 +18,7 @@ use std::fmt;
 use liminika_liminal::{BoundaryPulse, Lacuna, LogicalEpoch, Q7_UNIT};
 
 use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
-use crate::clock::HostPhysicalClock;
+use crate::clock::MonotonicWallClock;
 use crate::domain_map::{
     BoundaryStrain, DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, TelemetryScope,
     is_pulse_public_eligible, is_space_public_eligible, render_live_domain_map_mermaid_scoped,
@@ -60,7 +60,7 @@ pub struct DomainWholeView<'a> {
     axis_telemetry: &'a AxisTelemetrySnapshot,
     overlay_pool: &'a OverlayPool,
     macro_epoch: LogicalEpoch,
-    physical_clock: &'a HostPhysicalClock,
+    physical_clock: &'a MonotonicWallClock,
 }
 
 impl fmt::Debug for DomainWholeView<'_> {
@@ -84,7 +84,7 @@ pub(crate) struct WholeViewSources<'a> {
     pub(crate) axis_telemetry: &'a AxisTelemetrySnapshot,
     pub(crate) overlay_pool: &'a OverlayPool,
     pub(crate) macro_epoch: LogicalEpoch,
-    pub(crate) physical_clock: &'a HostPhysicalClock,
+    pub(crate) physical_clock: &'a MonotonicWallClock,
 }
 
 impl<'a> DomainWholeView<'a> {
@@ -122,12 +122,12 @@ impl<'a> DomainWholeView<'a> {
         }
     }
 
-    /// Returns the host-global [`HostPhysicalClock`] strictly under
+    /// Returns the host-global [`MonotonicWallClock`] strictly under
     /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`] so
     /// confidential wall-clock high-water advances cannot leak to portable observers).
     #[inline(always)]
     #[must_use]
-    pub const fn physical_clock(&self) -> Option<HostPhysicalClock> {
+    pub const fn physical_clock(&self) -> Option<MonotonicWallClock> {
         match self.scope {
             TelemetryScope::PublicOnly => None,
             TelemetryScope::LocalInclusive => Some(*self.physical_clock),

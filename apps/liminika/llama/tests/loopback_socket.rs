@@ -6,7 +6,7 @@
 //! - Immediate `302` redirect fail-closed rejection,
 //! - Physical socket teardown on stream-arbiter `EarlyAbortAndRepack`,
 //! - Post-confined `/slots/{id}?action=erase` (`200` clear vs `404` latch hold),
-//! - Cumulative turn deadline (`BridgeError::TurnDeadlineExceeded`) against slow-drip servers.
+//! - Cumulative turn deadline (`LlamaClientError::TurnDeadlineExceeded`) against slow-drip servers.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -15,10 +15,10 @@ use std::thread;
 use std::time::Duration;
 
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, BridgeError, HttpError, InferenceDialect, LlamaSidecarClient,
-    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTransportConfig, PublicCompletionRequest,
-    SidecarClientConfig, StreamArbiter, TcpLoopbackTransport, default_stream_arbiter_policy,
-    default_stream_arbiter_topology,
+    ArbiterConfig, ArbiterSession, HttpError, InferenceDialect, LlamaClientError,
+    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTransportConfig,
+    PublicCompletionRequest, SidecarClientConfig, StreamArbiter, TcpLoopbackTransport,
+    default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
 use liminika_llm::confinement::{ConfinedText, PackScope, PublicText};
 use liminika_llm::diagnostics::CoalescingEventRing;
@@ -195,7 +195,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
     // 2. 302 redirect rejected fail-closed.
     assert_eq!(
         client.run_public_turn(&pub_req, &mut sink),
-        Err(BridgeError::Http(HttpError::RedirectRejected {
+        Err(LlamaClientError::Http(HttpError::RedirectRejected {
             status: 302
         }))
     );
@@ -270,7 +270,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
         LlamaSidecarClient::new(fast_deadline_transport, SidecarClientConfig::new(axis));
     assert_eq!(
         deadline_client.run_public_turn(&pub_req, &mut sink),
-        Err(BridgeError::TurnDeadlineExceeded)
+        Err(LlamaClientError::TurnDeadlineExceeded)
     );
     let _ = rx.recv().expect("slow-drip req");
 

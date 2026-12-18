@@ -42,9 +42,6 @@ pub const TRACE_BANK_CAPACITY: usize = MAX_PORTS;
 /// Maximum number of anonymous physical telemetry axes (`8`, exact bit width of `u8` axis masks).
 pub const BOUND_BANK_MAX_AXES: usize = 8;
 
-/// Fixed slot capacity of the standard `PendingMap` (`MAX_PORTS = 16` slots = `512` bytes).
-pub const PENDING_MAP_CAPACITY: usize = MAX_PORTS;
-
 /// Byte width of a little-endian `u16` (`2`).
 pub const U16_BYTES: usize = 2;
 
@@ -164,11 +161,8 @@ pub const SECTION_NS_SECURITY_MIN: u16 = 0xFF00;
 pub const SECTION_KIND_TRACE_BANK: u16 = 1;
 
 /// Canonical Container v3 (`0x0000_0900`) core section ID `2`: serialized `BoundBank` state.
+/// Core section IDs `3`, `4`, and `5` are reserved.
 pub const SECTION_KIND_BOUND_BANK: u16 = 2;
-
-/// Canonical Container v3 (`0x0000_0900`) core section ID `3`: serialized `PendingMap` state.
-/// Core section IDs `4` and `5` are reserved.
-pub const SECTION_KIND_PENDING_MAP: u16 = 3;
 
 /// Canonical Container v3 (`0x0000_0900`) core section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
 pub const SECTION_KIND_KERNEL_STATE: u16 = 6;
@@ -209,7 +203,6 @@ const _: () = {
     assert!(MAX_LANES == u8::BITS as usize);
     assert!(BOUND_BANK_MAX_AXES == u8::BITS as usize);
     assert!(TRACE_BANK_CAPACITY == MAX_PORTS);
-    assert!(PENDING_MAP_CAPACITY == MAX_PORTS);
     assert!(MAX_POLICY_CLAUSES == u16::BITS as usize);
     assert!(MAX_TAG_CLAUSES == u8::BITS as usize);
     assert!(CONTAINER_SIGNATURE == 0x4B4E_4D4C);
@@ -468,8 +461,8 @@ pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_OBSERVED
 /// Bitmask of reserved upper `pulse_flags` bits that must remain zero (`0xF000`).
 pub const PULSE_FLAGS_RESERVED_MASK: u16 = !PULSE_KNOWN_FLAGS;
 
-/// Zeroed reserved tail bytes inside the 64-byte `BoundaryPulse` (`14` bytes, offset `50`).
-pub const PULSE_RESERVED_LEN: usize = 14;
+/// Zeroed reserved tail bytes inside the 64-byte `BoundaryPulse` (`16` bytes, offset `48..64`).
+pub const PULSE_RESERVED_LEN: usize = 16;
 
 // ===================================================================
 // 7. Compile-Time POD Byte Sizes

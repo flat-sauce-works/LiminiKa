@@ -14,7 +14,6 @@
 //! - [`container`]: Fail-closed 64B-aligned generic binary container codec.
 //! - [`trace_bank`]: Long-term consumptive decay memory bank [`TraceBank`].
 //! - [`bound_bank`]: Multi-axis turn-cadence physical bound bank [`BoundBank`].
-//! - [`pending_map`]: Cross-turn unresolved junction map [`PendingMap`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -32,8 +31,6 @@ pub mod crc32;
 mod crc32_lut;
 /// Single ledger of irreducible `Lv.2` mathematical, structural, and framing invariants.
 pub mod invariants;
-/// Cross-turn unresolved `Predicted` junction discovery bank.
-pub mod pending_map;
 /// Long-term consumptive decay memory bank.
 pub mod trace_bank;
 /// Single-vector 64-element signed Q0.7/Q0.15 headroom scaler and `KernelDecision` bridge.
@@ -44,6 +41,5 @@ pub use self::bound_bank::*;
 pub use self::container::*;
 pub use self::crc32::*;
 pub use self::invariants::*;
-pub use self::pending_map::*;
 pub use self::trace_bank::*;
 pub use self::vector_scale::*;

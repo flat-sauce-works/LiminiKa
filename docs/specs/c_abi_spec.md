@@ -7,8 +7,8 @@
 Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/include/liminika/):
 
 - [`lmnk_config.h`](../../ffi/include/liminika/lmnk_config.h): Portability, alignment (`LMNK_ALIGN_PREFIX` / `LMNK_ALIGN_SUFFIX` / `LMNK_ALIGN_MEMBER` / `LMNK_ALIGNOF`), visibility (`LMNK_API` / `LMNK_CALL`), `LMNK_NODISCARD`, `LMNK_RESTRICT`, `LMNK_NOEXCEPT`, and `LMNK_STATIC_ASSERT`.
-- [`lmnk_types.h`](../../ffi/include/liminika/lmnk_types.h): Version and capability constants, 14 status codes, structural capacities, flags, 37 zero-padding `#[repr(C)]` POD layouts, and compile-time `sizeof`/`alignof` assertions matching `substrate/interpretation/ffi/src/types.rs` 1:1.
-- [`lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h): Exactly **13** exported `lmnk_*` C-ABI functions.
+- [`lmnk_types.h`](../../ffi/include/liminika/lmnk_types.h): Version and capability constants, 14 status codes, structural capacities, flags, 30 zero-padding `#[repr(C)]` POD layouts, and compile-time `sizeof`/`alignof` assertions matching `substrate/interpretation/ffi/src/types.rs` 1:1.
+- [`lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h): Exactly **12** exported `lmnk_*` C-ABI functions.
 
 ### 1.1 ABI Invariants
 
@@ -35,7 +35,7 @@ Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/incl
 
 ---
 
-## 2. Exported Function Surface (13 Functions)
+## 2. Exported Function Surface (12 Functions)
 
 Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,state_banks,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests.
 
@@ -56,13 +56,12 @@ Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,state_banks,containe
 | `lmnk_kernel_state_init` | `(uint16_t initial_load_q15, uint8_t residual_floor_q7, lmnk_kernel_state_t* state_out) -> lmnk_status_t` | Initializes a 20-byte `lmnk_kernel_state_t` (`initial_load_q15 <= 32768`, `residual_floor_q7 <= 127`). |
 | `lmnk_kernel_step` | `(const lmnk_space_topology_t*, const lmnk_kernel_policy_t*, lmnk_kernel_state_t*, const lmnk_kernel_step_params_t*, lmnk_boundary_pulse_t*, lmnk_kernel_step_decision_t*) -> lmnk_status_t` | Validates topology once via `ValidatedTopologyRef`, executes one single-path `Lv.1` arbitration step (`k <= 1` single best lane), updates `state_inout`, emits a 64-byte (`align(64)`) `lmnk_boundary_pulse_t`, and optionally fills a 24-byte `lmnk_kernel_step_decision_t` (`NULL` permitted). |
 
-### 2.3 In-Place Fixed-Capacity State Banks (3 Functions)
+### 2.3 In-Place Fixed-Capacity State Banks (2 Functions)
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
 | `lmnk_trace_bank_step` | `(lmnk_trace_bank_t*, const lmnk_trace_bank_step_params_t*, lmnk_trace_bank_step_result_t*) -> lmnk_status_t` | Runs `INIT`, `DEPOSIT`, `RECALL` (with `forbid_tags` / `forbid_restrict` filtering), or `DECAY` directly in place on a caller-owned 256-byte `TraceBank<16>`. |
 | `lmnk_bound_bank_observe` | `(lmnk_bound_bank_t*, const lmnk_bound_bank_observe_params_t*, lmnk_bound_summary_t*) -> lmnk_status_t` | Runs `INIT` or `OBSERVE` directly in place on a caller-owned 132-byte multi-axis `BoundBank<1..=8>` (enforcing exact `axis_count` and zero unused tails) and emits an 8-byte folded `lmnk_bound_summary_t`. |
-| `lmnk_pending_map_step` | `(lmnk_pending_map_t*, const lmnk_pending_map_step_params_t*, lmnk_pending_map_step_result_t*) -> lmnk_status_t` | Runs `INIT`, `RETAIN`, `PROBE`, or `DECAY` directly in place on a caller-owned 512-byte `PendingMap<16>`. |
 
 ### 2.4 Generic `LMNK` Container v3 (`0x0000_0900`) Binary I/O (3 Functions)
 
@@ -74,7 +73,7 @@ Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,state_banks,containe
 
 ---
 
-## 3. Verified Zero-Padding POD Layouts (37 Structs)
+## 3. Verified Zero-Padding POD Layouts (30 Structs)
 
 All sizes, alignments, and field offsets below are enforced at compile time on both sides (`LMNK_STATIC_ASSERT` in `lmnk_types.h`, 100% `offsetof` checks in `ffi/tests/test_c_abi_smoke.cpp`, and `const _` assertions in `substrate/interpretation/ffi/src/types.rs`):
 
@@ -95,15 +94,10 @@ All sizes, alignments, and field offsets below are enforced at compile time on b
 | `lmnk_residual_policy_t` | `liminika_ffi::LmnkResidualPolicy` | `4` | `1` | No |
 | `lmnk_contact_lens_t` | `liminika_kernel::ContactLens` | `16` | `4` | No |
 | `lmnk_junction_policy_t` | `liminika_kernel::JunctionPolicy` | `16` | `1` | No |
-| `lmnk_channel_mask_spec_t` | `liminika_kernel::ChannelMaskSpec` | `8` | `2` | No |
-| `lmnk_channel_face_raw_t` | `liminika_kernel::ChannelFaceRaw` (`channel_id: u16`) | `20` | `4` | No |
-| `lmnk_junction_match_info_t` | `liminika_kernel::JunctionMatchInfo` (`left_channel`, `right_channel`) | `16` | `4` | No |
 | `lmnk_trace_slot_t` | `liminika_core::TraceSlot` | `16` | `4` | No |
 | `lmnk_bound_summary_t` | `liminika_core::BoundSummary` | `8` | `1` | No |
 | `lmnk_trace_bank_t` | `liminika_ffi::LmnkTraceBank` | `256` | `4` | No |
 | `lmnk_bound_bank_t` | `liminika_ffi::LmnkBoundBank` | `132` | `4` | No |
-| `lmnk_pending_slot_t` | `liminika_core::PendingSlot` | `32` | `4` | No |
-| `lmnk_pending_map_t` | `liminika_ffi::LmnkPendingMap` | `512` | `4` | No |
 | `lmnk_abi_info_t` | `liminika_ffi::LmnkAbiInfo` | `64` | `8` | Yes (`64`) |
 | `lmnk_kernel_policy_t` | `liminika_ffi::LmnkKernelPolicy` | `52` | `4` | Yes (`52`) |
 | `lmnk_kernel_step_params_t` | `liminika_ffi::LmnkKernelStepParams` | `288` | `4` | Yes (`288`) |
@@ -111,8 +105,6 @@ All sizes, alignments, and field offsets below are enforced at compile time on b
 | `lmnk_trace_bank_step_params_t` | `liminika_ffi::LmnkTraceBankStepParams` | `32` | `4` | Yes (`32`) |
 | `lmnk_trace_bank_step_result_t` | `liminika_ffi::LmnkTraceBankStepResult` | `24` | `4` | Yes (`24`) |
 | `lmnk_bound_bank_observe_params_t` | `liminika_ffi::LmnkBoundBankObserveParams` | `96` | `4` | Yes (`96`) |
-| `lmnk_pending_map_step_params_t` | `liminika_ffi::LmnkPendingMapStepParams` | `52` | `4` | Yes (`52`) |
-| `lmnk_pending_map_step_result_t` | `liminika_ffi::LmnkPendingMapStepResult` | `40` | `4` | Yes (`40`) |
 | `lmnk_container_write_params_t` | `liminika_ffi::LmnkContainerWriteParams` | `24` | `8` | Yes (`24`) |
 | `lmnk_container_verify_report_t` | `liminika_ffi::LmnkContainerVerifyReport` | `64` | `8` | Yes (`64`) |
 | `lmnk_section_input_t` | `liminika_ffi::LmnkSectionInput` | `24` (64b) / `16` (32b) | `ptr` | No |

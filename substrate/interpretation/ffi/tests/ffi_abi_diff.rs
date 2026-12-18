@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_abi_diff.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic differential verifier for `INV-17` (all 13 `0x0000_0900` C-ABI exports vs safe
+//! Deterministic differential verifier for `INV-17` (all 12 `0x0000_0900` C-ABI exports vs safe
 //! Rust bit-exact parity + adversarial pointer/size/alignment/overlap/uninit Miri stress).
 //!
 //! Supports `LMNK_DIFF_SEED=0x...` for single-seed counterexample replay and `LMNK_DIFF_ITERS=<n>`
@@ -14,23 +14,22 @@ use core::ptr;
 
 use liminika_core::{
     Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
-    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, ContainerView, PendingMap,
+    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, ContainerView,
     SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
     TraceBank, TraceDeposit, encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
-    ChannelFace, ChannelFaceRaw, ChannelMaskSpec, ContactLens, JUNCTION_POLARITY_ACTUAL,
-    JUNCTION_POLARITY_PREDICTED, JunctionPolicy, KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT,
-    KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH,
-    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
-    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+    ContactLens, JunctionPolicy, KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT, KernelInput, KernelMode,
+    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
+    PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy,
+    SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNOBSERVED,
-    LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, Q7_MAX, Q15_UNIT,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame, TagClause,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame,
+    TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -99,7 +98,6 @@ struct FfiDiffHitCounts {
     kernel_step_ok: usize,
     trace_bank_ok: usize,
     bound_bank_ok: usize,
-    pending_map_ok: usize,
     container_ok: usize,
     uninit_out_ok: usize,
     err_null: usize,
@@ -118,7 +116,6 @@ impl FfiDiffHitCounts {
             ("kernel_step_ok", self.kernel_step_ok),
             ("trace_bank_ok", self.trace_bank_ok),
             ("bound_bank_ok", self.bound_bank_ok),
-            ("pending_map_ok", self.pending_map_ok),
             ("container_ok", self.container_ok),
             ("uninit_out_ok", self.uninit_out_ok),
             ("err_null", self.err_null),
@@ -381,7 +378,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(ffi_dec.reserved, [0; 3]);
     hits.kernel_step_ok += 1;
 
-    // 3. State bank exports (3 exports: trace_bank_step, bound_bank_observe, pending_map_step).
+    // 3. State bank exports (2 exports: trace_bank_step, bound_bank_observe).
     let mut tbank = LmnkTraceBank::default();
     let mut rust_tbank = TraceBank::<16>::empty();
     let sig_trace = rng.next_u32();
@@ -485,78 +482,8 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(unsafe { bsum.assume_init() }, rust_bb.summary());
     hits.bound_bank_ok += 1;
 
-    let mut hmap = LmnkPendingMap::default();
-    let mut rust_hmap = PendingMap::<16>::empty();
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    // 4. Container exports (3 exports: write, verify, find_section).
     let sig = rng.next_u32();
-    let pred_raw = ChannelFaceRaw {
-        channel_id: 5,
-        polarity: JUNCTION_POLARITY_PREDICTED,
-        depth: 1,
-        shape,
-        policy_tag: PolicyTag::NONE,
-        restrict_mask: RESTRICT_EPHEMERAL,
-        energy_q7: 48,
-        temporal_kind: 0,
-        source_sig: sig,
-    };
-    let mut hp = LmnkPendingMapStepParams {
-        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-        op: LMNK_PENDING_OP_RETAIN,
-        epoch_id: (iter as u32) + 1,
-        face: pred_raw,
-        junction_policy,
-        decay_shift: 2,
-        reserved: [0; 3],
-    };
-    let mut hr = LmnkPendingMapStepResult {
-        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: Valid aligned disjoint buffers.
-    let hstep_st = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
-    assert_eq!(hstep_st, LMNK_OK);
-    let pred_face = ChannelFace::<Predicted>::from_raw_verified(pred_raw).unwrap();
-    assert!(rust_hmap.retain_predicted(pred_face, LogicalEpoch::new(hp.epoch_id)));
-    assert_eq!(usize::from(hr.active_count), rust_hmap.len());
-    hp.op = LMNK_PENDING_OP_PROBE;
-    hp.face = ChannelFaceRaw {
-        channel_id: 6,
-        polarity: JUNCTION_POLARITY_ACTUAL,
-        depth: 0,
-        shape,
-        policy_tag: PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        restrict_mask: 0,
-        energy_q7: 96,
-        temporal_kind: 0,
-        source_sig: sig,
-    };
-    // SAFETY: Valid aligned disjoint buffers.
-    let hstep_st = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
-    assert_eq!(hstep_st, LMNK_OK);
-    let actual = ChannelFace::actual(
-        6,
-        shape,
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        0,
-        96,
-        sig,
-    )
-    .unwrap();
-    let rust_match = rust_hmap.probe_actual(&actual, &junction_policy).unwrap();
-    assert_eq!(hr.found, 1);
-    assert_eq!(hr.match_info, *rust_match.link.info());
-    assert_eq!(hr.match_info.max_depth, rust_match.link.info().max_depth);
-    assert_eq!(
-        hr.match_info.match_flags,
-        rust_match.link.info().match_flags
-    );
-    assert_eq!(hr.created_epoch, rust_match.created_epoch.raw());
-    assert_eq!(hr.remaining_energy_q7, rust_match.remaining_energy_q7);
-    assert_eq!(hr.reserved, 0);
-    hits.pending_map_ok += 1;
-
-    // 5. Container exports (3 exports: write, verify, find_section).
     let payload_a = [(iter & 0xFF) as u8; 20];
     let payload_b = [((iter.wrapping_mul(7)) & 0xFF) as u8; 32];
     let ffi_secs = [
@@ -794,7 +721,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
 }
 
 #[test]
-fn inv17_ffi_c_abi_13_export_differential_and_adversarial_sweep() {
+fn inv17_ffi_c_abi_export_differential_and_adversarial_sweep() {
     let seeds: Vec<u64> = if let Some(single) = parse_env_u64("LMNK_DIFF_SEED") {
         vec![single]
     } else {

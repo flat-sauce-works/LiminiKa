@@ -26,7 +26,7 @@ Keeping the repository permanently open and legally clear is the one non-negotia
   - **Non-commercial or restrictive terms** (e.g., CC-BY-NC, proprietary code, reverse-engineered binaries)
   - **Ambiguous origins** (code with unclear or missing license terms)
 - **Original or permissive only**: All submitted code must be original or sourced strictly from permissively licensed projects (MIT, Apache-2.0, BSD, ISC, Zlib).
-- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` across root `deny.toml`, `apps/liminika/llama/deny.toml`, and `archive/eval/candle_eval/deny.toml`, plus `cargo xtask --check-copyleft`) in CI.
+- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` across root `deny.toml` and `archive/eval/candle_eval/deny.toml`, plus `cargo xtask --check-copyleft`) in CI.
 
 ---
 
@@ -34,12 +34,12 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 
 - **Target branch**: Open Pull Requests against the **`develop`** branch (`main` holds release snapshots).
 - **Toolchain baseline**: Rust **Edition 2024**, MSRV **`1.100.0`**, **`resolver = "3"`**.
-- **3-role, 12-crate boundary** (11 root workspace crates + isolated `apps/liminika/llama`, governed by `xtask/` `Envelope`):
-  - `crates/` (`Abstraction`: `liminal`, `kernel`, `core`, `spec`, `host`, `store`, `cli`, `ffi`) stays 100% domain-agnostic with zero LLM code and must never depend on `adapters/`, `bridges/`, or `xtask`.
-  - `substrate/interpretation/spec`, `substrate/interpretation/runtime`, and `adapters/projection` remain zero external dependencies and zero `std::fs` (WASM-compatible); `adapters/llm` also keeps zero `std::fs`; isolated `apps/liminika/llama` (`Realization`) keeps zero external crates, zero `std::fs`, and isolates `std::net` strictly to `transport.rs`.
-  - `platform/fs` is the sole crate permitted external cryptographic dependencies (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`); never add custom crypto.
-  - `substrate/interpretation/ffi` depends strictly on `crates/{liminal,kernel,core}` (`0` external deps, `0` alloc, `0` float, `0 void*`).
-- **Unsafe code policy**: All 11 non-FFI crates (10 root crates + isolated `apps/liminika/llama`) enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `19` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
+- **5-tier, 15-crate unified workspace** (governed by `xtask/` `Envelope` with `<= 4` immediate subdirectories per non-exempt directory):
+  - `substrate/` (`abstraction/{liminal,kernel,core}` + `interpretation/{spec,runtime,ffi}`) stays 100% domain-agnostic with zero LLM code and zero external dependencies (`Law R2 = 0`, `Law R3 = 0`).
+  - `substrate/abstraction/*`, `substrate/interpretation/{spec,runtime}`, and `adapters/{projection,llm}` remain zero external dependencies and zero OS I/O (`7` WASM-compatible crates).
+  - `platform/crypto` is the sole crate permitted external cryptographic dependencies (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`); never add custom crypto. `platform/{fs,crypto,net,process}` remain permanently frozen single-capability layers with `0` cross-platform or adapter dependencies.
+  - `substrate/interpretation/ffi` depends strictly on `substrate/abstraction/{liminal,kernel,core}` (`0` external deps, `0` runtime dep, `0` alloc, `0` float, `0 void*`).
+- **Unsafe code policy**: All 14 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `19` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
 - **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in `substrate/abstraction/liminal/src/invariants.rs` and each crate's `invariants.rs`.
 - **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, or `adapters/llm/src/pooling/startup_prior_probes.txt`.
 - **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `< 2,000` prod LOC/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
@@ -63,9 +63,7 @@ Normalizes text files to LF, repairs two-line file + SPDX headers on non-frozen 
 
 ```bash
 cargo fmt --all -- --check
-cargo fmt --manifest-path apps/liminika/llama/Cargo.toml -- --check
 cargo deny --locked check advisories bans licenses sources
-cargo deny --locked --manifest-path apps/liminika/llama/Cargo.toml --config apps/liminika/llama/deny.toml check advisories bans licenses sources
 cargo deny --locked --manifest-path archive/eval/candle_eval/Cargo.toml --config archive/eval/candle_eval/deny.toml check advisories bans licenses sources
 cargo xtask --ci-local --skip-deny
 cargo xtask --check --hotspots
@@ -73,16 +71,13 @@ cargo xtask --check-copyleft
 cargo xtask --check-cpp
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
-cargo clippy --locked --manifest-path apps/liminika/llama/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
-cargo test --locked --manifest-path apps/liminika/llama/Cargo.toml --all-targets
-cargo test --locked --manifest-path apps/liminika/llama/Cargo.toml --doc
 ```
 
 ### Native C11 / C++20 C-ABI Checks (`ffi/`)
 
-Build `liminika-ffi` in release mode first so CMake can link all 13 exported symbols (on Windows, run inside a Visual Studio x64 Developer Command Prompt / `vcvars64.bat`):
+Build `liminika-ffi` in release mode first so CMake can link all 12 exported symbols (on Windows, run inside a Visual Studio x64 Developer Command Prompt / `vcvars64.bat`):
 
 ```bash
 cargo build --locked --release -p liminika-ffi

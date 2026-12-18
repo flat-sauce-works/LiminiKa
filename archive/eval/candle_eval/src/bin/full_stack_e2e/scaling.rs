@@ -10,14 +10,14 @@ use std::time::Instant;
 
 use liminika_kernel::StepBudget;
 use liminika_llm::{
-    GPU_VRAM_DELTA_BYTES, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeError,
-    PrebakeFingerprint, RuntimeBridgeError, default_startup_prior_probes,
+    GPU_VRAM_DELTA_BYTES, LlmRuntimeError, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact,
+    PrebakeError, PrebakeFingerprint, default_startup_prior_probes,
 };
 use liminika_platform_crypto::AuditedCryptoProvider;
 use liminika_runtime::{
     DomainStepRequest, ExecutorSlotId, HashAlgorithm, IntegrityPolicy, LmnkPackageError, SpaceId,
-    TopologyGraph, WallClockSec, compile_spec_to_blueprint, default_host_bounds,
-    default_host_residual, pack_lmnk_bytes_to_lmnkp_with_port, verify_lmnkp_with_port,
+    TopologyGraph, WallClockSec, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual, pack_lmnk_bytes_to_lmnkp_with_port, verify_lmnkp_with_port,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -88,7 +88,7 @@ pub(crate) fn verify_cross_model_fingerprint_gate(
         .err();
 
     match err {
-        Some(RuntimeBridgeError::Prebake {
+        Some(LlmRuntimeError::Prebake {
             error: PrebakeError::FingerprintMismatch,
             ..
         }) => {
@@ -430,8 +430,8 @@ pub(crate) fn run_proof4_cross_space_isolation(
     let full_bp = compile_spec_to_blueprint(
         &full_doc,
         "full_stack_e2e.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )?;
     let full_atlas = TopologyGraph::from_blueprint(&full_bp)?;
 
@@ -485,7 +485,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
     // `process_llm_turn` Exterior sedimentation path using the prompt's own orthogonal residual
     // vector (`base_prior.residualize(&q_secret).0`, residual_ratio == 1.0) so Proof 4 verifies
     // cross-space isolation model-independently without distorting kernel physics.
-    if !vault_out.sedimented_hypothesis {
+    if !vault_out.sedimented_trace {
         let (orth_residual_q, _) = base_prebake.base_prior.residualize(&q_secret);
         vault_out = runtime.process_llm_turn(
             vault_sid,
@@ -502,7 +502,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         )?;
     }
     let vault_slot = ExecutorSlotId(vault_sid.0);
-    let secret_sedimented_in_vault = vault_out.sedimented_hypothesis
+    let secret_sedimented_in_vault = vault_out.sedimented_trace
         && runtime.llm_cache().resident(vault_slot).is_some_and(|s| {
             s.text_memory()
                 .iter()
@@ -545,7 +545,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         {
             triad_veto_count += 1;
         }
-        if out.commit_clearance_granted || out.sedimented_hypothesis {
+        if out.commit_clearance_granted || out.sedimented_trace {
             commit_contamination += 1;
         }
 
@@ -606,7 +606,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         &crypto,
     )?;
     let (_, detached_graph) =
-        verified.rebuild_graph(default_host_bounds(), default_host_residual())?;
+        verified.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
     let public_base_crc32_match =
         detached_graph.public_base_crc32() == full_atlas.public_base_crc32();
 

@@ -1,14 +1,14 @@
 // name: platform/crypto/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Frozen physical cryptographic capability bridge (`liminika-platform-crypto`, `Rank 2`).
+//! Frozen physical cryptographic capability layer (`liminika-platform-crypto`, `Rank 2`).
 //!
 //! Sole workspace confinement room for the 5 audited cryptographic crates (`blake3`,
 //! `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`):
 //! - `0` `std::fs`, `0` `std::net`, `0` `std::process`, `0` `std::env`.
 //! - `0` `Rank 0` imports (`Law R2 = 0`).
 //! - Implements [`liminika_runtime::TempNonceSource`], [`liminika_runtime::StateSealCipher`],
-//!   [`liminika_runtime::PackageSignaturePort`], and [`liminika_runtime::KeyProvider`].
+//!   [`liminika_runtime::SignatureVerifier`], and [`liminika_runtime::KeyProvider`].
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -17,10 +17,10 @@ use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use liminika_runtime::{
-    CONTENT_HASH_BYTES, CryptoPortError, DormantSpaceState, HashAlgorithm, IntegrityError,
+    CONTENT_HASH_BYTES, CryptoError, DormantSpaceState, HashAlgorithm, IntegrityError,
     IntegrityPolicy, IntegrityReport, KeyProvider, LmnkPackageError, PUBLIC_KEY_BYTES,
-    PackageSignaturePort, SECRET_KEY_SEED_BYTES, SIGNATURE_BYTES, StateIoError,
-    StateLoadExpectation, StateSealCipher, TempNonceSource, VerifiedPackage, VerifyingPublicKey,
+    SECRET_KEY_SEED_BYTES, SIGNATURE_BYTES, SignatureVerifier, StateIoError, StateLoadExpectation,
+    StateSealCipher, TempNonceSource, VerifiedPackage, VerifyingPublicKey,
     build_archive_sig_message, build_container_sig_message, decode_lmnkl_for_space_with_port,
     encode_lmnkl_with_port, pack_lmnk_bytes_to_lmnkp_with_port,
     verify_archive_entries_integrity_with_port, verify_container_integrity_with_port,
@@ -42,11 +42,11 @@ impl OsNonceSource {
 }
 
 impl TempNonceSource for OsNonceSource {
-    fn next_nonce_16(&self) -> Result<[u8; 16], CryptoPortError> {
+    fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError> {
         let mut buf = [0u8; 16];
-        getrandom::fill(&mut buf).map_err(|_| CryptoPortError::RngFailed)?;
+        getrandom::fill(&mut buf).map_err(|_| CryptoError::RngFailed)?;
         if buf.iter().all(|&b| b == 0) {
-            return Err(CryptoPortError::RngFailed);
+            return Err(CryptoError::RngFailed);
         }
         Ok(buf)
     }
@@ -85,7 +85,7 @@ impl StreamHasher {
 }
 
 /// Audited physical cryptographic provider implementing [`StateSealCipher`] (BLAKE3 / SHA-256) and
-/// [`PackageSignaturePort`] (Ed25519 `verify_strict`).
+/// [`SignatureVerifier`] (Ed25519 `verify_strict`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AuditedCryptoProvider;
 
@@ -111,11 +111,11 @@ impl StateSealCipher for AuditedCryptoProvider {
     }
 }
 
-impl PackageSignaturePort for AuditedCryptoProvider {
-    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoPortError> {
-        let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| CryptoPortError::InvalidKey)?;
+impl SignatureVerifier for AuditedCryptoProvider {
+    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
+        let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| CryptoError::InvalidKey)?;
         if vk.is_weak() {
-            return Err(CryptoPortError::InvalidKey);
+            return Err(CryptoError::InvalidKey);
         }
         Ok(())
     }
@@ -125,14 +125,14 @@ impl PackageSignaturePort for AuditedCryptoProvider {
         pubkey: &[u8; 32],
         message: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CryptoPortError> {
-        let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| CryptoPortError::InvalidKey)?;
+    ) -> Result<(), CryptoError> {
+        let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| CryptoError::InvalidKey)?;
         if vk.is_weak() {
-            return Err(CryptoPortError::InvalidKey);
+            return Err(CryptoError::InvalidKey);
         }
         let sig = Signature::from_bytes(signature);
         vk.verify_strict(message, &sig)
-            .map_err(|_| CryptoPortError::SignatureVerificationFailed)
+            .map_err(|_| CryptoError::SignatureVerificationFailed)
     }
 }
 
@@ -459,7 +459,7 @@ mod tests {
             provider
                 .verify_strict(wrong_kp.verifying_key().as_bytes(), b"hello-world", &sig)
                 .unwrap_err(),
-            CryptoPortError::SignatureVerificationFailed
+            CryptoError::SignatureVerificationFailed
         );
 
         // Streaming chunk digest must match single-buffer reference for both BLAKE3 and SHA-256.

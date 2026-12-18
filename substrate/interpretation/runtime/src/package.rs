@@ -27,14 +27,14 @@ use crate::integrity_codec::{
     verify_container_integrity_with_port,
 };
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
-use crate::ports::{HashAlgorithm, KeyProvider, PackageSignaturePort, StateSealCipher};
-use crate::spec_bridge::{
-    SpecCompileError, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
+use crate::ports::{HashAlgorithm, KeyProvider, SignatureVerifier, StateSealCipher};
+use crate::spec_compiler::{
+    SpecCompileError, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
 };
-use crate::telemetry::HOST_BOUND_AXES;
+use crate::telemetry::RUNTIME_BOUND_AXES;
 use crate::topology_graph::{GraphBlueprint, TopologyGraph};
 use crate::zip_codec::{
-    PKZIP_CD_FIXED_BYTES, PKZIP_EOCD_FIXED_BYTES, PKZIP_LFH_FIXED_BYTES, PendingEntry,
+    PKZIP_CD_FIXED_BYTES, PKZIP_EOCD_FIXED_BYTES, PKZIP_LFH_FIXED_BYTES, StagedZipEntry,
     build_zip_from_slices, parse_and_validate_zip_bytes,
 };
 use crate::{EXT_BLUEPRINT, EXT_LOCAL_STATE};
@@ -314,7 +314,7 @@ fn escape_json_str(input: &str) -> String {
 /// triple hard-reject validation.
 #[derive(Debug, Default, Clone)]
 pub struct LmnkPackageBuilder {
-    entries: Vec<PendingEntry>,
+    entries: Vec<StagedZipEntry>,
     seen_names: BTreeSet<String>,
     accumulated_bytes: usize,
 }
@@ -381,7 +381,7 @@ impl LmnkPackageBuilder {
             )));
         }
         self.accumulated_bytes += entry_wire_bytes;
-        self.entries.push(PendingEntry {
+        self.entries.push(StagedZipEntry {
             name,
             payload,
             align_64,
@@ -481,7 +481,7 @@ impl LmnkPackageBuilder {
         let digest = compute_archive_entries_digest_with_port(hash_algo, &refs, cipher);
 
         let mut extra = Vec::with_capacity(extra_entries);
-        extra.push(PendingEntry {
+        extra.push(StagedZipEntry {
             name: hash_algo.archive_entry_name().to_string(),
             payload: digest.to_vec(),
             align_64: false,
@@ -489,7 +489,7 @@ impl LmnkPackageBuilder {
         if let Some(kp) = signing_key {
             let msg = build_archive_sig_message(hash_algo, &digest);
             let sig = kp.sign_message(msg.as_bytes());
-            extra.push(PendingEntry {
+            extra.push(StagedZipEntry {
                 name: ARCHIVE_ENTRY_SIGNATURE.to_string(),
                 payload: sig.to_vec(),
                 align_64: false,
@@ -552,7 +552,7 @@ impl LmnkPackageOwned {
         &self,
         policy: &IntegrityPolicy,
         cipher: &dyn StateSealCipher,
-        sig_port: &dyn PackageSignaturePort,
+        sig_port: &dyn SignatureVerifier,
     ) -> Result<IntegrityReport, LmnkPackageError> {
         let mut pairs: Vec<(&str, &[u8])> = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
@@ -590,7 +590,7 @@ impl VerifiedPackage {
     /// Returns [`SpecCompileError`] if compilation or `TopologyGraph` verification fails.
     pub fn rebuild_graph(
         &self,
-        default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
+        default_bounds: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
         default_residual: ResidualPolicy,
     ) -> Result<(GraphBlueprint, Arc<TopologyGraph>), SpecCompileError> {
         let blueprint = compile_spec_to_blueprint(
@@ -614,7 +614,7 @@ impl VerifiedPackage {
         resource_name: &str,
         policy: &IntegrityPolicy,
         cipher: &dyn StateSealCipher,
-        sig_port: &dyn PackageSignaturePort,
+        sig_port: &dyn SignatureVerifier,
     ) -> Result<&[u8], LmnkPackageError> {
         let entry_name = format!("{LMNKP_RESOURCE_PREFIX}{resource_name}.bin");
         let entry = self
@@ -910,8 +910,8 @@ where
     let bp = compile_spec_to_blueprint(
         &portable_doc,
         LMNKP_ENTRY_SOURCE,
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )?;
     let graph = TopologyGraph::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
@@ -1018,7 +1018,7 @@ pub fn verify_lmnkp_with_port(
     bytes: Vec<u8>,
     policy: &IntegrityPolicy,
     cipher: &dyn StateSealCipher,
-    sig_port: &dyn PackageSignaturePort,
+    sig_port: &dyn SignatureVerifier,
 ) -> Result<VerifiedPackage, LmnkPackageError> {
     let archive = LmnkPackageOwned::from_bytes(bytes)?;
     let integrity = archive.verify_integrity_with_port(policy, cipher, sig_port)?;
@@ -1060,7 +1060,8 @@ pub fn verify_lmnkp_with_port(
         document,
     };
 
-    let (_bp, graph) = verified.rebuild_graph(default_host_bounds(), default_host_residual())?;
+    let (_bp, graph) =
+        verified.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
 
     verify_manifest_json(
         &manifest_str,
@@ -1129,7 +1130,7 @@ pub fn verify_lmnkp_bytes_with_port(
     bytes: &[u8],
     policy: &IntegrityPolicy,
     cipher: &dyn StateSealCipher,
-    sig_port: &dyn PackageSignaturePort,
+    sig_port: &dyn SignatureVerifier,
 ) -> Result<VerifiedPackage, LmnkPackageError> {
     verify_lmnkp_with_port(bytes.to_vec(), policy, cipher, sig_port)
 }
@@ -1137,8 +1138,8 @@ pub fn verify_lmnkp_bytes_with_port(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::CryptoPortError;
-    use crate::spec_bridge::compile_lmnk_source_to_graph;
+    use crate::ports::CryptoError;
+    use crate::spec_compiler::compile_lmnk_source_to_graph;
     use liminika_core::compute_crc32_ieee;
 
     #[derive(Clone, Copy)]
@@ -1166,10 +1167,10 @@ mod tests {
         }
     }
 
-    impl PackageSignaturePort for StubCrypto {
-        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoPortError> {
+    impl SignatureVerifier for StubCrypto {
+        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
             if pubkey.iter().all(|&b| b == 0) {
-                return Err(CryptoPortError::InvalidKey);
+                return Err(CryptoError::InvalidKey);
             }
             Ok(())
         }
@@ -1179,8 +1180,8 @@ mod tests {
             _pubkey: &[u8; 32],
             _message: &[u8],
             _signature: &[u8; 64],
-        ) -> Result<(), CryptoPortError> {
-            Err(CryptoPortError::SignatureVerificationFailed)
+        ) -> Result<(), CryptoError> {
+            Err(CryptoError::SignatureVerificationFailed)
         }
     }
 
@@ -1257,8 +1258,8 @@ mod tests {
         let (_, _, graph) = compile_lmnk_source_to_graph(
             src,
             LMNKP_ENTRY_SOURCE,
-            default_host_bounds(),
-            default_host_residual(),
+            default_runtime_bounds(),
+            default_runtime_residual(),
         )
         .expect("compile");
         let bad_manifest = format!(

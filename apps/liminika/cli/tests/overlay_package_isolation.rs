@@ -18,8 +18,8 @@ use liminika_platform_crypto::{SigningKeyPair, verify_lmnkp};
 use liminika_runtime::{
     DecayUnitSec, DomainRuntime, DomainStepRequest, HashAlgorithm, IntegrityPolicy,
     LMNKP_ENTRY_SOURCE, NoopStateStore, OverlaySpawnRequest, SpaceId, StaticTelemetrySource,
-    TelemetryScope, WallClockSec, compile_spec_to_blueprint, default_host_bounds,
-    default_host_residual,
+    TelemetryScope, WallClockSec, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -57,8 +57,8 @@ space hub_root {
     let bp = compile_spec_to_blueprint(
         &doc,
         LMNKP_ENTRY_SOURCE,
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .expect("compile blueprint");
 
@@ -166,10 +166,10 @@ space hub_root {
     let loaded_b = verify_lmnkp(bytes_b.clone(), &policy).expect("verify world B .lmnkp");
 
     let (_bp_a, graph_a) = loaded_a
-        .rebuild_graph(default_host_bounds(), default_host_residual())
+        .rebuild_graph(default_runtime_bounds(), default_runtime_residual())
         .expect("rebuild graph A");
     let (_bp_b, graph_b) = loaded_b
-        .rebuild_graph(default_host_bounds(), default_host_residual())
+        .rebuild_graph(default_runtime_bounds(), default_runtime_residual())
         .expect("rebuild graph B");
 
     // Portable `.lmnkp` archive bytes & compiled portable graphs match bit-for-bit, and neither

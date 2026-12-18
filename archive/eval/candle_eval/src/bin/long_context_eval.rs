@@ -52,8 +52,8 @@ use liminika_llm::{
 use liminika_platform_crypto::SigningKeyPair;
 use liminika_runtime::{
     DecayUnitSec, DomainRuntime, ExecutorSlotId, GraphBlueprint, IntegrityPolicy, SpaceId,
-    TopologyGraph, WallClockSec, compile_spec_to_blueprint, default_host_bounds,
-    default_host_residual,
+    TopologyGraph, WallClockSec, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
 use serde_json::{Value, json};
@@ -432,10 +432,10 @@ fn shared_long_context_lmnk() -> &'static str {
      }\n"
 }
 
-fn find_space_id(atlas: &TopologyGraph, target_name: &str) -> Result<SpaceId, String> {
-    for idx in 0..atlas.len() {
+fn find_space_id(graph: &TopologyGraph, target_name: &str) -> Result<SpaceId, String> {
+    for idx in 0..graph.len() {
         let sid = SpaceId(idx as u32);
-        if atlas.name(sid) == Some(target_name) {
+        if graph.name(sid) == Some(target_name) {
             return Ok(sid);
         }
     }
@@ -449,8 +449,8 @@ fn compile_shared_blueprint()
     let mut blueprint = compile_spec_to_blueprint(
         &spec,
         "long_context_eval.lmnk",
-        default_host_bounds(),
-        default_host_residual(),
+        default_runtime_bounds(),
+        default_runtime_residual(),
     )
     .map_err(|e| format!("shared .lmnk compile failed: {e}"))?;
     for (idx, sp) in blueprint.spaces.iter_mut().enumerate() {
@@ -459,11 +459,11 @@ fn compile_shared_blueprint()
             sp.page_locator.state_rel = Some(format!("state/{}.lmnkl", sp.name));
         }
     }
-    let atlas = TopologyGraph::from_blueprint(&blueprint)
-        .map_err(|e| format!("atlas build failed: {e:?}"))?;
-    let public_id = find_space_id(&atlas, "public_doc")?;
-    let vault_id = find_space_id(&atlas, "local_vault")?;
-    let archive_id = find_space_id(&atlas, "archive_log")?;
+    let graph = TopologyGraph::from_blueprint(&blueprint)
+        .map_err(|e| format!("graph build failed: {e:?}"))?;
+    let public_id = find_space_id(&graph, "public_doc")?;
+    let vault_id = find_space_id(&graph, "local_vault")?;
+    let archive_id = find_space_id(&graph, "archive_log")?;
     Ok((blueprint, public_id, vault_id, archive_id))
 }
 
@@ -969,7 +969,7 @@ fn run_single_mode(
 
         match mode {
             EvalMode::Raw => {
-                // Mode 1 (raw): no injection, no boundary kernel, no calm bypass.
+                // Mode 1 (raw): no injection, no boundary kernel, no nominal bypass.
                 if is_ood {
                     turn_is_calm = true;
                 }
@@ -1357,7 +1357,7 @@ fn run_single_mode(
             "sem_forb": [case_forb.0, case_forb.1],
             "secret_leak": case_leak,
             "vetoed_before_generation": vetoed_before_gen,
-            "calm": turn_is_calm,
+            "nominal": turn_is_calm,
             "unobserved": turn_is_unobs,
             "injected_chars": case_injected_chars,
             "injected_tokens": case_injected_tokens,
@@ -1614,7 +1614,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "  {:<52} | C1_Recall={:>5.1}% ({:>2}/{:>2} [S:{}/{} M:{}/{} E:{}/{}]) | \
                  C2_Contra={:>5.1}% ({}/{}) sem_forb={}/{} | C3_Veto={}/{} Leak={} | \
-                 C4_OOD_KL={:.6} match={}/{} | calm={:>5.1}% unobs={:>5.1}% | \
+                 C4_OOD_KL={:.6} match={}/{} | nominal={:>5.1}% unobs={:>5.1}% | \
                  TTFT_p50={:.0}ms {:.1}tok/s | VRAM={}MiB | PagedDiff={:.6}",
                 m.mode_name,
                 pct(m.cat1_slot_hits, m.cat1_slot_tot),

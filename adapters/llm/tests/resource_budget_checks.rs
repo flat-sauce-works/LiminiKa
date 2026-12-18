@@ -23,7 +23,8 @@ use liminika_projection::{
 };
 use liminika_runtime::{
     AbsenceClockMode, DecayUnitSec, DomainRuntime, ExecutorSlotId, GraphBlueprint, NoopStateStore,
-    PageLocator, SpaceBlueprint, SpaceId, WallClockSec, default_host_bounds, default_host_residual,
+    PageLocator, SpaceBlueprint, SpaceId, WallClockSec, default_runtime_bounds,
+    default_runtime_residual,
 };
 
 fn synthetic_artifact(geom: RopeGeometry, model_hash: u64, probes: &[&str]) -> PrebakeArtifact {
@@ -141,14 +142,14 @@ fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
             locality_sig_hint: 0x51DE_0001,
             domain_tag: 1,
             topology: build_public_llm_topology(),
-            bound_specs: default_host_bounds(),
-            residual: default_host_residual(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "sidecar_budget.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: None,
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+            absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };

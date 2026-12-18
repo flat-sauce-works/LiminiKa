@@ -21,7 +21,7 @@ live in [`xtask/src/envelope/`](./xtask/src/envelope/mod.rs). All non-exempt dir
 
 - `substrate/abstraction/liminal` (`Lv.0`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Lacuna`, `Clearance`, `BoundaryPulse`, `scrub_bytes_in_place`, wire SSOT [`invariants.rs`](./substrate/abstraction/liminal/src/invariants.rs).
 - `substrate/abstraction/kernel` (`Lv.1`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `step_kernel`, `ValidatedTopology`, `ContactLens`, `lane_select`.
-- `substrate/abstraction/core` (`Lv.2`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Aligned64`, CRC32, `vector_scale`, `LMNK` v3 (`0x0000_0900`), `TraceBank`/`BoundBank`/`PendingMap`.
+- `substrate/abstraction/core` (`Lv.2`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Aligned64`, CRC32, `vector_scale`, `LMNK` v3 (`0x0000_0900`), `TraceBank`/`BoundBank`.
 - `substrate/interpretation/spec` (`Lv.3`): `std`, `0 unsafe`/`float`/`fs`/`net`/`ext`, WASM — `.lmnk` parser, validator, `detach_local`, renderer.
 - `substrate/interpretation/runtime` (`Lv.3`): `std`, `0 unsafe`/`fs`/`net`/`ext`, WASM — `DomainRuntime`, `DomainWholeView`, `TopologyGraph`, `PageManager`, `ObserverIndex`, `MapTelemetryIndex`, `OverlayPool`, `ResourceBroker`, pure R1 `.lmnkl`/`.lmnkp` codecs, and `Copy` 0-`String` capability ports (`RawSlotStore`, `StateSealCipher`, `FileAclEnforcer`, `LocalBlobStore`).
 - `substrate/interpretation/ffi` (`Lv.3`): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`/`alloc`/`float`/`void*` — C-ABI `0x0000_0900` over `Lv.0..=Lv.2` only (`0` runtime dep, [`ffi_ptr.rs`](./substrate/interpretation/ffi/src/ffi_ptr.rs)).

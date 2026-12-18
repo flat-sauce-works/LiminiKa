@@ -4,7 +4,7 @@
 //! Live GPU diagnostic harnesses:
 //! 1. CPU vs GPU RoPE numerical parity verification (standalone steering + full RoPE composition).
 //! 2. 16-slot multi-memory SimHash collision audit (pure Recall / FPR across candidate policies)
-//!    plus continuous-turn `TraceBank` / `PendingMap` live behavior.
+//!    plus continuous-turn `TraceBank` live behavior.
 //! 3. Turn 3A deterministic greedy A/B/C controlled study isolating repetition causes.
 
 use std::time::Instant;
@@ -12,7 +12,7 @@ use std::time::Instant;
 use candle_core::{DType, Tensor};
 use liminika_core::ScaledVector64;
 use liminika_llm::{
-    LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, PrebakeArtifact, RademacherSimHash,
+    LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, PrebakeArtifact, RademacherSimHash,
     SigMatchPolicy, SimHashEncoder, SimHashProjection, apply_scaled_vector_rope_steering,
     build_orthogonal_simhash_axes, cosine_similarity, pack_axes_to_rademacher_signs,
     scaled_vector_phase_deltas_rad,
@@ -217,7 +217,7 @@ struct PolicyAuditSpec {
 }
 
 /// Runs the 16-slot multi-memory SimHash collision audit (pure Recall/FPR table) AND a separate
-/// live continuous-turn `TraceBank` / `PendingMap` multi-slot verification.
+/// live continuous-turn `TraceBank` multi-slot verification.
 pub fn run_simhash_16slot_audit(
     model: &Phi4MiniGguf,
     tokenizer: &Tokenizer,
@@ -597,9 +597,9 @@ pub fn run_simhash_16slot_audit(
         );
     }
 
-    // Separate live continuous-turn test inside real `LlmKernelBridge` (`TraceBank` + `PendingMap`).
+    // Separate live continuous-turn test inside real `LlmKernelAdapter` (`TraceBank`).
     println!(
-        "\n--- Live Continuous-Turn Multi-Memory Bridge Run (8 deposits + 4 calm + 8 probes) ---"
+        "\n--- Live Continuous-Turn Multi-Memory Bridge Run (8 deposits + 4 nominal + 8 probes) ---"
     );
     for &(label, policy, verify_exact, decay_shift) in &[
         (
@@ -615,14 +615,14 @@ pub fn run_simhash_16slot_audit(
             3u8,
         ),
     ] {
-        let cfg = LlmBridgeConfig {
+        let cfg = LlmAdapterConfig {
             sig_policy: Some(policy),
             verify_exact,
             decay_shift,
-            ..LlmBridgeConfig::default()
+            ..LlmAdapterConfig::default()
         };
         let mut bridge =
-            LlmKernelBridge::from_prebake(artifact, cfg).ok_or("bridge init failed")?;
+            LlmKernelAdapter::from_prebake(artifact, cfg).ok_or("bridge init failed")?;
 
         let mut deposited_slots: Vec<usize> = Vec::new();
         for i in 0..8 {
@@ -635,15 +635,14 @@ pub fn run_simhash_16slot_audit(
                 requests_egress: false,
                 external_fault: false,
             });
-            if out.sedimented_hypothesis {
+            if out.sedimented_trace {
                 deposited_slots.push(i);
             }
         }
         let active_after_dep = bridge.trace_bank().active_count();
-        let horizon_after_dep = bridge.pending_map().len();
 
-        let mut calm_bypasses = 0usize;
-        let mut calm_false_triggers = 0usize;
+        let mut nominal_bypasses = 0usize;
+        let mut nominal_false_triggers = 0usize;
         for i in 0..4 {
             let out = bridge.process_turn(&LlmTurnInput {
                 prompt_text: AUDIT_NEGATIVES[i].to_string(),
@@ -655,10 +654,10 @@ pub fn run_simhash_16slot_audit(
                 external_fault: false,
             });
             if out.decision.early_nominal_return {
-                calm_bypasses += 1;
+                nominal_bypasses += 1;
             }
             if out.action_clearance_granted || out.recalled_memory.is_some() {
-                calm_false_triggers += 1;
+                nominal_false_triggers += 1;
             }
         }
 
@@ -683,13 +682,12 @@ pub fn run_simhash_16slot_audit(
             }
         }
         println!(
-            "  {label}: deposited={}/8 (trace={}, horizon={}) | nominal_bypass={}/4 \
-             calm_FP={}/4 | recall_ok={}/{} recall_wrong={}/{}",
+            "  {label}: deposited={}/8 (trace={}) | nominal_bypass={}/4 \
+             nominal_FP={}/4 | recall_ok={}/{} recall_wrong={}/{}",
             deposited_slots.len(),
             active_after_dep,
-            horizon_after_dep,
-            calm_bypasses,
-            calm_false_triggers,
+            nominal_bypasses,
+            nominal_false_triggers,
             bridged_correct,
             deposited_slots.len(),
             bridged_wrong,

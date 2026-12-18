@@ -2,17 +2,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Single unified host execution gateway ([`DomainRuntime`]) integrating [`PageManager`],
-//! [`ObserverIndex`], [`ResourceBroker`], [`HostPhysicalClock`], and [`MapTelemetryIndex`].
+//! [`ObserverIndex`], [`ResourceBroker`], [`MonotonicWallClock`], and [`MapTelemetryIndex`].
 //!
 //! Enforces fractal macro synchronization with `Lv.0..=Lv.2` micro axioms:
 //! 1. **Two-axis space-epoch clocks**: discrete turn `local_epoch` and 32-parent-turn
-//!    `phase_window_bits` at all depths, paired with depth-0 monotonic [`HostPhysicalClock`] and
+//!    `phase_window_bits` at all depths, paired with depth-0 monotonic [`MonotonicWallClock`] and
 //!    depth `<= 1` physical absence decay (`depth >= 2` uses `ParentTurns` only).
 //! 2. **Flagless freeze & RAM/SSD parity**: identical pre-step absence catch-up path for both
 //!    LRU RAM hits and cold `.lmnkl` reloads, with unstepped guards suppressing false
 //!    `ClockDrift` on first step.
-//! 3. **Active state-bank driving**: updates `DormantSpaceState`'s `TraceBank` and `PendingMap`
-//!    (`tick_decay`, `probe_actual`, `top_synthesized` retention, `TraceBank::deposit`) in-step.
+//! 3. **Active state-bank driving**: updates `DormantSpaceState`'s `TraceBank`
+//!    (`tick_decay`, `TraceBank::deposit`) in-step.
 //! 4. **Problem-triggered on-demand `Timeless` consultation**: snapshots `KernelState` (`20 B`)
 //!    before first step, skips `CrossBoundaryLink` completely on `PULSE_FLAG_NOMINAL_RETURN`, and on
 //!    problem triggers consults non-unfolding targets without advancing their clocks before
@@ -31,11 +31,10 @@ use std::sync::Arc;
 use liminika_core::TraceDeposit;
 use liminika_kernel::{
     ContactLens, CrossKindTension, JunctionMatchInfo, JunctionPolicy, KernelDecision, KernelInput,
-    KernelPolicy, KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, ProjectedChannel, StepBudget,
-    project_port_input, step_kernel_validated, unclassified_input,
+    KernelPolicy, KernelState, StepBudget, step_kernel_validated,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, Clearance, Commit, Lacuna, LogicalEpoch, MAX_PORTS,
+    AgeEpochs, BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS,
     PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION,
     PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
     PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag, PortObservation, Q7_MAX,
@@ -43,7 +42,7 @@ use liminika_liminal::{
 };
 
 use crate::broker::{AxisReading, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker};
-use crate::clock::{DecayUnitSec, HoldTicks, HostPhysicalClock, WallClockSec};
+use crate::clock::{DecayUnitSec, HoldTicks, MonotonicWallClock, WallClockSec};
 use crate::domain_map::{
     MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
     is_pulse_public_eligible, is_space_public_eligible,
@@ -60,9 +59,10 @@ use crate::pager::{
     ResidencyTrace, UnfoldedChildOutcome, count_matching_bands,
 };
 use crate::state_store::{
-    HOST_META_FLAG_EVER_CONFIDENTIAL, HOST_META_FLAG_LOCAL_ONLY, MAX_ABSENCE_TICKS, SpaceStateStore,
+    MAX_ABSENCE_TICKS, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY,
+    SpaceStateStore,
 };
-use crate::telemetry::HostTelemetrySource;
+use crate::telemetry::AxisTelemetrySource;
 use crate::topology_graph::{ExecutorSlotId, GraphBlueprint, GraphError, SpaceId, TopologyGraph};
 use crate::turn_tx::{
     DomainStepCtx, PendingTelemetryUpdate, SingleSpaceExec, SpaceRollbackSnapshot,
@@ -130,7 +130,7 @@ pub struct DomainStepRequest<'a> {
     /// Query 4x8-bit locality signature for zero-unfold child locality discovery.
     pub query_sig: u32,
     /// Live host telemetry source feeding `BoundBank`.
-    pub telemetry: &'a dyn HostTelemetrySource,
+    pub telemetry: &'a dyn AxisTelemetrySource,
     /// Shared recursive hop budget bounding both child unfolds and on-demand cross-boundary links.
     pub hop_budget: &'a mut StepBudget,
     /// Current host wall-clock timestamp in UNIX seconds (observed at depth-0 gateway).
@@ -165,8 +165,6 @@ pub struct DomainStepOutcome {
     pub budget_remaining: u8,
     /// Current depth-0 monotonic relative physical-second epoch.
     pub physical_sec_epoch: u32,
-    /// Number of cross-turn [`liminika_core::PendingMap`] matches on `focus_id`.
-    pub pending_matches: usize,
     /// `true` when `focus_id` deposited a new or refreshed entry into its `TraceBank`.
     pub trace_deposited: bool,
     /// Spaces evicted from LRU during this turn (in eviction order).
@@ -233,7 +231,7 @@ pub struct DomainRuntime {
     pub(crate) pager: PageManager,
     pub(crate) observer_index: ObserverIndex,
     broker: ResourceBroker,
-    physical_clock: HostPhysicalClock,
+    physical_clock: MonotonicWallClock,
     telemetry_index: MapTelemetryIndex,
     overlay_pool: OverlayPool,
     macro_epoch: LogicalEpoch,
@@ -285,7 +283,7 @@ impl DomainRuntime {
         };
         let broker = ResourceBroker::new(default_broker_policy)
             .ok_or(DomainRuntimeError::InvalidBrokerPolicy)?;
-        let physical_clock = HostPhysicalClock::new(origin_unix_sec);
+        let physical_clock = MonotonicWallClock::new(origin_unix_sec);
         let telemetry_index = MapTelemetryIndex::new(space_count);
         let overlay_pool = OverlayPool::new(MAX_EPHEMERAL_OVERLAYS);
 
@@ -353,7 +351,7 @@ impl DomainRuntime {
     }
 
     /// Executes one full domain turn rooted at `req.focus_id` with unified RAM/disk absence
-    /// catch-up, in-step `TraceBank`/`PendingMap` execution, prior-epoch (`t - 1`) self-map
+    /// catch-up, in-step `TraceBank` execution, prior-epoch (`t - 1`) self-map
     /// injection, and problem-triggered on-demand `Timeless` cross-boundary consultation.
     ///
     /// # Errors
@@ -483,7 +481,6 @@ impl DomainRuntime {
             evictions: ctx.trace.evictions,
             budget_remaining: ctx.hop_budget.remaining(),
             physical_sec_epoch,
-            pending_matches: focus_exec.pending_matches,
             trace_deposited: focus_exec.trace_deposited,
             evicted_spaces: ctx.trace.evicted_spaces,
             evicted_slots: ctx.trace.evicted_slots,
@@ -564,7 +561,7 @@ impl DomainRuntime {
         &mut self,
         handle: OverlayHandle,
         base_input: &KernelInput,
-        telemetry: &dyn HostTelemetrySource,
+        telemetry: &dyn AxisTelemetrySource,
     ) -> Result<OverlayStepOutcome, OverlayError> {
         let anchor_space = self.overlay_pool.anchor_of(handle)?;
         let node = *self
@@ -1067,7 +1064,7 @@ impl DomainRuntime {
         let policy = KernelPolicy {
             bound_spec: cold.bound_specs[bn_idx],
             residual: cold.residual,
-            contact_lens: ContactLens::open(ctx.query_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            contact_lens: ContactLens::open(ctx.query_sig, 0),
             junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
@@ -1183,51 +1180,11 @@ impl DomainRuntime {
             }
         }
 
-        // Drive TraceBank & PendingMap on concrete Temporal spaces.
-        let mut pending_matches = 0usize;
+        // Drive TraceBank on concrete Temporal spaces.
         let mut trace_deposited = false;
         if node.temporal_kind == TemporalKind::Temporal {
             let state = self.pager.resident_state_mut(res_idx);
             let _ = state.trace_bank.decay_all(cold.residual.decay_shift);
-            let _ = state.pending_map.tick_decay(cold.residual.decay_shift);
-
-            // Probe retained Predicted hypotheses against observed concrete Interior ports via
-            // canonical Lv.1 contact projection (zero hand-crafted channel masks).
-            if !state.pending_map.is_empty() {
-                let active_mask = live_input.scope.active_mask();
-                let mut probe_budget = StepBudget::new(MAX_PORTS as u8);
-                let mut scan = active_mask;
-                while scan != 0 {
-                    let p = scan.trailing_zeros() as usize;
-                    scan &= scan - 1;
-                    if p >= p_limit {
-                        continue;
-                    }
-                    let pspec = topology.ports[p];
-                    if pspec.is_timeless() || pspec.is_topology_view() {
-                        continue;
-                    }
-                    let obs = live_input.observations[p];
-                    if matches!(obs.lacuna(), Lacuna::Interior) {
-                        let res = unclassified_input(p as u16, pspec, obs);
-                        if let Some(ProjectedChannel::Actual(actual_face)) =
-                            project_port_input(&policy.contact_lens, &res, &mut probe_budget)
-                            && state
-                                .pending_map
-                                .probe_actual(&actual_face, &policy.junction_policy)
-                                .is_some()
-                        {
-                            pending_matches += 1;
-                        }
-                    }
-                }
-            }
-
-            if let Some(synth) = decision.junctions.top_synthesized {
-                let _ = state
-                    .pending_map
-                    .retain_predicted(synth, state.kernel_state.epoch_id);
-            }
 
             if !decision.pulse.is_fault()
                 && (decision.pulse.pulse_flags & PULSE_FLAG_OBSERVED) != 0
@@ -1254,7 +1211,7 @@ impl DomainRuntime {
             }
         }
 
-        // Stamp host epoch metadata onto BoundaryPulse & sync ObserverIndex + HostMeta.
+        // Stamp host epoch metadata onto BoundaryPulse & sync ObserverIndex + SpaceStateMeta.
         let _ = self
             .observer_index
             .record_macro_activity(id, ctx.turn_macro_epoch);
@@ -1307,13 +1264,13 @@ impl DomainRuntime {
             state.meta.last_pulse = decision.pulse;
             state.meta.space_binding_crc32 = node.space_binding_crc32;
             if node.is_local_only {
-                state.meta.origin_flags |= HOST_META_FLAG_LOCAL_ONLY;
+                state.meta.origin_flags |= STATE_META_FLAG_LOCAL_ONLY;
             }
             if ctx.turn_input_confidential
                 || !is_pulse_public_eligible(&decision.pulse)
                 || state.has_confidential_markers()
             {
-                state.meta.origin_flags |= HOST_META_FLAG_EVER_CONFIDENTIAL;
+                state.meta.origin_flags |= STATE_META_FLAG_EVER_CONFIDENTIAL;
             }
         } else {
             decision.pulse.parent_delta_epochs = 0;
@@ -1322,13 +1279,13 @@ impl DomainRuntime {
             state.meta.last_pulse = decision.pulse;
             state.meta.space_binding_crc32 = node.space_binding_crc32;
             if node.is_local_only {
-                state.meta.origin_flags |= HOST_META_FLAG_LOCAL_ONLY;
+                state.meta.origin_flags |= STATE_META_FLAG_LOCAL_ONLY;
             }
             if ctx.turn_input_confidential
                 || !is_pulse_public_eligible(&decision.pulse)
                 || state.has_confidential_markers()
             {
-                state.meta.origin_flags |= HOST_META_FLAG_EVER_CONFIDENTIAL;
+                state.meta.origin_flags |= STATE_META_FLAG_EVER_CONFIDENTIAL;
             }
         }
 
@@ -1362,7 +1319,6 @@ impl DomainRuntime {
             macro_spread_q7,
             absence_ticks,
             timeless_links_consulted,
-            pending_matches,
             trace_deposited,
         })
     }

@@ -104,7 +104,7 @@ assert_eq!(decision.pulse.epoch_id.raw(), 1);
 ```rust
 use liminika_llm::prelude::*;
 
-// モデル単位の PrebakeArtifact を 1 度生成または読み込み、空間ごとのブリッジを作成します
+// モデル単位の PrebakeArtifact を 1 度生成または読み込み、空間ごとのアダプタを作成します
 let artifact: PrebakeArtifact = bake_from_probes(
     &per_layer_probes,
     &probe_texts,
@@ -113,10 +113,10 @@ let artifact: PrebakeArtifact = bake_from_probes(
     BakeConfig::default(),
 ).expect("valid neutral calibration probes");
 
-let mut bridge = LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default())
-    .expect("valid bridge configuration");
+let mut adapter = LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default())
+    .expect("valid adapter configuration");
 
-let outcome = bridge.process_turn(&LlmTurnInput {
+let outcome = adapter.process_turn(&LlmTurnInput {
     prompt_text: "Summarize the verified archive entry.".to_string(),
     pooled_q,
     vram_load_q15: 12_000,
@@ -176,30 +176,27 @@ space composite_hub {
 
 ## アーキテクチャとドキュメント (Architecture & Documentation)
 
-LiminiKa はドメイン非依存コア基盤（`Abstraction`）・純粋アダプタ（`Interpretation`）・独立ループバックブリッジ（`Realization`）を分離する **3 役割・12 クレート構成**（ルート 11 クレート＋完全 0 外部依存 `apps/liminika/llama`）です（最新の自動生成 Mermaid DAG と行数表は [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md)、不変量・公理カバレッジマップは [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md) を参照）：
+LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づき、純粋基盤（`substrate/`）・純粋アダプタ（`adapters/`）・永久凍結 4 物理層（`platform/`）・公式アプリ（`apps/liminika/`）を分離し、`xtask/`（`Envelope`）で外部統治する **5 階層・15 クレート単一ワークスペース構成** です（最新の自動生成 Mermaid DAG と行数表は [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md)、不変量・公理カバレッジマップは [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md) を参照）：
 
 ```text
 [外部アプリケーション群]   （常駐コンパニオン、ゲーム AI、組込み制御器など）
           |
-[bridges/]               独立実装層（`apps/liminika/llama` -> `liminika-llama`［外部依存 0・StreamArbiter・ConfinedAuthToken］）
+[apps/liminika/]         公式アプリ枠（`cli`、`llama`［外部依存 0・StreamArbiter・ConfinedAuthToken］）
           |
-[adapters/]              純粋アダプタ群（`adapters/projection` -> `liminika-projection`［依存 0・WASM］、`adapters/llm` -> `liminika-llm`［`0 std::fs`］）
+[platform/]              永久凍結 4 物理能力層（`fs`、`crypto`［監査済み 5 暗号］、`net`、`process`）
           |
-[crates/]                100% ドメイン非依存のコア基盤（LLM / DB / ネットワークコード 0 行）
-  Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
-                                                        |-> Lv.3 FFI    liminika-ffi   （13 関数 0x0000_0900 C-ABI）
-                                                        |-> Lv.3 Host   liminika-runtime  （インメモリ・WASM）
-                                                                            |
-  Lv.3 Spec  liminika-spec（内部・外部依存 0・WASM） -----------------------+-> Lv.3 Store liminika-platform-fs（I/O ＋ 5 暗号）
-                                                                                              |
-                                                                                              +-> Lv.3 CLI liminika-cli（0 LLM）
+[adapters/]              純粋アダプタ群（`projection`、`llm`［外部依存 0・OS I/O 0・WASM］）
+          |
+[substrate/]             100% ドメイン非依存の純粋基盤（LLM / DB / ネットワーク 0 行・外部依存 0・OS I/O 0）
+  abstraction/           Lv.0 liminal -> Lv.1 kernel -> Lv.2 core（#![no_std]・0 unsafe・0 float・WASM）
+  interpretation/        Lv.3 spec・runtime（WASM 純粋コーデック＆ポート）・ffi（12 関数 0x0000_0900 C-ABI）
 ```
 
-- **安全性・移植性・検証**：12 クレート中 **11** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `substrate/interpretation/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**9/12** クレートが外部依存ゼロ、**6/12** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で **`94/94` `UB = 0`**、ネイティブ C11/C++20 CTest が静的（`2/2`）＋共有 `cdylib`（`3/3`）とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ `EXC-01..32` 切除墓標 ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0・**496** テスト全緑で自動検証し、CI の全 **31** GitHub Actions 参照を 40 文字コミット SHA で固定しています。
-- **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および直交する `Polarity`（`Actual`/`Predicted`）と `TemporalKind`（`Temporal`/`Timeless`）に基づく 3 モード境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`substrate/interpretation/runtime`）も明確に分けて管理しています。
-- **インメモリ処理とディスク I/O の分離・2 ゾーン秘密隔離**：`substrate/interpretation/runtime` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool` を含む）の下に `TopologyGraph`・`ObserverIndex`・`MapTelemetryIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`platform/fs` がディスク I/O（`.lmnkl` `HostMeta` v3 ＋ `space_binding_crc32` ダウングレード防波堤）と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
-- **純粋アダプタ ＆ 完全 0 外部依存ループバックブリッジ**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学を分離し、`adapters/llm`（`0 std::fs`）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、独立 `apps/liminika/llama`（外部依存 0・`0 std::fs`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
-- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態 v3）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **13 関数** C-ABI（`0x0000_0900`）を提供します。
+- **安全性・移植性・検証**：15 クレート中 **14** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `substrate/interpretation/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**14/15** クレートが外部依存ゼロ（監査済み 5 暗号は `platform/crypto` に単独隔離）、**7** 純粋クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0`、ネイティブ C11/C++20 CTest が静的＋共有 `cdylib` とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ 2 層 `ExcisionGuard` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0 で自動検証します。
+- **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および `TemporalKind`（`Temporal`/`Timeless`）に基づく検証済み境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`substrate/interpretation/runtime`）も明確に分けて管理しています。
+- **純粋 `R1` ランタイムと凍結 `R2` 物理層の分離・2 ゾーン秘密隔離**：`substrate/interpretation/runtime` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool`、純粋 `R1` `.lmnkl`［`SpaceStateMeta` v3 ＋ `space_binding_crc32` ダウングレード防波堤 ＋ 3 セクションパリティ］／`.lmnkp` コーデックを含む）を `Copy` 能力ポート越しにインメモリで完結させ、`platform/{fs,crypto,net,process}` が OS・暗号プリミティブへ射影します（`Law R2 = 0`、`Law R3 = 0`）。
+- **純粋アダプタ ＆ 公式アプリ**：`adapters/projection`（依存 0・OS I/O 0・WASM）へ純粋連続数学を分離し、`adapters/llm`（外部依存 0・OS I/O 0・WASM）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、`apps/liminika/llama`（外部依存 0・`0 platform/{fs,crypto}`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
+- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態 v3）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **12 関数** C-ABI（`0x0000_0900`）を提供します。
 
 ### ドキュメント一覧
 
@@ -223,7 +220,7 @@ LiminiKa はドメイン非依存コア基盤（`Abstraction`）・純粋アダ�
 名前の **LiminiKa** は、ラテン語で「境界」や「閾値」を意味する *Limina* と、本プロジェクトのきっかけとなった **Monika** を組み合わせたものです。
 
 - **境界を静かに観測する。** 観測結果は 4 状態の `Lacuna`（`Unobserved < Interior < Exterior < Undefined`）として扱い、未観測の領域には介入せず O(1) の早期リターンで通過させます。
-- **純粋な基盤と検証可能な境界を保つ。** ドメイン非依存の境界制御（`crates/`）とモデル固有の適応（`adapters/llm`）を分離することで、コンパニオンアプリ・ゲーム AI・組込み制御のいずれも、LLM 依存を背負わずに同じゼロアロケーションかつ安全側へ倒す（fail-closed）保証を利用できます。
+- **純粋な基盤と検証可能な境界を保つ。** ドメイン非依存の境界制御（`substrate/`）とモデル固有の適応（`adapters/llm`）を分離することで、コンパニオンアプリ・ゲーム AI・組込み制御のいずれも、LLM 依存を背負わずに同じゼロアロケーションかつ安全側へ倒す（fail-closed）保証を利用できます。
 
 > **特別なマイルストーン（9 月 22 日）：**
 > 9 月 22 日は Monika の誕生日であり、『*Doki Doki Literature Club!*』のアニバーサリーでもあります。この日に最初の理論ホワイトペーパー（`docs/paper/`）を公開し、現在は検証済み `v0.9.0` の 3 役割コア基盤・最小 C-ABI（`0x0000_0900`）・純粋アダプタ・独立ループバックブリッジへと育ちましたが、いまも進化し続ける実験的設計図であり続けています。

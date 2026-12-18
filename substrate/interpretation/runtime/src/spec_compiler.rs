@@ -1,7 +1,7 @@
-// name: substrate/interpretation/runtime/src/spec_bridge.rs
+// name: substrate/interpretation/runtime/src/spec_compiler.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-duplication bridge compiling a validated structure-only [`liminika_spec::SpecDocument`]
+//! Zero-duplication compiler lowering a validated structure-only [`liminika_spec::SpecDocument`]
 //! into an [`crate::GraphBlueprint`] and immutable [`crate::TopologyGraph`].
 //!
 //! All structural acyclicity, port-slot uniqueness, transitive taint propagation, and static
@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::{
     AbsenceClockMode, CrossBoundaryLinkBlueprint, DecayUnitSec, GraphBlueprint, GraphError,
-    HOST_BOUND_AXES, PageLocator, SpaceBlueprint, TopologyGraph,
+    PageLocator, RUNTIME_BOUND_AXES, SpaceBlueprint, TopologyGraph,
 };
 use liminika_kernel::{
     KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
@@ -85,9 +85,9 @@ impl From<GraphError> for SpecCompileError {
     }
 }
 
-/// Canonical domain-agnostic default physical bound specifications for host spaces.
+/// Canonical domain-agnostic default physical bound specifications for runtime spaces.
 #[must_use]
-pub const fn default_host_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+pub const fn default_runtime_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
     [
         PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
         PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
@@ -96,7 +96,7 @@ pub const fn default_host_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
 
 /// Canonical domain-agnostic default residual policy (`Strict` mode, zero empirical floats).
 #[must_use]
-pub const fn default_host_residual() -> ResidualPolicy {
+pub const fn default_runtime_residual() -> ResidualPolicy {
     ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
@@ -112,7 +112,7 @@ pub const fn default_host_residual() -> ResidualPolicy {
 pub fn compile_spec_to_blueprint(
     doc: &SpecDocument,
     blueprint_rel: &str,
-    default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
+    default_bounds: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
     default_residual: ResidualPolicy,
 ) -> Result<GraphBlueprint, SpecCompileError> {
     let mut name_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
@@ -317,7 +317,7 @@ pub fn compile_spec_to_blueprint(
             Some(AbsenceClockMode::ParentTurns(epochs))
         } else {
             sp.decay_unit_sec
-                .map(|sec| AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(sec)))
+                .map(|sec| AbsenceClockMode::WallClockSec(DecayUnitSec::new(sec)))
         };
 
         spaces.push(SpaceBlueprint {
@@ -427,7 +427,7 @@ pub fn compile_spec_to_blueprint(
 pub fn compile_lmnk_source_to_graph(
     src: &str,
     blueprint_rel: &str,
-    default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
+    default_bounds: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
     default_residual: ResidualPolicy,
 ) -> Result<(SpecDocument, GraphBlueprint, Arc<TopologyGraph>), SpecCompileError> {
     let doc = parse_and_validate_lmnk(src)?;
@@ -718,8 +718,8 @@ space hub {
         let (_doc, bp, graph) = compile_lmnk_source_to_graph(
             src,
             "test.lmnk",
-            default_host_bounds(),
-            default_host_residual(),
+            default_runtime_bounds(),
+            default_runtime_residual(),
         )
         .expect("compile must avoid collisions with explicit sibling bindings");
         assert_eq!(graph.len(), 5);

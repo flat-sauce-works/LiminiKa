@@ -11,7 +11,7 @@
 //!    `DomainMapFilter` subtree extraction.
 //! 4. `DomainRuntime` single gateway: nominal skip vs problem-triggered on-demand `Timeless`
 //!    consultation with strict `local_epoch += 1` (zero double-step) and `Timeless` `+0`, initial
-//!    anchor pulse, live `TraceBank`/`PendingMap` driving, prior-epoch (`t - 1`) self-excluded
+//!    anchor pulse, live `TraceBank` driving, prior-epoch (`t - 1`) self-excluded
 //!    `PORT_ROLE_TOPOLOGY_VIEW`, affine `Clearance<Commit>` mutation, and 2-mode escaped Mermaid.
 
 use std::cell::RefCell;
@@ -35,13 +35,13 @@ use liminika_liminal::{
 use liminika_runtime::{
     AbsenceClockMode, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainMapFilter, DomainRuntime,
     DomainStepRequest, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint,
-    GraphError, HOST_BOUND_AXES, HostPhysicalClock, NoopStateStore, ObserverIndex, PageLocator,
-    PersistenceMode, SlotHookError, SpaceBlueprint, SpaceId, SpaceStateStore, StateLoadExpectation,
-    StateStoreError, StateVerificationFailure, StaticTelemetrySource, TelemetryScope,
-    TopologyGraph, WallClockSec, validate_archive_relative_path,
+    GraphError, MonotonicWallClock, NoopStateStore, ObserverIndex, PageLocator, PersistenceMode,
+    RUNTIME_BOUND_AXES, SlotHookError, SpaceBlueprint, SpaceId, SpaceStateStore,
+    StateLoadExpectation, StateStoreError, StateVerificationFailure, StaticTelemetrySource,
+    TelemetryScope, TopologyGraph, WallClockSec, validate_archive_relative_path,
 };
 
-fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
     [
         PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
         PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
@@ -261,7 +261,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
 
     // 3. >= 35 physical seconds elapsing without parent cut turns must NOT exhaust phase window.
     let origin = WallClockSec::new(1_700_000_000);
-    let mut phys = HostPhysicalClock::new(origin);
+    let mut phys = MonotonicWallClock::new(origin);
     let (ep1, d1) = phys.observe(origin.saturating_add_sec(45));
     assert_eq!(ep1, 45);
     assert_eq!(d1, 45);
@@ -290,7 +290,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
         0,
         TemporalKind::Temporal,
         make_temporal_topo(2, false),
-        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+        Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
     );
     root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
     let bp = GraphBlueprint {
@@ -415,7 +415,7 @@ fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
         0,
         TemporalKind::Temporal,
         make_temporal_topo(4, false),
-        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+        Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
     );
     root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
     let mut child = make_space(
@@ -424,7 +424,7 @@ fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
         1,
         TemporalKind::Temporal,
         make_temporal_topo(2, false),
-        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+        Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
     );
     child.page_locator.state_rel = Some("local/child.lmnkl".to_string());
     let bp = GraphBlueprint {
@@ -525,14 +525,14 @@ fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
 
 #[test]
 fn graph_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_taint() {
-    // 1. Depth >= 2 HostPhysicalSec rejected fail-closed.
+    // 1. Depth >= 2 WallClockSec rejected fail-closed.
     let d0 = make_space(
         "d0",
         None,
         0,
         TemporalKind::Temporal,
         make_temporal_topo(4, false),
-        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(3600))),
+        Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(3600))),
     );
     let d1 = make_space(
         "d1",
@@ -540,7 +540,7 @@ fn graph_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_tain
         1,
         TemporalKind::Temporal,
         make_temporal_topo(4, false),
-        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(600))),
+        Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(600))),
     );
     let bad_d2 = make_space(
         "d2_bad",
@@ -548,7 +548,7 @@ fn graph_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_tain
         1,
         TemporalKind::Temporal,
         make_temporal_topo(2, false),
-        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+        Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
     );
     let err = TopologyGraph::from_blueprint(&GraphBlueprint {
         spaces: vec![d0.clone(), d1.clone(), bad_d2],
@@ -917,8 +917,8 @@ fn domain_runtime_nominal_skips_timeless_problem_recuts_once_and_drives_banks_an
     // 5. Affine Clearance<Commit, JunctionMatchInfo> mutation consumes the witness by value.
     let policy = JunctionPolicy::with_egress_triad();
     let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let fa = ChannelFace::actual(0, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
-    let fb = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
+    let fa = ChannelFace::new(0, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
+    let fb = ChannelFace::new(1, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
     let link = match_verified(&fa, &fb, &policy).unwrap();
     let commit_clearance = link.mint_commit_clearance(&policy).unwrap();
 
@@ -950,124 +950,9 @@ fn domain_runtime_nominal_skips_timeless_problem_recuts_once_and_drives_banks_an
     assert_eq!(rt.graph().name(SpaceId(0)), Some("root_v2"));
     // Verify untrusted/ephemeral junction cannot mint commit clearance in the first place.
     let untrusted =
-        ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
+        ChannelFace::new(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
     let link_u = match_verified(&fa, &untrusted, &policy).unwrap();
     assert!(link_u.mint_commit_clearance(&policy).is_none());
-}
-
-#[test]
-fn domain_runtime_drives_pending_map_synthesis_retention_decay_and_probe_actual() {
-    // Space with 3 ports: slot 0 anchor, slots 1 & 2 hypothesis (Exterior -> Predicted -> SyntheticPair
-    // synthesizes `top_synthesized` on turn 1, then turn 2 delivers Actual Interior -> probe_actual!).
-    let mut topo = SpaceTopology::empty();
-    topo.port_count = 3;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
-    topo.ports[0] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        RESTRICT_PINNED,
-        PORT_ROLE_ANCHOR,
-    );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
-    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
-    topo.recompute_masks();
-    topo.lane_count = 1;
-    topo.lanes[0] = LaneSpec::new(0b111, 0b001, 64, LANE_FLAG_BYPASS_OK);
-    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
-
-    let bp = GraphBlueprint {
-        spaces: vec![make_space(
-            "synth_space",
-            None,
-            0,
-            TemporalKind::Temporal,
-            topo,
-            None,
-        )],
-        cross_links: Vec::new(),
-    };
-    let origin = WallClockSec::new(1_700_000_000);
-    let mut rt = DomainRuntime::new(
-        &bp,
-        Box::new(NoopStateStore::new()),
-        4,
-        DecayUnitSec::DISABLED,
-        origin,
-    )
-    .expect("runtime");
-    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
-
-    // Turn 1: two Exterior observations with matching signature -> SyntheticPair synthesizes a
-    // Predicted ChannelFace (`top_synthesized`), which DomainRuntime retains in PendingMap!
-    let mut input1 = KernelInput::empty();
-    input1.scope = ScopeFrame::new(0b110, 0b110, 0);
-    for p in [1usize, 2usize] {
-        input1.observations[p].locality_sig = 0xAA_BB_CC_DD;
-        input1.observations[p].lacuna_code = LACUNA_CODE_EXTERIOR;
-        input1.observations[p].conflict_q7 = 48;
-        input1.observations[p].confidence_q7 = 96;
-    }
-    let mut b1 = StepBudget::new(4);
-    let out1 = rt
-        .step_domain(
-            DomainStepRequest {
-                focus_id: SpaceId(0),
-                base_input: &input1,
-                query_sig: 0xAA_BB_CC_DD,
-                telemetry: &telemetry,
-                hop_budget: &mut b1,
-                now_unix_sec: origin,
-            },
-            None,
-        )
-        .expect("turn 1 synthesis");
-    assert!(
-        out1.decision.junctions.top_synthesized.is_some(),
-        "two Exterior observations must synthesize a Predicted hypothesis"
-    );
-    assert_eq!(
-        rt.resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
-            .unwrap()
-            .pending_map
-            .len(),
-        1,
-        "DomainRuntime must retain top_synthesized in PendingMap"
-    );
-
-    // Turn 2: concrete Interior observation with matching signature triggers PendingMap::probe_actual!
-    let mut input2 = KernelInput::empty();
-    input2.scope = ScopeFrame::new(0b011, 0b011, 0);
-    input2.observations[0].locality_sig = 0xAA_BB_CC_DD;
-    input2.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
-    input2.observations[0].confidence_q7 = 100;
-    input2.observations[1].locality_sig = 0xAA_BB_CC_DD;
-    input2.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
-    input2.observations[1].confidence_q7 = 100;
-    let mut b2 = StepBudget::new(4);
-    let out2 = rt
-        .step_domain(
-            DomainStepRequest {
-                focus_id: SpaceId(0),
-                base_input: &input2,
-                query_sig: 0xAA_BB_CC_DD,
-                telemetry: &telemetry,
-                hop_budget: &mut b2,
-                now_unix_sec: origin.saturating_add_sec(1),
-            },
-            None,
-        )
-        .expect("turn 2 probe");
-    assert_eq!(
-        out2.pending_matches, 1,
-        "DomainRuntime must probe and consume retained Predicted hypothesis against Actual Interior"
-    );
-    assert_eq!(
-        rt.resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
-            .unwrap()
-            .pending_map
-            .len(),
-        0,
-        "matched hypothesis must be consumed from PendingMap"
-    );
 }
 
 #[derive(Default)]
@@ -1099,7 +984,7 @@ fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mas
         0,
         TemporalKind::Temporal,
         make_temporal_topo(3, false),
-        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+        Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
     );
     root_sp.executor_slot = Some(ExecutorSlotId(7));
     let ethics_sp = make_space(
@@ -1570,12 +1455,12 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         RESTRICT_NO_EGRESS,
     };
     use liminika_runtime::{
-        AxisId, AxisReading, BrokerActionPhase, BrokerDomain, BrokerPolicy, BrokerRecencyView,
-        DomainId, HoldTicks, HostTelemetrySource, OffloadTier, ReclaimResult,
+        AxisId, AxisReading, AxisTelemetrySource, BrokerActionPhase, BrokerDomain, BrokerPolicy,
+        BrokerRecencyView, DomainId, HoldTicks, OffloadTier, ReclaimResult,
     };
 
     struct FixedTelemetry([u16; 2], [bool; 2]);
-    impl HostTelemetrySource for FixedTelemetry {
+    impl AxisTelemetrySource for FixedTelemetry {
         fn sample_q15(&self) -> [u16; 2] {
             self.0
         }
@@ -2011,7 +1896,7 @@ fn host_clock_drift_respects_fault_and_policy_veto_and_clears_nominal_flag() {
         0,
         TemporalKind::Temporal,
         topo,
-        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(10))),
+        Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(10))),
     );
     space.is_local_only = true;
     let bp = GraphBlueprint {
@@ -2524,7 +2409,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
             > 0
     );
 
-    let (preview_tb, _preview_hm) = rt2
+    let preview_tb = rt2
         .preview_surviving_banks(SpaceId(1), origin, TelemetryScope::LocalInclusive)
         .expect("resident child preview");
     assert_eq!(

@@ -12,14 +12,14 @@
 
 /// Transport-agnostic sidecar client with KV taint latching, retries, and stream arbitration.
 pub mod client;
-/// Sanitized zero-secret error types (`BridgeError`, `HttpError`, `JsonError`).
+/// Sanitized zero-secret error types (`LlamaClientError`, `HttpError`, `JsonError`).
 pub mod error;
-/// Thin `liminika-runtime` <-> `liminika-llm` telemetry bridge helpers.
-pub mod host_bridge;
 /// Zero-external-dependency HTTP/1.1 (`Connection: close`) + Chunked + SSE framing engine.
 pub mod http;
 /// Zero-DOM RFC 8259 streaming JSON extractor for `/completion` and `/v1/chat/completions`.
 pub mod json_stream;
+/// Thin `liminika-runtime` <-> `liminika-llm` telemetry adapter helpers.
+pub mod runtime_telemetry;
 /// Model-agnostic 3-stage stream arbiter (`UpwardInterpreter -> step_kernel_validated ->
 /// DownwardInterpreter`) with bounded guard-priority repacking.
 pub mod stream_arbiter;
@@ -33,11 +33,7 @@ pub use self::client::{
     CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, MAX_TRANSIENT_RETRIES,
     PublicTurnResult, SidecarClientConfig, SsePostParams, StreamTransport, TransportTurnTiming,
 };
-pub use self::error::{BridgeError, HttpError, JsonError};
-pub use self::host_bridge::{
-    latency_sample_to_axis_reading, telemetry_scope_to_pack_scope,
-    tighten_budget_with_axis_telemetry,
-};
+pub use self::error::{HttpError, JsonError, LlamaClientError};
 pub use self::http::{
     DEFAULT_MAX_RESPONSE_BYTES, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES, StreamCompletionSummary,
     StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty,
@@ -45,6 +41,10 @@ pub use self::http::{
 };
 pub use self::json_stream::{
     FinishReason, MAX_JSON_DEPTH, MAX_TOP_LOGPROBS, ServerTimings, TokenEvent, parse_sse_json_event,
+};
+pub use self::runtime_telemetry::{
+    latency_sample_to_axis_reading, telemetry_scope_to_pack_scope,
+    tighten_budget_with_axis_telemetry,
 };
 pub use self::stream_arbiter::{
     ArbiterAction, ArbiterConfig, ArbiterSession, ArbiterStepOutput, DownwardInterpreter,

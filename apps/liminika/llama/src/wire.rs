@@ -20,7 +20,7 @@ use liminika_llm::confinement::{
 };
 use liminika_llm::packer::PublicPackedContext;
 
-use crate::error::{BridgeError, HttpError, JsonError};
+use crate::error::{HttpError, JsonError, LlamaClientError};
 use liminika_platform_net::LoopbackEndpoint;
 
 /// Target inference HTTP dialect supported by `liminika-llama`.
@@ -114,9 +114,9 @@ impl PublicCompletionRequest {
 
     /// Encodes the public JSON request body, clamping `cache_prompt` to `false` when
     /// `force_disable_cache` is set (for example, while the KV taint latch is held).
-    pub fn encode_json_body(&self, force_disable_cache: bool) -> Result<Vec<u8>, BridgeError> {
+    pub fn encode_json_body(&self, force_disable_cache: bool) -> Result<Vec<u8>, LlamaClientError> {
         if self.max_tokens == 0 {
-            return Err(BridgeError::InvalidRequest);
+            return Err(LlamaClientError::InvalidRequest);
         }
         let cache_prompt = self.cache_prompt && !force_disable_cache;
         let system_text = self.system_prompt.as_ref().map(PublicText::as_str);
@@ -140,7 +140,7 @@ impl PublicCompletionRequest {
     pub fn encode_confined_wire_body(
         &self,
         force_disable_cache: bool,
-    ) -> Result<ConfinedWireBody, BridgeError> {
+    ) -> Result<ConfinedWireBody, LlamaClientError> {
         let bytes = self.encode_json_body(force_disable_cache)?;
         Ok(ConfinedWireBody::from_vec(bytes, true))
     }
@@ -182,14 +182,14 @@ impl ConfinedAuthToken {
     /// Validates and seals a bearer authentication token.
     ///
     /// # Errors
-    /// Returns [`BridgeError::Http`] with [`HttpError::HeaderInjection`] if the token is empty or
+    /// Returns [`LlamaClientError::Http`] with [`HttpError::HeaderInjection`] if the token is empty or
     /// contains any byte outside visible ASCII `0x21..=0x7E` (rejecting `\r`, `\n`, `\0`, spaces,
     /// control characters, and non-ASCII bytes).
-    pub fn new(raw: impl Into<String>) -> Result<Self, BridgeError> {
+    pub fn new(raw: impl Into<String>) -> Result<Self, LlamaClientError> {
         let mut token = raw.into();
         if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
             scrub_string_capacity(&mut token);
-            return Err(BridgeError::Http(HttpError::HeaderInjection));
+            return Err(LlamaClientError::Http(HttpError::HeaderInjection));
         }
         Ok(Self { token })
     }
@@ -337,7 +337,7 @@ pub struct LoopbackConfinedRequest {
     pub dedicated_slot_id: Option<u32>,
     /// Explicit opt-in permitting OpenAI `/v1/chat/completions` dialect for confined turns at the
     /// cost of latching permanent KV taint on the client (defaults to `false`, rejecting OpenAI
-    /// dialect fail-closed with [`BridgeError::ConfinedDialectUnsupported`]).
+    /// dialect fail-closed with [`LlamaClientError::ConfinedDialectUnsupported`]).
     pub allow_unverified_openai_dialect: bool,
 }
 
@@ -389,14 +389,14 @@ impl LoopbackConfinedRequest {
     /// Encodes the confined JSON wire body with `"cache_prompt": false` unconditionally enforced
     /// and exact pre-sized capacity (strictly zero heap reallocations or unzeroed intermediate
     /// prompt copies).
-    pub fn encode_confined_body(&self) -> Result<ConfinedWireBody, BridgeError> {
+    pub fn encode_confined_body(&self) -> Result<ConfinedWireBody, LlamaClientError> {
         if self.max_tokens == 0 {
-            return Err(BridgeError::InvalidRequest);
+            return Err(LlamaClientError::InvalidRequest);
         }
         if self.dialect == InferenceDialect::OpenAiChatCompletions
             && !self.allow_unverified_openai_dialect
         {
-            return Err(BridgeError::ConfinedDialectUnsupported);
+            return Err(LlamaClientError::ConfinedDialectUnsupported);
         }
         let system_text = self.system_prompt.as_ref().map(PublicText::as_str);
         // CONFINEMENT: Encoded directly into pre-sized zero-realloc `ConfinedWireBody` for
@@ -461,14 +461,16 @@ impl Drop for ScrubEncodeString {
     }
 }
 
-fn encode_request_json(p: EncodeRequestParams<'_>) -> Result<Vec<u8>, BridgeError> {
+fn encode_request_json(p: EncodeRequestParams<'_>) -> Result<Vec<u8>, LlamaClientError> {
     let (bytes, _) = encode_request_json_exact(p)?;
     Ok(bytes)
 }
 
-fn encode_request_json_exact(p: EncodeRequestParams<'_>) -> Result<(Vec<u8>, bool), BridgeError> {
+fn encode_request_json_exact(
+    p: EncodeRequestParams<'_>,
+) -> Result<(Vec<u8>, bool), LlamaClientError> {
     if !p.temperature.is_finite() || p.temperature < 0.0 {
-        return Err(BridgeError::Json(JsonError::NonFiniteFloat));
+        return Err(LlamaClientError::Json(JsonError::NonFiniteFloat));
     }
     let normalized_temp = if p.temperature == 0.0 {
         0.0
@@ -714,17 +716,17 @@ pub(crate) fn encode_http_post_frame(
     content_type: &str,
     auth: Option<&ConfinedAuthToken>,
     body: &[u8],
-) -> Result<ConfinedWireBody, BridgeError> {
+) -> Result<ConfinedWireBody, LlamaClientError> {
     if path.is_empty()
         || !path.starts_with('/')
         || path.bytes().any(|b| b <= 0x20 || b >= 0x7F)
         || has_wire_header_injection(content_type)
     {
-        return Err(BridgeError::Http(HttpError::HeaderInjection));
+        return Err(LlamaClientError::Http(HttpError::HeaderInjection));
     }
     let host = endpoint.host_header_value();
     if has_wire_header_injection(&host) {
-        return Err(BridgeError::Http(HttpError::HeaderInjection));
+        return Err(LlamaClientError::Http(HttpError::HeaderInjection));
     }
     let len_str = body.len().to_string();
     let auth_bytes = auth.map(|tok| tok.token.as_bytes());
@@ -802,7 +804,7 @@ mod tests {
         );
         assert_eq!(
             openai_default.encode_confined_body().err(),
-            Some(BridgeError::ConfinedDialectUnsupported)
+            Some(LlamaClientError::ConfinedDialectUnsupported)
         );
 
         // Explicit permanent-taint opt-in encodes cleanly with zero reallocations.
@@ -831,18 +833,18 @@ mod tests {
         req.temperature = f64::NAN;
         assert_eq!(
             req.encode_json_body(false),
-            Err(BridgeError::Json(JsonError::NonFiniteFloat))
+            Err(LlamaClientError::Json(JsonError::NonFiniteFloat))
         );
         req.temperature = f64::INFINITY;
         assert_eq!(
             req.encode_json_body(false),
-            Err(BridgeError::Json(JsonError::NonFiniteFloat))
+            Err(LlamaClientError::Json(JsonError::NonFiniteFloat))
         );
         req.temperature = 0.0;
         req.max_tokens = 0;
         assert_eq!(
             req.encode_json_body(false),
-            Err(BridgeError::InvalidRequest)
+            Err(LlamaClientError::InvalidRequest)
         );
         req.max_tokens = 32;
         let forced_no_cache = req.encode_json_body(true).expect("ok");

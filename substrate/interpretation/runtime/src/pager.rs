@@ -13,7 +13,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use liminika_core::{BoundBank, PendingMap, TraceBank};
+use liminika_core::{BoundBank, TraceBank};
 use liminika_kernel::{JunctionMatchInfo, KernelState, PhysicalBoundSpec, ResidualPolicy};
 use liminika_liminal::{
     BoundaryPulse, Clearance, Commit, Lacuna, LogicalEpoch, PortObservation, TemporalKind,
@@ -22,10 +22,11 @@ use liminika_liminal::{
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
 use crate::domain_map::is_space_public_eligible;
 use crate::state_store::{
-    DormantSpaceState, HOST_META_FLAG_LOCAL_ONLY, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta,
-    LMNKL_SCHEMA_VERSION, PersistenceMode, SpaceStateStore, StateLoadExpectation, StateStoreError,
+    DormantSpaceState, LMNKL_SCHEMA_VERSION, PersistenceMode, RUNTIME_TRACE_CAP,
+    STATE_META_FLAG_LOCAL_ONLY, SpaceStateMeta, SpaceStateStore, StateLoadExpectation,
+    StateStoreError,
 };
-use crate::telemetry::HOST_BOUND_AXES;
+use crate::telemetry::RUNTIME_BOUND_AXES;
 use crate::topology_graph::{
     DynamicSpaceTable, ExecutorSlotId, GraphBlueprint, GraphError, SpaceId, TopologyGraph,
 };
@@ -45,7 +46,7 @@ pub const MIN_SIG_BAND_MATCHES: u8 = 2;
 /// template table + `u16` index per space) rather than duplicated per space here.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ColdSpaceSpec {
-    pub(crate) bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
+    pub(crate) bound_specs: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
     pub(crate) residual: ResidualPolicy,
     pub(crate) absence_mode: AbsenceClockMode,
 }
@@ -746,20 +747,20 @@ impl PageManager {
                 (persisted, Some(pulse), true)
             }
             None => {
-                let bound_bank = BoundBank::new(cold.bound_specs, [0; HOST_BOUND_AXES])
+                let bound_bank = BoundBank::new(cold.bound_specs, [0; RUNTIME_BOUND_AXES])
                     .ok_or(PagerError::InvalidBoundSpec(id))?;
                 let decay_unit = match cold.absence_mode {
-                    AbsenceClockMode::HostPhysicalSec(u) => u,
+                    AbsenceClockMode::WallClockSec(u) => u,
                     AbsenceClockMode::ParentTurns(_) => DecayUnitSec::DISABLED,
                 };
                 let origin_flags = if node.is_local_only {
-                    HOST_META_FLAG_LOCAL_ONLY
+                    STATE_META_FLAG_LOCAL_ONLY
                 } else {
                     0
                 };
                 (
                     DormantSpaceState {
-                        meta: HostMeta {
+                        meta: SpaceStateMeta {
                             schema_version: LMNKL_SCHEMA_VERSION,
                             logical_epoch_id: LogicalEpoch::ZERO,
                             last_active_unix_sec: now_unix_sec,
@@ -772,9 +773,8 @@ impl PageManager {
                             last_pulse: BoundaryPulse::zeroed(),
                         },
                         kernel_state: KernelState::new(0, cold.residual.floor_q7),
-                        trace_bank: TraceBank::<HOST_TRACE_CAP>::empty(),
+                        trace_bank: TraceBank::<RUNTIME_TRACE_CAP>::empty(),
                         bound_bank,
-                        pending_map: PendingMap::<HOST_PENDING_CAP>::empty(),
                     },
                     None,
                     false,
@@ -896,7 +896,7 @@ fn build_cold_specs(
             } else if let Some(explicit) = sp.absence_mode {
                 explicit
             } else if node.is_some_and(|n| n.depth <= 1) && !default_evap.is_disabled() {
-                AbsenceClockMode::HostPhysicalSec(default_evap)
+                AbsenceClockMode::WallClockSec(default_evap)
             } else {
                 AbsenceClockMode::DISABLED
             };

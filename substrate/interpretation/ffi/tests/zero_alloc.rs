@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/zero_alloc.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across ALL 13 C-ABI
+//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across ALL 12 C-ABI
 //! `extern "C"` exports on both happy paths and fail-closed adversarial error paths, using a
 //! `const`-initialized thread-local RAII guard (safe under parallel `libtest` execution).
 
@@ -18,14 +18,13 @@ use liminika_core::{
 };
 use liminika_ffi::*;
 use liminika_kernel::{
-    ContactLens, FULL_SIG_MASK, JUNCTION_POLARITY_ACTUAL, JUNCTION_POLARITY_PREDICTED,
-    JunctionPolicy, KERNEL_MODE_STRICT, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, SpaceTopology,
+    ContactLens, FULL_SIG_MASK, JunctionPolicy, KERNEL_MODE_STRICT, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, SpaceTopology,
     TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_INTERIOR, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN,
-    PolicyTag, PortObservation, RESTRICT_EPHEMERAL, RESTRICT_PINNED, ScopeFrame, TagClause,
+    BoundaryPulse, LACUNA_CODE_INTERIOR, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation,
+    RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 thread_local! {
@@ -87,7 +86,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 #[test]
-fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
+fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     let mut topo = SpaceTopology::empty();
     topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.port_count = 2;
@@ -184,32 +183,6 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     };
     let mut bsum = BoundSummary::default();
 
-    let mut hmap = LmnkPendingMap::default();
-    let shape = liminika_kernel::ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let mut hp = LmnkPendingMapStepParams {
-        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-        op: LMNK_PENDING_OP_INIT,
-        epoch_id: 1,
-        face: liminika_kernel::ChannelFaceRaw {
-            channel_id: 1,
-            polarity: JUNCTION_POLARITY_PREDICTED,
-            depth: 1,
-            shape,
-            policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-            restrict_mask: RESTRICT_EPHEMERAL,
-            energy_q7: 40,
-            temporal_kind: 0,
-            source_sig: 0xAA_BB_CC_DD,
-        },
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        decay_shift: 2,
-        reserved: [0; 3],
-    };
-    let mut hr = LmnkPendingMapStepResult {
-        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
-        ..Default::default()
-    };
-
     let p_state = [1u8; 20];
     let p_b3 = [2u8; 32];
     let sec_inputs = [
@@ -258,7 +231,7 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         .cast::<LmnkAbiInfo>();
 
     let guard = AllocGuard::start();
-    // Happy paths across all 13 exports.
+    // Happy paths across all 12 exports.
     let v_hex = lmnk_abi_version_hex();
     let v_str = lmnk_abi_version_string();
     let s_str = lmnk_status_to_string(LMNK_OK);
@@ -303,22 +276,6 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     bp.op = LMNK_BOUND_OP_OBSERVE;
     // SAFETY: Valid aligned BoundBank arguments.
     let s_b1 = unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) };
-
-    // SAFETY: Valid aligned PendingMap arguments.
-    let s_h0 = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
-    hp.op = LMNK_PENDING_OP_RETAIN;
-    // SAFETY: Valid aligned PendingMap arguments.
-    let s_h1 = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
-    hp.op = LMNK_PENDING_OP_DECAY;
-    // SAFETY: Valid aligned PendingMap arguments.
-    let s_h2 = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
-    hp.op = LMNK_PENDING_OP_PROBE;
-    hp.face.polarity = JUNCTION_POLARITY_ACTUAL;
-    hp.face.depth = 0;
-    hp.face.policy_tag = PolicyTag::new(POLICY_TAG_PINNED_GUARD);
-    hp.face.restrict_mask = 0;
-    // SAFETY: Valid aligned PendingMap arguments.
-    let s_h3 = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
 
     // SAFETY: Valid aligned container arguments.
     let s_cw = unsafe {
@@ -380,8 +337,7 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     assert_eq!(v_hex, LMNK_ABI_VERSION_HEX);
     assert!(!v_str.is_null() && !s_str.is_null());
     for st in [
-        s_info, s_topo, s_init, s_step, s_t0, s_t1, s_t2, s_t3, s_b0, s_b1, s_h0, s_h1, s_h2, s_h3,
-        s_cw, s_cv, s_cf,
+        s_info, s_topo, s_init, s_step, s_t0, s_t1, s_t2, s_t3, s_b0, s_b1, s_cw, s_cv, s_cf,
     ] {
         assert_eq!(st, LMNK_OK);
     }
@@ -394,9 +350,9 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     assert_eq!(e_loc, LMNK_ERR_LOCAL_CONTAMINATION);
     assert_eq!(
         calls, 0,
-        "expected 0 heap allocations across all 13 FFI exports"
+        "expected 0 heap allocations across all 12 FFI exports"
     );
-    assert_eq!(bytes, 0, "expected 0 heap bytes across all 13 FFI exports");
+    assert_eq!(bytes, 0, "expected 0 heap bytes across all 12 FFI exports");
 }
 
 #[cfg(not(all(miri, windows)))]

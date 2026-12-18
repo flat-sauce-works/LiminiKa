@@ -78,13 +78,13 @@ pub enum IntegrityFailureKind {
     PolicyRequirementUnmet,
     /// OS cryptographic randomness source failed or returned degenerate all-zero entropy.
     RngFailed,
-    /// Unsupported `.lmnkl` host metadata schema version.
+    /// Unsupported `.lmnkl` space state metadata schema version.
     UnsupportedSchema,
     /// Persisted `topology_crc32` disagreed with expected graph topology.
     TopologyCrcMismatch,
     /// Persisted `space_binding_crc32` disagreed with expected space identity.
     SpaceBindingCrcMismatch,
-    /// `HostMeta` carried unknown `origin_flags` bits or non-zero reserved bytes.
+    /// `SpaceStateMeta` carried unknown `origin_flags` bits or non-zero reserved bytes.
     ReservedBitsNonZero,
     /// Required `.lmnkl` section was missing, truncated, or failed SSOT restore checks.
     InvalidSectionPayload,
@@ -169,7 +169,7 @@ impl From<AclEnforceError> for StorageError {
 /// Structured fail-closed error returned by cryptographic realization ports (`Copy`, zero strings).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CryptoPortError {
+pub enum CryptoError {
     /// OS entropy generation failed or produced an all-zero seed.
     RngFailed,
     /// Key bytes had an invalid length, non-canonical encoding, or weak curve point.
@@ -180,7 +180,7 @@ pub enum CryptoPortError {
     MalformedPayload,
 }
 
-impl fmt::Display for CryptoPortError {
+impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let msg = match self {
             Self::RngFailed => "CSPRNG failure",
@@ -192,7 +192,7 @@ impl fmt::Display for CryptoPortError {
     }
 }
 
-impl std::error::Error for CryptoPortError {}
+impl std::error::Error for CryptoError {}
 
 /// Structured fail-closed error returned by [`FileAclEnforcer`] (`Copy`, zero raw strings).
 #[non_exhaustive]
@@ -269,7 +269,7 @@ impl From<AclEnforceError> for ProcessError {
 /// Structured fail-closed error returned by loopback transport ports (`Copy`, zero raw strings).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NetPortError {
+pub enum NetError {
     /// Endpoint failed numeric loopback validation (`127.x.y.z` / `[::1]`, non-zero port).
     InvalidEndpoint,
     /// Loopback connection failed (`ErrorKind` only).
@@ -282,7 +282,7 @@ pub enum NetPortError {
     EgressDenied,
 }
 
-impl fmt::Display for NetPortError {
+impl fmt::Display for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidEndpoint => f.write_str("invalid loopback endpoint"),
@@ -294,7 +294,7 @@ impl fmt::Display for NetPortError {
     }
 }
 
-impl std::error::Error for NetPortError {}
+impl std::error::Error for NetError {}
 
 // ===================================================================
 // Affine Enforcement Permits (`!Copy`, `!Clone`)
@@ -424,8 +424,8 @@ pub trait TempNonceSource: Send + Sync {
     /// Produces a fresh 16-byte nonce.
     ///
     /// # Errors
-    /// Returns [`CryptoPortError::RngFailed`] if entropy generation fails.
-    fn next_nonce_16(&self) -> Result<[u8; 16], CryptoPortError>;
+    /// Returns [`CryptoError::RngFailed`] if entropy generation fails.
+    fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError>;
 }
 
 /// Deterministic counter-based [`TempNonceSource`] for pure in-memory and WASM tests.
@@ -445,7 +445,7 @@ impl CounterNonceSource {
 }
 
 impl TempNonceSource for CounterNonceSource {
-    fn next_nonce_16(&self) -> Result<[u8; 16], CryptoPortError> {
+    fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError> {
         let seq = self.counter.fetch_add(1, Ordering::Relaxed);
         let mut out = [0u8; 16];
         out[0..8].copy_from_slice(&seq.to_le_bytes());
@@ -632,23 +632,23 @@ pub trait StateSealCipher: Send + Sync {
 }
 
 /// Cryptographic signature verification port (`platform/crypto` provides Ed25519 `verify_strict`).
-pub trait PackageSignaturePort: Send + Sync {
+pub trait SignatureVerifier: Send + Sync {
     /// Validates a raw 32-byte verifying public key (rejecting invalid points and weak keys).
     ///
     /// # Errors
-    /// Returns [`CryptoPortError::InvalidKey`] if the key is malformed or weak.
-    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoPortError>;
+    /// Returns [`CryptoError::InvalidKey`] if the key is malformed or weak.
+    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError>;
 
     /// Strictly verifies a 64-byte detached signature over `message` against `pubkey`.
     ///
     /// # Errors
-    /// Returns [`CryptoPortError::InvalidKey`] or [`CryptoPortError::SignatureVerificationFailed`].
+    /// Returns [`CryptoError::InvalidKey`] or [`CryptoError::SignatureVerificationFailed`].
     fn verify_strict(
         &self,
         pubkey: &[u8; 32],
         message: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CryptoPortError>;
+    ) -> Result<(), CryptoError>;
 }
 
 /// Signing key port producing detached 64-byte signatures without exposing raw seed bytes.
@@ -777,10 +777,10 @@ mod tests {
             assert!(!err.to_string().is_empty());
         }
         let crypto_errs = [
-            CryptoPortError::RngFailed,
-            CryptoPortError::InvalidKey,
-            CryptoPortError::SignatureVerificationFailed,
-            CryptoPortError::MalformedPayload,
+            CryptoError::RngFailed,
+            CryptoError::InvalidKey,
+            CryptoError::SignatureVerificationFailed,
+            CryptoError::MalformedPayload,
         ];
         for err in crypto_errs {
             assert!(!err.to_string().is_empty());
@@ -806,11 +806,11 @@ mod tests {
             assert!(!err.to_string().is_empty());
         }
         let net_errs = [
-            NetPortError::InvalidEndpoint,
-            NetPortError::ConnectFailed(std::io::ErrorKind::ConnectionRefused),
-            NetPortError::Io(std::io::ErrorKind::TimedOut),
-            NetPortError::DeadlineExceeded,
-            NetPortError::EgressDenied,
+            NetError::InvalidEndpoint,
+            NetError::ConnectFailed(std::io::ErrorKind::ConnectionRefused),
+            NetError::Io(std::io::ErrorKind::TimedOut),
+            NetError::DeadlineExceeded,
+            NetError::EgressDenied,
         ];
         for err in net_errs {
             assert!(!err.to_string().is_empty());

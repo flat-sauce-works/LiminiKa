@@ -6,7 +6,7 @@
 use libfuzzer_sys::fuzz_target;
 use liminika_platform_fs::validate_windows_style_output_path;
 use liminika_runtime::{
-    TopologyGraph, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
+    TopologyGraph, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
     validate_archive_relative_path, validate_path_segment,
 };
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
@@ -65,8 +65,8 @@ fuzz_target!(|data: &[u8]| {
             let full_graph = compile_spec_to_blueprint(
                 &doc,
                 "fuzz.lmnk",
-                default_host_bounds(),
-                default_host_residual(),
+                default_runtime_bounds(),
+                default_runtime_residual(),
             )
             .ok()
             .and_then(|bp| TopologyGraph::from_blueprint(&bp).ok());
@@ -74,8 +74,8 @@ fuzz_target!(|data: &[u8]| {
             let detached_graph = compile_spec_to_blueprint(
                 &detached,
                 "fuzz.lmnk",
-                default_host_bounds(),
-                default_host_residual(),
+                default_runtime_bounds(),
+                default_runtime_residual(),
             )
             .ok()
             .and_then(|bp| TopologyGraph::from_blueprint(&bp).ok());

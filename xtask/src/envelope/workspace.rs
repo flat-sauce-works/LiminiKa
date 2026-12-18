@@ -180,7 +180,7 @@ pub enum CrateRole {
     /// Domain adapter crate under `adapters/` (`0 unsafe`, `0 ext`, `0 std::fs`, WASM).
     DomainAdapter,
     /// Single-capability OS or cryptographic realization layer under `platform/`.
-    PlatformBridge,
+    PlatformLayer,
     /// Application wiring shell under `apps/`.
     AppShell,
     /// Verification envelope tooling crate (`xtask`).
@@ -194,7 +194,7 @@ impl CrateRole {
             Self::CoreRuntime => "core_runtime",
             Self::PortableAdapter => "portable_adapter",
             Self::DomainAdapter => "domain_adapter",
-            Self::PlatformBridge => "platform_bridge",
+            Self::PlatformLayer => "platform_layer",
             Self::AppShell => "app_shell",
             Self::Tooling => "tooling",
         }
@@ -206,7 +206,7 @@ impl CrateRole {
             "core_runtime" => Some(Self::CoreRuntime),
             "portable_adapter" => Some(Self::PortableAdapter),
             "domain_adapter" => Some(Self::DomainAdapter),
-            "platform_bridge" => Some(Self::PlatformBridge),
+            "platform_layer" => Some(Self::PlatformLayer),
             "app_shell" => Some(Self::AppShell),
             "tooling" => Some(Self::Tooling),
             _ => None,
@@ -218,7 +218,7 @@ impl CrateRole {
         match self {
             Self::CoreRuntime => WorkspaceTier::CoreRuntime,
             Self::PortableAdapter | Self::DomainAdapter => WorkspaceTier::Adapter,
-            Self::PlatformBridge => WorkspaceTier::Platform,
+            Self::PlatformLayer => WorkspaceTier::Platform,
             Self::AppShell => WorkspaceTier::App,
             Self::Tooling => WorkspaceTier::Tooling,
         }
@@ -239,7 +239,7 @@ pub enum EnvelopeProfile {
     /// Pure domain adapter (`0 unsafe`, `0 ext`, `0 std::fs`, WASM, optional runtime gate).
     DomainAdapter,
     /// Single-capability physical realization crate (`platform/{fs,crypto,net,process}`).
-    PlatformBridge,
+    PlatformLayer,
     /// Official CLI binary application (`apps/liminika/cli`).
     AppCli,
     /// Official runtime application library (`apps/liminika/llama`).
@@ -257,7 +257,7 @@ impl EnvelopeProfile {
             Self::CoreFfiAudited => "core_ffi_audited",
             Self::PortableAdapter => "portable_adapter",
             Self::DomainAdapter => "domain_adapter",
-            Self::PlatformBridge => "platform_bridge",
+            Self::PlatformLayer => "platform_layer",
             Self::AppCli => "app_cli",
             Self::AppShell => "app_shell",
             Self::VerificationEnvelope => "verification_envelope",
@@ -272,7 +272,7 @@ impl EnvelopeProfile {
             "core_ffi_audited" => Some(Self::CoreFfiAudited),
             "portable_adapter" => Some(Self::PortableAdapter),
             "domain_adapter" => Some(Self::DomainAdapter),
-            "platform_bridge" => Some(Self::PlatformBridge),
+            "platform_layer" => Some(Self::PlatformLayer),
             "app_cli" => Some(Self::AppCli),
             "app_shell" => Some(Self::AppShell),
             "verification_envelope" => Some(Self::VerificationEnvelope),
@@ -286,7 +286,7 @@ impl EnvelopeProfile {
             Self::CoreNoStd | Self::CoreStdPure | Self::CoreFfiAudited => CrateRole::CoreRuntime,
             Self::PortableAdapter => CrateRole::PortableAdapter,
             Self::DomainAdapter => CrateRole::DomainAdapter,
-            Self::PlatformBridge => CrateRole::PlatformBridge,
+            Self::PlatformLayer => CrateRole::PlatformLayer,
             Self::AppCli | Self::AppShell => CrateRole::AppShell,
             Self::VerificationEnvelope => CrateRole::Tooling,
         }
@@ -348,12 +348,12 @@ pub enum VocabPolicy {
 pub struct RuntimeFeatureIsolation {
     /// Feature name guarding runtime re-exports in `src/lib.rs` (e.g., `"runtime"`).
     pub feature_name: &'static str,
-    /// Subdirectory under `src/` where runtime-gated modules reside (e.g., `"runtime_bridge"`).
-    pub bridge_subdir: &'static str,
+    /// Subdirectory under `src/` where runtime-gated modules reside (e.g., `"runtime_adapter"`).
+    pub adapter_subdir: &'static str,
     /// Crate/module identifiers that must carry `#[cfg(feature = "<feature_name>")]` in `src/lib.rs`.
     pub lib_guarded_idents: &'static [&'static str],
-    /// Crate identifiers forbidden inside non-bridge `src/` modules.
-    pub non_bridge_forbidden_idents: &'static [&'static str],
+    /// Crate identifiers forbidden inside non-runtime `src/` modules.
+    pub non_adapter_forbidden_idents: &'static [&'static str],
 }
 
 /// Single-source-of-truth specification for an active workspace crate.
@@ -446,12 +446,12 @@ impl CrateSpec {
 pub const ALLOWED_CRYPTO_EXTERNAL_DEPS: &[&str] =
     &["blake3", "ed25519-dalek", "getrandom", "sha2", "zeroize"];
 
-/// Runtime-bridge feature-isolation rule for `adapters/llm`.
+/// Runtime-adapter feature-isolation rule for `adapters/llm`.
 pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolation {
     feature_name: "runtime",
-    bridge_subdir: "runtime_bridge",
-    lib_guarded_idents: &["runtime_bridge", "liminika_runtime", "liminika_spec"],
-    non_bridge_forbidden_idents: &[
+    adapter_subdir: "runtime_adapter",
+    lib_guarded_idents: &["runtime_adapter", "liminika_runtime", "liminika_spec"],
+    non_adapter_forbidden_idents: &[
         "liminika_spec",
         "liminika_runtime",
         "liminika_platform_fs",
@@ -733,8 +733,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-platform-fs",
         ident_name: "liminika_platform_fs",
         tier: WorkspaceTier::Platform,
-        role: CrateRole::PlatformBridge,
-        envelope_profile: EnvelopeProfile::PlatformBridge,
+        role: CrateRole::PlatformLayer,
+        envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
         abstraction_domain: None,
         is_root_member: true,
@@ -764,8 +764,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-platform-crypto",
         ident_name: "liminika_platform_crypto",
         tier: WorkspaceTier::Platform,
-        role: CrateRole::PlatformBridge,
-        envelope_profile: EnvelopeProfile::PlatformBridge,
+        role: CrateRole::PlatformLayer,
+        envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
         abstraction_domain: None,
         is_root_member: true,
@@ -795,8 +795,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-platform-net",
         ident_name: "liminika_platform_net",
         tier: WorkspaceTier::Platform,
-        role: CrateRole::PlatformBridge,
-        envelope_profile: EnvelopeProfile::PlatformBridge,
+        role: CrateRole::PlatformLayer,
+        envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
         abstraction_domain: None,
         is_root_member: true,
@@ -826,8 +826,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-platform-process",
         ident_name: "liminika_platform_process",
         tier: WorkspaceTier::Platform,
-        role: CrateRole::PlatformBridge,
-        envelope_profile: EnvelopeProfile::PlatformBridge,
+        role: CrateRole::PlatformLayer,
+        envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
         abstraction_domain: None,
         is_root_member: true,

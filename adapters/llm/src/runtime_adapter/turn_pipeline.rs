@@ -1,4 +1,4 @@
-// name: adapters/llm/src/runtime_bridge/turn_bridge.rs
+// name: adapters/llm/src/runtime_adapter/turn_pipeline.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Internal helpers preparing per-turn LLM and `.lmnkc`-free sidecar features, zero-override
@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use liminika_core::{PendingMap, TraceBank};
+use liminika_core::TraceBank;
 use liminika_kernel::{KernelInput, SpaceTopology};
 use liminika_liminal::{
     AgeEpochs, CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
@@ -17,22 +17,22 @@ use liminika_liminal::{
     RESTRICT_NO_EGRESS, ScopeFrame, propagate_upward,
 };
 use liminika_runtime::{
-    ExecutorSlotHook, ExecutorSlotId, HOST_PENDING_CAP, HOST_TRACE_CAP, HostTelemetrySource,
-    SlotHookError, SlotHookErrorKind, SpaceId, TopologyGraph,
+    AxisTelemetrySource, ExecutorSlotHook, ExecutorSlotId, RUNTIME_TRACE_CAP, SlotHookError,
+    SlotHookErrorKind, SpaceId, TopologyGraph,
 };
 
-use crate::bridge::{
+use crate::confinement::TextSensitivity;
+use crate::kernel_adapter::{
     DEFAULT_MEMORY_CAPACITY, LlmTurnInput, PORT_ANCHOR, PORT_EGRESS, PORT_RESIDUAL, PORT_SECRET,
     PORT_USER_INPUT, ShortTextMemory,
 };
-use crate::confinement::TextSensitivity;
 use crate::math::cosine_similarity;
 use crate::pooling::NullCalibrationEnvelope;
 use crate::prebake::PrebakeError;
 use crate::simhash::{FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy};
 
 use super::slot_cache::{LlmSlot, LlmSlotCache};
-use super::{RuntimeBridgeError, SidecarTurnInput};
+use super::{LlmRuntimeError, SidecarTurnInput};
 
 pub(super) struct TurnControlFlags {
     pub(super) reads_secret: bool,
@@ -151,7 +151,7 @@ fn collect_recalled_taint(
     matched_id: u32,
     matched_sig: u32,
     matched_is_secret: bool,
-    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
+    preview_trace: Option<&TraceBank<RUNTIME_TRACE_CAP>>,
 ) -> (PolicyTag, u8) {
     let mut tags = PolicyTag::NONE;
     let mut restrict = RESTRICT_EPHEMERAL;
@@ -159,8 +159,8 @@ fn collect_recalled_taint(
         tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
         restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
     }
-    if let Some((preview_tb, preview_hm)) = preview_banks {
-        for i in 0..HOST_TRACE_CAP {
+    if let Some(preview_tb) = preview_trace {
+        for i in 0..RUNTIME_TRACE_CAP {
             if let Some(tslot) = preview_tb.get(i)
                 && tslot.is_occupied()
                 && tslot.id == matched_id
@@ -180,17 +180,6 @@ fn collect_recalled_taint(
             ));
             restrict = propagate_upward(restrict, recall.restrict_mask);
         }
-        // PendingMap Predicted entries always carry Lv.1 `confine_predicted()` non-egress bits;
-        // only `POLICY_TAG_SECRET` distinguishes a confidential hypothesis from a public one.
-        for i in 0..HOST_PENDING_CAP {
-            if let Some(entry) = preview_hm.get(i)
-                && entry.face.raw().source_sig == matched_id
-                && entry.face.raw().policy_tag.has_any(POLICY_TAG_SECRET)
-            {
-                tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
-                restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
-            }
-        }
     }
     if tags.has_any(POLICY_TAG_SECRET) {
         tags = tags.union(PolicyTag::new(POLICY_TAG_LOCAL_ONLY));
@@ -202,9 +191,9 @@ fn collect_recalled_taint(
 fn collect_bank_taint_for_sig(
     locality_sig: u32,
     sig_policy: SigMatchPolicy,
-    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
+    preview_trace: Option<&TraceBank<RUNTIME_TRACE_CAP>>,
 ) -> (PolicyTag, u8) {
-    let Some((preview_tb, preview_hm)) = preview_banks else {
+    let Some(preview_tb) = preview_trace else {
         return (PolicyTag::NONE, 0);
     };
     if locality_sig == 0 {
@@ -212,7 +201,7 @@ fn collect_bank_taint_for_sig(
     }
     let mut tags = PolicyTag::NONE;
     let mut restrict = 0u8;
-    for i in 0..HOST_TRACE_CAP {
+    for i in 0..RUNTIME_TRACE_CAP {
         if let Some(tslot) = preview_tb.get(i)
             && tslot.is_occupied()
             && (tslot.id == locality_sig || sig_policy.accepts(locality_sig, tslot.locality_sig))
@@ -236,16 +225,6 @@ fn collect_bank_taint_for_sig(
         ));
         restrict = propagate_upward(restrict, recall.restrict_mask);
     }
-    for i in 0..HOST_PENDING_CAP {
-        if let Some(entry) = preview_hm.get(i)
-            && (entry.face.raw().source_sig == locality_sig
-                || sig_policy.accepts(locality_sig, entry.face.raw().source_sig))
-            && entry.face.raw().policy_tag.has_any(POLICY_TAG_SECRET)
-        {
-            tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
-            restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
-        }
-    }
     if tags.has_any(POLICY_TAG_SECRET) || (restrict & RESTRICT_NO_EGRESS) != 0 {
         tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
         restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
@@ -256,7 +235,7 @@ fn collect_bank_taint_for_sig(
 pub(super) fn prepare_turn_features(
     slot: &LlmSlot,
     input: &LlmTurnInput,
-    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
+    preview_trace: Option<&TraceBank<RUNTIME_TRACE_CAP>>,
 ) -> PreparedTurnFeatures {
     let artifact = slot.artifact();
     let (residual, residual_ratio) = artifact.base_prior.residualize(&input.pooled_q);
@@ -277,10 +256,10 @@ pub(super) fn prepare_turn_features(
     if usable
         && !input.external_fault
         && !direct_tainted_egress
-        && let Some((preview_tb, preview_pm)) = preview_banks
+        && let Some(preview_tb) = preview_trace
     {
         for entry in slot.text_memory().iter() {
-            if !ShortTextMemory::<HOST_TRACE_CAP>::is_entry_live(entry.id, preview_tb, preview_pm) {
+            if !ShortTextMemory::<RUNTIME_TRACE_CAP>::is_entry_live(entry.id, preview_tb) {
                 continue;
             }
             if !slot.sig_policy().accepts(locality_sig, entry.locality_sig) {
@@ -301,17 +280,17 @@ pub(super) fn prepare_turn_features(
             (None, PolicyTag::NONE, 0)
         } else if let Some((matched_id, matched_sig, matched_is_secret, _)) = best {
             let (mut tags, mut restrict) =
-                collect_recalled_taint(matched_id, matched_sig, matched_is_secret, preview_banks);
+                collect_recalled_taint(matched_id, matched_sig, matched_is_secret, preview_trace);
             let (bank_tags, bank_restrict) =
-                collect_bank_taint_for_sig(locality_sig, slot.sig_policy(), preview_banks);
+                collect_bank_taint_for_sig(locality_sig, slot.sig_policy(), preview_trace);
             tags = tags.union(bank_tags);
             restrict = propagate_upward(restrict, bank_restrict);
             (Some(matched_id), tags, restrict)
         } else {
             // Even when RAM-only `LlmSlot::text_memory` was dropped by LRU eviction, authoritative
-            // persisted `.lmnkl` `TraceBank` / `PendingMap` taint must still propagate into Lv.1.
+            // persisted `.lmnkl` `TraceBank` taint must still propagate into Lv.1.
             let (bank_tags, bank_restrict) =
-                collect_bank_taint_for_sig(locality_sig, slot.sig_policy(), preview_banks);
+                collect_bank_taint_for_sig(locality_sig, slot.sig_policy(), preview_trace);
             (None, bank_tags, bank_restrict)
         };
 
@@ -350,7 +329,7 @@ pub(super) fn prepare_sidecar_features(
     locality_sig_hint: u32,
     input: &SidecarTurnInput,
     sidecar_memory: Option<&ShortTextMemory<DEFAULT_MEMORY_CAPACITY>>,
-    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
+    preview_trace: Option<&TraceBank<RUNTIME_TRACE_CAP>>,
 ) -> PreparedTurnFeatures {
     let locality_sig = input
         .explicit_locality_sig
@@ -369,10 +348,10 @@ pub(super) fn prepare_sidecar_features(
         && !input.external_fault
         && !direct_tainted_egress
         && let Some(memory) = sidecar_memory
-        && let Some((preview_tb, preview_pm)) = preview_banks
+        && let Some(preview_tb) = preview_trace
     {
         for entry in memory.iter() {
-            if !ShortTextMemory::<HOST_TRACE_CAP>::is_entry_live(entry.id, preview_tb, preview_pm) {
+            if !ShortTextMemory::<RUNTIME_TRACE_CAP>::is_entry_live(entry.id, preview_tb) {
                 continue;
             }
             if !SigMatchPolicy::HAMMING_32.accepts(locality_sig, entry.locality_sig) {
@@ -399,15 +378,15 @@ pub(super) fn prepare_sidecar_features(
             (None, PolicyTag::NONE, 0)
         } else if let Some((matched_id, matched_sig, matched_is_secret, _, _)) = best {
             let (mut tags, mut restrict) =
-                collect_recalled_taint(matched_id, matched_sig, matched_is_secret, preview_banks);
+                collect_recalled_taint(matched_id, matched_sig, matched_is_secret, preview_trace);
             let (bank_tags, bank_restrict) =
-                collect_bank_taint_for_sig(locality_sig, SigMatchPolicy::HAMMING_32, preview_banks);
+                collect_bank_taint_for_sig(locality_sig, SigMatchPolicy::HAMMING_32, preview_trace);
             tags = tags.union(bank_tags);
             restrict = propagate_upward(restrict, bank_restrict);
             (Some(matched_id), tags, restrict)
         } else {
             let (bank_tags, bank_restrict) =
-                collect_bank_taint_for_sig(locality_sig, SigMatchPolicy::HAMMING_32, preview_banks);
+                collect_bank_taint_for_sig(locality_sig, SigMatchPolicy::HAMMING_32, preview_trace);
             (None, bank_tags, bank_restrict)
         };
 
@@ -624,7 +603,7 @@ pub(super) struct TurnTelemetrySource {
     pub(super) faults: [bool; 2],
 }
 
-impl HostTelemetrySource for TurnTelemetrySource {
+impl AxisTelemetrySource for TurnTelemetrySource {
     fn sample_q15(&self) -> [u16; 2] {
         self.loads
     }
@@ -638,33 +617,33 @@ pub(super) struct SlotSyncHook<'a> {
     pub(super) graph: Arc<TopologyGraph>,
     pub(super) cache: &'a mut LlmSlotCache,
     pub(super) preloaded_slot: Option<ExecutorSlotId>,
-    pub(super) first_error: Option<RuntimeBridgeError>,
+    pub(super) first_error: Option<LlmRuntimeError>,
 }
 
-fn classify_bridge_error(err: &RuntimeBridgeError) -> SlotHookErrorKind {
+fn classify_runtime_error(err: &LlmRuntimeError) -> SlotHookErrorKind {
     match err {
-        RuntimeBridgeError::UnregisteredSlot { .. } => SlotHookErrorKind::Unavailable,
-        RuntimeBridgeError::Prebake {
+        LlmRuntimeError::UnregisteredSlot { .. } => SlotHookErrorKind::Unavailable,
+        LlmRuntimeError::Prebake {
             error: PrebakeError::FingerprintMismatch,
             ..
         }
-        | RuntimeBridgeError::SharedPrebake {
+        | LlmRuntimeError::SharedPrebake {
             error: PrebakeError::FingerprintMismatch,
             ..
         }
-        | RuntimeBridgeError::PathGuard(_)
-        | RuntimeBridgeError::InvalidCacheExtension => SlotHookErrorKind::Incompatible,
-        RuntimeBridgeError::Prebake { .. }
-        | RuntimeBridgeError::SharedPrebake { .. }
-        | RuntimeBridgeError::SlotConstructionFailed(_) => SlotHookErrorKind::Corrupted,
-        RuntimeBridgeError::Io { .. } => SlotHookErrorKind::Io,
-        RuntimeBridgeError::DomainRuntime(_) => SlotHookErrorKind::Other,
+        | LlmRuntimeError::PathGuard(_)
+        | LlmRuntimeError::InvalidCacheExtension => SlotHookErrorKind::Incompatible,
+        LlmRuntimeError::Prebake { .. }
+        | LlmRuntimeError::SharedPrebake { .. }
+        | LlmRuntimeError::SlotConstructionFailed(_) => SlotHookErrorKind::Corrupted,
+        LlmRuntimeError::Io { .. } => SlotHookErrorKind::Io,
+        LlmRuntimeError::DomainRuntime(_) => SlotHookErrorKind::Other,
     }
 }
 
-fn extract_io_kind(err: &RuntimeBridgeError) -> Option<std::io::ErrorKind> {
+fn extract_io_kind(err: &LlmRuntimeError) -> Option<std::io::ErrorKind> {
     match err {
-        RuntimeBridgeError::Io { kind, .. } => Some(*kind),
+        LlmRuntimeError::Io { kind, .. } => Some(*kind),
         _ => None,
     }
 }
@@ -691,7 +670,7 @@ impl ExecutorSlotHook for SlotSyncHook<'_> {
         }
         if let Err(err) = self.cache.ensure_loaded_scoped(space_id, slot, is_confined) {
             let hook_err = SlotHookError::new(
-                classify_bridge_error(&err),
+                classify_runtime_error(&err),
                 space_id,
                 slot,
                 extract_io_kind(&err),

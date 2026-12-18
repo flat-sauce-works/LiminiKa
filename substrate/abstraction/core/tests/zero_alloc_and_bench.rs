@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across the full
-//! `Lv.1 kernel -> Lv.2 core` data-plane + 3-bank pipeline using a thread-local RAII guard
+//! `Lv.1 kernel -> Lv.2 core` data-plane + state-bank pipeline using a thread-local RAII guard
 //! (immune to parallel `libtest` harness threads), plus reproducible Release latency probe
 //! (run with `--release -- --ignored --nocapture`).
 
@@ -12,14 +12,12 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use liminika_core::{
-    BoundBank, PendingMap, TraceBank, TraceDeposit, VECTOR_LEN, scale_authorized,
-    scale_vector_64_q7,
+    BoundBank, TraceBank, TraceDeposit, VECTOR_LEN, scale_authorized, scale_vector_64_q7,
 };
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, ContactLens, FULL_SIG_MASK, JunctionPolicy, KernelInput,
-    KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED,
-    LaneSpec, MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec,
-    PortSpec, ResidualPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ContactLens, FULL_SIG_MASK, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
+    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
     ValidatedTopology, step_kernel, step_kernel_validated,
 };
 use liminika_liminal::{
@@ -120,7 +118,7 @@ fn build_pipeline_fixture() -> (
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
         residual: ResidualPolicy::new(KernelMode::Residual, 2, 16, 0),
-        contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+        contact_lens: ContactLens::open(0x12_34_56_78, 0),
         junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
@@ -154,7 +152,7 @@ fn build_pipeline_fixture() -> (
 }
 
 #[test]
-fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations() {
+fn test4_lv1_to_lv2_pipeline_and_state_banks_perform_zero_heap_allocations() {
     let (topo, policy, input, lane_vecs) = build_pipeline_fixture();
     let mut kstate = KernelState::new(8_192, 0);
     let mut bbank = BoundBank::new(
@@ -167,11 +165,6 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
     )
     .unwrap();
     let mut tbank: TraceBank<8> = TraceBank::empty();
-    let mut hmap: PendingMap<8> = PendingMap::empty();
-
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let actual_a = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
-    let actual_b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
 
     let iters = if cfg!(miri) { 4 } else { 128 };
     let guard = AllocGuard::start();
@@ -197,13 +190,6 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
         });
         let _ = tbank.decay_all(2);
         let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10, 0, 0);
-
-        let mut budget = StepBudget::new(2);
-        if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
-            let _ = hmap.retain_predicted(pred, liminika_liminal::LogicalEpoch::new(step as u32));
-        }
-        let _ = hmap.tick_decay(2);
-        let _ = hmap.probe_actual(&actual_b, &policy.junction_policy);
     }
 
     assert_eq!(
@@ -298,7 +284,7 @@ fn release_lv2_core_latency_probe() {
     }
     let ve2e_ns = (t_ve2e.elapsed().as_nanos() as f64) / (iters as f64);
 
-    // 3. Three fixed-capacity state banks step (BoundBank<3> + TraceBank<8> + PendingMap<8>).
+    // 3. Fixed-capacity state banks step (BoundBank<3> + TraceBank<8>).
     let mut bbank = BoundBank::new(
         [
             PhysicalBoundSpec::new(24_000, 2_000, 2, 12, 32),
@@ -309,10 +295,6 @@ fn release_lv2_core_latency_probe() {
     )
     .unwrap();
     let mut tbank: TraceBank<8> = TraceBank::empty();
-    let mut hmap: PendingMap<8> = PendingMap::empty();
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let actual_a = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
-    let actual_b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
 
     let t_org = Instant::now();
     for step in 0..iters {
@@ -327,14 +309,6 @@ fn release_lv2_core_latency_probe() {
         });
         let _ = tbank.decay_all(2);
         let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10, 0, 0);
-        let mut budget = StepBudget::new(2);
-        if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
-            let _ = hmap.retain_predicted(pred, liminika_liminal::LogicalEpoch::new(step as u32));
-        }
-        let _ = hmap.tick_decay(2);
-        if let Some(hit) = hmap.probe_actual(&actual_b, &policy.junction_policy) {
-            sink = sink.wrapping_add(i64::from(hit.remaining_energy_q7));
-        }
         sink = sink.wrapping_add(i64::from(s.min_headroom_q7));
     }
     let org_ns = (t_org.elapsed().as_nanos() as f64) / (iters as f64);

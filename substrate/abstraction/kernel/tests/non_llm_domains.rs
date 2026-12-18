@@ -5,20 +5,20 @@
 //! cleanly across unrelated physical, security, and multi-sensor control domains:
 //! - Scenario A: System control & secret isolation (3-Way Turn-Taint TCAM + EGRESS_SINK guard)
 //! - Scenario B: Physical resource telemetry & continuous decay (2-clock bound vs budget + modes)
-//! - Scenario C: Multi-sensor weak signal corroboration (SyntheticPair -> ProvisionalLink -> Action clearance)
+//! - Scenario C: Multi-sensor signal corroboration (verified junction -> Action clearance;
+//!   Commit refused on UNTRUSTED_IN)
 
 use liminika_kernel::{
     ChannelFace, ChannelMaskSpec, ContactLens, JunctionPolicy, KernelInput, KernelMode,
-    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH,
-    LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
-    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ProjectedChannel, ResidualPolicy,
-    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, match_provisional, match_synthetic_pair,
-    project_port_input, step_kernel, unclassified_input,
+    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
+    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
+    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, match_verified, project_port_input,
+    step_kernel, unclassified_input,
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
     POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_POLICY_VETO, PolicyTag, PortObservation,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, Unclassified,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 /// Scenario A: System control & secret isolation domain.
@@ -62,7 +62,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(28_000, 1_024, 3, 8, 32),
         residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
-        contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+        contact_lens: ContactLens::open(0x11_22_33_44, 0),
         junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
@@ -92,36 +92,19 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
     assert!(dec.pulse.validate_invariants());
 
-    // 2. Live EGRESS_SINK downgrade attack: attempting to imprint port 2 under
-    //    `LENS_FLAG_EXTERIOR_AS_PREDICTED` must keep it strictly `Actual` (never `Predicted`),
-    //    and direct `ChannelFace<Predicted>::from_observed_channels` / `abstract_upward` must reject
-    //    it.
-    let mut budget = StepBudget::new(4);
+    // 2. Direct junction pairing of tainted secret+untrusted with egress must be vetoed fail-closed.
     let egress_res = unclassified_input(2, topo.ports[2], attack_in.observations[2]);
-    let imprinted = project_port_input(&policy.contact_lens, &egress_res, &mut budget).unwrap();
-    match imprinted {
-        ProjectedChannel::Actual(act) => {
-            assert!(act.abstract_upward(&mut budget, 1).is_none());
-        }
-        ProjectedChannel::Predicted(_) => {
-            panic!("live EGRESS_SINK must never imprint as Predicted")
-        }
-    }
-    let observed_channels = Unclassified::new(0b1111u16)
-        .classify(Lacuna::Exterior)
-        .unwrap();
-    assert!(
-        ChannelFace::<liminika_liminal::Predicted>::from_observed_channels(
-            observed_channels,
-            2,
-            PolicyTag::new(POLICY_TAG_EGRESS_SINK),
-            0,
-            80,
-            0,
-            &mut budget
-        )
-        .is_none()
-    );
+    let egress_face = project_port_input(&policy.contact_lens, &egress_res).unwrap();
+    let secret_face = ChannelFace::new(
+        0,
+        egress_face.raw().shape,
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        80,
+        0,
+    )
+    .unwrap();
+    assert!(match_verified(&secret_face, &egress_face, &policy.junction_policy).is_none());
 
     // 3. Clean non-secret turn: reading ONLY clean port 3 and writing egress port 2 succeeds.
     let mut clean_in = KernelInput::empty();
@@ -155,7 +138,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
     }
 
     let bound_spec = PhysicalBoundSpec::new(20_000, 2_000, 2, 16, 48);
-    let base_lens = ContactLens::open(0xAA_BB_CC_DD, LENS_FLAG_EXTERIOR_AS_PREDICTED);
+    let base_lens = ContactLens::open(0xAA_BB_CC_DD, 0);
 
     let strict_policy = KernelPolicy {
         bound_spec,
@@ -192,19 +175,19 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
     assert_eq!(d3.emitted_residual_q7, 0);
 
     // Next turn uses fresh StepBudget (never leaked from prior turn) while ResourceBound recovers.
-    let mut calm_in = KernelInput::empty();
-    calm_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
-    calm_in.load_sample_q15 = 10_000;
-    calm_in.observations[0].lacuna_code = Lacuna::Interior.code();
-    calm_in.observations[0].confidence_q7 = 90;
-    let rec = step_kernel(&topo, &strict_policy, &mut state, &calm_in);
+    let mut nominal_in = KernelInput::empty();
+    nominal_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
+    nominal_in.load_sample_q15 = 10_000;
+    nominal_in.observations[0].lacuna_code = Lacuna::Interior.code();
+    nominal_in.observations[0].confidence_q7 = 90;
+    let rec = step_kernel(&topo, &strict_policy, &mut state, &nominal_in);
     assert!(rec.pulse.headroom_q7 > d3.pulse.headroom_q7);
     assert_eq!(rec.budget_remaining, strict_policy.step_budget_limit);
 
     // 2. Residual mode: single conflict impulse produces finite consumptive residual tail, then settles
     //    strictly to 0 with zero self-oscillation.
     let mut echo_state = KernelState::new(8_000, 0);
-    let mut impulse_in = calm_in;
+    let mut impulse_in = nominal_in;
     impulse_in.observations[0].lacuna_code = Lacuna::Exterior.code();
     impulse_in.observations[0].conflict_q7 = 80;
     impulse_in.observations[0].locality_sig = 0xAA_BB_CC_DD;
@@ -215,7 +198,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
     let mut tail_fires = 0usize;
     let mut prev_emit = first_echo.emitted_residual_q7;
     for _ in 0..32 {
-        let next = step_kernel(&topo, &echo_policy, &mut echo_state, &calm_in);
+        let next = step_kernel(&topo, &echo_policy, &mut echo_state, &nominal_in);
         if next.emitted_residual_q7 > 0 {
             assert!(next.emitted_residual_q7 < prev_emit);
             prev_emit = next.emitted_residual_q7;
@@ -226,20 +209,17 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
     assert!(echo_state.residual_trace.is_settled());
 }
 
-/// Scenario C: Multi-sensor weak signal corroboration domain.
+/// Scenario C: Multi-sensor signal corroboration domain.
 ///
-/// Two unconfirmed `Predicted` anomaly sensors (thermal + vibration) refine into a common
-/// [`ChannelFace`] via `SyntheticPair::synthesize_predicted`, bridge against an `Actual` calibrated
-/// reference anchor via `ProvisionalLink`, and after `verify()` obtain `Action` clearance while
-/// `Commit` remains refused due to `UNTRUSTED_IN`.
+/// Two untrusted exterior anomaly sensors (thermal + vibration) project through `ContactLens` and
+/// corroborate against a calibrated reference anchor via `match_verified`, obtaining `Action`
+/// clearance while `Commit` remains refused due to `UNTRUSTED_IN`.
 #[test]
 fn scenario_c_multi_sensor_weak_signal_corroboration() {
     let policy = JunctionPolicy::with_egress_triad();
-    let mut budget = StepBudget::new(6);
     let shared_sig = 0x42_77_99_11u32;
 
-    // Two weak exterior anomaly sensors (thermal = port 0, vibration = port 1) imprinted as Predicted.
-    let lens = ContactLens::open(shared_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
+    let lens = ContactLens::open(shared_sig, 0);
     let sensor_spec = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
@@ -261,27 +241,17 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     let res_t = unclassified_input(0, sensor_spec, obs_thermal);
     let res_v = unclassified_input(1, sensor_spec, obs_vibration);
 
-    let ProjectedChannel::Predicted(pred_t) =
-        project_port_input(&lens, &res_t, &mut budget).unwrap()
-    else {
-        panic!("expected Predicted thermal sensor cut");
-    };
-    let ProjectedChannel::Predicted(pred_v) =
-        project_port_input(&lens, &res_v, &mut budget).unwrap()
-    else {
-        panic!("expected Predicted vibration sensor cut");
-    };
+    let face_t = project_port_input(&lens, &res_t).unwrap();
+    let face_v = project_port_input(&lens, &res_v).unwrap();
 
-    // Step 1: Predicted x Predicted -> SyntheticPair -> refined Predicted synthesis.
-    let echo = match_synthetic_pair(&pred_t, &pred_v, &policy).unwrap();
-    assert!(echo.info().overlap_bits >= MIN_OVERLAP_BITS);
-    let sharpened = echo.synthesize_predicted(&mut budget, 2).unwrap();
-    assert!(sharpened.raw().shape.channel_mask == echo.info().overlap_mask);
+    // Step 1: Pairwise sensor overlap confirms shared exterior channel signature.
+    let pair = match_verified(&face_t, &face_v, &policy).unwrap();
+    assert!(pair.info().overlap_bits >= MIN_OVERLAP_BITS);
 
-    // Step 2: Calibrated Actual reference anchor (port 2) bridges against the refined Predicted descriptor.
-    let anchor = ChannelFace::actual(
+    // Step 2: Calibrated reference anchor (port 2) couples against the corroborated overlap mask.
+    let anchor = ChannelFace::new(
         2,
-        ChannelMaskSpec::new(sharpened.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),
+        ChannelMaskSpec::new(pair.info().overlap_mask, 0, MIN_OVERLAP_BITS).unwrap(),
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
         110,
@@ -289,18 +259,13 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     )
     .unwrap();
 
-    let bridged = match_provisional(&anchor, &sharpened, &policy).unwrap();
-    // Corroboration 0 must fail closed.
-    assert!(bridged.verify(0, &policy).is_none());
-
-    // Step 3: Positive corroboration promotes ProvisionalLink -> VerifiedLink.
-    let verified = bridged.verify(64, &policy).unwrap();
+    let verified = match_verified(&anchor, &face_t, &policy).unwrap();
 
     // Action clearance succeeds (ephemeral alert/mitigation authorized)...
     let action_clearance = verified.mint_action_clearance(&policy);
     assert!(action_clearance.is_some());
     assert_eq!(action_clearance.unwrap().as_ref().left_channel, 2);
 
-    // ...while Commit clearance stays refused because sensors carry UNTRUSTED_IN + EPHEMERAL.
+    // ...while Commit clearance stays refused because sensors carry UNTRUSTED_IN.
     assert!(verified.mint_commit_clearance(&policy).is_none());
 }

@@ -12,9 +12,9 @@ use std::time::Instant;
 
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
-    LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, PORT_ROLE_ANCHOR,
-    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, ValidatedTopology, step_kernel, step_kernel_validated,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec,
+    PortSpec, ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, ValidatedTopology,
+    step_kernel, step_kernel_validated,
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED,
@@ -110,7 +110,7 @@ fn build_fixture() -> (SpaceTopology, KernelPolicy) {
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
         residual: ResidualPolicy::new(KernelMode::Residual, 2, 16, 0),
-        contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+        contact_lens: ContactLens::open(0x12_34_56_78, 0),
         junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };

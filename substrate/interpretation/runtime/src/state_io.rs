@@ -5,27 +5,23 @@
 //! generic port-backed [`SealedStateStore`] (`0` external deps, `0 std::fs`, `0 unsafe`, WASM).
 //!
 //! - Uses strictly `Lv.1`/`Lv.2` SSOT verified restore APIs (`KernelState::from_verified_parts`,
-//!   `TraceBank::restore_slot`, `BoundBank::from_parts`, `ChannelFace::<Predicted>::from_raw_verified`,
-//!   `PendingEntry::from_verified_parts`, `PendingMap::restore_entry`).
+//!   `TraceBank::restore_slot`, `BoundBank::from_parts`) across the 3-section parity layout
+//!   (`KernelState`, `TraceBank`, `BoundBank`) paired with `0x0100` `SpaceStateMeta`.
 //! - Implements [`SpaceStateStore`] over [`RawSlotStore`] + [`StateSealCipher`] +
-//!   [`PackageSignaturePort`] so physical disk and cryptographic primitives stay strictly in
+//!   [`SignatureVerifier`] so physical disk and cryptographic primitives stay strictly in
 //!   `platform/{fs,crypto}`.
 
 use std::fmt;
 
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
-    MAX_CONTAINER_BYTES, POD_SIZE_TRACE_SLOT, PendingEntry, PendingMap, SECTION_KIND_BOUND_BANK,
-    SECTION_KIND_KERNEL_STATE, SECTION_KIND_PENDING_MAP, SECTION_KIND_TRACE_BANK, SectionInput,
-    TraceBank, TraceSlot,
+    MAX_CONTAINER_BYTES, POD_SIZE_TRACE_SLOT, SECTION_KIND_BOUND_BANK, SECTION_KIND_KERNEL_STATE,
+    SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceSlot,
 };
 use liminika_kernel::{
-    ChannelFace, ChannelFaceRaw, ChannelMaskSpec, EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE,
-    PhysicalBoundSpec, ResourceBound,
+    EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE, PhysicalBoundSpec, ResourceBound,
 };
-use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag, Predicted,
-};
+use liminika_liminal::{AgeEpochs, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag};
 
 use crate::clock::{DecayUnitSec, WallClockSec};
 use crate::integrity_codec::{
@@ -34,62 +30,55 @@ use crate::integrity_codec::{
 };
 use crate::path_policy::PathGuardError;
 use crate::ports::{
-    HashAlgorithm, IntegrityFailureKind, KeyProvider, PackageSignaturePort, RawSlotStore,
+    HashAlgorithm, IntegrityFailureKind, KeyProvider, RawSlotStore, SignatureVerifier,
     StateSealCipher, StorageError,
 };
 use crate::state_store::{
-    DormantSpaceState, HOST_META_FLAG_EVER_CONFIDENTIAL, HOST_META_KNOWN_FLAGS, HOST_PENDING_CAP,
-    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PersistenceMode, SECTION_HOST_META,
-    SpaceStateStore, StateLoadExpectation, StateStoreError, StateVerificationFailure,
-    scrub_vec_capacity,
+    DormantSpaceState, LMNKL_SCHEMA_VERSION, PersistenceMode, RUNTIME_TRACE_CAP,
+    SECTION_SPACE_STATE_META, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_KNOWN_FLAGS,
+    SpaceStateMeta, SpaceStateStore, StateLoadExpectation, StateStoreError,
+    StateVerificationFailure, scrub_vec_capacity,
 };
-use crate::telemetry::HOST_BOUND_AXES;
+use crate::telemetry::RUNTIME_BOUND_AXES;
 
-const HOST_META_BYTES: usize = 112;
+const SPACE_STATE_META_BYTES: usize = 112;
 const KERNEL_STATE_BYTES: usize = POD_SIZE_KERNEL_STATE;
 const TRACE_SLOT_BYTES: usize = POD_SIZE_TRACE_SLOT;
 const BOUND_AXIS_BYTES: usize = 16;
-const PENDING_RECORD_BYTES: usize = 30;
 
 /// Structured fail-closed taxonomy for `.lmnkl` section payload validation failures (`Copy`, zero
 /// raw strings).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StateSectionFailure {
-    /// Required `0x0100` `HostMeta` section was absent.
-    MissingHostMeta,
-    /// `HostMeta` payload was shorter or longer than `112` bytes.
-    HostMetaLengthMismatch,
+    /// Required `0x0100` `SpaceStateMeta` section was absent.
+    MissingSpaceStateMeta,
+    /// `SpaceStateMeta` payload was shorter or longer than `112` bytes.
+    SpaceStateMetaLengthMismatch,
     /// Embedded dormant `BoundaryPulse` was not `64` bytes or failed invariant checks.
     InvalidBoundaryPulse,
     /// Required `KernelState` section was absent, wrong length, or failed verified restore.
     InvalidKernelState,
-    /// `HostMeta.logical_epoch_id` disagreed with `KernelState.epoch_id`.
+    /// `SpaceStateMeta.logical_epoch_id` disagreed with `KernelState.epoch_id`.
     EpochMismatch,
     /// Required `TraceBank` section was absent, wrong length, or rejected by `restore_slot`.
     InvalidTraceBank,
     /// Required `BoundBank` section was absent, wrong length, or rejected by `from_parts`.
     InvalidBoundBank,
-    /// Required `PendingMap` section was absent, truncated, or rejected by verified restore.
-    InvalidPendingMap,
-    /// `PendingMap` payload contained duplicate slot indices.
-    DuplicatePendingSlot,
 }
 
 impl fmt::Display for StateSectionFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let msg = match self {
-            Self::MissingHostMeta => "missing 0x0100 host meta section",
-            Self::HostMetaLengthMismatch => "host meta payload length mismatch",
+            Self::MissingSpaceStateMeta => "missing 0x0100 space state meta section",
+            Self::SpaceStateMetaLengthMismatch => "space state meta payload length mismatch",
             Self::InvalidBoundaryPulse => "dormant BoundaryPulse invariant failure",
             Self::InvalidKernelState => "invalid or missing kernel state section",
             Self::EpochMismatch => {
-                "host meta logical_epoch_id disagreed with kernel_state.epoch_id"
+                "space state meta logical_epoch_id disagreed with kernel_state.epoch_id"
             }
             Self::InvalidTraceBank => "invalid or missing trace bank section",
             Self::InvalidBoundBank => "invalid or missing bound bank section",
-            Self::InvalidPendingMap => "invalid or missing pending map section",
-            Self::DuplicatePendingSlot => "duplicate pending slot index",
         };
         f.write_str(msg)
     }
@@ -109,7 +98,7 @@ pub enum StateIoError {
     Io(std::io::ErrorKind),
     /// Container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT` flags.
     MissingLocalSnapshotFlags,
-    /// Host metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`3`).
+    /// Space state metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`3`).
     UnsupportedSchema(u32),
     /// Persisted `topology_crc32` disagreed with the expected blueprint topology.
     TopologyCrcMismatch {
@@ -122,18 +111,18 @@ pub enum StateIoError {
     SpaceBindingCrcMismatch {
         /// Expected space binding CRC32 from the active graph node.
         expected: u32,
-        /// Observed space binding CRC32 inside the `.lmnkl` v3 `HostMeta`.
+        /// Observed space binding CRC32 inside the `.lmnkl` v3 `SpaceStateMeta`.
         found: u32,
     },
-    /// `HostMeta` carried unknown `origin_flags` bits or non-zero `reserved` bytes.
+    /// `SpaceStateMeta` carried unknown `origin_flags` bits or non-zero `reserved` bytes.
     ReservedBitsNonZero,
     /// Required section was absent, truncated, or failed `Lv.1`/`Lv.2` SSOT restore validation.
     InvalidSectionPayload(StateSectionFailure),
     /// Attempted to persist state while store is configured in [`PersistenceMode::Ephemeral`].
     EphemeralPersistDenied,
     /// Attempted to downgrade-load a `.lmnkl` snapshot carrying persisted confidential or
-    /// `local_only` markers (`origin_flags`, `last_pulse`, `trace_bank`, or `pending_map`) into a
-    /// strictly non-`local_only` public target space.
+    /// `local_only` markers (`origin_flags`, `last_pulse`, or `trace_bank`) into a strictly
+    /// non-`local_only` public target space.
     ConfidentialDowngradeDenied,
 }
 
@@ -157,7 +146,7 @@ impl fmt::Display for StateIoError {
                 ".lmnkl space_binding_crc32 mismatch: expected 0x{expected:08X}, found 0x{found:08X}"
             ),
             Self::ReservedBitsNonZero => {
-                f.write_str(".lmnkl HostMeta reserved bits or unknown origin_flags non-zero")
+                f.write_str(".lmnkl SpaceStateMeta reserved bits or unknown origin_flags non-zero")
             }
             Self::InvalidSectionPayload(kind) => write!(f, "invalid .lmnkl section payload: {kind}"),
             Self::EphemeralPersistDenied => {
@@ -255,7 +244,7 @@ impl From<StateIoError> for StateStoreError {
 /// `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, BLAKE3 (`0xFF03`), and optional Ed25519
 /// signature (`0xFF02`) via `cipher` and optional `signing_key`.
 ///
-/// Monotonically latches `HOST_META_FLAG_EVER_CONFIDENTIAL` whenever `state` carries any
+/// Monotonically latches `STATE_META_FLAG_EVER_CONFIDENTIAL` whenever `state` carries any
 /// confidential marker, and rejects unknown `origin_flags` bits fail-closed.
 ///
 /// # Errors
@@ -265,22 +254,21 @@ pub fn encode_lmnkl_with_port(
     cipher: &dyn StateSealCipher,
     signing_key: Option<&dyn KeyProvider>,
 ) -> Result<Vec<u8>, StateIoError> {
-    if (state.meta.origin_flags & !HOST_META_KNOWN_FLAGS) != 0 {
+    if (state.meta.origin_flags & !STATE_META_KNOWN_FLAGS) != 0 {
         return Err(StateIoError::ReservedBitsNonZero);
     }
     let mut meta_to_encode = state.meta;
     if state.has_confidential_markers() {
-        meta_to_encode.origin_flags |= HOST_META_FLAG_EVER_CONFIDENTIAL;
+        meta_to_encode.origin_flags |= STATE_META_FLAG_EVER_CONFIDENTIAL;
     }
-    let meta_bytes = encode_host_meta(&meta_to_encode);
+    let meta_bytes = encode_space_state_meta(&meta_to_encode);
     let kstate_bytes = encode_kernel_state(&state.kernel_state);
     let trace_bytes = encode_trace_bank(&state.trace_bank);
     let bound_bytes = encode_bound_bank(&state.bound_bank);
-    let pending_bytes = encode_pending_map(&state.pending_map);
 
     let sections = [
         SectionInput {
-            kind: SECTION_HOST_META,
+            kind: SECTION_SPACE_STATE_META,
             flags: 0,
             payload: &meta_bytes,
         },
@@ -299,11 +287,6 @@ pub fn encode_lmnkl_with_port(
             flags: 0,
             payload: &bound_bytes,
         },
-        SectionInput {
-            kind: SECTION_KIND_PENDING_MAP,
-            flags: 0,
-            payload: &pending_bytes,
-        },
     ];
     let flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
     let sealed = seal_container_sections_with_port(
@@ -319,8 +302,9 @@ pub fn encode_lmnkl_with_port(
 }
 
 /// Parses and fail-closed verifies a `.lmnkl` v3 byte buffer against [`StateLoadExpectation`],
-/// enforcing schema v3 (`112 B` `HostMeta`), `topology_crc32`, irreversible confidential-to-public
-/// downgrade denial, and per-space `space_binding_crc32`.
+/// enforcing schema v3 (`112 B` `SpaceStateMeta`), 3-section state parity (`KernelState`,
+/// `TraceBank`, `BoundBank`), `topology_crc32`, irreversible confidential-to-public downgrade
+/// denial, and per-space `space_binding_crc32`.
 ///
 /// # Errors
 /// Returns [`StateIoError`] on integrity, framing, schema, `topology_crc32`, reserved bits,
@@ -330,7 +314,7 @@ pub fn decode_lmnkl_for_space_with_port(
     expect: StateLoadExpectation,
     policy: &IntegrityPolicy,
     cipher: &dyn StateSealCipher,
-    sig_port: &dyn PackageSignaturePort,
+    sig_port: &dyn SignatureVerifier,
 ) -> Result<DormantSpaceState, StateIoError> {
     let _report = verify_container_integrity_with_port(bytes, policy, cipher, sig_port)?;
     let view = ContainerView::parse(bytes)?;
@@ -347,11 +331,11 @@ pub fn decode_lmnkl_for_space_with_port(
     }
 
     let (_, meta_raw) =
-        view.find_section(SECTION_HOST_META)
+        view.find_section(SECTION_SPACE_STATE_META)
             .ok_or(StateIoError::InvalidSectionPayload(
-                StateSectionFailure::MissingHostMeta,
+                StateSectionFailure::MissingSpaceStateMeta,
             ))?;
-    let meta = decode_host_meta(meta_raw)?;
+    let meta = decode_space_state_meta(meta_raw)?;
     if meta.topology_crc32 != expect.topology_crc32 {
         return Err(StateIoError::TopologyCrcMismatch {
             expected: expect.topology_crc32,
@@ -385,19 +369,11 @@ pub fn decode_lmnkl_for_space_with_port(
             ))?;
     let bound_bank = decode_bound_bank(bound_raw)?;
 
-    let (_, pending_raw) =
-        view.find_section(SECTION_KIND_PENDING_MAP)
-            .ok_or(StateIoError::InvalidSectionPayload(
-                StateSectionFailure::InvalidPendingMap,
-            ))?;
-    let pending_map = decode_pending_map(pending_raw)?;
-
     let state = DormantSpaceState {
         meta,
         kernel_state,
         trace_bank,
         bound_bank,
-        pending_map,
     };
     if !expect.is_local_only && state.has_confidential_markers() {
         return Err(StateIoError::ConfidentialDowngradeDenied);
@@ -412,7 +388,7 @@ pub fn decode_lmnkl_for_space_with_port(
 }
 
 /// Port-backed `.lmnkl` v3 [`SpaceStateStore`] combining any [`RawSlotStore`] (in-memory or
-/// `platform/fs`), cryptographic port (`StateSealCipher + PackageSignaturePort`), optional
+/// `platform/fs`), cryptographic port (`StateSealCipher + SignatureVerifier`), optional
 /// [`KeyProvider`], `.corrupt` quarantine, and hard refusal in [`PersistenceMode::Ephemeral`].
 pub struct SealedStateStore<S, C> {
     slots: S,
@@ -437,7 +413,7 @@ impl<S, C> fmt::Debug for SealedStateStore<S, C> {
 impl<S, C> SealedStateStore<S, C>
 where
     S: RawSlotStore,
-    C: StateSealCipher + PackageSignaturePort,
+    C: StateSealCipher + SignatureVerifier,
 {
     /// Creates a [`SealedStateStore`] over `slots` and `crypto` without an attached signing key.
     #[must_use]
@@ -562,7 +538,7 @@ where
 impl<S, C> SpaceStateStore for SealedStateStore<S, C>
 where
     S: RawSlotStore,
-    C: StateSealCipher + PackageSignaturePort,
+    C: StateSealCipher + SignatureVerifier,
 {
     #[inline(always)]
     fn mode(&self) -> PersistenceMode {
@@ -611,13 +587,11 @@ fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
     out[41] = p.conflict_q7;
     out[42] = p.residual_q7;
     out[43] = p.verified_link_count;
-    out[44] = p.provisional_link_count;
-    out[45] = p.synthetic_pair_count;
-    out[46] = p.budget_remaining;
-    out[47] = p.confidence_q7;
-    out[48] = p.tension_q7;
-    out[49] = p.tension_kind;
-    out[50..64].copy_from_slice(&p.reserved);
+    out[44] = p.budget_remaining;
+    out[45] = p.confidence_q7;
+    out[46] = p.tension_q7;
+    out[47] = p.tension_kind;
+    out[48..64].copy_from_slice(&p.reserved);
     out
 }
 
@@ -628,7 +602,7 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
         ));
     }
     let mut reserved = [0u8; PULSE_RESERVED_LEN];
-    reserved.copy_from_slice(&b[50..64]);
+    reserved.copy_from_slice(&b[48..64]);
     let pulse = BoundaryPulse {
         epoch_id: LogicalEpoch::from_le_bytes([b[0], b[1], b[2], b[3]]),
         locality_sig: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
@@ -655,12 +629,10 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
         conflict_q7: b[41],
         residual_q7: b[42],
         verified_link_count: b[43],
-        provisional_link_count: b[44],
-        synthetic_pair_count: b[45],
-        budget_remaining: b[46],
-        confidence_q7: b[47],
-        tension_q7: b[48],
-        tension_kind: b[49],
+        budget_remaining: b[44],
+        confidence_q7: b[45],
+        tension_q7: b[46],
+        tension_kind: b[47],
         reserved,
     };
     if !pulse.validate_invariants() {
@@ -671,8 +643,8 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
     Ok(pulse)
 }
 
-fn encode_host_meta(m: &HostMeta) -> [u8; HOST_META_BYTES] {
-    let mut out = [0u8; HOST_META_BYTES];
+fn encode_space_state_meta(m: &SpaceStateMeta) -> [u8; SPACE_STATE_META_BYTES] {
+    let mut out = [0u8; SPACE_STATE_META_BYTES];
     out[0..4].copy_from_slice(&m.schema_version.to_le_bytes());
     out[4..8].copy_from_slice(&m.logical_epoch_id.to_le_bytes());
     out[8..16].copy_from_slice(&m.last_active_unix_sec.to_le_bytes());
@@ -686,29 +658,29 @@ fn encode_host_meta(m: &HostMeta) -> [u8; HOST_META_BYTES] {
     out
 }
 
-fn decode_host_meta(b: &[u8]) -> Result<HostMeta, StateIoError> {
+fn decode_space_state_meta(b: &[u8]) -> Result<SpaceStateMeta, StateIoError> {
     if b.len() < 4 {
         return Err(StateIoError::InvalidSectionPayload(
-            StateSectionFailure::HostMetaLengthMismatch,
+            StateSectionFailure::SpaceStateMetaLengthMismatch,
         ));
     }
     let schema_version = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     if schema_version != LMNKL_SCHEMA_VERSION {
         return Err(StateIoError::UnsupportedSchema(schema_version));
     }
-    if b.len() != HOST_META_BYTES {
+    if b.len() != SPACE_STATE_META_BYTES {
         return Err(StateIoError::InvalidSectionPayload(
-            StateSectionFailure::HostMetaLengthMismatch,
+            StateSectionFailure::SpaceStateMetaLengthMismatch,
         ));
     }
     let origin_flags = u32::from_le_bytes([b[32], b[33], b[34], b[35]]);
-    if (origin_flags & !HOST_META_KNOWN_FLAGS) != 0 {
+    if (origin_flags & !STATE_META_KNOWN_FLAGS) != 0 {
         return Err(StateIoError::ReservedBitsNonZero);
     }
     if b[40..48] != [0u8; 8] {
         return Err(StateIoError::ReservedBitsNonZero);
     }
-    Ok(HostMeta {
+    Ok(SpaceStateMeta {
         schema_version,
         logical_epoch_id: LogicalEpoch::from_le_bytes([b[4], b[5], b[6], b[7]]),
         last_active_unix_sec: WallClockSec::from_le_bytes([
@@ -780,9 +752,9 @@ fn decode_kernel_state(b: &[u8]) -> Result<KernelState, StateIoError> {
     )
 }
 
-fn encode_trace_bank(bank: &TraceBank<HOST_TRACE_CAP>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HOST_TRACE_CAP * TRACE_SLOT_BYTES);
-    for idx in 0..HOST_TRACE_CAP {
+fn encode_trace_bank(bank: &TraceBank<RUNTIME_TRACE_CAP>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RUNTIME_TRACE_CAP * TRACE_SLOT_BYTES);
+    for idx in 0..RUNTIME_TRACE_CAP {
         let s = bank.get(idx).copied().unwrap_or_else(TraceSlot::empty);
         out.extend_from_slice(&s.id.to_le_bytes());
         out.extend_from_slice(&s.locality_sig.to_le_bytes());
@@ -795,14 +767,14 @@ fn encode_trace_bank(bank: &TraceBank<HOST_TRACE_CAP>) -> Vec<u8> {
     out
 }
 
-fn decode_trace_bank(b: &[u8]) -> Result<TraceBank<HOST_TRACE_CAP>, StateIoError> {
-    if b.len() != HOST_TRACE_CAP * TRACE_SLOT_BYTES {
+fn decode_trace_bank(b: &[u8]) -> Result<TraceBank<RUNTIME_TRACE_CAP>, StateIoError> {
+    if b.len() != RUNTIME_TRACE_CAP * TRACE_SLOT_BYTES {
         return Err(StateIoError::InvalidSectionPayload(
             StateSectionFailure::InvalidTraceBank,
         ));
     }
     let mut bank = TraceBank::empty();
-    for idx in 0..HOST_TRACE_CAP {
+    for idx in 0..RUNTIME_TRACE_CAP {
         let off = idx * TRACE_SLOT_BYTES;
         let sl = &b[off..off + TRACE_SLOT_BYTES];
         let slot = TraceSlot {
@@ -823,11 +795,11 @@ fn decode_trace_bank(b: &[u8]) -> Result<TraceBank<HOST_TRACE_CAP>, StateIoError
     Ok(bank)
 }
 
-fn encode_bound_bank(bank: &BoundBank<HOST_BOUND_AXES>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HOST_BOUND_AXES * BOUND_AXIS_BYTES);
+fn encode_bound_bank(bank: &BoundBank<RUNTIME_BOUND_AXES>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RUNTIME_BOUND_AXES * BOUND_AXIS_BYTES);
     let specs = bank.specs();
     let bounds = bank.as_slice();
-    for i in 0..HOST_BOUND_AXES {
+    for i in 0..RUNTIME_BOUND_AXES {
         let sp = specs[i];
         out.extend_from_slice(&sp.ceiling_q15.to_le_bytes());
         out.extend_from_slice(&sp.floor_q15.to_le_bytes());
@@ -840,15 +812,15 @@ fn encode_bound_bank(bank: &BoundBank<HOST_BOUND_AXES>) -> Vec<u8> {
     out
 }
 
-fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<HOST_BOUND_AXES>, StateIoError> {
-    if b.len() != HOST_BOUND_AXES * BOUND_AXIS_BYTES {
+fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<RUNTIME_BOUND_AXES>, StateIoError> {
+    if b.len() != RUNTIME_BOUND_AXES * BOUND_AXIS_BYTES {
         return Err(StateIoError::InvalidSectionPayload(
             StateSectionFailure::InvalidBoundBank,
         ));
     }
-    let mut specs = [PhysicalBoundSpec::new(1, 0, 1, 1, 0); HOST_BOUND_AXES];
-    let mut bounds = [ResourceBound::new(0); HOST_BOUND_AXES];
-    for i in 0..HOST_BOUND_AXES {
+    let mut specs = [PhysicalBoundSpec::new(1, 0, 1, 1, 0); RUNTIME_BOUND_AXES];
+    let mut bounds = [ResourceBound::new(0); RUNTIME_BOUND_AXES];
+    for i in 0..RUNTIME_BOUND_AXES {
         let off = i * BOUND_AXIS_BYTES;
         let sl = &b[off..off + BOUND_AXIS_BYTES];
         specs[i] = PhysicalBoundSpec {
@@ -866,106 +838,16 @@ fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<HOST_BOUND_AXES>, StateIoErro
     ))
 }
 
-fn encode_pending_map(map: &PendingMap<HOST_PENDING_CAP>) -> Vec<u8> {
-    let mut count = 0u16;
-    for idx in 0..HOST_PENDING_CAP {
-        if map.get(idx).is_some() {
-            count += 1;
-        }
-    }
-    let mut out = Vec::with_capacity(2 + (count as usize) * PENDING_RECORD_BYTES);
-    out.extend_from_slice(&count.to_le_bytes());
-    for idx in 0..HOST_PENDING_CAP {
-        if let Some(entry) = map.get(idx) {
-            let r = entry.face.raw();
-            out.extend_from_slice(&(idx as u16).to_le_bytes());
-            out.extend_from_slice(&r.channel_id.to_le_bytes());
-            out.push(r.polarity);
-            out.push(r.depth);
-            out.extend_from_slice(&r.shape.channel_mask.to_le_bytes());
-            out.extend_from_slice(&r.shape.required_mask.to_le_bytes());
-            out.push(r.shape.min_overlap_bits);
-            out.extend_from_slice(&r.shape.reserved);
-            out.push(r.policy_tag.raw());
-            out.push(r.restrict_mask);
-            out.push(r.energy_q7);
-            out.push(r.temporal_kind);
-            out.extend_from_slice(&r.source_sig.to_le_bytes());
-            out.extend_from_slice(&encode_energy_trace(&entry.retention.trace));
-            out.extend_from_slice(&entry.retention.created_epoch.to_le_bytes());
-        }
-    }
-    out
-}
-
-fn decode_pending_map(b: &[u8]) -> Result<PendingMap<HOST_PENDING_CAP>, StateIoError> {
-    if b.len() < 2 {
-        return Err(StateIoError::InvalidSectionPayload(
-            StateSectionFailure::InvalidPendingMap,
-        ));
-    }
-    let count = u16::from_le_bytes([b[0], b[1]]) as usize;
-    if count > HOST_PENDING_CAP || b.len() != 2 + count * PENDING_RECORD_BYTES {
-        return Err(StateIoError::InvalidSectionPayload(
-            StateSectionFailure::InvalidPendingMap,
-        ));
-    }
-    let mut map = PendingMap::empty();
-    for rec_i in 0..count {
-        let off = 2 + rec_i * PENDING_RECORD_BYTES;
-        let sl = &b[off..off + PENDING_RECORD_BYTES];
-        let slot_idx = u16::from_le_bytes([sl[0], sl[1]]) as usize;
-        let raw = ChannelFaceRaw {
-            channel_id: u16::from_le_bytes([sl[2], sl[3]]),
-            polarity: sl[4],
-            depth: sl[5],
-            shape: ChannelMaskSpec {
-                channel_mask: u16::from_le_bytes([sl[6], sl[7]]),
-                required_mask: u16::from_le_bytes([sl[8], sl[9]]),
-                min_overlap_bits: sl[10],
-                reserved: [sl[11], sl[12], sl[13]],
-            },
-            policy_tag: PolicyTag::new(sl[14]),
-            restrict_mask: sl[15],
-            energy_q7: sl[16],
-            temporal_kind: sl[17],
-            source_sig: u32::from_le_bytes([sl[18], sl[19], sl[20], sl[21]]),
-        };
-        let trace = decode_energy_trace(&sl[22..26]);
-        let created_epoch = LogicalEpoch::from_le_bytes([sl[26], sl[27], sl[28], sl[29]]);
-
-        let face = ChannelFace::<Predicted>::from_raw_verified(raw).ok_or(
-            StateIoError::InvalidSectionPayload(StateSectionFailure::InvalidPendingMap),
-        )?;
-        let entry = PendingEntry::from_verified_parts(face, trace, created_epoch).ok_or(
-            StateIoError::InvalidSectionPayload(StateSectionFailure::InvalidPendingMap),
-        )?;
-        if map.get(slot_idx).is_some() {
-            return Err(StateIoError::InvalidSectionPayload(
-                StateSectionFailure::DuplicatePendingSlot,
-            ));
-        }
-        if !map.restore_entry(slot_idx, entry) {
-            return Err(StateIoError::InvalidSectionPayload(
-                StateSectionFailure::InvalidPendingMap,
-            ));
-        }
-    }
-    Ok(map)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{CryptoPortError, MemorySlotStore};
-    use crate::state_store::HOST_META_FLAG_LOCAL_ONLY;
+    use crate::ports::{CryptoError, MemorySlotStore};
+    use crate::state_store::STATE_META_FLAG_LOCAL_ONLY;
     use crate::topology_graph::compute_space_binding_crc32;
     use liminika_core::compute_crc32_ieee;
-    use liminika_kernel::{ChannelMaskSpec, JUNCTION_POLARITY_PREDICTED, MIN_OVERLAP_BITS};
     use liminika_liminal::{
-        POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-        PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_TIMELESS_DOMAIN, RESTRICT_EPHEMERAL,
-        RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, TEMPORAL_KIND_TEMPORAL, TEMPORAL_KIND_TIMELESS,
+        POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_CROSS_KIND_TENSION,
+        PULSE_FLAG_TIMELESS_DOMAIN, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
         TENSION_KIND_INTER_TIMELESS,
     };
 
@@ -994,10 +876,10 @@ mod tests {
         }
     }
 
-    impl PackageSignaturePort for StubCrypto {
-        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoPortError> {
+    impl SignatureVerifier for StubCrypto {
+        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
             if pubkey.iter().all(|&b| b == 0) {
-                return Err(CryptoPortError::InvalidKey);
+                return Err(CryptoError::InvalidKey);
             }
             Ok(())
         }
@@ -1007,39 +889,9 @@ mod tests {
             _pubkey: &[u8; 32],
             _message: &[u8],
             _signature: &[u8; 64],
-        ) -> Result<(), CryptoPortError> {
-            Err(CryptoPortError::SignatureVerificationFailed)
+        ) -> Result<(), CryptoError> {
+            Err(CryptoError::SignatureVerificationFailed)
         }
-    }
-
-    #[test]
-    fn decode_pending_map_rejects_duplicate_slot_index() {
-        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let face = ChannelFace::<Predicted>::from_raw_verified(ChannelFaceRaw {
-            channel_id: 1,
-            polarity: JUNCTION_POLARITY_PREDICTED,
-            depth: 1,
-            shape,
-            policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-            restrict_mask: RESTRICT_EPHEMERAL,
-            energy_q7: 40,
-            temporal_kind: 0,
-            source_sig: 0x1122_3344,
-        })
-        .unwrap();
-        let mut map = PendingMap::<HOST_PENDING_CAP>::empty();
-        assert!(map.retain_predicted(face, LogicalEpoch::new(3)));
-
-        let one = encode_pending_map(&map);
-        let mut dup = Vec::with_capacity(2 + 2 * PENDING_RECORD_BYTES);
-        dup.extend_from_slice(&2u16.to_le_bytes());
-        dup.extend_from_slice(&one[2..]);
-        dup.extend_from_slice(&one[2..]);
-
-        assert_eq!(
-            decode_pending_map(&dup).unwrap_err(),
-            StateIoError::InvalidSectionPayload(StateSectionFailure::DuplicatePendingSlot)
-        );
     }
 
     #[test]
@@ -1056,22 +908,6 @@ mod tests {
         pulse.tension_kind = TENSION_KIND_INTER_TIMELESS;
         assert!(pulse.validate_invariants());
 
-        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let tl_face = ChannelFace::<Predicted>::from_raw_verified(ChannelFaceRaw {
-            channel_id: 2,
-            polarity: JUNCTION_POLARITY_PREDICTED,
-            depth: 1,
-            shape,
-            policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-            restrict_mask: RESTRICT_EPHEMERAL,
-            energy_q7: 50,
-            temporal_kind: TEMPORAL_KIND_TIMELESS,
-            source_sig: 0xAA_BB_CC_DD,
-        })
-        .unwrap();
-        let mut hmap = PendingMap::<HOST_PENDING_CAP>::empty();
-        assert!(hmap.retain_predicted(tl_face, LogicalEpoch::new(7)));
-
         let mut kstate = KernelState::new(4_000, 0);
         kstate.epoch_id = LogicalEpoch::new(7);
         let bounds = [
@@ -1085,7 +921,7 @@ mod tests {
             is_local_only: false,
         };
         let state = DormantSpaceState {
-            meta: HostMeta {
+            meta: SpaceStateMeta {
                 schema_version: LMNKL_SCHEMA_VERSION,
                 logical_epoch_id: LogicalEpoch::new(7),
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
@@ -1100,7 +936,6 @@ mod tests {
             kernel_state: kstate,
             trace_bank: TraceBank::empty(),
             bound_bank: BoundBank::new(bounds, [4_000, 4_000]).unwrap(),
-            pending_map: hmap,
         };
 
         let store = SealedStateStore::new(
@@ -1152,7 +987,7 @@ mod tests {
 
         // Confidential markers fail closed on public target and preserve slot without quarantine.
         let mut secret_state = state.clone();
-        secret_state.meta.origin_flags = HOST_META_FLAG_LOCAL_ONLY;
+        secret_state.meta.origin_flags = STATE_META_FLAG_LOCAL_ONLY;
         secret_state.meta.last_pulse.active_tag_mask = POLICY_TAG_SECRET;
         secret_state.meta.last_pulse.taint_restrict_mask = RESTRICT_NO_EGRESS;
         assert!(secret_state.trace_bank.restore_slot(
@@ -1172,30 +1007,6 @@ mod tests {
                 flags: liminika_core::TRACE_SLOT_FLAG_OCCUPIED,
             },
         ));
-        let face_s = ChannelFace::<Predicted>::from_raw_verified(ChannelFaceRaw {
-            channel_id: 9,
-            polarity: JUNCTION_POLARITY_PREDICTED,
-            depth: 1,
-            shape,
-            policy_tag: PolicyTag::new(POLICY_TAG_SECRET),
-            restrict_mask: RESTRICT_NO_EGRESS,
-            energy_q7: 48,
-            temporal_kind: TEMPORAL_KIND_TEMPORAL,
-            source_sig: 0x5566_7788,
-        })
-        .unwrap();
-        let entry_s = PendingEntry::from_verified_parts(
-            face_s,
-            EnergyTrace {
-                level_q7: 48,
-                floor_q7: 0,
-                deposit_count: 1,
-                emit_count: 0,
-            },
-            LogicalEpoch::new(7),
-        )
-        .unwrap();
-        assert!(secret_state.pending_map.restore_entry(1, entry_s));
 
         store
             .save_state_slot("spaces/secret.lmnkl", &secret_state)
@@ -1231,19 +1042,22 @@ mod tests {
             StateIoError::EphemeralPersistDenied
         );
 
-        // Reserved origin_flags rejected on encode and reserved HostMeta bytes on decode.
+        // Reserved origin_flags rejected on encode and reserved SpaceStateMeta bytes on decode.
         let mut bad_flags = state;
         bad_flags.meta.origin_flags = 1u32 << 5;
         assert_eq!(
             encode_lmnkl_with_port(&bad_flags, &crypto, None).unwrap_err(),
             StateIoError::ReservedBitsNonZero
         );
-        let mut raw_meta = encode_host_meta(&bad_flags.meta);
+        let mut raw_meta = encode_space_state_meta(&bad_flags.meta);
         raw_meta[32..36].copy_from_slice(&0u32.to_le_bytes());
         raw_meta[40] = 1;
         assert_eq!(
-            decode_host_meta(&raw_meta).unwrap_err(),
+            decode_space_state_meta(&raw_meta).unwrap_err(),
             StateIoError::ReservedBitsNonZero
         );
+
+        // Reserved section kind `3` fails closed at container layer.
+        assert!(!liminika_core::is_valid_section_kind(3));
     }
 }

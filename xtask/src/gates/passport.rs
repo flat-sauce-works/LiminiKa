@@ -67,7 +67,7 @@ fn dir_matches_role(crate_dir: &str, role: CrateRole) -> bool {
         CrateRole::PortableAdapter | CrateRole::DomainAdapter => {
             crate_dir.starts_with("adapters/") && crate_dir.len() > "adapters/".len()
         }
-        CrateRole::PlatformBridge => {
+        CrateRole::PlatformLayer => {
             crate_dir.starts_with("platform/") && crate_dir.len() > "platform/".len()
         }
         CrateRole::AppShell => crate_dir.starts_with("apps/") && crate_dir.len() > "apps/".len(),
@@ -171,10 +171,10 @@ fn check_profile_contract_against_spec(
                 ));
             }
         }
-        EnvelopeProfile::PlatformBridge => {
+        EnvelopeProfile::PlatformLayer => {
             if spec.unsafe_policy != UnsafePolicy::Forbid {
                 violations.push(format!(
-                    "Passport gate ({rel_manifest}): `platform_bridge` requires unsafe_policy = \
+                    "Passport gate ({rel_manifest}): `platform_layer` requires unsafe_policy = \
                      `forbid`"
                 ));
             }
@@ -312,7 +312,7 @@ pub fn validate_crate_passport_manifest(
         violations.push(format!(
             "Passport gate ({rel_manifest}): directory `{crate_dir}` mismatches declared role \
              `{}` (substrate/* <-> core_runtime, adapters/* <-> portable_adapter|domain_adapter, \
-             platform/* <-> platform_bridge, apps/* <-> app_shell, xtask <-> tooling)",
+             platform/* <-> platform_layer, apps/* <-> app_shell, xtask <-> tooling)",
             role.as_str()
         ));
     }
@@ -375,13 +375,13 @@ pub fn validate_three_layer_dag_edges(crates: &[(&str, CrateRole, Vec<String>)])
                     dep_role,
                     CrateRole::CoreRuntime | CrateRole::PortableAdapter | CrateRole::DomainAdapter
                 ),
-                CrateRole::PlatformBridge => matches!(dep_role, CrateRole::CoreRuntime),
+                CrateRole::PlatformLayer => matches!(dep_role, CrateRole::CoreRuntime),
                 CrateRole::AppShell => matches!(
                     dep_role,
                     CrateRole::CoreRuntime
                         | CrateRole::PortableAdapter
                         | CrateRole::DomainAdapter
-                        | CrateRole::PlatformBridge
+                        | CrateRole::PlatformLayer
                 ),
                 CrateRole::Tooling => false,
             };
@@ -492,8 +492,8 @@ name = "liminika-platform-net"
 version = "0.9.0"
 
 [package.metadata.liminika]
-role = "platform_bridge"
-envelope_profile = "platform_bridge"
+role = "platform_layer"
+envelope_profile = "platform_layer"
 unsafe_policy = "forbid"
 "#;
         let (p_net, v_net) = validate_crate_passport_manifest(plat_net, "platform/net", None);
@@ -501,8 +501,8 @@ unsafe_policy = "forbid"
         assert_eq!(
             p_net,
             Some(ParsedPassport {
-                role: CrateRole::PlatformBridge,
-                envelope_profile: EnvelopeProfile::PlatformBridge,
+                role: CrateRole::PlatformLayer,
+                envelope_profile: EnvelopeProfile::PlatformLayer,
                 unsafe_policy: UnsafePolicy::Forbid,
             })
         );
@@ -526,8 +526,8 @@ unsafe_policy = "forbid"
 
         let unknown_key = r#"
 [package.metadata.liminika]
-role = "platform_bridge"
-envelope_profile = "platform_bridge"
+role = "platform_layer"
+envelope_profile = "platform_layer"
 unsafe_policy = "forbid"
 rogue_flag = "yes"
 "#;
@@ -557,8 +557,8 @@ unsafe_policy = "forbid"
 
         let unsafe_escalation = r#"
 [package.metadata.liminika]
-role = "platform_bridge"
-envelope_profile = "platform_bridge"
+role = "platform_layer"
+envelope_profile = "platform_layer"
 unsafe_policy = "audited_ffi"
 "#;
         assert!(
@@ -581,7 +581,7 @@ unsafe_policy = "audited_ffi"
             ),
             (
                 "liminika-platform-net",
-                CrateRole::PlatformBridge,
+                CrateRole::PlatformLayer,
                 vec!["liminika-runtime".to_string()],
             ),
             (
@@ -610,12 +610,12 @@ unsafe_policy = "audited_ffi"
             ),
             (
                 "liminika-platform-fs",
-                CrateRole::PlatformBridge,
+                CrateRole::PlatformLayer,
                 vec!["liminika-platform-process".to_string()],
             ),
             (
                 "liminika-platform-process",
-                CrateRole::PlatformBridge,
+                CrateRole::PlatformLayer,
                 vec!["liminika-llm".to_string()],
             ),
             (

@@ -24,12 +24,12 @@ use liminika_runtime::{
 };
 
 #[derive(Debug)]
-pub struct LocalStateStore {
+pub struct TestSealedStore {
     root_dir: PathBuf,
     inner: SealedStateStore<FsSlotStore, AuditedCryptoProvider>,
 }
 
-impl LocalStateStore {
+impl TestSealedStore {
     pub fn new(root_dir: PathBuf, mode: PersistenceMode, policy: IntegrityPolicy) -> Self {
         let nonce_src = Box::new(OsNonceSource::new());
         #[cfg(windows)]
@@ -68,7 +68,7 @@ impl LocalStateStore {
     }
 }
 
-impl SpaceStateStore for LocalStateStore {
+impl SpaceStateStore for TestSealedStore {
     fn mode(&self) -> PersistenceMode {
         self.inner.mode()
     }
@@ -95,6 +95,7 @@ pub fn load_verifying_key_raw_file(path: &Path) -> Result<VerifyingPublicKey, In
             IntegrityError::Io(std::io::ErrorKind::PermissionDenied)
         }
         LocalFileIoError::Io { kind } => IntegrityError::Io(kind),
+        _ => IntegrityError::Io(std::io::ErrorKind::Other),
     })?;
     validate_verifying_key_slice(&buf)
 }
@@ -188,23 +189,23 @@ pub fn seal_container_sections_with_hash(
 }
 
 #[used]
-static _ANCHOR_NEW_STORE: fn(PathBuf, PersistenceMode, IntegrityPolicy) -> LocalStateStore =
-    LocalStateStore::new;
+static _ANCHOR_NEW_STORE: fn(PathBuf, PersistenceMode, IntegrityPolicy) -> TestSealedStore =
+    TestSealedStore::new;
 #[used]
-static _ANCHOR_WITH_KEY: fn(LocalStateStore, SigningKeyPair) -> LocalStateStore =
-    LocalStateStore::with_signing_key;
+static _ANCHOR_WITH_KEY: fn(TestSealedStore, SigningKeyPair) -> TestSealedStore =
+    TestSealedStore::with_signing_key;
 #[used]
 static _ANCHOR_SAVE: fn(
-    &LocalStateStore,
+    &TestSealedStore,
     &str,
     &DormantSpaceState,
-) -> Result<PathBuf, StateIoError> = LocalStateStore::save_state_file;
+) -> Result<PathBuf, StateIoError> = TestSealedStore::save_state_file;
 #[used]
 static _ANCHOR_LOAD: fn(
-    &LocalStateStore,
+    &TestSealedStore,
     &str,
     StateLoadExpectation,
-) -> Result<Option<DormantSpaceState>, StateIoError> = LocalStateStore::load_state_file_for_space;
+) -> Result<Option<DormantSpaceState>, StateIoError> = TestSealedStore::load_state_file_for_space;
 #[used]
 static _ANCHOR_LOAD_VK: fn(&Path) -> Result<VerifyingPublicKey, IntegrityError> =
     load_verifying_key_raw_file;

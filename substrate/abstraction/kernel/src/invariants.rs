@@ -19,17 +19,8 @@ pub use liminika_liminal::{
 // 1. Structural Capacities & Discrete Safety Invariants
 // ===================================================================
 
-/// Maximum extra synthesized or residual descriptors alongside the `MAX_PORTS` port slots (`4`).
-pub const MAX_AUX_JUNCTIONS: usize = 4;
-
-/// Fixed stack capacity of [`crate::junction::ChannelPool`] (`MAX_PORTS + MAX_AUX_JUNCTIONS = 20`).
-pub const MAX_JUNCTIONS: usize = MAX_PORTS + MAX_AUX_JUNCTIONS;
-
-/// Reserved synthetic domain identifier for an emitted residual energy trace (`0x00FF`).
-pub const RESIDUAL_DOMAIN_ID: u16 = 0x00FF;
-
-/// High-bit tag applied to synthesized `SyntheticPair` descriptors so they never alias physical ports.
-pub const SYNTH_DOMAIN_BIT: u16 = 1 << 15;
+/// Fixed stack capacity of [`crate::junction::ChannelPool`] (`MAX_PORTS = 16`).
+pub const MAX_JUNCTIONS: usize = MAX_PORTS;
 
 /// Number of 8-bit locality signature bands packed inside a 32-bit `locality_sig` (`4`).
 pub const SIG_BAND_COUNT: usize = 4;
@@ -194,20 +185,8 @@ pub const CHANNEL_BIT_TAG_MATCH: u16 = 1 << 11;
 /// Local channel bits `12..16`: 4 independent 8-bit `locality_sig` band matches (`0xF000`).
 pub const CHANNEL_BIT_SIGNATURE_BAND_MASK: u16 = 0xF000;
 
-/// Lens flag bit `0`: demote `Lacuna::Exterior` non-egress inputs to `Predicted` (`0x01`).
-pub const LENS_FLAG_EXTERIOR_AS_PREDICTED: u8 = 1 << 0;
-
-/// Bitmask of all defined `LENS_FLAG_*` bits (`0x01`; bits `1..=7` reserved).
-pub const LENS_KNOWN_FLAGS: u8 = LENS_FLAG_EXTERIOR_AS_PREDICTED;
-
-/// Junction polarity discriminant `0`: empty slot.
-pub const JUNCTION_POLARITY_EMPTY: u8 = 0;
-
-/// Junction polarity discriminant `1`: confirmed physical observation (`Actual`).
-pub const JUNCTION_POLARITY_ACTUAL: u8 = 1;
-
-/// Junction polarity discriminant `2`: virtual projection or hypothesis (`Predicted`).
-pub const JUNCTION_POLARITY_PREDICTED: u8 = 2;
+/// Bitmask of all defined `LENS_FLAG_*` bits (`0x00`; all bits reserved and zero-enforced).
+pub const LENS_KNOWN_FLAGS: u8 = 0;
 
 /// Junction match flag bit `0`: left descriptor originated from a `Timeless` kind (`0x01`).
 pub const JUNCTION_MATCH_FLAG_TIMELESS_LEFT: u8 = 1 << 0;
@@ -280,21 +259,3 @@ pub const POD_SIZE_JUNCTION_MATCH_INFO: usize = 16;
 
 /// Exact byte size of `KernelState` (`20` bytes).
 pub const POD_SIZE_KERNEL_STATE: usize = 20;
-
-/// Bit `14` on synthesized `ChannelFaceRaw::channel_id` marking higher-order (`>= 2`-hop) lineage.
-pub const SYNTH_CHANNEL_HIGHER_ORDER_BIT: u16 = 1 << 14;
-
-/// Bit shift placing the left 4-bit physical port index inside a 1-hop synthesized channel ID.
-pub const SYNTH_CHANNEL_PAIR_SHIFT: u32 = 4;
-
-/// Four-bit mask extracting a physical port index (`0..16`) from a 1-hop synthesized channel ID.
-pub const SYNTH_CHANNEL_PORT_NIBBLE_MASK: u16 = 0x000F;
-
-/// Fourteen-bit payload mask for higher-order synthesized channel hashes.
-pub const SYNTH_CHANNEL_HASH_MASK: u16 = 0x3FFF;
-
-/// Left-channel odd multiplier for higher-order synthesized channel ID mixing.
-pub const SYNTH_CHANNEL_HASH_MUL_LEFT: u16 = 31;
-
-/// Right-channel odd multiplier for higher-order synthesized channel ID mixing.
-pub const SYNTH_CHANNEL_HASH_MUL_RIGHT: u16 = 17;

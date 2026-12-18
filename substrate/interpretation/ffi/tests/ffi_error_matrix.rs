@@ -1,12 +1,12 @@
 // name: substrate/interpretation/ffi/tests/ffi_error_matrix.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Exhaustive fail-closed error-path matrix covering all 13 `0x0000_0900` C-ABI exports under
+//! Exhaustive fail-closed error-path matrix covering all 12 `0x0000_0900` C-ABI exports under
 //! Strict Provenance Miri (`-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance`):
 //! - Individual `NULL` rejection on every required pointer + optional `decision_out == NULL` pass
 //! - Provenance-preserving `+1` / sub-aligned raw byte-buffer misalignment (`LMNK_ERR_ALIGNMENT`)
 //! - Aligned partial byte-range overlap across every mutable/input pair (`ranges_overlap`)
-//! - `struct_size` rejection (`0`, `size - 1`, `size + 1`) across all 11 versioned POD structs
+//! - `struct_size` rejection (`0`, `size - 1`, `size + 1`) across all 9 versioned POD structs
 //! - Strict `reserved != 0`, Q15/Q7 bounds, `BoundBank` tail zeroing, oversized container caps,
 //!   and byte-exact FFI error atomicity preserving caller outputs/inouts on every error path.
 
@@ -20,10 +20,8 @@ use liminika_core::{
 };
 use liminika_ffi::*;
 use liminika_kernel::{
-    ChannelFaceRaw, ChannelMaskSpec, ContactLens, JUNCTION_POLARITY_ACTUAL,
-    JUNCTION_POLARITY_PREDICTED, JunctionPolicy, KERNEL_MODE_STRICT, KernelState,
-    LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
-    SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ContactLens, JunctionPolicy, KERNEL_MODE_STRICT, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
+    PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
     BoundaryPulse, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
@@ -834,113 +832,6 @@ fn category4_state_banks_error_matrix() {
             LMNK_ERR_INVALID_STATE
         );
     }
-
-    // ---- 3. PendingMap ----
-    let mut hmap = LmnkPendingMap::default();
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let hparams = LmnkPendingMapStepParams {
-        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-        op: LMNK_PENDING_OP_INIT,
-        epoch_id: 1,
-        face: ChannelFaceRaw {
-            channel_id: 1,
-            polarity: JUNCTION_POLARITY_PREDICTED,
-            depth: 1,
-            shape,
-            policy_tag: PolicyTag::NONE,
-            restrict_mask: 0,
-            energy_q7: 40,
-            temporal_kind: 0,
-            source_sig: 0xAA_BB_CC_DD,
-        },
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        decay_shift: 2,
-        reserved: [0; 3],
-    };
-    let mut hres = LmnkPendingMapStepResult {
-        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: Testing NULL rejections.
-    unsafe {
-        assert_eq!(
-            lmnk_pending_map_step(ptr::null_mut(), &hparams, &mut hres),
-            LMNK_ERR_NULL_POINTER
-        );
-        assert_eq!(
-            lmnk_pending_map_step(&mut hmap, ptr::null(), &mut hres),
-            LMNK_ERR_NULL_POINTER
-        );
-        assert_eq!(
-            lmnk_pending_map_step(&mut hmap, &hparams, ptr::null_mut()),
-            LMNK_ERR_NULL_POINTER
-        );
-    }
-    // SAFETY: Provenance-preserving +1 misalignment and all 3 aligned partial overlaps.
-    unsafe {
-        let base = raw.0.as_mut_ptr();
-        assert_eq!(
-            lmnk_pending_map_step(base.add(1).cast(), &hparams, &mut hres),
-            LMNK_ERR_ALIGNMENT
-        );
-        assert_eq!(
-            lmnk_pending_map_step(&mut hmap, base.add(1).cast(), &mut hres),
-            LMNK_ERR_ALIGNMENT
-        );
-        assert_eq!(
-            lmnk_pending_map_step(&mut hmap, &hparams, base.add(1).cast()),
-            LMNK_ERR_ALIGNMENT
-        );
-        assert_eq!(
-            lmnk_pending_map_step(base.cast(), base.add(4).cast(), &mut hres),
-            LMNK_ERR_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            lmnk_pending_map_step(base.cast(), &hparams, base.add(4).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            lmnk_pending_map_step(&mut hmap, base.cast(), base.add(4).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
-        );
-    }
-    for bad in bad_sizes::<LmnkPendingMapStepParams>() {
-        let mut p = hparams;
-        p.struct_size = bad;
-        assert_eq!(
-            // SAFETY: Valid aligned storage.
-            unsafe { lmnk_pending_map_step(&mut hmap, &p, &mut hres) },
-            LMNK_ERR_STRUCT_SIZE
-        );
-    }
-    for bad in bad_sizes::<LmnkPendingMapStepResult>() {
-        let mut r = hres;
-        r.struct_size = bad;
-        assert_eq!(
-            // SAFETY: Valid aligned storage.
-            unsafe { lmnk_pending_map_step(&mut hmap, &hparams, &mut r) },
-            LMNK_ERR_STRUCT_SIZE
-        );
-    }
-    for idx in 0..3 {
-        let mut p = hparams;
-        p.reserved[idx] = 1;
-        assert_eq!(
-            // SAFETY: Valid aligned storage.
-            unsafe { lmnk_pending_map_step(&mut hmap, &p, &mut hres) },
-            LMNK_ERR_INVALID_ARGUMENT
-        );
-    }
-    let mut bad_hprobe = hparams;
-    bad_hprobe.op = LMNK_PENDING_OP_PROBE;
-    bad_hprobe.face.polarity = JUNCTION_POLARITY_ACTUAL;
-    bad_hprobe.face.depth = 0;
-    bad_hprobe.face.temporal_kind = 99;
-    assert_eq!(
-        // SAFETY: Valid aligned storage.
-        unsafe { lmnk_pending_map_step(&mut hmap, &bad_hprobe, &mut hres) },
-        LMNK_ERR_INVALID_ARGUMENT
-    );
 }
 
 #[test]
@@ -1569,35 +1460,7 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
     assert_eq!(pod_bytes(&bbank), pod_bytes(&bbank_before));
     assert_eq!(pod_bytes(&bsum), pod_bytes(&bsum_before));
 
-    // 4. lmnk_pending_map_step: error leaves `map_inout` and `result_out` byte-exact unchanged.
-    let mut hmap = LmnkPendingMap::default();
-    hmap.slots[0].created_epoch = 42;
-    let hmap_before = hmap;
-    let mut hres = LmnkPendingMapStepResult {
-        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
-        created_epoch: 99,
-        found: 1,
-        ..Default::default()
-    };
-    let hres_before = hres;
-    let bad_hp = LmnkPendingMapStepParams {
-        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-        op: LMNK_PENDING_OP_DECAY,
-        epoch_id: 0,
-        face: ChannelFaceRaw::empty(),
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        decay_shift: 0, // invalid (must be 1..=7)
-        reserved: [0; 3],
-    };
-    assert_eq!(
-        // SAFETY: Valid aligned disjoint pointers.
-        unsafe { lmnk_pending_map_step(&mut hmap, &bad_hp, &mut hres) },
-        LMNK_ERR_INVALID_ARGUMENT
-    );
-    assert_eq!(pod_bytes(&hmap), pod_bytes(&hmap_before));
-    assert_eq!(pod_bytes(&hres), pod_bytes(&hres_before));
-
-    // 5. lmnk_container_write: error leaves `out_buf` and `out_written` byte-exact unchanged.
+    // 4. lmnk_container_write: error leaves `out_buf` and `out_written` byte-exact unchanged.
     let payload = [0x11u8; 16];
     let sec = LmnkSectionInput {
         payload: payload.as_ptr(),
@@ -1875,29 +1738,4 @@ fn category8_pre10_zero_debt_reserved_role_deposit_and_size_bound_summary_checks
         unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) },
         LMNK_ERR_INVALID_ARGUMENT
     );
-
-    // 5. PendingMap INIT and DECAY reject non-zero `p.face.shape.reserved`.
-    let mut pmap = LmnkPendingMap::default();
-    let mut pres = LmnkPendingMapStepResult {
-        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
-        ..Default::default()
-    };
-    let mut bad_face = ChannelFaceRaw::empty();
-    bad_face.shape.reserved = [0, 0, 1];
-    for op in [LMNK_PENDING_OP_INIT, LMNK_PENDING_OP_DECAY] {
-        let bad_hp = LmnkPendingMapStepParams {
-            struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
-            op,
-            epoch_id: 0,
-            face: bad_face,
-            junction_policy: JunctionPolicy::with_egress_triad(),
-            decay_shift: 1,
-            reserved: [0; 3],
-        };
-        assert_eq!(
-            // SAFETY: Valid aligned disjoint pointers; nested shape reserved must fail closed.
-            unsafe { lmnk_pending_map_step(&mut pmap, &bad_hp, &mut pres) },
-            LMNK_ERR_INVALID_ARGUMENT
-        );
-    }
 }

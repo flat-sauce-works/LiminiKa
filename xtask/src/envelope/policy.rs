@@ -118,8 +118,9 @@ pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] = &[
 /// forbidding any `fn` definitions, floats, or `unsafe` blocks.
 pub const ALLOWED_PURE_LUT_FILES: &[&str] = &["substrate/abstraction/core/src/crc32_lut.rs"];
 
-/// Globally prohibited vocabulary across all non-tooling workspace crates.
-pub const GLOBAL_BANNED_WORDS: &[&str] = &[
+/// Single-source-of-truth constitutional banned vocabulary enforced uniformly by `purity.rs`,
+/// `doc_tone.rs`, and Permanent Tombstone `P-04` (`xtask/src/envelope/excisions.rs`).
+pub const CONSTITUTIONAL_BANNED_VOCAB: &[&str] = &[
     "gold",
     "moe",
     "hallucination",
@@ -129,6 +130,20 @@ pub const GLOBAL_BANNED_WORDS: &[&str] = &[
     "pheromones",
     "atlas",
     "seam",
+    "oracle",
+    "calm",
+    "airlock",
+    "bulkhead",
+    "swarm",
+    "hourglass",
+    "waist",
+    "gear",
+    "fossil",
+    "terrain",
+    "airbag",
+    "breathing",
+    "flightrecorder",
+    "flight_recorder",
 ];
 
 /// Globally prohibited compound tokens across all non-tooling workspace crates.
@@ -629,9 +644,9 @@ pub const PUBLIC_DOC_ROOT_FILES: &[&str] = &[
     ".github/SECURITY.md",
 ];
 
-/// Case-insensitive forbidden words/tokens in public Markdown prose.
+/// Case-insensitive forbidden phrases/tokens in public Markdown prose (single-word constitutional
+/// vocabulary is enforced via [`CONSTITUTIONAL_BANNED_VOCAB`]).
 pub const PUBLIC_DOC_FORBIDDEN_TOKENS: &[&str] = &[
-    "oracle",
     "monitorkernelaccess",
     "skill.md",
     "zero-knob",
@@ -675,8 +690,7 @@ pub const NORMALIZED_FORBIDDEN_COMPOUNDS: &[&[&str]] = &[
 
 /// Stage B standalone short proper/external tokens prohibited after CamelCase + non-alphanumeric
 /// decomposition (exact token match only — prevents substring collisions like `ego` in `category`
-/// or `lami` in `liminal`). General technical nouns (`variant`, `beat`, `scene`) are intentionally
-/// omitted to keep false positives at zero.
+/// or `lami` in `liminal`). Constitutional single words live in [`CONSTITUTIONAL_BANNED_VOCAB`].
 pub const NORMALIZED_FORBIDDEN_WORDS: &[&str] = &[
     "spine",
     "ego",
@@ -685,9 +699,6 @@ pub const NORMALIZED_FORBIDDEN_WORDS: &[&str] = &[
     "lami",
     "steam",
     "workshop",
-    "oracle",
-    "atlas",
-    "seam",
 ];
 
 /// Dotted file-extension tokens prohibited across public docs and non-tooling crates, matched
@@ -950,7 +961,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     },
     MonitoredErrorEnum {
         file: "substrate/interpretation/runtime/src/ports.rs",
-        enum_name: "CryptoPortError",
+        enum_name: "CryptoError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
@@ -965,7 +976,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     },
     MonitoredErrorEnum {
         file: "substrate/interpretation/runtime/src/ports.rs",
-        enum_name: "NetPortError",
+        enum_name: "NetError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
@@ -979,7 +990,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: false,
     },
     MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/spec_bridge.rs",
+        file: "substrate/interpretation/runtime/src/spec_compiler.rs",
         enum_name: "SpecCompileError",
         forbid_raw_string: false,
     },
@@ -1004,13 +1015,13 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "adapters/llm/src/runtime_bridge/mod.rs",
-        enum_name: "RuntimeBridgeError",
+        file: "adapters/llm/src/runtime_adapter/mod.rs",
+        enum_name: "LlmRuntimeError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "apps/liminika/llama/src/error.rs",
-        enum_name: "BridgeError",
+        enum_name: "LlamaClientError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
@@ -1096,7 +1107,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnkp",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnkp_package.rs",
         corruption_tests: &[(
-            "apps/liminika/cli/tests/fault_injection_store.rs",
+            "apps/liminika/cli/tests/state_fault_injection.rs",
             "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed",
         )],
     },
@@ -1112,13 +1123,13 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnkl",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnkl_state.rs",
         corruption_tests: &[(
-            "apps/liminika/cli/tests/fault_injection_store.rs",
+            "apps/liminika/cli/tests/state_fault_injection.rs",
             "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
         )],
     },
     ExternalFormatCoverage {
         format_name: "http+sse+json",
-        fuzz_target_rel: "fuzz/fuzz_targets/bridge_llama_parser.rs",
+        fuzz_target_rel: "fuzz/fuzz_targets/llama_wire_parser.rs",
         corruption_tests: &[(
             "apps/liminika/llama/tests/fault_injection_and_confinement.rs",
             "ten_fault_injection_scenarios_and_hit_count_guards_fail_closed",

@@ -847,17 +847,15 @@ pub fn step_kernel_validated(
     }
 
     // Stage 4: Fresh Chain StepBudget -> On-Demand Contact Projection (incl. Timeless) ->
-    // 3-Mode Junction Resolution with full policy, turn-taint, egress, and epoch binding.
+    // Verified Junction Resolution with full policy, turn-taint, egress, and epoch binding.
     let turn_blocks_commit = turn_taint_tags.has_any(POLICY_TAG_UNTRUSTED_IN)
         || (turn_restrict_bits & RESTRICT_EPHEMERAL) != 0;
     let mut budget = StepBudget::new(policy.step_budget_limit);
-    let emitted_trace_view = EnergyTrace::new(emitted_residual_q7, 0);
     let pool = project_contacts_scoped(
         &policy.contact_lens,
         topology,
         &input.observations,
         active_mask,
-        emitted_trace_view,
         &mut budget,
     );
     let junction_ctx = JunctionStepContext {
@@ -870,13 +868,7 @@ pub fn step_kernel_validated(
         turn_blocks_commit,
         step_epoch: state.epoch_id,
     };
-    let mut junctions = resolve_junctions_in_step(
-        &pool,
-        &policy.junction_policy,
-        &junction_ctx,
-        &mut budget,
-        policy.residual.decay_shift,
-    );
+    let mut junctions = resolve_junctions_in_step(&pool, &policy.junction_policy, &junction_ctx);
 
     // Stage 5: Verified Junction -> Single-Lane Safe Selection & BoundaryPulse Assembly.
     let junction_lane_boost_q7 =
@@ -1085,8 +1077,6 @@ pub fn step_kernel_validated(
     pulse.conflict_q7 = peak_conflict_q7.min(Q7_MAX);
     pulse.residual_q7 = emitted_residual_q7.min(Q7_MAX);
     pulse.verified_link_count = junctions.verified_count;
-    pulse.provisional_link_count = junctions.provisional_count;
-    pulse.synthetic_pair_count = junctions.synthetic_count;
     pulse.budget_remaining = budget.remaining();
     pulse.confidence_q7 = peak_confidence_q7.min(Q7_UNIT);
     pulse.tension_q7 = final_tension.magnitude_q7.min(Q7_MAX);
@@ -1115,7 +1105,7 @@ mod tests {
     use liminika_liminal::{POLICY_TAG_PINNED_GUARD, RESTRICT_PINNED};
 
     #[test]
-    fn calm_early_return_and_fault_fail_closed_work_in_single_path() {
+    fn nominal_early_return_and_fault_fail_closed_work_in_single_path() {
         let mut topo = SpaceTopology::empty();
         topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
         topo.port_count = 2;
@@ -1307,8 +1297,8 @@ mod tests {
     }
 
     #[test]
-    fn calm_three_state_branching_and_unobserved_gap_trigger_on_demand_timeless() {
-        use crate::invariants::{LENS_FLAG_EXTERIOR_AS_PREDICTED, PORT_ROLE_TIMELESS};
+    fn nominal_three_state_branching_and_unobserved_gap_trigger_on_demand_timeless() {
+        use crate::invariants::PORT_ROLE_TIMELESS;
 
         let mut topo = SpaceTopology::empty();
         topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
@@ -1322,7 +1312,7 @@ mod tests {
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
             residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
-            contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            contact_lens: ContactLens::open(0x11_22_33_44, 0),
             junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
@@ -2215,23 +2205,23 @@ mod tests {
             let mut state = KernelState::new(4_096, 24);
             state.residual_trace.deposit(50);
 
-            let mut calm_in = KernelInput::empty();
-            calm_in.scope = ScopeFrame::new(0b1, 0b1, 0);
-            calm_in.load_sample_q15 = 4_096;
-            calm_in.observations[0].lacuna_code = Lacuna::Interior.code();
-            calm_in.observations[0].confidence_q7 = 100;
+            let mut nominal_in = KernelInput::empty();
+            nominal_in.scope = ScopeFrame::new(0b1, 0b1, 0);
+            nominal_in.load_sample_q15 = 4_096;
+            nominal_in.observations[0].lacuna_code = Lacuna::Interior.code();
+            nominal_in.observations[0].confidence_q7 = 100;
 
-            let mut reached_calm = false;
+            let mut reached_nominal = false;
             for _ in 0..32 {
-                let d = step_kernel(&topo, &policy, &mut state, &calm_in);
+                let d = step_kernel(&topo, &policy, &mut state, &nominal_in);
                 if d.early_nominal_return {
-                    reached_calm = true;
+                    reached_nominal = true;
                     assert_eq!(d.emitted_residual_q7, 0);
                     break;
                 }
             }
             assert!(
-                reached_calm,
+                reached_nominal,
                 "floored Residual trace must converge finitely to nominal early return"
             );
         }
@@ -2371,7 +2361,6 @@ mod tests {
                 "scenario {idx}: budget diverged"
             );
             if let Some(act) = d_val.action_clearance() {
-                assert_eq!(act.as_ref().max_depth, 0);
                 assert_eq!(act.as_ref().match_flags, 0);
             }
         }

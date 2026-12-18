@@ -29,7 +29,7 @@ liminika-runtime = { version = "0.9.0", path = "../../substrate/interpretation/r
 liminika-spec = { version = "0.9.0", path = "../../substrate/interpretation/spec", optional = true }
 
 [[test]]
-name = "runtime_bridge_e2e"
+name = "runtime_adapter_e2e"
 required-features = ["runtime"]
 
 [[test]]

@@ -46,10 +46,7 @@
 
 use core::mem::{align_of, size_of};
 
-use liminika_kernel::{
-    JunctionMatchInfo, KernelDecision, MAX_LANES, SYNTH_CHANNEL_HIGHER_ORDER_BIT,
-    SYNTH_CHANNEL_PAIR_SHIFT, SYNTH_CHANNEL_PORT_NIBBLE_MASK, SYNTH_DOMAIN_BIT,
-};
+use liminika_kernel::{JunctionMatchInfo, KernelDecision, MAX_LANES};
 use liminika_liminal::{
     ATOMIC_FRAME_BYTES, Action, Clearance, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, Q7_SHIFT, Q7_UNIT, restrict_blocks_egress,
@@ -152,15 +149,6 @@ const fn channel_touches_blocked(channel_id: u16, blocked: u16) -> bool {
     }
     if (channel_id as usize) < MAX_PORTS {
         ((blocked >> channel_id) & 1) != 0
-    } else if (channel_id & SYNTH_DOMAIN_BIT) != 0 {
-        if (channel_id & SYNTH_CHANNEL_HIGHER_ORDER_BIT) != 0 {
-            // Higher-order synthesized channel cannot rule out blocked port lineage -> fail closed.
-            true
-        } else {
-            let left_p = (channel_id >> SYNTH_CHANNEL_PAIR_SHIFT) & SYNTH_CHANNEL_PORT_NIBBLE_MASK;
-            let right_p = channel_id & SYNTH_CHANNEL_PORT_NIBBLE_MASK;
-            (((blocked >> left_p) & 1) != 0) || (((blocked >> right_p) & 1) != 0)
-        }
     } else {
         false
     }
@@ -195,7 +183,7 @@ const fn scale_selected_lane_vector(
 ///
 /// Rejects fail-closed (`None`) if the witness carries zero energy, does not match
 /// `decision.pulse.epoch_id`, touches a port blocked by egress confinement (including
-/// `SYNTH_DOMAIN_BIT` synthesized pairs and `overlap_mask`), conflicts with turn-level
+/// `overlap_mask`), conflicts with turn-level
 /// local/no-egress taint symmetrically across both witness and pulse tags, or if `decision` is
 /// nominal, faulted, vetoed, infeasible, or lacks a valid single adopted lane.
 #[inline]

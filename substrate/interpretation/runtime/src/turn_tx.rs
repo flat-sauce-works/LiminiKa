@@ -4,7 +4,7 @@
 //! Internal transactional state, rollback snapshots, and taint-collection helpers for
 //! [`crate::DomainRuntime::step_domain`].
 
-use liminika_core::{PendingMap, TraceBank};
+use liminika_core::TraceBank;
 use liminika_kernel::{
     KernelDecision, KernelInput, LANE_FLAG_EGRESS_PATH, SpaceTopology, StepBudget,
 };
@@ -17,7 +17,7 @@ use liminika_liminal::{
     propagate_upward, restrict_blocks_egress,
 };
 
-use crate::clock::{AbsenceClockMode, HostPhysicalClock, WallClockSec};
+use crate::clock::{AbsenceClockMode, MonotonicWallClock, WallClockSec};
 use crate::domain_map::{PulseVisibility, TelemetryScope, is_space_public_eligible};
 use crate::observer_index::{ObserverIndex, SpaceEpochHeader};
 use crate::overlay::{OverlayError, OverlaySpawnRequest};
@@ -29,8 +29,8 @@ use crate::runtime::{
     DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest, ProbeStepReport,
     SimulationProbe,
 };
-use crate::state_store::{DormantSpaceState, HOST_PENDING_CAP, HOST_TRACE_CAP, MAX_ABSENCE_TICKS};
-use crate::telemetry::HostTelemetrySource;
+use crate::state_store::{DormantSpaceState, MAX_ABSENCE_TICKS, RUNTIME_TRACE_CAP};
+use crate::telemetry::AxisTelemetrySource;
 use crate::topology_graph::{SpaceId, SpaceNode};
 
 pub(crate) struct PendingTelemetryUpdate {
@@ -58,7 +58,7 @@ pub(crate) struct SpaceRollbackSnapshot {
 pub(crate) struct DomainStepCtx<'a, 'h> {
     pub(crate) base_input: &'a KernelInput,
     pub(crate) query_sig: u32,
-    pub(crate) telemetry: &'a dyn HostTelemetrySource,
+    pub(crate) telemetry: &'a dyn AxisTelemetrySource,
     pub(crate) hop_budget: &'a mut StepBudget,
     pub(crate) now_unix_sec: WallClockSec,
     pub(crate) turn_macro_epoch: LogicalEpoch,
@@ -82,15 +82,14 @@ pub(crate) struct SingleSpaceExec {
     pub(crate) macro_spread_q7: u8,
     pub(crate) absence_ticks: u32,
     pub(crate) timeless_links_consulted: usize,
-    pub(crate) pending_matches: usize,
     pub(crate) trace_deposited: bool,
 }
 
 /// Atomically rolls back all partially executed child/sibling mutations and speculative epoch/pulse
 /// hydrations after a failed [`crate::DomainRuntime::step_domain`] turn (`INV-11`).
 pub(crate) fn rollback_domain_turn(
-    physical_clock: &mut HostPhysicalClock,
-    prev_clock: HostPhysicalClock,
+    physical_clock: &mut MonotonicWallClock,
+    prev_clock: MonotonicWallClock,
     observer_index: &mut ObserverIndex,
     pager: &mut PageManager,
     ctx: DomainStepCtx<'_, '_>,
@@ -276,7 +275,7 @@ pub(crate) fn summarize_probe_outcome(
 }
 
 impl DomainRuntime {
-    /// Non-mutating preview of `id`'s surviving `TraceBank` and `PendingMap` after applying the
+    /// Non-mutating preview of `id`'s surviving `TraceBank` after applying the
     /// exact absence catch-up and active-turn decay ticks that `step_domain` will execute at
     /// `now_unix_sec`, honoring visibility `scope`.
     ///
@@ -290,7 +289,7 @@ impl DomainRuntime {
         id: SpaceId,
         now_unix_sec: WallClockSec,
         scope: TelemetryScope,
-    ) -> Option<(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)> {
+    ) -> Option<TraceBank<RUNTIME_TRACE_CAP>> {
         let node = self.pager.graph().node(id)?;
         if scope == TelemetryScope::PublicOnly
             && !is_space_public_eligible(
@@ -314,7 +313,6 @@ impl DomainRuntime {
         }
         let cold = self.pager.cold_spec(id)?;
         let mut trace_bank = res.trace_bank;
-        let mut pending_map = res.pending_map;
         if node.temporal_kind == TemporalKind::Temporal
             && res.meta.logical_epoch_id != LogicalEpoch::ZERO
         {
@@ -341,7 +339,7 @@ impl DomainRuntime {
                 0
             } else {
                 match cold.absence_mode {
-                    AbsenceClockMode::HostPhysicalSec(_) => cold.absence_mode.physical_sec_ticks(
+                    AbsenceClockMode::WallClockSec(_) => cold.absence_mode.physical_sec_ticks(
                         now_unix_sec,
                         res.meta.last_active_unix_sec,
                         MAX_ABSENCE_TICKS,
@@ -354,10 +352,9 @@ impl DomainRuntime {
             let total_ticks = absence_ticks.saturating_add(1);
             for _ in 0..total_ticks {
                 let _ = trace_bank.decay_all(cold.residual.decay_shift);
-                let _ = pending_map.tick_decay(cold.residual.decay_shift);
             }
         }
-        Some((trace_bank, pending_map))
+        Some(trace_bank)
     }
 
     /// Executes a bounded, topology-aware simulation probe against `probe.focus_id` using the live
@@ -368,7 +365,7 @@ impl DomainRuntime {
     pub fn step_probe(
         &mut self,
         probe: &SimulationProbe,
-        telemetry: &dyn HostTelemetrySource,
+        telemetry: &dyn AxisTelemetrySource,
     ) -> Result<ProbeStepReport, DomainRuntimeError> {
         let node = *self
             .pager
@@ -420,7 +417,7 @@ impl DomainRuntime {
     pub fn probe_local_overlay_lifecycle(
         &mut self,
         anchor_space: SpaceId,
-        telemetry: &dyn HostTelemetrySource,
+        telemetry: &dyn AxisTelemetrySource,
     ) -> Result<bool, OverlayError> {
         let handle = self.spawn_ephemeral_overlay(OverlaySpawnRequest::for_local_space(
             anchor_space,

@@ -1229,7 +1229,7 @@ fn append_static_node_line(out: &mut String, graph: &TopologyGraph, id: SpaceId)
     };
     let clock_str = match (node.temporal_kind, node.absence_mode) {
         (TemporalKind::Timeless, _) => String::from("frozen"),
-        (_, AbsenceClockMode::HostPhysicalSec(u)) if !u.is_disabled() => {
+        (_, AbsenceClockMode::WallClockSec(u)) if !u.is_disabled() => {
             format!("sec={}", u.raw())
         }
         (_, AbsenceClockMode::ParentTurns(n)) if n > 0 => format!("turns={n}"),

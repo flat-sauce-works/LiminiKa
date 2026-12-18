@@ -8,9 +8,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    COMPANION_FORBIDDEN_EXACT_WORDS, EXCISION_MAP_REL_PATH, NORMALIZED_FORBIDDEN_COMPOUNDS,
-    NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, PUBLIC_DOC_EXCLAMATION_ALLOWLIST,
-    PUBLIC_DOC_FORBIDDEN_TOKENS, PUBLIC_DOC_HYPE_WORDS,
+    COMPANION_FORBIDDEN_EXACT_WORDS, CONSTITUTIONAL_BANNED_VOCAB, EXCISION_MAP_REL_PATH,
+    NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS,
+    PUBLIC_DOC_EXCLAMATION_ALLOWLIST, PUBLIC_DOC_FORBIDDEN_TOKENS, PUBLIC_DOC_HYPE_WORDS,
 };
 use crate::scanner::{RepoTree, contains_ascii_word_or_token, scan_two_stage_forbidden_line};
 
@@ -100,6 +100,11 @@ pub fn scan_public_doc_prose(raw_md: &str, rel_path: &str) -> Vec<String> {
         ) {
             violations.push(format!(
                 "Public doc normalized gate: {rel_path}:{lineno}: forbidden {hit}"
+            ));
+        }
+        for hit in scan_two_stage_forbidden_line(raw_line, &[], CONSTITUTIONAL_BANNED_VOCAB, &[]) {
+            violations.push(format!(
+                "Public doc constitutional vocab gate: {rel_path}:{lineno}: forbidden {hit}"
             ));
         }
         let prose = strip_inline_backticks(raw_line);

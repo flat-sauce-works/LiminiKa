@@ -9,7 +9,7 @@
 
 use core::mem::{align_of, size_of};
 
-use liminika_core::{BoundBank, PendingMap, TraceBank};
+use liminika_core::{BoundBank, TraceBank};
 use liminika_kernel::{
     KernelDecision, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
     PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PhysicalBoundSpec, PortSpec, ResidualPolicy,
@@ -20,15 +20,15 @@ use liminika_liminal::{
     PortObservation, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame, TemporalKind,
 };
 use liminika_runtime::{
-    AbsenceClockMode, AxisTelemetryEntry, AxisTelemetrySnapshot, BrokerActionReason,
-    BrokerRecencyView, DecayUnitSec, DomainRuntime, DomainStepRequest, DomainWholeView,
-    GraphBlueprint, HostTelemetrySource, NoopStateStore, ObserverIndex, PageLocator,
-    SpaceBlueprint, SpaceEpochHeader, SpaceId, TelemetryScope, TopologyGraph, WallClockSec,
+    AbsenceClockMode, AxisTelemetryEntry, AxisTelemetrySnapshot, AxisTelemetrySource,
+    BrokerActionReason, BrokerRecencyView, DecayUnitSec, DomainRuntime, DomainStepRequest,
+    DomainWholeView, GraphBlueprint, NoopStateStore, ObserverIndex, PageLocator, SpaceBlueprint,
+    SpaceEpochHeader, SpaceId, TelemetryScope, TopologyGraph, WallClockSec,
 };
 
 struct ZeroLoadTelemetry;
 
-impl HostTelemetrySource for ZeroLoadTelemetry {
+impl AxisTelemetrySource for ZeroLoadTelemetry {
     fn sample_q15(&self) -> [u16; 2] {
         [0, 0]
     }
@@ -76,7 +76,6 @@ fn pod_wire_and_telemetry_size_budgets() {
     assert_eq!(size_of::<SpaceEpochHeader>(), 16);
     assert_eq!(align_of::<SpaceEpochHeader>(), 4);
     assert_eq!(size_of::<TraceBank<16>>(), 256);
-    assert_eq!(size_of::<PendingMap<16>>(), 512);
     assert_eq!(size_of::<BoundBank<2>>(), 32);
 
     // Physical axis telemetry POD snapshot (<= 104 B) & BrokerActionReason (12 B) & KernelDecision (<= 256 B).
@@ -106,7 +105,7 @@ fn pod_wire_and_telemetry_size_budgets() {
     );
     println!(
         "POD budgets: PortObservation={}B, BoundaryPulse={}B, KernelState={}B, SpaceTopology={}B, \
-         SpaceEpochHeader={}B, TraceBank<16>={}B, PendingMap<16>={}B, BoundBank<2>={}B, \
+         SpaceEpochHeader={}B, TraceBank<16>={}B, BoundBank<2>={}B, \
          AxisTelemetryEntry={}B, AxisTelemetrySnapshot={}B, DomainWholeView={}B, \
          BrokerRecencyView={}B",
         size_of::<PortObservation>(),
@@ -115,7 +114,6 @@ fn pod_wire_and_telemetry_size_budgets() {
         size_of::<SpaceTopology>(),
         size_of::<SpaceEpochHeader>(),
         size_of::<TraceBank<16>>(),
-        size_of::<PendingMap<16>>(),
         size_of::<BoundBank<2>>(),
         size_of::<AxisTelemetryEntry>(),
         size_of::<AxisTelemetrySnapshot>(),
@@ -163,7 +161,7 @@ fn scale_4096_spaces_graph_and_observer_index_ram_budgets() {
                 state_rel: None,
             },
             executor_slot: None,
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+            absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
         });
     }
     let bp = GraphBlueprint {

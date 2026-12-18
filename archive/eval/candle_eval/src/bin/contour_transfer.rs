@@ -5,8 +5,8 @@
 //!
 //! Sub-commands (each runs as its own process so a large Teacher is fully released from GPU
 //! memory before a Student is loaded):
-//! - `atlas`: joins two `long_context_eval --json-out` reports per case ID into a
-//!   per-case Fragility Atlas (no GPU).
+//! - `fragility-map`: joins two `long_context_eval --json-out` reports per case ID into a
+//!   per-case Fragility Map (no GPU).
 //! - `teacher-anchors`: clean-room anchor generation. The model only ever sees the frozen
 //!   `docs/paper/{en,ja}/GCSO.md` section bodies; evaluation prompts, answer slots and forbidden
 //!   lists are never read by this command.
@@ -79,7 +79,7 @@ fn model_cfg(opts: &HashMap<String, String>) -> DynResult<ModelConfig> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// atlas
+// fragility-map
 // ---------------------------------------------------------------------------------------------
 
 fn case_table(report: &Value) -> BTreeMap<(String, String, String), Value> {

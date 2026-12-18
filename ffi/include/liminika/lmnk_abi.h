@@ -3,7 +3,7 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.9.0 (`0x00000900`) Public Interface (13 exports).
+ * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.9.0 (`0x00000900`) Public Interface (12 exports).
  *
  * Exposes a zero-allocation, zero-external-dependency, zero-`void*` C11/C++20 surface over
  * `liminika-ffi` (`substrate/interpretation/ffi`, depending strictly on `liminika-liminal`,
@@ -11,7 +11,7 @@
  * `liminika-core`):
  * 1. Version handshake & diagnostics (4 functions)
  * 2. Single-path spatial kernel arbitration (3 functions)
- * 3. In-place fixed-capacity state banks: `TraceBank`, `BoundBank`, `PendingMap` (3 functions)
+ * 3. In-place fixed-capacity state banks: `TraceBank`, `BoundBank` (2 functions)
  * 4. Generic 64B-aligned `LMNK` Container v3 (`0x00000900`) I/O & verification (3 functions)
  *
  * Uniform Error-Atomicity Contract:
@@ -85,7 +85,7 @@ lmnk_kernel_step(const lmnk_space_topology_t* LMNK_RESTRICT topology,
                  lmnk_kernel_step_decision_t* LMNK_RESTRICT decision_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 3. In-Place Fixed-Capacity State Banks (3 functions)                       */
+/* 3. In-Place Fixed-Capacity State Banks (2 functions)                       */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -106,15 +106,6 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_bound_bank_observe(lmnk_bound_bank_t* LMNK_RESTRICT bank_inout,
                         const lmnk_bound_bank_observe_params_t* LMNK_RESTRICT params,
                         lmnk_bound_summary_t* LMNK_RESTRICT summary_out) LMNK_NOEXCEPT;
-
-/**
- * Runs one `INIT`, `RETAIN`, `PROBE`, or `DECAY` step directly in place on a caller-owned
- * 512-byte `lmnk_pending_map_t` (`0 alloc`, `0 float`).
- */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_pending_map_step(lmnk_pending_map_t* LMNK_RESTRICT map_inout,
-                      const lmnk_pending_map_step_params_t* LMNK_RESTRICT params,
-                      lmnk_pending_map_step_result_t* LMNK_RESTRICT result_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
 /* 4. Generic `LMNK` Container v3 (`0x00000900`) I/O (3 functions)            */

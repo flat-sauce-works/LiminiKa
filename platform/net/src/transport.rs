@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use liminika_runtime::{EgressPermit, NetPortError};
+use liminika_runtime::{EgressPermit, NetError};
 
 use crate::endpoint::{LoopbackEndpoint, LoopbackHost};
 
@@ -220,19 +220,19 @@ impl TcpLoopbackConnector {
     /// Opens a configured TCP connection strictly to a validated [`LoopbackEndpoint`].
     ///
     /// # Errors
-    /// Returns [`NetPortError::ConnectFailed`] or [`NetPortError::Io`] on socket failure.
-    pub fn connect(&self, endpoint: LoopbackEndpoint) -> Result<TcpLoopbackStream, NetPortError> {
+    /// Returns [`NetError::ConnectFailed`] or [`NetError::Io`] on socket failure.
+    pub fn connect(&self, endpoint: LoopbackEndpoint) -> Result<TcpLoopbackStream, NetError> {
         let addr = endpoint_to_socket_addr(endpoint);
         let connect_to = Duration::from_millis(self.config.connect_timeout_ms.max(1));
         let stream = TcpStream::connect_timeout(&addr, connect_to)
-            .map_err(|e| NetPortError::ConnectFailed(e.kind()))?;
+            .map_err(|e| NetError::ConnectFailed(e.kind()))?;
         let io_to = Some(Duration::from_millis(self.config.read_timeout_ms.max(1)));
         stream
             .set_read_timeout(io_to)
-            .map_err(|e| NetPortError::Io(e.kind()))?;
+            .map_err(|e| NetError::Io(e.kind()))?;
         stream
             .set_write_timeout(io_to)
-            .map_err(|e| NetPortError::Io(e.kind()))?;
+            .map_err(|e| NetError::Io(e.kind()))?;
         let _ = stream.set_nodelay(true);
         Ok(TcpLoopbackStream { stream })
     }
@@ -240,15 +240,15 @@ impl TcpLoopbackConnector {
     /// Opens a configured loopback TCP connection after consuming an affine [`EgressPermit`].
     ///
     /// # Errors
-    /// Returns [`NetPortError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
+    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
     /// socket errors on connect failure.
     pub fn connect_with_permit(
         &self,
         endpoint: LoopbackEndpoint,
         permit: EgressPermit,
-    ) -> Result<TcpLoopbackStream, NetPortError> {
+    ) -> Result<TcpLoopbackStream, NetError> {
         if permit.topology_crc32() == 0 {
-            return Err(NetPortError::EgressDenied);
+            return Err(NetError::EgressDenied);
         }
         self.connect(endpoint)
     }
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(
             conn.connect_with_permit(ep, EgressPermit::new(0, true))
                 .unwrap_err(),
-            NetPortError::EgressDenied
+            NetError::EgressDenied
         );
     }
 }

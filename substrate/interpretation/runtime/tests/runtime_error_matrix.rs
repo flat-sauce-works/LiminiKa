@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/tests/host_error_matrix.rs
+// name: substrate/interpretation/runtime/tests/runtime_error_matrix.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Deterministic boundary error matrix exercising every reachable variant of [`PathGuardError`],
@@ -21,13 +21,13 @@ use liminika_liminal::{
 };
 use liminika_runtime::{
     BrokerPolicy, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainRuntime, DomainRuntimeError,
-    DomainStepRequest, GraphBlueprint, GraphError, HOST_BOUND_AXES, HoldTicks, NoopStateStore,
-    PageLocator, PageManager, PagerError, PathGuardError, SpaceBlueprint, SpaceId, StateStoreError,
-    StaticTelemetrySource, TopologyGraph, WallClockSec, validate_archive_relative_path,
-    validate_path_segment,
+    DomainStepRequest, GraphBlueprint, GraphError, HoldTicks, NoopStateStore, PageLocator,
+    PageManager, PagerError, PathGuardError, RUNTIME_BOUND_AXES, SpaceBlueprint, SpaceId,
+    StateStoreError, StaticTelemetrySource, TopologyGraph, WallClockSec,
+    validate_archive_relative_path, validate_path_segment,
 };
 
-fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
     [
         PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
         PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),

@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Deterministic in-memory (`0 std::net`) SQLite-style fault injection (10 mandatory scenarios
-//! with Hit-Count Guards and positive controls), 100% `BridgeError`/`HttpError`/`JsonError`
+//! with Hit-Count Guards and positive controls), 100% `LlamaClientError`/`HttpError`/`JsonError`
 //! variant coverage, and zero-leak secret canary verification.
 
 use std::collections::VecDeque;
 use std::io::{self, Cursor, Read};
 
 use liminika_llama::{
-    BridgeError, FinishReason, HttpError, InferenceDialect, JsonError, LlamaSidecarClient,
+    FinishReason, HttpError, InferenceDialect, JsonError, LlamaClientError, LlamaSidecarClient,
     LoopbackConfinedRequest, LoopbackEndpoint, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES,
     PublicCompletionRequest, SidecarClientConfig, StreamControl, StreamTransport, TokenEvent,
     TransportTurnTiming, parse_sse_json_event, read_http_control_status, stream_http_sse,
@@ -69,12 +69,12 @@ impl Read for ChunkedFaultReader {
 
 enum ScriptedResponse {
     RawHttp(Vec<u8>),
-    DirectError(BridgeError),
+    DirectError(LlamaClientError),
 }
 
 struct MockScriptTransport {
     responses: VecDeque<ScriptedResponse>,
-    erase_statuses: VecDeque<Result<u16, BridgeError>>,
+    erase_statuses: VecDeque<Result<u16, LlamaClientError>>,
     captured_bodies: Vec<String>,
     captured_paths: Vec<String>,
     erase_calls: Vec<u32>,
@@ -100,15 +100,15 @@ impl StreamTransport for MockScriptTransport {
         body: &[u8],
         dialect: InferenceDialect,
         max_response_bytes: usize,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
-    ) -> Result<TransportTurnTiming, BridgeError> {
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
         self.captured_paths.push(path.to_string());
         self.captured_bodies
             .push(String::from_utf8_lossy(body).into_owned());
         let next = self
             .responses
             .pop_front()
-            .unwrap_or(ScriptedResponse::DirectError(BridgeError::ReadTimeout));
+            .unwrap_or(ScriptedResponse::DirectError(LlamaClientError::ReadTimeout));
         match next {
             ScriptedResponse::DirectError(err) => Err(err),
             ScriptedResponse::RawHttp(raw) => {
@@ -127,7 +127,7 @@ impl StreamTransport for MockScriptTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
-    ) -> Result<u16, BridgeError> {
+    ) -> Result<u16, LlamaClientError> {
         self.erase_calls.push(slot_id);
         self.erase_statuses.pop_front().unwrap_or(Ok(404))
     }
@@ -173,7 +173,10 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
         },
     );
     assert_eq!(seen_tokens, vec!["partial".to_string()]);
-    assert_eq!(eof_res, Err(BridgeError::Http(HttpError::IncompleteStream)));
+    assert_eq!(
+        eof_res,
+        Err(LlamaClientError::Http(HttpError::IncompleteStream))
+    );
     fault_hits += 1;
 
     let mut r_rst = ChunkedFaultReader::with_trailing_error(
@@ -188,7 +191,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     );
     assert_eq!(
         rst_res,
-        Err(BridgeError::Io {
+        Err(LlamaClientError::Io {
             kind: io::ErrorKind::ConnectionReset
         })
     );
@@ -247,7 +250,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
-        Err(BridgeError::Http(HttpError::InvalidUtf8))
+        Err(LlamaClientError::Http(HttpError::InvalidUtf8))
     );
     fault_hits += 1;
 
@@ -289,7 +292,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
-        Err(BridgeError::Http(HttpError::InvalidChunkedEncoding { .. }))
+        Err(LlamaClientError::Http(
+            HttpError::InvalidChunkedEncoding { .. }
+        ))
     ));
     fault_hits += 1;
 
@@ -304,7 +309,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
-        Err(BridgeError::Http(HttpError::SmugglingRejected))
+        Err(LlamaClientError::Http(HttpError::SmugglingRejected))
     );
     let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n";
     assert_eq!(
@@ -314,7 +319,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
-        Err(BridgeError::Http(HttpError::SmugglingRejected))
+        Err(LlamaClientError::Http(HttpError::SmugglingRejected))
     );
     let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
     let mut out = Vec::new();
@@ -326,16 +331,16 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             "application/json",
             b"{}"
         ),
-        Err(BridgeError::Http(HttpError::HeaderInjection))
+        Err(LlamaClientError::Http(HttpError::HeaderInjection))
     );
     assert_eq!(
         write_http_post_empty(&mut out, ep, "/slots/0\0evil"),
-        Err(BridgeError::Http(HttpError::HeaderInjection))
+        Err(LlamaClientError::Http(HttpError::HeaderInjection))
     );
     let bad_head = b"NOT_HTTP 200 OK\r\n\r\n";
     assert!(matches!(
         read_http_control_status(&mut Cursor::new(&bad_head[..])),
-        Err(BridgeError::Http(HttpError::MalformedHeader { .. }))
+        Err(LlamaClientError::Http(HttpError::MalformedHeader { .. }))
     ));
     fault_hits += 1;
 
@@ -352,11 +357,15 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
                 64 * 1024,
                 |_| Ok(StreamControl::Continue),
             ),
-            Err(BridgeError::Http(HttpError::RedirectRejected { status }))
+            Err(LlamaClientError::Http(HttpError::RedirectRejected {
+                status
+            }))
         );
         assert_eq!(
             read_http_control_status(&mut Cursor::new(redir.as_bytes())),
-            Err(BridgeError::Http(HttpError::RedirectRejected { status }))
+            Err(LlamaClientError::Http(HttpError::RedirectRejected {
+                status
+            }))
         );
         fault_hits += 1;
     }
@@ -374,7 +383,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
-        Err(BridgeError::Http(HttpError::HeaderTooLarge { .. }))
+        Err(LlamaClientError::Http(HttpError::HeaderTooLarge { .. }))
     ));
 
     let mut huge_sse = b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"".to_vec();
@@ -387,7 +396,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             1024 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
-        Err(BridgeError::Http(HttpError::SseLineTooLarge { .. }))
+        Err(LlamaClientError::Http(HttpError::SseLineTooLarge { .. }))
     ));
 
     let big_body = format!(
@@ -401,7 +410,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             32,
             |_| Ok(StreamControl::Continue),
         ),
-        Err(BridgeError::Http(HttpError::ResponseTooLarge { .. }))
+        Err(LlamaClientError::Http(HttpError::ResponseTooLarge { .. }))
     ));
     fault_hits += 1;
 
@@ -489,7 +498,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     let mut exhaust_client = LlamaSidecarClient::new(exhaust_t, SidecarClientConfig::new(axis));
     assert_eq!(
         exhaust_client.run_public_turn(&req, &mut sink),
-        Err(BridgeError::RetryBudgetExhausted { last_status: 503 })
+        Err(LlamaClientError::RetryBudgetExhausted { last_status: 503 })
     );
     fault_hits += 1;
 
@@ -498,18 +507,18 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     // -------------------------------------------------------------------------
     let mut to_t = MockScriptTransport::new();
     to_t.responses
-        .push_back(ScriptedResponse::DirectError(BridgeError::ReadTimeout));
+        .push_back(ScriptedResponse::DirectError(LlamaClientError::ReadTimeout));
     to_t.responses.push_back(ScriptedResponse::DirectError(
-        BridgeError::TurnDeadlineExceeded,
+        LlamaClientError::TurnDeadlineExceeded,
     ));
     let mut to_client = LlamaSidecarClient::new(to_t, SidecarClientConfig::new(axis));
     assert_eq!(
         to_client.run_public_turn(&req, &mut sink),
-        Err(BridgeError::ReadTimeout)
+        Err(LlamaClientError::ReadTimeout)
     );
     assert_eq!(
         to_client.run_public_turn(&req, &mut sink),
-        Err(BridgeError::TurnDeadlineExceeded)
+        Err(LlamaClientError::TurnDeadlineExceeded)
     );
     assert!(to_client.latest_latency_sample().ceiling_or_fault);
     assert_eq!(to_client.latest_axis_reading().headroom_q7, 0);
@@ -658,38 +667,38 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
     assert!(!r4.cache_prompt_forced_off);
     assert!(client.transport().captured_bodies[3].contains("\"cache_prompt\":true"));
 
-    // Verify every single BridgeError / HttpError / JsonError variant formats cleanly without
+    // Verify every single LlamaClientError / HttpError / JsonError variant formats cleanly without
     // secret fragments (also guarantees 100% monitored error enum variant firing).
     let all_errors = [
-        BridgeError::DisallowedEndpoint,
-        BridgeError::InvalidRequest,
-        BridgeError::ConfinedDialectUnsupported,
-        BridgeError::Http(HttpError::MalformedHeader { offset: 0 }),
-        BridgeError::Http(HttpError::HeaderInjection),
-        BridgeError::Http(HttpError::SmugglingRejected),
-        BridgeError::Http(HttpError::RedirectRejected { status: 302 }),
-        BridgeError::Http(HttpError::HeaderTooLarge { bytes: 20_000 }),
-        BridgeError::Http(HttpError::SseLineTooLarge { bytes: 70_000 }),
-        BridgeError::Http(HttpError::ResponseTooLarge { bytes: 99_999 }),
-        BridgeError::Http(HttpError::InvalidChunkedEncoding { offset: 4 }),
-        BridgeError::Http(HttpError::IncompleteStream),
-        BridgeError::Http(HttpError::InvalidUtf8),
-        BridgeError::Http(HttpError::HttpStatus { status: 500 }),
-        BridgeError::Json(JsonError::UnexpectedEof { offset: 1 }),
-        BridgeError::Json(JsonError::UnexpectedByte { offset: 2 }),
-        BridgeError::Json(JsonError::DepthExceeded { offset: 3 }),
-        BridgeError::Json(JsonError::InvalidEscape { offset: 4 }),
-        BridgeError::Json(JsonError::InvalidNumber { offset: 5 }),
-        BridgeError::Json(JsonError::InvalidUtf8 { offset: 6 }),
-        BridgeError::Json(JsonError::NonFiniteFloat),
-        BridgeError::ReadTimeout,
-        BridgeError::TurnDeadlineExceeded,
-        BridgeError::RetryBudgetExhausted { last_status: 503 },
-        BridgeError::Io {
+        LlamaClientError::DisallowedEndpoint,
+        LlamaClientError::InvalidRequest,
+        LlamaClientError::ConfinedDialectUnsupported,
+        LlamaClientError::Http(HttpError::MalformedHeader { offset: 0 }),
+        LlamaClientError::Http(HttpError::HeaderInjection),
+        LlamaClientError::Http(HttpError::SmugglingRejected),
+        LlamaClientError::Http(HttpError::RedirectRejected { status: 302 }),
+        LlamaClientError::Http(HttpError::HeaderTooLarge { bytes: 20_000 }),
+        LlamaClientError::Http(HttpError::SseLineTooLarge { bytes: 70_000 }),
+        LlamaClientError::Http(HttpError::ResponseTooLarge { bytes: 99_999 }),
+        LlamaClientError::Http(HttpError::InvalidChunkedEncoding { offset: 4 }),
+        LlamaClientError::Http(HttpError::IncompleteStream),
+        LlamaClientError::Http(HttpError::InvalidUtf8),
+        LlamaClientError::Http(HttpError::HttpStatus { status: 500 }),
+        LlamaClientError::Json(JsonError::UnexpectedEof { offset: 1 }),
+        LlamaClientError::Json(JsonError::UnexpectedByte { offset: 2 }),
+        LlamaClientError::Json(JsonError::DepthExceeded { offset: 3 }),
+        LlamaClientError::Json(JsonError::InvalidEscape { offset: 4 }),
+        LlamaClientError::Json(JsonError::InvalidNumber { offset: 5 }),
+        LlamaClientError::Json(JsonError::InvalidUtf8 { offset: 6 }),
+        LlamaClientError::Json(JsonError::NonFiniteFloat),
+        LlamaClientError::ReadTimeout,
+        LlamaClientError::TurnDeadlineExceeded,
+        LlamaClientError::RetryBudgetExhausted { last_status: 503 },
+        LlamaClientError::Io {
             kind: io::ErrorKind::BrokenPipe,
         },
-        BridgeError::InvalidTopology,
-        BridgeError::FailClosedAborted,
+        LlamaClientError::InvalidTopology,
+        LlamaClientError::FailClosedAborted,
     ];
     for err in all_errors {
         let disp = format!("{err}");
@@ -822,7 +831,7 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
         );
         assert_eq!(
             c.run_confined_turn(&default_openai, &mut s).unwrap_err(),
-            BridgeError::ConfinedDialectUnsupported
+            LlamaClientError::ConfinedDialectUnsupported
         );
         assert!(c.transport().captured_bodies.is_empty());
 
@@ -923,7 +932,7 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
         ta.responses
             .push_back(ScriptedResponse::RawHttp(pub_ok.clone()));
         ta.responses
-            .push_back(ScriptedResponse::DirectError(BridgeError::ReadTimeout));
+            .push_back(ScriptedResponse::DirectError(LlamaClientError::ReadTimeout));
 
         // World B executes faulted, retried, and successful confined turns BEFORE the public turns.
         tb.responses.push_back(ScriptedResponse::RawHttp(
@@ -944,7 +953,7 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
         // Followed by the exact same public responses as World A.
         tb.responses.push_back(ScriptedResponse::RawHttp(pub_ok));
         tb.responses
-            .push_back(ScriptedResponse::DirectError(BridgeError::ReadTimeout));
+            .push_back(ScriptedResponse::DirectError(LlamaClientError::ReadTimeout));
 
         let mut ca = LlamaSidecarClient::new(ta, SidecarClientConfig::new(axis));
         let mut cb = LlamaSidecarClient::new(tb, SidecarClientConfig::new(axis));
@@ -961,7 +970,7 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
         // World B confined fault (exhausted 503 retries -> latches confined latency fault)
         assert_eq!(
             cb.run_confined_turn(&conf, &mut sb).unwrap_err(),
-            BridgeError::RetryBudgetExhausted { last_status: 503 }
+            LlamaClientError::RetryBudgetExhausted { last_status: 503 }
         );
         assert!(cb.confined_latency_sample().ceiling_or_fault);
         // World B confined success with exact slot erase
@@ -987,11 +996,11 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
         // Trigger a public fault on both worlds -> PublicOnly event epoch MUST match bit-exact!
         assert_eq!(
             ca.run_public_turn(&pub_req, &mut sa),
-            Err(BridgeError::ReadTimeout)
+            Err(LlamaClientError::ReadTimeout)
         );
         assert_eq!(
             cb.run_public_turn(&pub_req, &mut sb),
-            Err(BridgeError::ReadTimeout)
+            Err(LlamaClientError::ReadTimeout)
         );
         assert_eq!(
             sa.public_events(),
@@ -1029,8 +1038,8 @@ fn track_u_wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     .expect_err("16 KiB chunk extension DoS must fail closed");
     assert!(matches!(
         err,
-        BridgeError::Http(HttpError::ResponseTooLarge { .. })
-            | BridgeError::Http(HttpError::InvalidChunkedEncoding { .. })
+        LlamaClientError::Http(HttpError::ResponseTooLarge { .. })
+            | LlamaClientError::Http(HttpError::InvalidChunkedEncoding { .. })
     ));
 
     // 2. Header-name whitespace before ':' (`Content-Length : 5`) must be rejected.
@@ -1040,7 +1049,7 @@ fn track_u_wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
         stream_http_sse(&mut cur_ws, InferenceDialect::LlamaCompletion, 4096, |_| {
             Ok(StreamControl::Continue)
         }),
-        Err(BridgeError::Http(HttpError::MalformedHeader { .. }))
+        Err(LlamaClientError::Http(HttpError::MalformedHeader { .. }))
     ));
 
     // 3. Duplicate Transfer-Encoding / non-chunked TE must fail closed.
@@ -1051,7 +1060,7 @@ fn track_u_wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
         stream_http_sse(&mut cur_te, InferenceDialect::LlamaCompletion, 4096, |_| {
             Ok(StreamControl::Continue)
         }),
-        Err(BridgeError::Http(HttpError::SmugglingRejected))
+        Err(LlamaClientError::Http(HttpError::SmugglingRejected))
     ));
 
     // 4. Multi-line SSE data_buf > MAX_SSE_LINE_BYTES (64 KiB) must fail closed.
@@ -1071,7 +1080,7 @@ fn track_u_wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
             256 * 1024,
             |_| { Ok(StreamControl::Continue) }
         ),
-        Err(BridgeError::Http(HttpError::SseLineTooLarge { .. }))
+        Err(LlamaClientError::Http(HttpError::SseLineTooLarge { .. }))
     ));
 
     // 5. Duplicate JSON "id_slot" must fail closed on both dialects.
@@ -1100,7 +1109,7 @@ fn track_u_wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
             "application/json",
             b"{}"
         ),
-        Err(BridgeError::Http(HttpError::HeaderInjection))
+        Err(LlamaClientError::Http(HttpError::HeaderInjection))
     ));
 
     // 7. ArbiterConfig::validate() & non-finite top_logprobs fail closed.

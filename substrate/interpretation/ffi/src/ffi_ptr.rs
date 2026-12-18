@@ -278,8 +278,8 @@ pub(crate) fn subslice_ptr(
 /// Borrowed `(params, bank_target, result_out)` tuple returned by [`acquire_bank_io`].
 pub(crate) type BankIo<'a, B, P, R> = (InRef<'a, P>, BankTarget<'a, B>, OutSlot<'a, R>);
 
-/// Unified boundary acquisition for all 3 in-place state-bank C-ABI exports (`TraceBank`,
-/// `BoundBank`, `PendingMap`): checks null/align/pairwise disjointness, reads versioned `params`,
+/// Unified boundary acquisition for both in-place state-bank C-ABI exports (`TraceBank`,
+/// `BoundBank`): checks null/align/pairwise disjointness, reads versioned `params`,
 /// validates `result_out` (`versioned_out`), invokes caller's `validate_op_is_init` BEFORE ever
 /// touching `bank_inout`, and yields `BankTarget::Init` or `BankTarget::Live`.
 ///

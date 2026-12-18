@@ -1,13 +1,38 @@
 // name: xtask/src/envelope/excisions.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Declarative Topological Excision Ledger (`EXCISIONS`) driving:
-//! 1. The 3-layer Tombstone Gate (`path_tombstones`, `ident_tombstones`, `doc_tombstones`),
-//! 2. The write-only `docs/maps/EXCISION_MAP.md` renderer (`--excision-map`), and
+//! Declarative Two-Tier Topological Excision Ledger (`EXCISIONS`) driving:
+//! 1. The 5-Clause Tombstone Gate (`Permanent <= 8`, `Migration { prune_at }`, Overdue Migration
+//!    Fail under `EA-05`, No-Ghost-Path Guard, and Positive-Control Canaries),
+//! 2. The two-table `docs/maps/EXCISION_MAP.md` renderer (`--excision-map`), and
 //! 3. The reverse-lookup CLI (`cargo xtask --why-locus <query>`).
 //!
-//! Pure `const` data only (`0` I/O, `0` internal dependencies). Public milestone strings never
-//! contain internal workflow step labels.
+//! Pure `const` data only (`0` I/O, `0` internal dependencies outside `policy`).
+
+use crate::envelope::policy::CONSTITUTIONAL_BANNED_VOCAB;
+
+/// Strict upper ceiling on [`ExcisionTier::Permanent`] records in [`EXCISIONS`] (`<= 8`).
+pub const MAX_PERMANENT_EXCISIONS: usize = 8;
+
+/// Lifecycle tier governing a tombstone record under the 5-Clause Tombstone Specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcisionTier {
+    /// Permanent constitutional, security, or non-bypass invariant (`<= 8` cap).
+    Permanent,
+    /// Time-bounded refactoring or rename guard failing closed under `EA-05` once
+    /// `workspace_version >= prune_at`.
+    Migration {
+        /// `(major, minor, patch)` SemVer milestone at which this guard must be pruned.
+        prune_at: (u32, u32, u32),
+    },
+}
+
+impl ExcisionTier {
+    /// Returns `true` for permanent constitutional guards.
+    pub const fn is_permanent(self) -> bool {
+        matches!(self, Self::Permanent)
+    }
+}
 
 /// Architectural disposition of an excised symbol, field, or module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,8 +62,10 @@ impl ExcisionDisposition {
 /// Single declarative topological excision record (3-in-1 SSOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExcisionRecord {
-    /// Stable short identifier (`EXC-xx`).
+    /// Stable short identifier (`P-xx`, `EXC-xx`, or `MIG-*`).
     pub id: &'static str,
+    /// Lifecycle tier (`Permanent` vs `Migration { prune_at }`).
+    pub tier: ExcisionTier,
     /// Topological coordinate (`Layer / Crate / Module or Struct@offset`).
     pub locus: &'static str,
     /// Exact byte range, bit index, or file/module scope affected.
@@ -64,13 +91,155 @@ pub struct ExcisionRecord {
     pub reconstruction_trigger: &'static str,
 }
 
-/// Canonical Topological Excision Ledger ordered across `Lv.0..=Lv.3`, adapters, and bridges.
+/// Canonical Two-Tier Topological Excision Ledger (`Permanent` constitutional records first,
+/// followed by time-bounded `Migration` records).
 pub const EXCISIONS: &[ExcisionRecord] = &[
+    // =========================================================================
+    // Permanent Constitutional & Security Non-Bypass Guards (4 / 8 cap)
+    // =========================================================================
+    ExcisionRecord {
+        id: "P-01",
+        tier: ExcisionTier::Permanent,
+        locus: "Lv.2 / liminika-core / container.rs (Legacy v0.7 Framing)",
+        offset_or_scope: "Legacy 0x0000_0700 header & unauthenticated section table kind/flags",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
+        disposition: ExcisionDisposition::Deleted,
+        path_tombstones: &[],
+        ident_tombstones: &[
+            "CONTAINER_MAGIC",
+            "CONTAINER_VERSION_V07",
+            "LMNK_CONTAINER_MAGIC",
+            "LMNK_CONTAINER_VERSION_V07",
+            "LMNK_CAP_CONTAINER_V07_BLAKE3",
+            "lmnk_container_header_t",
+            "lmnk_section_entry_t",
+        ],
+        doc_tombstones: &[
+            "Canonical `v0.7` section ID",
+            "v0.7 section namespace",
+            "CONTAINER_MAGIC",
+            "CONTAINER_VERSION_V07",
+            "LMNK_CAP_CONTAINER_V07_BLAKE3",
+            "0x0000_0700",
+            "0x00000700",
+        ],
+        replacement: concat!(
+            "CONTAINER_SIGNATURE + Container v3 with section_table_crc32 and 100% 1-bit flip ",
+            "rejection"
+        ),
+        rationale: concat!(
+            "Container v0.7 left SectionEntry::{kind,flags} outside header CRC32 coverage; ",
+            "unauthenticated section-table framing is permanently forbidden."
+        ),
+        guarding_anchor: "substrate/abstraction/core/tests/container_fault_injection.rs",
+        reconstruction_trigger: "None; legacy unauthenticated section-table framing must never be reintroduced.",
+    },
+    ExcisionRecord {
+        id: "P-02",
+        tier: ExcisionTier::Permanent,
+        locus: "Lv.3 / liminika-runtime / DomainWholeView Single Observation Gateway",
+        offset_or_scope: "Direct inner-field & unscoped live Mermaid observation bypass helpers",
+        excised_in: "v0.9.0 (Runtime Single Gateway)",
+        disposition: ExcisionDisposition::Deleted,
+        path_tombstones: &[],
+        ident_tombstones: &[
+            "telemetry_index_mut",
+            "observer_index_mut",
+            "domain_map_mut",
+            "render_live_domain_map_mermaid",
+        ],
+        doc_tombstones: &[
+            "telemetry_index_mut",
+            "observer_index_mut",
+            "domain_map_mut",
+            "render_live_domain_map_mermaid",
+        ],
+        replacement: concat!(
+            "DomainWholeView<'a> (TelemetryScope-enforced), DomainWholeView::render_live_mermaid, ",
+            "and BrokerRecencyView<'a>"
+        ),
+        rationale: concat!(
+            "Direct mutable observation accessors and unscoped live Mermaid renderers bypassed ",
+            "TelemetryScope::PublicOnly non-interference and are permanently forbidden."
+        ),
+        guarding_anchor: "substrate/interpretation/runtime/tests/whole_view_dst.rs (INV-09)",
+        reconstruction_trigger: "None; all live runtime observation must traverse visibility-enforced read views.",
+    },
+    ExcisionRecord {
+        id: "P-03",
+        tier: ExcisionTier::Permanent,
+        locus: "Runtime / Adapters / Apps / Two-Zone Secret Confinement & .lmnkl v3 Binding",
+        offset_or_scope: "Unscoped map/loader APIs, v2 .lmnkl decoders, mixed turn results",
+        excised_in: "v0.9.0 (Two-Zone Confinement & EA-04)",
+        disposition: ExcisionDisposition::Deleted,
+        path_tombstones: &[],
+        ident_tombstones: &[
+            "SidecarTurnResult",
+            "calm_bypass",
+            "render_domain_map_mermaid",
+            "render_static_domain_map_mermaid",
+            "decode_lmnkl",
+            "load_state_file",
+            "deviation_window_bits",
+            "active_map_crc32",
+            "local_deviation_epoch",
+            "build_default_llm_topology",
+        ],
+        doc_tombstones: &[
+            "SidecarTurnResult",
+            "calm_bypass",
+            "render_domain_map_mermaid",
+            "render_static_domain_map_mermaid",
+            "decode_lmnkl(",
+            "load_state_file(",
+            "active_map_crc32",
+            "local_deviation_epoch",
+            "build_default_llm_topology",
+            "TopologyAtlas::filter_spaces",
+            "ObserverIndex::deviation_window_bits",
+        ],
+        replacement: concat!(
+            "PublicTurnResult / ConfinedTurnResult, nominal_bypass, render_domain_map_mermaid_scoped, ",
+            "decode_lmnkl_for_space / load_state_file_for_space (SpaceStateMeta v3 + ",
+            "StateLoadExpectation), effective_deviation_window, map_crc32(scope), ",
+            "deviation_epoch(scope), build_public_llm_topology / build_confined_llm_topology"
+        ),
+        rationale: concat!(
+            "Excised unscoped public/confined bypasses, v2 unprotected .lmnkl loaders, and mixed ",
+            "public/confined turn results so two-zone confinement boundaries remain unbypassable."
+        ),
+        guarding_anchor: "xtask:excisions + xtask:envelope_axioms (EA-04)",
+        reconstruction_trigger: "None; scoped APIs and two-zone topologies are permanently required.",
+    },
+    ExcisionRecord {
+        id: "P-04",
+        tier: ExcisionTier::Permanent,
+        locus: "Workspace / Constitutional Banned Vocabulary SSOT",
+        offset_or_scope: "Single-source banned metaphors & retired terms (CONSTITUTIONAL_BANNED_VOCAB)",
+        excised_in: "v0.10.0-dev (Colorless Engineering Constitution)",
+        disposition: ExcisionDisposition::Deleted,
+        path_tombstones: &[],
+        ident_tombstones: CONSTITUTIONAL_BANNED_VOCAB,
+        doc_tombstones: CONSTITUTIONAL_BANNED_VOCAB,
+        replacement: "Colorless engineering terms (junction, boundary, nominal, graph, trace, runtime)",
+        rationale: concat!(
+            "Single-source constitutional guard blocking metaphors, companion-app bleed, and ",
+            "retired vocabulary across Rust, C headers, .lmnk examples, and public docs."
+        ),
+        guarding_anchor: "xtask:excisions + xtask:purity + xtask:doc_tone",
+        reconstruction_trigger: "None; colorless one-concept-one-word vocabulary is permanently enforced.",
+    },
+    // =========================================================================
+    // Time-Bounded Migration Guards: v0.9.0 Rename / Wire Debt (prune_at v0.11.0)
+    // =========================================================================
     ExcisionRecord {
         id: "EXC-01",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0 / liminika-liminal / PortObservation@6..8",
         offset_or_scope: "bytes 6..8 (2 B), EpochLow16 type",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &["EpochLow16", "source_epoch_low16"],
@@ -80,7 +249,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "source_epoch_low16 was write-only across the entire workspace while age_epochs ",
             "already carried saturating relative step age."
         ),
-        guarding_anchor: "xtask:wire_audit + crates/ffi/tests/ffi_error_matrix.rs",
+        guarding_anchor: "xtask:wire_audit + substrate/interpretation/ffi/tests/ffi_error_matrix.rs",
         reconstruction_trigger: concat!(
             "Concrete cross-space causality protocol requiring 16-bit absolute source epoch ",
             "disambiguation beyond saturating age_epochs."
@@ -88,9 +257,12 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
     },
     ExcisionRecord {
         id: "EXC-02",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0 / liminika-liminal / ScopeFrame@6..8",
         offset_or_scope: "bytes 6..8 (2 B), scope_flags bit 0",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &["SCOPE_FLAG_STRICT_READ_WRITE", "SCOPE_KNOWN_FLAGS"],
@@ -100,14 +272,17 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "SCOPE_FLAG_STRICT_READ_WRITE had zero production readers because read/write ",
             "confinement is enforced unconditionally."
         ),
-        guarding_anchor: "xtask:wire_audit + crates/liminal/src/scope.rs",
+        guarding_anchor: "xtask:wire_audit + substrate/abstraction/liminal/src/scope.rs",
         reconstruction_trigger: "Verified kernel-level scope mode requiring an explicit per-step wire flag bit.",
     },
     ExcisionRecord {
         id: "EXC-03",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0 / liminika-liminal / BoundaryPulse@50..52 & flags",
         offset_or_scope: "bytes 50..52 (2 B), pulse_flags[12], obs_flags[6] rename",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Elevated,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -125,21 +300,24 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "PORT_OBS_FLAG_ENSEMBLE_SPLIT",
         ],
         replacement: concat!(
-            "BoundaryPulse::reserved[14] (@50..64), PORT_OBS_FLAG_MACRO_SPLIT, and ",
-            "crates/host::macro_spread_q7"
+            "BoundaryPulse::reserved[16] (@48..64), PORT_OBS_FLAG_MACRO_SPLIT, and ",
+            "liminika-runtime::macro_spread_q7"
         ),
         rationale: concat!(
             "Single-lane Lv.1 arbitration never emits multi-lane width or spread; macro ",
-            "competition spread belongs exclusively in Lv.3 host telemetry."
+            "competition spread belongs exclusively in Lv.3 runtime telemetry."
         ),
-        guarding_anchor: "xtask:wire_audit + crates/liminal/src/pulse.rs",
+        guarding_anchor: "xtask:wire_audit + substrate/abstraction/liminal/src/pulse.rs",
         reconstruction_trigger: "Proven Lv.1 requirement for concurrent multi-lane execution inside a single space.",
     },
     ExcisionRecord {
         id: "EXC-04",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0 / liminika-liminal / PolicyTag[5]",
         offset_or_scope: "PolicyTag bit 5 (0x20)",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -152,37 +330,43 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         ],
         replacement: "Reserved PolicyTag bit 5; confinement uses POLICY_TAG_LOCAL_ONLY",
         rationale: concat!(
-            "POLICY_TAG_SANDBOX_ISOLATED had zero kernel or host enforcement semantics distinct ",
-            "from POLICY_TAG_LOCAL_ONLY and RESTRICT_NO_EGRESS."
+            "POLICY_TAG_SANDBOX_ISOLATED had zero kernel or runtime enforcement semantics ",
+            "distinct from POLICY_TAG_LOCAL_ONLY and RESTRICT_NO_EGRESS."
         ),
         guarding_anchor: "xtask:wire_audit + xtask:c_header_parity",
         reconstruction_trigger: "Distinct kernel-enforced isolation semantics orthogonal to LOCAL_ONLY and NO_EGRESS.",
     },
     ExcisionRecord {
         id: "EXC-05",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.1 / liminika-kernel / ResourceBound@5..6",
         offset_or_scope: "byte 5 (1 B)",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &["breach_streak"],
         doc_tombstones: &["breach_streak"],
         replacement: "ResourceBound::reserved[3] (@5..8, strictly zero-enforced)",
         rationale: concat!(
-            "breach_streak was incremented on wall events but never consumed by any kernel, ",
-            "host, broker, or adapter decision path."
+            "breach_streak was incremented on ceiling events but never consumed by any kernel, ",
+            "runtime, broker, or adapter decision path."
         ),
-        guarding_anchor: "xtask:wire_audit + crates/kernel/src/bound.rs",
+        guarding_anchor: "xtask:wire_audit + substrate/abstraction/kernel/src/bound.rs",
         reconstruction_trigger: concat!(
-            "Verified broker or kernel hysteresis law that consumes consecutive wall duration ",
+            "Verified broker or kernel hysteresis law that consumes consecutive ceiling duration ",
             "directly from ResourceBound."
         ),
     },
     ExcisionRecord {
         id: "EXC-06",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.1 / liminika-kernel / KernelState@16..18",
         offset_or_scope: "bytes 16..18 (2 B)",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &["prev_active_mask"],
@@ -190,30 +374,36 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         replacement: "KernelState::reserved[4] (@16..20, strictly zero-enforced)",
         rationale: concat!(
             "prev_active_mask was written at step end and never read in nominal, dynamic, or ",
-            "host paths."
+            "runtime paths."
         ),
-        guarding_anchor: "xtask:wire_audit + crates/kernel/src/step.rs",
+        guarding_anchor: "xtask:wire_audit + substrate/abstraction/kernel/src/step.rs",
         reconstruction_trigger: "Stateful port-delta transition rule in Lv.1 requiring prior-step active port mask.",
     },
     ExcisionRecord {
         id: "EXC-07",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.1 / liminika-kernel / StepBudget@2..4",
         offset_or_scope: "bytes 2..4 (2 B), exhaustion bit",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &["BUDGET_FLAG_EXHAUSTED", "BUDGET_KNOWN_FLAGS"],
         doc_tombstones: &["BUDGET_FLAG_EXHAUSTED", "StepBudget::status_flags"],
         replacement: "StepBudget::is_exhausted() derived directly from remaining == 0",
         rationale: "BUDGET_FLAG_EXHAUSTED duplicated remaining == 0 as redundant mutable state.",
-        guarding_anchor: "xtask:wire_audit + crates/kernel/src/bound.rs",
+        guarding_anchor: "xtask:wire_audit + substrate/abstraction/kernel/src/bound.rs",
         reconstruction_trigger: "Explicit distinction between zero-remaining budget and an aborted step cause.",
     },
     ExcisionRecord {
         id: "EXC-08",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.1 / liminika-kernel / SpaceTopology roles & flags",
         offset_or_scope: "PORT_ROLE bits 6..7, TOPOLOGY_FLAG bit 2, LANE_FLAG bit 2",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -241,37 +431,15 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         reconstruction_trigger: "Concrete Lv.1/Lv.3 feature requiring a dedicated topology, port-role, or lane bit.",
     },
     ExcisionRecord {
-        id: "EXC-09",
-        locus: "Lv.1 / liminika-kernel / ContactLens & JunctionResolution",
-        offset_or_scope: "lens_flags[1], match_flags[2], JunctionResolution::links",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &[],
-        ident_tombstones: &[
-            "LENS_FLAG_STAMP_RESIDUAL",
-            "SEAM_MATCH_FLAG_CROSS_KIND",
-            "LMNK_LENS_FLAG_STAMP_RESIDUAL",
-            "LMNK_SEAM_MATCH_FLAG_CROSS_KIND",
-        ],
-        doc_tombstones: &["LENS_FLAG_STAMP_RESIDUAL", "SEAM_MATCH_FLAG_CROSS_KIND"],
-        replacement: "Zeroed reserved bits; compact JunctionResolution summary without 512 B array",
-        rationale: concat!(
-            "Unused lens/match flags and the 512 B JunctionResolution::links buffer bloated stack ",
-            "returns while zero callers read individual link records beyond primary clearances."
-        ),
-        guarding_anchor: "xtask:wire_audit + crates/host/tests/resource_budget_checks.rs",
-        reconstruction_trigger: concat!(
-            "Verified consumer requiring full multi-link enumeration rather than top clearance ",
-            "and summary counters."
-        ),
-    },
-    ExcisionRecord {
         id: "EXC-10",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.1 / liminika-kernel / lane_select.rs",
-        offset_or_scope: "crates/kernel/src/ensemble.rs -> lane_select.rs (k <= 1)",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        offset_or_scope: "ensemble.rs -> lane_select.rs (k <= 1)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Renamed,
-        path_tombstones: &["crates/kernel/src/ensemble.rs"],
+        path_tombstones: &["substrate/abstraction/kernel/src/ensemble.rs"],
         ident_tombstones: &[
             "EnsembleSelection",
             "MAX_ENSEMBLE_K",
@@ -286,13 +454,12 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "EnsembleSelection",
             "max_k:",
         ],
-        replacement: "crates/kernel/src/lane_select.rs (LaneSelection, single best lane k <= 1)",
+        replacement: "substrate/abstraction/kernel/src/lane_select.rs (LaneSelection, single best lane k <= 1)",
         rationale: concat!(
-            "Multi-lane ensemble synthesis (k >= 2) never fired intentionally in production and ",
-            "caused zero-vector dilution and spurious divergence flags; single-lane selection ",
-            "retains egress/local static route separation without blending."
+            "Multi-lane ensemble synthesis (k >= 2) caused zero-vector dilution and spurious ",
+            "divergence flags; single-lane selection retains egress/local route separation."
         ),
-        guarding_anchor: "xtask:excisions + crates/kernel/src/lane_select.rs",
+        guarding_anchor: "xtask:excisions + substrate/abstraction/kernel/src/lane_select.rs",
         reconstruction_trigger: concat!(
             "Demonstrated multi-lane blending requirement proven superior to Lv.3 macro ",
             "arbitration."
@@ -300,15 +467,16 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
     },
     ExcisionRecord {
         id: "EXC-11",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.2 / liminika-core / vector_scale.rs & FFI compose",
-        offset_or_scope: "crates/core/src/compose/ & crates/ffi/src/compose.rs",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        offset_or_scope: "compose/ & ffi/src/compose.rs",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Deleted,
         path_tombstones: &[
-            "crates/core/src/compose",
-            "crates/core/src/compose/mod.rs",
-            "crates/core/src/compose/scalar.rs",
-            "crates/ffi/src/compose.rs",
+            "substrate/abstraction/core/src/compose",
+            "substrate/interpretation/ffi/src/compose.rs",
         ],
         ident_tombstones: &[
             "compose_signed_slots_16x64",
@@ -324,125 +492,23 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "lmnk_compose_slots",
             "LmnkComposeSlotsParams",
         ],
-        replacement: "crates/core/src/vector_scale.rs (scale_vector_64_q7, scale_authorized)",
+        replacement: "substrate/abstraction/core/src/vector_scale.rs (scale_vector_64_q7, scale_authorized)",
         rationale: concat!(
             "16x64 multi-slot weighted blending was dead once Lv.1 purified to single-lane ",
             "selection; single-vector Q0.7 scaling runs in ~10 ns while preserving INV-08 ",
             "Clearance<Action> typing."
         ),
-        guarding_anchor: "xtask:excisions + crates/core/src/vector_scale.rs",
+        guarding_anchor: "xtask:excisions + substrate/abstraction/core/src/vector_scale.rs",
         reconstruction_trigger: "Concrete multi-vector weighted kernel consumer verified outside adapters/projection.",
     },
     ExcisionRecord {
-        id: "EXC-12",
-        locus: "Lv.2 / liminika-core / container.rs (v0.7 -> Container v3)",
-        offset_or_scope: "Legacy 0x0000_0700 header & unverified table kind/flags",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &[],
-        ident_tombstones: &[
-            "CONTAINER_MAGIC",
-            "CONTAINER_VERSION_V07",
-            "LMNK_CONTAINER_MAGIC",
-            "LMNK_CONTAINER_VERSION_V07",
-            "LMNK_CAP_CONTAINER_V07_BLAKE3",
-            "lmnk_container_header_t",
-            "lmnk_section_entry_t",
-        ],
-        doc_tombstones: &[
-            "Canonical `v0.7` section ID",
-            "v0.7 section namespace",
-            "CONTAINER_MAGIC",
-            "CONTAINER_VERSION_V07",
-            "LMNK_CAP_CONTAINER_V07_BLAKE3",
-            "0x0000_0700",
-            "0x00000700",
-        ],
-        replacement: concat!(
-            "CONTAINER_SIGNATURE + CONTAINER_VERSION_V09 (0x0000_0900) with ",
-            "section_table_crc32 and 100% 1-bit flip rejection"
-        ),
-        rationale: concat!(
-            "Container v0.7 left SectionEntry::{kind,flags} outside header CRC32 coverage; ",
-            "Container v3 seals the entire directory table under section_table_crc32."
-        ),
-        guarding_anchor: "crates/core/tests/container_fault_injection.rs",
-        reconstruction_trigger: "None; legacy unauthenticated section-table framing must never be reintroduced.",
-    },
-    ExcisionRecord {
-        id: "EXC-13",
-        locus: "Lv.3 / liminika-ffi / C-ABI 0x0000_0900 surface",
-        offset_or_scope: "Unreachable status code, decision ensemble fields, unused macros",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &[],
-        ident_tombstones: &[
-            "LMNK_ERR_EGRESS_BLOCKED",
-            "LMNK_DECISION_FLAG_UNION_VETOED",
-            "lane_weights_q7",
-            "target_k",
-        ],
-        doc_tombstones: &[
-            "LMNK_ERR_EGRESS_BLOCKED",
-            "LMNK_DECISION_FLAG_UNION_VETOED",
-            "14 exports",
-            "41 POD",
-        ],
-        replacement: "13 C-ABI exports, 37 zero-padding PODs, 24 B LmnkKernelStepDecision",
-        rationale: concat!(
-            "LMNK_ERR_EGRESS_BLOCKED was never returned by any export (egress confinement is ",
-            "reported in BoundaryPulse and LmnkKernelStepDecision), and 12 config macros plus ",
-            "ensemble decision fields were dead on the C-ABI boundary."
-        ),
-        guarding_anchor: "xtask:wire_audit + xtask:boundary_coverage + ffi/tests/test_c_abi_smoke.cpp",
-        reconstruction_trigger: "New C-ABI export that legitimately fails closed with a dedicated status code.",
-    },
-    ExcisionRecord {
-        id: "EXC-14",
-        locus: "Lv.3 / liminika-host / DomainRuntime & PagedLlmRuntime gateways",
-        offset_or_scope: "Direct inner-field observation bypass accessors",
-        excised_in: "v0.9.0-dev (Host Single Gateway)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &[],
-        ident_tombstones: &[
-            "telemetry_index_mut",
-            "observer_index_mut",
-            "domain_map_mut",
-        ],
-        doc_tombstones: &["telemetry_index_mut", "observer_index_mut"],
-        replacement: "DomainWholeView<'a> (TelemetryScope-enforced) and BrokerRecencyView<'a>",
-        rationale: concat!(
-            "Direct observation bypasses undermined TelemetryScope::PublicOnly non-interference ",
-            "and caused Rust borrow-checker friction during broker arbitration."
-        ),
-        guarding_anchor: "crates/host/tests/whole_view_dst.rs (INV-09)",
-        reconstruction_trigger: "None; all live runtime observation must traverse visibility-enforced read views.",
-    },
-    ExcisionRecord {
-        id: "EXC-15",
-        locus: "Lv.2 / liminika-core / AVX2 intrinsics & WorkloadMatrix",
-        offset_or_scope: "crates/core/src/compose/avx2.rs & WorkloadMatrix",
-        excised_in: "v0.7.0 (SWAR Core)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &["crates/core/src/compose/avx2.rs"],
-        ident_tombstones: &["WorkloadMatrix"],
-        doc_tombstones: &["WorkloadMatrix"],
-        replacement: "Portable #![forbid(unsafe_code)] scalar/SWAR arithmetic in crates/core",
-        rationale: concat!(
-            "Hand-written AVX2 intrinsics broke #![forbid(unsafe_code)] and portable WASM/ARM ",
-            "compilation while LLVM auto-vectorization matches scalar speed on 64-byte vectors."
-        ),
-        guarding_anchor: "xtask:unsafe_boundary + crates/core/src/vector_scale.rs",
-        reconstruction_trigger: concat!(
-            "Verified portable std::simd stabilization showing measurable bottleneck relief ",
-            "without relaxing #![forbid(unsafe_code)]."
-        ),
-    },
-    ExcisionRecord {
         id: "EXC-16",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0..=Lv.3 / Container v3 core section IDs 4 & 5",
         offset_or_scope: "Core section IDs 4 and 5 (returned to reserved)",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -462,14 +528,17 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "Neither SECTION_KIND_TOPOLOGY nor SECTION_KIND_VECTOR_BANK had a production encoder ",
             "or decoder in Container v3; reserving IDs 4 and 5 prevents dead wire identifiers."
         ),
-        guarding_anchor: "crates/core/src/container.rs + xtask:c_header_parity",
+        guarding_anchor: "substrate/abstraction/core/src/container.rs + xtask:c_header_parity",
         reconstruction_trigger: "Production core codec requiring a dedicated binary topology or vector bank section.",
     },
     ExcisionRecord {
         id: "EXC-17",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0 / liminika-liminal / PolicyTag[4] & Restrict[3]",
         offset_or_scope: "PolicyTag bit 4 (0x10), Restrict bit 3 (0x08), .lmnk restrict = immutable",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::ReturnedToReserved,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -494,16 +563,19 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "Both bits had zero runtime readers and required allowlist exemptions in ",
             "CALLER_OR_SPEC_ONLY_FLAGS; excising them achieves zero unwired flag exceptions."
         ),
-        guarding_anchor: "xtask:wire_audit + crates/liminal/src/scope.rs",
+        guarding_anchor: "xtask:wire_audit + substrate/abstraction/liminal/src/scope.rs",
         reconstruction_trigger: "Verified Lv.1 enforcement semantics distinct from PINNED_GUARD and RESTRICT_PINNED.",
     },
     ExcisionRecord {
         id: "EXC-18",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0..=Lv.3 / seam -> junction structural rename",
-        offset_or_scope: "crates/kernel/src/seam.rs -> junction.rs, C-ABI & pulse flags",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        offset_or_scope: "seam.rs -> junction.rs, C-ABI & pulse flags",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Renamed,
-        path_tombstones: &["crates/kernel/src/seam.rs"],
+        path_tombstones: &["substrate/abstraction/kernel/src/seam.rs"],
         ident_tombstones: &[
             "SeamLink",
             "SeamMode",
@@ -554,23 +626,26 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "liminika_kernel::seam",
         ],
         replacement: concat!(
-            "crates/kernel/src/junction.rs (JunctionLink, JunctionPolicy, JunctionMatchInfo, ",
+            "substrate/abstraction/kernel/src/junction.rs (JunctionLink, JunctionPolicy, ",
             "JunctionResolution)"
         ),
         rationale: concat!(
             "Replaced domain-specific metaphor 'seam' with standard boundary-control term ",
-            "'junction' across Lv.0..=Lv.3 and C-ABI 0x0000_0900."
+            "'junction' across Lv.0..=Lv.3 and C-ABI."
         ),
         guarding_anchor: "xtask:excisions + xtask:wire_audit + xtask:c_header_parity",
-        reconstruction_trigger: "None; junction is the canonical v0.9/v1.0 control-engineering vocabulary.",
+        reconstruction_trigger: "None; junction is the canonical control-engineering vocabulary.",
     },
     ExcisionRecord {
         id: "EXC-19",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0..=Lv.3 / contact projection, ChannelFace, Unclassified rename",
-        offset_or_scope: "crates/kernel/src/imprint.rs -> contact.rs, CutFace/Indivisible/Resident",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        offset_or_scope: "imprint.rs -> contact.rs, CutFace/Indivisible/Resident",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Renamed,
-        path_tombstones: &["crates/kernel/src/imprint.rs"],
+        path_tombstones: &["substrate/abstraction/kernel/src/imprint.rs"],
         ident_tombstones: &[
             "Indivisible",
             "CutFace",
@@ -621,21 +696,24 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "lmnk_cut_face_raw_t",
         ],
         replacement: concat!(
-            "Unclassified::classify, crates/kernel/src/contact.rs (UnclassifiedInput, PortWindow, ",
-            "project_contact_channels, CHANNEL_BIT_*), ChannelFace/ChannelMaskSpec/ChannelPool"
+            "Unclassified::classify, substrate/abstraction/kernel/src/contact.rs ",
+            "(UnclassifiedInput, PortWindow, project_contact_channels, CHANNEL_BIT_*)"
         ),
         rationale: concat!(
             "Replaced opaque terms (Indivisible, CutFace, Imprint, Resident) with direct ",
             "engineering terms while preserving protected Lacuna and ContactLens identifiers."
         ),
         guarding_anchor: "xtask:excisions + xtask:wire_audit + xtask:c_header_parity",
-        reconstruction_trigger: "None; colorless engineering terms are canonical for v0.9/v1.0.",
+        reconstruction_trigger: "None; colorless engineering terms are canonical.",
     },
     ExcisionRecord {
         id: "EXC-20",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.0..=Lv.3 / BOUND_FLAG_WALL -> BOUND_FLAG_CEILING",
         offset_or_scope: "ResourceBound, BoundaryPulse, BoundSummary, Broker ceiling flags",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -667,9 +745,12 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
     },
     ExcisionRecord {
         id: "EXC-21",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Lv.2 / liminika-core / vector_scale.rs & LLM steerer",
         offset_or_scope: "compose_authorized -> scale_authorized, ComposedVector64 -> ScaledVector64",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -688,14 +769,17 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "Post single-lane purification, vector_scale scales one adopted vector by headroom_q7 ",
             "rather than composing multiple lane vectors."
         ),
-        guarding_anchor: "xtask:excisions + crates/core/src/vector_scale.rs",
+        guarding_anchor: "xtask:excisions + substrate/abstraction/core/src/vector_scale.rs",
         reconstruction_trigger: "None; scale_authorized accurately describes the single-vector operation.",
     },
     ExcisionRecord {
         id: "EXC-22",
-        locus: "Lv.0..=Lv.3 / ResidualPolicy, KernelMode::Residual, SyntheticPair, ProvisionalLink",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
+        locus: "Lv.0..=Lv.3 / ResidualPolicy & KernelMode::Residual",
         offset_or_scope: "ResonancePolicy, KernelMode::Echo, LatentEcho, BridgedLink",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -730,24 +814,24 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "match_bridged",
             "resonance policy",
         ],
-        replacement: concat!(
-            "ResidualPolicy, KernelMode::Residual, PULSE_TRIGGER_RESIDUAL_EMITTED, ",
-            "SyntheticPair (synthetic_pair_count), ProvisionalLink (provisional_link_count)"
-        ),
+        replacement: "ResidualPolicy, KernelMode::Residual, PULSE_TRIGGER_RESIDUAL_EMITTED",
         rationale: concat!(
             "Replaced acoustic/poetic terms (ResonancePolicy, Echo, LatentEcho, BridgedLink) ",
-            "with explicit state-machine terminology across kernel, core, FFI, and host."
+            "with explicit state-machine terminology across kernel, core, FFI, and runtime."
         ),
         guarding_anchor: "xtask:excisions + xtask:wire_audit + xtask:c_header_parity",
-        reconstruction_trigger: "None; colorless state-machine names are canonical for v0.9/v1.0.",
+        reconstruction_trigger: "None; colorless state-machine names are canonical.",
     },
     ExcisionRecord {
         id: "EXC-23",
-        locus: "Lv.0..=Lv.3 / horizon_map.rs -> pending_map.rs & RetentionState",
-        offset_or_scope: "crates/core/src/horizon_map.rs -> pending_map.rs, C-ABI & state_io",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
-        disposition: ExcisionDisposition::Renamed,
-        path_tombstones: &["crates/core/src/horizon_map.rs"],
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
+        locus: "Lv.0..=Lv.3 / horizon_map.rs & RetentionVessel excision",
+        offset_or_scope: "horizon_map.rs, HorizonMap, RetentionVessel, reaped_count, born_epoch",
+        excised_in: "v0.9.0 (superseded by MIG-V10-REORG)",
+        disposition: ExcisionDisposition::Deleted,
+        path_tombstones: &["substrate/abstraction/core/src/horizon_map.rs"],
         ident_tombstones: &[
             "HorizonMap",
             "HorizonEntry",
@@ -794,22 +878,22 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "HORIZON_RECORD_BYTES",
             "horizon map",
         ],
-        replacement: concat!(
-            "crates/core/src/pending_map.rs (PendingMap, PendingEntry, PendingMatch, PendingSlot, ",
-            "RetentionState, created_epoch, reclaimed_count, lmnk_pending_map_step)"
-        ),
+        replacement: "None (HorizonMap and its PendingMap successor were fully excised in MIG-V10-REORG)",
         rationale: concat!(
-            "Replaced poetic retention/horizon terms with direct pending-state bank terminology ",
-            "across Container v3, C-ABI 0x0000_0900, host, and store."
+            "Legacy speculative horizon retention bank was first renamed in v0.9.0 and then ",
+            "completely excised alongside Polarity::Predicted in v0.10.0-dev."
         ),
         guarding_anchor: "xtask:excisions + xtask:wire_audit + xtask:c_header_parity",
-        reconstruction_trigger: "None; PendingMap and RetentionState are canonical for v0.9/v1.0.",
+        reconstruction_trigger: "None; speculative bank retention is superseded by v0.11 ShadowDelta.",
     },
     ExcisionRecord {
         id: "EXC-24",
-        locus: "Lv.0..=Lv.3 & .lmnk / evaporate -> decay, allow_zoom -> allow_unfold, CALM_RETURN -> NOMINAL_RETURN",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
+        locus: "Lv.0..=Lv.3 & .lmnk / evaporate -> decay, allow_zoom -> allow_unfold, NOMINAL_RETURN",
         offset_or_scope: "EnergyTrace, TraceBank, C-ABI ops, .lmnk syntax, pulse/decision return flags",
-        excised_in: "v0.9.0-dev (ABI 0x0000_0900)",
+        excised_in: "v0.9.0 (ABI 0x0000_0900)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -850,31 +934,17 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "Unified thermal/visual metaphors (evaporate, allow_zoom, calm_return) under direct ",
             "discrete decay, subspace unfolding, and nominal-return control terms."
         ),
-        guarding_anchor: "xtask:excisions + xtask:c_header_parity + crates/spec",
-        reconstruction_trigger: "None; decay, allow_unfold, and nominal_return are canonical for v0.9/v1.0.",
-    },
-    ExcisionRecord {
-        id: "EXC-25",
-        locus: "Lv.3 / liminika-host / domain_map.rs::render_live_domain_map_mermaid",
-        offset_or_scope: "Unscoped live Mermaid observation bypass helper",
-        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &[],
-        ident_tombstones: &["render_live_domain_map_mermaid"],
-        doc_tombstones: &["render_live_domain_map_mermaid"],
-        replacement: "DomainWholeView::render_live_mermaid (TelemetryScope-enforced)",
-        rationale: concat!(
-            "render_live_domain_map_mermaid hardcoded TelemetryScope::LocalInclusive and ",
-            "had zero callers; deleting it closes a direct bypass around DomainWholeView."
-        ),
-        guarding_anchor: "xtask:excisions + xtask:dead_audit + crates/host/tests/whole_view_dst.rs",
-        reconstruction_trigger: "None; all live Mermaid rendering must route through DomainWholeView.",
+        guarding_anchor: "xtask:excisions + xtask:c_header_parity + substrate/interpretation/spec",
+        reconstruction_trigger: "None; decay, allow_unfold, and nominal_return are canonical.",
     },
     ExcisionRecord {
         id: "EXC-26",
-        locus: "Lv.3 / liminika-host / SpaceEpochHeader, cross-observer, band-match & pending_matches",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
+        locus: "Lv.3 / liminika-runtime / SpaceEpochHeader, cross-observer & band-match naming",
         offset_or_scope: "observer_index.rs, whole_view.rs, pager.rs, runtime.rs",
-        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
+        excised_in: "v0.9.0 (Runtime Vocab Hygiene)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -905,20 +975,23 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         replacement: concat!(
             "SpaceEpochHeader, space_epoch_header, restore_epoch_header, is_unstepped, ",
             "MIN_SIG_BAND_MATCHES, cross_observer_epoch_gap, has_cross_observer_overlap, ",
-            "macro_spread_q7, pending_matches"
+            "macro_spread_q7"
         ),
         rationale: concat!(
-            "Unified remaining Lv.3 host metaphors (worldline, cold_birth, resonance, ",
+            "Unified remaining Lv.3 runtime metaphors (worldline, cold_birth, resonance, ",
             "ensemble, horizon) under colorless epoch-header and signal-matching engineering names."
         ),
-        guarding_anchor: "xtask:excisions + crates/host/tests/resource_budget_checks.rs",
-        reconstruction_trigger: "None; colorless host engineering names are canonical for v0.9/v1.0.",
+        guarding_anchor: "xtask:excisions + substrate/interpretation/runtime/tests/resource_budget_checks.rs",
+        reconstruction_trigger: "None; colorless runtime engineering names are canonical.",
     },
     ExcisionRecord {
         id: "EXC-27",
-        locus: "Lv.3 / liminika-host / ResourceBroker suspend & nominal vocabulary",
-        offset_or_scope: "crates/host/src/broker.rs & BrokerDomain trait",
-        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
+        locus: "Lv.3 / liminika-runtime / ResourceBroker suspend & nominal vocabulary",
+        offset_or_scope: "substrate/interpretation/runtime/src/broker.rs & BrokerDomain trait",
+        excised_in: "v0.9.0 (Runtime Vocab Hygiene)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -950,53 +1023,19 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         ),
         rationale: concat!(
             "Distinguished broker domain suspension from OS wall-clock sleep and unified ",
-            "calm recovery counters with NominalBaseline / NOMINAL_RETURN terminology."
+            "recovery counters with NominalBaseline / NOMINAL_RETURN terminology."
         ),
-        guarding_anchor: "xtask:excisions + crates/host/src/broker.rs",
-        reconstruction_trigger: "None; suspend and nominal_hold are canonical for v0.9/v1.0.",
-    },
-    ExcisionRecord {
-        id: "EXC-28",
-        locus: "Lv.1..=Lv.3 & adapters / Orphaned public exports cleanup",
-        offset_or_scope: "kernel, store, and llm zero-consumer pub items (Bucket 1 -> 0)",
-        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &[],
-        ident_tombstones: &[
-            "resolve_junctions",
-            "JUNCTION_MATCH_KNOWN_FLAGS",
-            "compute_sha256_bytes",
-            "MIN_SCRIPT_GROUP_SAMPLES",
-            "DEFAULT_SUBBAND_MASK",
-            "pool_selected_layers",
-        ],
-        doc_tombstones: &[
-            "resolve_junctions",
-            "JUNCTION_MATCH_KNOWN_FLAGS",
-            "compute_sha256_bytes",
-            "MIN_SCRIPT_GROUP_SAMPLES",
-            "DEFAULT_SUBBAND_MASK",
-            "pool_selected_layers",
-        ],
-        replacement: concat!(
-            "resolve_junctions_in_step (pub(crate)), compute_digest_bytes(HashAlgorithm::Sha256, ..), ",
-            "liminika_projection::MIN_STRATUM_SAMPLES, SigMatchPolicy::default()"
-        ),
-        rationale: concat!(
-            "All six public exports had zero production, test, doctest, or FFI consumers ",
-            "(Static Bulwark 3 Bucket 1) and duplicated existing canonical internal paths."
-        ),
-        guarding_anchor: "xtask:dead_audit + xtask:excisions",
-        reconstruction_trigger: concat!(
-            "Verified external consumer requiring a standalone public API beyond step_kernel ",
-            "or projection."
-        ),
+        guarding_anchor: "xtask:excisions + substrate/interpretation/runtime/src/broker.rs",
+        reconstruction_trigger: "None; suspend and nominal_hold are canonical.",
     },
     ExcisionRecord {
         id: "EXC-29",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
         locus: "Adapter / liminika-llm / scaled vector RoPE helpers & nominal pass lane",
-        offset_or_scope: "adapters/llm/src/math/rope.rs & bridge.rs",
-        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
+        offset_or_scope: "adapters/llm/src/math/rope.rs & kernel_adapter.rs",
+        excised_in: "v0.9.0 (Adapter Vocab Hygiene)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -1019,13 +1058,16 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
     },
     ExcisionRecord {
         id: "EXC-30",
-        locus: "Realization / liminika-bridge-llama & adapters/llm / stream_arbiter vocabulary",
-        offset_or_scope: "bridges/llama/src/stream_arbiter.rs, tests/stream_arbiter_pipeline.rs, DiagnosticEventCode",
-        excised_in: "v0.9.0-dev (Closed-Loop Stream Arbiter & Dynamic Overlay)",
+        tier: ExcisionTier::Migration {
+            prune_at: (0, 11, 0),
+        },
+        locus: "App / liminika-llama & adapters/llm / stream_arbiter vocabulary",
+        offset_or_scope: "apps/liminika/llama/src/stream_arbiter.rs, tests/stream_arbiter_pipeline.rs",
+        excised_in: "v0.9.0 (Closed-Loop Stream Arbiter)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[
-            "bridges/llama/src/gray_box.rs",
-            "bridges/llama/tests/gray_box_pipeline.rs",
+            "apps/liminika/llama/src/gray_box.rs",
+            "apps/liminika/llama/tests/gray_box_pipeline.rs",
         ],
         ident_tombstones: &[
             "gray_box",
@@ -1061,93 +1103,42 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         ),
         rationale: concat!(
             "External inference engines remain weight-unmodified black boxes while LiminiKa runs ",
-            "a 100% deterministic white-box closed-loop stream arbiter; stream_arbiter matches ",
-            "colorless control-engineering vocabulary."
+            "a 100% deterministic white-box closed-loop stream arbiter."
         ),
-        guarding_anchor: "xtask:excisions + bridges/llama/tests/stream_arbiter_pipeline.rs",
-        reconstruction_trigger: "None; stream_arbiter and Arbiter* are canonical for v0.9/v1.0.",
+        guarding_anchor: "xtask:excisions + apps/liminika/llama/tests/stream_arbiter_pipeline.rs",
+        reconstruction_trigger: "None; stream_arbiter and Arbiter* are canonical.",
     },
+    // =========================================================================
+    // Time-Bounded Migration Guard: v0.10.0 Structural Reorg & Debt Removal (prune_at v1.0.0)
+    // =========================================================================
     ExcisionRecord {
-        id: "EXC-31",
-        locus: "Lv.3 FFI & C Headers / LMNK_SHARED_EXPORTS & duplicate LmnkContainerSectionView.length",
-        offset_or_scope: "ffi/include/liminika/lmnk_config.h, lmnk_types.h, crates/ffi/src/types.rs",
-        excised_in: "v0.9.0-dev (Pre-1.0 Zero-Debt C-ABI 0x0000_0900 Hardening)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &[],
-        ident_tombstones: &["LMNK_SHARED_EXPORTS"],
-        doc_tombstones: &["LMNK_SHARED_EXPORTS", "LmnkContainerSectionView.length"],
-        replacement: concat!(
-            "LMNK_SHARED_IMPORTS (consumer import macro for cdylib), ",
-            "LmnkContainerSectionView::payload_len (single canonical byte-length field)"
-        ),
-        rationale: concat!(
-            "LMNK_SHARED_EXPORTS was dead in C headers because Rust cdylib exports symbols via ",
-            "#[unsafe(no_mangle)], and LmnkContainerSectionView.length duplicated payload_len ",
-            "while forcing an extra reserved word."
-        ),
-        guarding_anchor: "xtask:excisions + xtask:wire_audit + xtask:c_header_parity",
-        reconstruction_trigger: "None; C-ABI 0x0000_0900 removes both redundancies before v1.0 freeze.",
-    },
-    ExcisionRecord {
-        id: "EXC-32",
-        locus: "Host / Store / LLM / Bridges / Unscoped APIs, v2 .lmnkl decoders, SidecarTurnResult & calm_bypass",
-        offset_or_scope: "crates/{host,store}, adapters/llm, bridges/llama (Two-Zone Confinement & EA-04 Closure)",
-        excised_in: "v0.9.0-dev (Full-Stack 2-Zone Secret Confinement & Envelope Axiom EA-04)",
-        disposition: ExcisionDisposition::Deleted,
-        path_tombstones: &[],
-        ident_tombstones: &[
-            "SidecarTurnResult",
-            "calm_bypass",
-            "render_domain_map_mermaid",
-            "render_static_domain_map_mermaid",
-            "decode_lmnkl",
-            "load_state_file",
-            "deviation_window_bits",
-            "active_map_crc32",
-            "local_deviation_epoch",
-            "build_default_llm_topology",
-        ],
-        doc_tombstones: &[
-            "SidecarTurnResult",
-            "calm_bypass",
-            "render_domain_map_mermaid",
-            "render_static_domain_map_mermaid",
-            "decode_lmnkl(",
-            "load_state_file(",
-            "active_map_crc32",
-            "local_deviation_epoch",
-            "build_default_llm_topology",
-            "TopologyAtlas::filter_spaces",
-            "ObserverIndex::deviation_window_bits",
-        ],
-        replacement: concat!(
-            "PublicTurnResult / ConfinedTurnResult, nominal_bypass, render_domain_map_mermaid_scoped, ",
-            "decode_lmnkl_for_space / load_state_file_for_space (HostMeta v3 + StateLoadExpectation), ",
-            "effective_deviation_window, map_crc32(scope), deviation_epoch(scope), ",
-            "build_public_llm_topology / build_confined_llm_topology"
-        ),
-        rationale: concat!(
-            "Excised unscoped public/confined bypasses, v2 unprotected .lmnkl loaders, mixed ",
-            "public/confined turn results, and legacy calm_bypass naming so all visibility and ",
-            "two-zone confinement boundaries are structurally unbypassable."
-        ),
-        guarding_anchor: "xtask:excisions + xtask:envelope_axioms (EA-04)",
-        reconstruction_trigger: "None; scoped APIs and two-zone topologies are canonical for v0.9/v1.0.",
-    },
-    ExcisionRecord {
-        id: "EXC-33",
-        locus: "Workspace / TopologyGraph & Non-Definition of Realization (v0.10 Phase 1A)",
+        id: "MIG-V10-REORG",
+        tier: ExcisionTier::Migration {
+            prune_at: (1, 0, 0),
+        },
+        locus: "Workspace / v0.10 Five-Tier Skeleton, Naming Cleanup & PendingMap Excision",
         offset_or_scope: concat!(
-            "crates/ -> substrate/, bridges/ -> platform/ + apps/liminika/, ",
-            "TopologyAtlas -> TopologyGraph"
+            "crates/bridges/tests -> substrate/platform/apps/archive, TopologyGraph, ",
+            "host/bridge/store cleanup, ports.rs, PendingMap & Polarity::Predicted full removal"
         ),
-        excised_in: "v0.10.0-dev (Phase 1A Structural Purification)",
+        excised_in: "v0.10.0-dev (Non-Definition of Realization & Debt Removal)",
         disposition: ExcisionDisposition::Renamed,
         path_tombstones: &[
-            "crates/store",
-            "bridges/llama/Cargo.lock",
+            "crates",
+            "bridges",
+            "tests",
             "docs/architecture",
-            "tests/fixtures",
+            "substrate/abstraction/core/src/pending_map.rs",
+            "substrate/interpretation/runtime/src/spec_bridge.rs",
+            "substrate/interpretation/runtime/tests/host_error_matrix.rs",
+            "substrate/interpretation/runtime/tests/host_integration.rs",
+            "adapters/llm/src/bridge.rs",
+            "adapters/llm/src/runtime_bridge",
+            "adapters/llm/tests/runtime_bridge_e2e.rs",
+            "apps/liminika/llama/src/host_bridge.rs",
+            "apps/liminika/cli/tests/store_integration.rs",
+            "apps/liminika/cli/tests/fault_injection_store.rs",
+            "fuzz/fuzz_targets/bridge_llama_parser.rs",
         ],
         ident_tombstones: &[
             "TopologyAtlas",
@@ -1156,6 +1147,63 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "liminika_host",
             "liminika_store",
             "liminika_bridge_llama",
+            "PendingMap",
+            "PendingSlot",
+            "PendingEntry",
+            "PendingMatch",
+            "PENDING_MAP_CAPACITY",
+            "SECTION_KIND_PENDING_MAP",
+            "LMNK_SECTION_PENDING_MAP",
+            "LMNK_PENDING_MAP_CAPACITY",
+            "lmnk_pending_map_step",
+            "lmnk_pending_slot_t",
+            "lmnk_pending_map_t",
+            "lmnk_pending_map_step_params_t",
+            "lmnk_pending_map_step_result_t",
+            "LmnkPendingMapStepParams",
+            "LmnkPendingMapStepResult",
+            "LMNK_PENDING_OP_INIT",
+            "LMNK_PENDING_OP_RETAIN",
+            "LMNK_PENDING_OP_PROBE",
+            "LMNK_PENDING_OP_DECAY",
+            "ProvisionalLink",
+            "SyntheticPair",
+            "provisional_link_count",
+            "synthetic_pair_count",
+            "confine_predicted",
+            "synthesize_predicted",
+            "LENS_FLAG_EXTERIOR_AS_PREDICTED",
+            "LMNK_LENS_FLAG_EXTERIOR_AS_PREDICTED",
+            "lmnk_channel_mask_spec_t",
+            "lmnk_channel_face_raw_t",
+            "lmnk_junction_match_info_t",
+            "LMNK_JUNCTION_POLARITY_EMPTY",
+            "LMNK_JUNCTION_POLARITY_ACTUAL",
+            "LMNK_JUNCTION_POLARITY_PREDICTED",
+            "HostMeta",
+            "SECTION_HOST_META",
+            "HOST_META_FLAG_LOCAL_ONLY",
+            "HOST_META_FLAG_SECRET_TAINTED",
+            "HOST_META_KNOWN_FLAGS",
+            "encode_host_meta",
+            "HostTelemetrySource",
+            "HOST_BOUND_AXES",
+            "HOST_TRACE_CAP",
+            "HOST_PENDING_CAP",
+            "default_host_bounds",
+            "default_host_residual",
+            "HostPhysicalSec",
+            "is_host_physical_sec",
+            "HostPhysicalClock",
+            "from_host_scope",
+            "LlmKernelBridge",
+            "LlmBridgeConfig",
+            "RuntimeBridgeError",
+            "BridgeError",
+            "CryptoPortError",
+            "NetPortError",
+            "PackageSignaturePort",
+            "PlatformBridge",
         ],
         doc_tombstones: &[
             "TopologyAtlas",
@@ -1164,17 +1212,36 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "liminika-host",
             "liminika-store",
             "liminika-bridge-llama",
+            "PendingMap",
+            "PendingSlot",
+            "lmnk_pending_map_step",
+            "SECTION_KIND_PENDING_MAP",
+            "Polarity::Predicted",
+            "HostMeta",
+            "HostTelemetrySource",
+            "HostPhysicalClock",
+            "LlmKernelBridge",
+            "RuntimeBridgeError",
+            "BridgeError",
+            "CryptoPortError",
+            "NetPortError",
+            "PackageSignaturePort",
+            "platform_bridge",
+            "host_bridge.rs",
+            "bridge_llama_parser.rs",
         ],
         replacement: concat!(
-            "TopologyGraph / GraphBlueprint / GraphError in substrate/interpretation/runtime, ",
-            "platform/{fs,crypto,net,process}, apps/liminika/{cli,llama}, docs/maps/"
+            "Five-tier workspace (substrate/adapters/platform/apps/archive), TopologyGraph, ",
+            "SpaceStateMeta, AxisTelemetrySource, MonotonicWallClock, LlmKernelAdapter, ",
+            "LlmRuntimeError, LlamaClientError, CryptoError/NetError/SignatureVerifier, ",
+            "platform_layer, and 3-section .lmnkl without PendingMap"
         ),
         rationale: concat!(
-            "Separated pure R0/R1 substrate and adapters (0 external deps, 0 OS I/O, WASM) from ",
-            "four frozen single-capability platform layers and apps under Non-Definition of ",
-            "Realization, eliminating the last Law R3 exception and retiring atlas/seam terminology."
+            "Consolidated all v0.10.0 structural reorganization, legacy host/bridge/store cleanup, ",
+            "and full PendingMap / Polarity::Predicted excision into one milestone-scoped guard ",
+            "auto-pruned at v1.0.0."
         ),
-        guarding_anchor: "xtask:excisions + xtask:dag + xtask:tree_audit",
-        reconstruction_trigger: "None; unified workspace and TopologyGraph naming are canonical for v0.10/v1.0.",
+        guarding_anchor: "xtask:excisions + xtask:dag + xtask:tree_audit + xtask:envelope_axioms",
+        reconstruction_trigger: "None; speculative delta tracking enters via v0.11 ShadowDelta.",
     },
 ];
