@@ -437,5 +437,12 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(FROZEN_ARCHIVE_PATHS.len(), 5);
+        assert_eq!(FROZEN_ARCHIVE_SHA256_MANIFEST.len(), 11);
+        assert!(
+            FROZEN_ARCHIVE_SHA256_MANIFEST
+                .iter()
+                .any(|&(rel, _)| rel == "adapters/llm/src/pooling/startup_prior_probes.txt")
+        );
     }
 }

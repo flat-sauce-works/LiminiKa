@@ -26,6 +26,7 @@ pub const FROZEN_ARCHIVE_PATHS: &[&str] = &[
     "docs/paper/",
     "archive/fixtures/",
     "archive/eval/benchmarks.md",
+    "adapters/llm/src/pooling/startup_prior_probes.txt",
 ];
 
 /// Directory names skipped during repository-wide hygiene and copyleft scans.
@@ -538,6 +539,10 @@ pub const FROZEN_ARCHIVE_SHA256_MANIFEST: &[(&str, &str)] = &[
     (
         "archive/fixtures/steering_physics_probes.txt",
         "3b31c0eac036a4eb9861dc383d596796caea9fe30eee96de4d4d73336ceb20db",
+    ),
+    (
+        "adapters/llm/src/pooling/startup_prior_probes.txt",
+        "057fc4ccfefeb7dc35d68d6b2af304df19548dfd6082375ee467ef37be1d0f36",
     ),
 ];
 

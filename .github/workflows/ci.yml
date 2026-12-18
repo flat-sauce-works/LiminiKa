@@ -183,12 +183,15 @@ jobs:
             exit 0
           fi
 
-          CHANGED=""
+          BASE_REF=""
+          TARGET_REF=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             if git rev-parse --verify --quiet HEAD^2 >/dev/null 2>&1 && git rev-parse --verify --quiet HEAD^1 >/dev/null 2>&1; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only --no-renames HEAD^1 HEAD -- "${FROZEN_PATHS[@]}")
+              BASE_REF="HEAD^1"
+              TARGET_REF="HEAD"
             elif [ -n "$EVENT_BASE_REF" ] && git rev-parse --verify --quiet "origin/${EVENT_BASE_REF}" >/dev/null 2>&1; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only --no-renames "origin/${EVENT_BASE_REF}...HEAD" -- "${FROZEN_PATHS[@]}")
+              BASE_REF="$(git merge-base "origin/${EVENT_BASE_REF}" HEAD)"
+              TARGET_REF="HEAD"
             else
               echo "Error: Unable to resolve pull_request base commit for frozen-path verification."
               exit 1
@@ -196,21 +199,96 @@ jobs:
           elif [ "$EVENT_NAME" = "push" ]; then
             ZERO_SHA="0000000000000000000000000000000000000000"
             if [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "$ZERO_SHA" ] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null && git cat-file -e "${EVENT_SHA}^{commit}" 2>/dev/null; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only --no-renames "${EVENT_BEFORE}..${EVENT_SHA}" -- "${FROZEN_PATHS[@]}")
+              BASE_REF="$EVENT_BEFORE"
+              TARGET_REF="$EVENT_SHA"
             elif git rev-parse --verify --quiet HEAD~1 >/dev/null 2>&1; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only --no-renames HEAD~1..HEAD -- "${FROZEN_PATHS[@]}")
+              BASE_REF="HEAD~1"
+              TARGET_REF="HEAD"
             else
               echo "Initial commit without parent history; skipping frozen-path diff gate."
               exit 0
             fi
           else
-            echo "Event '${EVENT_NAME}' is outside pull_request/push; skipping frozen-path diff gate."
-            exit 0
+            echo "Error: Unsupported event '${EVENT_NAME}' for frozen-path diff gate (fail-closed)."
+            exit 1
           fi
 
+          # Self-expiring v0.9.0 -> v0.10.0 archive relocation allowlist (remove in v0.11.0).
+          # Accepts a detected path only when all four conditions hold simultaneously:
+          #   1. Exact 6-file whitelist match (no wildcards; CITATION.cff, docs/paper/*, and
+          #      startup_prior_probes.txt are never eligible).
+          #   2. New path is absent in BASE_REF and old path is absent in TARGET_REF
+          #      (auto-expires permanently once main contains v0.10.0).
+          #   3. Both BASE_REF old path and TARGET_REF new path are strictly 100644 blob
+          #      (rejects mode changes such as 100755 or symlinks 120000).
+          #   4. Git blob object hashes match bit-for-bit (0-byte content identity).
+          verify_v010_relocation() {
+            local new_path="$1"
+            local old_path=""
+            case "$new_path" in
+              "archive/eval/benchmarks.md")
+                old_path="docs/architecture/benchmarks.md" ;;
+              "archive/fixtures/extended_boundary_probes.txt")
+                old_path="tests/fixtures/extended_boundary_probes.txt" ;;
+              "archive/fixtures/gcso_eval_samples.txt")
+                old_path="tests/fixtures/gcso_eval_samples.txt" ;;
+              "archive/fixtures/ja_multilingual_probes.txt")
+                old_path="tests/fixtures/ja_multilingual_probes.txt" ;;
+              "archive/fixtures/ood_selectivity_probes.txt")
+                old_path="tests/fixtures/ood_selectivity_probes.txt" ;;
+              "archive/fixtures/steering_physics_probes.txt")
+                old_path="tests/fixtures/steering_physics_probes.txt" ;;
+              *)
+                return 1 ;;
+            esac
+
+            local base_new target_old base_old target_new
+            base_new="$(git -c core.quotepath=false ls-tree "$BASE_REF" -- "$new_path")" || return 1
+            if [ -n "$base_new" ]; then
+              return 1
+            fi
+            target_old="$(git -c core.quotepath=false ls-tree "$TARGET_REF" -- "$old_path")" || return 1
+            if [ -n "$target_old" ]; then
+              return 1
+            fi
+
+            base_old="$(git -c core.quotepath=false ls-tree "$BASE_REF" -- "$old_path")" || return 1
+            target_new="$(git -c core.quotepath=false ls-tree "$TARGET_REF" -- "$new_path")" || return 1
+            if [ -z "$base_old" ] || [ -z "$target_new" ]; then
+              return 1
+            fi
+            if [[ "$base_old" == *$'\n'* ]] || [[ "$target_new" == *$'\n'* ]]; then
+              return 1
+            fi
+
+            local base_mode base_type base_hash base_file
+            local target_mode target_type target_hash target_file
+            IFS=$' \t' read -r base_mode base_type base_hash base_file <<< "$base_old"
+            IFS=$' \t' read -r target_mode target_type target_hash target_file <<< "$target_new"
+
+            if [ "$base_mode" = "100644" ] && [ "$base_type" = "blob" ] && [ "$base_file" = "$old_path" ] \
+              && [ "$target_mode" = "100644" ] && [ "$target_type" = "blob" ] && [ "$target_file" = "$new_path" ] \
+              && [ -n "$base_hash" ] && [ "$base_hash" = "$target_hash" ]; then
+              echo "Verified 0-byte archive relocation (100644 blob): ${old_path} -> ${new_path} (${target_hash})"
+              return 0
+            fi
+            return 1
+          }
+
+          CHANGED="$(git -c core.quotepath=false diff --name-only --no-renames "$BASE_REF" "$TARGET_REF" -- "${FROZEN_PATHS[@]}")"
+          VIOLATIONS=()
           if [ -n "$CHANGED" ]; then
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              if ! verify_v010_relocation "$path"; then
+                VIOLATIONS+=("$path")
+              fi
+            done <<< "$CHANGED"
+          fi
+
+          if [ "${#VIOLATIONS[@]}" -gt 0 ]; then
             echo "Error: Modifications to frozen archive paths (CITATION.cff, docs/paper/, archive/fixtures/, archive/eval/benchmarks.md, adapters/llm/src/pooling/startup_prior_probes.txt) are prohibited:"
-            printf '%s\n' "$CHANGED"
+            printf '%s\n' "${VIOLATIONS[@]}"
             exit 1
           fi
           echo "Frozen archive paths (11 files across 5 paths) are untouched."

@@ -94,6 +94,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git commit -m "$COMMIT_MSG"
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_HEADER}"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push
 
   # =========================================================================
@@ -155,7 +156,8 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git commit -m "style(hygiene): apply automated LF, SPDX header, and formatting fixes"
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push origin "HEAD:$HEAD_REF"
+          echo "::add-mask::${AUTH_HEADER}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push origin "HEAD:refs/heads/${HEAD_REF}"
 
   # =========================================================================
   # 3. EXTERNAL FORK PR LABELED `autofix` (READ-ONLY PATCH ARTIFACT)

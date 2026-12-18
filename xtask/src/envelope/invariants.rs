@@ -343,13 +343,13 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-03",
         slug: "frozen-archives",
-        title: "Frozen Archive Immutability (CITATION.cff, docs/paper/, archive/fixtures/, benchmarks.md)",
+        title: "Frozen Archive Immutability (11 files across 5 paths)",
         scope: "Repository",
         branch: EnvelopeBranch::Static,
         segment: CircularSegment::HumanEnvelope,
         failure_symptom: concat!(
-            "Any byte changes inside CITATION.cff, docs/paper/, archive/fixtures/, or ",
-            "archive/eval/benchmarks.md."
+            "Any byte changes inside CITATION.cff, docs/paper/, archive/fixtures/, ",
+            "archive/eval/benchmarks.md, or adapters/llm/src/pooling/startup_prior_probes.txt."
         ),
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {

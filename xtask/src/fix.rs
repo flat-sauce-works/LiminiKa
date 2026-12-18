@@ -606,6 +606,9 @@ mod tests {
             "archive/fixtures/gcso_eval_samples.txt"
         ));
         assert!(should_skip_rel_path("archive/eval/benchmarks.md"));
+        assert!(should_skip_rel_path(
+            "adapters/llm/src/pooling/startup_prior_probes.txt"
+        ));
         assert!(!should_skip_rel_path("ffi/include/liminika/lmnk_abi.h"));
         assert!(should_skip_rel_path("CITATION.cff"));
         assert!(should_skip_rel_path("LICENSE-MIT"));
