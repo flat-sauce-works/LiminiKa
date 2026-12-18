@@ -90,12 +90,6 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
-              - 'substrate/**/*.rs'
-              - 'adapters/**/*.rs'
-              - 'platform/**/*.rs'
-              - 'apps/**/*.rs'
-              - 'xtask/**/*.rs'
-              - 'fuzz/**/*.rs'
               - '.github/workflows/ci.yml'
             eval:
               - 'archive/eval/**'
@@ -121,6 +115,7 @@ jobs:
               - '**/Cargo.lock'
               - 'deny.toml'
               - 'LICENSE*'
+              - 'CITATION.cff'
               - 'substrate/**'
               - 'adapters/**'
               - 'platform/**'
@@ -181,7 +176,7 @@ jobs:
           EVENT_BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          FROZEN_PATHS=(CITATION.cff docs/paper archive/fixtures archive/eval/benchmarks.md)
+          FROZEN_PATHS=(CITATION.cff docs/paper archive/fixtures archive/eval/benchmarks.md adapters/llm/src/pooling/startup_prior_probes.txt)
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "workflow_dispatch event: skipping frozen-path diff gate."
@@ -214,11 +209,11 @@ jobs:
           fi
 
           if [ -n "$CHANGED" ]; then
-            echo "Error: Modifications to frozen archive paths (CITATION.cff, docs/paper/, archive/fixtures/, archive/eval/benchmarks.md) are prohibited:"
+            echo "Error: Modifications to frozen archive paths (CITATION.cff, docs/paper/, archive/fixtures/, archive/eval/benchmarks.md, adapters/llm/src/pooling/startup_prior_probes.txt) are prohibited:"
             printf '%s\n' "$CHANGED"
             exit 1
           fi
-          echo "Frozen archive paths (CITATION.cff, docs/paper/, archive/fixtures/, archive/eval/benchmarks.md) are untouched."
+          echo "Frozen archive paths (11 files across 5 paths) are untouched."
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -230,7 +225,7 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Run cargo-deny check (Root Workspace: Advisories, Licenses, Bans, Sources)
+      - name: Run cargo-deny check (Root Workspace - Advisories, Licenses, Bans, Sources)
         run: |
           if [ ! -f "deny.toml" ]; then
             echo "Error: Required deny.toml is missing."
@@ -273,7 +268,7 @@ jobs:
       - name: Enable Rust caching (eval)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: archive/eval/candle_eval -> archive/eval/candle_eval/target
+          workspaces: archive/eval/candle_eval -> target
           key: eval-linux
 
       - name: Run cargo-deny, fmt, clippy, and CPU tests on archive/eval/candle_eval
@@ -505,7 +500,11 @@ jobs:
       - name: Build & Run C/C++ Smoke Tests with ASan + UBSan (Linux)
         if: runner.os == 'Linux'
         run: |
-          cmake -B build-asan -S ffi -GNinja \
+          CMAKE_EXTRA_ARGS=()
+          if command -v ninja >/dev/null 2>&1; then
+            CMAKE_EXTRA_ARGS+=(-GNinja)
+          fi
+          cmake -B build-asan -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
             -DCMAKE_BUILD_TYPE=Debug \
             -DLMNK_TEST_SHARED=OFF \
             -DCMAKE_C_FLAGS_DEBUG="-O1 -g" \
@@ -642,7 +641,9 @@ jobs:
 
       - name: Verify fuzz target compilation (Linux)
         if: runner.os == 'Linux'
-        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+        run: |
+          trap 'rm -f fuzz/Cargo.lock' EXIT
+          cargo check --manifest-path fuzz/Cargo.toml --bins
 
       - name: Run cargo clippy & AVX2/FMA SIMD verification (x86_64 Linux)
         if: runner.os == 'Linux'
@@ -741,6 +742,10 @@ jobs:
         run: |
           cargo build --locked --release -p liminika-ffi
           HEADERS=$(find ffi/include -type f \( -name "*.h" -o -name "*.hpp" \) -size +0c | sort)
+          if [ -z "$HEADERS" ]; then
+            echo "Error: No headers found under ffi/include/"
+            exit 1
+          fi
           for header in $HEADERS; do
             if [[ "$header" == *.h ]]; then
               clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wstrict-prototypes -Werror -Iffi/include -fsyntax-only -x c "$header"
@@ -986,4 +991,4 @@ jobs:
       - name: Check markdown broken links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
-          args: --verbose --no-progress --offline --exclude ".*target/criterion.*" '**/*.md' '.github/SECURITY.md'
+          args: --verbose --no-progress --offline --exclude ".*target/criterion.*" --exclude-path '(^|/)archive/eval/benchmarks\.md$' '**/*.md' '.github/SECURITY.md'

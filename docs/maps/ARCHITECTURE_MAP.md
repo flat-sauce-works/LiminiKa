@@ -30,7 +30,7 @@ flowchart TD
     AppCli["App CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 2817 prod LOC)"]
     AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 4987 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 24562 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 24862 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -87,8 +87,8 @@ flowchart TD
 | Platform Layer (`platform/`) | `Realization` | Platform Process | `liminika-platform-process` | `platform/process` | 311 | 0 | `std`, `0 unsafe` |
 | Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 2817 | 0 | `std`, `0 unsafe` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 4987 | 0 | `std`, `0 unsafe`, `0 std::fs` |
-| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 24562 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **15 crates** | — | **76153** | — | Unidirectional 3-tier DAG verified |
+| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 24862 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **15 crates** | — | **76453** | — | Unidirectional 3-tier DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 

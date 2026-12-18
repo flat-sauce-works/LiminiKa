@@ -836,13 +836,301 @@ fn extract_ci_flag_pkgs(active_block: &str, prefix: &str) -> BTreeSet<String> {
     pkgs
 }
 
+fn is_yaml_block_scalar_header(val_part: &str) -> bool {
+    let before_comment = match val_part.find(" #").or_else(|| val_part.find("\t#")) {
+        Some(idx) => val_part[..idx].trim_end(),
+        None => val_part.trim_end(),
+    };
+    let Some(rest) = before_comment
+        .strip_prefix('|')
+        .or_else(|| before_comment.strip_prefix('>'))
+    else {
+        return false;
+    };
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    for b in rest.bytes() {
+        if (b == b'-' || b == b'+') && !saw_chomp {
+            saw_chomp = true;
+        } else if (b'1'..=b'9').contains(&b) && !saw_indent {
+            saw_indent = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_quoted_yaml_scalar_closed(val_part: &str, quote: u8) -> bool {
+    let bytes = val_part.as_bytes();
+    let mut i = 1usize;
+    let mut closed_at = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                closed_at = Some(i);
+                break;
+            }
+        } else if b == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            closed_at = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(end_idx) = closed_at else {
+        return false;
+    };
+    let tail = val_part[end_idx + 1..].trim_start();
+    tail.is_empty() || tail.starts_with('#')
+}
+
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
+                    return s[..i].trim_end();
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    s.trim_end()
+}
+
+fn check_gh_expr_balance_on_line(
+    rel_path: &str,
+    lineno: usize,
+    line: &str,
+    violations: &mut Vec<String>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if &bytes[i..i + 3] == b"${{" {
+            let expr_start = i + 3;
+            let mut j = expr_start;
+            let mut in_single = false;
+            let mut paren_depth: i32 = 0;
+            let mut closed = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_single {
+                    if b == b'\'' {
+                        if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                            j += 2;
+                            continue;
+                        }
+                        in_single = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if j + 2 < bytes.len() && &bytes[j..j + 3] == b"${{" {
+                    violations.push(format!(
+                        "YAML syntax gate: {rel_path}:{lineno}: nested or unclosed `${{{{` \
+                         expression delimiter"
+                    ));
+                    break;
+                }
+                if j + 1 < bytes.len() && &bytes[j..j + 2] == b"}}" {
+                    if paren_depth != 0 {
+                        violations.push(format!(
+                            "YAML syntax gate: {rel_path}:{lineno}: unbalanced parentheses inside \
+                             `${{{{ ... }}}}` expression"
+                        ));
+                    }
+                    closed = true;
+                    i = j + 2;
+                    break;
+                }
+                match b {
+                    b'\'' => in_single = true,
+                    b'(' => paren_depth += 1,
+                    b')' => {
+                        paren_depth -= 1;
+                        if paren_depth < 0 {
+                            violations.push(format!(
+                                "YAML syntax gate: {rel_path}:{lineno}: unexpected `)` inside \
+                                 `${{{{ ... }}}}` expression"
+                            ));
+                            paren_depth = 0;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if !closed {
+                violations.push(format!(
+                    "YAML syntax gate: {rel_path}:{lineno}: unclosed `${{{{` expression (missing \
+                     `}}}}`)"
+                ));
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn split_yaml_mapping_entry(content: &str) -> Option<(&str, &str)> {
+    let bytes = content.as_bytes();
+    if bytes.is_empty() || matches!(bytes[0], b'\'' | b'"' | b'[' | b'{') {
+        return None;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let next_is_sep = idx + 1 == bytes.len() || matches!(bytes[idx + 1], b' ' | b'\t');
+            if next_is_sep {
+                return Some((&content[..idx], content[idx + 1..].trim_start()));
+            }
+        }
+    }
+    None
+}
+
+/// Zero-dependency structural YAML syntax trap guard for `.github/workflows/*.{yml,yaml}` and
+/// `.github/dependabot.yml`. Catches lethal YAML syntax errors before pushing to GitHub Actions:
+/// - tab characters in indentation,
+/// - unclosed single/double quotes on quoted scalars,
+/// - unquoted leading `!` (parsed as a YAML tag, e.g., `if: !cancelled()`),
+/// - unquoted `: ` or trailing `:` inside a plain scalar mapping value (`mapping values are not
+///   allowed here`), and
+/// - unclosed `${{` or unbalanced parentheses inside `${{ ... }}` expressions.
+pub fn audit_yaml_syntax_traps(rel_path: &str, yaml: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for (idx, raw_line) in yaml.lines().enumerate() {
+        let lineno = idx + 1;
+        if let Some(parent_indent) = block_scalar_indent {
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+            if indent > parent_indent {
+                if raw_line.contains("${{") {
+                    check_gh_expr_balance_on_line(rel_path, lineno, raw_line, &mut violations);
+                }
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        let leading_ws = raw_line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if raw_line.as_bytes()[..leading_ws].contains(&b'\t') {
+            violations.push(format!(
+                "YAML syntax gate: {rel_path}:{lineno}: tab character in indentation is invalid \
+                 in YAML"
+            ));
+        }
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let active_line = strip_yaml_inline_comment(trimmed);
+        if active_line.contains("${{") {
+            check_gh_expr_balance_on_line(rel_path, lineno, active_line, &mut violations);
+        }
+
+        let content = trimmed
+            .strip_prefix("- ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+
+        if let Some((_key, val_part)) = split_yaml_mapping_entry(content) {
+            if val_part.is_empty() || val_part.starts_with('#') {
+                continue;
+            }
+            if is_yaml_block_scalar_header(val_part) {
+                block_scalar_indent = Some(leading_ws);
+                continue;
+            }
+            let first = val_part.as_bytes()[0];
+            if first == b'"' || first == b'\'' {
+                if !check_quoted_yaml_scalar_closed(val_part, first) {
+                    violations.push(format!(
+                        "YAML syntax gate: {rel_path}:{lineno}: unclosed quoted scalar value"
+                    ));
+                }
+                continue;
+            }
+            if first == b'[' || first == b'{' {
+                continue;
+            }
+            let plain = strip_yaml_inline_comment(val_part);
+            if plain.starts_with('!') {
+                violations.push(format!(
+                    "YAML syntax gate: {rel_path}:{lineno}: unquoted leading `!` is parsed as a \
+                     YAML tag (wrap in `${{{{ ... }}}}` or quotes)"
+                ));
+            }
+            if plain.contains(": ") || plain.contains(":\t") || plain.ends_with(':') {
+                violations.push(format!(
+                    "YAML syntax gate: {rel_path}:{lineno}: unquoted `: ` or trailing `:` inside \
+                     plain scalar value is invalid YAML"
+                ));
+            }
+        } else if let Some(&first) = content.as_bytes().first()
+            && (first == b'"' || first == b'\'')
+            && !check_quoted_yaml_scalar_closed(content, first)
+        {
+            violations.push(format!(
+                "YAML syntax gate: {rel_path}:{lineno}: unclosed quoted sequence item"
+            ));
+        }
+    }
+
+    violations
+}
+
 /// Audits a single GitHub Actions workflow YAML file for:
+/// - YAML syntax traps ([`audit_yaml_syntax_traps`]),
 /// - 40-char lowercase hex SHA pinning on every non-local `uses:`,
 /// - `persist-credentials: false` on every `actions/checkout@` step (scanning until the next step
 ///   boundary rather than a fixed line window, with zero exceptions), and
 /// - explicit `permissions:` declaration.
 pub fn audit_workflow_security_yaml(workflow_rel: &str, yaml: &str) -> Vec<String> {
-    let mut violations = Vec::new();
+    let mut violations = audit_yaml_syntax_traps(workflow_rel, yaml);
     let lines: Vec<&str> = yaml.lines().collect();
     let mut saw_permissions = false;
 
@@ -1083,8 +1371,17 @@ pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path, tree: &RepoTree)
     }
 
     let mut saw_ci = false;
+    let mut saw_dependabot = false;
     for file in &tree.files {
         let rel = file.rel.as_str();
+        if rel == ".github/dependabot.yml" {
+            saw_dependabot = true;
+            match fs::read_to_string(repo_root.join(rel)) {
+                Ok(yaml) => violations.extend(audit_yaml_syntax_traps(rel, &yaml)),
+                Err(_) => violations.push(format!("CI parity gate: failed to read `{rel}`")),
+            }
+            continue;
+        }
         if !rel.starts_with(".github/workflows/")
             || !(rel.ends_with(".yml") || rel.ends_with(".yaml"))
         {
@@ -1103,6 +1400,9 @@ pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path, tree: &RepoTree)
     }
     if !saw_ci {
         violations.push(format!("CI parity gate: missing `{CI_WORKFLOW_REL_PATH}`"));
+    }
+    if !saw_dependabot {
+        violations.push("CI parity gate: missing `.github/dependabot.yml`".to_string());
     }
 
     violations
@@ -1478,5 +1778,90 @@ mod tests {
         );
         assert!(hits.iter().any(|v| v.contains("docs/floating.md")));
         assert!(hits.iter().any(|v| v.contains("mystery/stray.rs")));
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_yaml_syntax_traps() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        for rel in [
+            ".github/workflows/ci.yml",
+            ".github/workflows/autofix.yml",
+            ".github/workflows/main-source-guard.yml",
+            ".github/dependabot.yml",
+        ] {
+            let text = fs::read_to_string(root.join(rel)).expect("read live yaml");
+            let live_hits = audit_yaml_syntax_traps(rel, &text);
+            assert!(
+                live_hits.is_empty(),
+                "live `{rel}` failed YAML syntax guard: {live_hits:?}"
+            );
+        }
+
+        let valid_yaml = concat!(
+            "name: Don't break valid YAML\n",
+            "permissions:\n",
+            "  contents: read\n",
+            "jobs:\n",
+            "  demo:\n",
+            "    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'schedule') }}\n",
+            "    steps:\n",
+            "      - name: \"Quoted: colon space is legal\"\n",
+            "        run: |\n",
+            "          if ! command -v foo >/dev/null; then\n",
+            "            echo \"note: literal block allows colon-space\"\n",
+            "          fi\n",
+            "      - name: Folded scalar ok\n",
+            "        if: >-\n",
+            "          github.event_name == 'pull_request' &&\n",
+            "          github.event.label.name == 'autofix'\n",
+            "        run: echo ok\n",
+        );
+        let ok_hits = audit_yaml_syntax_traps(".github/workflows/valid.yml", valid_yaml);
+        assert!(
+            ok_hits.is_empty(),
+            "valid YAML triggered false positive: {ok_hits:?}"
+        );
+
+        let broken_yaml = concat!(
+            "jobs:\n",
+            "\tbad_indent:\n",
+            "    if: !cancelled()\n",
+            "    steps:\n",
+            "      - name: Run cargo-deny check (Root Workspace: Advisories)\n",
+            "      - name: Trailing colon:\n",
+            "      - name: \"Unclosed double quote\n",
+            "      - name: 'Unclosed single quote\n",
+            "      - if: ${{ github.ref == 'refs/heads/main'\n",
+            "        run: echo hi\n",
+            "      - if: ${{ (github.ref == 'refs/heads/main' }}\n",
+            "        run: echo hi\n",
+        );
+        let bad_hits = audit_yaml_syntax_traps(".github/workflows/broken.yml", broken_yaml);
+        assert!(bad_hits.iter().any(|v| v.contains("tab character")));
+        assert!(bad_hits.iter().any(|v| v.contains("unquoted leading `!`")));
+        assert!(
+            bad_hits
+                .iter()
+                .filter(|v| v.contains("unquoted `: ` or trailing `:`"))
+                .count()
+                == 2,
+            "expected 2 colon-in-plain-scalar hits, got: {bad_hits:?}"
+        );
+        assert!(
+            bad_hits
+                .iter()
+                .filter(|v| v.contains("unclosed quoted scalar"))
+                .count()
+                == 2,
+            "expected 2 unclosed quote hits, got: {bad_hits:?}"
+        );
+        assert!(bad_hits.iter().any(|v| v.contains("unclosed `${{`")));
+        assert!(
+            bad_hits
+                .iter()
+                .any(|v| v.contains("unbalanced parentheses"))
+        );
     }
 }
