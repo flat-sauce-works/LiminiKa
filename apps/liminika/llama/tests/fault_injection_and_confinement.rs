@@ -1,0 +1,1133 @@
+// name: apps/liminika/llama/tests/fault_injection_and_confinement.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Deterministic in-memory (`0 std::net`) SQLite-style fault injection (10 mandatory scenarios
+//! with Hit-Count Guards and positive controls), 100% `LlamaClientError`/`HttpError`/`JsonError`
+//! variant coverage, and zero-leak secret canary verification.
+
+use std::collections::VecDeque;
+use std::io::{self, Cursor, Read};
+
+use liminika_llama::{
+    FinishReason, HttpError, InferenceDialect, JsonError, LlamaClientError, LlamaSidecarClient,
+    LoopbackConfinedRequest, LoopbackEndpoint, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES,
+    PublicCompletionRequest, SidecarClientConfig, StreamControl, StreamTransport, TokenEvent,
+    TransportTurnTiming, parse_sse_json_event, read_http_control_status, stream_http_sse,
+    write_http_post_empty, write_http_post_request,
+};
+use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
+use liminika_llm::diagnostics::{CoalescingEventRing, DiagnosticEventCode};
+use liminika_runtime::AxisId;
+
+const SECRET_CANARY: &str = "LMNK_STEP3B_SECRET_CANARY_8E2B41";
+
+/// Deterministic reader delivering at most `max_chunk` bytes per `read` call and optional trailing
+/// I/O error injection.
+struct ChunkedFaultReader {
+    data: Vec<u8>,
+    pos: usize,
+    max_chunk: usize,
+    trailing_err: Option<io::ErrorKind>,
+}
+
+impl ChunkedFaultReader {
+    fn one_byte_at_a_time(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            pos: 0,
+            max_chunk: 1,
+            trailing_err: None,
+        }
+    }
+
+    fn with_trailing_error(data: Vec<u8>, kind: io::ErrorKind) -> Self {
+        Self {
+            data,
+            pos: 0,
+            max_chunk: 7,
+            trailing_err: Some(kind),
+        }
+    }
+}
+
+impl Read for ChunkedFaultReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.data.len() {
+            let n = (self.data.len() - self.pos)
+                .min(self.max_chunk)
+                .min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        if let Some(kind) = self.trailing_err.take() {
+            return Err(io::Error::new(kind, "injected transport fault"));
+        }
+        Ok(0)
+    }
+}
+
+enum ScriptedResponse {
+    RawHttp(Vec<u8>),
+    DirectError(LlamaClientError),
+}
+
+struct MockScriptTransport {
+    responses: VecDeque<ScriptedResponse>,
+    erase_statuses: VecDeque<Result<u16, LlamaClientError>>,
+    captured_bodies: Vec<String>,
+    captured_paths: Vec<String>,
+    erase_calls: Vec<u32>,
+}
+
+impl MockScriptTransport {
+    fn new() -> Self {
+        Self {
+            responses: VecDeque::new(),
+            erase_statuses: VecDeque::new(),
+            captured_bodies: Vec::new(),
+            captured_paths: Vec::new(),
+            erase_calls: Vec::new(),
+        }
+    }
+}
+
+impl StreamTransport for MockScriptTransport {
+    fn execute_sse_post(
+        &mut self,
+        _endpoint: LoopbackEndpoint,
+        path: &str,
+        body: &[u8],
+        dialect: InferenceDialect,
+        max_response_bytes: usize,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError> {
+        self.captured_paths.push(path.to_string());
+        self.captured_bodies
+            .push(String::from_utf8_lossy(body).into_owned());
+        let next = self
+            .responses
+            .pop_front()
+            .unwrap_or(ScriptedResponse::DirectError(LlamaClientError::ReadTimeout));
+        match next {
+            ScriptedResponse::DirectError(err) => Err(err),
+            ScriptedResponse::RawHttp(raw) => {
+                let mut reader = Cursor::new(raw);
+                let summary = stream_http_sse(&mut reader, dialect, max_response_bytes, on_event)?;
+                Ok(TransportTurnTiming {
+                    stream: summary,
+                    ttft_ms: Some(120),
+                    mean_itl_ms: Some(15),
+                })
+            }
+        }
+    }
+
+    fn post_slot_erase(
+        &mut self,
+        _endpoint: LoopbackEndpoint,
+        slot_id: u32,
+    ) -> Result<u16, LlamaClientError> {
+        self.erase_calls.push(slot_id);
+        self.erase_statuses.pop_front().unwrap_or(Ok(404))
+    }
+}
+
+fn chunk_encode(parts: &[(&[u8], &str)], trailers: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (part, ext) in parts {
+        out.extend_from_slice(format!("{:x}{ext}\r\n", part.len()).as_bytes());
+        out.extend_from_slice(part);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0;final=1\r\n");
+    for tr in trailers {
+        out.extend_from_slice(tr.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+#[test]
+fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
+    let mut fault_hits = 0usize;
+
+    // -------------------------------------------------------------------------
+    // Scenario 1: Mid-stream disconnect (EOF without finish_reason + TCP RST).
+    // -------------------------------------------------------------------------
+    let truncated = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n\r\n",
+        "data: {\"content\":\"partial\",\"stop\":false}\n\n",
+    );
+    let mut r_eof = Cursor::new(truncated.as_bytes());
+    let mut seen_tokens = Vec::new();
+    let eof_res = stream_http_sse(
+        &mut r_eof,
+        InferenceDialect::LlamaCompletion,
+        64 * 1024,
+        |ev| {
+            seen_tokens.push(ev.text);
+            Ok(StreamControl::Continue)
+        },
+    );
+    assert_eq!(seen_tokens, vec!["partial".to_string()]);
+    assert_eq!(
+        eof_res,
+        Err(LlamaClientError::Http(HttpError::IncompleteStream))
+    );
+    fault_hits += 1;
+
+    let mut r_rst = ChunkedFaultReader::with_trailing_error(
+        truncated.as_bytes().to_vec(),
+        io::ErrorKind::ConnectionReset,
+    );
+    let rst_res = stream_http_sse(
+        &mut r_rst,
+        InferenceDialect::LlamaCompletion,
+        64 * 1024,
+        |_| Ok(StreamControl::Continue),
+    );
+    assert_eq!(
+        rst_res,
+        Err(LlamaClientError::Io {
+            kind: io::ErrorKind::ConnectionReset
+        })
+    );
+    fault_hits += 1;
+
+    // -------------------------------------------------------------------------
+    // Scenario 2: 3-byte Japanese & 4-byte emoji split 1 byte at a time across chunks.
+    // -------------------------------------------------------------------------
+    let ja_emoji = "\u{65E5}\u{672C}\u{8A9E}\u{1F600}";
+    let sse_ja = format!(
+        ": sse comment ignored\n\
+         event: token\n\
+         data: {{\"choices\":[{{\"delta\":{{\"content\":\"{ja_emoji}\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+         data: [DONE]\n\n"
+    );
+    let mut body_1b_chunks: Vec<(&[u8], &str)> = Vec::new();
+    let sse_bytes = sse_ja.as_bytes();
+    for idx in 0..sse_bytes.len() {
+        body_1b_chunks.push((&sse_bytes[idx..idx + 1], ";split=1"));
+    }
+    let mut wire_ja =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n"
+            .to_vec();
+    wire_ja.extend_from_slice(&chunk_encode(&body_1b_chunks, &["X-Trailer-Check: ok"]));
+    let mut r_ja = ChunkedFaultReader::one_byte_at_a_time(wire_ja);
+    let mut reconstructed = String::new();
+    let mut saw_stop = false;
+    let ja_summary = stream_http_sse(
+        &mut r_ja,
+        InferenceDialect::OpenAiChatCompletions,
+        64 * 1024,
+        |ev| {
+            reconstructed.push_str(&ev.text);
+            if ev.finish_reason == Some(FinishReason::Stop) {
+                saw_stop = true;
+            }
+            Ok(StreamControl::Continue)
+        },
+    )
+    .expect("1-byte chunked UTF-8 must reconstruct bit-exact");
+    assert_eq!(reconstructed, ja_emoji);
+    assert!(saw_stop && ja_summary.saw_terminal_marker);
+    fault_hits += 1;
+
+    // Positive control: broken UTF-8 byte sequence fails closed with HttpError::InvalidUtf8.
+    let bad_utf8_wire = [
+        &b"HTTP/1.1 200 OK\r\n\r\ndata: "[..],
+        &[0xFF, 0xFE, b'\n', b'\n'],
+    ]
+    .concat();
+    let mut r_bad_utf8 = Cursor::new(bad_utf8_wire);
+    assert_eq!(
+        stream_http_sse(
+            &mut r_bad_utf8,
+            InferenceDialect::LlamaCompletion,
+            64 * 1024,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(LlamaClientError::Http(HttpError::InvalidUtf8))
+    );
+    fault_hits += 1;
+
+    // -------------------------------------------------------------------------
+    // Scenario 3: Chunked extensions, trailers, multi-line data:, & malformed chunk rejection.
+    // -------------------------------------------------------------------------
+    let multiline_sse = concat!(
+        "data: {\"content\":\n",
+        "data: \"joined\",\"stop\":true}\n\n",
+    );
+    let mut wire_multi = b"HTTP/1.1 200 OK\r\nTRANSFER-ENCODING: chunked\r\n\r\n".to_vec();
+    wire_multi.extend_from_slice(&chunk_encode(
+        &[
+            (&multiline_sse.as_bytes()[..12], ";a=1"),
+            (&multiline_sse.as_bytes()[12..], ";b=2"),
+        ],
+        &["Trailer-One: 1", "Trailer-Two: 2"],
+    ));
+    let mut r_multi = Cursor::new(wire_multi);
+    let mut joined = String::new();
+    stream_http_sse(
+        &mut r_multi,
+        InferenceDialect::LlamaCompletion,
+        64 * 1024,
+        |ev| {
+            joined.push_str(&ev.text);
+            Ok(StreamControl::Continue)
+        },
+    )
+    .expect("chunked multi-line data");
+    assert_eq!(joined, "joined");
+
+    let bad_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n";
+    let mut r_bad_chunk = Cursor::new(&bad_chunk[..]);
+    assert!(matches!(
+        stream_http_sse(
+            &mut r_bad_chunk,
+            InferenceDialect::LlamaCompletion,
+            64 * 1024,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(LlamaClientError::Http(
+            HttpError::InvalidChunkedEncoding { .. }
+        ))
+    ));
+    fault_hits += 1;
+
+    // -------------------------------------------------------------------------
+    // Scenario 4: HTTP smuggling (CL+TE, duplicate CL), header injection, malformed status.
+    // -------------------------------------------------------------------------
+    let cl_te = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert_eq!(
+        stream_http_sse(
+            &mut Cursor::new(&cl_te[..]),
+            InferenceDialect::LlamaCompletion,
+            64 * 1024,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(LlamaClientError::Http(HttpError::SmugglingRejected))
+    );
+    let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n";
+    assert_eq!(
+        stream_http_sse(
+            &mut Cursor::new(&dup_cl[..]),
+            InferenceDialect::LlamaCompletion,
+            64 * 1024,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(LlamaClientError::Http(HttpError::SmugglingRejected))
+    );
+    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+    let mut out = Vec::new();
+    assert_eq!(
+        write_http_post_request(
+            &mut out,
+            ep,
+            "/completion\r\nX-Evil: 1",
+            "application/json",
+            b"{}"
+        ),
+        Err(LlamaClientError::Http(HttpError::HeaderInjection))
+    );
+    assert_eq!(
+        write_http_post_empty(&mut out, ep, "/slots/0\0evil"),
+        Err(LlamaClientError::Http(HttpError::HeaderInjection))
+    );
+    let bad_head = b"NOT_HTTP 200 OK\r\n\r\n";
+    assert!(matches!(
+        read_http_control_status(&mut Cursor::new(&bad_head[..])),
+        Err(LlamaClientError::Http(HttpError::MalformedHeader { .. }))
+    ));
+    fault_hits += 1;
+
+    // -------------------------------------------------------------------------
+    // Scenario 5: 3xx redirects (301/302/307/308) rejected fail-closed immediately.
+    // -------------------------------------------------------------------------
+    for status in [301u16, 302, 307, 308] {
+        let redir =
+            format!("HTTP/1.1 {status} Redirect\r\nLocation: http://evil.example/steal\r\n\r\n");
+        assert_eq!(
+            stream_http_sse(
+                &mut Cursor::new(redir.as_bytes()),
+                InferenceDialect::OpenAiChatCompletions,
+                64 * 1024,
+                |_| Ok(StreamControl::Continue),
+            ),
+            Err(LlamaClientError::Http(HttpError::RedirectRejected {
+                status
+            }))
+        );
+        assert_eq!(
+            read_http_control_status(&mut Cursor::new(redir.as_bytes())),
+            Err(LlamaClientError::Http(HttpError::RedirectRejected {
+                status
+            }))
+        );
+        fault_hits += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 6: Size-limit DoS (header > 16 KiB, SSE line > 64 KiB, body limit).
+    // -------------------------------------------------------------------------
+    let mut huge_header = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+    huge_header.extend(std::iter::repeat_n(b'a', MAX_HTTP_HEADER_BYTES + 64));
+    huge_header.extend_from_slice(b"\r\n\r\n");
+    assert!(matches!(
+        stream_http_sse(
+            &mut Cursor::new(huge_header),
+            InferenceDialect::LlamaCompletion,
+            64 * 1024,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(LlamaClientError::Http(HttpError::HeaderTooLarge { .. }))
+    ));
+
+    let mut huge_sse = b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"".to_vec();
+    huge_sse.extend(std::iter::repeat_n(b'x', MAX_SSE_LINE_BYTES + 64));
+    huge_sse.extend_from_slice(b"\",\"stop\":true}\n\n");
+    assert!(matches!(
+        stream_http_sse(
+            &mut Cursor::new(huge_sse),
+            InferenceDialect::LlamaCompletion,
+            1024 * 1024,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(LlamaClientError::Http(HttpError::SseLineTooLarge { .. }))
+    ));
+
+    let big_body = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}",
+        "a".repeat(100)
+    );
+    assert!(matches!(
+        stream_http_sse(
+            &mut Cursor::new(big_body.as_bytes()),
+            InferenceDialect::LlamaCompletion,
+            32,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(LlamaClientError::Http(HttpError::ResponseTooLarge { .. }))
+    ));
+    fault_hits += 1;
+
+    // -------------------------------------------------------------------------
+    // Scenario 7: Corrupt JSON, depth > 32, surrogates, NaN/Infinity.
+    // -------------------------------------------------------------------------
+    assert!(matches!(
+        parse_sse_json_event(InferenceDialect::LlamaCompletion, b"{\"content\":"),
+        Err(JsonError::UnexpectedEof { .. })
+    ));
+    assert!(matches!(
+        parse_sse_json_event(InferenceDialect::LlamaCompletion, b"{123}"),
+        Err(JsonError::UnexpectedByte { .. })
+    ));
+    assert!(matches!(
+        parse_sse_json_event(
+            InferenceDialect::LlamaCompletion,
+            br#"{"content":"\uD800"}"#
+        ),
+        Err(JsonError::InvalidEscape { .. })
+    ));
+    assert!(matches!(
+        parse_sse_json_event(InferenceDialect::LlamaCompletion, br#"{"n":NaN}"#),
+        Err(JsonError::InvalidNumber { .. })
+    ));
+    assert!(matches!(
+        parse_sse_json_event(InferenceDialect::LlamaCompletion, &[b'{', 0xFF, b'}']),
+        Err(JsonError::InvalidUtf8 { .. })
+    ));
+    let mut deep = String::new();
+    for _ in 0..34 {
+        deep.push_str("{\"k\":");
+    }
+    deep.push('0');
+    for _ in 0..34 {
+        deep.push('}');
+    }
+    assert!(matches!(
+        parse_sse_json_event(InferenceDialect::LlamaCompletion, deep.as_bytes()),
+        Err(JsonError::DepthExceeded { .. })
+    ));
+    let surrogate_ok = parse_sse_json_event(
+        InferenceDialect::LlamaCompletion,
+        br#"{"content":"\uD83D\uDE00","stop":true}"#,
+    )
+    .expect("valid surrogate pair");
+    assert_eq!(surrogate_ok.text, "\u{1F600}");
+    fault_hits += 1;
+
+    // -------------------------------------------------------------------------
+    // Scenario 8: 429 / 503 bounded retries (incl. post-abort 503) & exhaustion fail-closed.
+    // -------------------------------------------------------------------------
+    let mut transport = MockScriptTransport::new();
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    ));
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    ));
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"recovered\",\"stop\":true}\n\n".to_vec(),
+    ));
+    let axis = AxisId::new(1).expect("axis");
+    let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
+    let mut sink = CoalescingEventRing::<32>::new();
+    let req = PublicCompletionRequest::new(
+        ep,
+        InferenceDialect::LlamaCompletion,
+        PublicText::new("model"),
+        PublicText::new("hello"),
+    );
+    let res = client
+        .run_public_turn(&req, &mut sink)
+        .expect("bounded retry succeeds on 3rd attempt");
+    assert_eq!(res.text, "recovered");
+    assert_eq!(res.attempts, 3);
+
+    // Exhaustion on 3 consecutive 503 responses fails closed with RetryBudgetExhausted.
+    let mut exhaust_t = MockScriptTransport::new();
+    for _ in 0..3 {
+        exhaust_t.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ));
+    }
+    let mut exhaust_client = LlamaSidecarClient::new(exhaust_t, SidecarClientConfig::new(axis));
+    assert_eq!(
+        exhaust_client.run_public_turn(&req, &mut sink),
+        Err(LlamaClientError::RetryBudgetExhausted { last_status: 503 })
+    );
+    fault_hits += 1;
+
+    // -------------------------------------------------------------------------
+    // Scenario 9: Read timeout + Turn deadline exceeded fail-closed.
+    // -------------------------------------------------------------------------
+    let mut to_t = MockScriptTransport::new();
+    to_t.responses
+        .push_back(ScriptedResponse::DirectError(LlamaClientError::ReadTimeout));
+    to_t.responses.push_back(ScriptedResponse::DirectError(
+        LlamaClientError::TurnDeadlineExceeded,
+    ));
+    let mut to_client = LlamaSidecarClient::new(to_t, SidecarClientConfig::new(axis));
+    assert_eq!(
+        to_client.run_public_turn(&req, &mut sink),
+        Err(LlamaClientError::ReadTimeout)
+    );
+    assert_eq!(
+        to_client.run_public_turn(&req, &mut sink),
+        Err(LlamaClientError::TurnDeadlineExceeded)
+    );
+    assert!(to_client.latest_latency_sample().ceiling_or_fault);
+    assert_eq!(to_client.latest_axis_reading().headroom_q7, 0);
+    fault_hits += 1;
+
+    // Hit-Count Guard: verify all 9+ transport/framing fault buckets actually executed.
+    assert!(
+        fault_hits >= 12,
+        "Hit-Count Guard failed: expected >= 12 fault assertions, ran {fault_hits}"
+    );
+}
+
+#[test]
+fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
+    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+    let axis = AxisId::new(0).expect("axis");
+
+    // Positive control: explicitly public prompt DOES contain canary on the outgoing wire so our
+    // leak detector is proven live.
+    let mut pos_transport = MockScriptTransport::new();
+    pos_transport.responses.push_back(ScriptedResponse::RawHttp(
+        b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true}\n\n".to_vec(),
+    ));
+    let mut pos_client = LlamaSidecarClient::new(pos_transport, SidecarClientConfig::new(axis));
+    let mut pos_sink = CoalescingEventRing::<16>::new();
+    let pos_req = PublicCompletionRequest::new(
+        ep,
+        InferenceDialect::LlamaCompletion,
+        PublicText::new("model"),
+        PublicText::new(format!("public-control {SECRET_CANARY}")),
+    );
+    let _ = pos_client
+        .run_public_turn(&pos_req, &mut pos_sink)
+        .expect("pos");
+    assert!(
+        pos_client.transport().captured_bodies[0].contains(SECRET_CANARY),
+        "positive control failed: public request must reach captured wire body"
+    );
+
+    // Real confinement & KV taint latch proof:
+    // 1. Native /completion confined turn executes over loopback with `"cache_prompt":false` and
+    //    matching `"id_slot":3`.
+    // 2. Slot erase returns 404 (unsupported server) -> inference succeeds, latch stays TRUE.
+    // 3. Subsequent Public turn has `"cache_prompt":false` forced automatically & zero canary leak.
+    // 4. Second confined turn gets matching `"id_slot":3` AND 200 on erase -> latch clears -> next
+    //    Public turn can cache again.
+    let mut transport = MockScriptTransport::new();
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        concat!(
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "data: {\"content\":\"private-reply\",\"stop\":true,\"id_slot\":3}\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    ));
+    transport.erase_statuses.push_back(Ok(404));
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        concat!(
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"public-after-404\"},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    ));
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        concat!(
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "data: {\"content\":\"private-reply-2\",\"stop\":true,\"id_slot\":3}\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    ));
+    transport.erase_statuses.push_back(Ok(200));
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        concat!(
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"public-after-200\"},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    ));
+
+    let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
+    let mut sink = CoalescingEventRing::<32>::new();
+
+    let mut confined_req = LoopbackConfinedRequest::new(
+        ep,
+        InferenceDialect::LlamaCompletion,
+        PublicText::new("local-model"),
+        ConfinedText::new(format!("vault={SECRET_CANARY}")),
+    );
+    confined_req.dedicated_slot_id = Some(3);
+
+    // Formatting confined request never exposes canary.
+    assert!(!format!("{confined_req:?}").contains(SECRET_CANARY));
+    assert_eq!(format!("{confined_req}"), REDACTED_LABEL);
+
+    let r1 = client
+        .run_confined_turn(&confined_req, &mut sink)
+        .expect("confined turn succeeds even when erase returns 404");
+    assert!(r1.kv_tainted_by_confined);
+    assert!(client.is_kv_tainted());
+    assert!(client.transport().captured_bodies[0].contains("\"cache_prompt\":false"));
+    assert_eq!(client.transport().erase_calls, vec![3]);
+    // 0-bit non-interference on PublicOnly EventSink lane: confined turn wrote zero public events.
+    assert!(sink.public_events().is_empty());
+    assert!(
+        sink.local_events()
+            .iter()
+            .any(|e| e.event.code == DiagnosticEventCode::KvTaintLatched)
+    );
+    assert!(
+        sink.local_events()
+            .iter()
+            .any(|e| e.event.code == DiagnosticEventCode::KvSlotEraseUnavailable)
+    );
+
+    let pub_req = PublicCompletionRequest::new(
+        ep,
+        InferenceDialect::OpenAiChatCompletions,
+        PublicText::new("local-model"),
+        PublicText::new("weather today"),
+    );
+    let r2 = client
+        .run_public_turn(&pub_req, &mut sink)
+        .expect("public after 404");
+    assert!(r2.cache_prompt_forced_off);
+    assert!(r2.kv_tainted_by_confined);
+    assert!(client.transport().captured_bodies[1].contains("\"cache_prompt\":false"));
+    assert!(!client.transport().captured_bodies[1].contains(SECRET_CANARY));
+
+    let r3 = client
+        .run_confined_turn(&confined_req, &mut sink)
+        .expect("confined turn with 200 erase");
+    assert!(!r3.kv_tainted_by_confined);
+    assert!(!client.is_kv_tainted());
+    assert!(
+        sink.local_events()
+            .iter()
+            .any(|e| e.event.code == DiagnosticEventCode::KvSlotErased)
+    );
+
+    let r4 = client
+        .run_public_turn(&pub_req, &mut sink)
+        .expect("public after clean erase");
+    assert!(!r4.cache_prompt_forced_off);
+    assert!(client.transport().captured_bodies[3].contains("\"cache_prompt\":true"));
+
+    // Verify every single LlamaClientError / HttpError / JsonError variant formats cleanly without
+    // secret fragments (also guarantees 100% monitored error enum variant firing).
+    let all_errors = [
+        LlamaClientError::DisallowedEndpoint,
+        LlamaClientError::InvalidRequest,
+        LlamaClientError::ConfinedDialectUnsupported,
+        LlamaClientError::Http(HttpError::MalformedHeader { offset: 0 }),
+        LlamaClientError::Http(HttpError::HeaderInjection),
+        LlamaClientError::Http(HttpError::SmugglingRejected),
+        LlamaClientError::Http(HttpError::RedirectRejected { status: 302 }),
+        LlamaClientError::Http(HttpError::HeaderTooLarge { bytes: 20_000 }),
+        LlamaClientError::Http(HttpError::SseLineTooLarge { bytes: 70_000 }),
+        LlamaClientError::Http(HttpError::ResponseTooLarge { bytes: 99_999 }),
+        LlamaClientError::Http(HttpError::InvalidChunkedEncoding { offset: 4 }),
+        LlamaClientError::Http(HttpError::IncompleteStream),
+        LlamaClientError::Http(HttpError::InvalidUtf8),
+        LlamaClientError::Http(HttpError::HttpStatus { status: 500 }),
+        LlamaClientError::Json(JsonError::UnexpectedEof { offset: 1 }),
+        LlamaClientError::Json(JsonError::UnexpectedByte { offset: 2 }),
+        LlamaClientError::Json(JsonError::DepthExceeded { offset: 3 }),
+        LlamaClientError::Json(JsonError::InvalidEscape { offset: 4 }),
+        LlamaClientError::Json(JsonError::InvalidNumber { offset: 5 }),
+        LlamaClientError::Json(JsonError::InvalidUtf8 { offset: 6 }),
+        LlamaClientError::Json(JsonError::NonFiniteFloat),
+        LlamaClientError::ReadTimeout,
+        LlamaClientError::TurnDeadlineExceeded,
+        LlamaClientError::RetryBudgetExhausted { last_status: 503 },
+        LlamaClientError::Io {
+            kind: io::ErrorKind::BrokenPipe,
+        },
+        LlamaClientError::InvalidTopology,
+        LlamaClientError::FailClosedAborted,
+    ];
+    for err in all_errors {
+        let disp = format!("{err}");
+        let dbg = format!("{err:?}");
+        assert!(!disp.is_empty());
+        assert!(!disp.contains(SECRET_CANARY));
+        assert!(!dbg.contains(SECRET_CANARY));
+    }
+    assert!(!format!("{sink:?}").contains(SECRET_CANARY));
+}
+
+#[test]
+fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() {
+    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+    let axis = AxisId::new(2).expect("axis");
+    let mut hit_guard = 0usize;
+
+    // -------------------------------------------------------------------------
+    // Vector 3: KV slot ID bypass defenses (None / missing id_slot / -1 / mismatch).
+    // Even if `/slots/{id}?action=erase` returns 200 OK, the latch MUST NOT clear unless
+    // dedicated_slot_id == Some(k), stream succeeded with consistent observed id_slot == Some(k),
+    // and erase returned 2xx.
+    // -------------------------------------------------------------------------
+    let slot_cases: &[(&str, Option<u32>, &str)] = &[
+        (
+            "unspecified dedicated_slot_id",
+            None,
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":0}\n\n",
+        ),
+        (
+            "response omits id_slot",
+            Some(4),
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true}\n\n",
+        ),
+        (
+            "response reports id_slot = -1",
+            Some(4),
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":-1}\n\n",
+        ),
+        (
+            "response reports mismatched id_slot = 7 instead of pinned 4",
+            Some(4),
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":7}\n\n",
+        ),
+        (
+            "response switches id_slot mid-stream (4 -> 5)",
+            Some(4),
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {\"content\":\"a\",\"stop\":false,\"id_slot\":4}\n\n",
+                "data: {\"content\":\"b\",\"stop\":true,\"id_slot\":5}\n\n",
+            ),
+        ),
+    ];
+    for &(label, req_slot, resp) in slot_cases {
+        let mut t = MockScriptTransport::new();
+        t.responses
+            .push_back(ScriptedResponse::RawHttp(resp.as_bytes().to_vec()));
+        t.erase_statuses.push_back(Ok(200));
+        t.erase_statuses.push_back(Ok(200));
+        let mut c = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut s = CoalescingEventRing::<16>::new();
+        let mut req = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            ConfinedText::new(format!("secret={SECRET_CANARY}")),
+        );
+        req.dedicated_slot_id = req_slot;
+        let r = c.run_confined_turn(&req, &mut s).expect(label);
+        assert!(
+            r.kv_tainted_by_confined && c.is_kv_tainted(),
+            "Vector 3 failed ({label}): latch cleared without matching server id_slot"
+        );
+        hit_guard += 1;
+    }
+
+    // Positive control for Vector 3: exact matching id_slot + 200 erase DOES clear latch.
+    {
+        let mut t = MockScriptTransport::new();
+        t.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":4}\n\n"
+                .to_vec(),
+        ));
+        t.erase_statuses.push_back(Ok(200));
+        let mut c = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut s = CoalescingEventRing::<16>::new();
+        let mut req = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("confined"),
+        );
+        req.dedicated_slot_id = Some(4);
+        let r = c.run_confined_turn(&req, &mut s).expect("exact slot match");
+        assert!(!r.kv_tainted_by_confined && !c.is_kv_tainted());
+        hit_guard += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Vector 4: OpenAI /v1/chat/completions confined dialect rejected fail-closed by default;
+    // explicit opt-in permanently locks KV taint (even after subsequent native 200 erase).
+    // -------------------------------------------------------------------------
+    {
+        let mut t = MockScriptTransport::new();
+        t.responses.push_back(ScriptedResponse::RawHttp(
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {\"id_slot\":2,\"choices\":[{\"delta\":{\"content\":\"ok\"},",
+                "\"finish_reason\":\"stop\"}]}\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ));
+        t.erase_statuses.push_back(Ok(200));
+        t.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":2}\n\n"
+                .to_vec(),
+        ));
+        t.erase_statuses.push_back(Ok(200));
+
+        let mut c = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut s = CoalescingEventRing::<16>::new();
+
+        let default_openai = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            ConfinedText::new(format!("openai-secret={SECRET_CANARY}")),
+        );
+        assert_eq!(
+            c.run_confined_turn(&default_openai, &mut s).unwrap_err(),
+            LlamaClientError::ConfinedDialectUnsupported
+        );
+        assert!(c.transport().captured_bodies.is_empty());
+
+        let mut opt_in = LoopbackConfinedRequest::new_openai_permanent_taint(
+            ep,
+            PublicText::new("local"),
+            ConfinedText::new(format!("openai-secret={SECRET_CANARY}")),
+        );
+        opt_in.dedicated_slot_id = Some(2);
+        let r_opt = c
+            .run_confined_turn(&opt_in, &mut s)
+            .expect("explicit opt-in succeeds");
+        let r_opt_dbg = format!("{r_opt:?}");
+        assert!(r_opt_dbg.contains(REDACTED_LABEL) && !r_opt_dbg.contains("openai-ok"));
+        assert_eq!(format!("{r_opt}"), REDACTED_LABEL);
+        assert!(r_opt.kv_tainted_by_confined && c.is_kv_tainted() && c.is_kv_taint_permanent());
+
+        // Even a subsequent native /completion turn with matching id_slot + 200 erase cannot
+        // unlock a permanently tainted client.
+        let mut native = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("follow-up"),
+        );
+        native.dedicated_slot_id = Some(2);
+        let r_nat = c
+            .run_confined_turn(&native, &mut s)
+            .expect("native follow-up");
+        assert!(r_nat.kv_tainted_by_confined && c.is_kv_tainted() && c.is_kv_taint_permanent());
+        hit_guard += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Vector 5: Zero 1-byte secret echo across malformed JSON / HTTP error formatting.
+    // -------------------------------------------------------------------------
+    let secret_token = "QZ9X_SECRET_CANARY_BYTE_TEST";
+    let malformed_payloads: Vec<Vec<u8>> = vec![
+        format!("{{{secret_token}}}").into_bytes(),
+        format!("{{\"content\":\"\\{secret_token}\"}}").into_bytes(),
+        format!("{{\"id_slot\":{secret_token}}}").into_bytes(),
+        [
+            b"{\"content\":\"".as_slice(),
+            secret_token.as_bytes(),
+            &[0xFF, b'"', b'}'],
+        ]
+        .concat(),
+    ];
+    for payload in &malformed_payloads {
+        let err = parse_sse_json_event(InferenceDialect::LlamaCompletion, payload)
+            .expect_err("malformed payload must fail");
+        let disp = format!("{err}");
+        let dbg = format!("{err:?}");
+        assert!(!disp.contains("QZ9X") && !dbg.contains("QZ9X"));
+        assert!(!disp.contains("CANARY") && !dbg.contains("CANARY"));
+        hit_guard += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Vector 6: Zero heap reallocations on large escape-heavy ConfinedWireBody.
+    // -------------------------------------------------------------------------
+    {
+        let mut big_secret = String::new();
+        for i in 0..128 {
+            big_secret.push_str(&format!(
+                "{SECRET_CANARY}_{i}\x00\x07\x1F\n\r\t\"\\\u{65E5}\u{1F600}"
+            ));
+        }
+        let mut req = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local-model"),
+            ConfinedText::new(big_secret.clone()),
+        );
+        req.system_prompt = Some(PublicText::new("System \"quoted\" \\ line\n"));
+        req.confined_context = Some(ConfinedText::new(big_secret));
+        req.dedicated_slot_id = Some(1);
+        let body = req.encode_confined_body().expect("zero-realloc encode");
+        assert!(
+            body.zero_realloc_verified(),
+            "ConfinedWireBody must pre-size exact capacity with 0 heap reallocations"
+        );
+        assert_eq!(format!("{body:?}"), REDACTED_LABEL);
+        assert_eq!(format!("{body}"), REDACTED_LABEL);
+        hit_guard += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Vector 7: Cross-turn twin-world 0-bit non-interference on PublicOnly EventSink,
+    // public_turn_epoch, latest_latency_sample, and latest_axis_reading.
+    // -------------------------------------------------------------------------
+    {
+        let mut ta = MockScriptTransport::new();
+        let mut tb = MockScriptTransport::new();
+
+        let pub_ok =
+            b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"pub\",\"stop\":true}\n\n".to_vec();
+        ta.responses
+            .push_back(ScriptedResponse::RawHttp(pub_ok.clone()));
+        ta.responses
+            .push_back(ScriptedResponse::DirectError(LlamaClientError::ReadTimeout));
+
+        // World B executes faulted, retried, and successful confined turns BEFORE the public turns.
+        tb.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ));
+        tb.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ));
+        tb.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ));
+        tb.erase_statuses.push_back(Ok(200));
+        tb.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"priv\",\"stop\":true,\"id_slot\":5}\n\n"
+                .to_vec(),
+        ));
+        tb.erase_statuses.push_back(Ok(200));
+        // Followed by the exact same public responses as World A.
+        tb.responses.push_back(ScriptedResponse::RawHttp(pub_ok));
+        tb.responses
+            .push_back(ScriptedResponse::DirectError(LlamaClientError::ReadTimeout));
+
+        let mut ca = LlamaSidecarClient::new(ta, SidecarClientConfig::new(axis));
+        let mut cb = LlamaSidecarClient::new(tb, SidecarClientConfig::new(axis));
+        let mut sa = CoalescingEventRing::<32>::new();
+        let mut sb = CoalescingEventRing::<32>::new();
+
+        let mut conf = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            ConfinedText::new(format!("secret={SECRET_CANARY}")),
+        );
+        conf.dedicated_slot_id = Some(5);
+        // World B confined fault (exhausted 503 retries -> latches confined latency fault)
+        assert_eq!(
+            cb.run_confined_turn(&conf, &mut sb).unwrap_err(),
+            LlamaClientError::RetryBudgetExhausted { last_status: 503 }
+        );
+        assert!(cb.confined_latency_sample().ceiling_or_fault);
+        // World B confined success with exact slot erase
+        let _ = cb.run_confined_turn(&conf, &mut sb).expect("confined ok");
+
+        // Now run identical public turns on both worlds.
+        let pub_req = PublicCompletionRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            PublicText::new("hello"),
+        );
+        let ra = ca.run_public_turn(&pub_req, &mut sa).expect("pub a");
+        let rb = cb.run_public_turn(&pub_req, &mut sb).expect("pub b");
+        assert_eq!(ra.text, rb.text);
+        assert_eq!(ra.attempts, rb.attempts);
+        assert_eq!(ra.latency_sample, rb.latency_sample);
+        assert_eq!(ca.latest_latency_sample(), cb.latest_latency_sample());
+        assert_eq!(ca.latest_axis_reading(), cb.latest_axis_reading());
+        assert_eq!(sa.public_events(), sb.public_events());
+        assert_eq!(sa.public_dropped(), sb.public_dropped());
+
+        // Trigger a public fault on both worlds -> PublicOnly event epoch MUST match bit-exact!
+        assert_eq!(
+            ca.run_public_turn(&pub_req, &mut sa),
+            Err(LlamaClientError::ReadTimeout)
+        );
+        assert_eq!(
+            cb.run_public_turn(&pub_req, &mut sb),
+            Err(LlamaClientError::ReadTimeout)
+        );
+        assert_eq!(
+            sa.public_events(),
+            sb.public_events(),
+            "Vector 7 failed: confined turns perturbed PublicOnly EventSink epoch or metrics"
+        );
+        assert_eq!(sa.public_dropped(), sb.public_dropped());
+        hit_guard += 1;
+    }
+
+    assert!(
+        hit_guard >= 12,
+        "Hit-Count Guard failed: expected >= 12 assertions, ran {hit_guard}"
+    );
+}
+
+#[test]
+fn track_u_wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
+    use liminika_llama::http::{stream_http_sse, write_http_post_request};
+    use liminika_llama::json_stream::{TokenEvent, parse_sse_json_event};
+    use liminika_llama::stream_arbiter::{
+        ArbiterConfig, UpwardInterpreter, compute_entropy_and_margin,
+    };
+
+    let ep = LoopbackEndpoint::parse_numeric_loopback("127.0.0.1:8080").unwrap();
+
+    // 1. 16 KiB chunk-extension DoS must fail closed immediately.
+    let ext = "a".repeat(16 * 1024);
+    let dos_http =
+        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;{ext}\r\nx\r\n0\r\n\r\n");
+    let mut cur = std::io::Cursor::new(dos_http.as_bytes());
+    let err = stream_http_sse(&mut cur, InferenceDialect::LlamaCompletion, 4096, |_| {
+        Ok(StreamControl::Continue)
+    })
+    .expect_err("16 KiB chunk extension DoS must fail closed");
+    assert!(matches!(
+        err,
+        LlamaClientError::Http(HttpError::ResponseTooLarge { .. })
+            | LlamaClientError::Http(HttpError::InvalidChunkedEncoding { .. })
+    ));
+
+    // 2. Header-name whitespace before ':' (`Content-Length : 5`) must be rejected.
+    let smuggle_ws = b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello";
+    let mut cur_ws = std::io::Cursor::new(smuggle_ws.as_slice());
+    assert!(matches!(
+        stream_http_sse(&mut cur_ws, InferenceDialect::LlamaCompletion, 4096, |_| {
+            Ok(StreamControl::Continue)
+        }),
+        Err(LlamaClientError::Http(HttpError::MalformedHeader { .. }))
+    ));
+
+    // 3. Duplicate Transfer-Encoding / non-chunked TE must fail closed.
+    let dup_te =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let mut cur_te = std::io::Cursor::new(dup_te.as_slice());
+    assert!(matches!(
+        stream_http_sse(&mut cur_te, InferenceDialect::LlamaCompletion, 4096, |_| {
+            Ok(StreamControl::Continue)
+        }),
+        Err(LlamaClientError::Http(HttpError::SmugglingRejected))
+    ));
+
+    // 4. Multi-line SSE data_buf > MAX_SSE_LINE_BYTES (64 KiB) must fail closed.
+    let mut big_sse = String::from("HTTP/1.1 200 OK\r\n\r\n");
+    let line_part = "x".repeat(30_000);
+    for _ in 0..3 {
+        big_sse.push_str("data: ");
+        big_sse.push_str(&line_part);
+        big_sse.push('\n');
+    }
+    big_sse.push('\n');
+    let mut cur_sse = std::io::Cursor::new(big_sse.as_bytes());
+    assert!(matches!(
+        stream_http_sse(
+            &mut cur_sse,
+            InferenceDialect::LlamaCompletion,
+            256 * 1024,
+            |_| { Ok(StreamControl::Continue) }
+        ),
+        Err(LlamaClientError::Http(HttpError::SseLineTooLarge { .. }))
+    ));
+
+    // 5. Duplicate JSON "id_slot" must fail closed on both dialects.
+    assert!(
+        parse_sse_json_event(
+            InferenceDialect::LlamaCompletion,
+            br#"{"content":"a","id_slot":0,"id_slot":1,"stop":true}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_sse_json_event(
+            InferenceDialect::OpenAiChatCompletions,
+            br#"{"id_slot":0,"id_slot":2,"choices":[]}"#
+        )
+        .is_err()
+    );
+
+    // 6. Request path whitespace/control injection must fail closed.
+    let mut sink = Vec::new();
+    assert!(matches!(
+        write_http_post_request(
+            &mut sink,
+            ep,
+            "/completion HTTP/1.1",
+            "application/json",
+            b"{}"
+        ),
+        Err(LlamaClientError::Http(HttpError::HeaderInjection))
+    ));
+
+    // 7. ArbiterConfig::validate() & non-finite top_logprobs fail closed.
+    let mut bad_cfg = ArbiterConfig::conservative();
+    bad_cfg.entropy_alert_nats = f64::NAN;
+    assert!(bad_cfg.validate().is_err());
+    let (h_nan, m_nan) = compute_entropy_and_margin(&[f64::NAN, f64::INFINITY]);
+    assert_eq!(h_nan, f64::MAX);
+    assert_eq!(m_nan, 0.0);
+
+    let mut up = UpwardInterpreter::new(ArbiterConfig::conservative(), 0, false, true);
+    let (metrics, _) = up.interpret_token(
+        &TokenEvent {
+            text: "tok".to_string(),
+            top_logprobs: vec![f64::NAN],
+            ..TokenEvent::default()
+        },
+        false,
+    );
+    assert!(metrics.signal_distressed);
+}

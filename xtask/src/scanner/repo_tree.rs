@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use super::rust_ir::RustIr;
+use super::rust_ir::{ExternCFnSpan, RustIr, TypeDefSpan};
 
 /// Formats `path` relative to `base` using forward slashes.
 pub fn rel_posix(base: &Path, path: &Path) -> String {
@@ -22,32 +22,11 @@ pub fn rel_posix(base: &Path, path: &Path) -> String {
 }
 
 /// Returns `true` when `path` resides inside a `tests/` directory relative to `repo_root`.
+#[cfg(test)]
 pub fn is_test_path(repo_root: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(repo_root).unwrap_or(path);
     rel.components()
         .any(|c| c.as_os_str().to_str() == Some("tests"))
-}
-
-/// Recursively collects all `.rs` files under `dir`, sorted by POSIX path.
-pub fn walk_rs_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    walk_ext_recursive(dir, "rs", &mut out);
-    out.sort_by_key(|a| rel_posix(dir, a));
-    out
-}
-
-fn walk_ext_recursive(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_ext_recursive(&path, ext, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            out.push(path);
-        }
-    }
 }
 
 /// Recursively collects all regular files under `dir`.
@@ -79,13 +58,154 @@ pub struct RepoFile {
     pub size_bytes: u64,
 }
 
-/// Cached raw source text and single-pass [`RustIr`] for one `.rs` file in [`RepoTree`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Cached raw source text, single-pass [`RustIr`], and lazily-memoized projections for one `.rs`
+/// file in [`RepoTree`], guaranteeing every file is lexed and projected at most once across all
+/// gates and renderers.
+#[derive(Debug, Clone)]
 pub struct ParsedRustFile {
     /// Original UTF-8 Rust source text.
     pub source: String,
     /// Single-pass balanced token stream, `#[cfg(test)]` byte spans, and syntax errors.
     pub ir: RustIr,
+    prod_code: OnceLock<String>,
+    prod_code_no_attrs: OnceLock<String>,
+    prod_no_comments: OnceLock<String>,
+    full_code: OnceLock<String>,
+    test_only_code: OnceLock<String>,
+    prod_text: OnceLock<String>,
+    prod_loc: OnceLock<usize>,
+    prod_type_defs: OnceLock<Vec<TypeDefSpan>>,
+    extern_c_fns: OnceLock<Vec<ExternCFnSpan>>,
+    top_level_inner_attrs: OnceLock<Vec<(usize, String)>>,
+}
+
+impl PartialEq for ParsedRustFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.ir == other.ir
+    }
+}
+
+impl Eq for ParsedRustFile {}
+
+impl ParsedRustFile {
+    /// Parses `source` once into a [`ParsedRustFile`] with empty lazy projection caches.
+    pub fn from_source(source: String) -> Self {
+        let ir = RustIr::parse(&source);
+        Self {
+            source,
+            ir,
+            prod_code: OnceLock::new(),
+            prod_code_no_attrs: OnceLock::new(),
+            prod_no_comments: OnceLock::new(),
+            full_code: OnceLock::new(),
+            test_only_code: OnceLock::new(),
+            prod_text: OnceLock::new(),
+            prod_loc: OnceLock::new(),
+            prod_type_defs: OnceLock::new(),
+            extern_c_fns: OnceLock::new(),
+            top_level_inner_attrs: OnceLock::new(),
+        }
+    }
+
+    /// Returns production code with `#[cfg(test)]`, comments, and literals stripped (attrs kept).
+    pub fn prod_code(&self) -> &str {
+        self.prod_code
+            .get_or_init(|| {
+                self.ir
+                    .render_code_preserve_lines(&self.source, false, false, true)
+            })
+            .as_str()
+    }
+
+    /// Returns production code with `#[cfg(test)]`, comments, literals, and attributes stripped.
+    pub fn prod_code_no_attrs(&self) -> &str {
+        self.prod_code_no_attrs
+            .get_or_init(|| {
+                self.ir
+                    .render_code_preserve_lines(&self.source, false, false, false)
+            })
+            .as_str()
+    }
+
+    /// Returns production code with `#[cfg(test)]` and comments stripped (literals and attrs kept).
+    pub fn prod_no_comments(&self) -> &str {
+        self.prod_no_comments
+            .get_or_init(|| {
+                self.ir
+                    .render_code_preserve_lines(&self.source, false, true, true)
+            })
+            .as_str()
+    }
+
+    /// Returns full code (preserving `#[cfg(test)]`) with comments and literals stripped.
+    pub fn full_code(&self) -> &str {
+        self.full_code
+            .get_or_init(|| {
+                self.ir
+                    .render_code_preserve_lines(&self.source, true, false, true)
+            })
+            .as_str()
+    }
+
+    /// Returns only `#[cfg(test)]` code with comments and literals stripped.
+    pub fn test_only_code(&self) -> &str {
+        self.test_only_code
+            .get_or_init(|| self.ir.render_test_only_code(&self.source))
+            .as_str()
+    }
+
+    /// Returns raw source with exact `#[cfg(test)]` byte spans replaced by ASCII spaces.
+    pub fn prod_text(&self) -> &str {
+        self.prod_text
+            .get_or_init(|| self.ir.blank_cfg_test_exact(&self.source))
+            .as_str()
+    }
+
+    /// Returns the exact count of non-`#[cfg(test)]` lines in O(N) without re-lexing.
+    pub fn prod_loc(&self) -> usize {
+        *self.prod_loc.get_or_init(|| {
+            if self.ir.cfg_test_spans.is_empty() {
+                return self.source.lines().count();
+            }
+            let blanked = self.prod_text();
+            let mut offset = 0usize;
+            let mut count = 0usize;
+            for (orig, masked) in self.source.lines().zip(blanked.lines()) {
+                let in_span = self
+                    .ir
+                    .cfg_test_spans
+                    .iter()
+                    .any(|&(s, e)| offset >= s && offset < e);
+                let excluded = masked.trim().is_empty() && (!orig.trim().is_empty() || in_span);
+                if !excluded {
+                    count += 1;
+                }
+                offset += orig.len() + 1;
+            }
+            count
+        })
+    }
+
+    /// Returns cached production `struct`/`enum` definitions extracted from [`Self::ir`].
+    pub fn prod_type_defs(&self) -> &[TypeDefSpan] {
+        self.prod_type_defs
+            .get_or_init(|| self.ir.extract_prod_type_defs(&self.source))
+            .as_slice()
+    }
+
+    /// Returns cached `pub [unsafe] extern "C" fn` exports extracted from [`Self::ir`].
+    pub fn extern_c_fns(&self) -> &[ExternCFnSpan] {
+        self.extern_c_fns
+            .get_or_init(|| self.ir.extract_pub_extern_c_fns(&self.source))
+            .as_slice()
+    }
+
+    /// Returns cached crate-top inner `#![...]` attributes preceding the first item.
+    pub fn top_level_inner_attrs(&self) -> &[(usize, String)] {
+        self.top_level_inner_attrs
+            .get_or_init(|| self.ir.top_level_inner_attrs(&self.source))
+            .as_slice()
+    }
 }
 
 /// Complete `.gitignore`-driven inventory of non-ignored repository files with a shared per-file
@@ -379,22 +499,39 @@ impl RepoTree {
     }
 
     /// Reads and parses `rel` into a cached [`ParsedRustFile`] at most once per [`RepoTree`].
-    pub fn get_or_parse_rs(
-        &self,
-        repo_root: &Path,
-        rel: &str,
-    ) -> Result<Arc<ParsedRustFile>, String> {
+    pub fn parsed_rust(&self, repo_root: &Path, rel: &str) -> Result<Arc<ParsedRustFile>, String> {
         if let Some(cached) = self.rust_ir_cache.borrow().get(rel) {
             return Ok(Arc::clone(cached));
         }
         let source = fs::read_to_string(repo_root.join(rel))
             .map_err(|e| format!("failed to read `{rel}`: {e}"))?;
-        let ir = RustIr::parse(&source);
-        let parsed = Arc::new(ParsedRustFile { source, ir });
+        let parsed = Arc::new(ParsedRustFile::from_source(source));
         self.rust_ir_cache
             .borrow_mut()
             .insert(rel.to_string(), Arc::clone(&parsed));
         Ok(parsed)
+    }
+
+    /// Iterates POSIX paths of all `.rs` files in this tree residing under `dir_prefix`
+    /// (with or without a trailing `/`), avoiding redundant filesystem `read_dir` walks.
+    pub fn rs_files_under<'a>(&'a self, dir_prefix: &str) -> Vec<&'a str> {
+        let prefix = dir_prefix.trim_end_matches('/');
+        self.files
+            .iter()
+            .filter_map(|f| {
+                let rel = f.rel.as_str();
+                if !rel.ends_with(".rs") {
+                    return None;
+                }
+                if prefix.is_empty()
+                    || (rel.starts_with(prefix) && rel.as_bytes().get(prefix.len()) == Some(&b'/'))
+                {
+                    Some(rel)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Returns the number of `.rs` files currently cached in this [`RepoTree`].

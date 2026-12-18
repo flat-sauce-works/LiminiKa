@@ -10,20 +10,20 @@ use liminika_core::{
     CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, ContainerView, SectionInput,
     encode_container, required_container_len,
 };
-use liminika_host::WallClockSec;
 use liminika_llm::{
     PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout, SECTION_PREBAKE_ENVELOPE,
     SECTION_PREBAKE_META, SECTION_PREBAKE_PRIOR, SECTION_PREBAKE_REFS, SECTION_PREBAKE_SIMHASH,
     SECTION_PREBAKE_STEER,
 };
+use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, verify_container_integrity};
 use liminika_projection::{
     DEFAULT_SIMHASH_SEED, PairLayout, RademacherSimHash, RobustScalarSummary,
     build_orthonormal_basis, compute_2d_procrustes_phase_deltas_rad, cosine_similarity,
     extract_principal_components, linear_gram_alignment, normalize_in_place,
 };
-use liminika_store::{
-    HashAlgorithm, IntegrityPolicy, SigningKeyPair, VerifyingPublicKey,
-    seal_container_sections_with_hash, verify_container_integrity,
+use liminika_runtime::{
+    HashAlgorithm, IntegrityPolicy, KeyProvider, VerifyingPublicKey, WallClockSec,
+    seal_container_sections_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
@@ -175,17 +175,19 @@ fuzz_target!(|data: &[u8]| {
     } else {
         HashAlgorithm::Blake3
     };
-    let signer = if (mode & 0x04) != 0 {
+    let signer: Option<&dyn KeyProvider> = if (mode & 0x04) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
         None
     };
-    if let Ok(sealed) = seal_container_sections_with_hash(
+    let crypto = AuditedCryptoProvider::new();
+    if let Ok(sealed) = seal_container_sections_with_port(
         algo,
         cache_flags,
         0,
         WallClockSec::ZERO,
         &sections,
+        &crypto,
         signer,
     ) {
         let _ = ContainerView::parse(&sealed);

@@ -11,10 +11,9 @@ pub enum BoundaryRole {
     /// `0` dependencies on `Realization` crates).
     Abstraction,
     /// Boundary interpretation gateway mediating abstraction and realization (`0 std::net`,
-    /// `0 std::fs` except explicitly locked legacy exceptions).
+    /// `0 std::fs`, `0` external deps, `0` dependencies on `Realization` crates).
     Interpretation,
-    /// Physical realization and cutting layer (disk, process, or loopback TCP, with `std::net`
-    /// confined strictly to declared transport modules).
+    /// Physical realization and application wiring layer (`platform/*` and `apps/*`).
     Realization,
     /// Upper non-AI verification constitution (`xtask`, `0` runtime dependencies).
     Envelope,
@@ -68,7 +67,7 @@ impl AbstractionDomain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubManifestKind {
     /// Standalone isolated workspace requiring its own `Cargo.lock`, `deny.toml` (subset-strict),
-    /// CI coverage, and `--ci-local` execution.
+    /// and CI supply-chain coverage.
     IsolatedWorkspace,
     /// Standalone `cargo-fuzz` harness requiring strictly zero tracked `Cargo.lock`.
     FuzzHarness,
@@ -77,12 +76,14 @@ pub enum SubManifestKind {
 /// Single-source-of-truth declaration for a non-root standalone Cargo manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubManifestSpec {
-    /// Repository-relative directory (e.g., `"bridges/llama"`).
+    /// Repository-relative directory (e.g., `"archive/eval/candle_eval"`).
     pub dir: &'static str,
-    /// Repository-relative manifest path (e.g., `"bridges/llama/Cargo.toml"`).
+    /// Repository-relative manifest path (e.g., `"archive/eval/candle_eval/Cargo.toml"`).
     pub manifest_rel: &'static str,
     /// Structural kind (`IsolatedWorkspace` or `FuzzHarness`).
     pub kind: SubManifestKind,
+    /// When `true`, decoupled from default `--ci-local` (executed only with `--eval`).
+    pub decoupled_eval: bool,
     /// Required lockfile path for `IsolatedWorkspace` (`None` for `FuzzHarness`).
     pub lockfile_rel: Option<&'static str>,
     /// Required `deny.toml` path for `IsolatedWorkspace` (`None` for `FuzzHarness`).
@@ -105,39 +106,31 @@ pub struct SubManifestSpec {
 /// four-way lockstep verification.
 pub const SUB_MANIFESTS: &[SubManifestSpec] = &[
     SubManifestSpec {
-        dir: "eval/candle_eval",
-        manifest_rel: "eval/candle_eval/Cargo.toml",
+        dir: "archive/eval/candle_eval",
+        manifest_rel: "archive/eval/candle_eval/Cargo.toml",
         kind: SubManifestKind::IsolatedWorkspace,
-        lockfile_rel: Some("eval/candle_eval/Cargo.lock"),
-        deny_toml_rel: Some("eval/candle_eval/deny.toml"),
-        ci_test_token: Some("cargo test --locked --manifest-path eval/candle_eval/Cargo.toml"),
-        ci_clippy_token: Some("cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml"),
-        ci_deny_token: Some(
-            "cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml",
+        decoupled_eval: true,
+        lockfile_rel: Some("archive/eval/candle_eval/Cargo.lock"),
+        deny_toml_rel: Some("archive/eval/candle_eval/deny.toml"),
+        ci_test_token: Some(
+            "cargo test --locked --manifest-path archive/eval/candle_eval/Cargo.toml",
         ),
+        ci_clippy_token: Some(
+            "cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml",
+        ),
+        ci_deny_token: Some(concat!(
+            "cargo deny --locked --manifest-path archive/eval/candle_eval/Cargo.toml ",
+            "--config archive/eval/candle_eval/deny.toml"
+        )),
         run_rustdoc: false,
         test_args: &["--lib", "--bins"],
         run_doctests: false,
     },
     SubManifestSpec {
-        dir: "bridges/llama",
-        manifest_rel: "bridges/llama/Cargo.toml",
-        kind: SubManifestKind::IsolatedWorkspace,
-        lockfile_rel: Some("bridges/llama/Cargo.lock"),
-        deny_toml_rel: Some("bridges/llama/deny.toml"),
-        ci_test_token: Some("cargo test --locked --manifest-path bridges/llama/Cargo.toml"),
-        ci_clippy_token: Some("cargo clippy --locked --manifest-path bridges/llama/Cargo.toml"),
-        ci_deny_token: Some(
-            "cargo deny --locked --manifest-path bridges/llama/Cargo.toml --config bridges/llama/deny.toml",
-        ),
-        run_rustdoc: true,
-        test_args: &["--all-targets"],
-        run_doctests: true,
-    },
-    SubManifestSpec {
         dir: "fuzz",
         manifest_rel: "fuzz/Cargo.toml",
         kind: SubManifestKind::FuzzHarness,
+        decoupled_eval: false,
         lockfile_rel: None,
         deny_toml_rel: None,
         ci_test_token: None,
@@ -152,13 +145,15 @@ pub const SUB_MANIFESTS: &[SubManifestSpec] = &[
 /// Architectural tier of an active workspace crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTier {
-    /// Domain-agnostic core runtime under `crates/`.
+    /// Domain-agnostic pure core substrate under `substrate/`.
     CoreRuntime,
     /// Official environment-independent adapter under `adapters/`.
     Adapter,
-    /// Environment-dependent integration shell under `bridges/` (`0 unsafe` by default).
-    RuntimeBridge,
-    /// Repository verification and automation tooling.
+    /// Permanently frozen single-capability OS/crypto realization layer under `platform/`.
+    Platform,
+    /// Official application wiring under `apps/liminika/`.
+    App,
+    /// Repository verification and automation tooling (`xtask`).
     Tooling,
 }
 
@@ -166,10 +161,11 @@ impl WorkspaceTier {
     /// Human-readable Markdown inventory label for this tier.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::CoreRuntime => "Core Runtime (`crates/`)",
-            Self::Adapter => "Official Adapter (`adapters/`)",
-            Self::RuntimeBridge => "Runtime Bridge (`bridges/`)",
-            Self::Tooling => "Tooling",
+            Self::CoreRuntime => "Pure Substrate (`substrate/`)",
+            Self::Adapter => "Pure Adapter (`adapters/`)",
+            Self::Platform => "Platform Layer (`platform/`)",
+            Self::App => "Official App (`apps/liminika/`)",
+            Self::Tooling => "Tooling (`xtask/`)",
         }
     }
 }
@@ -177,14 +173,16 @@ impl WorkspaceTier {
 /// Self-declared role inside `[package.metadata.liminika]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrateRole {
-    /// Domain-agnostic core runtime crate under `crates/`.
+    /// Domain-agnostic core substrate crate under `substrate/`.
     CoreRuntime,
     /// Environment-independent pure adapter crate under `adapters/` (`0 std::fs`, `0 ext`, WASM).
     PortableAdapter,
-    /// Domain adapter crate under `adapters/` (`0 unsafe`, `0 direct ext`, feature-gated runtime).
+    /// Domain adapter crate under `adapters/` (`0 unsafe`, `0 ext`, `0 std::fs`, WASM).
     DomainAdapter,
-    /// Environment-dependent bridge shell under `bridges/` (`0 unsafe` default, FFI opt-in).
-    RuntimeBridge,
+    /// Single-capability OS or cryptographic realization layer under `platform/`.
+    PlatformLayer,
+    /// Application wiring shell under `apps/`.
+    AppShell,
     /// Verification envelope tooling crate (`xtask`).
     Tooling,
 }
@@ -196,7 +194,8 @@ impl CrateRole {
             Self::CoreRuntime => "core_runtime",
             Self::PortableAdapter => "portable_adapter",
             Self::DomainAdapter => "domain_adapter",
-            Self::RuntimeBridge => "runtime_bridge",
+            Self::PlatformLayer => "platform_layer",
+            Self::AppShell => "app_shell",
             Self::Tooling => "tooling",
         }
     }
@@ -207,7 +206,8 @@ impl CrateRole {
             "core_runtime" => Some(Self::CoreRuntime),
             "portable_adapter" => Some(Self::PortableAdapter),
             "domain_adapter" => Some(Self::DomainAdapter),
-            "runtime_bridge" => Some(Self::RuntimeBridge),
+            "platform_layer" => Some(Self::PlatformLayer),
+            "app_shell" => Some(Self::AppShell),
             "tooling" => Some(Self::Tooling),
             _ => None,
         }
@@ -218,7 +218,8 @@ impl CrateRole {
         match self {
             Self::CoreRuntime => WorkspaceTier::CoreRuntime,
             Self::PortableAdapter | Self::DomainAdapter => WorkspaceTier::Adapter,
-            Self::RuntimeBridge => WorkspaceTier::RuntimeBridge,
+            Self::PlatformLayer => WorkspaceTier::Platform,
+            Self::AppShell => WorkspaceTier::App,
             Self::Tooling => WorkspaceTier::Tooling,
         }
     }
@@ -229,22 +230,20 @@ impl CrateRole {
 pub enum EnvelopeProfile {
     /// `#![no_std]`, zero-float, zero-ext, zero-unsafe, WASM core micro crate (`Lv.0..=Lv.2`).
     CoreNoStd,
-    /// `std`, zero-fs, zero-ext, zero-unsafe, WASM core substrate (`spec`, `host`).
+    /// `std`, zero-fs, zero-ext, zero-unsafe, WASM core substrate (`spec`, `runtime`).
     CoreStdPure,
-    /// `std`, zero-unsafe core persistence/crypto crate (`store`).
-    CoreStdIo,
-    /// `std`, zero-unsafe domain-agnostic CLI dispatcher (`cli`).
-    CoreCli,
     /// `std`, zero-float, zero-ext, audited C-ABI FFI boundary (`ffi`).
     CoreFfiAudited,
     /// Core-grade pure adapter (`0 unsafe`, `0 std::fs`, `0 ext`, WASM, domain-agnostic vocab).
     PortableAdapter,
-    /// Domain adapter (`0 unsafe`, `0 direct ext`, optional runtime-bridge feature gate).
+    /// Pure domain adapter (`0 unsafe`, `0 ext`, `0 std::fs`, WASM, optional runtime gate).
     DomainAdapter,
-    /// Default safe runtime bridge (`0 unsafe` via `#![forbid(unsafe_code)]`).
-    RuntimeBridge,
-    /// Explicitly audited FFI/language-binding runtime bridge (`crates/ffi`-level constitution).
-    RuntimeBridgeFfi,
+    /// Single-capability physical realization crate (`platform/{fs,crypto,net,process}`).
+    PlatformLayer,
+    /// Official CLI binary application (`apps/liminika/cli`).
+    AppCli,
+    /// Official runtime application library (`apps/liminika/llama`).
+    AppShell,
     /// Zero-dependency verification envelope runner (`xtask`).
     VerificationEnvelope,
 }
@@ -255,13 +254,12 @@ impl EnvelopeProfile {
         match self {
             Self::CoreNoStd => "core_no_std",
             Self::CoreStdPure => "core_std_pure",
-            Self::CoreStdIo => "core_std_io",
-            Self::CoreCli => "core_cli",
             Self::CoreFfiAudited => "core_ffi_audited",
             Self::PortableAdapter => "portable_adapter",
             Self::DomainAdapter => "domain_adapter",
-            Self::RuntimeBridge => "runtime_bridge",
-            Self::RuntimeBridgeFfi => "runtime_bridge_ffi",
+            Self::PlatformLayer => "platform_layer",
+            Self::AppCli => "app_cli",
+            Self::AppShell => "app_shell",
             Self::VerificationEnvelope => "verification_envelope",
         }
     }
@@ -271,13 +269,12 @@ impl EnvelopeProfile {
         match raw {
             "core_no_std" => Some(Self::CoreNoStd),
             "core_std_pure" => Some(Self::CoreStdPure),
-            "core_std_io" => Some(Self::CoreStdIo),
-            "core_cli" => Some(Self::CoreCli),
             "core_ffi_audited" => Some(Self::CoreFfiAudited),
             "portable_adapter" => Some(Self::PortableAdapter),
             "domain_adapter" => Some(Self::DomainAdapter),
-            "runtime_bridge" => Some(Self::RuntimeBridge),
-            "runtime_bridge_ffi" => Some(Self::RuntimeBridgeFfi),
+            "platform_layer" => Some(Self::PlatformLayer),
+            "app_cli" => Some(Self::AppCli),
+            "app_shell" => Some(Self::AppShell),
             "verification_envelope" => Some(Self::VerificationEnvelope),
             _ => None,
         }
@@ -286,14 +283,11 @@ impl EnvelopeProfile {
     /// Required [`CrateRole`] for this conformance profile.
     pub const fn expected_role(self) -> CrateRole {
         match self {
-            Self::CoreNoStd
-            | Self::CoreStdPure
-            | Self::CoreStdIo
-            | Self::CoreCli
-            | Self::CoreFfiAudited => CrateRole::CoreRuntime,
+            Self::CoreNoStd | Self::CoreStdPure | Self::CoreFfiAudited => CrateRole::CoreRuntime,
             Self::PortableAdapter => CrateRole::PortableAdapter,
             Self::DomainAdapter => CrateRole::DomainAdapter,
-            Self::RuntimeBridge | Self::RuntimeBridgeFfi => CrateRole::RuntimeBridge,
+            Self::PlatformLayer => CrateRole::PlatformLayer,
+            Self::AppCli | Self::AppShell => CrateRole::AppShell,
             Self::VerificationEnvelope => CrateRole::Tooling,
         }
     }
@@ -301,7 +295,7 @@ impl EnvelopeProfile {
     /// Required [`UnsafePolicy`] for this conformance profile.
     pub const fn expected_unsafe_policy(self) -> UnsafePolicy {
         match self {
-            Self::CoreFfiAudited | Self::RuntimeBridgeFfi => UnsafePolicy::AuditedFfi,
+            Self::CoreFfiAudited => UnsafePolicy::AuditedFfi,
             _ => UnsafePolicy::Forbid,
         }
     }
@@ -342,7 +336,7 @@ pub enum VocabPolicy {
     /// Strictly domain-agnostic: blocks global banned terms and all external domain vocabularies
     /// (LLM/ML, network/web, DB/storage, GUI/game/media, cloud/async).
     CoreDomainAgnostic,
-    /// Adapter-level: blocks global banned terms and spatial `field`/`fields` while permitting
+    /// Adapter/app-level: blocks global banned terms and spatial `field`/`fields` while permitting
     /// legitimate domain vocabulary.
     AdapterGlobalOnly,
     /// Tooling crate exempt from production vocabulary scanning (defines the policy word lists).
@@ -354,36 +348,34 @@ pub enum VocabPolicy {
 pub struct RuntimeFeatureIsolation {
     /// Feature name guarding runtime re-exports in `src/lib.rs` (e.g., `"runtime"`).
     pub feature_name: &'static str,
-    /// Subdirectory under `src/` where runtime-gated modules reside (e.g., `"runtime_bridge"`).
-    pub bridge_subdir: &'static str,
+    /// Subdirectory under `src/` where runtime-gated modules reside (e.g., `"runtime_adapter"`).
+    pub adapter_subdir: &'static str,
     /// Crate/module identifiers that must carry `#[cfg(feature = "<feature_name>")]` in `src/lib.rs`.
     pub lib_guarded_idents: &'static [&'static str],
-    /// Crate identifiers forbidden inside non-bridge `src/` modules.
-    pub non_bridge_forbidden_idents: &'static [&'static str],
+    /// Crate identifiers forbidden inside non-runtime `src/` modules.
+    pub non_adapter_forbidden_idents: &'static [&'static str],
 }
 
 /// Single-source-of-truth specification for an active workspace crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CrateSpec {
-    /// Repository-relative directory path (e.g., `"crates/liminal"`).
+    /// Repository-relative directory path (e.g., `"substrate/abstraction/liminal"`).
     pub dir: &'static str,
     /// Cargo package name (e.g., `"liminika-liminal"`).
     pub pkg_name: &'static str,
     /// Rust crate identifier (e.g., `"liminika_liminal"`).
     pub ident_name: &'static str,
-    /// Architectural tier (`CoreRuntime`, `Adapter`, `RuntimeBridge`, or `Tooling`).
+    /// Architectural tier (`CoreRuntime`, `Adapter`, `Platform`, `App`, or `Tooling`).
     pub tier: WorkspaceTier,
     /// Self-declared role verified against `[package.metadata.liminika].role`.
     pub role: CrateRole,
     /// Self-declared conformance profile verified against `[package.metadata.liminika]`.
     pub envelope_profile: EnvelopeProfile,
-    /// Ontological three-role boundary classification (`Abstraction` / `Interpretation` /
-    /// `Realization` / `Envelope`).
+    /// Ontological three-role boundary classification.
     pub boundary_role: BoundaryRole,
     /// Orthogonal pure-abstraction domain (`Some(...)` strictly for `Rank 0` `Abstraction` crates).
     pub abstraction_domain: Option<AbstractionDomain>,
-    /// `true` when this crate is a member of root `Cargo.toml` `[workspace].members`;
-    /// `false` for standalone isolated bridge workspaces under `bridges/*`.
+    /// `true` when this crate is a member of root `Cargo.toml` `[workspace].members`.
     pub is_root_member: bool,
     /// Stable Mermaid node identifier.
     pub node_id: &'static str,
@@ -409,8 +401,7 @@ pub struct CrateSpec {
     pub allowed_std_fs_src_files: &'static [&'static str],
     /// Explicitly locked `src/` files allowed to reference `std::net` (Default-Deny otherwise).
     pub allowed_std_net_src_files: &'static [&'static str],
-    /// Explicitly locked `src/` files allowed to reference non-deterministic OS clocks
-    /// (`std::time::{Instant, SystemTime, UNIX_EPOCH}`; pure `std::time::Duration` is always allowed).
+    /// Explicitly locked `src/` files allowed to reference non-deterministic OS clocks.
     pub allowed_std_time_src_files: &'static [&'static str],
     /// Explicitly locked `src/` files allowed to reference `std::process` (Default-Deny otherwise).
     pub allowed_std_process_src_files: &'static [&'static str],
@@ -434,9 +425,7 @@ impl CrateSpec {
         self.boundary_role.rank()
     }
 
-    /// Returns the module-level auto-computed topology rank for `rel_path`:
-    /// `Realization` crates promote only declared `thin_shell_src_files` to `Rank 2`, while all
-    /// pure internal modules of a `Realization` crate remain `Rank 1` Interpretation gateways.
+    /// Returns the module-level auto-computed topology rank for `rel_path`.
     pub fn module_rank(&self, rel_path: &str) -> Option<u8> {
         match self.boundary_role {
             BoundaryRole::Abstraction => Some(0),
@@ -453,88 +442,34 @@ impl CrateSpec {
     }
 }
 
-/// Audited permissive external cryptographic crates permitted exclusively in `liminika-store`.
-pub const ALLOWED_STORE_EXTERNAL_DEPS: &[&str] =
+/// Audited permissive external cryptographic crates permitted exclusively in `liminika-platform-crypto`.
+pub const ALLOWED_CRYPTO_EXTERNAL_DEPS: &[&str] =
     &["blake3", "ed25519-dalek", "getrandom", "sha2", "zeroize"];
 
-/// Runtime-bridge feature-isolation rule for `adapters/llm`.
+/// Runtime-adapter feature-isolation rule for `adapters/llm`.
 pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolation {
     feature_name: "runtime",
-    bridge_subdir: "runtime_bridge",
-    lib_guarded_idents: &[
-        "runtime_bridge",
-        "liminika_host",
+    adapter_subdir: "runtime_adapter",
+    lib_guarded_idents: &["runtime_adapter", "liminika_runtime", "liminika_spec"],
+    non_adapter_forbidden_idents: &[
         "liminika_spec",
-        "liminika_store",
-    ],
-    non_bridge_forbidden_idents: &[
-        "liminika_spec",
-        "liminika_host",
-        "liminika_store",
+        "liminika_runtime",
+        "liminika_platform_fs",
+        "liminika_platform_crypto",
+        "liminika_platform_net",
+        "liminika_platform_process",
         "liminika_cli",
         "liminika_ffi",
     ],
 };
 
-/// Retired legacy `std::fs` exception inside `BoundaryRole::Interpretation` crates (`0` files;
-/// `slot_cache.rs` delegates confined file I/O to `crates/store`).
-pub const ALLOWED_INTERPRETATION_STD_FS_FILES: &[&str] = &[];
+/// Retired Law R3 rank-inversion ratchet (`0` exceptions across the entire workspace).
+pub const LEGACY_R3_RANK_INVERSION_EXCEPTIONS: &[(&str, &str)] = &[];
 
-/// Retired `std::time` (OS clock) exception inside `adapters/llm` (`0` files).
-pub const ALLOWED_LLM_STD_TIME_FILES: &[&str] = &[];
-
-/// Retired `std::process` exception inside `adapters/llm` (`0` files).
-pub const ALLOWED_LLM_STD_PROCESS_FILES: &[&str] = &[];
-
-/// Explicitly locked `std::fs` thin-shell files inside `crates/store` (`Rank 2`, `0` `Rank 0`
-/// imports; all codec/integrity/package modules stay pure `Rank 1`).
-pub const ALLOWED_STORE_STD_FS_FILES: &[&str] = &[
-    "crates/store/src/fs_io.rs",
-    "crates/store/src/path_guard.rs",
-];
-
-/// Retired `std::time` (OS clock) exception inside `crates/store` (`0` files; all temporary file
-/// nonces use CSPRNG `getrandom`).
-pub const ALLOWED_STORE_STD_TIME_FILES: &[&str] = &[];
-
-/// Explicitly locked `std::process` thin-shell file inside `crates/store` (`fs_io.rs` PID salt &
-/// Windows ACL helpers only).
-pub const ALLOWED_STORE_STD_PROCESS_FILES: &[&str] = &["crates/store/src/fs_io.rs"];
-
-/// Explicitly locked thin-shell files inside `crates/cli`.
-pub const ALLOWED_CLI_THIN_SHELL_FILES: &[&str] =
-    &["crates/cli/src/commands.rs", "crates/cli/src/main.rs"];
-
-/// Explicitly locked legacy `std::fs` ratchet inside `crates/cli`.
-pub const ALLOWED_CLI_STD_FS_FILES: &[&str] = &["crates/cli/src/commands.rs"];
-
-/// Explicitly locked `std::process` entry point inside `crates/cli` (`ExitCode`).
-pub const ALLOWED_CLI_STD_PROCESS_FILES: &[&str] = &["crates/cli/src/main.rs"];
-
-/// Explicitly locked physical transport thin-shell file inside `bridges/llama` (sole `std::net`
-/// and OS-clock locus; `0 std::fs`, `0 std::process`, `0 unsafe`, `0` Law R2 exceptions).
-pub const ALLOWED_BRIDGE_LLAMA_STD_NET_FILES: &[&str] = &["bridges/llama/src/transport.rs"];
-
-/// Legacy Law R2 ratchet (RETIRED: `0` exceptions across the entire repository).
-///
-/// Every `Realization` thin-shell file (`crates/store/src/{fs_io,path_guard}.rs`,
-/// `crates/cli/src/{commands,main}.rs`, `bridges/llama/src/transport.rs`) carries strictly `0`
-/// direct `Rank 0` crate imports.
-pub const LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS: &[&str] = &[];
-
-/// Legacy Law R3 ratchet: sole permitted `Rank 1 -> Rank 2` dependency (`liminika-llm [runtime] ->
-/// liminika-store`). Any new upward rank inversion fails closed immediately.
-pub const LEGACY_R3_RANK_INVERSION_EXCEPTIONS: &[(&str, &str)] =
-    &[("liminika-llm", "liminika-store")];
-
-/// Single-source-of-truth table of all active workspace and runtime-bridge crates.
-///
-/// Adding a new core, adapter, or bridge crate requires adding one [`CrateSpec`] entry here; all
-/// DAG, lockfile, purity, boundary-role, attribute, zero-`std::fs`/`std::net`, hotspot, and
-/// Mermaid diagram gates derive automatically from this table.
+/// Single-source-of-truth table of all active root workspace crates (`15` members).
 pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     CrateSpec {
-        dir: "crates/liminal",
+        dir: "substrate/abstraction/liminal",
         pkg_name: "liminika-liminal",
         ident_name: "liminika_liminal",
         tier: WorkspaceTier::CoreRuntime,
@@ -565,7 +500,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         runtime_feature_isolation: None,
     },
     CrateSpec {
-        dir: "crates/kernel",
+        dir: "substrate/abstraction/kernel",
         pkg_name: "liminika-kernel",
         ident_name: "liminika_kernel",
         tier: WorkspaceTier::CoreRuntime,
@@ -596,7 +531,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         runtime_feature_isolation: None,
     },
     CrateSpec {
-        dir: "crates/core",
+        dir: "substrate/abstraction/core",
         pkg_name: "liminika-core",
         ident_name: "liminika_core",
         tier: WorkspaceTier::CoreRuntime,
@@ -627,7 +562,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         runtime_feature_isolation: None,
     },
     CrateSpec {
-        dir: "crates/spec",
+        dir: "substrate/interpretation/spec",
         pkg_name: "liminika-spec",
         ident_name: "liminika_spec",
         tier: WorkspaceTier::CoreRuntime,
@@ -658,18 +593,23 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         runtime_feature_isolation: None,
     },
     CrateSpec {
-        dir: "crates/host",
-        pkg_name: "liminika-host",
-        ident_name: "liminika_host",
+        dir: "substrate/interpretation/runtime",
+        pkg_name: "liminika-runtime",
+        ident_name: "liminika_runtime",
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdPure,
         boundary_role: BoundaryRole::Interpretation,
         abstraction_domain: None,
         is_root_member: true,
-        node_id: "Host",
-        level: "Lv.3 Host",
-        allowed_internal_deps: &["liminika-liminal", "liminika-kernel", "liminika-core"],
+        node_id: "Runtime",
+        level: "Lv.3 Runtime",
+        allowed_internal_deps: &[
+            "liminika-liminal",
+            "liminika-kernel",
+            "liminika-core",
+            "liminika-spec",
+        ],
         allowed_external_deps: &[],
         zero_external_deps_transitive: true,
         no_std: false,
@@ -689,75 +629,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         runtime_feature_isolation: None,
     },
     CrateSpec {
-        dir: "crates/store",
-        pkg_name: "liminika-store",
-        ident_name: "liminika_store",
-        tier: WorkspaceTier::CoreRuntime,
-        role: CrateRole::CoreRuntime,
-        envelope_profile: EnvelopeProfile::CoreStdIo,
-        boundary_role: BoundaryRole::Realization,
-        abstraction_domain: None,
-        is_root_member: true,
-        node_id: "Store",
-        level: "Lv.3 Store",
-        allowed_internal_deps: &[
-            "liminika-liminal",
-            "liminika-kernel",
-            "liminika-core",
-            "liminika-spec",
-            "liminika-host",
-        ],
-        allowed_external_deps: ALLOWED_STORE_EXTERNAL_DEPS,
-        zero_external_deps_transitive: false,
-        no_std: false,
-        unsafe_policy: UnsafePolicy::Forbid,
-        zero_float: false,
-        zero_fs: false,
-        thin_shell_src_files: ALLOWED_STORE_STD_FS_FILES,
-        allowed_std_fs_src_files: ALLOWED_STORE_STD_FS_FILES,
-        allowed_std_net_src_files: &[],
-        allowed_std_time_src_files: ALLOWED_STORE_STD_TIME_FILES,
-        allowed_std_process_src_files: ALLOWED_STORE_STD_PROCESS_FILES,
-        wasm_compatible: false,
-        single_invariants_ledger: false,
-        vocab_policy: VocabPolicy::CoreDomainAgnostic,
-        has_lib: true,
-        has_bin: false,
-        runtime_feature_isolation: None,
-    },
-    CrateSpec {
-        dir: "crates/cli",
-        pkg_name: "liminika-cli",
-        ident_name: "liminika_cli",
-        tier: WorkspaceTier::CoreRuntime,
-        role: CrateRole::CoreRuntime,
-        envelope_profile: EnvelopeProfile::CoreCli,
-        boundary_role: BoundaryRole::Realization,
-        abstraction_domain: None,
-        is_root_member: true,
-        node_id: "Cli",
-        level: "Lv.3 CLI",
-        allowed_internal_deps: &["liminika-spec", "liminika-host", "liminika-store"],
-        allowed_external_deps: &[],
-        zero_external_deps_transitive: false,
-        no_std: false,
-        unsafe_policy: UnsafePolicy::Forbid,
-        zero_float: false,
-        zero_fs: false,
-        thin_shell_src_files: ALLOWED_CLI_THIN_SHELL_FILES,
-        allowed_std_fs_src_files: ALLOWED_CLI_STD_FS_FILES,
-        allowed_std_net_src_files: &[],
-        allowed_std_time_src_files: &[],
-        allowed_std_process_src_files: ALLOWED_CLI_STD_PROCESS_FILES,
-        wasm_compatible: false,
-        single_invariants_ledger: false,
-        vocab_policy: VocabPolicy::CoreDomainAgnostic,
-        has_lib: true,
-        has_bin: true,
-        runtime_feature_isolation: None,
-    },
-    CrateSpec {
-        dir: "crates/ffi",
+        dir: "substrate/interpretation/ffi",
         pkg_name: "liminika-ffi",
         ident_name: "liminika_ffi",
         tier: WorkspaceTier::CoreRuntime,
@@ -835,22 +707,21 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
             "liminika-kernel",
             "liminika-core",
             "liminika-spec",
-            "liminika-host",
-            "liminika-store",
+            "liminika-runtime",
             "liminika-projection",
         ],
         allowed_external_deps: &[],
-        zero_external_deps_transitive: false,
+        zero_external_deps_transitive: true,
         no_std: false,
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
-        zero_fs: false,
+        zero_fs: true,
         thin_shell_src_files: &[],
-        allowed_std_fs_src_files: ALLOWED_INTERPRETATION_STD_FS_FILES,
+        allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
-        allowed_std_time_src_files: ALLOWED_LLM_STD_TIME_FILES,
-        allowed_std_process_src_files: ALLOWED_LLM_STD_PROCESS_FILES,
-        wasm_compatible: false,
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
+        wasm_compatible: true,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::AdapterGlobalOnly,
         has_lib: true,
@@ -858,35 +729,210 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         runtime_feature_isolation: Some(LLM_RUNTIME_ISOLATION),
     },
     CrateSpec {
-        dir: "bridges/llama",
-        pkg_name: "liminika-bridge-llama",
-        ident_name: "liminika_bridge_llama",
-        tier: WorkspaceTier::RuntimeBridge,
-        role: CrateRole::RuntimeBridge,
-        envelope_profile: EnvelopeProfile::RuntimeBridge,
+        dir: "platform/fs",
+        pkg_name: "liminika-platform-fs",
+        ident_name: "liminika_platform_fs",
+        tier: WorkspaceTier::Platform,
+        role: CrateRole::PlatformLayer,
+        envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
         abstraction_domain: None,
-        is_root_member: false,
-        node_id: "BridgeLlama",
-        level: "Bridge Llama",
-        allowed_internal_deps: &[
-            "liminika-liminal",
-            "liminika-kernel",
-            "liminika-core",
-            "liminika-host",
-            "liminika-projection",
-            "liminika-llm",
-        ],
+        is_root_member: true,
+        node_id: "PlatformFs",
+        level: "Platform FS",
+        allowed_internal_deps: &["liminika-runtime"],
         allowed_external_deps: &[],
         zero_external_deps_transitive: true,
         no_std: false,
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
-        thin_shell_src_files: ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
+        thin_shell_src_files: &["platform/fs/src/fs_io.rs", "platform/fs/src/path_guard.rs"],
+        allowed_std_fs_src_files: &["platform/fs/src/fs_io.rs", "platform/fs/src/path_guard.rs"],
+        allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "platform/crypto",
+        pkg_name: "liminika-platform-crypto",
+        ident_name: "liminika_platform_crypto",
+        tier: WorkspaceTier::Platform,
+        role: CrateRole::PlatformLayer,
+        envelope_profile: EnvelopeProfile::PlatformLayer,
+        boundary_role: BoundaryRole::Realization,
+        abstraction_domain: None,
+        is_root_member: true,
+        node_id: "PlatformCrypto",
+        level: "Platform Crypto",
+        allowed_internal_deps: &["liminika-runtime"],
+        allowed_external_deps: ALLOWED_CRYPTO_EXTERNAL_DEPS,
+        zero_external_deps_transitive: false,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: true,
+        thin_shell_src_files: &["platform/crypto/src/lib.rs"],
         allowed_std_fs_src_files: &[],
-        allowed_std_net_src_files: ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
-        allowed_std_time_src_files: ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
+        allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "platform/net",
+        pkg_name: "liminika-platform-net",
+        ident_name: "liminika_platform_net",
+        tier: WorkspaceTier::Platform,
+        role: CrateRole::PlatformLayer,
+        envelope_profile: EnvelopeProfile::PlatformLayer,
+        boundary_role: BoundaryRole::Realization,
+        abstraction_domain: None,
+        is_root_member: true,
+        node_id: "PlatformNet",
+        level: "Platform Net",
+        allowed_internal_deps: &["liminika-runtime"],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: true,
+        thin_shell_src_files: &["platform/net/src/transport.rs"],
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &["platform/net/src/transport.rs"],
+        allowed_std_time_src_files: &["platform/net/src/transport.rs"],
+        allowed_std_process_src_files: &[],
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::AdapterGlobalOnly,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "platform/process",
+        pkg_name: "liminika-platform-process",
+        ident_name: "liminika_platform_process",
+        tier: WorkspaceTier::Platform,
+        role: CrateRole::PlatformLayer,
+        envelope_profile: EnvelopeProfile::PlatformLayer,
+        boundary_role: BoundaryRole::Realization,
+        abstraction_domain: None,
+        is_root_member: true,
+        node_id: "PlatformProcess",
+        level: "Platform Process",
+        allowed_internal_deps: &["liminika-runtime"],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: false,
+        thin_shell_src_files: &[
+            "platform/process/src/acl.rs",
+            "platform/process/src/launcher.rs",
+        ],
+        allowed_std_fs_src_files: &["platform/process/src/acl.rs"],
+        allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[
+            "platform/process/src/acl.rs",
+            "platform/process/src/launcher.rs",
+        ],
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "apps/liminika/cli",
+        pkg_name: "liminika-cli",
+        ident_name: "liminika_cli",
+        tier: WorkspaceTier::App,
+        role: CrateRole::AppShell,
+        envelope_profile: EnvelopeProfile::AppCli,
+        boundary_role: BoundaryRole::Realization,
+        abstraction_domain: None,
+        is_root_member: true,
+        node_id: "AppCli",
+        level: "App CLI",
+        allowed_internal_deps: &[
+            "liminika-liminal",
+            "liminika-kernel",
+            "liminika-core",
+            "liminika-spec",
+            "liminika-runtime",
+            "liminika-platform-fs",
+            "liminika-platform-crypto",
+            "liminika-platform-process",
+        ],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: false,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: false,
+        thin_shell_src_files: &[
+            "apps/liminika/cli/src/commands.rs",
+            "apps/liminika/cli/src/main.rs",
+        ],
+        allowed_std_fs_src_files: &["apps/liminika/cli/src/commands.rs"],
+        allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &["apps/liminika/cli/src/main.rs"],
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: true,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "apps/liminika/llama",
+        pkg_name: "liminika-llama",
+        ident_name: "liminika_llama",
+        tier: WorkspaceTier::App,
+        role: CrateRole::AppShell,
+        envelope_profile: EnvelopeProfile::AppShell,
+        boundary_role: BoundaryRole::Realization,
+        abstraction_domain: None,
+        is_root_member: true,
+        node_id: "AppLlama",
+        level: "App Llama",
+        allowed_internal_deps: &[
+            "liminika-liminal",
+            "liminika-kernel",
+            "liminika-core",
+            "liminika-runtime",
+            "liminika-projection",
+            "liminika-llm",
+            "liminika-platform-net",
+            "liminika-platform-process",
+        ],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: true,
+        thin_shell_src_files: &["apps/liminika/llama/src/transport.rs"],
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
         allowed_std_process_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
@@ -928,14 +974,129 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     },
 ];
 
+/// Epistemic ring layer in the circular 4-layer model
+/// (`Human <-> Envelope <-> System(R0/R1/R2) <-> Physical`), where every tracked repository file
+/// belongs deterministically to a single path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CircularLayer {
+    /// Outer deterministic verification, governance, documentation, and frozen archive shell.
+    Envelope,
+    /// System Rank 0 pure formal abstraction (`substrate/abstraction/*`, `adapters/projection`).
+    SystemR0,
+    /// System Rank 1 pure interpretation (`substrate/interpretation/*`, `adapters/llm`, `ffi/`).
+    SystemR1,
+    /// System Rank 2 physical realization and application wiring (`platform/*`, `apps/*`).
+    SystemR2,
+}
+
+impl CircularLayer {
+    /// Human-readable label rendered in `docs/maps/ARCHITECTURE_MAP.md`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Envelope => "Envelope",
+            Self::SystemR0 => "System R0 (Abstraction)",
+            Self::SystemR1 => "System R1 (Interpretation)",
+            Self::SystemR2 => "System R2 (Realization)",
+        }
+    }
+}
+
+/// Deterministically classifies a repository-relative POSIX path into `(CircularLayer, circular_path)`.
+/// Returns `None` for any floating/unclassified file or directory so `tree_audit` fails closed.
+pub fn classify_circular_path(rel: &str) -> Option<(CircularLayer, String)> {
+    for spec in WORKSPACE_CRATES {
+        let prefix = format!("{}/", spec.dir);
+        if rel.starts_with(&prefix) {
+            let short = spec.dir.rsplit('/').next().unwrap_or(spec.dir);
+            return match spec.tier {
+                WorkspaceTier::Tooling => {
+                    Some((CircularLayer::Envelope, format!("envelope/{short}")))
+                }
+                WorkspaceTier::CoreRuntime | WorkspaceTier::Adapter => match spec.boundary_role {
+                    BoundaryRole::Abstraction => {
+                        Some((CircularLayer::SystemR0, format!("r0/{short}")))
+                    }
+                    BoundaryRole::Interpretation => {
+                        Some((CircularLayer::SystemR1, format!("r1/{short}")))
+                    }
+                    _ => None,
+                },
+                WorkspaceTier::Platform => Some((CircularLayer::SystemR2, format!("r2/{short}"))),
+                WorkspaceTier::App => Some((CircularLayer::SystemR2, format!("app/{short}"))),
+            };
+        }
+    }
+    if rel == "apps/liminika/models/.gitkeep" {
+        return Some((CircularLayer::SystemR2, "app/models".to_string()));
+    }
+    if rel.starts_with("ffi/") {
+        return Some((CircularLayer::SystemR1, "ffi".to_string()));
+    }
+    if let Some(rest) = rel.strip_prefix("docs/") {
+        let sub = rest.split('/').next()?;
+        if matches!(sub, "maps" | "specs" | "guides" | "paper") && rest.contains('/') {
+            return Some((CircularLayer::Envelope, format!("docs/{sub}")));
+        }
+        return None;
+    }
+    if let Some(rest) = rel.strip_prefix("archive/") {
+        let sub = rest.split('/').next()?;
+        if matches!(sub, "eval" | "fixtures") && rest.contains('/') {
+            return Some((CircularLayer::Envelope, format!("archive/{sub}")));
+        }
+        return None;
+    }
+    if rel.starts_with("examples/") {
+        return Some((CircularLayer::Envelope, "examples".to_string()));
+    }
+    if rel.starts_with("fuzz/") {
+        return Some((CircularLayer::Envelope, "fuzz".to_string()));
+    }
+    if rel.starts_with(".github/") {
+        return Some((CircularLayer::Envelope, "envelope/ci".to_string()));
+    }
+    if rel.starts_with(".cargo/")
+        || matches!(
+            rel,
+            "Cargo.toml"
+                | "Cargo.lock"
+                | "deny.toml"
+                | ".clang-format"
+                | ".editorconfig"
+                | ".gitattributes"
+                | ".gitignore"
+        )
+    {
+        return Some((CircularLayer::Envelope, "envelope/workspace".to_string()));
+    }
+    if matches!(
+        rel,
+        "AGENTS.md"
+            | "CITATION.cff"
+            | "CONTRIBUTING.md"
+            | "LICENSE-APACHE"
+            | "LICENSE-CC-BY-4.0"
+            | "LICENSE-MIT"
+            | "LICENSE.md"
+            | "README.md"
+            | "README_ja.md"
+    ) {
+        return Some((CircularLayer::Envelope, "envelope/governance".to_string()));
+    }
+    None
+}
+
 /// Canonical path of the auto-generated workspace architecture map checked for staleness.
-pub const ARCHITECTURE_MAP_REL_PATH: &str = "docs/architecture/ARCHITECTURE_MAP.md";
+pub const ARCHITECTURE_MAP_REL_PATH: &str = "docs/maps/ARCHITECTURE_MAP.md";
 
 /// Canonical path of the auto-generated verification envelope map checked for staleness.
-pub const VERIFICATION_MAP_REL_PATH: &str = "docs/architecture/VERIFICATION_MAP.md";
+pub const VERIFICATION_MAP_REL_PATH: &str = "docs/maps/VERIFICATION_MAP.md";
 
 /// Canonical path of the auto-generated topological excision map checked for staleness.
-pub const EXCISION_MAP_REL_PATH: &str = "docs/architecture/EXCISION_MAP.md";
+pub const EXCISION_MAP_REL_PATH: &str = "docs/maps/EXCISION_MAP.md";
+
+/// Canonical path of the auto-generated boundary cell witness map checked for staleness.
+pub const BOUNDARY_CELL_MAP_REL_PATH: &str = "docs/maps/BOUNDARY_CELL_MAP.md";
 
 /// Canonical `Lv.0` wire-protocol constants SSOT read by map renderers for ABI version display.
-pub const WIRE_SSOT_REL_PATH: &str = "crates/liminal/src/invariants.rs";
+pub const WIRE_SSOT_REL_PATH: &str = "substrate/abstraction/liminal/src/invariants.rs";

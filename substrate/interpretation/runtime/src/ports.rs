@@ -1,0 +1,830 @@
+// name: substrate/interpretation/runtime/src/ports.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Pure `R1` abstract capability ports, affine enforcement permits, and `Copy` zero-`String`
+//! security boundary error types (`0 unsafe`, `0 std::fs/net/process`, `0` external deps, WASM).
+//!
+//! Under the Non-Definition of Realization principle, `platform/{fs,crypto,net,process}` crates
+//! only project these contracts onto OS and cryptographic primitives without introducing custom
+//! formats, domain semantics, or raw string errors.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::path_policy::{PathGuardError, validate_archive_relative_path};
+use crate::state_store::scrub_vec_capacity;
+
+/// Audited two-choice cryptographic hash algorithm (zero weak legacy hashes at type level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HashAlgorithm {
+    /// Modern high-throughput default: BLAKE3 (`0xFF03` / `integrity.blake3`).
+    #[default]
+    Blake3,
+    /// Explicit compatibility option: SHA-256 (`0xFF01` / `integrity.sha256`).
+    Sha256,
+}
+
+impl HashAlgorithm {
+    /// Returns the canonical `Lv.2` security section ID (`0xFF01` or `0xFF03`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn section_kind(self) -> u16 {
+        match self {
+            Self::Sha256 => liminika_core::SECTION_KIND_CONTENT_HASH,
+            Self::Blake3 => liminika_core::SECTION_KIND_BLAKE3_DIGEST,
+        }
+    }
+
+    /// Returns the canonical `.lmnkp` archive integrity entry name.
+    #[inline(always)]
+    #[must_use]
+    pub const fn archive_entry_name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "integrity.sha256",
+            Self::Blake3 => "integrity.blake3",
+        }
+    }
+}
+
+impl fmt::Display for HashAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sha256 => f.write_str("sha256"),
+            Self::Blake3 => f.write_str("blake3"),
+        }
+    }
+}
+
+/// Structured fail-closed integrity failure taxonomy (`Copy`, zero raw strings).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntegrityFailureKind {
+    /// Underlying `Lv.2` container framing or CRC32 check failed.
+    ContainerCorrupted,
+    /// Key bytes had invalid length, weak/small-order curve point, or all-zero seed.
+    InvalidKey,
+    /// Integrity payload had invalid byte length, ordering, flags, or conflicting dual digests.
+    MalformedPayload,
+    /// Detached signature appeared without a paired SHA-256 or BLAKE3 content hash.
+    SignatureWithoutContentHash,
+    /// Embedded content hash disagreed with recomputed canonical transcript digest.
+    ContentHashMismatch,
+    /// Strict Ed25519 signature verification failed (including cross-algorithm swap).
+    SignatureVerificationFailed,
+    /// Artifact trust level did not satisfy the caller's policy requirement.
+    PolicyRequirementUnmet,
+    /// OS cryptographic randomness source failed or returned degenerate all-zero entropy.
+    RngFailed,
+    /// Unsupported `.lmnkl` space state metadata schema version.
+    UnsupportedSchema,
+    /// Persisted `topology_crc32` disagreed with expected graph topology.
+    TopologyCrcMismatch,
+    /// Persisted `space_binding_crc32` disagreed with expected space identity.
+    SpaceBindingCrcMismatch,
+    /// `SpaceStateMeta` carried unknown `origin_flags` bits or non-zero reserved bytes.
+    ReservedBitsNonZero,
+    /// Required `.lmnkl` section was missing, truncated, or failed SSOT restore checks.
+    InvalidSectionPayload,
+    /// Confidential/local-only `.lmnkl` state cannot downgrade-load into a public space.
+    ConfidentialDowngradeDenied,
+    /// `.lmnkl` container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT`.
+    MissingLocalSnapshotFlags,
+}
+
+impl fmt::Display for IntegrityFailureKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::ContainerCorrupted => "container framing or CRC32 corruption",
+            Self::InvalidKey => "invalid or weak cryptographic key material",
+            Self::MalformedPayload => "malformed integrity or security section payload",
+            Self::SignatureWithoutContentHash => "signature present without paired content hash",
+            Self::ContentHashMismatch => "cryptographic content hash mismatch",
+            Self::SignatureVerificationFailed => "strict signature verification failed",
+            Self::PolicyRequirementUnmet => "integrity policy requirement unmet",
+            Self::RngFailed => "cryptographic randomness source failure",
+            Self::UnsupportedSchema => "unsupported .lmnkl schema version",
+            Self::TopologyCrcMismatch => "topology_crc32 mismatch",
+            Self::SpaceBindingCrcMismatch => "space_binding_crc32 mismatch",
+            Self::ReservedBitsNonZero => "reserved bits or unknown origin_flags non-zero",
+            Self::InvalidSectionPayload => "invalid or missing .lmnkl section payload",
+            Self::ConfidentialDowngradeDenied => "confidential downgrade-load denied",
+            Self::MissingLocalSnapshotFlags => "missing local snapshot container flags",
+        };
+        f.write_str(msg)
+    }
+}
+
+/// Structured fail-closed error returned by `RawSlotStore` and `LocalBlobStore` ports (`Copy`,
+/// zero raw strings, separating `TransientIo` from `IntegrityUndefined`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageError {
+    /// Transient OS or backing-store I/O failure exposing only coarse [`std::io::ErrorKind`].
+    TransientIo(std::io::ErrorKind),
+    /// Fail-closed integrity, framing, or cryptographic failure.
+    IntegrityUndefined(IntegrityFailureKind),
+    /// Path guard rejection (traversal, symlink/reparse, or reserved device name).
+    PathGuard(PathGuardError),
+    /// Target file already exists when `overwrite == false`.
+    AlreadyExists,
+    /// Payload exceeded configured byte ceiling.
+    LimitExceeded,
+    /// Disk persistence denied in `PersistenceMode::Ephemeral`.
+    EphemeralPersistDenied,
+    /// Platform owner-ACL enforcement failed.
+    Acl(AclEnforceError),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TransientIo(kind) => write!(f, "transient storage I/O error: {kind:?}"),
+            Self::IntegrityUndefined(kind) => write!(f, "storage integrity undefined: {kind}"),
+            Self::PathGuard(e) => write!(f, "storage path guard error: {e}"),
+            Self::AlreadyExists => f.write_str("target file already exists"),
+            Self::LimitExceeded => f.write_str("storage payload exceeds configured byte ceiling"),
+            Self::EphemeralPersistDenied => f.write_str("persistence denied in ephemeral mode"),
+            Self::Acl(e) => write!(f, "storage ACL enforcement error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<PathGuardError> for StorageError {
+    fn from(e: PathGuardError) -> Self {
+        Self::PathGuard(e)
+    }
+}
+
+impl From<AclEnforceError> for StorageError {
+    fn from(e: AclEnforceError) -> Self {
+        Self::Acl(e)
+    }
+}
+
+/// Structured fail-closed error returned by cryptographic realization ports (`Copy`, zero strings).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CryptoError {
+    /// OS entropy generation failed or produced an all-zero seed.
+    RngFailed,
+    /// Key bytes had an invalid length, non-canonical encoding, or weak curve point.
+    InvalidKey,
+    /// Strict signature verification failed.
+    SignatureVerificationFailed,
+    /// Malformed digest or signature payload.
+    MalformedPayload,
+}
+
+impl fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::RngFailed => "CSPRNG failure",
+            Self::InvalidKey => "invalid cryptographic key",
+            Self::SignatureVerificationFailed => "signature verification failed",
+            Self::MalformedPayload => "malformed cryptographic payload",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for CryptoError {}
+
+/// Structured fail-closed error returned by [`FileAclEnforcer`] (`Copy`, zero raw strings).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AclEnforceError {
+    /// `SystemRoot` environment variable was missing, relative, UNC, or contained control chars.
+    InvalidSystemRoot,
+    /// Required OS ACL utility (`whoami.exe` / `icacls.exe`) was absent or a reparse point.
+    ToolMissing,
+    /// OS ACL utility returned a non-zero exit code or malformed output.
+    CommandFailed,
+    /// Post-ACL verification failed to confirm owner-only full control without broad ACEs.
+    VerificationFailed,
+    /// Path guard rejected the target or utility ancestor path.
+    PathGuard(PathGuardError),
+    /// Coarse OS I/O error kind encountered while enforcing ACLs.
+    Io(std::io::ErrorKind),
+}
+
+impl fmt::Display for AclEnforceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSystemRoot => f.write_str("invalid SystemRoot path for ACL enforcement"),
+            Self::ToolMissing => f.write_str("required OS ACL tool missing or invalid"),
+            Self::CommandFailed => f.write_str("OS ACL command execution failed"),
+            Self::VerificationFailed => f.write_str("owner-only ACL post-verification failed"),
+            Self::PathGuard(e) => write!(f, "ACL path guard error: {e}"),
+            Self::Io(kind) => write!(f, "ACL I/O error: {kind:?}"),
+        }
+    }
+}
+
+impl std::error::Error for AclEnforceError {}
+
+impl From<PathGuardError> for AclEnforceError {
+    fn from(e: PathGuardError) -> Self {
+        Self::PathGuard(e)
+    }
+}
+
+/// Structured fail-closed error returned by process realization ports (`Copy`, zero raw strings).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcessError {
+    /// Launch permit was missing required invariants.
+    InvalidPermit,
+    /// Child process failed to spawn (`ErrorKind` only).
+    SpawnFailed(std::io::ErrorKind),
+    /// Child process exited unsuccessfully.
+    ExitFailed,
+    /// Owner-ACL enforcement failure.
+    Acl(AclEnforceError),
+}
+
+impl fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPermit => f.write_str("invalid verified launch permit"),
+            Self::SpawnFailed(kind) => write!(f, "process spawn failed: {kind:?}"),
+            Self::ExitFailed => f.write_str("process exited with non-zero status"),
+            Self::Acl(e) => write!(f, "process ACL error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProcessError {}
+
+impl From<AclEnforceError> for ProcessError {
+    fn from(e: AclEnforceError) -> Self {
+        Self::Acl(e)
+    }
+}
+
+/// Structured fail-closed error returned by loopback transport ports (`Copy`, zero raw strings).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NetError {
+    /// Endpoint failed numeric loopback validation (`127.x.y.z` / `[::1]`, non-zero port).
+    InvalidEndpoint,
+    /// Loopback connection failed (`ErrorKind` only).
+    ConnectFailed(std::io::ErrorKind),
+    /// Loopback stream read/write failed (`ErrorKind` only).
+    Io(std::io::ErrorKind),
+    /// Cumulative turn wall-clock deadline expired.
+    DeadlineExceeded,
+    /// Caller lacked a valid egress permit.
+    EgressDenied,
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidEndpoint => f.write_str("invalid loopback endpoint"),
+            Self::ConnectFailed(kind) => write!(f, "loopback connect failed: {kind:?}"),
+            Self::Io(kind) => write!(f, "loopback stream I/O error: {kind:?}"),
+            Self::DeadlineExceeded => f.write_str("loopback turn deadline exceeded"),
+            Self::EgressDenied => f.write_str("egress permit denied"),
+        }
+    }
+}
+
+impl std::error::Error for NetError {}
+
+// ===================================================================
+// Affine Enforcement Permits (`!Copy`, `!Clone`)
+// ===================================================================
+
+/// Affine (non-`Copy`, non-`Clone`) witness authorizing one verified local process launch.
+///
+/// ```compile_fail,E0382
+/// use liminika_runtime::VerifiedLaunchPermit;
+///
+/// fn consume(_: VerifiedLaunchPermit) {}
+/// fn cannot_reuse(permit: VerifiedLaunchPermit) {
+///     consume(permit);
+///     consume(permit);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedLaunchPermit {
+    topology_crc32: u32,
+    epoch: u32,
+}
+
+impl VerifiedLaunchPermit {
+    /// Mints an affine launch witness bound to `(topology_crc32, epoch)`.
+    #[must_use]
+    pub const fn new(topology_crc32: u32, epoch: u32) -> Self {
+        Self {
+            topology_crc32,
+            epoch,
+        }
+    }
+
+    /// Returns the bound `topology_crc32`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn topology_crc32(&self) -> u32 {
+        self.topology_crc32
+    }
+
+    /// Returns the bound logical epoch.
+    #[inline(always)]
+    #[must_use]
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+}
+
+/// Affine (non-`Copy`, non-`Clone`) witness authorizing one loopback network egress operation.
+///
+/// ```compile_fail,E0382
+/// use liminika_runtime::EgressPermit;
+///
+/// fn consume(_: EgressPermit) {}
+/// fn cannot_reuse(p: EgressPermit) {
+///     consume(p);
+///     consume(p);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct EgressPermit {
+    topology_crc32: u32,
+    public_only: bool,
+}
+
+impl EgressPermit {
+    /// Mints an affine egress permit bound to `topology_crc32`.
+    #[must_use]
+    pub const fn new(topology_crc32: u32, public_only: bool) -> Self {
+        Self {
+            topology_crc32,
+            public_only,
+        }
+    }
+
+    /// Returns the bound `topology_crc32`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn topology_crc32(&self) -> u32 {
+        self.topology_crc32
+    }
+
+    /// Returns `true` when this permit authorizes strictly public-zone traffic.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_public_only(&self) -> bool {
+        self.public_only
+    }
+}
+
+/// Affine (non-`Copy`, non-`Clone`) lock witness proving `ScopeFrame::PublicOnly` confinement.
+///
+/// ```compile_fail,E0277
+/// use liminika_runtime::PublicOnlyLockWitness;
+///
+/// fn require_clone<T: Clone>(_: T) {}
+/// fn cannot_clone(w: PublicOnlyLockWitness) {
+///     require_clone(w);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct PublicOnlyLockWitness {
+    base_macro_epoch: u32,
+}
+
+impl PublicOnlyLockWitness {
+    /// Mints an affine public-only lock witness stamped with `base_macro_epoch`.
+    #[must_use]
+    pub const fn new(base_macro_epoch: u32) -> Self {
+        Self { base_macro_epoch }
+    }
+
+    /// Returns the macro epoch at which public-only lock was acquired.
+    #[inline(always)]
+    #[must_use]
+    pub const fn base_macro_epoch(&self) -> u32 {
+        self.base_macro_epoch
+    }
+}
+
+// ===================================================================
+// R1 Abstract Capability Ports
+// ===================================================================
+
+/// Entropy port supplying 128-bit nonces for atomic temporary file names (`platform/crypto`
+/// supplies OS CSPRNG; in-memory/WASM tests supply [`CounterNonceSource`]).
+pub trait TempNonceSource: Send + Sync {
+    /// Produces a fresh 16-byte nonce.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::RngFailed`] if entropy generation fails.
+    fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError>;
+}
+
+/// Deterministic counter-based [`TempNonceSource`] for pure in-memory and WASM tests.
+#[derive(Debug, Default)]
+pub struct CounterNonceSource {
+    counter: AtomicU64,
+}
+
+impl CounterNonceSource {
+    /// Creates a deterministic counter nonce source starting at `seed`.
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            counter: AtomicU64::new(seed),
+        }
+    }
+}
+
+impl TempNonceSource for CounterNonceSource {
+    fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError> {
+        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&seq.to_le_bytes());
+        out[8..16].copy_from_slice(&(seq ^ 0xA5A5_5A5A_1357_2468).to_le_bytes());
+        Ok(out)
+    }
+}
+
+/// Abstract OS owner-only ACL enforcement port (`platform/process` implements this on Windows via
+/// System32 `whoami.exe` + `icacls.exe`, keeping `platform/fs` at `0 std::process` and `0 std::env`).
+pub trait FileAclEnforcer: Send + Sync {
+    /// Restricts `path` to owner-only full control and verifies no broad ACEs remain.
+    ///
+    /// # Errors
+    /// Returns [`AclEnforceError`] if ACL enforcement or post-verification fails.
+    fn enforce_owner_only(&self, path: &Path) -> Result<(), AclEnforceError>;
+}
+
+/// Abstract confined byte-slot storage port (`MemorySlotStore` for pure/WASM; `FsSlotStore` in
+/// `platform/fs` for physical disk realization).
+pub trait RawSlotStore: Send + Sync {
+    /// Reads bounded bytes from confined relative path `rel_path`, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation, byte-ceiling overflow, or I/O error.
+    fn read_confined_slot(
+        &self,
+        rel_path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Atomically writes `bytes` to confined relative path `rel_path`.
+    ///
+    /// When `owner_only` is `true`, implementations must apply owner-only permissions/ACLs before
+    /// exposing the file.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation, ACL failure, or I/O error.
+    fn write_confined_slot_atomic(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        owner_only: bool,
+    ) -> Result<(), StorageError>;
+
+    /// Quarantines a corrupted slot at `rel_path` fail-closed (best-effort on missing slots).
+    fn quarantine_corrupt(&self, rel_path: &str);
+
+    /// Permanently deletes and scrubs a confined slot at `rel_path` (idempotent when absent).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation, symlink/reparse point, or OS I/O error.
+    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError>;
+}
+
+impl<T: RawSlotStore + ?Sized> RawSlotStore for std::sync::Arc<T> {
+    fn read_confined_slot(
+        &self,
+        rel_path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        (**self).read_confined_slot(rel_path, max_bytes)
+    }
+
+    fn write_confined_slot_atomic(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        owner_only: bool,
+    ) -> Result<(), StorageError> {
+        (**self).write_confined_slot_atomic(rel_path, bytes, owner_only)
+    }
+
+    fn quarantine_corrupt(&self, rel_path: &str) {
+        (**self).quarantine_corrupt(rel_path);
+    }
+
+    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
+        (**self).delete_slot(rel_path)
+    }
+}
+
+/// Pure in-memory [`RawSlotStore`] (`0 std::fs`, WASM-compatible, zero-scrubs dropped slots).
+#[derive(Debug, Default)]
+pub struct MemorySlotStore {
+    slots: Mutex<BTreeMap<String, Vec<u8>>>,
+    quarantined: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MemorySlotStore {
+    /// Creates an empty in-memory [`RawSlotStore`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of live stored slots.
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.slots.lock().map_or(0, |m| m.len())
+    }
+
+    /// Returns the number of quarantined corrupt slots.
+    #[must_use]
+    pub fn quarantined_count(&self) -> usize {
+        self.quarantined.lock().map_or(0, |m| m.len())
+    }
+}
+
+impl RawSlotStore for MemorySlotStore {
+    fn read_confined_slot(
+        &self,
+        rel_path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        validate_archive_relative_path(rel_path)?;
+        let guard = self
+            .slots
+            .lock()
+            .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        let Some(buf) = guard.get(rel_path) else {
+            return Ok(None);
+        };
+        if (buf.len() as u64) > max_bytes {
+            return Err(StorageError::LimitExceeded);
+        }
+        Ok(Some(buf.clone()))
+    }
+
+    fn write_confined_slot_atomic(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        _owner_only: bool,
+    ) -> Result<(), StorageError> {
+        validate_archive_relative_path(rel_path)?;
+        let mut guard = self
+            .slots
+            .lock()
+            .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        if let Some(mut prev) = guard.insert(rel_path.to_string(), bytes.to_vec()) {
+            scrub_vec_capacity(&mut prev);
+        }
+        Ok(())
+    }
+
+    fn quarantine_corrupt(&self, rel_path: &str) {
+        if validate_archive_relative_path(rel_path).is_err() {
+            return;
+        }
+        if let Ok(mut slots) = self.slots.lock()
+            && let Some(raw) = slots.remove(rel_path)
+            && let Ok(mut q) = self.quarantined.lock()
+        {
+            q.insert(rel_path.to_string(), raw);
+        }
+    }
+
+    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
+        validate_archive_relative_path(rel_path)?;
+        let mut guard = self
+            .slots
+            .lock()
+            .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        if let Some(mut old) = guard.remove(rel_path) {
+            scrub_vec_capacity(&mut old);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MemorySlotStore {
+    fn drop(&mut self) {
+        if let Ok(slots) = self.slots.get_mut() {
+            for buf in slots.values_mut() {
+                scrub_vec_capacity(buf);
+            }
+            slots.clear();
+        }
+        if let Ok(q) = self.quarantined.get_mut() {
+            for buf in q.values_mut() {
+                scrub_vec_capacity(buf);
+            }
+            q.clear();
+        }
+    }
+}
+
+/// Cryptographic digest and future AEAD seal port (`platform/crypto` provides audited BLAKE3 and
+/// SHA-256).
+pub trait StateSealCipher: Send + Sync {
+    /// Computes a 32-byte digest over contiguous `data`.
+    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32];
+
+    /// Computes a 32-byte digest over an ordered sequence of byte slices.
+    fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32];
+}
+
+/// Cryptographic signature verification port (`platform/crypto` provides Ed25519 `verify_strict`).
+pub trait SignatureVerifier: Send + Sync {
+    /// Validates a raw 32-byte verifying public key (rejecting invalid points and weak keys).
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidKey`] if the key is malformed or weak.
+    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError>;
+
+    /// Strictly verifies a 64-byte detached signature over `message` against `pubkey`.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidKey`] or [`CryptoError::SignatureVerificationFailed`].
+    fn verify_strict(
+        &self,
+        pubkey: &[u8; 32],
+        message: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), CryptoError>;
+}
+
+/// Signing key port producing detached 64-byte signatures without exposing raw seed bytes.
+pub trait KeyProvider: Send + Sync {
+    /// Returns the paired 32-byte verifying public key.
+    fn verifying_key_bytes(&self) -> [u8; 32];
+
+    /// Signs `message`, returning the 64-byte detached signature.
+    fn sign_message(&self, message: &[u8]) -> [u8; 64];
+}
+
+/// Optional Level-2 deterministic replay blob storage port (active `R1` contract).
+pub trait LocalBlobStore: Send + Sync {
+    /// Stores an opaque sealed replay blob under `key`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation or backing-store failure.
+    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
+
+    /// Loads a bounded replay blob for `key`, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation, ceiling overflow, or I/O failure.
+    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Deletes and scrubs a replay blob for `key`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation or I/O failure.
+    fn delete_blob(&self, key: &str) -> Result<(), StorageError>;
+}
+
+/// Pure in-memory [`LocalBlobStore`] implementation for offline tests and WASM runtimes.
+#[derive(Debug, Default)]
+pub struct MemoryBlobStore {
+    inner: MemorySlotStore,
+}
+
+impl MemoryBlobStore {
+    /// Creates an empty in-memory [`LocalBlobStore`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl LocalBlobStore for MemoryBlobStore {
+    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.inner.write_confined_slot_atomic(key, bytes, true)
+    }
+
+    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.read_confined_slot(key, max_bytes)
+    }
+
+    fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+        self.inner.delete_slot(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_slot_and_blob_stores_enforce_path_guard_limits_and_quarantine() {
+        let store = MemorySlotStore::new();
+        assert!(matches!(
+            store.write_confined_slot_atomic("../escape.bin", b"x", true),
+            Err(StorageError::PathGuard(_))
+        ));
+        store
+            .write_confined_slot_atomic("slots/a.lmnkl", b"0123456789", true)
+            .expect("write slot");
+        assert_eq!(store.slot_count(), 1);
+        assert_eq!(
+            store.read_confined_slot("slots/a.lmnkl", 16).unwrap(),
+            Some(b"0123456789".to_vec())
+        );
+        assert!(matches!(
+            store.read_confined_slot("slots/a.lmnkl", 4),
+            Err(StorageError::LimitExceeded)
+        ));
+        store.quarantine_corrupt("slots/a.lmnkl");
+        assert_eq!(store.slot_count(), 0);
+        assert_eq!(store.quarantined_count(), 1);
+
+        let blobs = MemoryBlobStore::new();
+        blobs.put_blob("replay/b0.bin", b"sealed").expect("put");
+        assert_eq!(
+            blobs.get_blob("replay/b0.bin", 32).unwrap(),
+            Some(b"sealed".to_vec())
+        );
+        blobs.delete_blob("replay/b0.bin").expect("delete");
+        assert_eq!(blobs.get_blob("replay/b0.bin", 32).unwrap(), None);
+    }
+
+    #[test]
+    fn port_error_enums_and_permits_fire_and_format_cleanly() {
+        let nonce_src = CounterNonceSource::new(1);
+        let n1 = nonce_src.next_nonce_16().expect("n1");
+        let n2 = nonce_src.next_nonce_16().expect("n2");
+        assert_ne!(n1, n2);
+
+        let launch = VerifiedLaunchPermit::new(0x1234, 7);
+        assert_eq!(launch.topology_crc32(), 0x1234);
+        assert_eq!(launch.epoch(), 7);
+        let permit = EgressPermit::new(0x5678, true);
+        assert_eq!(permit.topology_crc32(), 0x5678);
+        assert!(permit.is_public_only());
+        let lock = PublicOnlyLockWitness::new(9);
+        assert_eq!(lock.base_macro_epoch(), 9);
+
+        let storage_errs = [
+            StorageError::TransientIo(std::io::ErrorKind::NotFound),
+            StorageError::IntegrityUndefined(IntegrityFailureKind::ContentHashMismatch),
+            StorageError::PathGuard(PathGuardError::EmptyPath),
+            StorageError::AlreadyExists,
+            StorageError::LimitExceeded,
+            StorageError::EphemeralPersistDenied,
+            StorageError::Acl(AclEnforceError::VerificationFailed),
+        ];
+        for err in storage_errs {
+            assert!(!err.to_string().is_empty());
+        }
+        let crypto_errs = [
+            CryptoError::RngFailed,
+            CryptoError::InvalidKey,
+            CryptoError::SignatureVerificationFailed,
+            CryptoError::MalformedPayload,
+        ];
+        for err in crypto_errs {
+            assert!(!err.to_string().is_empty());
+        }
+        let proc_errs = [
+            ProcessError::InvalidPermit,
+            ProcessError::SpawnFailed(std::io::ErrorKind::NotFound),
+            ProcessError::ExitFailed,
+            ProcessError::Acl(AclEnforceError::ToolMissing),
+        ];
+        for err in proc_errs {
+            assert!(!err.to_string().is_empty());
+        }
+        let acl_errs = [
+            AclEnforceError::InvalidSystemRoot,
+            AclEnforceError::ToolMissing,
+            AclEnforceError::CommandFailed,
+            AclEnforceError::VerificationFailed,
+            AclEnforceError::PathGuard(PathGuardError::EmptyPath),
+            AclEnforceError::Io(std::io::ErrorKind::PermissionDenied),
+        ];
+        for err in acl_errs {
+            assert!(!err.to_string().is_empty());
+        }
+        let net_errs = [
+            NetError::InvalidEndpoint,
+            NetError::ConnectFailed(std::io::ErrorKind::ConnectionRefused),
+            NetError::Io(std::io::ErrorKind::TimedOut),
+            NetError::DeadlineExceeded,
+            NetError::EgressDenied,
+        ];
+        for err in net_errs {
+            assert!(!err.to_string().is_empty());
+        }
+    }
+}

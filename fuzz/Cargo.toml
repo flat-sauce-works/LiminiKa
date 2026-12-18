@@ -3,7 +3,7 @@
 
 [package]
 name = "liminika-fuzz"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -18,16 +18,17 @@ resolver = "3"
 
 [dependencies]
 libfuzzer-sys = "0.4"
-liminika-bridge-llama = { path = "../bridges/llama" }
-liminika-core = { path = "../crates/core" }
-liminika-ffi = { path = "../crates/ffi" }
-liminika-host = { path = "../crates/host" }
-liminika-kernel = { path = "../crates/kernel" }
-liminika-liminal = { path = "../crates/liminal" }
-liminika-llm = { path = "../adapters/llm", default-features = false }
-liminika-projection = { path = "../adapters/projection" }
-liminika-spec = { path = "../crates/spec" }
-liminika-store = { path = "../crates/store" }
+liminika-core = { version = "0.10.0", path = "../substrate/abstraction/core" }
+liminika-ffi = { version = "0.10.0", path = "../substrate/interpretation/ffi" }
+liminika-kernel = { version = "0.10.0", path = "../substrate/abstraction/kernel" }
+liminika-liminal = { version = "0.10.0", path = "../substrate/abstraction/liminal" }
+liminika-llama = { version = "0.10.0", path = "../apps/liminika/llama" }
+liminika-llm = { version = "0.10.0", path = "../adapters/llm", default-features = false }
+liminika-platform-crypto = { version = "0.10.0", path = "../platform/crypto" }
+liminika-platform-fs = { version = "0.10.0", path = "../platform/fs" }
+liminika-projection = { version = "0.10.0", path = "../adapters/projection" }
+liminika-runtime = { version = "0.10.0", path = "../substrate/interpretation/runtime" }
+liminika-spec = { version = "0.10.0", path = "../substrate/interpretation/spec" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -83,8 +84,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "bridge_llama_parser"
-path = "fuzz_targets/bridge_llama_parser.rs"
+name = "llama_wire_parser"
+path = "fuzz_targets/llama_wire_parser.rs"
 test = false
 doc = false
 bench = false

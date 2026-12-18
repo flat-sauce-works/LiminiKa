@@ -16,14 +16,16 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    BINARY_OR_NON_LF_EXTS, CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS,
-    COPYLEFT_SCAN_EXCLUDED_PATHS, CoverageState, EXTERNAL_TOOL_CONTRACTS, ExternalToolContract,
-    GLOBAL_IGNORE_ALLOWLIST, IGNORE_SCAN_ROOTS, INVARIANT_OBLIGATIONS, IgnoredTestAllowEntry,
-    InvariantObligation, REGISTERED_XTASK_GATE_IDS, VerificationAnchor,
+    BINARY_OR_NON_LF_EXTS, BOUNDARY_CELLS, BoundaryCellSpec, CI_WORKFLOW_REL_PATH,
+    COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS, CircularSegment, CoverageState,
+    EXTERNAL_TOOL_CONTRACTS, EnvelopeBranch, ExternalToolContract, GLOBAL_IGNORE_ALLOWLIST,
+    IGNORE_SCAN_ROOTS, INVARIANT_OBLIGATIONS, IgnoredTestAllowEntry, InvariantObligation,
+    MAX_BOUNDARY_CELLS, MIN_BOUNDARY_CELLS, REGISTERED_XTASK_GATE_IDS, VerificationAnchor,
 };
+#[cfg(test)]
+use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, line_number_at, parse_ci_job_blocks, read_ident, rel_posix, skip_ws,
-    strip_comments_and_literals_preserve_tests, strip_hash_comments, walk_rs_files,
+    RepoTree, line_number_at, parse_ci_job_blocks, read_ident, skip_ws, strip_hash_comments,
 };
 
 /// Pure scanner detecting copyleft or non-permissive license keywords in text (case-insensitive).
@@ -279,22 +281,22 @@ fn find_attached_fn_name(code: &str, attr_end: usize) -> Option<String> {
 /// `(1-based line, fn_name)` pairs.
 #[cfg(test)]
 pub fn scan_ignored_tests_in_source(raw_source: &str) -> Vec<(usize, String)> {
-    let code = strip_comments_and_literals_preserve_tests(raw_source);
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    let code = parsed.full_code();
     let mut found = Vec::new();
-    for (start, end, compact) in iter_outer_attributes(&code) {
+    for (start, end, compact) in iter_outer_attributes(code) {
         if attr_is_ignore_marker(&compact) {
-            let lineno = line_number_at(&code, start);
+            let lineno = line_number_at(code, start);
             let fn_name =
-                find_attached_fn_name(&code, end).unwrap_or_else(|| "<unattached>".to_string());
+                find_attached_fn_name(code, end).unwrap_or_else(|| "<unattached>".to_string());
             found.push((lineno, fn_name));
         }
     }
     found
 }
 
-/// Verifies `raw_source` for a [`VerificationAnchor::RustTest`] symbol: locates `fn <fn_name>(`
-/// (including inside `#[cfg(test)]`), checks its immediately preceding attribute block for `#[test]`,
-/// and fails closed on `#[ignore]` unless `allow_ignored` is `true`.
+/// Test convenience wrapper around [`verify_rust_test_anchor_in_code`].
+#[cfg(test)]
 pub fn verify_rust_test_anchor_in_source(
     raw_source: &str,
     rel_path: &str,
@@ -302,18 +304,36 @@ pub fn verify_rust_test_anchor_in_source(
     allow_ignored: bool,
     obligation_id: &str,
 ) -> Vec<String> {
-    let code = strip_comments_and_literals_preserve_tests(raw_source);
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    verify_rust_test_anchor_in_code(
+        parsed.full_code(),
+        rel_path,
+        fn_name,
+        allow_ignored,
+        obligation_id,
+    )
+}
+
+/// Verifies pre-stripped `code` (`ParsedRustFile::full_code()`) for a [`VerificationAnchor::RustTest`]
+/// symbol without re-lexing the file.
+pub fn verify_rust_test_anchor_in_code(
+    code: &str,
+    rel_path: &str,
+    fn_name: &str,
+    allow_ignored: bool,
+    obligation_id: &str,
+) -> Vec<String> {
     let bytes = code.as_bytes();
     let n = bytes.len();
-    let attrs = iter_outer_attributes(&code);
+    let attrs = iter_outer_attributes(code);
 
     let mut pos = 0usize;
     let mut matched_offsets: Vec<usize> = Vec::new();
     while pos < n {
-        if let Some((ident, next_pos)) = read_ident(&code, pos) {
+        if let Some((ident, next_pos)) = read_ident(code, pos) {
             if ident == "fn" {
                 let name_pos = skip_ws(bytes, next_pos);
-                if let Some((cand, after_name)) = read_ident(&code, name_pos) {
+                if let Some((cand, after_name)) = read_ident(code, name_pos) {
                     let after_ws = skip_ws(bytes, after_name);
                     if cand == fn_name
                         && after_ws < n
@@ -339,8 +359,6 @@ pub fn verify_rust_test_anchor_in_source(
     let mut violations = Vec::new();
     let mut any_has_test_attr = false;
     for fn_offset in matched_offsets {
-        // Walk backwards from `fn_offset` to the previous item/block boundary (`{`, `}`, or `;`)
-        // so inner helper functions cannot inherit attributes outside their enclosing block.
         let mut boundary = 0usize;
         let mut b = fn_offset;
         while b > 0 {
@@ -367,7 +385,7 @@ pub fn verify_rust_test_anchor_in_source(
             any_has_test_attr = true;
         }
         if has_ignore_attr && !allow_ignored {
-            let lineno = line_number_at(&code, fn_offset);
+            let lineno = line_number_at(code, fn_offset);
             violations.push(format!(
                 "Verification envelope ({obligation_id}): `{rel_path}:{lineno}` `fn {fn_name}` \
                  carries unauthorized `#[ignore]` (allow_ignored = false)"
@@ -398,13 +416,8 @@ pub fn check_global_ignore_allowlist(
 
     let mut violations = Vec::new();
     for &root_rel in IGNORE_SCAN_ROOTS {
-        let dir = repo_root.join(root_rel);
-        if !dir.is_dir() {
-            continue;
-        }
-        for rs_file in walk_rs_files(&dir) {
-            let rel = rel_posix(repo_root, &rs_file);
-            let parsed = match tree.get_or_parse_rs(repo_root, &rel) {
+        for rel in tree.rs_files_under(root_rel) {
+            let parsed = match tree.parsed_rust(repo_root, rel) {
                 Ok(p) => p,
                 Err(e) => {
                     violations.push(format!(
@@ -413,17 +426,15 @@ pub fn check_global_ignore_allowlist(
                     continue;
                 }
             };
-            let code = parsed
-                .ir
-                .render_code_preserve_lines(&parsed.source, true, false, true);
-            for (start, end, compact) in iter_outer_attributes(&code) {
+            let code = parsed.full_code();
+            for (start, end, compact) in iter_outer_attributes(code) {
                 if attr_is_ignore_marker(&compact) {
-                    let lineno = line_number_at(&code, start);
-                    let fn_name = find_attached_fn_name(&code, end)
+                    let lineno = line_number_at(code, start);
+                    let fn_name = find_attached_fn_name(code, end)
                         .unwrap_or_else(|| "<unattached>".to_string());
                     if let Some((_, _, seen)) = allowed
                         .iter_mut()
-                        .find(|(file, name, _)| *file == rel.as_str() && *name == fn_name.as_str())
+                        .find(|(file, name, _)| *file == rel && *name == fn_name.as_str())
                     {
                         *seen = true;
                     } else {
@@ -553,17 +564,17 @@ pub fn check_invariant_obligations(
                     allow_ignored,
                 } => {
                     has_rust_test_anchor = true;
-                    if file.contains("crates/ffi/") {
+                    if file.contains("substrate/interpretation/ffi/") {
                         has_ctest_or_ffi_anchor = true;
                     }
-                    let Ok(parsed) = tree.get_or_parse_rs(repo_root, file) else {
+                    let Ok(parsed) = tree.parsed_rust(repo_root, file) else {
                         violations.push(format!(
                             "Verification envelope ({tag}): missing RustTest file `{file}`"
                         ));
                         continue;
                     };
-                    violations.extend(verify_rust_test_anchor_in_source(
-                        &parsed.source,
+                    violations.extend(verify_rust_test_anchor_in_code(
+                        parsed.full_code(),
                         file,
                         fn_name,
                         allow_ignored,
@@ -592,17 +603,13 @@ pub fn check_invariant_obligations(
                 }
                 VerificationAnchor::FuzzTarget { file } => {
                     has_fuzz_anchor = true;
-                    let Ok(parsed) = tree.get_or_parse_rs(repo_root, file) else {
+                    let Ok(parsed) = tree.parsed_rust(repo_root, file) else {
                         violations.push(format!(
                             "Verification envelope ({tag}): missing FuzzTarget file `{file}`"
                         ));
                         continue;
                     };
-                    let code =
-                        parsed
-                            .ir
-                            .render_code_preserve_lines(&parsed.source, true, false, true);
-                    if !code.contains("fuzz_target!") {
+                    if !parsed.full_code().contains("fuzz_target!") {
                         violations.push(format!(
                             "Verification envelope ({tag}): `{file}` does not invoke \
                              `fuzz_target!`"
@@ -660,6 +667,106 @@ pub fn check_invariant_obligations(
         }
     }
 
+    for seg in CircularSegment::ALL {
+        if !obligations.iter().any(|ob| ob.segment == seg) {
+            violations.push(format!(
+                "Verification envelope: circular ring segment `{}. {}` has zero invariant coverage",
+                seg.ordinal(),
+                seg.label()
+            ));
+        }
+    }
+    for br in EnvelopeBranch::ALL {
+        if !obligations.iter().any(|ob| ob.branch == br) {
+            violations.push(format!(
+                "Verification envelope: Envelope branch `{}` has zero invariant coverage",
+                br.label()
+            ));
+        }
+    }
+
+    violations
+}
+
+/// Verifies all curated [`BoundaryCellSpec`] entries in [`BOUNDARY_CELLS`]:
+/// 1. Cell count lies within `MIN_BOUNDARY_CELLS..=MAX_BOUNDARY_CELLS` (`15..=40`).
+/// 2. Unique IDs, unique `cell-...` kebab-case anchor IDs, non-empty `rule_mask`/`duality`.
+/// 3. Distinct paired positive + veto anchors, both live non-ignored `#[test]` functions (FK JOIN).
+/// 4. Complete coverage across all 5 [`CircularSegment`] intervals and all 4 [`EnvelopeBranch`]es.
+pub fn check_boundary_cells(
+    repo_root: &Path,
+    tree: &RepoTree,
+    cells: &[BoundaryCellSpec],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    if cells.len() < MIN_BOUNDARY_CELLS || cells.len() > MAX_BOUNDARY_CELLS {
+        violations.push(format!(
+            "Boundary cell gate: expected {MIN_BOUNDARY_CELLS}..={MAX_BOUNDARY_CELLS} curated \
+             cells, found {}",
+            cells.len()
+        ));
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_anchors = BTreeSet::new();
+    for cell in cells {
+        let tag = format!("{} [#{}]", cell.id, cell.anchor_id);
+        if !seen_ids.insert(cell.id) {
+            violations.push(format!("Boundary cell gate ({tag}): duplicate cell ID"));
+        }
+        if !cell.anchor_id.starts_with("cell-") || !is_valid_slug(cell.anchor_id) {
+            violations.push(format!(
+                "Boundary cell gate ({tag}): anchor_id must be kebab-case starting with `cell-`"
+            ));
+        } else if !seen_anchors.insert(cell.anchor_id) {
+            violations.push(format!("Boundary cell gate ({tag}): duplicate anchor_id"));
+        }
+        if cell.rule_mask.trim().is_empty() || cell.duality.trim().is_empty() {
+            violations.push(format!(
+                "Boundary cell gate ({tag}): rule_mask and duality must be non-empty"
+            ));
+        }
+        if cell.positive_anchor == cell.veto_anchor {
+            violations.push(format!(
+                "Boundary cell gate ({tag}): positive_anchor and veto_anchor must be distinct tests"
+            ));
+        }
+        for (role, (file, fn_name)) in [
+            ("positive", cell.positive_anchor),
+            ("veto", cell.veto_anchor),
+        ] {
+            let Ok(parsed) = tree.parsed_rust(repo_root, file) else {
+                violations.push(format!(
+                    "Boundary cell gate ({tag}): missing {role} RustTest file `{file}`"
+                ));
+                continue;
+            };
+            let role_tag = format!("{tag} {role}");
+            violations.extend(verify_rust_test_anchor_in_code(
+                parsed.full_code(),
+                file,
+                fn_name,
+                false,
+                &role_tag,
+            ));
+        }
+    }
+    for seg in CircularSegment::ALL {
+        if !cells.iter().any(|c| c.segment == seg) {
+            violations.push(format!(
+                "Boundary cell gate: circular ring segment `{}. {}` has zero boundary cells",
+                seg.ordinal(),
+                seg.label()
+            ));
+        }
+    }
+    for br in EnvelopeBranch::ALL {
+        if !cells.iter().any(|c| c.branch == br) {
+            violations.push(format!(
+                "Boundary cell gate: Envelope branch `{}` has zero boundary cells",
+                br.label()
+            ));
+        }
+    }
     violations
 }
 
@@ -678,6 +785,7 @@ pub fn run_verification_envelope_checks(repo_root: &Path, tree: &RepoTree) -> Ve
         tree,
         INVARIANT_OBLIGATIONS,
     ));
+    violations.extend(check_boundary_cells(repo_root, tree, BOUNDARY_CELLS));
     violations
 }
 
@@ -844,5 +952,43 @@ jobs:
         let stripped = strip_hash_comments(cmake);
         assert!(!stripped.contains("commented_out"));
         assert!(stripped.contains("add_test(NAME real_test)"));
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_boundary_cells_and_circular_coverage() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let tree = RepoTree::scan(root).expect("scan repo tree");
+        let live_hits = check_boundary_cells(root, &tree, BOUNDARY_CELLS);
+        assert!(
+            live_hits.is_empty(),
+            "live BOUNDARY_CELLS must pass FK JOIN and 5-segment/4-branch coverage: {live_hits:?}"
+        );
+
+        let mut bad = BOUNDARY_CELLS[0];
+        bad.anchor_id = "bad_anchor";
+        bad.veto_anchor = bad.positive_anchor;
+        let bad_hits = check_boundary_cells(root, &tree, &[bad]);
+        assert!(
+            bad_hits.iter().any(|m| m.contains("15..=40")),
+            "expected cell-count floor violation: {bad_hits:?}"
+        );
+        assert!(
+            bad_hits.iter().any(|m| m.contains("starting with `cell-`")),
+            "expected anchor_id format violation: {bad_hits:?}"
+        );
+        assert!(
+            bad_hits.iter().any(|m| m.contains("distinct tests")),
+            "expected aliased pos/veto violation: {bad_hits:?}"
+        );
+        assert!(
+            bad_hits.iter().any(|m| m.contains("circular ring segment")),
+            "expected uncovered ring segment violation: {bad_hits:?}"
+        );
+        assert!(
+            bad_hits.iter().any(|m| m.contains("Envelope branch")),
+            "expected uncovered Envelope branch violation: {bad_hits:?}"
+        );
     }
 }

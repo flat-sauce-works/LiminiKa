@@ -20,7 +20,7 @@ use liminika_core::{
 };
 use liminika_kernel::MAX_LANES;
 
-use crate::bridge::LANE_MEMORY_STEER;
+use crate::kernel_adapter::LANE_MEMORY_STEER;
 use crate::math::{
     RopeGeometry, compute_procrustes_phase_deltas_rad, cosine_similarity, quantize_phase_deltas_q7,
 };

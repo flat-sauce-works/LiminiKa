@@ -19,11 +19,15 @@
 use std::path::Path;
 
 use crate::envelope::{
-    ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_DECLASSIFY_DEFINITIONS, CONFINED_FORBIDDEN_DERIVES,
-    CONFINED_SECRET_TYPE_NAMES, MAX_DECLASSIFY_CALLS, MIN_CONFINEMENT_COMMENT_BODY_CHARS,
-    MONITORED_ERROR_ENUMS, SECURITY_ERROR_FORBIDDEN_FIELD_TYPES, WORKSPACE_CRATES, WorkspaceTier,
+    ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_DECLASSIFY_DEFINITIONS, MAX_DECLASSIFY_CALLS,
+    MIN_CONFINEMENT_COMMENT_BODY_CHARS, WORKSPACE_CRATES, WorkspaceTier,
 };
-use crate::scanner::{RepoTree, RustIr, iter_idents, line_number_at, rel_posix, walk_rs_files};
+#[cfg(test)]
+use crate::envelope::{
+    CONFINED_FORBIDDEN_DERIVES, CONFINED_SECRET_TYPE_SPECS, EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES,
+};
+use crate::gates::unsafe_constitution::check_preceding_rationale_comment;
+use crate::scanner::{ParsedRustFile, RepoTree, iter_idents, line_number_at};
 
 fn is_declassify_method_name(ident: &str) -> bool {
     ALLOWED_DECLASSIFY_DEFINITIONS
@@ -34,97 +38,52 @@ fn is_declassify_method_name(ident: &str) -> bool {
         || ident.starts_with("declassify_")
 }
 
-fn is_confined_secret_type(name: &str) -> bool {
-    name.starts_with("Confined") || CONFINED_SECRET_TYPE_NAMES.contains(&name)
-}
-
-fn has_substantive_confinement_comment(
-    lines: &[&str],
-    call_line_1based: usize,
-) -> Result<(), usize> {
-    let idx = call_line_1based.saturating_sub(1);
-    let mut body_chars = 0usize;
-    let mut found = false;
-    let mut back = idx;
-    let mut checked = 0usize;
-    while back > 0 && checked < 8 {
-        back -= 1;
-        let prev = lines.get(back).copied().unwrap_or("").trim();
-        if prev.starts_with("//")
-            && let Some((_, tail)) = prev.split_once("CONFINEMENT:")
-        {
-            found = true;
-            body_chars += tail.chars().filter(|c| !c.is_whitespace()).count();
-            let mut fwd = back + 1;
-            while fwd < idx {
-                let next_l = lines.get(fwd).copied().unwrap_or("").trim();
-                if let Some(rest) = next_l.strip_prefix("//") {
-                    body_chars += rest.chars().filter(|c| !c.is_whitespace()).count();
-                    fwd += 1;
-                } else {
-                    break;
-                }
-            }
-            break;
-        }
-        if prev.is_empty()
-            || prev.starts_with("//")
-            || prev.starts_with("#[")
-            || prev.ends_with('{')
-            || prev.ends_with('(')
-            || prev.ends_with('=')
-            || prev.starts_with('.')
-            || prev.starts_with("let ")
-        {
-            checked += 1;
-            continue;
-        }
-        break;
-    }
-    if !found {
-        Err(0)
-    } else if body_chars < MIN_CONFINEMENT_COMMENT_BODY_CHARS {
-        Err(body_chars)
-    } else {
-        Ok(())
-    }
-}
-
-/// Scans one production Rust source file against the `declassify_constitution`:
-/// - Definition lock (no unauthorized declassification method definitions).
-/// - Call/reference lock (allowlisted files only + mandatory `// CONFINEMENT:` rationale).
-/// - Forbidden `#[derive(Debug/PartialEq/Eq/Hash)]` on `Confined*` and registered secret types.
-///
-/// Returns `(violations, declassify_call_count)`.
+/// Scans one production Rust source file against `declassify_constitution` (definition lock,
+/// call/reference lock + mandatory `// CONFINEMENT:` rationale). Note: secret-type derive bans
+/// (`EA-04-2`) and transitive `NoRawStringInSecurityError` (`EA-04-1`) are enforced by
+/// `gates/axioms.rs` without duplication.
 #[cfg(test)]
 pub fn scan_declassify_constitution_source(
     raw_source: &str,
     rel_path: &str,
 ) -> (Vec<String>, usize) {
-    let ir = RustIr::parse(raw_source);
-    scan_declassify_constitution_ir(raw_source, &ir, rel_path)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    let (mut violations, calls) = scan_declassify_constitution_parsed(&parsed, rel_path);
+    for def in parsed.prod_type_defs() {
+        let is_secret = def.name.starts_with("Confined")
+            || CONFINED_SECRET_TYPE_SPECS
+                .iter()
+                .any(|s| s.forbid_derives && s.type_name == def.name);
+        if is_secret {
+            for trait_name in &def.derives {
+                if CONFINED_FORBIDDEN_DERIVES.contains(&trait_name.as_str()) {
+                    violations.push(format!(
+                        "Declassify constitution: {rel_path}:{}: forbidden `#[derive({trait_name})]` \
+                         on secret-bearing type `{}`",
+                        def.line, def.name
+                    ));
+                }
+            }
+        }
+    }
+    (violations, calls)
 }
 
-fn scan_declassify_constitution_ir(
-    raw_source: &str,
-    ir: &RustIr,
+fn scan_declassify_constitution_parsed(
+    parsed: &ParsedRustFile,
     rel_path: &str,
 ) -> (Vec<String>, usize) {
     let mut violations = Vec::new();
-    let code_only = ir.render_code_preserve_lines(raw_source, false, false, true);
-    let prod_text = ir.blank_cfg_test_exact(raw_source);
-    let prod_lines: Vec<&str> = prod_text.lines().collect();
-    let code_bytes = code_only.as_bytes();
-    let idents = iter_idents(&code_only);
-
+    let code_only = parsed.prod_code();
+    let prod_lines: Vec<&str> = parsed.prod_text().lines().collect();
+    let idents = iter_idents(code_only);
     let mut declassify_calls = 0usize;
 
-    // 1. Scan declassification method definitions and call/reference sites.
     for (idx_i, &(offset, ident)) in idents.iter().enumerate() {
         if !is_declassify_method_name(ident) {
             continue;
         }
-        let lineno = line_number_at(&code_only, offset);
+        let lineno = line_number_at(code_only, offset);
         let prev_ident = idx_i
             .checked_sub(1)
             .and_then(|p| idents.get(p).map(|t| t.1));
@@ -141,7 +100,6 @@ fn scan_declassify_constitution_ir(
             continue;
         }
 
-        // Ignore bare `use` import statements unless actually invoked or referenced as a fn item.
         let line_trim = prod_lines
             .get(lineno.saturating_sub(1))
             .copied()
@@ -158,66 +116,41 @@ fn scan_declassify_constitution_ir(
                  ALLOWED_DECLASSIFY_CALL_FILES"
             ));
         }
-        match has_substantive_confinement_comment(&prod_lines, lineno) {
+        match check_preceding_rationale_comment(
+            &prod_lines,
+            lineno,
+            "CONFINEMENT:",
+            MIN_CONFINEMENT_COMMENT_BODY_CHARS,
+            true,
+        ) {
             Ok(()) => {}
-            Err(0) => {
-                violations.push(format!(
-                    "Declassify constitution: {rel_path}:{lineno}: `{ident}` call missing \
-                     immediately preceding `// CONFINEMENT:` rationale comment"
-                ));
-            }
-            Err(chars) => {
-                violations.push(format!(
-                    "Declassify constitution: {rel_path}:{lineno}: `// CONFINEMENT:` rationale \
-                     too terse ({chars} < {MIN_CONFINEMENT_COMMENT_BODY_CHARS} chars)"
-                ));
-            }
+            Err(0) => violations.push(format!(
+                "Declassify constitution: {rel_path}:{lineno}: `{ident}` call missing \
+                 immediately preceding `// CONFINEMENT:` rationale comment"
+            )),
+            Err(chars) => violations.push(format!(
+                "Declassify constitution: {rel_path}:{lineno}: `// CONFINEMENT:` rationale \
+                 too terse ({chars} < {MIN_CONFINEMENT_COMMENT_BODY_CHARS} chars)"
+            )),
         }
     }
 
-    // 2. Scan `#[derive(...)]` and `#[cfg_attr(..., derive(...))]` on `Confined*` and registered
-    //    secret struct/enum declarations via shared `RustIr::extract_prod_type_defs`.
-    for def in ir.extract_prod_type_defs(raw_source) {
-        if !is_confined_secret_type(&def.name) {
-            continue;
-        }
-        for trait_name in &def.derives {
-            if CONFINED_FORBIDDEN_DERIVES.contains(&trait_name.as_str()) {
-                violations.push(format!(
-                    "Declassify constitution: {rel_path}:{}: forbidden `#[derive({trait_name})]` \
-                     on secret-bearing type `{}`",
-                    def.line, def.name
-                ));
-            }
-        }
-    }
-
-    let _ = code_bytes;
     (violations, declassify_calls)
 }
 
-/// Scans `enum <enum_name> { ... }` in `raw_source` for forbidden raw heap string/path/byte-buffer
-/// field types (`String`, `PathBuf`, `OsString`, `Vec`).
+/// Scans `enum <enum_name> { ... }` in `raw_source` for forbidden raw heap payload types
+/// (`String`, `PathBuf`, `OsString`, `Vec`). Production enforcement runs transitively via `EA-04-1`.
 #[cfg(test)]
 pub fn scan_no_raw_string_in_security_error(
     raw_source: &str,
     rel_path: &str,
     enum_name: &str,
 ) -> Vec<String> {
-    let ir = RustIr::parse(raw_source);
-    scan_no_raw_string_in_security_error_ir(raw_source, &ir, rel_path, enum_name)
-}
-
-fn scan_no_raw_string_in_security_error_ir(
-    raw_source: &str,
-    ir: &RustIr,
-    rel_path: &str,
-    enum_name: &str,
-) -> Vec<String> {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
     let mut violations = Vec::new();
-    let Some(def) = ir
-        .extract_prod_type_defs(raw_source)
-        .into_iter()
+    let Some(def) = parsed
+        .prod_type_defs()
+        .iter()
         .find(|d| d.is_enum && d.name == enum_name)
     else {
         violations.push(format!(
@@ -232,7 +165,7 @@ fn scan_no_raw_string_in_security_error_ir(
         return violations;
     }
     for (lineno, tok) in &def.body_type_idents {
-        if SECURITY_ERROR_FORBIDDEN_FIELD_TYPES.contains(&tok.as_str()) {
+        if EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES.contains(&tok.as_str()) {
             violations.push(format!(
                 "NoRawStringInSecurityError: {rel_path}:{lineno}: security boundary error enum \
                  `{enum_name}` must not carry raw `{tok}` payload"
@@ -242,8 +175,8 @@ fn scan_no_raw_string_in_security_error_ir(
     violations
 }
 
-/// Runs both `declassify_constitution` and `NoRawStringInSecurityError` across the workspace
-/// using the shared [`RepoTree`] parse cache.
+/// Runs `declassify_constitution` across the workspace using the shared [`RepoTree`] parse cache
+/// (derive bans and transitive security-error payload closure run once in `gates/axioms.rs` `EA-04`).
 pub fn check_confinement_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     let mut total_calls = 0usize;
@@ -252,16 +185,12 @@ pub fn check_confinement_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<
         if spec.tier == WorkspaceTier::Tooling {
             continue;
         }
-        let src_dir = repo_root.join(spec.dir).join("src");
-        if !src_dir.is_dir() {
-            continue;
-        }
-        for rs_file in walk_rs_files(&src_dir) {
-            let rel = rel_posix(repo_root, &rs_file);
-            let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
+        let src_prefix = format!("{}/src", spec.dir);
+        for rel in tree.rs_files_under(&src_prefix) {
+            let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 continue;
             };
-            let (file_v, calls) = scan_declassify_constitution_ir(&parsed.source, &parsed.ir, &rel);
+            let (file_v, calls) = scan_declassify_constitution_parsed(&parsed, rel);
             violations.extend(file_v);
             total_calls += calls;
         }
@@ -274,33 +203,13 @@ pub fn check_confinement_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<
         ));
     }
 
-    for spec in MONITORED_ERROR_ENUMS {
-        if !spec.forbid_raw_string {
-            continue;
-        }
-        match tree.get_or_parse_rs(repo_root, spec.file) {
-            Ok(parsed) => {
-                violations.extend(scan_no_raw_string_in_security_error_ir(
-                    &parsed.source,
-                    &parsed.ir,
-                    spec.file,
-                    spec.enum_name,
-                ));
-            }
-            Err(e) => violations.push(format!(
-                "NoRawStringInSecurityError: failed to read `{}`: {e}",
-                spec.file
-            )),
-        }
-    }
-
     violations
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS;
+    use crate::envelope::LEGACY_R3_RANK_INVERSION_EXCEPTIONS;
 
     #[test]
     fn positive_and_negative_controls_for_declassify_constitution_and_security_errors() {
@@ -323,7 +232,7 @@ mod tests {
         // 2. Authorized file missing `// CONFINEMENT:` MUST FAIL; with rationale PASSES.
         let missing_comment = "pub fn f(c: &ConfinedText) -> &str { c.expose_confined_str() }\n";
         let (mc_hits, mc_count) =
-            scan_declassify_constitution_source(missing_comment, "bridges/llama/src/wire.rs");
+            scan_declassify_constitution_source(missing_comment, "apps/liminika/llama/src/wire.rs");
         assert_eq!(mc_count, 1);
         assert!(
             mc_hits.iter().any(|v| v.contains("// CONFINEMENT:")),
@@ -337,7 +246,7 @@ mod tests {
             "}\n",
         );
         let (ok_hits, ok_count) =
-            scan_declassify_constitution_source(good_call, "bridges/llama/src/wire.rs");
+            scan_declassify_constitution_source(good_call, "apps/liminika/llama/src/wire.rs");
         assert_eq!(ok_count, 1);
         assert!(ok_hits.is_empty(), "unexpected hits: {ok_hits:?}");
 
@@ -387,7 +296,7 @@ mod tests {
         );
         let err_hits = scan_no_raw_string_in_security_error(
             bad_err,
-            "bridges/llama/src/error.rs",
+            "apps/liminika/llama/src/error.rs",
             "FakeSecError",
         );
         assert!(err_hits.iter().any(|v| v.contains("`String`")));
@@ -403,16 +312,16 @@ mod tests {
         assert!(
             scan_no_raw_string_in_security_error(
                 clean_err,
-                "bridges/llama/src/error.rs",
+                "apps/liminika/llama/src/error.rs",
                 "CleanSecError",
             )
             .is_empty()
         );
 
-        // 6. Confirm Law R2 thin-shell legacy ratchet is retired at 0 exceptions.
+        // 6. Confirm Law R3 rank-inversion legacy ratchet is retired at 0 exceptions.
         assert!(
-            LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS.is_empty(),
-            "Law R2 thin-shell legacy ratchet must stay retired at 0 exceptions"
+            LEGACY_R3_RANK_INVERSION_EXCEPTIONS.is_empty(),
+            "Law R3 rank-inversion legacy ratchet must stay retired at 0 exceptions"
         );
     }
 }

@@ -20,6 +20,7 @@ use crate::envelope::{SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES};
 use crate::fix::{self, FixMode};
 use crate::gates;
 use crate::render;
+use crate::scanner::RepoTree;
 
 /// Options controlling `cargo xtask --ci-local`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,22 +29,22 @@ pub struct CiLocalOptions {
     pub full: bool,
     /// Skip `cargo deny` checks (useful in offline environments without advisory-db access).
     pub skip_deny: bool,
-    /// Also run CUDA Clippy on `eval/candle_eval`.
+    /// Include decoupled `archive/eval/candle_eval` deny, clippy, and test checks.
+    pub eval: bool,
+    /// Also run CUDA Clippy on `archive/eval/candle_eval` (implies `--eval`).
     pub cuda: bool,
 }
 
 /// High-level change layers classified from `git diff --name-only`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiffImpact {
-    /// Touched low-level `Lv.0..Lv.2`, `crates/ffi`, or `ffi/` C/C++ surface.
+    /// Touched low-level `Lv.0..Lv.2`, `substrate/interpretation/ffi`, or `ffi/` C/C++ surface.
     pub core_low: bool,
-    /// Touched `crates/{spec,host,store,cli}` or `examples/`.
-    pub host_store_spec_cli: bool,
+    /// Touched `substrate/interpretation/{spec,runtime}`, `platform/`, `apps/`, or `examples/`.
+    pub runtime_platform_apps: bool,
     /// Touched `adapters/{projection,llm}`.
     pub adapters: bool,
-    /// Touched standalone runtime bridges (`bridges/*`).
-    pub bridges: bool,
-    /// Touched `eval/candle_eval`.
+    /// Touched `archive/eval/candle_eval`.
     pub eval: bool,
     /// Touched `fuzz/`.
     pub fuzz: bool,
@@ -59,25 +60,20 @@ impl DiffImpact {
         let mut impact = Self::default();
         for raw in paths {
             let p = raw.as_ref().replace('\\', "/");
-            if p.starts_with("crates/liminal/")
-                || p.starts_with("crates/kernel/")
-                || p.starts_with("crates/core/")
-                || p.starts_with("crates/ffi/")
+            if p.starts_with("substrate/abstraction/")
+                || p.starts_with("substrate/interpretation/ffi/")
                 || p.starts_with("ffi/")
             {
                 impact.core_low = true;
-            } else if p.starts_with("crates/spec/")
-                || p.starts_with("crates/host/")
-                || p.starts_with("crates/store/")
-                || p.starts_with("crates/cli/")
+            } else if p.starts_with("substrate/interpretation/")
+                || p.starts_with("platform/")
+                || p.starts_with("apps/")
                 || p.starts_with("examples/")
             {
-                impact.host_store_spec_cli = true;
+                impact.runtime_platform_apps = true;
             } else if p.starts_with("adapters/") {
                 impact.adapters = true;
-            } else if p.starts_with("bridges/") {
-                impact.bridges = true;
-            } else if p.starts_with("eval/") {
+            } else if p.starts_with("archive/eval/candle_eval/") {
                 impact.eval = true;
             } else if p.starts_with("fuzz/") {
                 impact.fuzz = true;
@@ -89,7 +85,7 @@ impl DiffImpact {
                 )
             {
                 impact.envelope_or_meta = true;
-            } else if p.ends_with(".md") || p.starts_with("docs/") {
+            } else if p.ends_with(".md") || p.starts_with("docs/") || p.starts_with("archive/") {
                 impact.docs = true;
             } else {
                 impact.envelope_or_meta = true;
@@ -104,17 +100,14 @@ impl DiffImpact {
         if self.core_low {
             out.push("core-low (liminal/kernel/core/ffi)");
         }
-        if self.host_store_spec_cli {
-            out.push("host-store-spec-cli");
+        if self.runtime_platform_apps {
+            out.push("runtime-platform-apps");
         }
         if self.adapters {
             out.push("adapters (projection/llm)");
         }
-        if self.bridges {
-            out.push("bridges (runtime bridges)");
-        }
         if self.eval {
-            out.push("eval (candle_eval)");
+            out.push("eval (archive/eval/candle_eval)");
         }
         if self.fuzz {
             out.push("fuzz");
@@ -132,9 +125,8 @@ impl DiffImpact {
     pub fn is_docs_only(self) -> bool {
         self.docs
             && !self.core_low
-            && !self.host_store_spec_cli
+            && !self.runtime_platform_apps
             && !self.adapters
-            && !self.bridges
             && !self.eval
             && !self.fuzz
             && !self.envelope_or_meta
@@ -240,10 +232,14 @@ fn run_inprocess_envelope(root: &Path, results: &mut Vec<StepResult>) {
         results,
         "xtask --check + map freshness (in-process)",
         || {
-            let mut v = gates::run_checks(root);
-            v.extend(render::check_architecture_map_freshness(root));
+            let tree = RepoTree::scan(root)?;
+            let mut v = gates::run_checks_with_tree(root, &tree);
+            v.extend(render::check_architecture_map_freshness_with_tree(
+                root, &tree,
+            ));
             v.extend(render::check_verification_map_freshness(root));
             v.extend(render::check_excision_map_freshness(root));
+            v.extend(render::check_boundary_cell_map_freshness(root));
             if v.is_empty() {
                 Ok(())
             } else {
@@ -297,7 +293,7 @@ fn run_fmt_checks(root: &Path, include_isolated: bool, include_fuzz: bool) -> Re
     Ok(())
 }
 
-fn run_deny_checks(root: &Path) -> Result<(), String> {
+fn run_deny_checks(root: &Path, include_eval: bool) -> Result<(), String> {
     let cargo = cargo_bin();
     run_cmd_checked(
         &cargo,
@@ -315,7 +311,7 @@ fn run_deny_checks(root: &Path) -> Result<(), String> {
         false,
     )?;
     for sub in SUB_MANIFESTS {
-        if sub.kind != SubManifestKind::IsolatedWorkspace {
+        if sub.kind != SubManifestKind::IsolatedWorkspace || (sub.decoupled_eval && !include_eval) {
             continue;
         }
         if let Some(deny_rel) = sub.deny_toml_rel
@@ -462,10 +458,13 @@ fn run_full_deep_checks(root: &Path, results: &mut Vec<StepResult>) {
         let build_str = build_dir.to_string_lossy().into_owned();
         let mut cmake_args = vec!["-B", build_str.as_str(), "-S", "ffi"];
         if cfg!(windows) {
+            cmake_args.push("-G");
+            cmake_args.push("NMake Makefiles");
             cmake_args.push("-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded");
             cmake_args.push("-DCMAKE_POLICY_DEFAULT_CMP0141=NEW");
         }
         cmake_args.push("-DCMAKE_BUILD_TYPE=Release");
+        cmake_args.push("-DLMNK_TEST_SHARED=ON");
         run_cmd_checked(std::ffi::OsStr::new("cmake"), &cmake_args, root, &[], false)?;
         run_cmd_checked(
             std::ffi::OsStr::new("cmake"),
@@ -521,10 +520,43 @@ fn print_summary(results: &[StepResult], wall_secs: f64) -> Result<(), String> {
     }
 }
 
+/// Executes the `< 10 s` Fast Inner Loop (`--fast`): in-process LF/SPDX/copyleft/envelope/map
+/// checks, workspace `cargo fmt --check`, and `cargo check` across root workspace crates.
+pub fn run_fast_inner_loop(root: &Path) -> Result<(), String> {
+    let t_start = Instant::now();
+    let cargo = cargo_bin();
+    let mut results = Vec::new();
+
+    run_inprocess_envelope(root, &mut results);
+    run_step(&mut results, "cargo fmt --all --check", || {
+        run_fmt_checks(root, false, false)
+    });
+    run_step(&mut results, "cargo check workspace (excl. xtask)", || {
+        run_cmd_checked(
+            &cargo,
+            &[
+                "check",
+                "--locked",
+                "--workspace",
+                "--exclude",
+                "xtask",
+                "--all-targets",
+                "--all-features",
+            ],
+            root,
+            &[],
+            false,
+        )
+    });
+
+    print_summary(&results, t_start.elapsed().as_secs_f64())
+}
+
 /// Executes the Windows-native local CI suite (`--ci-local` / `--ci-local --full`).
 pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
     let t_start = Instant::now();
     let cargo = cargo_bin();
+    let include_eval = opts.eval || opts.cuda;
     let mut results = Vec::new();
 
     run_inprocess_envelope(root, &mut results);
@@ -532,26 +564,30 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
     run_step(
         &mut results,
         "cargo fmt + isolated workspaces + fuzz rustfmt",
-        || run_fmt_checks(root, true, true),
+        || run_fmt_checks(root, include_eval, true),
     );
 
     if !opts.skip_deny {
         run_step(
             &mut results,
-            "cargo deny (root + isolated workspaces)",
-            || run_deny_checks(root),
+            if include_eval {
+                "cargo deny (root + decoupled eval)"
+            } else {
+                "cargo deny (root workspace)"
+            },
+            || run_deny_checks(root, include_eval),
         );
     } else {
         println!("[ci-local] [SKIP] cargo deny (--skip-deny)");
     }
 
-    run_step(&mut results, "#![no_std] (3) + wasm32 (6) builds", || {
+    run_step(&mut results, "#![no_std] (3) + wasm32 (7) builds", || {
         run_no_std_and_wasm_checks(root)
     });
 
     run_step(
         &mut results,
-        "clippy workspace (excl. xtask), llm minimal, xtask-self, eval",
+        "clippy workspace (excl. xtask), llm minimal, xtask-self",
         || {
             run_cmd_checked(
                 &cargo,
@@ -607,7 +643,9 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 false,
             )?;
             for sub in SUB_MANIFESTS {
-                if sub.kind != SubManifestKind::IsolatedWorkspace {
+                if sub.kind != SubManifestKind::IsolatedWorkspace
+                    || (sub.decoupled_eval && !include_eval)
+                {
                     continue;
                 }
                 run_cmd_checked(
@@ -626,7 +664,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                     &[],
                     false,
                 )?;
-                if opts.cuda && sub.dir == "eval/candle_eval" {
+                if opts.cuda && sub.dir == "archive/eval/candle_eval" {
                     run_cmd_checked(
                         &cargo,
                         &[
@@ -653,7 +691,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
 
     run_step(
         &mut results,
-        "rustdoc -D warnings (workspace + llm minimal + bridges)",
+        "rustdoc -D warnings (workspace + llm minimal)",
         || {
             run_cmd_checked(
                 &cargo,
@@ -689,7 +727,10 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 false,
             )?;
             for sub in SUB_MANIFESTS {
-                if sub.kind == SubManifestKind::IsolatedWorkspace && sub.run_rustdoc {
+                if sub.kind == SubManifestKind::IsolatedWorkspace
+                    && sub.run_rustdoc
+                    && (!sub.decoupled_eval || include_eval)
+                {
                     run_cmd_checked(
                         &cargo,
                         &[
@@ -713,7 +754,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
 
     run_step(
         &mut results,
-        "cargo test workspace (excl. xtask), doc, llm minimal, xtask-self, eval",
+        "cargo test workspace (excl. xtask), doc, llm minimal, xtask-self",
         || {
             run_cmd_checked(
                 &cargo,
@@ -773,7 +814,9 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 false,
             )?;
             for sub in SUB_MANIFESTS {
-                if sub.kind != SubManifestKind::IsolatedWorkspace {
+                if sub.kind != SubManifestKind::IsolatedWorkspace
+                    || (sub.decoupled_eval && !include_eval)
+                {
                     continue;
                 }
                 let mut args = vec!["test", "--locked", "--manifest-path", sub.manifest_rel];
@@ -906,21 +949,18 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
     }
     plan.push("cargo fmt --check");
     if impact.core_low {
-        plan.push("no_std (3) + wasm32 (6)");
+        plan.push("no_std (3) + wasm32 (7)");
         plan.push("clippy workspace (excl. xtask)");
         plan.push("test workspace (excl. xtask)");
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
     } else {
-        if impact.host_store_spec_cli || impact.adapters {
-            plan.push("wasm32 (6)");
+        if impact.runtime_platform_apps || impact.adapters {
+            plan.push("wasm32 (7)");
             plan.push("clippy workspace (excl. xtask) + llm minimal");
             plan.push("test workspace (excl. xtask) + llm minimal");
         }
-        if impact.bridges {
-            plan.push("bridges/llama clippy + rustdoc + tests (--all-targets & --doc)");
-        }
         if impact.eval {
-            plan.push("eval/candle_eval clippy + offline tests (--lib --bins)");
+            plan.push("archive/eval/candle_eval clippy + offline tests (--lib --bins)");
         }
         if impact.fuzz {
             plan.push("fuzz rustfmt --edition 2024 --check");
@@ -973,11 +1013,11 @@ pub fn run_verify_diff(
     }
 
     run_step(&mut results, "cargo fmt --check", || {
-        run_fmt_checks(root, impact.eval || impact.bridges, impact.fuzz)
+        run_fmt_checks(root, impact.eval, impact.fuzz)
     });
 
-    if impact.core_low || impact.host_store_spec_cli || impact.adapters {
-        run_step(&mut results, "#![no_std] (3) + wasm32 (6) builds", || {
+    if impact.core_low || impact.runtime_platform_apps || impact.adapters {
+        run_step(&mut results, "#![no_std] (3) + wasm32 (7) builds", || {
             run_no_std_and_wasm_checks(root)
         });
         run_step(
@@ -1057,76 +1097,10 @@ pub fn run_verify_diff(
         );
     }
 
-    if impact.bridges {
-        run_step(
-            &mut results,
-            "bridges/llama clippy + rustdoc + tests",
-            || {
-                run_cmd_checked(
-                    &cargo,
-                    &[
-                        "clippy",
-                        "--locked",
-                        "--manifest-path",
-                        "bridges/llama/Cargo.toml",
-                        "--all-targets",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                    root,
-                    &[],
-                    false,
-                )?;
-                run_cmd_checked(
-                    &cargo,
-                    &[
-                        "doc",
-                        "--locked",
-                        "--no-deps",
-                        "--manifest-path",
-                        "bridges/llama/Cargo.toml",
-                        "-j",
-                        "1",
-                    ],
-                    root,
-                    &[("RUSTDOCFLAGS", "-D warnings")],
-                    false,
-                )?;
-                run_cmd_checked(
-                    &cargo,
-                    &[
-                        "test",
-                        "--locked",
-                        "--manifest-path",
-                        "bridges/llama/Cargo.toml",
-                        "--all-targets",
-                    ],
-                    root,
-                    &[],
-                    false,
-                )?;
-                run_cmd_checked(
-                    &cargo,
-                    &[
-                        "test",
-                        "--locked",
-                        "--manifest-path",
-                        "bridges/llama/Cargo.toml",
-                        "--doc",
-                    ],
-                    root,
-                    &[],
-                    false,
-                )
-            },
-        );
-    }
-
     if impact.eval {
         run_step(
             &mut results,
-            "eval/candle_eval clippy + offline tests",
+            "archive/eval/candle_eval clippy + offline tests",
             || {
                 run_cmd_checked(
                     &cargo,
@@ -1134,7 +1108,7 @@ pub fn run_verify_diff(
                         "clippy",
                         "--locked",
                         "--manifest-path",
-                        "eval/candle_eval/Cargo.toml",
+                        "archive/eval/candle_eval/Cargo.toml",
                         "--all-targets",
                         "--",
                         "-D",
@@ -1150,7 +1124,7 @@ pub fn run_verify_diff(
                         "test",
                         "--locked",
                         "--manifest-path",
-                        "eval/candle_eval/Cargo.toml",
+                        "archive/eval/candle_eval/Cargo.toml",
                         "--lib",
                         "--bins",
                     ],
@@ -1182,15 +1156,16 @@ mod tests {
             vec!["xtask --fix --check", "xtask --check + map freshness"]
         );
 
-        let eval_only = DiffImpact::from_paths(&["eval/candle_eval/src/report.rs"]);
+        let eval_only = DiffImpact::from_paths(&["archive/eval/candle_eval/src/report.rs"]);
         assert!(eval_only.eval && !eval_only.core_low && !eval_only.is_docs_only());
         assert!(
             plan_steps_for_impact(eval_only)
                 .iter()
-                .any(|s| s.contains("eval/candle_eval"))
+                .any(|s| s.contains("archive/eval/candle_eval"))
         );
 
-        let core_change = DiffImpact::from_paths(&["crates/liminal/src/invariants.rs"]);
+        let core_change =
+            DiffImpact::from_paths(&["substrate/abstraction/liminal/src/invariants.rs"]);
         assert!(core_change.core_low);
         assert!(
             plan_steps_for_impact(core_change)

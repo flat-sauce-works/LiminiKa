@@ -1,0 +1,409 @@
+// name: substrate/interpretation/ffi/src/kernel.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Category 2: Single-path spatial kernel and public-default C-ABI exports
+//! (`lmnk_topology_validate`, `lmnk_kernel_state_init`, `lmnk_kernel_step`,
+//! `lmnk_eval_public_default`).
+
+use core::mem::size_of;
+
+use liminika_kernel::{
+    ContactLens, JunctionPolicy, KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT, KernelInput, KernelMode,
+    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
+    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ValidatedTopologyRef, step_kernel_validated,
+};
+use liminika_liminal::{
+    CanonicalLacuna4, MAX_PORTS, MAX_RULES_PER_CELL, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_SECRET, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, TagClause,
+};
+
+use crate::types::{
+    LMNK_DECISION_FLAG_BYPASS_OK, LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN,
+    LMNK_DECISION_FLAG_TURN_TAINT_VETOED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE,
+    LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK, LmnkBoundaryPulse, LmnkKernelPolicy,
+    LmnkKernelStepDecision, LmnkKernelStepParams, LmnkPublicEvalParams, LmnkStatus,
+};
+use crate::{ffi_guard, ffi_ptr};
+
+const fn build_default_public_topology() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.port_count = MAX_RULES_PER_CELL as u8;
+    topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.valid_port_mask = 0x000F;
+    topo.pinned_port_mask = 0;
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0x000F, 0x0000, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+const DEFAULT_PUBLIC_TOPOLOGY: SpaceTopology = build_default_public_topology();
+
+const DEFAULT_PUBLIC_POLICY: KernelPolicy = KernelPolicy {
+    bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+    residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
+    contact_lens: ContactLens::open(0, 0),
+    junction_policy: JunctionPolicy::with_egress_triad(),
+    step_budget_limit: 4,
+};
+
+fn decode_kernel_policy(raw: &LmnkKernelPolicy) -> Result<KernelPolicy, LmnkStatus> {
+    if raw.reserved != [0; 3] {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    let mode = match raw.residual.mode {
+        KERNEL_MODE_STRICT => KernelMode::Strict,
+        KERNEL_MODE_RESIDUAL => KernelMode::Residual,
+        _ => return Err(LMNK_ERR_INVALID_ARGUMENT),
+    };
+    let residual = ResidualPolicy::new(
+        mode,
+        raw.residual.decay_shift,
+        raw.residual.emit_cost_q7,
+        raw.residual.floor_q7,
+    );
+    let mut c = 0usize;
+    while c < raw.junction_policy.tag_clauses.len() {
+        if !raw.junction_policy.tag_clauses[c].is_valid() {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        c += 1;
+    }
+    let policy = KernelPolicy {
+        bound_spec: raw.bound_spec,
+        residual,
+        contact_lens: raw.contact_lens,
+        junction_policy: raw.junction_policy,
+        step_budget_limit: raw.step_budget_limit,
+    };
+    if !policy.is_valid() {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    Ok(policy)
+}
+
+/// Validates a 216-byte [`SpaceTopology`] fail-closed across port counts, masks, flags, lanes,
+/// and TCAM clauses.
+///
+/// # Safety
+/// `topology` must either be `NULL` (rejected fail-closed) or point to valid, aligned
+/// [`SpaceTopology`] storage.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lmnk_topology_validate(topology: *const SpaceTopology) -> LmnkStatus {
+    ffi_guard(|| {
+        let topo_bytes = size_of::<SpaceTopology>();
+        // SAFETY: Delegates strictly to audited `ffi_ptr::read_slice_bounded` for one topology.
+        let topo_slice = match unsafe {
+            ffi_ptr::read_slice_bounded(topology, 1, topo_bytes, LMNK_ERR_INVALID_ARGUMENT, &[])
+        } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match topo_slice[0].validate() {
+            Ok(()) => LMNK_OK,
+            Err(_) => LMNK_ERR_TOPOLOGY_INVALID,
+        }
+    })
+}
+
+/// Initializes a clean full-headroom 20-byte [`KernelState`] seeded at `initial_load_q15`
+/// (`0..=32768`) and `residual_floor_q7` (`0..=127`). On any error, `*state_out` is left unchanged.
+///
+/// # Safety
+/// `state_out` must either be `NULL` (rejected fail-closed) or point to valid, aligned writable
+/// [`KernelState`] storage.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lmnk_kernel_state_init(
+    initial_load_q15: u16,
+    residual_floor_q7: u8,
+    state_out: *mut KernelState,
+) -> LmnkStatus {
+    ffi_guard(|| {
+        // SAFETY: Delegates strictly to audited `ffi_ptr::OutPrefixSlot::from_raw_unversioned`,
+        // which validates non-null and alignment without reading uninitialized storage.
+        let out_slot = match unsafe { ffi_ptr::OutPrefixSlot::from_raw_unversioned(state_out, &[]) }
+        {
+            Ok(slot) => slot,
+            Err(code) => return code,
+        };
+        if initial_load_q15 > Q15_UNIT || residual_floor_q7 > Q7_MAX {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        out_slot.write(KernelState::new(initial_load_q15, residual_floor_q7));
+        LMNK_OK
+    })
+}
+
+/// Executes one single-path `Lv.1` arbitration step (`step_kernel_validated`), mutating
+/// `state_inout` in place and emitting a natural-aligned 64-byte (`align(4)`)
+/// [`LmnkBoundaryPulse`] into `pulse_out`.
+///
+/// `policy`, `params`, and optional `decision_out` (`NULL` permitted) support bidirectional
+/// Prefix-Compat. On any error, `*state_inout`, `*pulse_out`, and `*decision_out` are left
+/// completely unchanged.
+///
+/// # Safety
+/// Every non-null pointer must satisfy its natural alignment (`<= 8 B`) and point to valid
+/// non-overlapping storage for its full `caller_size` (or fixed POD size) for the duration of the
+/// call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lmnk_kernel_step(
+    topology: *const SpaceTopology,
+    policy: *const LmnkKernelPolicy,
+    state_inout: *mut KernelState,
+    params: *const LmnkKernelStepParams,
+    pulse_out: *mut LmnkBoundaryPulse,
+    decision_out: *mut LmnkKernelStepDecision,
+) -> LmnkStatus {
+    ffi_guard(|| {
+        if let Err(code) = ffi_ptr::check_ptr_align(topology) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_ptr_align(policy) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_ptr_align(state_inout) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_ptr_align(pulse_out) {
+            return code;
+        }
+        if !decision_out.is_null()
+            && let Err(code) = ffi_ptr::check_ptr_align(decision_out)
+        {
+            return code;
+        }
+
+        let state_r = (state_inout.addr(), size_of::<KernelState>());
+
+        let topo_bytes = size_of::<SpaceTopology>();
+        // SAFETY: Alignment was verified above; delegates strictly to audited `ffi_ptr::*`
+        // constructors that enforce caller_size-width pairwise disjointness BEFORE copying
+        // versioned inputs or forming `&mut KernelState`.
+        let (topo_slice, policy_copy, mut state_ref, params_copy, pulse_slot, dec_slot) = match unsafe {
+            (|| -> Result<_, LmnkStatus> {
+                let pulse_slot = ffi_ptr::OutPrefixSlot::from_raw_unversioned(pulse_out, &[])?;
+                let pulse_r = ffi_ptr::out_slot_range(&pulse_slot);
+                let dec_slot = if decision_out.is_null() {
+                    None
+                } else {
+                    Some(ffi_ptr::OutPrefixSlot::from_raw_versioned(
+                        decision_out,
+                        &[pulse_r],
+                    )?)
+                };
+                let dec_r = ffi_ptr::opt_out_slot_range(&dec_slot);
+                ffi_ptr::check_disjoint(state_r, &[pulse_r, dec_r])?;
+                let mut_ranges = [state_r, pulse_r, dec_r];
+                let topo_slice = ffi_ptr::read_slice_bounded(
+                    topology,
+                    1,
+                    topo_bytes,
+                    LMNK_ERR_INVALID_ARGUMENT,
+                    &mut_ranges,
+                )?;
+                let policy_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(policy, &mut_ranges)?;
+                let params_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &mut_ranges)?;
+                let state_ref = ffi_ptr::MutRef::from_raw_disjoint(state_inout, &[])?;
+                Ok((
+                    topo_slice,
+                    policy_copy,
+                    state_ref,
+                    params_copy,
+                    pulse_slot,
+                    dec_slot,
+                ))
+            })()
+        } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+
+        let step_params = params_copy.get();
+        if step_params.reserved != 0
+            || step_params.reserved_tail != [0; 8]
+            || step_params.external_fault > 1
+            || step_params.load_sample_q15 > Q15_UNIT
+        {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        let mut l = 0usize;
+        while l < MAX_LANES {
+            if step_params.lane_scores_q7[l] > Q7_MAX {
+                return LMNK_ERR_INVALID_ARGUMENT;
+            }
+            l += 1;
+        }
+        let mut p = 0usize;
+        while p < MAX_PORTS {
+            if step_params.observations[p].reserved != 0 {
+                return LMNK_ERR_INVALID_ARGUMENT;
+            }
+            p += 1;
+        }
+        let Ok(validated_topo) = ValidatedTopologyRef::try_from_ref(&topo_slice[0]) else {
+            return LMNK_ERR_TOPOLOGY_INVALID;
+        };
+        let decoded_policy = match decode_kernel_policy(policy_copy.get()) {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        let state = state_ref.get_mut();
+        if !state.is_valid() {
+            return LMNK_ERR_INVALID_STATE;
+        }
+        if !step_params
+            .scope
+            .is_valid(validated_topo.inner().valid_port_mask)
+        {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+
+        let input = KernelInput {
+            scope: step_params.scope,
+            observations: step_params.observations,
+            load_sample_q15: step_params.load_sample_q15,
+            external_fault: step_params.external_fault != 0,
+            lane_scores_q7: step_params.lane_scores_q7,
+        };
+        let decision = step_kernel_validated(validated_topo, &decoded_policy, state, &input);
+        pulse_slot.write(LmnkBoundaryPulse::from_liminal(decision.pulse));
+
+        if let Some(slot) = dec_slot {
+            let mut decision_flags = 0u8;
+            if decision.early_nominal_return {
+                decision_flags |= LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN;
+            }
+            if decision.turn_taint_vetoed {
+                decision_flags |= LMNK_DECISION_FLAG_TURN_TAINT_VETOED;
+            }
+            if decision.lane.bypass_ok {
+                decision_flags |= LMNK_DECISION_FLAG_BYPASS_OK;
+            }
+            slot.write(LmnkKernelStepDecision {
+                struct_size: size_of::<LmnkKernelStepDecision>() as u32,
+                resolved_port_mask: decision.lane.drop_res.resolved_mask,
+                dropped_port_mask: decision.lane.drop_res.dropped_mask,
+                egress_blocked_mask: decision.lane.drop_res.egress_blocked_mask,
+                candidate_mask: decision.lane.candidate_mask,
+                primary_lane: decision.lane.primary_lane,
+                active_lane_mask: decision.lane.active_lane_mask,
+                decision_flags,
+                emitted_residual_q7: decision.emitted_residual_q7,
+                budget_remaining: decision.budget_remaining,
+                junction_link_count: decision.junctions.link_count,
+                junction_vetoed_pairs: decision.junctions.vetoed_pairs,
+                action_clearance_count: decision.junctions.action_clearances,
+                commit_clearance_count: decision.junctions.commit_clearances,
+                reserved: [0; 3],
+            });
+        }
+        LMNK_OK
+    })
+}
+
+/// Evaluates a minimal 24-byte Prefix-Compat [`LmnkPublicEvalParams`] packet over the built-in
+/// 4-port public default topology (mapping `raw_lanes4` lanes `0..4` 1:1 onto public ports `0..4`)
+/// and writes a natural-aligned 64-byte [`LmnkBoundaryPulse`] into `pulse_out` (`0 alloc`,
+/// `0 float`, `0 liminika-runtime` dependency).
+///
+/// Rejects secret/local-only or unknown `policy_tag`/`restrict_mask` bits, non-canonical gapped
+/// `raw_lanes4`, `external_fault >= 2`, out-of-range Q15/Q7 inputs, and non-zero `reserved` bytes
+/// fail-closed with [`LMNK_ERR_INVALID_ARGUMENT`]. On any error, `*pulse_out` is left unchanged.
+///
+/// # Safety
+/// `params` and `pulse_out` must either be `NULL` (rejected fail-closed) or point to valid
+/// non-overlapping naturally aligned storage.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lmnk_eval_public_default(
+    params: *const LmnkPublicEvalParams,
+    pulse_out: *mut LmnkBoundaryPulse,
+) -> LmnkStatus {
+    ffi_guard(|| {
+        // SAFETY: Delegates strictly to audited `ffi_ptr::*` constructors enforcing non-null,
+        // alignment, caller_size-width disjointness, and bidirectional Prefix-Compat.
+        let (params_copy, pulse_slot) = match unsafe {
+            (|| -> Result<_, LmnkStatus> {
+                let pulse_slot = ffi_ptr::OutPrefixSlot::from_raw_unversioned(pulse_out, &[])?;
+                let pulse_r = ffi_ptr::out_slot_range(&pulse_slot);
+                let params_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &[pulse_r])?;
+                Ok((params_copy, pulse_slot))
+            })()
+        } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+
+        let p = params_copy.get();
+        const FORBIDDEN_PUBLIC_TAGS: u8 =
+            !POLICY_TAG_KNOWN_MASK | POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+        const FORBIDDEN_PUBLIC_RESTRICT: u8 =
+            !RESTRICT_KNOWN_MASK | RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+
+        if p.reserved != [0; 5]
+            || p.external_fault >= 2
+            || p.pressure_q15 > Q15_UNIT
+            || p.load_sample_q15 > Q15_UNIT
+            || p.conflict_q7 > Q7_MAX
+            || p.deficit_q7 > Q7_UNIT
+            || p.confidence_q7 > Q7_UNIT
+            || (p.policy_tag & FORBIDDEN_PUBLIC_TAGS) != 0
+            || (p.restrict_mask & FORBIDDEN_PUBLIC_RESTRICT) != 0
+        {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        let Some(canonical) = CanonicalLacuna4::try_from_raw(p.raw_lanes4) else {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        };
+        let Ok(validated_topo) = ValidatedTopologyRef::try_from_ref(&DEFAULT_PUBLIC_TOPOLOGY)
+        else {
+            return LMNK_ERR_TOPOLOGY_INVALID;
+        };
+
+        let lanes = canonical.lanes();
+        let mut observations = [PortObservation::unobserved(); MAX_PORTS];
+        let mut active_mask = 0u16;
+        let mut i = 0usize;
+        while i < MAX_RULES_PER_CELL {
+            let code = lanes[i].code();
+            if code != 0 {
+                active_mask |= 1u16 << i;
+                observations[i].locality_sig = p.locality_sig;
+                observations[i].pressure_q15 = p.pressure_q15;
+                observations[i].lacuna_code = code;
+                observations[i].policy_tag = p.policy_tag;
+                observations[i].restrict_mask = p.restrict_mask;
+                observations[i].conflict_q7 = p.conflict_q7;
+                observations[i].deficit_q7 = p.deficit_q7;
+                observations[i].confidence_q7 = p.confidence_q7;
+            }
+            i += 1;
+        }
+
+        let input = KernelInput {
+            scope: ScopeFrame::new(active_mask, active_mask, 0),
+            observations,
+            load_sample_q15: p.load_sample_q15,
+            external_fault: p.external_fault != 0,
+            lane_scores_q7: [0; MAX_LANES],
+        };
+        let mut state = KernelState::new(p.load_sample_q15, 0);
+        let decision =
+            step_kernel_validated(validated_topo, &DEFAULT_PUBLIC_POLICY, &mut state, &input);
+        pulse_slot.write(LmnkBoundaryPulse::from_liminal(decision.pulse));
+        LMNK_OK
+    })
+}

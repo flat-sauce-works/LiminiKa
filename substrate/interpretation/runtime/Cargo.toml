@@ -1,0 +1,33 @@
+# name: substrate/interpretation/runtime/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["liminika", "runtime", "topology", "paging", "broker"]
+categories = ["algorithms", "data-structures"]
+description = "Pure in-memory domain-agnostic runtime substrate (TopologyGraph, PageManager, abstract ports, codecs, ResourceBroker)"
+readme.workspace = true
+
+[lib]
+name = "liminika_runtime"
+crate-type = ["rlib"]
+
+[dependencies]
+liminika-core = { version = "0.10.0", path = "../../abstraction/core" }
+liminika-kernel = { version = "0.10.0", path = "../../abstraction/kernel" }
+liminika-liminal = { version = "0.10.0", path = "../../abstraction/liminal" }
+liminika-spec = { version = "0.10.0", path = "../spec" }
+
+[package.metadata.liminika]
+role = "core_runtime"
+envelope_profile = "core_std_pure"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

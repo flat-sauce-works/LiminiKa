@@ -9,15 +9,8 @@
 //! 3. `liminika-projection` packed Rademacher SimHash table for 3B-class dimension (`dim = 3072`)
 //!    fits strictly within a 16 KiB L1-cache budget (`12,288 B`).
 
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, DecayUnitSec, DomainRuntime, ExecutorSlotId, NoopStateStore,
-    PageLocator, SpaceBlueprint, SpaceId, WallClockSec,
-};
 use liminika_kernel::PORT_ROLE_ANCHOR;
 use liminika_liminal::{Lacuna, TemporalKind};
 use liminika_llm::{
@@ -28,20 +21,11 @@ use liminika_llm::{
 use liminika_projection::{
     DEFAULT_SIMHASH_SEED, RademacherSimHash, SimHashEncoder, SimHashProjection,
 };
-use liminika_store::{default_host_bounds, default_host_residual};
-
-static BUDGET_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    let seq = BUDGET_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "liminika_budget_{label}_{}_{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
+use liminika_runtime::{
+    AbsenceClockMode, DecayUnitSec, DomainRuntime, ExecutorSlotId, GraphBlueprint, NoopStateStore,
+    PageLocator, SpaceBlueprint, SpaceId, WallClockSec, default_runtime_bounds,
+    default_runtime_residual,
+};
 
 fn synthetic_artifact(geom: RopeGeometry, model_hash: u64, probes: &[&str]) -> PrebakeArtifact {
     let dim = geom.q_rot_len();
@@ -72,7 +56,6 @@ fn synthetic_artifact(geom: RopeGeometry, model_hash: u64, probes: &[&str]) -> P
 #[test]
 fn shared_arc_prebake_pointer_identity_and_ram_dedup_budget() {
     const SLOTS: usize = 32;
-    let tmp = fresh_temp_dir("arc_dedup");
 
     let geom = RopeGeometry {
         layout: RopeLayout::HalfSplit,
@@ -96,7 +79,7 @@ fn shared_arc_prebake_pointer_identity_and_ram_dedup_budget() {
     let fp = PrebakeFingerprint::new(model_hash, &probes, geom);
     let art = synthetic_artifact(geom, model_hash, &probes);
 
-    let mut cache = LlmSlotCache::new(&tmp, fp, SlotMatchConfig::default(), SLOTS);
+    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), SLOTS);
     cache
         .write_shared_cache("shared_model.lmnkc", &art)
         .expect("write shared cache");
@@ -144,13 +127,11 @@ fn shared_arc_prebake_pointer_identity_and_ram_dedup_budget() {
          ratio={:.2}x",
         (standalone_sum as f64) / (dedup_bytes as f64)
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
-    let bp = AtlasBlueprint {
+    let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "sidecar_budget_root".to_string(),
             parent: None,
@@ -161,14 +142,15 @@ fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
             locality_sig_hint: 0x51DE_0001,
             domain_tag: 1,
             topology: build_public_llm_topology(),
-            bound_specs: default_host_bounds(),
-            residual: default_host_residual(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "sidecar_budget.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: None,
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+            absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };

@@ -6,7 +6,7 @@
  * @brief LiminiKa C11/C++20 ABI portability, compiler attribute, and static assertion macros.
  *
  * Designed for clean cross-platform compilation across MSVC, GCC, Clang, and embedded/WebAssembly
- * toolchains (Rust FFI counterpart: `liminika-ffi` v0.9.0 / `0x00000900`).
+ * toolchains (Rust FFI counterpart: `liminika-ffi` v0.10.0 / `0x00000A00`).
  */
 
 #ifndef LIMINIKA_LMNK_CONFIG_H
@@ -105,27 +105,15 @@
 #endif
 
 /* -------------------------------------------------------------------------- */
-/* Cacheline / POD alignment macros (C11, C++11/20, MSVC, GCC, Clang)         */
+/* Portable alignment query macro (all ABI PODs use natural align <= 8 B)     */
 /* -------------------------------------------------------------------------- */
 #if LMNK_CPLUSPLUS >= 201103L
-    #define LMNK_ALIGN_PREFIX(n) alignas(n)
-    #define LMNK_ALIGN_SUFFIX(n)
-    #define LMNK_ALIGN_MEMBER(n)
     #define LMNK_ALIGNOF(type) alignof(type)
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-    #define LMNK_ALIGN_PREFIX(n)
-    #define LMNK_ALIGN_SUFFIX(n)
-    #define LMNK_ALIGN_MEMBER(n) _Alignas(n)
     #define LMNK_ALIGNOF(type) _Alignof(type)
 #elif defined(_MSC_VER)
-    #define LMNK_ALIGN_PREFIX(n) __declspec(align(n))
-    #define LMNK_ALIGN_SUFFIX(n)
-    #define LMNK_ALIGN_MEMBER(n)
     #define LMNK_ALIGNOF(type) __alignof(type)
 #elif defined(__GNUC__) || defined(__clang__)
-    #define LMNK_ALIGN_PREFIX(n)
-    #define LMNK_ALIGN_SUFFIX(n) __attribute__((aligned(n)))
-    #define LMNK_ALIGN_MEMBER(n)
     #define LMNK_ALIGNOF(type) __alignof__(type)
 #else
     #error "LiminiKa C-ABI requires C++11+, ISO C11+, MSVC, GCC, or Clang for alignment support."
