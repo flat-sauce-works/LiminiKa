@@ -260,6 +260,7 @@ space local_parent {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "portable_c".to_string(),
@@ -279,6 +280,7 @@ space local_parent {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),

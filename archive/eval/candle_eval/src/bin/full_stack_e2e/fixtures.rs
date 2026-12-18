@@ -494,6 +494,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> GraphBlueprint {
             },
             executor_slot: Some(ExecutorSlotId(idx as u32)),
             absence_mode,
+            root_domain: None,
         });
     }
     GraphBlueprint {

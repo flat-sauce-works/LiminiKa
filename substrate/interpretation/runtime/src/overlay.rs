@@ -861,6 +861,7 @@ mod tests {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
+                root_domain: None,
             }],
             cross_links: Vec::new(),
         };

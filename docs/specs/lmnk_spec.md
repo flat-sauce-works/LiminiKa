@@ -4,8 +4,8 @@
 
 `liminika-spec` (`substrate/interpretation/spec`) is a zero-dependency (`0` internal deps, `0` external deps), `#![forbid(unsafe_code)]`, zero-float, zero-`std::fs`, `wasm32-unknown-unknown`-compatible recursive-descent lexer, parser, structural validator, local-subtree detacher, and canonical renderer for `.lmnk` boundary blueprints (`parse_and_validate_lmnk`).
 
-- **Structure-Only Design**: `.lmnk` files declare strictly structural topology, temporal ontology (`kind = temporal | timeless`), non-unfolding cross-boundary links (`observes`), roles, policy tags, confinement restrictions, content-addressed resources, and discrete absence-decay clocks (`decay_unit_sec` at `depth <= 1`, `parent_decay_epochs` at `depth >= 2`). Floating-point tuning weights and empirical thresholds are lexically rejected (`SpecErrorKind::LexError`).
-- **Compilation Bridge**: `substrate/interpretation/runtime/src/spec_bridge.rs` (`compile_spec_to_blueprint`, `compile_lmnk_source_to_graph`) compiles a validated `SpecDocument` into a `liminika-runtime::TopologyGraph` (Kahn DAG ordering, indirect egress audit, `SpaceTopology` template interning, and sibling-order-invariant `public_base_crc32`).
+- **Structure-Only Design**: `.lmnk` files declare strictly structural topology, root domain classification (`domain = state | contact | trace | verify`), temporal ontology (`kind = temporal | timeless`), non-unfolding cross-boundary links (`observes`), roles, policy tags, confinement restrictions, content-addressed resources, and discrete absence-decay clocks (`decay_unit_sec` at `depth <= 1`, `parent_decay_epochs` at `depth >= 2`). Floating-point tuning weights and empirical thresholds are lexically rejected (`SpecErrorKind::LexError`).
+- **Compilation Layer**: `substrate/interpretation/runtime/src/spec_compiler.rs` (`compile_spec_to_blueprint`, `compile_lmnk_source_to_graph`) compiles a validated `SpecDocument` into a `liminika-runtime::TopologyGraph` (Kahn DAG ordering, Active-only-cites-Active domain check, indirect egress audit, `SpaceTopology` template interning, and sibling-order-invariant `public_base_crc32`).
 
 ---
 
@@ -51,6 +51,7 @@ resource_item := "path" "=" STRING
 space_decl    := "space" IDENT "{" space_item* "}" ;
 space_item    := "parent" "=" IDENT
                | "parent_port" "=" ( IDENT | UINT )
+               | "domain" "=" ( "state" | "contact" | "trace" | "verify" )
                | "kind" "=" ( "temporal" | "timeless" )
                | "role" "=" port_role ( "|" port_role )*
                | "tags" "=" policy_tag ( "|" policy_tag )*
@@ -86,6 +87,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 
 | Category | Keywords | Corresponding `Lv.0` / `Lv.1` Bit |
 | :--- | :--- | :--- |
+| **`domain`** (`SpecRootDomain`) | `state` (root default; Active·Internal), `contact` (Active·External), `trace` (Passive·Observation), `verify` (Passive·Introspection); child spaces inherit parent domain when omitted | `RootDomain::{State, Contact, Trace, Verify}` |
 | **`kind`** (`SpecTemporalKind`) | `temporal` (default), `timeless` | `TemporalKind::{Temporal, Timeless}` / `TOPOLOGY_FLAG_TIMELESS` |
 | **`role`** (`SpecPortRole`) | `anchor`, `subspace`, `residual`, `temporal`, `timeless`, `topology_view` | `PORT_ROLE_*` (`0x3F`) |
 | **`tags`** (`SpecPolicyTag`) | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard`, `local_only` | `POLICY_TAG_*` (`0xCF`; bits `4..=5` reserved) |
@@ -104,7 +106,8 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 4. **No portable child beneath a `local_only` ancestor**: A portable child space placed under a `local_only` parent is unconditionally rejected (`SpecErrorKind::PortableUnderLocalParent`) so stripping local subtrees can never orphan a portable space. Similarly, a portable space cannot `observes` a `local_only` target (`SpecErrorKind::InvalidStructure`).
 5. **Two-axis depth-bounded absence clocks & `Timeless` freeze**: Physical wall-clock absence decay (`decay_unit_sec > 0`) is permitted strictly at `depth <= 1` (root and direct depth-1 children). Spaces at `depth >= 2` must use discrete parent step-turn decay (`parent_decay_epochs`). Passive `kind = timeless` spaces cannot declare non-zero `decay_unit_sec` or `parent_decay_epochs`, and `decay_unit_sec > 0` cannot be combined with `parent_decay_epochs > 0` on the same space.
 6. **Non-unfolding `observes` links**: Space-level (`observes = a | b`) and port-level (`port p { observes = a }`) cross-boundary links must reference existing distinct spaces (self-observation is rejected) without exceeding `16` ports per space.
-7. **Idempotent `detach_local()` & `render_canonical()`**: Calling `SpecDocument::detach_local()` removes every `local_only` subtree, `.lmnkl` `state` binding, and unreferenced resource while preserving the portable graph's `TopologyGraph::public_base_crc32()` bit-for-bit. `render_canonical()` emits normalized `.lmnk` text that reparses idempotently.
+7. **Four root domains & Active-only-cites-Active**: Every space resolves to one of four invariant root domains (`state` / `contact` = Active; `trace` / `verify` = Passive). Root spaces default to `state`; child spaces inherit their parent's resolved domain when `domain` is omitted. Both `liminika-spec` validation and `TopologyGraph::from_blueprint` (`GateEnvelope`) fail closed if an Active space has a Passive parent or `observes` a Passive target, eliminating observer effects while allowing Passive spaces to observe Active or Passive targets.
+8. **Idempotent `detach_local()` & `render_canonical()`**: Calling `SpecDocument::detach_local()` removes every `local_only` subtree, `.lmnkl` `state` binding, and unreferenced resource while preserving resolved root domains and the portable graph's `TopologyGraph::public_base_crc32()` bit-for-bit. `render_canonical()` emits normalized `.lmnk` text that reparses idempotently.
 
 ---
 

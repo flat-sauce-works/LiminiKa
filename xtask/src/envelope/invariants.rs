@@ -9,6 +9,116 @@
 //! execution cadence, and an explicit 6-column coverage matrix distinguishing `COVERED`, `N/A`,
 //! and `GAP` (`Lacuna`).
 
+/// Four deterministic branches of the Verification Envelope (`Static`, `Law`, `Physical`, `Gate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EnvelopeBranch {
+    /// Compile-time and static repository constitution (`xtask` DAG, purity, axioms, headers, maps).
+    Static,
+    /// Algebraic, differential, DST, and fuzzing laws across pure and interpreted tiers.
+    Law,
+    /// Memory-safety, zero-allocation, C-ABI layout, OS-boundary, and hardware budget proofs.
+    Physical,
+    /// Runtime, spec, package, and transport fail-closed admission and confinement gates.
+    Gate,
+}
+
+impl EnvelopeBranch {
+    /// Exhaustive list of the 4 deterministic Envelope branches.
+    pub const ALL: [Self; 4] = [Self::Static, Self::Law, Self::Physical, Self::Gate];
+
+    /// Short canonical display label for generated maps.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Static => "StaticEnvelope",
+            Self::Law => "LawEnvelope",
+            Self::Physical => "PhysicalEnvelope",
+            Self::Gate => "GateEnvelope",
+        }
+    }
+
+    /// Concise role summary for generated maps.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Static => "Static repository constitution, DAG, axioms, and generated maps",
+            Self::Law => "Algebraic semilattice, taint differential, DST, and fuzzing laws",
+            Self::Physical => {
+                "Miri provenance, zero-alloc, C-ABI/CTest, OS I/O, and memory budgets"
+            }
+            Self::Gate => "Fail-closed spec, topology, package, overlay, and transport gates",
+        }
+    }
+}
+
+/// Five adjacent verification intervals on the circular epistemology ring
+/// (`Human <-> Envelope <-> System(R0/R1/R2) <-> Physical`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CircularSegment {
+    /// Segment 1: Human specification sovereignty, `.lmnk` canonical syntax, licensing, frozen archives.
+    HumanEnvelope,
+    /// Segment 2: Static envelope enforcement over System crates (`DAG`, `EA-01..05`, `forbid(unsafe_code)`).
+    EnvelopeSystem,
+    /// Segment 3: Pure abstraction-to-interpretation bridge (`Lv.0..=Lv.2` <-> `spec`/`runtime`/`ffi`/`adapters`).
+    R0R1,
+    /// Segment 4: Non-Definition of Realization abstract port contracts (`R1` ports <-> `R2` projections).
+    R1R2,
+    /// Segment 5: Real OS, crypto, loopback socket, process, C11/C++20, and hardware boundaries.
+    R2Physical,
+}
+
+impl CircularSegment {
+    /// Exhaustive ordered list of all 5 adjacent circular verification segments.
+    pub const ALL: [Self; 5] = [
+        Self::HumanEnvelope,
+        Self::EnvelopeSystem,
+        Self::R0R1,
+        Self::R1R2,
+        Self::R2Physical,
+    ];
+
+    /// 1-based ring segment ordinal (`1..=5`).
+    pub const fn ordinal(self) -> u8 {
+        match self {
+            Self::HumanEnvelope => 1,
+            Self::EnvelopeSystem => 2,
+            Self::R0R1 => 3,
+            Self::R1R2 => 4,
+            Self::R2Physical => 5,
+        }
+    }
+
+    /// Canonical interval label for generated maps.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HumanEnvelope => "Human <-> Envelope",
+            Self::EnvelopeSystem => "Envelope <-> System",
+            Self::R0R1 => "R0 <-> R1",
+            Self::R1R2 => "R1 <-> R2",
+            Self::R2Physical => "R2 <-> Physical",
+        }
+    }
+
+    /// Concise description of the boundary verified by this interval.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::HumanEnvelope => {
+                "Human specs, licensing, frozen archives, excisions, and map fidelity"
+            }
+            Self::EnvelopeSystem => {
+                "Workspace DAG, Law R2/R3 = 0, EA-01..05, unsafe/declassify guards"
+            }
+            Self::R0R1 => {
+                "Lacuna/kernel/container laws, 4 root domains, non-interference, C-ABI, adapters"
+            }
+            Self::R1R2 => {
+                "Abstract capability ports (RawSlotStore/Cipher/ACL/Blob), release, paged parity"
+            }
+            Self::R2Physical => {
+                "Atomic FS, OS crypto, numeric loopback, System32 ACL, CTest, hardware budgets"
+            }
+        }
+    }
+}
+
 /// Where and when an invariant obligation is verified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionCadence {
@@ -36,7 +146,7 @@ impl ExecutionCadence {
 pub enum CoverageState {
     /// Backed by at least one live, verified anchor.
     Covered,
-    /// Structurally inapplicable for this invariant (e.g., Miri on `std::fs` or C-ABI on host).
+    /// Structurally inapplicable for this invariant (e.g., Miri on `std::fs` or C-ABI on runtime).
     NotApplicable,
     /// Known verification gap (`Lacuna`) tracked explicitly for future closure.
     Gap,
@@ -115,6 +225,10 @@ pub struct InvariantObligation {
     pub title: &'static str,
     /// Owning layer or scope label.
     pub scope: &'static str,
+    /// Primary deterministic Envelope branch owning this invariant.
+    pub branch: EnvelopeBranch,
+    /// Primary adjacent circular ring segment verified by this invariant.
+    pub segment: CircularSegment,
     /// One-line observable symptom when this invariant breaks (for rapid fault reverse-lookup).
     pub failure_symptom: &'static str,
     /// Execution cadence separating automated CI from manual hardware proofs.
@@ -132,6 +246,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "dag-zero-dep",
         title: "Unidirectional 3-Tier Workspace DAG & Core Zero-Ext Purity",
         scope: "Workspace",
+        branch: EnvelopeBranch::Static,
+        segment: CircularSegment::EnvelopeSystem,
         failure_symptom: concat!(
             "Core crate depends on adapter/external crate, or reverse layer edge appears in ",
             "Cargo.toml/Cargo.lock."
@@ -194,6 +310,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "permissive-no-copyleft",
         title: "Strict Permissive Licensing & Copyleft Prohibition",
         scope: "Supply Chain",
+        branch: EnvelopeBranch::Static,
+        segment: CircularSegment::HumanEnvelope,
         failure_symptom: concat!(
             "Copyleft license token, unapproved crates.io dependency, or RustSec advisory ",
             "enters root or eval lockfiles."
@@ -227,6 +345,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "frozen-archives",
         title: "Frozen Archive Immutability (CITATION.cff, docs/paper/, archive/fixtures/, benchmarks.md)",
         scope: "Repository",
+        branch: EnvelopeBranch::Static,
+        segment: CircularSegment::HumanEnvelope,
         failure_symptom: concat!(
             "Any byte changes inside CITATION.cff, docs/paper/, archive/fixtures/, or ",
             "archive/eval/benchmarks.md."
@@ -263,6 +383,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "no-std-zero-float-wasm",
         title: "`#![no_std]`, Zero-Float, Zero-std::fs, and 7-Crate WASM Portability",
         scope: "Lv.0..=Lv.3 + Adapters",
+        branch: EnvelopeBranch::Static,
+        segment: CircularSegment::EnvelopeSystem,
         failure_symptom: concat!(
             "Float literal/type, std::fs import, or non-WASM API leaks into substrate/ or ",
             "adapters/ crates."
@@ -312,6 +434,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "forbid-unsafe-ffi-miri",
         title: "14/15 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
         scope: "Workspace + FFI",
+        branch: EnvelopeBranch::Physical,
+        segment: CircularSegment::EnvelopeSystem,
         failure_symptom: concat!(
             "Unapproved unsafe block appears outside substrate/interpretation/ffi or FFI exhibits UB/aliasing ",
             "under Miri."
@@ -352,6 +476,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "wire-pod-zero-alloc",
         title: "Power-of-Four Wire POD Layout & Zero-Heap-Allocation Hot Path",
         scope: "Lv.0..=Lv.2 + FFI",
+        branch: EnvelopeBranch::Physical,
+        segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "BoundaryPulse/POD layout drifts or hot-path kernel/core/FFI performs any heap ",
             "allocation."
@@ -398,6 +524,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "lacuna-clearance-mint",
         title: "Lossless Lacuna Semilattice & Affine Clearance Mint Confinement",
         scope: "Lv.0..=Lv.1",
+        branch: EnvelopeBranch::Law,
+        segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "Lacuna folding loses exterior/fault state or Clearance::mint_verified is invoked ",
             "outside axiom/junction."
@@ -432,7 +560,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-08",
         slug: "taint-triad-confinement",
         title: "Three-Way Turn-Taint Triad & Monotonic Egress Confinement",
-        scope: "Lv.1 + Host + FFI + LLM",
+        scope: "Lv.1 + Runtime + FFI + LLM",
+        branch: EnvelopeBranch::Law,
+        segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "SECRET + UNTRUSTED_IN + EGRESS_SINK grants Action/Commit clearance or bypasses ",
             "recall taint."
@@ -486,7 +616,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-09",
         slug: "public-non-interference",
         title: "PublicOnly Side-Channel Non-Interference (Telemetry, Warm-Pool, WholeView)",
-        scope: "Lv.3 Host",
+        scope: "Lv.3 Runtime",
+        branch: EnvelopeBranch::Law,
+        segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "Confined/secret space churn alters any bit of PublicOnly DomainWholeView, ",
             "public_macro_epoch, or portable pulses."
@@ -556,7 +688,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-10",
         slug: "paged-unpaged-parity",
         title: "Bit-Exact Paged vs Unpaged State & Epoch Parity (0.000000 Drift)",
-        scope: "Host + Store + LLM",
+        scope: "Runtime + Platform + LLM",
+        branch: EnvelopeBranch::Law,
+        segment: CircularSegment::R1R2,
         failure_symptom: concat!(
             "Cold eviction/reload diverges from RAM LRU hit in pulses, absence ticks, ",
             "epoch headers, or GPU logits."
@@ -601,7 +735,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-11",
         slug: "turn-rollback-atomicity",
         title: "Transactional Turn Rollback on Slot-Hook & Store I/O Faults",
-        scope: "Lv.3 Host",
+        scope: "Lv.3 Runtime",
+        branch: EnvelopeBranch::Gate,
+        segment: CircularSegment::R1R2,
         failure_symptom: concat!(
             "Failed turn leaves partial child epochs, clock advances, telemetry latches, or ",
             "lost dirty state."
@@ -637,7 +773,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-12",
         slug: "epoch-clock-timeless",
         title: "Two-Axis Epoch Clocks, NTP Rollback Safety & Timeless Immutability",
-        scope: "Lv.3 Host",
+        scope: "Lv.3 Runtime",
+        branch: EnvelopeBranch::Law,
+        segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "Timeless epoch advances, backward wall-clock panics/underflows, or nominal turn ",
             "double-steps local_epoch."
@@ -673,7 +811,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-13",
         slug: "broker-focus-quarantine",
         title: "Single-Broker Asymmetric Contention, Focus Floor & Bounded Quarantine",
-        scope: "Host + LLM Adapter",
+        scope: "Runtime + LLM Adapter",
+        branch: EnvelopeBranch::Gate,
+        segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "Focused accuracy floor degrades before unfocused suspend, cross-axis thrashing ",
             "occurs, or broken slot phantom-wakes."
@@ -714,7 +854,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-14",
         slug: "lmnk-detach-idempotence",
         title: "Canonical .lmnk Detach-Local Idempotence & public_base_crc32 Invariance",
-        scope: "Spec + Store + Fuzz",
+        scope: "Spec + Runtime + Fuzz",
+        branch: EnvelopeBranch::Gate,
+        segment: CircularSegment::HumanEnvelope,
         failure_symptom: concat!(
             "Canonical re-render changes AST/CRC32 or detach_local leaks local_only nodes ",
             "into portable blueprint."
@@ -751,7 +893,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-15",
         slug: "local-store-integrity",
         title: "Confined Local .lmnkl/.lmnkc Integrity, Symlink Rejection & Atomic Writes",
-        scope: "Store + LLM + Fuzz",
+        scope: "Runtime + Platform + LLM + Fuzz",
+        branch: EnvelopeBranch::Physical,
+        segment: CircularSegment::R2Physical,
         failure_symptom: concat!(
             "Path traversal/symlink escapes confinement, torn write corrupts target, or ",
             "corrupt .lmnkl/.lmnkc loads without failing closed."
@@ -803,7 +947,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-16",
         slug: "lmnkp-package-sealing",
         title: "Portable .lmnkp Three-Stage Rejection & Cryptographic Sealing",
-        scope: "Store + CLI + Fuzz",
+        scope: "Runtime + Platform + CLI + Fuzz",
+        branch: EnvelopeBranch::Gate,
+        segment: CircularSegment::R1R2,
         failure_symptom: concat!(
             "Local-only state smuggles into .lmnkp, ZIP flags mismatch, or tampered payload ",
             "passes BLAKE3/Ed25519 verify."
@@ -861,6 +1007,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "ffi-c-abi-parity",
         title: "C11/C++20 C-ABI (0x0000_0A00) Rust Parity & UB Freedom",
         scope: "Lv.3 FFI + C/C++",
+        branch: EnvelopeBranch::Physical,
+        segment: CircularSegment::R2Physical,
         failure_symptom: concat!(
             "C/C++ header layout drifts from Rust ABI, FFI decision diverges from Rust ",
             "kernel, or sanitizer/CTest fails."
@@ -929,8 +1077,10 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "adapter-feature-sidecar",
         title: "Adapter --no-default-features Isolation & .lmnkc-Free Sidecar Path",
         scope: "Adapter LLM",
+        branch: EnvelopeBranch::Static,
+        segment: CircularSegment::R0R1,
         failure_symptom: concat!(
-            "Host/store symbols leak into feature-off liminika-llm build or sidecar contour ",
+            "Runtime/platform symbols leak into feature-off liminika-llm build or sidecar contour ",
             "requires prebake cache."
         ),
         cadence: ExecutionCadence::EveryCi,
@@ -971,7 +1121,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-19",
         slug: "zero-vram-ram-dedup",
         title: "Zero-VRAM Space Scaling & Shared-Model RAM Deduplication",
-        scope: "Host + LLM Adapter",
+        scope: "Runtime + LLM Adapter",
+        branch: EnvelopeBranch::Physical,
+        segment: CircularSegment::R2Physical,
         failure_symptom: concat!(
             "Additional spaces grow GPU device-memory footprint or duplicate ",
             "Arc<PrebakeArtifact> profiles in RAM."
@@ -1017,6 +1169,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         slug: "envelope-self-integrity",
         title: "Verification Envelope Self-Integrity (Zero Unauthorized #[ignore] & Tool Contracts)",
         scope: "Envelope (xtask + CI)",
+        branch: EnvelopeBranch::Static,
+        segment: CircularSegment::EnvelopeSystem,
         failure_symptom: concat!(
             "Test silently skipped via #[ignore], anchor rots, map goes stale, or CI drops ",
             "cargo-deny/miri/lychee."
@@ -1101,12 +1255,14 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-21",
-        slug: "bridge-liability-confinement",
-        title: "Isolated Bridge Liability, 3-Role Topology, std::net Air-Gap & Wire Confinement",
-        scope: "Envelope + Bridges",
+        slug: "platform-liability-confinement",
+        title: "Isolated Platform Liability, 3-Role Topology, std::net Air-Gap & Wire Confinement",
+        scope: "Envelope + Platform",
+        branch: EnvelopeBranch::Gate,
+        segment: CircularSegment::R2Physical,
         failure_symptom: concat!(
-            "Unclassified sub-manifest, relaxed bridge deny.toml, std::net outside transport, ",
-            "reverse edge from crates/adapters to bridges, or secret leak over loopback wire/KV latch."
+            "Unclassified sub-manifest, relaxed eval deny.toml, std::net outside platform/net, ",
+            "reverse edge from substrate/adapters to platform, or secret leak over loopback wire/KV latch."
         ),
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {
@@ -1173,7 +1329,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-22",
         slug: "sidecar-ood-and-fault-resilience",
         title: "Sidecar OOD Rejection, HTTP/SSE/JSON Fault Injection & 3-Stage Stream Arbiter Control",
-        scope: "Adapters + Bridge Llama + Fuzz",
+        scope: "Adapters + App Llama + Fuzz",
+        branch: EnvelopeBranch::Gate,
+        segment: CircularSegment::R2Physical,
         failure_symptom: concat!(
             "OOD query bleeds across null floor, malformed HTTP/SSE/JSON panics or accepts ",
             "truncated stream/redirect, or StreamArbiter bypasses Lv.1 arbitration / guard repack."
@@ -1225,7 +1383,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         id: "INV-23",
         slug: "ephemeral-overlay-confinement",
         title: "Ephemeral Overlay Confinement, Two-Plane BoundaryStrain & Heartbeat-Resistant Deviation Window",
-        scope: "Lv.3 Host + Store",
+        scope: "Lv.3 Runtime + Platform",
+        branch: EnvelopeBranch::Gate,
+        segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "Unpromoted EphemeralOverlay leaks into PublicOnly DomainWholeView / public_macro_epoch / ",
             "TopologyGraph hashes / .lmnkp, stale generational OverlayHandle aliases a reused slot, ",

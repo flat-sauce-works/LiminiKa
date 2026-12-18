@@ -10,7 +10,7 @@ use std::fmt;
 
 use crate::ast::{
     LaneDecl, ParentPortRef, PortDecl, ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash,
-    SpecPolicyTag, SpecPortRole, SpecRestrict, SpecTemporalKind,
+    SpecPolicyTag, SpecPortRole, SpecRestrict, SpecRootDomain, SpecTemporalKind,
 };
 
 /// Hard upper bound on `.lmnk` input UTF-8 byte size (`1 MiB`).
@@ -665,6 +665,7 @@ impl<'a> Parser<'a> {
             parent: enclosing_parent.map(str::to_string),
             parent_port: None,
             kind: SpecTemporalKind::Temporal,
+            domain: None,
             roles: Vec::new(),
             tags: Vec::new(),
             restricts: Vec::new(),
@@ -752,6 +753,7 @@ impl<'a> Parser<'a> {
             "parent",
             "parent_port",
             "kind",
+            "domain",
             "local_only",
             "allow_bypass",
             "allow_unfold",
@@ -807,6 +809,10 @@ impl<'a> Parser<'a> {
             "kind" => {
                 let (tok, span) = self.expect_ident()?;
                 sp.kind = parse_temporal_kind(tok, span)?;
+            }
+            "domain" => {
+                let (tok, span) = self.expect_ident()?;
+                sp.domain = Some(parse_root_domain(tok, span)?);
             }
             "role" => {
                 for (tok, span) in self.parse_pipe_idents()? {
@@ -1013,6 +1019,22 @@ fn parse_temporal_kind(ident: &str, span: Span) -> Result<SpecTemporalKind, Spec
             SpecErrorKind::SyntaxError,
             span,
             format!("unknown temporal kind `{other}`, expected `temporal` or `timeless`"),
+        )),
+    }
+}
+
+fn parse_root_domain(ident: &str, span: Span) -> Result<SpecRootDomain, SpecError> {
+    match ident {
+        "state" => Ok(SpecRootDomain::State),
+        "contact" => Ok(SpecRootDomain::Contact),
+        "trace" => Ok(SpecRootDomain::Trace),
+        "verify" => Ok(SpecRootDomain::Verify),
+        other => Err(SpecError::new(
+            SpecErrorKind::SyntaxError,
+            span,
+            format!(
+                "unknown root domain `{other}`, expected `state`, `contact`, `trace`, or `verify`"
+            ),
         )),
     }
 }

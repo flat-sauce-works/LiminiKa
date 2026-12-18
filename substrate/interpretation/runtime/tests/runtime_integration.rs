@@ -169,6 +169,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
         },
         executor_slot: Some(ExecutorSlotId(0)),
         absence_mode: None,
+        root_domain: None,
     });
 
     for i in 0..15usize {
@@ -197,6 +198,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             },
             executor_slot: None,
             absence_mode: None,
+            root_domain: None,
         });
     }
 
@@ -223,6 +225,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             });
         }
     }
@@ -250,6 +253,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             });
         }
     }
@@ -275,6 +279,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             });
         }
     }
@@ -426,6 +431,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "sub_a".to_string(),
@@ -445,6 +451,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -544,6 +551,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "public_sub".to_string(),
@@ -563,6 +571,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -588,6 +597,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         },
         executor_slot: None,
         absence_mode: None,
+        root_domain: None,
     });
     let graph_with_local = TopologyGraph::from_blueprint(&with_local_bp).expect("overlay graph");
     assert_eq!(
@@ -646,6 +656,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "secret_sub".to_string(),
@@ -665,6 +676,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -730,6 +742,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
             },
             executor_slot: None,
             absence_mode: None,
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };
@@ -752,6 +765,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
         },
         executor_slot: None,
         absence_mode: None,
+        root_domain: None,
     });
 
     let mut pager = PageManager::from_blueprint(
@@ -802,6 +816,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "b".to_string(),
@@ -821,6 +836,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -859,6 +875,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         },
         executor_slot: Some(ExecutorSlotId(0)),
         absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(86_400))),
+        root_domain: None,
     });
 
     for i in 0..15usize {
@@ -885,6 +902,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             },
             executor_slot: None,
             absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(3_600))),
+            root_domain: None,
         });
     }
 
@@ -916,6 +934,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::ParentTurns(16)),
+                root_domain: None,
             });
         }
     }
@@ -948,6 +967,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::ParentTurns(4)),
+                root_domain: None,
             });
         }
     }
@@ -973,6 +993,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::ParentTurns(4)),
+                root_domain: None,
             });
         }
     }
@@ -1183,6 +1204,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "s1".to_string(),
@@ -1202,6 +1224,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -1341,6 +1364,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         },
         executor_slot: Some(ExecutorSlotId(slot)),
         absence_mode: None,
+        root_domain: None,
     };
 
     let blueprint = GraphBlueprint {
@@ -1546,6 +1570,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "child".to_string(),
@@ -1565,6 +1590,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -1644,6 +1670,7 @@ fn graph_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "evil\"];\nclick S1 \"<script>%%`{a}[b](c)#10;&\"".to_string(),
@@ -1663,6 +1690,7 @@ fn graph_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -1740,6 +1768,7 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                 },
                 executor_slot: Some(ExecutorSlotId(10)),
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "child".to_string(),
@@ -1759,6 +1788,7 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                 },
                 executor_slot: Some(ExecutorSlotId(20)),
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -1854,6 +1884,7 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             },
             executor_slot: Some(ExecutorSlotId(30)),
             absence_mode: None,
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };
@@ -1953,6 +1984,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
                 absence_mode: None,
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "corrupt_child".to_string(),
@@ -1972,6 +2004,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                 },
                 executor_slot: Some(ExecutorSlotId(2)),
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),

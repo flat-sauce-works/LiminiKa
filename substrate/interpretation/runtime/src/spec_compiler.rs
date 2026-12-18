@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::{
     AbsenceClockMode, CrossBoundaryLinkBlueprint, DecayUnitSec, GraphBlueprint, GraphError,
-    PageLocator, RUNTIME_BOUND_AXES, SpaceBlueprint, TopologyGraph,
+    PageLocator, RUNTIME_BOUND_AXES, RootDomain, SpaceBlueprint, TopologyGraph,
 };
 use liminika_kernel::{
     KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
@@ -338,6 +338,7 @@ pub fn compile_spec_to_blueprint(
             },
             executor_slot: None,
             absence_mode,
+            root_domain: sp.domain.map(RootDomain::from),
         });
     }
 

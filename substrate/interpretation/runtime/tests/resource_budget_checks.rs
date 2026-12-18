@@ -162,6 +162,7 @@ fn scale_4096_spaces_graph_and_observer_index_ram_budgets() {
             },
             executor_slot: None,
             absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+            root_domain: None,
         });
     }
     let bp = GraphBlueprint {

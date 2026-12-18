@@ -12,11 +12,8 @@ use crate::envelope::{
     AbstractionDomain, BoundaryRole, CrateSpec, LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
     RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
 };
-#[cfg(test)]
-use crate::scanner::strip_comments_and_literals_preserve_tests;
 use crate::scanner::{
-    RepoTree, extract_non_test_code, is_test_path, iter_idents, line_number_at,
-    parse_manifest_deps, read_ident, rel_posix, skip_ws, walk_rs_files,
+    ParsedRustFile, RepoTree, iter_idents, line_number_at, parse_manifest_deps, read_ident, skip_ws,
 };
 
 struct LockPackage {
@@ -76,72 +73,37 @@ fn parse_cargo_lock(text: &str) -> Vec<LockPackage> {
     pkgs
 }
 
-fn check_isolated_workspace_lockfile(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
-    let mut violations = Vec::new();
-    let rel_lock = format!("{}/Cargo.lock", spec.dir);
-    let Ok(text) = fs::read_to_string(repo_root.join(&rel_lock)) else {
-        violations.push(format!(
-            "Lockfile gate: missing isolated workspace lockfile `{rel_lock}`"
-        ));
-        return violations;
-    };
-    let pkgs = parse_cargo_lock(&text);
-    let allowed_local: BTreeSet<&str> = WORKSPACE_CRATES.iter().map(|s| s.pkg_name).collect();
-    let mut saw_self = false;
-
-    for pkg in &pkgs {
-        if let Some(ref src) = pkg.source {
-            if spec.zero_external_deps_transitive {
+fn validate_lock_pkg_deps(
+    pkg: &LockPackage,
+    spec: &CrateSpec,
+    zero_ext_pkgs: &BTreeSet<&str>,
+    violations: &mut Vec<String>,
+) {
+    if spec.zero_external_deps_transitive {
+        for dep in &pkg.deps {
+            if !zero_ext_pkgs.contains(dep.as_str()) {
                 violations.push(format!(
-                    "Lockfile zero-external-dep gate ({rel_lock}): `{}` pulls external crate `{}` \
-                     from `{src}` (zero external deps required)",
-                    spec.pkg_name, pkg.name
-                ));
-            } else if src != "registry+https://github.com/rust-lang/crates.io-index" {
-                violations.push(format!(
-                    "Lockfile dep gate ({rel_lock}): `{}` uses disallowed source `{src}`",
+                    "Lockfile zero-external-dep gate: `{}` depends on disallowed package `{dep}`",
                     pkg.name
                 ));
             }
-            continue;
         }
-        if !allowed_local.contains(pkg.name.as_str()) {
-            violations.push(format!(
-                "Lockfile dep gate ({rel_lock}): unexpected local package `{}`",
-                pkg.name
-            ));
-            continue;
-        }
-        if pkg.name == spec.pkg_name {
-            saw_self = true;
-            for dep in &pkg.deps {
-                let allowed = spec.allowed_internal_deps.contains(&dep.as_str())
-                    || spec.allowed_external_deps.contains(&dep.as_str());
-                if !allowed {
-                    violations.push(format!(
-                        "Lockfile allowlist gate ({rel_lock}): `{}` depends on disallowed `{dep}`",
-                        pkg.name
-                    ));
-                }
+    } else {
+        for dep in &pkg.deps {
+            let allowed = spec.allowed_internal_deps.contains(&dep.as_str())
+                || spec.allowed_external_deps.contains(&dep.as_str());
+            if !allowed {
+                violations.push(format!(
+                    "Lockfile allowlist gate: `{}` depends on disallowed `{dep}`",
+                    pkg.name
+                ));
             }
         }
     }
-    if !saw_self {
-        violations.push(format!(
-            "Lockfile dep gate ({rel_lock}): missing required local package `{}`",
-            spec.pkg_name
-        ));
-    }
-    violations
 }
 
-/// Verifies per-crate external dependency policy across root `Cargo.lock` and standalone bridge
-/// lockfiles directly from [`WORKSPACE_CRATES`]:
-/// - Root workspace crates (`is_root_member == true`) must match root `Cargo.lock` 1:1 (zero
-///   reverse edges to standalone bridges).
-/// - Crates with `zero_external_deps_transitive` must have strictly zero direct or transitive
-///   external crates.io dependencies.
-/// - All external packages originate strictly from standard crates.io (zero git/unknown registries).
+/// Verifies per-crate external dependency policy across root `Cargo.lock` directly from
+/// [`WORKSPACE_CRATES`].
 pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     let lock_path = repo_root.join("Cargo.lock");
@@ -193,28 +155,7 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
             ));
             continue;
         };
-
-        if spec.zero_external_deps_transitive {
-            for dep in &pkg.deps {
-                if !zero_ext_pkgs.contains(dep.as_str()) {
-                    violations.push(format!(
-                        "Lockfile zero-external-dep gate: `{}` depends on disallowed package `{dep}`",
-                        pkg.name
-                    ));
-                }
-            }
-        } else {
-            for dep in &pkg.deps {
-                let allowed = spec.allowed_internal_deps.contains(&dep.as_str())
-                    || spec.allowed_external_deps.contains(&dep.as_str());
-                if !allowed {
-                    violations.push(format!(
-                        "Lockfile allowlist gate: `{}` depends on disallowed `{dep}`",
-                        pkg.name
-                    ));
-                }
-            }
-        }
+        validate_lock_pkg_deps(pkg, spec, &zero_ext_pkgs, &mut violations);
     }
 
     for spec in &root_specs {
@@ -225,18 +166,11 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
             ));
         }
     }
-
-    for spec in WORKSPACE_CRATES.iter().filter(|s| !s.is_root_member) {
-        violations.extend(check_isolated_workspace_lockfile(repo_root, spec));
-    }
     violations
 }
 
 /// Checks lockfile external-dependency policy for a single workspace crate.
 pub fn check_single_crate_lockfile_policy(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
-    if !spec.is_root_member {
-        return check_isolated_workspace_lockfile(repo_root, spec);
-    }
     let mut violations = Vec::new();
     let lock_path = repo_root.join("Cargo.lock");
     let Ok(text) = fs::read_to_string(&lock_path) else {
@@ -259,27 +193,7 @@ pub fn check_single_crate_lockfile_policy(repo_root: &Path, spec: &CrateSpec) ->
         ));
         return violations;
     };
-    if spec.zero_external_deps_transitive {
-        for dep in &pkg.deps {
-            if !zero_ext_pkgs.contains(dep.as_str()) {
-                violations.push(format!(
-                    "Lockfile zero-external-dep gate: `{}` depends on disallowed package `{dep}`",
-                    pkg.name
-                ));
-            }
-        }
-    } else {
-        for dep in &pkg.deps {
-            let allowed = spec.allowed_internal_deps.contains(&dep.as_str())
-                || spec.allowed_external_deps.contains(&dep.as_str());
-            if !allowed {
-                violations.push(format!(
-                    "Lockfile allowlist gate: `{}` depends on disallowed `{dep}`",
-                    pkg.name
-                ));
-            }
-        }
-    }
+    validate_lock_pkg_deps(pkg, spec, &zero_ext_pkgs, &mut violations);
     violations
 }
 
@@ -347,20 +261,17 @@ pub fn check_single_crate_dag(repo_root: &Path, tree: &RepoTree, spec: &CrateSpe
         .map(|iso| format!("{}/src/{}/", spec.dir, iso.adapter_subdir));
     let lib_rel = format!("{}/src/lib.rs", spec.dir);
 
-    for rs_file in walk_rs_files(&src_dir) {
-        if is_test_path(repo_root, &rs_file) {
+    let src_prefix = format!("{}/src", spec.dir);
+    for rel in tree.rs_files_under(&src_prefix) {
+        if rel.contains("/tests/") {
             continue;
         }
-        let rel = rel_posix(repo_root, &rs_file);
-        let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
+        let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
             continue;
         };
-        let raw = &parsed.source;
-        let code = parsed
-            .ir
-            .render_code_preserve_lines(raw, false, false, true);
+        let code = parsed.prod_code();
         let bytes = code.as_bytes();
-        for (offset, ident) in iter_idents(&code) {
+        for (offset, ident) in iter_idents(code) {
             if !forbidden.contains(&ident) {
                 continue;
             }
@@ -374,7 +285,7 @@ pub fn check_single_crate_dag(repo_root: &Path, tree: &RepoTree, spec: &CrateSpe
                     continue;
                 }
             }
-            let lineno = line_number_at(&code, offset);
+            let lineno = line_number_at(code, offset);
             violations.push(format!(
                 "Purity/DAG gate: {rel}:{lineno}: disallowed reference `{ident}`"
             ));
@@ -388,12 +299,12 @@ pub fn check_single_crate_dag(repo_root: &Path, tree: &RepoTree, spec: &CrateSpe
                 continue;
             }
             if rel == lib_rel {
-                violations.extend(scan_adapter_lib_feature_gates(raw, &rel, &iso));
+                violations.extend(scan_adapter_lib_feature_gates_parsed(&parsed, rel, &iso));
                 continue;
             }
-            for (offset, ident) in iter_idents(&code) {
+            for (offset, ident) in iter_idents(code) {
                 if iso.non_adapter_forbidden_idents.contains(&ident) {
-                    let lineno = line_number_at(&code, offset);
+                    let lineno = line_number_at(code, offset);
                     violations.push(format!(
                         "Adapter feature-isolation gate: {rel}:{lineno}: `{ident}` is only \
                          allowed in `{}/` and feature-gated `lib.rs`",
@@ -409,7 +320,7 @@ pub fn check_single_crate_dag(repo_root: &Path, tree: &RepoTree, spec: &CrateSpe
 
 /// Enforces unidirectional dependency edges across all active workspace manifests in
 /// [`WORKSPACE_CRATES`], forbids references to non-permitted workspace crates in `src/`, and
-/// enforces `--no-default-features` runtime-bridge isolation for adapters declaring
+/// enforces `--no-default-features` runtime-adapter isolation for adapters declaring
 /// [`RuntimeFeatureIsolation`].
 pub fn check_dependency_dag(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
@@ -426,31 +337,35 @@ fn is_cfg_feature_attr(text: &str, feature_name: &str) -> bool {
 }
 
 /// Verifies that every runtime-only item declared in `isolation.lib_guarded_idents` inside an
-/// adapter's `src/lib.rs` is guarded by `#[cfg(feature = "<feature_name>")]` (normalized across
-/// whitespace variants).
+/// adapter's `src/lib.rs` is guarded by `#[cfg(feature = "<feature_name>")]`.
+#[cfg(test)]
 pub fn scan_adapter_lib_feature_gates(
     raw_source: &str,
     rel_path: &str,
     isolation: &RuntimeFeatureIsolation,
 ) -> Vec<String> {
-    let mut violations = Vec::new();
-    let ir = crate::scanner::RustIr::parse(raw_source);
-    let no_comments = ir.render_code_preserve_lines(raw_source, false, true, true);
-    let code = ir.render_code_preserve_lines(raw_source, false, false, true);
-    let attr_lines: Vec<&str> = no_comments.lines().collect();
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_adapter_lib_feature_gates_parsed(&parsed, rel_path, isolation)
+}
 
-    for (offset, ident) in iter_idents(&code) {
+fn scan_adapter_lib_feature_gates_parsed(
+    parsed: &ParsedRustFile,
+    rel_path: &str,
+    isolation: &RuntimeFeatureIsolation,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let code = parsed.prod_code();
+    let attr_lines: Vec<&str> = parsed.prod_no_comments().lines().collect();
+
+    for (offset, ident) in iter_idents(code) {
         if !isolation.lib_guarded_idents.contains(&ident) {
             continue;
         }
-        let lineno = line_number_at(&code, offset);
+        let lineno = line_number_at(code, offset);
         let idx = lineno - 1;
         let mut has_gate = false;
         let mut back = idx;
         let mut checked = 0usize;
-        // Walk backwards across the item header and stacked attributes to locate the cfg gate.
-        // Never cross a completed preceding item (`;` or `}`) so an adjacent item's gate cannot
-        // mask an unguarded re-export below it.
         loop {
             let line = attr_lines.get(back).copied().unwrap_or("").trim();
             if back < idx && (line.ends_with(';') || line.ends_with('}')) {
@@ -495,8 +410,14 @@ pub fn scan_disallowed_std_module_in_source(
     module_name: &str,
     gate_label: &str,
 ) -> Vec<String> {
-    let code = strip_comments_and_literals_preserve_tests(raw_source);
-    scan_disallowed_std_module_in_code(&code, rel_path, crate_dir, module_name, gate_label)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_disallowed_std_module_in_code(
+        parsed.full_code(),
+        rel_path,
+        crate_dir,
+        module_name,
+        gate_label,
+    )
 }
 
 fn scan_disallowed_std_module_in_code(
@@ -590,51 +511,12 @@ pub fn scan_disallowed_std_net_in_source(
     )
 }
 
-/// Checks `zero_fs` compliance for a single crate (no-op when `spec.zero_fs == false`).
-pub fn check_single_crate_zero_fs(
-    repo_root: &Path,
-    tree: &RepoTree,
-    spec: &CrateSpec,
-) -> Vec<String> {
-    if !spec.zero_fs {
-        return Vec::new();
-    }
-    let mut violations = Vec::new();
-    let root = repo_root.join(spec.dir);
-    if !root.is_dir() {
-        return violations;
-    }
-    for rs_file in walk_rs_files(&root) {
-        let rel = rel_posix(repo_root, &rs_file);
-        if let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) {
-            let code = parsed
-                .ir
-                .render_code_preserve_lines(&parsed.source, true, false, true);
-            violations.extend(scan_disallowed_std_module_in_code(
-                &code,
-                &rel,
-                spec.dir,
-                "fs",
-                "Zero-fs gate",
-            ));
-        }
-    }
-    violations
-}
-
-/// Verifies that crates with `zero_fs == true` in [`WORKSPACE_CRATES`] never import or reference
-/// `std::fs` anywhere across `src/` OR `tests/` (including `#[cfg(test)]`).
-pub fn check_zero_fs_crates(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
-    let mut violations = Vec::new();
-    for spec in WORKSPACE_CRATES.iter().filter(|c| c.zero_fs) {
-        violations.extend(check_single_crate_zero_fs(repo_root, tree, spec));
-    }
-    violations
-}
-
-/// Enforces the three-role ontological boundary contract (`Abstraction` / `Interpretation` /
-/// `Realization` / `Envelope`) for a single crate using the shared [`RepoTree`] cache.
-pub fn check_single_crate_boundary_role(
+/// Unified single-pass capability and three-role ontological boundary check for one crate:
+/// - `Abstraction` contract + zero-`std::fs` + `std::net` air-gap across `src/` & `tests/`
+/// - `Interpretation` / `Realization` / `Envelope` `std::net` air-gap (including tests where
+///   required) + `thin_shell_src_files <= 2` ceiling
+/// - Default-Deny `std::fs`, `std::net`, `std::time` (beyond `Duration`), `std::process` in `src/`.
+pub fn check_single_crate_capabilities_and_roles(
     repo_root: &Path,
     tree: &RepoTree,
     spec: &CrateSpec,
@@ -668,293 +550,6 @@ pub fn check_single_crate_boundary_role(
         }
     }
 
-    let crate_root = repo_root.join(spec.dir);
-    if !crate_root.is_dir() {
-        return violations;
-    }
-
-    for rs_file in walk_rs_files(&crate_root) {
-        let rel = rel_posix(repo_root, &rs_file);
-        let in_src = rel.starts_with(&format!("{}/src/", spec.dir));
-        let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
-            continue;
-        };
-        let full_code = parsed
-            .ir
-            .render_code_preserve_lines(&parsed.source, true, false, true);
-
-        match spec.boundary_role {
-            BoundaryRole::Abstraction => {
-                violations.extend(scan_disallowed_std_module_in_code(
-                    &full_code,
-                    &rel,
-                    spec.dir,
-                    "fs",
-                    "Zero-fs gate",
-                ));
-                violations.extend(scan_disallowed_std_module_in_code(
-                    &full_code,
-                    &rel,
-                    spec.dir,
-                    "net",
-                    "Boundary-role std::net air-gap gate",
-                ));
-            }
-            BoundaryRole::Interpretation => {
-                violations.extend(scan_disallowed_std_module_in_code(
-                    &full_code,
-                    &rel,
-                    spec.dir,
-                    "net",
-                    "Boundary-role std::net air-gap gate",
-                ));
-                if in_src && !spec.allowed_std_fs_src_files.contains(&rel.as_str()) {
-                    let prod =
-                        parsed
-                            .ir
-                            .render_code_preserve_lines(&parsed.source, false, false, true);
-                    violations.extend(scan_disallowed_std_module_in_code(
-                        &prod,
-                        &rel,
-                        spec.dir,
-                        "fs",
-                        "Boundary-role Interpretation std::fs gate",
-                    ));
-                }
-            }
-            BoundaryRole::Realization => {
-                if in_src && !spec.allowed_std_net_src_files.contains(&rel.as_str()) {
-                    violations.extend(scan_disallowed_std_module_in_code(
-                        &full_code,
-                        &rel,
-                        spec.dir,
-                        "net",
-                        "Boundary-role std::net air-gap gate",
-                    ));
-                }
-            }
-            BoundaryRole::Envelope => {
-                if in_src {
-                    let prod =
-                        parsed
-                            .ir
-                            .render_code_preserve_lines(&parsed.source, false, false, true);
-                    violations.extend(scan_disallowed_std_module_in_code(
-                        &prod,
-                        &rel,
-                        spec.dir,
-                        "net",
-                        "Boundary-role std::net air-gap gate",
-                    ));
-                }
-            }
-        }
-    }
-
-    violations
-}
-
-/// Scans production non-test code for non-deterministic OS clock usage under `std::time`
-/// (`Instant`, `SystemTime`, `UNIX_EPOCH`, `std::time::*`, bare `std::time`, and braced mixed
-/// imports such as `use std::time::{Duration, Instant};` or `use std::{io, time::Instant};`),
-/// while legitimately permitting pure value-type `std::time::Duration`.
-pub fn scan_disallowed_std_clock_in_source(
-    raw_source: &str,
-    rel_path: &str,
-    crate_dir: &str,
-) -> Vec<String> {
-    let mut violations = Vec::new();
-    let code = extract_non_test_code(raw_source);
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-
-    for (offset, ident) in iter_idents(&code) {
-        if ident != "std" {
-            continue;
-        }
-        let mut pos = skip_ws(bytes, offset + ident.len());
-        if pos + 1 >= n || bytes[pos] != b':' || bytes[pos + 1] != b':' {
-            continue;
-        }
-        pos = skip_ws(bytes, pos + 2);
-        if pos >= n {
-            continue;
-        }
-        if let Some((next_ident, after_next)) = read_ident(&code, pos) {
-            if next_ident == "time" {
-                inspect_std_time_tail(
-                    &code,
-                    after_next,
-                    offset,
-                    rel_path,
-                    crate_dir,
-                    &mut violations,
-                );
-            }
-        } else if bytes[pos] == b'{' {
-            let group_end = find_matching_brace(bytes, pos);
-            let group_slice = &code[pos..group_end];
-            let mut depth = 0usize;
-            let gb = group_slice.as_bytes();
-            let mut i = 0usize;
-            while i < gb.len() {
-                match gb[i] {
-                    b'{' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    b'}' => {
-                        depth = depth.saturating_sub(1);
-                        i += 1;
-                    }
-                    b if depth == 1 && (b.is_ascii_alphabetic() || b == b'_') => {
-                        if let Some((tok, next_rel)) = read_ident(group_slice, i) {
-                            let preceded_by_colon = i >= 2 && &gb[i - 2..i] == b"::";
-                            if tok == "time" && !preceded_by_colon {
-                                inspect_std_time_tail(
-                                    &code,
-                                    pos + next_rel,
-                                    pos + i,
-                                    rel_path,
-                                    crate_dir,
-                                    &mut violations,
-                                );
-                            }
-                            i = next_rel;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-        }
-    }
-
-    violations
-}
-
-fn find_matching_brace(bytes: &[u8], open_pos: usize) -> usize {
-    let n = bytes.len();
-    let mut depth = 0usize;
-    let mut end = open_pos;
-    while end < n {
-        if bytes[end] == b'{' {
-            depth += 1;
-        } else if bytes[end] == b'}' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                end += 1;
-                break;
-            }
-        }
-        end += 1;
-    }
-    end
-}
-
-fn inspect_std_time_tail(
-    code: &str,
-    pos_after_time: usize,
-    base_offset: usize,
-    rel_path: &str,
-    crate_dir: &str,
-    violations: &mut Vec<String>,
-) {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let p = skip_ws(bytes, pos_after_time);
-    if p + 1 < n && bytes[p] == b':' && bytes[p + 1] == b':' {
-        let after = skip_ws(bytes, p + 2);
-        if after >= n {
-            return;
-        }
-        if bytes[after] == b'*' {
-            let lineno = line_number_at(code, base_offset);
-            violations.push(format!(
-                "Default-Deny std::time gate: {rel_path}:{lineno}: wildcard `std::time::*` is \
-                 forbidden in `{crate_dir}` (only `std::time::Duration` is permitted)"
-            ));
-        } else if bytes[after] == b'{' {
-            let group_end = find_matching_brace(bytes, after);
-            let group_slice = &code[after..group_end];
-            if group_slice.contains('*') {
-                let lineno = line_number_at(code, after);
-                violations.push(format!(
-                    "Default-Deny std::time gate: {rel_path}:{lineno}: wildcard inside \
-                     `std::time::{{...}}` is forbidden in `{crate_dir}`"
-                ));
-            }
-            let idents = iter_idents(group_slice);
-            let mut skip_alias = false;
-            for (rel_off, sym) in idents {
-                if skip_alias {
-                    skip_alias = false;
-                    continue;
-                }
-                if sym == "as" {
-                    skip_alias = true;
-                    continue;
-                }
-                if sym != "Duration" {
-                    let lineno = line_number_at(code, after + rel_off);
-                    violations.push(format!(
-                        "Default-Deny std::time gate: {rel_path}:{lineno}: non-deterministic \
-                         `std::time::{sym}` is forbidden in `{crate_dir}` (only \
-                         `std::time::Duration` is permitted)"
-                    ));
-                }
-            }
-        } else if let Some((sym, _)) = read_ident(code, after)
-            && sym != "Duration"
-        {
-            let lineno = line_number_at(code, base_offset);
-            violations.push(format!(
-                "Default-Deny std::time gate: {rel_path}:{lineno}: non-deterministic \
-                 `std::time::{sym}` is forbidden in `{crate_dir}` (only `std::time::Duration` is \
-                 permitted)"
-            ));
-        }
-    } else {
-        let lineno = line_number_at(code, base_offset);
-        violations.push(format!(
-            "Default-Deny std::time gate: {rel_path}:{lineno}: bare `std::time` import is \
-             forbidden in `{crate_dir}` (import `std::time::Duration` explicitly)"
-        ));
-    }
-}
-
-/// Scans production non-test code for any `std::process` path or braced import.
-#[cfg(test)]
-pub fn scan_disallowed_std_process_in_source(
-    raw_source: &str,
-    rel_path: &str,
-    crate_dir: &str,
-) -> Vec<String> {
-    let prod = extract_non_test_code(raw_source);
-    scan_disallowed_std_module_in_source(
-        &prod,
-        rel_path,
-        crate_dir,
-        "process",
-        "Default-Deny std::process gate",
-    )
-}
-
-/// Enforces the Default-Deny 5-capability physical side-effect matrix (`unsafe`, `std::net`,
-/// `std::fs`, `std::time::{Instant, SystemTime, UNIX_EPOCH}`, `std::process`) across all
-/// production `src/**/*.rs` files of a single `System` crate (`Envelope` tooling exempt).
-pub fn check_single_crate_default_deny_capabilities(
-    repo_root: &Path,
-    tree: &RepoTree,
-    spec: &CrateSpec,
-) -> Vec<String> {
-    if spec.boundary_role == BoundaryRole::Envelope {
-        return Vec::new();
-    }
-    let mut violations = Vec::new();
-
-    // Enforce thin-shell discipline: Platform & App crates cap thin_shell at <= 2 files.
     if matches!(spec.tier, WorkspaceTier::Platform | WorkspaceTier::App)
         && spec.thin_shell_src_files.len() > 2
     {
@@ -966,70 +561,103 @@ pub fn check_single_crate_default_deny_capabilities(
         ));
     }
 
-    let src_dir = repo_root.join(spec.dir).join("src");
-    if !src_dir.is_dir() {
-        return violations;
-    }
-
-    for rs_file in walk_rs_files(&src_dir) {
-        if is_test_path(repo_root, &rs_file) {
-            continue;
-        }
-        let rel = rel_posix(repo_root, &rs_file);
-        let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
+    let src_prefix = format!("{}/src/", spec.dir);
+    for rel in tree.rs_files_under(spec.dir) {
+        let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
             continue;
         };
-        let prod = parsed
-            .ir
-            .render_code_preserve_lines(&parsed.source, false, false, true);
+        let in_src = rel.starts_with(&src_prefix) && !rel.contains("/tests/");
+        let full_code = parsed.full_code();
+        let prod = parsed.prod_code();
 
-        if !spec.allowed_std_fs_src_files.contains(&rel.as_str()) {
+        // 1. Whole-crate `zero_fs` (including `tests/` and `#[cfg(test)]`; `src/` also checked by EA-01).
+        if spec.zero_fs {
             violations.extend(scan_disallowed_std_module_in_code(
-                &prod,
-                &rel,
+                full_code,
+                rel,
                 spec.dir,
                 "fs",
-                "Default-Deny std::fs gate",
+                "Zero-fs gate",
             ));
         }
-        if !spec.allowed_std_net_src_files.contains(&rel.as_str()) {
-            violations.extend(scan_disallowed_std_module_in_code(
-                &prod,
-                &rel,
-                spec.dir,
-                "net",
-                "Boundary-role std::net air-gap gate",
-            ));
-        }
-        if !spec.allowed_std_time_src_files.contains(&rel.as_str()) {
-            violations.extend(scan_disallowed_std_clock_in_source(
-                &parsed.source,
-                &rel,
-                spec.dir,
-            ));
-        }
-        if !spec.allowed_std_process_src_files.contains(&rel.as_str()) {
-            violations.extend(scan_disallowed_std_module_in_code(
-                &prod,
-                &rel,
-                spec.dir,
-                "process",
-                "Default-Deny std::process gate",
-            ));
+
+        // 2. Role-scoped `std::net` air-gap (including tests for Abstraction/Interpretation;
+        //    production `src/` capabilities `fs`/`net`/`time`/`process`/`os`/`env` run once in EA-01).
+        match spec.boundary_role {
+            BoundaryRole::Abstraction | BoundaryRole::Interpretation => {
+                violations.extend(scan_disallowed_std_module_in_code(
+                    full_code,
+                    rel,
+                    spec.dir,
+                    "net",
+                    "Boundary-role std::net air-gap gate",
+                ));
+            }
+            BoundaryRole::Realization => {
+                if in_src && !spec.allowed_std_net_src_files.contains(&rel) {
+                    violations.extend(scan_disallowed_std_module_in_code(
+                        full_code,
+                        rel,
+                        spec.dir,
+                        "net",
+                        "Boundary-role std::net air-gap gate",
+                    ));
+                }
+            }
+            BoundaryRole::Envelope => {
+                if in_src {
+                    violations.extend(scan_disallowed_std_module_in_code(
+                        prod,
+                        rel,
+                        spec.dir,
+                        "net",
+                        "Boundary-role std::net air-gap gate",
+                    ));
+                }
+            }
         }
     }
+
     violations
 }
 
-/// Enforces the Default-Deny 5-capability matrix across every `System` crate in [`WORKSPACE_CRATES`].
-pub fn check_default_deny_capability_matrix(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
-    let mut violations = Vec::new();
-    for spec in WORKSPACE_CRATES {
-        violations.extend(check_single_crate_default_deny_capabilities(
-            repo_root, tree, spec,
-        ));
-    }
-    violations
+/// Scans production non-test code via `RustIr` (`EA-01` SSOT) for non-deterministic OS clock usage
+/// under `std::time` (permitting only pure `std::time::Duration`).
+#[cfg(test)]
+pub fn scan_disallowed_std_clock_in_source(
+    raw_source: &str,
+    rel_path: &str,
+    crate_dir: &str,
+) -> Vec<String> {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    let spec = WORKSPACE_CRATES
+        .iter()
+        .find(|s| {
+            s.allowed_std_time_src_files.is_empty() && s.boundary_role != BoundaryRole::Envelope
+        })
+        .expect("non-envelope crate without std::time allowlist");
+    crate::gates::axioms::audit_axiom_ea01_source(&parsed.source, &parsed.ir, rel_path, spec)
+        .into_iter()
+        .filter(|msg| msg.contains("`std::time`"))
+        .map(|msg| format!("Default-Deny std::time gate ({crate_dir}): {msg}"))
+        .collect()
+}
+
+/// Scans production non-test code for any `std::process` path or braced import.
+#[cfg(test)]
+pub fn scan_disallowed_std_process_in_source(
+    raw_source: &str,
+    rel_path: &str,
+    crate_dir: &str,
+) -> Vec<String> {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_disallowed_std_module_in_code(
+        parsed.prod_code(),
+        rel_path,
+        crate_dir,
+        "process",
+        "Default-Deny std::process gate",
+    )
 }
 
 /// Pure node descriptor used to verify Relative Topology Laws R1 and R3 in `O(V + E)`.
@@ -1103,11 +731,12 @@ pub fn scan_rank2_thin_shell_rank0_cut(
     rel_path: &str,
     rank0_idents: &[&str],
 ) -> Vec<String> {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    let code = parsed.prod_code();
     let mut violations = Vec::new();
-    let code = extract_non_test_code(raw_source);
-    for (offset, ident) in iter_idents(&code) {
+    for (offset, ident) in iter_idents(code) {
         if rank0_idents.contains(&ident) {
-            let lineno = line_number_at(&code, offset);
+            let lineno = line_number_at(code, offset);
             violations.push(format!(
                 "Relative topology Law R2: Rank 2 thin-shell `{rel_path}:{lineno}` must not \
                  directly reference Rank 0 abstraction crate `{ident}` (route through a Rank 1 \
@@ -1175,13 +804,11 @@ pub fn check_single_crate_relative_topology(
             if spec.module_rank(shell_rel) != Some(2) {
                 continue;
             }
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, shell_rel) {
-                let code = parsed
-                    .ir
-                    .render_code_preserve_lines(&parsed.source, false, false, true);
-                for (offset, ident) in iter_idents(&code) {
+            if let Ok(parsed) = tree.parsed_rust(repo_root, shell_rel) {
+                let code = parsed.prod_code();
+                for (offset, ident) in iter_idents(code) {
                     if rank0_idents.contains(&ident) {
-                        let lineno = line_number_at(&code, offset);
+                        let lineno = line_number_at(code, offset);
                         violations.push(format!(
                             "Relative topology Law R2: Rank 2 thin-shell `{shell_rel}:{lineno}` \
                              must not directly reference Rank 0 abstraction crate `{ident}` (route \
@@ -1204,14 +831,16 @@ pub fn check_relative_topology_laws(repo_root: &Path, tree: &RepoTree) -> Vec<St
     violations
 }
 
-/// Enforces the three-role boundary topology (`Abstraction` / `Interpretation` / `Realization` /
-/// `Envelope`) across all crates in [`WORKSPACE_CRATES`] plus `examples/` and `benches/` air-gap.
-pub fn check_boundary_role_topology(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+/// Enforces unified capabilities (`zero_fs`, Default-Deny 5-capability matrix) and three-role
+/// ontological boundary topology (`Abstraction` / `Interpretation` / `Realization` / `Envelope`)
+/// across all crates in [`WORKSPACE_CRATES`] plus `examples/` and `benches/` air-gap in one pass.
+pub fn check_capabilities_and_boundary_roles(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for spec in WORKSPACE_CRATES {
-        violations.extend(check_single_crate_boundary_role(repo_root, tree, spec));
+        violations.extend(check_single_crate_capabilities_and_roles(
+            repo_root, tree, spec,
+        ));
     }
-    // Enforce `std::net` air-gap on any Rust files under `examples/` or `benches/`.
     for file in &tree.files {
         let rel = file.rel.as_str();
         if !rel.ends_with(".rs") {
@@ -1222,12 +851,9 @@ pub fn check_boundary_role_topology(repo_root: &Path, tree: &RepoTree) -> Vec<St
         if !is_example_or_bench {
             continue;
         }
-        if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
-            let code = parsed
-                .ir
-                .render_code_preserve_lines(&parsed.source, true, false, true);
+        if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
             violations.extend(scan_disallowed_std_module_in_code(
-                &code,
+                parsed.full_code(),
                 rel,
                 "examples/benches",
                 "net",

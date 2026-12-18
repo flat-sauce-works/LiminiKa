@@ -150,6 +150,7 @@ fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
             },
             executor_slot: None,
             absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };

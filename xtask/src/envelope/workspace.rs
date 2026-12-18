@@ -974,6 +974,118 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     },
 ];
 
+/// Epistemic ring layer in the circular 4-layer model
+/// (`Human <-> Envelope <-> System(R0/R1/R2) <-> Physical`), where every tracked repository file
+/// belongs deterministically to a single path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CircularLayer {
+    /// Outer deterministic verification, governance, documentation, and frozen archive shell.
+    Envelope,
+    /// System Rank 0 pure formal abstraction (`substrate/abstraction/*`, `adapters/projection`).
+    SystemR0,
+    /// System Rank 1 pure interpretation (`substrate/interpretation/*`, `adapters/llm`, `ffi/`).
+    SystemR1,
+    /// System Rank 2 physical realization and application wiring (`platform/*`, `apps/*`).
+    SystemR2,
+}
+
+impl CircularLayer {
+    /// Human-readable label rendered in `docs/maps/ARCHITECTURE_MAP.md`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Envelope => "Envelope",
+            Self::SystemR0 => "System R0 (Abstraction)",
+            Self::SystemR1 => "System R1 (Interpretation)",
+            Self::SystemR2 => "System R2 (Realization)",
+        }
+    }
+}
+
+/// Deterministically classifies a repository-relative POSIX path into `(CircularLayer, circular_path)`.
+/// Returns `None` for any floating/unclassified file or directory so `tree_audit` fails closed.
+pub fn classify_circular_path(rel: &str) -> Option<(CircularLayer, String)> {
+    for spec in WORKSPACE_CRATES {
+        let prefix = format!("{}/", spec.dir);
+        if rel.starts_with(&prefix) {
+            let short = spec.dir.rsplit('/').next().unwrap_or(spec.dir);
+            return match spec.tier {
+                WorkspaceTier::Tooling => {
+                    Some((CircularLayer::Envelope, format!("envelope/{short}")))
+                }
+                WorkspaceTier::CoreRuntime | WorkspaceTier::Adapter => match spec.boundary_role {
+                    BoundaryRole::Abstraction => {
+                        Some((CircularLayer::SystemR0, format!("r0/{short}")))
+                    }
+                    BoundaryRole::Interpretation => {
+                        Some((CircularLayer::SystemR1, format!("r1/{short}")))
+                    }
+                    _ => None,
+                },
+                WorkspaceTier::Platform => Some((CircularLayer::SystemR2, format!("r2/{short}"))),
+                WorkspaceTier::App => Some((CircularLayer::SystemR2, format!("app/{short}"))),
+            };
+        }
+    }
+    if rel == "apps/liminika/models/.gitkeep" {
+        return Some((CircularLayer::SystemR2, "app/models".to_string()));
+    }
+    if rel.starts_with("ffi/") {
+        return Some((CircularLayer::SystemR1, "ffi".to_string()));
+    }
+    if let Some(rest) = rel.strip_prefix("docs/") {
+        let sub = rest.split('/').next()?;
+        if matches!(sub, "maps" | "specs" | "guides" | "paper") && rest.contains('/') {
+            return Some((CircularLayer::Envelope, format!("docs/{sub}")));
+        }
+        return None;
+    }
+    if let Some(rest) = rel.strip_prefix("archive/") {
+        let sub = rest.split('/').next()?;
+        if matches!(sub, "eval" | "fixtures") && rest.contains('/') {
+            return Some((CircularLayer::Envelope, format!("archive/{sub}")));
+        }
+        return None;
+    }
+    if rel.starts_with("examples/") {
+        return Some((CircularLayer::Envelope, "examples".to_string()));
+    }
+    if rel.starts_with("fuzz/") {
+        return Some((CircularLayer::Envelope, "fuzz".to_string()));
+    }
+    if rel.starts_with(".github/") {
+        return Some((CircularLayer::Envelope, "envelope/ci".to_string()));
+    }
+    if rel.starts_with(".cargo/")
+        || matches!(
+            rel,
+            "Cargo.toml"
+                | "Cargo.lock"
+                | "deny.toml"
+                | ".clang-format"
+                | ".editorconfig"
+                | ".gitattributes"
+                | ".gitignore"
+        )
+    {
+        return Some((CircularLayer::Envelope, "envelope/workspace".to_string()));
+    }
+    if matches!(
+        rel,
+        "AGENTS.md"
+            | "CITATION.cff"
+            | "CONTRIBUTING.md"
+            | "LICENSE-APACHE"
+            | "LICENSE-CC-BY-4.0"
+            | "LICENSE-MIT"
+            | "LICENSE.md"
+            | "README.md"
+            | "README_ja.md"
+    ) {
+        return Some((CircularLayer::Envelope, "envelope/governance".to_string()));
+    }
+    None
+}
+
 /// Canonical path of the auto-generated workspace architecture map checked for staleness.
 pub const ARCHITECTURE_MAP_REL_PATH: &str = "docs/maps/ARCHITECTURE_MAP.md";
 
@@ -982,6 +1094,9 @@ pub const VERIFICATION_MAP_REL_PATH: &str = "docs/maps/VERIFICATION_MAP.md";
 
 /// Canonical path of the auto-generated topological excision map checked for staleness.
 pub const EXCISION_MAP_REL_PATH: &str = "docs/maps/EXCISION_MAP.md";
+
+/// Canonical path of the auto-generated boundary cell witness map checked for staleness.
+pub const BOUNDARY_CELL_MAP_REL_PATH: &str = "docs/maps/BOUNDARY_CELL_MAP.md";
 
 /// Canonical `Lv.0` wire-protocol constants SSOT read by map renderers for ABI version display.
 pub const WIRE_SSOT_REL_PATH: &str = "substrate/abstraction/liminal/src/invariants.rs";

@@ -17,9 +17,10 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::envelope::{SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES, WorkspaceTier};
+#[cfg(test)]
+use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, extract_non_test_code, extract_test_only_code, iter_idents, line_number_at,
-    read_ident, skip_ws, strip_comments_and_literals_preserve_tests, strip_comments_preserve_lines,
+    RepoTree, iter_idents, line_number_at, read_ident, skip_ws, strip_comments_preserve_lines,
     strip_literals_preserve_lines,
 };
 
@@ -54,10 +55,18 @@ pub struct DeadAuditReport {
 }
 
 /// Extracts top-level `pub` items (`fn`, `struct`, `enum`, `type`, `const`, `trait`) from a
-/// single non-test Rust source file (skipping `pub(crate)` / `pub(super)` and `impl` methods
-/// nested inside braces at depth > 0).
+/// single non-test Rust source file.
+#[cfg(test)]
 pub fn extract_top_level_pub_items(crate_dir: &str, rel_file: &str, raw_rs: &str) -> Vec<PubItem> {
-    let code = extract_non_test_code(raw_rs);
+    let parsed = ParsedRustFile::from_source(raw_rs.to_string());
+    extract_top_level_pub_items_from_code(crate_dir, rel_file, parsed.prod_code())
+}
+
+fn extract_top_level_pub_items_from_code(
+    crate_dir: &str,
+    rel_file: &str,
+    code: &str,
+) -> Vec<PubItem> {
     let bytes = code.as_bytes();
     let n = bytes.len();
     let mut items = Vec::new();
@@ -79,7 +88,7 @@ pub fn extract_top_level_pub_items(crate_dir: &str, rel_file: &str, raw_rs: &str
             i += 1;
             continue;
         }
-        let Some((ident, next)) = read_ident(&code, i) else {
+        let Some((ident, next)) = read_ident(code, i) else {
             i += 1;
             continue;
         };
@@ -91,24 +100,24 @@ pub fn extract_top_level_pub_items(crate_dir: &str, rel_file: &str, raw_rs: &str
                 continue;
             }
             let mut is_extern_c = false;
-            while let Some((kw, after_kw)) = read_ident(&code, p) {
+            while let Some((kw, after_kw)) = read_ident(code, p) {
                 match kw {
                     "const" => {
                         let peek = skip_ws(bytes, after_kw);
-                        if let Some((next_kw, _)) = read_ident(&code, peek)
+                        if let Some((next_kw, _)) = read_ident(code, peek)
                             && matches!(next_kw, "fn" | "unsafe" | "extern")
                         {
                             p = peek;
                             continue;
                         }
                         // `pub const NAME: ...`
-                        if let Some((name, after_name)) = read_ident(&code, peek) {
+                        if let Some((name, after_name)) = read_ident(code, peek) {
                             let colon = skip_ws(bytes, after_name);
                             if colon < n && bytes[colon] == b':' {
                                 items.push(PubItem {
                                     crate_dir: crate_dir.to_string(),
                                     file: rel_file.to_string(),
-                                    line: line_number_at(&code, i),
+                                    line: line_number_at(code, i),
                                     kind: "const",
                                     name: name.to_string(),
                                     is_extern_c: false,
@@ -137,11 +146,11 @@ pub fn extract_top_level_pub_items(crate_dir: &str, rel_file: &str, raw_rs: &str
                             _ => "trait",
                         };
                         let name_pos = skip_ws(bytes, after_kw);
-                        if let Some((name, _)) = read_ident(&code, name_pos) {
+                        if let Some((name, _)) = read_ident(code, name_pos) {
                             items.push(PubItem {
                                 crate_dir: crate_dir.to_string(),
                                 file: rel_file.to_string(),
-                                line: line_number_at(&code, i),
+                                line: line_number_at(code, i),
                                 kind,
                                 name: name.to_string(),
                                 is_extern_c,
@@ -288,11 +297,11 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
     for file in &tree.files {
         let rel = file.rel.as_str();
         if rel.ends_with(".rs") {
-            let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {
+            let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 continue;
             };
             if rel.contains("/tests/") || rel.contains("/benches/") || rel.starts_with("fuzz/") {
-                test_corpus.push_str(&strip_comments_and_literals_preserve_tests(&raw));
+                test_corpus.push_str(parsed.full_code());
                 test_corpus.push('\n');
             } else if rel.starts_with("substrate/")
                 || rel.starts_with("adapters/")
@@ -300,22 +309,23 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
                 || rel.starts_with("apps/")
                 || rel.starts_with("archive/eval/candle_eval/src/")
             {
+                let prod_code = parsed.prod_code();
                 if let Some(&cdir) = lib_crate_dirs
                     .iter()
                     .find(|d| rel.starts_with(&format!("{d}/src/")))
                 {
-                    pub_items.extend(extract_top_level_pub_items(cdir, rel, &raw));
+                    pub_items.extend(extract_top_level_pub_items_from_code(cdir, rel, prod_code));
                 }
-                let prod = strip_pub_use_lines(&extract_non_test_code(&raw));
+                let prod = strip_pub_use_lines(prod_code);
                 prod_corpus.push_str(&prod);
                 prod_corpus.push('\n');
 
-                let ut = extract_test_only_code(&raw);
+                let ut = parsed.test_only_code();
                 if !ut.is_empty() {
-                    test_corpus.push_str(&ut);
+                    test_corpus.push_str(ut);
                     test_corpus.push('\n');
                 }
-                let dt = extract_doctest_code(&raw);
+                let dt = extract_doctest_code(&parsed.source);
                 if !dt.is_empty() {
                     doctest_ffi_corpus.push_str(&dt);
                     doctest_ffi_corpus.push('\n');
@@ -507,7 +517,8 @@ pub(crate) fn internal_only() {}
             ]
         );
 
-        let prod = strip_pub_use_lines(&extract_non_test_code(src));
+        let parsed = ParsedRustFile::from_source(src.to_string());
+        let prod = strip_pub_use_lines(parsed.prod_code());
         let prod_counts = count_idents(&prod);
         let test_idents: BTreeSet<String> = ["test_only_helper".to_string()].into_iter().collect();
         let doc_ffi_idents: BTreeSet<String> = iter_idents(&extract_doctest_code(src))

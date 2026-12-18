@@ -880,10 +880,6 @@ pub const MIN_CONFINEMENT_COMMENT_BODY_CHARS: usize = 12;
 pub const CONFINED_FORBIDDEN_DERIVES: &[&str] =
     &["Debug", "Display", "Serialize", "PartialEq", "Eq", "Hash"];
 
-/// Raw heap string/path/byte-buffer type names forbidden inside `forbid_raw_string` security
-/// boundary error enums (`NoRawStringInSecurityError`).
-pub const SECURITY_ERROR_FORBIDDEN_FIELD_TYPES: &[&str] = &["String", "PathBuf", "OsString", "Vec"];
-
 /// Public boundary error enum monitored for test-only variant firing coverage and optional
 /// raw-string payload prohibition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

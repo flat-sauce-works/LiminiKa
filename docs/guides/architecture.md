@@ -1,12 +1,18 @@
 # LiminiKa Architecture Overview
 
-For the live auto-generated Mermaid dependency graph, crate inventory, and per-crate line counts, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) (`cargo xtask --sync-maps`). For the Static & Dynamic Verification Envelope invariant and axiom coverage matrix, see [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md). For the topological excision ledger, see [`EXCISION_MAP.md`](../maps/EXCISION_MAP.md). All three maps are checked for staleness by `cargo xtask --check`.
+For the live auto-generated Mermaid dependency graph, circular 4-layer membership, crate inventory, and per-crate line counts, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) (`cargo xtask --sync-maps`). For the Static & Dynamic Verification Envelope, 5-segment circular test map, 4-branch Envelope, and axiom coverage matrix, see [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md). For curated boundary cells and paired positive/veto witnesses, see [`BOUNDARY_CELL_MAP.md`](../maps/BOUNDARY_CELL_MAP.md). For the topological excision ledger, see [`EXCISION_MAP.md`](../maps/EXCISION_MAP.md). All four maps are checked for staleness by `cargo xtask --check`.
 
 ---
 
-## 1. Three-Role Topology & Non-Definition of Realization
+## 1. Axiomatic Foundation, Three-Role Topology & Non-Definition of Realization
 
-LiminiKa is a domain-agnostic control runtime with OS-inspired primitives (paging, resource brokerage, and capability gates), organized under **Non-Definition of Realization** and governed externally by `xtask/` (`Envelope`):
+LiminiKa is a deterministic **Interpretation Architecture** organized under **Non-Definition of Realization** and governed externally by `xtask/` (`Envelope`):
+
+- **Defined Abstraction vs. Undefined Realization**: Inside a formal system, only **Abstraction (`R0`)** is completely definable; **Realization (`Physical` OS, hardware, I/O, and the `Human` author)** lies outside formal definition. **Interpretation (`R1`)** is the action of drawing a boundary line inside an undefined region to split it into defined and undefined halves, while **`Release`** is its inverse action returning held residency or persisted slots back to the unobserved margin.
+- **Circular 4-Layer Epistemology vs. Acyclic Code `Lacuna`**: `Human` and `Physical` meet as undefined outer realities on a circular ring (`Human <-> Envelope <-> System(R0/R1/R2) <-> Physical`), and every tracked path in the repository belongs deterministically to one circular layer (`xtask` `tree_audit.rs`). Inside the formal code boundary, however, `Lacuna` (`Unobserved < Interior < Exterior < Undefined`) is strictly **acyclic** within any single frame (fail-closed). Cross-frame fault handoff (`A::Undefined == B::Unobserved`) is permitted strictly across distinct frames via `R1` `FrameBoundary<Src, Dst>` (`Src != Dst`) with immediate `Residency Release` and an anti-DoS `Suspended(FaultIsolated)` latch; `Confined` spaces execute on an orthogonal opaque overlay track (`0-bit` visibility from `Public`).
+- **`liminal` x `Lacuna` & Dual Action of Interpretation (`PathBound -> Pathless`)**: Intentional pathless margins (`Lacuna`) allow controlled interpretation (pass-through, contact, release, or fault isolation). Every interpretation simultaneously adds provenance path depth in macro `R1` (`PathBound<T>`) and cuts off the exterior as `Unobserved`; before crossing into physical `R2` or C-ABI boundaries, `strip_path() -> Pathless<T>` removes internal path provenance so execution stays `O(1)` and leaks zero internal hierarchy.
+- **Universal Width-4 Frame x 4 Closed Superpositions**: `CanonicalLacuna4`, the `64 B` `LacunaRuleTable`, and monotone `RejectFilter` form a single invariant width-4 frame closed under four operations: (1) in-scope monotone narrowing (`Base o RejectFilter`), (2) 4-to-1 hierarchical fold, (3) cross-frame boundary handoff (`FrameBoundary<Src, Dst>`), and (4) orthogonal 2-layer `Public` + `Confined` composition.
+- **Four Colorless Root Domains & 4-Branch `Envelope`**: `liminika-spec` and `TopologyGraph` classify spaces into four root domains—`State` (Active·Internal, root default), `Contact` (Active·External), `Trace` (Passive·Observation), and `Verify` (Passive·Introspection)—enforcing **Active-only-cites-Active** fail-closed so passive observation never perturbs active execution. Security is never a sibling domain; all four root domains are wrapped externally by the 4-branch `Envelope` (`StaticEnvelope`, `LawEnvelope`, `PhysicalEnvelope`, `GateEnvelope`).
 
 ```text
 [External App Repos]          Companion apps, game AI, embedded controllers
@@ -114,6 +120,6 @@ LiminiKa organizes boundary control across three explicit structural granulariti
 
 ## 4. Related Specifications & Guides
 
-- **Maps & Archives**: [Live Workspace Map (`ARCHITECTURE_MAP.md`)](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map (`VERIFICATION_MAP.md`)](../maps/VERIFICATION_MAP.md) | [Topological Excision Map (`EXCISION_MAP.md`)](../maps/EXCISION_MAP.md) | [Archived Benchmarks (`benchmarks.md`)](../../archive/eval/benchmarks.md)
+- **Maps & Archives**: [Live Workspace Map (`ARCHITECTURE_MAP.md`)](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map (`VERIFICATION_MAP.md`)](../maps/VERIFICATION_MAP.md) | [Boundary Cell Map (`BOUNDARY_CELL_MAP.md`)](../maps/BOUNDARY_CELL_MAP.md) | [Topological Excision Map (`EXCISION_MAP.md`)](../maps/EXCISION_MAP.md) | [Archived Benchmarks (`benchmarks.md`)](../../archive/eval/benchmarks.md)
 - **Specifications**: [Declarative `.lmnk` Specification](../specs/lmnk_spec.md) | [Container & Package Specification](../specs/container_spec.md) | [Minimal C-ABI Specification (`0x0000_0A00`)](../specs/c_abi_spec.md)
 - **Guides**: [Getting Started](./getting_started.md) | [Adapters & External Apps](./adapters_and_apps.md) | [Testing & Verification](./testing.md)

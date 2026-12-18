@@ -35,6 +35,73 @@ use crate::domain_map::{
 use crate::path_policy::{PathGuardError, PathSyntaxReason, validate_archive_relative_path};
 use crate::telemetry::RUNTIME_BOUND_AXES;
 
+/// Four invariant colorless root domains (`LayerDepth = 1`) partitioned into Active
+/// (`State`, `Contact`) and Passive (`Trace`, `Verify`).
+///
+/// Enforced fail-closed by [`TopologyGraph::from_blueprint`] (`GateEnvelope`): Active spaces
+/// may cite only Active spaces via parent chains or cross-boundary links, preserving zero observer
+/// effect for Passive domains.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RootDomain {
+    /// Active internal state domain (root default).
+    #[default]
+    State = 0,
+    /// Active external contact domain (parent of external adapters).
+    Contact = 1,
+    /// Passive observation domain (zero observer effect).
+    Trace = 2,
+    /// Passive introspection domain (zero observer effect).
+    Verify = 3,
+}
+
+impl RootDomain {
+    /// Returns the deterministic 1-byte wire/hash discriminant (`0..=3`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` for Active domains (`State` or `Contact`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::State | Self::Contact)
+    }
+
+    /// Returns `true` for Passive domains (`Trace` or `Verify`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_passive(self) -> bool {
+        !self.is_active()
+    }
+
+    /// Returns the canonical lowercase keyword (`"state"`, `"contact"`, `"trace"`, or `"verify"`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::State => "state",
+            Self::Contact => "contact",
+            Self::Trace => "trace",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+impl From<liminika_spec::SpecRootDomain> for RootDomain {
+    #[inline(always)]
+    fn from(dom: liminika_spec::SpecRootDomain) -> Self {
+        match dom {
+            liminika_spec::SpecRootDomain::State => Self::State,
+            liminika_spec::SpecRootDomain::Contact => Self::Contact,
+            liminika_spec::SpecRootDomain::Trace => Self::Trace,
+            liminika_spec::SpecRootDomain::Verify => Self::Verify,
+        }
+    }
+}
+
 /// Unique dense index identifying one space inside a [`TopologyGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpaceId(pub u32);
@@ -119,6 +186,10 @@ pub struct SpaceBlueprint {
     /// Optional per-space absence decay clock mode (`WallClockSec` strictly at
     /// `depth <= 1`; `ParentTurns` at any `Temporal` depth; disabled for `Timeless`).
     pub absence_mode: Option<AbsenceClockMode>,
+    /// Optional explicit root domain (`State`, `Contact`, `Trace`, or `Verify`).
+    /// When `None`, root spaces default to [`RootDomain::State`] and child spaces inherit their
+    /// parent's resolved root domain.
+    pub root_domain: Option<RootDomain>,
 }
 
 /// Complete declarative graph blueprint compiled into an immutable [`TopologyGraph`].
@@ -149,6 +220,8 @@ pub struct SpaceNode {
     pub role_flags: u8,
     /// Temporal ontology of this space (`Temporal` vs `Timeless`).
     pub temporal_kind: TemporalKind,
+    /// Resolved root domain (`State`, `Contact`, `Trace`, or `Verify`).
+    pub root_domain: RootDomain,
     /// `true` when confined strictly to local execution and `.lmnkl` state.
     pub is_local_only: bool,
     /// Transitive upward-propagated policy tags from this space and all descendants.
@@ -258,6 +331,14 @@ pub enum GraphError {
         /// Local port slot on `observer`.
         port: u8,
     },
+    /// Active space (`State` or `Contact`) attempted to attach under or observe a Passive space
+    /// (`Trace` or `Verify`), violating the Active-only-cites-Active non-interference lock.
+    ActiveCitesPassiveDomain {
+        /// Offending Active space index.
+        space_index: usize,
+        /// Cited Passive parent or target space index.
+        target_index: usize,
+    },
 }
 
 impl fmt::Display for GraphError {
@@ -330,6 +411,13 @@ impl fmt::Display for GraphError {
             } => write!(
                 f,
                 "invalid cross-boundary link from space {observer} port {port} to space {target}"
+            ),
+            Self::ActiveCitesPassiveDomain {
+                space_index,
+                target_index,
+            } => write!(
+                f,
+                "active space {space_index} cannot cite passive space {target_index}"
             ),
         }
     }
@@ -554,9 +642,11 @@ impl TopologyGraph {
             return Err(GraphError::CycleDetected);
         }
 
-        // Compute tree depths, depth-1 subtree roots, and enforce depth/temporal absence clocks.
+        // Compute tree depths, depth-1 subtree roots, resolved 4 root domains (enforcing
+        // Active-only-cites-Active on parent edges), and depth/temporal absence clocks.
         let mut depths = vec![0u8; n];
         let mut subtree_roots = vec![SpaceId(0); n];
+        let mut resolved_domains = vec![RootDomain::State; n];
         let mut resolved_absence = vec![AbsenceClockMode::DISABLED; n];
         for &u in &topo_order {
             let sp = &blueprint.spaces[u];
@@ -567,9 +657,19 @@ impl TopologyGraph {
                 } else {
                     subtree_roots[p_idx]
                 };
+                let parent_dom = resolved_domains[p_idx];
+                let dom = sp.root_domain.unwrap_or(parent_dom);
+                if dom.is_active() && parent_dom.is_passive() {
+                    return Err(GraphError::ActiveCitesPassiveDomain {
+                        space_index: u,
+                        target_index: p_idx,
+                    });
+                }
+                resolved_domains[u] = dom;
             } else {
                 depths[u] = 0;
                 subtree_roots[u] = SpaceId(u as u32);
+                resolved_domains[u] = sp.root_domain.unwrap_or(RootDomain::State);
             }
             if sp.temporal_kind == TemporalKind::Timeless {
                 if sp
@@ -624,6 +724,13 @@ impl TopologyGraph {
                     observer: cl.observer,
                     target: cl.target,
                     port: cl.local_port,
+                });
+            }
+            if resolved_domains[cl.observer].is_active() && resolved_domains[cl.target].is_passive()
+            {
+                return Err(GraphError::ActiveCitesPassiveDomain {
+                    space_index: cl.observer,
+                    target_index: cl.target,
                 });
             }
             links_per_observer[cl.observer].push(CrossBoundaryLink {
@@ -832,6 +939,7 @@ impl TopologyGraph {
                 parent_port: sp.parent_port,
                 role_flags: sp.role_flags,
                 temporal_kind: sp.temporal_kind,
+                root_domain: resolved_domains[idx],
                 is_local_only: sp.is_local_only,
                 transitive_tags: trans_tags[idx],
                 transitive_restrict: trans_restrict[idx],
@@ -995,6 +1103,13 @@ impl TopologyGraph {
     #[must_use]
     pub fn layer_depth(&self, id: SpaceId) -> u8 {
         self.nodes.get(id.index()).map_or(0, |node| node.depth)
+    }
+
+    /// Returns the resolved [`RootDomain`] (`State`, `Contact`, `Trace`, or `Verify`) for `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn root_domain(&self, id: SpaceId) -> Option<RootDomain> {
+        self.nodes.get(id.index()).map(|node| node.root_domain)
     }
 
     /// Borrows human-readable space name for `id`.
@@ -1436,6 +1551,7 @@ fn append_public_node_digest(
     buf.push(node.parent_port);
     buf.push(node.role_flags);
     buf.push(node.temporal_kind.code());
+    buf.push(node.root_domain.code());
     buf.extend_from_slice(&node.domain_tag.to_le_bytes());
     append_absence_mode_digest(buf, node.absence_mode);
     buf.extend_from_slice(&node.locality_sig_hint.to_le_bytes());

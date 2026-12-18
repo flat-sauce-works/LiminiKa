@@ -13,14 +13,74 @@ use crate::envelope::{
 };
 use crate::gates::axioms::extern_c_body_has_root_guard;
 use crate::scanner::{
-    RepoTree, RustIr, iter_all_attributes, iter_idents, line_number_at, rel_posix, skip_ws,
-    strip_comments_and_literals_preserve_tests, walk_rs_files,
+    ParsedRustFile, RepoTree, iter_all_attributes, iter_idents, line_number_at, skip_ws,
 };
 
-/// Verifies that `ir` declares an unconditional crate-top `#![forbid(unsafe_code)]` before the
+/// Shared rationale comment checker used by `// SAFETY:` and `// CONFINEMENT:` constitution gates.
+/// Returns `Ok(())` when an immediately preceding `// <marker>` block has `>= min_chars`
+/// non-whitespace body characters, `Err(0)` when missing, or `Err(found_chars)` when too terse.
+pub fn check_preceding_rationale_comment(
+    lines: &[&str],
+    target_line_1based: usize,
+    marker: &str,
+    min_chars: usize,
+    allow_call_chain_lines: bool,
+) -> Result<(), usize> {
+    let idx = target_line_1based.saturating_sub(1);
+    let mut body_chars = 0usize;
+    let mut found = false;
+    let mut back = idx;
+    let mut checked = 0usize;
+    while back > 0 && checked < 8 {
+        back -= 1;
+        let prev = lines.get(back).copied().unwrap_or("").trim();
+        if prev.starts_with("//")
+            && let Some((_, tail)) = prev.split_once(marker)
+        {
+            found = true;
+            body_chars += tail.chars().filter(|c| !c.is_whitespace()).count();
+            let mut fwd = back + 1;
+            while fwd < idx {
+                let next_l = lines.get(fwd).copied().unwrap_or("").trim();
+                if let Some(rest) = next_l.strip_prefix("//") {
+                    body_chars += rest.chars().filter(|c| !c.is_whitespace()).count();
+                    fwd += 1;
+                } else {
+                    break;
+                }
+            }
+            break;
+        }
+        let skippable = prev.is_empty()
+            || prev.starts_with("//")
+            || prev.starts_with("#[")
+            || prev.ends_with('=')
+            || prev.ends_with("match")
+            || (allow_call_chain_lines
+                && (prev.ends_with('{')
+                    || prev.ends_with('(')
+                    || prev.starts_with('.')
+                    || prev.starts_with("let ")));
+        if skippable {
+            checked += 1;
+            continue;
+        }
+        break;
+    }
+    if !found {
+        Err(0)
+    } else if body_chars < min_chars {
+        Err(body_chars)
+    } else {
+        Ok(())
+    }
+}
+
+/// Verifies that `parsed` declares an unconditional crate-top `#![forbid(unsafe_code)]` before the
 /// first non-attribute item (rejecting `cfg_attr`, comments, and nested modules).
-pub fn has_unconditional_forbid_unsafe_ir(ir: &RustIr, raw_source: &str) -> bool {
-    ir.top_level_inner_attrs(raw_source)
+pub fn has_unconditional_forbid_unsafe_parsed(parsed: &ParsedRustFile) -> bool {
+    parsed
+        .top_level_inner_attrs()
         .iter()
         .any(|(_, compact)| compact == "[forbid(unsafe_code)]")
 }
@@ -29,21 +89,20 @@ pub fn has_unconditional_forbid_unsafe_ir(ir: &RustIr, raw_source: &str) -> bool
 /// before the first non-attribute item (rejecting `cfg_attr`, comments, and nested modules).
 #[cfg(test)]
 pub fn has_unconditional_forbid_unsafe(raw_source: &str) -> bool {
-    let ir = RustIr::parse(raw_source);
-    has_unconditional_forbid_unsafe_ir(&ir, raw_source)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    has_unconditional_forbid_unsafe_parsed(&parsed)
 }
 
-/// Scans `raw_source` for ANY `allow(...)` or `expect(...)` attribute (outer, inner, or nested in
-/// `cfg_attr`). Only outer `#[allow(unsafe_code)]` is permitted when `allow_item_unsafe_code` is
-/// `true` (`ALLOWED_FFI_UNSAFE_FILES`).
-pub fn scan_disallowed_allow_or_expect(
-    raw_source: &str,
+/// Scans comment/literal-stripped code (`ParsedRustFile::full_code`) for ANY `allow(...)` or
+/// `expect(...)` attribute (outer, inner, or nested in `cfg_attr`). Only outer
+/// `#[allow(unsafe_code)]` is permitted when `allow_item_unsafe_code` is `true`.
+pub fn scan_disallowed_allow_or_expect_code(
+    code: &str,
     rel_path: &str,
     allow_item_unsafe_code: bool,
 ) -> Vec<String> {
-    let code = strip_comments_and_literals_preserve_tests(raw_source);
     let mut violations = Vec::new();
-    for (offset, is_inner, compact) in iter_all_attributes(&code) {
+    for (offset, is_inner, compact) in iter_all_attributes(code) {
         let Some(inner) = compact.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
             continue;
         };
@@ -53,7 +112,7 @@ pub fn scan_disallowed_allow_or_expect(
         let is_allowed_ffi_item =
             allow_item_unsafe_code && !is_inner && inner == "allow(unsafe_code)";
         if !is_allowed_ffi_item {
-            let lineno = line_number_at(&code, offset);
+            let lineno = line_number_at(code, offset);
             let prefix = if is_inner { "#!" } else { "#" };
             violations.push(format!(
                 "Allow/expect gate: {rel_path}:{lineno}: disallowed attribute `{prefix}{compact}`"
@@ -63,39 +122,43 @@ pub fn scan_disallowed_allow_or_expect(
     violations
 }
 
-/// Audits `crates/ffi/src/` against the strict FFI `unsafe` constitution:
-/// - Forbids dangerous primitives (`c_void`, `transmute`, `transmute_copy`, `assume_init`,
-///   `cast_mut`) and `*const ... as *mut` casts.
-/// - Requires substantive `// SAFETY:` comments (`>= MIN_SAFETY_COMMENT_BODY_CHARS` chars) before
-///   every `unsafe { ... }` block.
-/// - Requires `ffi_guard` or `catch_unwind` inside every `pub unsafe extern "C" fn` body.
-/// - Returns `(violations, unsafe_block_count)`.
+/// Test convenience wrapper around [`scan_disallowed_allow_or_expect_code`].
 #[cfg(test)]
-pub fn scan_ffi_unsafe_constitution(raw_source: &str, rel_path: &str) -> (Vec<String>, usize) {
-    let ir = RustIr::parse(raw_source);
-    scan_ffi_unsafe_constitution_ir(raw_source, &ir, rel_path)
+pub fn scan_disallowed_allow_or_expect(
+    raw_source: &str,
+    rel_path: &str,
+    allow_item_unsafe_code: bool,
+) -> Vec<String> {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_disallowed_allow_or_expect_code(parsed.full_code(), rel_path, allow_item_unsafe_code)
 }
 
-pub fn scan_ffi_unsafe_constitution_ir(
-    raw_source: &str,
-    ir: &RustIr,
+/// Audits `substrate/interpretation/ffi/src/` against the strict FFI `unsafe` constitution.
+#[cfg(test)]
+pub fn scan_ffi_unsafe_constitution(raw_source: &str, rel_path: &str) -> (Vec<String>, usize) {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_ffi_unsafe_constitution_parsed(&parsed, rel_path)
+}
+
+/// Cached [`ParsedRustFile`] implementation of the FFI `unsafe` constitution gate.
+pub fn scan_ffi_unsafe_constitution_parsed(
+    parsed: &ParsedRustFile,
     rel_path: &str,
 ) -> (Vec<String>, usize) {
     let mut violations = Vec::new();
-    let code_only = ir.render_code_preserve_lines(raw_source, false, false, true);
-    let prod_text = ir.blank_cfg_test_exact(raw_source);
-    let lines: Vec<&str> = prod_text.lines().collect();
+    let code_only = parsed.prod_code();
+    let lines: Vec<&str> = parsed.prod_text().lines().collect();
 
-    for (offset, ident) in iter_idents(&code_only) {
+    for (offset, ident) in iter_idents(code_only) {
         if FFI_FORBIDDEN_PRIMITIVES.contains(&ident) {
-            let lineno = line_number_at(&code_only, offset);
+            let lineno = line_number_at(code_only, offset);
             violations.push(format!(
                 "FFI unsafe constitution: {rel_path}:{lineno}: forbidden primitive `{ident}`"
             ));
         }
     }
 
-    for lineno in ir.find_const_to_mut_casts(raw_source) {
+    for lineno in parsed.ir.find_const_to_mut_casts(&parsed.source) {
         violations.push(format!(
             "FFI unsafe constitution: {rel_path}:{lineno}: disallowed `*const` to `*mut` cast"
         ));
@@ -103,69 +166,38 @@ pub fn scan_ffi_unsafe_constitution_ir(
 
     let code_bytes = code_only.as_bytes();
     let mut unsafe_blocks = 0usize;
-    for (offset, ident) in iter_idents(&code_only) {
+    for (offset, ident) in iter_idents(code_only) {
         if ident != "unsafe" {
             continue;
         }
         let after_ws = skip_ws(code_bytes, offset + ident.len());
         if code_bytes.get(after_ws) == Some(&b'{') {
             unsafe_blocks += 1;
-            let lineno = line_number_at(&code_only, offset);
-            let idx = lineno - 1;
-            let mut safety_body_chars = 0usize;
-            let mut found_safety = false;
-            let mut back = idx;
-            let mut checked = 0usize;
-            while back > 0 && checked < 8 {
-                back -= 1;
-                let prev = lines.get(back).copied().unwrap_or("").trim();
-                if prev.starts_with("//")
-                    && let Some((_, tail)) = prev.split_once("SAFETY:")
-                {
-                    found_safety = true;
-                    safety_body_chars += tail.chars().filter(|c| !c.is_whitespace()).count();
-                    let mut fwd = back + 1;
-                    while fwd < idx {
-                        let next_l = lines.get(fwd).copied().unwrap_or("").trim();
-                        if let Some(rest) = next_l.strip_prefix("//") {
-                            safety_body_chars +=
-                                rest.chars().filter(|c| !c.is_whitespace()).count();
-                            fwd += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                if prev.is_empty()
-                    || prev.starts_with("//")
-                    || prev.starts_with("#[")
-                    || prev.ends_with("match")
-                    || prev.ends_with('=')
-                {
-                    checked += 1;
-                    continue;
-                }
-                break;
-            }
-            if !found_safety {
-                violations.push(format!(
+            let lineno = line_number_at(code_only, offset);
+            match check_preceding_rationale_comment(
+                &lines,
+                lineno,
+                "SAFETY:",
+                MIN_SAFETY_COMMENT_BODY_CHARS,
+                false,
+            ) {
+                Ok(()) => {}
+                Err(0) => violations.push(format!(
                     "FFI unsafe constitution: {rel_path}:{lineno}: `unsafe {{ ... }}` missing \
                      immediately preceding `// SAFETY:` comment"
-                ));
-            } else if safety_body_chars < MIN_SAFETY_COMMENT_BODY_CHARS {
-                violations.push(format!(
+                )),
+                Err(chars) => violations.push(format!(
                     "FFI unsafe constitution: {rel_path}:{lineno}: `// SAFETY:` rationale too \
-                     terse ({safety_body_chars} < {MIN_SAFETY_COMMENT_BODY_CHARS} chars)"
-                ));
+                     terse ({chars} < {MIN_SAFETY_COMMENT_BODY_CHARS} chars)"
+                )),
             }
         }
     }
 
-    for ext_fn in ir.extract_pub_extern_c_fns(raw_source) {
+    for ext_fn in parsed.extern_c_fns() {
         if !extern_c_body_has_root_guard(
-            ir,
-            raw_source,
+            &parsed.ir,
+            &parsed.source,
             ext_fn.body_open_tok,
             ext_fn.body_close_tok,
         ) {
@@ -182,6 +214,17 @@ pub fn scan_ffi_unsafe_constitution_ir(
     (violations, unsafe_blocks)
 }
 
+fn scan_forbidden_unsafe_idents(code: &str, rel: &str, context: &str) -> Vec<String> {
+    iter_idents(code)
+        .into_iter()
+        .filter(|&(_, ident)| ident == "unsafe")
+        .map(|(offset, _)| {
+            let lineno = line_number_at(code, offset);
+            format!("Unsafe constitution: {rel}:{lineno}: `unsafe` is forbidden in {context}")
+        })
+        .collect()
+}
+
 /// Checks `unsafe` constitution for a single workspace crate using the shared [`RepoTree`] cache.
 pub fn check_single_crate_unsafe_constitution(
     repo_root: &Path,
@@ -189,80 +232,46 @@ pub fn check_single_crate_unsafe_constitution(
     spec: &CrateSpec,
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    if spec.unsafe_policy == UnsafePolicy::Forbid {
-        let mut entries = Vec::new();
-        if spec.has_lib {
-            entries.push(format!("{}/src/lib.rs", spec.dir));
-        }
-        if spec.has_bin {
-            entries.push(format!("{}/src/main.rs", spec.dir));
-        }
-        for rel in entries {
-            let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
+    if spec.unsafe_policy == UnsafePolicy::AuditedFfi {
+        let src_prefix = format!("{}/src", spec.dir);
+        let mut total_blocks = 0usize;
+        for rel in tree.rs_files_under(&src_prefix) {
+            let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 continue;
             };
-            if !has_unconditional_forbid_unsafe_ir(&parsed.ir, &parsed.source) {
+            let (file_v, count) = scan_ffi_unsafe_constitution_parsed(&parsed, rel);
+            violations.extend(file_v);
+            total_blocks += count;
+            if spec.dir == "substrate/interpretation/ffi"
+                && count > 0
+                && !ALLOWED_FFI_UNSAFE_FILES.contains(&rel)
+            {
                 violations.push(format!(
-                    "Unsafe constitution: `{rel}` must declare unconditional \
-                     `#![forbid(unsafe_code)]`"
+                    "FFI unsafe constitution: `{rel}` contains {count} `unsafe` block(s) \
+                     but is not listed in ALLOWED_FFI_UNSAFE_FILES"
                 ));
             }
         }
-    } else {
-        let src_dir = repo_root.join(spec.dir).join("src");
-        if src_dir.is_dir() {
-            let mut total_blocks = 0usize;
-            for rs_file in walk_rs_files(&src_dir) {
-                let rel = rel_posix(repo_root, &rs_file);
-                let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
-                    continue;
-                };
-                let (file_v, count) =
-                    scan_ffi_unsafe_constitution_ir(&parsed.source, &parsed.ir, &rel);
-                violations.extend(file_v);
-                total_blocks += count;
-                if spec.dir == "substrate/interpretation/ffi"
-                    && count > 0
-                    && !ALLOWED_FFI_UNSAFE_FILES.contains(&rel.as_str())
-                {
-                    violations.push(format!(
-                        "FFI unsafe constitution: `{rel}` contains {count} `unsafe` block(s) \
-                         but is not listed in ALLOWED_FFI_UNSAFE_FILES"
-                    ));
-                }
-            }
-            if spec.dir == "substrate/interpretation/ffi" && total_blocks > MAX_FFI_UNSAFE_BLOCKS {
-                violations.push(format!(
-                    "FFI unsafe constitution: total `unsafe` blocks in \
-                     substrate/interpretation/ffi/src/ is {total_blocks}, exceeding \
-                     MAX_FFI_UNSAFE_BLOCKS ({MAX_FFI_UNSAFE_BLOCKS})"
-                ));
-            }
+        if spec.dir == "substrate/interpretation/ffi" && total_blocks > MAX_FFI_UNSAFE_BLOCKS {
+            violations.push(format!(
+                "FFI unsafe constitution: total `unsafe` blocks in \
+                 substrate/interpretation/ffi/src/ is {total_blocks}, exceeding \
+                 MAX_FFI_UNSAFE_BLOCKS ({MAX_FFI_UNSAFE_BLOCKS})"
+            ));
         }
     }
     for sub in ["tests", "benches", "examples"] {
-        let dir = repo_root.join(spec.dir).join(sub);
-        if !dir.is_dir() {
-            continue;
-        }
-        for rs_file in walk_rs_files(&dir) {
-            let rel = rel_posix(repo_root, &rs_file);
-            if ALLOWED_TEST_UNSAFE_FILES.contains(&rel.as_str()) {
+        let prefix = format!("{}/{sub}", spec.dir);
+        for rel in tree.rs_files_under(&prefix) {
+            if ALLOWED_TEST_UNSAFE_FILES.contains(&rel) {
                 continue;
             }
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) {
-                let code = parsed
-                    .ir
-                    .render_code_preserve_lines(&parsed.source, true, false, true);
-                for (offset, ident) in iter_idents(&code) {
-                    if ident == "unsafe" {
-                        let lineno = line_number_at(&code, offset);
-                        violations.push(format!(
-                            "Unsafe constitution: {rel}:{lineno}: `unsafe` is forbidden in \
-                             non-allowlisted test/bench/example files"
-                        ));
-                    }
-                }
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+                violations.extend(scan_forbidden_unsafe_idents(
+                    parsed.full_code(),
+                    rel,
+                    "non-allowlisted test/bench/example files",
+                ));
             }
         }
     }
@@ -270,7 +279,7 @@ pub fn check_single_crate_unsafe_constitution(
 }
 
 /// Checks `unsafe` constitution across all workspace crates, tests, benches, examples,
-/// `eval/candle_eval`, and `fuzz/fuzz_targets` using the shared [`RepoTree`] parse cache.
+/// `archive/eval/candle_eval`, and `fuzz/fuzz_targets` using the shared [`RepoTree`] parse cache.
 pub fn check_unsafe_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
 
@@ -281,13 +290,13 @@ pub fn check_unsafe_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
     }
 
     for &rel in ISOLATED_FORBID_UNSAFE_ENTRIES {
-        let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) else {
+        let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
             violations.push(format!(
                 "Unsafe constitution: missing isolated entry `{rel}`"
             ));
             continue;
         };
-        if !has_unconditional_forbid_unsafe_ir(&parsed.ir, &parsed.source) {
+        if !has_unconditional_forbid_unsafe_parsed(&parsed) {
             violations.push(format!(
                 "Unsafe constitution: `{rel}` must declare unconditional \
                  `#![forbid(unsafe_code)]`"
@@ -295,53 +304,29 @@ pub fn check_unsafe_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
         }
     }
 
-    // Scan root `examples/` for any unauthorized `unsafe` keyword.
-    for file in &tree.files {
-        let rel = file.rel.as_str();
-        if !rel.starts_with("examples/") || !rel.ends_with(".rs") {
-            continue;
-        }
-        if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
-            let code = parsed
-                .ir
-                .render_code_preserve_lines(&parsed.source, true, false, true);
-            for (offset, ident) in iter_idents(&code) {
-                if ident == "unsafe" {
-                    let lineno = line_number_at(&code, offset);
-                    violations.push(format!(
-                        "Unsafe constitution: {rel}:{lineno}: `unsafe` is forbidden in `examples/`"
-                    ));
-                }
-            }
+    for rel in tree.rs_files_under("examples") {
+        if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+            violations.extend(scan_forbidden_unsafe_idents(
+                parsed.full_code(),
+                rel,
+                "`examples/`",
+            ));
         }
     }
 
     for &iso_dir in ISOLATED_HYGIENE_DIRS {
-        let dir = repo_root.join(iso_dir);
-        if !dir.is_dir() {
-            continue;
-        }
-        for rs_file in walk_rs_files(&dir) {
-            let rel = rel_posix(repo_root, &rs_file);
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) {
-                if ALLOWED_FUZZ_UNSAFE_FILES.contains(&rel.as_str()) {
-                    let (fuzz_v, _) =
-                        scan_ffi_unsafe_constitution_ir(&parsed.source, &parsed.ir, &rel);
+        for rel in tree.rs_files_under(iso_dir) {
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+                if ALLOWED_FUZZ_UNSAFE_FILES.contains(&rel) {
+                    let (fuzz_v, _) = scan_ffi_unsafe_constitution_parsed(&parsed, rel);
                     violations.extend(fuzz_v);
                     continue;
                 }
-                let code = parsed
-                    .ir
-                    .render_code_preserve_lines(&parsed.source, true, false, true);
-                for (offset, ident) in iter_idents(&code) {
-                    if ident == "unsafe" {
-                        let lineno = line_number_at(&code, offset);
-                        violations.push(format!(
-                            "Unsafe constitution: {rel}:{lineno}: `unsafe` is forbidden in \
-                             isolated `{iso_dir}`"
-                        ));
-                    }
-                }
+                violations.extend(scan_forbidden_unsafe_idents(
+                    parsed.full_code(),
+                    rel,
+                    &format!("isolated `{iso_dir}`"),
+                ));
             }
         }
     }

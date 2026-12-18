@@ -4,7 +4,7 @@
 
 > **ドメイン非依存の `#![no_std]` 境界制御ランタイム、宣言的 `.lmnk` 仕様、最小 C-ABI、および公式ローカル LLM ステアリングアダプタ**
 
-[![Status: Experimental Pre-1.0 (v0.10.0-dev)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.10.0--dev%29-orange.svg)](#評価ハイライト-evaluation-highlights)
+[![Status: Experimental Pre-1.0 (v0.10.0)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.10.0%29-orange.svg)](#評価ハイライト-evaluation-highlights)
 [![Core: no_std Rust 2024](https://img.shields.io/badge/Core-%23!%5Bno__std%5D%20Rust%202024%20%28MSRV%201.100.0%29-informational.svg)](#アーキテクチャとドキュメント-architecture--documentation)
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/ja/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
@@ -56,7 +56,7 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
 <details>
-<summary><strong>Rust 最小例 1：コアカーネル単体（<code>crates/</code> のみ・LLM 依存 0・ゼロアロケーション）</strong></summary>
+<summary><strong>Rust 最小例 1：コアカーネル単体（<code>substrate/</code> のみ・LLM 依存 0・ゼロアロケーション）</strong></summary>
 
 ```rust
 use liminika_kernel::{
@@ -176,7 +176,7 @@ space composite_hub {
 
 ## アーキテクチャとドキュメント (Architecture & Documentation)
 
-LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づき、純粋基盤（`substrate/`）・純粋アダプタ（`adapters/`）・永久凍結 4 物理層（`platform/`）・公式アプリ（`apps/liminika/`）を分離し、`xtask/`（`Envelope`）で外部統治する **5 階層・15 クレート単一ワークスペース構成** です（最新の自動生成 Mermaid DAG と行数表は [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md)、不変量・公理カバレッジマップは [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md) を参照）：
+LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づき、純粋基盤（`substrate/`）・純粋アダプタ（`adapters/`）・永久凍結 4 物理層（`platform/`）・公式アプリ（`apps/liminika/`）を分離し、4 枝 `xtask/`（`Envelope`）と 4 根ドメイン（`State`/`Contact`/`Trace`/`Verify`）で統治する **5 階層・15 クレート単一ワークスペース構成** です（最新の自動生成 Mermaid DAG・円環 4 層帰属は [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md)、5 区間円環検証マップは [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)、厳選境界セル一覧は [`docs/maps/BOUNDARY_CELL_MAP.md`](./docs/maps/BOUNDARY_CELL_MAP.md) を参照）：
 
 ```text
 [外部アプリケーション群]   （常駐コンパニオン、ゲーム AI、組込み制御器など）
@@ -200,7 +200,7 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
 
 ### ドキュメント一覧
 
-- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/guides/architecture.md) | [自動生成ワークスペースマップ](./docs/maps/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/maps/VERIFICATION_MAP.md) | [切除履歴マップ](./docs/maps/EXCISION_MAP.md) | [CPU ＆ RTX 4070 実測結果](./archive/eval/benchmarks.md)
+- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/guides/architecture.md) | [自動生成ワークスペースマップ](./docs/maps/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/maps/VERIFICATION_MAP.md) | [境界セルマップ](./docs/maps/BOUNDARY_CELL_MAP.md) | [切除履歴マップ](./docs/maps/EXCISION_MAP.md) | [CPU ＆ RTX 4070 実測結果](./archive/eval/benchmarks.md)
 - **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0A00`)](./docs/specs/c_abi_spec.md)
 - **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)

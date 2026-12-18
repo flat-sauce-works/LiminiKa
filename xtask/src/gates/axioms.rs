@@ -227,6 +227,13 @@ pub fn audit_axiom_ea01_source(
             continue;
         }
         let sub = ir.ident_text(ir.tokens[i + 2], source);
+        // Braced `use std::<sub::>{...}` groups are already brace-expanded in Step 3 above.
+        if i + 4 < n
+            && ir.tokens[i + 3].kind == TokKind::DoubleColon
+            && ir.tokens[i + 4].kind == TokKind::OpenBrace
+        {
+            continue;
+        }
         let leaf = if i + 4 < n
             && ir.tokens[i + 3].kind == TokKind::DoubleColon
             && ir.tokens[i + 4].kind == TokKind::Ident
@@ -1231,13 +1238,14 @@ fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceTyp
             if !rel.starts_with(&src_prefix) || !rel.ends_with(".rs") {
                 continue;
             }
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
-                for def in parsed.ir.extract_prod_type_defs(&parsed.source) {
-                    let refs = extract_field_type_refs(&parsed.ir, &parsed.source, &def);
-                    index
-                        .entry(def.name)
-                        .or_default()
-                        .push((rel.to_string(), def.line, refs));
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+                for def in parsed.prod_type_defs() {
+                    let refs = extract_field_type_refs(&parsed.ir, &parsed.source, def);
+                    index.entry(def.name.clone()).or_default().push((
+                        rel.to_string(),
+                        def.line,
+                        refs,
+                    ));
                 }
             }
         }
@@ -1290,7 +1298,7 @@ fn run_ea04_for_scope(
             if !rel.starts_with(&src_prefix) || !rel.ends_with(".rs") {
                 continue;
             }
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
                 violations.extend(audit_axiom_ea04_2_secret_types(
                     &parsed.source,
                     &parsed.ir,
@@ -1326,7 +1334,7 @@ fn run_ea04_for_scope(
         }
     }
     for (rel, (drops, wrappers)) in by_file {
-        match tree.get_or_parse_rs(repo_root, rel) {
+        match tree.parsed_rust(repo_root, rel) {
             Ok(parsed) => {
                 violations.extend(audit_axiom_ea04_3_drop_scrub(
                     &parsed.source,
@@ -1356,7 +1364,7 @@ pub fn check_single_crate_envelope_axioms(
         if !rel.starts_with(&crate_prefix) || !rel.ends_with(".rs") {
             continue;
         }
-        let parsed = match tree.get_or_parse_rs(repo_root, rel) {
+        let parsed = match tree.parsed_rust(repo_root, rel) {
             Ok(p) => p,
             Err(e) => {
                 violations.push(format!("Envelope Axiom EA-01: {e}"));
@@ -1427,7 +1435,7 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
         if !in_scope {
             continue;
         }
-        let parsed = match tree.get_or_parse_rs(repo_root, rel) {
+        let parsed = match tree.parsed_rust(repo_root, rel) {
             Ok(p) => p,
             Err(e) => {
                 violations.push(format!("Envelope Axiom EA-01: {e}"));
@@ -1459,7 +1467,7 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
                 if !rel.starts_with(&src_prefix) || !rel.ends_with(".rs") {
                     continue;
                 }
-                if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+                if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
                     violations.extend(audit_axiom_ea01_source(
                         &parsed.source,
                         &parsed.ir,
@@ -1478,7 +1486,7 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
             if !rel.starts_with("substrate/interpretation/ffi/src/") || !rel.ends_with(".rs") {
                 continue;
             }
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
                 violations.extend(audit_axiom_ea03_ffi_source(&parsed.source, &parsed.ir, rel));
             }
         }
@@ -1497,7 +1505,7 @@ mod tests {
     use super::*;
     use crate::envelope::ENVELOPE_AXIOMS;
     use crate::gates::unsafe_constitution::has_unconditional_forbid_unsafe;
-    use crate::scanner::extract_non_test_code;
+    use crate::scanner::ParsedRustFile;
 
     fn spec_for(dir: &str) -> &'static CrateSpec {
         WORKSPACE_CRATES
@@ -1529,7 +1537,9 @@ mod tests {
         // 1. Same-line smuggling after `#[cfg(test)] mod t {}` MUST NOT be blanked.
         let smuggled =
             "#[cfg(test)] mod t {} pub fn evil() { let _ = std::net::TcpStream::connect(\"\"); }\n";
-        let prod = extract_non_test_code(smuggled);
+        let prod = ParsedRustFile::from_source(smuggled.to_string())
+            .prod_code()
+            .to_string();
         assert!(
             prod.contains("pub fn evil") && prod.contains("TcpStream"),
             "same-line production code after #[cfg(test)] was wrongly blanked: `{prod}`"
@@ -1720,10 +1730,10 @@ mod tests {
         let tree = RepoTree::scan(root).expect("scan repo");
         assert_eq!(tree.cached_rs_count(), 0);
         let p1 = tree
-            .get_or_parse_rs(root, "substrate/abstraction/liminal/src/lib.rs")
+            .parsed_rust(root, "substrate/abstraction/liminal/src/lib.rs")
             .expect("parse lib.rs");
         let p2 = tree
-            .get_or_parse_rs(root, "substrate/abstraction/liminal/src/lib.rs")
+            .parsed_rust(root, "substrate/abstraction/liminal/src/lib.rs")
             .expect("cache hit lib.rs");
         assert_eq!(tree.cached_rs_count(), 1);
         assert!(std::sync::Arc::ptr_eq(&p1, &p2));
@@ -1743,7 +1753,9 @@ mod tests {
             "    b\n",
             "}\n",
         );
-        let prod = extract_non_test_code(char_blind);
+        let prod = ParsedRustFile::from_source(char_blind.to_string())
+            .prod_code()
+            .to_string();
         assert!(
             prod.contains("TcpStream") && prod.contains("unsafe"),
             "escaped char literals blinded trailing code: `{prod}`"
@@ -1765,7 +1777,9 @@ mod tests {
             "#[cfg(test)] const fn helper() -> u32 { 7 }\n",
             "pub fn sneaky() { let _ = std::net::TcpStream::connect(\"x\"); }\n",
         );
-        let prod_cf = extract_non_test_code(const_fn_cfg);
+        let prod_cf = ParsedRustFile::from_source(const_fn_cfg.to_string())
+            .prod_code()
+            .to_string();
         assert!(
             prod_cf.contains("sneaky") && prod_cf.contains("TcpStream"),
             "#[cfg(test)] const fn swallowed production code: `{prod_cf}`"

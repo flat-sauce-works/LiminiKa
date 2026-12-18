@@ -156,6 +156,7 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::ParentTurns(0)),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "public_room".to_string(),
@@ -175,6 +176,7 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::ParentTurns(0)),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "local_vault".to_string(),
@@ -194,6 +196,7 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::ParentTurns(0)),
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),

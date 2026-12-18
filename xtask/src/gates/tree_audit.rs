@@ -19,9 +19,9 @@ use crate::envelope::{
     MAX_IMMEDIATE_SUBDIRS, MAX_REPO_SINGLE_FILE_BYTES, MAX_REPO_TREE_TOTAL_BYTES,
     PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION, REQUIRED_WORKSPACE_LICENSE,
     REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER, SUB_MANIFESTS, SubManifestKind,
-    SubManifestSpec, WORKSPACE_CRATES,
+    SubManifestSpec, WORKSPACE_CRATES, classify_circular_path,
 };
-use crate::gates::purity::has_crate_top_inner_attr_ir;
+use crate::gates::purity::has_crate_top_inner_attr;
 use crate::scanner::{
     RepoTree, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
     parse_manifest_deps, parse_toml_section_value, parse_toml_string_array, read_workspace_version,
@@ -407,6 +407,23 @@ pub fn audit_ci_yaml_isolated_workspaces(
     violations
 }
 
+/// Fails closed if any tracked repository file does not map deterministically to a circular
+/// 4-layer membership path (`envelope/...`, `r0/...`, `r1/...`, `r2/...`, `app/...`, `docs/...`,
+/// `archive/...`, `ffi`, `examples`, `fuzz`).
+pub fn audit_circular_path_membership(tree: &RepoTree) -> Vec<String> {
+    let mut violations = Vec::new();
+    for file in &tree.files {
+        if classify_circular_path(&file.rel).is_none() {
+            violations.push(format!(
+                "Tree audit gate (circular membership): floating path `{}` has no deterministic \
+                 circular 4-layer path assignment",
+                file.rel
+            ));
+        }
+    }
+    violations
+}
+
 /// Enforces bidirectional exact-set parity between the live `.gitignore`-driven [`RepoTree`] and
 /// the declarative [`crate::envelope`] tables:
 /// - All `Cargo.toml` manifests (`root ∪ root WORKSPACE_CRATES ∪ SUB_MANIFESTS`)
@@ -419,6 +436,7 @@ pub fn audit_ci_yaml_isolated_workspaces(
 pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = audit_repo_tree_safety_and_roots(tree);
     violations.extend(audit_immediate_subdir_ceiling(tree));
+    violations.extend(audit_circular_path_membership(tree));
     let rel_set = tree.rel_set();
 
     // 1. Exact set of Cargo.toml manifests (root + root members + SUB_MANIFESTS).
@@ -589,9 +607,8 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
                 spec.dir, spec.has_bin
             ));
         }
-        if has_actual_lib && let Ok(parsed) = tree.get_or_parse_rs(repo_root, &lib_rel) {
-            let declares_no_std =
-                has_crate_top_inner_attr_ir(&parsed.ir, &parsed.source, "[no_std]");
+        if has_actual_lib && let Ok(parsed) = tree.parsed_rust(repo_root, &lib_rel) {
+            let declares_no_std = has_crate_top_inner_attr(&parsed, "[no_std]");
             if declares_no_std != spec.no_std {
                 violations.push(format!(
                     "Tree parity gate (no_std): `{lib_rel}` declares #![no_std]={declares_no_std} \
@@ -643,21 +660,16 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
                     spec.dir
                 ));
             }
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
                 if spec.unsafe_policy == crate::envelope::UnsafePolicy::Forbid
-                    && !has_crate_top_inner_attr_ir(
-                        &parsed.ir,
-                        &parsed.source,
-                        "[forbid(unsafe_code)]",
-                    )
+                    && !has_crate_top_inner_attr(&parsed, "[forbid(unsafe_code)]")
                 {
                     violations.push(format!(
                         "Tree parity gate (workspace src/bin): `{rel}` missing crate-top \
                          `#![forbid(unsafe_code)]`"
                     ));
                 }
-                if !has_crate_top_inner_attr_ir(&parsed.ir, &parsed.source, "[deny(missing_docs)]")
-                {
+                if !has_crate_top_inner_attr(&parsed, "[deny(missing_docs)]") {
                     violations.push(format!(
                         "Tree parity gate (workspace src/bin): `{rel}` missing crate-top \
                          `#![deny(missing_docs)]`"
@@ -1405,5 +1417,66 @@ mod tests {
                 .any(|v| v.contains("archive/eval/candle_eval") && v.contains("cargo test")),
             "expected missing archive/eval/candle_eval cargo test violation, got: {ci_hits:?}"
         );
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_circular_path_membership() {
+        let valid_tree = RepoTree::from_parts(
+            vec![
+                RepoFile {
+                    rel: "substrate/abstraction/liminal/src/lib.rs".to_string(),
+                    size_bytes: 100,
+                },
+                RepoFile {
+                    rel: "substrate/interpretation/runtime/src/lib.rs".to_string(),
+                    size_bytes: 100,
+                },
+                RepoFile {
+                    rel: "platform/fs/src/lib.rs".to_string(),
+                    size_bytes: 100,
+                },
+                RepoFile {
+                    rel: "apps/liminika/cli/src/main.rs".to_string(),
+                    size_bytes: 100,
+                },
+                RepoFile {
+                    rel: "docs/maps/ARCHITECTURE_MAP.md".to_string(),
+                    size_bytes: 100,
+                },
+                RepoFile {
+                    rel: "xtask/src/main.rs".to_string(),
+                    size_bytes: 100,
+                },
+            ],
+            600,
+            true,
+        );
+        assert!(
+            audit_circular_path_membership(&valid_tree).is_empty(),
+            "valid circular paths must pass"
+        );
+
+        let floating_tree = RepoTree::from_parts(
+            vec![
+                RepoFile {
+                    rel: "docs/floating.md".to_string(),
+                    size_bytes: 50,
+                },
+                RepoFile {
+                    rel: "mystery/stray.rs".to_string(),
+                    size_bytes: 50,
+                },
+            ],
+            100,
+            true,
+        );
+        let hits = audit_circular_path_membership(&floating_tree);
+        assert_eq!(
+            hits.len(),
+            2,
+            "expected 2 floating path hits, got: {hits:?}"
+        );
+        assert!(hits.iter().any(|v| v.contains("docs/floating.md")));
+        assert!(hits.iter().any(|v| v.contains("mystery/stray.rs")));
     }
 }

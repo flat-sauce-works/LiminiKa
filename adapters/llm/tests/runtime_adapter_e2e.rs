@@ -224,6 +224,7 @@ fn build_32_space_blueprint() -> GraphBlueprint {
         absence_mode: Some(liminika_runtime::AbsenceClockMode::WallClockSec(
             DecayUnitSec::new(3600),
         )),
+        root_domain: None,
     });
 
     // Indices 1..=4: 4 branch hubs attached to root ports 1..=4.
@@ -249,6 +250,7 @@ fn build_32_space_blueprint() -> GraphBlueprint {
             absence_mode: Some(liminika_runtime::AbsenceClockMode::WallClockSec(
                 DecayUnitSec::new(1800),
             )),
+            root_domain: None,
         });
     }
 
@@ -276,6 +278,7 @@ fn build_32_space_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(next_idx as u32)),
                 absence_mode: Some(liminika_runtime::AbsenceClockMode::ParentTurns(4)),
+                root_domain: None,
             });
             next_idx += 1;
         }
@@ -1471,6 +1474,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "sidecar_contour_only".to_string(),
@@ -1490,6 +1494,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "timeless_ethics".to_string(),
@@ -1509,6 +1514,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
                 },
                 executor_slot: None,
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: vec![
@@ -1763,6 +1769,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             },
             executor_slot: Some(ExecutorSlotId(0)),
             absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };
@@ -2018,6 +2025,7 @@ fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantin
             },
             executor_slot: Some(ExecutorSlotId(0)),
             absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };
@@ -2236,6 +2244,7 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "child".to_string(),
@@ -2255,6 +2264,7 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
                 absence_mode: Some(AbsenceClockMode::ParentTurns(1)),
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -2424,6 +2434,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             },
             executor_slot: Some(ExecutorSlotId(0)),
             absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };
@@ -2535,6 +2546,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             },
             executor_slot: Some(ExecutorSlotId(0)),
             absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };
@@ -2933,6 +2945,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
             },
             executor_slot: Some(ExecutorSlotId(slot)),
             absence_mode: None,
+            root_domain: None,
         };
     let bp = GraphBlueprint {
         spaces: vec![
@@ -3097,6 +3110,7 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
         },
         executor_slot: Some(ExecutorSlotId(slot)),
         absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(10))),
+        root_domain: None,
     };
     let bp = GraphBlueprint {
         spaces: vec![
@@ -3296,6 +3310,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
                         None
                     },
                     absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                    root_domain: None,
                 })
                 .collect(),
             cross_links: Vec::new(),
@@ -3765,6 +3780,7 @@ fn runtime_error_variants_are_sanitized_and_exercised() {
             },
             executor_slot: None,
             absence_mode: None,
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };

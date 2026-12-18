@@ -288,6 +288,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             absence_mode: Some(liminika_runtime::AbsenceClockMode::WallClockSec(
                 DecayUnitSec::new(60),
             )),
+            root_domain: None,
         }],
         cross_links: Vec::new(),
     };

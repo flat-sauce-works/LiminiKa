@@ -4,7 +4,7 @@
 
 > **A domain-agnostic `#![no_std]` boundary control runtime, declarative `.lmnk` specification, minimal C-ABI, and official local LLM steering adapter.**
 
-[![Status: Experimental Pre-1.0 (v0.10.0-dev)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.10.0--dev%29-orange.svg)](#evaluation-highlights)
+[![Status: Experimental Pre-1.0 (v0.10.0)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.10.0%29-orange.svg)](#evaluation-highlights)
 [![Core: no_std Rust 2024](https://img.shields.io/badge/Core-%23!%5Bno__std%5D%20Rust%202024%20%28MSRV%201.100.0%29-informational.svg)](#architecture--documentation)
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/en/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
@@ -56,7 +56,7 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
 <details>
-<summary><strong>Rust Example 1: Core Kernel (<code>crates/</code> only, zero LLM, zero allocation)</strong></summary>
+<summary><strong>Rust Example 1: Core Kernel (<code>substrate/</code> only, zero LLM, zero allocation)</strong></summary>
 
 ```rust
 use liminika_kernel::{
@@ -176,7 +176,7 @@ See [`docs/specs/lmnk_spec.md`](./docs/specs/lmnk_spec.md) for full grammar and 
 
 ## Architecture & Documentation
 
-LiminiKa uses a **5-tier, 15-crate unified workspace** under **Non-Definition of Realization**, separating domain-agnostic pure substrate (`substrate/`), pure domain adapters (`adapters/`), four permanently frozen physical capability layers (`platform/`), and official applications (`apps/liminika/`), governed externally by `xtask/` (`Envelope`). Live Mermaid DAG and per-crate LOC live in [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md); invariant and axiom coverage lives in [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md):
+LiminiKa uses a **5-tier, 15-crate unified workspace** under **Non-Definition of Realization**, separating domain-agnostic pure substrate (`substrate/`), pure domain adapters (`adapters/`), four permanently frozen physical capability layers (`platform/`), and official applications (`apps/liminika/`), governed externally by the 4-branch `xtask/` (`Envelope`) with 4 colorless root domains (`State`/`Contact`/`Trace`/`Verify`). Live Mermaid DAG and circular 4-layer membership live in [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md); invariant, 5-segment circular test map, and axiom coverage live in [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md); curated boundary cells live in [`docs/maps/BOUNDARY_CELL_MAP.md`](./docs/maps/BOUNDARY_CELL_MAP.md):
 
 ```text
 [External Applications]  (desktop companions, game AI, embedded controllers)
@@ -200,7 +200,7 @@ LiminiKa uses a **5-tier, 15-crate unified workspace** under **Non-Definition of
 
 ### Documentation Map
 
-- **Architecture & Benchmarks**: [Overview](./docs/guides/architecture.md) | [Live Workspace Map](./docs/maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](./docs/maps/VERIFICATION_MAP.md) | [Topological Excision Map](./docs/maps/EXCISION_MAP.md) | [CPU & RTX 4070 Benchmarks](./archive/eval/benchmarks.md)
+- **Architecture & Benchmarks**: [Overview](./docs/guides/architecture.md) | [Live Workspace Map](./docs/maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](./docs/maps/VERIFICATION_MAP.md) | [Boundary Cell Map](./docs/maps/BOUNDARY_CELL_MAP.md) | [Topological Excision Map](./docs/maps/EXCISION_MAP.md) | [CPU & RTX 4070 Benchmarks](./archive/eval/benchmarks.md)
 - **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0A00`)](./docs/specs/c_abi_spec.md)
 - **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
 - **Archival Paper**: [GCSO Paper (EN)](./docs/paper/en/GCSO.md) | [GCSO Paper (JA)](./docs/paper/ja/GCSO.md)

@@ -443,6 +443,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(10)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "portable_leaf_a".to_string(),
@@ -462,6 +463,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(11)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "portable_leaf_b".to_string(),
@@ -481,6 +483,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(12)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "portable_leaf_c".to_string(),
@@ -500,6 +503,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(13)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: SECRET_CANARY_NAME.to_string(),
@@ -519,6 +523,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(99)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),
@@ -1889,6 +1894,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "branch_mid".to_string(),
@@ -1908,6 +1914,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(2)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "fast_leaf".to_string(),
@@ -1927,6 +1934,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(3)),
                 absence_mode: Some(AbsenceClockMode::ParentTurns(2)),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "timeless_rules".to_string(),
@@ -1946,6 +1954,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: Some(ExecutorSlotId(4)),
                 absence_mode: None,
+                root_domain: None,
             },
         ],
         cross_links: vec![CrossBoundaryLinkBlueprint {
@@ -2409,6 +2418,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         },
         executor_slot: Some(ExecutorSlotId(99)),
         absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
+        root_domain: None,
     });
 
     let store_a = FaultyMemStore::default();
@@ -2589,6 +2599,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     },
                     executor_slot: None,
                     absence_mode: None,
+                    root_domain: None,
                 },
                 SpaceBlueprint {
                     name: "confined_child".to_string(),
@@ -2608,6 +2619,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     },
                     executor_slot: None,
                     absence_mode: None,
+                    root_domain: None,
                 },
             ],
             cross_links: Vec::new(),
@@ -2666,6 +2678,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     },
                     executor_slot: Some(ExecutorSlotId(1)),
                     absence_mode: None,
+                    root_domain: None,
                 },
                 SpaceBlueprint {
                     name: "pub_b".to_string(),
@@ -2685,6 +2698,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     },
                     executor_slot: Some(ExecutorSlotId(2)),
                     absence_mode: None,
+                    root_domain: None,
                 },
                 SpaceBlueprint {
                     name: "conf_a".to_string(),
@@ -2704,6 +2718,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     },
                     executor_slot: Some(ExecutorSlotId(3)),
                     absence_mode: None,
+                    root_domain: None,
                 },
                 SpaceBlueprint {
                     name: "conf_b".to_string(),
@@ -2723,6 +2738,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     },
                     executor_slot: Some(ExecutorSlotId(4)),
                     absence_mode: None,
+                    root_domain: None,
                 },
             ],
             cross_links: Vec::new(),

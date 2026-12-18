@@ -509,4 +509,110 @@ space root {
         let reparsed = parse_lmnk_raw(&rendered).expect("reparse escaped canonical");
         assert_eq!(reparsed.spaces[0].state_path, doc.spaces[0].state_path);
     }
+
+    #[test]
+    fn four_root_domains_inherit_render_roundtrip_and_enforce_active_only_cites_active() {
+        // Positive control: all 4 root domains, inheritance from parent, Passive observing Active,
+        // and Active observing Active all validate and round-trip canonically.
+        let valid = r#"
+space state_root {
+    port p_anchor { slot = 0 role = anchor }
+    space inherited_state {
+        observes = contact_root
+    }
+}
+
+space contact_root {
+    domain = contact
+    space contact_child {}
+}
+
+space trace_root {
+    domain = trace
+    observes = state_root | contact_root
+    space trace_child {
+        observes = verify_root
+    }
+}
+
+space verify_root {
+    domain = verify
+    port p_obs { slot = 0 role = timeless observes = trace_root }
+}
+"#;
+        let doc = parse_and_validate_lmnk(valid).expect("valid 4-root-domain .lmnk");
+        assert_eq!(doc.spaces[0].domain, None);
+        assert_eq!(doc.spaces[2].domain, Some(SpecRootDomain::Contact));
+        assert_eq!(doc.spaces[4].domain, Some(SpecRootDomain::Trace));
+        assert_eq!(doc.spaces[6].domain, Some(SpecRootDomain::Verify));
+        let rendered = doc.render_canonical();
+        assert!(rendered.contains("domain = contact"));
+        assert!(rendered.contains("domain = trace"));
+        assert!(rendered.contains("domain = verify"));
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("canonical round-trip");
+        assert_eq!(reparsed.render_canonical(), rendered);
+
+        // Veto controls: Active under Passive parent, Active observing Passive (space & port),
+        // unknown domain keyword, and duplicate domain property all fail closed.
+        let active_under_passive = r#"
+space t {
+    domain = trace
+    space bad_child {
+        domain = state
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(active_under_passive)
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        let active_observes_passive = r#"
+space s {
+    domain = contact
+    observes = v
+}
+space v {
+    domain = verify
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(active_observes_passive)
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        let inherited_active_port_observes_passive = r#"
+space s {
+    space child {
+        port p_bad { slot = 0 role = timeless observes = t }
+    }
+}
+space t {
+    domain = trace
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(inherited_active_port_observes_passive)
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        assert_eq!(
+            parse_and_validate_lmnk("space s { domain = security }\n")
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::SyntaxError
+        );
+        assert_eq!(
+            parse_and_validate_lmnk("space s { domain = state\n domain = contact }\n")
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::SyntaxError
+        );
+    }
 }

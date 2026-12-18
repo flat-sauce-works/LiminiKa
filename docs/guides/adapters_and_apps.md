@@ -10,7 +10,7 @@ LiminiKa separates its domain-agnostic pure substrate (`substrate/`), pure offic
         +--> adapters/projection (`liminika-projection`)   # 0-dep WASM continuous geometry, PCA, null calibration, SimHash, Procrustes, Gram alignment
         +--> substrate/{abstraction,interpretation}/*      # Domain-agnostic pure substrate (0 LLM, 0 ext deps, 0 OS I/O, WASM-ready)
         +--> platform/{fs,crypto,net,process}              # 4 frozen single-capability layers (FsSlotStore, 5 audited crypto crates, loopback net, verified process)
-        +--> substrate/interpretation/ffi (`liminika-ffi`) # Native C11 / C++20 12-fn 0x0000_0900 C-ABI
+        +--> substrate/interpretation/ffi (`liminika-ffi`) # Native C11 / C++20 16-fn 0x0000_0A00 C-ABI
 ```
 
 ---
@@ -83,17 +83,17 @@ If a future app or adapter requires heavy third-party runtimes (e.g., ML inferen
 
 ## 3. Native C11 / C++20 Integrations (`substrate/interpretation/ffi` + `ffi/`)
 
-For C, C++, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include [`ffi/include/liminika/lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h):
+For C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include the umbrella header [`ffi/include/liminika/liminika.h`](../../ffi/include/liminika/liminika.h):
 
-- **12 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, in-place fixed-capacity state banks `TraceBank` / `BoundBank`, and `LMNK` Container v3 `0x0000_0900` write/verify/find).
-- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, strict `reserved == 0` enforcement, byte-exact error atomicity, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0900`).
+- **16 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `lmnk_eval_public_default`, `64 B` `LacunaRuleTable` validate/eval/apply-reject, in-place fixed-capacity state banks `TraceBank` / `BoundBank`, and `LMNK` Container v3 `0x0000_0A00` write/verify/find).
+- **33 natural-aligned (`align <= 8 B`) POD structs** with bidirectional Miri-verified Prefix-Compat, zero opaque handles, zero `void*`, zero heap allocations, zero floats, strict `reserved == 0` enforcement, byte-exact error atomicity, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0A00`).
 - All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 
 ---
 
 ## 4. Related Documents
 
-- [Architecture Overview](../guides/architecture.md) | [Live Workspace Map](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](../maps/VERIFICATION_MAP.md) | [Topological Excision Map](../maps/EXCISION_MAP.md)
+- [Architecture Overview](../guides/architecture.md) | [Live Workspace Map](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](../maps/VERIFICATION_MAP.md) | [Topological Excision Map](../maps/EXCISION_MAP.md) | [Boundary Cell Map](../maps/BOUNDARY_CELL_MAP.md)
 - [Declarative `.lmnk` Specification](../specs/lmnk_spec.md)
 - [Container & Package Specification](../specs/container_spec.md)
 - [Getting Started](./getting_started.md) & [Testing & Verification](./testing.md)

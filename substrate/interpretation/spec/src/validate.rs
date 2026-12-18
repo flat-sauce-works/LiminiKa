@@ -12,13 +12,14 @@
 //!   `--detach-local` never orphans portable subtrees or alters `public_base_crc32`.
 //!
 //! Full DAG acyclicity and transitive egress taint auditing are delegated without duplication to
-//! `liminika_host::TopologyGraph::from_blueprint`.
+//! `liminika_runtime::TopologyGraph::from_blueprint`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::ast::{
-    ParentPortRef, Span, SpecDocument, SpecPolicyTag, SpecPortRole, SpecRestrict, SpecTemporalKind,
+    ParentPortRef, Span, SpecDocument, SpecPolicyTag, SpecPortRole, SpecRestrict, SpecRootDomain,
+    SpecTemporalKind,
 };
 use crate::parser::{
     LMNK_SPEC_MAX_LANES_PER_SPACE, LMNK_SPEC_MAX_PORTS_PER_SPACE, LMNK_SPEC_MAX_SPACES, SpecError,
@@ -393,13 +394,17 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         }
     }
 
-    // 4. Validate temporal kind, depth-bounded absence clocks (depth <= 1 for physical seconds,
-    //    depth >= 2 uses parent_decay_epochs only), and non-unfolding `observes` links.
+    // 4. Validate acyclic parent chains, resolve 4-root-domain inheritance (`state` root default,
+    //    children inherit parent), enforce Active-only-cites-Active, depth-bounded absence clocks,
+    //    and non-unfolding `observes` links.
     let space_count = doc.spaces.len();
+    let mut depths: Vec<usize> = vec![0; space_count];
+    let mut resolved_domains: Vec<SpecRootDomain> = vec![SpecRootDomain::State; space_count];
+
     for (idx, sp) in doc.spaces.iter().enumerate() {
-        let mut depth: usize = 0;
         let mut cur = idx;
         let mut steps = 0usize;
+        let mut explicit_domain = sp.domain;
         while let Some(p_idx) = parent_indices[cur] {
             if p_idx == cur {
                 return Err(SpecError::new(
@@ -416,10 +421,35 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     format!("cyclic parent chain detected involving space `{}`", sp.name),
                 ));
             }
+            if explicit_domain.is_none() {
+                explicit_domain = doc.spaces[p_idx].domain;
+            }
             cur = p_idx;
-            depth = steps;
+        }
+        depths[idx] = steps;
+        resolved_domains[idx] = explicit_domain.unwrap_or(SpecRootDomain::State);
+    }
+
+    for (idx, sp) in doc.spaces.iter().enumerate() {
+        if let Some(p_idx) = parent_indices[idx]
+            && resolved_domains[idx].is_active()
+            && resolved_domains[p_idx].is_passive()
+        {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "active space `{}` (domain `{}`) cannot reside under passive parent `{}` \
+                     (domain `{}`)",
+                    sp.name,
+                    resolved_domains[idx].keyword(),
+                    doc.spaces[p_idx].name,
+                    resolved_domains[p_idx].keyword()
+                ),
+            ));
         }
 
+        let depth = depths[idx];
         let has_phys_decay = sp.decay_unit_sec.is_some_and(|v| v > 0);
         let has_parent_decay = sp.parent_decay_epochs.is_some_and(|v| v > 0);
 
@@ -456,12 +486,26 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
 
         let mut total_observes = 0usize;
         for target_name in &sp.observes {
-            validate_observe_target(doc, &space_index, sp, target_name, sp.span)?;
+            validate_observe_target(
+                doc,
+                &space_index,
+                &resolved_domains,
+                idx,
+                target_name,
+                sp.span,
+            )?;
             total_observes += 1;
         }
         for p in &sp.ports {
             if let Some(ref target_name) = p.observes {
-                validate_observe_target(doc, &space_index, sp, target_name, p.span)?;
+                validate_observe_target(
+                    doc,
+                    &space_index,
+                    &resolved_domains,
+                    idx,
+                    target_name,
+                    p.span,
+                )?;
                 total_observes += 1;
             }
         }
@@ -483,10 +527,12 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
 fn validate_observe_target(
     doc: &SpecDocument,
     space_index: &BTreeMap<&str, usize>,
-    observer: &crate::ast::SpaceDecl,
+    resolved_domains: &[SpecRootDomain],
+    observer_idx: usize,
     target_name: &str,
     span: Span,
 ) -> Result<(), SpecError> {
+    let observer = &doc.spaces[observer_idx];
     if target_name == observer.name {
         return Err(SpecError::new(
             SpecErrorKind::InvalidStructure,
@@ -512,6 +558,19 @@ fn validate_observe_target(
             format!(
                 "portable space `{}` cannot observe local_only space `{target_name}`",
                 observer.name
+            ),
+        ));
+    }
+    if resolved_domains[observer_idx].is_active() && resolved_domains[t_idx].is_passive() {
+        return Err(SpecError::new(
+            SpecErrorKind::InvalidStructure,
+            span,
+            format!(
+                "active space `{}` (domain `{}`) cannot observe passive space `{target_name}` \
+                 (domain `{}`)",
+                observer.name,
+                resolved_domains[observer_idx].keyword(),
+                resolved_domains[t_idx].keyword()
             ),
         ));
     }

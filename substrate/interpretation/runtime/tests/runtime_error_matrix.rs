@@ -24,9 +24,10 @@ use liminika_runtime::{
     BrokerPolicy, ChildFrame, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainRuntime,
     DomainRuntimeError, DomainStepRequest, FrameBoundary, FrameBoundaryError, GraphBlueprint,
     GraphError, HoldTicks, HumanPersistentReleaseWitness, NoopStateStore, PageLocator, PageManager,
-    PagerError, ParentFrame, PathGuardError, RUNTIME_BOUND_AXES, Runtime, SpaceBlueprint, SpaceId,
-    SpaceOperationalStatus, StateStoreError, StaticTelemetrySource, TopologyGraph, WallClockSec,
-    validate_archive_relative_path, validate_path_segment,
+    PagerError, ParentFrame, PathGuardError, RUNTIME_BOUND_AXES, RootDomain, Runtime,
+    SpaceBlueprint, SpaceId, SpaceOperationalStatus, StateStoreError, StaticTelemetrySource,
+    TopologyGraph, WallClockSec, compile_lmnk_source_to_graph, default_runtime_bounds,
+    default_runtime_residual, validate_archive_relative_path, validate_path_segment,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
@@ -89,6 +90,7 @@ fn make_space(
         },
         executor_slot: None,
         absence_mode: None,
+        root_domain: None,
     }
 }
 
@@ -596,4 +598,96 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
     let rel_persist = rt.release_persistent(witness).expect("persistent release");
     assert!(!rel_persist.disk_preserved);
     assert_eq!(rel_persist.session_lease_epoch, 3);
+}
+
+#[test]
+fn four_root_domains_inherit_and_gate_active_only_cites_active() {
+    // 1. Positive control: all 4 domains, child inheritance, Passive observing Active, and
+    //    Active observing Active compile cleanly through both .lmnk and GraphBlueprint.
+    let src = r#"
+space state_root {
+    port p_anchor { slot = 0 role = anchor }
+    port p_sub { slot = 1 role = subspace }
+    space state_child {
+        parent_port = p_sub
+        observes = contact_root
+    }
+}
+space contact_root {
+    domain = contact
+    port p_anchor { slot = 0 role = anchor }
+}
+space trace_root {
+    domain = trace
+    port p_anchor { slot = 0 role = anchor }
+    port p_sub { slot = 1 role = subspace }
+    port p_obs_state { slot = 2 role = timeless }
+    port p_obs_contact { slot = 3 role = timeless }
+    observes = state_root | contact_root
+    space trace_child {
+        parent_port = p_sub
+    }
+}
+space verify_root {
+    domain = verify
+    port p_anchor { slot = 0 role = anchor }
+    port p_obs_trace { slot = 1 role = timeless }
+    observes = trace_root
+}
+"#;
+    let (_doc, _bp, graph) = compile_lmnk_source_to_graph(
+        src,
+        "domains.lmnk",
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )
+    .expect("valid 4-root-domain blueprint must compile");
+    assert_eq!(graph.root_domain(SpaceId(0)), Some(RootDomain::State));
+    assert_eq!(graph.root_domain(SpaceId(1)), Some(RootDomain::State));
+    assert_eq!(graph.root_domain(SpaceId(2)), Some(RootDomain::Contact));
+    assert_eq!(graph.root_domain(SpaceId(3)), Some(RootDomain::Trace));
+    assert_eq!(graph.root_domain(SpaceId(4)), Some(RootDomain::Trace));
+    assert_eq!(graph.root_domain(SpaceId(5)), Some(RootDomain::Verify));
+    assert_eq!(RootDomain::Trace.keyword(), "trace");
+    assert!(RootDomain::Contact.is_active() && RootDomain::Verify.is_passive());
+
+    // 2. Veto control A: Active child under Passive parent fails closed in GateEnvelope.
+    let mut passive_parent = make_space("trace_p", None, 0, valid_topo(false));
+    passive_parent.root_domain = Some(RootDomain::Trace);
+    let mut active_child = make_space("active_c", Some(0), 1, valid_topo(false));
+    active_child.root_domain = Some(RootDomain::Contact);
+    let bad_parent_err = TopologyGraph::from_blueprint(&GraphBlueprint {
+        spaces: vec![passive_parent, active_child],
+        cross_links: Vec::new(),
+    })
+    .unwrap_err();
+    assert_eq!(
+        bad_parent_err,
+        GraphError::ActiveCitesPassiveDomain {
+            space_index: 1,
+            target_index: 0,
+        }
+    );
+
+    // 3. Veto control B: Active observer cross-linking to Passive target fails closed.
+    let mut active_obs = make_space("state_obs", None, 0, valid_topo(false));
+    active_obs.root_domain = Some(RootDomain::State);
+    let mut passive_tgt = make_space("verify_tgt", None, 0, valid_topo(false));
+    passive_tgt.root_domain = Some(RootDomain::Verify);
+    let bad_link_err = TopologyGraph::from_blueprint(&GraphBlueprint {
+        spaces: vec![active_obs, passive_tgt],
+        cross_links: vec![CrossBoundaryLinkBlueprint {
+            observer: 0,
+            local_port: 1,
+            target: 1,
+        }],
+    })
+    .unwrap_err();
+    assert_eq!(
+        bad_link_err,
+        GraphError::ActiveCitesPassiveDomain {
+            space_index: 0,
+            target_index: 1,
+        }
+    );
 }

@@ -15,9 +15,8 @@ use crate::envelope::{
 use crate::gates::axioms::check_single_crate_envelope_axioms;
 use crate::gates::code_corrosion::check_single_crate_corrosion;
 use crate::gates::dag::{
-    check_single_crate_boundary_role, check_single_crate_dag,
-    check_single_crate_default_deny_capabilities, check_single_crate_lockfile_policy,
-    check_single_crate_relative_topology, check_single_crate_zero_fs,
+    check_single_crate_capabilities_and_roles, check_single_crate_dag,
+    check_single_crate_lockfile_policy, check_single_crate_relative_topology,
 };
 use crate::gates::purity::{
     check_single_crate_active_sources, check_single_crate_attributes_and_ledgers,
@@ -455,9 +454,7 @@ pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateRe
     violations.extend(check_single_crate_envelope_axioms(repo_root, &tree, spec));
     violations.extend(check_single_crate_lockfile_policy(repo_root, spec));
     violations.extend(check_single_crate_dag(repo_root, &tree, spec));
-    violations.extend(check_single_crate_zero_fs(repo_root, &tree, spec));
-    violations.extend(check_single_crate_boundary_role(repo_root, &tree, spec));
-    violations.extend(check_single_crate_default_deny_capabilities(
+    violations.extend(check_single_crate_capabilities_and_roles(
         repo_root, &tree, spec,
     ));
     violations.extend(check_single_crate_relative_topology(repo_root, &tree, spec));

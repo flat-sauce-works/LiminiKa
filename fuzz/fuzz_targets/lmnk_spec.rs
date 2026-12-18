@@ -86,6 +86,25 @@ fuzz_target!(|data: &[u8]| {
                     det.public_base_crc32(),
                     "detach_local() must preserve public_base_crc32 bit-for-bit"
                 );
+                // Active-only-cites-Active invariant must hold on every compiled graph.
+                for idx in 0..full.len() {
+                    let id = liminika_runtime::SpaceId(idx as u32);
+                    let dom = full.root_domain(id).expect("valid space id");
+                    if dom.is_active() {
+                        for &parent_id in full.parents(id) {
+                            assert!(
+                                full.root_domain(parent_id).is_some_and(|d| d.is_active()),
+                                "active space must never have a passive parent"
+                            );
+                        }
+                        for link in full.cross_links(id) {
+                            assert!(
+                                full.root_domain(link.target).is_some_and(|d| d.is_active()),
+                                "active space must never observe a passive target"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

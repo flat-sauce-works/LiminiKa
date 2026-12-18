@@ -35,8 +35,8 @@ use self::code_corrosion::{
 };
 use self::confinement_constitution::check_confinement_constitution;
 use self::dag::{
-    check_boundary_role_topology, check_default_deny_capability_matrix, check_dependency_dag,
-    check_lockfile_per_crate_dep_policy, check_relative_topology_laws, check_zero_fs_crates,
+    check_capabilities_and_boundary_roles, check_dependency_dag,
+    check_lockfile_per_crate_dep_policy, check_relative_topology_laws,
 };
 pub use self::dead_audit::run_dead_audit;
 use self::doc_tone::check_public_docs_terminology_and_tone;
@@ -55,39 +55,31 @@ use self::wire_audit::check_wire_and_c_abi_bulwarks;
 use crate::scanner::RepoTree;
 
 /// Runs all read-only Static Verification Envelope gates across the workspace using a single
-/// shared `.gitignore`-driven [`RepoTree`] snapshot.
-pub fn run_checks(repo_root: &Path) -> Vec<String> {
+/// shared `.gitignore`-driven [`RepoTree`] snapshot and single-pass [`crate::scanner::ParsedRustFile`]
+/// cache.
+pub fn run_checks_with_tree(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
-    let tree = match RepoTree::scan(repo_root) {
-        Ok(t) => t,
-        Err(e) => {
-            violations.push(format!("Tree scan gate: failed to scan repository: {e}"));
-            return violations;
-        }
-    };
-    violations.extend(check_bidirectional_tree_envelope_parity(repo_root, &tree));
-    violations.extend(check_envelope_axioms(repo_root, &tree));
+    violations.extend(check_bidirectional_tree_envelope_parity(repo_root, tree));
+    violations.extend(check_envelope_axioms(repo_root, tree));
     violations.extend(check_workspace_passports(repo_root));
     violations.extend(check_lockfile_per_crate_dep_policy(repo_root));
-    violations.extend(check_dependency_dag(repo_root, &tree));
-    violations.extend(check_zero_fs_crates(repo_root, &tree));
-    violations.extend(check_boundary_role_topology(repo_root, &tree));
-    violations.extend(check_default_deny_capability_matrix(repo_root, &tree));
-    violations.extend(check_relative_topology_laws(repo_root, &tree));
-    violations.extend(check_pure_crate_attributes_and_ledgers(repo_root, &tree));
-    violations.extend(check_active_sources(repo_root, &tree));
-    violations.extend(run_verification_envelope_checks(repo_root, &tree));
+    violations.extend(check_dependency_dag(repo_root, tree));
+    violations.extend(check_capabilities_and_boundary_roles(repo_root, tree));
+    violations.extend(check_relative_topology_laws(repo_root, tree));
+    violations.extend(check_pure_crate_attributes_and_ledgers(repo_root, tree));
+    violations.extend(check_active_sources(repo_root, tree));
+    violations.extend(run_verification_envelope_checks(repo_root, tree));
     violations.extend(check_frozen_archive_integrity(repo_root));
-    violations.extend(check_unsafe_constitution(repo_root, &tree));
-    violations.extend(check_confinement_constitution(repo_root, &tree));
-    violations.extend(check_isolated_crate_hygiene(repo_root, &tree));
-    violations.extend(check_long_term_corrosion(repo_root, &tree));
-    violations.extend(check_public_docs_terminology_and_tone(repo_root, &tree));
-    violations.extend(check_workspace_metadata_and_ci_parity(repo_root, &tree));
+    violations.extend(check_unsafe_constitution(repo_root, tree));
+    violations.extend(check_confinement_constitution(repo_root, tree));
+    violations.extend(check_isolated_crate_hygiene(repo_root, tree));
+    violations.extend(check_long_term_corrosion(repo_root, tree));
+    violations.extend(check_public_docs_terminology_and_tone(repo_root, tree));
+    violations.extend(check_workspace_metadata_and_ci_parity(repo_root, tree));
     violations.extend(check_c_header_constant_parity(repo_root));
-    violations.extend(check_external_boundary_coverage(repo_root, &tree));
-    violations.extend(check_wire_and_c_abi_bulwarks(repo_root, &tree));
-    violations.extend(check_excision_tombstones(repo_root, &tree));
+    violations.extend(check_external_boundary_coverage(repo_root, tree));
+    violations.extend(check_wire_and_c_abi_bulwarks(repo_root, tree));
+    violations.extend(check_excision_tombstones(repo_root, tree));
     violations
 }
 

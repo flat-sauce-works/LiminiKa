@@ -22,7 +22,7 @@ use crate::envelope::{
     EXCISION_MAP_REL_PATH, EXCISIONS, ExcisionRecord, ExcisionTier, MAX_PERMANENT_EXCISIONS,
 };
 #[cfg(test)]
-use crate::scanner::strip_comments_and_literals_preserve_tests;
+use crate::scanner::ParsedRustFile;
 use crate::scanner::{
     RepoTree, contains_ascii_word_or_token, iter_idents, line_number_at, read_ident, skip_ws,
     strip_comments_preserve_lines, strip_literals_preserve_lines,
@@ -434,16 +434,14 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
             continue;
         }
         if is_active_rs {
-            let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) else {
+            let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 continue;
             };
-            let code = parsed
-                .ir
-                .render_code_preserve_lines(&parsed.source, true, false, true);
+            let code = parsed.full_code();
             if !rel.starts_with("xtask/") {
-                violations.extend(scan_ident_tombstones_in_code(EXCISIONS, &code, rel));
+                violations.extend(scan_ident_tombstones_in_code(EXCISIONS, code, rel));
             }
-            let doc_lines = extract_rust_doc_and_test_fn_lines(&parsed.source, &code);
+            let doc_lines = extract_rust_doc_and_test_fn_lines(&parsed.source, code);
             violations.extend(scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, rel));
         } else if is_c_surface {
             let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {
@@ -608,7 +606,7 @@ mod tests {
         );
         let doc_lines = extract_rust_doc_and_test_fn_lines(
             bad_rust,
-            &strip_comments_and_literals_preserve_tests(bad_rust),
+            ParsedRustFile::from_source(bad_rust.to_string()).full_code(),
         );
         let doc_hits =
             scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "substrate/demo/src/a.rs");
@@ -620,7 +618,7 @@ mod tests {
         let bad_rust_block = concat!("/* legacy ", "0x0000", "0700 comment */\npub fn x() {}\n");
         let block_lines = extract_rust_doc_and_test_fn_lines(
             bad_rust_block,
-            &strip_comments_and_literals_preserve_tests(bad_rust_block),
+            ParsedRustFile::from_source(bad_rust_block.to_string()).full_code(),
         );
         assert!(
             scan_doc_tombstones_in_lines(EXCISIONS, &block_lines, "substrate/demo/src/b.rs")
@@ -647,7 +645,7 @@ mod tests {
         let safe_super = "/// Uses `domain_map_mut_guard` safely.\n";
         let safe_lines = extract_rust_doc_and_test_fn_lines(
             safe_super,
-            &strip_comments_and_literals_preserve_tests(safe_super),
+            ParsedRustFile::from_source(safe_super.to_string()).full_code(),
         );
         assert!(
             scan_doc_tombstones_in_lines(
@@ -660,7 +658,7 @@ mod tests {
         let exact_obsolete = concat!("/// Calls `domain_map_", "mut` directly.\n");
         let exact_lines = extract_rust_doc_and_test_fn_lines(
             exact_obsolete,
-            &strip_comments_and_literals_preserve_tests(exact_obsolete),
+            ParsedRustFile::from_source(exact_obsolete.to_string()).full_code(),
         );
         assert!(
             scan_doc_tombstones_in_lines(

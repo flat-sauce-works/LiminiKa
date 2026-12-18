@@ -150,6 +150,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "pub_leaf_a".to_string(),
@@ -169,6 +170,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "pub_leaf_b".to_string(),
@@ -188,6 +190,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
+                root_domain: None,
             },
             SpaceBlueprint {
                 name: "local_vault".to_string(),
@@ -207,6 +210,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
+                root_domain: None,
             },
         ],
         cross_links: Vec::new(),

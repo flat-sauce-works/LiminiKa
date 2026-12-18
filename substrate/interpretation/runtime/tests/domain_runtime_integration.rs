@@ -131,6 +131,7 @@ fn make_space(
         },
         executor_slot: None,
         absence_mode,
+        root_domain: None,
     }
 }
 

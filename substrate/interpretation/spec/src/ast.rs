@@ -95,6 +95,50 @@ impl SpecTemporalKind {
     }
 }
 
+/// Four invariant colorless root domains (`LayerDepth = 1`) partitioned into Active
+/// (`State` / `Contact`) and Passive (`Trace` / `Verify`).
+///
+/// Active spaces may cite only Active spaces via parent chains or `observes` links; Passive
+/// spaces observe without observer effect and are never cited by Active spaces. Security is
+/// enforced by the outer `Envelope` wrapping all four root domains rather than as a sibling domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum SpecRootDomain {
+    /// Active internal state domain (`domain = state`, root default).
+    #[default]
+    State,
+    /// Active external contact domain (`domain = contact`, parent of external adapters).
+    Contact,
+    /// Passive observation domain (`domain = trace`, zero observer effect).
+    Trace,
+    /// Passive introspection domain (`domain = verify`, zero observer effect).
+    Verify,
+}
+
+impl SpecRootDomain {
+    /// Returns the canonical `.lmnk` keyword (`"state"`, `"contact"`, `"trace"`, or `"verify"`).
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::State => "state",
+            Self::Contact => "contact",
+            Self::Trace => "trace",
+            Self::Verify => "verify",
+        }
+    }
+
+    /// Returns `true` for Active domains (`State` or `Contact`).
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::State | Self::Contact)
+    }
+
+    /// Returns `true` for Passive domains (`Trace` or `Verify`).
+    #[must_use]
+    pub const fn is_passive(self) -> bool {
+        !self.is_active()
+    }
+}
+
 /// Structural port role flags mirroring `Lv.1 PORT_ROLE_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecPortRole {
@@ -278,6 +322,10 @@ pub struct SpaceDecl {
     pub parent_port: Option<ParentPortRef>,
     /// Temporal ontology of this space (`temporal` or `timeless`).
     pub kind: SpecTemporalKind,
+    /// Optional explicit root domain (`state` / `contact` / `trace` / `verify`).
+    /// When omitted, root spaces default to [`SpecRootDomain::State`] and child spaces inherit
+    /// their parent's resolved root domain.
+    pub domain: Option<SpecRootDomain>,
     /// Structural role flags (`PORT_ROLE_*`).
     pub roles: Vec<SpecPortRole>,
     /// Space-level policy tags (`POLICY_TAG_*`).
@@ -415,6 +463,9 @@ impl SpecDocument {
             }
             if sp.kind != SpecTemporalKind::Temporal {
                 out.push_str(&format!("    kind = {}\n", sp.kind.keyword()));
+            }
+            if let Some(dom) = sp.domain {
+                out.push_str(&format!("    domain = {}\n", dom.keyword()));
             }
             if !sp.roles.is_empty() {
                 let joined: Vec<&str> = sp.roles.iter().map(|r| r.keyword()).collect();
