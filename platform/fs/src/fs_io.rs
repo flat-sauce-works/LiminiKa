@@ -699,8 +699,9 @@ pub fn quarantine_corrupt_confined(root_dir: &Path, rel_path: &str) {
 /// refusing to overwrite any existing file when `overwrite == false` and always rejecting
 /// symlinks/reparse points.
 ///
-/// On Windows, `acl_enforcer` is a mandatory non-`Option` [`FileAclEnforcer`] applied to the newly
-/// created empty sibling temp file BEFORE opening it with `share_mode(0)` and writing `seed`.
+/// On Windows, `acl_enforcer` is a mandatory non-`Option` [`liminika_runtime::FileAclEnforcer`]
+/// applied to the newly created empty sibling temp file BEFORE opening it with `share_mode(0)` and
+/// writing `seed`.
 ///
 /// # Errors
 /// Returns [`LocalFileIoError`] on path guard/symlink rejection, existing target when `!overwrite`,
@@ -871,8 +872,8 @@ fn write_secret_seed_windows(
 
 /// Physical local filesystem realization of [`liminika_runtime::RawSlotStore`].
 ///
-/// On Windows, construction requires a non-`Option` [`FileAclEnforcer`] so owner-only ACL
-/// enforcement can never be silently omitted (`Fail-Closed`):
+/// On Windows, construction requires a non-`Option` [`liminika_runtime::FileAclEnforcer`] so
+/// owner-only ACL enforcement can never be silently omitted (`Fail-Closed`):
 ///
 /// ```compile_fail,E0061
 /// #[cfg(windows)]
@@ -1125,9 +1126,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("liminika_seed_scrub_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
-        let file_path = dir.join("oversized.key");
         let nonce = CounterNonceSource::new(7);
-        write_atomic_local_file(&file_path, &[0xABu8; 64], true, &nonce).expect("write");
+
+        // Positive control on Unix: overly permissive secret files (e.g., 0o644) must be rejected
+        // with PermissionDenied while still scrubbing caller-owned `out`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let permissive_path = dir.join("permissive.key");
+            write_atomic_local_file(&permissive_path, &[0xABu8; 64], true, &nonce)
+                .expect("write permissive");
+            fs::set_permissions(&permissive_path, fs::Permissions::from_mode(0o644))
+                .expect("chmod 0o644");
+            let mut perm_out = vec![0xEEu8; 8];
+            let perm_err = read_secret_seed_into(&permissive_path, 32, &mut perm_out).unwrap_err();
+            assert_eq!(
+                perm_err,
+                LocalFileIoError::Io {
+                    kind: std::io::ErrorKind::PermissionDenied,
+                }
+            );
+            assert!(perm_out.is_empty());
+        }
+
+        // Owner-only file (`0o600` on Unix via `owner_only_unix = true`) reaches the size ceiling
+        // check deterministically on Linux, macOS, and Windows and scrubs `out` on LimitExceeded.
+        let file_path = dir.join("oversized.key");
+        write_atomic_nonce_file(&file_path, &[0xABu8; 64], true, &nonce).expect("write owner-only");
 
         let mut out = vec![0xFFu8; 8];
         let err = read_secret_seed_into(&file_path, 32, &mut out).unwrap_err();

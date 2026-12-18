@@ -77,7 +77,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
 cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets --features cuda -- -D warnings
-cargo xtask --check-unix  # Linux x86_64-unknown-linux-gnu cross-target Clippy
+cargo xtask --check-unix  # Linux x86_64-unknown-linux-gnu cross-target Clippy + rustdoc -D warnings
 
 # Clean rustdoc with warnings denied
 rm -rf target/doc

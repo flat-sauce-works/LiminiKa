@@ -81,7 +81,7 @@ fn print_help() {
                                 on a single workspace crate (by package name, ident, or dir).\n\
            --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
-           --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
+           --check-unix         Run locked cross-target Clippy & rustdoc for `x86_64-unknown-linux-gnu`.\n\
            --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
            --fast               Run `< 10 s` Fast Inner Loop (envelope + fmt + workspace check).\n\
            --sync-maps          Regenerate all 4 auto-generated maps under `docs/maps/`.\n\
@@ -246,7 +246,8 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
     }
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(&cargo)
+
+    let clippy_ws_status = Command::new(&cargo)
         .env_remove("RUSTFLAGS")
         .args([
             "clippy",
@@ -263,14 +264,95 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
         .current_dir(root)
         .status()
         .map_err(|e| format!("failed to execute cargo clippy for `{UNIX_CHECK_TARGET}`: {e}"))?;
-    if !status.success() {
+    if !clippy_ws_status.success() {
         return Err(format!(
-            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`) failed (exit {:?})",
-            status.code()
+            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`, workspace) failed (exit {:?})",
+            clippy_ws_status.code()
         ));
     }
+
+    let clippy_llm_status = Command::new(&cargo)
+        .env_remove("RUSTFLAGS")
+        .args([
+            "clippy",
+            "--locked",
+            "--target",
+            UNIX_CHECK_TARGET,
+            "-p",
+            "liminika-llm",
+            "--no-default-features",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| {
+            format!("failed to execute cargo clippy (liminika-llm minimal) for `{UNIX_CHECK_TARGET}`: {e}")
+        })?;
+    if !clippy_llm_status.success() {
+        return Err(format!(
+            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`, liminika-llm minimal) failed (exit {:?})",
+            clippy_llm_status.code()
+        ));
+    }
+
+    let doc_ws_status = Command::new(&cargo)
+        .env_remove("RUSTFLAGS")
+        .env("RUSTDOCFLAGS", "-D warnings")
+        .args([
+            "doc",
+            "--locked",
+            "--target",
+            UNIX_CHECK_TARGET,
+            "--no-deps",
+            "--workspace",
+            "--all-features",
+            "-j",
+            "1",
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to execute cargo doc for `{UNIX_CHECK_TARGET}`: {e}"))?;
+    if !doc_ws_status.success() {
+        return Err(format!(
+            "Linux cross-target rustdoc (`{UNIX_CHECK_TARGET}`, workspace) failed (exit {:?})",
+            doc_ws_status.code()
+        ));
+    }
+
+    let doc_llm_status = Command::new(&cargo)
+        .env_remove("RUSTFLAGS")
+        .env("RUSTDOCFLAGS", "-D warnings")
+        .args([
+            "doc",
+            "--locked",
+            "--target",
+            UNIX_CHECK_TARGET,
+            "--no-deps",
+            "-p",
+            "liminika-llm",
+            "--no-default-features",
+            "-j",
+            "1",
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| {
+            format!(
+                "failed to execute cargo doc (liminika-llm minimal) for `{UNIX_CHECK_TARGET}`: {e}"
+            )
+        })?;
+    if !doc_llm_status.success() {
+        return Err(format!(
+            "Linux cross-target rustdoc (`{UNIX_CHECK_TARGET}`, liminika-llm minimal) failed (exit {:?})",
+            doc_llm_status.code()
+        ));
+    }
+
     println!(
-        "Linux cross-target clippy passed (`{UNIX_CHECK_TARGET}`, --workspace --all-targets --all-features)."
+        "Linux cross-target clippy + rustdoc passed (`{UNIX_CHECK_TARGET}`, workspace + liminika-llm minimal)."
     );
     Ok(())
 }

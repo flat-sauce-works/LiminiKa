@@ -622,9 +622,11 @@ void test_lacuna_rule_table() {
     LMNK_CHECK(lmnk_lacuna_table_eval(&composed, lanes_ie, &out) == LMNK_OK);
     LMNK_CHECK(out == LMNK_LACUNA_UNOBSERVED);
 
-    // Overlapping out_table == base rejected fail-closed.
+    // Overlapping out_table == base rejected fail-closed without mutating `holder.table`.
+    const lmnk_lacuna_rule_table_t before_overlap = holder.table;
     LMNK_CHECK(lmnk_lacuna_table_apply_reject(&holder.table, &filter, &holder.table) ==
                LMNK_ERR_INVALID_ARGUMENT);
+    LMNK_CHECK(std::memcmp(&holder.table, &before_overlap, sizeof(before_overlap)) == 0);
 }
 
 void test_state_banks() {
