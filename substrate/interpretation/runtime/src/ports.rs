@@ -14,7 +14,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::path_policy::{PathGuardError, validate_archive_relative_path};
+use crate::path_policy::{
+    PathGuardError, check_relative_path_pair_collision, validate_archive_relative_path,
+};
 use crate::state_store::scrub_vec_capacity;
 
 /// Audited two-choice cryptographic hash algorithm (zero weak legacy hashes at type level).
@@ -566,6 +568,9 @@ impl RawSlotStore for MemorySlotStore {
             .slots
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        for existing in guard.keys() {
+            check_relative_path_pair_collision(existing, rel_path)?;
+        }
         let Some(buf) = guard.get(rel_path) else {
             return Ok(None);
         };
@@ -586,6 +591,9 @@ impl RawSlotStore for MemorySlotStore {
             .slots
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        for existing in guard.keys() {
+            check_relative_path_pair_collision(existing, rel_path)?;
+        }
         if let Some(mut prev) = guard.insert(rel_path.to_string(), bytes.to_vec()) {
             scrub_vec_capacity(&mut prev);
         }
@@ -610,6 +618,9 @@ impl RawSlotStore for MemorySlotStore {
             .slots
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        for existing in guard.keys() {
+            check_relative_path_pair_collision(existing, rel_path)?;
+        }
         if let Some(mut old) = guard.remove(rel_path) {
             scrub_vec_capacity(&mut old);
         }

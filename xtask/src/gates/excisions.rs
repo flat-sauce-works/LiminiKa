@@ -478,7 +478,7 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
 pub fn query_why_locus(query: &str) -> String {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
-        return "Empty query for `--why-locus`; pass a struct name, file, flag, or P-xx/EXC-xx ID.\n"
+        return "Empty query for `--why-locus`; pass a struct name, file, flag, or P-xx/MIG-* ID.\n"
             .to_string();
     }
     let matches: Vec<&ExcisionRecord> = EXCISIONS
@@ -566,25 +566,25 @@ mod tests {
         live.insert("substrate/abstraction/kernel/src/lane_select.rs");
         assert!(audit_path_tombstones(EXCISIONS, &live).is_empty());
 
-        live.insert("substrate/abstraction/kernel/src/ensemble.rs");
+        live.insert("substrate/abstraction/core/src/pending_map.rs");
         let path_hits = audit_path_tombstones(EXCISIONS, &live);
-        assert!(path_hits.iter().any(|h| h.contains("EXC-10")));
+        assert!(path_hits.iter().any(|h| h.contains("MIG-V10-REORG")));
 
         // Layer B: exact ident match fails; partial superstring passes; self/frozen exempt.
-        let fake_ident = concat!("pub fn f() { let _ = ", "breach", "_streak; }\n");
+        let fake_ident = concat!("pub fn f() { let _ = ", "Pending", "Map; }\n");
         let ident_hits = scan_ident_tombstones_in_code(
             EXCISIONS,
             fake_ident,
-            "substrate/abstraction/kernel/src/demo.rs",
+            "substrate/abstraction/core/src/demo.rs",
         );
-        assert!(ident_hits.iter().any(|h| h.contains("EXC-05")));
+        assert!(ident_hits.iter().any(|h| h.contains("MIG-V10-REORG")));
 
-        let superstring_ok = concat!("pub fn f() { let _ = my_", "breach", "_streak_count; }\n");
+        let superstring_ok = concat!("pub fn f() { let _ = my_", "Pending", "Map_count; }\n");
         assert!(
             scan_ident_tombstones_in_code(
                 EXCISIONS,
                 superstring_ok,
-                "substrate/abstraction/kernel/src/demo.rs"
+                "substrate/abstraction/core/src/demo.rs"
             )
             .is_empty()
         );
@@ -599,10 +599,11 @@ mod tests {
         // Layer C: Rust doc comments, test names, C header comments, and public MD caught.
         let bad_rust = concat!(
             "/// Canonical `v0.",
-            "7` section ID 5: 16x",
-            "64 signed vector bank.\n",
-            "#[test]\nfn empty_",
-            "ensemble_case() {}\n",
+            "7` section ID 5 and ",
+            "Pending",
+            "Map note.\n",
+            "#[test]\nfn render_domain_",
+            "map_mermaid() {}\n",
         );
         let doc_lines = extract_rust_doc_and_test_fn_lines(
             bad_rust,
@@ -611,8 +612,8 @@ mod tests {
         let doc_hits =
             scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "substrate/demo/src/a.rs");
         assert!(doc_hits.iter().any(|h| h.contains("P-01")));
-        assert!(doc_hits.iter().any(|h| h.contains("EXC-11")));
-        assert!(doc_hits.iter().any(|h| h.contains("EXC-10")));
+        assert!(doc_hits.iter().any(|h| h.contains("P-03")));
+        assert!(doc_hits.iter().any(|h| h.contains("MIG-V10-REORG")));
 
         // Rust `/* ... */` block comments are also scanned by Layer C.
         let bad_rust_block = concat!("/* legacy ", "0x0000", "0700 comment */\npub fn x() {}\n");
@@ -671,10 +672,10 @@ mod tests {
         );
 
         // `--why-locus` reverse lookup works on structs, modules, and unknown queries.
-        let q1 = query_why_locus("PortObservation");
-        assert!(q1.contains("EXC-01"));
-        let q2 = query_why_locus("lane_select");
-        assert!(q2.contains("EXC-10"));
+        let q1 = query_why_locus("CONTAINER_MAGIC");
+        assert!(q1.contains("P-01"));
+        let q2 = query_why_locus("PendingMap");
+        assert!(q2.contains("MIG-V10-REORG"));
         let q_none = query_why_locus("nonexistent_symbol_xyz");
         assert!(q_none.contains("No excision records matched"));
     }
@@ -726,14 +727,34 @@ mod tests {
         assert!(parse_semver_core("0.9.0-").is_err());
         assert!(parse_semver_core(" 0.9.0").is_err());
 
-        // Live EXCISIONS passes at 0.9.0 and 0.10.0, fails at 0.11.0 and 0.11.0-alpha.1.
+        // Live EXCISIONS passes through 0.11.x (v0.11.0 migrations pruned) and fails at 1.0.0.
         assert!(audit_excision_lifecycle(EXCISIONS, "0.9.0").is_empty());
         assert!(audit_excision_lifecycle(EXCISIONS, "0.10.0").is_empty());
-        let overdue_11 = audit_excision_lifecycle(EXCISIONS, "0.11.0-alpha.1");
-        assert!(overdue_11.iter().any(|v| v.contains("EXC-01")));
-        assert!(!overdue_11.iter().any(|v| v.contains("MIG-V10-REORG")));
+        assert!(audit_excision_lifecycle(EXCISIONS, "0.11.0-alpha.1").is_empty());
         let overdue_100 = audit_excision_lifecycle(EXCISIONS, "1.0.0");
         assert!(overdue_100.iter().any(|v| v.contains("MIG-V10-REORG")));
+
+        // Synthetic overdue Migration fails closed even on prerelease (EA-05).
+        let synthetic_mig = [ExcisionRecord {
+            id: "MIG-SYNTH",
+            tier: ExcisionTier::Migration {
+                prune_at: (0, 11, 0),
+            },
+            locus: "test",
+            offset_or_scope: "test",
+            excised_in: "v0.9.0",
+            disposition: ExcisionDisposition::Deleted,
+            path_tombstones: &[],
+            ident_tombstones: &[],
+            doc_tombstones: &[],
+            replacement: "None",
+            rationale: "test",
+            guarding_anchor: "test",
+            reconstruction_trigger: "None",
+        }];
+        assert!(audit_excision_lifecycle(&synthetic_mig, "0.10.0").is_empty());
+        let overdue_synth = audit_excision_lifecycle(&synthetic_mig, "0.11.0-alpha.1");
+        assert!(overdue_synth.iter().any(|v| v.contains("MIG-SYNTH")));
 
         // Permanent > 8 fails closed.
         let dummy_perm = ExcisionRecord {

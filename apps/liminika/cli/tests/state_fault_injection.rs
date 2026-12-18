@@ -411,10 +411,57 @@ fn store_error_boundary_matrix_covers_all_variants() {
         PersistenceMode::Persistent,
         IntegrityPolicy::AllowUnsigned,
     );
-    let io_err_check = state_store
+    let dir_collision_err = state_store
         .load_state_file_for_space("dir_as_state.lmnkl", expect_local)
-        .expect_err("loading a directory as a .lmnkl state file must return StateIoError::Io");
-    assert!(matches!(io_err_check, StateIoError::Io(_)));
+        .expect_err("loading a directory as a .lmnkl state file must fail closed");
+    assert!(matches!(
+        dir_collision_err,
+        StateIoError::PathGuard(liminika_runtime::PathGuardError::DisallowedPathSyntax(
+            liminika_runtime::PathSyntaxReason::FileDirectoryCollision
+        ))
+    ));
+
+    struct FaultIoSlotStore;
+    impl liminika_runtime::RawSlotStore for FaultIoSlotStore {
+        fn read_confined_slot(
+            &self,
+            _rel_path: &str,
+            _max_bytes: u64,
+        ) -> Result<Option<Vec<u8>>, liminika_runtime::StorageError> {
+            Err(liminika_runtime::StorageError::TransientIo(
+                std::io::ErrorKind::Interrupted,
+            ))
+        }
+        fn write_confined_slot_atomic(
+            &self,
+            _rel_path: &str,
+            _bytes: &[u8],
+            _owner_only: bool,
+        ) -> Result<(), liminika_runtime::StorageError> {
+            Err(liminika_runtime::StorageError::TransientIo(
+                std::io::ErrorKind::Interrupted,
+            ))
+        }
+        fn quarantine_corrupt(&self, _rel_path: &str) {}
+        fn delete_slot(&self, _rel_path: &str) -> Result<(), liminika_runtime::StorageError> {
+            Err(liminika_runtime::StorageError::TransientIo(
+                std::io::ErrorKind::Interrupted,
+            ))
+        }
+    }
+    let fault_store = liminika_runtime::SealedStateStore::new(
+        FaultIoSlotStore,
+        liminika_platform_crypto::AuditedCryptoProvider,
+        PersistenceMode::Persistent,
+        IntegrityPolicy::AllowUnsigned,
+    );
+    let io_err_check = fault_store
+        .load_state_slot_for_space("spaces/fault.lmnkl", expect_local)
+        .expect_err("transient slot I/O fault must map to StateIoError::Io");
+    assert!(matches!(
+        io_err_check,
+        StateIoError::Io(std::io::ErrorKind::Interrupted)
+    ));
 
     // 4. SpecCompileError::{Spec, Graph, InvalidParentPortBinding, TopologyLimit}
     let bad_spec_err = compile_lmnk_source_to_graph(

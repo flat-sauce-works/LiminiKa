@@ -12,8 +12,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 pub use liminika_runtime::path_policy::{
-    MAX_ARCHIVE_PATH_BYTES, PathGuardError, PathSyntaxReason, is_windows_reserved_device_name,
-    validate_archive_relative_path, validate_path_segment,
+    MAX_ARCHIVE_PATH_BYTES, PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
+    is_windows_reserved_device_name, validate_archive_relative_path, validate_path_segment,
 };
 
 /// **Track B**: Validates a local filesystem output file path via `Path::components()`.
@@ -161,14 +161,17 @@ pub fn reject_symlink_or_reparse_at(path: &Path, depth: usize) -> Result<(), Pat
     }
 }
 
-/// Validates and joins a strict relative path `relative` under `root`, rejecting traversal,
-/// reserved names, and any existing symlink or Windows NTFS reparse-point prefix on `root` itself
-/// or along the resolved path beneath `root`.
+/// Validates and joins a strict printable-ASCII relative path `relative` under `root`, rejecting
+/// traversal, reserved names, Unicode NFD/NFC hazards in `relative` (while permitting non-ASCII
+/// host OS directory names inside `root`), cross-OS ASCII case-folding collisions on existing
+/// sibling files or intermediate directories beneath `root`, file-vs-directory collisions, and any
+/// existing symlink or Windows NTFS reparse-point prefix on `root` itself or beneath `root`.
 ///
 /// # Errors
-/// Returns [`PathGuardError`] if `relative` fails Track A validation, `root` is empty or a
-/// symlink/reparse point, the combined path fails Track B validation, or any existing component
-/// beneath `root` is a symbolic link or reparse point.
+/// Returns [`PathGuardError`] (`Copy`, zero raw path strings) if `relative` fails Track A
+/// validation, `root` is empty or a symlink/reparse point, the combined path fails Track B
+/// validation, any existing sibling or intermediate directory collides via ASCII case-folding or
+/// file/directory mismatch, or any existing component beneath `root` is a symlink/reparse point.
 pub fn validate_confined_relative_path(
     root: &Path,
     relative: &str,
@@ -190,10 +193,78 @@ pub fn validate_confined_relative_path(
 
     let normalized_root: PathBuf = root.components().collect();
     reject_symlink_or_reparse_at(&normalized_root, 0)?;
+    let segments: Vec<&str> = relative.split('/').collect();
+    let last_idx = segments.len().saturating_sub(1);
     let mut cur = normalized_root;
-    for (idx, segment) in relative.split('/').enumerate() {
+    let mut parent_exists = true;
+
+    for (idx, &segment) in segments.iter().enumerate() {
+        if parent_exists {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Err(PathGuardError::SymlinkComponent { depth: idx });
+                    }
+                    if !meta.is_dir() {
+                        return Err(PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::FileDirectoryCollision,
+                        ));
+                    }
+                    let entries = fs::read_dir(&cur).map_err(|_| {
+                        PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::MetadataInspectionFailed,
+                        )
+                    })?;
+                    for entry_res in entries {
+                        let entry = entry_res.map_err(|_| {
+                            PathGuardError::DisallowedPathSyntax(
+                                PathSyntaxReason::MetadataInspectionFailed,
+                            )
+                        })?;
+                        if let Some(existing_name) = entry.file_name().to_str()
+                            && existing_name.eq_ignore_ascii_case(segment)
+                            && existing_name != segment
+                        {
+                            return Err(PathGuardError::DisallowedPathSyntax(
+                                PathSyntaxReason::CaseFoldingCollision,
+                            ));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    parent_exists = false;
+                }
+                Err(_) => {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::MetadataInspectionFailed,
+                    ));
+                }
+            }
+        }
+
         cur.push(segment);
-        reject_symlink_or_reparse_at(&cur, idx + 1)?;
+        if parent_exists {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Err(PathGuardError::SymlinkComponent { depth: idx + 1 });
+                    }
+                    if idx == last_idx && meta.is_dir() {
+                        return Err(PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::FileDirectoryCollision,
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    parent_exists = false;
+                }
+                Err(_) => {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::MetadataInspectionFailed,
+                    ));
+                }
+            }
+        }
     }
     Ok(cur)
 }
@@ -405,6 +476,76 @@ mod tests {
                 Err(PathGuardError::SymlinkComponent { .. })
             ));
             let _ = fs::remove_dir(&link_root);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confined_path_enforces_cross_os_case_folding_unicode_isolation_and_zero_path_leak() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        // Non-ASCII host root directory (e.g. non-ASCII Windows/macOS user profile) MUST work.
+        let base = std::env::temp_dir().join(format!(
+            "lmnk_case_unicode_\u{592A}\u{90CE}_{}_{nanos}",
+            std::process::id()
+        ));
+        let root = base.join("SECRET_HOST_ROOT_\u{7A7A}\u{9593}");
+        let spaces_dir = root.join("spaces");
+        fs::create_dir_all(&spaces_dir).expect("create unicode host root");
+        fs::write(spaces_dir.join("Alpha.lmnkl"), b"v1").expect("seed Alpha.lmnkl");
+
+        // Exact-case ASCII relative path under Unicode host root succeeds.
+        assert!(validate_confined_relative_path(&root, "spaces/Alpha.lmnkl").is_ok());
+        assert!(validate_confined_relative_path(&root, "spaces/Beta.lmnkl").is_ok());
+
+        // Leaf case-folding collision fails closed without leaking host root or confined name.
+        let leaf_err = validate_confined_relative_path(&root, "spaces/alpha.lmnkl")
+            .expect_err("leaf case collision must fail closed");
+        assert_eq!(
+            leaf_err,
+            PathGuardError::DisallowedPathSyntax(PathSyntaxReason::CaseFoldingCollision)
+        );
+        let leaf_disp = leaf_err.to_string();
+        let leaf_dbg = format!("{leaf_err:?}");
+        assert!(!leaf_disp.contains("SECRET_HOST_ROOT") && !leaf_dbg.contains("SECRET_HOST_ROOT"));
+        assert!(!leaf_disp.contains("Alpha") && !leaf_dbg.contains("Alpha"));
+
+        // Intermediate directory case-folding collision fails closed on all OSes.
+        let dir_err = validate_confined_relative_path(&root, "Spaces/Gamma.lmnkl")
+            .expect_err("intermediate directory case collision must fail closed");
+        assert_eq!(
+            dir_err,
+            PathGuardError::DisallowedPathSyntax(PathSyntaxReason::CaseFoldingCollision)
+        );
+
+        // File-vs-directory collisions fail closed in both directions.
+        let file_as_dir = validate_confined_relative_path(&root, "spaces/Alpha.lmnkl/child.lmnkl")
+            .expect_err("file used as directory prefix must fail closed");
+        assert_eq!(
+            file_as_dir,
+            PathGuardError::DisallowedPathSyntax(PathSyntaxReason::FileDirectoryCollision)
+        );
+        let dir_as_file = validate_confined_relative_path(&root, "spaces")
+            .expect_err("existing directory used as file target must fail closed");
+        assert_eq!(
+            dir_as_file,
+            PathGuardError::DisallowedPathSyntax(PathSyntaxReason::FileDirectoryCollision)
+        );
+
+        // Non-ASCII NFD/NFC relative paths fail closed under Unicode host root without leak.
+        for bad_rel in [
+            "spaces/CONFINED_caf\u{00E9}.lmnkl",
+            "spaces/CONFINED_cafe\u{0301}.lmnkl",
+        ] {
+            let err = validate_confined_relative_path(&root, bad_rel)
+                .expect_err("non-ASCII relative path must fail closed");
+            assert!(matches!(err, PathGuardError::DisallowedCharacter { .. }));
+            let d = err.to_string();
+            assert!(!d.contains("CONFINED_") && !d.contains("SECRET_HOST_ROOT"));
         }
 
         let _ = fs::remove_dir_all(&base);

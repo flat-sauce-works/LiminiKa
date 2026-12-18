@@ -26,7 +26,9 @@ use crate::integrity_codec::{
     seal_container_sections_with_port, verify_archive_entries_integrity_with_port,
     verify_container_integrity_with_port,
 };
-use crate::path_policy::{PathGuardError, validate_archive_relative_path};
+use crate::path_policy::{
+    PathGuardError, check_relative_path_pair_collision, validate_archive_relative_path,
+};
 use crate::ports::{HashAlgorithm, KeyProvider, SignatureVerifier, StateSealCipher};
 use crate::spec_compiler::{
     SpecCompileError, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
@@ -375,11 +377,15 @@ impl LmnkPackageBuilder {
             )));
         }
         let canonical = name.to_ascii_lowercase();
-        if !self.seen_names.insert(canonical) {
+        if self.seen_names.contains(&canonical) {
             return Err(LmnkPackageError::InvalidEntryName(format!(
                 "duplicate entry '{name}' (case-insensitive collision)"
             )));
         }
+        for existing in &self.entries {
+            check_relative_path_pair_collision(&existing.name, &name)?;
+        }
+        self.seen_names.insert(canonical);
         self.accumulated_bytes += entry_wire_bytes;
         self.entries.push(StagedZipEntry {
             name,
@@ -1235,8 +1241,8 @@ mod tests {
         )
         .expect("pack valid");
 
-        // 1. Non-zero DOS mod_time in first LFH + CD must be rejected fail-closed.
-        let mut bad_time = valid;
+        // 1a. Non-canonical DOS mod_time in first LFH + CD must be rejected fail-closed.
+        let mut bad_time = valid.clone();
         bad_time[10] = 1;
         if let Some(cd_pos) = bad_time
             .windows(4)
@@ -1253,6 +1259,38 @@ mod tests {
             ),
             Err(LmnkPackageError::UnsupportedFeature(_))
         ));
+
+        // 1b. Legacy zero DOS mod_date (0x0000 instead of 1980-01-01 0x0021) must fail closed.
+        let mut zero_date = valid.clone();
+        zero_date[12..14].copy_from_slice(&0x0000u16.to_le_bytes());
+        if let Some(cd_pos) = zero_date
+            .windows(4)
+            .position(|w| w == 0x0201_4B50u32.to_le_bytes())
+        {
+            zero_date[cd_pos + 14..cd_pos + 16].copy_from_slice(&0x0000u16.to_le_bytes());
+        }
+        assert!(matches!(
+            verify_lmnkp_with_port(
+                zero_date,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto
+            ),
+            Err(LmnkPackageError::UnsupportedFeature(_))
+        ));
+
+        // 1c. Verify fixed canonical 1980-01-01 00:00:00 DOS timestamp and OS-neutral metadata.
+        assert_eq!(&valid[10..12], &0x0000u16.to_le_bytes());
+        assert_eq!(&valid[12..14], &0x0021u16.to_le_bytes());
+        let cd_pos = valid
+            .windows(4)
+            .position(|w| w == 0x0201_4B50u32.to_le_bytes())
+            .expect("CD header");
+        assert_eq!(&valid[cd_pos + 4..cd_pos + 6], &20u16.to_le_bytes());
+        assert_eq!(&valid[cd_pos + 12..cd_pos + 14], &0x0000u16.to_le_bytes());
+        assert_eq!(&valid[cd_pos + 14..cd_pos + 16], &0x0021u16.to_le_bytes());
+        assert_eq!(&valid[cd_pos + 36..cd_pos + 38], &0u16.to_le_bytes());
+        assert_eq!(&valid[cd_pos + 38..cd_pos + 42], &0u32.to_le_bytes());
 
         // 2. Tampered manifest.json (mismatched space_count) must fail closed even when resealed.
         let (_, _, graph) = compile_lmnk_source_to_graph(
@@ -1313,6 +1351,133 @@ mod tests {
                 &crypto
             ),
             Err(LmnkPackageError::MalformedArchive(_))
+        ));
+    }
+
+    #[test]
+    fn zip_builder_is_order_invariant_and_blocks_case_dir_and_unicode_collisions() {
+        let crypto = StubCrypto;
+        let entries_a = [
+            ("resources/zeta.bin", b"zeta-payload".to_vec(), true),
+            ("manifest.json", b"{}".to_vec(), false),
+            ("resources/alpha.bin", b"alpha-payload".to_vec(), true),
+            ("notes/readme.txt", b"hello".to_vec(), false),
+        ];
+        let entries_b = [
+            ("notes/readme.txt", b"hello".to_vec(), false),
+            ("resources/alpha.bin", b"alpha-payload".to_vec(), true),
+            ("manifest.json", b"{}".to_vec(), false),
+            ("resources/zeta.bin", b"zeta-payload".to_vec(), true),
+        ];
+
+        let mut ba = LmnkPackageBuilder::new();
+        for (name, data, align) in entries_a {
+            ba.add_entry(name, data, align).expect("add A");
+        }
+        let mut bb = LmnkPackageBuilder::new();
+        for (name, data, align) in entries_b {
+            bb.add_entry(name, data, align).expect("add B");
+        }
+
+        let raw_a = ba.build().expect("build A");
+        let raw_b = bb.build().expect("build B");
+        assert_eq!(raw_a, raw_b, "unsigned ZIP bytes must be order-invariant");
+
+        let sealed_a = ba
+            .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
+            .expect("sealed A");
+        let sealed_b = bb
+            .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
+            .expect("sealed B");
+        assert_eq!(
+            sealed_a, sealed_b,
+            "sealed ZIP bytes must be order-invariant"
+        );
+
+        let parsed = LmnkPackageOwned::from_bytes(sealed_a).expect("parse canonical sealed zip");
+        let names: Vec<&str> = parsed.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "integrity.blake3",
+                "manifest.json",
+                "notes/readme.txt",
+                "resources/alpha.bin",
+                "resources/zeta.bin",
+            ]
+        );
+
+        // Intermediate directory ASCII case-folding collision must fail closed.
+        let mut dir_case = LmnkPackageBuilder::new();
+        dir_case
+            .add_entry("resources/a.bin", b"1".to_vec(), false)
+            .expect("first dir entry");
+        assert!(matches!(
+            dir_case.add_entry("Resources/b.bin", b"2".to_vec(), false),
+            Err(LmnkPackageError::InvalidEntryName(_))
+        ));
+
+        // File-vs-directory prefix collision must fail closed.
+        let mut file_dir = LmnkPackageBuilder::new();
+        file_dir
+            .add_entry("resources", b"1".to_vec(), false)
+            .expect("file entry");
+        assert!(matches!(
+            file_dir.add_entry("resources/a.bin", b"2".to_vec(), false),
+            Err(LmnkPackageError::InvalidEntryName(_))
+        ));
+
+        // Unicode NFD/NFC entry names must fail closed.
+        let mut uni = LmnkPackageBuilder::new();
+        assert!(matches!(
+            uni.add_entry("cafe\u{0301}.txt", b"nfd".to_vec(), false),
+            Err(LmnkPackageError::InvalidEntryName(_))
+        ));
+        assert!(matches!(
+            uni.add_entry("caf\u{00E9}.txt", b"nfc".to_vec(), false),
+            Err(LmnkPackageError::InvalidEntryName(_))
+        ));
+
+        // Forged unsorted ZIP (swapped entry names "b.bin" before "a.bin") must fail decode.
+        let mut sorted_b = LmnkPackageBuilder::new();
+        sorted_b
+            .add_entry("a.bin", b"1".to_vec(), false)
+            .expect("a");
+        sorted_b
+            .add_entry("b.bin", b"2".to_vec(), false)
+            .expect("b");
+        let mut forged = sorted_b.build().expect("build sorted");
+        // Swap every occurrence of `a.bin` <-> `b.bin` so LFH+CD stay consistent except order.
+        for idx in 0..forged.len().saturating_sub(5) {
+            if &forged[idx..idx + 5] == b"a.bin" {
+                forged[idx] = b'b';
+            } else if &forged[idx..idx + 5] == b"b.bin" {
+                forged[idx] = b'a';
+            }
+        }
+        assert!(matches!(
+            LmnkPackageOwned::from_bytes(forged),
+            Err(LmnkPackageError::MalformedArchive(_))
+        ));
+
+        // Forged decode-side directory case-folding collision ("Resources/a.bin" + "resources/b.bin")
+        // must also fail closed inside `parse_and_validate_zip_bytes` even if built externally.
+        let mut forged_case_b = LmnkPackageBuilder::new();
+        forged_case_b
+            .add_entry("Xesources/a.bin", b"1".to_vec(), false)
+            .expect("Xesources");
+        forged_case_b
+            .add_entry("resources/b.bin", b"2".to_vec(), false)
+            .expect("resources");
+        let mut forged_case = forged_case_b.build().expect("build disjoint");
+        for idx in 0..forged_case.len().saturating_sub(9) {
+            if &forged_case[idx..idx + 9] == b"Xesources" {
+                forged_case[idx] = b'R';
+            }
+        }
+        assert!(matches!(
+            LmnkPackageOwned::from_bytes(forged_case),
+            Err(LmnkPackageError::InvalidEntryName(_))
         ));
     }
 }

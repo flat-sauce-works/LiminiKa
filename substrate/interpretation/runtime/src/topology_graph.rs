@@ -32,7 +32,10 @@ use crate::domain_map::{
     DomainMapFilter, TelemetryScope, is_pulse_public_eligible, is_space_public_eligible,
     render_static_domain_map_mermaid_scoped,
 };
-use crate::path_policy::{PathGuardError, PathSyntaxReason, validate_archive_relative_path};
+use crate::path_policy::{
+    PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
+    validate_archive_relative_path,
+};
 use crate::telemetry::RUNTIME_BOUND_AXES;
 
 /// Four invariant colorless root domains (`LayerDepth = 1`) partitioned into Active
@@ -535,7 +538,7 @@ impl TopologyGraph {
         let mut topo_crcs = Vec::with_capacity(n);
         let mut validated_topos = Vec::with_capacity(n);
         let mut bound_ports: BTreeSet<(usize, u8)> = BTreeSet::new();
-        let mut seen_state_rels: BTreeSet<String> = BTreeSet::new();
+        let mut seen_state_rels: Vec<&str> = Vec::new();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut indegree: Vec<usize> = vec![0; n];
 
@@ -584,14 +587,31 @@ impl TopologyGraph {
                         error,
                     });
                 }
-                if !seen_state_rels.insert(state_rel.to_ascii_lowercase()) {
-                    return Err(GraphError::InvalidLocator {
-                        space_index: idx,
-                        error: PathGuardError::DisallowedPathSyntax(
-                            PathSyntaxReason::DuplicateStateLocator,
-                        ),
-                    });
+                for &prev in &seen_state_rels {
+                    if prev == state_rel.as_str() {
+                        return Err(GraphError::InvalidLocator {
+                            space_index: idx,
+                            error: PathGuardError::DisallowedPathSyntax(
+                                PathSyntaxReason::DuplicateStateLocator,
+                            ),
+                        });
+                    }
+                    if let Err(err) = check_relative_path_pair_collision(prev, state_rel) {
+                        let mapped = match err {
+                            PathGuardError::DisallowedPathSyntax(
+                                PathSyntaxReason::CaseFoldingCollision,
+                            ) => PathGuardError::DisallowedPathSyntax(
+                                PathSyntaxReason::DuplicateStateLocator,
+                            ),
+                            other => other,
+                        };
+                        return Err(GraphError::InvalidLocator {
+                            space_index: idx,
+                            error: mapped,
+                        });
+                    }
                 }
+                seen_state_rels.push(state_rel.as_str());
             }
             if let Some(p_idx) = sp.parent {
                 if p_idx >= n || p_idx == idx {

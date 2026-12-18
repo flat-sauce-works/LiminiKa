@@ -1088,6 +1088,40 @@ mod tests {
         store
             .delete_slot("spaces/ephemeral.lmnkl")
             .expect("idempotent delete on missing slot");
+
+        // Cross-OS case-folding, intermediate directory, file/dir, and Unicode NFD/NFC collisions
+        // fail closed identically on MemorySlotStore and FsSlotStore with zero raw path leakage.
+        store
+            .write_confined_slot_atomic("zones/ConfinedSpace.lmnkl", b"secret-slot", true)
+            .expect("write exact-case slot");
+        for bad_case in [
+            "zones/confinedspace.lmnkl",
+            "Zones/Other.lmnkl",
+            "zones",
+            "zones/ConfinedSpace.lmnkl/child.lmnkl",
+            "zones/caf\u{00E9}.lmnkl",
+            "zones/cafe\u{0301}.lmnkl",
+        ] {
+            let w_err = store
+                .write_confined_slot_atomic(bad_case, b"collide", true)
+                .expect_err("collision/unicode write must fail closed");
+            assert!(matches!(w_err, StorageError::PathGuard(_)));
+            let w_msg = format!("{w_err} | {w_err:?}");
+            assert!(!w_msg.contains("ConfinedSpace") && !w_msg.contains("zones"));
+
+            let r_err = store
+                .read_confined_slot(bad_case, 64)
+                .expect_err("collision/unicode read must fail closed");
+            assert!(matches!(r_err, StorageError::PathGuard(_)));
+
+            let d_err = store
+                .delete_slot(bad_case)
+                .expect_err("collision/unicode delete must fail closed");
+            assert!(matches!(d_err, StorageError::PathGuard(_)));
+        }
+        store
+            .delete_slot("zones/ConfinedSpace.lmnkl")
+            .expect("exact-case delete succeeds");
     }
 
     #[test]
@@ -1116,7 +1150,7 @@ mod tests {
         assert_raw_slot_store_contract(&fs_store);
         assert!(dir.join("spaces/slot.lmnkl.corrupt").is_file());
         #[cfg(windows)]
-        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 3);
+        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 4);
 
         let _ = fs::remove_dir_all(&dir);
     }

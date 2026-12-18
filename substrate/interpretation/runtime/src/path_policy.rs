@@ -27,6 +27,10 @@ pub enum PathSyntaxReason {
     BackslashInArchivePath,
     /// Two spaces in one graph declared duplicate or ASCII case-colliding `state_rel` paths.
     DuplicateStateLocator,
+    /// Two relative paths collide under ASCII case-folding on an entry or intermediate directory.
+    CaseFoldingCollision,
+    /// Relative path collides with an existing file or parent directory prefix.
+    FileDirectoryCollision,
     /// Local path starts with a mixed separator prefix (`\/` or `/\`).
     MixedLeadingSeparator,
     /// Local path uses a Win32 device (`\\.\`), UNC, or non-disk verbatim (`\\?\`) prefix.
@@ -46,6 +50,12 @@ impl fmt::Display for PathSyntaxReason {
             Self::LeadingOrTrailingSeparator => "leading or trailing path separator",
             Self::BackslashInArchivePath => "backslash in archive relative path",
             Self::DuplicateStateLocator => "duplicate or case-colliding state_rel locator",
+            Self::CaseFoldingCollision => {
+                "ASCII case-folding collision on entry or intermediate directory"
+            }
+            Self::FileDirectoryCollision => {
+                "path collides with an existing file or parent directory prefix"
+            }
             Self::MixedLeadingSeparator => "mixed leading separator prefix",
             Self::DisallowedNamespacePrefix => {
                 "Win32 device, UNC, or non-disk verbatim namespace prefix"
@@ -258,11 +268,71 @@ fn validate_path_segment_at(segment: &str, segment_index: usize) -> Result<(), P
     Ok(())
 }
 
-/// **Track A**: Validates a strict POSIX relative path used inside `.lmnkp` archives and `.lmnk`
-/// resource or state locator declarations.
+/// Validates a single Track A archive/confined relative path segment at `segment_index`.
+///
+/// In addition to [`validate_path_segment_at`], enforces strict printable ASCII (`0x20..=0x7E`)
+/// on relative archive and confined storage segments to eliminate cross-OS Unicode NFD/NFC
+/// normalization collisions (e.g., macOS APFS vs Linux/Windows) without restricting non-ASCII
+/// host OS root directories.
+fn validate_archive_segment_at(segment: &str, segment_index: usize) -> Result<(), PathGuardError> {
+    validate_path_segment_at(segment, segment_index)?;
+    for ch in segment.chars() {
+        let cp = ch as u32;
+        if !ch.is_ascii() || !(0x20..=0x7E).contains(&cp) {
+            return Err(PathGuardError::DisallowedCharacter {
+                segment_index,
+                codepoint: cp,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether two validated Track A relative paths collide across OSes via ASCII case-folding
+/// (on either the leaf name or any intermediate directory segment) or file-vs-directory prefix
+/// overlap.
+///
+/// Identical exact-case paths return `Ok(())` so callers such as [`crate::ports::RawSlotStore`]
+/// can overwrite or read an existing slot while callers requiring uniqueness (archives, topology
+/// state locators) check exact equality separately.
 ///
 /// # Errors
-/// Returns [`PathGuardError`] on any rejected path or segment.
+/// Returns [`PathGuardError::DisallowedPathSyntax`] with [`PathSyntaxReason::CaseFoldingCollision`]
+/// or [`PathSyntaxReason::FileDirectoryCollision`] on any cross-OS collision.
+pub fn check_relative_path_pair_collision(
+    existing: &str,
+    candidate: &str,
+) -> Result<(), PathGuardError> {
+    let mut e_iter = existing.split('/');
+    let mut c_iter = candidate.split('/');
+    loop {
+        match (e_iter.next(), c_iter.next()) {
+            (Some(e_seg), Some(c_seg)) => {
+                if !e_seg.eq_ignore_ascii_case(c_seg) {
+                    return Ok(());
+                }
+                if e_seg != c_seg {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::CaseFoldingCollision,
+                    ));
+                }
+            }
+            (None, None) => return Ok(()),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::FileDirectoryCollision,
+                ));
+            }
+        }
+    }
+}
+
+/// **Track A**: Validates a strict printable-ASCII POSIX relative path used inside `.lmnkp`
+/// archives and `.lmnk` resource or confined state locator declarations.
+///
+/// # Errors
+/// Returns [`PathGuardError`] on any rejected path or segment (including non-ASCII Unicode
+/// sequences that can collide under macOS APFS NFD/NFC normalization).
 pub fn validate_archive_relative_path(path: &str) -> Result<(), PathGuardError> {
     if path.is_empty() {
         return Err(PathGuardError::EmptyPath);
@@ -297,7 +367,7 @@ pub fn validate_archive_relative_path(path: &str) -> Result<(), PathGuardError> 
         ));
     }
     for (segment_index, segment) in path.split('/').enumerate() {
-        validate_path_segment_at(segment, segment_index)?;
+        validate_archive_segment_at(segment, segment_index)?;
     }
     Ok(())
 }
@@ -413,5 +483,86 @@ mod tests {
         ] {
             assert_eq!(validate_archive_relative_path(good), Ok(()));
         }
+    }
+
+    #[test]
+    fn archive_path_rejects_unicode_nfd_nfc_collisions_while_host_segment_allows_unicode() {
+        // NFD (`e` + combining acute) and NFC (`é`) both fail closed in relative archive paths.
+        for non_ascii in [
+            "cafe\u{0301}.lmnkl",
+            "caf\u{00E9}.lmnkl",
+            "dir/caf\u{00E9}/slot.lmnkl",
+            "spaces/\u{592A}\u{90CE}.lmnkl",
+            "fullwidth/\u{FF21}.lmnkl",
+        ] {
+            let err = validate_archive_relative_path(non_ascii)
+                .expect_err("non-ASCII relative path must be rejected fail-closed");
+            assert!(
+                matches!(err, PathGuardError::DisallowedCharacter { .. }),
+                "expected DisallowedCharacter for {non_ascii:?}, got {err:?}"
+            );
+            // Privacy contract: error Display/Debug never leaks raw path or space names.
+            let disp = err.to_string();
+            let dbg = format!("{err:?}");
+            assert!(!disp.contains("cafe") && !dbg.contains("cafe"));
+            assert!(!disp.contains("spaces") && !dbg.contains("spaces"));
+        }
+
+        // Host OS directory segments (e.g., Windows non-ASCII user profile dirs) remain allowed.
+        assert_eq!(validate_path_segment("Users"), Ok(()));
+        assert_eq!(validate_path_segment("\u{592A}\u{90CE}_home"), Ok(()));
+        assert_eq!(validate_path_segment("caf\u{00E9}_root"), Ok(()));
+    }
+
+    #[test]
+    fn relative_path_pair_collision_catches_case_folding_and_file_dir_conflicts() {
+        // Exact equal and disjoint paths succeed.
+        assert_eq!(
+            check_relative_path_pair_collision("spaces/Alpha.lmnkl", "spaces/Alpha.lmnkl"),
+            Ok(())
+        );
+        assert_eq!(
+            check_relative_path_pair_collision("spaces/Alpha.lmnkl", "spaces/Beta.lmnkl"),
+            Ok(())
+        );
+        assert_eq!(
+            check_relative_path_pair_collision("spaces/a.lmnkl", "other/a.lmnkl"),
+            Ok(())
+        );
+
+        // Leaf case-folding collision fails closed.
+        assert_eq!(
+            check_relative_path_pair_collision("spaces/Alpha.lmnkl", "spaces/alpha.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::CaseFoldingCollision
+            ))
+        );
+        // Intermediate directory case-folding collision fails closed.
+        assert_eq!(
+            check_relative_path_pair_collision("Spaces/a.lmnkl", "spaces/b.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::CaseFoldingCollision
+            ))
+        );
+        // File-vs-directory prefix collision fails closed in both directions.
+        assert_eq!(
+            check_relative_path_pair_collision("spaces", "spaces/a.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::FileDirectoryCollision
+            ))
+        );
+        assert_eq!(
+            check_relative_path_pair_collision("spaces/a.lmnkl", "spaces"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::FileDirectoryCollision
+            ))
+        );
+        // Mixed case file-vs-directory prefix also fails closed (CaseFoldingCollision).
+        assert_eq!(
+            check_relative_path_pair_collision("Spaces", "spaces/a.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::CaseFoldingCollision
+            ))
+        );
     }
 }

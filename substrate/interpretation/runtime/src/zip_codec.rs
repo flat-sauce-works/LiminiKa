@@ -8,14 +8,13 @@
 //! Headers (LFH) and Central Directory (CD) records, contiguous non-overlapping span proofs over
 //! `[0..cd_start)`, single zero-padded `0x4C4D` alignment extra records, and IEEE 802.3 CRC32.
 
-use std::collections::BTreeSet;
-
 use liminika_core::compute_crc32_ieee;
 
 use crate::package::{
     LMNKP_ALIGN_EXTRA_HEADER_ID, LMNKP_MAX_ENTRIES, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageEntry,
     LmnkPackageError, validate_package_entry_name, validate_portable_package_entry,
 };
+use crate::path_policy::check_relative_path_pair_collision;
 
 pub(crate) const PKZIP_LFH_FIXED_BYTES: usize = 30;
 pub(crate) const PKZIP_CD_FIXED_BYTES: usize = 46;
@@ -25,9 +24,15 @@ const PKZIP_LOCAL_HEADER_SIG: u32 = 0x0403_4B50;
 const PKZIP_CENTRAL_HEADER_SIG: u32 = 0x0201_4B50;
 const PKZIP_EOCD_SIG: u32 = 0x0605_4B50;
 const PKZIP_VERSION_NEEDED: u16 = 20;
+/// OS-independent `version_made_by`: upper byte `0x00` (MS-DOS/FAT neutral), lower byte `20`
+/// (PKZIP 2.0 specification), preventing host OS fingerprinting across Windows/Linux/macOS.
 const PKZIP_VERSION_MADE_BY: u16 = 20;
 const PKZIP_METHOD_STORE: u16 = 0;
 const PKZIP_FLAG_UTF8: u16 = 0x0800;
+/// Canonical minimum valid MS-DOS modification time: `00:00:00` (`0x0000`).
+pub(crate) const PKZIP_CANONICAL_DOS_TIME: u16 = 0x0000;
+/// Canonical minimum valid MS-DOS modification date: `1980-01-01` (`(0 << 9) | (1 << 5) | 1`).
+pub(crate) const PKZIP_CANONICAL_DOS_DATE: u16 = 0x0021;
 const PKZIP_ZIP64_EXTRA_ID: u16 = 0x0001;
 
 #[derive(Debug, Clone)]
@@ -37,7 +42,9 @@ pub(crate) struct StagedZipEntry {
     pub(crate) align_64: bool,
 }
 
-/// Serializes `primary` followed by `extra` into a deterministic PKZIP Store-only byte buffer.
+/// Serializes `primary` and `extra` in canonical UTF-8 byte lexicographic entry order into a
+/// deterministic, OS-independent PKZIP 2.0 Store-only byte buffer with fixed `1980-01-01 00:00:00`
+/// DOS timestamps and zero host attributes/comments.
 pub(crate) fn build_zip_from_slices(
     primary: &[StagedZipEntry],
     extra: &[StagedZipEntry],
@@ -50,10 +57,28 @@ pub(crate) fn build_zip_from_slices(
         lfh_offset: u32,
     }
 
-    let mut out = Vec::new();
-    let mut records = Vec::with_capacity(primary.len() + extra.len());
+    let mut ordered: Vec<&StagedZipEntry> = Vec::with_capacity(primary.len() + extra.len());
+    ordered.extend(primary.iter());
+    ordered.extend(extra.iter());
+    ordered.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
 
-    for entry in primary.iter().chain(extra.iter()) {
+    // Fail-closed uniqueness, case-folding, and file/dir prefix collision proof across all entries.
+    for (idx, entry) in ordered.iter().enumerate() {
+        for prev in &ordered[..idx] {
+            if prev.name == entry.name {
+                return Err(LmnkPackageError::InvalidEntryName(format!(
+                    "duplicate entry '{}' in archive",
+                    entry.name
+                )));
+            }
+            check_relative_path_pair_collision(&prev.name, &entry.name)?;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut records = Vec::with_capacity(ordered.len());
+
+    for entry in ordered {
         let lfh_offset = out.len();
         let lfh_offset_u32 = u32::try_from(lfh_offset)
             .map_err(|_| LmnkPackageError::LimitExceeded("LFH offset exceeds u32".to_string()))?;
@@ -102,8 +127,8 @@ pub(crate) fn build_zip_from_slices(
         out.extend_from_slice(&PKZIP_VERSION_NEEDED.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&PKZIP_METHOD_STORE.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&PKZIP_CANONICAL_DOS_TIME.to_le_bytes());
+        out.extend_from_slice(&PKZIP_CANONICAL_DOS_DATE.to_le_bytes());
         out.extend_from_slice(&crc32.to_le_bytes());
         out.extend_from_slice(&size_u32.to_le_bytes());
         out.extend_from_slice(&size_u32.to_le_bytes());
@@ -157,8 +182,8 @@ pub(crate) fn build_zip_from_slices(
         out.extend_from_slice(&PKZIP_VERSION_NEEDED.to_le_bytes());
         out.extend_from_slice(&rec.flags.to_le_bytes());
         out.extend_from_slice(&PKZIP_METHOD_STORE.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&PKZIP_CANONICAL_DOS_TIME.to_le_bytes());
+        out.extend_from_slice(&PKZIP_CANONICAL_DOS_DATE.to_le_bytes());
         out.extend_from_slice(&rec.crc32.to_le_bytes());
         out.extend_from_slice(&rec.size_u32.to_le_bytes());
         out.extend_from_slice(&rec.size_u32.to_le_bytes());
@@ -364,7 +389,7 @@ pub(crate) fn parse_and_validate_zip_bytes(
     }
 
     let mut pos = cd_start;
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen_names: Vec<String> = Vec::with_capacity(entry_count);
     let mut expected_lfh_cursor = 0usize;
     let mut entries = Vec::with_capacity(entry_count);
 
@@ -413,9 +438,10 @@ pub(crate) fn parse_and_validate_zip_bytes(
                     .to_string(),
             ));
         }
-        if cd_mod_time != 0 || cd_mod_date != 0 {
+        if cd_mod_time != PKZIP_CANONICAL_DOS_TIME || cd_mod_date != PKZIP_CANONICAL_DOS_DATE {
             return Err(LmnkPackageError::UnsupportedFeature(
-                "non-zero PKZIP modification timestamp is rejected (canonical 0 required)"
+                "non-canonical PKZIP modification timestamp is rejected \
+                 (fixed 1980-01-01 00:00:00 required)"
                     .to_string(),
             ));
         }
@@ -456,17 +482,18 @@ pub(crate) fn parse_and_validate_zip_bytes(
         let name = std::str::from_utf8(cd_name_bytes)
             .map_err(|_| LmnkPackageError::InvalidEntryName("non-UTF-8 entry name".to_string()))?
             .to_string();
-        if !name.is_ascii() && (cd_flags & PKZIP_FLAG_UTF8) == 0 {
-            return Err(LmnkPackageError::UnsupportedFeature(format!(
-                "non-ASCII entry '{name}' requires UTF-8 flag 0x{PKZIP_FLAG_UTF8:04x}"
-            )));
-        }
         validate_package_entry_name(&name)?;
-        if !seen.insert(name.to_ascii_lowercase()) {
-            return Err(LmnkPackageError::InvalidEntryName(format!(
-                "duplicate entry '{name}' in Central Directory"
+        if let Some(prev) = seen_names.last()
+            && prev.as_bytes() >= name.as_bytes()
+        {
+            return Err(LmnkPackageError::MalformedArchive(format!(
+                "non-canonical ZIP entry ordering: '{prev}' precedes '{name}'"
             )));
         }
+        for prev in &seen_names {
+            check_relative_path_pair_collision(prev, &name)?;
+        }
+        seen_names.push(name.clone());
 
         if lfh_offset != expected_lfh_cursor {
             return Err(LmnkPackageError::SpanViolation(format!(

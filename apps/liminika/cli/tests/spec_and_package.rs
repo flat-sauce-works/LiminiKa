@@ -539,7 +539,7 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
     }
 
     // LFH/CD mismatch between valid UTF-8 flag (0x0800) and cleared flag (0x0000) is rejected.
-    let mut mismatch = baseline;
+    let mut mismatch = baseline.clone();
     mismatch[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
     let err = LmnkPackageOwned::from_bytes(mismatch).unwrap_err();
     assert!(
@@ -547,22 +547,105 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
         "expected HeaderMismatch on LFH/CD flag disagreement, got {err:?}"
     );
 
-    // Non-ASCII UTF-8 entry name with UTF-8 flag cleared (0x0000) in both CD and LFH is rejected.
-    let mut non_ascii_builder = LmnkPackageBuilder::new();
-    non_ascii_builder
-        .add_entry("cafe\u{0301}.txt", b"ok".to_vec(), false)
-        .expect("add non-ASCII UTF-8 entry");
-    let mut non_ascii_raw = non_ascii_builder.build().expect("build non-ASCII archive");
-    let na_cd_pos = non_ascii_raw
-        .windows(4)
-        .position(|w| w == cd_sig)
-        .expect("locate non-ASCII CD header");
-    non_ascii_raw[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
-    non_ascii_raw[na_cd_pos + 8..na_cd_pos + 10].copy_from_slice(&0x0000u16.to_le_bytes());
-    let err = LmnkPackageOwned::from_bytes(non_ascii_raw).unwrap_err();
+    // Clearing the canonical UTF-8 flag (0x0000) in both LFH and CD is rejected fail-closed.
+    let mut cleared = baseline;
+    cleared[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
+    cleared[cd_pos + 8..cd_pos + 10].copy_from_slice(&0x0000u16.to_le_bytes());
+    let err = LmnkPackageOwned::from_bytes(cleared).unwrap_err();
     assert!(
         matches!(err, LmnkPackageError::UnsupportedFeature(_)),
-        "expected UnsupportedFeature when non-ASCII name lacks UTF-8 flag, got {err:?}"
+        "expected UnsupportedFeature when canonical UTF-8 flag is cleared, got {err:?}"
+    );
+
+    // Non-ASCII NFD/NFC entry names are rejected fail-closed at pack time (macOS APFS parity).
+    let mut non_ascii_builder = LmnkPackageBuilder::new();
+    for bad in ["cafe\u{0301}.txt", "caf\u{00E9}.txt"] {
+        assert!(matches!(
+            non_ascii_builder.add_entry(bad, b"blocked".to_vec(), false),
+            Err(LmnkPackageError::InvalidEntryName(_))
+        ));
+    }
+}
+
+#[test]
+fn lmnkp_3os_deterministic_reference_sha256_and_privacy_invariants() {
+    use liminika_platform_crypto::{AuditedCryptoProvider, pack_lmnk_bytes_to_lmnkp};
+    use liminika_runtime::StateSealCipher;
+
+    let spec = concat!(
+        "space root {\n",
+        "    role = anchor\n",
+        "    allow_bypass = true\n",
+        "}\n",
+        "space leaf {\n",
+        "    parent = root\n",
+        "    role = temporal\n",
+        "}\n",
+    );
+
+    let pkg_blake3 = pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Blake3, None)
+        .expect("deterministic blake3 pack");
+    let pkg_sha256 = pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Sha256, None)
+        .expect("deterministic sha256 pack");
+
+    // Re-packing must be 100% byte-identical and independent of wall clock or host OS.
+    assert_eq!(
+        pkg_blake3,
+        pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Blake3, None)
+            .expect("second blake3 pack")
+    );
+    assert_eq!(
+        pkg_sha256,
+        pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Sha256, None)
+            .expect("second sha256 pack")
+    );
+
+    // Verify canonical sorted order, 1980-01-01 DOS date (0x0021), 00:00:00 time (0x0000),
+    // OS-independent version_made_by (20), and zero file attributes/comments across every entry.
+    let owned_b3 = LmnkPackageOwned::from_bytes(pkg_blake3.clone()).expect("parse b3");
+    let names_b3: Vec<&str> = owned_b3.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names_b3,
+        vec!["integrity.blake3", "manifest.json", "source.lmnk"]
+    );
+    let owned_s256 = LmnkPackageOwned::from_bytes(pkg_sha256.clone()).expect("parse sha256");
+    let names_s256: Vec<&str> = owned_s256
+        .entries()
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(
+        names_s256,
+        vec!["integrity.sha256", "manifest.json", "source.lmnk"]
+    );
+    for raw in [&pkg_blake3, &pkg_sha256] {
+        // First LFH at offset 0: DOS time 00:00:00 (0x0000), DOS date 1980-01-01 (0x0021).
+        assert_eq!(&raw[10..12], &0x0000u16.to_le_bytes());
+        assert_eq!(&raw[12..14], &0x0021u16.to_le_bytes());
+        // EOCD at tail: comment length 0.
+        let eocd = raw.len() - 22;
+        assert_eq!(&raw[eocd..eocd + 4], &0x0605_4B50u32.to_le_bytes());
+        assert_eq!(&raw[eocd + 20..eocd + 22], &0u16.to_le_bytes());
+    }
+
+    let crypto = AuditedCryptoProvider;
+    let b3_sha = digest_to_hex(&crypto.digest(HashAlgorithm::Sha256, &pkg_blake3));
+    let s256_sha = digest_to_hex(&crypto.digest(HashAlgorithm::Sha256, &pkg_sha256));
+    assert_eq!(
+        (pkg_blake3.len(), b3_sha.as_str()),
+        (
+            686,
+            "a16dfde9d1bde8f42c1dfcf7f35cfb47a140d8d7572ad8a306da3705677db8f1"
+        ),
+        "3-OS deterministic reference blake3 .lmnkp length & SHA-256 diverged"
+    );
+    assert_eq!(
+        (pkg_sha256.len(), s256_sha.as_str()),
+        (
+            686,
+            "1db543d6209ae9ddf5dd4c3d66929287d51367023a582582479da46acf72307c"
+        ),
+        "3-OS deterministic reference sha256 .lmnkp length & SHA-256 diverged"
     );
 }
 
