@@ -15,13 +15,10 @@ use crate::envelope::{
     PROD_PANIC_METHODS, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::gates::purity::scan_raw_cjk_in_source;
-use crate::gates::unsafe_constitution::scan_disallowed_allow_or_expect;
-#[cfg(test)]
-use crate::scanner::extract_non_test_code;
+use crate::gates::unsafe_constitution::scan_disallowed_allow_or_expect_code;
 use crate::scanner::{
-    RepoTree, RustIr, collect_all_files, contains_ascii_word_or_token, is_test_path,
-    iter_all_attributes, iter_idents, line_number_at, read_ident, rel_posix, sha256_hex, skip_ws,
-    strip_cfg_test_tail, walk_rs_files,
+    ParsedRustFile, RepoTree, collect_all_files, contains_ascii_word_or_token, iter_idents,
+    line_number_at, read_ident, rel_posix, sha256_hex, skip_ws,
 };
 
 /// Offline `INV-03` check verifying every file under [`FROZEN_ARCHIVE_PATHS`] matches
@@ -100,17 +97,12 @@ fn scan_nondeterministic_hash_collections_code(code: &str, rel_path: &str) -> Ve
 /// `Instant`, `std::env`).
 #[cfg(test)]
 pub fn scan_nondeterministic_apis(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let ir = RustIr::parse(raw_source);
-    let code = ir.render_code_preserve_lines(raw_source, false, false, true);
-    scan_nondeterministic_apis_code(raw_source, &ir, &code, rel_path)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_nondeterministic_apis_parsed(&parsed, rel_path)
 }
 
-fn scan_nondeterministic_apis_code(
-    raw_source: &str,
-    ir: &RustIr,
-    code: &str,
-    rel_path: &str,
-) -> Vec<String> {
+fn scan_nondeterministic_apis_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
+    let code = parsed.prod_code();
     let mut violations = Vec::new();
     let bytes = code.as_bytes();
     for (offset, ident) in iter_idents(code) {
@@ -136,7 +128,7 @@ fn scan_nondeterministic_apis_code(
             }
         }
     }
-    for entry in ir.extract_prod_use_paths(raw_source) {
+    for entry in parsed.ir.extract_prod_use_paths(&parsed.source) {
         if entry.segments.first().map(String::as_str) == Some("std")
             && entry.segments.get(1).map(String::as_str) == Some("env")
         {
@@ -157,8 +149,8 @@ fn scan_nondeterministic_apis_code(
 /// `.expect(`, `panic!(`, `todo!(`, `unimplemented!(`).
 #[cfg(test)]
 pub fn scan_prod_panic_sources(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code = extract_non_test_code(raw_source);
-    scan_prod_panic_sources_code(&code, rel_path)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_prod_panic_sources_code(parsed.prod_code(), rel_path)
 }
 
 fn scan_prod_panic_sources_code(code: &str, rel_path: &str) -> Vec<String> {
@@ -192,8 +184,8 @@ fn scan_prod_panic_sources_code(code: &str, rel_path: &str) -> Vec<String> {
 /// `print!`, `eprint!`, `dbg!`).
 #[cfg(test)]
 pub fn scan_lib_stdout_macros(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code = extract_non_test_code(raw_source);
-    scan_lib_stdout_macros_code(&code, rel_path)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_lib_stdout_macros_code(parsed.prod_code(), rel_path)
 }
 
 fn scan_lib_stdout_macros_code(code: &str, rel_path: &str) -> Vec<String> {
@@ -215,115 +207,42 @@ fn scan_lib_stdout_macros_code(code: &str, rel_path: &str) -> Vec<String> {
 }
 
 /// Rejects `#[derive(...Debug...)]` (including `cfg_attr(..., derive(...Debug...))`) on any
-/// `struct`/`enum` whose body holds a `Zeroizing` member.
+/// `struct`/`enum` whose body holds a `Zeroizing` member using cached [`ParsedRustFile`] type defs.
 #[cfg(test)]
 pub fn scan_secret_debug_derives(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code = extract_non_test_code(raw_source);
-    scan_secret_debug_derives_code(&code, rel_path)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_secret_debug_derives_parsed(&parsed, rel_path)
 }
 
-fn scan_secret_debug_derives_code(code: &str, rel_path: &str) -> Vec<String> {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut violations = Vec::new();
-
-    for (offset, is_inner, compact) in iter_all_attributes(code) {
-        if is_inner || !compact.contains("derive(") || !compact.contains("Debug") {
-            continue;
-        }
-        let mut pos = offset;
-        while pos < n && bytes[pos] != b']' {
-            pos += 1;
-        }
-        if pos < n {
-            pos += 1;
-        }
-        let mut found_type = false;
-        while pos < n {
-            pos = skip_ws(bytes, pos);
-            if pos >= n || bytes[pos] == b';' {
-                break;
-            }
-            if bytes[pos] == b'#' {
-                while pos < n && bytes[pos] != b']' {
-                    pos += 1;
-                }
-                if pos < n {
-                    pos += 1;
-                }
-                continue;
-            }
-            if let Some((ident, next)) = read_ident(code, pos) {
-                if matches!(ident, "struct" | "enum") {
-                    found_type = true;
-                    pos = next;
-                    break;
-                }
-                if matches!(ident, "pub" | "crate" | "super") {
-                    pos = next;
-                    if pos < n && bytes[pos] == b'(' {
-                        while pos < n && bytes[pos] != b')' {
-                            pos += 1;
-                        }
-                        if pos < n {
-                            pos += 1;
-                        }
-                    }
-                    continue;
-                }
-                break;
-            }
-            pos += 1;
-        }
-        if !found_type {
-            continue;
-        }
-        while pos < n && !matches!(bytes[pos], b'{' | b'(' | b';') {
-            pos += 1;
-        }
-        if pos >= n || bytes[pos] == b';' {
-            continue;
-        }
-        let open = bytes[pos];
-        let close = if open == b'{' { b'}' } else { b')' };
-        let body_start = pos;
-        let mut depth = 0usize;
-        while pos < n {
-            if bytes[pos] == open {
-                depth += 1;
-            } else if bytes[pos] == close {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    pos += 1;
-                    break;
-                }
-            }
-            pos += 1;
-        }
-        let body = &code[body_start..pos];
-        if iter_idents(body).iter().any(|&(_, id)| id == "Zeroizing") {
-            let lineno = line_number_at(code, offset);
-            violations.push(format!(
-                "Secret Debug gate: {rel_path}:{lineno}: `#[derive(...Debug...)]` is forbidden on \
-                 types holding `Zeroizing` secret material (implement redacted `fmt::Debug`)"
-            ));
-        }
-    }
-    violations
+fn scan_secret_debug_derives_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
+    parsed
+        .prod_type_defs()
+        .iter()
+        .filter(|def| {
+            def.derives.iter().any(|t| t == "Debug")
+                && def.body_type_idents.iter().any(|(_, id)| id == "Zeroizing")
+        })
+        .map(|def| {
+            format!(
+                "Secret Debug gate: {rel_path}:{}: `#[derive(...Debug...)]` is forbidden on \
+                 types holding `Zeroizing` secret material (implement redacted `fmt::Debug`)",
+                def.line
+            )
+        })
+        .collect()
 }
 
 /// Scans non-test executable code AND string literals (excluding comments) inside
 /// `adapters/{llm,projection}/src/` for hardcoded model names or evaluation probe tokens.
 #[cfg(test)]
 pub fn scan_adapter_model_hardcoding(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let ir = RustIr::parse(raw_source);
-    scan_adapter_model_hardcoding_ir(raw_source, &ir, rel_path)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_adapter_model_hardcoding_parsed(&parsed, rel_path)
 }
 
-fn scan_adapter_model_hardcoding_ir(raw_source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
-    let no_comments = ir.render_code_preserve_lines(raw_source, false, true, true);
+fn scan_adapter_model_hardcoding_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    for (idx, line) in no_comments.lines().enumerate() {
+    for (idx, line) in parsed.prod_no_comments().lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -342,18 +261,13 @@ fn scan_adapter_model_hardcoding_ir(raw_source: &str, ir: &RustIr, rel_path: &st
 }
 
 /// Enforces LF, two-line SPDX header, `<= 120` cols, `< 2,000` prod LOC, zero raw CJK, and zero
-/// `#[allow(...)]`/`#[expect(...)]` across isolated `eval/candle_eval/{src,tests}/` and
+/// `#[allow(...)]`/`#[expect(...)]` across isolated `archive/eval/candle_eval/{src,tests}/` and
 /// `fuzz/fuzz_targets/`.
 pub fn check_isolated_crate_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for &iso_dir in ISOLATED_HYGIENE_DIRS {
-        let dir = repo_root.join(iso_dir);
-        if !dir.is_dir() {
-            continue;
-        }
-        for rs_file in walk_rs_files(&dir) {
-            let rel = rel_posix(repo_root, &rs_file);
-            let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
+        for rel in tree.rs_files_under(iso_dir) {
+            let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 violations.push(format!("Isolated hygiene gate: failed to read `{rel}`"));
                 continue;
             };
@@ -374,7 +288,7 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<St
                     "Isolated hygiene gate (SPDX): {rel}:2: expected `{expected_l2}`"
                 ));
             }
-            violations.extend(scan_raw_cjk_in_source(raw, &rel));
+            violations.extend(scan_raw_cjk_in_source(raw, rel));
             for (idx, line) in lines.iter().enumerate() {
                 let col_len = line.chars().count();
                 if col_len > MAX_LINE_COLS {
@@ -384,13 +298,17 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<St
                     ));
                 }
             }
-            let prod_loc = strip_cfg_test_tail(&lines).len();
+            let prod_loc = parsed.prod_loc();
             if prod_loc >= MAX_PROD_LOC_PER_FILE {
                 violations.push(format!(
                     "Isolated hygiene gate (LOC >= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} LOC"
                 ));
             }
-            violations.extend(scan_disallowed_allow_or_expect(raw, &rel, false));
+            violations.extend(scan_disallowed_allow_or_expect_code(
+                parsed.full_code(),
+                rel,
+                false,
+            ));
         }
     }
     violations
@@ -403,44 +321,37 @@ pub fn check_single_crate_corrosion(
     spec: &CrateSpec,
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    let crate_root = repo_root.join(spec.dir);
-    if !crate_root.is_dir() {
-        return violations;
-    }
-    for rs_file in walk_rs_files(&crate_root) {
-        let rel = rel_posix(repo_root, &rs_file);
-        let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
+    for rel in tree.rs_files_under(spec.dir) {
+        let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
             continue;
         };
-        let raw = &parsed.source;
-        let ir = &parsed.ir;
-        let is_test = is_test_path(repo_root, &rs_file);
-        let allow_ffi_unsafe_attr = ALLOWED_FFI_UNSAFE_FILES.contains(&rel.as_str());
+        let is_test = rel.contains("/tests/");
+        let allow_ffi_unsafe_attr = ALLOWED_FFI_UNSAFE_FILES.contains(&rel);
         if spec.tier != WorkspaceTier::Tooling || !is_test {
-            violations.extend(scan_disallowed_allow_or_expect(
-                raw,
-                &rel,
+            violations.extend(scan_disallowed_allow_or_expect_code(
+                parsed.full_code(),
+                rel,
                 allow_ffi_unsafe_attr && !is_test,
             ));
         }
         if is_test || spec.tier == WorkspaceTier::Tooling {
             continue;
         }
-        let code = ir.render_code_preserve_lines(raw, false, false, true);
+        let code = parsed.prod_code();
         let is_example = rel.contains("/examples/");
-        let is_rank0_or_1 = !is_example && spec.module_rank(&rel).is_some_and(|r| r <= 1);
+        let is_rank0_or_1 = !is_example && spec.module_rank(rel).is_some_and(|r| r <= 1);
         if spec.zero_external_deps_transitive && is_rank0_or_1 {
-            violations.extend(scan_nondeterministic_apis_code(raw, ir, &code, &rel));
+            violations.extend(scan_nondeterministic_apis_parsed(&parsed, rel));
         } else if is_rank0_or_1 {
-            violations.extend(scan_nondeterministic_hash_collections_code(&code, &rel));
+            violations.extend(scan_nondeterministic_hash_collections_code(code, rel));
         }
-        violations.extend(scan_prod_panic_sources_code(&code, &rel));
+        violations.extend(scan_prod_panic_sources_code(code, rel));
         if !spec.has_bin && !is_example {
-            violations.extend(scan_lib_stdout_macros_code(&code, &rel));
+            violations.extend(scan_lib_stdout_macros_code(code, rel));
         }
-        violations.extend(scan_secret_debug_derives_code(&code, &rel));
+        violations.extend(scan_secret_debug_derives_parsed(&parsed, rel));
         if spec.tier == WorkspaceTier::Adapter {
-            violations.extend(scan_adapter_model_hardcoding_ir(raw, ir, &rel));
+            violations.extend(scan_adapter_model_hardcoding_parsed(&parsed, rel));
         }
     }
     violations
@@ -525,6 +436,13 @@ mod tests {
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(FROZEN_ARCHIVE_PATHS.len(), 5);
+        assert_eq!(FROZEN_ARCHIVE_SHA256_MANIFEST.len(), 11);
+        assert!(
+            FROZEN_ARCHIVE_SHA256_MANIFEST
+                .iter()
+                .any(|&(rel, _)| rel == "adapters/llm/src/pooling/startup_prior_probes.txt")
         );
     }
 }

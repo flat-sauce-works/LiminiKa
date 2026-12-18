@@ -28,9 +28,11 @@ use crate::envelope::{
     MonitoredCErrExclusion, MonitoredWirePod, PodDirection, WIRE_FLAG_LEDGER_FILES,
 };
 use crate::gates::c_header_parity::{C_TYPES_HEADER_REL_PATH, parse_c_header_defines};
+#[cfg(test)]
+use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, extract_non_test_code, is_ident_cont, is_ident_start, iter_idents, read_ident,
-    skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
+    RepoTree, is_ident_cont, is_ident_start, iter_idents, read_ident, skip_ws,
+    strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 
 /// Parsed C `typedef struct` descriptor extracted from `lmnk_types.h`.
@@ -187,11 +189,20 @@ fn strip_named_fn_body(code: &str, target_fn: &str) -> String {
 /// Extracts all monitored bit-flag `pub const <NAME>:` symbols from ledger sources (excluding
 /// composite masks such as `*_KNOWN_*`, `*_MASK`, `*_RESERVED_*`, `*_TRIAD*`, `*_UPWARD_TAINT*`,
 /// and `*_PROPAGATED_*`).
+#[cfg(test)]
 pub fn extract_monitored_flag_consts(sources: &[&str]) -> Vec<String> {
+    let parsed_owned: Vec<ParsedRustFile> = sources
+        .iter()
+        .map(|&s| ParsedRustFile::from_source(s.to_string()))
+        .collect();
+    let code_refs: Vec<&str> = parsed_owned.iter().map(ParsedRustFile::prod_code).collect();
+    extract_monitored_flag_consts_from_codes(&code_refs)
+}
+
+fn extract_monitored_flag_consts_from_codes(codes: &[&str]) -> Vec<String> {
     let mut out = BTreeSet::new();
-    for &src in sources {
-        let code = extract_non_test_code(src);
-        let mut rest = code.as_str();
+    for &code in codes {
+        let mut rest = code;
         while let Some(pos) = rest.find("pub const ") {
             let after = &rest[pos + "pub const ".len()..];
             if after.starts_with("fn ") {
@@ -836,18 +847,18 @@ pub fn check_wire_and_c_abi_bulwarks(repo_root: &Path, tree: &RepoTree) -> Vec<S
     let mut violations = Vec::new();
 
     // 1a. Collect wire bit-flag definitions from ledger files (cached in RepoTree).
-    let mut ledger_owned = Vec::with_capacity(WIRE_FLAG_LEDGER_FILES.len());
+    let mut ledger_parsed = Vec::with_capacity(WIRE_FLAG_LEDGER_FILES.len());
     for &rel in WIRE_FLAG_LEDGER_FILES {
-        match tree.get_or_parse_rs(repo_root, rel) {
-            Ok(p) => ledger_owned.push(p.source.clone()),
+        match tree.parsed_rust(repo_root, rel) {
+            Ok(p) => ledger_parsed.push(p),
             Err(e) => {
                 violations.push(format!("Wire audit: failed to read `{rel}`: {e}"));
                 return violations;
             }
         }
     }
-    let ledger_refs: Vec<&str> = ledger_owned.iter().map(String::as_str).collect();
-    let flag_consts = extract_monitored_flag_consts(&ledger_refs);
+    let ledger_codes: Vec<&str> = ledger_parsed.iter().map(|p| p.prod_code()).collect();
+    let flag_consts = extract_monitored_flag_consts_from_codes(&ledger_codes);
 
     // Single pass over relevant Rust & C files in `tree`.
     let mut flag_consumer_prod = String::new();
@@ -858,31 +869,34 @@ pub fn check_wire_and_c_abi_bulwarks(repo_root: &Path, tree: &RepoTree) -> Vec<S
 
     for file in &tree.files {
         let rel = file.rel.as_str();
-        if rel.ends_with(".rs") && (rel.starts_with("crates/") || rel.starts_with("adapters/")) {
-            let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) else {
+        if rel.ends_with(".rs")
+            && (rel.starts_with("substrate/")
+                || rel.starts_with("adapters/")
+                || rel.starts_with("platform/")
+                || rel.starts_with("apps/"))
+        {
+            let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 continue;
             };
             if rel.contains("/tests/") {
-                let tc = parsed
-                    .ir
-                    .render_code_preserve_lines(&parsed.source, true, false, true);
-                output_consumer_code.push_str(&tc);
+                let tc = parsed.full_code();
+                output_consumer_code.push_str(tc);
                 output_consumer_code.push('\n');
-                if rel.starts_with("crates/") {
-                    reserved_test_code.push_str(&tc);
+                if rel.starts_with("substrate/") || rel.starts_with("apps/") {
+                    reserved_test_code.push_str(tc);
                     reserved_test_code.push('\n');
                 }
             } else {
-                let prod = parsed
-                    .ir
-                    .render_code_preserve_lines(&parsed.source, false, false, true);
-                let prod_no_use = strip_use_statements(&prod);
+                let prod = parsed.prod_code();
+                let prod_no_use = strip_use_statements(prod);
                 if !WIRE_FLAG_LEDGER_FILES.contains(&rel) {
                     flag_consumer_prod.push_str(&prod_no_use);
                     flag_consumer_prod.push('\n');
                 }
-                if rel.starts_with("crates/ffi/src/") && rel != "crates/ffi/src/types.rs" {
-                    let body = if rel == "crates/ffi/src/lib.rs" {
+                if rel.starts_with("substrate/interpretation/ffi/src/")
+                    && rel != "substrate/interpretation/ffi/src/types.rs"
+                {
+                    let body = if rel == "substrate/interpretation/ffi/src/lib.rs" {
                         strip_named_fn_body(&prod_no_use, "lmnk_status_to_string")
                     } else {
                         prod_no_use.clone()
@@ -890,29 +904,29 @@ pub fn check_wire_and_c_abi_bulwarks(repo_root: &Path, tree: &RepoTree) -> Vec<S
                     ffi_prod_for_err.push_str(&body);
                     ffi_prod_for_err.push('\n');
                 }
-                if rel.starts_with("crates/liminal/src/")
-                    || rel.starts_with("crates/kernel/src/")
-                    || rel.starts_with("crates/core/src/")
-                    || rel.starts_with("crates/host/src/")
-                    || rel.starts_with("crates/ffi/src/")
+                if rel.starts_with("substrate/abstraction/liminal/src/")
+                    || rel.starts_with("substrate/abstraction/kernel/src/")
+                    || rel.starts_with("substrate/abstraction/core/src/")
+                    || rel.starts_with("substrate/interpretation/runtime/src/")
+                    || rel.starts_with("substrate/interpretation/ffi/src/")
                 {
-                    core_prod_code.push_str(&prod);
+                    core_prod_code.push_str(prod);
                     core_prod_code.push('\n');
                 }
-                if rel.starts_with("crates/host/src/")
-                    || rel.starts_with("crates/store/src/")
-                    || rel.starts_with("crates/cli/src/")
-                    || rel.starts_with("crates/ffi/src/")
+                if rel.starts_with("substrate/interpretation/runtime/src/")
+                    || rel.starts_with("substrate/interpretation/ffi/src/")
+                    || rel.starts_with("platform/")
+                    || rel.starts_with("apps/")
                     || rel.starts_with("adapters/")
                 {
-                    output_consumer_code.push_str(&prod);
+                    output_consumer_code.push_str(prod);
                     output_consumer_code.push('\n');
                 }
                 let unit_tests = parsed.ir.render_test_only_code(&parsed.source);
                 if !unit_tests.is_empty() {
                     output_consumer_code.push_str(&unit_tests);
                     output_consumer_code.push('\n');
-                    if rel.starts_with("crates/") {
+                    if rel.starts_with("substrate/") {
                         reserved_test_code.push_str(&unit_tests);
                         reserved_test_code.push('\n');
                     }

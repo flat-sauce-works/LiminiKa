@@ -12,7 +12,7 @@
 //!   (all members of [`PublicPackedContext`] remain bit-identical whether `0` or `100` confined
 //!   candidates are supplied; local confinement counters live exclusively in [`LocalPackAudit`]),
 //! - Contour-driven guard prioritization and pressure-aware elastic shedding from
-//!   [`LlmContourDirective`] (extended inside `runtime_bridge` for host telemetry snapshots).
+//!   [`LlmContourDirective`] (extended inside `runtime_adapter` for host telemetry snapshots).
 
 use liminika_liminal::{Lacuna, PolicyTag, Q7_UNIT};
 

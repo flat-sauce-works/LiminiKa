@@ -4,12 +4,12 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use liminika_host::{TopologyAtlas, validate_archive_relative_path, validate_path_segment};
-use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
-use liminika_store::{
-    compile_spec_to_blueprint, default_host_bounds, default_host_residual,
-    validate_windows_style_output_path,
+use liminika_platform_fs::validate_windows_style_output_path;
+use liminika_runtime::{
+    TopologyGraph, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
+    validate_archive_relative_path, validate_path_segment,
 };
+use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(text) = core::str::from_utf8(data) {
@@ -62,30 +62,49 @@ fuzz_target!(|data: &[u8]| {
                 );
             }
 
-            let full_atlas = compile_spec_to_blueprint(
+            let full_graph = compile_spec_to_blueprint(
                 &doc,
                 "fuzz.lmnk",
-                default_host_bounds(),
-                default_host_residual(),
+                default_runtime_bounds(),
+                default_runtime_residual(),
             )
             .ok()
-            .and_then(|bp| TopologyAtlas::from_blueprint(&bp).ok());
+            .and_then(|bp| TopologyGraph::from_blueprint(&bp).ok());
 
-            let detached_atlas = compile_spec_to_blueprint(
+            let detached_graph = compile_spec_to_blueprint(
                 &detached,
                 "fuzz.lmnk",
-                default_host_bounds(),
-                default_host_residual(),
+                default_runtime_bounds(),
+                default_runtime_residual(),
             )
             .ok()
-            .and_then(|bp| TopologyAtlas::from_blueprint(&bp).ok());
+            .and_then(|bp| TopologyGraph::from_blueprint(&bp).ok());
 
-            if let (Some(full), Some(det)) = (full_atlas, detached_atlas) {
+            if let (Some(full), Some(det)) = (full_graph, detached_graph) {
                 assert_eq!(
                     full.public_base_crc32(),
                     det.public_base_crc32(),
                     "detach_local() must preserve public_base_crc32 bit-for-bit"
                 );
+                // Active-only-cites-Active invariant must hold on every compiled graph.
+                for idx in 0..full.len() {
+                    let id = liminika_runtime::SpaceId(idx as u32);
+                    let dom = full.root_domain(id).expect("valid space id");
+                    if dom.is_active() {
+                        for &parent_id in full.parents(id) {
+                            assert!(
+                                full.root_domain(parent_id).is_some_and(|d| d.is_active()),
+                                "active space must never have a passive parent"
+                            );
+                        }
+                        for link in full.cross_links(id) {
+                            assert!(
+                                full.root_domain(link.target).is_some_and(|d| d.is_active()),
+                                "active space must never observe a passive target"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

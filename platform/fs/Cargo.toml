@@ -1,0 +1,28 @@
+# name: platform/fs/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-platform-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Local filesystem realization shell for LiminiKa (atomic I/O, symlink/reparse path guard, zero external dependencies)"
+
+[lib]
+name = "liminika_platform_fs"
+crate-type = ["rlib"]
+
+[dependencies]
+liminika-runtime = { version = "0.10.0", path = "../../substrate/interpretation/runtime" }
+
+[package.metadata.liminika]
+role = "platform_layer"
+envelope_profile = "platform_layer"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

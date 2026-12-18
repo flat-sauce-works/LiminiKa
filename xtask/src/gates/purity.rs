@@ -9,16 +9,14 @@ use std::path::Path;
 
 use crate::envelope::{
     ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CANONICAL_SPDX_TOKEN,
-    CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS, GLOBAL_BANNED_COMPOUNDS,
-    GLOBAL_BANNED_WORDS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NORMALIZED_FORBIDDEN_COMPOUNDS,
+    CONSTITUTIONAL_BANNED_VOCAB, CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS,
+    GLOBAL_BANNED_COMPOUNDS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NORMALIZED_FORBIDDEN_COMPOUNDS,
     NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy,
     WORKSPACE_CRATES,
 };
 use crate::scanner::{
-    RepoTree, RustIr, blank_cfg_test_modules, extract_non_test_code, is_ident_cont, is_test_path,
-    iter_all_attributes, iter_idents, line_number_at, read_ident, rel_posix,
-    scan_two_stage_forbidden_line, skip_ws, split_ident_tokens, strip_attributes_preserve_lines,
-    strip_cfg_test_tail, walk_rs_files,
+    ParsedRustFile, RepoTree, is_ident_cont, iter_all_attributes, iter_idents, line_number_at,
+    read_ident, scan_two_stage_forbidden_line, skip_ws, split_ident_tokens,
 };
 
 const PRIMITIVE_NUMERIC_TYPES: &[&str] = &[
@@ -34,8 +32,9 @@ const INTEGER_SUFFIXES: &[&str] = &[
 /// after removing all ASCII whitespace (preventing comment spoofing of `#![no_std]` etc.).
 #[cfg(test)]
 pub fn has_non_test_code_compact(raw: &str, needle: &str) -> bool {
-    let code_only = extract_non_test_code(raw);
-    let compact_code: String = code_only
+    let parsed = ParsedRustFile::from_source(raw.to_string());
+    let compact_code: String = parsed
+        .prod_code()
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
@@ -46,10 +45,11 @@ pub fn has_non_test_code_compact(raw: &str, needle: &str) -> bool {
     compact_code.contains(&compact_needle)
 }
 
-/// Returns `true` when `ir` declares `compact_bracket_attr` (e.g. `"[no_std]"`) as a crate-top
-/// inner attribute `#![...]` strictly before the first non-attribute item in the file.
-pub fn has_crate_top_inner_attr_ir(ir: &RustIr, raw: &str, compact_bracket_attr: &str) -> bool {
-    ir.top_level_inner_attrs(raw)
+/// Returns `true` when `parsed` declares `compact_bracket_attr` (e.g. `"[no_std]"`) as a
+/// crate-top inner attribute `#![...]` strictly before the first non-attribute item in the file.
+pub fn has_crate_top_inner_attr(parsed: &ParsedRustFile, compact_bracket_attr: &str) -> bool {
+    parsed
+        .top_level_inner_attrs()
         .iter()
         .any(|(_, compact)| compact == compact_bracket_attr)
 }
@@ -72,29 +72,27 @@ pub fn check_single_crate_attributes_and_ledgers(
 
     for entry_rel in entry_files {
         let rel = format!("{}/{entry_rel}", spec.dir);
-        let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
+        let Ok(parsed) = tree.parsed_rust(repo_root, &rel) else {
             violations.push(format!("Purity gate: missing {rel}"));
             continue;
         };
-        let raw = &parsed.source;
-        let ir = &parsed.ir;
 
         if spec.no_std
             && entry_rel == "src/lib.rs"
-            && !has_crate_top_inner_attr_ir(ir, raw, "[no_std]")
+            && !has_crate_top_inner_attr(&parsed, "[no_std]")
         {
             violations.push(format!(
                 "Purity gate: {rel}: missing mandatory crate-top attribute `#![no_std]`"
             ));
         }
-        if !has_crate_top_inner_attr_ir(ir, raw, "[deny(missing_docs)]") {
+        if !has_crate_top_inner_attr(&parsed, "[deny(missing_docs)]") {
             violations.push(format!(
                 "Purity gate: {rel}: missing mandatory crate-top attribute `#![deny(missing_docs)]`"
             ));
         }
         match spec.unsafe_policy {
             UnsafePolicy::Forbid => {
-                if !has_crate_top_inner_attr_ir(ir, raw, "[forbid(unsafe_code)]") {
+                if !has_crate_top_inner_attr(&parsed, "[forbid(unsafe_code)]") {
                     violations.push(format!(
                         "Purity gate: {rel}: missing mandatory crate-top attribute \
                          `#![forbid(unsafe_code)]`"
@@ -109,14 +107,14 @@ pub fn check_single_crate_attributes_and_ledgers(
                         "#![deny(unsafe_op_in_unsafe_fn)]",
                     ),
                 ] {
-                    if !has_crate_top_inner_attr_ir(ir, raw, attr) {
+                    if !has_crate_top_inner_attr(&parsed, attr) {
                         violations.push(format!(
                             "FFI boundary gate: {rel}: missing mandatory crate-top guard `{label}`"
                         ));
                     }
                 }
-                let prod_code = ir.render_code_preserve_lines(raw, false, false, true);
-                let compact: String = prod_code
+                let compact: String = parsed
+                    .prod_code()
                     .chars()
                     .filter(|c| !c.is_ascii_whitespace())
                     .collect();
@@ -163,11 +161,11 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path, tree: &RepoTree
 }
 
 /// Scans non-test source inside any `forbid(unsafe_code)` crate and rejects any `unsafe` keyword
-/// or any `allow`/`expect` attribute mentioning `unsafe_code` (including multi-item and
-/// `cfg_attr` forms).
+/// or any `allow`/`expect` attribute mentioning `unsafe_code`.
+#[cfg(test)]
 pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code_only = extract_non_test_code(raw_source);
-    scan_disallowed_unsafe_code(&code_only, rel_path)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_disallowed_unsafe_code(parsed.prod_code(), rel_path)
 }
 
 fn scan_disallowed_unsafe_code(code_only: &str, rel_path: &str) -> Vec<String> {
@@ -249,8 +247,8 @@ fn attr_allows_unsafe_code(compact_attr: &str) -> bool {
 /// (including `crates/ffi`) and `eval/candle_eval/`.
 #[cfg(test)]
 pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code_only = extract_non_test_code(raw_source);
-    scan_disallowed_clippy_allow_code(&code_only, rel_path)
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_disallowed_clippy_allow_code(parsed.prod_code(), rel_path)
 }
 
 fn scan_disallowed_clippy_allow_code(code_only: &str, rel_path: &str) -> Vec<String> {
@@ -267,75 +265,21 @@ fn scan_disallowed_clippy_allow_code(code_only: &str, rel_path: &str) -> Vec<Str
     violations
 }
 
-/// Audits production source inside `UnsafePolicy::AuditedFfi` crates (`crates/ffi`):
-/// - Enforces zero floats (`f32`/`f64`), zero `c_void`, and zero crate-wide `#![allow(unsafe_code)]`.
-/// - Enforces an immediately preceding `// SAFETY:` comment before every `unsafe { ... }` block
-///   (including whitespace and multiline `unsafe\n{` forms).
+/// Test-facing composite FFI boundary check delegating directly to the single-SSOT float,
+/// `unsafe_constitution`, and inner-attribute scanners (zero duplicated production logic).
+#[cfg(test)]
 pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let mut violations = Vec::new();
-    let code_only = extract_non_test_code(raw_source);
-    let code_no_attrs = strip_attributes_preserve_lines(&code_only);
-    violations.extend(scan_float_usage_in_source(&code_no_attrs, rel_path));
-
-    for (offset, ident) in iter_idents(&code_only) {
-        if ident == "c_void" {
-            let lineno = line_number_at(&code_only, offset);
-            violations.push(format!(
-                "FFI boundary gate: {rel_path}:{lineno}: `c_void` is forbidden (use strongly \
-                 typed pointers)"
-            ));
-        }
-    }
-
-    for (offset, is_inner, compact) in iter_all_attributes(&code_only) {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    let mut violations = scan_float_usage_in_source(parsed.prod_code_no_attrs(), rel_path);
+    let (unsafe_v, _) =
+        crate::gates::unsafe_constitution::scan_ffi_unsafe_constitution_parsed(&parsed, rel_path);
+    violations.extend(unsafe_v);
+    for (offset, is_inner, compact) in iter_all_attributes(parsed.prod_code()) {
         if is_inner && attr_allows_unsafe_code(&compact) {
-            let lineno = line_number_at(&code_only, offset);
+            let lineno = line_number_at(parsed.prod_code(), offset);
             violations.push(format!(
                 "FFI boundary gate: {rel_path}:{lineno}: crate-wide `#![allow(unsafe_code)]` / \
-                 `#![expect(unsafe_code)]` is forbidden (scope `#[allow(unsafe_code)]` to audited \
-                 boundary items)"
-            ));
-        }
-    }
-
-    let prod_text = blank_cfg_test_modules(raw_source);
-    let lines: Vec<&str> = prod_text.lines().collect();
-    let code_bytes = code_only.as_bytes();
-    for (offset, ident) in iter_idents(&code_only) {
-        if ident != "unsafe" {
-            continue;
-        }
-        let after_ws = skip_ws(code_bytes, offset + ident.len());
-        if code_bytes.get(after_ws) != Some(&b'{') {
-            continue;
-        }
-        let lineno = line_number_at(&code_only, offset);
-        let idx = lineno - 1;
-        let mut has_safety = false;
-        let mut back = idx;
-        let mut checked = 0usize;
-        while back > 0 && checked < 6 {
-            back -= 1;
-            let prev = lines.get(back).copied().unwrap_or("").trim();
-            if prev.starts_with("//") && prev.contains("SAFETY:") {
-                has_safety = true;
-                break;
-            }
-            if prev.is_empty()
-                || prev.starts_with("//")
-                || prev.starts_with("#[")
-                || prev.ends_with("match")
-                || prev.ends_with('=')
-            {
-                checked += 1;
-                continue;
-            }
-            break;
-        }
-        if !has_safety {
-            violations.push(format!(
-                "FFI boundary gate: {rel_path}:{lineno}: `unsafe {{ ... }}` block requires \
-                 an immediately preceding `// SAFETY:` justification comment"
+                 `#![expect(unsafe_code)]` is forbidden"
             ));
         }
     }
@@ -344,12 +288,17 @@ pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String>
 
 /// Confines production calls to `Clearance::mint_verified` strictly to
 /// `ALLOWED_CLEARANCE_GRANT_FILES` so downstream modules cannot bypass junction verification.
+#[cfg(test)]
 pub fn scan_disallowed_clearance_grant_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code_only = extract_non_test_code(raw_source);
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_disallowed_clearance_grant_code(parsed.prod_code(), rel_path)
+}
+
+fn scan_disallowed_clearance_grant_code(code_only: &str, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    for (offset, ident) in iter_idents(&code_only) {
+    for (offset, ident) in iter_idents(code_only) {
         if ident == "mint_verified" || ident == "mint_verified_at" {
-            let lineno = line_number_at(&code_only, offset);
+            let lineno = line_number_at(code_only, offset);
             let allowed_list = ALLOWED_CLEARANCE_GRANT_FILES.join("` and `");
             violations.push(format!(
                 "Clearance confinement gate: {rel_path}:{lineno}: `{ident}` is confined to \
@@ -364,15 +313,20 @@ pub fn scan_disallowed_clearance_grant_in_source(raw_source: &str, rel_path: &st
 /// - Forbids any `fn` declarations in non-test code (zero executable logic leakage)
 /// - Enforces zero float types/literals and zero `unsafe`
 /// - Requires `///` rationale doc comments on every `const` table item.
+#[cfg(test)]
 pub fn scan_pure_lut_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let mut violations = scan_invariants_ledger_source(raw_source, rel_path);
-    violations.extend(scan_disallowed_unsafe_in_source(raw_source, rel_path));
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_pure_lut_parsed(&parsed, rel_path)
+}
 
-    let code_only = extract_non_test_code(raw_source);
-    let code_no_attrs = strip_attributes_preserve_lines(&code_only);
-    for (offset, ident) in iter_idents(&code_no_attrs) {
+fn scan_pure_lut_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
+    let mut violations = scan_invariants_ledger_parsed(parsed, rel_path);
+    violations.extend(scan_disallowed_unsafe_code(parsed.prod_code(), rel_path));
+
+    let code_no_attrs = parsed.prod_code_no_attrs();
+    for (offset, ident) in iter_idents(code_no_attrs) {
         if ident == "fn" {
-            let lineno = line_number_at(&code_no_attrs, offset);
+            let lineno = line_number_at(code_no_attrs, offset);
             violations.push(format!(
                 "Pure LUT gate: {rel_path}:{lineno}: `fn` definitions are forbidden inside pure \
                  LUT files (move logic into an implementation module)"
@@ -519,15 +473,19 @@ fn eval_integer_literal(raw_tok: &str) -> Option<u128> {
 /// Scans stripped attribute-free production code outside `invariants.rs` for:
 /// 1. Numeric `const` definitions (except const generic parameters `<const N: usize>`), and
 /// 2. Raw numeric literals `>= 2` (allowing mathematical identity elements `0` and `1`).
+#[cfg(test)]
 pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code_only = extract_non_test_code(raw_source);
-    let code_no_attrs = strip_attributes_preserve_lines(&code_only);
-    let mut violations = scan_float_usage_in_source(&code_no_attrs, rel_path);
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_magic_numbers_code(parsed.prod_code_no_attrs(), rel_path)
+}
+
+fn scan_magic_numbers_code(code_no_attrs: &str, rel_path: &str) -> Vec<String> {
+    let mut violations = scan_float_usage_in_source(code_no_attrs, rel_path);
 
     let bytes = code_no_attrs.as_bytes();
     let n = bytes.len();
 
-    for (offset, ident) in iter_idents(&code_no_attrs) {
+    for (offset, ident) in iter_idents(code_no_attrs) {
         if ident != "const" {
             continue;
         }
@@ -536,7 +494,7 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
             continue;
         }
         let ws1 = skip_ws(bytes, offset + ident.len());
-        let Some((next_word, after_name)) = read_ident(&code_no_attrs, ws1) else {
+        let Some((next_word, after_name)) = read_ident(code_no_attrs, ws1) else {
             continue;
         };
         if matches!(next_word, "fn" | "unsafe" | "_") {
@@ -559,7 +517,7 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
             .iter()
             .any(|&(_, ty_tok)| PRIMITIVE_NUMERIC_TYPES.contains(&ty_tok));
         if is_numeric_const {
-            let lineno = line_number_at(&code_no_attrs, offset);
+            let lineno = line_number_at(code_no_attrs, offset);
             violations.push(format!(
                 "Invariants ledger gate (numeric const outside invariants.rs): \
                  {rel_path}:{lineno}: `const {next_word}: {}`",
@@ -574,11 +532,11 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
             && (i == 0 || !is_ident_cont(bytes[i - 1]))
             && !is_tuple_field_index(bytes, i)
         {
-            let (end, is_float, tok) = parse_numeric_token(&code_no_attrs, i);
+            let (end, is_float, tok) = parse_numeric_token(code_no_attrs, i);
             if !is_float {
                 let allowed_identity = matches!(eval_integer_literal(tok), Some(0 | 1));
                 if !allowed_identity {
-                    let lineno = line_number_at(&code_no_attrs, i);
+                    let lineno = line_number_at(code_no_attrs, i);
                     violations.push(format!(
                         "Magic-number gate: {rel_path}:{lineno}: raw numeric literal `{tok}` \
                          outside invariants.rs (define a documented invariant instead)"
@@ -596,16 +554,21 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
 
 /// Verifies every `const` item in `invariants.rs` (or a pure LUT file) carries an immediately
 /// preceding `///` rationale doc comment and zero float tokens (immune to `/* */` comment spoofing).
+#[cfg(test)]
 pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code_only = extract_non_test_code(raw_source);
-    let code_no_attrs = strip_attributes_preserve_lines(&code_only);
-    let mut violations = scan_float_usage_in_source(&code_no_attrs, rel_path);
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_invariants_ledger_parsed(&parsed, rel_path)
+}
 
-    let all_lines: Vec<&str> = raw_source.lines().collect();
+fn scan_invariants_ledger_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
+    let code_no_attrs = parsed.prod_code_no_attrs();
+    let mut violations = scan_float_usage_in_source(code_no_attrs, rel_path);
+
+    let all_lines: Vec<&str> = parsed.source.lines().collect();
     let bytes = code_no_attrs.as_bytes();
     let n = bytes.len();
 
-    for (offset, ident) in iter_idents(&code_no_attrs) {
+    for (offset, ident) in iter_idents(code_no_attrs) {
         if ident != "const" {
             continue;
         }
@@ -614,7 +577,7 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
             continue;
         }
         let ws1 = skip_ws(bytes, offset + ident.len());
-        let Some((name, after_name)) = read_ident(&code_no_attrs, ws1) else {
+        let Some((name, after_name)) = read_ident(code_no_attrs, ws1) else {
             continue;
         };
         if matches!(name, "fn" | "unsafe" | "_") {
@@ -625,7 +588,7 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
             continue;
         }
 
-        let lineno = line_number_at(&code_no_attrs, offset);
+        let lineno = line_number_at(code_no_attrs, offset);
         let mut has_doc = false;
         let mut back = lineno - 1;
         let mut in_multiline_attr = false;
@@ -665,16 +628,21 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
     violations
 }
 
-/// Rejects any `crate::host` import or reference inside non-bridge adapter core modules so
-/// `--no-default-features` math/prebake stays strictly isolated from host/store substrate.
-pub fn scan_llm_host_isolation_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code_only = extract_non_test_code(raw_source);
+/// Rejects any `crate::host` or `crate::runtime_adapter` import/reference inside non-runtime
+/// adapter core modules so `--no-default-features` math/prebake stays strictly isolated.
+#[cfg(test)]
+pub fn scan_llm_runtime_isolation_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_llm_runtime_isolation_code(parsed.prod_code(), rel_path)
+}
+
+fn scan_llm_runtime_isolation_code(code_only: &str, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for (idx, line) in code_only.lines().enumerate() {
-        if line.contains("crate::host") {
+        if line.contains("crate::host") || line.contains("crate::runtime_adapter") {
             violations.push(format!(
-                "Adapter isolation gate: {rel_path}:{}: `crate::host` is forbidden outside \
-                 runtime-bridge modules",
+                "Adapter isolation gate: {rel_path}:{}: runtime module reference is forbidden \
+                 outside runtime_adapter modules",
                 idx + 1
             ));
         }
@@ -697,10 +665,13 @@ fn is_phase_field_phrase(line: &str, word_start: usize, lower_word: &str) -> boo
         .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_')
 }
 
-/// Scans non-test source in `VocabPolicy::AdapterGlobalOnly` crates for global banned terms
-/// (while permitting legitimate domain terminology inside adapters).
-pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let prod_text = blank_cfg_test_modules(raw_source);
+/// Unified vocabulary scanner over `ParsedRustFile::prod_text()` for both `AdapterGlobalOnly`
+/// (`core_domain_agnostic = false`) and `CoreDomainAgnostic` (`core_domain_agnostic = true`).
+fn scan_vocabulary_in_prod_text(
+    prod_text: &str,
+    rel_path: &str,
+    core_domain_agnostic: bool,
+) -> Vec<String> {
     let mut violations = Vec::new();
 
     for (idx, line) in prod_text.lines().enumerate() {
@@ -726,6 +697,15 @@ pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Ve
                 ));
             }
         }
+        if core_domain_agnostic {
+            for &compound in DOMAIN_BANNED_COMPOUNDS {
+                if lower.contains(compound) {
+                    violations.push(format!(
+                        "Vocabulary gate: {rel_path}:{lineno}: disallowed term `{compound}`"
+                    ));
+                }
+            }
+        }
 
         let bytes = line.as_bytes();
         let n = bytes.len();
@@ -740,84 +720,15 @@ pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Ve
                 let lower_word = word.to_ascii_lowercase();
                 let sub_words = split_ident_tokens(word);
                 for sub in &sub_words {
-                    if GLOBAL_BANNED_WORDS.contains(&sub.as_str()) {
+                    if CONSTITUTIONAL_BANNED_VOCAB.contains(&sub.as_str()) {
                         violations.push(format!(
                             "Vocabulary gate: {rel_path}:{lineno}: disallowed word `{sub}` in \
                              `{word}`"
                         ));
-                    } else if matches!(sub.as_str(), "field" | "fields")
-                        && !lower_word.contains("bitfield")
-                        && !is_phase_field_phrase(line, start, &lower_word)
-                    {
-                        violations.push(format!(
-                            "Vocabulary gate: {rel_path}:{lineno}: disallowed spatial term \
-                             `{sub}` in `{word}` (use `space` or `member`)"
-                        ));
-                    }
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    violations
-}
-
-/// Scans non-test source (including doc and line comments) in `VocabPolicy::CoreDomainAgnostic`
-/// crates for forbidden global vocabulary and external-domain terminology across LLM/ML,
-/// network/web, DB/storage, GUI/game/media, and cloud/async categories.
-pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let prod_text = blank_cfg_test_modules(raw_source);
-    let mut violations = Vec::new();
-
-    for (idx, line) in prod_text.lines().enumerate() {
-        if line.is_empty() {
-            continue;
-        }
-        let lineno = idx + 1;
-        for hit in scan_two_stage_forbidden_line(
-            line,
-            NORMALIZED_FORBIDDEN_COMPOUNDS,
-            NORMALIZED_FORBIDDEN_WORDS,
-            NORMALIZED_FORBIDDEN_DOT_EXTS,
-        ) {
-            violations.push(format!(
-                "Vocabulary gate (normalized): {rel_path}:{lineno}: disallowed {hit}"
-            ));
-        }
-        let lower = line.to_ascii_lowercase();
-        for &compound in GLOBAL_BANNED_COMPOUNDS
-            .iter()
-            .chain(DOMAIN_BANNED_COMPOUNDS.iter())
-        {
-            if lower.contains(compound) {
-                violations.push(format!(
-                    "Vocabulary gate: {rel_path}:{lineno}: disallowed term `{compound}`"
-                ));
-            }
-        }
-
-        let bytes = line.as_bytes();
-        let n = bytes.len();
-        let mut i = 0;
-        while i < n {
-            if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
-                let start = i;
-                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let word = &line[start..i];
-                let lower_word = word.to_ascii_lowercase();
-                let sub_words = split_ident_tokens(word);
-                for sub in &sub_words {
-                    if GLOBAL_BANNED_WORDS.contains(&sub.as_str()) {
-                        violations.push(format!(
-                            "Vocabulary gate: {rel_path}:{lineno}: disallowed word `{sub}` in `{word}`"
-                        ));
-                    } else if let Some(category) = CORE_DOMAIN_CATEGORIES
-                        .iter()
-                        .find_map(|&(cat, words)| words.contains(&sub.as_str()).then_some(cat))
+                    } else if core_domain_agnostic
+                        && let Some(category) = CORE_DOMAIN_CATEGORIES
+                            .iter()
+                            .find_map(|&(cat, words)| words.contains(&sub.as_str()).then_some(cat))
                     {
                         violations.push(format!(
                             "Domain-agnostic gate ({category}): {rel_path}:{lineno}: disallowed \
@@ -840,6 +751,21 @@ pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<S
     }
 
     violations
+}
+
+/// Scans non-test source in `VocabPolicy::AdapterGlobalOnly` crates for global banned terms.
+#[cfg(test)]
+pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_vocabulary_in_prod_text(parsed.prod_text(), rel_path, false)
+}
+
+/// Scans non-test source in `VocabPolicy::CoreDomainAgnostic` crates for forbidden global and
+/// external-domain vocabulary.
+#[cfg(test)]
+pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let parsed = ParsedRustFile::from_source(raw_source.to_string());
+    scan_vocabulary_in_prod_text(parsed.prod_text(), rel_path, true)
 }
 
 /// Returns `true` when `ch` falls in the disallowed raw CJK / Kana / Hangul / fullwidth ranges.
@@ -892,14 +818,13 @@ pub fn check_single_crate_active_sources(
         return violations;
     }
     let canonical_invariants = format!("{}/src/invariants.rs", spec.dir);
-    let bridge_prefix = spec
+    let adapter_prefix = spec
         .runtime_feature_isolation
-        .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
+        .map(|iso| format!("{}/src/{}/", spec.dir, iso.adapter_subdir));
     let lib_rel = format!("{}/src/lib.rs", spec.dir);
 
-    for rs_file in walk_rs_files(&crate_root) {
-        let rel = rel_posix(repo_root, &rs_file);
-        let parsed = match tree.get_or_parse_rs(repo_root, &rel) {
+    for rel in tree.rs_files_under(spec.dir) {
+        let parsed = match tree.parsed_rust(repo_root, rel) {
             Ok(p) => p,
             Err(e) => {
                 violations.push(format!("Active crate gate: {e}"));
@@ -907,7 +832,6 @@ pub fn check_single_crate_active_sources(
             }
         };
         let raw = &parsed.source;
-        let ir = &parsed.ir;
 
         if raw.contains('\r') {
             violations.push(format!("Hygiene gate (LF): {rel}: contains CR (`\\r`)"));
@@ -927,7 +851,7 @@ pub fn check_single_crate_active_sources(
             ));
         }
 
-        violations.extend(scan_raw_cjk_in_source(raw, &rel));
+        violations.extend(scan_raw_cjk_in_source(raw, rel));
 
         for (idx, line) in lines.iter().enumerate() {
             let col_len = line.chars().count();
@@ -939,68 +863,59 @@ pub fn check_single_crate_active_sources(
             }
         }
 
-        if is_test_path(repo_root, &rs_file) {
+        if rel.contains("/tests/") {
             continue;
         }
 
-        let prod_loc = strip_cfg_test_tail(&lines).len();
+        let prod_loc = parsed.prod_loc();
         if prod_loc >= MAX_PROD_LOC_PER_FILE {
             violations.push(format!(
                 "Prod LOC ceiling (>= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} prod LOC"
             ));
         }
 
-        let code_only = ir.render_code_preserve_lines(raw, false, false, true);
-
-        // Unconditionally enforce zero clippy allow/expect across every workspace crate
-        // (including `crates/ffi` and `xtask`).
-        violations.extend(scan_disallowed_clippy_allow_code(&code_only, &rel));
+        let code_only = parsed.prod_code();
+        violations.extend(scan_disallowed_clippy_allow_code(code_only, rel));
 
         if spec.single_invariants_ledger {
             if rel == canonical_invariants {
-                violations.extend(scan_invariants_ledger_source(raw, &rel));
-            } else if ALLOWED_PURE_LUT_FILES.contains(&rel.as_str()) {
-                violations.extend(scan_pure_lut_source(raw, &rel));
+                violations.extend(scan_invariants_ledger_parsed(&parsed, rel));
+            } else if ALLOWED_PURE_LUT_FILES.contains(&rel) {
+                violations.extend(scan_pure_lut_parsed(&parsed, rel));
             } else {
-                violations.extend(scan_magic_numbers_in_source(raw, &rel));
+                violations.extend(scan_magic_numbers_code(parsed.prod_code_no_attrs(), rel));
             }
-        } else if spec.zero_float && spec.unsafe_policy != UnsafePolicy::AuditedFfi {
-            let code_no_attrs = ir.render_code_preserve_lines(raw, false, false, false);
-            violations.extend(scan_float_usage_in_source(&code_no_attrs, &rel));
+        } else if spec.zero_float {
+            violations.extend(scan_float_usage_in_source(parsed.prod_code_no_attrs(), rel));
         }
 
-        match spec.unsafe_policy {
-            UnsafePolicy::Forbid => {
-                violations.extend(scan_disallowed_unsafe_code(&code_only, &rel));
-            }
-            UnsafePolicy::AuditedFfi => {
-                violations.extend(scan_ffi_boundary_source(raw, &rel));
-            }
+        if spec.unsafe_policy == UnsafePolicy::Forbid {
+            violations.extend(scan_disallowed_unsafe_code(code_only, rel));
         }
 
         if spec.vocab_policy != VocabPolicy::ToolingExempt
-            && !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel.as_str())
+            && !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel)
         {
-            violations.extend(scan_disallowed_clearance_grant_in_source(raw, &rel));
+            violations.extend(scan_disallowed_clearance_grant_code(code_only, rel));
         }
 
         match spec.vocab_policy {
             VocabPolicy::CoreDomainAgnostic => {
-                violations.extend(scan_pure_vocabulary_in_source(raw, &rel));
+                violations.extend(scan_vocabulary_in_prod_text(parsed.prod_text(), rel, true));
             }
             VocabPolicy::AdapterGlobalOnly => {
-                violations.extend(scan_adapter_vocabulary_in_source(raw, &rel));
+                violations.extend(scan_vocabulary_in_prod_text(parsed.prod_text(), rel, false));
             }
             VocabPolicy::ToolingExempt => {}
         }
 
         if spec.runtime_feature_isolation.is_some() {
-            let in_bridge = rel == lib_rel
-                || bridge_prefix
+            let in_adapter = rel == lib_rel
+                || adapter_prefix
                     .as_deref()
                     .is_some_and(|prefix| rel.starts_with(prefix));
-            if !in_bridge {
-                violations.extend(scan_llm_host_isolation_in_source(raw, &rel));
+            if !in_adapter {
+                violations.extend(scan_llm_runtime_isolation_code(code_only, rel));
             }
         }
     }
@@ -1011,7 +926,7 @@ pub fn check_single_crate_active_sources(
 /// workspace-wide zero `allow`/`expect(clippy::...)`, single-ledger `invariants.rs` magic-number
 /// prohibition, pure LUT isolation, `unsafe` boundary isolation, and multi-domain vocabulary
 /// isolation across all crates in [`WORKSPACE_CRATES`] (plus clippy-allow enforcement on
-/// `eval/candle_eval/src/`).
+/// `archive/eval/candle_eval/src/`).
 pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
 
@@ -1019,22 +934,12 @@ pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
         violations.extend(check_single_crate_active_sources(repo_root, tree, spec));
     }
 
-    // Enforce zero `#[allow(clippy::...)]` in isolated `eval/candle_eval/src/` without applying
-    // core-only zero-float, vocabulary, or DAG gates.
-    let eval_src_dir = repo_root.join("eval/candle_eval/src");
-    if eval_src_dir.is_dir() {
-        for rs_file in walk_rs_files(&eval_src_dir) {
-            if is_test_path(repo_root, &rs_file) {
-                continue;
-            }
-            let rel = rel_posix(repo_root, &rs_file);
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) {
-                let code_only =
-                    parsed
-                        .ir
-                        .render_code_preserve_lines(&parsed.source, false, false, true);
-                violations.extend(scan_disallowed_clippy_allow_code(&code_only, &rel));
-            }
+    for rel in tree.rs_files_under("archive/eval/candle_eval/src") {
+        if rel.contains("/tests/") {
+            continue;
+        }
+        if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+            violations.extend(scan_disallowed_clippy_allow_code(parsed.prod_code(), rel));
         }
     }
 

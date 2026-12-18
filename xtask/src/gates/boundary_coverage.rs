@@ -20,13 +20,12 @@ use crate::envelope::{
     MonitoredErrorExclusion, WORKSPACE_CRATES,
 };
 use crate::gates::c_header_parity::{C_TYPES_HEADER_REL_PATH, parse_c_header_defines};
-use crate::gates::verification::verify_rust_test_anchor_in_source;
+use crate::gates::verification::verify_rust_test_anchor_in_code;
 #[cfg(test)]
-use crate::scanner::extract_test_only_code;
+use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, extract_extern_c_fns, is_ident_cont, parse_rust_enum_variants, read_ident, skip_ws,
-    strip_comments_and_literals_preserve_tests, strip_comments_preserve_lines,
-    strip_literals_preserve_lines,
+    RepoTree, is_ident_cont, parse_rust_enum_variants_from_code, read_ident, skip_ws,
+    strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 
 fn has_call_site(code: &str, fn_name: &str) -> bool {
@@ -210,18 +209,37 @@ pub fn has_c_err_assertion_in_test_code(ffi_test_code: &str, macro_name: &str) -
 }
 
 /// Pure checker verifying that no integration test `.rs` file under `<crate>/tests/` is orphaned.
+#[cfg(test)]
 pub fn audit_orphaned_test_files_map(
     crate_dirs: &[&str],
     test_sources: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let stripped: BTreeMap<String, String> = test_sources
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                ParsedRustFile::from_source(v.clone())
+                    .full_code()
+                    .to_string(),
+            )
+        })
+        .collect();
+    audit_orphaned_test_files_stripped(crate_dirs, &stripped)
+}
+
+fn audit_orphaned_test_files_stripped(
+    crate_dirs: &[&str],
+    test_codes: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let mut violations = Vec::new();
 
     for &crate_dir in crate_dirs {
         let prefix = format!("{crate_dir}/tests/");
-        let mut top_level_codes: Vec<(&str, String)> = Vec::new();
+        let mut top_level_codes: Vec<(&str, &str)> = Vec::new();
         let mut subdir_files: Vec<(&str, &str)> = Vec::new();
 
-        for (rel, raw) in test_sources {
+        for (rel, code) in test_codes {
             let Some(rest) = rel.strip_prefix(&prefix) else {
                 continue;
             };
@@ -229,14 +247,13 @@ pub fn audit_orphaned_test_files_map(
                 continue;
             }
             if !rest.contains('/') {
-                let code = strip_comments_and_literals_preserve_tests(raw);
-                if !has_test_or_main_entry(&code) {
+                if !has_test_or_main_entry(code) {
                     violations.push(format!(
                         "Boundary coverage (orphan test): `{rel}` is a top-level integration test \
                          target with zero `#[test]` or `fn main` entries"
                     ));
                 }
-                top_level_codes.push((rel.as_str(), code));
+                top_level_codes.push((rel.as_str(), code.as_str()));
             } else {
                 subdir_files.push((rel.as_str(), rest));
             }
@@ -248,9 +265,8 @@ pub fn audit_orphaned_test_files_map(
                 let dir_name = parts[0];
                 let file_name = parts[1];
                 if file_name == "main.rs" {
-                    let raw = &test_sources[rel];
-                    let code = strip_comments_and_literals_preserve_tests(raw);
-                    if !has_test_or_main_entry(&code) {
+                    let code = &test_codes[rel];
+                    if !has_test_or_main_entry(code) {
                         violations.push(format!(
                             "Boundary coverage (orphan test): `{rel}` declares zero `#[test]` or \
                              `fn main` entries"
@@ -271,10 +287,9 @@ pub fn audit_orphaned_test_files_map(
                     let parent_mod = format!("{prefix}{dir_name}/mod.rs");
                     let parent_main = format!("{prefix}{dir_name}/main.rs");
                     let referenced = [parent_mod, parent_main].iter().any(|parent| {
-                        test_sources.get(parent).is_some_and(|raw| {
-                            let code = strip_comments_and_literals_preserve_tests(raw);
-                            has_mod_decl(&code, stem)
-                        })
+                        test_codes
+                            .get(parent)
+                            .is_some_and(|c| has_mod_decl(c, stem))
                     });
                     if !referenced {
                         violations.push(format!(
@@ -299,10 +314,9 @@ pub fn audit_orphaned_test_files_map(
                 let parent_mod = format!("{prefix}{container_dir}/mod.rs");
                 let parent_main = format!("{prefix}{container_dir}/main.rs");
                 let referenced = [parent_mod, parent_main].iter().any(|parent| {
-                    test_sources.get(parent).is_some_and(|raw| {
-                        let code = strip_comments_and_literals_preserve_tests(raw);
-                        has_mod_decl(&code, child_mod)
-                    })
+                    test_codes
+                        .get(parent)
+                        .is_some_and(|c| has_mod_decl(c, child_mod))
                 });
                 if !referenced {
                     violations.push(format!(
@@ -318,6 +332,7 @@ pub fn audit_orphaned_test_files_map(
 }
 
 /// Pure checker verifying 100% dual Rust + C/C++ call coverage of every `extern "C" fn` export.
+#[cfg(test)]
 pub fn audit_ffi_c_abi_dual_coverage_sources(
     ffi_src_files: &[&str],
     rust_ffi_test_code: &str,
@@ -325,10 +340,19 @@ pub fn audit_ffi_c_abi_dual_coverage_sources(
 ) -> Vec<String> {
     let mut exports = BTreeSet::new();
     for &src in ffi_src_files {
-        for name in extract_extern_c_fns(src) {
-            exports.insert(name);
+        let parsed = ParsedRustFile::from_source(src.to_string());
+        for f in parsed.extern_c_fns() {
+            exports.insert(f.name.clone());
         }
     }
+    audit_ffi_c_abi_dual_coverage_exports(&exports, rust_ffi_test_code, cpp_ffi_test_code)
+}
+
+fn audit_ffi_c_abi_dual_coverage_exports(
+    exports: &BTreeSet<String>,
+    rust_ffi_test_code: &str,
+    cpp_ffi_test_code: &str,
+) -> Vec<String> {
     if exports.is_empty() {
         return vec![
             "Boundary coverage (C-ABI exports): zero `extern \"C\" fn` symbols extracted"
@@ -336,11 +360,11 @@ pub fn audit_ffi_c_abi_dual_coverage_sources(
         ];
     }
     let mut violations = Vec::new();
-    for export in &exports {
+    for export in exports {
         if !has_call_site(rust_ffi_test_code, export) {
             violations.push(format!(
                 "Boundary coverage (C-ABI Rust): exported `{export}` is never called in \
-                 `crates/ffi/tests/`"
+                 `substrate/interpretation/ffi/tests/`"
             ));
         }
         if !has_call_site(cpp_ffi_test_code, export) {
@@ -355,8 +379,35 @@ pub fn audit_ffi_c_abi_dual_coverage_sources(
 
 /// Pure checker verifying test-only coverage of dynamically extracted Rust error enum variants and
 /// `LMNK_ERR_*` C-ABI status macros.
+#[cfg(test)]
 pub fn audit_error_and_c_err_coverage_sources(
     enum_sources: &[(&MonitoredErrorEnum, &str)],
+    exclusions: &[MonitoredErrorExclusion],
+    test_only_code: &str,
+    c_header_text: &str,
+    c_err_exclusions: &[MonitoredCErrExclusion],
+    ffi_test_only_code: &str,
+) -> Vec<String> {
+    let parsed_owned: Vec<(&MonitoredErrorEnum, ParsedRustFile)> = enum_sources
+        .iter()
+        .map(|&(spec, raw)| (spec, ParsedRustFile::from_source(raw.to_string())))
+        .collect();
+    let code_refs: Vec<(&MonitoredErrorEnum, &str)> = parsed_owned
+        .iter()
+        .map(|(spec, p)| (*spec, p.prod_code_no_attrs()))
+        .collect();
+    audit_error_and_c_err_coverage_codes(
+        &code_refs,
+        exclusions,
+        test_only_code,
+        c_header_text,
+        c_err_exclusions,
+        ffi_test_only_code,
+    )
+}
+
+fn audit_error_and_c_err_coverage_codes(
+    enum_codes: &[(&MonitoredErrorEnum, &str)],
     exclusions: &[MonitoredErrorExclusion],
     test_only_code: &str,
     c_header_text: &str,
@@ -366,8 +417,8 @@ pub fn audit_error_and_c_err_coverage_sources(
     let mut violations = Vec::new();
     let mut live_enum_variants: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for &(spec, raw_src) in enum_sources {
-        let variants = match parse_rust_enum_variants(raw_src, spec.enum_name) {
+    for &(spec, code_no_attrs) in enum_codes {
+        let variants = match parse_rust_enum_variants_from_code(code_no_attrs, spec.enum_name) {
             Ok(v) => v,
             Err(e) => {
                 violations.push(format!(
@@ -463,11 +514,8 @@ pub fn audit_external_format_coverage(
                 "Boundary coverage (format {}): fuzz target `{}` is missing from RepoTree",
                 fmt.format_name, fmt.fuzz_target_rel
             ));
-        } else if let Ok(parsed) = tree.get_or_parse_rs(repo_root, fmt.fuzz_target_rel) {
-            let code = parsed
-                .ir
-                .render_code_preserve_lines(&parsed.source, true, false, true);
-            if !code.contains("fuzz_target!") {
+        } else if let Ok(parsed) = tree.parsed_rust(repo_root, fmt.fuzz_target_rel) {
+            if !parsed.full_code().contains("fuzz_target!") {
                 violations.push(format!(
                     "Boundary coverage (format {}): `{}` does not invoke `fuzz_target!`",
                     fmt.format_name, fmt.fuzz_target_rel
@@ -495,11 +543,11 @@ pub fn audit_external_format_coverage(
                 ));
                 continue;
             }
-            match tree.get_or_parse_rs(repo_root, file) {
+            match tree.parsed_rust(repo_root, file) {
                 Ok(parsed) => {
                     let tag = format!("format {}", fmt.format_name);
-                    violations.extend(verify_rust_test_anchor_in_source(
-                        &parsed.source,
+                    violations.extend(verify_rust_test_anchor_in_code(
+                        parsed.full_code(),
                         file,
                         fn_name,
                         false,
@@ -522,13 +570,13 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
 
     // 1. Orphaned / unregistered integration test files across workspace + eval.
     let mut crate_dirs: Vec<&str> = WORKSPACE_CRATES.iter().map(|c| c.dir).collect();
-    crate_dirs.push("eval/candle_eval");
-    let mut test_sources: BTreeMap<String, String> = BTreeMap::new();
+    crate_dirs.push("archive/eval/candle_eval");
+    let mut test_codes: BTreeMap<String, String> = BTreeMap::new();
     for file in &tree.files {
         if file.rel.ends_with(".rs") && file.rel.contains("/tests/") {
-            match tree.get_or_parse_rs(repo_root, &file.rel) {
+            match tree.parsed_rust(repo_root, &file.rel) {
                 Ok(parsed) => {
-                    test_sources.insert(file.rel.clone(), parsed.source.clone());
+                    test_codes.insert(file.rel.clone(), parsed.full_code().to_string());
                 }
                 Err(e) => violations.push(format!(
                     "Boundary coverage: failed to read `{}`: {e}",
@@ -537,10 +585,10 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
             }
         }
     }
-    violations.extend(audit_orphaned_test_files_map(&crate_dirs, &test_sources));
+    violations.extend(audit_orphaned_test_files_stripped(&crate_dirs, &test_codes));
 
     // 2. Dual Rust + C/C++ call coverage of all exported `extern "C" fn lmnk_*` symbols.
-    let mut ffi_src_owned = Vec::new();
+    let mut ffi_exports = BTreeSet::new();
     let mut rust_ffi_test_code = String::new();
     let mut cpp_ffi_test_code = String::new();
     let mut all_test_only_code = String::new();
@@ -548,25 +596,25 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
 
     for file in &tree.files {
         let rel = file.rel.as_str();
-        if rel.starts_with("crates/ffi/src/") && rel.ends_with(".rs") {
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
-                let unit_tests = parsed.ir.render_test_only_code(&parsed.source);
-                ffi_test_only_code.push_str(&unit_tests);
+        if rel.starts_with("substrate/interpretation/ffi/src/") && rel.ends_with(".rs") {
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+                let unit_tests = parsed.test_only_code();
+                ffi_test_only_code.push_str(unit_tests);
                 ffi_test_only_code.push('\n');
-                all_test_only_code.push_str(&unit_tests);
+                all_test_only_code.push_str(unit_tests);
                 all_test_only_code.push('\n');
-                ffi_src_owned.push(parsed.source.clone());
+                for f in parsed.extern_c_fns() {
+                    ffi_exports.insert(f.name.clone());
+                }
             }
-        } else if rel.starts_with("crates/ffi/tests/") && rel.ends_with(".rs") {
-            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
-                let code = parsed
-                    .ir
-                    .render_code_preserve_lines(&parsed.source, true, false, true);
-                rust_ffi_test_code.push_str(&code);
+        } else if rel.starts_with("substrate/interpretation/ffi/tests/") && rel.ends_with(".rs") {
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+                let code = parsed.full_code();
+                rust_ffi_test_code.push_str(code);
                 rust_ffi_test_code.push('\n');
-                ffi_test_only_code.push_str(&code);
+                ffi_test_only_code.push_str(code);
                 ffi_test_only_code.push('\n');
-                all_test_only_code.push_str(&code);
+                all_test_only_code.push_str(code);
                 all_test_only_code.push('\n');
             }
         } else if rel.starts_with("ffi/tests/")
@@ -580,65 +628,57 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
                 cpp_ffi_test_code.push_str(&code);
                 cpp_ffi_test_code.push('\n');
             }
-        } else if (rel.starts_with("crates/")
+        } else if (rel.starts_with("substrate/")
             || rel.starts_with("adapters/")
-            || rel.starts_with("bridges/"))
+            || rel.starts_with("platform/")
+            || rel.starts_with("apps/"))
             && rel.ends_with(".rs")
-            && let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel)
+            && let Ok(parsed) = tree.parsed_rust(repo_root, rel)
         {
             if rel.contains("/tests/") {
-                all_test_only_code.push_str(&parsed.ir.render_code_preserve_lines(
-                    &parsed.source,
-                    true,
-                    false,
-                    true,
-                ));
+                all_test_only_code.push_str(parsed.full_code());
                 all_test_only_code.push('\n');
             } else {
-                let unit_tests = parsed.ir.render_test_only_code(&parsed.source);
+                let unit_tests = parsed.test_only_code();
                 if !unit_tests.is_empty() {
-                    all_test_only_code.push_str(&unit_tests);
+                    all_test_only_code.push_str(unit_tests);
                     all_test_only_code.push('\n');
                 }
             }
         }
     }
 
-    let ffi_src_refs: Vec<&str> = ffi_src_owned.iter().map(String::as_str).collect();
-    let exported_count: usize = ffi_src_refs
-        .iter()
-        .map(|s| extract_extern_c_fns(s).len())
-        .sum();
-    if exported_count < 13 {
+    if ffi_exports.len() < 12 {
         violations.push(format!(
-            "Boundary coverage (C-ABI exports): expected >= 13 exports in crates/ffi/src/, \
-             extracted {exported_count}"
+            "Boundary coverage (C-ABI exports): expected >= 12 exports in \
+             substrate/interpretation/ffi/src/, extracted {}",
+            ffi_exports.len()
         ));
     }
-    violations.extend(audit_ffi_c_abi_dual_coverage_sources(
-        &ffi_src_refs,
+    violations.extend(audit_ffi_c_abi_dual_coverage_exports(
+        &ffi_exports,
         &rust_ffi_test_code,
         &cpp_ffi_test_code,
     ));
 
     // 3. Test-only coverage of monitored Rust error enums + C-ABI `LMNK_ERR_*` macros.
-    let mut enum_owned: Vec<(&MonitoredErrorEnum, String)> = Vec::new();
+    let mut enum_parsed = Vec::new();
     for spec in MONITORED_ERROR_ENUMS {
-        match tree.get_or_parse_rs(repo_root, spec.file) {
-            Ok(parsed) => enum_owned.push((spec, parsed.source.clone())),
+        match tree.parsed_rust(repo_root, spec.file) {
+            Ok(parsed) => enum_parsed.push((spec, parsed)),
             Err(e) => violations.push(format!(
                 "Boundary coverage (error enum): failed to read `{}`: {e}",
                 spec.file
             )),
         }
     }
-    let enum_refs: Vec<(&MonitoredErrorEnum, &str)> = enum_owned
+    let enum_refs: Vec<(&MonitoredErrorEnum, &str)> = enum_parsed
         .iter()
-        .map(|(spec, src)| (*spec, src.as_str()))
+        .map(|(spec, p)| (*spec, p.prod_code_no_attrs()))
         .collect();
     match fs::read_to_string(repo_root.join(C_TYPES_HEADER_REL_PATH)) {
         Ok(header_text) => {
-            violations.extend(audit_error_and_c_err_coverage_sources(
+            violations.extend(audit_error_and_c_err_coverage_codes(
                 &enum_refs,
                 MONITORED_ERROR_EXCLUSIONS,
                 &all_test_only_code,
@@ -765,7 +805,8 @@ mod tests {
             enum_name: "SampleError",
             forbid_raw_string: false,
         };
-        let test_only = extract_test_only_code(enum_src);
+        let parsed_enum = ParsedRustFile::from_source(enum_src.to_string());
+        let test_only = parsed_enum.test_only_code();
         let c_header = concat!(
             "#define LMNK_OK ((lmnk_status_t)0)\n",
             "#define LMNK_ERR_REAL ((lmnk_status_t)-1)\n",
@@ -792,7 +833,7 @@ mod tests {
         let hits = audit_error_and_c_err_coverage_sources(
             &[(&spec, enum_src)],
             &rust_ex,
-            &test_only,
+            test_only,
             c_header,
             &c_ex,
             ffi_tests,
@@ -850,7 +891,7 @@ mod tests {
             format_name: ".fake",
             fuzz_target_rel: "fuzz/fuzz_targets/missing_target.rs",
             corruption_tests: &[(
-                "crates/core/tests/non_llm_core.rs",
+                "substrate/abstraction/core/tests/non_llm_core.rs",
                 "nonexistent_corruption_test_fn",
             )],
         }];

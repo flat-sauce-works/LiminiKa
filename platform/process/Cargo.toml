@@ -1,0 +1,28 @@
+# name: platform/process/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-platform-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Verified child-process launcher and Windows System32 owner-ACL enforcer for LiminiKa (zero external dependencies)"
+
+[lib]
+name = "liminika_platform_process"
+crate-type = ["rlib"]
+
+[dependencies]
+liminika-runtime = { version = "0.10.0", path = "../../substrate/interpretation/runtime" }
+
+[package.metadata.liminika]
+role = "platform_layer"
+envelope_profile = "platform_layer"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

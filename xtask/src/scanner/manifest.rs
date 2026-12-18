@@ -381,7 +381,7 @@ fn parse_rust_u32_const(source: &str, const_name: &str) -> Option<u32> {
 }
 
 /// Reads `ABI_VERSION_{MAJOR,MINOR,PATCH}` from `wire_ssot_rel_path` and formats the canonical
-/// packed hexadecimal ABI string (`0x0000_0900`).
+/// packed hexadecimal ABI string (`0x0000_0A00`).
 pub fn read_abi_version_hex(repo_root: &Path, wire_ssot_rel_path: &str) -> String {
     let Ok(src) = fs::read_to_string(repo_root.join(wire_ssot_rel_path)) else {
         return "unknown".to_string();

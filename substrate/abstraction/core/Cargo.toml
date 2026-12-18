@@ -1,0 +1,31 @@
+# name: substrate/abstraction/core/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["liminika", "no-std", "zero-alloc", "fixed-point", "data-plane"]
+categories = ["no-std", "algorithms", "data-structures"]
+description = "Domain-agnostic #![no_std] zero-float data-plane kernels and fixed-capacity state banks for LiminiKa"
+readme.workspace = true
+
+[lib]
+name = "liminika_core"
+crate-type = ["rlib"]
+
+[dependencies]
+liminika-liminal = { version = "0.10.0", path = "../liminal" }
+liminika-kernel = { version = "0.10.0", path = "../kernel" }
+
+[package.metadata.liminika]
+role = "core_runtime"
+envelope_profile = "core_no_std"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

@@ -1,21 +1,28 @@
 // name: xtask/src/gates/excisions.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Three-layer active Tombstone Gate and `--why-locus <query>` reverse-lookup engine driven
-//! strictly by [`crate::envelope::EXCISIONS`]:
+//! Five-Clause Tombstone Gate and `--why-locus <query>` reverse-lookup engine driven strictly by
+//! [`crate::envelope::EXCISIONS`]:
+//! - Clause 1: Two-tier lifecycle (`Permanent <= 8` vs `Migration { prune_at }`).
+//! - Clause 2 (`EA-05`): Overdue Migration Fail when `workspace_version >= prune_at`.
+//! - Clause 3: No-Ghost-Path Guard rejecting deleted-path tombstones whose parent vanished.
+//! - Clause 4: Positive-Control Canaries proving every `Permanent` record fires on injection.
+//! - Clause 5: Two-table `docs/maps/EXCISION_MAP.md` separation (`render/excision_map.rs`).
+//!
+//! Enforces three active scanning layers:
 //! - Layer A (`path_tombstones`): ensures deleted files/directories never reappear in [`RepoTree`].
-//! - Layer B (`ident_tombstones`): exact Rust/C identifier token scan (`iter_idents`) across
-//!   active sources, C headers, C tests, and `.lmnk` examples.
-//! - Layer C (`doc_tombstones`): scans Rust `///`/`//!` doc comments, test function names, C/C++
-//!   header comments, and non-frozen public Markdown files for obsolete generation phrases/tokens.
+//! - Layer B (`ident_tombstones`): exact Rust/C identifier token scan (`iter_idents`).
+//! - Layer C (`doc_tombstones`): scans Rust comments, test names, C comments, and public Markdown.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crate::envelope::{EXCISION_MAP_REL_PATH, EXCISIONS, ExcisionRecord};
+use crate::envelope::{
+    EXCISION_MAP_REL_PATH, EXCISIONS, ExcisionRecord, ExcisionTier, MAX_PERMANENT_EXCISIONS,
+};
 #[cfg(test)]
-use crate::scanner::strip_comments_and_literals_preserve_tests;
+use crate::scanner::ParsedRustFile;
 use crate::scanner::{
     RepoTree, contains_ascii_word_or_token, iter_idents, line_number_at, read_ident, skip_ws,
     strip_comments_preserve_lines, strip_literals_preserve_lines,
@@ -25,17 +32,137 @@ use crate::scanner::{
 const TOMBSTONE_SELF_OR_FROZEN_PREFIXES: &[&str] = &[
     "CITATION.cff",
     "docs/paper/",
-    "tests/fixtures/",
-    "docs/architecture/benchmarks.md",
+    "archive/fixtures/",
+    "archive/eval/benchmarks.md",
     EXCISION_MAP_REL_PATH,
     "xtask/src/envelope/excisions.rs",
+    "xtask/src/envelope/policy.rs",
     "xtask/src/gates/excisions.rs",
+    "xtask/src/gates/doc_tone.rs",
 ];
 
 fn is_tombstone_exempt(rel: &str) -> bool {
     TOMBSTONE_SELF_OR_FROZEN_PREFIXES
         .iter()
         .any(|p| rel == *p || (p.ends_with('/') && rel.starts_with(p)))
+}
+
+/// Strictly parses a SemVer string (`MAJOR.MINOR.PATCH[-prerelease][+build]`) into its
+/// `(major, minor, patch)` numeric core tuple, failing closed on malformed input.
+pub fn parse_semver_core(raw: &str) -> Result<(u32, u32, u32), String> {
+    if raw.is_empty() || raw.trim() != raw {
+        return Err(format!("malformed SemVer `{raw}` (empty or padded)"));
+    }
+    let (without_build, build) = match raw.split_once('+') {
+        Some((head, b)) => (head, Some(b)),
+        None => (raw, None),
+    };
+    if let Some(b) = build
+        && (b.is_empty()
+            || !b
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
+    {
+        return Err(format!("malformed SemVer build metadata in `{raw}`"));
+    }
+    let (core, pre) = match without_build.split_once('-') {
+        Some((head, p)) => (head, Some(p)),
+        None => (without_build, None),
+    };
+    if let Some(p) = pre
+        && (p.is_empty()
+            || !p
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
+    {
+        return Err(format!("malformed SemVer prerelease in `{raw}`"));
+    }
+    let mut parts = core.split('.');
+    let parse_part = |seg: Option<&str>| -> Result<u32, String> {
+        let s = seg.ok_or_else(|| format!("malformed SemVer core in `{raw}`"))?;
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("non-numeric SemVer component `{s}` in `{raw}`"));
+        }
+        s.parse::<u32>()
+            .map_err(|_| format!("SemVer overflow `{s}` in `{raw}`"))
+    };
+    let maj = parse_part(parts.next())?;
+    let min = parse_part(parts.next())?;
+    let pat = parse_part(parts.next())?;
+    if parts.next().is_some() {
+        return Err(format!("too many SemVer components in `{raw}`"));
+    }
+    Ok((maj, min, pat))
+}
+
+/// Clause 1 & Clause 2 (`EA-05`): enforces `Permanent <= MAX_PERMANENT_EXCISIONS` (`<= 8`) and
+/// fails closed whenever any `Migration { prune_at }` record has `workspace_version >= prune_at`.
+pub fn audit_excision_lifecycle(
+    records: &[ExcisionRecord],
+    workspace_version: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let permanent_count = records.iter().filter(|r| r.tier.is_permanent()).count();
+    if permanent_count > MAX_PERMANENT_EXCISIONS {
+        violations.push(format!(
+            "Envelope Axiom EA-05 (Permanent cap): {permanent_count} Permanent excision records \
+             exceed strict cap {MAX_PERMANENT_EXCISIONS}"
+        ));
+    }
+
+    let ws_ver = match parse_semver_core(workspace_version) {
+        Ok(v) => v,
+        Err(err) => {
+            violations.push(format!(
+                "Envelope Axiom EA-05 (SemVer parse): cannot verify Migration prune_at: {err}"
+            ));
+            return violations;
+        }
+    };
+
+    for rec in records {
+        if let ExcisionTier::Migration { prune_at } = rec.tier
+            && ws_ver >= prune_at
+        {
+            violations.push(format!(
+                "Envelope Axiom EA-05 (overdue migration tombstone): `{}` reached prune_at \
+                 v{}.{}.{} at workspace version v{}.{}.{} — prune this migration record",
+                rec.id, prune_at.0, prune_at.1, prune_at.2, ws_ver.0, ws_ver.1, ws_ver.2
+            ));
+        }
+    }
+    violations
+}
+
+/// Clause 3 (No-Ghost-Path Guard): fails closed when a non-root `path_tombstone` targets a parent
+/// directory that has no tracked files in `rel_paths` and is not itself an active path tombstone.
+pub fn audit_no_ghost_paths(records: &[ExcisionRecord], rel_paths: &BTreeSet<&str>) -> Vec<String> {
+    let all_tomb_paths: BTreeSet<&str> = records
+        .iter()
+        .flat_map(|r| r.path_tombstones.iter())
+        .map(|p| p.trim_end_matches('/'))
+        .collect();
+    let mut violations = Vec::new();
+    for rec in records {
+        for &dead_path in rec.path_tombstones {
+            let clean = dead_path.trim_end_matches('/');
+            let Some((parent, _leaf)) = clean.rsplit_once('/') else {
+                // Root-level tombstone (e.g. `crates`, `bridges`, `tests`) is always live.
+                continue;
+            };
+            let parent_prefix = format!("{parent}/");
+            let parent_exists = rel_paths.iter().any(|p| p.starts_with(&parent_prefix))
+                || all_tomb_paths.contains(parent);
+            if !parent_exists {
+                violations.push(format!(
+                    "Tombstone gate ({} ghost path): deleted-path tombstone `{dead_path}` targets \
+                     vanished parent directory `{parent}`",
+                    rec.id
+                ));
+            }
+        }
+    }
+    violations
 }
 
 /// Checks Layer A (`path_tombstones`) against `rel_paths` from `RepoTree`.
@@ -195,7 +322,6 @@ fn is_ident_byte(b: u8) -> bool {
 fn line_matches_doc_tombstone(lower_line: &str, tombstone: &str) -> bool {
     let lower_tok = tombstone.to_ascii_lowercase();
     if lower_tok.ends_with('_') {
-        // Prefix token (e.g., `empty_ensemble_`): require left identifier boundary only.
         let bytes = lower_line.as_bytes();
         let mut start = 0usize;
         while let Some(rel) = lower_line[start..].find(&lower_tok) {
@@ -210,8 +336,6 @@ fn line_matches_doc_tombstone(lower_line: &str, tombstone: &str) -> bool {
     } else if lower_tok.contains(' ') || lower_tok.contains('`') || lower_tok.contains("::") {
         lower_line.contains(&lower_tok)
     } else if lower_tok.bytes().all(is_ident_byte) {
-        // Exact identifier token: require non-identifier boundaries on both sides so
-        // `resolve_junctions` does not false-match `resolve_junctions_in_step`.
         let bytes = lower_line.as_bytes();
         let mut start = 0usize;
         while let Some(rel) = lower_line[start..].find(&lower_tok) {
@@ -259,7 +383,7 @@ pub fn scan_doc_tombstones_in_lines(
     violations
 }
 
-/// Runs the complete 3-layer Tombstone Gate across `repo_root` using `tree`.
+/// Runs the complete 3-layer Tombstone Gate plus No-Ghost-Path Guard across `repo_root`.
 pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
 
@@ -277,9 +401,10 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
         }
     }
 
-    // Layer A: deleted paths.
+    // Layer A: deleted paths + Clause 3 No-Ghost-Path Guard.
     let rel_set = tree.rel_set();
     violations.extend(audit_path_tombstones(EXCISIONS, &rel_set));
+    violations.extend(audit_no_ghost_paths(EXCISIONS, &rel_set));
 
     // Layer B & Layer C across all relevant non-exempt files in `tree`.
     for file in &tree.files {
@@ -287,11 +412,12 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
         if is_tombstone_exempt(rel) {
             continue;
         }
-        let is_active_rs = (rel.starts_with("crates/")
+        let is_active_rs = (rel.starts_with("substrate/")
             || rel.starts_with("adapters/")
-            || rel.starts_with("bridges/")
+            || rel.starts_with("platform/")
+            || rel.starts_with("apps/")
             || rel.starts_with("xtask/")
-            || rel.starts_with("eval/")
+            || rel.starts_with("archive/eval/")
             || rel.starts_with("fuzz/"))
             && rel.ends_with(".rs");
         let is_c_surface = (rel.starts_with("ffi/include/")
@@ -308,16 +434,14 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
             continue;
         }
         if is_active_rs {
-            let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) else {
+            let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 continue;
             };
-            let code = parsed
-                .ir
-                .render_code_preserve_lines(&parsed.source, true, false, true);
+            let code = parsed.full_code();
             if !rel.starts_with("xtask/") {
-                violations.extend(scan_ident_tombstones_in_code(EXCISIONS, &code, rel));
+                violations.extend(scan_ident_tombstones_in_code(EXCISIONS, code, rel));
             }
-            let doc_lines = extract_rust_doc_and_test_fn_lines(&parsed.source, &code);
+            let doc_lines = extract_rust_doc_and_test_fn_lines(&parsed.source, code);
             violations.extend(scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, rel));
         } else if is_c_surface {
             let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {
@@ -354,7 +478,7 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
 pub fn query_why_locus(query: &str) -> String {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
-        return "Empty query for `--why-locus`; pass a struct name, file, flag, or EXC-xx ID.\n"
+        return "Empty query for `--why-locus`; pass a struct name, file, flag, or P-xx/EXC-xx ID.\n"
             .to_string();
     }
     let matches: Vec<&ExcisionRecord> = EXCISIONS
@@ -392,8 +516,17 @@ pub fn query_why_locus(query: &str) -> String {
         matches.len()
     );
     for rec in matches {
+        let tier_label = match rec.tier {
+            ExcisionTier::Permanent => "Permanent".to_string(),
+            ExcisionTier::Migration { prune_at } => {
+                format!(
+                    "Migration (prune_at v{}.{}.{})",
+                    prune_at.0, prune_at.1, prune_at.2
+                )
+            }
+        };
         out.push_str(&format!(
-            "\n[{}] {} ({})\n  Milestone:   {}\n  Scope:       {}\n  Replacement: {}\n  \
+            "\n[{}] {} ({}, {tier_label})\n  Milestone:   {}\n  Scope:       {}\n  Replacement: {}\n  \
              Rationale:   {}\n  Guard:       {}\n  Reconstruct: {}\n",
             rec.id,
             rec.locus,
@@ -424,28 +557,36 @@ pub fn query_why_locus(query: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::excisions::ExcisionDisposition;
 
     #[test]
     fn positive_and_negative_controls_for_three_layer_tombstone_gate_and_why_locus() {
         // Layer A: deleted path resurrection fails; unrelated path passes.
         let mut live = BTreeSet::new();
-        live.insert("crates/kernel/src/lane_select.rs");
+        live.insert("substrate/abstraction/kernel/src/lane_select.rs");
         assert!(audit_path_tombstones(EXCISIONS, &live).is_empty());
 
-        live.insert("crates/kernel/src/ensemble.rs");
+        live.insert("substrate/abstraction/kernel/src/ensemble.rs");
         let path_hits = audit_path_tombstones(EXCISIONS, &live);
         assert!(path_hits.iter().any(|h| h.contains("EXC-10")));
 
         // Layer B: exact ident match fails; partial superstring passes; self/frozen exempt.
         let fake_ident = concat!("pub fn f() { let _ = ", "breach", "_streak; }\n");
-        let ident_hits =
-            scan_ident_tombstones_in_code(EXCISIONS, fake_ident, "crates/kernel/src/demo.rs");
+        let ident_hits = scan_ident_tombstones_in_code(
+            EXCISIONS,
+            fake_ident,
+            "substrate/abstraction/kernel/src/demo.rs",
+        );
         assert!(ident_hits.iter().any(|h| h.contains("EXC-05")));
 
         let superstring_ok = concat!("pub fn f() { let _ = my_", "breach", "_streak_count; }\n");
         assert!(
-            scan_ident_tombstones_in_code(EXCISIONS, superstring_ok, "crates/kernel/src/demo.rs")
-                .is_empty()
+            scan_ident_tombstones_in_code(
+                EXCISIONS,
+                superstring_ok,
+                "substrate/abstraction/kernel/src/demo.rs"
+            )
+            .is_empty()
         );
         assert!(
             scan_ident_tombstones_in_code(EXCISIONS, fake_ident, "docs/paper/en/GCSO.md")
@@ -465,10 +606,11 @@ mod tests {
         );
         let doc_lines = extract_rust_doc_and_test_fn_lines(
             bad_rust,
-            &strip_comments_and_literals_preserve_tests(bad_rust),
+            ParsedRustFile::from_source(bad_rust.to_string()).full_code(),
         );
-        let doc_hits = scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "crates/demo/src/a.rs");
-        assert!(doc_hits.iter().any(|h| h.contains("EXC-12")));
+        let doc_hits =
+            scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "substrate/demo/src/a.rs");
+        assert!(doc_hits.iter().any(|h| h.contains("P-01")));
         assert!(doc_hits.iter().any(|h| h.contains("EXC-11")));
         assert!(doc_hits.iter().any(|h| h.contains("EXC-10")));
 
@@ -476,49 +618,56 @@ mod tests {
         let bad_rust_block = concat!("/* legacy ", "0x0000", "0700 comment */\npub fn x() {}\n");
         let block_lines = extract_rust_doc_and_test_fn_lines(
             bad_rust_block,
-            &strip_comments_and_literals_preserve_tests(bad_rust_block),
+            ParsedRustFile::from_source(bad_rust_block.to_string()).full_code(),
         );
         assert!(
-            scan_doc_tombstones_in_lines(EXCISIONS, &block_lines, "crates/demo/src/b.rs")
+            scan_doc_tombstones_in_lines(EXCISIONS, &block_lines, "substrate/demo/src/b.rs")
                 .iter()
-                .any(|h| h.contains("EXC-12"))
+                .any(|h| h.contains("P-01"))
         );
 
         let bad_c = concat!("/* Legacy ", "0x0000", "0700 header */\n");
         let c_lines = extract_c_comment_lines(bad_c);
         let c_hits =
             scan_doc_tombstones_in_lines(EXCISIONS, &c_lines, "ffi/include/liminika/demo.h");
-        assert!(c_hits.iter().any(|h| h.contains("EXC-12")));
+        assert!(c_hits.iter().any(|h| h.contains("P-01")));
 
         // Frozen benchmarks.md and EXCISION_MAP.md are exempt from Layer C.
         assert!(
-            scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "docs/architecture/benchmarks.md")
+            scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "archive/eval/benchmarks.md")
                 .is_empty()
         );
         assert!(
             scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, EXCISION_MAP_REL_PATH).is_empty()
         );
 
-        // Identifier doc tombstones require identifier boundaries on both sides (so
-        // `resolve_junctions` does not false-match `resolve_junctions_in_step`).
-        let safe_super = "/// Delegates internally via `resolve_junctions_in_step`.\n";
+        // Identifier doc tombstones require identifier boundaries on both sides.
+        let safe_super = "/// Uses `domain_map_mut_guard` safely.\n";
         let safe_lines = extract_rust_doc_and_test_fn_lines(
             safe_super,
-            &strip_comments_and_literals_preserve_tests(safe_super),
+            ParsedRustFile::from_source(safe_super.to_string()).full_code(),
         );
         assert!(
-            scan_doc_tombstones_in_lines(EXCISIONS, &safe_lines, "crates/kernel/src/demo.rs")
-                .is_empty()
+            scan_doc_tombstones_in_lines(
+                EXCISIONS,
+                &safe_lines,
+                "substrate/interpretation/runtime/src/demo.rs"
+            )
+            .is_empty()
         );
-        let exact_obsolete = concat!("/// Calls `resolve_", "junctions` directly.\n");
+        let exact_obsolete = concat!("/// Calls `domain_map_", "mut` directly.\n");
         let exact_lines = extract_rust_doc_and_test_fn_lines(
             exact_obsolete,
-            &strip_comments_and_literals_preserve_tests(exact_obsolete),
+            ParsedRustFile::from_source(exact_obsolete.to_string()).full_code(),
         );
         assert!(
-            scan_doc_tombstones_in_lines(EXCISIONS, &exact_lines, "crates/kernel/src/demo.rs")
-                .iter()
-                .any(|h| h.contains("EXC-28"))
+            scan_doc_tombstones_in_lines(
+                EXCISIONS,
+                &exact_lines,
+                "substrate/interpretation/runtime/src/demo.rs"
+            )
+            .iter()
+            .any(|h| h.contains("P-02"))
         );
 
         // `--why-locus` reverse lookup works on structs, modules, and unknown queries.
@@ -528,5 +677,122 @@ mod tests {
         assert!(q2.contains("EXC-10"));
         let q_none = query_why_locus("nonexistent_symbol_xyz");
         assert!(q_none.contains("No excision records matched"));
+    }
+
+    #[test]
+    fn clause4_positive_control_canaries_fire_for_every_permanent_excision_record() {
+        let perm_ids: Vec<&str> = EXCISIONS
+            .iter()
+            .filter(|r| r.tier.is_permanent())
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(perm_ids, vec!["P-01", "P-02", "P-03", "P-04"]);
+        assert!(perm_ids.len() <= MAX_PERMANENT_EXCISIONS);
+
+        let canaries = [
+            (
+                "P-01",
+                concat!("pub fn f() { let _ = ", "CONTAINER_", "VERSION_V07; }\n"),
+            ),
+            (
+                "P-02",
+                concat!("pub fn f() { let _ = ", "telemetry_", "index_mut(); }\n"),
+            ),
+            (
+                "P-03",
+                concat!("pub fn f() { let _ = ", "Sidecar", "TurnResult; }\n"),
+            ),
+            ("P-04", concat!("pub fn f() { let _ = ", "air", "lock; }\n")),
+        ];
+        for (expected_id, snippet) in canaries {
+            let hits = scan_ident_tombstones_in_code(
+                EXCISIONS,
+                snippet,
+                "substrate/interpretation/runtime/src/canary.rs",
+            );
+            assert!(
+                hits.iter().any(|h| h.contains(expected_id)),
+                "Permanent canary `{expected_id}` failed to fire on `{snippet}`; got: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clause2_and_clause3_controls_for_overdue_migrations_permanent_cap_and_ghost_paths() {
+        // SemVer core parsing: valid core, prerelease, build; invalid rejected fail-closed.
+        assert_eq!(parse_semver_core("0.9.0"), Ok((0, 9, 0)));
+        assert_eq!(parse_semver_core("0.11.0-rc.1+build.4"), Ok((0, 11, 0)));
+        assert!(parse_semver_core("0.9").is_err());
+        assert!(parse_semver_core("0.9.0-").is_err());
+        assert!(parse_semver_core(" 0.9.0").is_err());
+
+        // Live EXCISIONS passes at 0.9.0 and 0.10.0, fails at 0.11.0 and 0.11.0-alpha.1.
+        assert!(audit_excision_lifecycle(EXCISIONS, "0.9.0").is_empty());
+        assert!(audit_excision_lifecycle(EXCISIONS, "0.10.0").is_empty());
+        let overdue_11 = audit_excision_lifecycle(EXCISIONS, "0.11.0-alpha.1");
+        assert!(overdue_11.iter().any(|v| v.contains("EXC-01")));
+        assert!(!overdue_11.iter().any(|v| v.contains("MIG-V10-REORG")));
+        let overdue_100 = audit_excision_lifecycle(EXCISIONS, "1.0.0");
+        assert!(overdue_100.iter().any(|v| v.contains("MIG-V10-REORG")));
+
+        // Permanent > 8 fails closed.
+        let dummy_perm = ExcisionRecord {
+            id: "P-OVER",
+            tier: ExcisionTier::Permanent,
+            locus: "test",
+            offset_or_scope: "test",
+            excised_in: "v0.10.0",
+            disposition: ExcisionDisposition::Deleted,
+            path_tombstones: &[],
+            ident_tombstones: &[],
+            doc_tombstones: &[],
+            replacement: "None",
+            rationale: "test",
+            guarding_anchor: "test",
+            reconstruction_trigger: "None",
+        };
+        let too_many = vec![dummy_perm; MAX_PERMANENT_EXCISIONS + 1];
+        let cap_hits = audit_excision_lifecycle(&too_many, "0.9.0");
+        assert!(cap_hits.iter().any(|v| v.contains("Permanent cap")));
+
+        // Clause 3: No-Ghost-Path Guard.
+        let mut tree_paths = BTreeSet::new();
+        tree_paths.insert("substrate/abstraction/kernel/src/lib.rs");
+        tree_paths.insert("docs/maps/ARCHITECTURE_MAP.md");
+
+        let ok_records = [ExcisionRecord {
+            id: "MIG-OK",
+            tier: ExcisionTier::Migration {
+                prune_at: (1, 0, 0),
+            },
+            locus: "test",
+            offset_or_scope: "test",
+            excised_in: "v0.10.0",
+            disposition: ExcisionDisposition::Deleted,
+            path_tombstones: &[
+                "crates",
+                "docs/architecture",
+                "substrate/abstraction/kernel/src/ensemble.rs",
+                "crates/store",
+            ],
+            ident_tombstones: &[],
+            doc_tombstones: &[],
+            replacement: "None",
+            rationale: "test",
+            guarding_anchor: "test",
+            reconstruction_trigger: "None",
+        }];
+        assert!(
+            audit_no_ghost_paths(&ok_records, &tree_paths).is_empty(),
+            "root, live-parent, and tombstoned-parent paths must pass"
+        );
+
+        let ghost_records = [ExcisionRecord {
+            id: "MIG-GHOST",
+            path_tombstones: &["nonexistent_dir/sub/deleted.rs"],
+            ..ok_records[0]
+        }];
+        let ghost_hits = audit_no_ghost_paths(&ghost_records, &tree_paths);
+        assert!(ghost_hits.iter().any(|v| v.contains("ghost path")));
     }
 }

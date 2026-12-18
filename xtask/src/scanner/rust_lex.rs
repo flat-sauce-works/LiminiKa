@@ -1,8 +1,9 @@
 // name: xtask/src/scanner/rust_lex.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency Rust lexical scanner, `#[cfg(test)]` splitter, attribute iterator, and
-//! production `enum` / `extern "C" fn` item extractors.
+//! Zero-dependency C/C++/`.lmnk` comment & literal strippers and lightweight identifier/attribute
+//! helpers. Rust `.rs` files are lexed once via [`super::ParsedRustFile`] cached in
+//! [`super::RepoTree`].
 
 use std::collections::BTreeSet;
 
@@ -220,140 +221,6 @@ pub fn strip_literals_preserve_lines(clean_text: &str) -> String {
     out
 }
 
-/// Replaces Rust outer (`#[...]`) and inner (`#![...]`) attributes with spaces while preserving
-/// exact 1-based line numbers. Assumes comments and string literals have already been stripped.
-pub fn strip_attributes_preserve_lines(code_only: &str) -> String {
-    let bytes = code_only.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(n);
-    let mut i = 0;
-
-    while i < n {
-        if bytes[i] == b'#' {
-            let mut j = i + 1;
-            if j < n && bytes[j] == b'!' {
-                j += 1;
-            }
-            while j < n && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < n && bytes[j] == b'[' {
-                let mut depth = 0usize;
-                let mut k = i;
-                while k < n {
-                    let b = bytes[k];
-                    if b == b'\n' {
-                        out.push('\n');
-                    } else {
-                        out.push(' ');
-                    }
-                    if b == b'[' {
-                        depth += 1;
-                    } else if b == b']' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            k += 1;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                i = k;
-                continue;
-            }
-        }
-        let ch = code_only[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-/// Returns 0-based line indices belonging exclusively to `#[cfg(test)]` items (only lines whose
-/// entire non-whitespace content falls inside an exact [`super::rust_ir::RustIr`] `#[cfg(test)]`
-/// byte span are excluded; trailing production code on the closing line is preserved).
-pub fn find_cfg_test_module_lines(lines: &[&str]) -> BTreeSet<usize> {
-    if lines.is_empty()
-        || !lines
-            .iter()
-            .any(|line| line.contains("cfg") && line.contains("test"))
-    {
-        return BTreeSet::new();
-    }
-    let joined = lines.join("\n");
-    let ir = super::rust_ir::RustIr::parse(&joined);
-    if ir.cfg_test_spans.is_empty() {
-        return BTreeSet::new();
-    }
-    let blanked = ir.blank_cfg_test_exact(&joined);
-    let mut excluded = BTreeSet::new();
-    for (idx, (orig, masked)) in lines.iter().zip(blanked.split('\n')).enumerate() {
-        if masked.trim().is_empty()
-            && (!orig.trim().is_empty() || is_line_inside_spans(&joined, idx, &ir.cfg_test_spans))
-        {
-            excluded.insert(idx);
-        }
-    }
-    excluded
-}
-
-fn is_line_inside_spans(joined: &str, target_line_idx: usize, spans: &[(usize, usize)]) -> bool {
-    let mut offset = 0usize;
-    for (idx, line) in joined.split('\n').enumerate() {
-        if idx == target_line_idx {
-            return spans.iter().any(|&(s, e)| offset >= s && offset < e);
-        }
-        offset += line.len() + 1;
-    }
-    false
-}
-
-/// Returns `(1-based lineno, line)` pairs excluding `#[cfg(test)]` blocks.
-pub fn strip_cfg_test_tail<'a>(lines: &[&'a str]) -> Vec<(usize, &'a str)> {
-    let excluded = find_cfg_test_module_lines(lines);
-    lines
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| !excluded.contains(idx))
-        .map(|(idx, &line)| (idx + 1, line))
-        .collect()
-}
-
-/// Replaces exact `#[cfg(test)]` byte spans with ASCII spaces while preserving 1-based line
-/// numbers and keeping any trailing production code on the closing `}` / `;` line intact.
-pub fn blank_cfg_test_modules(source: &str) -> String {
-    if !source.contains("cfg") || !source.contains("test") {
-        return source.to_string();
-    }
-    let ir = super::rust_ir::RustIr::parse(source);
-    ir.blank_cfg_test_exact(source)
-}
-
-/// Strips `#[cfg(test)]` items (exact byte ranges), comments, and string/char literals via
-/// [`super::rust_ir::RustIr`] while preserving 1-based line numbers and byte offsets.
-pub fn extract_non_test_code(source: &str) -> String {
-    let ir = super::rust_ir::RustIr::parse(source);
-    ir.render_code_preserve_lines(source, false, false, true)
-}
-
-/// Strips comments and string/char literals via [`super::rust_ir::RustIr`] while preserving
-/// `#[cfg(test)]` modules and 1-based line numbers.
-pub fn strip_comments_and_literals_preserve_tests(source: &str) -> String {
-    let ir = super::rust_ir::RustIr::parse(source);
-    ir.render_code_preserve_lines(source, true, false, true)
-}
-
-/// Extracts ONLY test-module code (`#[cfg(test)]` spans) from `source` via
-/// [`super::rust_ir::RustIr`], stripping comments and string/char literals while preserving lines.
-pub fn extract_test_only_code(source: &str) -> String {
-    if !source.contains("cfg") || !source.contains("test") {
-        return String::new();
-    }
-    let ir = super::rust_ir::RustIr::parse(source);
-    ir.render_test_only_code(source)
-}
-
 /// Returns all `(byte_offset, ident)` occurrences in `text`.
 pub fn iter_idents(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
@@ -441,22 +308,24 @@ pub fn iter_all_attributes(code: &str) -> Vec<(usize, bool, String)> {
     out
 }
 
-/// Extracts all top-level variant names of `pub enum <enum_name> { ... }` from production Rust
-/// source, skipping comments, literals, attributes, and nested struct/tuple payloads.
-pub fn parse_rust_enum_variants(source: &str, enum_name: &str) -> Result<Vec<String>, String> {
-    let code = strip_attributes_preserve_lines(&extract_non_test_code(source));
+/// Extracts all top-level variant names of `pub enum <enum_name> { ... }` from attribute-free
+/// production Rust code (`ParsedRustFile::prod_code_no_attrs`).
+pub fn parse_rust_enum_variants_from_code(
+    code: &str,
+    enum_name: &str,
+) -> Result<Vec<String>, String> {
     let bytes = code.as_bytes();
     let n = bytes.len();
     let mut pos = 0usize;
 
     while pos < n {
-        let Some((ident, next)) = read_ident(&code, pos) else {
+        let Some((ident, next)) = read_ident(code, pos) else {
             pos += 1;
             continue;
         };
         if ident == "enum" {
             let name_pos = skip_ws(bytes, next);
-            if let Some((found, after_name)) = read_ident(&code, name_pos)
+            if let Some((found, after_name)) = read_ident(code, name_pos)
                 && found == enum_name
             {
                 let mut brace_pos = after_name;
@@ -489,7 +358,7 @@ pub fn parse_rust_enum_variants(source: &str, enum_name: &str) -> Result<Vec<Str
                         }
                         if expect_variant
                             && is_ident_start(b)
-                            && let Some((vname, after_v)) = read_ident(&code, i)
+                            && let Some((vname, after_v)) = read_ident(code, i)
                         {
                             variants.push(vname.to_string());
                             expect_variant = false;
@@ -518,14 +387,4 @@ pub fn parse_rust_enum_variants(source: &str, enum_name: &str) -> Result<Vec<Str
         pos = next;
     }
     Err(format!("missing `pub enum {enum_name}` definition"))
-}
-
-/// Extracts all `pub [unsafe] extern "C" fn <name>(` exported symbol names from non-test Rust
-/// source via [`super::rust_ir::RustIr`].
-pub fn extract_extern_c_fns(source: &str) -> Vec<String> {
-    let ir = super::rust_ir::RustIr::parse(source);
-    ir.extract_pub_extern_c_fns(source)
-        .into_iter()
-        .map(|f| f.name)
-        .collect()
 }

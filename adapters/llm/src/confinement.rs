@@ -11,7 +11,7 @@
 //!   `"[REDACTED]"` with zero payload text, zero byte length, and zero hash digest (preventing
 //!   length side-channels and dictionary hash probes).
 //! - [`PackScope`] separates public-only projections from local-inclusive diagnostics without
-//!   requiring `liminika-host` under `--no-default-features`.
+//!   requiring `liminika-runtime` under `--no-default-features`.
 
 use core::fmt;
 
@@ -102,7 +102,7 @@ impl TextSensitivity {
 
 /// Visibility scope governing pure-adapter text sketching and budget packing.
 ///
-/// Mirrors `liminika_host::TelemetryScope` without depending on `liminika-host` under
+/// Mirrors `liminika_runtime::TelemetryScope` without depending on `liminika-runtime` under
 /// `--no-default-features`. When the `runtime` feature is active, `From<TelemetryScope>` bridges
 /// the two cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

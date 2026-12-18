@@ -22,7 +22,10 @@ use std::process::{Command, ExitCode};
 
 use crate::ci_local::CiLocalOptions;
 use crate::cpp_check::CppCheckMode;
-use crate::envelope::UNIX_CHECK_TARGET;
+use crate::envelope::{
+    ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH, EXCISION_MAP_REL_PATH,
+    UNIX_CHECK_TARGET, VERIFICATION_MAP_REL_PATH,
+};
 use crate::fix::FixMode;
 
 #[derive(Default)]
@@ -33,10 +36,13 @@ struct CliArgs {
     check_cpp: Option<CppCheckMode>,
     check_unix: bool,
     ci_local: bool,
+    fast: bool,
+    sync_maps: bool,
     verify_diff: bool,
     verify_diff_base: Option<String>,
     full: bool,
     skip_deny: bool,
+    eval: bool,
     cuda: bool,
     dry_run: bool,
     fix: bool,
@@ -44,6 +50,7 @@ struct CliArgs {
     mermaid_workspace: bool,
     verification_map: bool,
     excision_map: bool,
+    boundary_cell_map: bool,
     why_locus: Option<String>,
     audit_dead: bool,
     with_rustc: bool,
@@ -74,12 +81,15 @@ fn print_help() {
                                 on a single workspace crate (by package name, ident, or dir).\n\
            --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
-           --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
-           --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--cuda`).\n\
+           --check-unix         Run locked cross-target Clippy & rustdoc for `x86_64-unknown-linux-gnu`.\n\
+           --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
+           --fast               Run `< 10 s` Fast Inner Loop (envelope + fmt + workspace check).\n\
+           --sync-maps          Regenerate all 4 auto-generated maps under `docs/maps/`.\n\
            --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
            --full               Include 5x `zero_alloc`, 4-crate Miri, and CMake/CTest in `--ci-local`.\n\
            --skip-deny          Skip `cargo deny` inside `--ci-local`.\n\
-           --cuda               Include CUDA Clippy on `eval/candle_eval` inside `--ci-local`.\n\
+           --eval               Include decoupled `archive/eval/candle_eval` checks in `--ci-local`.\n\
+           --cuda               Include CUDA Clippy on `archive/eval/candle_eval` inside `--ci-local`.\n\
            --dry-run            Print `--verify-diff` plan without executing commands.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\
@@ -87,6 +97,7 @@ fn print_help() {
            --mermaid-workspace  Emit Mermaid flowchart TD of active workspace crates.\n\
            --verification-map   Emit `VERIFICATION_MAP.md` from the Static Verification Envelope.\n\
            --excision-map       Emit `EXCISION_MAP.md` from the Topological Excision Ledger.\n\
+           --boundary-cell-map  Emit `BOUNDARY_CELL_MAP.md` from the BoundaryCell Ledger.\n\
            --why-locus <QUERY>  Reverse-lookup excised symbols, offsets, or files by locus/token.\n\
            --audit-dead         Run non-blocking 3-bucket zero-consumer `pub` export audit\n\
                                 (combine with `--with-rustc` for compiler dead-code diagnostics).\n\
@@ -125,6 +136,8 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             }
             "--check-unix" => args.check_unix = true,
             "--ci-local" => args.ci_local = true,
+            "--fast" => args.fast = true,
+            "--sync-maps" => args.sync_maps = true,
             "--verify-diff" => {
                 args.verify_diff = true;
                 if it.peek().is_some_and(|next| !next.starts_with('-')) {
@@ -133,12 +146,14 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             }
             "--full" => args.full = true,
             "--skip-deny" => args.skip_deny = true,
+            "--eval" => args.eval = true,
             "--cuda" => args.cuda = true,
             "--dry-run" => args.dry_run = true,
             "--hotspots" => args.hotspots = true,
             "--mermaid-workspace" => args.mermaid_workspace = true,
             "--verification-map" => args.verification_map = true,
             "--excision-map" => args.excision_map = true,
+            "--boundary-cell-map" => args.boundary_cell_map = true,
             "--why-locus" => {
                 let Some(q) = it.next() else {
                     return Err("missing query for `--why-locus`".to_string());
@@ -189,11 +204,14 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.check_cpp.is_some()
             || args.check_unix
             || args.ci_local
+            || args.fast
+            || args.sync_maps
             || args.verify_diff
             || args.hotspots
             || args.mermaid_workspace
             || args.verification_map
             || args.excision_map
+            || args.boundary_cell_map
             || args.why_locus.is_some()
             || args.audit_dead
             || args.render_benchmarks.is_some()
@@ -228,7 +246,8 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
     }
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(&cargo)
+
+    let clippy_ws_status = Command::new(&cargo)
         .env_remove("RUSTFLAGS")
         .args([
             "clippy",
@@ -245,14 +264,95 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
         .current_dir(root)
         .status()
         .map_err(|e| format!("failed to execute cargo clippy for `{UNIX_CHECK_TARGET}`: {e}"))?;
-    if !status.success() {
+    if !clippy_ws_status.success() {
         return Err(format!(
-            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`) failed (exit {:?})",
-            status.code()
+            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`, workspace) failed (exit {:?})",
+            clippy_ws_status.code()
         ));
     }
+
+    let clippy_llm_status = Command::new(&cargo)
+        .env_remove("RUSTFLAGS")
+        .args([
+            "clippy",
+            "--locked",
+            "--target",
+            UNIX_CHECK_TARGET,
+            "-p",
+            "liminika-llm",
+            "--no-default-features",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| {
+            format!("failed to execute cargo clippy (liminika-llm minimal) for `{UNIX_CHECK_TARGET}`: {e}")
+        })?;
+    if !clippy_llm_status.success() {
+        return Err(format!(
+            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`, liminika-llm minimal) failed (exit {:?})",
+            clippy_llm_status.code()
+        ));
+    }
+
+    let doc_ws_status = Command::new(&cargo)
+        .env_remove("RUSTFLAGS")
+        .env("RUSTDOCFLAGS", "-D warnings")
+        .args([
+            "doc",
+            "--locked",
+            "--target",
+            UNIX_CHECK_TARGET,
+            "--no-deps",
+            "--workspace",
+            "--all-features",
+            "-j",
+            "1",
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to execute cargo doc for `{UNIX_CHECK_TARGET}`: {e}"))?;
+    if !doc_ws_status.success() {
+        return Err(format!(
+            "Linux cross-target rustdoc (`{UNIX_CHECK_TARGET}`, workspace) failed (exit {:?})",
+            doc_ws_status.code()
+        ));
+    }
+
+    let doc_llm_status = Command::new(&cargo)
+        .env_remove("RUSTFLAGS")
+        .env("RUSTDOCFLAGS", "-D warnings")
+        .args([
+            "doc",
+            "--locked",
+            "--target",
+            UNIX_CHECK_TARGET,
+            "--no-deps",
+            "-p",
+            "liminika-llm",
+            "--no-default-features",
+            "-j",
+            "1",
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| {
+            format!(
+                "failed to execute cargo doc (liminika-llm minimal) for `{UNIX_CHECK_TARGET}`: {e}"
+            )
+        })?;
+    if !doc_llm_status.success() {
+        return Err(format!(
+            "Linux cross-target rustdoc (`{UNIX_CHECK_TARGET}`, liminika-llm minimal) failed (exit {:?})",
+            doc_llm_status.code()
+        ));
+    }
+
     println!(
-        "Linux cross-target clippy passed (`{UNIX_CHECK_TARGET}`, --workspace --all-targets --all-features)."
+        "Linux cross-target clippy + rustdoc passed (`{UNIX_CHECK_TARGET}`, workspace + liminika-llm minimal)."
     );
     Ok(())
 }
@@ -300,10 +400,59 @@ fn main() -> ExitCode {
     let mut exit_code = ExitCode::SUCCESS;
     let mut printed_any = false;
 
+    if args.fast {
+        if let Err(err) = ci_local::run_fast_inner_loop(&root) {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.sync_maps {
+        let tree = match scanner::RepoTree::scan(&root) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("Error: failed to scan repository tree: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let targets = [
+            (
+                ARCHITECTURE_MAP_REL_PATH,
+                render::render_architecture_map_md(&root, &tree),
+                "architecture map",
+            ),
+            (
+                VERIFICATION_MAP_REL_PATH,
+                render::render_verification_map_md(&root),
+                "verification map",
+            ),
+            (
+                EXCISION_MAP_REL_PATH,
+                render::render_excision_map_md(&root),
+                "excision map",
+            ),
+            (
+                BOUNDARY_CELL_MAP_REL_PATH,
+                render::render_boundary_cell_map_md(&root),
+                "boundary cell map",
+            ),
+        ];
+        for (rel, content, label) in targets {
+            let out_path = root.join(rel);
+            if let Err(e) = emit_diagram(&content, Some(&out_path), label, printed_any) {
+                eprintln!("Error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        printed_any = true;
+    }
+
     if args.ci_local {
         let opts = CiLocalOptions {
             full: args.full,
             skip_deny: args.skip_deny,
+            eval: args.eval,
             cuda: args.cuda,
         };
         if let Err(err) = ci_local::run_ci_local(&root, opts) {
@@ -320,6 +469,7 @@ fn main() -> ExitCode {
         let opts = CiLocalOptions {
             full: args.full,
             skip_deny: args.skip_deny,
+            eval: args.eval,
             cuda: args.cuda,
         };
         if let Err(err) =
@@ -399,11 +549,27 @@ fn main() -> ExitCode {
         printed_any = true;
     }
 
+    let shared_tree = if (args.check && !args.fix) || args.hotspots || args.mermaid_workspace {
+        match scanner::RepoTree::scan(&root) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("Error: failed to scan repository tree: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     if args.check && !args.fix {
-        let mut violations = gates::run_checks(&root);
-        violations.extend(render::check_architecture_map_freshness(&root));
+        let tree = shared_tree.as_ref().expect("shared_tree scanned for check");
+        let mut violations = gates::run_checks_with_tree(&root, tree);
+        violations.extend(render::check_architecture_map_freshness_with_tree(
+            &root, tree,
+        ));
         violations.extend(render::check_verification_map_freshness(&root));
         violations.extend(render::check_excision_map_freshness(&root));
+        violations.extend(render::check_boundary_cell_map_freshness(&root));
         if !violations.is_empty() {
             println!("Error: architecture, purity, verification envelope, or hygiene violation:");
             for v in violations {
@@ -446,20 +612,26 @@ fn main() -> ExitCode {
         if printed_any {
             println!();
         }
-        print!("{}", render::format_hotspots(&root));
+        let tree = shared_tree
+            .as_ref()
+            .expect("shared_tree scanned for hotspots");
+        print!("{}", render::format_hotspots(&root, tree));
         printed_any = true;
     }
 
     if args.mermaid_workspace {
+        let tree = shared_tree
+            .as_ref()
+            .expect("shared_tree scanned for mermaid");
         let is_markdown = args
             .output
             .as_deref()
             .and_then(|p| p.extension().and_then(|e| e.to_str()))
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
         let rendered = if is_markdown {
-            render::render_architecture_map_md(&root)
+            render::render_architecture_map_md(&root, tree)
         } else {
-            render::render_mermaid_workspace(&root)
+            render::render_mermaid_workspace(&root, tree)
         };
         if let Err(e) = emit_diagram(
             &rendered,
@@ -545,6 +717,20 @@ fn main() -> ExitCode {
         printed_any = true;
     }
 
+    if args.boundary_cell_map {
+        let rendered = render::render_boundary_cell_map_md(&root);
+        if let Err(e) = emit_diagram(
+            &rendered,
+            args.output.as_deref(),
+            "boundary cell map",
+            printed_any,
+        ) {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
     if let Some(ref query) = args.why_locus {
         if printed_any {
             println!();
@@ -610,8 +796,8 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
             "}\n",
             "fn prod_b() {}\n",
         );
-        let stripped = scanner::extract_non_test_code(src);
-        let no_attrs = scanner::strip_attributes_preserve_lines(&stripped);
+        let parsed = scanner::ParsedRustFile::from_source(src.to_string());
+        let no_attrs = parsed.prod_code_no_attrs();
         assert!(no_attrs.contains("Demo"));
         assert!(no_attrs.contains("prod_b"));
         assert!(!no_attrs.contains("64"));
@@ -640,6 +826,10 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let ver_map = parse_args(vec!["--verification-map".to_string()]).unwrap();
         assert!(ver_map.verification_map);
         assert!(!ver_map.check);
+
+        let cell_map = parse_args(vec!["--boundary-cell-map".to_string()]).unwrap();
+        assert!(cell_map.boundary_cell_map);
+        assert!(!cell_map.check);
 
         let copyleft = parse_args(vec!["--check-copyleft".to_string()]).unwrap();
         assert!(copyleft.check_copyleft);

@@ -1,0 +1,100 @@
+// name: substrate/interpretation/spec/tests/spec_error_matrix.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Deterministic boundary error matrix exercising every [`SpecErrorKind`] variant and
+//! [`SpecDiagnosticKind`] lint in `liminika-spec` (`0 std::fs`, `0 unsafe`).
+
+#![forbid(unsafe_code)]
+
+use liminika_spec::{
+    LMNK_SPEC_MAX_INPUT_BYTES, SpecDiagnosticKind, SpecErrorKind, lint_document,
+    parse_and_validate_lmnk,
+};
+
+#[test]
+fn spec_parser_and_validator_fire_every_spec_error_kind_variant() {
+    // 1. LimitExceeded (> 1 MiB input cap).
+    let oversized = " ".repeat(LMNK_SPEC_MAX_INPUT_BYTES + 1);
+    let err = parse_and_validate_lmnk(&oversized).expect_err("oversized input must fail");
+    assert_eq!(err.kind, SpecErrorKind::LimitExceeded);
+
+    // 2. LexError (floating-point literal forbidden in .lmnk).
+    let float_src = r#"
+space root {
+    role = anchor
+    sig_hint = 1.5
+}
+"#;
+    let err = parse_and_validate_lmnk(float_src).expect_err("float literal must fail");
+    assert_eq!(err.kind, SpecErrorKind::LexError);
+
+    // 3. SyntaxError (missing closing brace).
+    let bad_syntax = "space root {\n    role = anchor\n";
+    let err = parse_and_validate_lmnk(bad_syntax).expect_err("unclosed brace must fail");
+    assert_eq!(err.kind, SpecErrorKind::SyntaxError);
+
+    // 4. DuplicateName (duplicate space identifier).
+    let dup_src = r#"
+space root { role = anchor }
+space root { role = anchor }
+"#;
+    let err = parse_and_validate_lmnk(dup_src).expect_err("duplicate space name must fail");
+    assert_eq!(err.kind, SpecErrorKind::DuplicateName);
+
+    // 5. UnknownReference (lane references undeclared port).
+    let unk_src = r#"
+space root {
+    role = anchor
+    port a { slot = 0 role = anchor }
+    lane l { ports = ghost required = a }
+}
+"#;
+    let err = parse_and_validate_lmnk(unk_src).expect_err("unknown port ref must fail");
+    assert_eq!(err.kind, SpecErrorKind::UnknownReference);
+
+    // 6. InvalidDigest (malformed BLAKE3 hex digest).
+    let digest_src = r#"
+resource cfg {
+    path = "cfg.bin"
+    blake3 = "not_a_valid_64_hex_digest"
+}
+space root { role = anchor }
+"#;
+    let err = parse_and_validate_lmnk(digest_src).expect_err("invalid digest must fail");
+    assert_eq!(err.kind, SpecErrorKind::InvalidDigest);
+
+    // 7. PortableUnderLocalParent.
+    let hier_src = r#"
+space vault {
+    role = anchor
+    local_only = true
+    space child {
+        parent_port = 1
+        role = subspace
+    }
+}
+"#;
+    let err = parse_and_validate_lmnk(hier_src).expect_err("portable under local must fail");
+    assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
+
+    // 8. InvalidStructure (empty document with zero spaces).
+    let err = parse_and_validate_lmnk("// empty document\n").expect_err("zero spaces must fail");
+    assert_eq!(err.kind, SpecErrorKind::InvalidStructure);
+
+    // 9. Advisory lint SpecDiagnosticKind::EgressLaneMissingRequiredSink.
+    let warn_src = r#"
+space root {
+    role = anchor
+    port a { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
+    port out { slot = 1 role = temporal tags = egress_sink }
+    lane l { ports = a | out required = a egress_path = true }
+}
+"#;
+    let doc = parse_and_validate_lmnk(warn_src).expect("valid blueprint");
+    let diags = lint_document(&doc);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.kind == SpecDiagnosticKind::EgressLaneMissingRequiredSink)
+    );
+}

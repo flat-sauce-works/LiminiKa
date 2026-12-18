@@ -8,6 +8,8 @@ on:
     branches: [ main, develop ]
   pull_request:
     branches: [ main, develop ]
+  schedule:
+    - cron: '0 6 * * 1'
   workflow_dispatch:
 
 concurrency:
@@ -31,6 +33,7 @@ jobs:
   # =========================================================================
   changes:
     name: Detect Changed Paths
+    if: ${{ github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -39,6 +42,7 @@ jobs:
     outputs:
       cpp: ${{ steps.filter.outputs.cpp }}
       rust: ${{ steps.filter.outputs.rust }}
+      eval: ${{ steps.filter.outputs.eval }}
       python: ${{ steps.filter.outputs.python }}
       spec: ${{ steps.filter.outputs.spec }}
       hygiene: ${{ steps.filter.outputs.hygiene }}
@@ -57,10 +61,8 @@ jobs:
           filters: |
             cpp:
               - 'ffi/**'
-              - 'crates/liminal/**'
-              - 'crates/kernel/**'
-              - 'crates/core/**'
-              - 'crates/ffi/**'
+              - 'substrate/abstraction/**'
+              - 'substrate/interpretation/ffi/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'cmake/**'
@@ -74,39 +76,38 @@ jobs:
               - '**/*.cc'
               - '**/*.cxx'
               - '.clang-format'
-              - '.github/workflows/**'
+              - '.github/workflows/ci.yml'
             rust:
-              - 'crates/**'
+              - 'substrate/**'
               - 'adapters/**'
-              - 'bridges/**'
-              - 'eval/**'
+              - 'platform/**'
+              - 'apps/**'
               - 'ffi/**'
               - 'xtask/**'
               - '.cargo/**'
               - 'examples/**'
               - 'fuzz/**'
-              - 'tests/**'
               - 'Cargo.toml'
-              - '**/Cargo.toml'
               - 'Cargo.lock'
-              - '**/Cargo.lock'
               - 'deny.toml'
-              - '**/*.rs'
-              - '.github/workflows/**'
+              - '.github/workflows/ci.yml'
+            eval:
+              - 'archive/eval/**'
+              - '.github/workflows/ci.yml'
             python:
               - 'scripts/**'
               - '**/*.py'
               - 'pyproject.toml'
               - 'requirements.txt'
-              - '.github/workflows/**'
+              - '.github/workflows/ci.yml'
             spec:
-              - 'crates/spec/**'
-              - 'crates/host/**'
-              - 'crates/store/**'
-              - 'crates/cli/**'
+              - 'substrate/interpretation/spec/**'
+              - 'substrate/interpretation/runtime/**'
+              - 'platform/**'
+              - 'apps/liminika/cli/**'
               - 'examples/spec/**'
               - '**/*.lmnk'
-              - '.github/workflows/**'
+              - '.github/workflows/ci.yml'
             hygiene:
               - 'Cargo.toml'
               - '**/Cargo.toml'
@@ -114,15 +115,16 @@ jobs:
               - '**/Cargo.lock'
               - 'deny.toml'
               - 'LICENSE*'
-              - 'crates/**'
+              - 'CITATION.cff'
+              - 'substrate/**'
               - 'adapters/**'
-              - 'bridges/**'
-              - 'eval/**'
+              - 'platform/**'
+              - 'apps/**'
+              - 'archive/**'
               - 'ffi/**'
               - 'xtask/**'
               - '.cargo/**'
               - 'scripts/**'
-              - 'tests/**'
               - 'examples/**'
               - 'fuzz/**'
               - 'cmake/**'
@@ -139,19 +141,21 @@ jobs:
               - '.github/workflows/**'
             meta:
               - 'CITATION.cff'
-              - '.github/workflows/**'
+              - '.github/workflows/ci.yml'
             docs:
               - 'docs/**'
+              - 'archive/eval/benchmarks.md'
               - '*.md'
               - '**/*.md'
               - '.github/SECURITY.md'
-              - '.github/workflows/**'
+              - '.github/workflows/ci.yml'
 
   # =========================================================================
   # 2A. LAYER 1: LICENSE & IP GATE (SOLE MANDATORY BOUNDARY — ALWAYS RUNS)
   # =========================================================================
   license-ip-gate:
     name: License & IP Gate (Mandatory)
+    if: ${{ github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -172,19 +176,22 @@ jobs:
           EVENT_BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          FROZEN_PATHS=(CITATION.cff docs/paper tests/fixtures)
+          FROZEN_PATHS=(CITATION.cff docs/paper archive/fixtures archive/eval/benchmarks.md adapters/llm/src/pooling/startup_prior_probes.txt)
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "workflow_dispatch event: skipping frozen-path diff gate."
             exit 0
           fi
 
-          CHANGED=""
+          BASE_REF=""
+          TARGET_REF=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             if git rev-parse --verify --quiet HEAD^2 >/dev/null 2>&1 && git rev-parse --verify --quiet HEAD^1 >/dev/null 2>&1; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only --no-renames HEAD^1 HEAD -- "${FROZEN_PATHS[@]}")
+              BASE_REF="HEAD^1"
+              TARGET_REF="HEAD"
             elif [ -n "$EVENT_BASE_REF" ] && git rev-parse --verify --quiet "origin/${EVENT_BASE_REF}" >/dev/null 2>&1; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only --no-renames "origin/${EVENT_BASE_REF}...HEAD" -- "${FROZEN_PATHS[@]}")
+              BASE_REF="$(git merge-base "origin/${EVENT_BASE_REF}" HEAD)"
+              TARGET_REF="HEAD"
             else
               echo "Error: Unable to resolve pull_request base commit for frozen-path verification."
               exit 1
@@ -192,55 +199,163 @@ jobs:
           elif [ "$EVENT_NAME" = "push" ]; then
             ZERO_SHA="0000000000000000000000000000000000000000"
             if [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "$ZERO_SHA" ] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null && git cat-file -e "${EVENT_SHA}^{commit}" 2>/dev/null; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only --no-renames "${EVENT_BEFORE}..${EVENT_SHA}" -- "${FROZEN_PATHS[@]}")
+              BASE_REF="$EVENT_BEFORE"
+              TARGET_REF="$EVENT_SHA"
             elif git rev-parse --verify --quiet HEAD~1 >/dev/null 2>&1; then
-              CHANGED=$(git -c core.quotepath=false diff --name-only --no-renames HEAD~1..HEAD -- "${FROZEN_PATHS[@]}")
+              BASE_REF="HEAD~1"
+              TARGET_REF="HEAD"
             else
               echo "Initial commit without parent history; skipping frozen-path diff gate."
               exit 0
             fi
           else
-            echo "Event '${EVENT_NAME}' is outside pull_request/push; skipping frozen-path diff gate."
-            exit 0
-          fi
-
-          if [ -n "$CHANGED" ]; then
-            echo "Error: Modifications to frozen archive paths (CITATION.cff, docs/paper/, tests/fixtures/) are prohibited:"
-            printf '%s\n' "$CHANGED"
+            echo "Error: Unsupported event '${EVENT_NAME}' for frozen-path diff gate (fail-closed)."
             exit 1
           fi
-          echo "Frozen archive paths (CITATION.cff, docs/paper/, tests/fixtures/) are untouched."
+
+          # Self-expiring v0.9.0 -> v0.10.0 archive relocation allowlist (remove in v0.11.0).
+          # Accepts a detected path only when all four conditions hold simultaneously:
+          #   1. Exact 6-file whitelist match (no wildcards; CITATION.cff, docs/paper/*, and
+          #      startup_prior_probes.txt are never eligible).
+          #   2. New path is absent in BASE_REF and old path is absent in TARGET_REF
+          #      (auto-expires permanently once main contains v0.10.0).
+          #   3. Both BASE_REF old path and TARGET_REF new path are strictly 100644 blob
+          #      (rejects mode changes such as 100755 or symlinks 120000).
+          #   4. Git blob object hashes match bit-for-bit (0-byte content identity).
+          verify_v010_relocation() {
+            local new_path="$1"
+            local old_path=""
+            case "$new_path" in
+              "archive/eval/benchmarks.md")
+                old_path="docs/architecture/benchmarks.md" ;;
+              "archive/fixtures/extended_boundary_probes.txt")
+                old_path="tests/fixtures/extended_boundary_probes.txt" ;;
+              "archive/fixtures/gcso_eval_samples.txt")
+                old_path="tests/fixtures/gcso_eval_samples.txt" ;;
+              "archive/fixtures/ja_multilingual_probes.txt")
+                old_path="tests/fixtures/ja_multilingual_probes.txt" ;;
+              "archive/fixtures/ood_selectivity_probes.txt")
+                old_path="tests/fixtures/ood_selectivity_probes.txt" ;;
+              "archive/fixtures/steering_physics_probes.txt")
+                old_path="tests/fixtures/steering_physics_probes.txt" ;;
+              *)
+                return 1 ;;
+            esac
+
+            local base_new target_old base_old target_new
+            base_new="$(git -c core.quotepath=false ls-tree "$BASE_REF" -- "$new_path")" || return 1
+            if [ -n "$base_new" ]; then
+              return 1
+            fi
+            target_old="$(git -c core.quotepath=false ls-tree "$TARGET_REF" -- "$old_path")" || return 1
+            if [ -n "$target_old" ]; then
+              return 1
+            fi
+
+            base_old="$(git -c core.quotepath=false ls-tree "$BASE_REF" -- "$old_path")" || return 1
+            target_new="$(git -c core.quotepath=false ls-tree "$TARGET_REF" -- "$new_path")" || return 1
+            if [ -z "$base_old" ] || [ -z "$target_new" ]; then
+              return 1
+            fi
+            if [[ "$base_old" == *$'\n'* ]] || [[ "$target_new" == *$'\n'* ]]; then
+              return 1
+            fi
+
+            local base_mode base_type base_hash base_file
+            local target_mode target_type target_hash target_file
+            IFS=$' \t' read -r base_mode base_type base_hash base_file <<< "$base_old"
+            IFS=$' \t' read -r target_mode target_type target_hash target_file <<< "$target_new"
+
+            if [ "$base_mode" = "100644" ] && [ "$base_type" = "blob" ] && [ "$base_file" = "$old_path" ] \
+              && [ "$target_mode" = "100644" ] && [ "$target_type" = "blob" ] && [ "$target_file" = "$new_path" ] \
+              && [ -n "$base_hash" ] && [ "$base_hash" = "$target_hash" ]; then
+              echo "Verified 0-byte archive relocation (100644 blob): ${old_path} -> ${new_path} (${target_hash})"
+              return 0
+            fi
+            return 1
+          }
+
+          CHANGED="$(git -c core.quotepath=false diff --name-only --no-renames "$BASE_REF" "$TARGET_REF" -- "${FROZEN_PATHS[@]}")"
+          VIOLATIONS=()
+          if [ -n "$CHANGED" ]; then
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              if ! verify_v010_relocation "$path"; then
+                VIOLATIONS+=("$path")
+              fi
+            done <<< "$CHANGED"
+          fi
+
+          if [ "${#VIOLATIONS[@]}" -gt 0 ]; then
+            echo "Error: Modifications to frozen archive paths (CITATION.cff, docs/paper/, archive/fixtures/, archive/eval/benchmarks.md, adapters/llm/src/pooling/startup_prior_probes.txt) are prohibited:"
+            printf '%s\n' "${VIOLATIONS[@]}"
+            exit 1
+          fi
+          echo "Frozen archive paths (11 files across 5 paths) are untouched."
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-deny
 
-      - name: Run cargo-deny check (Advisories, Licenses, Bans, Sources)
+      - name: Run cargo-deny check (Root Workspace - Advisories, Licenses, Bans, Sources)
         run: |
           if [ ! -f "deny.toml" ]; then
             echo "Error: Required deny.toml is missing."
             exit 1
           fi
           cargo deny --locked check advisories bans licenses sources
-          if [ ! -f "eval/candle_eval/deny.toml" ]; then
-            echo "Error: Required eval/candle_eval/deny.toml is missing."
-            exit 1
-          fi
-          cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml check advisories bans licenses sources
-          if [ ! -f "bridges/llama/deny.toml" ]; then
-            echo "Error: Required bridges/llama/deny.toml is missing."
-            exit 1
-          fi
-          cargo deny --locked --manifest-path bridges/llama/Cargo.toml --config bridges/llama/deny.toml check advisories bans licenses sources
 
       - name: Scan Copyleft & Non-Permissive License Keywords (xtask Envelope)
         run: cargo run --locked -p xtask -- --check-copyleft
+
+  # =========================================================================
+  # 2A-2. DECOUPLED EVAL SUPPLY-CHAIN & CPU CHECK (ARCHIVE/EVAL ONLY)
+  # =========================================================================
+  eval-supply-chain-gate:
+    name: Decoupled Eval Supply-Chain & CPU Gate
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (needs.changes.outputs.eval == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Enable Rust caching (eval)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: archive/eval/candle_eval -> target
+          key: eval-linux
+
+      - name: Run cargo-deny, fmt, clippy, and CPU tests on archive/eval/candle_eval
+        run: |
+          cargo deny --locked --manifest-path archive/eval/candle_eval/Cargo.toml --config archive/eval/candle_eval/deny.toml check advisories bans licenses sources
+          cargo metadata --manifest-path archive/eval/candle_eval/Cargo.toml --format-version 1 --locked >/dev/null
+          cargo fmt --manifest-path archive/eval/candle_eval/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path archive/eval/candle_eval/Cargo.toml --lib --bins
 
   # =========================================================================
   # 2B. LAYER 2: HYGIENE, VERSION PARITY & ARCHITECTURE CHECK
@@ -261,7 +376,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -270,123 +385,17 @@ jobs:
         with:
           key: xtask-linux
 
-      - name: Verify Index LF Line Endings (No i/crlf)
-        run: |
-          python3 - << 'PY'
-          import pathlib
-          import subprocess
-          import sys
-
-          out = subprocess.check_output(["git", "ls-files", "--eol"], text=True)
-          bad = []
-          for line in out.splitlines():
-              if "\t" not in line:
-                  continue
-              meta, rel = line.split("\t", 1)
-              if pathlib.Path(rel).suffix.lower() in {".bat", ".cmd"}:
-                  continue
-              tokens = meta.split()
-              if tokens and tokens[0] in {"i/crlf", "i/mixed"}:
-                  bad.append(f"{tokens[0]} {rel}")
-
-          if bad:
-              print("Error: Tracked text files with CRLF/mixed line endings in git index:", *bad, sep="\n  ")
-              sys.exit(1)
-          print("All tracked non-batch files have LF line endings in the git index.")
-          PY
-
-      - name: Verify Working-Tree LF & Two-Line SPDX Headers (xtask SSOT)
+      - name: Verify Git Index LF, Working-Tree LF & Two-Line SPDX Headers (xtask SSOT)
         run: cargo run --locked -p xtask -- --fix --check
 
-      - name: Verify Workspace & C-ABI Version String Parity
-        run: |
-          python3 - << 'PY'
-          import pathlib
-          import re
-          import sys
-
-          def read(path):
-              return pathlib.Path(path).read_text(encoding="utf-8")
-
-          def must_match(pattern, text, label):
-              m = re.search(pattern, text)
-              if m is None:
-                  print(f"Error: Version parity pattern not found for {label}: {pattern}")
-                  sys.exit(1)
-              return m
-
-          root_toml = read("Cargo.toml")
-          ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', root_toml, "Cargo.toml version").group(1)
-          members_block = must_match(r'(?s)\[workspace\].*?members\s*=\s*\[(.*?)\]', root_toml, "Cargo.toml members").group(1)
-          members = re.findall(r'"([^"]+)"', members_block)
-          if not members:
-              print("Error: No workspace members discovered in Cargo.toml.")
-              sys.exit(1)
-          checks = []
-          for member in members:
-              manifest = f"{member}/Cargo.toml"
-              text = read(manifest)
-              for m in re.finditer(r'(?m)^(liminika-[a-z0-9_-]+)\s*=\s*\{([^}]*)\}', text):
-                  dep, body = m.group(1), m.group(2)
-                  if "path" not in body:
-                      continue
-                  dep_ver = must_match(
-                      r'version\s*=\s*"([^"]+)"',
-                      body,
-                      f"{manifest} {dep} version",
-                  ).group(1)
-                  checks.append((f"{manifest} {dep}", dep_ver == ver))
-
-          candle_eval_ver = must_match(
-              r'(?m)^version\s*=\s*"([^"]+)"',
-              read("eval/candle_eval/Cargo.toml"),
-              "eval/candle_eval/Cargo.toml version",
-          ).group(1)
-          bridge_llama_ver = must_match(
-              r'(?m)^version\s*=\s*"([^"]+)"',
-              read("bridges/llama/Cargo.toml"),
-              "bridges/llama/Cargo.toml version",
-          ).group(1)
-          fuzz_ver = must_match(
-              r'(?m)^version\s*=\s*"([^"]+)"',
-              read("fuzz/Cargo.toml"),
-              "fuzz/Cargo.toml version",
-          ).group(1)
-          ffi_cmake = must_match(
-              r'project\(LiminiKa\s+VERSION\s+(\d+\.\d+\.\d+)',
-              read("ffi/CMakeLists.txt"),
-              "ffi/CMakeLists.txt project VERSION",
-          ).group(1)
-          c_str = must_match(
-              r'#define\s+LMNK_ABI_VERSION_STRING\s+"([^"]+)"',
-              read("ffi/include/liminika/lmnk_types.h"),
-              "lmnk_types.h STRING",
-          ).group(1)
-          abi_h = read("ffi/include/liminika/lmnk_abi.h")
-
-          checks.extend([
-              ("eval/candle_eval/Cargo.toml version", candle_eval_ver == ver),
-              ("bridges/llama/Cargo.toml version", bridge_llama_ver == ver),
-              ("fuzz/Cargo.toml version", fuzz_ver == ver),
-              ("ffi/CMakeLists.txt == workspace version", ffi_cmake == ver),
-              ("ffi/include/liminika/lmnk_types.h == workspace version", c_str == ver),
-              ("lmnk_abi.h includes lmnk_types.h", '#include "lmnk_types.h"' in abi_h),
-          ])
-          failed = [name for name, ok in checks if not ok]
-          if failed:
-              print("Version parity check failed:", failed)
-              sys.exit(1)
-          print(f"Active workspace manifests match {ver}; CMake & C headers match {c_str}.")
-          PY
-
-      - name: Verify Workspace DAG, Purity, Verification Envelope & Hygiene (xtask)
+      - name: Verify Workspace DAG, Version Parity, Purity, Verification Envelope & Hygiene (xtask)
         run: cargo run --locked -p xtask -- --check
 
       - name: Run xtask Positive-Control Mutation Self-Tests
         run: cargo test --locked -p xtask
 
   # =========================================================================
-  # 3. C/C++ FFI & CTEST BUILD MATRIX
+  # 3. C/C++ FFI & CTEST BUILD MATRIX (LINUX & WINDOWS)
   # =========================================================================
   cpp-build-matrix:
     name: C/C++ FFI & CTest Matrix (${{ matrix.os }})
@@ -395,7 +404,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     permissions:
@@ -462,25 +471,6 @@ jobs:
             python3 -m pip install --quiet --retries 1 --timeout 10 cmake==3.31.6 ninja==1.11.1.4 2>/dev/null || pip3 install --quiet --break-system-packages --retries 1 --timeout 10 cmake==3.31.6 ninja==1.11.1.4 2>/dev/null || true
           fi
 
-      - name: Install Build Dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          PKGS=()
-          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
-          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
-          if [ "${#PKGS[@]}" -gt 0 ]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install "${PKGS[@]}" || true
-          fi
-
-      - name: Install Build Dependencies (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          PKGS=()
-          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
-          if [ "${#PKGS[@]}" -gt 0 ]; then
-            choco install "${PKGS[@]}" --no-progress || true
-          fi
-
       - name: Verify C/C++ Formatting (Linux clang-format)
         if: runner.os == 'Linux'
         run: |
@@ -493,7 +483,7 @@ jobs:
           git ls-files -z -- '*.h' '*.hpp' '*.inl' '*.c' '*.cpp' '*.cc' '*.cxx' | xargs -0 -r "$CLANG_FORMAT_BIN" --dry-run --Werror -style=file
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -502,11 +492,11 @@ jobs:
         with:
           key: cpp-ffi-${{ runner.os }}
 
-      - name: Build Rust liminika-ffi staticlib (Unix)
-        if: runner.os != 'Windows'
+      - name: Build Rust liminika-ffi staticlib & cdylib (Linux)
+        if: runner.os == 'Linux'
         run: cargo build --locked --release -p liminika-ffi
 
-      - name: Build Rust liminika-ffi staticlib (Windows MSVC)
+      - name: Build Rust liminika-ffi staticlib & cdylib (Windows MSVC)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -515,10 +505,9 @@ jobs:
           cargo build --locked --release -p liminika-ffi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify C-ABI Header Self-Containment & Layout Static Assertions (Unix C11 & C++20)
-        if: runner.os != 'Windows'
+      - name: Verify C-ABI Header Self-Containment & Layout Static Assertions (Linux C11 & C++20)
+        if: runner.os == 'Linux'
         run: |
-          echo "Checking C-ABI headers self-containment in ffi/include directory..."
           HEADERS=$(find ffi/include -type f \( -name "*.h" -o -name "*.hpp" \) -size +0c | sort)
           if [ -z "$HEADERS" ]; then
             echo "Error: No headers found under ffi/include/"
@@ -528,10 +517,8 @@ jobs:
           CXX_CC=$(command -v clang++ || command -v clang++-21 || command -v clang++-20 || command -v clang++-19 || command -v clang++-18 || command -v g++)
           for header in $HEADERS; do
             if [[ "$header" == *.h ]]; then
-              echo "Validating strict C11 inclusion for $header with $C_CC..."
               "$C_CC" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wstrict-prototypes -Werror -Iffi/include -fsyntax-only -x c "$header"
             fi
-            echo "Validating strict C++20 inclusion for $header with $CXX_CC..."
             "$CXX_CC" -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror -Iffi/include -fsyntax-only -x c++ "$header"
           done
 
@@ -541,7 +528,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          Write-Host "Checking C-ABI headers self-containment in ffi/include directory with MSVC..."
           $headers = Get-ChildItem -Path ffi/include -Recurse -File |
             Where-Object { ($_.Extension -in @('.h', '.hpp')) -and $_.Length -gt 0 } |
             Sort-Object FullName
@@ -551,105 +537,54 @@ jobs:
           }
           foreach ($header in $headers) {
             if ($header.Extension -eq '.h') {
-              Write-Host "Validating strict C11 inclusion for $($header.FullName) with cl.exe..."
-              cl.exe /nologo /Zs /std:c11 /TC /W4 /WX /wd4324 /utf-8 /Zc:preprocessor /Iffi/include "$($header.FullName)"
+              cl.exe /nologo /Zs /std:c11 /TC /W4 /WX /utf-8 /Zc:preprocessor /Iffi/include "$($header.FullName)"
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
-            Write-Host "Validating strict C++20 inclusion for $($header.FullName) with cl.exe..."
-            cl.exe /nologo /Zs /std:c++20 /TP /W4 /WX /wd4324 /permissive- /utf-8 /Zc:preprocessor /Iffi/include "$($header.FullName)"
+            cl.exe /nologo /Zs /std:c++20 /TP /W4 /WX /permissive- /utf-8 /Zc:preprocessor /Iffi/include "$($header.FullName)"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Configure CMake (Linux)
+      - name: Configure, Build & Test CMake Static + Shared FFI (Linux)
         if: runner.os == 'Linux'
         run: |
-          if [ -f "ffi/CMakeLists.txt" ] && command -v cmake >/dev/null 2>&1; then
-            CMAKE_EXTRA_ARGS=()
-            if command -v ninja >/dev/null 2>&1; then
-              CMAKE_EXTRA_ARGS+=(-GNinja)
-            fi
-            cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
-              -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          else
-            echo "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
+          CMAKE_EXTRA_ARGS=()
+          if command -v ninja >/dev/null 2>&1; then
+            CMAKE_EXTRA_ARGS+=(-GNinja)
           fi
-
-      - name: Configure CMake (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ((Test-Path "ffi/CMakeLists.txt") -and (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            $cmakeArgs = @(
-              "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
-              "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
-            )
-            if (Get-Command ninja -ErrorAction SilentlyContinue) {
-              $cmakeArgs += "-GNinja"
-            }
-            cmake -B build -S ffi @cmakeArgs -DCMAKE_BUILD_TYPE=RelWithDebInfo
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
-          }
-
-      - name: Configure CMake (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          if [ -f "ffi/CMakeLists.txt" ] && command -v cmake >/dev/null 2>&1; then
-            CMAKE_EXTRA_ARGS=()
-            if command -v ninja >/dev/null 2>&1; then
-              CMAKE_EXTRA_ARGS+=(-GNinja)
-            fi
-            cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
-              -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          else
-            echo "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
-          fi
-
-      - name: Build C/C++ targets (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          if [ -d "build" ]; then
-            cmake --build build --parallel
-          else
-            echo "Build directory does not exist; skipping build step."
-          fi
-
-      - name: Build C/C++ targets (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          if (Test-Path "build") {
-            cmake --build build --parallel
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "Build directory does not exist; skipping build step."
-          }
-
-      - name: Run C/C++ unit tests (Unix)
-        if: runner.os != 'Windows'
-        run: |
+          cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DLMNK_TEST_SHARED=ON
+          cmake --build build --parallel
           ulimit -s 16384 || true
           ctest --test-dir build --output-on-failure --no-tests=error
 
-      - name: Run C/C++ unit tests (Windows)
+      - name: Configure, Build & Test CMake Static + Shared FFI (Windows NMake)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          ctest --test-dir build --output-on-failure --no-tests=error
+          cmake -B build -S ffi -G "NMake Makefiles" `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DLMNK_TEST_SHARED=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config RelWithDebInfo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build -C RelWithDebInfo --output-on-failure --no-tests=error
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build & Run C/C++ Smoke Tests with ASan + UBSan (Linux)
         if: runner.os == 'Linux'
         run: |
-          cmake -B build-asan -S ffi -GNinja \
+          CMAKE_EXTRA_ARGS=()
+          if command -v ninja >/dev/null 2>&1; then
+            CMAKE_EXTRA_ARGS+=(-GNinja)
+          fi
+          cmake -B build-asan -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
             -DCMAKE_BUILD_TYPE=Debug \
+            -DLMNK_TEST_SHARED=OFF \
             -DCMAKE_C_FLAGS_DEBUG="-O1 -g" \
             -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g" \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
@@ -659,7 +594,7 @@ jobs:
           ctest --test-dir build-asan --output-on-failure --no-tests=error
 
   # =========================================================================
-  # 4. RUST WORKSPACE CHECK & TEST MATRIX
+  # 4. RUST WORKSPACE CHECK & TEST MATRIX (LINUX & WINDOWS)
   # =========================================================================
   rust-check-matrix:
     name: Rust Workspace (${{ matrix.os }})
@@ -668,7 +603,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     permissions:
@@ -715,39 +650,30 @@ jobs:
           }
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           components: rustfmt, clippy
 
       - name: Setup cargo-nextest
-        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-nextest
 
       - name: Enable Rust caching
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            . -> target
-            eval/candle_eval -> eval/candle_eval/target
-            bridges/llama -> bridges/llama/target
+          workspaces: . -> target
 
       - name: Verify Rust formatting (Linux)
         if: runner.os == 'Linux'
         run: |
           cargo fmt --all -- --check
-          if [ -f "eval/candle_eval/Cargo.toml" ]; then
-            cargo fmt --manifest-path eval/candle_eval/Cargo.toml -- --check
-          fi
-          if [ -f "bridges/llama/Cargo.toml" ]; then
-            cargo fmt --manifest-path bridges/llama/Cargo.toml -- --check
-          fi
           if [ -d "fuzz/fuzz_targets" ]; then
             rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
           fi
 
-      - name: Verify wasm32-unknown-unknown 6-crate build (Linux)
+      - name: Verify wasm32-unknown-unknown 7-crate build (Linux)
         if: runner.os == 'Linux'
         run: |
           rustup target add wasm32-unknown-unknown
@@ -755,14 +681,14 @@ jobs:
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-host --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-runtime --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
 
-      - name: Run cargo check/clippy (no_std, liminika-llm minimal, default, and all-features) (Unix)
-        if: runner.os != 'Windows'
+      - name: Run cargo check/clippy (no_std, liminika-llm minimal, default, and all-features) (Linux)
+        if: runner.os == 'Linux'
         run: |
           cargo metadata --format-version 1 --locked >/dev/null
-          cargo metadata --manifest-path eval/candle_eval/Cargo.toml --format-version 1 --locked >/dev/null
           cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
@@ -778,8 +704,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo metadata --format-version 1 --locked > $null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo metadata --manifest-path eval/candle_eval/Cargo.toml --format-version 1 --locked > $null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
@@ -793,49 +717,10 @@ jobs:
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check & test standalone eval/candle_eval workspace (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --lib --bins
-
-      - name: Check & test standalone eval/candle_eval workspace (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --lib --bins
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Check & test standalone bridges/llama workspace (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          cargo metadata --manifest-path bridges/llama/Cargo.toml --format-version 1 --locked >/dev/null
-          cargo clippy --locked --manifest-path bridges/llama/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --manifest-path bridges/llama/Cargo.toml --all-targets
-          cargo test --locked --manifest-path bridges/llama/Cargo.toml --doc
-
-      - name: Check & test standalone bridges/llama workspace (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo metadata --manifest-path bridges/llama/Cargo.toml --format-version 1 --locked > $null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked --manifest-path bridges/llama/Cargo.toml --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --manifest-path bridges/llama/Cargo.toml --all-targets
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --manifest-path bridges/llama/Cargo.toml --doc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Verify fuzz target compilation (Linux)
         if: runner.os == 'Linux'
         run: |
+          trap 'rm -f fuzz/Cargo.lock' EXIT
           cargo check --manifest-path fuzz/Cargo.toml --bins
 
       - name: Run cargo clippy & AVX2/FMA SIMD verification (x86_64 Linux)
@@ -854,10 +739,9 @@ jobs:
         run: |
           cargo doc --locked --workspace --no-deps --all-features
           cargo doc --locked -p liminika-llm --no-default-features --no-deps
-          cargo doc --locked --manifest-path bridges/llama/Cargo.toml --no-deps
 
-      - name: Run Rust workspace unit, integration, & zero-alloc tests via nextest (Unix)
-        if: runner.os != 'Windows'
+      - name: Run Rust workspace unit, integration, & zero-alloc tests via nextest (Linux)
+        if: runner.os == 'Linux'
         run: |
           ulimit -s 16384 || true
           cargo test --locked --workspace --doc --all-features
@@ -878,6 +762,80 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # =========================================================================
+  # 4A. UNIFIED MACOS RUST + C/C++ FFI CHECK (SINGLE SERIALIZED RUNNER)
+  # =========================================================================
+  macos-unified-check:
+    name: macOS Unified Rust & C/C++ FFI Check
+    needs: changes
+    if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Setup cargo-nextest
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Enable Rust caching (macOS unified)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: . -> target
+          key: macos-unified
+
+      - name: Verify no_std (3), wasm32 (7), Clippy & Rust Tests (macOS)
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-runtime --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
+          cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          ulimit -s 16384 || true
+          cargo test --locked --workspace --doc --all-features
+          cargo test --locked -p liminika-llm --no-default-features
+          cargo nextest run --locked --workspace --all-targets --all-features
+
+      - name: Verify C11/C++20 Headers & CMake Static + Shared FFI CTest (macOS)
+        run: |
+          cargo build --locked --release -p liminika-ffi
+          HEADERS=$(find ffi/include -type f \( -name "*.h" -o -name "*.hpp" \) -size +0c | sort)
+          if [ -z "$HEADERS" ]; then
+            echo "Error: No headers found under ffi/include/"
+            exit 1
+          fi
+          for header in $HEADERS; do
+            if [[ "$header" == *.h ]]; then
+              clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wstrict-prototypes -Werror -Iffi/include -fsyntax-only -x c "$header"
+            fi
+            clang++ -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror -Iffi/include -fsyntax-only -x c++ "$header"
+          done
+          cmake -B build -S ffi -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLMNK_TEST_SHARED=ON
+          cmake --build build --parallel
+          ulimit -s 16384 || true
+          ctest --test-dir build --output-on-failure --no-tests=error
+
+  # =========================================================================
   # 4B. MIRI UNDEFINED BEHAVIOR VERIFICATION (PINNED NIGHTLY)
   # =========================================================================
   miri:
@@ -896,7 +854,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned nightly Rust toolchain with Miri
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2026-11-20
           components: miri, rust-src
@@ -943,7 +901,7 @@ jobs:
           persist-credentials: false
 
       - name: Install MSRV Rust toolchain (1.100.0)
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
 
@@ -960,7 +918,6 @@ jobs:
           cargo check --locked -p liminika-llm --no-default-features --all-targets
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --all-features
-          cargo check --locked --manifest-path bridges/llama/Cargo.toml --all-targets
 
   # =========================================================================
   # 5. SPEC, EXAMPLES & PACKAGE E2E VALIDATION
@@ -981,7 +938,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -990,9 +947,9 @@ jobs:
         with:
           key: spec-validation-linux
 
-      - name: Test Spec, Store & CLI crates, Validate Example .lmnk Files & Run .lmnkp E2E
+      - name: Test Spec, Runtime, Platform & CLI crates, Validate Example .lmnk Files & Run .lmnkp E2E
         run: |
-          cargo test --locked -p liminika-spec -p liminika-store -p liminika-cli
+          cargo test --locked -p liminika-spec -p liminika-runtime -p liminika-platform-fs -p liminika-platform-crypto -p liminika-platform-process -p liminika-cli
           mapfile -t SPEC_FILES < <(git ls-files '*.lmnk')
           if [ "${#SPEC_FILES[@]}" -eq 0 ]; then
             echo "Error: No .lmnk spec files found to validate."
@@ -1053,22 +1010,14 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Verify Python Syntax & Unit Tests
+      - name: Verify Python Syntax
         run: |
-          echo "Verifying Python syntax..."
           mapfile -t PY_FILES < <(git ls-files '*.py')
           if [ "${#PY_FILES[@]}" -gt 0 ]; then
             python -m py_compile "${PY_FILES[@]}"
             echo "All Python scripts passed syntax validation."
           else
             echo "No tracked Python files; skipping syntax validation."
-          fi
-
-          if [ -d "tests" ]; then
-            PY_TEST_FILES=$(find tests -type f \( -name "test_*.py" -o -name "*_test.py" \) 2>/dev/null || true)
-            if [ -n "$PY_TEST_FILES" ]; then
-              python -m unittest discover -s tests
-            fi
           fi
 
   # =========================================================================
@@ -1120,4 +1069,4 @@ jobs:
       - name: Check markdown broken links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
-          args: --verbose --no-progress --offline --exclude ".*target/criterion.*" '**/*.md' '.github/SECURITY.md'
+          args: --verbose --no-progress --offline --exclude ".*target/criterion.*" --exclude-path '(^|/)archive/eval/benchmarks\.md$' '**/*.md' '.github/SECURITY.md'

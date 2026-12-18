@@ -172,16 +172,21 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "liminika-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
- "liminika-host",
+ "liminika-core",
+ "liminika-kernel",
+ "liminika-liminal",
+ "liminika-platform-crypto",
+ "liminika-platform-fs",
+ "liminika-platform-process",
+ "liminika-runtime",
  "liminika-spec",
- "liminika-store",
 ]
 
 [[package]]
 name = "liminika-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "liminika-kernel",
  "liminika-liminal",
@@ -189,16 +194,7 @@ dependencies = [
 
 [[package]]
 name = "liminika-ffi"
-version = "0.9.0"
-dependencies = [
- "liminika-core",
- "liminika-kernel",
- "liminika-liminal",
-]
-
-[[package]]
-name = "liminika-host"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "liminika-core",
  "liminika-kernel",
@@ -207,51 +203,91 @@ dependencies = [
 
 [[package]]
 name = "liminika-kernel"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "liminika-liminal",
 ]
 
 [[package]]
 name = "liminika-liminal"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
-name = "liminika-llm"
-version = "0.9.0"
+name = "liminika-llama"
+version = "0.10.0"
 dependencies = [
  "liminika-core",
- "liminika-host",
  "liminika-kernel",
  "liminika-liminal",
+ "liminika-llm",
+ "liminika-platform-net",
+ "liminika-platform-process",
  "liminika-projection",
- "liminika-spec",
- "liminika-store",
+ "liminika-runtime",
 ]
 
 [[package]]
-name = "liminika-projection"
-version = "0.9.0"
+name = "liminika-llm"
+version = "0.10.0"
+dependencies = [
+ "liminika-core",
+ "liminika-kernel",
+ "liminika-liminal",
+ "liminika-projection",
+ "liminika-runtime",
+ "liminika-spec",
+]
 
 [[package]]
-name = "liminika-spec"
-version = "0.9.0"
-
-[[package]]
-name = "liminika-store"
-version = "0.9.0"
+name = "liminika-platform-crypto"
+version = "0.10.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
  "getrandom",
- "liminika-core",
- "liminika-host",
- "liminika-kernel",
- "liminika-liminal",
- "liminika-spec",
+ "liminika-runtime",
  "sha2",
  "zeroize",
 ]
+
+[[package]]
+name = "liminika-platform-fs"
+version = "0.10.0"
+dependencies = [
+ "liminika-runtime",
+]
+
+[[package]]
+name = "liminika-platform-net"
+version = "0.10.0"
+dependencies = [
+ "liminika-runtime",
+]
+
+[[package]]
+name = "liminika-platform-process"
+version = "0.10.0"
+dependencies = [
+ "liminika-runtime",
+]
+
+[[package]]
+name = "liminika-projection"
+version = "0.10.0"
+
+[[package]]
+name = "liminika-runtime"
+version = "0.10.0"
+dependencies = [
+ "liminika-core",
+ "liminika-kernel",
+ "liminika-liminal",
+ "liminika-spec",
+]
+
+[[package]]
+name = "liminika-spec"
+version = "0.10.0"
 
 [[package]]
 name = "proc-macro2"
@@ -352,7 +388,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "xtask"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "zeroize"

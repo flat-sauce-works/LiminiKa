@@ -25,18 +25,15 @@ pub use self::manifest::{
     parse_manifest_deps, parse_toml_section_value, parse_toml_string_array, parse_toml_table_kv,
     read_abi_version_hex, read_workspace_version, strip_hash_comments,
 };
-#[cfg(test)]
-pub use self::repo_tree::RepoFile;
 pub use self::repo_tree::{
-    RepoTree, collect_all_files, is_excluded_dir_name, is_test_path, rel_posix, walk_rs_files,
+    ParsedRustFile, RepoTree, collect_all_files, is_excluded_dir_name, rel_posix,
 };
+#[cfg(test)]
+pub use self::repo_tree::{RepoFile, is_test_path};
 pub use self::rust_ir::{RustIr, TokKind};
 pub use self::rust_lex::{
-    blank_cfg_test_modules, extract_extern_c_fns, extract_non_test_code, extract_test_only_code,
     is_ident_cont, is_ident_start, iter_all_attributes, iter_idents, line_number_at,
-    parse_rust_enum_variants, read_ident, skip_ws, split_ident_tokens,
-    strip_attributes_preserve_lines, strip_cfg_test_tail,
-    strip_comments_and_literals_preserve_tests, strip_comments_preserve_lines,
-    strip_literals_preserve_lines,
+    parse_rust_enum_variants_from_code, read_ident, skip_ws, split_ident_tokens,
+    strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 pub use self::text_match::{contains_ascii_word_or_token, scan_two_stage_forbidden_line};

@@ -138,7 +138,7 @@ impl DeepRopeSteerer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{LANE_MEMORY_STEER, build_confined_llm_topology};
+    use crate::kernel_adapter::{LANE_MEMORY_STEER, build_confined_llm_topology};
     use crate::math::{RopeGeometry, RopeLayout};
     use crate::pooling::{
         BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
@@ -216,7 +216,7 @@ mod tests {
             step_budget_limit: 16,
         };
 
-        // 1. Authorized non-nominal turn with verified Actual x Actual seam -> phase deltas.
+        // 1. Authorized non-nominal turn with verified Actual x Actual junction -> phase deltas.
         let mut st_auth = KernelState::new(4_000, 0);
         let mut in_auth = KernelInput::empty();
         in_auth.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
@@ -262,7 +262,7 @@ mod tests {
         let dec_auth = step_kernel(&topo, &policy, &mut st_auth, &in_auth);
         let clearance = dec_auth
             .action_clearance()
-            .expect("verified Actual x Actual seam must mint Action clearance");
+            .expect("verified Actual x Actual junction must mint Action clearance");
         let steered = DeepRopeSteerer::steer_authorized(clearance, &dec_auth, &artifact)
             .expect("authorized steering must succeed");
         assert!(!steered.composed.is_zero());
@@ -271,17 +271,17 @@ mod tests {
         assert!(steered.phase_deltas_rad.iter().any(|&r| r.abs() > 1e-6));
 
         // 2. Nominal turn -> zero clearance -> steer_decision returns None.
-        let mut st_calm = KernelState::new(4_000, 0);
-        let mut in_calm = KernelInput::empty();
-        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
-        in_calm.observations[0] = in_auth.observations[0];
-        in_calm.observations[1] = in_auth.observations[1];
-        let dec_calm = step_kernel(&topo, &policy, &mut st_calm, &in_calm);
-        assert!(dec_calm.early_nominal_return);
-        assert!(dec_calm.action_clearance().is_none());
-        assert!(DeepRopeSteerer::steer_decision(&dec_calm, &artifact).is_none());
+        let mut st_nominal = KernelState::new(4_000, 0);
+        let mut in_nominal = KernelInput::empty();
+        in_nominal.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
+        in_nominal.observations[0] = in_auth.observations[0];
+        in_nominal.observations[1] = in_auth.observations[1];
+        let dec_nominal = step_kernel(&topo, &policy, &mut st_nominal, &in_nominal);
+        assert!(dec_nominal.early_nominal_return);
+        assert!(dec_nominal.action_clearance().is_none());
+        assert!(DeepRopeSteerer::steer_decision(&dec_nominal, &artifact).is_none());
         // Even presenting a foreign Action clearance against a nominal decision fails closed.
-        assert!(DeepRopeSteerer::steer_authorized(clearance, &dec_calm, &artifact).is_none());
+        assert!(DeepRopeSteerer::steer_authorized(clearance, &dec_nominal, &artifact).is_none());
 
         // 3. PolicyVeto (TAINTED_EGRESS_TRIAD) -> zero clearance -> steer_decision returns None.
         let mut st_veto = KernelState::new(4_000, 0);

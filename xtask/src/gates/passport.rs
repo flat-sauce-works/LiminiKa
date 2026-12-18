@@ -15,9 +15,8 @@ use crate::envelope::{
 use crate::gates::axioms::check_single_crate_envelope_axioms;
 use crate::gates::code_corrosion::check_single_crate_corrosion;
 use crate::gates::dag::{
-    check_single_crate_boundary_role, check_single_crate_dag,
-    check_single_crate_default_deny_capabilities, check_single_crate_lockfile_policy,
-    check_single_crate_relative_topology, check_single_crate_zero_fs,
+    check_single_crate_capabilities_and_roles, check_single_crate_dag,
+    check_single_crate_lockfile_policy, check_single_crate_relative_topology,
 };
 use crate::gates::purity::{
     check_single_crate_active_sources, check_single_crate_attributes_and_ledgers,
@@ -62,14 +61,15 @@ pub struct SingleCrateReport {
 fn dir_matches_role(crate_dir: &str, role: CrateRole) -> bool {
     match role {
         CrateRole::CoreRuntime => {
-            crate_dir.starts_with("crates/") && crate_dir.len() > "crates/".len()
+            crate_dir.starts_with("substrate/") && crate_dir.len() > "substrate/".len()
         }
         CrateRole::PortableAdapter | CrateRole::DomainAdapter => {
             crate_dir.starts_with("adapters/") && crate_dir.len() > "adapters/".len()
         }
-        CrateRole::RuntimeBridge => {
-            crate_dir.starts_with("bridges/") && crate_dir.len() > "bridges/".len()
+        CrateRole::PlatformLayer => {
+            crate_dir.starts_with("platform/") && crate_dir.len() > "platform/".len()
         }
+        CrateRole::AppShell => crate_dir.starts_with("apps/") && crate_dir.len() > "apps/".len(),
         CrateRole::Tooling => crate_dir == "xtask",
     }
 }
@@ -135,20 +135,6 @@ fn check_profile_contract_against_spec(
                 ));
             }
         }
-        EnvelopeProfile::CoreStdIo => {
-            if spec.no_std || spec.zero_fs {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `core_std_io` requires std I/O crate"
-                ));
-            }
-        }
-        EnvelopeProfile::CoreCli => {
-            if !spec.has_bin {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `core_cli` requires a binary target"
-                ));
-            }
-        }
         EnvelopeProfile::CoreFfiAudited => {
             if !spec.zero_float
                 || !spec.zero_external_deps_transitive
@@ -173,27 +159,38 @@ fn check_profile_contract_against_spec(
             }
         }
         EnvelopeProfile::DomainAdapter => {
-            if !spec.allowed_external_deps.is_empty() || spec.unsafe_policy != UnsafePolicy::Forbid
+            if !spec.allowed_external_deps.is_empty()
+                || !spec.zero_fs
+                || !spec.wasm_compatible
+                || spec.unsafe_policy != UnsafePolicy::Forbid
             {
                 violations.push(format!(
-                    "Passport gate ({rel_manifest}): `domain_adapter` requires 0 direct external \
-                     deps and unsafe_policy = `forbid`"
+                    "Passport gate ({rel_manifest}): `domain_adapter` requires 0 external deps, \
+                     zero_fs, wasm_compatible, and unsafe_policy = `forbid`"
                 ));
             }
         }
-        EnvelopeProfile::RuntimeBridge => {
+        EnvelopeProfile::PlatformLayer => {
             if spec.unsafe_policy != UnsafePolicy::Forbid {
                 violations.push(format!(
-                    "Passport gate ({rel_manifest}): `runtime_bridge` requires unsafe_policy = \
+                    "Passport gate ({rel_manifest}): `platform_layer` requires unsafe_policy = \
                      `forbid`"
                 ));
             }
         }
-        EnvelopeProfile::RuntimeBridgeFfi => {
-            if spec.unsafe_policy != UnsafePolicy::AuditedFfi {
+        EnvelopeProfile::AppCli => {
+            if !spec.has_bin || spec.unsafe_policy != UnsafePolicy::Forbid {
                 violations.push(format!(
-                    "Passport gate ({rel_manifest}): `runtime_bridge_ffi` requires unsafe_policy = \
-                     `audited_ffi`"
+                    "Passport gate ({rel_manifest}): `app_cli` requires a binary target and \
+                     unsafe_policy = `forbid`"
+                ));
+            }
+        }
+        EnvelopeProfile::AppShell => {
+            if spec.unsafe_policy != UnsafePolicy::Forbid {
+                violations.push(format!(
+                    "Passport gate ({rel_manifest}): `app_shell` requires unsafe_policy = \
+                     `forbid`"
                 ));
             }
         }
@@ -313,8 +310,8 @@ pub fn validate_crate_passport_manifest(
     if !dir_matches_role(crate_dir, role) {
         violations.push(format!(
             "Passport gate ({rel_manifest}): directory `{crate_dir}` mismatches declared role \
-             `{}` (crates/* <-> core_runtime, adapters/* <-> portable_adapter|domain_adapter, \
-             bridges/* <-> runtime_bridge, xtask <-> tooling)",
+             `{}` (substrate/* <-> core_runtime, adapters/* <-> portable_adapter|domain_adapter, \
+             platform/* <-> platform_layer, apps/* <-> app_shell, xtask <-> tooling)",
             role.as_str()
         ));
     }
@@ -377,7 +374,14 @@ pub fn validate_three_layer_dag_edges(crates: &[(&str, CrateRole, Vec<String>)])
                     dep_role,
                     CrateRole::CoreRuntime | CrateRole::PortableAdapter | CrateRole::DomainAdapter
                 ),
-                CrateRole::RuntimeBridge => !matches!(dep_role, CrateRole::Tooling),
+                CrateRole::PlatformLayer => matches!(dep_role, CrateRole::CoreRuntime),
+                CrateRole::AppShell => matches!(
+                    dep_role,
+                    CrateRole::CoreRuntime
+                        | CrateRole::PortableAdapter
+                        | CrateRole::DomainAdapter
+                        | CrateRole::PlatformLayer
+                ),
                 CrateRole::Tooling => false,
             };
             if !allowed {
@@ -450,9 +454,7 @@ pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateRe
     violations.extend(check_single_crate_envelope_axioms(repo_root, &tree, spec));
     violations.extend(check_single_crate_lockfile_policy(repo_root, spec));
     violations.extend(check_single_crate_dag(repo_root, &tree, spec));
-    violations.extend(check_single_crate_zero_fs(repo_root, &tree, spec));
-    violations.extend(check_single_crate_boundary_role(repo_root, &tree, spec));
-    violations.extend(check_single_crate_default_deny_capabilities(
+    violations.extend(check_single_crate_capabilities_and_roles(
         repo_root, &tree, spec,
     ));
     violations.extend(check_single_crate_relative_topology(repo_root, &tree, spec));
@@ -481,60 +483,37 @@ mod tests {
 
     #[test]
     fn positive_and_negative_controls_for_passports_and_virtual_bridges() {
-        // 1. Valid virtual bridge (default 0 unsafe) and valid audited FFI bridge PASS.
-        let bridge_http = r#"
+        let plat_net = r#"
 [package]
-name = "liminika-bridge-http"
-version = "0.8.0"
+name = "liminika-platform-net"
+version = "0.9.0"
 
 [package.metadata.liminika]
-role = "runtime_bridge"
-envelope_profile = "runtime_bridge"
+role = "platform_layer"
+envelope_profile = "platform_layer"
 unsafe_policy = "forbid"
-
-[dependencies]
-liminika-host = { path = "../../crates/host" }
-liminika-llm = { path = "../../adapters/llm" }
 "#;
-        let (p_http, v_http) = validate_crate_passport_manifest(bridge_http, "bridges/http", None);
-        assert!(v_http.is_empty(), "valid safe bridge failed: {v_http:?}");
+        let (p_net, v_net) = validate_crate_passport_manifest(plat_net, "platform/net", None);
+        assert!(v_net.is_empty(), "valid platform bridge failed: {v_net:?}");
         assert_eq!(
-            p_http,
+            p_net,
             Some(ParsedPassport {
-                role: CrateRole::RuntimeBridge,
-                envelope_profile: EnvelopeProfile::RuntimeBridge,
+                role: CrateRole::PlatformLayer,
+                envelope_profile: EnvelopeProfile::PlatformLayer,
                 unsafe_policy: UnsafePolicy::Forbid,
             })
         );
 
-        let bridge_llama = r#"
-[package]
-name = "liminika-bridge-llama"
-version = "0.8.0"
-
-[package.metadata.liminika]
-role = "runtime_bridge"
-envelope_profile = "runtime_bridge_ffi"
-unsafe_policy = "audited_ffi"
-"#;
-        let (p_llama, v_llama) =
-            validate_crate_passport_manifest(bridge_llama, "bridges/llama", None);
-        assert!(v_llama.is_empty(), "valid FFI bridge failed: {v_llama:?}");
-        assert_eq!(p_llama.unwrap().unsafe_policy, UnsafePolicy::AuditedFfi);
-
-        // 2. Audited FFI bridge source still obeys crates/ffi-level constitution.
-        let bad_bridge_ffi_src = concat!(
+        let bad_ffi_src = concat!(
             "#[allow(unsafe_code)]\n",
             "pub unsafe fn call_c(p: *const u8) -> u8 { unsafe { *p } }\n",
         );
         let (ffi_v, _) =
-            scan_ffi_unsafe_constitution(bad_bridge_ffi_src, "bridges/llama/src/lib.rs");
+            scan_ffi_unsafe_constitution(bad_ffi_src, "substrate/interpretation/ffi/src/lib.rs");
         assert!(ffi_v.iter().any(|m| m.contains("SAFETY:")));
 
-        // 3. Positive controls: missing section, unknown key, unknown role, dir mismatch,
-        //    and unsafe_policy mismatch under default runtime_bridge MUST FAIL.
         let missing = "[package]\nname = \"rogue\"\n";
-        let missing_hits = validate_crate_passport_manifest(missing, "crates/rogue", None).1;
+        let missing_hits = validate_crate_passport_manifest(missing, "substrate/rogue", None).1;
         assert!(missing_hits.iter().any(|m| {
             m.contains("missing required")
                 && m.contains("[package.metadata.liminika]")
@@ -544,13 +523,13 @@ unsafe_policy = "audited_ffi"
 
         let unknown_key = r#"
 [package.metadata.liminika]
-role = "runtime_bridge"
-envelope_profile = "runtime_bridge"
+role = "platform_layer"
+envelope_profile = "platform_layer"
 unsafe_policy = "forbid"
 rogue_flag = "yes"
 "#;
         assert!(
-            validate_crate_passport_manifest(unknown_key, "bridges/http", None)
+            validate_crate_passport_manifest(unknown_key, "platform/net", None)
                 .1
                 .iter()
                 .any(|m| m.contains("unknown key `rogue_flag`"))
@@ -563,41 +542,53 @@ envelope_profile = "domain_adapter"
 unsafe_policy = "forbid"
 "#;
         assert!(
-            validate_crate_passport_manifest(dir_mismatch, "crates/host", None)
-                .1
-                .iter()
-                .any(|m| m.contains("mismatches declared role"))
+            validate_crate_passport_manifest(
+                dir_mismatch,
+                "substrate/interpretation/runtime",
+                None
+            )
+            .1
+            .iter()
+            .any(|m| m.contains("mismatches declared role"))
         );
 
         let unsafe_escalation = r#"
 [package.metadata.liminika]
-role = "runtime_bridge"
-envelope_profile = "runtime_bridge"
+role = "platform_layer"
+envelope_profile = "platform_layer"
 unsafe_policy = "audited_ffi"
 "#;
         assert!(
-            validate_crate_passport_manifest(unsafe_escalation, "bridges/http", None)
+            validate_crate_passport_manifest(unsafe_escalation, "platform/net", None)
                 .1
                 .iter()
                 .any(|m| m.contains("requires unsafe_policy `forbid`"))
         );
 
-        // 4. Three-layer unidirectional DAG: crates/ <- adapters/ <- bridges/.
         let valid_edges = vec![
-            ("liminika-host", CrateRole::CoreRuntime, vec![]),
+            ("liminika-runtime", CrateRole::CoreRuntime, vec![]),
             ("liminika-projection", CrateRole::PortableAdapter, vec![]),
             (
                 "liminika-llm",
                 CrateRole::DomainAdapter,
                 vec![
-                    "liminika-host".to_string(),
+                    "liminika-runtime".to_string(),
                     "liminika-projection".to_string(),
                 ],
             ),
             (
-                "liminika-bridge-llama",
-                CrateRole::RuntimeBridge,
-                vec!["liminika-host".to_string(), "liminika-llm".to_string()],
+                "liminika-platform-net",
+                CrateRole::PlatformLayer,
+                vec!["liminika-runtime".to_string()],
+            ),
+            (
+                "liminika-llama",
+                CrateRole::AppShell,
+                vec![
+                    "liminika-runtime".to_string(),
+                    "liminika-llm".to_string(),
+                    "liminika-platform-net".to_string(),
+                ],
             ),
             ("xtask", CrateRole::Tooling, vec![]),
         ];
@@ -605,31 +596,41 @@ unsafe_policy = "audited_ffi"
 
         let reverse_edges = vec![
             (
-                "liminika-host",
+                "liminika-runtime",
                 CrateRole::CoreRuntime,
-                vec!["liminika-bridge-llama".to_string()],
+                vec!["liminika-llama".to_string()],
             ),
             (
                 "liminika-llm",
                 CrateRole::DomainAdapter,
-                vec!["liminika-bridge-llama".to_string()],
+                vec!["liminika-platform-fs".to_string()],
             ),
             (
-                "liminika-bridge-llama",
-                CrateRole::RuntimeBridge,
+                "liminika-platform-fs",
+                CrateRole::PlatformLayer,
+                vec!["liminika-platform-process".to_string()],
+            ),
+            (
+                "liminika-platform-process",
+                CrateRole::PlatformLayer,
+                vec!["liminika-llm".to_string()],
+            ),
+            (
+                "liminika-llama",
+                CrateRole::AppShell,
                 vec!["xtask".to_string()],
             ),
             (
                 "xtask",
                 CrateRole::Tooling,
-                vec!["liminika-host".to_string()],
+                vec!["liminika-runtime".to_string()],
             ),
         ];
         let rev_hits = validate_three_layer_dag_edges(&reverse_edges);
         assert_eq!(
             rev_hits.len(),
-            4,
-            "expected 4 reverse-layer violations: {rev_hits:?}"
+            6,
+            "expected 6 reverse/cross-platform violations: {rev_hits:?}"
         );
     }
 }

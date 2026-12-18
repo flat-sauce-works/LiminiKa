@@ -3,39 +3,46 @@
 
 [workspace]
 members = [
-  "crates/liminal",
-  "crates/kernel",
-  "crates/core",
-  "crates/spec",
-  "crates/host",
-  "crates/store",
-  "crates/cli",
-  "crates/ffi",
+  "substrate/abstraction/liminal",
+  "substrate/abstraction/kernel",
+  "substrate/abstraction/core",
+  "substrate/interpretation/spec",
+  "substrate/interpretation/runtime",
+  "substrate/interpretation/ffi",
   "adapters/projection",
   "adapters/llm",
+  "platform/fs",
+  "platform/crypto",
+  "platform/net",
+  "platform/process",
+  "apps/liminika/cli",
+  "apps/liminika/llama",
   "xtask",
 ]
 default-members = [
-  "crates/liminal",
-  "crates/kernel",
-  "crates/core",
-  "crates/spec",
-  "crates/host",
-  "crates/store",
-  "crates/cli",
-  "crates/ffi",
+  "substrate/abstraction/liminal",
+  "substrate/abstraction/kernel",
+  "substrate/abstraction/core",
+  "substrate/interpretation/spec",
+  "substrate/interpretation/runtime",
+  "substrate/interpretation/ffi",
   "adapters/projection",
   "adapters/llm",
+  "platform/fs",
+  "platform/crypto",
+  "platform/net",
+  "platform/process",
+  "apps/liminika/cli",
+  "apps/liminika/llama",
 ]
 exclude = [
   "fuzz",
-  "eval/candle_eval",
-  "bridges/llama",
+  "archive/eval/candle_eval",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
