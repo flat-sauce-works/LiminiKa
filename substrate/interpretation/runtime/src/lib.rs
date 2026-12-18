@@ -45,6 +45,8 @@ pub mod broker;
 pub mod clock;
 /// Time-aware typed domain telemetry SSOT, `O(K)` spatial filters, and two-mode Mermaid views.
 pub mod domain_map;
+/// `R1` release lifecycle, dynamic 4-lane overflow folding, and `FrameBoundary<Src, Dst>` gluing.
+pub mod frame_boundary;
 /// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.
 pub mod integrity_codec;
 /// Two-tier B x C hybrid space-epoch and multi-observer temporal index (`liminika-runtime` only).
@@ -88,6 +90,7 @@ pub const EXT_PACKAGE: &str = "lmnkp";
 pub use self::broker::*;
 pub use self::clock::*;
 pub use self::domain_map::*;
+pub use self::frame_boundary::*;
 pub use self::integrity_codec::*;
 pub use self::observer_index::*;
 pub use self::overlay::*;

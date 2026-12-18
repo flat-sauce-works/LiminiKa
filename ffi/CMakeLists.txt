@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 cmake_minimum_required(VERSION 3.18)
-project(LiminiKa VERSION 0.9.0 LANGUAGES C CXX)
+project(LiminiKa VERSION 0.10.0 LANGUAGES C CXX)
 
 # Enforce C11 and C++20 specifications for LiminiKa C-ABI compilation
 set(CMAKE_C_STANDARD 11)
@@ -29,8 +29,8 @@ add_library(liminika_build_options INTERFACE)
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
     target_compile_options(liminika_build_options INTERFACE
-        $<$<COMPILE_LANGUAGE:C>:/W4 /WX /utf-8 /Zc:preprocessor /Zc:inline /wd4324>
-        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /utf-8 /permissive- /EHsc /Zc:preprocessor /Zc:inline /wd4324>
+        $<$<COMPILE_LANGUAGE:C>:/W4 /WX /utf-8 /Zc:preprocessor /Zc:inline>
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /utf-8 /permissive- /EHsc /Zc:preprocessor /Zc:inline>
         $<$<CONFIG:Release>:/O2>
         $<$<CONFIG:RelWithDebInfo>:/O2>
     )

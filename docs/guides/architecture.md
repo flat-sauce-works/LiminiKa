@@ -92,7 +92,7 @@ LiminiKa organizes boundary control across three explicit structural granulariti
 | **Micro (`Junction`)**<br>`substrate/abstraction/{liminal,kernel,core}` (`step_kernel` / `step_kernel_validated`, `ContactLens`, `ChannelFace`, `JunctionMatchInfo`, `TraceBank`/`BoundBank`, `scale_authorized`) | `LogicalEpoch`, `KernelState` (`20 B`), consumptive `EnergyTrace`, decaying `TraceBank<16>` | Single-path `step_kernel()`, `ContactLens` projection into `ChannelFaceRaw::channel_id`, verified junction resolution (`left_channel`/`right_channel`), strict `required_mask` single-lane selection (`k <= 1`) | `TOPOLOGY_FLAG_TIMELESS` / `PORT_ROLE_TIMELESS` invariant anchors, `SpaceTopology` (`216 B`) / `ValidatedTopology`, `PolicyTag` / `RESTRICT_*` monotonic rules | `BoundaryPulse` (`64 B`) + non-`Copy` `KernelDecision` owning affine `Clearance<Action\|Commit>`; `scale_authorized` strictly requires `&Clearance<Action, JunctionMatchInfo>` |
 
 > [!NOTE]
-> **`substrate/interpretation/ffi` (`liminika-ffi`) is an independent C11/C++20 language window strictly over Micro granularity (`Lv.0..=Lv.2`)**, statically prevented from depending on `liminika-runtime`. It carries zero opaque handles, zero `void*`, zero floats, and zero heap allocations, exposing 12 caller-owned POD functions (`0x0000_0900`) directly to C, C++, or embedded hosts.
+> **`substrate/interpretation/ffi` (`liminika-ffi`) is an independent C11/C++20 language window strictly over Micro granularity (`Lv.0..=Lv.2`)**, statically prevented from depending on `liminika-runtime`. It carries zero opaque handles, zero `void*`, zero floats, and zero heap allocations, exposing 16 caller-owned natural-aligned (`align <= 8 B`) POD functions (`0x0000_0A00`, umbrella `liminika.h`, bidirectional Prefix-Compat) directly to C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts.
 
 ### 3.2 Terminology & Mental Model Glossary
 
@@ -115,5 +115,5 @@ LiminiKa organizes boundary control across three explicit structural granulariti
 ## 4. Related Specifications & Guides
 
 - **Maps & Archives**: [Live Workspace Map (`ARCHITECTURE_MAP.md`)](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map (`VERIFICATION_MAP.md`)](../maps/VERIFICATION_MAP.md) | [Topological Excision Map (`EXCISION_MAP.md`)](../maps/EXCISION_MAP.md) | [Archived Benchmarks (`benchmarks.md`)](../../archive/eval/benchmarks.md)
-- **Specifications**: [Declarative `.lmnk` Specification](../specs/lmnk_spec.md) | [Container & Package Specification](../specs/container_spec.md) | [Minimal C-ABI Specification (`0x0000_0900`)](../specs/c_abi_spec.md)
+- **Specifications**: [Declarative `.lmnk` Specification](../specs/lmnk_spec.md) | [Container & Package Specification](../specs/container_spec.md) | [Minimal C-ABI Specification (`0x0000_0A00`)](../specs/c_abi_spec.md)
 - **Guides**: [Getting Started](./getting_started.md) | [Adapters & External Apps](./adapters_and_apps.md) | [Testing & Verification](./testing.md)

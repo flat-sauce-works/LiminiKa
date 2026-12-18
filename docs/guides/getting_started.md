@@ -21,7 +21,7 @@ The repository contains **15 unified root workspace crates** organized under **N
 - **Pure Substrate (`substrate/`, 100% domain-agnostic, `0` external deps, `0` OS I/O, zero LLM code)**:
   - `substrate/abstraction/{liminal,kernel,core}` (`Lv.0..=Lv.2`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
   - `substrate/interpretation/{spec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (pure `.lmnk`/`.lmnkl`/`.lmnkp` codecs, `DomainRuntime`, `TopologyGraph`, and `Copy` capability ports).
-  - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 12-function `0x0000_0900` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0` runtime dep, `0 alloc`, `0 float`, `0 void*`).
+  - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 16-function `0x0000_0A00` C-ABI (`cdylib` + `staticlib` + `rlib`, `33` natural-aligned `<= 8 B` PODs, umbrella `liminika.h`, `0 ext`, `0` runtime dep, `0 alloc`, `0 float`, `0 void*`).
 - **Official Pure Adapters (`adapters/`, `0` ext deps, `0` OS I/O, WASM)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure `Lv.0..=Lv.2` core; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
@@ -89,7 +89,7 @@ Run `cargo run --locked -p liminika-cli -- --help` for full option details (`ini
 
 ## 4. Native C11 / C++20 C-ABI Build & CTest (`ffi/`)
 
-Build `liminika-ffi` in release mode first so CMake can link the 12 exported C-ABI symbols:
+Build `liminika-ffi` in release mode first so CMake can link the 16 exported C-ABI symbols:
 
 ```bash
 cargo build --locked --release -p liminika-ffi

@@ -25,6 +25,7 @@
 //!    and write-only Mermaid diagrams routes strictly through [`DomainRuntime::whole_view`] or
 //!    [`DomainRuntime::public_whole_view`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -34,11 +35,12 @@ use liminika_kernel::{
     KernelPolicy, KernelState, StepBudget, step_kernel_validated,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS,
+    AgeEpochs, BoundaryPath, BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS,
     PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION,
     PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
-    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag, PortObservation, Q7_MAX,
-    Q15_UNIT, TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind, propagate_upward,
+    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PathBound, Pathless, PolicyTag,
+    PortObservation, Q7_MAX, Q15_UNIT, TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind,
+    propagate_upward,
 };
 
 use crate::broker::{AxisReading, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker};
@@ -46,6 +48,10 @@ use crate::clock::{DecayUnitSec, HoldTicks, MonotonicWallClock, WallClockSec};
 use crate::domain_map::{
     MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
     is_pulse_public_eligible, is_space_public_eligible,
+};
+use crate::frame_boundary::{
+    FaultIsolatedGap, FaultIsolationRecord, HumanPersistentReleaseWitness, ResidencyReleaseReport,
+    SpaceOperationalStatus,
 };
 use crate::observer_index::{
     DEFAULT_WARM_POOL_CAPACITY, ObserverIndex, PHASE_WINDOW_BITS, is_deviation_pulse,
@@ -58,9 +64,10 @@ use crate::pager::{
     DEFAULT_LRU_CAPACITY, ExecutorSlotHook, MIN_SIG_BAND_MATCHES, PageManager, PagerError,
     ResidencyTrace, UnfoldedChildOutcome, count_matching_bands,
 };
+use crate::ports::PublicOnlyLockWitness;
 use crate::state_store::{
-    MAX_ABSENCE_TICKS, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY,
-    SpaceStateStore,
+    MAX_ABSENCE_TICKS, NoopStateStore, STATE_META_FLAG_EVER_CONFIDENTIAL,
+    STATE_META_FLAG_LOCAL_ONLY, SpaceStateStore,
 };
 use crate::telemetry::AxisTelemetrySource;
 use crate::topology_graph::{ExecutorSlotId, GraphBlueprint, GraphError, SpaceId, TopologyGraph};
@@ -189,6 +196,9 @@ pub enum DomainRuntimeError {
     /// Confidential or egress-blocking input/seed targeted a portable (`!is_local_only`) space,
     /// rejected fail-closed before mutating clocks, telemetry, or residency.
     ConfidentialInputInPortableSpace(SpaceId),
+    /// Target space is latched in `Suspended(FaultIsolated)` after emitting `Lacuna::Undefined`
+    /// and cannot resume until explicitly reset via [`DomainRuntime::reset_fault_isolation`].
+    SpaceFaultIsolated(SpaceId),
 }
 
 impl fmt::Display for DomainRuntimeError {
@@ -205,6 +215,11 @@ impl fmt::Display for DomainRuntimeError {
             Self::ConfidentialInputInPortableSpace(id) => write!(
                 f,
                 "portable space {} rejected confidential or egress-blocking input",
+                id.0
+            ),
+            Self::SpaceFaultIsolated(id) => write!(
+                f,
+                "space {} is suspended under fault isolation until explicitly reset",
                 id.0
             ),
         }
@@ -225,8 +240,10 @@ impl From<GraphError> for DomainRuntimeError {
     }
 }
 
-/// Single authoritative host runtime gateway integrating paging, epoch clocks, resource
-/// arbitration, and prior-epoch typed telemetry.
+const MAX_CRITICAL_FAULT_EVENTS: usize = 64;
+
+/// Single authoritative runtime gateway integrating paging, epoch clocks, resource arbitration,
+/// release lifecycle, fault-isolation latching, and prior-epoch typed telemetry.
 pub struct DomainRuntime {
     pub(crate) pager: PageManager,
     pub(crate) observer_index: ObserverIndex,
@@ -235,9 +252,48 @@ pub struct DomainRuntime {
     telemetry_index: MapTelemetryIndex,
     overlay_pool: OverlayPool,
     macro_epoch: LogicalEpoch,
+    session_lease_epoch: u64,
+    base_local_epoch: u64,
+    public_only_lock: Option<PublicOnlyLockWitness>,
+    fault_isolated: BTreeMap<SpaceId, FaultIsolationRecord>,
+    critical_fault_log: Vec<FaultIsolatedGap>,
 }
 
+/// Concise facade alias for [`DomainRuntime`] (`Runtime::new_public_in_memory`).
+pub type Runtime = DomainRuntime;
+
 impl DomainRuntime {
+    /// Minimal public-only, zero-disk in-memory runtime facade (`ScopeFrame::PublicOnly` +
+    /// [`NoopStateStore`] + affine [`PublicOnlyLockWitness`]).
+    ///
+    /// Rejects any blueprint containing a `local_only` or confidentially tainted space fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`DomainRuntimeError`] if blueprint validation fails or any space is non-public.
+    pub fn new_public_in_memory(blueprint: &GraphBlueprint) -> Result<Self, DomainRuntimeError> {
+        let mut rt = Self::new(
+            blueprint,
+            Box::new(NoopStateStore::new()),
+            DEFAULT_LRU_CAPACITY,
+            DecayUnitSec::DISABLED,
+            WallClockSec::new(0),
+        )?;
+        for idx in 0..rt.pager.graph().len() {
+            let sid = SpaceId(idx as u32);
+            if let Some(node) = rt.pager.graph().node(sid)
+                && !is_space_public_eligible(
+                    node.is_local_only,
+                    node.transitive_tags,
+                    node.transitive_restrict,
+                )
+            {
+                return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(sid));
+            }
+        }
+        rt.public_only_lock = Some(PublicOnlyLockWitness::new(rt.macro_epoch.raw()));
+        Ok(rt)
+    }
+
     /// Constructs a [`DomainRuntime`] using [`DEFAULT_LRU_CAPACITY`] (`8`) from a declarative
     /// [`GraphBlueprint`].
     ///
@@ -297,7 +353,156 @@ impl DomainRuntime {
             telemetry_index,
             overlay_pool,
             macro_epoch: LogicalEpoch::ZERO,
+            session_lease_epoch: 0,
+            base_local_epoch: 0,
+            public_only_lock: None,
+            fault_isolated: BTreeMap::new(),
+            critical_fault_log: Vec::new(),
         })
+    }
+
+    /// Returns `true` when this runtime was constructed with the strict public-only in-memory
+    /// lock witness ([`Self::new_public_in_memory`]).
+    #[inline(always)]
+    #[must_use]
+    pub fn is_public_only_locked(&self) -> bool {
+        self.public_only_lock.is_some()
+    }
+
+    /// Returns the monotonic `session_lease_epoch` incremented on every residency/persistent
+    /// release.
+    #[inline(always)]
+    #[must_use]
+    pub const fn session_lease_epoch(&self) -> u64 {
+        self.session_lease_epoch
+    }
+
+    /// Returns the monotonic `base_local_epoch` incremented whenever a parent space is released,
+    /// invalidating dependent child caches immediately.
+    #[inline(always)]
+    #[must_use]
+    pub const fn base_local_epoch(&self) -> u64 {
+        self.base_local_epoch
+    }
+
+    /// Returns the current operational status ([`SpaceOperationalStatus::Active`] or
+    /// [`SpaceOperationalStatus::Suspended`]) of `space_id`.
+    #[must_use]
+    pub fn space_operational_status(&self, space_id: SpaceId) -> SpaceOperationalStatus {
+        match self.fault_isolated.get(&space_id) {
+            Some(&rec) => SpaceOperationalStatus::Suspended(rec),
+            None => SpaceOperationalStatus::Active,
+        }
+    }
+
+    /// Explicitly clears a `Suspended(FaultIsolated)` latch on `space_id`, returning `true` if
+    /// the space was previously latched.
+    pub fn reset_fault_isolation(&mut self, space_id: SpaceId) -> bool {
+        self.fault_isolated.remove(&space_id).is_some()
+    }
+
+    /// Returns the bounded critical-channel log of [`FaultIsolatedGap`] events emitted via
+    /// [`crate::FrameBoundary::bridge_undefined_fault`].
+    #[inline(always)]
+    #[must_use]
+    pub fn critical_fault_events(&self) -> &[FaultIsolatedGap] {
+        &self.critical_fault_log
+    }
+
+    /// Releases active RAM residency for `space_id`, zero-scrubbing its [`crate::DormantSpaceState`]
+    /// while leaving any persisted `.lmnkl` disk slot intact (`Residency Release`, autonomous
+    /// safe). Advances `session_lease_epoch` (and `base_local_epoch` if `space_id` has children).
+    ///
+    /// # Errors
+    /// Returns [`DomainRuntimeError`] if `space_id` is unknown.
+    pub fn release_residency(
+        &mut self,
+        space_id: SpaceId,
+    ) -> Result<ResidencyReleaseReport, DomainRuntimeError> {
+        let was_resident = self.pager.release_residency(space_id)?;
+        self.session_lease_epoch = self.session_lease_epoch.saturating_add(1);
+        if self.pager.has_children(space_id) {
+            self.base_local_epoch = self.base_local_epoch.saturating_add(1);
+        }
+        Ok(ResidencyReleaseReport {
+            space_id,
+            was_resident,
+            session_lease_epoch: self.session_lease_epoch,
+            base_local_epoch: self.base_local_epoch,
+            disk_preserved: true,
+        })
+    }
+
+    /// Permanently erases both RAM residency and persisted `.lmnkl` state for `witness.space_id()`,
+    /// consuming an affine human-authorized [`HumanPersistentReleaseWitness`] (`Persistent
+    /// Release`). Advances `session_lease_epoch` (and `base_local_epoch` if parent).
+    ///
+    /// # Errors
+    /// Returns [`DomainRuntimeError`] if `space_id` is unknown or backing-store deletion fails.
+    pub fn release_persistent(
+        &mut self,
+        witness: HumanPersistentReleaseWitness,
+    ) -> Result<ResidencyReleaseReport, DomainRuntimeError> {
+        let space_id = witness.space_id();
+        let _issued = witness.issued_epoch();
+        let was_resident = self.pager.release_residency(space_id)?;
+        self.pager.delete_persisted_state(space_id)?;
+        self.fault_isolated.remove(&space_id);
+        self.session_lease_epoch = self.session_lease_epoch.saturating_add(1);
+        if self.pager.has_children(space_id) {
+            self.base_local_epoch = self.base_local_epoch.saturating_add(1);
+        }
+        Ok(ResidencyReleaseReport {
+            space_id,
+            was_resident,
+            session_lease_epoch: self.session_lease_epoch,
+            base_local_epoch: self.base_local_epoch,
+            disk_preserved: false,
+        })
+    }
+
+    /// Executes a public-only probe turn and strips the macro [`BoundaryPath`] before returning a
+    /// path-free [`Pathless<BoundaryPulse>`] suitable for physical/external emission.
+    ///
+    /// # Errors
+    /// Returns [`DomainRuntimeError`] if `req.focus_id` is unknown, fault-isolated, or receives
+    /// confidential input in a public space.
+    pub fn step_public_pathless(
+        &mut self,
+        req: DomainStepRequest<'_>,
+    ) -> Result<Pathless<BoundaryPulse>, DomainRuntimeError> {
+        let focus = req.focus_id;
+        let outcome = self.step_domain(req, None)?;
+        let path = BoundaryPath::root()
+            .push(
+                focus.0 as u16,
+                outcome.pulse.lacuna(),
+                outcome.pulse.source_port_mask,
+            )
+            .unwrap_or_else(BoundaryPath::root);
+        Ok(PathBound::new(path, outcome.pulse).strip_path())
+    }
+
+    pub(crate) fn ensure_space_exists(&self, space_id: SpaceId) -> Result<(), DomainRuntimeError> {
+        if self.pager.graph().node(space_id).is_none() {
+            return Err(DomainRuntimeError::Pager(PagerError::UnknownSpace(
+                space_id,
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn latch_fault_isolated(
+        &mut self,
+        space_id: SpaceId,
+        record: FaultIsolationRecord,
+        gap: FaultIsolatedGap,
+    ) {
+        self.fault_isolated.insert(space_id, record);
+        if self.critical_fault_log.len() >= MAX_CRITICAL_FAULT_EVENTS {
+            self.critical_fault_log.remove(0);
+        }
+        self.critical_fault_log.push(gap);
     }
 
     /// Configures a custom [`BrokerPolicy`] on the owned [`ResourceBroker`].
@@ -363,6 +568,9 @@ impl DomainRuntime {
         hook: Option<&mut dyn ExecutorSlotHook>,
     ) -> Result<DomainStepOutcome, DomainRuntimeError> {
         // Phase 0 read-only pre-validation before any clock, observer, or residency mutation.
+        if self.fault_isolated.contains_key(&req.focus_id) {
+            return Err(DomainRuntimeError::SpaceFaultIsolated(req.focus_id));
+        }
         let focus_node =
             *self
                 .pager

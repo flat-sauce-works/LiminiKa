@@ -5,7 +5,7 @@
 //! (`ffi/include/liminika/lmnk_types.h`) wire-constant parity verifier.
 //!
 //! Ensures every numeric `#define LMNK_*` macro and `LMNK_ABI_VERSION_STRING` in `lmnk_types.h`
-//! matches its canonical Rust constant bit-for-bit without drifting across C-ABI `0x0000_0900`.
+//! matches its canonical Rust constant bit-for-bit without drifting across C-ABI `0x0000_0A00`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -41,6 +41,10 @@ const EXPLICIT_C_TO_RUST_MAP: &[(&str, &str)] = &[
     ("LMNK_CAP_ZERO_ALLOC_CORE", "LMNK_CAP_ZERO_ALLOC_CORE"),
     ("LMNK_CAP_ZERO_FLOAT_KERNEL", "LMNK_CAP_ZERO_FLOAT_KERNEL"),
     ("LMNK_CAP_CONTAINER_V3_CRC32", "LMNK_CAP_CONTAINER_V3_CRC32"),
+    ("LMNK_CAP_LACUNA_TABLE_64B", "LMNK_CAP_LACUNA_TABLE_64B"),
+    ("LMNK_REJECT_ALLOW", "REJECT_CODE_ALLOW"),
+    ("LMNK_REJECT_MASK_UNOBSERVED", "REJECT_CODE_MASK_UNOBSERVED"),
+    ("LMNK_REJECT_VETO_UNDEFINED", "REJECT_CODE_VETO_UNDEFINED"),
     ("LMNK_OK", "LMNK_OK"),
     ("LMNK_ERR_INVALID_ARGUMENT", "LMNK_ERR_INVALID_ARGUMENT"),
     ("LMNK_ERR_BUFFER_TOO_SMALL", "LMNK_ERR_BUFFER_TOO_SMALL"),
@@ -94,6 +98,7 @@ const EXPLICIT_C_TO_RUST_MAP: &[(&str, &str)] = &[
     ("LMNK_BOUND_OP_INIT", "LMNK_BOUND_OP_INIT"),
     ("LMNK_BOUND_OP_OBSERVE", "LMNK_BOUND_OP_OBSERVE"),
     ("LMNK_CONTAINER_SIGNATURE", "CONTAINER_SIGNATURE"),
+    ("LMNK_CONTAINER_FORMAT_VERSION", "CONTAINER_FORMAT_VERSION"),
     ("LMNK_SECTION_TRACE_BANK", "SECTION_KIND_TRACE_BANK"),
     ("LMNK_SECTION_BOUND_BANK", "SECTION_KIND_BOUND_BANK"),
     ("LMNK_SECTION_KERNEL_STATE", "SECTION_KIND_KERNEL_STATE"),
@@ -684,6 +689,20 @@ pub fn check_c_header_constant_parity(repo_root: &Path) -> Vec<String> {
         &abi_header_text,
     ));
 
+    match fs::read_to_string(repo_root.join("ffi/include/liminika/liminika.h")) {
+        Ok(umbrella) => {
+            if !umbrella.contains("#include \"lmnk_abi.h\"") {
+                violations.push(
+                    "Version parity gate: `ffi/include/liminika/liminika.h` must `#include \"lmnk_abi.h\"`"
+                        .to_string(),
+                );
+            }
+        }
+        Err(e) => violations.push(format!(
+            "Version parity gate: failed to read umbrella header `ffi/include/liminika/liminika.h`: {e}"
+        )),
+    }
+
     violations
 }
 
@@ -727,7 +746,7 @@ mod tests {
         );
         // Positive control 2: mutating `LMNK_ABI_VERSION_STRING` must also fail closed.
         let drifted_ver = header.replace(
-            "#define LMNK_ABI_VERSION_STRING \"0.9.0\"",
+            "#define LMNK_ABI_VERSION_STRING \"0.10.0\"",
             "#define LMNK_ABI_VERSION_STRING \"0.8.0\"",
         );
         let ver_hits = audit_c_header_against_rust_consts(&drifted_ver, &rust_consts);
@@ -746,7 +765,7 @@ mod tests {
         assert!(
             audit_workspace_cmake_c_version_parity(&ws_ver, &cmake, &header, &abi_h).is_empty()
         );
-        let drifted_cmake = cmake.replace("VERSION 0.9.0", "VERSION 0.8.0");
+        let drifted_cmake = cmake.replace("VERSION 0.10.0", "VERSION 0.8.0");
         let cmake_hits =
             audit_workspace_cmake_c_version_parity(&ws_ver, &drifted_cmake, &header, &abi_h);
         assert!(

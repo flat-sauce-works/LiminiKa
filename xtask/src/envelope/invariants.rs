@@ -859,7 +859,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-17",
         slug: "ffi-c-abi-parity",
-        title: "C11/C++20 C-ABI (0x0000_0900) Rust Parity & UB Freedom",
+        title: "C11/C++20 C-ABI (0x0000_0A00) Rust Parity & UB Freedom",
         scope: "Lv.3 FFI + C/C++",
         failure_symptom: concat!(
             "C/C++ header layout drifts from Rust ABI, FFI decision diverges from Rust ",

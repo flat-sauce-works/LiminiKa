@@ -1,9 +1,10 @@
 // name: substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 12 `0x0000_0900` C-ABI
+//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 16 `0x0000_0A00` C-ABI
 //! exports (`NULL`, unaligned raw byte-array `+1` pointers without creating invalid references,
-//! bad `struct_size`, invalid discriminants, corrupt states, small buffers, and 1-bit tamper).
+//! bad `struct_size`, bidirectional Prefix-Compat, invalid discriminants, corrupt states, small
+//! buffers, and 1-bit tamper).
 
 use core::ffi::CStr;
 use core::mem::{MaybeUninit, align_of, size_of};
@@ -11,8 +12,8 @@ use core::ptr;
 
 use liminika_core::{
     BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
-    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_SIGNATURE,
-    CONTAINER_VERSION_V09, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_CONTENT_HASH,
+    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_FORMAT_VERSION,
+    CONTAINER_SIGNATURE, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_CONTENT_HASH,
     SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, TraceBank,
     TraceDeposit,
 };
@@ -24,10 +25,11 @@ use liminika_kernel::{
     step_kernel,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
+    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
+    LACUNA_CODE_UNOBSERVED, Lacuna, LacunaRuleTable, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT,
-    PULSE_FLAG_NOMINAL_RETURN, PULSE_TRIGGER_FAULT, PolicyTag, RESTRICT_LOCAL_ONLY,
-    RESTRICT_PINNED, ScopeFrame, TagClause,
+    PULSE_FLAG_NOMINAL_RETURN, PULSE_TRIGGER_FAULT, PolicyTag, REJECT_CODE_VETO_UNDEFINED,
+    RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, RejectFilter, ScopeFrame, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -91,7 +93,7 @@ fn handshake_exports_and_adversarial_checks() {
     assert_eq!(lmnk_abi_version_hex(), LMNK_ABI_VERSION_HEX);
     // SAFETY: `lmnk_abi_version_string` returns a static NUL-terminated ASCII C string.
     let ver = unsafe { CStr::from_ptr(lmnk_abi_version_string()) };
-    assert_eq!(ver.to_str().unwrap(), "0.9.0");
+    assert_eq!(ver.to_str().unwrap(), "0.10.0");
 
     for (code, expected) in [
         (LMNK_OK, "LMNK_OK"),
@@ -123,19 +125,20 @@ fn handshake_exports_and_adversarial_checks() {
     assert_eq!(unsafe { lmnk_abi_info(&mut info) }, LMNK_OK);
     assert_eq!(info.abi_version_hex, LMNK_ABI_VERSION_HEX);
     assert_eq!(info.container_signature, CONTAINER_SIGNATURE);
-    assert_eq!(info.container_version_hex, CONTAINER_VERSION_V09);
+    assert_eq!(info.container_version_hex, CONTAINER_FORMAT_VERSION);
     assert_eq!(info.size_port_observation, 16);
     assert_eq!(info.size_boundary_pulse, 64);
     assert_eq!(info.size_space_topology, 216);
     assert_eq!(info.size_kernel_state, 20);
     assert_eq!(info.size_trace_bank, 256);
     assert_eq!(info.size_bound_bank, 132);
-    assert_eq!(info.reserved_slot, 0);
+    assert_eq!(info.size_rule_table, 64);
     assert_eq!(info.size_bound_summary, 8);
     assert_eq!(info.reserved, [0; 2]);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_ALLOC_CORE, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_FLOAT_KERNEL, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_CONTAINER_V3_CRC32, 0);
+    assert_ne!(info.capability_flags & LMNK_CAP_LACUNA_TABLE_64B, 0);
 
     // Adversarial: NULL, wrong struct_size, unaligned raw byte pointer (+1).
     assert_eq!(
@@ -213,7 +216,7 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
         lane_scores_q7: rust_input.lane_scores_q7,
         reserved_tail: [0; 8],
     };
-    let mut ffi_pulse = BoundaryPulse::zeroed();
+    let mut ffi_pulse = LmnkBoundaryPulse::zeroed();
     let mut ffi_dec = LmnkKernelStepDecision {
         struct_size: size_of::<LmnkKernelStepDecision>() as u32,
         ..Default::default()
@@ -234,7 +237,7 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
         },
         LMNK_OK
     );
-    assert_eq!(ffi_pulse, rust_dec.pulse);
+    assert_eq!(ffi_pulse.into_liminal(), rust_dec.pulse);
     assert_eq!(ffi_state, rust_state);
     assert_ne!(
         ffi_dec.decision_flags & LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN,
@@ -271,7 +274,7 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
         },
         LMNK_OK
     );
-    assert_eq!(ffi_pulse, rust_dec2.pulse);
+    assert_eq!(ffi_pulse.into_liminal(), rust_dec2.pulse);
     assert_eq!(ffi_pulse.selected_port_mask & 0b0100, 0);
 
     // Step 3: external_fault = 1 with NULL optional decision_out.
@@ -333,14 +336,14 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
         LMNK_ERR_INVALID_ARGUMENT
     );
 
-    let mut pulse_backing = [BoundaryPulse::zeroed(); 2];
+    let mut pulse_backing = [LmnkBoundaryPulse::zeroed(); 2];
     let unaligned_pulse = pulse_backing
         .as_mut_ptr()
         .cast::<u8>()
         .wrapping_add(1)
-        .cast::<BoundaryPulse>();
+        .cast::<LmnkBoundaryPulse>();
     assert_eq!(
-        // SAFETY: Testing 64-byte alignment rejection before dereference.
+        // SAFETY: Testing natural 4-byte alignment rejection before dereference.
         unsafe {
             lmnk_kernel_step(
                 &topo,
@@ -626,7 +629,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         LMNK_OK
     );
     assert_eq!(rep.signature, CONTAINER_SIGNATURE);
-    assert_eq!(rep.version, CONTAINER_VERSION_V09);
+    assert_eq!(rep.version, CONTAINER_FORMAT_VERSION);
     assert_eq!(rep.section_count, 5);
     assert_eq!(rep.topology_crc32, 0xCAFE_BABE);
     assert_ne!(rep.section_table_crc32, 0);
@@ -827,9 +830,15 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         LMNK_ERR_INVALID_ARGUMENT
     );
 
-    // Verify alignment constants are powers of two.
+    // Verify natural C-ABI alignment invariants (all C-ABI PODs align <= 8 B).
     assert!(align_of::<LmnkAbiInfo>().is_power_of_two());
-    assert!(align_of::<BoundaryPulse>() == 64);
+    assert_eq!(align_of::<BoundaryPulse>(), 64);
+    assert_eq!(align_of::<LmnkBoundaryPulse>(), 4);
+    assert_eq!(align_of::<LmnkBoundBank>(), 2);
+    assert_eq!(align_of::<LmnkLacunaRuleTable>(), 1);
+    assert_eq!(align_of::<LmnkRejectFilter>(), 1);
+    assert_eq!(align_of::<LmnkPublicEvalParams>(), 4);
+    assert_eq!(size_of::<LmnkPublicEvalParams>(), 24);
 }
 
 #[test]
@@ -878,7 +887,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         lane_scores_q7: input.lane_scores_q7,
         reserved_tail: [0; 8],
     };
-    let mut pulse_uninit = MaybeUninit::<BoundaryPulse>::uninit();
+    let mut pulse_uninit = MaybeUninit::<LmnkBoundaryPulse>::uninit();
     let mut dec_uninit = MaybeUninit::<LmnkKernelStepDecision>::uninit();
     // SAFETY: Initialize only the leading `struct_size` field of `dec_uninit`.
     unsafe {
@@ -919,7 +928,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
                 &ffi_policy,
                 ov_base.cast::<KernelState>(),
                 &params,
-                ov_base.cast::<BoundaryPulse>(),
+                ov_base.cast::<LmnkBoundaryPulse>(),
                 ptr::null_mut(),
             )
         },
@@ -1104,7 +1113,7 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
     let topo = build_test_topology();
     let (ffi_policy, _) = build_test_policy();
     let mut kstate = KernelState::new(8_192, 0);
-    let mut pulse = BoundaryPulse::zeroed();
+    let mut pulse = LmnkBoundaryPulse::zeroed();
     let mut dec = LmnkKernelStepDecision {
         struct_size: size_of::<LmnkKernelStepDecision>() as u32,
         ..Default::default()
@@ -1251,4 +1260,180 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
         LMNK_OK
     );
     assert_eq!(bsum.bottleneck_axis, 7);
+}
+
+#[test]
+fn public_default_lacuna_table_and_prefix_compat_parity() {
+    // 1. lmnk_eval_public_default nominal interior, exterior, and fault paths.
+    let mut pulse = LmnkBoundaryPulse::zeroed();
+    let params = LmnkPublicEvalParams {
+        struct_size: size_of::<LmnkPublicEvalParams>() as u32,
+        locality_sig: 0x0102_0304,
+        pressure_q15: 6_000,
+        load_sample_q15: 4_096,
+        raw_lanes4: LACUNA_CODE_INTERIOR | (LACUNA_CODE_INTERIOR << 2),
+        policy_tag: 0,
+        restrict_mask: 0,
+        conflict_q7: 0,
+        deficit_q7: 0,
+        confidence_q7: 112,
+        external_fault: 0,
+        reserved: [0; 5],
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers.
+        unsafe { lmnk_eval_public_default(&params, &mut pulse) },
+        LMNK_OK
+    );
+    assert_eq!(pulse.epoch_id.raw(), 1);
+    assert_eq!(pulse.locality_sig, 0x0102_0304);
+    assert_eq!(pulse.pulse_flags & PULSE_FLAG_FAULT, 0);
+
+    let fault_params = LmnkPublicEvalParams {
+        external_fault: 1,
+        ..params
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers.
+        unsafe { lmnk_eval_public_default(&fault_params, &mut pulse) },
+        LMNK_OK
+    );
+    assert_ne!(pulse.pulse_flags & PULSE_FLAG_FAULT, 0);
+    assert_eq!(pulse.trigger_code, PULSE_TRIGGER_FAULT);
+
+    // 2. lmnk_lacuna_table_validate / eval / apply_reject bit-exact parity with Rust `Lv.0`.
+    let rust_table = LacunaRuleTable::lossless_join();
+    let ffi_table = LmnkLacunaRuleTable {
+        packed: *rust_table.as_bytes(),
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned pointer.
+        unsafe { lmnk_lacuna_table_validate(&ffi_table) },
+        LMNK_OK
+    );
+
+    let mut out_code = 0xFFu8;
+    let lanes_int_ext = LACUNA_CODE_INTERIOR | (LACUNA_CODE_EXTERIOR << 2);
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers.
+        unsafe { lmnk_lacuna_table_eval(&ffi_table, lanes_int_ext, &mut out_code) },
+        LMNK_OK
+    );
+    assert_eq!(out_code, LACUNA_CODE_EXTERIOR);
+
+    // Non-left-packed lane code (U, I, U, U) fails closed.
+    let non_packed = LACUNA_CODE_INTERIOR << 2;
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers.
+        unsafe { lmnk_lacuna_table_eval(&ffi_table, non_packed, &mut out_code) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // Unvalidated corrupt table caught in O(1) inside `lmnk_lacuna_table_eval` via ALLOWED[max_in].
+    let mut corrupt_table = ffi_table;
+    // State index for (Exterior, U, U, U) is `0b00_00_00_10 = 2` (byte 0, bits 4..6).
+    // Overwriting its output to `Interior (1)` violates Exterior Dominance.
+    corrupt_table.packed[0] =
+        (corrupt_table.packed[0] & !(0b11 << 4)) | (LACUNA_CODE_INTERIOR << 4);
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers; corrupt table fails validate & eval.
+        unsafe { lmnk_lacuna_table_validate(&corrupt_table) },
+        LMNK_ERR_INVALID_STATE
+    );
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers; O(1) constitutional guard rejects unvalidated corrupt table.
+        unsafe { lmnk_lacuna_table_eval(&corrupt_table, LACUNA_CODE_EXTERIOR, &mut out_code) },
+        LMNK_ERR_INVALID_STATE
+    );
+
+    // RejectFilter apply parity with Rust `RejectFilter::apply_to`.
+    let rust_filter = RejectFilter::allow_all()
+        .with_entry(lanes_int_ext, REJECT_CODE_VETO_UNDEFINED)
+        .unwrap();
+    let ffi_filter = LmnkRejectFilter {
+        packed: *rust_filter.as_bytes(),
+    };
+    let mut out_table = LmnkLacunaRuleTable::default();
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers.
+        unsafe { lmnk_lacuna_table_apply_reject(&ffi_table, &ffi_filter, &mut out_table) },
+        LMNK_OK
+    );
+    let expected_table = rust_filter.apply_to(&rust_table).unwrap();
+    assert_eq!(out_table.packed, *expected_table.as_bytes());
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers.
+        unsafe { lmnk_lacuna_table_eval(&out_table, lanes_int_ext, &mut out_code) },
+        LMNK_OK
+    );
+    assert_eq!(out_code, LACUNA_CODE_UNDEFINED);
+    assert_eq!(
+        LacunaRuleTable::eval_raw_checked(expected_table.as_bytes(), lanes_int_ext),
+        Ok(Lacuna::Undefined)
+    );
+
+    // Arity-0 veto on state `0` fails closed (ALLOWED[0] permits only Unobserved).
+    let mut bad_filter = LmnkRejectFilter::default();
+    bad_filter.packed[0] = REJECT_CODE_VETO_UNDEFINED;
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers.
+        unsafe { lmnk_lacuna_table_apply_reject(&ffi_table, &bad_filter, &mut out_table) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 3. Case B Prefix-Compat (newer caller `caller_size = size_of::<T>() + 8`).
+    #[repr(C)]
+    struct OversizedEvalParams {
+        base: LmnkPublicEvalParams,
+        extra: [u8; 8],
+    }
+    let mut ext_params = OversizedEvalParams {
+        base: LmnkPublicEvalParams {
+            struct_size: size_of::<OversizedEvalParams>() as u32,
+            ..params
+        },
+        extra: [0; 8],
+    };
+    assert_eq!(
+        // SAFETY: Zero extra tail is accepted under Case B Prefix-Compat.
+        unsafe {
+            lmnk_eval_public_default(
+                ptr::from_ref(&ext_params).cast::<LmnkPublicEvalParams>(),
+                &mut pulse,
+            )
+        },
+        LMNK_OK
+    );
+    ext_params.extra[7] = 1;
+    assert_eq!(
+        // SAFETY: Non-zero extra tail is rejected fail-closed under Case B Prefix-Compat.
+        unsafe {
+            lmnk_eval_public_default(
+                ptr::from_ref(&ext_params).cast::<LmnkPublicEvalParams>(),
+                &mut pulse,
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    #[repr(C)]
+    struct OversizedAbiInfo {
+        base: LmnkAbiInfo,
+        extra: [u8; 8],
+    }
+    let mut ext_info = OversizedAbiInfo {
+        base: LmnkAbiInfo {
+            struct_size: size_of::<OversizedAbiInfo>() as u32,
+            ..Default::default()
+        },
+        extra: [0xCC; 8],
+    };
+    assert_eq!(
+        // SAFETY: Oversized output buffer (`+8 B`) receives zero-filled extra tail.
+        unsafe { lmnk_abi_info(ptr::from_mut(&mut ext_info).cast::<LmnkAbiInfo>()) },
+        LMNK_OK
+    );
+    assert_eq!(ext_info.base.struct_size, size_of::<LmnkAbiInfo>() as u32);
+    assert_eq!(ext_info.extra, [0u8; 8]);
+    assert_eq!(LACUNA_CODE_UNOBSERVED, 0);
 }

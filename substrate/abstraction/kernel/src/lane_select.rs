@@ -223,8 +223,13 @@ pub(crate) struct LaneSelectContext<'a> {
 /// Selects at most one (`k <= 1`) highest-scoring legal lane satisfying BOTH 3-Way Turn-Taint
 /// TCAM and egress confinement in a single O(L) pass (`0 alloc`, `0 float`).
 ///
-/// Every eligible lane is evaluated so policy or egress violations on lower-scoring lanes are
-/// recorded deterministically and never masked by a higher-scoring bypass lane.
+/// Precedence rules:
+/// 1. Every eligible lane is evaluated so policy or egress violations on lower-scoring lanes are
+///    recorded deterministically and never masked by a higher-scoring bypass lane.
+/// 2. All feasible non-vetoed lanes are scored symmetrically by
+///    `clamped(lane_scores_q7) + clamped(junction_lane_boost_q7) + base_priority_q7`; on exact
+///    score ties, non-bypass lanes strictly take precedence over `LANE_FLAG_BYPASS_OK` lanes
+///    regardless of lane index order.
 #[inline]
 #[must_use]
 pub(crate) const fn select_best_lane(

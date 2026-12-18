@@ -493,6 +493,12 @@ pub trait RawSlotStore: Send + Sync {
 
     /// Quarantines a corrupted slot at `rel_path` fail-closed (best-effort on missing slots).
     fn quarantine_corrupt(&self, rel_path: &str);
+
+    /// Permanently deletes and scrubs a confined slot at `rel_path` (idempotent when absent).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation, symlink/reparse point, or OS I/O error.
+    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError>;
 }
 
 impl<T: RawSlotStore + ?Sized> RawSlotStore for std::sync::Arc<T> {
@@ -515,6 +521,10 @@ impl<T: RawSlotStore + ?Sized> RawSlotStore for std::sync::Arc<T> {
 
     fn quarantine_corrupt(&self, rel_path: &str) {
         (**self).quarantine_corrupt(rel_path);
+    }
+
+    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
+        (**self).delete_slot(rel_path)
     }
 }
 
@@ -542,15 +552,6 @@ impl MemorySlotStore {
     #[must_use]
     pub fn quarantined_count(&self) -> usize {
         self.quarantined.lock().map_or(0, |m| m.len())
-    }
-
-    /// Removes and zero-scrubs a stored slot from memory.
-    pub fn delete_slot(&self, rel_path: &str) {
-        if let Ok(mut guard) = self.slots.lock()
-            && let Some(mut old) = guard.remove(rel_path)
-        {
-            scrub_vec_capacity(&mut old);
-        }
     }
 }
 
@@ -601,6 +602,18 @@ impl RawSlotStore for MemorySlotStore {
         {
             q.insert(rel_path.to_string(), raw);
         }
+    }
+
+    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
+        validate_archive_relative_path(rel_path)?;
+        let mut guard = self
+            .slots
+            .lock()
+            .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        if let Some(mut old) = guard.remove(rel_path) {
+            scrub_vec_capacity(&mut old);
+        }
+        Ok(())
     }
 }
 
@@ -705,9 +718,7 @@ impl LocalBlobStore for MemoryBlobStore {
     }
 
     fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
-        validate_archive_relative_path(key)?;
-        self.inner.delete_slot(key);
-        Ok(())
+        self.inner.delete_slot(key)
     }
 }
 

@@ -1041,7 +1041,7 @@ fn broker_domain_requeues_slot_and_holds_tier1_when_tier1_restore_fails() {
     assert_eq!(domain.queued_restore_count(), 1);
 
     // Simulate transient store outage by removing the evicted slot's cache entry before restore.
-    slots.delete_slot("s1.lmnkc");
+    slots.delete_slot("s1.lmnkc").unwrap();
     assert!(!domain.restore_one(axis0));
     assert_eq!(domain.queued_restore_count(), 1);
     assert_eq!(domain.current_tier(), OffloadTier::Tier1);
@@ -1369,7 +1369,7 @@ fn broker_domain_restore_one_rotates_failing_slot_instead_of_livelocking() {
     assert_eq!(domain.queued_restore_count(), 2);
 
     // Remove the cache slot for slot 2 (the LIFO top entry).
-    rot_slots.delete_slot("s2.lmnkc");
+    rot_slots.delete_slot("s2.lmnkc").unwrap();
 
     // First restore_one attempts slot 2, fails, and rotates slot 2 behind healthy slot 1.
     assert!(!domain.restore_one(axis0));

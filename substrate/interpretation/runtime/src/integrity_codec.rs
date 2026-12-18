@@ -12,7 +12,7 @@
 use std::fmt;
 
 use liminika_core::{
-    CONTAINER_HEADER_BYTES, CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, CONTAINER_VERSION_V09,
+    CONTAINER_FORMAT_VERSION, CONTAINER_HEADER_BYTES, CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE,
     ContainerError, ContainerHeader, ContainerView, SEC_OFF_FLAGS, SEC_OFF_LENGTH, SEC_OFF_OFFSET,
     SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_CONTENT_HASH,
     SECTION_KIND_SIGNATURE, SectionInput, encode_container, required_container_len,
@@ -79,7 +79,7 @@ impl fmt::Display for IntegrityTrustLevel {
     }
 }
 
-/// Caller-enforced verification policy for Container v3 (`0x0000_0900`) `LMNK` binary containers
+/// Caller-enforced verification policy for Container v3 (`0x0000_0A00`) `LMNK` binary containers
 /// and `.lmnkp` packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrityPolicy {
@@ -452,7 +452,7 @@ pub fn seal_container_sections_with_port(
     let timestamp_epoch_sec = timestamp.raw();
     let pseudo_header = ContainerHeader {
         signature: CONTAINER_SIGNATURE,
-        version: CONTAINER_VERSION_V09,
+        version: CONTAINER_FORMAT_VERSION,
         topology_crc32,
         container_flags,
         total_size: 0,
@@ -498,7 +498,7 @@ pub fn seal_container_sections_with_port(
     Ok(out)
 }
 
-/// Parses a Container v3 (`0x0000_0900`) `LMNK` binary container and verifies its digest and
+/// Parses a Container v3 (`0x0000_0A00`) `LMNK` binary container and verifies its digest and
 /// optional signature fail-closed via `cipher` and `sig_port`.
 ///
 /// # Errors

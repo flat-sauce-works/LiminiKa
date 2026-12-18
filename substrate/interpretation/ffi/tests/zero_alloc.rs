@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/zero_alloc.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across ALL 12 C-ABI
+//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across ALL 16 C-ABI
 //! `extern "C"` exports on both happy paths and fail-closed adversarial error paths, using a
 //! `const`-initialized thread-local RAII guard (safe under parallel `libtest` execution).
 
@@ -23,7 +23,7 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_INTERIOR, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation,
+    LACUNA_CODE_INTERIOR, LacunaRuleTable, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation,
     RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
@@ -134,11 +134,32 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         ..Default::default()
     };
     let mut state = KernelState::default();
-    let mut pulse = BoundaryPulse::zeroed();
+    let mut pulse = LmnkBoundaryPulse::zeroed();
     let mut decision = LmnkKernelStepDecision {
         struct_size: size_of::<LmnkKernelStepDecision>() as u32,
         ..Default::default()
     };
+    let pub_eval = LmnkPublicEvalParams {
+        struct_size: size_of::<LmnkPublicEvalParams>() as u32,
+        locality_sig: 0x0102_0304,
+        pressure_q15: 4_096,
+        load_sample_q15: 4_096,
+        raw_lanes4: LACUNA_CODE_INTERIOR,
+        policy_tag: 0,
+        restrict_mask: 0,
+        conflict_q7: 0,
+        deficit_q7: 0,
+        confidence_q7: 100,
+        external_fault: 0,
+        reserved: [0; 5],
+    };
+    let mut pub_pulse = LmnkBoundaryPulse::zeroed();
+    let rule_table = LmnkLacunaRuleTable {
+        packed: *LacunaRuleTable::lossless_join().as_bytes(),
+    };
+    let reject_filter = LmnkRejectFilter::default();
+    let mut out_table = LmnkLacunaRuleTable::default();
+    let mut out_lacuna = 0u8;
 
     let mut tbank = LmnkTraceBank::default();
     let mut tp = LmnkTraceBankStepParams {
@@ -231,7 +252,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         .cast::<LmnkAbiInfo>();
 
     let guard = AllocGuard::start();
-    // Happy paths across all 12 exports.
+    // Happy paths across all 16 exports.
     let v_hex = lmnk_abi_version_hex();
     let v_str = lmnk_abi_version_string();
     let s_str = lmnk_status_to_string(LMNK_OK);
@@ -252,6 +273,16 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
             &mut decision,
         )
     };
+    // SAFETY: Valid aligned public eval arguments.
+    let s_pub = unsafe { lmnk_eval_public_default(&pub_eval, &mut pub_pulse) };
+    // SAFETY: Valid Lacuna rule-table arguments.
+    let s_tv = unsafe { lmnk_lacuna_table_validate(&rule_table) };
+    // SAFETY: Valid disjoint Lacuna rule-table eval arguments.
+    let s_te =
+        unsafe { lmnk_lacuna_table_eval(&rule_table, LACUNA_CODE_INTERIOR, &mut out_lacuna) };
+    // SAFETY: Valid disjoint Lacuna rule-table reject arguments.
+    let s_tr =
+        unsafe { lmnk_lacuna_table_apply_reject(&rule_table, &reject_filter, &mut out_table) };
     // SAFETY: Valid aligned TraceBank arguments.
     let s_t0 = unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) };
     tp.op = LMNK_TRACE_OP_DEPOSIT;
@@ -330,6 +361,11 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
             &mut written,
         )
     };
+    // SAFETY: Testing fail-closed NULL on new `0x0000_0A00` exports.
+    let e_pub = unsafe { lmnk_eval_public_default(ptr::null(), &mut pub_pulse) };
+    // SAFETY: Testing fail-closed non-left-packed lane code.
+    let e_te =
+        unsafe { lmnk_lacuna_table_eval(&rule_table, LACUNA_CODE_INTERIOR << 2, &mut out_lacuna) };
 
     let (calls, bytes) = guard.snapshot();
     drop(guard);
@@ -337,7 +373,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     assert_eq!(v_hex, LMNK_ABI_VERSION_HEX);
     assert!(!v_str.is_null() && !s_str.is_null());
     for st in [
-        s_info, s_topo, s_init, s_step, s_t0, s_t1, s_t2, s_t3, s_b0, s_b1, s_cw, s_cv, s_cf,
+        s_info, s_topo, s_init, s_step, s_pub, s_tv, s_te, s_tr, s_t0, s_t1, s_t2, s_t3, s_b0,
+        s_b1, s_cw, s_cv, s_cf,
     ] {
         assert_eq!(st, LMNK_OK);
     }
@@ -348,11 +385,13 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     assert_eq!(e_nf, LMNK_ERR_NOT_FOUND);
     assert_eq!(e_crc, LMNK_ERR_CONTAINER_CORRUPTED);
     assert_eq!(e_loc, LMNK_ERR_LOCAL_CONTAMINATION);
+    assert_eq!(e_pub, LMNK_ERR_NULL_POINTER);
+    assert_eq!(e_te, LMNK_ERR_INVALID_ARGUMENT);
     assert_eq!(
         calls, 0,
-        "expected 0 heap allocations across all 12 FFI exports"
+        "expected 0 heap allocations across all 16 FFI exports"
     );
-    assert_eq!(bytes, 0, "expected 0 heap bytes across all 12 FFI exports");
+    assert_eq!(bytes, 0, "expected 0 heap bytes across all 16 FFI exports");
 }
 
 #[cfg(not(all(miri, windows)))]

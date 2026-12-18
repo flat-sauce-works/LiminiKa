@@ -533,6 +533,17 @@ where
             }
         }
     }
+    /// Permanently deletes the persisted `.lmnkl` slot at `rel_path` (idempotent when absent).
+    ///
+    /// # Errors
+    /// Returns [`StateIoError`] on path guard violation or backing-store I/O failure.
+    pub fn delete_state_slot(&self, rel_path: &str) -> Result<(), StateIoError> {
+        if self.mode == PersistenceMode::Ephemeral {
+            crate::path_policy::validate_archive_relative_path(rel_path)?;
+            return Ok(());
+        }
+        self.slots.delete_slot(rel_path).map_err(StateIoError::from)
+    }
 }
 
 impl<S, C> SpaceStateStore for SealedStateStore<S, C>
@@ -556,6 +567,11 @@ where
 
     fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError> {
         self.save_state_slot(rel_path, state)
+            .map_err(StateStoreError::from)
+    }
+
+    fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
+        self.delete_state_slot(rel_path)
             .map_err(StateStoreError::from)
     }
 }

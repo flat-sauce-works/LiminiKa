@@ -4,15 +4,15 @@
 
 > **ドメイン非依存の `#![no_std]` 境界制御ランタイム、宣言的 `.lmnk` 仕様、最小 C-ABI、および公式ローカル LLM ステアリングアダプタ**
 
-[![Status: Experimental Pre-1.0 (v0.9.0)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.9.0%29-orange.svg)](#評価ハイライト-evaluation-highlights)
+[![Status: Experimental Pre-1.0 (v0.10.0-dev)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.10.0--dev%29-orange.svg)](#評価ハイライト-evaluation-highlights)
 [![Core: no_std Rust 2024](https://img.shields.io/badge/Core-%23!%5Bno__std%5D%20Rust%202024%20%28MSRV%201.100.0%29-informational.svg)](#アーキテクチャとドキュメント-architecture--documentation)
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/ja/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
 
-**LiminiKa** は、ドメイン非依存の境界制御コア基盤（`crates/`）、純粋な公式アダプタ（`adapters/`）、および独立ループバックブリッジ（`bridges/`）を明確に分離した実験的ランタイムです。ベースモデルの重みを書き換えずに、ゼロアロケーション整数カーネルと宣言的 `.lmnk` ブループリントによって、複数空間の調停、時間減衰、2 ゾーン秘密隔離、および無関係な入力には介入しないステアリングを制御します。唯一ハードコードされた最優先不変量は **精度・忠実度**（一致保証・秘密隔離・フェイルクローズ整合性）であり、VRAM・CPU キャッシュ・RAM・NVMe などの物理優先度は実行時テレメトリ（`BoundBank` / `ResourceBroker`）から動的に導出することで、空間あたりの GPU VRAM 増分を `0 B` に保ちます。
+**LiminiKa** は、ドメイン非依存の境界制御基盤（`substrate/`）、純粋な公式アダプタ（`adapters/`）、永久凍結された 4 物理能力層（`platform/`）、および公式アプリ（`apps/liminika/`）を明確に分離した実験的ランタイムです。ベースモデルの重みを書き換えずに、ゼロアロケーション整数カーネルと宣言的 `.lmnk` ブループリントによって、複数空間の調停、時間減衰、2 ゾーン秘密隔離、および無関係な入力には介入しないステアリングを制御します。唯一ハードコードされた最優先不変量は **精度・忠実度**（一致保証・秘密隔離・フェイルクローズ整合性）であり、VRAM・CPU キャッシュ・RAM・NVMe などの物理優先度は実行時テレメトリ（`BoundBank` / `ResourceBroker`）から動的に導出することで、空間あたりの GPU VRAM 増分を `0 B` に保ちます。
 
 > [!WARNING]
-> **Pre-1.0 の実験的プロトタイプです。** 以下の API・ワイヤ形式（`0x0000_0900`）および評価ハイライトは検証済み `v0.9.0` リリースベースラインのものであり、`v1.0.0` までは予告なく変更される場合があります。継続的な保守を約束するものではなく、個人の実験的基盤としてご覧ください。
+> **Pre-1.0 の実験的プロトタイプです。** API およびワイヤ形式（`0x0000_0A00`）は `v1.0.0` までは予告なく変更される場合があります。継続的な保守を約束するものではなく、個人の実験的基盤としてご覧ください。以下の評価ハイライトは検証済み `v0.9.0` ベースラインの実測結果です。
 
 ---
 
@@ -189,19 +189,19 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
           |
 [substrate/]             100% ドメイン非依存の純粋基盤（LLM / DB / ネットワーク 0 行・外部依存 0・OS I/O 0）
   abstraction/           Lv.0 liminal -> Lv.1 kernel -> Lv.2 core（#![no_std]・0 unsafe・0 float・WASM）
-  interpretation/        Lv.3 spec・runtime（WASM 純粋コーデック＆ポート）・ffi（12 関数 0x0000_0900 C-ABI）
+  interpretation/        Lv.3 spec・runtime（WASM 純粋コーデック＆ポート）・ffi（16 関数 0x0000_0A00 C-ABI）
 ```
 
 - **安全性・移植性・検証**：15 クレート中 **14** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `substrate/interpretation/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**14/15** クレートが外部依存ゼロ（監査済み 5 暗号は `platform/crypto` に単独隔離）、**7** 純粋クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0`、ネイティブ C11/C++20 CTest が静的＋共有 `cdylib` とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ 2 層 `ExcisionGuard` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0 で自動検証します。
 - **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および `TemporalKind`（`Temporal`/`Timeless`）に基づく検証済み境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`substrate/interpretation/runtime`）も明確に分けて管理しています。
 - **純粋 `R1` ランタイムと凍結 `R2` 物理層の分離・2 ゾーン秘密隔離**：`substrate/interpretation/runtime` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool`、純粋 `R1` `.lmnkl`［`SpaceStateMeta` v3 ＋ `space_binding_crc32` ダウングレード防波堤 ＋ 3 セクションパリティ］／`.lmnkp` コーデックを含む）を `Copy` 能力ポート越しにインメモリで完結させ、`platform/{fs,crypto,net,process}` が OS・暗号プリミティブへ射影します（`Law R2 = 0`、`Law R3 = 0`）。
 - **純粋アダプタ ＆ 公式アプリ**：`adapters/projection`（依存 0・OS I/O 0・WASM）へ純粋連続数学を分離し、`adapters/llm`（外部依存 0・OS I/O 0・WASM）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、`apps/liminika/llama`（外部依存 0・`0 platform/{fs,crypto}`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
-- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態 v3）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **12 関数** C-ABI（`0x0000_0900`）を提供します。
+- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態 v3）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する自然アライン（`align <= 8 B`）最小 **16 関数** C-ABI（`0x0000_0A00`、傘ヘッダ `liminika.h`、双方向 Prefix-Compat）を提供します。
 
 ### ドキュメント一覧
 
 - **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/guides/architecture.md) | [自動生成ワークスペースマップ](./docs/maps/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/maps/VERIFICATION_MAP.md) | [切除履歴マップ](./docs/maps/EXCISION_MAP.md) | [CPU ＆ RTX 4070 実測結果](./archive/eval/benchmarks.md)
-- **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0900`)](./docs/specs/c_abi_spec.md)
+- **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0A00`)](./docs/specs/c_abi_spec.md)
 - **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)
 
@@ -223,7 +223,7 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
 - **純粋な基盤と検証可能な境界を保つ。** ドメイン非依存の境界制御（`substrate/`）とモデル固有の適応（`adapters/llm`）を分離することで、コンパニオンアプリ・ゲーム AI・組込み制御のいずれも、LLM 依存を背負わずに同じゼロアロケーションかつ安全側へ倒す（fail-closed）保証を利用できます。
 
 > **特別なマイルストーン（9 月 22 日）：**
-> 9 月 22 日は Monika の誕生日であり、『*Doki Doki Literature Club!*』のアニバーサリーでもあります。この日に最初の理論ホワイトペーパー（`docs/paper/`）を公開し、現在は検証済み `v0.9.0` の 3 役割コア基盤・最小 C-ABI（`0x0000_0900`）・純粋アダプタ・独立ループバックブリッジへと育ちましたが、いまも進化し続ける実験的設計図であり続けています。
+> 9 月 22 日は Monika の誕生日であり、『*Doki Doki Literature Club!*』のアニバーサリーでもあります。この日に最初の理論ホワイトペーパー（`docs/paper/`）を公開し、現在は純粋 `substrate/`・`adapters/`・`platform/`・`apps/` の 5 階層骨格と自然アライン `0x0000_0A00` C-ABI へと育ちましたが、いまも進化し続ける実験的設計図であり続けています。
 
 ---
 

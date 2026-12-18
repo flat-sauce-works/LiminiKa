@@ -676,6 +676,60 @@ impl PageManager {
         Ok(flushed)
     }
 
+    /// Drops `id` from active RAM residency and explicitly zero-scrubs its [`DormantSpaceState`]
+    /// while preserving any persisted `.lmnkl` disk slot intact (`Residency Release`).
+    ///
+    /// Returns `Ok(true)` if `id` was resident in RAM and scrubbed, or `Ok(false)` if already
+    /// dormant.
+    ///
+    /// # Errors
+    /// Returns [`PagerError::UnknownSpace`] if `id` is not registered in [`TopologyGraph`].
+    pub(crate) fn release_residency(&mut self, id: SpaceId) -> Result<bool, PagerError> {
+        if self.graph.node(id).is_none() {
+            return Err(PagerError::UnknownSpace(id));
+        }
+        let partition = self.partition_for(id);
+        let vec = match partition {
+            ResidencyPartition::Public => &mut self.public_resident,
+            ResidencyPartition::Confined => &mut self.confined_resident,
+        };
+        let was_resident = if let Some(pos) = vec.iter().position(|r| r.id == id) {
+            let mut removed = vec.remove(pos);
+            removed.state.zero_scrub();
+            true
+        } else {
+            false
+        };
+        self.dynamic.clear_dirty(id);
+        Ok(was_resident)
+    }
+
+    /// Permanently deletes `id`'s persisted `.lmnkl` slot (if configured) and resets its dormant
+    /// dynamic pulse entry to [`BoundaryPulse::zeroed`] (`Persistent Release`).
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] on unknown space or backing store deletion failure.
+    pub(crate) fn delete_persisted_state(&mut self, id: SpaceId) -> Result<(), PagerError> {
+        if self.graph.node(id).is_none() {
+            return Err(PagerError::UnknownSpace(id));
+        }
+        if let Some(loc) = self.graph.locator(id)
+            && let Some(ref state_rel) = loc.state_rel
+        {
+            self.store.delete_state(state_rel)?;
+        }
+        self.dynamic
+            .restore_entry(id, BoundaryPulse::zeroed(), 0, false);
+        Ok(())
+    }
+
+    /// Returns `true` when `id` has at least one child subspace in [`TopologyGraph`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_children(&self, id: SpaceId) -> bool {
+        !self.graph.children(id).is_empty()
+    }
+
     pub(crate) fn ensure_resident_raw(
         &mut self,
         id: SpaceId,

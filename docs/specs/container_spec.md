@@ -13,16 +13,16 @@ Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`)
 
 ---
 
-## 2. `LMNK` Container v3 (`0x0000_0900`) Binary Format
+## 2. `LMNK` Container v3 (`0x0000_0A00`) Binary Format
 
-Implemented in `substrate/abstraction/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0900` (`CONTAINER_VERSION_V09`, unified with C-ABI `0x0000_0900`; older container versions are rejected unconditionally with `ContainerError::VersionMismatch`).
+Implemented in `substrate/abstraction/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0A00` (`CONTAINER_FORMAT_VERSION`, unified with C-ABI `0x0000_0A00`; older container versions are rejected unconditionally with `ContainerError::VersionMismatch`).
 
 ### 2.1 Header (`ContainerHeader`, 64 B, `align(64)`)
 
 | Offset | Type | Member | Invariant |
 | ---: | :--- | :--- | :--- |
 | `0..4` | `u32` | `signature` | `0x4B4E_4D4C` (`"LMNK"` Little-Endian, `CONTAINER_SIGNATURE`) |
-| `4..8` | `u32` | `version` | `0x0000_0900` (`CONTAINER_VERSION_V09`) |
+| `4..8` | `u32` | `version` | `0x0000_0A00` (`CONTAINER_FORMAT_VERSION`) |
 | `8..12` | `u32` | `topology_crc32` | Bound topology CRC32 (`0` when unbound) |
 | `12..16` | `u32` | `container_flags` | Known mask `0x1F`: `SNAPSHOT (1<<0)`, `COMPILED_CACHE (1<<1)`, `PORTABLE_PACKAGE (1<<2)`, `IMMUTABLE (1<<3)`, `LOCAL (1<<4)` |
 | `16..24` | `u64` | `total_size` | Exact container byte length (`<= 64 MiB`, `MAX_CONTAINER_BYTES`) |

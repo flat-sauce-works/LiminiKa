@@ -1,14 +1,18 @@
 // name: substrate/interpretation/ffi/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0900`) over the pure LiminiKa
+//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0A00`) over the pure LiminiKa
 //! kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 //!
 //! Design guarantees:
-//! - **12 `extern "C"` exports** covering handshake, single-path spatial kernel, two in-place
-//!   fixed-capacity state banks, and `LMNK` Container v3 (`0x0000_0900`) binary containers.
-//! - **Zero heap allocation** and **zero opaque handles** (caller owns all fixed-size POD storage).
+//! - **16 `extern "C"` exports** covering handshake, single-path spatial kernel + minimal public
+//!   default evaluation, 64-byte universal `LacunaRuleTable`/`RejectFilter` frame evaluation, two
+//!   in-place fixed-capacity state banks, and `LMNK` Container v3 (`0x0000_0A00`) binary I/O.
+//! - **Zero heap allocation**, **zero opaque handles**, **100% reentrant / thread-safe** (zero
+//!   global mutable state), and **natural alignment (`<= 8 B`) across all 33 PODs**.
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
+//! - **Bidirectional Prefix-Compat**: all `struct_size`-prefixed PODs safely support both smaller
+//!   and larger `caller_size` prefixes under Strict Provenance Miri (`0 UB`) and Error Atomicity.
 //! - **Isolated FFI pointer shell**: all raw pointer operations are confined to
 //!   `substrate/interpretation/ffi/src/ffi_ptr.rs` (`EA-03`), and every `extern "C"` export is
 //!   wrapped in `std::panic::catch_unwind`.
@@ -23,29 +27,34 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use liminika_core::BoundSummary;
 use liminika_kernel::{KernelState, SpaceTopology};
-use liminika_liminal::{
-    BoundaryPulse, CONTAINER_SIGNATURE, CONTAINER_VERSION_V09, PortObservation,
-};
+use liminika_liminal::{CONTAINER_FORMAT_VERSION, CONTAINER_SIGNATURE, PortObservation};
 
-/// Generic `LMNK` Container v3 (`0x0000_0900`) 64B-aligned binary container FFI exports.
+/// Generic `LMNK` Container v3 (`0x0000_0A00`) 64B-aligned binary container FFI exports.
 pub mod container;
-/// Audited raw-pointer thin shell confining all pointer dereferences and slice reconstruction.
+/// Audited raw-pointer thin shell confining all pointer dereferences and Prefix-Compat byte copies.
 pub(crate) mod ffi_ptr;
-/// Single-path spatial kernel FFI exports.
+/// Single-path spatial kernel and public-default FFI exports.
 pub mod kernel;
+/// Universal 64-byte `LacunaRuleTable` & `RejectFilter` FFI exports.
+pub mod lacuna_table;
 /// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`).
 pub mod state_banks;
-/// Canonical `0x0000_0900` C-ABI constants, status codes, and zero-padding POD layouts.
+/// Canonical `0x0000_0A00` C-ABI constants, status codes, and natural-aligned zero-padding PODs.
 pub mod types;
 
 pub use self::container::{
     lmnk_container_find_section, lmnk_container_verify, lmnk_container_write,
 };
-pub use self::kernel::{lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_validate};
+pub use self::kernel::{
+    lmnk_eval_public_default, lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_validate,
+};
+pub use self::lacuna_table::{
+    lmnk_lacuna_table_apply_reject, lmnk_lacuna_table_eval, lmnk_lacuna_table_validate,
+};
 pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_trace_bank_step};
 pub use self::types::*;
 
-const ABI_VERSION_CSTR: &CStr = c"0.9.0";
+const ABI_VERSION_CSTR: &CStr = c"0.10.0";
 
 /// Wraps an FFI body returning [`LmnkStatus`] in `std::panic::catch_unwind`, converting any panic
 /// into [`LMNK_ERR_PANIC_CAUGHT`] without unwinding across the `extern "C"` boundary.
@@ -98,7 +107,7 @@ pub const fn is_abi_version_compatible_against(caller_abi_hex: u32, runtime_abi_
 /// use liminika_ffi::{LMNK_ABI_VERSION_HEX, validate_abi_version};
 ///
 /// assert!(validate_abi_version(LMNK_ABI_VERSION_HEX));
-/// assert!(!validate_abi_version(0x0000_0800));
+/// assert!(!validate_abi_version(0x0000_0900));
 /// ```
 #[inline]
 #[must_use]
@@ -110,7 +119,8 @@ const fn compiled_capability_flags() -> u64 {
     let mut caps = LMNK_CAP_SWAR_BASELINE
         | LMNK_CAP_ZERO_ALLOC_CORE
         | LMNK_CAP_ZERO_FLOAT_KERNEL
-        | LMNK_CAP_CONTAINER_V3_CRC32;
+        | LMNK_CAP_CONTAINER_V3_CRC32
+        | LMNK_CAP_LACUNA_TABLE_64B;
     if cfg!(target_feature = "avx2") {
         caps |= LMNK_CAP_SIMD_AVX2;
     }
@@ -127,14 +137,14 @@ const fn compiled_capability_flags() -> u64 {
 // Category 1: Version Handshake & Diagnostics (4 exports)
 // ===================================================================
 
-/// Returns the packed hexadecimal ABI version (`0x0000_0900`).
+/// Returns the packed hexadecimal ABI version (`0x0000_0A00`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
     ffi_guard_val(LMNK_ABI_VERSION_HEX, || LMNK_ABI_VERSION_HEX)
 }
 
-/// Returns a static NUL-terminated UTF-8 version string (`"0.9.0"`).
+/// Returns a static NUL-terminated UTF-8 version string (`"0.10.0"`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_string() -> *const c_char {
@@ -168,21 +178,22 @@ pub extern "C" fn lmnk_status_to_string(status: LmnkStatus) -> *const c_char {
 }
 
 /// Populates a versioned [`LmnkAbiInfo`] handshake descriptor with ABI version, capability bits,
-/// and exact POD byte sizes.
+/// and exact POD byte sizes (supports bidirectional Prefix-Compat).
 ///
 /// Caller must set `info_out->struct_size = sizeof(lmnk_abi_info_t)` (`64`) prior to calling.
 /// On any error, `*info_out` is left unchanged.
 ///
 /// # Safety
 /// `info_out` must either be `NULL` (rejected with [`LMNK_ERR_NULL_POINTER`]) or point to valid,
-/// 8-byte aligned writable storage for [`LmnkAbiInfo`] with `struct_size` initialized.
+/// 8-byte aligned writable storage for `info_out->struct_size` bytes with `struct_size`
+/// initialized.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: Delegates exclusively to audited `ffi_ptr::OutSlot::from_raw_checked`, which
-        // validates non-null, alignment, and leading `struct_size` before returning a write slot.
-        let out_slot = match unsafe { ffi_ptr::OutSlot::from_raw_checked(info_out, true) } {
+        // SAFETY: Delegates strictly to audited `ffi_ptr::OutPrefixSlot::from_raw_versioned`,
+        // which validates non-null, alignment, and Prefix-Compat `struct_size` bounds.
+        let out_slot = match unsafe { ffi_ptr::OutPrefixSlot::from_raw_versioned(info_out, &[]) } {
             Ok(slot) => slot,
             Err(code) => return code,
         };
@@ -191,14 +202,14 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             abi_version_hex: LMNK_ABI_VERSION_HEX,
             capability_flags: compiled_capability_flags(),
             container_signature: CONTAINER_SIGNATURE,
-            container_version_hex: CONTAINER_VERSION_V09,
+            container_version_hex: CONTAINER_FORMAT_VERSION,
             size_port_observation: size_of::<PortObservation>() as u32,
-            size_boundary_pulse: size_of::<BoundaryPulse>() as u32,
+            size_boundary_pulse: size_of::<LmnkBoundaryPulse>() as u32,
             size_space_topology: size_of::<SpaceTopology>() as u32,
             size_kernel_state: size_of::<KernelState>() as u32,
             size_trace_bank: size_of::<LmnkTraceBank>() as u32,
             size_bound_bank: size_of::<LmnkBoundBank>() as u32,
-            reserved_slot: 0,
+            size_rule_table: size_of::<LmnkLacunaRuleTable>() as u32,
             size_bound_summary: size_of::<BoundSummary>() as u32,
             reserved: [0; 2],
         };
@@ -229,20 +240,20 @@ mod tests {
 
     #[test]
     fn semver_abi_compatibility_is_exact_pre_1_0_and_minor_backward_compatible_post_1_0() {
-        // Pre-1.0 (0.9.x): exact (major, minor) required; patch ignored.
+        // Pre-1.0 (0.10.x): exact (major, minor) required; patch ignored.
         assert!(validate_abi_version(LMNK_ABI_VERSION_HEX));
-        assert!(validate_abi_version(0x0000_0905));
-        assert!(!validate_abi_version(0x0000_0800));
-        assert!(!validate_abi_version(0x0000_0A00));
+        assert!(validate_abi_version(0x0000_0A05));
+        assert!(!validate_abi_version(0x0000_0900));
+        assert!(!validate_abi_version(0x0000_0B00));
         assert!(!validate_abi_version(0x0001_0000));
 
-        // 1.x (e.g., runtime 1.3.2): accepts caller 1.0.x ..= 1.3.x; rejects 1.4.0 and 0.9.0 / 2.0.0.
+        // 1.x (e.g., runtime 1.3.2): accepts caller 1.0.x ..= 1.3.x; rejects 1.4.0 and 0.10.0 / 2.0.0.
         let rt_1_3_2 = 0x0001_0302;
         assert!(is_abi_version_compatible_against(0x0001_0000, rt_1_3_2));
         assert!(is_abi_version_compatible_against(0x0001_0209, rt_1_3_2));
         assert!(is_abi_version_compatible_against(0x0001_03FF, rt_1_3_2));
         assert!(!is_abi_version_compatible_against(0x0001_0400, rt_1_3_2));
-        assert!(!is_abi_version_compatible_against(0x0000_0900, rt_1_3_2));
+        assert!(!is_abi_version_compatible_against(0x0000_0A00, rt_1_3_2));
         assert!(!is_abi_version_compatible_against(0x0002_0000, rt_1_3_2));
     }
 }

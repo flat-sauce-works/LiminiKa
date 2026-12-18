@@ -73,6 +73,66 @@ pub const Q15_UNIT: u16 = 32_768;
 /// Fan-out between adjacent nesting levels (every level is exactly `4x` the previous one).
 pub const NESTING_FANOUT: usize = 4;
 
+/// Five `<= 4` structural constants governing universal width-4 frames and window-relative paths.
+/// Maximum composition rules evaluated per boundary cell (`4`).
+pub const MAX_RULES_PER_CELL: usize = NESTING_FANOUT;
+
+/// Maximum incoming parents in a multi-parent layer DAG cell (`4`).
+pub const MAX_LAYER_PARENTS: usize = NESTING_FANOUT;
+
+/// Sliding observation window radius around a focal frame (`+/- 4`).
+pub const SLIDING_WINDOW_RADIUS: usize = NESTING_FANOUT;
+
+/// Maximum window-relative path segments carried by `BoundaryPath` (`4`).
+pub const MAX_PATH_DEPTH: usize = NESTING_FANOUT;
+
+/// Maximum speculative delta composition depth (`4`).
+pub const MAX_DELTA_DEPTH: usize = NESTING_FANOUT;
+
+/// Two-bit `RejectFilter` code `0`: allow base table verdict unchanged.
+pub const REJECT_CODE_ALLOW: u8 = 0;
+
+/// Two-bit `RejectFilter` code `1`: mask non-fault verdict down to `Unobserved`.
+pub const REJECT_CODE_MASK_UNOBSERVED: u8 = 1;
+
+/// Two-bit `RejectFilter` code `2`: veto verdict upward to terminal `Undefined`.
+pub const REJECT_CODE_VETO_UNDEFINED: u8 = 2;
+
+/// Bit width of one 4-state `Lacuna` or `RejectFilter` lane code (`2`).
+pub const LACUNA_LANE_BITS: u8 = 2;
+
+/// Two-bit bitmask isolating one packed `Lacuna` or `RejectFilter` lane (`0x03`).
+pub const LACUNA_LANE_MASK: u8 = 0x03;
+
+/// Bit shift of lane `1` inside a packed 8-bit 4-lane byte (`2`).
+pub const LACUNA_LANE1_SHIFT: u8 = 2;
+
+/// Bit shift of lane `2` inside a packed 8-bit 4-lane byte (`4`).
+pub const LACUNA_LANE2_SHIFT: u8 = 4;
+
+/// Bit shift of lane `3` inside a packed 8-bit 4-lane byte (`6`).
+pub const LACUNA_LANE3_SHIFT: u8 = 6;
+
+/// Exhaustive state count of a 4-lane × 2-bit `LacunaRuleTable` or `RejectFilter` (`256`).
+pub const LACUNA_TABLE_STATES: usize = 256;
+
+/// Even-bit mask isolating one bit per 2-bit lane pair during popcount structural diff (`0x55`).
+pub const LACUNA_PAIR_DIFF_MASK: u8 = 0x55;
+
+/// O(1) bitmask table of constitutionally permitted output `Lacuna` codes indexed by `max_in`:
+/// - `0` (Arity-0, 1 state): `{Unobserved}` (`0b0001`)
+/// - `1` (pure `Interior`, 15 states): `{Unobserved, Interior, Undefined}` (`0b1011`)
+/// - `2` (`Exterior` contact, 65 states): `{Unobserved, Exterior, Undefined}` (`0b1101`)
+/// - `3` (any `Undefined`, 175 states): `{Undefined}` (`0b1000`)
+pub const LACUNA_CONSTITUTION_ALLOWED_MASKS: [u8; NESTING_FANOUT] =
+    [0b0001, 0b1011, 0b1101, 0b1000];
+
+/// Exact byte size of a window-relative `BoundaryPath` POD (`12` bytes).
+pub const BOUNDARY_PATH_BYTES: usize = 12;
+
+/// Natural byte alignment of `BoundaryPath` (`2` bytes).
+pub const BOUNDARY_PATH_ALIGN: usize = U16_BYTES;
+
 /// Smallest fixed-size observation wire unit (`PortObservation`, `16` bytes).
 pub const ATOMIC_OBSERVATION_BYTES: usize = 16;
 
@@ -102,8 +162,8 @@ pub const CONTAINER_SIGNATURE_BYTES: [u8; 4] = *b"LMNK";
 /// Binary container format signature constant (`0x4B4E_4D4C` = ASCII `"LMNK"` in little-endian).
 pub const CONTAINER_SIGNATURE: u32 = u32::from_le_bytes(CONTAINER_SIGNATURE_BYTES);
 
-/// Clean-slate `v0.9` generic container format version (`0x0000_0900`, independent of C-ABI version).
-pub const CONTAINER_VERSION_V09: u32 = 0x0000_0900;
+/// Current generic container format version (`0x0000_0A00`, unified with C-ABI `0x0000_0A00`).
+pub const CONTAINER_FORMAT_VERSION: u32 = 0x0000_0A00;
 
 /// Fixed byte size of `ContainerHeader` (`ATOMIC_FRAME_BYTES = 64` bytes = 1 cache line).
 pub const CONTAINER_HEADER_BYTES: usize = ATOMIC_FRAME_BYTES;
@@ -157,14 +217,14 @@ pub const SECTION_NS_STRICT_MAX: u16 = 0x00FF;
 /// Security section namespace lower bound (`0xFF00..=0xFFFF`).
 pub const SECTION_NS_SECURITY_MIN: u16 = 0xFF00;
 
-/// Canonical Container v3 (`0x0000_0900`) core section ID `1`: serialized `TraceBank` state.
+/// Canonical Container v3 (`0x0000_0A00`) core section ID `1`: serialized `TraceBank` state.
 pub const SECTION_KIND_TRACE_BANK: u16 = 1;
 
-/// Canonical Container v3 (`0x0000_0900`) core section ID `2`: serialized `BoundBank` state.
+/// Canonical Container v3 (`0x0000_0A00`) core section ID `2`: serialized `BoundBank` state.
 /// Core section IDs `3`, `4`, and `5` are reserved.
 pub const SECTION_KIND_BOUND_BANK: u16 = 2;
 
-/// Canonical Container v3 (`0x0000_0900`) core section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
+/// Canonical Container v3 (`0x0000_0A00`) core section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
 pub const SECTION_KIND_KERNEL_STATE: u16 = 6;
 
 /// Reserved security section ID `0xFF01`: cryptographic content hash.
@@ -176,16 +236,16 @@ pub const SECTION_KIND_SIGNATURE: u16 = 0xFF02;
 /// Reserved security section ID `0xFF03`: cryptographic BLAKE3 content hash (`32` bytes).
 pub const SECTION_KIND_BLAKE3_DIGEST: u16 = 0xFF03;
 
-/// Major version of the LiminiKa `0x0000_0900` C-ABI (`0`).
+/// Major version of the LiminiKa `0x0000_0A00` C-ABI (`0`).
 pub const ABI_VERSION_MAJOR: u32 = 0;
 
-/// Minor version of the LiminiKa `0x0000_0900` C-ABI (`9`).
-pub const ABI_VERSION_MINOR: u32 = 9;
+/// Minor version of the LiminiKa `0x0000_0A00` C-ABI (`10`).
+pub const ABI_VERSION_MINOR: u32 = 10;
 
-/// Patch version of the LiminiKa `0x0000_0900` C-ABI (`0`).
+/// Patch version of the LiminiKa `0x0000_0A00` C-ABI (`0`).
 pub const ABI_VERSION_PATCH: u32 = 0;
 
-/// Packed hexadecimal C-ABI version (`0x0000_0900`).
+/// Packed hexadecimal C-ABI version (`0x0000_0A00`).
 pub const ABI_VERSION_HEX: u32 =
     (ABI_VERSION_MAJOR << 16) | (ABI_VERSION_MINOR << 8) | ABI_VERSION_PATCH;
 
@@ -206,8 +266,13 @@ const _: () = {
     assert!(MAX_POLICY_CLAUSES == u16::BITS as usize);
     assert!(MAX_TAG_CLAUSES == u8::BITS as usize);
     assert!(CONTAINER_SIGNATURE == 0x4B4E_4D4C);
-    assert!(CONTAINER_VERSION_V09 == 0x0000_0900);
-    assert!(ABI_VERSION_HEX == 0x0000_0900);
+    assert!(CONTAINER_FORMAT_VERSION == 0x0000_0A00);
+    assert!(ABI_VERSION_HEX == 0x0000_0A00);
+    assert!(MAX_RULES_PER_CELL <= 4);
+    assert!(MAX_LAYER_PARENTS <= 4);
+    assert!(SLIDING_WINDOW_RADIUS <= 4);
+    assert!(MAX_PATH_DEPTH <= 4);
+    assert!(MAX_DELTA_DEPTH <= 4);
     assert!(CONTAINER_HEADER_BYTES == ATOMIC_FRAME_BYTES);
     assert!(SECTION_ENTRY_BYTES == ATOMIC_OBSERVATION_BYTES);
     assert!(ATOMIC_OBSERVATION_BYTES.is_power_of_two());

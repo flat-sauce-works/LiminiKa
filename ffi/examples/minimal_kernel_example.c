@@ -3,13 +3,13 @@
 
 /**
  * @file minimal_kernel_example.c
- * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.9.0 (`0x00000900`) C-ABI.
+ * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.10.0 (`0x00000A00`) C-ABI.
  *
- * Demonstrates zero-allocation caller-owned POD execution across ABI handshake, topology
- * validation, spatial kernel arbitration, and `LMNK` Container v3 (`0x00000900`) binary I/O.
+ * Demonstrates zero-allocation caller-owned POD execution across ABI handshake, minimal public
+ * default evaluation, spatial kernel arbitration, and `LMNK` Container v3 (`0x00000A00`) I/O.
  */
 
-#include <liminika/lmnk_abi.h>
+#include <liminika/liminika.h>
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -32,7 +32,22 @@ int main(void) {
         return 2;
     }
 
-    /* 2. Build and validate a flat 2-port, 1-lane topology */
+    /* 2. Minimal 24B public-default evaluation */
+    lmnk_public_eval_params_t pub_params;
+    memset(&pub_params, 0, sizeof(pub_params));
+    pub_params.struct_size = (uint32_t)sizeof(pub_params);
+    pub_params.raw_lanes4 = LMNK_PACK_LANES4(LMNK_LACUNA_INTERIOR, LMNK_LACUNA_UNOBSERVED,
+                                             LMNK_LACUNA_UNOBSERVED, LMNK_LACUNA_UNOBSERVED);
+    pub_params.confidence_q7 = 100U;
+    lmnk_boundary_pulse_t pub_pulse;
+    memset(&pub_pulse, 0, sizeof(pub_pulse));
+    st = lmnk_eval_public_default(&pub_params, &pub_pulse);
+    if (LMNK_FAILED(st) || LMNK_PULSE_STATE_LACUNA(pub_pulse.state_code) != LMNK_LACUNA_INTERIOR) {
+        fprintf(stderr, "lmnk_eval_public_default failed: %s\n", lmnk_status_to_string(st));
+        return 3;
+    }
+
+    /* 3. Build and validate a flat 2-port, 1-lane topology */
     lmnk_space_topology_t topo;
     memset(&topo, 0, sizeof(topo));
     topo.port_count = 2U;
@@ -53,15 +68,15 @@ int main(void) {
     st = lmnk_topology_validate(&topo);
     if (LMNK_FAILED(st)) {
         fprintf(stderr, "lmnk_topology_validate failed: %s\n", lmnk_status_to_string(st));
-        return 3;
+        return 4;
     }
 
-    /* 3. Initialize caller-owned kernel state and execute one single-path step */
+    /* 4. Initialize caller-owned kernel state and execute one single-path step */
     lmnk_kernel_state_t state;
     st = lmnk_kernel_state_init(8192U, 0U, &state);
     if (LMNK_FAILED(st)) {
         fprintf(stderr, "lmnk_kernel_state_init failed: %s\n", lmnk_status_to_string(st));
-        return 4;
+        return 5;
     }
 
     lmnk_kernel_policy_t policy;
@@ -103,10 +118,10 @@ int main(void) {
         (decision.decision_flags & LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN) == 0U ||
         pulse.epoch_id != 1U) {
         fprintf(stderr, "lmnk_kernel_step failed: %s\n", lmnk_status_to_string(st));
-        return 5;
+        return 6;
     }
 
-    /* 4. Pack the kernel state into a 64B-aligned LMNK Container v3 and verify */
+    /* 5. Pack the kernel state into a 64B-aligned LMNK Container v3 and verify */
     uint8_t state_bytes[sizeof(lmnk_kernel_state_t)];
     memcpy(state_bytes, &state, sizeof(state_bytes));
 
@@ -128,7 +143,7 @@ int main(void) {
                               &written);
     if (LMNK_FAILED(st) || written == 0U) {
         fprintf(stderr, "lmnk_container_write failed: %s\n", lmnk_status_to_string(st));
-        return 6;
+        return 7;
     }
 
     lmnk_container_verify_report_t report;
@@ -137,7 +152,7 @@ int main(void) {
     st = lmnk_container_verify(container_buf, written, &report);
     if (LMNK_FAILED(st) || report.section_count != 1U || report.is_local != 1U) {
         fprintf(stderr, "lmnk_container_verify failed: %s\n", lmnk_status_to_string(st));
-        return 7;
+        return 8;
     }
 
     printf("LiminiKa C-ABI v%s example passed (epoch=%" PRIu32 ", nominal=%u, container=%zu B).\n",

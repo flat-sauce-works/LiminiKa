@@ -547,6 +547,7 @@ pub const ALLOWED_FFI_UNSAFE_FILES: &[&str] = &[
     "substrate/interpretation/ffi/src/ffi_ptr.rs",
     "substrate/interpretation/ffi/src/lib.rs",
     "substrate/interpretation/ffi/src/kernel.rs",
+    "substrate/interpretation/ffi/src/lacuna_table.rs",
     "substrate/interpretation/ffi/src/state_banks.rs",
     "substrate/interpretation/ffi/src/container.rs",
 ];
@@ -950,6 +951,16 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
+        file: "substrate/abstraction/liminal/src/frame.rs",
+        enum_name: "LacunaTableError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "substrate/interpretation/runtime/src/frame_boundary.rs",
+        enum_name: "FrameBoundaryError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
         file: "substrate/interpretation/runtime/src/overlay.rs",
         enum_name: "OverlayError",
         forbid_raw_string: true,
@@ -1077,7 +1088,7 @@ pub struct MonitoredCErrExclusion {
     pub reason: &'static str,
 }
 
-/// Intentionally reserved C-ABI `0x0000_0900` error macros not directly returned by any export
+/// Intentionally reserved C-ABI `0x0000_0A00` error macros not directly returned by any export
 /// (empty: every live `LMNK_ERR_*` macro is returned and asserted in tests).
 pub const MONITORED_C_ERR_EXCLUSIONS: &[MonitoredCErrExclusion] = &[];
 

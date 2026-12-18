@@ -19,8 +19,8 @@ name = "liminika_core"
 crate-type = ["rlib"]
 
 [dependencies]
-liminika-liminal = { version = "0.9.0", path = "../liminal" }
-liminika-kernel = { version = "0.9.0", path = "../kernel" }
+liminika-liminal = { version = "0.10.0", path = "../liminal" }
+liminika-kernel = { version = "0.10.0", path = "../kernel" }
 
 [package.metadata.liminika]
 role = "core_runtime"

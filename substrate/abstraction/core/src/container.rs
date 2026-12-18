@@ -5,8 +5,8 @@
 //! ([`ContainerHeader`], [`SectionEntry`], [`SectionInput`], [`ContainerView`],
 //! [`encode_container`]).
 //!
-//! Preserves canonical `v0.9` (Container v3) security and framing invariants:
-//! - Format signature `"LMNK"`, version `0x0000_0900` (unified with C-ABI; older versions fail
+//! Preserves canonical `v0.10` (Container v3) security and framing invariants:
+//! - Format signature `"LMNK"`, version `0x0000_0A00` (unified with C-ABI; older versions fail
 //!   closed with [`ContainerError::VersionMismatch`]), 64-byte header and section payload alignment
 //! - Checked integer arithmetic and bounds validation on every span
 //! - Duplicate section `kind` hard-reject
@@ -26,8 +26,8 @@ use crate::invariants::{
     CONTAINER_ALIGN_MASK, CONTAINER_ERR_BUFFER_TOO_SMALL, CONTAINER_ERR_CORRUPTED,
     CONTAINER_ERR_INVALID_ARGUMENT, CONTAINER_ERR_LOCAL_CONTAMINATION,
     CONTAINER_ERR_VERSION_MISMATCH, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS,
-    CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, CONTAINER_VERSION_V09, HDR_OFF_FLAGS,
+    CONTAINER_FORMAT_VERSION, CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN,
+    CONTAINER_KNOWN_FLAGS, CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, HDR_OFF_FLAGS,
     HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_SIZE, HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT,
     HDR_OFF_SECTION_TABLE_CRC32, HDR_OFF_TABLE_OFFSET, HDR_OFF_TIMESTAMP, HDR_OFF_TOPOLOGY_CRC32,
     HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS,
@@ -45,7 +45,7 @@ pub enum ContainerError {
     BufferTooSmall = CONTAINER_ERR_BUFFER_TOO_SMALL,
     /// Invalid format signature, alignment, span overlap/OOB, or CRC32 mismatch.
     Corrupted = CONTAINER_ERR_CORRUPTED,
-    /// Container format version does not match `CONTAINER_VERSION_V09`.
+    /// Container format version does not match `CONTAINER_FORMAT_VERSION`.
     VersionMismatch = CONTAINER_ERR_VERSION_MISMATCH,
     /// Invalid flags, empty payload, duplicate section kind, or disallowed namespace.
     InvalidArgument = CONTAINER_ERR_INVALID_ARGUMENT,
@@ -59,7 +59,7 @@ pub enum ContainerError {
 pub struct ContainerHeader {
     /// Format signature (`CONTAINER_SIGNATURE` = `"LMNK"` little-endian, offset `0`).
     pub signature: u32,
-    /// Format version (`CONTAINER_VERSION_V09` = `0x0000_0900`, offset `4`).
+    /// Format version (`CONTAINER_FORMAT_VERSION` = `0x0000_0A00`, offset `4`).
     pub version: u32,
     /// Bound topology integrity CRC32 (`0` if unbound, offset `8`).
     pub topology_crc32: u32,
@@ -125,7 +125,7 @@ const fn align_up_64(value: usize) -> Option<usize> {
     }
 }
 
-/// Returns `true` iff `kind` obeys the Container v3 (`0x0000_0900`) section namespace contract:
+/// Returns `true` iff `kind` obeys the Container v3 (`0x0000_0A00`) section namespace contract:
 /// - `0x0000..=0x00FF`: strict canonical core section IDs (`1`, `2`, `6`; `3`/`4`/`5` reserved)
 /// - `0x0100..=0xFEFF`: open custom runtime namespace
 /// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01`, `0xFF02`, `0xFF03`) only.
@@ -319,7 +319,7 @@ pub fn required_container_len(sections: &[SectionInput<'_>]) -> Result<usize, Co
     Ok(cursor)
 }
 
-/// Encodes `sections` into a 64B-aligned canonical little-endian v3 (`0x0000_0900`) container
+/// Encodes `sections` into a 64B-aligned canonical little-endian v3 (`0x0000_0A00`) container
 /// inside `out_buf`, returning total bytes written (`0 alloc`, `0 unsafe`).
 ///
 /// # Errors
@@ -452,7 +452,7 @@ fn encode_container_inner(
     let section_table_crc32 = compute_crc32_ieee(&out_buf[CONTAINER_HEADER_BYTES..table_end]);
     let mut hdr = ContainerHeader {
         signature: CONTAINER_SIGNATURE,
-        version: CONTAINER_VERSION_V09,
+        version: CONTAINER_FORMAT_VERSION,
         topology_crc32,
         container_flags,
         total_size: total_len as u64,
@@ -489,7 +489,7 @@ impl<'a> ContainerView<'a> {
         if hdr.signature != CONTAINER_SIGNATURE {
             return Err(ContainerError::Corrupted);
         }
-        if hdr.version != CONTAINER_VERSION_V09 {
+        if hdr.version != CONTAINER_FORMAT_VERSION {
             return Err(ContainerError::VersionMismatch);
         }
         if (hdr.container_flags & !CONTAINER_KNOWN_FLAGS) != 0 {

@@ -412,6 +412,15 @@ pub trait SpaceStateStore {
     /// # Errors
     /// Returns [`StateStoreError::EphemeralPersistDenied`] in ephemeral mode, or path/I/O errors.
     fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError>;
+
+    /// Permanently removes persisted state at `rel_path` (idempotent when absent).
+    ///
+    /// # Errors
+    /// Returns [`StateStoreError`] on invalid relative path or backing-store I/O failure.
+    fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
+        validate_archive_relative_path(rel_path)?;
+        Ok(())
+    }
 }
 
 /// Strictly volatile [`SpaceStateStore`] backed by zero filesystem I/O.
@@ -450,6 +459,11 @@ impl SpaceStateStore for NoopStateStore {
         _state: &DormantSpaceState,
     ) -> Result<(), StateStoreError> {
         Err(StateStoreError::EphemeralPersistDenied)
+    }
+
+    fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
+        validate_archive_relative_path(rel_path)?;
+        Ok(())
     }
 }
 

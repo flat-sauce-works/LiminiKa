@@ -984,6 +984,26 @@ impl RawSlotStore for FsSlotStore {
     fn quarantine_corrupt(&self, rel_path: &str) {
         quarantine_corrupt_confined(&self.root_dir, rel_path);
     }
+
+    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
+        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
+        reject_symlink_or_reparse_at(&target, 0)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
+                }
+                if meta.is_dir() {
+                    return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
+                }
+                fs::remove_file(&target).map_err(|e| StorageError::TransientIo(e.kind()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StorageError::TransientIo(e.kind())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1040,6 +1060,33 @@ mod tests {
             store.read_confined_slot("spaces/slot.lmnkl", 64).unwrap(),
             None
         );
+
+        // delete_slot: rejects traversal, removes existing slot, and is idempotent on missing slot.
+        assert!(matches!(
+            store.delete_slot("../escape.lmnkl"),
+            Err(StorageError::PathGuard(_))
+        ));
+        store
+            .write_confined_slot_atomic("spaces/ephemeral.lmnkl", b"erase-me", true)
+            .expect("write before delete");
+        assert_eq!(
+            store
+                .read_confined_slot("spaces/ephemeral.lmnkl", 64)
+                .unwrap(),
+            Some(b"erase-me".to_vec())
+        );
+        store
+            .delete_slot("spaces/ephemeral.lmnkl")
+            .expect("delete existing slot");
+        assert_eq!(
+            store
+                .read_confined_slot("spaces/ephemeral.lmnkl", 64)
+                .unwrap(),
+            None
+        );
+        store
+            .delete_slot("spaces/ephemeral.lmnkl")
+            .expect("idempotent delete on missing slot");
     }
 
     #[test]
@@ -1068,7 +1115,7 @@ mod tests {
         assert_raw_slot_store_contract(&fs_store);
         assert!(dir.join("spaces/slot.lmnkl.corrupt").is_file());
         #[cfg(windows)]
-        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 2);
+        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

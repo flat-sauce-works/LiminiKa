@@ -3,7 +3,7 @@
 
 [package]
 name = "liminika-candle-eval"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -20,15 +20,15 @@ cuda = ["candle-core/cuda", "candle-nn/cuda"]
 [dependencies]
 candle-core = "0.11"
 candle-nn = "0.11"
-liminika-core = { version = "0.9.0", path = "../../../substrate/abstraction/core" }
-liminika-kernel = { version = "0.9.0", path = "../../../substrate/abstraction/kernel" }
-liminika-liminal = { version = "0.9.0", path = "../../../substrate/abstraction/liminal" }
-liminika-llm = { version = "0.9.0", path = "../../../adapters/llm" }
-liminika-platform-crypto = { version = "0.9.0", path = "../../../platform/crypto" }
-liminika-platform-fs = { version = "0.9.0", path = "../../../platform/fs" }
-liminika-platform-process = { version = "0.9.0", path = "../../../platform/process" }
-liminika-runtime = { version = "0.9.0", path = "../../../substrate/interpretation/runtime" }
-liminika-spec = { version = "0.9.0", path = "../../../substrate/interpretation/spec" }
+liminika-core = { version = "0.10.0", path = "../../../substrate/abstraction/core" }
+liminika-kernel = { version = "0.10.0", path = "../../../substrate/abstraction/kernel" }
+liminika-liminal = { version = "0.10.0", path = "../../../substrate/abstraction/liminal" }
+liminika-llm = { version = "0.10.0", path = "../../../adapters/llm" }
+liminika-platform-crypto = { version = "0.10.0", path = "../../../platform/crypto" }
+liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs" }
+liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
+liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
+liminika-spec = { version = "0.10.0", path = "../../../substrate/interpretation/spec" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }

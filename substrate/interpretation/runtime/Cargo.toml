@@ -19,10 +19,10 @@ name = "liminika_runtime"
 crate-type = ["rlib"]
 
 [dependencies]
-liminika-core = { version = "0.9.0", path = "../../abstraction/core" }
-liminika-kernel = { version = "0.9.0", path = "../../abstraction/kernel" }
-liminika-liminal = { version = "0.9.0", path = "../../abstraction/liminal" }
-liminika-spec = { version = "0.9.0", path = "../spec" }
+liminika-core = { version = "0.10.0", path = "../../abstraction/core" }
+liminika-kernel = { version = "0.10.0", path = "../../abstraction/kernel" }
+liminika-liminal = { version = "0.10.0", path = "../../abstraction/liminal" }
+liminika-spec = { version = "0.10.0", path = "../spec" }
 
 [package.metadata.liminika]
 role = "core_runtime"

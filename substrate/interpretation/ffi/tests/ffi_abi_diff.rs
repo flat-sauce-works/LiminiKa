@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_abi_diff.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic differential verifier for `INV-17` (all 12 `0x0000_0900` C-ABI exports vs safe
+//! Deterministic differential verifier for `INV-17` (all 16 `0x0000_0A00` C-ABI exports vs safe
 //! Rust bit-exact parity + adversarial pointer/size/alignment/overlap/uninit Miri stress).
 //!
 //! Supports `LMNK_DIFF_SEED=0x...` for single-seed counterexample replay and `LMNK_DIFF_ITERS=<n>`
@@ -26,10 +26,11 @@ use liminika_kernel::{
     SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNOBSERVED,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame,
-    TagClause,
+    AgeEpochs, BoundaryPulse, CanonicalLacuna4, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
+    LACUNA_CODE_UNOBSERVED, Lacuna, LacunaRuleTable, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
+    PortObservation, Q7_MAX, Q15_UNIT, REJECT_CODE_VETO_UNDEFINED, RESTRICT_LOCAL_ONLY,
+    RESTRICT_PINNED, RejectFilter, ScopeFrame, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -96,6 +97,8 @@ struct FfiDiffHitCounts {
     handshake_ok: usize,
     topology_ok: usize,
     kernel_step_ok: usize,
+    public_eval_ok: usize,
+    lacuna_table_ok: usize,
     trace_bank_ok: usize,
     bound_bank_ok: usize,
     container_ok: usize,
@@ -114,6 +117,8 @@ impl FfiDiffHitCounts {
             ("handshake_ok", self.handshake_ok),
             ("topology_ok", self.topology_ok),
             ("kernel_step_ok", self.kernel_step_ok),
+            ("public_eval_ok", self.public_eval_ok),
+            ("lacuna_table_ok", self.lacuna_table_ok),
             ("trace_bank_ok", self.trace_bank_ok),
             ("bound_bank_ok", self.bound_bank_ok),
             ("container_ok", self.container_ok),
@@ -313,7 +318,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     };
 
     let rust_dec = step_kernel(&topo, &rust_policy, &mut rust_state, &rust_input);
-    let mut ffi_pulse_uninit = MaybeUninit::<BoundaryPulse>::uninit();
+    let mut ffi_pulse_uninit = MaybeUninit::<LmnkBoundaryPulse>::uninit();
     let mut ffi_dec = LmnkKernelStepDecision {
         struct_size: size_of::<LmnkKernelStepDecision>() as u32,
         ..Default::default()
@@ -330,8 +335,8 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         )
     };
     assert_eq!(status, LMNK_OK);
-    // SAFETY: `lmnk_kernel_step` initialized every field of `BoundaryPulse` on `LMNK_OK`.
-    let ffi_pulse = unsafe { ffi_pulse_uninit.assume_init() };
+    // SAFETY: `lmnk_kernel_step` initialized every field of `LmnkBoundaryPulse` on `LMNK_OK`.
+    let ffi_pulse = unsafe { ffi_pulse_uninit.assume_init() }.into_liminal();
     verify_kernel_step_parity(&ffi_pulse, &rust_dec.pulse, &ffi_state, &rust_state)
         .unwrap_or_else(|e| panic!("iter={iter}: {e}"));
     let mut exp_dec_flags = 0u8;
@@ -377,6 +382,79 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     );
     assert_eq!(ffi_dec.reserved, [0; 3]);
     hits.kernel_step_ok += 1;
+
+    // 2b. Default public evaluation + 64B Lacuna rule-table exports (4 new 0x0000_0A00 exports).
+    let canon_raw = CanonicalLacuna4::pack_left([
+        Lacuna::from_code((rng.next_u32() & 0x03) as u8),
+        Lacuna::from_code((rng.next_u32() & 0x03) as u8),
+        Lacuna::from_code((rng.next_u32() & 0x03) as u8),
+        Lacuna::from_code((rng.next_u32() & 0x03) as u8),
+    ])
+    .raw();
+    let pub_params = LmnkPublicEvalParams {
+        struct_size: size_of::<LmnkPublicEvalParams>() as u32,
+        locality_sig: rng.next_u32(),
+        pressure_q15: (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16,
+        load_sample_q15: (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16,
+        raw_lanes4: canon_raw,
+        policy_tag: 0,
+        restrict_mask: 0,
+        conflict_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
+        deficit_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
+        confidence_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
+        external_fault: u8::from(rng.next_u32().is_multiple_of(13)),
+        reserved: [0; 5],
+    };
+    let mut pub_pulse_uninit = MaybeUninit::<LmnkBoundaryPulse>::uninit();
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers; `pub_pulse_uninit` is write-only output.
+        unsafe { lmnk_eval_public_default(&pub_params, pub_pulse_uninit.as_mut_ptr()) },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_eval_public_default` initialized `pub_pulse_uninit` on `LMNK_OK`.
+    let pub_pulse = unsafe { pub_pulse_uninit.assume_init() };
+    assert_eq!(pub_pulse.epoch_id.raw(), 1);
+    hits.public_eval_ok += 1;
+
+    let rust_table = LacunaRuleTable::lossless_join();
+    let ffi_table = LmnkLacunaRuleTable {
+        packed: *rust_table.as_bytes(),
+    };
+    // SAFETY: Valid pointer.
+    assert_eq!(unsafe { lmnk_lacuna_table_validate(&ffi_table) }, LMNK_OK);
+    let mut eval_out = 0xFFu8;
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers.
+        unsafe { lmnk_lacuna_table_eval(&ffi_table, canon_raw, &mut eval_out) },
+        LMNK_OK
+    );
+    assert_eq!(
+        eval_out,
+        LacunaRuleTable::eval_raw_checked(rust_table.as_bytes(), canon_raw)
+            .unwrap()
+            .code()
+    );
+    let rust_filter = if canon_raw != 0 {
+        RejectFilter::allow_all()
+            .with_entry(canon_raw, REJECT_CODE_VETO_UNDEFINED)
+            .unwrap()
+    } else {
+        RejectFilter::allow_all()
+    };
+    let ffi_filter = LmnkRejectFilter {
+        packed: *rust_filter.as_bytes(),
+    };
+    let mut filtered_table = LmnkLacunaRuleTable::default();
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers.
+        unsafe { lmnk_lacuna_table_apply_reject(&ffi_table, &ffi_filter, &mut filtered_table) },
+        LMNK_OK
+    );
+    assert_eq!(
+        filtered_table.packed,
+        *rust_filter.apply_to(&rust_table).unwrap().as_bytes()
+    );
+    hits.lacuna_table_ok += 1;
 
     // 3. State bank exports (2 exports: trace_bank_step, bound_bank_observe).
     let mut tbank = LmnkTraceBank::default();
@@ -625,9 +703,9 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
             bad_pol.struct_size = if (rng.next_u32() & 1) == 0 {
                 (size_of::<LmnkKernelPolicy>() as u32) - 1
             } else {
-                (size_of::<LmnkKernelPolicy>() as u32) + 1
+                (size_of::<LmnkKernelPolicy>() as u32) + 257
             };
-            let mut pulse_out = BoundaryPulse::zeroed();
+            let mut pulse_out = LmnkBoundaryPulse::zeroed();
             // SAFETY: Valid aligned buffers with intentionally perturbed `struct_size`.
             let sz_st = unsafe {
                 lmnk_kernel_step(

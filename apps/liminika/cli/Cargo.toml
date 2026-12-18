@@ -21,16 +21,16 @@ name = "liminika"
 path = "src/main.rs"
 
 [dependencies]
-liminika-platform-crypto = { version = "0.9.0", path = "../../../platform/crypto" }
-liminika-platform-fs = { version = "0.9.0", path = "../../../platform/fs" }
-liminika-platform-process = { version = "0.9.0", path = "../../../platform/process" }
-liminika-runtime = { version = "0.9.0", path = "../../../substrate/interpretation/runtime" }
-liminika-spec = { version = "0.9.0", path = "../../../substrate/interpretation/spec" }
+liminika-platform-crypto = { version = "0.10.0", path = "../../../platform/crypto" }
+liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs" }
+liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
+liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
+liminika-spec = { version = "0.10.0", path = "../../../substrate/interpretation/spec" }
 
 [dev-dependencies]
-liminika-core = { version = "0.9.0", path = "../../../substrate/abstraction/core" }
-liminika-kernel = { version = "0.9.0", path = "../../../substrate/abstraction/kernel" }
-liminika-liminal = { version = "0.9.0", path = "../../../substrate/abstraction/liminal" }
+liminika-core = { version = "0.10.0", path = "../../../substrate/abstraction/core" }
+liminika-kernel = { version = "0.10.0", path = "../../../substrate/abstraction/kernel" }
+liminika-liminal = { version = "0.10.0", path = "../../../substrate/abstraction/liminal" }
 
 [package.metadata.liminika]
 role = "app_shell"

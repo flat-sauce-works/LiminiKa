@@ -28,12 +28,12 @@ use crate::{ffi_guard, ffi_ptr};
 // 1. TraceBank<16> (`lmnk_trace_bank_step`)
 // ===================================================================
 
-fn validate_trace_params(p: &LmnkTraceBankStepParams) -> Result<bool, LmnkStatus> {
+fn validate_trace_params(p: &LmnkTraceBankStepParams) -> Result<(), LmnkStatus> {
     if p.reserved != [0; 3] {
         return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
     match p.op {
-        LMNK_TRACE_OP_INIT => Ok(true),
+        LMNK_TRACE_OP_INIT => Ok(()),
         LMNK_TRACE_OP_DEPOSIT => {
             if (p.policy_tag & !POLICY_TAG_KNOWN_MASK) != 0
                 || (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
@@ -42,7 +42,7 @@ fn validate_trace_params(p: &LmnkTraceBankStepParams) -> Result<bool, LmnkStatus
             {
                 return Err(LMNK_ERR_INVALID_ARGUMENT);
             }
-            Ok(false)
+            Ok(())
         }
         LMNK_TRACE_OP_RECALL => {
             if p.threshold_q7 > Q7_MAX
@@ -52,13 +52,13 @@ fn validate_trace_params(p: &LmnkTraceBankStepParams) -> Result<bool, LmnkStatus
             {
                 return Err(LMNK_ERR_INVALID_ARGUMENT);
             }
-            Ok(false)
+            Ok(())
         }
         LMNK_TRACE_OP_DECAY => {
             if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
                 return Err(LMNK_ERR_INVALID_ARGUMENT);
             }
-            Ok(false)
+            Ok(())
         }
         _ => Err(LMNK_ERR_INVALID_ARGUMENT),
     }
@@ -66,12 +66,12 @@ fn validate_trace_params(p: &LmnkTraceBankStepParams) -> Result<bool, LmnkStatus
 
 /// Executes one `INIT`, `DEPOSIT`, `RECALL`, or `DECAY` step directly in place on a
 /// caller-owned 256-byte [`LmnkTraceBank`] (`0 alloc`, `0 float`, `0` full-bank copy).
-/// On any error, `*bank_inout` and `*result_out` are left completely unchanged.
+/// `params` and `result_out` support bidirectional Prefix-Compat. On any error, `*bank_inout` and
+/// `*result_out` are left completely unchanged.
 ///
 /// # Safety
 /// Every pointer must either be `NULL` (rejected fail-closed) or point to valid, aligned
-/// storage for the duration of the call without mutable aliasing (`bank_inout` must be
-/// initialized for non-`INIT` operations).
+/// non-overlapping storage (`bank_inout` must be initialized for non-`INIT` operations).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_trace_bank_step(
@@ -80,16 +80,47 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
     result_out: *mut LmnkTraceBankStepResult,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: Delegates exclusively to audited `ffi_ptr::acquire_bank_io`, which verifies
-        // non-null, alignment, disjointness, `struct_size`, and op-specific arguments BEFORE
-        // borrowing `bank_inout` as initialized `MutRef` (or write-only `OutSlot` on `INIT`).
-        let (p_ref, target, out_slot) = match unsafe {
-            ffi_ptr::acquire_bank_io(bank_inout, params, result_out, true, validate_trace_params)
+        if let Err(code) = ffi_ptr::check_ptr_align(bank_inout) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_ptr_align(result_out) {
+            return code;
+        }
+        let bank_r = (bank_inout.addr(), size_of::<LmnkTraceBank>());
+
+        // SAFETY: Alignment verified above; delegates strictly to audited `ffi_ptr::*`
+        // constructors enforcing caller_size-width disjointness and checking `op` BEFORE
+        // borrowing `bank_inout` as initialized `MutRef` (or write-only `OutPrefixSlot` on `INIT`).
+        let (p_copy, target, out_slot) = match unsafe {
+            (|| -> Result<_, LmnkStatus> {
+                let out_slot = ffi_ptr::OutPrefixSlot::from_raw_versioned(result_out, &[bank_r])?;
+                let out_r = ffi_ptr::out_slot_range(&out_slot);
+                let p_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &[bank_r, out_r])?;
+                let target = match p_copy.get().op {
+                    LMNK_TRACE_OP_INIT => ffi_ptr::BankTarget::Init(
+                        ffi_ptr::OutPrefixSlot::from_raw_unversioned(bank_inout, &[])?,
+                    ),
+                    LMNK_TRACE_OP_DEPOSIT | LMNK_TRACE_OP_RECALL | LMNK_TRACE_OP_DECAY => {
+                        ffi_ptr::BankTarget::Live(ffi_ptr::MutRef::from_raw_disjoint(
+                            bank_inout,
+                            &[],
+                        )?)
+                    }
+                    _ => return Err(LMNK_ERR_INVALID_ARGUMENT),
+                };
+                Ok((p_copy, target, out_slot))
+            })()
         } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        let p = p_ref.get();
+        let p = p_copy.get();
+        if let Err(code) = validate_trace_params(p) {
+            return code;
+        }
         let mut out = LmnkTraceBankStepResult {
             struct_size: size_of::<LmnkTraceBankStepResult>() as u32,
             id: 0,
@@ -200,7 +231,7 @@ const ZERO_RESOURCE_BOUND: ResourceBound = ResourceBound {
     reserved: [0; 3],
 };
 
-fn validate_bound_params(p: &LmnkBoundBankObserveParams) -> Result<bool, LmnkStatus> {
+fn validate_bound_params(p: &LmnkBoundBankObserveParams) -> Result<(), LmnkStatus> {
     if p.reserved != [0; 3] || p.reserved_tail != [0; 3] {
         return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
@@ -230,21 +261,21 @@ fn validate_bound_params(p: &LmnkBoundBankObserveParams) -> Result<bool, LmnkSta
                 }
                 i += 1;
             }
-            Ok(true)
+            Ok(())
         }
-        LMNK_BOUND_OP_OBSERVE => Ok(false),
+        LMNK_BOUND_OP_OBSERVE => Ok(()),
         _ => Err(LMNK_ERR_INVALID_ARGUMENT),
     }
 }
 
 /// Executes `INIT` or `OBSERVE` directly in place on a caller-owned 132-byte multi-axis
-/// [`LmnkBoundBank`] (`1..=8` axes) and emits the folded 8-byte [`BoundSummary`] (`0 alloc`,
-/// `0 float`, `0` full-bank copy). On any error, `*bank_inout` and `*summary_out` are unchanged.
+/// [`LmnkBoundBank`] (`1..=8` axes, natural `align(2)`) and emits the folded 8-byte
+/// [`BoundSummary`] (`0 alloc`, `0 float`, `0` full-bank copy). `params` supports bidirectional
+/// Prefix-Compat. On any error, `*bank_inout` and `*summary_out` are unchanged.
 ///
 /// # Safety
-/// Every pointer must either be `NULL` (rejected fail-closed) or point to valid, aligned
-/// storage for the duration of the call without mutable aliasing (`bank_inout` must be
-/// initialized for `OBSERVE`).
+/// Every pointer must either be `NULL` (rejected fail-closed) or point to valid, naturally aligned
+/// non-overlapping storage (`bank_inout` must be initialized for `OBSERVE`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_bound_bank_observe(
@@ -253,22 +284,45 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
     summary_out: *mut BoundSummary,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: Delegates exclusively to audited `ffi_ptr::acquire_bank_io`, which verifies
-        // non-null, alignment, disjointness, `struct_size`, and nested `reserved == 0` BEFORE
+        if let Err(code) = ffi_ptr::check_ptr_align(bank_inout) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_ptr_align(summary_out) {
+            return code;
+        }
+        let bank_r = (bank_inout.addr(), size_of::<LmnkBoundBank>());
+
+        // SAFETY: Alignment verified above; delegates strictly to audited `ffi_ptr::*`
+        // constructors enforcing caller_size-width disjointness and checking `op` BEFORE
         // borrowing `bank_inout`.
-        let (p_ref, target, out_slot) = match unsafe {
-            ffi_ptr::acquire_bank_io(
-                bank_inout,
-                params,
-                summary_out,
-                false,
-                validate_bound_params,
-            )
+        let (p_copy, target, out_slot) = match unsafe {
+            (|| -> Result<_, LmnkStatus> {
+                let out_slot =
+                    ffi_ptr::OutPrefixSlot::from_raw_unversioned(summary_out, &[bank_r])?;
+                let out_r = ffi_ptr::out_slot_range(&out_slot);
+                let p_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &[bank_r, out_r])?;
+                let target = match p_copy.get().op {
+                    LMNK_BOUND_OP_INIT => ffi_ptr::BankTarget::Init(
+                        ffi_ptr::OutPrefixSlot::from_raw_unversioned(bank_inout, &[])?,
+                    ),
+                    LMNK_BOUND_OP_OBSERVE => ffi_ptr::BankTarget::Live(
+                        ffi_ptr::MutRef::from_raw_disjoint(bank_inout, &[])?,
+                    ),
+                    _ => return Err(LMNK_ERR_INVALID_ARGUMENT),
+                };
+                Ok((p_copy, target, out_slot))
+            })()
         } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        let p = p_ref.get();
+        let p = p_copy.get();
+        if let Err(code) = validate_bound_params(p) {
+            return code;
+        }
 
         match target {
             BankTarget::Init(init_slot) => {

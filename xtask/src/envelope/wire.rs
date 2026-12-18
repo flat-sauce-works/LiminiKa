@@ -57,7 +57,7 @@ pub const MONITORED_FLAG_PREFIXES: &[&str] = &[
 
 /// Bit-flag constants intentionally exposed for caller-defined TCAM clauses or `.lmnk` spec
 /// declarations (checked bidirectionally: if a listed flag gains a direct runtime reader, the
-/// allowlist entry fails as stale). Empty (`0` exceptions) in ABI `0x0000_0900`.
+/// allowlist entry fails as stale). Empty (`0` exceptions) in ABI `0x0000_0A00`.
 pub const CALLER_OR_SPEC_ONLY_FLAGS: &[(&str, &str)] = &[];
 
 /// Rust source files whose `pub const` bit-flag definitions are audited by Static Bulwark 1a.
@@ -345,9 +345,45 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "size_kernel_state",
             "size_trace_bank",
             "size_bound_bank",
+            "size_rule_table",
             "size_bound_summary",
         ],
         reserved_fields: &[],
+    },
+    MonitoredWirePod {
+        rust_name: "LmnkLacunaRuleTable",
+        c_typedef: Some("lmnk_lacuna_rule_table_t"),
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
+        direction: PodDirection::Bidirectional,
+        fields: &["packed"],
+        reserved_fields: &[],
+    },
+    MonitoredWirePod {
+        rust_name: "LmnkRejectFilter",
+        c_typedef: Some("lmnk_reject_filter_t"),
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
+        direction: PodDirection::Input,
+        fields: &["packed"],
+        reserved_fields: &[],
+    },
+    MonitoredWirePod {
+        rust_name: "LmnkPublicEvalParams",
+        c_typedef: Some("lmnk_public_eval_params_t"),
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
+        direction: PodDirection::Input,
+        fields: &[
+            "locality_sig",
+            "pressure_q15",
+            "load_sample_q15",
+            "raw_lanes4",
+            "policy_tag",
+            "restrict_mask",
+            "conflict_q7",
+            "deficit_q7",
+            "confidence_q7",
+            "external_fault",
+        ],
+        reserved_fields: &["reserved"],
     },
     MonitoredWirePod {
         rust_name: "LmnkKernelPolicy",

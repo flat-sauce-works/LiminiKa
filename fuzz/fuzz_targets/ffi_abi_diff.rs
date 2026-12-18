@@ -20,9 +20,9 @@ use liminika_kernel::{
     step_kernel,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, LACUNA_CODE_INTERIOR, POLICY_TAG_KNOWN_MASK, POLICY_TAG_PINNED_GUARD,
-    PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK, RESTRICT_PINNED, ScopeFrame,
-    TagClause,
+    AgeEpochs, CanonicalLacuna4, LACUNA_CODE_INTERIOR, Lacuna, LacunaRuleTable,
+    POLICY_TAG_KNOWN_MASK, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
+    RESTRICT_KNOWN_MASK, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -169,7 +169,7 @@ fuzz_target!(|data: &[u8]| {
         lane_scores_q7: rust_input.lane_scores_q7,
         reserved_tail: [0; 8],
     };
-    let mut ffi_pulse = BoundaryPulse::zeroed();
+    let mut ffi_pulse = LmnkBoundaryPulse::zeroed();
     let mut ffi_dec = LmnkKernelStepDecision {
         struct_size: size_of::<LmnkKernelStepDecision>() as u32,
         ..Default::default()
@@ -189,8 +189,53 @@ fuzz_target!(|data: &[u8]| {
         }
     };
     assert_eq!(step_st, LMNK_OK);
-    assert_eq!(ffi_pulse, rust_dec.pulse);
+    assert_eq!(ffi_pulse.into_liminal(), rust_dec.pulse);
     assert_eq!(ffi_state, rust_state);
+
+    // 2b. Public default eval & 64B Lacuna rule-table exports.
+    let canon_raw = CanonicalLacuna4::pack_left([
+        Lacuna::from_code(cur.next_u8() & 3),
+        Lacuna::from_code(cur.next_u8() & 3),
+        Lacuna::from_code(cur.next_u8() & 3),
+        Lacuna::from_code(cur.next_u8() & 3),
+    ])
+    .raw();
+    let pub_params = LmnkPublicEvalParams {
+        struct_size: size_of::<LmnkPublicEvalParams>() as u32,
+        locality_sig: cur.next_u32(),
+        pressure_q15: cur.next_u16() % (Q15_UNIT + 1),
+        load_sample_q15: cur.next_u16() % (Q15_UNIT + 1),
+        raw_lanes4: canon_raw,
+        policy_tag: 0,
+        restrict_mask: 0,
+        conflict_q7: cur.next_u8() % (Q7_MAX + 1),
+        deficit_q7: cur.next_u8() % (Q7_MAX + 1),
+        confidence_q7: cur.next_u8() % (Q7_MAX + 1),
+        external_fault: cur.next_u8() & 1,
+        reserved: [0; 5],
+    };
+    let mut pub_pulse = LmnkBoundaryPulse::zeroed();
+    // SAFETY: Valid aligned disjoint buffers.
+    let pub_st = unsafe { lmnk_eval_public_default(&pub_params, &mut pub_pulse) };
+    assert_eq!(pub_st, LMNK_OK);
+
+    let mut raw_tbl = [0u8; 64];
+    for b in &mut raw_tbl {
+        *b = cur.next_u8();
+    }
+    let fuzzed_tbl = LmnkLacunaRuleTable { packed: raw_tbl };
+    // SAFETY: Valid aligned pointer.
+    let tv_st = unsafe { lmnk_lacuna_table_validate(&fuzzed_tbl) };
+    assert_eq!(
+        tv_st == LMNK_OK,
+        LacunaRuleTable::validate_raw_bytes(&raw_tbl).is_ok()
+    );
+    let mut eval_out = 0u8;
+    // SAFETY: Valid disjoint pointers.
+    let te_st = unsafe { lmnk_lacuna_table_eval(&fuzzed_tbl, cur.next_u8(), &mut eval_out) };
+    if tv_st == LMNK_OK {
+        assert!(te_st == LMNK_OK || te_st == LMNK_ERR_INVALID_ARGUMENT);
+    }
 
     // 3. State bank exports parity (TraceBank, BoundBank).
     let mut tbank = LmnkTraceBank::default();

@@ -135,11 +135,11 @@ use core::mem::{align_of, size_of};
 use crate::epoch::LogicalEpoch;
 use crate::invariants::{
     CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
-    LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, POD_SIZE_LACUNA,
-    POD_SIZE_TEMPORAL_KIND, POD_SIZE_TENSION_KIND, Q7_FAULT_BIT, TEMPORAL_KIND_TEMPORAL,
-    TEMPORAL_KIND_TIMELESS, TENSION_KIND_BRANCH_DIVERGENCE, TENSION_KIND_CLOCK_DRIFT,
-    TENSION_KIND_INTER_TIMELESS, TENSION_KIND_NONE, TENSION_KIND_TEMPORAL_TIMELESS,
-    TENSION_KIND_UNOBSERVED_GAP,
+    LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, LACUNA_LANE_MASK,
+    NESTING_FANOUT, POD_SIZE_LACUNA, POD_SIZE_TEMPORAL_KIND, POD_SIZE_TENSION_KIND, Q7_FAULT_BIT,
+    TEMPORAL_KIND_TEMPORAL, TEMPORAL_KIND_TIMELESS, TENSION_KIND_BRANCH_DIVERGENCE,
+    TENSION_KIND_CLOCK_DRIFT, TENSION_KIND_INTER_TIMELESS, TENSION_KIND_NONE,
+    TENSION_KIND_TEMPORAL_TIMELESS, TENSION_KIND_UNOBSERVED_GAP,
 };
 use crate::policy::PolicyEvalReport;
 
@@ -261,16 +261,23 @@ pub enum Lacuna {
 }
 
 impl Lacuna {
-    /// Decodes a compact discriminant (`0..=3`); any other code is [`Self::Undefined`].
+    /// Decodes a compact discriminant (`0..=3`) branchlessly; any other code is
+    /// [`Self::Undefined`].
     #[inline(always)]
     #[must_use]
     pub const fn from_code(code: u8) -> Self {
-        match code {
-            LACUNA_CODE_UNOBSERVED => Self::Unobserved,
-            LACUNA_CODE_INTERIOR => Self::Interior,
-            LACUNA_CODE_EXTERIOR => Self::Exterior,
-            _ => Self::Undefined,
-        }
+        const TABLE: [Lacuna; NESTING_FANOUT] = [
+            Lacuna::Unobserved,
+            Lacuna::Interior,
+            Lacuna::Exterior,
+            Lacuna::Undefined,
+        ];
+        let clamped = if code < LACUNA_CODE_UNDEFINED {
+            code
+        } else {
+            LACUNA_CODE_UNDEFINED
+        };
+        TABLE[clamped as usize]
     }
 
     /// Returns the compact discriminant (`0..=3`).
@@ -304,21 +311,25 @@ impl Lacuna {
         }
     }
 
-    /// Lossless upward boundary join (bounded join-semilattice):
+    /// Branchless lossless upward boundary join (bounded join-semilattice):
     /// `Unobserved < Interior < Exterior < Undefined`.
     ///
     /// Any observed [`Self::Exterior`] (or fail-closed [`Self::Undefined`]) reading lifts the
     /// folded outcome and is never diluted or averaged away by surrounding [`Self::Interior`]
-    /// readings.
+    /// readings. No relaxation method from [`Self::Undefined`] downward exists in `Lv.0`.
     #[inline(always)]
     #[must_use]
     pub const fn fold_lossless(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Undefined, _) | (_, Self::Undefined) => Self::Undefined,
-            (Self::Exterior, _) | (_, Self::Exterior) => Self::Exterior,
-            (Self::Interior, _) | (_, Self::Interior) => Self::Interior,
-            (Self::Unobserved, Self::Unobserved) => Self::Unobserved,
-        }
+        const TABLE: [Lacuna; NESTING_FANOUT] = [
+            Lacuna::Unobserved,
+            Lacuna::Interior,
+            Lacuna::Exterior,
+            Lacuna::Undefined,
+        ];
+        let a = self as u8;
+        let b = other as u8;
+        let max_code = if a >= b { a } else { b };
+        TABLE[(max_code & LACUNA_LANE_MASK) as usize]
     }
 }
 

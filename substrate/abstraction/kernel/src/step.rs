@@ -356,6 +356,10 @@ const fn fold_locality_signatures_many(
 
 /// Computes Stage-4 verified junction support per candidate lane (`0..=127`) from per-port verified
 /// junction energies so Stage 5 lane selection is directly driven by verified junction evidence.
+///
+/// Precedence rule: every lane covering a verified junction port receives symmetric boost from its
+/// `port_mask`, while `select_best_lane` breaks exact score ties strictly in favor of non-bypass
+/// (`!LANE_FLAG_BYPASS_OK`) lanes over `LANE_FLAG_BYPASS_OK` lanes.
 #[inline]
 const fn compute_junction_lane_boost(
     topology: &SpaceTopology,
@@ -2385,5 +2389,49 @@ mod tests {
         assert_eq!(st_tl_raw, st_tl_val);
         assert_eq!(d_tl_raw.pulse, d_tl_val.pulse);
         assert_eq!(d_tl_val.budget_remaining, 0);
+    }
+
+    #[test]
+    fn bypass_ok_lane_loses_exact_tie_to_non_bypass_lane_under_cross_boundary_contact() {
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, crate::PORT_ROLE_SUBSPACE);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, crate::PORT_ROLE_TIMELESS);
+        topo.recompute_masks();
+        topo.lane_count = 2;
+        // Lane 0 is a nominal bypass lane touching anchor port 0 (base priority 24).
+        topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 24, crate::LANE_FLAG_BYPASS_OK);
+        // Lane 1 is an active non-bypass lane also anchored at port 0 + subspace port 1 (exact tie: 24).
+        topo.lanes[1] = LaneSpec::new((1 << 0) | (1 << 1), 1 << 1, 24, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0, 0),
+            junction_policy: JunctionPolicy::default(),
+            step_budget_limit: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(0b001, 0b111, 0);
+        input.observations[0].lacuna_code = Lacuna::Exterior.code();
+        input.observations[0].confidence_q7 = 127;
+        input.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        input.observations[1].lacuna_code = Lacuna::Interior.code();
+        input.observations[1].confidence_q7 = 100;
+        input.observations[2].lacuna_code = Lacuna::Exterior.code();
+        input.observations[2].confidence_q7 = 127;
+        input.observations[2].locality_sig = 0xAA_BB_CC_DD;
+        input.observations[2].obs_flags = liminika_liminal::PORT_OBS_FLAG_TIMELESS_SOURCE;
+
+        let decision = step_kernel(&topo, &policy, &mut state, &input);
+        assert!(decision.lane.is_selected());
+        assert_eq!(
+            decision.lane.primary_lane, 1,
+            "on equal score, active non-bypass lane must take precedence over LANE_FLAG_BYPASS_OK"
+        );
+        assert!(!decision.lane.bypass_ok);
     }
 }

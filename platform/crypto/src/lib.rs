@@ -288,7 +288,7 @@ pub fn validate_verifying_key_slice(bytes: &[u8]) -> Result<VerifyingPublicKey, 
     VerifyingPublicKey::from_slice_with_port(bytes, &AuditedCryptoProvider)
 }
 
-/// Verifies a Container v3 (`0x0000_0900`) `LMNK` binary container via [`AuditedCryptoProvider`].
+/// Verifies a Container v3 (`0x0000_0A00`) `LMNK` binary container via [`AuditedCryptoProvider`].
 ///
 /// # Errors
 /// Returns [`IntegrityError`] on corruption, tampering, or unmet [`IntegrityPolicy`].

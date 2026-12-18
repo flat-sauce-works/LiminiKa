@@ -14,16 +14,18 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
-    PortObservation, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
-    TagClause, TemporalKind,
+    BoundaryPath, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
+    Lacuna, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT, PathBound, PolicyTag, PortObservation,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
+    pack_pulse_state,
 };
 use liminika_runtime::{
-    BrokerPolicy, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainRuntime, DomainRuntimeError,
-    DomainStepRequest, GraphBlueprint, GraphError, HoldTicks, NoopStateStore, PageLocator,
-    PageManager, PagerError, PathGuardError, RUNTIME_BOUND_AXES, SpaceBlueprint, SpaceId,
-    StateStoreError, StaticTelemetrySource, TopologyGraph, WallClockSec,
+    BrokerPolicy, ChildFrame, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainRuntime,
+    DomainRuntimeError, DomainStepRequest, FrameBoundary, FrameBoundaryError, GraphBlueprint,
+    GraphError, HoldTicks, HumanPersistentReleaseWitness, NoopStateStore, PageLocator, PageManager,
+    PagerError, ParentFrame, PathGuardError, RUNTIME_BOUND_AXES, Runtime, SpaceBlueprint, SpaceId,
+    SpaceOperationalStatus, StateStoreError, StaticTelemetrySource, TopologyGraph, WallClockSec,
     validate_archive_relative_path, validate_path_segment,
 };
 
@@ -441,4 +443,157 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
         liminika_runtime::SlotHookErrorKind::ResourceExhausted
     ));
     assert!(exhausted.to_string().contains("exhausted"));
+}
+
+#[test]
+fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() {
+    // 1. Runtime::new_public_in_memory rejects local_only blueprints and accepts public blueprints.
+    let mut local_space = make_space("vault", None, 0, valid_topo(false));
+    local_space.is_local_only = true;
+    let local_bp = GraphBlueprint {
+        spaces: vec![local_space],
+        cross_links: Vec::new(),
+    };
+    assert_eq!(
+        Runtime::new_public_in_memory(&local_bp).err(),
+        Some(DomainRuntimeError::ConfidentialInputInPortableSpace(
+            SpaceId(0)
+        ))
+    );
+
+    let pub_bp = GraphBlueprint {
+        spaces: vec![
+            make_space("root", None, 0, valid_topo(true)),
+            make_space("child", Some(0), 2, valid_topo(false)),
+        ],
+        cross_links: Vec::new(),
+    };
+    let mut rt = Runtime::new_public_in_memory(&pub_bp).expect("public in-memory runtime");
+    assert!(rt.is_public_only_locked());
+
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+
+    // Step child and parent so both become resident; step_public_pathless strips BoundaryPath.
+    let mut hop = StepBudget::new(2);
+    let pathless_pulse = rt
+        .step_public_pathless(DomainStepRequest {
+            focus_id: SpaceId(1),
+            base_input: &inp,
+            query_sig: 0,
+            telemetry: &telemetry,
+            hop_budget: &mut hop,
+            now_unix_sec: WallClockSec::new(10),
+        })
+        .expect("public pathless step");
+    assert_eq!(pathless_pulse.as_ref().lacuna(), Lacuna::Interior);
+
+    let mut hop_root = StepBudget::new(2);
+    let _ = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0,
+                telemetry: &telemetry,
+                hop_budget: &mut hop_root,
+                now_unix_sec: WallClockSec::new(11),
+            },
+            None,
+        )
+        .expect("root step");
+    assert_eq!(rt.public_whole_view().public_resident_space_count(), 2);
+
+    // 2. Residency Release on parent advances BOTH session_lease_epoch and base_local_epoch,
+    //    scrubs RAM, and preserves disk (`disk_preserved == true`).
+    let rel_parent = rt.release_residency(SpaceId(0)).expect("residency release");
+    assert!(rel_parent.was_resident);
+    assert!(rel_parent.disk_preserved);
+    assert_eq!(rel_parent.session_lease_epoch, 1);
+    assert_eq!(rel_parent.base_local_epoch, 1);
+    assert_eq!(rt.session_lease_epoch(), 1);
+    assert_eq!(rt.base_local_epoch(), 1);
+    assert_eq!(rt.public_whole_view().public_resident_space_count(), 1);
+
+    // 3. FrameBoundary<ChildFrame, ParentFrame>: rejects same-space and non-Undefined pulses,
+    //    bridges Undefined -> Unobserved, scrubs child RAM, and latches Suspended(FaultIsolated).
+    let boundary = FrameBoundary::<ChildFrame, ParentFrame>::new();
+    let path = BoundaryPath::root()
+        .push(1, Lacuna::Undefined, 0b01)
+        .expect("path");
+    let mut non_undef = BoundaryPulse::zeroed();
+    non_undef.state_code = pack_pulse_state(LACUNA_CODE_INTERIOR, 1);
+    assert_eq!(
+        boundary.bridge_undefined_fault(
+            &mut rt,
+            PathBound::new(path, non_undef),
+            SpaceId(1),
+            SpaceId(0),
+        ),
+        Err(FrameBoundaryError::SourceNotUndefined(Lacuna::Interior))
+    );
+
+    let mut fault_pulse = BoundaryPulse::zeroed();
+    fault_pulse.epoch_id = LogicalEpoch::new(7);
+    fault_pulse.state_code = pack_pulse_state(LACUNA_CODE_UNDEFINED, 0);
+    fault_pulse.pulse_flags = PULSE_FLAG_FAULT;
+    assert_eq!(
+        boundary.bridge_undefined_fault(
+            &mut rt,
+            PathBound::new(path, fault_pulse),
+            SpaceId(1),
+            SpaceId(1),
+        ),
+        Err(FrameBoundaryError::SameSpaceTransition(SpaceId(1)))
+    );
+
+    let gap = boundary
+        .bridge_undefined_fault(
+            &mut rt,
+            PathBound::new(path, fault_pulse),
+            SpaceId(1),
+            SpaceId(0),
+        )
+        .expect("valid child->parent undefined bridge");
+    assert_eq!(gap.source_space, SpaceId(1));
+    assert_eq!(gap.destination_space, SpaceId(0));
+    assert_eq!(gap.destination_lacuna, Lacuna::Unobserved);
+    assert_eq!(rt.critical_fault_events().len(), 1);
+    assert!(matches!(
+        rt.space_operational_status(SpaceId(1)),
+        SpaceOperationalStatus::Suspended(_)
+    ));
+    assert_eq!(rt.public_whole_view().public_resident_space_count(), 0);
+
+    // Anti-DoS latch blocks unconditional auto-resume on SpaceId(1) until explicitly reset.
+    let mut hop_blocked = StepBudget::new(2);
+    assert_eq!(
+        rt.step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &inp,
+                query_sig: 0,
+                telemetry: &telemetry,
+                hop_budget: &mut hop_blocked,
+                now_unix_sec: WallClockSec::new(12),
+            },
+            None,
+        )
+        .unwrap_err(),
+        DomainRuntimeError::SpaceFaultIsolated(SpaceId(1))
+    );
+    assert!(rt.reset_fault_isolation(SpaceId(1)));
+    assert_eq!(
+        rt.space_operational_status(SpaceId(1)),
+        SpaceOperationalStatus::Active
+    );
+
+    // 4. Persistent Release requires affine HumanPersistentReleaseWitness and sets disk_preserved=false.
+    let witness = HumanPersistentReleaseWitness::authorize(SpaceId(1), LogicalEpoch::new(8));
+    let rel_persist = rt.release_persistent(witness).expect("persistent release");
+    assert!(!rel_persist.disk_preserved);
+    assert_eq!(rel_persist.session_lease_epoch, 3);
 }
