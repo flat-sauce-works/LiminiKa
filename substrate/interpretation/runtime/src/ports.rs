@@ -464,6 +464,14 @@ pub trait FileAclEnforcer: Send + Sync {
     /// # Errors
     /// Returns [`AclEnforceError`] if ACL enforcement or post-verification fails.
     fn enforce_owner_only(&self, path: &Path) -> Result<(), AclEnforceError>;
+
+    /// Verifies fail-closed that `path` already has a protected, owner-only ACL with no inherited
+    /// or non-owner ACEs.
+    ///
+    /// # Errors
+    /// Returns [`AclEnforceError`] if `path` is a symlink/reparse point, has permissive or
+    /// inherited ACEs, or verification fails.
+    fn verify_owner_only(&self, path: &Path) -> Result<(), AclEnforceError>;
 }
 
 /// Abstract confined byte-slot storage port (`MemorySlotStore` for pure/WASM; `FsSlotStore` in
@@ -605,10 +613,23 @@ impl RawSlotStore for MemorySlotStore {
             return;
         }
         if let Ok(mut slots) = self.slots.lock()
-            && let Some(raw) = slots.remove(rel_path)
             && let Ok(mut q) = self.quarantined.lock()
         {
-            q.insert(rel_path.to_string(), raw);
+            for existing in slots.keys() {
+                if check_relative_path_pair_collision(existing, rel_path).is_err() {
+                    return;
+                }
+            }
+            for existing in q.keys() {
+                if check_relative_path_pair_collision(existing, rel_path).is_err() {
+                    return;
+                }
+            }
+            if let Some(raw) = slots.remove(rel_path)
+                && let Some(mut prev_q) = q.insert(rel_path.to_string(), raw)
+            {
+                scrub_vec_capacity(&mut prev_q);
+            }
         }
     }
 
@@ -618,11 +639,21 @@ impl RawSlotStore for MemorySlotStore {
             .slots
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        let mut quarantined = self
+            .quarantined
+            .lock()
+            .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
         for existing in guard.keys() {
+            check_relative_path_pair_collision(existing, rel_path)?;
+        }
+        for existing in quarantined.keys() {
             check_relative_path_pair_collision(existing, rel_path)?;
         }
         if let Some(mut old) = guard.remove(rel_path) {
             scrub_vec_capacity(&mut old);
+        }
+        if let Some(mut old_q) = quarantined.remove(rel_path) {
+            scrub_vec_capacity(&mut old_q);
         }
         Ok(())
     }
@@ -759,6 +790,30 @@ mod tests {
         store.quarantine_corrupt("slots/a.lmnkl");
         assert_eq!(store.slot_count(), 0);
         assert_eq!(store.quarantined_count(), 1);
+        // Case-folding collision against quarantined entry fails closed on delete_slot.
+        assert!(matches!(
+            store.delete_slot("slots/A.lmnkl"),
+            Err(StorageError::PathGuard(_))
+        ));
+        assert_eq!(store.quarantined_count(), 1);
+        // Exact-case delete_slot removes and scrubs quarantined residue as well.
+        store
+            .delete_slot("slots/a.lmnkl")
+            .expect("delete scrubs quarantined slot");
+        assert_eq!(store.quarantined_count(), 0);
+
+        // Overwriting an existing quarantined slot scrubs the older quarantined payload cleanly.
+        store
+            .write_confined_slot_atomic("slots/b.lmnkl", b"first-corrupt", true)
+            .expect("write b1");
+        store.quarantine_corrupt("slots/b.lmnkl");
+        store
+            .write_confined_slot_atomic("slots/b.lmnkl", b"second-corrupt", true)
+            .expect("write b2");
+        store.quarantine_corrupt("slots/b.lmnkl");
+        assert_eq!(store.quarantined_count(), 1);
+        store.delete_slot("slots/b.lmnkl").expect("delete b");
+        assert_eq!(store.quarantined_count(), 0);
 
         let blobs = MemoryBlobStore::new();
         blobs.put_blob("replay/b0.bin", b"sealed").expect("put");

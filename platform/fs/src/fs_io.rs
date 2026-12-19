@@ -204,6 +204,90 @@ fn next_nonce_temp_path(
     Ok(parent_dir.join(file_name))
 }
 
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) -> Result<(), LocalFileIoError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let dir_file = opts
+        .open(target)
+        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+    let meta = dir_file
+        .metadata()
+        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(LocalFileIoError::PathGuard(
+            PathGuardError::SymlinkComponent { depth: 0 },
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(LocalFileIoError::Io {
+            kind: std::io::ErrorKind::InvalidInput,
+        });
+    }
+    dir_file
+        .sync_all()
+        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn sync_parent_dir(_dir: &Path) -> Result<(), LocalFileIoError> {
+    Ok(())
+}
+
+fn hard_link_create_new(from: &Path, to: &Path) -> Result<(), LocalFileIoError> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::hard_link(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(LocalFileIoError::AlreadyExists);
+                }
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ))
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
+                }
+                Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+            }
+        }
+        Err(LocalFileIoError::Io {
+            kind: last_err.map_or(std::io::ErrorKind::PermissionDenied, |e| e.kind()),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        fs::hard_link(from, to).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                LocalFileIoError::AlreadyExists
+            } else {
+                LocalFileIoError::Io { kind: e.kind() }
+            }
+        })
+    }
+}
+
 fn ensure_safe_dir_all(dir: &Path) -> Result<(), LocalFileIoError> {
     if dir.as_os_str().is_empty() || dir == Path::new(".") {
         return Ok(());
@@ -250,8 +334,11 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), LocalFileIoError> {
     let mut cur = base.to_path_buf();
     for (idx, seg) in missing_tail.into_iter().rev().enumerate() {
         cur.push(&seg);
+        let parent_of_cur = parent_dir_for_save(&cur).to_path_buf();
         match fs::create_dir(&cur) {
-            Ok(()) => {}
+            Ok(()) => {
+                sync_parent_dir(&parent_of_cur)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
         }
@@ -408,6 +495,7 @@ pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
 /// overflow, or OS I/O error.
 pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LocalFileIoError> {
     validate_local_output_path(path)?;
+    reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
     let file = open_regular_file_nofollow(path, false)?;
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
@@ -419,6 +507,37 @@ pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LocalFi
     Ok(buf)
 }
 
+/// Validates `path` via Track B path guard + `PathOpenGuard` (enforcing Windows owner-only ACL
+/// verification via `acl_enforcer`) and reads up to `max_bytes` directly into caller-owned `out`.
+///
+/// On error, scrubs `out` across its full allocated capacity via `liminika_runtime::scrub_vec_capacity`.
+///
+/// # Errors
+/// Returns [`LocalFileIoError`] on path guard rejection, overly permissive ACL, ceiling overflow,
+/// or OS I/O failure.
+#[cfg(windows)]
+pub fn read_secret_seed_into(
+    path: &Path,
+    max_bytes: u64,
+    out: &mut Vec<u8>,
+    acl_enforcer: &dyn FileAclEnforcer,
+) -> Result<(), LocalFileIoError> {
+    scrub_vec_capacity(out);
+    validate_local_output_path(path)?;
+    reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
+    acl_enforcer.verify_owner_only(path)?;
+    let file = open_regular_file_nofollow(path, true)?;
+    if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(out) {
+        scrub_vec_capacity(out);
+        return Err(LocalFileIoError::Io { kind: e.kind() });
+    }
+    if (out.len() as u64) > max_bytes {
+        scrub_vec_capacity(out);
+        return Err(LocalFileIoError::LimitExceeded);
+    }
+    Ok(())
+}
+
 /// Validates `path` via Track B path guard + `PathOpenGuard` (enforcing Unix `0o600` owner-only
 /// permissions for secret key files) and reads up to `max_bytes` directly into caller-owned `out`.
 ///
@@ -427,6 +546,7 @@ pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LocalFi
 /// # Errors
 /// Returns [`LocalFileIoError`] on path guard rejection, overly permissive mode, ceiling overflow,
 /// or OS I/O failure.
+#[cfg(not(windows))]
 pub fn read_secret_seed_into(
     path: &Path,
     max_bytes: u64,
@@ -434,6 +554,7 @@ pub fn read_secret_seed_into(
 ) -> Result<(), LocalFileIoError> {
     scrub_vec_capacity(out);
     validate_local_output_path(path)?;
+    reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
     let file = open_regular_file_nofollow(path, true)?;
     if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(out) {
         scrub_vec_capacity(out);
@@ -556,6 +677,7 @@ fn write_atomic_nonce_file(
     reject_symlink_or_reparse_at(path, 0)?;
     rename_with_retry(&tmp_path, path).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
     guard.disarm();
+    sync_parent_dir(parent_dir)?;
     Ok(())
 }
 
@@ -577,17 +699,20 @@ pub fn write_atomic_local_file(
     ensure_safe_dir_all(parent_dir)?;
 
     if !overwrite {
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(LocalFileIoError::AlreadyExists);
-            }
-            Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
-        };
-        file.write_all(bytes)
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
-        file.sync_all()
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        let (tmp_path, file) = create_nonce_temp_file(parent_dir, path, false, nonce_source)?;
+        let mut guard = TempFileGuard::armed(tmp_path.clone());
+        {
+            let mut file = file;
+            file.write_all(bytes)
+                .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            file.sync_all()
+                .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        }
+        reject_symlink_or_reparse_at(path, 0)?;
+        hard_link_create_new(&tmp_path, path)?;
+        let _ = fs::remove_file(&tmp_path);
+        guard.disarm();
+        sync_parent_dir(parent_dir)?;
         return Ok(());
     }
 
@@ -685,7 +810,9 @@ pub fn quarantine_corrupt_file(target: &Path) {
         }
         let _ = fs::remove_file(&corrupt_path);
     }
-    let _ = rename_with_retry(target, &corrupt_path);
+    if rename_with_retry(target, &corrupt_path).is_ok() {
+        let _ = sync_parent_dir(parent_dir_for_save(target));
+    }
 }
 
 /// Quarantines a confined relative file path under `root_dir` to `.corrupt` if it resolves safely.
@@ -780,18 +907,13 @@ fn write_secret_seed_non_windows(
     }
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
-        fs::hard_link(&tmp_path, path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                LocalFileIoError::AlreadyExists
-            } else {
-                LocalFileIoError::Io { kind: e.kind() }
-            }
-        })?;
+        hard_link_create_new(&tmp_path, path)?;
         let _ = fs::remove_file(&tmp_path);
     } else {
         fs::rename(&tmp_path, path).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
     }
     guard.disarm();
+    sync_parent_dir(parent_dir)?;
     Ok(())
 }
 
@@ -859,11 +981,10 @@ fn write_secret_seed_windows(
 
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Err(LocalFileIoError::AlreadyExists),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
-        }
+        hard_link_create_new(&tmp_path, path)?;
+        let _ = fs::remove_file(&tmp_path);
+        guard.disarm();
+        return Ok(());
     }
     rename_with_retry(&tmp_path, path).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
     guard.disarm();
@@ -999,7 +1120,9 @@ impl RawSlotStore for FsSlotStore {
                 if meta.is_dir() {
                     return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
                 }
-                fs::remove_file(&target).map_err(|e| StorageError::TransientIo(e.kind()))
+                fs::remove_file(&target).map_err(|e| StorageError::TransientIo(e.kind()))?;
+                sync_parent_dir(parent_dir_for_save(&target))?;
+                Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(StorageError::TransientIo(e.kind())),
@@ -1024,6 +1147,25 @@ mod tests {
         fn enforce_owner_only(&self, _path: &Path) -> Result<(), AclEnforceError> {
             self.calls.fetch_add(1, AtomOrd::SeqCst);
             Ok(())
+        }
+
+        fn verify_owner_only(&self, _path: &Path) -> Result<(), AclEnforceError> {
+            self.calls.fetch_add(1, AtomOrd::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    struct RejectingVerifyAclEnforcer;
+
+    #[cfg(windows)]
+    impl FileAclEnforcer for RejectingVerifyAclEnforcer {
+        fn enforce_owner_only(&self, _path: &Path) -> Result<(), AclEnforceError> {
+            Ok(())
+        }
+
+        fn verify_owner_only(&self, _path: &Path) -> Result<(), AclEnforceError> {
+            Err(AclEnforceError::VerificationFailed)
         }
     }
 
@@ -1188,10 +1330,77 @@ mod tests {
         let file_path = dir.join("oversized.key");
         write_atomic_nonce_file(&file_path, &[0xABu8; 64], true, &nonce).expect("write owner-only");
 
-        let mut out = vec![0xFFu8; 8];
-        let err = read_secret_seed_into(&file_path, 32, &mut out).unwrap_err();
-        assert_eq!(err, LocalFileIoError::LimitExceeded);
-        assert!(out.is_empty());
+        #[cfg(windows)]
+        {
+            let mut rejected_out = vec![0xEEu8; 8];
+            let acl_err = read_secret_seed_into(
+                &file_path,
+                32,
+                &mut rejected_out,
+                &RejectingVerifyAclEnforcer,
+            )
+            .unwrap_err();
+            assert_eq!(
+                acl_err,
+                LocalFileIoError::Acl(AclEnforceError::VerificationFailed)
+            );
+            assert!(rejected_out.is_empty());
+
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let ok_acl = CountingAclEnforcer {
+                calls: std::sync::Arc::clone(&calls),
+            };
+            let mut out = vec![0xFFu8; 8];
+            let err = read_secret_seed_into(&file_path, 32, &mut out, &ok_acl).unwrap_err();
+            assert_eq!(err, LocalFileIoError::LimitExceeded);
+            assert!(out.is_empty());
+            assert_eq!(calls.load(AtomOrd::SeqCst), 1);
+        }
+        #[cfg(not(windows))]
+        {
+            let mut out = vec![0xFFu8; 8];
+            let err = read_secret_seed_into(&file_path, 32, &mut out).unwrap_err();
+            assert_eq!(err, LocalFileIoError::LimitExceeded);
+            assert!(out.is_empty());
+        }
+
+        // Atomic create-new (`overwrite = false`) must publish via hard_link, reject existing
+        // target with AlreadyExists without altering contents, and leave zero sibling temp files.
+        let create_new_path = dir.join("atomic_new.bin");
+        write_atomic_local_file(&create_new_path, b"first-version", false, &nonce)
+            .expect("initial atomic create-new succeeds");
+        assert_eq!(
+            write_atomic_local_file(&create_new_path, b"second-version", false, &nonce)
+                .unwrap_err(),
+            LocalFileIoError::AlreadyExists
+        );
+        assert_eq!(fs::read(&create_new_path).unwrap(), b"first-version");
+
+        #[cfg(windows)]
+        {
+            let seed_path = dir.join("atomic_seed.key");
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let ok_acl = CountingAclEnforcer {
+                calls: std::sync::Arc::clone(&calls),
+            };
+            write_atomic_secret_seed_checked(&seed_path, &[0x11u8; 32], false, &nonce, &ok_acl)
+                .expect("initial atomic secret create-new succeeds");
+            assert_eq!(
+                write_atomic_secret_seed_checked(&seed_path, &[0x22u8; 32], false, &nonce, &ok_acl)
+                    .unwrap_err(),
+                LocalFileIoError::AlreadyExists
+            );
+            assert_eq!(fs::read(&seed_path).unwrap(), [0x11u8; 32]);
+        }
+
+        for entry in fs::read_dir(&dir).expect("read_dir") {
+            let name = entry.expect("entry").file_name();
+            let s = name.to_string_lossy();
+            assert!(
+                !s.contains(".tmp."),
+                "leftover temp file after atomic create-new: {s}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

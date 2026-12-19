@@ -2695,6 +2695,12 @@ fn tight_lru_mid_turn_sibling_failure_preserves_ephemeral_dormant_state_and_over
     assert!(matches!(err, liminika_runtime::RuntimeError::Pager(_)));
 
     // INV-11: child_a's pre-turn Ephemeral DormantSpaceState MUST still be resident & exact!
+    // AND `*req.hop_budget` MUST be strictly restored to its pre-turn value (`8`) on rollback.
+    assert_eq!(
+        b_fail.remaining(),
+        8,
+        "INV-11: hop_budget must be restored on failed turn rollback"
+    );
     let post_state = rt
         .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
         .expect("child_a pre-turn Ephemeral state must not be dropped on tight-LRU rollback");
@@ -2703,4 +2709,186 @@ fn tight_lru_mid_turn_sibling_failure_preserves_ephemeral_dormant_state_and_over
         pre_state.kernel_state.epoch_id
     );
     assert_eq!(post_state.meta.last_pulse, pre_state.meta.last_pulse);
+}
+
+#[test]
+fn fault_isolated_blocks_unfolded_child_cross_link_and_overlays_preserving_inv09() {
+    use liminika_liminal::{
+        BoundaryPath, BoundaryPulse, CLEARANCE_CODE_NONE, LACUNA_CODE_UNDEFINED, Lacuna,
+        PULSE_FLAG_FAULT, PathBound, pack_pulse_state,
+    };
+    use liminika_runtime::{
+        ChildFrame, FrameBoundary, OverlayError, OverlaySpawnRequest, ParentFrame, RuntimeError,
+    };
+
+    let origin = WallClockSec::new(1_770_000_000);
+    let root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(4, false),
+        None,
+    );
+    let mut pub_child = make_space(
+        "pub_child",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    pub_child.locality_sig_hint = 0xAA_BB_CC_DD;
+
+    let mut confined_child = make_space(
+        "confined_child",
+        Some(0),
+        2,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    confined_child.is_local_only = true;
+    confined_child.locality_sig_hint = 0xAA_BB_CC_DD;
+
+    let tl_anchor = make_space(
+        "tl_anchor",
+        None,
+        0,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        None,
+    );
+
+    let bp = GraphBlueprint {
+        spaces: vec![root_sp, pub_child, confined_child, tl_anchor],
+        cross_links: vec![CrossBoundaryLinkBlueprint {
+            observer: 0,
+            target: 3,
+            local_port: 3,
+        }],
+    };
+
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    let make_fault_bound = |space_raw: u16| {
+        let mut p = BoundaryPulse::zeroed();
+        p.epoch_id = LogicalEpoch::new(1);
+        p.state_code = pack_pulse_state(LACUNA_CODE_UNDEFINED, CLEARANCE_CODE_NONE);
+        p.pulse_flags = PULSE_FLAG_FAULT;
+        let path = BoundaryPath::root()
+            .push(space_raw, Lacuna::Undefined, 0b01)
+            .expect("path");
+        PathBound::new(path, p)
+    };
+
+    // 1. Fault-isolate `confined_child` (SpaceId(2)):
+    //    - Overlay spawn on SpaceId(2) MUST fail closed with AnchorFaultIsolated.
+    //    - Stepping portable `root` (SpaceId(0)) MUST still succeed with 0-bit INV-09
+    //      non-interference because portable parent skips local_only children before fault check.
+    let fb = FrameBoundary::<ChildFrame, ParentFrame>::new();
+    fb.adapter_undefined_fault(&mut rt, make_fault_bound(2), SpaceId(2), SpaceId(0))
+        .expect("latch fault on confined_child");
+
+    let mut ov_req = OverlaySpawnRequest::for_local_space(SpaceId(2), 0x1122_3344);
+    ov_req.min_strain_threshold = 0;
+    assert_eq!(
+        rt.spawn_ephemeral_overlay(ov_req).unwrap_err(),
+        OverlayError::AnchorFaultIsolated(SpaceId(2))
+    );
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
+    let mut budget_inv09 = StepBudget::new(8);
+    let ok_pub = rt
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut budget_inv09,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("portable root must ignore fault-isolated local_only child (INV-09)");
+    assert_eq!(ok_pub.unfolded_children.len(), 1);
+    assert_eq!(ok_pub.unfolded_children[0].child_id, SpaceId(1));
+
+    // Also prove active overlay step is blocked if anchor is fault-isolated after spawn.
+    assert!(rt.reset_fault_isolation(SpaceId(2)));
+    let handle = rt
+        .spawn_ephemeral_overlay(ov_req)
+        .expect("spawn overlay on recovered local_only anchor");
+    fb.adapter_undefined_fault(&mut rt, make_fault_bound(2), SpaceId(2), SpaceId(0))
+        .expect("re-latch fault on confined_child");
+    assert_eq!(
+        rt.step_ephemeral_overlay(handle, &inp, &telemetry)
+            .unwrap_err(),
+        OverlayError::AnchorFaultIsolated(SpaceId(2))
+    );
+
+    // 2. Fault-isolate unfolded portable child `pub_child` (SpaceId(1)):
+    //    Stepping `root` MUST fail closed with SpaceFaultIsolated(SpaceId(1)) and restore budget.
+    fb.adapter_undefined_fault(&mut rt, make_fault_bound(1), SpaceId(1), SpaceId(0))
+        .expect("latch fault on pub_child");
+    let mut budget_child = StepBudget::new(6);
+    assert_eq!(
+        rt.step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut budget_child,
+                now_unix_sec: WallClockSec::new(origin.raw() + 10),
+            },
+            None,
+        )
+        .unwrap_err(),
+        RuntimeError::SpaceFaultIsolated(SpaceId(1))
+    );
+    assert_eq!(budget_child.remaining(), 6);
+    assert!(rt.reset_fault_isolation(SpaceId(1)));
+
+    // 3. Fault-isolate cross-link target `tl_anchor` (SpaceId(3)):
+    //    Trigger a problem-triggered cross-link consultation on `root` (exterior alert) and verify
+    //    it fails closed with SpaceFaultIsolated(SpaceId(3)) and restores hop_budget.
+    fb.adapter_undefined_fault(&mut rt, make_fault_bound(3), SpaceId(3), SpaceId(0))
+        .expect("latch fault on tl_anchor");
+    let mut alert_inp = KernelInput::empty();
+    alert_inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    alert_inp.observations[0].lacuna_code = liminika_liminal::LACUNA_CODE_EXTERIOR;
+    alert_inp.observations[0].confidence_q7 = 100;
+    alert_inp.observations[0].conflict_q7 = 64;
+    alert_inp.observations[0].locality_sig = 0x0000_0000;
+    let mut budget_link = StepBudget::new(5);
+    assert_eq!(
+        rt.step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &alert_inp,
+                query_sig: 0x0000_0000,
+                telemetry: &telemetry,
+                hop_budget: &mut budget_link,
+                now_unix_sec: WallClockSec::new(origin.raw() + 20),
+            },
+            None,
+        )
+        .unwrap_err(),
+        RuntimeError::SpaceFaultIsolated(SpaceId(3))
+    );
+    assert_eq!(budget_link.remaining(), 5);
 }

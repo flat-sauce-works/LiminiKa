@@ -859,6 +859,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     let sample_handle = OverlayHandle::slot_index(new_h0);
     assert_eq!(sample_handle, 0);
     let _ = OverlayError::OverlayDecayed(new_h0).to_string();
+    let _ = OverlayError::AnchorFaultIsolated(SpaceId(0)).to_string();
 
     // Hit-Count Guards: every single defense checkpoint fired > 0 times.
     assert!(hit_unknown_rejected > 0);

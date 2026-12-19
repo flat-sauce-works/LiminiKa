@@ -10,6 +10,8 @@
 //! - Strict RFC 8259 number lexing plus `is_finite()` validation (rejects `NaN` / `Infinity`),
 //! - Full `\uXXXX` UTF-16 surrogate-pair decoding and fail-closed rejection of lone surrogates.
 
+use liminika_llm::confinement::scrub_string_capacity;
+
 use crate::error::JsonError;
 use crate::wire::InferenceDialect;
 
@@ -66,6 +68,49 @@ pub struct TokenEvent {
     pub timings: Option<ServerTimings>,
 }
 
+impl TokenEvent {
+    /// Overwrites owned token text and top-logprob buffers with zeroes across their allocated
+    /// capacity (`0 unsafe`) so confined response fragments leave no residual bytes on drop.
+    pub fn scrub(&mut self) {
+        scrub_string_capacity(&mut self.text);
+        self.top_logprobs.fill(0.0);
+        let _ = core::hint::black_box(&self.top_logprobs);
+        self.top_logprobs.clear();
+        self.logprob = None;
+    }
+}
+
+struct ScrubEventGuard {
+    ev: TokenEvent,
+    armed: bool,
+}
+
+impl ScrubEventGuard {
+    fn new() -> Self {
+        Self {
+            ev: TokenEvent::default(),
+            armed: true,
+        }
+    }
+
+    fn event_mut(&mut self) -> &mut TokenEvent {
+        &mut self.ev
+    }
+
+    fn into_inner(mut self) -> TokenEvent {
+        self.armed = false;
+        core::mem::take(&mut self.ev)
+    }
+}
+
+impl Drop for ScrubEventGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ev.scrub();
+        }
+    }
+}
+
 /// Parses one SSE JSON data payload directly into a normalized [`TokenEvent`] for `dialect`.
 pub fn parse_sse_json_event(
     dialect: InferenceDialect,
@@ -75,16 +120,19 @@ pub fn parse_sse_json_event(
         offset: e.valid_up_to(),
     })?;
     let mut cursor = JsonCursor::new(text);
+    let mut guard = ScrubEventGuard::new();
     cursor.skip_ws();
-    let event = match dialect {
-        InferenceDialect::OpenAiChatCompletions => cursor.parse_openai_root(0)?,
-        InferenceDialect::LlamaCompletion => cursor.parse_llama_root(0)?,
-    };
+    match dialect {
+        InferenceDialect::OpenAiChatCompletions => {
+            cursor.parse_openai_root(0, guard.event_mut())?
+        }
+        InferenceDialect::LlamaCompletion => cursor.parse_llama_root(0, guard.event_mut())?,
+    }
     cursor.skip_ws();
     if !cursor.is_eof() {
         return Err(JsonError::UnexpectedByte { offset: cursor.pos });
     }
-    Ok(event)
+    Ok(guard.into_inner())
 }
 
 struct JsonCursor<'a> {
@@ -143,15 +191,14 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn parse_openai_root(&mut self, depth: usize) -> Result<TokenEvent, JsonError> {
+    fn parse_openai_root(&mut self, depth: usize, ev: &mut TokenEvent) -> Result<(), JsonError> {
         self.check_depth(depth + 1)?;
         self.expect_byte(b'{')?;
-        let mut ev = TokenEvent::default();
         let mut saw_id_slot = false;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(ev);
+            return Ok(());
         }
         loop {
             self.skip_ws();
@@ -160,7 +207,7 @@ impl<'a> JsonCursor<'a> {
             self.expect_byte(b':')?;
             self.skip_ws();
             if key == "choices" {
-                self.parse_openai_choices(depth + 1, &mut ev)?;
+                self.parse_openai_choices(depth + 1, ev)?;
             } else if key == "id_slot" || key == "slot_id" {
                 if saw_id_slot {
                     return Err(JsonError::UnexpectedByte { offset: self.pos });
@@ -183,7 +230,7 @@ impl<'a> JsonCursor<'a> {
                 None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
             }
         }
-        Ok(ev)
+        Ok(())
     }
 
     fn parse_openai_choices(&mut self, depth: usize, ev: &mut TokenEvent) -> Result<(), JsonError> {
@@ -298,8 +345,9 @@ impl<'a> JsonCursor<'a> {
             if key == "content" {
                 match self.peek() {
                     Some(b'"') => {
-                        let piece = self.parse_string()?;
+                        let mut piece = self.parse_string()?;
                         ev.text.push_str(&piece);
+                        scrub_string_capacity(&mut piece);
                     }
                     Some(b'n') => self.expect_literal(b"null")?,
                     Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
@@ -519,10 +567,9 @@ impl<'a> JsonCursor<'a> {
         Ok(())
     }
 
-    fn parse_llama_root(&mut self, depth: usize) -> Result<TokenEvent, JsonError> {
+    fn parse_llama_root(&mut self, depth: usize, ev: &mut TokenEvent) -> Result<(), JsonError> {
         self.check_depth(depth + 1)?;
         self.expect_byte(b'{')?;
-        let mut ev = TokenEvent::default();
         let mut stop_flag = false;
         let mut stopped_limit = false;
         let mut stop_type_reason: Option<FinishReason> = None;
@@ -530,7 +577,7 @@ impl<'a> JsonCursor<'a> {
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(ev);
+            return Ok(());
         }
         loop {
             self.skip_ws();
@@ -541,8 +588,9 @@ impl<'a> JsonCursor<'a> {
             match key.as_str() {
                 "content" => match self.peek() {
                     Some(b'"') => {
-                        let piece = self.parse_string()?;
+                        let mut piece = self.parse_string()?;
                         ev.text.push_str(&piece);
+                        scrub_string_capacity(&mut piece);
                     }
                     Some(b'n') => self.expect_literal(b"null")?,
                     Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
@@ -579,7 +627,7 @@ impl<'a> JsonCursor<'a> {
                     ev.timings = self.parse_optional_timings(depth + 1)?;
                 }
                 "completion_probabilities" | "probabilities" if self.peek() == Some(b'[') => {
-                    self.parse_llama_probs_array(depth + 1, &mut ev)?;
+                    self.parse_llama_probs_array(depth + 1, ev)?;
                 }
                 _ => self.skip_value(depth + 1)?,
             }
@@ -601,7 +649,7 @@ impl<'a> JsonCursor<'a> {
                 stop_type_reason.unwrap_or(FinishReason::Stop)
             });
         }
-        Ok(ev)
+        Ok(())
     }
 
     fn parse_optional_timings(&mut self, depth: usize) -> Result<Option<ServerTimings>, JsonError> {

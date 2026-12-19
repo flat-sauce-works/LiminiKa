@@ -18,7 +18,7 @@ fn spec_parser_and_validator_fire_every_spec_error_kind_variant() {
     let err = parse_and_validate_lmnk(&oversized).expect_err("oversized input must fail");
     assert_eq!(err.kind, SpecErrorKind::LimitExceeded);
 
-    // 2. LexError (floating-point literal forbidden in .lmnk).
+    // 2. LexError (floating-point literal and malformed underscore/hex literals forbidden in .lmnk).
     let float_src = r#"
 space root {
     role = anchor
@@ -27,6 +27,25 @@ space root {
 "#;
     let err = parse_and_validate_lmnk(float_src).expect_err("float literal must fail");
     assert_eq!(err.kind, SpecErrorKind::LexError);
+
+    for bad_int in ["0_x10", "0_XFF", "0x_10", "0x10_", "0x1__0", "10_", "1__0"] {
+        let bad_int_src =
+            format!("space root {{\n    role = anchor\n    sig_hint = {bad_int}\n}}\n");
+        let int_err =
+            parse_and_validate_lmnk(&bad_int_src).expect_err("malformed integer literal must fail");
+        assert_eq!(
+            int_err.kind,
+            SpecErrorKind::LexError,
+            "expected LexError for malformed integer literal `{bad_int}`"
+        );
+    }
+    let valid_underscore_src = r#"
+space root {
+    role = anchor
+    sig_hint = 0x10_20_30_40
+}
+"#;
+    assert!(parse_and_validate_lmnk(valid_underscore_src).is_ok());
 
     // 3. SyntaxError (missing closing brace).
     let bad_syntax = "space root {\n    role = anchor\n";

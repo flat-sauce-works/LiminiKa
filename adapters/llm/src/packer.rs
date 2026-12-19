@@ -351,17 +351,16 @@ where
             let cur_bytes = assembled.len();
             let cur_chars = assembled.chars().count();
 
-            // Enforce elastic headroom cap and optional guard reservation for non-guard items.
+            // Enforce elastic headroom cap and guard reservation for non-guard items.
+            let non_guard_cap = if has_guard_candidate && guard_bytes_used == 0 {
+                max_bytes.saturating_sub(guard_reserve)
+            } else {
+                max_bytes
+            };
             let item_byte_ceiling = match cand.priority {
-                PackPriority::ElasticContext => elastic_byte_cap,
+                PackPriority::ElasticContext => elastic_byte_cap.min(non_guard_cap),
                 PackPriority::GuardRequired => max_bytes,
-                PackPriority::PinnedFact | PackPriority::GroundedFact => {
-                    if has_guard_candidate && guard_bytes_used == 0 {
-                        max_bytes.saturating_sub(guard_reserve).max(guard_reserve)
-                    } else {
-                        max_bytes
-                    }
-                }
+                PackPriority::PinnedFact | PackPriority::GroundedFact => non_guard_cap,
             };
 
             let avail_bytes = item_byte_ceiling.saturating_sub(cur_bytes.saturating_add(sep.len()));
@@ -849,5 +848,52 @@ mod tests {
         }
         assert!(slice_deterministic_chunks(doc, 0, 10).is_empty());
         assert!(slice_deterministic_chunks("   ", 40, 40).is_empty());
+    }
+
+    #[test]
+    fn guard_reservation_never_inverts_when_reserve_exceeds_half_or_equals_max_bytes() {
+        // When guard_priority is true and a GuardRequired candidate cannot fit (e.g. token cap or
+        // reserve == max_bytes), non-guard items must NEVER encroach on guard_reserve.
+        let mut full_reserve = BudgetHint::nominal(40, 40, 16);
+        full_reserve.guard_priority = true;
+        full_reserve.min_guard_bytes = 40;
+
+        let cands = vec![
+            // Guard item is 60 bytes so it exceeds max_bytes=40 and is dropped (`guard_bytes_used == 0`),
+            // yet its presence with `min_guard_bytes = 40` must leave 0 bytes for non-guard items.
+            PackCandidate::public(
+                1,
+                "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+                0.9,
+                PackPriority::GuardRequired,
+            ),
+            PackCandidate::public(2, "Pinned fact", 0.95, PackPriority::PinnedFact),
+            PackCandidate::public(3, "Elastic fluff", 0.99, PackPriority::ElasticContext),
+        ];
+        // Use a custom token counter where the guard item takes 100 tokens (dropped by max_tokens=16)
+        // so `guard_bytes_used` stays 0 when PinnedFact / ElasticContext are evaluated.
+        let out = pack_public_context(&cands, &full_reserve, " | ", |s| {
+            if s.starts_with('G') { 100 } else { 1 }
+        });
+        assert!(
+            out.adopted.is_empty(),
+            "non-guard items encroached on full guard_reserve: {:?}",
+            out.adopted
+        );
+
+        // When guard_reserve > max_bytes / 2 (e.g. 30 out of 40), non-guard ceiling must be
+        // strictly 40 - 30 = 10 bytes (NOT max(10, 30) = 30!).
+        let mut majority_reserve = BudgetHint::nominal(40, 40, 16);
+        majority_reserve.guard_priority = true;
+        majority_reserve.min_guard_bytes = 30;
+        let out_maj = pack_public_context(&cands, &majority_reserve, " | ", |s| {
+            if s.starts_with('G') { 100 } else { 1 }
+        });
+        assert!(
+            out_maj.text.len() <= 10,
+            "non-guard text {} exceeded max_bytes - guard_reserve (10): {:?}",
+            out_maj.text.len(),
+            out_maj.text
+        );
     }
 }

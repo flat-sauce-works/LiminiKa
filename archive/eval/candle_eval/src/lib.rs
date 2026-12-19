@@ -120,7 +120,16 @@ pub fn save_signing_key_file(kp: &SigningKeyPair, path: &Path) -> Result<(), Str
 /// Loads a 32-byte raw Ed25519 signing seed from `path` with deterministic scrubbing.
 pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, String> {
     let mut raw = Vec::new();
-    read_secret_seed_into(path, 32, &mut raw).map_err(|e| format!("load signing key: {e}"))?;
+    #[cfg(windows)]
+    {
+        let acl = liminika_platform_process::WindowsSystem32AclEnforcer::new();
+        read_secret_seed_into(path, 32, &mut raw, &acl)
+            .map_err(|e| format!("load signing key: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        read_secret_seed_into(path, 32, &mut raw).map_err(|e| format!("load signing key: {e}"))?;
+    }
     let mut seed = [0u8; 32];
     if raw.len() != 32 {
         liminika_runtime::scrub_vec_capacity(&mut raw);
@@ -128,9 +137,9 @@ pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, String> {
     }
     seed.copy_from_slice(&raw);
     liminika_runtime::scrub_vec_capacity(&mut raw);
-    let kp = SigningKeyPair::from_seed(seed);
+    let kp_res = SigningKeyPair::from_seed(seed);
     liminika_runtime::scrub_bytes(&mut seed);
-    Ok(kp)
+    kp_res.map_err(|e| format!("invalid signing key: {e}"))
 }
 
 /// Writes a 32-byte raw Ed25519 verifying public key to `path`.

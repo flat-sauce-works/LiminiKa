@@ -383,6 +383,7 @@ pub fn validate_three_layer_dag_edges(crates: &[(&str, CrateRole, Vec<String>)])
                         | CrateRole::PortableAdapter
                         | CrateRole::WorkloadAdapter
                         | CrateRole::PlatformLayer
+                        | CrateRole::AppShell
                 ),
                 CrateRole::Tooling => false,
             };
@@ -584,12 +585,21 @@ unsafe_policy = "audited_ffi"
                 vec!["liminika-runtime".to_string()],
             ),
             (
+                "liminika-kit",
+                CrateRole::AppShell,
+                vec![
+                    "liminika-runtime".to_string(),
+                    "liminika-platform-net".to_string(),
+                ],
+            ),
+            (
                 "liminika-llama",
                 CrateRole::AppShell,
                 vec![
                     "liminika-runtime".to_string(),
                     "liminika-llm".to_string(),
                     "liminika-platform-net".to_string(),
+                    "liminika-kit".to_string(),
                 ],
             ),
             ("xtask", CrateRole::Tooling, vec![]),
@@ -618,6 +628,11 @@ unsafe_policy = "audited_ffi"
                 vec!["liminika-llm".to_string()],
             ),
             (
+                "liminika-platform-net",
+                CrateRole::PlatformLayer,
+                vec!["liminika-llama".to_string()],
+            ),
+            (
                 "liminika-llama",
                 CrateRole::AppShell,
                 vec!["xtask".to_string()],
@@ -631,8 +646,8 @@ unsafe_policy = "audited_ffi"
         let rev_hits = validate_three_layer_dag_edges(&reverse_edges);
         assert_eq!(
             rev_hits.len(),
-            6,
-            "expected 6 reverse/cross-platform violations: {rev_hits:?}"
+            7,
+            "expected 7 reverse/cross-platform violations: {rev_hits:?}"
         );
     }
 }

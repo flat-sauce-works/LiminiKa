@@ -101,43 +101,79 @@ pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Walks upward from `dir` to its deepest existing ancestor and fails closed if that ancestor is
-/// a symbolic link or Windows NTFS reparse point.
+/// Returns `true` strictly for well-known OS-managed root directory symlinks (`/var` ->
+/// `/private/var`, `/tmp` -> `/private/tmp`, `/etc` -> `/private/etc` on macOS; merged-usr and
+/// runtime links on Linux) so traversing system temp/runtime roots does not false-positive while
+/// every user-controlled ancestor beneath them remains strictly checked fail-closed.
+#[cfg(target_os = "macos")]
+fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+#[cfg(target_os = "linux")]
+fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/bin" | "/sbin" | "/lib" | "/lib64" | "/var/run" | "/var/lock")
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const fn is_known_os_system_ancestor_symlink(_path: &Path) -> bool {
+    false
+}
+
+/// Walks every existing ancestor component of `dir` top-down from root to leaf and fails closed if
+/// any ancestor (other than a strictly matched OS-managed root directory symlink such as macOS
+/// `/var` or `/tmp`) is a symbolic link or Windows NTFS reparse point.
 ///
 /// # Errors
-/// Returns [`PathGuardError`] if the deepest existing ancestor is a symlink/reparse point or
-/// cannot be inspected.
+/// Returns [`PathGuardError`] if any existing ancestor is a symlink/reparse point or cannot be
+/// inspected.
 pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGuardError> {
-    let mut cur = dir;
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
     let mut depth = 0usize;
-    loop {
-        if cur.as_os_str().is_empty() || cur == Path::new(".") {
-            return Ok(());
-        }
-        match fs::symlink_metadata(cur) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(PathGuardError::SymlinkComponent { depth });
-                }
-                return Ok(());
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let Some(parent) = cur.parent() else {
-                    return Ok(());
-                };
-                if parent == cur {
-                    return Ok(());
+            Component::CurDir => {
+                if cur.as_os_str().is_empty() {
+                    cur.push(comp.as_os_str());
                 }
-                cur = parent;
+            }
+            Component::ParentDir => {
+                cur.push(comp.as_os_str());
                 depth = depth.saturating_add(1);
             }
-            Err(_) => {
-                return Err(PathGuardError::DisallowedPathSyntax(
-                    PathSyntaxReason::MetadataInspectionFailed,
-                ));
+            Component::Normal(seg) => {
+                cur.push(seg);
+                depth = depth.saturating_add(1);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse_point(&meta)
+                            && !is_known_os_system_ancestor_symlink(&cur)
+                        {
+                            return Err(PathGuardError::SymlinkComponent { depth });
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        return Err(PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::MetadataInspectionFailed,
+                        ));
+                    }
+                }
             }
         }
     }
+    Ok(())
 }
 
 /// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink or Windows NTFS
@@ -192,7 +228,7 @@ pub fn validate_confined_relative_path(
     validate_local_output_path(&precheck)?;
 
     let normalized_root: PathBuf = root.components().collect();
-    reject_symlink_or_reparse_at(&normalized_root, 0)?;
+    reject_deepest_existing_ancestor_reparse(&normalized_root)?;
     let segments: Vec<&str> = relative.split('/').collect();
     let last_idx = segments.len().saturating_sub(1);
     let mut cur = normalized_root;
@@ -473,6 +509,25 @@ mod tests {
 
             assert!(matches!(
                 reject_symlink_or_reparse_at(&link_root, 0),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+
+            // Ancestor symlink/junction above an existing regular subdirectory must also be
+            // rejected (prevents deepest-existing-only bypass).
+            let nested_existing_under_real = real_dir.join("existing_sub");
+            fs::create_dir_all(&nested_existing_under_real).expect("create nested existing sub");
+            let through_link_existing = link_root.join("existing_sub");
+            assert!(matches!(
+                reject_deepest_existing_ancestor_reparse(&through_link_existing),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+            let through_link_missing = link_root.join("existing_sub").join("missing_child");
+            assert!(matches!(
+                reject_deepest_existing_ancestor_reparse(&through_link_missing),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+            assert!(matches!(
+                validate_confined_relative_path(&through_link_existing, "spaces/root.lmnkl"),
                 Err(PathGuardError::SymlinkComponent { .. })
             ));
             let _ = fs::remove_dir(&link_root);

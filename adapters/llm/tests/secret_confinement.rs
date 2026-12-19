@@ -1094,10 +1094,24 @@ space hub_with_view {
         assert_eq!(paged.llm_cache().public_stats().ram_evictions, 0);
         assert_eq!(paged.llm_cache().public_stats().disk_loads, 1);
 
-        let loc_dbg = format!("{:?}", paged.llm_cache().resident(loc_slot).unwrap());
+        let loc_slot_ref = paged.llm_cache().resident(loc_slot).unwrap();
+        let loc_dbg = format!("{loc_slot_ref:?}");
         assert!(
             !loc_dbg.contains("confined_secret_canary_77b2"),
             "confined LlmSlot Debug leaked cache_rel_path: {loc_dbg}"
+        );
+        assert_eq!(
+            loc_slot_ref.cache_rel_path(),
+            None,
+            "confined LlmSlot::cache_rel_path() must return None"
+        );
+        assert_eq!(
+            paged
+                .llm_cache()
+                .resident(pub_slot)
+                .unwrap()
+                .cache_rel_path(),
+            Some("public/room.lmnkc")
         );
 
         let missing_slot = ExecutorSlotId(99);

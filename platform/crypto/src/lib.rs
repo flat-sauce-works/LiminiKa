@@ -175,11 +175,18 @@ impl SigningKeyPair {
         }
     }
 
-    /// Constructs a [`SigningKeyPair`] deterministically from a 32-byte seed, scrubbing the local
-    /// copy on drop via [`Zeroizing`].
-    #[must_use]
-    pub fn from_seed(seed: [u8; SECRET_KEY_SEED_BYTES]) -> Self {
-        Self::from_zeroizing_seed(Zeroizing::new(seed))
+    /// Validates and constructs a [`SigningKeyPair`] deterministically from a 32-byte seed,
+    /// rejecting degenerate all-zero seeds fail-closed and scrubbing the local copy on drop via
+    /// [`Zeroizing`].
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidKey`] if all 32 bytes are zero.
+    pub fn from_seed(seed: [u8; SECRET_KEY_SEED_BYTES]) -> Result<Self, CryptoError> {
+        let seed = Zeroizing::new(seed);
+        if seed.iter().all(|&b| b == 0) {
+            return Err(CryptoError::InvalidKey);
+        }
+        Ok(Self::from_zeroizing_seed(seed))
     }
 
     /// Validates and constructs a [`SigningKeyPair`] from a raw seed byte slice, rejecting
@@ -421,7 +428,12 @@ mod tests {
         assert_ne!(n1, n2);
 
         let kp = SigningKeyPair::generate().expect("keygen");
-        let wrong_kp = SigningKeyPair::from_seed([0x5Au8; SECRET_KEY_SEED_BYTES]);
+        let wrong_kp =
+            SigningKeyPair::from_seed([0x5Au8; SECRET_KEY_SEED_BYTES]).expect("non-zero seed");
+        assert_eq!(
+            SigningKeyPair::from_seed([0u8; SECRET_KEY_SEED_BYTES]).unwrap_err(),
+            CryptoError::InvalidKey
+        );
         let dbg_str = format!("{kp:?}");
         assert!(dbg_str.contains("[REDACTED]"));
 

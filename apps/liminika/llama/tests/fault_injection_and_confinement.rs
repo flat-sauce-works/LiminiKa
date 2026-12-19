@@ -1130,4 +1130,90 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
         false,
     );
     assert!(metrics.signal_distressed);
+
+    // 8. Confined turn with `dedicated_slot_id == None` STILL erases server-reported `id_slot`
+    //    on a best-effort basis while keeping `kv_tainted_by_confined == true`.
+    let mut auto_slot_transport = MockScriptTransport::new();
+    auto_slot_transport
+        .responses
+        .push_back(ScriptedResponse::RawHttp(
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {\"content\":\"auto-slot-secret\",\"stop\":true,\"id_slot\":7}\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ));
+    auto_slot_transport.erase_statuses.push_back(Ok(200));
+    let axis = AxisId::new(0).expect("axis");
+    let mut auto_client =
+        LlamaSidecarClient::new(auto_slot_transport, SidecarClientConfig::new(axis));
+    let mut auto_sink = CoalescingEventRing::<16>::new();
+    let auto_req = LoopbackConfinedRequest::new(
+        ep,
+        InferenceDialect::LlamaCompletion,
+        PublicText::new("model"),
+        ConfinedText::new("secret-auto-slot-prompt"),
+    );
+    assert_eq!(auto_req.dedicated_slot_id, None);
+    let auto_res = auto_client
+        .run_confined_turn(&auto_req, &mut auto_sink)
+        .expect("auto-slot confined turn succeeds");
+    assert_eq!(auto_res.text().expose_confined_str(), "auto-slot-secret");
+    assert!(
+        auto_res.kv_tainted_by_confined,
+        "unpinned slot must keep fail-closed KV taint latch active"
+    );
+    assert_eq!(
+        auto_client.transport().erase_calls,
+        vec![7],
+        "server-reported id_slot=7 must be erased even when dedicated_slot_id is None"
+    );
+
+    // 9. EINTR (ErrorKind::Interrupted) during HTTP/SSE reading retries cleanly without failing.
+    struct EintrReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        interrupt_toggle: bool,
+    }
+    impl std::io::Read for EintrReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.interrupt_toggle = !self.interrupt_toggle;
+            if self.interrupt_toggle {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "simulated eintr",
+                ));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let take = buf.len().min(3).min(self.data.len() - self.pos);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+    let eintr_wire = b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"eintr-ok\",\"stop\":true}\n\n";
+    let mut eintr_reader = EintrReader {
+        data: eintr_wire,
+        pos: 0,
+        interrupt_toggle: false,
+    };
+    let mut got = String::new();
+    let eintr_summary = stream_http_sse(
+        &mut eintr_reader,
+        InferenceDialect::LlamaCompletion,
+        4096,
+        |mut ev| {
+            got.push_str(&ev.text);
+            ev.scrub();
+            assert!(ev.text.is_empty());
+            assert!(ev.top_logprobs.is_empty());
+            Ok(StreamControl::Continue)
+        },
+    )
+    .expect("EINTR retries must succeed transparently");
+    assert_eq!(got, "eintr-ok");
+    assert!(eintr_summary.saw_terminal_marker);
 }

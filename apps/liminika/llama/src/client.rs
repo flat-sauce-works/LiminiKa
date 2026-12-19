@@ -476,6 +476,10 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 // preserving the fail-closed KV taint latch (`allow_clear = false`).
                 self.try_erase_kv_slot(request.endpoint, actual_slot, false, sink);
             }
+        } else if let Some(actual_slot) = observed_slot {
+            // Even when no dedicated slot was pre-assigned, best-effort erase the server-assigned
+            // KV slot while preserving the fail-closed KV taint latch (`allow_clear = false`).
+            self.try_erase_kv_slot(request.endpoint, actual_slot, false, sink);
         }
 
         let (text, attempts, timing) = outcome?;
@@ -695,9 +699,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         loop {
             attempt = attempt.saturating_add(1);
             let mut text = PartialTextGuard::new(scrub_on_err);
-            let res = self.send_sse_attempt(endpoint, path, payload, dialect, &mut |ev| {
+            let res = self.send_sse_attempt(endpoint, path, payload, dialect, &mut |mut ev| {
                 if !ev.is_done_marker {
-                    text.0.push_str(&ev.text);
+                    text.push_str(&ev.text);
+                }
+                if scrub_on_err {
+                    ev.scrub();
                 }
                 Ok(StreamControl::Continue)
             });
@@ -874,6 +881,23 @@ impl PartialTextGuard {
     #[inline]
     fn new(scrub_on_drop: bool) -> Self {
         Self(String::new(), scrub_on_drop)
+    }
+
+    fn push_str(&mut self, fragment: &str) {
+        if self.1 && self.0.len().saturating_add(fragment.len()) > self.0.capacity() {
+            let next_cap = self
+                .0
+                .capacity()
+                .saturating_mul(2)
+                .max(self.0.len().saturating_add(fragment.len()));
+            let mut grown = String::with_capacity(next_cap);
+            grown.push_str(&self.0);
+            grown.push_str(fragment);
+            let mut old = core::mem::replace(&mut self.0, grown);
+            scrub_string_capacity(&mut old);
+        } else {
+            self.0.push_str(fragment);
+        }
     }
 
     #[inline]

@@ -583,6 +583,7 @@ impl Runtime {
         }
 
         let prev_clock = self.physical_clock;
+        let prev_hop_budget = *req.hop_budget;
         let (physical_sec_epoch, _delta_phys) = self.physical_clock.observe(req.now_unix_sec);
         let turn_macro_epoch = self.macro_epoch.next();
         let mut ctx = StepTxCtx {
@@ -590,6 +591,7 @@ impl Runtime {
             query_sig: req.query_sig,
             telemetry: req.telemetry,
             hop_budget: req.hop_budget,
+            prev_hop_budget,
             now_unix_sec: req.now_unix_sec,
             turn_macro_epoch,
             turn_input_confidential,
@@ -725,6 +727,9 @@ impl Runtime {
         &mut self,
         req: OverlaySpawnRequest,
     ) -> Result<OverlayHandle, OverlayError> {
+        if self.fault_isolated.contains_key(&req.anchor_space) {
+            return Err(OverlayError::AnchorFaultIsolated(req.anchor_space));
+        }
         let cold = self
             .pager
             .cold_spec(req.anchor_space)
@@ -761,6 +766,9 @@ impl Runtime {
         telemetry: &dyn AxisTelemetrySource,
     ) -> Result<OverlayStepOutcome, OverlayError> {
         let anchor_space = self.overlay_pool.anchor_of(handle)?;
+        if self.fault_isolated.contains_key(&anchor_space) {
+            return Err(OverlayError::AnchorFaultIsolated(anchor_space));
+        }
         let node = *self
             .pager
             .graph()
@@ -833,6 +841,10 @@ impl Runtime {
         clearance: Clearance<Commit, JunctionMatchInfo>,
         expected_epoch: LogicalEpoch,
     ) -> Result<PromotedOverlayRecord, OverlayError> {
+        let anchor_space = self.overlay_pool.anchor_of(handle)?;
+        if self.fault_isolated.contains_key(&anchor_space) {
+            return Err(OverlayError::AnchorFaultIsolated(anchor_space));
+        }
         self.overlay_pool.promote(
             self.pager.graph(),
             handle,
@@ -933,6 +945,9 @@ impl Runtime {
         depth: u8,
         ctx: &mut StepTxCtx<'_, '_>,
     ) -> Result<SingleSpaceExec, RuntimeError> {
+        if self.fault_isolated.contains_key(&space_id) {
+            return Err(RuntimeError::SpaceFaultIsolated(space_id));
+        }
         let (self_is_temporal, self_is_local_only) = self
             .pager
             .graph()
@@ -1294,12 +1309,18 @@ impl Runtime {
             if !links.is_empty() {
                 let mut enriched_input = live_input;
                 for link in links {
-                    if !ctx.hop_budget.try_consume() {
-                        break;
-                    }
                     let Some(target_node) = self.pager.graph().node(link.target).copied() else {
                         continue;
                     };
+                    if !node.is_local_only && target_node.is_local_only {
+                        continue;
+                    }
+                    if self.fault_isolated.contains_key(&link.target) {
+                        return Err(RuntimeError::SpaceFaultIsolated(link.target));
+                    }
+                    if !ctx.hop_budget.try_consume() {
+                        break;
+                    }
                     let mut target_pulse = self
                         .pager
                         .dynamic()

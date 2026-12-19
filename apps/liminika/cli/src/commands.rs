@@ -14,8 +14,7 @@
 //! - `init <out.lmnk> [--force] [--json]`
 
 use std::fmt::{self, Write as _};
-use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use liminika_platform_crypto::{
@@ -701,38 +700,29 @@ fn write_line<W: Write>(out: &mut W, text: &str) -> Result<(), CliError> {
 }
 
 fn read_lmnk_bounded(path: &Path) -> Result<String, CliError> {
-    validate_local_output_path(path)?;
-    let file = File::open(path)
-        .map_err(|e| CliError::Io(format!("cannot open '{}': {e}", path.display())))?;
-    let mut buf = Vec::new();
-    file.take(MAX_LMNK_READ_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| CliError::Io(format!("cannot read '{}': {e}", path.display())))?;
-    if (buf.len() as u64) > MAX_LMNK_READ_BYTES {
-        return Err(CliError::Io(format!(
+    let buf = read_bounded_file(path, MAX_LMNK_READ_BYTES).map_err(|err| match err {
+        LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
+        LocalFileIoError::LimitExceeded => CliError::Io(format!(
             "'{}' exceeds maximum source ceiling ({MAX_LMNK_READ_BYTES} B)",
             path.display()
-        )));
-    }
+        )),
+        other => CliError::Io(format!("cannot read '{}': {other}", path.display())),
+    })?;
     String::from_utf8(buf)
         .map_err(|_| CliError::Io(format!("'{}' is not valid UTF-8", path.display())))
 }
 
 fn read_lmnkp_bounded(path: &Path) -> Result<Vec<u8>, CliError> {
-    validate_local_output_path(path)?;
-    let file = File::open(path)
-        .map_err(|e| CliError::Io(format!("cannot open '{}': {e}", path.display())))?;
-    let mut buf = Vec::new();
-    file.take((LMNKP_MAX_PACKAGE_BYTES as u64) + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| CliError::Io(format!("cannot read '{}': {e}", path.display())))?;
-    if buf.len() > LMNKP_MAX_PACKAGE_BYTES {
-        return Err(CliError::Package(LmnkPackageError::LimitExceeded(format!(
-            "'{}' exceeds maximum package ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)",
-            path.display()
-        ))));
-    }
-    Ok(buf)
+    read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
+        LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
+        LocalFileIoError::LimitExceeded => {
+            CliError::Package(LmnkPackageError::LimitExceeded(format!(
+                "'{}' exceeds maximum package ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)",
+                path.display()
+            )))
+        }
+        other => CliError::Io(format!("cannot read '{}': {other}", path.display())),
+    })
 }
 
 fn sanitized_logical_name(path: &Path, fallback: &str) -> String {
@@ -833,6 +823,12 @@ struct PackArgs<'a> {
 fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, IntegrityError> {
     const MAX_KEY_FILE_BYTES: u64 = 1024;
     let mut raw = Vec::new();
+    #[cfg(windows)]
+    let res = {
+        let acl_enforcer = WindowsSystem32AclEnforcer::new();
+        read_secret_seed_into(path, MAX_KEY_FILE_BYTES, &mut raw, &acl_enforcer)
+    };
+    #[cfg(not(windows))]
     let res = read_secret_seed_into(path, MAX_KEY_FILE_BYTES, &mut raw);
     let key = match res {
         Ok(()) => SigningKeyPair::from_seed_slice(&raw),
@@ -1674,6 +1670,17 @@ mod tests {
         .expect_err("oversize blueprint must trigger genuine CliError::SimulationFailed");
         assert!(matches!(sim_err, CliError::SimulationFailed(_)));
         assert!(sim_err.to_string().contains("simulation"));
+
+        // `read_lmnk_bounded` / `read_lmnkp_bounded` must route through `platform/fs`
+        // `read_bounded_file` and reject non-regular directory targets fail-closed.
+        assert!(matches!(
+            read_lmnk_bounded(&tmp),
+            Err(CliError::Io(_)) | Err(CliError::PathGuard(_))
+        ));
+        assert!(matches!(
+            read_lmnkp_bounded(&tmp),
+            Err(CliError::Io(_)) | Err(CliError::PathGuard(_))
+        ));
 
         let _ = fs::remove_dir_all(&tmp);
     }

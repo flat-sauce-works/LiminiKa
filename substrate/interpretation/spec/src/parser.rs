@@ -339,22 +339,37 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                         ),
                     ));
                 }
-                let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
-                let val = if let Some(hex) = cleaned
-                    .strip_prefix("0x")
-                    .or_else(|| cleaned.strip_prefix("0X"))
-                {
-                    u32::from_str_radix(hex, 16)
-                } else {
-                    cleaned.parse::<u32>()
-                }
-                .map_err(|_| {
+                let parse_err = || {
                     SpecError::new(
                         SpecErrorKind::LexError,
                         span,
                         format!("invalid unsigned 32-bit integer literal `{raw}`"),
                     )
-                })?;
+                };
+                let val = if let Some(hex_raw) =
+                    raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+                {
+                    if hex_raw.is_empty()
+                        || hex_raw.starts_with('_')
+                        || hex_raw.ends_with('_')
+                        || hex_raw.contains("__")
+                        || !hex_raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
+                    {
+                        return Err(parse_err());
+                    }
+                    let cleaned: String = hex_raw.chars().filter(|&ch| ch != '_').collect();
+                    u32::from_str_radix(&cleaned, 16).map_err(|_| parse_err())?
+                } else {
+                    if raw.starts_with('_')
+                        || raw.ends_with('_')
+                        || raw.contains("__")
+                        || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+                    {
+                        return Err(parse_err());
+                    }
+                    let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
+                    cleaned.parse::<u32>().map_err(|_| parse_err())?
+                };
                 push_lexeme(
                     &mut out,
                     Lexeme {

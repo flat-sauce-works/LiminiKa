@@ -151,7 +151,7 @@ impl StoreFaultHits {
 #[test]
 fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     let dir = fresh_temp_dir("lmnkl");
-    let kp = SigningKeyPair::from_seed([0x31u8; 32]);
+    let kp = SigningKeyPair::from_seed([0x31u8; 32]).expect("non-zero seed");
     let vk = kp.verifying_key();
     let policy = IntegrityPolicy::RequireSignature(vk);
     let topo = sample_topology();
@@ -260,7 +260,7 @@ fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
         "resource calib {{\n    path = \"calib.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
          space root {{\n    role = anchor\n    allow_bypass = true\n    sig_hint = 0x10203040\n}}\n"
     );
-    let kp = SigningKeyPair::from_seed([0x55u8; 32]);
+    let kp = SigningKeyPair::from_seed([0x55u8; 32]).expect("non-zero seed");
     let vk = kp.verifying_key();
     let policy = IntegrityPolicy::RequireSignature(vk);
 
@@ -316,7 +316,7 @@ fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
 #[test]
 fn store_error_boundary_matrix_covers_all_variants() {
     let dir = fresh_temp_dir("err_matrix");
-    let kp = SigningKeyPair::from_seed([0x77u8; 32]);
+    let kp = SigningKeyPair::from_seed([0x77u8; 32]).expect("non-zero seed");
     let vk = kp.verifying_key();
 
     // 1. PathGuardError::InvalidUtf8 (portable unpaired UTF-16 surrogate on Windows / 0xFF on Unix).

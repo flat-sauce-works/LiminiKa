@@ -64,7 +64,7 @@ impl StreamTransport for TcpLoopbackTransport {
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
         let cfg = self.connector.config();
-        let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms);
+        let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
         let mut stream = self.connector.connect(params.endpoint)?;
         write_http_post_request_with_auth(
             &mut stream,

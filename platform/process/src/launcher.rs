@@ -8,6 +8,8 @@ use std::process::{Child, Command, Stdio};
 
 use liminika_runtime::{ProcessError, VerifiedLaunchPermit};
 
+use crate::acl::validate_executable_path;
+
 /// Verified child-process launcher that refuses shell invocation and requires a single-use
 /// [`VerifiedLaunchPermit`] on every spawn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +24,9 @@ impl VerifiedProcessLauncher {
 
     /// Spawns `executable` directly (no shell) with `args` after consuming `permit`.
     ///
-    /// Rejects non-absolute executable paths, empty paths, and zero `topology_crc32` permits
-    /// fail-closed.
+    /// Rejects non-absolute paths, empty paths, `..` traversal, symlink/reparse components,
+    /// non-regular executables, and zero `topology_crc32` permits fail-closed, and clears the
+    /// inherited parent environment (re-injecting strictly `SystemRoot` / `WINDIR` on Windows).
     ///
     /// # Errors
     /// Returns [`ProcessError::InvalidPermit`] on invalid permit/path or [`ProcessError::SpawnFailed`]
@@ -34,14 +37,20 @@ impl VerifiedProcessLauncher {
         executable: &Path,
         args: &[&str],
     ) -> Result<Child, ProcessError> {
-        if permit.topology_crc32() == 0
-            || executable.as_os_str().is_empty()
-            || !executable.is_absolute()
-        {
+        if permit.topology_crc32() == 0 {
             return Err(ProcessError::InvalidPermit);
         }
-        Command::new(executable)
-            .args(args)
+        validate_executable_path(executable)?;
+
+        let mut cmd = Command::new(executable);
+        cmd.env_clear();
+        #[cfg(windows)]
+        {
+            for (key, val) in crate::acl::windows_minimal_bootstrap_env() {
+                cmd.env(key, val);
+            }
+        }
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -53,6 +62,7 @@ impl VerifiedProcessLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn launcher_rejects_zero_crc_or_relative_executable_fail_closed() {
@@ -73,5 +83,80 @@ mod tests {
                 .unwrap_err(),
             ProcessError::InvalidPermit
         );
+
+        let dir = std::env::temp_dir().join(format!("lmnk_launcher_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Directory is not a regular executable file.
+        assert_eq!(
+            launcher
+                .spawn_verified(VerifiedLaunchPermit::new(0x1234, 1), &dir, &[])
+                .unwrap_err(),
+            ProcessError::InvalidPermit
+        );
+
+        // Parent traversal (`..`) is rejected fail-closed.
+        let with_parent = dir.join("sub").join("..").join("bin");
+        assert_eq!(
+            launcher
+                .spawn_verified(VerifiedLaunchPermit::new(0x1234, 1), &with_parent, &[])
+                .unwrap_err(),
+            ProcessError::InvalidPermit
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_spawns_verified_binary_with_cleared_environment() {
+        let launcher = VerifiedProcessLauncher::new();
+        #[cfg(windows)]
+        let (exe, args): (PathBuf, [&str; 2]) = (
+            crate::acl::resolve_system32_tool("whoami.exe").expect("resolve whoami"),
+            ["/user", "/nh"],
+        );
+        #[cfg(not(windows))]
+        let (exe, args): (PathBuf, [&str; 0]) = {
+            let p = if Path::new("/usr/bin/true").is_file() {
+                PathBuf::from("/usr/bin/true")
+            } else {
+                PathBuf::from("/bin/true")
+            };
+            (p, [])
+        };
+
+        // Ensure an inherited environment variable does not prevent spawn or leak into child.
+        // We verify exit status directly; on Windows we also spawn cmd.exe /C to assert PATH/TEMP
+        // are absent from the child environment.
+        let mut child = launcher
+            .spawn_verified(VerifiedLaunchPermit::new(0xABCD_1234, 1), &exe, &args)
+            .expect("verified spawn must succeed with cleared env");
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
+
+        #[cfg(windows)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("lmnk_launcher_env_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let marker = dir.join("leaked_env.txt");
+            let cmd_exe = crate::acl::resolve_system32_tool("cmd.exe").expect("resolve cmd");
+            let probe = format!("if defined USERNAME echo LEAK>\"{}\"", marker.display());
+            let mut probe_child = launcher
+                .spawn_verified(
+                    VerifiedLaunchPermit::new(0xABCD_5678, 2),
+                    &cmd_exe,
+                    &["/C", &probe],
+                )
+                .expect("spawn cmd env probe");
+            let _ = probe_child.wait();
+            assert!(
+                !marker.exists(),
+                "parent USERNAME env var leaked across env_clear boundary"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

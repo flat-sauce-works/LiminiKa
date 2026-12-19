@@ -154,6 +154,9 @@ pub enum OverlayError {
     InvalidPromotionClearance,
     /// Overlay energy reached `0` before promotion and was cleared fail-closed.
     OverlayDecayed(OverlayHandle),
+    /// Anchor space is currently fault-isolated (`Suspended(FaultIsolated)`) and refuses overlay
+    /// spawn, stepping, or promotion fail-closed.
+    AnchorFaultIsolated(SpaceId),
 }
 
 impl fmt::Display for OverlayError {
@@ -188,6 +191,11 @@ impl fmt::Display for OverlayError {
                 f,
                 "ephemeral overlay decayed before promotion (slot {}, gen {})",
                 handle.slot, handle.generation
+            ),
+            Self::AnchorFaultIsolated(id) => write!(
+                f,
+                "overlay anchor space {} is fault-isolated; overlay operation denied",
+                id.0
             ),
         }
     }

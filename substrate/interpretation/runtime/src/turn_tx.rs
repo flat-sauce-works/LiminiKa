@@ -59,6 +59,7 @@ pub(crate) struct StepTxCtx<'a, 'h> {
     pub(crate) query_sig: u32,
     pub(crate) telemetry: &'a dyn AxisTelemetrySource,
     pub(crate) hop_budget: &'a mut StepBudget,
+    pub(crate) prev_hop_budget: StepBudget,
     pub(crate) now_unix_sec: WallClockSec,
     pub(crate) turn_macro_epoch: LogicalEpoch,
     pub(crate) turn_input_confidential: bool,
@@ -94,6 +95,7 @@ pub(crate) fn rollback_space_turn(
     ctx: StepTxCtx<'_, '_>,
 ) {
     *physical_clock = prev_clock;
+    *ctx.hop_budget = ctx.prev_hop_budget;
     for snap in ctx.rollback_log.into_iter().rev() {
         observer_index.restore_exact(snap.space_id, snap.prev_header, snap.prev_macro_epoch);
         pager.rollback_space_execution(

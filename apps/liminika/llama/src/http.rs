@@ -84,6 +84,36 @@ impl ScrubBytes {
         Self(buf)
     }
 
+    fn push_byte_scrubbing(&mut self, byte: u8) {
+        if self.0.len() == self.0.capacity() {
+            let next_cap = self.0.capacity().saturating_mul(2).max(64);
+            let mut grown = Vec::with_capacity(next_cap);
+            grown.extend_from_slice(&self.0);
+            grown.push(byte);
+            let mut old = core::mem::replace(&mut self.0, grown);
+            scrub_vec_capacity(&mut old);
+        } else {
+            self.0.push(byte);
+        }
+    }
+
+    fn extend_scrubbing(&mut self, slice: &[u8]) {
+        if self.0.len().saturating_add(slice.len()) > self.0.capacity() {
+            let next_cap = self
+                .0
+                .capacity()
+                .saturating_mul(2)
+                .max(self.0.len().saturating_add(slice.len()));
+            let mut grown = Vec::with_capacity(next_cap);
+            grown.extend_from_slice(&self.0);
+            grown.extend_from_slice(slice);
+            let mut old = core::mem::replace(&mut self.0, grown);
+            scrub_vec_capacity(&mut old);
+        } else {
+            self.0.extend_from_slice(slice);
+        }
+    }
+
     #[inline]
     fn scrub_and_clear(&mut self) {
         scrub_vec_capacity(&mut self.0);
@@ -126,9 +156,35 @@ impl ScrubText {
         Self(s)
     }
 
+    fn push_str_scrubbing(&mut self, fragment: &str) {
+        if self.0.len().saturating_add(fragment.len()) > self.0.capacity() {
+            let next_cap = self
+                .0
+                .capacity()
+                .saturating_mul(2)
+                .max(self.0.len().saturating_add(fragment.len()));
+            let mut grown = String::with_capacity(next_cap);
+            grown.push_str(&self.0);
+            grown.push_str(fragment);
+            let mut old = core::mem::replace(&mut self.0, grown);
+            scrub_string_capacity(&mut old);
+        } else {
+            self.0.push_str(fragment);
+        }
+    }
+
     #[inline]
     fn scrub_and_clear(&mut self) {
         scrub_string_capacity(&mut self.0);
+    }
+}
+
+fn read_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
     }
 }
 
@@ -355,13 +411,13 @@ fn read_response_head<R: Read>(
                 bytes: buf.0.len(),
             }));
         }
-        let n = reader.read(&mut chunk.0)?;
+        let n = read_retry_eintr(reader, &mut chunk.0)?;
         if n == 0 {
             return Err(LlamaClientError::Http(HttpError::MalformedHeader {
                 offset: buf.0.len(),
             }));
         }
-        buf.0.extend_from_slice(&chunk.0[..n]);
+        buf.extend_scrubbing(&chunk.0[..n]);
         if buf.0.len() > MAX_HTTP_HEADER_BYTES && find_header_end(&buf.0).is_none() {
             return Err(LlamaClientError::Http(HttpError::HeaderTooLarge {
                 bytes: buf.0.len(),
@@ -531,9 +587,9 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
             return Ok(n);
         }
         if out.len() >= self.read_buf.0.len() {
-            return Ok(self.inner.read(out)?);
+            return Ok(read_retry_eintr(self.inner, out)?);
         }
-        let n = self.inner.read(&mut self.read_buf.0)?;
+        let n = read_retry_eintr(self.inner, &mut self.read_buf.0)?;
         if n == 0 {
             return Ok(0);
         }
@@ -555,7 +611,7 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
             self.buf_pos += 1;
             return Ok(Some(b));
         }
-        let n = self.inner.read(&mut self.read_buf.0)?;
+        let n = read_retry_eintr(self.inner, &mut self.read_buf.0)?;
         if n == 0 {
             return Ok(None);
         }
@@ -754,7 +810,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
                 line.0.pop();
                 break;
             }
-            line.0.push(b);
+            line.push_byte_scrubbing(b);
             if line.0.len() > max_len {
                 return Err(LlamaClientError::Http(HttpError::InvalidChunkedEncoding {
                     offset: self.raw_offset,
@@ -827,7 +883,7 @@ impl SseDecoder {
                         bytes: self.line_buf.0.len() + 1,
                     }));
                 }
-                self.line_buf.0.push(b);
+                self.line_buf.push_byte_scrubbing(b);
             }
         }
         Ok(StreamControl::Continue)
@@ -883,9 +939,9 @@ impl SseDecoder {
                 }));
             }
             if self.has_data {
-                self.data_buf.0.push('\n');
+                self.data_buf.push_str_scrubbing("\n");
             }
-            self.data_buf.0.push_str(payload);
+            self.data_buf.push_str_scrubbing(payload);
             self.has_data = true;
         }
         Ok(StreamControl::Continue)

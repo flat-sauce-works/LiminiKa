@@ -75,7 +75,7 @@ struct SharedModelEntry {
 ///
 /// Custom [`fmt::Debug`] formatting replaces `cache_rel_path` with `"[REDACTED]"` whenever
 /// [`Self::is_confined`] is `true` so debug output never exposes confidential cache paths.
-#[derive(Clone)]
+/// Intentionally non-`Clone` so secret [`ShortTextMemory`] entries cannot be implicitly duplicated.
 pub struct LlmSlot {
     slot_id: ExecutorSlotId,
     space_id: SpaceId,
@@ -138,11 +138,16 @@ impl LlmSlot {
         self.space_id
     }
 
-    /// Returns the relative SSD `.lmnkc` path backing this slot.
+    /// Returns the relative SSD `.lmnkc` path backing this slot when the slot is public, or
+    /// `None` when [`Self::is_confined`] is `true` so confidential cache paths are never exposed.
     #[inline]
     #[must_use]
-    pub fn cache_rel_path(&self) -> &str {
-        &self.cache_rel_path
+    pub fn cache_rel_path(&self) -> Option<&str> {
+        if self.is_confined {
+            None
+        } else {
+            Some(&self.cache_rel_path)
+        }
     }
 
     /// Borrows the verified [`CalibrationProfile`] shared across spaces on this model.
@@ -239,15 +244,22 @@ impl LlmSlot {
         core::mem::size_of::<Self>() + self.cache_rel_path.len() + text_bytes
     }
 
-    /// Estimates space-private CPU RAM bytes excluding secret text payload lengths so public
-    /// diagnostics cannot measure confidential prompt sizes.
+    /// Estimates space-private CPU RAM bytes excluding confined slots and secret text/residual
+    /// payload lengths so public diagnostics cannot measure confidential prompt sizes (`0`-bit
+    /// non-interference).
     pub(crate) fn private_ram_bytes_public(&self) -> usize {
+        if self.is_confined {
+            return 0;
+        }
         let text_bytes: usize = self
             .text_memory
             .iter()
             .map(|e| {
-                let txt = if e.is_secret { 0 } else { e.text.len() };
-                txt + e.residual.len() * core::mem::size_of::<f32>()
+                if e.is_secret {
+                    0
+                } else {
+                    e.text.len() + e.residual.len() * core::mem::size_of::<f32>()
+                }
             })
             .sum();
         core::mem::size_of::<Self>() + self.cache_rel_path.len() + text_bytes
@@ -1029,5 +1041,89 @@ fn map_storage_err(err: StorageError, slot: Option<ExecutorSlotId>) -> LlmRuntim
             kind: std::io::ErrorKind::Other,
             slot,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibration::{CalibrationConfig, calibrate_from_probes};
+    use crate::kernel_adapter::ShortTextEntry;
+    use crate::math::{RopeGeometry, RopeLayout};
+    use liminika_liminal::LogicalEpoch;
+
+    #[test]
+    fn private_ram_bytes_public_excludes_confined_slots_and_secret_residuals() {
+        let probes: Vec<Vec<f32>> = (0..16)
+            .map(|i| {
+                let mut v = vec![0.0f32; 8];
+                v[i % 8] = 1.0 + (i as f32) * 0.05;
+                v[(i + 3) % 8] = -0.3;
+                v
+            })
+            .collect();
+        let texts: Vec<&str> = (0..16).map(|_| "neutral calibration probe").collect();
+        let geom = RopeGeometry {
+            layout: RopeLayout::HalfSplit,
+            head_dim: 8,
+            rotary_dim: 8,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            num_layers: 1,
+        };
+        let fp = CalibrationFingerprint::new(0xAA, &texts, geom);
+        let profile =
+            calibrate_from_probes(&[probes], &texts, fp, geom, CalibrationConfig::default())
+                .expect("calibrate");
+        let sig_policy = profile.sig_policy;
+        let simhash = Arc::new(
+            SimHashEncoder::from_projection(8, &profile.simhash_projection).expect("simhash"),
+        );
+        let art = Arc::new(profile);
+
+        let mut pub_slot = LlmSlot {
+            slot_id: ExecutorSlotId(1),
+            space_id: SpaceId(0),
+            cache_rel_path: "public/a.lmnkc".to_string(),
+            is_confined: false,
+            artifact: Arc::clone(&art),
+            simhash: Arc::clone(&simhash),
+            sig_policy,
+            verify_exact: true,
+            anchor_sig: 0,
+            text_memory: ShortTextMemory::new(),
+            lru_tick: 1,
+        };
+        let baseline = pub_slot.private_ram_bytes_public();
+        pub_slot.text_memory.insert(ShortTextEntry {
+            id: 1,
+            locality_sig: 0x11,
+            residual: vec![1.0f32; 64],
+            text: "SECRET_PROMPT_PAYLOAD".to_string(),
+            created_epoch: LogicalEpoch::new(1),
+            is_secret: true,
+        });
+        assert_eq!(
+            pub_slot.private_ram_bytes_public(),
+            baseline,
+            "secret entry text and residual vector lengths must contribute 0 bytes to public RAM metric"
+        );
+        assert_eq!(pub_slot.cache_rel_path(), Some("public/a.lmnkc"));
+
+        let confined_slot = LlmSlot {
+            slot_id: ExecutorSlotId(2),
+            space_id: SpaceId(1),
+            cache_rel_path: "confined/very_long_secret_space_name.lmnkc".to_string(),
+            is_confined: true,
+            artifact: art,
+            simhash,
+            sig_policy,
+            verify_exact: true,
+            anchor_sig: 0,
+            text_memory: ShortTextMemory::new(),
+            lru_tick: 2,
+        };
+        assert_eq!(confined_slot.private_ram_bytes_public(), 0);
+        assert_eq!(confined_slot.cache_rel_path(), None);
     }
 }

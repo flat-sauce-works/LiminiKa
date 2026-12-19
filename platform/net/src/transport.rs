@@ -96,17 +96,29 @@ pub struct MonotonicStopwatch {
     last_mark: Option<Instant>,
 }
 
+/// Upper bound on cumulative turn deadline milliseconds (`u32::MAX` ms, ~49.7 days), matching
+/// [`MonotonicStopwatch::elapsed_ms`] saturation and preventing cross-OS `Instant` overflow.
+pub const MAX_STOPWATCH_DEADLINE_MS: u64 = u32::MAX as u64;
+
 impl MonotonicStopwatch {
     /// Starts a stopwatch with a cumulative deadline of `deadline_ms` milliseconds.
-    #[must_use]
-    pub fn start_with_deadline_ms(deadline_ms: u64) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`NetError::DeadlineExceeded`] if `deadline_ms` exceeds [`MAX_STOPWATCH_DEADLINE_MS`]
+    /// or adding `deadline_ms` to `Instant::now()` would overflow the OS monotonic clock
+    /// representation (fail-closed, never panics).
+    pub fn start_with_deadline_ms(deadline_ms: u64) -> Result<Self, NetError> {
+        if deadline_ms > MAX_STOPWATCH_DEADLINE_MS {
+            return Err(NetError::DeadlineExceeded);
+        }
         let start = Instant::now();
-        let deadline = start + Duration::from_millis(deadline_ms.max(1));
-        Self {
+        let dur = Duration::from_millis(deadline_ms.max(1));
+        let deadline = start.checked_add(dur).ok_or(NetError::DeadlineExceeded)?;
+        Ok(Self {
             start,
             deadline,
             last_mark: None,
-        }
+        })
     }
 
     /// Returns `true` when the cumulative deadline has elapsed.
@@ -274,6 +286,16 @@ mod tests {
             conn.connect_with_permit(ep, EgressPermit::new(0, true))
                 .unwrap_err(),
             NetError::EgressDenied
+        );
+    }
+
+    #[test]
+    fn monotonic_stopwatch_rejects_u64_max_deadline_without_panicking() {
+        let ok = MonotonicStopwatch::start_with_deadline_ms(1_000).expect("normal deadline");
+        assert!(!ok.is_expired());
+        assert_eq!(
+            MonotonicStopwatch::start_with_deadline_ms(u64::MAX).unwrap_err(),
+            NetError::DeadlineExceeded
         );
     }
 }
