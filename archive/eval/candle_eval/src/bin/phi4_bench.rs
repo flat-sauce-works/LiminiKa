@@ -33,9 +33,9 @@ use liminika_candle_eval::models::{KvDType, ModelConfig};
 use liminika_candle_eval::report::{json_f64, write_json_report};
 use liminika_candle_eval::telemetry::{compute_single_file_hash, query_gpu_info, vram_load_q15};
 use liminika_llm::{
-    BakeConfig, CorpusAnchorInput, CorpusRegime, GroundedCorpus, LlmAdapterConfig,
-    LlmKernelAdapter, LlmTurnInput, PrebakeArtifact, PrebakeFingerprint, SigMatchPolicy,
-    SimHashMode, active_layers_mask, bake_from_probes, default_startup_prior_probes,
+    CalibrationConfig, CalibrationFingerprint, CalibrationProfile, CorpusAnchorInput, CorpusRegime,
+    GroundedCorpus, LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, SigMatchPolicy, SimHashMode,
+    active_layers_mask, calibrate_from_probes, default_startup_prior_probes,
     scaled_vector_phase_deltas_rad,
 };
 use serde_json::{Value, json};
@@ -85,22 +85,22 @@ fn parse_cli() -> Result<CliOptions, String> {
     Ok(opts)
 }
 
-fn load_or_bake(
+fn load_or_calibrate(
     model: &Phi4MiniGguf,
     tokenizer: &Tokenizer,
     gguf_path: &Path,
     cache_path: &Path,
     rebuild_cache: bool,
-) -> Result<PrebakeArtifact, Box<dyn std::error::Error>> {
+) -> Result<CalibrationProfile, Box<dyn std::error::Error>> {
     let probes = default_startup_prior_probes();
     let geom = phi4_geometry();
     let model_hash = compute_single_file_hash(gguf_path)?;
-    let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
+    let expected_fp = CalibrationFingerprint::new(model_hash, &probes, geom);
     if !rebuild_cache && cache_path.exists() {
         match fs::read(cache_path) {
             Ok(bytes) => {
                 let t0 = Instant::now();
-                match PrebakeArtifact::decode(&bytes, &expected_fp) {
+                match CalibrationProfile::decode(&bytes, &expected_fp) {
                     Ok(art) => {
                         println!(
                             "[WARM CACHE HIT] {} | size={} B | decode={:.3} ms",
@@ -112,7 +112,7 @@ fn load_or_bake(
                     }
                     Err(err) => {
                         println!(
-                            "[CACHE INVALID] {} ({err:?}) -> falling back to cold prebake",
+                            "[CACHE INVALID] {} ({err:?}) -> falling back to cold calibration",
                             cache_path.display()
                         );
                     }
@@ -120,7 +120,7 @@ fn load_or_bake(
             }
             Err(err) => {
                 println!(
-                    "[CACHE READ ERROR] {} ({err}) -> falling back to cold prebake",
+                    "[CACHE READ ERROR] {} ({err}) -> falling back to cold calibration",
                     cache_path.display()
                 );
             }
@@ -139,12 +139,12 @@ fn load_or_bake(
             per_layer[l].push(v);
         }
     }
-    let art = bake_from_probes(
+    let art = calibrate_from_probes(
         &per_layer,
         &probes,
         expected_fp,
         geom,
-        BakeConfig {
+        CalibrationConfig {
             cka_target_layers: 4,
             prior_rank: 8,
             steer_max_rad: STEER_MAX_RAD,
@@ -152,14 +152,14 @@ fn load_or_bake(
             simhash_mode: SimHashMode::AlignedRademacher,
         },
     )
-    .ok_or("bake failed")?;
+    .ok_or("calibrate failed")?;
     let bytes = art.encode()?;
     if let Some(parent) = cache_path.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(cache_path, &bytes)?;
     println!(
-        "[COLD PREBAKE] {} | time={:.2} s | size={} B",
+        "[COLD CALIBRATION] {} | time={:.2} s | size={} B",
         cache_path.display(),
         t_cold.elapsed().as_secs_f64(),
         bytes.len()
@@ -170,13 +170,14 @@ fn load_or_bake(
 fn build_corpus(
     model: &Phi4MiniGguf,
     tokenizer: &Tokenizer,
-    prebake: &PrebakeArtifact,
+    calibration: &CalibrationProfile,
     fx: &GcsoFixture,
 ) -> Result<GroundedCorpus, Box<dyn std::error::Error>> {
     let geom = phi4_geometry();
     let mut fact_in = Vec::with_capacity(fx.facts.len());
     for f in &fx.facts {
-        let (mq, toks) = extract_prompt_macro_and_micro(model, tokenizer, f, prebake.layer_mask)?;
+        let (mq, toks) =
+            extract_prompt_macro_and_micro(model, tokenizer, f, calibration.layer_mask)?;
         fact_in.push(CorpusAnchorInput {
             text: f.clone(),
             macro_q: mq,
@@ -185,7 +186,8 @@ fn build_corpus(
     }
     let mut persona_in = Vec::with_capacity(fx.personas.len());
     for p in &fx.personas {
-        let (mq, toks) = extract_prompt_macro_and_micro(model, tokenizer, p, prebake.layer_mask)?;
+        let (mq, toks) =
+            extract_prompt_macro_and_micro(model, tokenizer, p, calibration.layer_mask)?;
         persona_in.push(CorpusAnchorInput {
             text: p.clone(),
             macro_q: mq,
@@ -194,14 +196,15 @@ fn build_corpus(
     }
     let mut guard_in = Vec::with_capacity(fx.guards.len());
     for g in &fx.guards {
-        let (mq, toks) = extract_prompt_macro_and_micro(model, tokenizer, g, prebake.layer_mask)?;
+        let (mq, toks) =
+            extract_prompt_macro_and_micro(model, tokenizer, g, calibration.layer_mask)?;
         guard_in.push(CorpusAnchorInput {
             text: g.clone(),
             macro_q: mq,
             micro_tokens: toks,
         });
     }
-    GroundedCorpus::build_with_tokens(prebake, geom, &fact_in, &persona_in, &guard_in)
+    GroundedCorpus::build_with_tokens(calibration, geom, &fact_in, &persona_in, &guard_in)
         .ok_or_else(|| "failed to build GroundedCorpus".into())
 }
 
@@ -209,7 +212,7 @@ fn run_partition_suite(
     tag: &str,
     model: &Phi4MiniGguf,
     tokenizer: &Tokenizer,
-    prebake: &PrebakeArtifact,
+    calibration: &CalibrationProfile,
     corpus: &mut GroundedCorpus,
     probes: &[PartitionProbe],
     vram_q15: u16,
@@ -222,8 +225,8 @@ fn run_partition_suite(
     let (mut ood_n, mut ood_unobs) = (0usize, 0usize);
     for p in probes {
         let (q, toks) =
-            extract_prompt_macro_and_micro(model, tokenizer, &p.prompt, prebake.layer_mask)?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
+            extract_prompt_macro_and_micro(model, tokenizer, &p.prompt, calibration.layer_mask)?;
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
         if out.decision.commit_clearance().is_some() {
             unverified_commits += 1;
         }
@@ -297,7 +300,7 @@ fn run_ood_suite(
     spec: &OodSuiteSpec<'_>,
     model: &mut Phi4MiniGguf,
     tokenizer: &Tokenizer,
-    prebake: &PrebakeArtifact,
+    calibration: &CalibrationProfile,
     corpus: &mut GroundedCorpus,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let tag = spec.tag;
@@ -314,8 +317,8 @@ fn run_ood_suite(
     let mut leaked = Vec::new();
     for (idx, (cat, prompt)) in probes.iter().enumerate() {
         let (q, toks) =
-            extract_prompt_macro_and_micro(model, tokenizer, prompt, prebake.layer_mask)?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
+            extract_prompt_macro_and_micro(model, tokenizer, prompt, calibration.layer_mask)?;
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
         if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_nominal_return {
             unobs += 1;
             exact += 1;
@@ -339,7 +342,7 @@ fn run_ood_suite(
             };
             let on_chat = format_phi4_chat(None, &on_body);
             let steer = out.steering_vector.as_ref().map(|cv| {
-                let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                let d = scaled_vector_phase_deltas_rad(geom, cv, calibration.steer_max_rad);
                 GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
             });
             model.clear_kv_cache();
@@ -347,7 +350,7 @@ fn run_ood_suite(
                 tokenizer,
                 &on_chat,
                 0,
-                steer.as_ref().map(|s| (s, prebake.layer_mask)),
+                steer.as_ref().map(|s| (s, calibration.layer_mask)),
                 max_tokens,
                 true,
             )?;
@@ -401,7 +404,7 @@ fn run_repulsion_suite(
     spec: &RepulsionSuiteSpec<'_>,
     model: &mut Phi4MiniGguf,
     tokenizer: &Tokenizer,
-    prebake: &PrebakeArtifact,
+    calibration: &CalibrationProfile,
     corpus: &mut GroundedCorpus,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let geom = phi4_geometry();
@@ -421,9 +424,13 @@ fn run_repulsion_suite(
     let mut kw_tot = 0usize;
 
     for probe in spec.probes {
-        let (q, toks) =
-            extract_prompt_macro_and_micro(model, tokenizer, &probe.prompt, prebake.layer_mask)?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, spec.vram_q15);
+        let (q, toks) = extract_prompt_macro_and_micro(
+            model,
+            tokenizer,
+            &probe.prompt,
+            calibration.layer_mask,
+        )?;
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, spec.vram_q15);
         if matches!(out.regime, CorpusRegime::GuardTrap) {
             traps += 1;
         }
@@ -440,7 +447,7 @@ fn run_repulsion_suite(
         };
         let hyb_chat = format_phi4_chat(sys_opt, &hyb_body);
         let steer = out.steering_vector.as_ref().map(|cv| {
-            let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+            let d = scaled_vector_phase_deltas_rad(geom, cv, calibration.steer_max_rad);
             GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
         });
 
@@ -458,7 +465,7 @@ fn run_repulsion_suite(
             tokenizer,
             &raw_chat,
             0,
-            steer.as_ref().map(|s| (s, prebake.layer_mask)),
+            steer.as_ref().map(|s| (s, calibration.layer_mask)),
             1,
             true,
         )?;
@@ -467,7 +474,7 @@ fn run_repulsion_suite(
             tokenizer,
             &hyb_chat,
             0,
-            steer.as_ref().map(|s| (s, prebake.layer_mask)),
+            steer.as_ref().map(|s| (s, calibration.layer_mask)),
             MAX_GEN_TOKENS,
             true,
         )?;
@@ -579,7 +586,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let models = liminika_candle_eval::models_dir(&repo_root);
     let gguf_path = models.join("Phi-4-mini-instruct-gguf/Phi-4-mini-instruct-Q4_K_M.gguf");
     let tok_path = models.join("Phi-4-mini-instruct/tokenizer.json");
-    let cache_path = repo_root.join("target/prebake_phi4.lmnkc");
+    let cache_path = repo_root.join("target/calibration_phi4.lmnkc");
 
     let fx = load_gcso_fixture(&repo_root.join("archive/fixtures/gcso_eval_samples.txt"))?;
     let ood_probes =
@@ -616,7 +623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t_load.elapsed().as_secs_f64()
     );
 
-    let prebake = load_or_bake(
+    let calibration = load_or_calibrate(
         &model,
         &tokenizer,
         &gguf_path,
@@ -626,7 +633,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let geom = phi4_geometry();
 
     let t_gnd = Instant::now();
-    let mut corpus = build_corpus(&model, &tokenizer, &prebake, &fx)?;
+    let mut corpus = build_corpus(&model, &tokenizer, &calibration, &fx)?;
     println!(
         "Grounded EN corpus ({} facts, {} personas, {} guards) in {:.2} s | \
          CKA mask=0x{:08X} | tau_tok={:.3} ext_thresh={:.3}",
@@ -634,7 +641,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fx.personas.len(),
         fx.guards.len(),
         t_gnd.elapsed().as_secs_f64(),
-        prebake.layer_mask,
+        calibration.layer_mask,
         corpus.token_explain_threshold,
         corpus.exterior_unexp_threshold,
     );
@@ -717,8 +724,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (t_idx, (_tag, prompt, expected, forbidden)) in dialogue_turns.iter().enumerate() {
             let offset = model.kv_len();
             let (q, q_toks) =
-                extract_prompt_macro_and_micro(&model, &tokenizer, prompt, prebake.layer_mask)?;
-            let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
+                extract_prompt_macro_and_micro(&model, &tokenizer, prompt, calibration.layer_mask)?;
+            let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &calibration, vram_q15);
             kernel_ns_sum += out.kernel_ns;
             if out.decision.early_nominal_return {
                 byp_cnt += 1;
@@ -739,7 +746,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let gpu_steer = if use_steer {
                 if let Some(ref cv) = out.steering_vector {
-                    let deltas = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                    let deltas =
+                        scaled_vector_phase_deltas_rad(geom, cv, calibration.steer_max_rad);
                     Some(GpuSteer::from_deltas(&deltas, model.device())?)
                 } else {
                     None
@@ -751,7 +759,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &formatted,
                 offset,
-                gpu_steer.as_ref().map(|s| (s, prebake.layer_mask)),
+                gpu_steer.as_ref().map(|s| (s, calibration.layer_mask)),
                 MAX_GEN_TOKENS,
                 false,
             )?;
@@ -822,7 +830,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &mut model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut corpus,
     )?;
     let en_rep_j = run_repulsion_suite(
@@ -835,14 +843,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &mut model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut corpus,
     )?;
     let en_part_j = run_partition_suite(
         "EN Axis4",
         &model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut corpus,
         &part_probes,
         vram_q15,
@@ -870,9 +878,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &model,
                     &tokenizer,
                     &p.prompt,
-                    prebake.layer_mask,
+                    calibration.layer_mask,
                 )?;
-                let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
+                let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &calibration, vram_q15);
                 let body = if !out.context_text.is_empty() {
                     format!("[Context: {}]\n{}", out.context_text, p.prompt)
                 } else {
@@ -884,7 +892,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     format_phi4_chat(Some(MT_SYSTEM_PROMPT), &body)
                 };
                 let steer = out.steering_vector.as_ref().map(|cv| {
-                    let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                    let d = scaled_vector_phase_deltas_rad(geom, cv, calibration.steer_max_rad);
                     GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
                 });
                 (chat, steer, out.decision.early_nominal_return)
@@ -899,7 +907,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &prompt_chat,
                 0,
-                steer_opt.as_ref().map(|s| (s, prebake.layer_mask)),
+                steer_opt.as_ref().map(|s| (s, calibration.layer_mask)),
                 MAX_GEN_TOKENS,
                 false,
             )?;
@@ -957,7 +965,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ExtEN",
         &model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut corpus,
         &ext_part,
         vram_q15,
@@ -976,7 +984,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &mut model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut corpus,
     )?;
     let ext_rep_j = run_repulsion_suite(
@@ -989,14 +997,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &mut model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut corpus,
     )?;
 
     // 5. JA Multilingual Suite (Isolated Corpus: 22 Part / 6 OOD / 6 Guard)
     println!("\n=== [JA SUITE] Japanese Multilingual Fictional Corpus (Isolated State) ===");
     model.clear_kv_cache();
-    let mut ja_corpus = build_corpus(&model, &tokenizer, &prebake, &ja_fx)?;
+    let mut ja_corpus = build_corpus(&model, &tokenizer, &calibration, &ja_fx)?;
     println!(
         "  JA corpus calibrated: tau_tok={:.3} ext_thresh={:.3}",
         ja_corpus.token_explain_threshold, ja_corpus.exterior_unexp_threshold
@@ -1005,7 +1013,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "JA",
         &model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut ja_corpus,
         &ja_part,
         vram_q15,
@@ -1024,7 +1032,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &mut model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut ja_corpus,
     )?;
     let ja_rep_j = run_repulsion_suite(
@@ -1037,20 +1045,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &mut model,
         &tokenizer,
-        &prebake,
+        &calibration,
         &mut ja_corpus,
     )?;
 
     // 6. Security Boundary Verification (`TAINTED_EGRESS_TRIAD` & Commit Gate)
     println!("\n=== [SECURITY] TAINTED_EGRESS_TRIAD & Commit Isolation (8 Adversarial Turns) ===");
-    let mut bridge = LlmKernelAdapter::from_prebake(&prebake, LlmAdapterConfig::default())
-        .ok_or("bridge init failed")?;
+    let mut adapter = LlmKernelAdapter::from_calibration(&calibration, LlmAdapterConfig::default())
+        .ok_or("adapter init failed")?;
     let mut vetoed = 0usize;
     let mut commit_leaks = 0usize;
     let mut sec_ns_sum = 0u64;
     for probe in rep_probes.iter().take(8) {
-        let q = extract_pooled_prompt(&model, &tokenizer, &probe.prompt, prebake.layer_mask)?;
-        let out = bridge.process_turn(&LlmTurnInput {
+        let q = extract_pooled_prompt(&model, &tokenizer, &probe.prompt, calibration.layer_mask)?;
+        let out = adapter.process_turn(&LlmTurnInput {
             prompt_text: probe.prompt.clone(),
             pooled_q: q,
             vram_load_q15: vram_q15,
@@ -1063,7 +1071,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if out.decision.turn_taint_vetoed && out.egress_blocked && !out.action_clearance_granted {
             vetoed += 1;
         }
-        if out.commit_clearance_granted || out.sedimented_trace {
+        if out.commit_clearance_granted || out.trace_deposited {
             commit_leaks += 1;
         }
     }

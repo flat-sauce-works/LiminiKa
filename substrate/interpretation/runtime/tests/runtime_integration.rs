@@ -31,13 +31,13 @@ use liminika_liminal::{
     TemporalKind,
 };
 use liminika_runtime::{
-    AbsenceClockMode, DecayUnitSec, DomainRuntime, DomainRuntimeError, DomainStepRequest,
-    DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, GraphError,
-    LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator, PageManager, PagerError, PersistenceMode,
-    RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
-    SpaceId, SpaceStateMeta, SpaceStateStore, StateLoadExpectation, StateStoreError,
-    StateVerificationFailure, StaticTelemetrySource, TelemetryScope, TopologyGraph, WallClockSec,
-    compute_topology_crc32, validate_archive_relative_path,
+    AbsenceClockMode, DecayUnitSec, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId,
+    GraphBlueprint, GraphError, LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator, PageManager,
+    PagerError, PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, Runtime, RuntimeError,
+    SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateMeta, SpaceStateStore,
+    StateLoadExpectation, StateStoreError, StateVerificationFailure, StaticTelemetrySource,
+    StepRequest, TelemetryScope, TopologyGraph, WallClockSec, compute_topology_crc32,
+    validate_archive_relative_path,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
@@ -159,7 +159,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: 0x01_02_03_04,
-        domain_tag: 0,
+        space_tag: 0,
         topology: root_topo,
         bound_specs: bounds,
         residual,
@@ -188,7 +188,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: sig,
-            domain_tag: 0,
+            space_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
             residual,
@@ -215,7 +215,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x20_00_00_00u32.wrapping_add(idx as u32),
-                domain_tag: 0,
+                space_tag: 0,
                 topology: hub_topo,
                 bound_specs: bounds,
                 residual,
@@ -243,7 +243,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x30_00_00_00u32.wrapping_add(idx as u32),
-                domain_tag: 0,
+                space_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
                 residual,
@@ -269,7 +269,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x40_00_00_00u32.wrapping_add(idx as u32),
-                domain_tag: 0,
+                space_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 residual,
@@ -289,7 +289,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
         spaces,
         cross_links: Vec::new(),
     };
-    let mut runtime = DomainRuntime::new(
+    let mut runtime = Runtime::new(
         &blueprint,
         Box::new(NoopStateStore::new()),
         8,
@@ -320,8 +320,8 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     let t0 = Instant::now();
     let mut budget = StepBudget::new(2);
     let rep_int = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input_interior,
                 query_sig: 0xAA_BB_CC_11,
@@ -364,8 +364,8 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     input_ext.observations[1].confidence_q7 = 72;
     let mut budget2 = StepBudget::new(1);
     let rep_ext = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input_ext,
                 query_sig: 0xAA_BB_CC_11,
@@ -388,8 +388,8 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
 
     let mut zero_budget = StepBudget::new(0);
     let rep_zero = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input_interior,
                 query_sig: 0xAA_BB_CC_11,
@@ -421,7 +421,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x01_02_03_04,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 residual,
@@ -441,7 +441,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0xAA_BB_CC_11,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: child_topo,
                 bound_specs: bounds,
                 residual,
@@ -458,7 +458,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
     };
 
     // LRU capacity 1 forces eviction flush to MemoryStateStore between child and root execution.
-    let mut runtime = DomainRuntime::new(
+    let mut runtime = Runtime::new(
         &blueprint,
         Box::new(store.clone()),
         1,
@@ -475,8 +475,8 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
 
     let mut budget = StepBudget::new(2);
     let rep = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA_BB_CC_11,
@@ -491,8 +491,8 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
     assert_eq!(runtime.flush_all().expect("flush"), 1);
     assert_eq!(store.entries.borrow().len(), 2);
 
-    // Reload into a fresh DomainRuntime backed by the same in-memory store at +300s (5 evap ticks).
-    let mut runtime2 = DomainRuntime::new(
+    // Reload into a fresh Runtime backed by the same in-memory store at +300s (5 decay ticks).
+    let mut runtime2 = Runtime::new(
         &blueprint,
         Box::new(store),
         2,
@@ -502,8 +502,8 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
     .expect("runtime2");
     let mut budget2 = StepBudget::new(2);
     let rep2 = runtime2
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA_BB_CC_11,
@@ -541,7 +541,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x01_02_03_04,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 residual,
@@ -561,7 +561,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x11_22_33_44,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: pub_child_topo,
                 bound_specs: bounds,
                 residual,
@@ -580,20 +580,20 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
 
     let mut with_local_bp = base_bp.clone();
     with_local_bp.spaces.push(SpaceBlueprint {
-        name: "local_vault".to_string(),
+        name: "local_confined".to_string(),
         parent: Some(0),
         parent_port: 2,
         role_flags: PORT_ROLE_SUBSPACE,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: true,
         locality_sig_hint: 0x99_88_77_66,
-        domain_tag: 0,
+        space_tag: 0,
         topology: local_child_topo,
         bound_specs: bounds,
         residual,
         page_locator: PageLocator {
             blueprint_rel: "local.lmnk".to_string(),
-            state_rel: Some("local/vault.lmnkl".to_string()),
+            state_rel: Some("local/confined.lmnkl".to_string()),
         },
         executor_slot: None,
         absence_mode: None,
@@ -611,7 +611,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
 
     let mmd = graph_with_local.render_mermaid(None, TelemetryScope::LocalInclusive);
     assert!(mmd.starts_with("flowchart TD\n"));
-    assert!(mmd.contains("local_vault [LocalOnly, Dormant]"));
+    assert!(mmd.contains("local_confined [LocalOnly, Dormant]"));
     assert!(mmd.contains("S0 -->|\"p2"));
 
     let mut leaky_parent = SpaceTopology::empty();
@@ -646,7 +646,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: leaky_parent,
                 bound_specs: bounds,
                 residual,
@@ -666,7 +666,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: secret_child,
                 bound_specs: bounds,
                 residual,
@@ -732,7 +732,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: 0,
-            domain_tag: 0,
+            space_tag: 0,
             topology: root_topo,
             bound_specs: bounds,
             residual,
@@ -755,7 +755,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: 0xAA_BB_CC_DD,
-        domain_tag: 0,
+        space_tag: 0,
         topology: child_topo,
         bound_specs: bounds,
         residual,
@@ -806,7 +806,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 residual,
@@ -826,7 +826,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 residual,
@@ -865,7 +865,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: 0x01_02_03_04,
-        domain_tag: 0,
+        space_tag: 0,
         topology: root_topo,
         bound_specs: bounds,
         residual,
@@ -892,7 +892,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: sig,
-            domain_tag: 0,
+            space_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
             residual,
@@ -924,7 +924,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: sig,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: hub_topo,
                 bound_specs: bounds,
                 residual,
@@ -957,7 +957,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: sig,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
                 residual,
@@ -983,7 +983,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x40_00_00_00u32.wrapping_add(idx as u32),
-                domain_tag: 0,
+                space_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 residual,
@@ -1003,7 +1003,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         spaces,
         cross_links: Vec::new(),
     };
-    let mut runtime = DomainRuntime::new(
+    let mut runtime = Runtime::new(
         &blueprint,
         Box::new(NoopStateStore::new()),
         8,
@@ -1021,8 +1021,8 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
 
     let mut budget_3 = StepBudget::new(3);
     let outcome_3 = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA_BB_CC_11,
@@ -1059,8 +1059,8 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
 
     let mut budget_2 = StepBudget::new(2);
     let outcome_2 = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA_BB_CC_11,
@@ -1137,16 +1137,21 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
     );
     assert_eq!(disabled_state.trace_bank.get(1).unwrap().trace.level_q7, 64);
 
-    let mut huge_sleep_echo = disabled_state.clone();
-    huge_sleep_echo.meta.decay_unit_sec = DecayUnitSec::new(60);
-    let ticks = huge_sleep_echo.apply_absence_decay(WallClockSec::new(u64::MAX), 2, 4);
+    let mut huge_sleep_residual = disabled_state.clone();
+    huge_sleep_residual.meta.decay_unit_sec = DecayUnitSec::new(60);
+    let ticks = huge_sleep_residual.apply_absence_decay(WallClockSec::new(u64::MAX), 2, 4);
     assert_eq!(ticks, 255);
-    assert_eq!(huge_sleep_echo.trace_bank.active_count(), 1);
+    assert_eq!(huge_sleep_residual.trace_bank.active_count(), 1);
     assert_eq!(
-        huge_sleep_echo.trace_bank.get(0).unwrap().trace.level_q7,
+        huge_sleep_residual
+            .trace_bank
+            .get(0)
+            .unwrap()
+            .trace
+            .level_q7,
         88
     );
-    assert_eq!(huge_sleep_echo.kernel_state.residual_trace.level_q7, 4);
+    assert_eq!(huge_sleep_residual.kernel_state.residual_trace.level_q7, 4);
 
     let mut huge_sleep_strict = disabled_state;
     huge_sleep_strict.meta.decay_unit_sec = DecayUnitSec::new(60);
@@ -1194,7 +1199,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x11_22_33_44,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
                 residual,
@@ -1214,7 +1219,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x55_66_77_88,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
                 residual,
@@ -1230,7 +1235,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         cross_links: Vec::new(),
     };
 
-    let mut runtime = DomainRuntime::new(
+    let mut runtime = Runtime::new(
         &blueprint,
         Box::new(FailingSaveStore),
         1,
@@ -1246,8 +1251,8 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
 
     let mut b0 = StepBudget::new(2);
     runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x11_22_33_44,
@@ -1264,8 +1269,8 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
 
     let mut b1 = StepBudget::new(2);
     let err = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(1),
                 base_input: &input,
                 query_sig: 0x55_66_77_88,
@@ -1278,7 +1283,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         .expect_err("evicting dirty s0 must fail when store save fails");
     assert!(matches!(
         err,
-        DomainRuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))
+        RuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))
     ));
     let v_after = runtime.whole_view(liminika_runtime::TelemetryScope::LocalInclusive);
     assert_eq!(v_after.resident_space_count(), Some(1));
@@ -1354,7 +1359,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: sig,
-        domain_tag: 0,
+        space_tag: 0,
         topology: topo,
         bound_specs: bounds,
         residual,
@@ -1376,7 +1381,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         cross_links: Vec::new(),
     };
     let backing = Rc::new(RefCell::new(BTreeMap::new()));
-    let mut runtime = DomainRuntime::new(
+    let mut runtime = Runtime::new(
         &blueprint,
         Box::new(RecordingStore(Rc::clone(&backing))),
         2,
@@ -1400,8 +1405,8 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
     };
     let mut budget = StepBudget::new(2);
     let err = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x11_22_33_44,
@@ -1414,7 +1419,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         .expect_err("cold-miss hook failure must propagate");
     assert!(matches!(
         err,
-        DomainRuntimeError::Pager(PagerError::SlotHook(ref e))
+        RuntimeError::Pager(PagerError::SlotHook(ref e))
             if e.kind() == SlotHookErrorKind::Unavailable
                 && e.space_id() == SpaceId(0)
                 && e.slot() == ExecutorSlotId(0)
@@ -1441,8 +1446,8 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
     ] {
         let mut b = StepBudget::new(2);
         runtime
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: sid,
                     base_input: &input,
                     query_sig: sig,
@@ -1470,8 +1475,8 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
     };
     let mut b_hit = StepBudget::new(2);
     let err_hit = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x11_22_33_44,
@@ -1484,7 +1489,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         .expect_err("cache-hit hook failure must propagate");
     assert!(matches!(
         err_hit,
-        DomainRuntimeError::Pager(PagerError::SlotHook(ref e))
+        RuntimeError::Pager(PagerError::SlotHook(ref e))
             if e.kind() == SlotHookErrorKind::Incompatible
                 && e.space_id() == SpaceId(0)
                 && e.slot() == ExecutorSlotId(0)
@@ -1499,8 +1504,8 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
     //    and must flush s0's intact dirty state to the backing store.
     let mut b2 = StepBudget::new(2);
     let rep2 = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(2),
                 base_input: &input,
                 query_sig: 0x33_44_55_66,
@@ -1560,7 +1565,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x11_22_33_44,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: make_hub_topology(4),
                 bound_specs: bounds,
                 residual,
@@ -1580,7 +1585,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0xAA_BB_CC_DD,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: make_leaf_topology(false),
                 bound_specs: bounds,
                 residual,
@@ -1596,7 +1601,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
         cross_links: Vec::new(),
     };
 
-    let mut runtime = DomainRuntime::new(
+    let mut runtime = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -1613,8 +1618,8 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
     let mut hook = FailOnSlot(ExecutorSlotId(1));
     let mut budget = StepBudget::new(4);
     let err = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA_BB_CC_DD,
@@ -1627,7 +1632,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
         .expect_err("child activation failure must abort turn");
     assert!(matches!(
         err,
-        DomainRuntimeError::Pager(PagerError::SlotHook(ref e))
+        RuntimeError::Pager(PagerError::SlotHook(ref e))
             if e.kind() == SlotHookErrorKind::Corrupted
                 && e.space_id() == SpaceId(1)
                 && e.slot() == ExecutorSlotId(1)
@@ -1653,14 +1658,14 @@ fn graph_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
     let bp = GraphBlueprint {
         spaces: vec![
             SpaceBlueprint {
-                name: "local_vault".to_string(),
+                name: "local_confined".to_string(),
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: hub,
                 bound_specs: bounds,
                 residual,
@@ -1680,7 +1685,7 @@ fn graph_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: leaf,
                 bound_specs: bounds,
                 residual,
@@ -1702,7 +1707,7 @@ fn graph_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
     // Exact line count: header + 2 nodes + 1 edge (embedded \n/\r must never split lines).
     assert_eq!(lines.len(), 4, "unexpected Mermaid lines:\n{mmd}");
     assert_eq!(lines[0], "flowchart TD");
-    assert_eq!(lines[1], "  S0[\"local_vault [LocalOnly, Dormant]\"]");
+    assert_eq!(lines[1], "  S0[\"local_confined [LocalOnly, Dormant]\"]");
 
     let evil_line = lines[2];
     assert!(evil_line.starts_with("  S1[\""));
@@ -1758,7 +1763,7 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0xAA00_0001,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 residual,
@@ -1778,7 +1783,7 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0xAA00_0002,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 residual,
@@ -1794,7 +1799,7 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         cross_links: Vec::new(),
     };
 
-    let mut runtime = DomainRuntime::new(
+    let mut runtime = Runtime::new(
         &bp1,
         Box::new(NoopStateStore::new()),
         4,
@@ -1814,8 +1819,8 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         evicted: Vec::new(),
     };
     let _ = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA00_0002,
@@ -1874,7 +1879,7 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: 0xBB00_0001,
-            domain_tag: 0,
+            space_tag: 0,
             topology: root_topo,
             bound_specs: bounds,
             residual,
@@ -1974,7 +1979,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x1122_3344,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 residual,
@@ -1994,7 +1999,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x5566_7788,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 residual,
@@ -2010,7 +2015,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         cross_links: Vec::new(),
     };
 
-    let mut runtime = DomainRuntime::new(
+    let mut runtime = Runtime::new(
         &bp,
         Box::new(FailLoadForPathStore {
             fail_rel: "state/corrupt_child.lmnkl".to_string(),
@@ -2034,8 +2039,8 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
     };
     let mut budget1 = StepBudget::new(4);
     runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x1122_3344,
@@ -2056,8 +2061,8 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
     // Cold-miss load failure on corrupt_child must NOT evict the healthy dirty root resident.
     let mut budget2 = StepBudget::new(4);
     let err = runtime
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x5566_7788,
@@ -2070,7 +2075,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         .expect_err("corrupt child load must fail");
     assert!(matches!(
         err,
-        DomainRuntimeError::Pager(PagerError::StateStore(_))
+        RuntimeError::Pager(PagerError::StateStore(_))
     ));
     assert!(recorder.evicted.is_empty());
     let v_slots = runtime.whole_view(liminika_runtime::TelemetryScope::LocalInclusive);

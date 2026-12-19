@@ -63,7 +63,7 @@ pub enum DiagnosticEventCode {
 /// use liminika_llm::confinement::{ConfinedText, PackScope};
 /// use liminika_llm::diagnostics::{DiagnosticEventCode, SanitizedEvent};
 ///
-/// let secret = ConfinedText::new("vault-secret");
+/// let secret = ConfinedText::new("confined-secret");
 /// let _ev = SanitizedEvent {
 ///     space_id_raw: secret,
 ///     epoch: LogicalEpoch::ZERO,

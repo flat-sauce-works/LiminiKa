@@ -88,8 +88,8 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_kernel_step(
 
 /**
  * Evaluates a minimal 24-byte Prefix-Compat `lmnk_public_eval_params_t` packet against the
- * built-in 4-port public default topology (mapping `raw_lanes4` lanes `0..3` 1:1 to public ports
- * `0..3`) and emits a naturally aligned 64-byte `lmnk_boundary_pulse_t` (`0 alloc`, `0 float`).
+ * built-in 4-port public default topology (mapping `raw_lanes4` lanes `0..=3` 1:1 to public ports
+ * `0..=3`) and emits a naturally aligned 64-byte `lmnk_boundary_pulse_t` (`0 alloc`, `0 float`).
  * Secret/local-only tags, egress-blocking restrictions, gapped `raw_lanes4`, and out-of-range
  * fields are rejected fail-closed with `LMNK_ERR_INVALID_ARGUMENT`.
  */

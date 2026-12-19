@@ -5,7 +5,7 @@
 //!
 //! Strictly enforces `Lv.2` [`liminika_core::scale_authorized`] by requiring a borrowed
 //! `Lv.1`-minted [`liminika_liminal::Clearance<Action, JunctionMatchInfo>`] witness before any
-//! per-head RoPE phase delta can be computed from a [`crate::prebake::PrebakeArtifact`].
+//! per-head RoPE phase delta can be computed from a [`crate::calibration::CalibrationProfile`].
 //!
 //! # Compile-Time Clearance Enforcement
 //!
@@ -15,13 +15,13 @@
 //! ```compile_fail,E0308
 //! use liminika_kernel::{KernelDecision, JunctionMatchInfo};
 //! use liminika_liminal::{Clearance, Observed};
-//! use liminika_llm::prebake::PrebakeArtifact;
+//! use liminika_llm::calibration::CalibrationProfile;
 //! use liminika_llm::steerer::DeepRopeSteerer;
 //!
 //! fn deny_observed_steering(
 //!     obs: &Clearance<Observed, JunctionMatchInfo>,
 //!     decision: &KernelDecision,
-//!     artifact: &PrebakeArtifact,
+//!     artifact: &CalibrationProfile,
 //! ) {
 //!     let _ = DeepRopeSteerer::steer_authorized(obs, decision, artifact);
 //! }
@@ -31,18 +31,18 @@ use liminika_core::{ScaledVector64, VECTOR_LEN, scale_authorized};
 use liminika_kernel::{JunctionMatchInfo, KernelDecision, MAX_LANES};
 use liminika_liminal::{Action, Clearance};
 
+use crate::calibration::CalibrationProfile;
 use crate::math::{RopeGeometry, RopeLayout, scaled_vector_phase_deltas_rad};
-use crate::prebake::PrebakeArtifact;
 
 /// Verified deep-steering output produced strictly under an active [`Clearance<Action, _>`]
-/// witness and an attached [`PrebakeArtifact`].
+/// witness and an attached [`CalibrationProfile`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SteeredPhaseOutcome {
     /// Non-saturating `Lv.2` dual-precision scaled vector (`q7` + `q15`).
     pub composed: ScaledVector64,
     /// Per-head norm-preserving RoPE phase deltas in radians (`len == num_q_heads`).
     pub phase_deltas_rad: Vec<f32>,
-    /// Bitmask of CKA-selected transformer layers from [`PrebakeArtifact::layer_mask`].
+    /// Bitmask of CKA-selected transformer layers from [`CalibrationProfile::layer_mask`].
     pub layer_mask: u64,
     /// Verified junction energy carried by the authorizing [`Clearance<Action, JunctionMatchInfo>`].
     pub link_energy_q7: u8,
@@ -77,7 +77,7 @@ impl DeepRopeSteerer {
     pub fn steer_authorized(
         clearance: &Clearance<Action, JunctionMatchInfo>,
         decision: &KernelDecision,
-        artifact: &PrebakeArtifact,
+        artifact: &CalibrationProfile,
     ) -> Option<SteeredPhaseOutcome> {
         let fp = artifact.fingerprint;
         let geom = RopeGeometry {
@@ -128,7 +128,7 @@ impl DeepRopeSteerer {
     #[must_use]
     pub fn steer_decision(
         decision: &KernelDecision,
-        artifact: &PrebakeArtifact,
+        artifact: &CalibrationProfile,
     ) -> Option<SteeredPhaseOutcome> {
         let clearance = decision.action_clearance()?;
         Self::steer_authorized(clearance, decision, artifact)
@@ -138,12 +138,12 @@ impl DeepRopeSteerer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calibration::CalibrationFingerprint;
     use crate::kernel_adapter::{LANE_MEMORY_STEER, build_confined_llm_topology};
     use crate::math::{RopeGeometry, RopeLayout};
     use crate::pooling::{
         BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
     };
-    use crate::prebake::PrebakeFingerprint;
     use crate::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
     use liminika_kernel::{
         ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
@@ -156,7 +156,7 @@ mod tests {
         ScopeFrame,
     };
 
-    fn test_artifact() -> PrebakeArtifact {
+    fn test_artifact() -> CalibrationProfile {
         let dim = 64usize;
         let neutral: Vec<Vec<f32>> = (0..8)
             .map(|k| (0..dim).map(|d| ((k + d) as f32 * 0.07).sin()).collect())
@@ -187,8 +187,8 @@ mod tests {
         for (i, slot) in lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
             *slot = if i % 2 == 0 { 64 } else { -48 };
         }
-        PrebakeArtifact {
-            fingerprint: PrebakeFingerprint::new(0x57EE_CAFE, &["probe"], geom),
+        CalibrationProfile {
+            fingerprint: CalibrationFingerprint::new(0x57EE_CAFE, &["probe"], geom),
             layer_mask: 0b0110,
             simhash_seed: DEFAULT_SIMHASH_SEED,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,

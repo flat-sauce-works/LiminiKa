@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Hybrid directory x `[package.metadata.liminika]` passport verification, three-layer
-//! unidirectional liability separation (`crates/ <- adapters/ <- bridges/`), and single-crate
+//! unidirectional liability separation (`substrate/ <- adapters/ <- platform/ <- apps/`), and single-crate
 //! targeted verification (`--check-crate <crate_name>`).
 
 use std::collections::BTreeMap;
@@ -13,11 +13,11 @@ use crate::envelope::{
     CrateRole, CrateSpec, EnvelopeProfile, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES,
 };
 use crate::gates::axioms::check_single_crate_envelope_axioms;
-use crate::gates::code_corrosion::check_single_crate_corrosion;
 use crate::gates::dag::{
     check_single_crate_capabilities_and_roles, check_single_crate_dag,
     check_single_crate_lockfile_policy, check_single_crate_relative_topology,
 };
+use crate::gates::integrity_audit::check_single_crate_integrity;
 use crate::gates::purity::{
     check_single_crate_active_sources, check_single_crate_attributes_and_ledgers,
 };
@@ -34,7 +34,7 @@ const ALLOWED_PASSPORT_KEYS: &[&str] = &["role", "envelope_profile", "unsafe_pol
 /// Parsed, validated `[package.metadata.liminika]` passport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedPassport {
-    /// Declared crate role (`core_runtime`, `portable_adapter`, `domain_adapter`,
+    /// Declared crate role (`core_runtime`, `portable_adapter`, `workload_adapter`,
     /// `runtime_bridge`, or `tooling`).
     pub role: CrateRole,
     /// Declared conformance profile.
@@ -63,7 +63,7 @@ fn dir_matches_role(crate_dir: &str, role: CrateRole) -> bool {
         CrateRole::CoreRuntime => {
             crate_dir.starts_with("substrate/") && crate_dir.len() > "substrate/".len()
         }
-        CrateRole::PortableAdapter | CrateRole::DomainAdapter => {
+        CrateRole::PortableAdapter | CrateRole::WorkloadAdapter => {
             crate_dir.starts_with("adapters/") && crate_dir.len() > "adapters/".len()
         }
         CrateRole::PlatformLayer => {
@@ -158,14 +158,14 @@ fn check_profile_contract_against_spec(
                 ));
             }
         }
-        EnvelopeProfile::DomainAdapter => {
+        EnvelopeProfile::WorkloadAdapter => {
             if !spec.allowed_external_deps.is_empty()
                 || !spec.zero_fs
                 || !spec.wasm_compatible
                 || spec.unsafe_policy != UnsafePolicy::Forbid
             {
                 violations.push(format!(
-                    "Passport gate ({rel_manifest}): `domain_adapter` requires 0 external deps, \
+                    "Passport gate ({rel_manifest}): `workload_adapter` requires 0 external deps, \
                      zero_fs, wasm_compatible, and unsafe_policy = `forbid`"
                 ));
             }
@@ -310,7 +310,7 @@ pub fn validate_crate_passport_manifest(
     if !dir_matches_role(crate_dir, role) {
         violations.push(format!(
             "Passport gate ({rel_manifest}): directory `{crate_dir}` mismatches declared role \
-             `{}` (substrate/* <-> core_runtime, adapters/* <-> portable_adapter|domain_adapter, \
+             `{}` (substrate/* <-> core_runtime, adapters/* <-> portable_adapter|workload_adapter, \
              platform/* <-> platform_layer, apps/* <-> app_shell, xtask <-> tooling)",
             role.as_str()
         ));
@@ -354,9 +354,9 @@ pub fn validate_crate_passport_manifest(
 
 /// Validates unidirectional three-layer dependency flow across any workspace table of
 /// `(pkg_name, role, dep_pkg_names)`:
-/// - `crates/` (`CoreRuntime`) -> `CoreRuntime` only
-/// - `adapters/` (`PortableAdapter` | `DomainAdapter`) -> `CoreRuntime` or `Adapter` only
-/// - `bridges/` (`RuntimeBridge`) -> `CoreRuntime`, `Adapter`, or `RuntimeBridge` (never `Tooling`)
+/// - `substrate/` (`CoreRuntime`) -> `CoreRuntime` only
+/// - `adapters/` (`PortableAdapter` | `WorkloadAdapter`) -> `CoreRuntime` or `Adapter` only
+/// - `apps/` (`AppShell`) -> `CoreRuntime`, `Adapter`, `PlatformLayer`, or `AppShell` (never `Tooling`)
 /// - `xtask` (`Tooling`) -> zero internal workspace dependencies
 pub fn validate_three_layer_dag_edges(crates: &[(&str, CrateRole, Vec<String>)]) -> Vec<String> {
     let roles_by_pkg: BTreeMap<&str, CrateRole> =
@@ -370,16 +370,18 @@ pub fn validate_three_layer_dag_edges(crates: &[(&str, CrateRole, Vec<String>)])
             };
             let allowed = match role {
                 CrateRole::CoreRuntime => matches!(dep_role, CrateRole::CoreRuntime),
-                CrateRole::PortableAdapter | CrateRole::DomainAdapter => matches!(
+                CrateRole::PortableAdapter | CrateRole::WorkloadAdapter => matches!(
                     dep_role,
-                    CrateRole::CoreRuntime | CrateRole::PortableAdapter | CrateRole::DomainAdapter
+                    CrateRole::CoreRuntime
+                        | CrateRole::PortableAdapter
+                        | CrateRole::WorkloadAdapter
                 ),
                 CrateRole::PlatformLayer => matches!(dep_role, CrateRole::CoreRuntime),
                 CrateRole::AppShell => matches!(
                     dep_role,
                     CrateRole::CoreRuntime
                         | CrateRole::PortableAdapter
-                        | CrateRole::DomainAdapter
+                        | CrateRole::WorkloadAdapter
                         | CrateRole::PlatformLayer
                 ),
                 CrateRole::Tooling => false,
@@ -425,7 +427,7 @@ pub fn check_workspace_passports(repo_root: &Path) -> Vec<String> {
 
 /// Resolves a crate query (`pkg_name`, `ident_name`, or `dir`) and executes targeted passport,
 /// DAG, lockfile, zero-`std::fs`, attribute/ledger, source hygiene/purity/vocabulary, `unsafe`
-/// constitution, and long-term corrosion checks on that single crate.
+/// constitution, and code integrity hygiene checks on that single crate.
 pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateReport, String> {
     let norm = query.trim().trim_end_matches('/').replace('\\', "/");
     let Some(spec) = WORKSPACE_CRATES
@@ -465,7 +467,7 @@ pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateRe
     violations.extend(check_single_crate_unsafe_constitution(
         repo_root, &tree, spec,
     ));
-    violations.extend(check_single_crate_corrosion(repo_root, &tree, spec));
+    violations.extend(check_single_crate_integrity(repo_root, &tree, spec));
 
     Ok(SingleCrateReport {
         pkg_name: spec.pkg_name,
@@ -482,7 +484,7 @@ mod tests {
     use crate::gates::unsafe_constitution::scan_ffi_unsafe_constitution;
 
     #[test]
-    fn positive_and_negative_controls_for_passports_and_virtual_bridges() {
+    fn positive_and_negative_controls_for_passports_and_virtual_adapters() {
         let plat_net = r#"
 [package]
 name = "liminika-platform-net"
@@ -537,8 +539,8 @@ rogue_flag = "yes"
 
         let dir_mismatch = r#"
 [package.metadata.liminika]
-role = "domain_adapter"
-envelope_profile = "domain_adapter"
+role = "workload_adapter"
+envelope_profile = "workload_adapter"
 unsafe_policy = "forbid"
 "#;
         assert!(
@@ -570,7 +572,7 @@ unsafe_policy = "audited_ffi"
             ("liminika-projection", CrateRole::PortableAdapter, vec![]),
             (
                 "liminika-llm",
-                CrateRole::DomainAdapter,
+                CrateRole::WorkloadAdapter,
                 vec![
                     "liminika-runtime".to_string(),
                     "liminika-projection".to_string(),
@@ -602,7 +604,7 @@ unsafe_policy = "audited_ffi"
             ),
             (
                 "liminika-llm",
-                CrateRole::DomainAdapter,
+                CrateRole::WorkloadAdapter,
                 vec!["liminika-platform-fs".to_string()],
             ),
             (

@@ -145,15 +145,18 @@ pub const CONSTITUTIONAL_BANNED_VOCAB: &[&str] = &[
     "breathing",
     "flightrecorder",
     "flight_recorder",
+    "bulwark",
+    "sediment",
+    "twin_world",
 ];
 
 /// Globally prohibited compound tokens across all non-tooling workspace crates.
 pub const GLOBAL_BANNED_COMPOUNDS: &[&str] = &["meta-os", "meta_os", "self_ref"];
 
-/// External-domain compound tokens banned across domain-agnostic `crates/*`.
+/// External-domain compound tokens banned across domain-agnostic `substrate/*`.
 pub const DOMAIN_BANNED_COMPOUNDS: &[&str] = &["kv_cache", "head_dim", "rest_api", "async_std"];
 
-/// (a) LLM / ML / AI inference vocabulary banned across domain-agnostic `crates/*`.
+/// (a) LLM / ML / AI inference vocabulary banned across domain-agnostic `substrate/*`.
 pub const DOMAIN_LLM_BANNED_WORDS: &[&str] = &[
     "token",
     "tokens",
@@ -198,7 +201,7 @@ pub const DOMAIN_LLM_BANNED_WORDS: &[&str] = &[
     "bpe",
 ];
 
-/// (b) Network / Web / RPC / P2P vocabulary banned across domain-agnostic `crates/*`.
+/// (b) Network / Web / RPC / P2P vocabulary banned across domain-agnostic `substrate/*`.
 pub const DOMAIN_NET_BANNED_WORDS: &[&str] = &[
     "http",
     "https",
@@ -223,7 +226,7 @@ pub const DOMAIN_NET_BANNED_WORDS: &[&str] = &[
     "imap",
 ];
 
-/// (c) Database / external storage engine vocabulary banned across domain-agnostic `crates/*`.
+/// (c) Database / external storage engine vocabulary banned across domain-agnostic `substrate/*`.
 pub const DOMAIN_DB_BANNED_WORDS: &[&str] = &[
     "sql",
     "sqlite",
@@ -244,7 +247,7 @@ pub const DOMAIN_DB_BANNED_WORDS: &[&str] = &[
     "leveldb",
 ];
 
-/// (d) GUI / desktop / game / media vocabulary banned across domain-agnostic `crates/*`.
+/// (d) GUI / desktop / game / media vocabulary banned across domain-agnostic `substrate/*`.
 pub const DOMAIN_GUI_MEDIA_BANNED_WORDS: &[&str] = &[
     "tauri",
     "electron",
@@ -285,7 +288,7 @@ pub const DOMAIN_GUI_MEDIA_BANNED_WORDS: &[&str] = &[
     "framebuffer",
 ];
 
-/// (e) Cloud / external async runtime stack vocabulary banned across domain-agnostic `crates/*`.
+/// (e) Cloud / external async runtime stack vocabulary banned across domain-agnostic `substrate/*`.
 pub const DOMAIN_CLOUD_ASYNC_BANNED_WORDS: &[&str] = &[
     "docker",
     "kubernetes",
@@ -334,7 +337,7 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "adapter_feature_isolation",
     "verification_envelope",
     "frozen_archive_integrity",
-    "corrosion_and_docs",
+    "integrity_and_docs",
     "tree_audit",
     "c_header_parity",
     "boundary_coverage",
@@ -615,10 +618,10 @@ pub const HASH_HEADER_EXTRA_REL_PATHS: &[&str] =
 /// `SystemTime`/`Instant` forbidden outside explicitly allowlisted OS-clock thin shells).
 pub const NONDETERMINISTIC_API_IDENTS: &[&str] = &["HashMap", "HashSet", "SystemTime", "Instant"];
 
-/// Production panic macros forbidden in non-test source of all `crates/*/src` and `adapters/*/src`.
+/// Production panic macros forbidden in non-test source of all `substrate/*/*/src` and `adapters/*/src`.
 pub const PROD_PANIC_MACROS: &[&str] = &["panic", "todo", "unimplemented"];
 
-/// Production panic methods forbidden in non-test source of all `crates/*/src` and `adapters/*/src`.
+/// Production panic methods forbidden in non-test source of all `substrate/*/*/src` and `adapters/*/src`.
 pub const PROD_PANIC_METHODS: &[&str] = &["unwrap", "unwrap_unchecked", "expect"];
 
 /// Stdout/stderr debug macros forbidden in non-test production source of all library crates.
@@ -948,7 +951,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     },
     MonitoredErrorEnum {
         file: "substrate/interpretation/runtime/src/runtime.rs",
-        enum_name: "DomainRuntimeError",
+        enum_name: "RuntimeError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
@@ -1022,8 +1025,8 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: false,
     },
     MonitoredErrorEnum {
-        file: "adapters/llm/src/prebake.rs",
-        enum_name: "PrebakeError",
+        file: "adapters/llm/src/calibration.rs",
+        enum_name: "CalibrationError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {

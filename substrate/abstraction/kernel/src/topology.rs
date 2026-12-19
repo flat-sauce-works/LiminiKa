@@ -274,7 +274,7 @@ impl SpaceTopology {
     /// (`TOPOLOGY_FLAG_TIMELESS`).
     #[inline(always)]
     #[must_use]
-    pub const fn is_timeless_domain(&self) -> bool {
+    pub const fn is_timeless_space(&self) -> bool {
         (self.flags & TOPOLOGY_FLAG_TIMELESS) != 0
     }
 
@@ -405,7 +405,7 @@ impl SpaceTopology {
 
 /// Owned type-level proof that a [`SpaceTopology`] passed [`SpaceTopology::validate`].
 ///
-/// Immutable after construction so long-lived hosts (`TopologyGraph` / `DomainRuntime`) can
+/// Immutable after construction so long-lived hosts (`TopologyGraph` / `Runtime`) can
 /// validate each topology once at load time and call [`crate::step_kernel_validated`] without
 /// repeating per-step validation.
 #[repr(transparent)]

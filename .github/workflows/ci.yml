@@ -903,12 +903,12 @@ jobs:
           cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_SHA" --detach-local --hash sha256
           cargo run --locked -p liminika-cli -- verify "$TMP_PACK_SHA"
 
-          TMP_PACK_B3="$TMP_DIR/limina_poc_blake3.lmnkp"
-          if cargo run --locked -p liminika-cli -- pack examples/spec/limina_poc.lmnk --out "$TMP_PACK_B3" 2>/dev/null; then
-            echo "Error: pack without --detach-local unexpectedly accepted limina_poc.lmnk."
+          TMP_PACK_B3="$TMP_DIR/dialogue_space_blake3.lmnkp"
+          if cargo run --locked -p liminika-cli -- pack examples/spec/dialogue_space.lmnk --out "$TMP_PACK_B3" 2>/dev/null; then
+            echo "Error: pack without --detach-local unexpectedly accepted dialogue_space.lmnk."
             exit 1
           fi
-          cargo run --locked -p liminika-cli -- pack examples/spec/limina_poc.lmnk --out "$TMP_PACK_B3" --detach-local --hash blake3 --sign-key "$KEY_SK"
+          cargo run --locked -p liminika-cli -- pack examples/spec/dialogue_space.lmnk --out "$TMP_PACK_B3" --detach-local --hash blake3 --sign-key "$KEY_SK"
           cargo run --locked -p liminika-cli -- verify "$TMP_PACK_B3" --pubkey "$KEY_PK"
 
           TMP_PACK_HIER="$TMP_DIR/hierarchy_timescale_default_blake3.lmnkp"

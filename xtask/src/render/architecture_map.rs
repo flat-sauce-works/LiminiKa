@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::envelope::{
-    ARCHITECTURE_MAP_REL_PATH, AbstractionDomain, BoundaryRole, CircularLayer,
+    ARCHITECTURE_MAP_REL_PATH, AbstractionFamily, BoundaryRole, CircularLayer,
     LEGACY_R3_RANK_INVERSION_EXCEPTIONS, UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES,
     WorkspaceTier, classify_circular_path,
 };
@@ -92,7 +92,7 @@ struct CrateSummary {
     tier: WorkspaceTier,
     boundary_role: BoundaryRole,
     crate_rank: Option<u8>,
-    abstraction_domain: Option<AbstractionDomain>,
+    abstraction_family: Option<AbstractionFamily>,
     node_id: &'static str,
     level: &'static str,
     dir: &'static str,
@@ -172,7 +172,7 @@ fn collect_crate_summaries(repo_root: &Path, tree: &RepoTree) -> Vec<CrateSummar
             tier: spec.tier,
             boundary_role: spec.boundary_role,
             crate_rank: spec.crate_rank(),
-            abstraction_domain: spec.abstraction_domain,
+            abstraction_family: spec.abstraction_family,
             node_id: spec.node_id,
             level: spec.level,
             dir: spec.dir,
@@ -360,7 +360,7 @@ pub fn render_architecture_map_md(repo_root: &Path, tree: &RepoTree) -> String {
     out.push_str(
         "\n## Relative Topology Ranks & Default-Deny Capability Matrix\n\n\
          - **Law R1** (Orthogonal Abstraction Isolation): `Rank 0 -> Rank 0` edges stay strictly \
-         within the same `AbstractionDomain` (`CoreBoundary` vs `ProjectionMath`).\n\
+         within the same `AbstractionFamily` (`CoreBoundary` vs `ProjectionMath`).\n\
          - **Law R2** (Realization Thin-Shell Cut): `Rank 2` thin-shell files must not directly \
          reference `Rank 0` crates (legacy ratchet: `",
     );
@@ -378,7 +378,7 @@ pub fn render_architecture_map_md(repo_root: &Path, tree: &RepoTree) -> String {
             Some(r) => format!("`R{r}`"),
             None => "`Envelope`".to_string(),
         };
-        let domain_str = match s.abstraction_domain {
+        let family_str = match s.abstraction_family {
             Some(d) => format!("`{}`", d.label()),
             None => "—".to_string(),
         };
@@ -390,14 +390,14 @@ pub fn render_architecture_map_md(repo_root: &Path, tree: &RepoTree) -> String {
         if s.crate_rank.is_none() {
             out.push_str(&format!(
                 "| `{}` | {} | {} | — | {} | `0` | tooling | tooling | tooling |\n",
-                s.pkg_name, rank_str, domain_str, unsafe_str
+                s.pkg_name, rank_str, family_str, unsafe_str
             ));
         } else {
             out.push_str(&format!(
                 "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 s.pkg_name,
                 rank_str,
-                domain_str,
+                family_str,
                 s.thin_shell_count,
                 unsafe_str,
                 s.std_net_count,

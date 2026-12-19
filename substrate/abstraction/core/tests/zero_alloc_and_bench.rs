@@ -201,7 +201,7 @@ fn test4_lv1_to_lv2_pipeline_and_state_banks_perform_zero_heap_allocations() {
 
 #[cfg(not(all(miri, windows)))]
 #[test]
-fn counting_alloc_positive_control_canary() {
+fn counting_alloc_positive_control() {
     let guard = AllocGuard::start();
     let boxed = std::hint::black_box(Box::new(1u64));
     let (calls, bytes) = guard.snapshot();
@@ -323,6 +323,6 @@ fn release_lv2_core_latency_probe() {
         "LV2_RELEASE_LATENCY ({target_tag}): scale_vector_64_q7={scale_ns:.2} ns, \
          scale_authorized_64={auth_ns:.2} ns, kernel_to_scale={e2e_ns:.2} ns, \
          validated_kernel_to_scale={ve2e_ns:.2} ns, \
-         three_state_banks_step={org_ns:.2} ns (iters={iters})"
+         state_banks_step={org_ns:.2} ns (iters={iters})"
     );
 }

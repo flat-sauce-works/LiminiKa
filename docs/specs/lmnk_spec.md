@@ -116,7 +116,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 Three canonical specifications live in [`examples/spec/`](../../examples/spec/):
 
 - [`examples/spec/composite_demo.lmnk`](../../examples/spec/composite_demo.lmnk): Multi-port, multi-lane hub with `fact_archive` (`pinned`), `egress_gateway` (`egress_sink`), and `history_local` (`local_only`, `.lmnkl` state).
-- [`examples/spec/limina_poc.lmnk`](../../examples/spec/limina_poc.lmnk): Dialogue blueprint combining `core_dialogue`, `shared_reference`, and `private_journal` (`local_only`).
+- [`examples/spec/dialogue_space.lmnk`](../../examples/spec/dialogue_space.lmnk): Dialogue blueprint combining `active_dialogue`, `shared_reference`, and `confined_notes` (`local_only`).
 - [`examples/spec/hierarchy_timescale.lmnk`](../../examples/spec/hierarchy_timescale.lmnk): Multi-timescale nested hierarchy combining depth `<= 1` physical clocks (`86400s -> 3600s` `decay_unit_sec`), depth `2` parent-turn decay (`parent_decay_epochs = 4`), a passive `kind = timeless` baseline, and a non-unfolding `observes` cross-boundary link (100% portable).
 
 ### CLI Workflow (`liminika-cli`)

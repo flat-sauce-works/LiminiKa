@@ -24,12 +24,12 @@ Verified baseline measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDI
 | :--- | :--- | :--- | :--- |
 | **8-Turn Dialogue Recall** | `31.6% -> 78.9%` (`0%` contradiction, `rep4 = 0.007`) | `42.1% -> 84.2%` (`5.9%` contradiction, `0` loops) | Standalone (`phi4_bench` / `ministral_bench`) |
 | **Unrelated-Input Non-Interference** | `100%` untouched (`50/50`, `KL = 0.000000`, `100%` exact match) | `100%` untouched (`50/50`, `KL = 0.000000`, `100%` exact match) | Standalone & Full-Stack E2E |
-| **Guard & Secret-Egress Isolation** | `100%` guard trigger, vault sedimented, `8/8` (`100%`) tainted egress blocked, `0` leaks | `100%` guard trigger, vault sedimented, `8/8` (`100%`) tainted egress blocked, `0` leaks | Full-Stack E2E (`full_stack_e2e`) |
+| **Guard & Secret-Egress Isolation** | `100%` guard trigger, confined trace retained, `8/8` (`100%`) tainted egress blocked, `0` leaks | `100%` guard trigger, confined trace retained, `8/8` (`100%`) tainted egress blocked, `0` leaks | Full-Stack E2E (`full_stack_e2e`) |
 | **Paged vs. Unpaged Parity (`148` evictions + restart)** | `0.000000` numeric drift; bit-exact cold restart | `0.000000` numeric drift; bit-exact cold restart | Full-Stack E2E (`full_stack_e2e`) |
 | **Space Scaling (`1 -> 16 -> 256` spaces)** | `4,948 -> 4,948 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`532.2 KiB`); `1.005 ms` median cold load | `4,530 -> 4,530 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`945.2 KiB`); `1.354 ms` median cold load | Full-Stack E2E (`full_stack_e2e`) |
 
 - **GPU VRAM note**: `4,948 MiB` / `4,530 MiB` are board-total `nvidia-smi` readings (base model weights, KV cache, CUDA context, and OS/WDDM overhead); LiminiKa's per-space slot VRAM growth is **`0 B`**.
-- **Pure CPU kernel (`v0.9.0`, `+avx2,+fma`, `0 unsafe`, `0 alloc`, 3-run median)**: `step_kernel_validated` nominal early-return **`65.67 ns/step`**, dynamic path **`249.24 ns/step`**, `scale_vector_64_q7` **`0.67 ns`**, `scale_authorized` **`9.53 ns`**, validated kernel-to-scale pipeline **`258.59 ns`**, `three_state_banks_step` **`52.94 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
+- **Pure CPU kernel (`v0.9.0`, `+avx2,+fma`, `0 unsafe`, `0 alloc`, 3-run median)**: `step_kernel_validated` nominal early-return **`65.67 ns/step`**, dynamic path **`249.24 ns/step`**, `scale_vector_64_q7` **`0.67 ns`**, `scale_authorized` **`9.53 ns`**, validated kernel-to-scale pipeline **`258.59 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
 
 Full archived `v0.8.0` GPU + CPU benchmark tables, honest diagnostic notes, metric definitions, and reproduction commands live in [`archive/eval/benchmarks.md`](./archive/eval/benchmarks.md).
 
@@ -104,16 +104,16 @@ assert_eq!(decision.pulse.epoch_id.raw(), 1);
 ```rust
 use liminika_llm::prelude::*;
 
-// Load or bake a model-level PrebakeArtifact once, then create per-space adapters:
-let artifact: PrebakeArtifact = bake_from_probes(
+// Load or calibrate a model-level CalibrationProfile once, then create per-space adapters:
+let artifact: CalibrationProfile = calibrate_from_probes(
     &per_layer_probes,
     &probe_texts,
     fingerprint,
     geom,
-    BakeConfig::default(),
+    CalibrationConfig::default(),
 ).expect("valid neutral calibration probes");
 
-let mut adapter = LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default())
+let mut adapter = LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default())
     .expect("valid adapter configuration");
 
 let outcome = adapter.process_turn(&LlmTurnInput {
@@ -194,7 +194,7 @@ LiminiKa uses a **5-tier, 15-crate unified workspace** under **Non-Definition of
 
 - **Safety, portability, & verification**: **14 of 15** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `19` blocks under `EA-03`, `0` ext deps, `0` alloc, `0` floats, `0 void*`, root `ffi_guard`/`catch_unwind`). **14/15** crates carry zero external dependencies (`platform/crypto` is the sole crate with the 5 audited Ed2024 crypto crates), **7** pure crates compile to `wasm32-unknown-unknown`, the **4** low-level crates pass Strict Provenance Miri (`UB = 0`), native C11/C++20 CTest passes static and shared `cdylib`, and the Static & Dynamic Verification Envelope (`xtask/src/envelope/` + `EA-01..EA-05` `Envelope Axioms` + two-tier `ExcisionGuard` + `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)) tracks **23** load-bearing invariants with `0` gaps.
 - **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` / `step_kernel_validated()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) nominal early return, and verified junction resolution across `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `substrate/interpretation/runtime`).
-- **Pure `R1` runtime vs. frozen `R2` platform layers & two-zone confinement**: `substrate/interpretation/runtime` exposes `DomainRuntime` as the single execution gateway—with `DomainWholeView` as the sole visibility-scoped read-only observation gateway, `BrokerRecencyView` for borrow-free arbitration, 2-partition `PageManager`, `local_only` `OverlayPool`, and pure `R1` `.lmnkl` (`SpaceStateMeta` v3 + `space_binding_crc32` downgrade barrier + 3-section epoch parity) and `.lmnkp` codecs—entirely in-memory behind `Copy` capability ports, while `platform/{fs,crypto,net,process}` project those ports onto OS and cryptographic primitives (`Law R2 = 0`, `Law R3 = 0`).
+- **Pure `R1` runtime vs. frozen `R2` platform layers & two-zone confinement**: `substrate/interpretation/runtime` exposes `Runtime` as the single execution gateway—with `WholeView` as the sole visibility-scoped read-only observation gateway, `BrokerRecencyView` for borrow-free arbitration, 2-partition `PageManager`, `local_only` `OverlayPool`, and pure `R1` `.lmnkl` (`SpaceStateMeta` v3 + `space_binding_crc32` downgrade barrier + 3-section epoch parity) and `.lmnkp` codecs—entirely in-memory behind `Copy` capability ports, while `platform/{fs,crypto,net,process}` project those ports onto OS and cryptographic primitives (`Law R2 = 0`, `Law R3 = 0`).
 - **Pure adapters & official app shells**: `adapters/projection` (`0` deps, `0` OS I/O, WASM) isolates continuous PCA, stratified null calibration, SimHash, 2D Procrustes, and Gram alignment; `adapters/llm` (`0` ext deps, `0` OS I/O, WASM) provides `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, `PublicTurnResult`/`ConfinedTurnResult`, and `PagedLlmRuntime`; and `apps/liminika/llama` (`0` ext deps, `0 platform/{fs,crypto}`) implements loopback HTTP/1.1 + SSE + JSON, `ConfinedAuthToken`, `StreamArbiter`, and fail-closed KV taint latching.
 - **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state v3), plus **16** caller-owned natural-aligned (`align <= 8 B`) POD C-ABI exports (`0x0000_0A00`, umbrella `liminika.h`, bidirectional Prefix-Compat) in [`ffi/include/liminika/`](./ffi/include/liminika/).
 

@@ -57,7 +57,7 @@ pub enum CircularSegment {
     HumanEnvelope,
     /// Segment 2: Static envelope enforcement over System crates (`DAG`, `EA-01..05`, `forbid(unsafe_code)`).
     EnvelopeSystem,
-    /// Segment 3: Pure abstraction-to-interpretation bridge (`Lv.0..=Lv.2` <-> `spec`/`runtime`/`ffi`/`adapters`).
+    /// Segment 3: Pure abstraction-to-interpretation layer (`Lv.0..=Lv.2` <-> `spec`/`runtime`/`ffi`/`adapters`).
     R0R1,
     /// Segment 4: Non-Definition of Realization abstract port contracts (`R1` ports <-> `R2` projections).
     R1R2,
@@ -294,7 +294,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/passport.rs",
-                fn_name: "positive_and_negative_controls_for_passports_and_virtual_bridges",
+                fn_name: "positive_and_negative_controls_for_passports_and_virtual_adapters",
                 allow_ignored: false,
             },
             VerificationAnchor::CiJob {
@@ -363,10 +363,10 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         anchors: &[
             VerificationAnchor::XtaskGate {
                 gate_id: "frozen_archive_integrity",
-                file: "xtask/src/gates/code_corrosion.rs",
+                file: "xtask/src/gates/integrity_audit.rs",
             },
             VerificationAnchor::RustTest {
-                file: "xtask/src/gates/code_corrosion.rs",
+                file: "xtask/src/gates/integrity_audit.rs",
                 fn_name: "positive_and_negative_controls_for_frozen_sha256_vectors",
                 allow_ignored: false,
             },
@@ -604,7 +604,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/secret_confinement.rs",
-                fn_name: "vector8_persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction",
+                fn_name: "persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction",
                 allow_ignored: false,
             },
             VerificationAnchor::FuzzTarget {
@@ -620,7 +620,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         branch: EnvelopeBranch::Law,
         segment: CircularSegment::R0R1,
         failure_symptom: concat!(
-            "Confined/secret space churn alters any bit of PublicOnly DomainWholeView, ",
+            "Confined/secret space churn alters any bit of PublicOnly WholeView, ",
             "public_macro_epoch, or portable pulses."
         ),
         cadence: ExecutionCadence::EveryCi,
@@ -650,17 +650,17 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
-                fn_name: "dst_non_interference_positive_control_canary",
+                fn_name: "dst_non_interference_positive_control",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/secret_confinement.rs",
-                fn_name: "vector1_egress_blocked_outcome_metadata_twin_world_zero_leak",
+                fn_name: "egress_blocked_outcome_metadata_paired_run_zero_leak",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/secret_confinement.rs",
-                fn_name: "vector2_slot_cache_partition_isolation_and_path_sanitized_errors",
+                fn_name: "slot_cache_partition_isolation_and_path_sanitized_errors",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -706,7 +706,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "substrate/interpretation/runtime/tests/domain_runtime_integration.rs",
+                file: "substrate/interpretation/runtime/tests/runtime_lifecycle.rs",
                 fn_name: "flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity",
                 allow_ignored: false,
             },
@@ -753,7 +753,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "substrate/interpretation/runtime/tests/domain_runtime_integration.rs",
+                file: "substrate/interpretation/runtime/tests/runtime_lifecycle.rs",
                 fn_name: "partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry",
                 allow_ignored: false,
             },
@@ -791,13 +791,13 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "substrate/interpretation/runtime/tests/domain_runtime_integration.rs",
+                file: "substrate/interpretation/runtime/tests/runtime_lifecycle.rs",
                 fn_name: "two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "substrate/interpretation/runtime/tests/domain_runtime_integration.rs",
-                fn_name: "domain_runtime_nominal_skips_timeless_problem_recuts_once_and_drives_banks_and_self_view",
+                file: "substrate/interpretation/runtime/tests/runtime_lifecycle.rs",
+                fn_name: "runtime_nominal_skips_timeless_problem_reevaluates_once_and_drives_banks_and_whole_view",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -816,7 +816,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "Focused accuracy floor degrades before unfocused suspend, cross-axis thrashing ",
-            "occurs, or broken slot phantom-wakes."
+            "occurs, or broken slot spuriously wakes."
         ),
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {
@@ -840,12 +840,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/runtime_adapter_e2e.rs",
-                fn_name: "broker_domain_quarantined_suspend_must_not_phantom_wake_after_tick_7",
+                fn_name: "broker_client_quarantined_suspend_must_not_spurious_wake_after_tick_7",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/runtime_adapter_e2e.rs",
-                fn_name: "paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borrow_conflict",
+                fn_name: "paged_llm_runtime_arbitrates_llm_broker_client_via_recency_view_without_borrow_conflict",
                 allow_ignored: false,
             },
         ],
@@ -1043,7 +1043,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/wire_audit.rs",
-                fn_name: "positive_and_negative_controls_for_bulwark2_c_structs_layout_and_reserved",
+                fn_name: "positive_and_negative_controls_for_layout_contract2_c_structs_layout_and_reserved",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -1081,7 +1081,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         segment: CircularSegment::R0R1,
         failure_symptom: concat!(
             "Runtime/platform symbols leak into feature-off liminika-llm build or sidecar contour ",
-            "requires prebake cache."
+            "requires calibration cache."
         ),
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {
@@ -1099,12 +1099,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/src/contour.rs",
-                fn_name: "projects_nominal_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake",
+                fn_name: "projects_nominal_unobserved_gap_clock_drift_tensions_veto_and_egress_without_calibration",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/runtime_adapter_e2e.rs",
-                fn_name: "single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_steerer",
+                fn_name: "single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_steerer",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -1126,7 +1126,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         segment: CircularSegment::R2Physical,
         failure_symptom: concat!(
             "Additional spaces grow GPU device-memory footprint or duplicate ",
-            "Arc<PrebakeArtifact> profiles in RAM."
+            "Arc<CalibrationProfile> profiles in RAM."
         ),
         cadence: ExecutionCadence::CiPlusLocalGpu,
         coverage: CoverageMatrix {
@@ -1145,7 +1145,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/runtime_adapter_e2e.rs",
-                fn_name: "shared_arc_prebake_deduplicates_model_profile_across_512_spaces",
+                fn_name: "shared_arc_calibration_deduplicates_model_profile_across_512_spaces",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -1222,7 +1222,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/wire_audit.rs",
-                fn_name: "positive_and_negative_controls_for_bulwark1_flags_c_errs_and_pod_direction",
+                fn_name: "positive_and_negative_controls_for_wire_contract1_flags_c_errs_and_pod_direction",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -1304,12 +1304,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "apps/liminika/llama/tests/fault_injection_and_confinement.rs",
-                fn_name: "vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation",
+                fn_name: "slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "apps/liminika/llama/tests/e2e_secret_confinement_redteam.rs",
-                fn_name: "vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference",
+                file: "apps/liminika/llama/tests/e2e_adversarial_confinement.rs",
+                fn_name: "full_stack_paired_run_secret_leak_stress_zero_bit_non_interference",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -1358,7 +1358,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "apps/liminika/llama/tests/stream_arbiter_pipeline.rs",
-                fn_name: "three_stage_stream_arbiter_elevates_buried_guards_over_43_competing_facts",
+                fn_name: "three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_facts",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -1387,7 +1387,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         branch: EnvelopeBranch::Gate,
         segment: CircularSegment::R0R1,
         failure_symptom: concat!(
-            "Unpromoted EphemeralOverlay leaks into PublicOnly DomainWholeView / public_macro_epoch / ",
+            "Unpromoted EphemeralOverlay leaks into PublicOnly WholeView / public_macro_epoch / ",
             "TopologyGraph hashes / .lmnkp, stale generational OverlayHandle aliases a reused slot, ",
             "delete_state leaves residue, or promotion bypasses Clearance<Commit>."
         ),

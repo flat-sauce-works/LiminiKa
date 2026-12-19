@@ -176,7 +176,7 @@ fn scenario_d_step_kernel_performs_strictly_zero_heap_allocations() {
 
 #[cfg(not(all(miri, windows)))]
 #[test]
-fn counting_alloc_positive_control_canary() {
+fn counting_alloc_positive_control() {
     let guard = AllocGuard::start();
     let boxed = std::hint::black_box(Box::new(1u64));
     let (calls, bytes) = guard.snapshot();

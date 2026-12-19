@@ -200,7 +200,7 @@ impl fmt::Display for PublicText {
 ///
 /// fn send_public(_msg: PublicText) {}
 ///
-/// let secret = ConfinedText::new("vault-token");
+/// let secret = ConfinedText::new("confined-token");
 /// send_public(secret);
 /// ```
 ///
@@ -211,7 +211,7 @@ impl fmt::Display for PublicText {
 ///
 /// fn log_slice(_s: &str) {}
 ///
-/// let secret = ConfinedText::new("vault-token");
+/// let secret = ConfinedText::new("confined-token");
 /// log_slice(&secret);
 /// ```
 ///
@@ -221,7 +221,7 @@ impl fmt::Display for PublicText {
 /// ```compile_fail,E0599
 /// use liminika_llm::confinement::ConfinedText;
 ///
-/// let secret = ConfinedText::new("vault-token");
+/// let secret = ConfinedText::new("confined-token");
 /// let _dup = secret.clone();
 /// ```
 ///

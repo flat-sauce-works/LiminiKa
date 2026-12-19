@@ -10,7 +10,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "Pure domain-translation LLM adapter over LiminiKa (math, null calibration, SimHash, RoPE steering, WASM-capable runtime bridge)"
+description = "Pure workload-translation LLM adapter over LiminiKa (math, null calibration, SimHash, RoPE steering, WASM-capable runtime adapter)"
 
 [lib]
 name = "liminika_llm"
@@ -37,8 +37,8 @@ name = "resource_budget_checks"
 required-features = ["runtime"]
 
 [package.metadata.liminika]
-role = "domain_adapter"
-envelope_profile = "domain_adapter"
+role = "workload_adapter"
+envelope_profile = "workload_adapter"
 unsafe_policy = "forbid"
 
 [lints]

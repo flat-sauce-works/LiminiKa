@@ -3,7 +3,7 @@
 
 //! Tree-driven external boundary inventory coverage gate (`boundary_coverage`):
 //! 1. Orphaned / unregistered integration test file detection across `RepoTree`.
-//! 2. 100% dual Rust (`crates/ffi/tests/`) + C/C++ (`ffi/tests/`) call coverage of every
+//! 2. 100% dual Rust (`substrate/interpretation/ffi/tests/`) + C/C++ (`ffi/tests/`) call coverage of every
 //!    dynamically extracted `extern "C" fn lmnk_*` export.
 //! 3. Test-code-only firing verification for every dynamically extracted variant of monitored
 //!    public error enums (`MONITORED_ERROR_ENUMS`) and every `LMNK_ERR_*` C-ABI status macro.
@@ -479,7 +479,7 @@ fn audit_error_and_c_err_coverage_codes(
                 if !has_c_err_assertion_in_test_code(ffi_test_only_code, macro_name) {
                     violations.push(format!(
                         "Boundary coverage (C error macro): `{macro_name}` is never asserted as \
-                         an error return in `crates/ffi` test code"
+                         an error return in `substrate/interpretation/ffi` test code"
                     ));
                 }
             }
@@ -710,40 +710,40 @@ mod tests {
     fn positive_and_negative_controls_for_orphaned_test_detection() {
         let mut clean = BTreeMap::new();
         clean.insert(
-            "crates/demo/tests/suite.rs".to_string(),
+            "substrate/abstraction/demo/tests/suite.rs".to_string(),
             "mod common;\n#[test]\nfn ok() { common::helper(); }\n".to_string(),
         );
         clean.insert(
-            "crates/demo/tests/common/mod.rs".to_string(),
+            "substrate/abstraction/demo/tests/common/mod.rs".to_string(),
             "mod sub;\npub fn helper() { sub::x(); }\n".to_string(),
         );
         clean.insert(
-            "crates/demo/tests/common/sub.rs".to_string(),
+            "substrate/abstraction/demo/tests/common/sub.rs".to_string(),
             "pub fn x() {}\n".to_string(),
         );
         clean.insert(
-            "crates/demo/tests/nested_bin/main.rs".to_string(),
+            "substrate/abstraction/demo/tests/nested_bin/main.rs".to_string(),
             "#[test]\nfn works() {}\n".to_string(),
         );
         assert!(
-            audit_orphaned_test_files_map(&["crates/demo"], &clean).is_empty(),
+            audit_orphaned_test_files_map(&["substrate/abstraction/demo"], &clean).is_empty(),
             "legitimate mod.rs / main.rs layout must produce zero false positives"
         );
 
         let mut bad = clean;
         bad.insert(
-            "crates/demo/tests/empty_target.rs".to_string(),
+            "substrate/abstraction/demo/tests/empty_target.rs".to_string(),
             "// Forgotten test file\npub fn helper_only() {}\n".to_string(),
         );
         bad.insert(
-            "crates/demo/tests/dead_mod/mod.rs".to_string(),
+            "substrate/abstraction/demo/tests/dead_mod/mod.rs".to_string(),
             "pub fn unused() {}\n".to_string(),
         );
         bad.insert(
-            "crates/demo/tests/common/unwired.rs".to_string(),
+            "substrate/abstraction/demo/tests/common/unwired.rs".to_string(),
             "pub fn orphan() {}\n".to_string(),
         );
-        let hits = audit_orphaned_test_files_map(&["crates/demo"], &bad);
+        let hits = audit_orphaned_test_files_map(&["substrate/abstraction/demo"], &bad);
         assert!(hits.iter().any(|v| v.contains("empty_target.rs")));
         assert!(hits.iter().any(|v| v.contains("dead_mod/mod.rs")));
         assert!(hits.iter().any(|v| v.contains("common/unwired.rs")));
@@ -801,7 +801,7 @@ mod tests {
 }
 "#;
         let spec = MonitoredErrorEnum {
-            file: "crates/demo/src/err.rs",
+            file: "substrate/abstraction/demo/src/err.rs",
             enum_name: "SampleError",
             forbid_raw_string: false,
         };

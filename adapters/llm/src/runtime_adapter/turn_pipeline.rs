@@ -21,6 +21,7 @@ use liminika_runtime::{
     SlotHookErrorKind, SpaceId, TopologyGraph,
 };
 
+use crate::calibration::CalibrationError;
 use crate::confinement::TextSensitivity;
 use crate::kernel_adapter::{
     DEFAULT_MEMORY_CAPACITY, LlmTurnInput, PORT_ANCHOR, PORT_EGRESS, PORT_RESIDUAL, PORT_SECRET,
@@ -28,7 +29,6 @@ use crate::kernel_adapter::{
 };
 use crate::math::cosine_similarity;
 use crate::pooling::NullCalibrationEnvelope;
-use crate::prebake::PrebakeError;
 use crate::simhash::{FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy};
 
 use super::slot_cache::{LlmSlot, LlmSlotCache};
@@ -623,21 +623,21 @@ pub(super) struct SlotSyncHook<'a> {
 fn classify_runtime_error(err: &LlmRuntimeError) -> SlotHookErrorKind {
     match err {
         LlmRuntimeError::UnregisteredSlot { .. } => SlotHookErrorKind::Unavailable,
-        LlmRuntimeError::Prebake {
-            error: PrebakeError::FingerprintMismatch,
+        LlmRuntimeError::Calibration {
+            error: CalibrationError::FingerprintMismatch,
             ..
         }
-        | LlmRuntimeError::SharedPrebake {
-            error: PrebakeError::FingerprintMismatch,
+        | LlmRuntimeError::SharedCalibration {
+            error: CalibrationError::FingerprintMismatch,
             ..
         }
         | LlmRuntimeError::PathGuard(_)
         | LlmRuntimeError::InvalidCacheExtension => SlotHookErrorKind::Incompatible,
-        LlmRuntimeError::Prebake { .. }
-        | LlmRuntimeError::SharedPrebake { .. }
+        LlmRuntimeError::Calibration { .. }
+        | LlmRuntimeError::SharedCalibration { .. }
         | LlmRuntimeError::SlotConstructionFailed(_) => SlotHookErrorKind::Corrupted,
         LlmRuntimeError::Io { .. } => SlotHookErrorKind::Io,
-        LlmRuntimeError::DomainRuntime(_) => SlotHookErrorKind::Other,
+        LlmRuntimeError::Runtime(_) => SlotHookErrorKind::Other,
     }
 }
 

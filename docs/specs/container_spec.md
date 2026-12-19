@@ -7,7 +7,7 @@ LiminiKa organizes blueprints, portable packages, disposable executor caches, an
 | | **Truth (Durable / Authoritative)** | **Transport / Disposable (Derived)** |
 | :--- | :--- | :--- |
 | **Portable (Shareable)** | **`.lmnk`** — UTF-8 declarative structure-only boundary blueprint ([`.lmnk` Spec](./lmnk_spec.md)) | **`.lmnkp`** — 64 B-aligned Store-ZIP package (`PORTABLE_PACKAGE`, three-stage validation, BLAKE3/SHA-256 + Ed25519) |
-| **Local-Only (Never Exported)** | **`.lmnkl`** — Local dormant space state (`SNAPSHOT \| LOCAL`, 3-section epoch parity, `.corrupt` quarantine) | **`.lmnkc`** — Local disposable executor/prebake cache (`COMPILED_CACHE \| LOCAL`, fingerprint-guarded) |
+| **Local-Only (Never Exported)** | **`.lmnkl`** — Local dormant space state (`SNAPSHOT \| LOCAL`, 3-section epoch parity, `.corrupt` quarantine) | **`.lmnkc`** — Local disposable executor/calibration cache (`COMPILED_CACHE \| LOCAL`, fingerprint-guarded) |
 
 Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`) and custom section IDs (`0x0100..=0xFEFF`) regardless of filename, allowing upper-layer applications to inherit the format with custom extensions while retaining identical confinement guarantees.
 
@@ -44,7 +44,7 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 - Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`. Duplicate `kind` IDs are unconditionally rejected.
 - **Namespace Policy (`is_valid_section_kind`)**:
   - `0x0000..=0x00FF` (Core registry): IDs `1`, `2`, and `6` only (`0`, `3`, `4`, `5`, and unassigned IDs fail closed).
-  - `0x0100..=0xFEFF` (Custom extensions): Open namespace for runtime/adapter payloads (e.g., `0x0100..=0x0105` for LLM Prebake v2, `0x0110` for immutable `.lmnkp` resource assets).
+  - `0x0100..=0xFEFF` (Custom extensions): Open namespace for runtime/adapter payloads (e.g., `0x0100..=0x0105` for LLM Calibration v2, `0x0110` for immutable `.lmnkp` resource assets).
   - `0xFF00..=0xFFFF` (Reserved security): `0xFF01`, `0xFF02`, and `0xFF03` only.
 
 ### 2.3 Canonical Section Kind Registry
@@ -57,7 +57,7 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 | `4` | _(reserved)_ | `Lv.2 core` | Reserved core section ID (rejected fail-closed) |
 | `5` | _(reserved)_ | `Lv.2 core` | Reserved core section ID (rejected fail-closed) |
 | `6` | `SECTION_KIND_KERNEL_STATE` | `Lv.2 core` | Serialized `KernelState` (`20 B`) |
-| `0x0100..=0x0105` | `SECTION_PREBAKE_*` | `adapters/llm` | Prebake v2 metadata, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0105` SimHash hyperplanes |
+| `0x0100..=0x0105` | `SECTION_CALIBRATION_*` | `adapters/llm` | Calibration v2 metadata, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0105` SimHash hyperplanes |
 | `0x0110` | `SECTION_KIND_IMMUTABLE_ASSET` | `Lv.3 runtime` | Sealed immutable resource payload (`PORTABLE_PACKAGE \| IMMUTABLE`) |
 | `0xFF01` | `SECTION_KIND_CONTENT_HASH` | `Lv.3 runtime` | `32 B` SHA-256 content digest (explicit compatibility option) |
 | `0xFF02` | `SECTION_KIND_SIGNATURE` | `Lv.3 runtime` | `64 B` Ed25519 signature (`verify_strict`), bound to `algo.section_kind()` |
@@ -65,9 +65,9 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 
 ---
 
-## 3. Cryptographic Integrity (`substrate/interpretation/runtime/src/integrity.rs` + `platform/crypto`)
+## 3. Cryptographic Integrity (`substrate/interpretation/runtime/src/integrity_codec.rs` + `platform/crypto`)
 
-Pure `R1` integrity transcripts and verification logic live in `substrate/interpretation/runtime/src/integrity.rs`, while all physical cryptographic operations are isolated inside `platform/crypto` (`liminika-platform-crypto`) using 5 audited Ed2024 crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Weak algorithms (MD5, SHA-1) do not exist at the type level.
+Pure `R1` integrity transcripts and verification logic live in `substrate/interpretation/runtime/src/integrity_codec.rs`, while all physical cryptographic operations are isolated inside `platform/crypto` (`liminika-platform-crypto`) using 5 audited Ed2024 crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Weak algorithms (MD5, SHA-1) do not exist at the type level.
 
 - **Algorithm Selection (`HashAlgorithm`)**:
   - **Default**: `HashAlgorithm::Blake3` (`0xFF03` / `integrity.blake3`).

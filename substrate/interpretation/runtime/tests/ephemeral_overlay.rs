@@ -5,7 +5,7 @@
 //! 1. Heartbeat-resistant `effective_deviation_window` surviving 100+ nominal heartbeats with 0-bit
 //!    visibility isolation between `PublicOnly` and `local_only` / `SECRET` spaces.
 //! 2. Cold-path two-plane `BoundaryStrain` (`public_strain` vs `local_strain`) zero-nominal drift,
-//!    ceiling saturation, deterministic recovery decay, and 0-bit twin-world non-interference.
+//!    ceiling saturation, deterministic recovery decay, and 0-bit paired-run non-interference.
 //! 3. `local_only` `EphemeralOverlay` full lifecycle: fail-closed public rejection, bounded slot
 //!    exhaustion, zero-residue `delete_state`, generational `StaleHandle` non-aliasing,
 //!    `Clearance<Commit>` epoch-bound quarantine promotion, 100% `OverlayError` variant coverage,
@@ -31,12 +31,11 @@ use liminika_liminal::{
 };
 use liminika_runtime::{
     AbsenceClockMode, BOUNDARY_STRAIN_MAX, BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain,
-    DEVIATION_WINDOW_BITS, DecayUnitSec, DomainMapFilter, DomainRuntime, DomainStepRequest,
-    DormantSpaceState, GraphBlueprint, MAX_EPHEMERAL_OVERLAYS, NoopStateStore, ObserverIndex,
-    OverlayError, OverlayHandle, OverlaySpawnRequest, PageLocator, PersistenceMode,
-    RUNTIME_BOUND_AXES, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
-    StaticTelemetrySource, TelemetryScope, TopologyGraph, WallClockSec, is_deviation_pulse,
-    pulse_deviation_energy,
+    DEVIATION_WINDOW_BITS, DecayUnitSec, DormantSpaceState, GraphBlueprint, MAX_EPHEMERAL_OVERLAYS,
+    MapFilter, NoopStateStore, ObserverIndex, OverlayError, OverlayHandle, OverlaySpawnRequest,
+    PageLocator, PersistenceMode, RUNTIME_BOUND_AXES, Runtime, SpaceBlueprint, SpaceId,
+    SpaceStateStore, StateStoreError, StaticTelemetrySource, StepRequest, TelemetryScope,
+    TopologyGraph, WallClockSec, is_deviation_pulse, pulse_deviation_energy,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -126,7 +125,7 @@ fn build_leaf_topology(local_only: bool) -> SpaceTopology {
 /// - `SpaceId(0)`: `pub_hub` (portable root)
 /// - `SpaceId(1)`: `pub_leaf_a` (portable child, sig `0x1122_3344`)
 /// - `SpaceId(2)`: `pub_leaf_b` (portable child, sig `0x1122_3355`)
-/// - `SpaceId(3)`: `local_vault` (`local_only` root, sig `0x99AA_BBCC`)
+/// - `SpaceId(3)`: `local_confined` (`local_only` root, sig `0x99AA_BBCC`)
 fn build_test_blueprint() -> GraphBlueprint {
     let bounds = default_bounds();
     let res = default_residual();
@@ -140,7 +139,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x1122_0000,
-                domain_tag: 1,
+                space_tag: 1,
                 topology: build_hub_topology(),
                 bound_specs: bounds,
                 residual: res,
@@ -160,7 +159,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x1122_3344,
-                domain_tag: 2,
+                space_tag: 2,
                 topology: build_leaf_topology(false),
                 bound_specs: bounds,
                 residual: res,
@@ -180,7 +179,7 @@ fn build_test_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x1122_3355,
-                domain_tag: 3,
+                space_tag: 3,
                 topology: build_leaf_topology(false),
                 bound_specs: bounds,
                 residual: res,
@@ -193,20 +192,20 @@ fn build_test_blueprint() -> GraphBlueprint {
                 root_domain: None,
             },
             SpaceBlueprint {
-                name: "local_vault".to_string(),
+                name: "local_confined".to_string(),
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0x99AA_BBCC,
-                domain_tag: 99,
+                space_tag: 99,
                 topology: build_leaf_topology(true),
                 bound_specs: bounds,
                 residual: res,
                 page_locator: PageLocator {
-                    blueprint_rel: "local_vault.lmnk".to_string(),
-                    state_rel: Some("state/local_vault.lmnkl".to_string()),
+                    blueprint_rel: "local_confined.lmnk".to_string(),
+                    state_rel: Some("state/local_confined.lmnkl".to_string()),
                 },
                 executor_slot: None,
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::DISABLED)),
@@ -266,7 +265,7 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
     let origin = WallClockSec::new(1_760_000_000);
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
 
-    let mut rt_a = DomainRuntime::new(
+    let mut rt_a = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -274,7 +273,7 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
         origin,
     )
     .expect("world A");
-    let mut rt_b = DomainRuntime::new(
+    let mut rt_b = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -288,8 +287,8 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
     for rt in [&mut rt_a, &mut rt_b] {
         let mut budget = StepBudget::new(8);
         let out = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &dev_inp,
                     query_sig: 0x1122_3344,
@@ -324,8 +323,8 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
         for rt in [&mut rt_a, &mut rt_b] {
             let mut budget = StepBudget::new(4);
             let out = rt
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: SpaceId(0),
                         base_input: &nom_inp,
                         query_sig: 0x7788_99AA,
@@ -368,14 +367,14 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
         Some((1, 1))
     );
 
-    // Step 3: Flood World B's `local_vault` (SpaceId(3)) with 40 confined deviation turns.
+    // Step 3: Flood World B's `local_confined` (SpaceId(3)) with 40 confined deviation turns.
     let sec_dev = deviation_input(0x99AA_BBCC, 110, true);
     let mut confined_dev_hits = 0usize;
     for t in 0..40u64 {
         let mut budget = StepBudget::new(4);
         let out = rt_b
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(3),
                     base_input: &sec_dev,
                     query_sig: 0x99AA_BBCC,
@@ -392,7 +391,7 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
     assert_eq!(confined_dev_hits, 40);
 
     // Positive control: LocalInclusive in World B observes saturated 32-bit deviation window on
-    // `local_vault`, whereas PublicOnly hides `local_vault` (`None`) and matches World A bit-exact.
+    // `local_confined`, whereas PublicOnly hides `local_confined` (`None`) and matches World A bit-exact.
     assert_eq!(
         rt_b.whole_view(TelemetryScope::LocalInclusive)
             .space_deviation_window(SpaceId(3)),
@@ -451,7 +450,7 @@ fn boundary_strain_two_plane_saturation_decay_and_zero_nominal_drift() {
     let origin = WallClockSec::new(1_760_000_000);
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
 
-    let mut rt_a = DomainRuntime::new(
+    let mut rt_a = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -459,7 +458,7 @@ fn boundary_strain_two_plane_saturation_decay_and_zero_nominal_drift() {
         origin,
     )
     .expect("world A");
-    let mut rt_b = DomainRuntime::new(
+    let mut rt_b = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -473,8 +472,8 @@ fn boundary_strain_two_plane_saturation_decay_and_zero_nominal_drift() {
     for t in 1..=32u64 {
         let mut b = StepBudget::new(4);
         let out = rt_a
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &nom_inp,
                     query_sig: 0x7788_99AA,
@@ -498,15 +497,15 @@ fn boundary_strain_two_plane_saturation_decay_and_zero_nominal_drift() {
     );
     assert!(rt_a.public_whole_view().boundary_strain().is_zero());
 
-    // 2. Twin-world isolation: saturate `local_strain` to `BOUNDARY_STRAIN_MAX` in World B using
-    //    `local_vault` deviations while World A stays idle on `local_vault`.
+    // 2. Paired-run isolation: saturate `local_strain` to `BOUNDARY_STRAIN_MAX` in World B using
+    //    `local_confined` deviations while World A stays idle on `local_confined`.
     let sec_dev = deviation_input(0x99AA_BBCC, 120, true);
     let mut local_dev_hits = 0usize;
     for t in 1..=24u64 {
         let mut b = StepBudget::new(4);
         let _ = rt_b
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(3),
                     base_input: &sec_dev,
                     query_sig: 0x99AA_BBCC,
@@ -548,8 +547,8 @@ fn boundary_strain_two_plane_saturation_decay_and_zero_nominal_drift() {
     for t in 1..=12u64 {
         let mut b = StepBudget::new(8);
         let _ = rt_a
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &pub_dev,
                     query_sig: 0x1122_3344,
@@ -571,8 +570,8 @@ fn boundary_strain_two_plane_saturation_decay_and_zero_nominal_drift() {
         recovery_steps += 1;
         let mut b = StepBudget::new(4);
         let _ = rt_a
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &nom_inp,
                     query_sig: 0x7788_99AA,
@@ -601,7 +600,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
     let store_b = MemStore::default();
 
-    let mut rt_a = DomainRuntime::new(
+    let mut rt_a = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -609,7 +608,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
         origin,
     )
     .expect("world A");
-    let mut rt_b = DomainRuntime::new(
+    let mut rt_b = Runtime::new(
         &bp,
         Box::new(store_b.clone()),
         16,
@@ -643,7 +642,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     );
     hit_public_rejected += 1;
 
-    //    (c) StrainBelowThreshold on local_vault when strain == 0
+    //    (c) StrainBelowThreshold on local_confined when strain == 0
     assert_eq!(
         rt_b.spawn_ephemeral_overlay(OverlaySpawnRequest::for_local_space(
             SpaceId(3),
@@ -656,14 +655,14 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     );
     hit_strain_rejected += 1;
 
-    // 2. Step identical public turn in World A and World B, then drive World B local_vault past
+    // 2. Step identical public turn in World A and World B, then drive World B local_confined past
     //    BOUNDARY_STRAIN_OVERLAY_THRESHOLD.
     let pub_inp = nominal_input(0x1122_3344);
     for rt in [&mut rt_a, &mut rt_b] {
         let mut b = StepBudget::new(8);
         let _ = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &pub_inp,
                     query_sig: 0x1122_3344,
@@ -680,8 +679,8 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     for t in 0..4u64 {
         let mut b = StepBudget::new(4);
         let _ = rt_b
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(3),
                     base_input: &sec_dev,
                     query_sig: 0x99AA_BBCC,
@@ -848,8 +847,8 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     assert_eq!(pub_b.overlay_snapshot(new_h0), None);
     assert_eq!(pub_b.promoted_overlays(), None);
     assert_eq!(
-        pub_a.render_live_mermaid(DomainMapFilter::All),
-        pub_b.render_live_mermaid(DomainMapFilter::All)
+        pub_a.render_live_mermaid(MapFilter::All),
+        pub_b.render_live_mermaid(MapFilter::All)
     );
     assert_eq!(
         rt_a.graph().public_base_crc32(),
@@ -878,9 +877,9 @@ fn ephemeral_overlay_paged_vs_unpaged_deterministic_parity() {
     let telemetry = StaticTelemetrySource::new([2_048, 2_048]);
     let store = MemStore::default();
 
-    let mut rt_paged = DomainRuntime::new(&bp, Box::new(store), 1, DecayUnitSec::DISABLED, origin)
+    let mut rt_paged = Runtime::new(&bp, Box::new(store), 1, DecayUnitSec::DISABLED, origin)
         .expect("paged runtime");
-    let mut rt_unpaged = DomainRuntime::new(
+    let mut rt_unpaged = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -904,8 +903,8 @@ fn ephemeral_overlay_paged_vs_unpaged_deterministic_parity() {
         let mut bp_b = StepBudget::new(8);
         let mut bu_b = StepBudget::new(8);
         let out_p = rt_paged
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: focus,
                     base_input: inp,
                     query_sig: sig,
@@ -917,8 +916,8 @@ fn ephemeral_overlay_paged_vs_unpaged_deterministic_parity() {
             )
             .expect("paged step");
         let out_u = rt_unpaged
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: focus,
                     base_input: inp,
                     query_sig: sig,

@@ -608,7 +608,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
         ep,
         InferenceDialect::LlamaCompletion,
         PublicText::new("local-model"),
-        ConfinedText::new(format!("vault={SECRET_CANARY}")),
+        ConfinedText::new(format!("confined={SECRET_CANARY}")),
     );
     confined_req.dedicated_slot_id = Some(3);
 
@@ -711,7 +711,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
 }
 
 #[test]
-fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() {
+fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() {
     let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
     let axis = AxisId::new(2).expect("axis");
     let mut hit_guard = 0usize;
@@ -920,7 +920,7 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
     }
 
     // -------------------------------------------------------------------------
-    // Vector 7: Cross-turn twin-world 0-bit non-interference on PublicOnly EventSink,
+    // Vector 7: Cross-turn paired-run 0-bit non-interference on PublicOnly EventSink,
     // public_turn_epoch, latest_latency_sample, and latest_axis_reading.
     // -------------------------------------------------------------------------
     {
@@ -1018,7 +1018,7 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
 }
 
 #[test]
-fn track_u_wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
+fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     use liminika_llama::http::{stream_http_sse, write_http_post_request};
     use liminika_llama::json_stream::{TokenEvent, parse_sse_json_event};
     use liminika_llama::stream_arbiter::{

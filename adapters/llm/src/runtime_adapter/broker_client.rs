@@ -1,11 +1,11 @@
-// name: adapters/llm/src/runtime_adapter/broker_domain.rs
+// name: adapters/llm/src/runtime_adapter/broker_client.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! [`BrokerDomain`] adapter binding [`LlmSlotCache`] to `liminika-runtime`'s single
+//! [`BrokerClient`] adapter binding [`LlmSlotCache`] to `liminika-runtime`'s single
 //! [`liminika_runtime::ResourceBroker`].
 
 use liminika_runtime::{
-    AxisId, BrokerDomain, BrokerRecencyView, DomainId, ExecutorSlotId, OffloadTier, ReclaimResult,
+    AxisId, BrokerClient, BrokerRecencyView, ClientId, ExecutorSlotId, OffloadTier, ReclaimResult,
     SpaceId,
 };
 
@@ -21,11 +21,11 @@ pub const DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS: usize = 64;
 /// Hard upper bound for configurable quarantine table capacity (`256`).
 pub const MAX_QUARANTINED_RESTORE_SLOTS: usize = 256;
 
-/// [`BrokerDomain`] adapter binding an [`LlmSlotCache`] directly to `liminika-runtime`'s single
+/// [`BrokerClient`] adapter binding an [`LlmSlotCache`] directly to `liminika-runtime`'s single
 /// [`liminika_runtime::ResourceBroker`] while keeping `substrate/` (`0` LLM deps) strictly orthogonal.
 #[derive(Debug)]
-pub struct LlmBrokerDomain<'a> {
-    domain_id: DomainId,
+pub struct LlmBrokerClient<'a> {
+    client_id: ClientId,
     space_id: SpaceId,
     axis_mask: u8,
     tier: OffloadTier,
@@ -39,18 +39,18 @@ pub struct LlmBrokerDomain<'a> {
     quarantine_overflow_evictions: u64,
 }
 
-impl<'a> LlmBrokerDomain<'a> {
-    /// Creates a new [`LlmBrokerDomain`] exposing `cache` to [`liminika_runtime::ResourceBroker`].
+impl<'a> LlmBrokerClient<'a> {
+    /// Creates a new [`LlmBrokerClient`] exposing `cache` to [`liminika_runtime::ResourceBroker`].
     #[must_use]
     pub fn new(
-        domain_id: DomainId,
+        client_id: ClientId,
         space_id: SpaceId,
         axis_mask: u8,
         focused: bool,
         cache: &'a mut LlmSlotCache,
     ) -> Self {
         Self {
-            domain_id,
+            client_id,
             space_id,
             axis_mask,
             tier: OffloadTier::Tier0,
@@ -236,9 +236,9 @@ impl<'a> LlmBrokerDomain<'a> {
     }
 }
 
-impl BrokerDomain for LlmBrokerDomain<'_> {
-    fn domain_id(&self) -> DomainId {
-        self.domain_id
+impl BrokerClient for LlmBrokerClient<'_> {
+    fn client_id(&self) -> ClientId {
+        self.client_id
     }
 
     fn space_id(&self) -> SpaceId {
@@ -276,7 +276,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
         }
     }
 
-    fn suspend_domain(&mut self) -> bool {
+    fn suspend_client(&mut self) -> bool {
         if self.focused || self.suspended {
             return false;
         }
@@ -316,7 +316,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
                 self.record_restore_failure(sid, slot_id);
                 return false;
             }
-            // Do not phantom-wake a suspended domain whose queued slots all failed into quarantine
+            // Do not spurious-wake a suspended domain whose queued slots all failed into quarantine
             // with zero resident capacity recovered.
             if self.has_quarantine_degradation()
                 && !saw_already_resident

@@ -42,19 +42,19 @@ impl BoundaryRole {
     }
 }
 
-/// Orthogonal pure-abstraction domain governing Relative Topology Law R1 (`Rank 0 -> Rank 0`
-/// dependencies are allowed strictly within the same domain; cross-domain coupling must pass
+/// Orthogonal pure-abstraction family governing Relative Topology Law R1 (`Rank 0 -> Rank 0`
+/// dependencies are allowed strictly within the same family; cross-family coupling must pass
 /// through a `Rank 1` Interpretation gateway).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AbstractionDomain {
+pub enum AbstractionFamily {
     /// Domain-agnostic core boundary lattice & kernel substrate (`liminal`, `kernel`, `core`).
     CoreBoundary,
     /// Domain-agnostic continuous projection & spectral math (`adapters/projection`).
     ProjectionMath,
 }
 
-impl AbstractionDomain {
-    /// Human-readable domain label rendered in `ARCHITECTURE_MAP.md`.
+impl AbstractionFamily {
+    /// Human-readable family label rendered in `ARCHITECTURE_MAP.md`.
     pub const fn label(self) -> &'static str {
         match self {
             Self::CoreBoundary => "CoreBoundary",
@@ -177,8 +177,8 @@ pub enum CrateRole {
     CoreRuntime,
     /// Environment-independent pure adapter crate under `adapters/` (`0 std::fs`, `0 ext`, WASM).
     PortableAdapter,
-    /// Domain adapter crate under `adapters/` (`0 unsafe`, `0 ext`, `0 std::fs`, WASM).
-    DomainAdapter,
+    /// Workload adapter crate under `adapters/` (`0 unsafe`, `0 ext`, `0 std::fs`, WASM).
+    WorkloadAdapter,
     /// Single-capability OS or cryptographic realization layer under `platform/`.
     PlatformLayer,
     /// Application wiring shell under `apps/`.
@@ -193,7 +193,7 @@ impl CrateRole {
         match self {
             Self::CoreRuntime => "core_runtime",
             Self::PortableAdapter => "portable_adapter",
-            Self::DomainAdapter => "domain_adapter",
+            Self::WorkloadAdapter => "workload_adapter",
             Self::PlatformLayer => "platform_layer",
             Self::AppShell => "app_shell",
             Self::Tooling => "tooling",
@@ -205,7 +205,7 @@ impl CrateRole {
         match raw {
             "core_runtime" => Some(Self::CoreRuntime),
             "portable_adapter" => Some(Self::PortableAdapter),
-            "domain_adapter" => Some(Self::DomainAdapter),
+            "workload_adapter" => Some(Self::WorkloadAdapter),
             "platform_layer" => Some(Self::PlatformLayer),
             "app_shell" => Some(Self::AppShell),
             "tooling" => Some(Self::Tooling),
@@ -217,7 +217,7 @@ impl CrateRole {
     pub const fn tier(self) -> WorkspaceTier {
         match self {
             Self::CoreRuntime => WorkspaceTier::CoreRuntime,
-            Self::PortableAdapter | Self::DomainAdapter => WorkspaceTier::Adapter,
+            Self::PortableAdapter | Self::WorkloadAdapter => WorkspaceTier::Adapter,
             Self::PlatformLayer => WorkspaceTier::Platform,
             Self::AppShell => WorkspaceTier::App,
             Self::Tooling => WorkspaceTier::Tooling,
@@ -236,8 +236,8 @@ pub enum EnvelopeProfile {
     CoreFfiAudited,
     /// Core-grade pure adapter (`0 unsafe`, `0 std::fs`, `0 ext`, WASM, domain-agnostic vocab).
     PortableAdapter,
-    /// Pure domain adapter (`0 unsafe`, `0 ext`, `0 std::fs`, WASM, optional runtime gate).
-    DomainAdapter,
+    /// Pure workload adapter (`0 unsafe`, `0 ext`, `0 std::fs`, WASM, optional runtime gate).
+    WorkloadAdapter,
     /// Single-capability physical realization crate (`platform/{fs,crypto,net,process}`).
     PlatformLayer,
     /// Official CLI binary application (`apps/liminika/cli`).
@@ -256,7 +256,7 @@ impl EnvelopeProfile {
             Self::CoreStdPure => "core_std_pure",
             Self::CoreFfiAudited => "core_ffi_audited",
             Self::PortableAdapter => "portable_adapter",
-            Self::DomainAdapter => "domain_adapter",
+            Self::WorkloadAdapter => "workload_adapter",
             Self::PlatformLayer => "platform_layer",
             Self::AppCli => "app_cli",
             Self::AppShell => "app_shell",
@@ -271,7 +271,7 @@ impl EnvelopeProfile {
             "core_std_pure" => Some(Self::CoreStdPure),
             "core_ffi_audited" => Some(Self::CoreFfiAudited),
             "portable_adapter" => Some(Self::PortableAdapter),
-            "domain_adapter" => Some(Self::DomainAdapter),
+            "workload_adapter" => Some(Self::WorkloadAdapter),
             "platform_layer" => Some(Self::PlatformLayer),
             "app_cli" => Some(Self::AppCli),
             "app_shell" => Some(Self::AppShell),
@@ -285,7 +285,7 @@ impl EnvelopeProfile {
         match self {
             Self::CoreNoStd | Self::CoreStdPure | Self::CoreFfiAudited => CrateRole::CoreRuntime,
             Self::PortableAdapter => CrateRole::PortableAdapter,
-            Self::DomainAdapter => CrateRole::DomainAdapter,
+            Self::WorkloadAdapter => CrateRole::WorkloadAdapter,
             Self::PlatformLayer => CrateRole::PlatformLayer,
             Self::AppCli | Self::AppShell => CrateRole::AppShell,
             Self::VerificationEnvelope => CrateRole::Tooling,
@@ -373,8 +373,8 @@ pub struct CrateSpec {
     pub envelope_profile: EnvelopeProfile,
     /// Ontological three-role boundary classification.
     pub boundary_role: BoundaryRole,
-    /// Orthogonal pure-abstraction domain (`Some(...)` strictly for `Rank 0` `Abstraction` crates).
-    pub abstraction_domain: Option<AbstractionDomain>,
+    /// Orthogonal pure-abstraction family (`Some(...)` strictly for `Rank 0` `Abstraction` crates).
+    pub abstraction_family: Option<AbstractionFamily>,
     /// `true` when this crate is a member of root `Cargo.toml` `[workspace].members`.
     pub is_root_member: bool,
     /// Stable Mermaid node identifier.
@@ -415,7 +415,7 @@ pub struct CrateSpec {
     pub has_lib: bool,
     /// Whether the crate has a `src/main.rs` target.
     pub has_bin: bool,
-    /// Optional `--no-default-features` runtime-bridge isolation rules.
+    /// Optional `--no-default-features` runtime-adapter isolation rules.
     pub runtime_feature_isolation: Option<RuntimeFeatureIsolation>,
 }
 
@@ -476,7 +476,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
         boundary_role: BoundaryRole::Abstraction,
-        abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+        abstraction_family: Some(AbstractionFamily::CoreBoundary),
         is_root_member: true,
         node_id: "Lv0",
         level: "Lv.0",
@@ -507,7 +507,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
         boundary_role: BoundaryRole::Abstraction,
-        abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+        abstraction_family: Some(AbstractionFamily::CoreBoundary),
         is_root_member: true,
         node_id: "Lv1",
         level: "Lv.1",
@@ -538,7 +538,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
         boundary_role: BoundaryRole::Abstraction,
-        abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+        abstraction_family: Some(AbstractionFamily::CoreBoundary),
         is_root_member: true,
         node_id: "Lv2",
         level: "Lv.2",
@@ -569,7 +569,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdPure,
         boundary_role: BoundaryRole::Interpretation,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "Spec",
         level: "Lv.3 Spec",
@@ -600,7 +600,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdPure,
         boundary_role: BoundaryRole::Interpretation,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "Runtime",
         level: "Lv.3 Runtime",
@@ -636,7 +636,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreFfiAudited,
         boundary_role: BoundaryRole::Interpretation,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "Ffi",
         level: "Lv.3 FFI",
@@ -667,7 +667,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::PortableAdapter,
         envelope_profile: EnvelopeProfile::PortableAdapter,
         boundary_role: BoundaryRole::Abstraction,
-        abstraction_domain: Some(AbstractionDomain::ProjectionMath),
+        abstraction_family: Some(AbstractionFamily::ProjectionMath),
         is_root_member: true,
         node_id: "AdapterProjection",
         level: "Adapter Projection",
@@ -695,10 +695,10 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-llm",
         ident_name: "liminika_llm",
         tier: WorkspaceTier::Adapter,
-        role: CrateRole::DomainAdapter,
-        envelope_profile: EnvelopeProfile::DomainAdapter,
+        role: CrateRole::WorkloadAdapter,
+        envelope_profile: EnvelopeProfile::WorkloadAdapter,
         boundary_role: BoundaryRole::Interpretation,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "AdapterLlm",
         level: "Adapter LLM",
@@ -736,7 +736,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::PlatformLayer,
         envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "PlatformFs",
         level: "Platform FS",
@@ -767,7 +767,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::PlatformLayer,
         envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "PlatformCrypto",
         level: "Platform Crypto",
@@ -798,7 +798,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::PlatformLayer,
         envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "PlatformNet",
         level: "Platform Net",
@@ -829,7 +829,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::PlatformLayer,
         envelope_profile: EnvelopeProfile::PlatformLayer,
         boundary_role: BoundaryRole::Realization,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "PlatformProcess",
         level: "Platform Process",
@@ -866,7 +866,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::AppShell,
         envelope_profile: EnvelopeProfile::AppCli,
         boundary_role: BoundaryRole::Realization,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "AppCli",
         level: "App CLI",
@@ -909,7 +909,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::AppShell,
         envelope_profile: EnvelopeProfile::AppShell,
         boundary_role: BoundaryRole::Realization,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "AppLlama",
         level: "App Llama",
@@ -949,7 +949,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::Tooling,
         envelope_profile: EnvelopeProfile::VerificationEnvelope,
         boundary_role: BoundaryRole::Envelope,
-        abstraction_domain: None,
+        abstraction_family: None,
         is_root_member: true,
         node_id: "Xtask",
         level: "Tooling",

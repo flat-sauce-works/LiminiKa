@@ -20,7 +20,7 @@ use liminika_liminal::{
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_BOUND_CEILING,
     PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT,
     PULSE_FLAG_FAULT, PULSE_FLAG_JUNCTION_ACTIVE, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
-    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED, PULSE_FLAG_TIMELESS_DOMAIN,
+    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED, PULSE_FLAG_TIMELESS,
     PULSE_FLAG_TOPOLOGY_VIEW, PULSE_TRIGGER_BOUND_CONTRACTED, PULSE_TRIGGER_FAULT,
     PULSE_TRIGGER_JUNCTION_RESOLVED, PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO,
     PULSE_TRIGGER_RESIDUAL_EMITTED, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT,
@@ -393,12 +393,12 @@ fn build_fault_decision(
     state: &mut KernelState,
     policy: &KernelPolicy,
     scope_mask: u16,
-    is_timeless_domain: bool,
+    is_timeless_space: bool,
     extra_flags: u16,
     active_tag_mask: u8,
     taint_restrict_mask: u8,
 ) -> KernelDecision {
-    if !is_timeless_domain {
+    if !is_timeless_space {
         state
             .resource_bound
             .observe_load(policy.bound_spec, Q15_UNIT, true);
@@ -470,9 +470,9 @@ pub fn step_kernel_validated(
 ) -> KernelDecision {
     let topology = validated_topology.inner();
     let active_mask = input.scope.active_mask();
-    let is_timeless_domain = topology.is_timeless_domain();
-    let domain_flag = if is_timeless_domain {
-        PULSE_FLAG_TIMELESS_DOMAIN
+    let is_timeless_space = topology.is_timeless_space();
+    let domain_flag = if is_timeless_space {
+        PULSE_FLAG_TIMELESS
     } else {
         0
     };
@@ -483,21 +483,21 @@ pub fn step_kernel_validated(
         || !state.is_valid()
         || !input.scope.is_valid(topology.valid_port_mask)
     {
-        if !is_timeless_domain {
+        if !is_timeless_space {
             state.epoch_id = state.epoch_id.next();
         }
         return build_fault_decision(
             state,
             policy,
             active_mask,
-            is_timeless_domain,
+            is_timeless_space,
             domain_flag,
             0,
             0,
         );
     }
 
-    if !is_timeless_domain {
+    if !is_timeless_space {
         state.epoch_id = state.epoch_id.next();
     }
 
@@ -657,7 +657,7 @@ pub fn step_kernel_validated(
             state,
             policy,
             active_mask,
-            is_timeless_domain,
+            is_timeless_space,
             domain_flag | view_flag,
             turn_taint_tags.raw(),
             turn_restrict_bits,
@@ -677,12 +677,12 @@ pub fn step_kernel_validated(
 
     // Update turn-cadence ResourceBound & EnergyTrace (completely frozen on `TOPOLOGY_FLAG_TIMELESS`).
     let prev_baseline = state.resource_bound.baseline_q15;
-    if !is_timeless_domain {
+    if !is_timeless_space {
         state
             .resource_bound
             .observe_load(policy.bound_spec, peak_pressure_q15, false);
     }
-    let raw_delta = if is_timeless_domain {
+    let raw_delta = if is_timeless_space {
         0i32
     } else {
         (peak_pressure_q15.min(Q15_UNIT) as i32) - (prev_baseline as i32)
@@ -695,7 +695,7 @@ pub fn step_kernel_validated(
         raw_delta as i16
     };
 
-    let emitted_residual_q7 = if is_timeless_domain {
+    let emitted_residual_q7 = if is_timeless_space {
         0
     } else {
         if deposit_energy_q7 > 0 {
@@ -1359,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn timeless_domain_freezes_epoch_and_residual_while_preserving_fault_priority() {
+    fn timeless_space_freezes_epoch_and_residual_while_preserving_fault_priority() {
         use crate::invariants::TOPOLOGY_FLAG_TIMELESS;
 
         let mut topo = SpaceTopology::empty();
@@ -1395,7 +1395,7 @@ mod tests {
         assert_eq!(state.epoch_id, LogicalEpoch::new(42));
         assert_eq!(state.residual_trace, frozen_trace);
         assert_eq!(d.emitted_residual_q7, 0);
-        assert_ne!(d.pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN, 0);
+        assert_ne!(d.pulse.pulse_flags & PULSE_FLAG_TIMELESS, 0);
         assert!(d.pulse.validate_invariants());
 
         // External fault remains highest priority even on a Timeless domain.
@@ -1850,7 +1850,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_scope_observations_never_imprint_or_mint_clearances() {
+    fn out_of_scope_observations_never_deposit_or_mint_clearances() {
         let mut topo = SpaceTopology::empty();
         topo.port_count = 3;
         topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
@@ -1947,7 +1947,7 @@ mod tests {
     }
 
     #[test]
-    fn deep_audit_kernel_regressions_a1_a2_a4_a6_a7_a8_a9() {
+    fn kernel_regressions_freeze_clamp_saturation_and_taint_monotonicity() {
         use crate::invariants::{
             PORT_ROLE_TIMELESS, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
         };
@@ -2145,12 +2145,12 @@ mod tests {
     }
 
     #[test]
-    fn timeless_freeze_floored_echo_convergence_and_clause_monotonicity() {
+    fn timeless_freeze_floored_residual_convergence_and_clause_monotonicity() {
         use crate::invariants::{PORT_ROLE_TOPOLOGY_VIEW, TOPOLOGY_FLAG_TIMELESS};
         use liminika_liminal::PolicyClause;
 
-        // 1. Bulwark 4 (Freeze Exactness): TIMELESS domain freezes ALL fields of KernelState on
-        //    both normal load spikes and faults while preserving PULSE_FLAG_TIMELESS_DOMAIN.
+        // 1. Invariant 4 (Freeze Exactness): TIMELESS domain freezes ALL fields of KernelState on
+        //    both normal load spikes and faults while preserving PULSE_FLAG_TIMELESS.
         {
             let mut topo = SpaceTopology::empty();
             topo.flags = TOPOLOGY_FLAG_TIMELESS;
@@ -2180,16 +2180,16 @@ mod tests {
             inp.observations[0].conflict_q7 = 80;
             let dec = step_kernel(&topo, &policy, &mut state, &inp);
             assert_eq!(state, frozen_before);
-            assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN, 0);
+            assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_TIMELESS, 0);
 
             inp.external_fault = true;
             let dec_fault = step_kernel(&topo, &policy, &mut state, &inp);
             assert_eq!(state, frozen_before);
             assert!(dec_fault.pulse.is_fault());
-            assert_ne!(dec_fault.pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN, 0);
+            assert_ne!(dec_fault.pulse.pulse_flags & PULSE_FLAG_TIMELESS, 0);
         }
 
-        // 2. Bulwark 5 (Convergence): Floored Residual mode (`floor_q7 > 0`) converges finitely to nominal.
+        // 2. Invariant 5 (Convergence): Floored Residual mode (`floor_q7 > 0`) converges finitely to nominal.
         {
             let mut topo = SpaceTopology::empty();
             topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
@@ -2230,7 +2230,7 @@ mod tests {
             );
         }
 
-        // 3. Bulwark 6 (Adversarial Monotonicity — A-08): A stronger PolicyClause-violating pair
+        // 3. Invariant 6 (Adversarial Monotonicity — A-08): A stronger PolicyClause-violating pair
         //    must NEVER steal `primary_action_clearance` from a legal weaker pair or boost lane
         //    scores illegitimately.
         {

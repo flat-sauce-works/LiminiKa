@@ -775,7 +775,7 @@ mod tests {
     #[test]
     fn confined_wire_body_redacts_debug_display_and_forces_cache_prompt_false() {
         let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
-        let canary = "LMNK_BRIDGE_CANARY_9C1E77";
+        let canary = "LMNK_ADAPTER_CANARY_9C1E77";
         let req = LoopbackConfinedRequest::new(
             ep,
             InferenceDialect::LlamaCompletion,

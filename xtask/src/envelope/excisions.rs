@@ -3,7 +3,7 @@
 
 //! Declarative Two-Tier Topological Excision Ledger (`EXCISIONS`) driving:
 //! 1. The 5-Clause Tombstone Gate (`Permanent <= 8`, `Migration { prune_at }`, Overdue Migration
-//!    Fail under `EA-05`, No-Ghost-Path Guard, and Positive-Control Canaries),
+//!    Fail under `EA-05`, No-Ghost-Path Guard, and Positive-Control Checks),
 //! 2. The two-table `docs/maps/EXCISION_MAP.md` renderer (`--excision-map`), and
 //! 3. The reverse-lookup CLI (`cargo xtask --why-locus <query>`).
 //!
@@ -131,7 +131,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
     ExcisionRecord {
         id: "P-02",
         tier: ExcisionTier::Permanent,
-        locus: "Lv.3 / liminika-runtime / DomainWholeView Single Observation Gateway",
+        locus: "Lv.3 / liminika-runtime / WholeView Single Observation Gateway",
         offset_or_scope: "Direct inner-field & unscoped live Mermaid observation bypass helpers",
         excised_in: "v0.9.0 (Runtime Single Gateway)",
         disposition: ExcisionDisposition::Deleted,
@@ -149,7 +149,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "render_live_domain_map_mermaid",
         ],
         replacement: concat!(
-            "DomainWholeView<'a> (TelemetryScope-enforced), DomainWholeView::render_live_mermaid, ",
+            "WholeView<'a> (TelemetryScope-enforced), WholeView::render_live_mermaid, ",
             "and BrokerRecencyView<'a>"
         ),
         rationale: concat!(
@@ -193,7 +193,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "ObserverIndex::deviation_window_bits",
         ],
         replacement: concat!(
-            "PublicTurnResult / ConfinedTurnResult, nominal_bypass, render_domain_map_mermaid_scoped, ",
+            "PublicTurnResult / ConfinedTurnResult, nominal_bypass, render_telemetry_map_mermaid_scoped, ",
             "decode_lmnkl_for_space / load_state_file_for_space (SpaceStateMeta v3 + ",
             "StateLoadExpectation), effective_deviation_window, map_crc32(scope), ",
             "deviation_epoch(scope), build_public_llm_topology / build_confined_llm_topology"

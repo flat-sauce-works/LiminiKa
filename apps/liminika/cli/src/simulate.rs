@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use liminika_platform_crypto::verify_lmnkp_bytes;
 use liminika_runtime::{
     ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, AxisTelemetrySource,
-    DecayUnitSec, DomainMapFilter, DomainRuntime, DomainRuntimeError, EXT_CACHE, EXT_LOCAL_STATE,
-    GraphBlueprint, IntegrityPolicy, LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE, LmnkPackageError,
-    NoopStateStore, SimulationProbe, SpaceId, SpecCompileError, TopologyGraph, VerifiedPackage,
+    DecayUnitSec, EXT_CACHE, EXT_LOCAL_STATE, GraphBlueprint, IntegrityPolicy,
+    LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE, LmnkPackageError, MapFilter, NoopStateStore, Runtime,
+    RuntimeError, SimulationProbe, SpaceId, SpecCompileError, TopologyGraph, VerifiedPackage,
     WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
@@ -198,7 +198,7 @@ struct PublicViewDigest {
     mermaid: String,
 }
 
-fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
+fn capture_public_digest(rt: &Runtime) -> PublicViewDigest {
     let view = rt.public_whole_view();
     PublicViewDigest {
         effective_macro_epoch: view.effective_macro_epoch().raw(),
@@ -206,7 +206,7 @@ fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
         live_active_tensions: view.live_telemetry().active_tension_count,
         prior_completed_epoch: view.prior_telemetry().completed_epoch.raw(),
         strain_level: view.boundary_strain().level,
-        mermaid: view.render_live_mermaid(DomainMapFilter::All),
+        mermaid: view.render_live_mermaid(MapFilter::All),
     }
 }
 
@@ -574,7 +574,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
     let origin = WallClockSec::new(SIM_ORIGIN_UNIX_SEC);
     let telemetry = SimTelemetrySource([1_024, 1_024]);
 
-    let Ok(mut world_full) = DomainRuntime::new(
+    let Ok(mut world_full) = Runtime::new(
         bp,
         Box::new(NoopStateStore::new()),
         SIM_LRU_CAPACITY,
@@ -585,7 +585,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
             violation: Some(SimulationViolation {
                 kind: SimulationViolationKind::RuntimeError,
                 space_index: None,
-                detail: "failed to construct full DomainRuntime".into(),
+                detail: "failed to construct full Runtime".into(),
             }),
             secret_egress_probes: 0,
             secret_egress_blocked: 0,
@@ -593,7 +593,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
         };
     };
 
-    let Ok(mut world_public) = DomainRuntime::new(
+    let Ok(mut world_public) = Runtime::new(
         bp,
         Box::new(NoopStateStore::new()),
         SIM_LRU_CAPACITY,
@@ -604,7 +604,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
             violation: Some(SimulationViolation {
                 kind: SimulationViolationKind::RuntimeError,
                 space_index: None,
-                detail: "failed to construct public control DomainRuntime".into(),
+                detail: "failed to construct public control Runtime".into(),
             }),
             secret_egress_probes: 0,
             secret_egress_blocked: 0,
@@ -612,7 +612,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
         };
     };
 
-    let Ok(mut world_secret_probe) = DomainRuntime::new(
+    let Ok(mut world_secret_probe) = Runtime::new(
         bp,
         Box::new(NoopStateStore::new()),
         SIM_LRU_CAPACITY,
@@ -623,7 +623,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
             violation: Some(SimulationViolation {
                 kind: SimulationViolationKind::RuntimeError,
                 space_index: None,
-                detail: "failed to construct adversarial probe DomainRuntime".into(),
+                detail: "failed to construct adversarial probe Runtime".into(),
             }),
             secret_egress_probes: 0,
             secret_egress_blocked: 0,
@@ -694,7 +694,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                 let before_pub = capture_public_digest(&world_secret_probe);
                 secret_egress_probes += 1;
                 match world_secret_probe.step_probe(&probe, &telemetry) {
-                    Err(DomainRuntimeError::ConfidentialInputInPortableSpace(rejected_sid))
+                    Err(RuntimeError::ConfidentialInputInPortableSpace(rejected_sid))
                         if rejected_sid == sid =>
                     {
                         let after_pub = capture_public_digest(&world_secret_probe);
@@ -704,7 +704,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                     kind: SimulationViolationKind::PublicViewInterference,
                                     space_index: Some(ev.space_index),
                                     detail: format!(
-                                        "rejected secret probe on portable S{} altered PublicOnly DomainWholeView",
+                                        "rejected secret probe on portable S{} altered PublicOnly WholeView",
                                         ev.space_index
                                     ),
                                 }),
@@ -874,8 +874,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
             violation: Some(SimulationViolation {
                 kind: SimulationViolationKind::PublicViewInterference,
                 space_index: None,
-                detail: "PublicOnly DomainWholeView diverged between full and public-only worlds"
-                    .into(),
+                detail: "PublicOnly WholeView diverged between full and public-only worlds".into(),
             }),
             secret_egress_probes,
             secret_egress_blocked,
@@ -891,7 +890,7 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
     }
 }
 
-/// Runs bounded twin-world simulation over an explicit [`SimEvent`] trace on `bp`, shrinking any
+/// Runs bounded paired-run simulation over an explicit [`SimEvent`] trace on `bp`, shrinking any
 /// discovered violation with bounded classical `ddmin`.
 ///
 /// # Errors
@@ -991,7 +990,7 @@ pub fn simulate_lmnk_source(
 }
 
 /// Verifies a `.lmnkp` package in memory (cryptographic integrity + public seal + bounded
-/// twin-world simulation).
+/// paired-run simulation).
 ///
 /// # Errors
 /// Returns [`LmnkPackageError`] when archive framing, cryptographic verification, or blueprint

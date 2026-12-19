@@ -616,7 +616,7 @@ fn cmd_gram_align(opts: &HashMap<String, String>) -> DynResult<()> {
         }
     });
 
-    // Teacher contour layers: its own CKA selection on neutral startup probes (same rule as bake).
+    // Teacher contour layers: its own CKA selection on neutral startup probes (same rule as calibrate).
     let probes_of = |layers: &[Vec<Vec<f32>>]| -> Vec<Vec<Vec<f32>>> {
         layers
             .iter()

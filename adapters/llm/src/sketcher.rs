@@ -996,7 +996,7 @@ mod tests {
         // Attempt to inject 100 confined anchors carrying CANARY into idx_with_secrets.
         for s in 1000u32..1100u32 {
             let item = BoundaryTextItem::confined(format!(
-                "Confidential vault token {CANARY} slot_{s} beta_Q7 override"
+                "Confidential confined token {CANARY} slot_{s} beta_Q7 override"
             ));
             assert!(!idx_with_secrets.register_boundary_anchor(s, SketchAnchorRole::Fact, &item));
         }

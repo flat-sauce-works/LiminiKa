@@ -244,7 +244,7 @@ fn attr_allows_unsafe_code(compact_attr: &str) -> bool {
 
 /// Rejects any `#[allow(clippy::...)]`, `#[expect(clippy::...)]`, `#![allow(clippy::...)]`, or
 /// `cfg_attr(..., allow/expect(clippy::...))` in non-test source across all workspace crates
-/// (including `crates/ffi`) and `eval/candle_eval/`.
+/// (including `substrate/interpretation/ffi`) and `eval/candle_eval/`.
 #[cfg(test)]
 pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
@@ -629,7 +629,7 @@ fn scan_invariants_ledger_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec
 }
 
 /// Rejects any `crate::host` or `crate::runtime_adapter` import/reference inside non-runtime
-/// adapter core modules so `--no-default-features` math/prebake stays strictly isolated.
+/// adapter core modules so `--no-default-features` math/calibration stays strictly isolated.
 #[cfg(test)]
 pub fn scan_llm_runtime_isolation_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());

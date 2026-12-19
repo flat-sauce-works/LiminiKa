@@ -230,7 +230,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let mut rust_state = KernelState::new(init_load, init_floor);
     assert_eq!(ffi_state, rust_state);
 
-    let mode_echo = (rng.next_u32() & 1) != 0;
+    let mode_residual = (rng.next_u32() & 1) != 0;
     let bound_spec = PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32);
     let contact_lens = ContactLens::open(0, 0);
     let junction_policy = JunctionPolicy::with_egress_triad();
@@ -238,7 +238,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         struct_size: size_of::<LmnkKernelPolicy>() as u32,
         bound_spec,
         residual: LmnkResidualPolicy {
-            mode: if mode_echo {
+            mode: if mode_residual {
                 KERNEL_MODE_RESIDUAL
             } else {
                 KERNEL_MODE_STRICT
@@ -255,7 +255,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let rust_policy = KernelPolicy {
         bound_spec,
         residual: ResidualPolicy::new(
-            if mode_echo {
+            if mode_residual {
                 KernelMode::Residual
             } else {
                 KernelMode::Strict

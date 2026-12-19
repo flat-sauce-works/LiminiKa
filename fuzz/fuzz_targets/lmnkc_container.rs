@@ -11,9 +11,9 @@ use liminika_core::{
     encode_container, required_container_len,
 };
 use liminika_llm::{
-    PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout, SECTION_PREBAKE_ENVELOPE,
-    SECTION_PREBAKE_META, SECTION_PREBAKE_PRIOR, SECTION_PREBAKE_REFS, SECTION_PREBAKE_SIMHASH,
-    SECTION_PREBAKE_STEER,
+    CalibrationFingerprint, CalibrationProfile, RopeGeometry, RopeLayout,
+    SECTION_CALIBRATION_ENVELOPE, SECTION_CALIBRATION_META, SECTION_CALIBRATION_PRIOR,
+    SECTION_CALIBRATION_REFS, SECTION_CALIBRATION_SIMHASH, SECTION_CALIBRATION_STEER,
 };
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, verify_container_integrity};
 use liminika_projection::{
@@ -31,16 +31,16 @@ static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
 static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
     LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
 
-const PREBAKE_SECTION_KINDS: [u16; 6] = [
-    SECTION_PREBAKE_META,
-    SECTION_PREBAKE_PRIOR,
-    SECTION_PREBAKE_ENVELOPE,
-    SECTION_PREBAKE_REFS,
-    SECTION_PREBAKE_STEER,
-    SECTION_PREBAKE_SIMHASH,
+const CALIBRATION_SECTION_KINDS: [u16; 6] = [
+    SECTION_CALIBRATION_META,
+    SECTION_CALIBRATION_PRIOR,
+    SECTION_CALIBRATION_ENVELOPE,
+    SECTION_CALIBRATION_REFS,
+    SECTION_CALIBRATION_STEER,
+    SECTION_CALIBRATION_SIMHASH,
 ];
 
-fn write_fingerprint_prefix(fp: &PrebakeFingerprint, out: &mut Vec<u8>) {
+fn write_fingerprint_prefix(fp: &CalibrationFingerprint, out: &mut Vec<u8>) {
     out.extend_from_slice(&fp.model_hash.to_le_bytes());
     out.extend_from_slice(&fp.probe_set_hash.to_le_bytes());
     out.extend_from_slice(&fp.activation_dim.to_le_bytes());
@@ -93,8 +93,8 @@ fuzz_target!(|data: &[u8]| {
         num_kv_heads: 2,
         num_layers: 4,
     };
-    let fp = PrebakeFingerprint::new(0x4C4D_4E4B_4655_5A5A, &["probe"], geom);
-    let _ = PrebakeArtifact::decode(data, &fp);
+    let fp = CalibrationFingerprint::new(0x4C4D_4E4B_4655_5A5A, &["probe"], geom);
+    let _ = CalibrationProfile::decode(data, &fp);
 
     // 2. Structure-aware CRC32 + BLAKE3/SHA-256 + Ed25519 re-sealing path carving exact-length
     //    section payloads (META 60B, ENVELOPE 40B, STEER 512B, plus variable PRIOR/REFS/SIMHASH).
@@ -129,32 +129,32 @@ fuzz_target!(|data: &[u8]| {
 
     let sections = [
         SectionInput {
-            kind: PREBAKE_SECTION_KINDS[0],
+            kind: CALIBRATION_SECTION_KINDS[0],
             flags: 0,
             payload: meta_payload,
         },
         SectionInput {
-            kind: PREBAKE_SECTION_KINDS[1],
+            kind: CALIBRATION_SECTION_KINDS[1],
             flags: 0,
             payload: prior_slice,
         },
         SectionInput {
-            kind: PREBAKE_SECTION_KINDS[2],
+            kind: CALIBRATION_SECTION_KINDS[2],
             flags: 0,
             payload: &envelope_buf,
         },
         SectionInput {
-            kind: PREBAKE_SECTION_KINDS[3],
+            kind: CALIBRATION_SECTION_KINDS[3],
             flags: 0,
             payload: refs_slice,
         },
         SectionInput {
-            kind: PREBAKE_SECTION_KINDS[4],
+            kind: CALIBRATION_SECTION_KINDS[4],
             flags: 0,
             payload: &steer_buf,
         },
         SectionInput {
-            kind: PREBAKE_SECTION_KINDS[5],
+            kind: CALIBRATION_SECTION_KINDS[5],
             flags: 0,
             payload: simhash_slice,
         },
@@ -166,7 +166,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(written) = encode_container(cache_flags, 0, 0, &sections, &mut raw_container) {
             raw_container.truncate(written);
             let _ = ContainerView::parse(&raw_container);
-            let _ = PrebakeArtifact::decode(&raw_container, &fp);
+            let _ = CalibrationProfile::decode(&raw_container, &fp);
         }
     }
 
@@ -197,10 +197,10 @@ fuzz_target!(|data: &[u8]| {
             &sealed,
             &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
         );
-        let _ = PrebakeArtifact::decode(&sealed, &fp);
+        let _ = CalibrationProfile::decode(&sealed, &fp);
     }
 
-    // 3. Projection finite-float bulwark fuzzing over raw f32 bit patterns (NaN / Inf / f32::MAX).
+    // 3. Projection finite-float guard fuzzing over raw f32 bit patterns (NaN / Inf / f32::MAX).
     let floats: Vec<f32> = data
         .chunks_exact(4)
         .take(64)

@@ -59,7 +59,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Position**: Ring `1. Human <-> Envelope` | Branch `StaticEnvelope` | Axis `Envelope` | Domain `Envelope` | Crate `xtask`
 - **RuleMask**: `Permanent <= 8, workspace_ver < prune_at`
 - **Boundary Duality**: Admits clean replacements and live tombstones; rejects resurrected paths/idents and ghost or overdue guards
-- **Positive Witness**: [`clause4_positive_control_canaries_fire_for_every_permanent_excision_record`](../../xtask/src/gates/excisions.rs)
+- **Positive Witness**: [`clause4_positive_control_checks_fire_for_every_permanent_excision_record`](../../xtask/src/gates/excisions.rs)
 - **Veto Witness**: [`clause2_and_clause3_controls_for_overdue_migrations_permanent_cap_and_ghost_paths`](../../xtask/src/gates/excisions.rs)
 
 ### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (14/15 forbid) & Declassify Constitution
@@ -150,13 +150,13 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Positive Witness**: [`residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade`](../../substrate/interpretation/runtime/tests/runtime_error_matrix.rs)
 - **Veto Witness**: [`dormant_space_state_zero_scrub_clears_all_confidential_fields`](../../substrate/interpretation/runtime/src/state_store.rs)
 
-### <a id="cell-r1-public-non-interference"></a>`CELL-15` — PublicOnly DomainWholeView 0-Bit Non-Interference & Zero-Touch
+### <a id="cell-r1-public-non-interference"></a>`CELL-15` — PublicOnly WholeView 0-Bit Non-Interference & Zero-Touch
 
 - **Position**: Ring `3. R0 <-> R1` | Branch `LawEnvelope` | Axis `Interpret (R1)` | Domain `Trace` | Crate `liminika-runtime`
 - **RuleMask**: `PublicOnly cap Confined == empty (0-bit delta)`
 - **Boundary Duality**: Admits public telemetry without touching confined spaces; rejects any bit drift in PublicOnly whole views
 - **Positive Witness**: [`public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only`](../../substrate/interpretation/runtime/tests/side_channel_non_interference.rs)
-- **Veto Witness**: [`dst_non_interference_positive_control_canary`](../../substrate/interpretation/runtime/tests/whole_view_dst.rs)
+- **Veto Witness**: [`dst_non_interference_positive_control`](../../substrate/interpretation/runtime/tests/whole_view_dst.rs)
 
 ### <a id="cell-r1-ephemeral-overlay-commit"></a>`CELL-16` — EphemeralOverlay Isolation & Clearance<Commit> Promotion Gate
 
@@ -196,7 +196,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **RuleMask**: `Zero-touch(Public vs Confined), TraceBank egress veto`
 - **Boundary Duality**: Admits public context packing without reading confined items; vetoes tainted egress even after cold slot eviction
 - **Positive Witness**: [`public_sketch_index_and_packer_zero_touch_0_vs_256_confined_items`](../../adapters/llm/tests/secret_confinement.rs)
-- **Veto Witness**: [`vector8_persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction`](../../adapters/llm/tests/secret_confinement.rs)
+- **Veto Witness**: [`persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction`](../../adapters/llm/tests/secret_confinement.rs)
 
 ### <a id="cell-platform-fs-contract"></a>`CELL-21` — Platform FS RawSlotStore Parity & Symlink/Path Confinement
 
@@ -235,5 +235,5 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Position**: Ring `5. R2 <-> Physical` | Branch `GateEnvelope` | Axis `Realize (R2)` | Domain `Contact` | Crate `liminika-llama`
 - **RuleMask**: `cache_prompt=false (confined), 0 canary leak`
 - **Boundary Duality**: Admits Lv.1-arbitrated guard elevation over loopback streams; rejects secret canary leakage into wire errors, EventSink, or KV latches
-- **Positive Witness**: [`three_stage_stream_arbiter_elevates_buried_guards_over_43_competing_facts`](../../apps/liminika/llama/tests/stream_arbiter_pipeline.rs)
+- **Positive Witness**: [`three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_facts`](../../apps/liminika/llama/tests/stream_arbiter_pipeline.rs)
 - **Veto Witness**: [`secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch`](../../apps/liminika/llama/tests/fault_injection_and_confinement.rs)

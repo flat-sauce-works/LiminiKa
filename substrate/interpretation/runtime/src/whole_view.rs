@@ -1,9 +1,9 @@
 // name: substrate/interpretation/runtime/src/whole_view.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Visibility-scoped, zero-copy read-only whole-view projection ([`DomainWholeView`]) unifying
+//! Visibility-scoped, zero-copy read-only whole-view projection ([`WholeView`]) unifying
 //! structural topology, temporal/tension telemetry, space epoch headers, and physical resource axis
-//! headroom under one single source of truth owned by [`crate::DomainRuntime`].
+//! headroom under one single source of truth owned by [`crate::Runtime`].
 //!
 //! Security boundary:
 //! - Inner runtime references remain strictly private so callers holding a
@@ -19,16 +19,16 @@ use liminika_liminal::{BoundaryPulse, Lacuna, LogicalEpoch, Q7_UNIT};
 
 use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
 use crate::clock::MonotonicWallClock;
-use crate::domain_map::{
-    BoundaryStrain, DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, TelemetryScope,
-    is_pulse_public_eligible, is_space_public_eligible, render_live_domain_map_mermaid_scoped,
-    render_static_domain_map_mermaid_scoped,
-};
 use crate::observer_index::{ObserverIndex, SpaceEpochHeader};
 use crate::overlay::{
     OverlayHandle, OverlayPool, OverlayPoolSummary, OverlaySnapshot, PromotedOverlayRecord,
 };
 use crate::pager::PageManager;
+use crate::telemetry_map::{
+    BoundaryStrain, MapFilter, MapTelemetryIndex, MapTelemetrySnapshot, TelemetryScope,
+    is_pulse_public_eligible, is_space_public_eligible, render_live_telemetry_map_mermaid_scoped,
+    render_static_telemetry_map_mermaid_scoped,
+};
 use crate::topology_graph::{ExecutorSlotId, SpaceId, SpaceNode};
 
 /// Visibility-scoped Tier-2 warm-pool occupancy and eviction summary (`Copy`).
@@ -45,14 +45,14 @@ pub struct WarmPoolViewStats {
     pub evictions: u64,
 }
 
-/// Zero-copy, visibility-enforced read-only whole-view projection over [`crate::DomainRuntime`].
+/// Zero-copy, visibility-enforced read-only whole-view projection over [`crate::Runtime`].
 ///
 /// Composes structural topology, prior/live domain telemetry, space epoch headers, residency state,
 /// and anonymous physical axis headroom without allocating or exposing unfiltered references.
 /// Custom [`fmt::Debug`] formatting emits strictly scope-safe summary members so formatting a
 /// [`TelemetryScope::PublicOnly`] view never prints private local-plane internals.
 #[derive(Clone, Copy)]
-pub struct DomainWholeView<'a> {
+pub struct WholeView<'a> {
     scope: TelemetryScope,
     pager: &'a PageManager,
     observer_index: &'a ObserverIndex,
@@ -63,11 +63,11 @@ pub struct DomainWholeView<'a> {
     physical_clock: &'a MonotonicWallClock,
 }
 
-impl fmt::Debug for DomainWholeView<'_> {
+impl fmt::Debug for WholeView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "DomainWholeView {{ scope: {:?}, effective_macro_epoch: {:?}, \
+            "WholeView {{ scope: {:?}, effective_macro_epoch: {:?}, \
              visible_space_count: {}, tightest_axis: {:?} }}",
             self.scope,
             self.effective_macro_epoch(),
@@ -87,7 +87,7 @@ pub(crate) struct WholeViewSources<'a> {
     pub(crate) physical_clock: &'a MonotonicWallClock,
 }
 
-impl<'a> DomainWholeView<'a> {
+impl<'a> WholeView<'a> {
     #[inline(always)]
     #[must_use]
     pub(crate) const fn new(scope: TelemetryScope, src: WholeViewSources<'a>) -> Self {
@@ -301,14 +301,14 @@ impl<'a> DomainWholeView<'a> {
 
     /// Selects space identifiers matching `filter` strictly within [`Self::scope`] (`O(K)`).
     #[must_use]
-    pub fn filter_spaces(&self, filter: DomainMapFilter) -> Vec<SpaceId> {
+    pub fn filter_spaces(&self, filter: MapFilter) -> Vec<SpaceId> {
         self.pager.graph().filter_spaces_scoped(filter, self.scope)
     }
 
     /// Selects space identifiers matching `filter` strictly within [`Self::scope`] together with
     /// the exact deterministic count of graph nodes scanned during selection.
     #[must_use]
-    pub fn filter_spaces_with_scan_count(&self, filter: DomainMapFilter) -> (Vec<SpaceId>, usize) {
+    pub fn filter_spaces_with_scan_count(&self, filter: MapFilter) -> (Vec<SpaceId>, usize) {
         self.pager
             .graph()
             .filter_spaces_scoped_counted(filter, self.scope)
@@ -496,15 +496,15 @@ impl<'a> DomainWholeView<'a> {
 
     /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` honoring [`Self::scope`].
     #[must_use]
-    pub fn render_static_mermaid(&self, filter: DomainMapFilter) -> String {
-        render_static_domain_map_mermaid_scoped(self.pager.graph(), filter, self.scope)
+    pub fn render_static_mermaid(&self, filter: MapFilter) -> String {
+        render_static_telemetry_map_mermaid_scoped(self.pager.graph(), filter, self.scope)
     }
 
     /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` honoring
     /// [`Self::scope`].
     #[must_use]
-    pub fn render_live_mermaid(&self, filter: DomainMapFilter) -> String {
-        render_live_domain_map_mermaid_scoped(
+    pub fn render_live_mermaid(&self, filter: MapFilter) -> String {
+        render_live_telemetry_map_mermaid_scoped(
             self.pager.graph(),
             self.pager.dynamic(),
             self.observer_index,
@@ -517,7 +517,7 @@ impl<'a> DomainWholeView<'a> {
     /// [`Self::scope`], appending a non-secret anonymous physical-axis headroom subgraph whenever
     /// at least one broker axis has been observed.
     #[must_use]
-    pub fn render_live_mermaid_with_axes(&self, filter: DomainMapFilter) -> String {
+    pub fn render_live_mermaid_with_axes(&self, filter: MapFilter) -> String {
         let mut out = self.render_live_mermaid(filter);
         if self.axis_telemetry.observed_mask == 0 {
             return out;

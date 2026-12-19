@@ -49,13 +49,18 @@ LMNK_EXTERN_C_BEGIN
 #define LMNK_ABI_VERSION_PATCH 0U
 #define LMNK_ABI_VERSION_HEX 0x00000A00U
 #define LMNK_ABI_COMPAT_MASK 0xFFFF0000U
-#define LMNK_ABI_COMPAT_VERSION_HEX (LMNK_ABI_VERSION_HEX & LMNK_ABI_COMPAT_MASK)
 #define LMNK_ABI_VERSION_STRING "0.10.0"
-#define LMNK_ABI_IS_COMPATIBLE(runtime_hex, caller_hex)                                   \
-    ((((runtime_hex) & LMNK_ABI_COMPAT_MASK) == ((caller_hex) & LMNK_ABI_COMPAT_MASK)) && \
-     ((((runtime_hex) & LMNK_ABI_COMPAT_MASK) == 0U)                                      \
-          ? ((((caller_hex) >> 8) & 0xFFU) == (((runtime_hex) >> 8) & 0xFFU))             \
-          : ((((caller_hex) >> 8) & 0xFFU) <= (((runtime_hex) >> 8) & 0xFFU))))
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR int
+lmnk_abi_is_compatible(uint32_t runtime_hex, uint32_t caller_hex) LMNK_NOEXCEPT {
+    return ((runtime_hex & LMNK_ABI_COMPAT_MASK) == (caller_hex & LMNK_ABI_COMPAT_MASK)) &&
+           (((runtime_hex & LMNK_ABI_COMPAT_MASK) == 0U)
+                ? (((caller_hex >> 8) & 0xFFU) == ((runtime_hex >> 8) & 0xFFU))
+                : (((caller_hex >> 8) & 0xFFU) <= ((runtime_hex >> 8) & 0xFFU)));
+}
+
+#define LMNK_ABI_IS_COMPATIBLE(runtime_hex, caller_hex) \
+    lmnk_abi_is_compatible((runtime_hex), (caller_hex))
 
 #define LMNK_CAP_SWAR_BASELINE (1ULL << 0)
 #define LMNK_CAP_SIMD_AVX2 (1ULL << 1)
@@ -193,7 +198,7 @@ typedef int32_t lmnk_status_t;
 #define LMNK_PULSE_FLAG_BOUND_CEILING (1U << 5)
 #define LMNK_PULSE_FLAG_JUNCTION_ACTIVE (1U << 6)
 #define LMNK_PULSE_FLAG_RESIDUAL_EMITTED (1U << 7)
-#define LMNK_PULSE_FLAG_TIMELESS_DOMAIN (1U << 8)
+#define LMNK_PULSE_FLAG_TIMELESS (1U << 8)
 #define LMNK_PULSE_FLAG_CROSS_KIND_TENSION (1U << 9)
 #define LMNK_PULSE_FLAG_CLOCK_DRIFT (1U << 10)
 #define LMNK_PULSE_FLAG_TOPOLOGY_VIEW (1U << 11)
@@ -305,7 +310,7 @@ typedef struct lmnk_boundary_pulse {
     int16_t pressure_delta_q15;
     uint16_t pulse_flags;
     uint16_t tension_port_mask;
-    uint16_t domain_tag;
+    uint16_t space_tag;
     uint8_t active_lane_mask;
     uint8_t primary_lane;
     uint8_t tag_violation_mask;

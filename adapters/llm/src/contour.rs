@@ -6,7 +6,7 @@
 //! structured sidecar guidance.
 //!
 //! # Hybrid Sidecar Invariant
-//! - Requires **zero `.lmnkc` prebake artifacts**, zero floating-point math, zero hardcoded
+//! - Requires **zero `.lmnkc` calibration artifacts**, zero floating-point math, zero hardcoded
 //!   numeric thresholds, and zero prompt text templates.
 //! - Available under `--no-default-features` (`0` host/store/spec dependencies) for lightweight
 //!   external sidecar runtimes (e.g., `llama.cpp` server loops); when the `runtime` feature is
@@ -63,7 +63,7 @@ pub struct LlmContourDirective {
     /// Count of passive `Timeless` cross-boundary links consulted on demand (`0` on nominal).
     pub timeless_links_consulted: u16,
     /// Structural domain classification tag carried on [`BoundaryPulse`].
-    pub domain_tag: u16,
+    pub space_tag: u16,
     /// Structured guide: external caller should confirm intent before acting because authorization
     /// is absent on a non-nominal exterior, gap, divergence, or containment boundary.
     pub requires_confirmation: bool,
@@ -109,7 +109,7 @@ impl LlmContourProjector {
     }
 
     /// Projects a [`LlmContourDirective`] from a standalone `Lv.1` [`KernelDecision`] (available
-    /// under `--no-default-features` with zero host/store/prebake dependencies).
+    /// under `--no-default-features` with zero host/store/calibration dependencies).
     #[must_use]
     pub fn project_from_decision(decision: &KernelDecision) -> LlmContourDirective {
         Self::build_directive(DirectiveInputs {
@@ -221,7 +221,7 @@ impl LlmContourProjector {
             parent_delta_epochs: pulse.parent_delta_epochs,
             absence_ticks: inp.absence_ticks,
             timeless_links_consulted: inp.timeless_links_consulted,
-            domain_tag: pulse.domain_tag,
+            space_tag: pulse.space_tag,
             requires_confirmation,
             surface_tension,
             acknowledge_time_gap,
@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_nominal_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake() {
+    fn projects_nominal_unobserved_gap_clock_drift_tensions_veto_and_egress_without_calibration() {
         let topo = sidecar_topology();
         let sig = 0x1122_3344;
 

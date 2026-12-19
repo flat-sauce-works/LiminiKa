@@ -1,7 +1,7 @@
 // name: substrate/interpretation/runtime/src/runtime.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Single unified host execution gateway ([`DomainRuntime`]) integrating [`PageManager`],
+//! Single unified host execution gateway ([`Runtime`]) integrating [`PageManager`],
 //! [`ObserverIndex`], [`ResourceBroker`], [`MonotonicWallClock`], and [`MapTelemetryIndex`].
 //!
 //! Enforces fractal macro synchronization with `Lv.0..=Lv.2` micro axioms:
@@ -20,10 +20,10 @@
 //! 5. **Prior-epoch (`t - 1`) self-cognition & affine `Clearance<Commit>`**: projects self-excluded
 //!    `t - 1` telemetry into `PORT_ROLE_TOPOLOGY_VIEW` ports and requires moving an affine
 //!    `Clearance<Commit, JunctionMatchInfo>` for structural topology mutations.
-//! 6. **Single read-only observation gateway ([`DomainWholeView`])**: all external inspection of
+//! 6. **Single read-only observation gateway ([`WholeView`])**: all external inspection of
 //!    pulses, epoch headers, telemetry snapshots, pager residency, clocks, physical axis headroom,
-//!    and write-only Mermaid diagrams routes strictly through [`DomainRuntime::whole_view`] or
-//!    [`DomainRuntime::public_whole_view`].
+//!    and write-only Mermaid diagrams routes strictly through [`Runtime::whole_view`] or
+//!    [`Runtime::public_whole_view`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -38,17 +38,12 @@ use liminika_liminal::{
     AgeEpochs, BoundaryPath, BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS,
     PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION,
     PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
-    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PathBound, Pathless, PolicyTag,
-    PortObservation, Q7_MAX, Q15_UNIT, TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind,
-    propagate_upward,
+    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS, PathBound, Pathless, PolicyTag, PortObservation,
+    Q7_MAX, Q15_UNIT, TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind, propagate_upward,
 };
 
-use crate::broker::{AxisReading, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker};
+use crate::broker::{AxisReading, BrokerClient, BrokerDecision, BrokerPolicy, ResourceBroker};
 use crate::clock::{DecayUnitSec, HoldTicks, MonotonicWallClock, WallClockSec};
-use crate::domain_map::{
-    MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
-    is_pulse_public_eligible, is_space_public_eligible,
-};
 use crate::frame_boundary::{
     FaultIsolatedGap, FaultIsolationRecord, HumanPersistentReleaseWitness, ResidencyReleaseReport,
     SpaceOperationalStatus,
@@ -70,16 +65,20 @@ use crate::state_store::{
     STATE_META_FLAG_LOCAL_ONLY, SpaceStateStore,
 };
 use crate::telemetry::AxisTelemetrySource;
+use crate::telemetry_map::{
+    MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
+    is_pulse_public_eligible, is_space_public_eligible,
+};
 use crate::topology_graph::{ExecutorSlotId, GraphBlueprint, GraphError, SpaceId, TopologyGraph};
 use crate::turn_tx::{
-    DomainStepCtx, PendingTelemetryUpdate, SingleSpaceExec, SpaceRollbackSnapshot,
-    collect_active_input_taint, input_has_confidential_observation, rollback_domain_turn,
+    PendingTelemetryUpdate, SingleSpaceExec, SpaceRollbackSnapshot, StepTxCtx,
+    collect_active_input_taint, input_has_confidential_observation, rollback_space_turn,
     seed_all_timeless_anchors,
 };
-use crate::whole_view::{DomainWholeView, WholeViewSources};
+use crate::whole_view::{WholeView, WholeViewSources};
 
 /// Compact, topology-aware probe parameters for bounded in-memory verification of a
-/// [`DomainRuntime`] without exposing `Lv.0`/`Lv.1` wire structs to thin outer shells.
+/// [`Runtime`] without exposing `Lv.0`/`Lv.1` wire structs to thin outer shells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimulationProbe {
     /// Target space to step.
@@ -99,7 +98,7 @@ pub struct SimulationProbe {
     pub now_unix_sec: WallClockSec,
 }
 
-/// Deterministic observable summary of a single [`DomainRuntime::step_probe`] turn.
+/// Deterministic observable summary of a single [`Runtime::step_probe`] turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeStepReport {
     /// Target space stepped.
@@ -122,8 +121,8 @@ pub struct ProbeStepReport {
     pub unfolded_count: usize,
 }
 
-/// Borrowed request packet for one [`DomainRuntime::step_domain`] execution turn.
-pub struct DomainStepRequest<'a> {
+/// Borrowed request packet for one [`Runtime::step_space`] execution turn.
+pub struct StepRequest<'a> {
     /// Focal space identifier to step.
     pub focus_id: SpaceId,
     /// Base `Lv.1` kernel observation packet.
@@ -144,15 +143,15 @@ pub struct DomainStepRequest<'a> {
     pub now_unix_sec: WallClockSec,
 }
 
-/// Complete observable outcome emitted by [`DomainRuntime::step_domain`].
+/// Complete observable outcome emitted by [`Runtime::step_space`].
 ///
 /// Intentionally non-`Copy` / non-`Clone` because [`Self::decision`] owns live affine
 /// `Clearance<Action/Commit>` witnesses minted by `Lv.1`.
 #[derive(Debug)]
-pub struct DomainStepOutcome {
+pub struct StepOutcome {
     /// Full `Lv.1` kernel decision carrying live affine `Action`/`Commit` clearances.
     pub decision: KernelDecision,
-    /// Final stamped `64 B` [`BoundaryPulse`] (including `parent_delta_epochs` and `domain_tag`).
+    /// Final stamped `64 B` [`BoundaryPulse`] (including `parent_delta_epochs` and `space_tag`).
     pub pulse: BoundaryPulse,
     /// Resolved non-veto boundary tension for `focus_id`.
     pub tension: CrossKindTension,
@@ -182,12 +181,12 @@ pub struct DomainStepOutcome {
     pub activated_slots: Vec<ExecutorSlotId>,
 }
 
-/// Structured fail-closed error returned by [`DomainRuntime`].
+/// Structured fail-closed error returned by [`Runtime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DomainRuntimeError {
+pub enum RuntimeError {
     /// Underlying [`PageManager`] / graph / state store / slot hook error.
     Pager(PagerError),
-    /// Space targeted by [`DomainRuntime::seed_timeless_pulse`] is not `TemporalKind::Timeless`.
+    /// Space targeted by [`Runtime::seed_timeless_pulse`] is not `TemporalKind::Timeless`.
     NotTimelessSpace(SpaceId),
     /// Seeded `BoundaryPulse` failed `Lv.0` invariant validation.
     InvalidSeedPulse,
@@ -197,11 +196,11 @@ pub enum DomainRuntimeError {
     /// rejected fail-closed before mutating clocks, telemetry, or residency.
     ConfidentialInputInPortableSpace(SpaceId),
     /// Target space is latched in `Suspended(FaultIsolated)` after emitting `Lacuna::Undefined`
-    /// and cannot resume until explicitly reset via [`DomainRuntime::reset_fault_isolation`].
+    /// and cannot resume until explicitly reset via [`Runtime::reset_fault_isolation`].
     SpaceFaultIsolated(SpaceId),
 }
 
-impl fmt::Display for DomainRuntimeError {
+impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pager(e) => write!(f, "domain runtime pager error: {e}"),
@@ -226,15 +225,15 @@ impl fmt::Display for DomainRuntimeError {
     }
 }
 
-impl std::error::Error for DomainRuntimeError {}
+impl std::error::Error for RuntimeError {}
 
-impl From<PagerError> for DomainRuntimeError {
+impl From<PagerError> for RuntimeError {
     fn from(e: PagerError) -> Self {
         Self::Pager(e)
     }
 }
 
-impl From<GraphError> for DomainRuntimeError {
+impl From<GraphError> for RuntimeError {
     fn from(e: GraphError) -> Self {
         Self::Pager(PagerError::Graph(e))
     }
@@ -244,7 +243,7 @@ const MAX_CRITICAL_FAULT_EVENTS: usize = 64;
 
 /// Single authoritative runtime gateway integrating paging, epoch clocks, resource arbitration,
 /// release lifecycle, fault-isolation latching, and prior-epoch typed telemetry.
-pub struct DomainRuntime {
+pub struct Runtime {
     pub(crate) pager: PageManager,
     pub(crate) observer_index: ObserverIndex,
     broker: ResourceBroker,
@@ -259,18 +258,15 @@ pub struct DomainRuntime {
     critical_fault_log: Vec<FaultIsolatedGap>,
 }
 
-/// Concise facade alias for [`DomainRuntime`] (`Runtime::new_public_in_memory`).
-pub type Runtime = DomainRuntime;
-
-impl DomainRuntime {
+impl Runtime {
     /// Minimal public-only, zero-disk in-memory runtime facade (`ScopeFrame::PublicOnly` +
     /// [`NoopStateStore`] + affine [`PublicOnlyLockWitness`]).
     ///
     /// Rejects any blueprint containing a `local_only` or confidentially tainted space fail-closed.
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if blueprint validation fails or any space is non-public.
-    pub fn new_public_in_memory(blueprint: &GraphBlueprint) -> Result<Self, DomainRuntimeError> {
+    /// Returns [`RuntimeError`] if blueprint validation fails or any space is non-public.
+    pub fn new_public_in_memory(blueprint: &GraphBlueprint) -> Result<Self, RuntimeError> {
         let mut rt = Self::new(
             blueprint,
             Box::new(NoopStateStore::new()),
@@ -287,24 +283,24 @@ impl DomainRuntime {
                     node.transitive_restrict,
                 )
             {
-                return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(sid));
+                return Err(RuntimeError::ConfidentialInputInPortableSpace(sid));
             }
         }
         rt.public_only_lock = Some(PublicOnlyLockWitness::new(rt.macro_epoch.raw()));
         Ok(rt)
     }
 
-    /// Constructs a [`DomainRuntime`] using [`DEFAULT_LRU_CAPACITY`] (`8`) from a declarative
+    /// Constructs a [`Runtime`] using [`DEFAULT_LRU_CAPACITY`] (`8`) from a declarative
     /// [`GraphBlueprint`].
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if blueprint validation or static taint auditing fails.
+    /// Returns [`RuntimeError`] if blueprint validation or static taint auditing fails.
     pub fn with_default_lru(
         blueprint: &GraphBlueprint,
         store: Box<dyn SpaceStateStore>,
         default_decay: DecayUnitSec,
         origin_unix_sec: WallClockSec,
-    ) -> Result<Self, DomainRuntimeError> {
+    ) -> Result<Self, RuntimeError> {
         Self::new(
             blueprint,
             store,
@@ -314,19 +310,19 @@ impl DomainRuntime {
         )
     }
 
-    /// Constructs a [`DomainRuntime`] from a declarative [`GraphBlueprint`], initializing all
+    /// Constructs a [`Runtime`] from a declarative [`GraphBlueprint`], initializing all
     /// `Timeless` spaces with non-empty anchor pulses so first-turn cross-boundary consultations
     /// never miss.
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if blueprint validation or static taint auditing fails.
+    /// Returns [`RuntimeError`] if blueprint validation or static taint auditing fails.
     pub fn new(
         blueprint: &GraphBlueprint,
         store: Box<dyn SpaceStateStore>,
         lru_capacity: usize,
         default_decay: DecayUnitSec,
         origin_unix_sec: WallClockSec,
-    ) -> Result<Self, DomainRuntimeError> {
+    ) -> Result<Self, RuntimeError> {
         let mut pager = PageManager::from_blueprint(blueprint, store, lru_capacity, default_decay)?;
         let space_count = pager.graph().len();
         let observer_index = ObserverIndex::for_graph(pager.graph(), DEFAULT_WARM_POOL_CAPACITY);
@@ -337,8 +333,8 @@ impl DomainRuntime {
             suspend_hold: HoldTicks::new(4),
             restore_hold: HoldTicks::new(2),
         };
-        let broker = ResourceBroker::new(default_broker_policy)
-            .ok_or(DomainRuntimeError::InvalidBrokerPolicy)?;
+        let broker =
+            ResourceBroker::new(default_broker_policy).ok_or(RuntimeError::InvalidBrokerPolicy)?;
         let physical_clock = MonotonicWallClock::new(origin_unix_sec);
         let telemetry_index = MapTelemetryIndex::new(space_count);
         let overlay_pool = OverlayPool::new(MAX_EPHEMERAL_OVERLAYS);
@@ -402,7 +398,7 @@ impl DomainRuntime {
     }
 
     /// Returns the bounded critical-channel log of [`FaultIsolatedGap`] events emitted via
-    /// [`crate::FrameBoundary::bridge_undefined_fault`].
+    /// [`crate::FrameBoundary::adapter_undefined_fault`].
     #[inline(always)]
     #[must_use]
     pub fn critical_fault_events(&self) -> &[FaultIsolatedGap] {
@@ -414,11 +410,11 @@ impl DomainRuntime {
     /// safe). Advances `session_lease_epoch` (and `base_local_epoch` if `space_id` has children).
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if `space_id` is unknown.
+    /// Returns [`RuntimeError`] if `space_id` is unknown.
     pub fn release_residency(
         &mut self,
         space_id: SpaceId,
-    ) -> Result<ResidencyReleaseReport, DomainRuntimeError> {
+    ) -> Result<ResidencyReleaseReport, RuntimeError> {
         let was_resident = self.pager.release_residency(space_id)?;
         self.session_lease_epoch = self.session_lease_epoch.saturating_add(1);
         if self.pager.has_children(space_id) {
@@ -438,11 +434,11 @@ impl DomainRuntime {
     /// Release`). Advances `session_lease_epoch` (and `base_local_epoch` if parent).
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if `space_id` is unknown or backing-store deletion fails.
+    /// Returns [`RuntimeError`] if `space_id` is unknown or backing-store deletion fails.
     pub fn release_persistent(
         &mut self,
         witness: HumanPersistentReleaseWitness,
-    ) -> Result<ResidencyReleaseReport, DomainRuntimeError> {
+    ) -> Result<ResidencyReleaseReport, RuntimeError> {
         let space_id = witness.space_id();
         let _issued = witness.issued_epoch();
         let was_resident = self.pager.release_residency(space_id)?;
@@ -465,14 +461,14 @@ impl DomainRuntime {
     /// path-free [`Pathless<BoundaryPulse>`] suitable for physical/external emission.
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if `req.focus_id` is unknown, fault-isolated, or receives
+    /// Returns [`RuntimeError`] if `req.focus_id` is unknown, fault-isolated, or receives
     /// confidential input in a public space.
     pub fn step_public_pathless(
         &mut self,
-        req: DomainStepRequest<'_>,
-    ) -> Result<Pathless<BoundaryPulse>, DomainRuntimeError> {
+        req: StepRequest<'_>,
+    ) -> Result<Pathless<BoundaryPulse>, RuntimeError> {
         let focus = req.focus_id;
-        let outcome = self.step_domain(req, None)?;
+        let outcome = self.step_space(req, None)?;
         let path = BoundaryPath::root()
             .push(
                 focus.0 as u16,
@@ -483,11 +479,9 @@ impl DomainRuntime {
         Ok(PathBound::new(path, outcome.pulse).strip_path())
     }
 
-    pub(crate) fn ensure_space_exists(&self, space_id: SpaceId) -> Result<(), DomainRuntimeError> {
+    pub(crate) fn ensure_space_exists(&self, space_id: SpaceId) -> Result<(), RuntimeError> {
         if self.pager.graph().node(space_id).is_none() {
-            return Err(DomainRuntimeError::Pager(PagerError::UnknownSpace(
-                space_id,
-            )));
+            return Err(RuntimeError::Pager(PagerError::UnknownSpace(space_id)));
         }
         Ok(())
     }
@@ -508,9 +502,9 @@ impl DomainRuntime {
     /// Configures a custom [`BrokerPolicy`] on the owned [`ResourceBroker`].
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError::InvalidBrokerPolicy`] if `policy` fails validation.
-    pub fn with_broker_policy(mut self, policy: BrokerPolicy) -> Result<Self, DomainRuntimeError> {
-        self.broker = ResourceBroker::new(policy).ok_or(DomainRuntimeError::InvalidBrokerPolicy)?;
+    /// Returns [`RuntimeError::InvalidBrokerPolicy`] if `policy` fails validation.
+    pub fn with_broker_policy(mut self, policy: BrokerPolicy) -> Result<Self, RuntimeError> {
+        self.broker = ResourceBroker::new(policy).ok_or(RuntimeError::InvalidBrokerPolicy)?;
         Ok(self)
     }
 
@@ -521,35 +515,33 @@ impl DomainRuntime {
 
     /// Explicitly seeds or updates the dormant anchor [`BoundaryPulse`] for a
     /// [`TemporalKind::Timeless`] space (strictly preserving `epoch_id == LogicalEpoch::ZERO`
-    /// and `PULSE_FLAG_TIMELESS_DOMAIN`).
+    /// and `PULSE_FLAG_TIMELESS`).
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if `space_id` is unknown, not `Timeless`, or `pulse` fails
+    /// Returns [`RuntimeError`] if `space_id` is unknown, not `Timeless`, or `pulse` fails
     /// `Lv.0` invariant validation.
     pub fn seed_timeless_pulse(
         &mut self,
         space_id: SpaceId,
         mut pulse: BoundaryPulse,
-    ) -> Result<(), DomainRuntimeError> {
+    ) -> Result<(), RuntimeError> {
         let node = self
             .pager
             .graph()
             .node(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
         if node.temporal_kind != TemporalKind::Timeless {
-            return Err(DomainRuntimeError::NotTimelessSpace(space_id));
+            return Err(RuntimeError::NotTimelessSpace(space_id));
         }
         if !node.is_local_only && !is_pulse_public_eligible(&pulse) {
-            return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(
-                space_id,
-            ));
+            return Err(RuntimeError::ConfidentialInputInPortableSpace(space_id));
         }
         pulse.epoch_id = LogicalEpoch::ZERO;
         pulse.parent_delta_epochs = 0;
-        pulse.domain_tag = node.domain_tag;
-        pulse.pulse_flags |= PULSE_FLAG_TIMELESS_DOMAIN;
+        pulse.space_tag = node.space_tag;
+        pulse.pulse_flags |= PULSE_FLAG_TIMELESS;
         if !pulse.validate_invariants() {
-            return Err(DomainRuntimeError::InvalidSeedPulse);
+            return Err(RuntimeError::InvalidSeedPulse);
         }
         self.pager.dynamic_mut().seed_dormant_pulse(space_id, pulse);
         Ok(())
@@ -560,25 +552,22 @@ impl DomainRuntime {
     /// injection, and problem-triggered on-demand `Timeless` cross-boundary consultation.
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if `focus_id` is unknown, `.lmnkl` reload fails closed, or
+    /// Returns [`RuntimeError`] if `focus_id` is unknown, `.lmnkl` reload fails closed, or
     /// an executor slot hook fails.
-    pub fn step_domain(
+    pub fn step_space(
         &mut self,
-        req: DomainStepRequest<'_>,
+        req: StepRequest<'_>,
         hook: Option<&mut dyn ExecutorSlotHook>,
-    ) -> Result<DomainStepOutcome, DomainRuntimeError> {
+    ) -> Result<StepOutcome, RuntimeError> {
         // Phase 0 read-only pre-validation before any clock, observer, or residency mutation.
         if self.fault_isolated.contains_key(&req.focus_id) {
-            return Err(DomainRuntimeError::SpaceFaultIsolated(req.focus_id));
+            return Err(RuntimeError::SpaceFaultIsolated(req.focus_id));
         }
-        let focus_node =
-            *self
-                .pager
-                .graph()
-                .node(req.focus_id)
-                .ok_or(DomainRuntimeError::Pager(PagerError::UnknownSpace(
-                    req.focus_id,
-                )))?;
+        let focus_node = *self
+            .pager
+            .graph()
+            .node(req.focus_id)
+            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(req.focus_id)))?;
         if self.pager.cold_spec(req.focus_id).is_none()
             || self
                 .pager
@@ -586,21 +575,17 @@ impl DomainRuntime {
                 .validated_topology_owned(req.focus_id)
                 .is_none()
         {
-            return Err(DomainRuntimeError::Pager(PagerError::UnknownSpace(
-                req.focus_id,
-            )));
+            return Err(RuntimeError::Pager(PagerError::UnknownSpace(req.focus_id)));
         }
         let turn_input_confidential = input_has_confidential_observation(req.base_input);
         if turn_input_confidential && !focus_node.is_local_only {
-            return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(
-                req.focus_id,
-            ));
+            return Err(RuntimeError::ConfidentialInputInPortableSpace(req.focus_id));
         }
 
         let prev_clock = self.physical_clock;
         let (physical_sec_epoch, _delta_phys) = self.physical_clock.observe(req.now_unix_sec);
         let turn_macro_epoch = self.macro_epoch.next();
-        let mut ctx = DomainStepCtx {
+        let mut ctx = StepTxCtx {
             base_input: req.base_input,
             query_sig: req.query_sig,
             telemetry: req.telemetry,
@@ -633,7 +618,7 @@ impl DomainRuntime {
         let focus_exec = match step_result {
             Ok(exec) => exec,
             Err(err) => {
-                rollback_domain_turn(
+                rollback_space_turn(
                     &mut self.physical_clock,
                     prev_clock,
                     &mut self.observer_index,
@@ -677,7 +662,7 @@ impl DomainRuntime {
 
         let pulse = focus_exec.decision.pulse;
         let tension = focus_exec.decision.tension();
-        Ok(DomainStepOutcome {
+        Ok(StepOutcome {
             decision: focus_exec.decision,
             pulse,
             tension,
@@ -703,17 +688,21 @@ impl DomainRuntime {
     /// `ObserverIndex` and `MapTelemetryIndex` for the new graph, and re-seeds `Timeless` anchors.
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if clearance validation, new blueprint auditing, or flush
+    /// Returns [`RuntimeError`] if clearance validation, new blueprint auditing, or flush
     /// fails.
     pub fn commit_topology_mutation(
         &mut self,
         clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &GraphBlueprint,
-        default_evap: DecayUnitSec,
+        default_decay_unit: DecayUnitSec,
         hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
-    ) -> Result<(), DomainRuntimeError> {
-        self.pager
-            .commit_graph_mutation_impl(clearance, next_blueprint, default_evap, hook)?;
+    ) -> Result<(), RuntimeError> {
+        self.pager.commit_graph_mutation_impl(
+            clearance,
+            next_blueprint,
+            default_decay_unit,
+            hook,
+        )?;
         let space_count = self.pager.graph().len();
         self.observer_index =
             ObserverIndex::for_graph(self.pager.graph(), DEFAULT_WARM_POOL_CAPACITY);
@@ -800,7 +789,7 @@ impl DomainRuntime {
                 topology: validated_topology.as_ref(),
                 bound_specs: cold.bound_specs,
                 residual: cold.residual,
-                domain_tag: node.domain_tag,
+                space_tag: node.space_tag,
                 base_input,
                 telemetry,
                 prior_view_obs,
@@ -862,7 +851,7 @@ impl DomainRuntime {
 
     /// Arbitrates elastic capacity across competing domains through the owned [`ResourceBroker`]
     /// using live [`ObserverIndex`] recency and the current macro epoch.
-    pub fn arbitrate_resources<D: BrokerDomain>(
+    pub fn arbitrate_resources<D: BrokerClient>(
         &mut self,
         readings: &[AxisReading],
         domains: &mut [D],
@@ -874,8 +863,8 @@ impl DomainRuntime {
     /// Flushes all dirty resident spaces to the backing [`SpaceStateStore`].
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] in ephemeral mode or on backing store I/O failure.
-    pub fn flush_all(&mut self) -> Result<usize, DomainRuntimeError> {
+    /// Returns [`RuntimeError`] in ephemeral mode or on backing store I/O failure.
+    pub fn flush_all(&mut self) -> Result<usize, RuntimeError> {
         Ok(self.pager.flush_all()?)
     }
 
@@ -911,13 +900,13 @@ impl DomainRuntime {
         Some(res)
     }
 
-    /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] unifying structural
+    /// Projects a zero-copy, visibility-scoped read-only [`WholeView`] unifying structural
     /// topology, temporal/tension telemetry, epoch headers, residency state, and physical axis
     /// headroom.
     #[inline(always)]
     #[must_use]
-    pub fn whole_view(&self, scope: TelemetryScope) -> DomainWholeView<'_> {
-        DomainWholeView::new(
+    pub fn whole_view(&self, scope: TelemetryScope) -> WholeView<'_> {
+        WholeView::new(
             scope,
             WholeViewSources {
                 pager: &self.pager,
@@ -931,10 +920,10 @@ impl DomainRuntime {
         )
     }
 
-    /// Projects a strictly [`TelemetryScope::PublicOnly`] zero-copy read-only [`DomainWholeView`].
+    /// Projects a strictly [`TelemetryScope::PublicOnly`] zero-copy read-only [`WholeView`].
     #[inline(always)]
     #[must_use]
-    pub fn public_whole_view(&self) -> DomainWholeView<'_> {
+    pub fn public_whole_view(&self) -> WholeView<'_> {
         self.whole_view(TelemetryScope::PublicOnly)
     }
 
@@ -942,8 +931,8 @@ impl DomainRuntime {
         &mut self,
         space_id: SpaceId,
         depth: u8,
-        ctx: &mut DomainStepCtx<'_, '_>,
-    ) -> Result<SingleSpaceExec, DomainRuntimeError> {
+        ctx: &mut StepTxCtx<'_, '_>,
+    ) -> Result<SingleSpaceExec, RuntimeError> {
         let (self_is_temporal, self_is_local_only) = self
             .pager
             .graph()
@@ -1016,7 +1005,7 @@ impl DomainRuntime {
         let protected_mark = ctx.protected_spaces.len();
         ctx.protected_spaces.push(space_id);
 
-        let unfold_res: Result<(), DomainRuntimeError> = (|| {
+        let unfold_res: Result<(), RuntimeError> = (|| {
             for (child_id, parent_port, _bands) in resonant_candidates {
                 if unfolded_count >= max_unfolds || !ctx.hop_budget.try_consume() {
                     ctx.dormant_skipped += 1;
@@ -1080,8 +1069,8 @@ impl DomainRuntime {
         id: SpaceId,
         input: &KernelInput,
         macro_spread_q7: u8,
-        ctx: &mut DomainStepCtx<'_, '_>,
-    ) -> Result<SingleSpaceExec, DomainRuntimeError> {
+        ctx: &mut StepTxCtx<'_, '_>,
+    ) -> Result<SingleSpaceExec, RuntimeError> {
         let prev_pulse_pre_load = self
             .pager
             .dynamic()
@@ -1217,7 +1206,7 @@ impl DomainRuntime {
                 )
         };
 
-        let host_clock_drift = !is_unstepped
+        let wall_clock_drift = !is_unstepped
             && node.temporal_kind == TemporalKind::Temporal
             && (absence_ticks >= MAX_ABSENCE_TICKS || parent_delta_preview >= PHASE_WINDOW_BITS);
 
@@ -1256,7 +1245,7 @@ impl DomainRuntime {
                 if view_obs.lacuna().observed() {
                     live_input.scope.read_mask |= 1u16 << p;
                 }
-            } else if host_clock_drift
+            } else if wall_clock_drift
                 && topology.ports[p].is_temporal()
                 && ((live_input.scope.active_mask() >> p) & 1) != 0
                 && live_input.observations[p].lacuna().observed()
@@ -1298,7 +1287,7 @@ impl DomainRuntime {
                     != 0
                     || decision.pulse.conflict_q7 > 0
                     || decision.tension().kind != TensionKind::None))
-                || host_clock_drift);
+                || wall_clock_drift);
 
         if problem_triggered {
             let links: Vec<_> = self.pager.graph().cross_links(id).to_vec();
@@ -1426,8 +1415,8 @@ impl DomainRuntime {
         if node.temporal_kind == TemporalKind::Temporal {
             let parent_delta = self.observer_index.record_step(id, parent_epoch);
             decision.pulse.parent_delta_epochs = parent_delta;
-            decision.pulse.domain_tag = node.domain_tag;
-            if host_clock_drift
+            decision.pulse.space_tag = node.space_tag;
+            if wall_clock_drift
                 && !decision.pulse.is_fault()
                 && (decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) == 0
             {
@@ -1482,7 +1471,7 @@ impl DomainRuntime {
             }
         } else {
             decision.pulse.parent_delta_epochs = 0;
-            decision.pulse.domain_tag = node.domain_tag;
+            decision.pulse.space_tag = node.space_tag;
             let state = self.pager.resident_state_mut(res_idx);
             state.meta.last_pulse = decision.pulse;
             state.meta.space_binding_crc32 = node.space_binding_crc32;

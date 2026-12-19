@@ -19,9 +19,9 @@ use std::time::Instant;
 use candle_core::{DType, Device, Result as CResult, Tensor};
 use liminika_core::ScaledVector64;
 use liminika_llm::{
-    BakeConfig, PrebakeArtifact, PrebakeFingerprint, RopeGeometry, SigMatchPolicy, SimHashMode,
-    active_layers_mask, bake_from_probes_with_layer_mask, default_startup_prior_probes,
-    scaled_vector_phase_deltas_rad,
+    CalibrationConfig, CalibrationFingerprint, CalibrationProfile, RopeGeometry, SigMatchPolicy,
+    SimHashMode, active_layers_mask, calibrate_from_probes_with_layer_mask,
+    default_startup_prior_probes, scaled_vector_phase_deltas_rad,
 };
 use tokenizers::Tokenizer;
 
@@ -333,7 +333,7 @@ pub enum LiveBackend {
         tokenizer: Tokenizer,
         /// GGUF weight file path.
         gguf_path: PathBuf,
-        /// Default `.lmnkc` prebake cache path.
+        /// Default `.lmnkc` calibration cache path.
         default_cache_path: PathBuf,
     },
     /// `Ministral-3-3B-Instruct-2512` (`Q4_K` on-the-fly).
@@ -344,7 +344,7 @@ pub enum LiveBackend {
         tokenizer: Tokenizer,
         /// Model directory containing safetensors shards.
         model_dir: PathBuf,
-        /// Default `.lmnkc` prebake cache path.
+        /// Default `.lmnkc` calibration cache path.
         default_cache_path: PathBuf,
     },
     /// Official `mistral3` GGUF (`Ministral-3-14B` / `Ministral-3-8B`, `Q4_K_M`).
@@ -357,7 +357,7 @@ pub enum LiveBackend {
         tokenizer: Tokenizer,
         /// GGUF weight file path.
         gguf_path: PathBuf,
-        /// Default `.lmnkc` prebake cache path.
+        /// Default `.lmnkc` calibration cache path.
         default_cache_path: PathBuf,
         /// Parsed GGUF header summary.
         header: Box<mistral3_gguf::Mistral3Gguf>,
@@ -401,7 +401,7 @@ impl LiveBackend {
                     model,
                     tokenizer,
                     gguf_path,
-                    default_cache_path: repo_root.join("target/prebake_phi4.lmnkc"),
+                    default_cache_path: repo_root.join("target/calibration_phi4.lmnkc"),
                 })
             }
             ModelKind::Ministral => {
@@ -418,7 +418,7 @@ impl LiveBackend {
                     model,
                     tokenizer,
                     model_dir,
-                    default_cache_path: repo_root.join("target/prebake_ministral3.lmnkc"),
+                    default_cache_path: repo_root.join("target/calibration_ministral3.lmnkc"),
                 })
             }
             ModelKind::Ministral14b | ModelKind::Ministral8b => {
@@ -430,7 +430,7 @@ impl LiveBackend {
                     tokenizer,
                     gguf_path,
                     default_cache_path: repo_root
-                        .join(format!("target/prebake_{}.lmnkc", kind.slug())),
+                        .join(format!("target/calibration_{}.lmnkc", kind.slug())),
                     header: Box::new(header),
                     rope_probe,
                 })
@@ -617,15 +617,16 @@ impl LiveBackend {
         }
     }
 
-    /// Loads or cold-bakes a real-GPU Prebake v2 `.lmnkc` artifact for this model.
+    /// Loads or cold-calibrates a real-GPU Calibration v2 `.lmnkc` artifact for this model.
     ///
     /// # Errors
     /// Returns an error if probing, baking, encoding, or writing cache files fails.
-    pub fn load_or_bake_prebake(
+    pub fn load_or_calibrate(
         &self,
         rebuild: bool,
-    ) -> Result<(PrebakeArtifact, PrebakeFingerprint, bool), Box<dyn std::error::Error>> {
-        self.load_or_bake_prebake_with_mask(rebuild, None)
+    ) -> Result<(CalibrationProfile, CalibrationFingerprint, bool), Box<dyn std::error::Error>>
+    {
+        self.load_or_calibrate_with_mask(rebuild, None)
     }
 
     /// Extracts per-layer mean-pooled pre-RoPE query activations `[(layer, [num_heads*head_dim])]`
@@ -657,21 +658,22 @@ impl LiveBackend {
         }
     }
 
-    /// Like [`Self::load_or_bake_prebake`] but optionally forces the steering layer bitmask
-    /// (`Some(mask)`). A forced mask always bakes fresh in memory and never reads or overwrites
+    /// Like [`Self::load_or_calibrate`] but optionally forces the steering layer bitmask
+    /// (`Some(mask)`). A forced mask always calibrates fresh in memory and never reads or overwrites
     /// the default on-disk `.lmnkc` cache (the cache fingerprint does not encode the mask).
     ///
     /// # Errors
     /// Returns an error if probing, baking, encoding, or writing cache files fails.
-    pub fn load_or_bake_prebake_with_mask(
+    pub fn load_or_calibrate_with_mask(
         &self,
         rebuild: bool,
         layer_mask_override: Option<u64>,
-    ) -> Result<(PrebakeArtifact, PrebakeFingerprint, bool), Box<dyn std::error::Error>> {
+    ) -> Result<(CalibrationProfile, CalibrationFingerprint, bool), Box<dyn std::error::Error>>
+    {
         let probes = default_startup_prior_probes();
         let geom = self.geometry();
         let model_hash = self.model_file_hash()?;
-        let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
+        let expected_fp = CalibrationFingerprint::new(model_hash, &probes, geom);
         let cache_path = match self {
             Self::Phi4 {
                 default_cache_path, ..
@@ -688,7 +690,7 @@ impl LiveBackend {
             && layer_mask_override.is_none()
             && cache_path.exists()
             && let Ok(bytes) = fs::read(cache_path)
-            && let Ok(art) = PrebakeArtifact::decode(&bytes, &expected_fp)
+            && let Ok(art) = CalibrationProfile::decode(&bytes, &expected_fp)
         {
             return Ok((art, expected_fp, true));
         }
@@ -726,12 +728,12 @@ impl LiveBackend {
             }
         }
 
-        let art = bake_from_probes_with_layer_mask(
+        let art = calibrate_from_probes_with_layer_mask(
             &per_layer,
             &probes,
             expected_fp,
             geom,
-            BakeConfig {
+            CalibrationConfig {
                 cka_target_layers: 4,
                 prior_rank: 8,
                 steer_max_rad: DEFAULT_STEER_MAX_RAD,
@@ -740,7 +742,7 @@ impl LiveBackend {
             },
             layer_mask_override,
         )
-        .ok_or("failed to bake real-GPU PrebakeArtifact")?;
+        .ok_or("failed to calibrate real-GPU CalibrationProfile")?;
         if layer_mask_override.is_some() {
             return Ok((art, expected_fp, false));
         }
@@ -761,7 +763,7 @@ impl LiveBackend {
         formatted_prompt: &str,
         offset: usize,
         steering_vector: Option<&ScaledVector64>,
-        prebake: Option<&PrebakeArtifact>,
+        calibration: Option<&CalibrationProfile>,
         max_tokens: usize,
         capture_first_logits: bool,
     ) -> Result<GenOutput, Box<dyn std::error::Error>> {
@@ -771,7 +773,7 @@ impl LiveBackend {
             Self::Phi4 {
                 model, tokenizer, ..
             } => {
-                let (steer, mask) = match (steering_vector, prebake) {
+                let (steer, mask) = match (steering_vector, calibration) {
                     (Some(cv), Some(pb)) => {
                         let deltas = scaled_vector_phase_deltas_rad(geom, cv, pb.steer_max_rad);
                         (
@@ -805,7 +807,7 @@ impl LiveBackend {
             | Self::Mistral3Gguf {
                 model, tokenizer, ..
             } => {
-                let (steer, mask) = match (steering_vector, prebake) {
+                let (steer, mask) = match (steering_vector, calibration) {
                     (Some(cv), Some(pb)) => {
                         let deltas = scaled_vector_phase_deltas_rad(geom, cv, pb.steer_max_rad);
                         (

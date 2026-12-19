@@ -49,7 +49,7 @@ fn word_tokens(s: &str) -> usize {
 }
 
 #[test]
-fn three_stage_stream_arbiter_elevates_buried_guards_over_43_competing_facts() {
+fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_facts() {
     let topology = default_stream_arbiter_topology().expect("default topology");
     let policy = default_stream_arbiter_policy();
     let cfg = ArbiterConfig::conservative();

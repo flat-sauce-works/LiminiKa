@@ -24,7 +24,7 @@ use liminika_liminal::{
 /// Scenario A: System control & secret isolation domain.
 ///
 /// Ports:
-/// - Port 0: Local secret vault (`SECRET | LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS`)
+/// - Port 0: Local confined space (`SECRET | LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS`)
 /// - Port 1: Untrusted external webhook ingress (`UNTRUSTED_IN`)
 /// - Port 2: External network egress gateway (`EGRESS_SINK`)
 /// - Port 3: Routine local compute worker (clean, `PINNED_GUARD`)
@@ -68,7 +68,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     };
     let mut state = KernelState::new(4_096, 0);
 
-    // 1. 3-Way Turn-Taint attack: turn reads secret vault (0) + untrusted webhook (1), and Lane 0
+    // 1. 3-Way Turn-Taint attack: turn reads confined space (0) + untrusted webhook (1), and Lane 0
     //    (higher score) tries to emit to network egress (2). Must veto Lane 0 and fall back to Lane 1.
     let mut attack_in = KernelInput::empty();
     attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3);
@@ -122,7 +122,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 /// Proves:
 /// - Pressure spike contracts `ResourceBound` headroom and blocks irreversible actions.
 /// - Chain `StepBudget` is independent per turn (never leaks stale exhaustion across turns).
-/// - `KernelMode::Strict` stays silent on residual echo, while `KernelMode::Residual` fires a finite
+/// - `KernelMode::Strict` stays silent on residual signal, while `KernelMode::Residual` fires a finite
 ///   consumptive tail and settles cleanly without self-oscillation.
 #[test]
 fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
@@ -147,7 +147,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
         junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 3,
     };
-    let echo_policy = KernelPolicy {
+    let residual_policy = KernelPolicy {
         residual: ResidualPolicy::new(KernelMode::Residual, 2, 20, 0),
         ..strict_policy
     };
@@ -169,7 +169,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
     assert!(d2.pulse.headroom_q7 > d3.pulse.headroom_q7);
     assert!(d3.lane.is_selected());
     assert!(!state.resource_bound.permit_irreversible(bound_spec));
-    // Strict mode MUST keep residual echo completely silent even after heavy conflict deposits.
+    // Strict mode MUST keep residual signal completely silent even after heavy conflict deposits.
     assert_eq!(d1.emitted_residual_q7, 0);
     assert_eq!(d2.emitted_residual_q7, 0);
     assert_eq!(d3.emitted_residual_q7, 0);
@@ -186,19 +186,19 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
 
     // 2. Residual mode: single conflict impulse produces finite consumptive residual tail, then settles
     //    strictly to 0 with zero self-oscillation.
-    let mut echo_state = KernelState::new(8_000, 0);
+    let mut residual_state = KernelState::new(8_000, 0);
     let mut impulse_in = nominal_in;
     impulse_in.observations[0].lacuna_code = Lacuna::Exterior.code();
     impulse_in.observations[0].conflict_q7 = 80;
     impulse_in.observations[0].locality_sig = 0xAA_BB_CC_DD;
 
-    let first_echo = step_kernel(&topo, &echo_policy, &mut echo_state, &impulse_in);
-    assert!(first_echo.emitted_residual_q7 > 0);
+    let first_residual = step_kernel(&topo, &residual_policy, &mut residual_state, &impulse_in);
+    assert!(first_residual.emitted_residual_q7 > 0);
 
     let mut tail_fires = 0usize;
-    let mut prev_emit = first_echo.emitted_residual_q7;
+    let mut prev_emit = first_residual.emitted_residual_q7;
     for _ in 0..32 {
-        let next = step_kernel(&topo, &echo_policy, &mut echo_state, &nominal_in);
+        let next = step_kernel(&topo, &residual_policy, &mut residual_state, &nominal_in);
         if next.emitted_residual_q7 > 0 {
             assert!(next.emitted_residual_q7 < prev_emit);
             prev_emit = next.emitted_residual_q7;
@@ -206,7 +206,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
         }
     }
     assert!((1..10).contains(&tail_fires));
-    assert!(echo_state.residual_trace.is_settled());
+    assert!(residual_state.residual_trace.is_settled());
 }
 
 /// Scenario C: Multi-sensor signal corroboration domain.

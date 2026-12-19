@@ -65,7 +65,7 @@ space root { role = anchor }
 
     // 7. PortableUnderLocalParent.
     let hier_src = r#"
-space vault {
+space confined_space {
     role = anchor
     local_only = true
     space child {

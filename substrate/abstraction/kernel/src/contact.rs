@@ -52,7 +52,7 @@ use crate::topology::{PortSpec, SpaceTopology};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PortWindow {
     /// Local port slot identifier.
-    pub domain_id: u16,
+    pub client_id: u16,
     /// Explicit zero-initialized alignment padding.
     pub reserved: u16,
     /// Static port descriptor.
@@ -68,12 +68,12 @@ pub type UnclassifiedInput = Unclassified<PortWindow>;
 #[inline(always)]
 #[must_use]
 pub const fn unclassified_input(
-    domain_id: u16,
+    client_id: u16,
     spec: PortSpec,
     obs: PortObservation,
 ) -> UnclassifiedInput {
     Unclassified::new(PortWindow {
-        domain_id,
+        client_id,
         reserved: 0,
         spec,
         obs,
@@ -260,7 +260,7 @@ pub fn project_port_input(lens: &ContactLens, input: &UnclassifiedInput) -> Opti
     };
     let shape = ChannelMaskSpec::new(projected, 0, MIN_OVERLAP_BITS)?;
     ChannelFace::with_kind(
-        w.domain_id,
+        w.client_id,
         shape,
         eff_tags,
         eff_restrict,

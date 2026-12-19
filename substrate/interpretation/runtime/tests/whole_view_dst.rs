@@ -6,7 +6,7 @@
 //!
 //! Exercises five independent deterministic checks with a fixed-seed `SplitMix64` generator,
 //! injectable persistent store faults, and a bounded delta-debugging shrinker:
-//! 1. `NonInterferenceCheck`: twin-world bit-exact `PublicOnly` invariance under confined churn.
+//! 1. `NonInterferenceCheck`: paired-run bit-exact `PublicOnly` invariance under confined churn.
 //! 2. `ParityVerifier`: `Paged(lru=2)` vs `Unpaged(lru=16)` bit-exact state and pulse parity.
 //! 3. `RollbackInvariantCheck`: transactional runtime + store rollback on slot-hook and I/O faults.
 //! 4. `TaintConfinementCheck`: triad clearance veto, dynamic-secret redaction, and leak-trap checks.
@@ -29,21 +29,20 @@ use liminika_liminal::{
     RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
 };
 use liminika_runtime::{
-    AbsenceClockMode, AxisId, AxisReading, BoundaryStrain, BrokerAction, BrokerDomain,
-    BrokerPolicy, BrokerRecencyView, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainId,
-    DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepRequest, DormantSpaceState,
-    ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HoldTicks, MAX_BROKER_AXES,
-    MapTelemetrySnapshot, NoopStateStore, OffloadTier, OverlaySpawnRequest, PageLocator,
-    PagerError, PersistenceMode, RUNTIME_BOUND_AXES, ReclaimResult, SlotHookError,
-    SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, StateLoadExpectation,
-    StateStoreError, StateVerificationFailure, StaticTelemetrySource, TelemetryScope, WallClockSec,
-    WarmPoolViewStats,
+    AbsenceClockMode, AxisId, AxisReading, BoundaryStrain, BrokerAction, BrokerClient,
+    BrokerPolicy, BrokerRecencyView, ClientId, CrossBoundaryLinkBlueprint, DecayUnitSec,
+    DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HoldTicks,
+    MAX_BROKER_AXES, MapFilter, MapTelemetrySnapshot, NoopStateStore, OffloadTier,
+    OverlaySpawnRequest, PageLocator, PagerError, PersistenceMode, RUNTIME_BOUND_AXES,
+    ReclaimResult, Runtime, RuntimeError, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
+    SpaceId, SpaceStateStore, StateLoadExpectation, StateStoreError, StateVerificationFailure,
+    StaticTelemetrySource, StepRequest, TelemetryScope, WallClockSec, WarmPoolViewStats,
 };
 
 const DEFAULT_DST_SEEDS: usize = 32;
 const DEFAULT_OPS_PER_SEED: usize = 64;
 const MAX_SHRINK_EVALS: usize = 256;
-const SECRET_CANARY_NAME: &str = "secret_canary_vault";
+const SECRET_CANARY_NAME: &str = "secret_canary_confined";
 const SECRET_CANARY_SIG: u32 = 0x5EC0_CA4A;
 
 // ---------------------------------------------------------------------------
@@ -395,7 +394,7 @@ fn make_hub_topo() -> SpaceTopology {
     topo
 }
 
-fn make_secret_vault_topo() -> SpaceTopology {
+fn make_confined_secret_topo() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 3;
     topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
@@ -422,7 +421,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
     let res = default_residual();
     let hub = make_hub_topo();
     let portable = make_portable_egress_view_topo();
-    let vault = make_secret_vault_topo();
+    let confined_space = make_confined_secret_topo();
     GraphBlueprint {
         spaces: vec![
             SpaceBlueprint {
@@ -433,7 +432,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x1122_3300,
-                domain_tag: 1,
+                space_tag: 1,
                 topology: hub,
                 bound_specs: bounds,
                 residual: res,
@@ -453,7 +452,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x2233_4401,
-                domain_tag: 2,
+                space_tag: 2,
                 topology: portable,
                 bound_specs: bounds,
                 residual: res,
@@ -473,7 +472,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x3344_5502,
-                domain_tag: 3,
+                space_tag: 3,
                 topology: portable,
                 bound_specs: bounds,
                 residual: res,
@@ -493,7 +492,7 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x4455_6603,
-                domain_tag: 4,
+                space_tag: 4,
                 topology: portable,
                 bound_specs: bounds,
                 residual: res,
@@ -513,13 +512,13 @@ fn build_mixed_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: SECRET_CANARY_SIG,
-                domain_tag: 99,
-                topology: vault,
+                space_tag: 99,
+                topology: confined_space,
                 bound_specs: bounds,
                 residual: res,
                 page_locator: PageLocator {
-                    blueprint_rel: "secret_canary_vault.lmnk".to_string(),
-                    state_rel: Some("state/secret_canary_vault.lmnkl".to_string()),
+                    blueprint_rel: "secret_canary_confined.lmnk".to_string(),
+                    state_rel: Some("state/secret_canary_confined.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(99)),
                 absence_mode: Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60))),
@@ -547,7 +546,7 @@ fn make_public_input(sig: u32, exterior: bool, conflict_q7: u8) -> KernelInput {
     inp
 }
 
-fn make_secret_vault_input(sig: u32, conflict_q7: u8) -> KernelInput {
+fn make_confined_secret_input(sig: u32, conflict_q7: u8) -> KernelInput {
     let mut inp = KernelInput::empty();
     inp.scope = ScopeFrame::new(0b0011, 0b0111, 0);
     inp.observations[0].locality_sig = sig;
@@ -610,7 +609,7 @@ struct PublicViewDigest {
     estimated_index_ram_bytes: Option<usize>,
 }
 
-fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
+fn capture_public_digest(rt: &Runtime) -> PublicViewDigest {
     let v = rt.public_whole_view();
     let pulses = (0..5u32)
         .map(|i| v.space_pulse(SpaceId(i)).copied())
@@ -637,14 +636,14 @@ fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
         resident_count_exposed: v.resident_space_count().is_some(),
         pulses,
         step_counts,
-        static_mermaid: v.render_static_mermaid(DomainMapFilter::All),
-        live_mermaid: v.render_live_mermaid(DomainMapFilter::All),
-        live_mermaid_with_axes: v.render_live_mermaid_with_axes(DomainMapFilter::All),
+        static_mermaid: v.render_static_mermaid(MapFilter::All),
+        live_mermaid: v.render_live_mermaid(MapFilter::All),
+        live_mermaid_with_axes: v.render_live_mermaid_with_axes(MapFilter::All),
         estimated_index_ram_bytes: v.estimated_index_ram_bytes(),
     }
 }
 
-fn gen_twin_world_ops(seed: u64, len: usize) -> Vec<TwinWorldOp> {
+fn gen_paired_run_ops(seed: u64, len: usize) -> Vec<TwinWorldOp> {
     let mut rng = SplitMix64::new(seed);
     let mut ops = Vec::with_capacity(len);
     for _ in 0..len {
@@ -681,7 +680,7 @@ fn run_non_interference_check(
     let origin = WallClockSec::new(1_760_000_000);
     let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
 
-    let mut rt_a = DomainRuntime::new(
+    let mut rt_a = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -689,7 +688,7 @@ fn run_non_interference_check(
         origin,
     )
     .expect("world A");
-    let mut rt_b = DomainRuntime::new(
+    let mut rt_b = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -714,8 +713,8 @@ fn run_non_interference_check(
                 let mut ba = StepBudget::new(6);
                 let mut bb = StepBudget::new(6);
                 let out_a = rt_a
-                    .step_domain(
-                        DomainStepRequest {
+                    .step_space(
+                        StepRequest {
                             focus_id: SpaceId(space_idx),
                             base_input: &inp,
                             query_sig: sig,
@@ -727,8 +726,8 @@ fn run_non_interference_check(
                     )
                     .expect("world A step");
                 let mut out_b = rt_b
-                    .step_domain(
-                        DomainStepRequest {
+                    .step_space(
+                        StepRequest {
                             focus_id: SpaceId(space_idx),
                             base_input: &inp,
                             query_sig: sig,
@@ -757,13 +756,13 @@ fn run_non_interference_check(
                 conflict_q7,
                 extra_clock_sec,
             } => {
-                let inp = make_secret_vault_input(sig, conflict_q7);
+                let inp = make_confined_secret_input(sig, conflict_q7);
                 let mut confined_sec = public_clock_sec.saturating_add(extra_clock_sec);
                 for _ in 0..steps {
                     let mut bb = StepBudget::new(4);
                     let _ = rt_b
-                        .step_domain(
-                            DomainStepRequest {
+                        .step_space(
+                            StepRequest {
                                 focus_id: SpaceId(4),
                                 base_input: &inp,
                                 query_sig: sig,
@@ -827,7 +826,7 @@ fn run_non_interference_check(
 #[test]
 fn dst_non_interference_check() {
     for seed in configured_seeds() {
-        let ops = gen_twin_world_ops(seed, DEFAULT_OPS_PER_SEED);
+        let ops = gen_paired_run_ops(seed, DEFAULT_OPS_PER_SEED);
         if let Some(fail) = run_non_interference_check(&ops, false) {
             panic_with_shrunk_trace("dst_non_interference_check", seed, &ops, fail, |slice| {
                 run_non_interference_check(slice, false)
@@ -837,7 +836,7 @@ fn dst_non_interference_check() {
 }
 
 #[test]
-fn dst_non_interference_positive_control_canary() {
+fn dst_non_interference_positive_control() {
     let ops = vec![
         TwinWorldOp::ConfinedBurst {
             steps: 2,
@@ -906,9 +905,9 @@ fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
     let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
     let store = FaultyMemStore::default();
 
-    let mut rt_paged = DomainRuntime::new(&bp, Box::new(store), 2, DecayUnitSec::new(60), origin)
+    let mut rt_paged = Runtime::new(&bp, Box::new(store), 2, DecayUnitSec::new(60), origin)
         .expect("paged runtime");
-    let mut rt_unpaged = DomainRuntime::new(
+    let mut rt_unpaged = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -927,15 +926,15 @@ fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
         };
         let now = WallClockSec::new(clock_sec);
         let inp = if op.space_idx == 4 {
-            make_secret_vault_input(op.sig, op.conflict_q7)
+            make_confined_secret_input(op.sig, op.conflict_q7)
         } else {
             make_public_input(op.sig, op.exterior, op.conflict_q7)
         };
         let mut bp_budget = StepBudget::new(6);
         let mut bu_budget = StepBudget::new(6);
         let out_p = rt_paged
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(op.space_idx),
                     base_input: &inp,
                     query_sig: op.sig,
@@ -947,8 +946,8 @@ fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
             )
             .expect("paged step");
         let out_u = rt_unpaged
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(op.space_idx),
                     base_input: &inp,
                     query_sig: op.sig,
@@ -1069,7 +1068,7 @@ struct FullRuntimeDigest {
     store_entries: BTreeMap<String, DormantSpaceState>,
 }
 
-fn capture_full_digest(rt: &DomainRuntime, store: &FaultyMemStore) -> FullRuntimeDigest {
+fn capture_full_digest(rt: &Runtime, store: &FaultyMemStore) -> FullRuntimeDigest {
     let loc = rt.whole_view(TelemetryScope::LocalInclusive);
     let pub_v = rt.public_whole_view();
     FullRuntimeDigest {
@@ -1123,7 +1122,7 @@ fn run_rollback_invariant_check(ops: &[RollbackOp]) -> (Option<FailureReport>, u
     let origin = WallClockSec::new(1_760_000_000);
     let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
     let store = FaultyMemStore::default();
-    let mut rt = DomainRuntime::new(
+    let mut rt = Runtime::new(
         &bp,
         Box::new(store.clone()),
         2,
@@ -1147,13 +1146,13 @@ fn run_rollback_invariant_check(ops: &[RollbackOp]) -> (Option<FailureReport>, u
 
         let next_sec = clock_sec.saturating_add(op.dt_sec);
         let inp = if op.space_idx == 4 {
-            make_secret_vault_input(op.sig, 64)
+            make_confined_secret_input(op.sig, 64)
         } else {
             make_public_input(op.sig, true, 32)
         };
         let mut budget = StepBudget::new(6);
-        let res = rt.step_domain(
-            DomainStepRequest {
+        let res = rt.step_space(
+            StepRequest {
                 focus_id: SpaceId(op.space_idx),
                 base_input: &inp,
                 query_sig: op.sig,
@@ -1280,7 +1279,7 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
     let bp = build_mixed_blueprint();
     let origin = WallClockSec::new(1_760_000_000);
     let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
-    let mut rt = DomainRuntime::new(
+    let mut rt = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -1293,7 +1292,7 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
     for (idx, op) in ops.iter().enumerate() {
         clock_sec = clock_sec.saturating_add(op.dt_sec);
         let mut inp = if op.space_idx == 4 {
-            make_secret_vault_input(SECRET_CANARY_SIG, 80)
+            make_confined_secret_input(SECRET_CANARY_SIG, 80)
         } else {
             let mut base = make_public_input(0x4444_1111, true, 64);
             let egress_port = 3usize;
@@ -1326,8 +1325,8 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
 
         let pre_pub_digest = capture_public_digest(&rt);
         let mut budget = StepBudget::new(4);
-        let step_res = rt.step_domain(
-            DomainStepRequest {
+        let step_res = rt.step_space(
+            StepRequest {
                 focus_id: SpaceId(op.space_idx),
                 base_input: &inp,
                 query_sig: SECRET_CANARY_SIG,
@@ -1342,9 +1341,9 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
         // any state mutation, leaving the PublicOnly digest bit-exact unchanged.
         if op.space_idx != 4 && op.inject_secret {
             if step_res.as_ref().err()
-                != Some(&DomainRuntimeError::ConfidentialInputInPortableSpace(
-                    SpaceId(op.space_idx),
-                ))
+                != Some(&RuntimeError::ConfidentialInputInPortableSpace(SpaceId(
+                    op.space_idx,
+                )))
             {
                 return Some(FailureReport {
                     kind: FailureKind::TaintLeak,
@@ -1375,7 +1374,9 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
         {
             return Some(FailureReport {
                 kind: FailureKind::TaintLeak,
-                detail: format!("op #{idx} vault: granted clearance despite SECRET+UNTRUSTED"),
+                detail: format!(
+                    "op #{idx} confined_space: granted clearance despite SECRET+UNTRUSTED"
+                ),
             });
         }
 
@@ -1389,11 +1390,11 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
         {
             return Some(FailureReport {
                 kind: FailureKind::TaintLeak,
-                detail: format!("op #{idx}: confined vault visible through PublicOnly"),
+                detail: format!("op #{idx}: confined space visible through PublicOnly"),
             });
         }
-        let m_live = pub_v.render_live_mermaid(DomainMapFilter::All);
-        let m_static = pub_v.render_static_mermaid(DomainMapFilter::All);
+        let m_live = pub_v.render_live_mermaid(MapFilter::All);
+        let m_static = pub_v.render_static_mermaid(MapFilter::All);
         if m_live.contains(SECRET_CANARY_NAME) || m_static.contains(SECRET_CANARY_NAME) {
             return Some(FailureReport {
                 kind: FailureKind::TaintLeak,
@@ -1437,8 +1438,8 @@ struct BrokerTickOp {
 }
 
 #[derive(Debug, Clone)]
-struct SimBrokerDomain {
-    id: DomainId,
+struct SimBrokerClient {
+    id: ClientId,
     space: SpaceId,
     axis_mask: u8,
     focused: bool,
@@ -1449,7 +1450,7 @@ struct SimBrokerDomain {
     sleeping: bool,
 }
 
-impl SimBrokerDomain {
+impl SimBrokerClient {
     fn total_slots(&self) -> usize {
         if self.sleeping {
             0
@@ -1459,8 +1460,8 @@ impl SimBrokerDomain {
     }
 }
 
-impl BrokerDomain for SimBrokerDomain {
-    fn domain_id(&self) -> DomainId {
+impl BrokerClient for SimBrokerClient {
+    fn client_id(&self) -> ClientId {
         self.id
     }
 
@@ -1499,7 +1500,7 @@ impl BrokerDomain for SimBrokerDomain {
         }
     }
 
-    fn suspend_domain(&mut self) -> bool {
+    fn suspend_client(&mut self) -> bool {
         if self.focused || self.sleeping {
             return false;
         }
@@ -1604,7 +1605,7 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
         suspend_hold: HoldTicks::new(4),
         restore_hold: HoldTicks::new(2),
     };
-    let mut rt = DomainRuntime::new(
+    let mut rt = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -1616,8 +1617,8 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
     .expect("valid policy");
 
     let mut domains = [
-        SimBrokerDomain {
-            id: DomainId(1),
+        SimBrokerClient {
+            id: ClientId(1),
             space: SpaceId(0),
             axis_mask: 0b0001,
             focused: true,
@@ -1627,8 +1628,8 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
             tier: OffloadTier::Tier0,
             sleeping: false,
         },
-        SimBrokerDomain {
-            id: DomainId(2),
+        SimBrokerClient {
+            id: ClientId(2),
             space: SpaceId(1),
             axis_mask: 0b0010,
             focused: false,
@@ -1638,8 +1639,8 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
             tier: OffloadTier::Tier0,
             sleeping: false,
         },
-        SimBrokerDomain {
-            id: DomainId(3),
+        SimBrokerClient {
+            id: ClientId(3),
             space: SpaceId(2),
             axis_mask: 0b0011,
             focused: false,
@@ -1656,8 +1657,8 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
             let inp = make_public_input(0x5555_0000 | sid, false, 0);
             let mut b = StepBudget::new(2);
             let _ = rt
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: SpaceId(sid),
                         base_input: &inp,
                         query_sig: 0x5555_0000 | sid,
@@ -1692,12 +1693,12 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
             match *action {
                 BrokerAction::EvictedElasticSlot {
                     axis,
-                    domain_id,
+                    client_id,
                     reason,
                 }
-                | BrokerAction::SuspendDomain {
+                | BrokerAction::SuspendClient {
                     axis,
-                    domain_id,
+                    client_id,
                     reason,
                 } => {
                     if reason.axis != axis {
@@ -1709,21 +1710,21 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
                             ),
                         });
                     }
-                    let dom = domains.iter().find(|d| d.id == domain_id).unwrap();
+                    let dom = domains.iter().find(|d| d.id == client_id).unwrap();
                     if (dom.axis_mask & axis.bit()) == 0 {
                         return Some(FailureReport {
                             kind: FailureKind::BrokerViolation,
                             detail: format!(
                                 "tick #{tick}: domain {:?} affected by disjoint axis {:?}",
-                                domain_id, axis
+                                client_id, axis
                             ),
                         });
                     }
-                    pressured_ids.push(domain_id);
+                    pressured_ids.push(client_id);
                 }
                 BrokerAction::RestoredOneSlot {
                     axis,
-                    domain_id,
+                    client_id,
                     reason,
                 } => {
                     if reason.axis != axis || reason.nominal_hold.raw() == 0 {
@@ -1735,26 +1736,26 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
                             ),
                         });
                     }
-                    let dom = domains.iter().find(|d| d.id == domain_id).unwrap();
+                    let dom = domains.iter().find(|d| d.id == client_id).unwrap();
                     if (dom.axis_mask & axis.bit()) == 0 {
                         return Some(FailureReport {
                             kind: FailureKind::BrokerViolation,
                             detail: format!(
                                 "tick #{tick}: domain {:?} restored on disjoint axis {:?}",
-                                domain_id, axis
+                                client_id, axis
                             ),
                         });
                     }
-                    if restored_ids.contains(&domain_id) {
+                    if restored_ids.contains(&client_id) {
                         return Some(FailureReport {
                             kind: FailureKind::BrokerViolation,
                             detail: format!(
                                 "tick #{tick}: domain {:?} restored more than once in one tick",
-                                domain_id
+                                client_id
                             ),
                         });
                     }
-                    restored_ids.push(domain_id);
+                    restored_ids.push(client_id);
                 }
                 BrokerAction::FocusedFloorProtected { axis, reason, .. } => {
                     if reason.axis != axis {
@@ -1884,7 +1885,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x1010_2020,
-                domain_tag: 1,
+                space_tag: 1,
                 topology: hub,
                 bound_specs: bounds,
                 residual: res,
@@ -1904,7 +1905,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x2020_3030,
-                domain_tag: 2,
+                space_tag: 2,
                 topology: portable,
                 bound_specs: bounds,
                 residual: res,
@@ -1924,7 +1925,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x3030_4040,
-                domain_tag: 3,
+                space_tag: 3,
                 topology: leaf_with_timeless,
                 bound_specs: bounds,
                 residual: res,
@@ -1944,7 +1945,7 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
                 temporal_kind: TemporalKind::Timeless,
                 is_local_only: false,
                 locality_sig_hint: 0x4040_5050,
-                domain_tag: 4,
+                space_tag: 4,
                 topology: timeless_topo,
                 bound_specs: bounds,
                 residual: res,
@@ -1974,7 +1975,7 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
 
     for seed in configured_seeds().into_iter().take(8) {
         let mut rng = SplitMix64::new(seed ^ 0x5449_4D45);
-        let mut rt_paged = DomainRuntime::new(
+        let mut rt_paged = Runtime::new(
             &bp,
             Box::new(FaultyMemStore::default()),
             2,
@@ -1982,7 +1983,7 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
             origin,
         )
         .expect("paged runtime");
-        let mut rt_unpaged = DomainRuntime::new(
+        let mut rt_unpaged = Runtime::new(
             &bp,
             Box::new(NoopStateStore::new()),
             8,
@@ -2011,8 +2012,8 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
             let mut bp_b = StepBudget::new(6);
             let mut bu_b = StepBudget::new(6);
             let out_p = rt_paged
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: focus,
                         base_input: &inp,
                         query_sig: sig,
@@ -2024,8 +2025,8 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
                 )
                 .expect("paged step");
             let out_u = rt_unpaged
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: focus,
                         base_input: &inp,
                         query_sig: sig,
@@ -2059,10 +2060,10 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
             assert_eq!(
                 rt_paged
                     .public_whole_view()
-                    .render_live_mermaid_with_axes(DomainMapFilter::All),
+                    .render_live_mermaid_with_axes(MapFilter::All),
                 rt_unpaged
                     .public_whole_view()
-                    .render_live_mermaid_with_axes(DomainMapFilter::All),
+                    .render_live_mermaid_with_axes(MapFilter::All),
             );
         }
     }
@@ -2155,11 +2156,11 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     let bp = build_mixed_blueprint();
     let caps = [1usize, 2, 4, 16];
     let stores: Vec<FaultyMemStore> = (0..caps.len()).map(|_| FaultyMemStore::default()).collect();
-    let mut runtimes: Vec<DomainRuntime> = caps
+    let mut runtimes: Vec<Runtime> = caps
         .iter()
         .enumerate()
         .map(|(i, &cap)| {
-            DomainRuntime::new(
+            Runtime::new(
                 &bp,
                 Box::new(stores[i].clone()),
                 cap,
@@ -2185,8 +2186,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         for rt in &mut runtimes {
             let mut b = StepBudget::new(6);
             let out = rt
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: focus,
                         base_input: &inp,
                         query_sig: sig,
@@ -2216,11 +2217,11 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         }
         let mmd0 = runtimes[0]
             .public_whole_view()
-            .render_live_mermaid_with_axes(DomainMapFilter::All);
+            .render_live_mermaid_with_axes(MapFilter::All);
         for rt in &runtimes[1..] {
             assert_eq!(
                 rt.public_whole_view()
-                    .render_live_mermaid_with_axes(DomainMapFilter::All),
+                    .render_live_mermaid_with_axes(MapFilter::All),
                 mmd0,
                 "step={step}: PublicOnly live Mermaid diverged across LRU capacities"
             );
@@ -2233,7 +2234,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
 
     // B. Corrupt persisted load (`VerificationFailed`) + partial multi-space save fault rollback.
     let fault_store = FaultyMemStore::default();
-    let mut fault_rt = DomainRuntime::new(
+    let mut fault_rt = Runtime::new(
         &bp,
         Box::new(fault_store.clone()),
         1,
@@ -2247,8 +2248,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         let inp = make_public_input(0x3300_0000 | sid.0, true, 24);
         let mut b = StepBudget::new(4);
         let _ = fault_rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: sid,
                     base_input: &inp,
                     query_sig: 0x3300_0000 | sid.0,
@@ -2265,12 +2266,12 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     let pre_corrupt_epoch = fault_rt.public_whole_view().effective_macro_epoch();
     let pre_corrupt_mmd = fault_rt
         .public_whole_view()
-        .render_live_mermaid_with_axes(DomainMapFilter::All);
+        .render_live_mermaid_with_axes(MapFilter::All);
     fault_store.arm_corrupt_next_load();
     let mut b_corrupt = StepBudget::new(4);
     let corrupt_err = fault_rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &make_public_input(0x4400_0001, true, 40),
                 query_sig: 0x4400_0001,
@@ -2283,7 +2284,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         .expect_err("corrupted persisted state must fail closed");
     assert!(matches!(
         corrupt_err,
-        liminika_runtime::DomainRuntimeError::Pager(liminika_runtime::PagerError::StateStore(
+        liminika_runtime::RuntimeError::Pager(liminika_runtime::PagerError::StateStore(
             StateStoreError::VerificationFailed(_)
         ))
     ));
@@ -2294,7 +2295,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     assert_eq!(
         fault_rt
             .public_whole_view()
-            .render_live_mermaid_with_axes(DomainMapFilter::All),
+            .render_live_mermaid_with_axes(MapFilter::All),
         pre_corrupt_mmd
     );
     hits.corrupt_load_reject += 1;
@@ -2304,8 +2305,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     fault_store.clear_faults();
     let mut b_ok = StepBudget::new(4);
     let _ = fault_rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(2),
                 base_input: &make_public_input(0x4400_0002, true, 20),
                 query_sig: 0x4400_0002,
@@ -2322,7 +2323,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         .expect_err("injected partial save fault must fail closed");
     assert!(matches!(
         flush_err,
-        liminika_runtime::DomainRuntimeError::Pager(liminika_runtime::PagerError::StateStore(
+        liminika_runtime::RuntimeError::Pager(liminika_runtime::PagerError::StateStore(
             StateStoreError::Io(_)
         ))
     ));
@@ -2336,7 +2337,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         suspend_hold: HoldTicks::new(2),
         restore_hold: HoldTicks::new(2),
     };
-    let mut broker_rt = DomainRuntime::new(
+    let mut broker_rt = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         8,
@@ -2348,8 +2349,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     .expect("valid broker policy");
 
     let mut domains = [
-        SimBrokerDomain {
-            id: DomainId(1),
+        SimBrokerClient {
+            id: ClientId(1),
             space: SpaceId(0),
             axis_mask: 0b0011,
             focused: true,
@@ -2359,8 +2360,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             tier: OffloadTier::Tier0,
             sleeping: false,
         },
-        SimBrokerDomain {
-            id: DomainId(2),
+        SimBrokerClient {
+            id: ClientId(2),
             space: SpaceId(1),
             axis_mask: 0b0011,
             focused: false,
@@ -2389,7 +2390,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         assert!(!domains[0].sleeping && domains[0].total_slots() >= domains[0].floor_slots);
         for act in dec.actions {
             match act {
-                BrokerAction::SuspendDomain { .. } => hits.tier2_sleep += 1,
+                BrokerAction::SuspendClient { .. } => hits.tier2_sleep += 1,
                 BrokerAction::RestoredOneSlot { .. } => hits.tier2_restore += 1,
                 _ => {}
             }
@@ -2398,8 +2399,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
 
     // D. Cross-space `observes` chain + full cold restart `PublicOnly` 0-bit non-interference.
     let mut xlink_bp = build_timeless_cross_link_blueprint();
-    // Append a confined secret vault root to the same DomainRuntime forest for twin-world testing.
-    let vault_id = SpaceId(xlink_bp.spaces.len() as u32);
+    // Append a confined confined space root to the same Runtime forest for paired-run testing.
+    let confined_id = SpaceId(xlink_bp.spaces.len() as u32);
     xlink_bp.spaces.push(SpaceBlueprint {
         name: SECRET_CANARY_NAME.to_string(),
         parent: None,
@@ -2408,8 +2409,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         temporal_kind: TemporalKind::Temporal,
         is_local_only: true,
         locality_sig_hint: SECRET_CANARY_SIG,
-        domain_tag: 9,
-        topology: make_secret_vault_topo(),
+        space_tag: 9,
+        topology: make_confined_secret_topo(),
         bound_specs: default_bounds(),
         residual: default_residual(),
         page_locator: PageLocator {
@@ -2423,7 +2424,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
 
     let store_a = FaultyMemStore::default();
     let store_b = FaultyMemStore::default();
-    let mut rt_a = DomainRuntime::new(
+    let mut rt_a = Runtime::new(
         &xlink_bp,
         Box::new(store_a.clone()),
         2,
@@ -2431,7 +2432,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         origin,
     )
     .expect("rt_a");
-    let mut rt_b = DomainRuntime::new(
+    let mut rt_b = Runtime::new(
         &xlink_bp,
         Box::new(store_b.clone()),
         2,
@@ -2441,13 +2442,13 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     .expect("rt_b");
 
     // Step `fast_leaf` (SpaceId(2), observes `timeless_rules`) in both worlds, and churn secret
-    // vault ONLY in world B.
+    // confined_space ONLY in world B.
     let leaf_in = make_public_input(0x6600_0001, true, 30);
     for rt in [&mut rt_a, &mut rt_b] {
         let mut b = StepBudget::new(6);
         let out = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(2),
                     base_input: &leaf_in,
                     query_sig: 0x6600_0001,
@@ -2465,9 +2466,9 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     for k in 0..4u64 {
         let mut b = StepBudget::new(4);
         let _ = rt_b
-            .step_domain(
-                DomainStepRequest {
-                    focus_id: vault_id,
+            .step_space(
+                StepRequest {
+                    focus_id: confined_id,
                     base_input: &make_public_input(SECRET_CANARY_SIG ^ (k as u32), true, 60),
                     query_sig: SECRET_CANARY_SIG ^ (k as u32),
                     telemetry: &telemetry,
@@ -2476,13 +2477,13 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                 },
                 None,
             )
-            .expect("churn secret vault in world B");
+            .expect("churn confined space in world B");
     }
     rt_a.flush_all().expect("flush A");
     rt_b.flush_all().expect("flush B");
 
     // Cold restart BOTH runtimes from their persisted stores.
-    let mut cold_a = DomainRuntime::new(
+    let mut cold_a = Runtime::new(
         &xlink_bp,
         Box::new(store_a),
         2,
@@ -2490,7 +2491,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         origin.saturating_add_sec(180),
     )
     .expect("cold_a");
-    let mut cold_b = DomainRuntime::new(
+    let mut cold_b = Runtime::new(
         &xlink_bp,
         Box::new(store_b),
         2,
@@ -2502,8 +2503,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     let mut ba = StepBudget::new(6);
     let mut bb = StepBudget::new(6);
     let out_a = cold_a
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(2),
                 base_input: &leaf_in,
                 query_sig: 0x6600_0001,
@@ -2515,8 +2516,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         )
         .expect("cold step A");
     let out_b = cold_b
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(2),
                 base_input: &leaf_in,
                 query_sig: 0x6600_0001,
@@ -2539,10 +2540,10 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     assert_eq!(
         cold_a
             .public_whole_view()
-            .render_live_mermaid_with_axes(DomainMapFilter::All),
+            .render_live_mermaid_with_axes(MapFilter::All),
         cold_b
             .public_whole_view()
-            .render_live_mermaid_with_axes(DomainMapFilter::All),
+            .render_live_mermaid_with_axes(MapFilter::All),
         "cold-restart PublicOnly Mermaid non-interference"
     );
     hits.cold_restart_non_interference += 1;
@@ -2558,8 +2559,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         let mut b_sec = StepBudget::new(4);
         assert_eq!(
             cold_a
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: SpaceId(0),
                         base_input: &sec_in,
                         query_sig: 0x7700_0001,
@@ -2570,7 +2571,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     None,
                 )
                 .unwrap_err(),
-            DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+            RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
         );
         assert_eq!(capture_public_digest(&cold_a), pre_pub);
         hits.confidential_portable_reject += 1;
@@ -2589,7 +2590,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: false,
                     locality_sig_hint: 0x8800_0001,
-                    domain_tag: 1,
+                    space_tag: 1,
                     topology: pub_parent_topo,
                     bound_specs: default_bounds(),
                     residual: default_residual(),
@@ -2609,8 +2610,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: true,
                     locality_sig_hint: 0x8800_0001,
-                    domain_tag: 2,
-                    topology: make_secret_vault_topo(),
+                    space_tag: 2,
+                    topology: make_confined_secret_topo(),
                     bound_specs: default_bounds(),
                     residual: default_residual(),
                     page_locator: PageLocator {
@@ -2624,7 +2625,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             ],
             cross_links: Vec::new(),
         };
-        let mut unfold_rt = DomainRuntime::new(
+        let mut unfold_rt = Runtime::new(
             &unfold_bp,
             Box::new(NoopStateStore::new()),
             4,
@@ -2634,8 +2635,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         .expect("unfold_rt");
         let mut b_unf = StepBudget::new(6);
         let unf_out = unfold_rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &make_public_input(0x8800_0001, false, 0),
                     query_sig: 0x8800_0001,
@@ -2668,7 +2669,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: false,
                     locality_sig_hint: 0x9100_0001,
-                    domain_tag: 1,
+                    space_tag: 1,
                     topology: make_portable_egress_view_topo(),
                     bound_specs: default_bounds(),
                     residual: default_residual(),
@@ -2688,7 +2689,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: false,
                     locality_sig_hint: 0x9100_0002,
-                    domain_tag: 2,
+                    space_tag: 2,
                     topology: make_portable_egress_view_topo(),
                     bound_specs: default_bounds(),
                     residual: default_residual(),
@@ -2708,7 +2709,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: true,
                     locality_sig_hint: 0x9200_0001,
-                    domain_tag: 3,
+                    space_tag: 3,
                     topology: make_portable_egress_view_topo(),
                     bound_specs: default_bounds(),
                     residual: default_residual(),
@@ -2728,7 +2729,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: true,
                     locality_sig_hint: 0x9200_0002,
-                    domain_tag: 4,
+                    space_tag: 4,
                     topology: make_portable_egress_view_topo(),
                     bound_specs: default_bounds(),
                     residual: default_residual(),
@@ -2744,7 +2745,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             cross_links: Vec::new(),
         };
         let part_store = FaultyMemStore::default();
-        let mut part_rt = DomainRuntime::new(
+        let mut part_rt = Runtime::new(
             &part_bp,
             Box::new(part_store.clone()),
             1,
@@ -2754,8 +2755,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         .expect("part_rt");
         let mut bp0 = StepBudget::new(4);
         let _ = part_rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &make_public_input(0x9100_0001, true, 16),
                     query_sig: 0x9100_0001,
@@ -2770,8 +2771,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         for (idx_turn, cid) in [SpaceId(2), SpaceId(3), SpaceId(2)].into_iter().enumerate() {
             let mut bc = StepBudget::new(4);
             let out = part_rt
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: cid,
                         base_input: &make_public_input(0x9200_0001 + idx_turn as u32, true, 20),
                         query_sig: 0x9200_0001 + idx_turn as u32,
@@ -2788,8 +2789,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         assert_eq!(part_rt.public_whole_view().public_resident_space_count(), 1);
         let mut bp0_again = StepBudget::new(4);
         let pub_again = part_rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &make_public_input(0x9100_0001, true, 16),
                     query_sig: 0x9100_0001,
@@ -2844,8 +2845,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             .insert("state/pub_b.lmnkl".to_string(), pub_a_state);
         let mut b_swap = StepBudget::new(4);
         let swap_err = part_rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(1),
                     base_input: &make_public_input(0x9100_0002, true, 16),
                     query_sig: 0x9100_0002,
@@ -2858,7 +2859,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             .expect_err("swapped space_binding_crc32 must fail closed");
         assert!(matches!(
             swap_err,
-            DomainRuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(
+            RuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(
                 StateVerificationFailure::SpaceBindingCrcMismatch
             )))
         ));
@@ -2884,8 +2885,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             .insert("state/pub_b.lmnkl".to_string(), conf_a_state);
         let mut b_down = StepBudget::new(4);
         let down_err = part_rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(1),
                     base_input: &make_public_input(0x9100_0002, true, 16),
                     query_sig: 0x9100_0002,
@@ -2898,7 +2899,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             .expect_err("confidential origin state into portable space must fail closed");
         assert!(matches!(
             down_err,
-            DomainRuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(
+            RuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(
                 StateVerificationFailure::ConfidentialDowngradeDenied
             )))
         ));

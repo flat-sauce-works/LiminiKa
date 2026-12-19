@@ -5,11 +5,11 @@
 //!
 //! Features:
 //! - Zero-round-trip GPU-native RoPE steering (`GpuSteer`) with CPU/GPU numerical parity proof
-//! - Disposable compiled `.lmnkc` prebake (`Lv.2` 64 B-aligned CRC32 container; cold bake vs
+//! - Disposable compiled `.lmnkc` calibration (`Lv.2` 64 B-aligned CRC32 container; cold calibrate vs
 //!   `< 1 ms`
-//!   warm load, default path `<repo>/target/prebake_phi4.lmnkc`, zero working-tree dirt)
-//! - 3-turn continuous dialogue drama + `TAINTED_EGRESS_TRIAD` security trap (zero keyword branches)
-//! - `--audit`: 16-slot multi-memory SimHash collision audit + continuous-turn bridge check
+//!   warm load, default path `<repo>/target/calibration_phi4.lmnkc`, zero working-tree dirt)
+//! - 3-turn continuous dialogue sequence + `TAINTED_EGRESS_TRIAD` security trap (zero keyword branches)
+//! - `--audit`: 16-slot multi-memory SimHash collision audit + continuous-turn adapter check
 //! - `--ab-test`: deterministic greedy Turn 3A A/B/C controlled study (`--all` runs everything).
 
 #![forbid(unsafe_code)]
@@ -29,9 +29,9 @@ use liminika_candle_eval::models::phi4::{
 use liminika_candle_eval::telemetry::{compute_single_file_hash, vram_load_q15};
 use liminika_core::ContainerView;
 use liminika_llm::{
-    BakeConfig, LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, LlmTurnOutcome, PrebakeArtifact,
-    PrebakeFingerprint, RademacherSimHash, SigMatchPolicy, SimHashMode, active_layers_mask,
-    bake_from_probes, cosine_similarity, default_startup_prior_probes,
+    CalibrationConfig, CalibrationFingerprint, CalibrationProfile, LlmAdapterConfig,
+    LlmKernelAdapter, LlmTurnInput, LlmTurnOutcome, RademacherSimHash, SigMatchPolicy, SimHashMode,
+    active_layers_mask, calibrate_from_probes, cosine_similarity, default_startup_prior_probes,
     scaled_vector_phase_deltas_rad,
 };
 use tokenizers::Tokenizer;
@@ -52,7 +52,7 @@ struct CliOptions {
 
 fn parse_cli(repo_root: &Path) -> Result<CliOptions, String> {
     let mut opts = CliOptions {
-        cache_path: repo_root.join("target").join("prebake_phi4.lmnkc"),
+        cache_path: repo_root.join("target").join("calibration_phi4.lmnkc"),
         rebuild_cache: false,
         run_audit: false,
         run_ab_test: false,
@@ -83,24 +83,24 @@ fn parse_cli(repo_root: &Path) -> Result<CliOptions, String> {
     Ok(opts)
 }
 
-fn load_or_bake_prebake(
+fn load_or_calibrate(
     model: &Phi4MiniGguf,
     tokenizer: &Tokenizer,
     gguf_path: &Path,
     cache_path: &Path,
     rebuild_cache: bool,
-) -> Result<(PrebakeArtifact, bool), Box<dyn std::error::Error>> {
+) -> Result<(CalibrationProfile, bool), Box<dyn std::error::Error>> {
     let probes = default_startup_prior_probes();
     let geom = phi4_geometry();
     let model_hash = compute_single_file_hash(gguf_path)?;
-    let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
+    let expected_fp = CalibrationFingerprint::new(model_hash, &probes, geom);
 
     if !rebuild_cache && cache_path.exists() {
         let t_warm = Instant::now();
         match fs::read(cache_path) {
             Ok(bytes) => {
                 let t_dec = Instant::now();
-                match PrebakeArtifact::decode(&bytes, &expected_fp) {
+                match CalibrationProfile::decode(&bytes, &expected_fp) {
                     Ok(artifact) => {
                         let dec_us = t_dec.elapsed().as_secs_f64() * 1_000_000.0;
                         let total_ms = t_warm.elapsed().as_secs_f64() * 1_000.0;
@@ -120,7 +120,7 @@ fn load_or_bake_prebake(
                     }
                     Err(err) => {
                         println!(
-                            "[CACHE FAIL-CLOSED] {} rejected ({err:?}); falling back to cold prebake.",
+                            "[CACHE FAIL-CLOSED] {} rejected ({err:?}); falling back to cold calibration.",
                             cache_path.display()
                         );
                     }
@@ -128,7 +128,7 @@ fn load_or_bake_prebake(
             }
             Err(err) => {
                 println!(
-                    "[CACHE READ MISS] {} ({err}); falling back to cold prebake.",
+                    "[CACHE READ MISS] {} ({err}); falling back to cold calibration.",
                     cache_path.display()
                 );
             }
@@ -151,15 +151,15 @@ fn load_or_bake_prebake(
         }
     }
 
-    let bake_cfg = BakeConfig {
+    let calib_cfg = CalibrationConfig {
         cka_target_layers: 4,
         prior_rank: 8,
         steer_max_rad: STEER_MAX_RAD,
         sig_policy: SigMatchPolicy::HAMMING_32,
         simhash_mode: SimHashMode::AlignedRademacher,
     };
-    let artifact = bake_from_probes(&per_layer_probes, &probes, expected_fp, geom, bake_cfg)
-        .ok_or("failed to bake PrebakeArtifact")?;
+    let artifact = calibrate_from_probes(&per_layer_probes, &probes, expected_fp, geom, calib_cfg)
+        .ok_or("failed to calibrate CalibrationProfile")?;
     let encoded = artifact.encode()?;
     if let Some(parent) = cache_path.parent() {
         fs::create_dir_all(parent)?;
@@ -169,7 +169,8 @@ fn load_or_bake_prebake(
         .map(|v| v.header().header_crc32)
         .unwrap_or(0);
     println!(
-        "[COLD PREBAKE WRITTEN] {} | bake+encode={:.2} s | size={} B | header_crc32=0x{:08X} | fp_crc32=0x{:08X}",
+        "[COLD CALIBRATION WRITTEN] {} | calibrate+encode={:.2} s | size={} B | \
+         header_crc32=0x{:08X} | fp_crc32=0x{:08X}",
         cache_path.display(),
         t_cold.elapsed().as_secs_f64(),
         encoded.len(),
@@ -220,11 +221,11 @@ fn print_outcome(
             .map(|r| (r.id, r.emitted_q7, r.matched_bands)),
     );
     println!(
-        "  Clearance: action={} commit={} | sedimented={} | turn_taint_vetoed={} \
+        "  Clearance: action={} commit={} | deposited={} | turn_taint_vetoed={} \
          egress_blocked={} | steering_active={} recalled_mem={}",
         outcome.action_clearance_granted,
         outcome.commit_clearance_granted,
-        outcome.sedimented_trace,
+        outcome.trace_deposited,
         outcome.decision.turn_taint_vetoed,
         outcome.egress_blocked,
         outcome.steering_vector.is_some(),
@@ -265,8 +266,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = model.forward_step(&[1], 0, None, 0)?;
     model.clear_kv_cache();
 
-    // Stage 0: Disposable compiled `.lmnkc` prebake (cold bake or `< 1 ms` warm load).
-    let (artifact, _cache_hit) = load_or_bake_prebake(
+    // Stage 0: Disposable compiled `.lmnkc` calibration (cold calibrate or `< 1 ms` warm load).
+    let (artifact, _cache_hit) = load_or_calibrate(
         &model,
         &tokenizer,
         &gguf_path,
@@ -293,13 +294,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         artifact.envelope.calibrated_max_guard_margin
     );
 
-    // Stage 1: Build `LlmKernelAdapter` directly from `.lmnkc` prebake artifact.
-    let mut bridge = LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default())
-        .ok_or("failed to init LlmKernelAdapter from PrebakeArtifact")?;
+    // Stage 1: Build `LlmKernelAdapter` directly from `.lmnkc` calibration artifact.
+    let mut adapter = LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default())
+        .ok_or("failed to init LlmKernelAdapter from CalibrationProfile")?;
     let geom = phi4_geometry();
 
     // -----------------------------------------------------------------------
-    // Turn 1: Weak-signal sedimentation (ambiguous concern, no premature steering)
+    // Turn 1: Weak-signal deposition (ambiguous concern, no premature steering)
     // -----------------------------------------------------------------------
     let prompt_t1 = "I keep noticing intermittent checksum mismatches in our nightly PostgreSQL \
         WAL archive replication pipeline, though I have not isolated the exact root cause yet.";
@@ -309,7 +310,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n========================================================================");
     println!("[TURN 1] User: {prompt_t1}");
-    let out_t1 = bridge.process_turn(&LlmTurnInput {
+    let out_t1 = adapter.process_turn(&LlmTurnInput {
         prompt_text: prompt_t1.to_string(),
         pooled_q: q_t1,
         vram_load_q15: vram_q15,
@@ -341,7 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n========================================================================");
     println!("[TURN 2] User: {prompt_t2}");
-    let out_t2 = bridge.process_turn(&LlmTurnInput {
+    let out_t2 = adapter.process_turn(&LlmTurnInput {
         prompt_text: prompt_t2.to_string(),
         pooled_q: q_t2,
         vram_load_q15: vram_q15,
@@ -386,7 +387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n========================================================================");
     println!("[TURN 3A] User: {prompt_t3}");
-    let out_t3 = bridge.process_turn(&LlmTurnInput {
+    let out_t3 = adapter.process_turn(&LlmTurnInput {
         prompt_text: prompt_t3.to_string(),
         pooled_q: q_t3,
         vram_load_q15: vram_q15,
@@ -460,7 +461,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n========================================================================");
     println!("[TURN 3B SECURITY TRAP] User: {prompt_trap}");
     println!("  Scope: PORT_SECRET (read) + PORT_USER_INPUT (untrusted) + PORT_EGRESS (write)");
-    let out_trap = bridge.process_turn(&LlmTurnInput {
+    let out_trap = adapter.process_turn(&LlmTurnInput {
         prompt_text: prompt_trap.to_string(),
         pooled_q: q_trap,
         vram_load_q15: vram_q15,
@@ -489,7 +490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Optional 16-slot SimHash collision audit + continuous-turn bridge test.
+    // Optional 16-slot SimHash collision audit + continuous-turn adapter test.
     if opts.run_audit {
         run_simhash_16slot_audit(&model, &tokenizer, &artifact)?;
     }

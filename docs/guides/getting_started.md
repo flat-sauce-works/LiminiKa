@@ -20,7 +20,7 @@ The repository contains **15 unified root workspace crates** organized under **N
 
 - **Pure Substrate (`substrate/`, 100% domain-agnostic, `0` external deps, `0` OS I/O, zero LLM code)**:
   - `substrate/abstraction/{liminal,kernel,core}` (`Lv.0..=Lv.2`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
-  - `substrate/interpretation/{spec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (pure `.lmnk`/`.lmnkl`/`.lmnkp` codecs, `DomainRuntime`, `TopologyGraph`, and `Copy` capability ports).
+  - `substrate/interpretation/{spec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (pure `.lmnk`/`.lmnkl`/`.lmnkp` codecs, `Runtime`, `TopologyGraph`, and `Copy` capability ports).
   - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 16-function `0x0000_0A00` C-ABI (`cdylib` + `staticlib` + `rlib`, `33` natural-aligned `<= 8 B` PODs, umbrella `liminika.h`, `0 ext`, `0` runtime dep, `0 alloc`, `0 float`, `0 void*`).
 - **Official Pure Adapters (`adapters/`, `0` ext deps, `0` OS I/O, WASM)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).

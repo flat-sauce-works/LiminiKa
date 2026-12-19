@@ -12,7 +12,7 @@ use std::time::Instant;
 use candle_core::{DType, Tensor};
 use liminika_core::ScaledVector64;
 use liminika_llm::{
-    LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, PrebakeArtifact, RademacherSimHash,
+    CalibrationProfile, LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, RademacherSimHash,
     SigMatchPolicy, SimHashEncoder, SimHashProjection, apply_scaled_vector_rope_steering,
     build_orthogonal_simhash_axes, cosine_similarity, pack_axes_to_rademacher_signs,
     scaled_vector_phase_deltas_rad,
@@ -221,7 +221,7 @@ struct PolicyAuditSpec {
 pub fn run_simhash_16slot_audit(
     model: &Phi4MiniGguf,
     tokenizer: &Tokenizer,
-    artifact: &PrebakeArtifact,
+    artifact: &CalibrationProfile,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n========================================================================");
     println!("[AUDIT] 3-Way SimHash Hyperplane Comparison & 16-Slot Audit (Phi-4-mini)");
@@ -302,7 +302,7 @@ pub fn run_simhash_16slot_audit(
         }
     }
     println!(
-        "Prebake v2 Activation Geometry (probes={}, prior_rank={}, null_min_coh={:.4}, null_max_unexp={:.4}):",
+        "Calibration v2 Activation Geometry (probes={}, prior_rank={}, null_min_coh={:.4}, null_max_unexp={:.4}):",
         artifact.base_prior.sample_count,
         artifact.base_prior.common_basis.len(),
         artifact.envelope.calibrated_min_coherence,
@@ -599,7 +599,7 @@ pub fn run_simhash_16slot_audit(
 
     // Separate live continuous-turn test inside real `LlmKernelAdapter` (`TraceBank`).
     println!(
-        "\n--- Live Continuous-Turn Multi-Memory Bridge Run (8 deposits + 4 nominal + 8 probes) ---"
+        "\n--- Live Continuous-Turn Multi-Memory Adapter Run (8 deposits + 4 nominal + 8 probes) ---"
     );
     for &(label, policy, verify_exact, decay_shift) in &[
         (
@@ -621,12 +621,12 @@ pub fn run_simhash_16slot_audit(
             decay_shift,
             ..LlmAdapterConfig::default()
         };
-        let mut bridge =
-            LlmKernelAdapter::from_prebake(artifact, cfg).ok_or("bridge init failed")?;
+        let mut adapter =
+            LlmKernelAdapter::from_calibration(artifact, cfg).ok_or("adapter init failed")?;
 
         let mut deposited_slots: Vec<usize> = Vec::new();
         for i in 0..8 {
-            let out = bridge.process_turn(&LlmTurnInput {
+            let out = adapter.process_turn(&LlmTurnInput {
                 prompt_text: AUDIT_MEMORIES[i].to_string(),
                 pooled_q: mem_q[i].clone(),
                 vram_load_q15: 8_000,
@@ -635,16 +635,16 @@ pub fn run_simhash_16slot_audit(
                 requests_egress: false,
                 external_fault: false,
             });
-            if out.sedimented_trace {
+            if out.trace_deposited {
                 deposited_slots.push(i);
             }
         }
-        let active_after_dep = bridge.trace_bank().active_count();
+        let active_after_dep = adapter.trace_bank().active_count();
 
         let mut nominal_bypasses = 0usize;
         let mut nominal_false_triggers = 0usize;
         for i in 0..4 {
-            let out = bridge.process_turn(&LlmTurnInput {
+            let out = adapter.process_turn(&LlmTurnInput {
                 prompt_text: AUDIT_NEGATIVES[i].to_string(),
                 pooled_q: neg_q[i].clone(),
                 vram_load_q15: 8_000,
@@ -661,10 +661,10 @@ pub fn run_simhash_16slot_audit(
             }
         }
 
-        let mut bridged_correct = 0usize;
-        let mut bridged_wrong = 0usize;
+        let mut linked_correct = 0usize;
+        let mut linked_wrong = 0usize;
         for &i in &deposited_slots {
-            let out = bridge.process_turn(&LlmTurnInput {
+            let out = adapter.process_turn(&LlmTurnInput {
                 prompt_text: AUDIT_POSITIVES[i].to_string(),
                 pooled_q: pos_q[i].clone(),
                 vram_load_q15: 8_000,
@@ -675,9 +675,9 @@ pub fn run_simhash_16slot_audit(
             });
             if let Some(ref mem) = out.recalled_memory {
                 if mem.text == AUDIT_MEMORIES[i] {
-                    bridged_correct += 1;
+                    linked_correct += 1;
                 } else {
-                    bridged_wrong += 1;
+                    linked_wrong += 1;
                 }
             }
         }
@@ -688,9 +688,9 @@ pub fn run_simhash_16slot_audit(
             active_after_dep,
             nominal_bypasses,
             nominal_false_triggers,
-            bridged_correct,
+            linked_correct,
             deposited_slots.len(),
-            bridged_wrong,
+            linked_wrong,
             deposited_slots.len()
         );
     }
@@ -720,7 +720,7 @@ fn detect_phrase_repetitions(text: &str) -> Vec<String> {
 pub fn run_deterministic_abc_study(
     model: &mut Phi4MiniGguf,
     tokenizer: &Tokenizer,
-    artifact: &PrebakeArtifact,
+    artifact: &CalibrationProfile,
     composed: &ScaledVector64,
     turn1_memory: &str,
     recall_prompt: &str,

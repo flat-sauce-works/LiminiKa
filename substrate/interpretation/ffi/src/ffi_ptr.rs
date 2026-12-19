@@ -8,7 +8,7 @@
 //! provenance (`pointer::is_aligned()`, `pointer::addr()`, zero `c_void`, zero `transmute`, zero
 //! `assume_init`, zero heap allocation):
 //! 1. [`read_slice_bounded`] (immutable slice and unversioned single-POD reads)
-//! 2. [`MutRef::from_raw`] (initialized in-out POD borrow)
+//! 2. [`MutRef::from_raw_disjoint`] (initialized in-out POD borrow)
 //! 3. [`InPrefixCopy::from_raw_disjoint`] (bidirectional Prefix-Compat input copy)
 //! 4. [`OutPrefixSlot::from_raw_versioned`] (leading `u32` `caller_size` peek without `&mut T`)
 //! 5. [`OutPrefixSlot::write`] (unversioned write or bidirectional Prefix-Compat copy-out + zeroing)

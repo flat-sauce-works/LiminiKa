@@ -5,7 +5,7 @@
 //! `0` direct `std::net` imports — invokes strictly the public `liminika-llama` API).
 //!
 //! Usage:
-//! `cargo run --locked --manifest-path bridges/llama/Cargo.toml --example live_smoke --`
+//! `cargo run --locked --manifest-path apps/liminika/llama/Cargo.toml --example live_smoke --`
 //! `[127.0.0.1:8080]`
 //!
 //! Optional bearer token: set `LMNK_LLAMA_API_KEY` in the environment (sealed immediately inside

@@ -63,8 +63,8 @@ pub fn passport_template_for_dir(crate_dir: &str) -> String {
         )
     } else if crate_dir.starts_with("adapters/") {
         (
-            "domain_adapter",
-            "domain_adapter",
+            "workload_adapter",
+            "workload_adapter",
             "Register in `xtask/src/envelope/workspace.rs` (`WORKSPACE_CRATES`) and root \
              `Cargo.toml` `[workspace].members`.",
         )
@@ -84,8 +84,8 @@ pub fn passport_template_for_dir(crate_dir: &str) -> String {
         )
     } else {
         (
-            "domain_adapter",
-            "domain_adapter",
+            "workload_adapter",
+            "workload_adapter",
             "Place under `substrate/`, `adapters/`, `platform/`, or `apps/` and register in \
              `xtask/src/envelope/workspace.rs`.",
         )

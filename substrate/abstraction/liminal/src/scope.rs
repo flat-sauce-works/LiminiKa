@@ -15,7 +15,7 @@ use crate::invariants::{
     PORT_OBS_FLAG_CROSS_KIND_TENSION, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_FAULT,
     PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_TIMELESS_SOURCE, PORT_OBS_FLAG_VETOED,
     PORT_OBS_KNOWN_FLAGS, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_JUNCTION_ACTIVE,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, Q7_FAULT_BIT, Q7_MAX,
+    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS, Q7_FAULT_BIT, Q7_MAX,
     Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
 };
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
@@ -239,7 +239,7 @@ impl PortObservation {
         if (pulse.pulse_flags & PULSE_FLAG_CROSS_KIND_TENSION) != 0 {
             obs_flags |= PORT_OBS_FLAG_CROSS_KIND_TENSION;
         }
-        if (pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN) != 0 {
+        if (pulse.pulse_flags & PULSE_FLAG_TIMELESS) != 0 {
             obs_flags |= PORT_OBS_FLAG_TIMELESS_SOURCE;
         }
         let pressure_q15 = if pulse.pressure_q15 > Q15_UNIT {
@@ -339,7 +339,7 @@ mod tests {
         pulse.pulse_flags = PULSE_FLAG_OBSERVED
             | PULSE_FLAG_JUNCTION_ACTIVE
             | PULSE_FLAG_CROSS_KIND_TENSION
-            | PULSE_FLAG_TIMELESS_DOMAIN;
+            | PULSE_FLAG_TIMELESS;
         let emitted = PolicyTag::new(
             POLICY_TAG_SECRET
                 | POLICY_TAG_UNTRUSTED_IN

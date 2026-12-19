@@ -40,9 +40,9 @@ use liminika_liminal::{
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, scrub_bytes_in_place,
 };
 
-use crate::domain_map::{BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain};
 use crate::state_store::RUNTIME_TRACE_CAP;
 use crate::telemetry::{AxisTelemetrySource, RUNTIME_BOUND_AXES};
+use crate::telemetry_map::{BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain};
 use crate::topology_graph::{SpaceId, TopologyGraph};
 
 /// Maximum concurrent `local_only` ephemeral overlays permitted inside one [`OverlayPool`] (`16`).
@@ -61,7 +61,7 @@ pub const DEFAULT_OVERLAY_DECAY_SHIFT: u8 = 2;
 /// Independent generational handle identifying a `local_only` ephemeral overlay.
 ///
 /// Structurally disjoint from [`SpaceId`]: passing an [`OverlayHandle`] to any [`TopologyGraph`]
-/// or [`crate::DomainRuntime`] API expecting a [`SpaceId`] is rejected at compile time:
+/// or [`crate::Runtime`] API expecting a [`SpaceId`] is rejected at compile time:
 ///
 /// ```compile_fail,E0308
 /// use liminika_runtime::{OverlayHandle, TopologyGraph};
@@ -75,12 +75,12 @@ pub const DEFAULT_OVERLAY_DECAY_SHIFT: u8 = 2;
 /// `Clearance<Commit, JunctionMatchInfo>` (never `Clearance<Action, _>`):
 ///
 /// ```compile_fail,E0308
-/// use liminika_runtime::{DomainRuntime, OverlayHandle};
+/// use liminika_runtime::{Runtime, OverlayHandle};
 /// use liminika_kernel::JunctionMatchInfo;
 /// use liminika_liminal::{Action, Clearance, LogicalEpoch};
 ///
 /// fn reject_action_clearance_for_overlay_promotion(
-///     rt: &mut DomainRuntime,
+///     rt: &mut Runtime,
 ///     handle: OverlayHandle,
 ///     action: Clearance<Action, JunctionMatchInfo>,
 /// ) {
@@ -127,7 +127,7 @@ impl OverlayHandle {
     }
 }
 
-/// Structured fail-closed error returned by [`OverlayPool`] and [`crate::DomainRuntime`] overlay
+/// Structured fail-closed error returned by [`OverlayPool`] and [`crate::Runtime`] overlay
 /// lifecycle APIs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayError {
@@ -413,7 +413,7 @@ pub(crate) struct OverlayStepParams<'a> {
     pub(crate) topology: ValidatedTopologyRef<'a>,
     pub(crate) bound_specs: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
     pub(crate) residual: ResidualPolicy,
-    pub(crate) domain_tag: u16,
+    pub(crate) space_tag: u16,
     pub(crate) base_input: &'a KernelInput,
     pub(crate) telemetry: &'a dyn AxisTelemetrySource,
     pub(crate) prior_view_obs: PortObservation,
@@ -639,7 +639,7 @@ impl OverlayPool {
         };
         let mut decision =
             step_kernel_validated(params.topology, &policy, &mut st.kernel_state, &live_input);
-        decision.pulse.domain_tag = params.domain_tag;
+        decision.pulse.space_tag = params.space_tag;
         decision.pulse.active_tag_mask |= POLICY_TAG_LOCAL_ONLY;
         decision.pulse.taint_restrict_mask |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
 
@@ -844,14 +844,14 @@ mod tests {
         ];
         let bp = GraphBlueprint {
             spaces: vec![SpaceBlueprint {
-                name: "local_vault".to_string(),
+                name: "local_confined".to_string(),
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0xAABB_CCDD,
-                domain_tag: 7,
+                space_tag: 7,
                 topology: topo,
                 bound_specs: bounds,
                 residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),

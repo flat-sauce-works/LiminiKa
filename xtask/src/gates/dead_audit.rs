@@ -1,7 +1,7 @@
 // name: xtask/src/gates/dead_audit.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Static Bulwark 3: Hybrid dead-export and zero-consumer `pub` audit (`--audit-dead`, optionally
+//! Static Dead-Surface Audit: Hybrid dead-export and zero-consumer `pub` audit (`--audit-dead`, optionally
 //! paired with `--with-rustc`).
 //!
 //! Classifies public Rust items (`fn`, `struct`, `enum`, `type`, `const`, `trait`) with zero
@@ -27,7 +27,7 @@ use crate::scanner::{
 /// Extracted `pub` item candidate inspected by `--audit-dead`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PubItem {
-    /// Owning crate directory (e.g., `"crates/kernel"`).
+    /// Owning crate directory (e.g., `"substrate/abstraction/kernel"`).
     pub crate_dir: String,
     /// Repository-relative POSIX source file.
     pub file: String,
@@ -279,7 +279,7 @@ pub fn classify_pub_items(
     report
 }
 
-/// Runs Static Bulwark 3 (`--audit-dead`) across the active workspace library crates.
+/// Runs Static Dead-Surface Audit (`--audit-dead`) across the active workspace library crates.
 pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, String> {
     let tree = RepoTree::scan(repo_root).map_err(|e| format!("RepoTree scan failed: {e}"))?;
 
@@ -358,7 +358,7 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
     let report = classify_pub_items(&pub_items, &prod_counts, &test_idents, &doc_ffi_idents);
 
     let mut out = format!(
-        "Dead-export & zero-consumer `pub` audit (Static Bulwark 3 — non-blocking):\n\
+        "Dead-export & zero-consumer `pub` audit (Static Dead-Surface Audit — non-blocking):\n\
          Scanned {} top-level `pub` items across {} active library crates.\n\
          Summary: Bucket 1 (Completely Orphaned) = {} | Bucket 2 (Test-Only) = {} | \
          Bucket 3 (Doctest/FFI Contract) = {}\n",
@@ -504,7 +504,11 @@ pub extern "C" fn lmnk_ffi_entry() -> u32 { 0 }
 pub fn doctest_only_fn() -> u8 { LIVE_CONST }
 pub(crate) fn internal_only() {}
 "#;
-        let items = extract_top_level_pub_items("crates/demo", "crates/demo/src/lib.rs", src);
+        let items = extract_top_level_pub_items(
+            "substrate/abstraction/demo",
+            "substrate/abstraction/demo/src/lib.rs",
+            src,
+        );
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             names,

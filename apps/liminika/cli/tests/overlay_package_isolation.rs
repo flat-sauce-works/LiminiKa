@@ -16,10 +16,9 @@ use liminika_liminal::{
 };
 use liminika_platform_crypto::{SigningKeyPair, verify_lmnkp};
 use liminika_runtime::{
-    DecayUnitSec, DomainRuntime, DomainStepRequest, HashAlgorithm, IntegrityPolicy,
-    LMNKP_ENTRY_SOURCE, NoopStateStore, OverlaySpawnRequest, SpaceId, StaticTelemetrySource,
-    TelemetryScope, WallClockSec, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual,
+    DecayUnitSec, HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_SOURCE, NoopStateStore,
+    OverlaySpawnRequest, Runtime, SpaceId, StaticTelemetrySource, StepRequest, TelemetryScope,
+    WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -36,12 +35,12 @@ space hub_root {
     allow_unfold = true
     sig_hint = 0x11223300
 
-    space local_vault {
+    space local_confined {
         parent_port = 1
         role = subspace | temporal
         local_only = true
         restrict = local_only | no_egress
-        state = "state/local_vault.lmnkl"
+        state = "state/local_confined.lmnkl"
         sig_hint = 0x5EC04A99
     }
 
@@ -65,7 +64,7 @@ space hub_root {
     let origin = WallClockSec::new(1_760_000_000);
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
 
-    let rt_world_a = DomainRuntime::new(
+    let rt_world_a = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -73,7 +72,7 @@ space hub_root {
         origin,
     )
     .expect("world A");
-    let mut rt_world_b = DomainRuntime::new(
+    let mut rt_world_b = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
@@ -82,7 +81,7 @@ space hub_root {
     )
     .expect("world B");
 
-    // Locate the statically local_only vault space in the compiled blueprint.
+    // Locate the statically local_only space space in the compiled blueprint.
     let local_id = (0..rt_world_b.graph().len())
         .map(|i| SpaceId(i as u32))
         .find(|&id| rt_world_b.graph().node(id).is_some_and(|n| n.is_local_only))
@@ -105,8 +104,8 @@ space hub_root {
     for t in 1..=4u64 {
         let mut budget = StepBudget::new(4);
         let _ = rt_world_b
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: local_id,
                     base_input: &sec_inp,
                     query_sig: OVERLAY_SECRET_CANARY_SIG,
@@ -153,7 +152,7 @@ space hub_root {
         rt_world_b.graph().public_base_crc32()
     );
 
-    // Export portable `.lmnkp` packages from both twin worlds using the same signing key.
+    // Export portable `.lmnkp` packages from both paired runs using the same signing key.
     let kp = SigningKeyPair::generate().expect("keygen");
     let policy = IntegrityPolicy::RequireSignature(kp.verifying_key());
 
@@ -173,7 +172,7 @@ space hub_root {
         .expect("rebuild graph B");
 
     // Portable `.lmnkp` archive bytes & compiled portable graphs match bit-for-bit, and neither
-    // package contains `local_vault` or the overlay canary signature string.
+    // package contains `local_confined` or the overlay canary signature string.
     assert_eq!(bytes_a, bytes_b);
     assert_eq!(graph_a.public_base_crc32(), graph_b.public_base_crc32());
     assert_eq!(
@@ -182,7 +181,7 @@ space hub_root {
     );
     assert_eq!(loaded_a.document.spaces.len(), 2);
     assert_eq!(loaded_b.document.spaces.len(), 2);
-    assert!(!bytes_b.windows(11).any(|w| w == b"local_vault"));
+    assert!(!bytes_b.windows(11).any(|w| w == b"local_confined"));
     assert!(!bytes_b.windows(8).any(|w| w == b"5EC04A99"));
     assert!(!bytes_b.windows(8).any(|w| w == b"5ec04a99"));
 

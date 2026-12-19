@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Internal transactional state, rollback snapshots, and taint-collection helpers for
-//! [`crate::DomainRuntime::step_domain`].
+//! [`crate::Runtime::step_space`].
 
 use liminika_core::TraceBank;
 use liminika_kernel::{
@@ -12,13 +12,12 @@ use liminika_liminal::{
     AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
     LogicalEpoch, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
-    PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, RESTRICT_LOCAL_ONLY,
+    PULSE_FLAG_TIMELESS, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, RESTRICT_LOCAL_ONLY,
     RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, TemporalKind, pack_pulse_state,
     propagate_upward, restrict_blocks_egress,
 };
 
 use crate::clock::{AbsenceClockMode, MonotonicWallClock, WallClockSec};
-use crate::domain_map::{PulseVisibility, TelemetryScope, is_space_public_eligible};
 use crate::observer_index::{ObserverIndex, SpaceEpochHeader};
 use crate::overlay::{OverlayError, OverlaySpawnRequest};
 use crate::pager::{
@@ -26,11 +25,11 @@ use crate::pager::{
     UnfoldedChildOutcome,
 };
 use crate::runtime::{
-    DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest, ProbeStepReport,
-    SimulationProbe,
+    ProbeStepReport, Runtime, RuntimeError, SimulationProbe, StepOutcome, StepRequest,
 };
 use crate::state_store::{DormantSpaceState, MAX_ABSENCE_TICKS, RUNTIME_TRACE_CAP};
 use crate::telemetry::AxisTelemetrySource;
+use crate::telemetry_map::{PulseVisibility, TelemetryScope, is_space_public_eligible};
 use crate::topology_graph::{SpaceId, SpaceNode};
 
 pub(crate) struct PendingTelemetryUpdate {
@@ -55,7 +54,7 @@ pub(crate) struct SpaceRollbackSnapshot {
     pub(crate) was_resident_before_turn: bool,
 }
 
-pub(crate) struct DomainStepCtx<'a, 'h> {
+pub(crate) struct StepTxCtx<'a, 'h> {
     pub(crate) base_input: &'a KernelInput,
     pub(crate) query_sig: u32,
     pub(crate) telemetry: &'a dyn AxisTelemetrySource,
@@ -86,13 +85,13 @@ pub(crate) struct SingleSpaceExec {
 }
 
 /// Atomically rolls back all partially executed child/sibling mutations and speculative epoch/pulse
-/// hydrations after a failed [`crate::DomainRuntime::step_domain`] turn (`INV-11`).
-pub(crate) fn rollback_domain_turn(
+/// hydrations after a failed [`crate::Runtime::step_space`] turn (`INV-11`).
+pub(crate) fn rollback_space_turn(
     physical_clock: &mut MonotonicWallClock,
     prev_clock: MonotonicWallClock,
     observer_index: &mut ObserverIndex,
     pager: &mut PageManager,
-    ctx: DomainStepCtx<'_, '_>,
+    ctx: StepTxCtx<'_, '_>,
 ) {
     *physical_clock = prev_clock;
     for snap in ctx.rollback_log.into_iter().rev() {
@@ -131,12 +130,12 @@ pub(crate) fn seed_all_timeless_anchors(pager: &mut PageManager) {
             let mut pulse = BoundaryPulse::zeroed();
             pulse.epoch_id = LogicalEpoch::ZERO;
             pulse.locality_sig = node.locality_sig_hint;
-            pulse.domain_tag = node.domain_tag;
+            pulse.space_tag = node.space_tag;
             pulse.state_code = pack_pulse_state(LACUNA_CODE_INTERIOR, CLEARANCE_CODE_OBSERVED);
             pulse.confidence_q7 = Q7_UNIT;
             pulse.active_tag_mask = node.transitive_tags.raw();
             pulse.taint_restrict_mask = node.transitive_restrict & RESTRICT_UPWARD_TAINT_MASK;
-            pulse.pulse_flags = PULSE_FLAG_TIMELESS_DOMAIN | PULSE_FLAG_OBSERVED;
+            pulse.pulse_flags = PULSE_FLAG_TIMELESS | PULSE_FLAG_OBSERVED;
             Some((id, pulse))
         })
         .collect();
@@ -240,7 +239,7 @@ pub(crate) fn summarize_probe_outcome(
     focus_id: SpaceId,
     node: &SpaceNode,
     topo: &SpaceTopology,
-    outcome: &DomainStepOutcome,
+    outcome: &StepOutcome,
     write_mask: u16,
     egress_port_mask: u16,
 ) -> ProbeStepReport {
@@ -274,9 +273,9 @@ pub(crate) fn summarize_probe_outcome(
     }
 }
 
-impl DomainRuntime {
+impl Runtime {
     /// Non-mutating preview of `id`'s surviving `TraceBank` after applying the
-    /// exact absence catch-up and active-turn decay ticks that `step_domain` will execute at
+    /// exact absence catch-up and active-turn decay ticks that `step_space` will execute at
     /// `now_unix_sec`, honoring visibility `scope`.
     ///
     /// Consults resident RAM state first and falls back read-only to persisted cold state
@@ -358,27 +357,27 @@ impl DomainRuntime {
     }
 
     /// Executes a bounded, topology-aware simulation probe against `probe.focus_id` using the live
-    /// [`Self::step_domain`] pipeline (`0` mock logic).
+    /// [`Self::step_space`] pipeline (`0` mock logic).
     ///
     /// # Errors
-    /// Returns [`DomainRuntimeError`] if `probe.focus_id` is unknown or stepping fails.
+    /// Returns [`RuntimeError`] if `probe.focus_id` is unknown or stepping fails.
     pub fn step_probe(
         &mut self,
         probe: &SimulationProbe,
         telemetry: &dyn AxisTelemetrySource,
-    ) -> Result<ProbeStepReport, DomainRuntimeError> {
+    ) -> Result<ProbeStepReport, RuntimeError> {
         let node = *self
             .pager
             .graph()
             .node(probe.focus_id)
-            .ok_or(DomainRuntimeError::Pager(PagerError::UnknownSpace(
+            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
                 probe.focus_id,
             )))?;
         let topo = *self
             .pager
             .graph()
             .validated_topology_owned(probe.focus_id)
-            .ok_or(DomainRuntimeError::Pager(PagerError::UnknownSpace(
+            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
                 probe.focus_id,
             )))?
             .inner();
@@ -386,8 +385,8 @@ impl DomainRuntime {
             build_probe_kernel_input(probe, &node, &topo);
 
         let mut hop_budget = StepBudget::new(probe.hop_budget.clamp(1, 16));
-        let outcome = self.step_domain(
-            DomainStepRequest {
+        let outcome = self.step_space(
+            StepRequest {
                 focus_id: probe.focus_id,
                 base_input: &input,
                 query_sig: eff_sig,
@@ -455,8 +454,8 @@ impl DomainRuntime {
     pub(crate) fn resolve_temporal_local_epoch(
         &mut self,
         id: SpaceId,
-        ctx: &mut DomainStepCtx<'_, '_>,
-    ) -> Result<LogicalEpoch, DomainRuntimeError> {
+        ctx: &mut StepTxCtx<'_, '_>,
+    ) -> Result<LogicalEpoch, RuntimeError> {
         let cur = self
             .observer_index
             .local_epoch(id, TelemetryScope::LocalInclusive);

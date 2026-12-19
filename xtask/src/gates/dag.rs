@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    AbstractionDomain, BoundaryRole, CrateSpec, LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
+    AbstractionFamily, BoundaryRole, CrateSpec, LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
     RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::scanner::{
@@ -668,11 +668,11 @@ pub struct RelativeTopologyNode<'a> {
     /// Auto-computed crate rank (`0` = Abstraction, `1` = Interpretation, `2` = Realization).
     pub rank: u8,
     /// Orthogonal abstraction domain (`Some(...)` strictly when `rank == 0`).
-    pub abstraction_domain: Option<AbstractionDomain>,
+    pub abstraction_family: Option<AbstractionFamily>,
 }
 
 /// Pure verifier checking Relative Topology Laws R1 and R3 across an arbitrary crate graph:
-/// - **Law R1**: `Rank 0 -> Rank 0` edges are allowed strictly within the same `AbstractionDomain`
+/// - **Law R1**: `Rank 0 -> Rank 0` edges are allowed strictly within the same `AbstractionFamily`
 ///   (cross-domain abstraction coupling must pass through a `Rank 1` Interpretation gateway).
 /// - **Law R3**: `Rank(u) < Rank(v)` upward rank inversions are forbidden unless explicitly
 ///   ratcheted in `legacy_r3_exceptions`.
@@ -686,16 +686,16 @@ pub fn validate_relative_topology_edges(
     let mut violations = Vec::new();
 
     for node in nodes {
-        if node.rank == 0 && node.abstraction_domain.is_none() {
+        if node.rank == 0 && node.abstraction_family.is_none() {
             violations.push(format!(
-                "Relative topology Law R1: Rank 0 crate `{}` must declare an AbstractionDomain",
+                "Relative topology Law R1: Rank 0 crate `{}` must declare an AbstractionFamily",
                 node.pkg_name
             ));
         }
-        if node.rank != 0 && node.abstraction_domain.is_some() {
+        if node.rank != 0 && node.abstraction_family.is_some() {
             violations.push(format!(
                 "Relative topology Law R1: non-Rank-0 crate `{}` (Rank {}) must not declare an \
-                 AbstractionDomain",
+                 AbstractionFamily",
                 node.pkg_name, node.rank
             ));
         }
@@ -705,11 +705,11 @@ pub fn validate_relative_topology_edges(
         let (Some(u), Some(v)) = (by_pkg.get(src), by_pkg.get(dst)) else {
             continue;
         };
-        if u.rank == 0 && v.rank == 0 && u.abstraction_domain != v.abstraction_domain {
+        if u.rank == 0 && v.rank == 0 && u.abstraction_family != v.abstraction_family {
             violations.push(format!(
                 "Relative topology Law R1: Rank 0 crate `{src}` ({:?}) must not directly depend \
                  on orthogonal Rank 0 crate `{dst}` ({:?}) without a Rank 1 Interpretation gateway",
-                u.abstraction_domain, v.abstraction_domain
+                u.abstraction_family, v.abstraction_family
             ));
         }
         if u.rank < v.rank && !legacy_r3_exceptions.contains(&(src, dst)) {
@@ -762,7 +762,7 @@ pub fn check_single_crate_relative_topology(
             c.crate_rank().map(|rank| RelativeTopologyNode {
                 pkg_name: c.pkg_name,
                 rank,
-                abstraction_domain: c.abstraction_domain,
+                abstraction_family: c.abstraction_family,
             })
         })
         .collect();

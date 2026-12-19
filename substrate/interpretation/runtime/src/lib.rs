@@ -27,14 +27,14 @@
 //!   `MonotonicWallClock`) and broker duration (`HoldTicks`) primitives.
 //! - [`observer_index`]: Unified `16 B` epoch header + Tier 2 warm pool [`ObserverIndex`] +
 //!   heartbeat-resistant deviation windows.
-//! - [`domain_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], two-plane
-//!   [`BoundaryStrain`], `O(K)` [`DomainMapFilter`], and two-mode escaped Mermaid view projection.
+//! - [`telemetry_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], two-plane
+//!   [`BoundaryStrain`], `O(K)` [`MapFilter`], and two-mode escaped Mermaid view projection.
 //! - [`overlay`]: Bounded `local_only` [`OverlayPool`] (`OverlayHandle`, `EphemeralOverlay`,
 //!   `Clearance<Commit>` promotion, zero-residue `delete_state`).
-//! - [`runtime`]: Single authoritative [`DomainRuntime`] execution gateway.
+//! - [`runtime`]: Single authoritative [`Runtime`] execution gateway.
 //! - [`broker`]: Domain-agnostic telemetry pressure gradient and single-broker contention arbiter.
 //! - [`whole_view`]: Visibility-scoped, zero-copy read-only whole-view projection
-//!   ([`DomainWholeView`]).
+//!   ([`WholeView`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -43,8 +43,6 @@
 pub mod broker;
 /// Runtime wall-clock, two-axis absence clock, and broker duration primitives.
 pub mod clock;
-/// Time-aware typed domain telemetry SSOT, `O(K)` spatial filters, and two-mode Mermaid views.
-pub mod domain_map;
 /// `R1` release lifecycle, dynamic 4-lane overflow folding, and `FrameBoundary<Src, Dst>` gluing.
 pub mod frame_boundary;
 /// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.
@@ -61,7 +59,7 @@ pub mod pager;
 pub mod path_policy;
 /// Pure `R1` abstract capability ports, affine permits, and `Copy` zero-`String` error types.
 pub mod ports;
-/// Single unified runtime execution gateway (`DomainRuntime`).
+/// Single unified runtime execution gateway (`Runtime`).
 pub mod runtime;
 /// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `TopologyGraph`.
 pub mod spec_compiler;
@@ -71,10 +69,12 @@ pub mod state_io;
 pub mod state_store;
 /// Domain-agnostic physical telemetry source trait.
 pub mod telemetry;
+/// Time-aware typed domain telemetry SSOT, `O(K)` spatial filters, and two-mode Mermaid views.
+pub mod telemetry_map;
 /// Immutable structural `TopologyGraph` SSOT, separated `DynamicSpaceTable`, and Mermaid export.
 pub mod topology_graph;
 mod turn_tx;
-/// Visibility-scoped, zero-copy read-only whole-view projection (`DomainWholeView`).
+/// Visibility-scoped, zero-copy read-only whole-view projection (`WholeView`).
 pub mod whole_view;
 mod zip_codec;
 
@@ -89,7 +89,6 @@ pub const EXT_PACKAGE: &str = "lmnkp";
 
 pub use self::broker::*;
 pub use self::clock::*;
-pub use self::domain_map::*;
 pub use self::frame_boundary::*;
 pub use self::integrity_codec::*;
 pub use self::observer_index::*;
@@ -103,5 +102,6 @@ pub use self::spec_compiler::*;
 pub use self::state_io::*;
 pub use self::state_store::*;
 pub use self::telemetry::*;
+pub use self::telemetry_map::*;
 pub use self::topology_graph::*;
 pub use self::whole_view::*;

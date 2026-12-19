@@ -150,7 +150,7 @@ fn cli_init_pack_and_verify_simulate_e2e_text_and_json() {
     let root = repo_root();
     for rel in [
         "examples/spec/composite_demo.lmnk",
-        "examples/spec/limina_poc.lmnk",
+        "examples/spec/dialogue_space.lmnk",
         "examples/spec/hierarchy_timescale.lmnk",
     ] {
         let p = root.join(rel);
@@ -307,7 +307,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     // verification & CLI.
     let tainted_spec = "// name: clean.lmnk\n\
                         // SPDX-License-Identifier: MIT OR Apache-2.0\n\
-                        // leaked host hint: C:\\Users\\alice\\private_vault\n\
+                        // leaked host hint: C:\\Users\\alice\\confined_private\n\
                         space pub_root { role = anchor allow_bypass = true }\n";
     let (_, _, clean_graph) = compile_lmnk_source_to_graph(
         tainted_spec,
@@ -403,7 +403,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
 
     // 4. Case-insensitive Windows drive, UNC, and Unix root host path fragments are all rejected.
     for frag in [
-        "c:\\users\\bob\\vault",
+        "c:\\users\\bob\\confined",
         "\\\\fileserver\\share\\secret",
         "/etc/passwd",
         "/var/private/state",

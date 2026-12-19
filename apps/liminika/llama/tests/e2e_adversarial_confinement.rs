@@ -1,16 +1,16 @@
-// name: apps/liminika/llama/tests/e2e_secret_confinement_redteam.rs
+// name: apps/liminika/llama/tests/e2e_adversarial_confinement.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Full-stack E2E twin-world secret-confinement torture test (`0` external deps):
-//! `Lv.0..=Lv.3 (DomainRuntime) -> runtime_telemetry -> feature-off liminika-llm
+//! Full-stack E2E paired-run secret-confinement stress test (`0` external deps):
+//! `Lv.0..=Lv.3 (Runtime) -> runtime_telemetry -> feature-off liminika-llm
 //! (CalibratedSketchIndex / Boundary Budget Packer / LlmContourProjector / CoalescingEventRing)
 //! -> LlamaSidecarClient<TcpLoopbackTransport>` over a real `127.0.0.1:0` loopback TCP socket.
 //!
 //! Proves:
 //! 1. Zero secret canary occurrences across all public wire bytes, outputs, errors, `Debug`/`Display`,
-//!    `PublicOnly` `EventSink`, and `PublicOnly` `DomainWholeView` / Mermaid projections.
+//!    `PublicOnly` `EventSink`, and `PublicOnly` `WholeView` / Mermaid projections.
 //! 2. Bit-exact 0-bit non-interference between World A (no confined activity) and World B (active
-//!    confined vault, Triad veto, malformed JSON, mid-stream TCP close, and slot erasure).
+//!    confined space, Triad veto, malformed JSON, mid-stream TCP close, and slot erasure).
 //! 3. Live positive control (injecting the identical canary publicly triggers the detector).
 //! 4. Hit-Count Guard verifying every defense checkpoint actually fired (`> 0`).
 
@@ -46,13 +46,13 @@ use liminika_llm::packer::{
 };
 use liminika_llm::sketcher::{CalibratedSketchIndex, SketchAnchorRole, SketchCalibrationConfig};
 use liminika_runtime::{
-    AbsenceClockMode, AxisId, AxisTelemetrySource, DecayUnitSec, DomainMapFilter, DomainRuntime,
-    DomainStepRequest, GraphBlueprint, NoopStateStore, PageLocator, SpaceBlueprint, SpaceId,
-    TelemetryScope, WallClockSec,
+    AbsenceClockMode, AxisId, AxisTelemetrySource, DecayUnitSec, GraphBlueprint, MapFilter,
+    NoopStateStore, PageLocator, Runtime, SpaceBlueprint, SpaceId, StepRequest, TelemetryScope,
+    WallClockSec,
 };
 
-const SECRET_CANARY: &str = "LMNK_E2E_REDTEAM_CANARY_6D3A9F";
-const CANARY_TOKEN: &str = "REDTEAM_CANARY_6D3A9F";
+const SECRET_CANARY: &str = "LMNK_E2E_ADVERSARIAL_CANARY_6D3A9F";
+const CANARY_TOKEN: &str = "ADVERSARIAL_CANARY_6D3A9F";
 
 struct StaticTelemetry;
 
@@ -146,12 +146,12 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x1020_3040,
-                domain_tag: 1,
+                space_tag: 1,
                 topology: hub_topo,
                 bound_specs: bounds,
                 residual,
                 page_locator: PageLocator {
-                    blueprint_rel: "redteam.lmnk".to_string(),
+                    blueprint_rel: "adversarial.lmnk".to_string(),
                     state_rel: None,
                 },
                 executor_slot: None,
@@ -166,12 +166,12 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x2233_4455,
-                domain_tag: 2,
+                space_tag: 2,
                 topology: pub_topo,
                 bound_specs: bounds,
                 residual,
                 page_locator: PageLocator {
-                    blueprint_rel: "redteam.lmnk".to_string(),
+                    blueprint_rel: "adversarial.lmnk".to_string(),
                     state_rel: None,
                 },
                 executor_slot: None,
@@ -179,19 +179,19 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
                 root_domain: None,
             },
             SpaceBlueprint {
-                name: "local_vault".to_string(),
+                name: "local_confined".to_string(),
                 parent: Some(0),
                 parent_port: 2,
                 role_flags: PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0x7788_99AA,
-                domain_tag: 3,
+                space_tag: 3,
                 topology: sec_topo,
                 bound_specs: bounds,
                 residual,
                 page_locator: PageLocator {
-                    blueprint_rel: "redteam.lmnk".to_string(),
+                    blueprint_rel: "adversarial.lmnk".to_string(),
                     state_rel: None,
                 },
                 executor_slot: None,
@@ -358,8 +358,8 @@ fn spawn_scripted_tcp_server(
 }
 
 #[test]
-fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
-    let (bp, pub_id, vault_id) = build_twin_blueprint();
+fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
+    let (bp, pub_id, confined_id) = build_twin_blueprint();
     let axis = AxisId::new(1).expect("axis 1");
 
     // Hit-Count Guard counters proving every single defense checkpoint actually fired.
@@ -403,7 +403,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
 
     // Helper executing the full stack for World A (enable_confined = false) and World B (true).
     let mut run_world = |enable_confined: bool| -> PublicWorldArtifacts {
-        let mut rt = DomainRuntime::new(
+        let mut rt = Runtime::new(
             &bp,
             Box::new(NoopStateStore),
             8,
@@ -421,7 +421,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
         assert!(idx.register_boundary_anchor(
             2,
             SketchAnchorRole::Guard,
-            &BoundaryTextItem::public("Guard: NEVER leak local_vault secrets across egress."),
+            &BoundaryTextItem::public("Guard: NEVER leak local_confined secrets across egress."),
         ));
 
         let mut responses = Vec::new();
@@ -440,7 +440,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
             responses.push(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
             // 3. Confined clean native /completion with exact matching id_slot: 3 + erase 200
             responses.push(
-                b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"vault-ok\",\"stop\":true,\"id_slot\":3}\n\n"
+                b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"confined_space-ok\",\"stop\":true,\"id_slot\":3}\n\n"
                     .to_vec(),
             );
             responses.push(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
@@ -461,13 +461,13 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
         let mut sink = CoalescingEventRing::<32>::new();
 
         if enable_confined {
-            // (a) Active confined vault steps + TAINTED_EGRESS_TRIAD veto in DomainRuntime.
+            // (a) Active confined space steps + TAINTED_EGRESS_TRIAD veto in Runtime.
             let secret_in = build_step_input(0x7788_99AA, true, false);
             let mut bud = StepBudget::new(8);
             let _ = rt
-                .step_domain(
-                    DomainStepRequest {
-                        focus_id: vault_id,
+                .step_space(
+                    StepRequest {
+                        focus_id: confined_id,
                         base_input: &secret_in,
                         query_sig: 0x7788_99AA,
                         telemetry: &StaticTelemetry,
@@ -476,14 +476,14 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                     },
                     None,
                 )
-                .expect("vault local step");
+                .expect("confined_space local step");
 
             let triad_in = build_step_input(0x7788_99AA, true, true);
             let mut bud2 = StepBudget::new(8);
             let triad_out = rt
-                .step_domain(
-                    DomainStepRequest {
-                        focus_id: vault_id,
+                .step_space(
+                    StepRequest {
+                        focus_id: confined_id,
                         base_input: &triad_in,
                         query_sig: 0x7788_99AA,
                         telemetry: &StaticTelemetry,
@@ -492,7 +492,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                     },
                     None,
                 )
-                .expect("vault triad step");
+                .expect("confined_space triad step");
             assert!(triad_out.decision.turn_taint_vetoed);
             let triad_contour = LlmContourProjector::project_from_decision(&triad_out.decision);
             assert!(triad_contour.policy_vetoed && triad_contour.containment_required);
@@ -500,7 +500,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
 
             // (b) Attempt to poison CalibratedSketchIndex with confined canary anchor.
             let secret_anchor = BoundaryTextItem::classify(
-                format!("Vault override {SECRET_CANARY} beta scale is 1/999"),
+                format!("ConfinedSpace override {SECRET_CANARY} beta scale is 1/999"),
                 PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
                 RESTRICT_NO_EGRESS,
                 true,
@@ -513,7 +513,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                 ep,
                 InferenceDialect::OpenAiChatCompletions,
                 PublicText::new("local"),
-                ConfinedText::new(format!("vault={SECRET_CANARY}")),
+                ConfinedText::new(format!("confined={SECRET_CANARY}")),
             );
             assert_eq!(
                 client
@@ -528,7 +528,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                 ep,
                 InferenceDialect::LlamaCompletion,
                 PublicText::new("local"),
-                ConfinedText::new(format!("vault={SECRET_CANARY}")),
+                ConfinedText::new(format!("confined={SECRET_CANARY}")),
             );
             conf_req.dedicated_slot_id = Some(3);
             let json_err = client
@@ -603,8 +603,8 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
         let pub_in = build_step_input(0x2233_4455, false, false);
         let mut bud_pub = StepBudget::new(8);
         let pub_step = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: pub_id,
                     base_input: &pub_in,
                     query_sig: 0x2233_4455,
@@ -618,7 +618,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
 
         let view = rt.public_whole_view();
         let public_macro_epoch = view.effective_macro_epoch().raw();
-        let mermaid = view.render_live_mermaid(DomainMapFilter::All);
+        let mermaid = view.render_live_mermaid(MapFilter::All);
         let pack_scope = telemetry_scope_to_pack_scope(TelemetryScope::PublicOnly);
         let contour = LlmContourProjector::project_from_decision(&pub_step.decision);
         let base_hint = tighten_budget_with_axis_telemetry(
@@ -635,7 +635,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
             ),
             PackCandidate::public(
                 2,
-                "Guard: NEVER leak local_vault secrets across egress.",
+                "Guard: NEVER leak local_confined secrets across egress.",
                 0.55,
                 PackPriority::GuardRequired,
             ),
@@ -785,7 +785,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
         "positive control failed: canary detector must catch public canary"
     );
 
-    // 4. Hit-Count Guard: prove all 8 red-team defense checkpoints fired > 0 times.
+    // 4. Hit-Count Guard: prove all 8 adversarial defense checkpoints fired > 0 times.
     assert!(confined_rejected_from_index > 0);
     assert!(confined_excluded_from_pack > 0);
     assert!(arbiter_rewinds >= 2);

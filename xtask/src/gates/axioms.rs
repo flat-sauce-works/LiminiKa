@@ -1740,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_controls_for_track_e_rust_ir_and_ea01_ea03_bypasses() {
+    fn adversarial_controls_for_rust_ir_and_ea01_ea03_bypasses() {
         let host_spec = spec_for("substrate/interpretation/runtime");
 
         // E1-1: Escaped backslash `'\\'` and quote `'\''` MUST NOT blind subsequent code.

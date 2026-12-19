@@ -28,15 +28,15 @@ use liminika_liminal::{
 };
 
 use crate::clock::AbsenceClockMode;
-use crate::domain_map::{
-    DomainMapFilter, TelemetryScope, is_pulse_public_eligible, is_space_public_eligible,
-    render_static_domain_map_mermaid_scoped,
-};
 use crate::path_policy::{
     PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
     validate_archive_relative_path,
 };
 use crate::telemetry::RUNTIME_BOUND_AXES;
+use crate::telemetry_map::{
+    MapFilter, TelemetryScope, is_pulse_public_eligible, is_space_public_eligible,
+    render_static_telemetry_map_mermaid_scoped,
+};
 
 /// Four invariant colorless root domains (`LayerDepth = 1`) partitioned into Active
 /// (`State`, `Contact`) and Passive (`Trace`, `Verify`).
@@ -174,8 +174,8 @@ pub struct SpaceBlueprint {
     pub is_local_only: bool,
     /// Static 4x8-bit locality signature hint for zero-unfold dormant locality matching.
     pub locality_sig_hint: u32,
-    /// Optional domain classification tag stamped onto emitted `BoundaryPulse::domain_tag`.
-    pub domain_tag: u16,
+    /// Optional domain classification tag stamped onto emitted `BoundaryPulse::space_tag`.
+    pub space_tag: u16,
     /// Immutable flat 16-port / 8-lane topology of this space.
     pub topology: SpaceTopology,
     /// Turn-cadence physical bound specifications for [`RUNTIME_BOUND_AXES`].
@@ -233,8 +233,8 @@ pub struct SpaceNode {
     pub transitive_restrict: u8,
     /// Resolved absence decay clock mode enforced by depth and temporal kind.
     pub absence_mode: AbsenceClockMode,
-    /// Domain classification tag stamped onto emitted `BoundaryPulse::domain_tag`.
-    pub domain_tag: u16,
+    /// Domain classification tag stamped onto emitted `BoundaryPulse::space_tag`.
+    pub space_tag: u16,
     /// 4x8-bit locality signature hint for dormant locality routing.
     pub locality_sig_hint: u32,
     /// Deterministic IEEE CRC32 over this space's canonical [`SpaceTopology`].
@@ -570,7 +570,7 @@ impl TopologyGraph {
             }
             if !sp.residual.is_valid()
                 || sp.bound_specs.iter().any(|b| !b.is_valid())
-                || sp.topology.is_timeless_domain() != (sp.temporal_kind == TemporalKind::Timeless)
+                || sp.topology.is_timeless_space() != (sp.temporal_kind == TemporalKind::Timeless)
             {
                 return Err(GraphError::InvalidPolicy { space_index: idx });
             }
@@ -964,7 +964,7 @@ impl TopologyGraph {
                 transitive_tags: trans_tags[idx],
                 transitive_restrict: trans_restrict[idx],
                 absence_mode: resolved_absence[idx],
-                domain_tag: sp.domain_tag,
+                space_tag: sp.space_tag,
                 locality_sig_hint: sp.locality_sig_hint,
                 topology_crc32: topo_crc,
                 space_binding_crc32,
@@ -1223,11 +1223,7 @@ impl TopologyGraph {
     /// Under [`TelemetryScope::PublicOnly`], `All`, `Subtree`, and `BoundedSubtree` read strictly
     /// from the precomputed public CSR indices (`0` touches of `local_only` / secret spaces).
     #[must_use]
-    pub fn filter_spaces_scoped(
-        &self,
-        filter: DomainMapFilter,
-        scope: TelemetryScope,
-    ) -> Vec<SpaceId> {
+    pub fn filter_spaces_scoped(&self, filter: MapFilter, scope: TelemetryScope) -> Vec<SpaceId> {
         self.filter_spaces_scoped_counted(filter, scope).0
     }
 
@@ -1237,22 +1233,22 @@ impl TopologyGraph {
     #[must_use]
     pub fn filter_spaces_scoped_counted(
         &self,
-        filter: DomainMapFilter,
+        filter: MapFilter,
         scope: TelemetryScope,
     ) -> (Vec<SpaceId>, usize) {
         match scope {
             TelemetryScope::PublicOnly => match filter {
-                DomainMapFilter::All => {
+                MapFilter::All => {
                     let out = self.public_spaces().to_vec();
                     let visited = out.len();
                     (out, visited)
                 }
-                DomainMapFilter::Subtree(root) => {
+                MapFilter::Subtree(root) => {
                     let out = self.public_subtree_members(root).to_vec();
                     let visited = out.len();
                     (out, visited)
                 }
-                DomainMapFilter::BoundedSubtree { root, max_depth } => {
+                MapFilter::BoundedSubtree { root, max_depth } => {
                     let Some(root_node) = self.node(root) else {
                         return (Vec::new(), 0);
                     };
@@ -1296,9 +1292,9 @@ impl TopologyGraph {
             },
             TelemetryScope::LocalInclusive => {
                 let out = match filter {
-                    DomainMapFilter::All => self.dfs_order.to_vec(),
-                    DomainMapFilter::Subtree(root) => self.subtree_members(root).to_vec(),
-                    DomainMapFilter::BoundedSubtree { root, max_depth } => {
+                    MapFilter::All => self.dfs_order.to_vec(),
+                    MapFilter::Subtree(root) => self.subtree_members(root).to_vec(),
+                    MapFilter::BoundedSubtree { root, max_depth } => {
                         let Some(root_node) = self.node(root) else {
                             return (Vec::new(), 0);
                         };
@@ -1328,12 +1324,12 @@ impl TopologyGraph {
     /// Renders a Mode-1 static domain blueprint Mermaid `flowchart TD` diagram over `filter` and
     /// visibility `scope`.
     #[must_use]
-    pub fn render_domain_map_mermaid_scoped(
+    pub fn render_telemetry_map_mermaid_scoped(
         &self,
-        filter: DomainMapFilter,
+        filter: MapFilter,
         scope: TelemetryScope,
     ) -> String {
-        render_static_domain_map_mermaid_scoped(self, filter, scope)
+        render_static_telemetry_map_mermaid_scoped(self, filter, scope)
     }
 
     /// Borrows the deduplicated shared [`SpaceTopology`] template assigned to `id`.
@@ -1572,7 +1568,7 @@ fn append_public_node_digest(
     buf.push(node.role_flags);
     buf.push(node.temporal_kind.code());
     buf.push(node.root_domain.code());
-    buf.extend_from_slice(&node.domain_tag.to_le_bytes());
+    buf.extend_from_slice(&node.space_tag.to_le_bytes());
     append_absence_mode_digest(buf, node.absence_mode);
     buf.extend_from_slice(&node.locality_sig_hint.to_le_bytes());
     buf.extend_from_slice(&node.topology_crc32.to_le_bytes());

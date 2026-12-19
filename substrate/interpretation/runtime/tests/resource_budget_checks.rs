@@ -3,7 +3,7 @@
 
 //! Deterministic, zero-flake structural and spatial resource budget checks for the core wire PODs,
 //! host indexing substrate (`TopologyGraph`, `ObserverIndex`, `PageManager`), and zero-copy
-//! observation handles (`DomainWholeView`, `BrokerRecencyView`).
+//! observation handles (`WholeView`, `BrokerRecencyView`).
 //!
 //! Strictly pure in-memory (`0 std::fs`, `0` external deps, `0` wall-clock timing thresholds).
 
@@ -21,9 +21,9 @@ use liminika_liminal::{
 };
 use liminika_runtime::{
     AbsenceClockMode, AxisTelemetryEntry, AxisTelemetrySnapshot, AxisTelemetrySource,
-    BrokerActionReason, BrokerRecencyView, DecayUnitSec, DomainRuntime, DomainStepRequest,
-    DomainWholeView, GraphBlueprint, NoopStateStore, ObserverIndex, PageLocator, SpaceBlueprint,
-    SpaceEpochHeader, SpaceId, TelemetryScope, TopologyGraph, WallClockSec,
+    BrokerActionReason, BrokerRecencyView, DecayUnitSec, GraphBlueprint, NoopStateStore,
+    ObserverIndex, PageLocator, Runtime, SpaceBlueprint, SpaceEpochHeader, SpaceId, StepRequest,
+    TelemetryScope, TopologyGraph, WallClockSec, WholeView,
 };
 
 struct ZeroLoadTelemetry;
@@ -94,9 +94,9 @@ fn pod_wire_and_telemetry_size_budgets() {
 
     // Zero-copy host observation handles stay pointer-sized bundles.
     assert!(
-        size_of::<DomainWholeView<'_>>() <= 64,
-        "DomainWholeView exceeded 64 B handle budget (got {} B)",
-        size_of::<DomainWholeView<'_>>()
+        size_of::<WholeView<'_>>() <= 64,
+        "WholeView exceeded 64 B handle budget (got {} B)",
+        size_of::<WholeView<'_>>()
     );
     assert!(
         size_of::<BrokerRecencyView<'_>>() <= 24,
@@ -106,7 +106,7 @@ fn pod_wire_and_telemetry_size_budgets() {
     println!(
         "POD budgets: PortObservation={}B, BoundaryPulse={}B, KernelState={}B, SpaceTopology={}B, \
          SpaceEpochHeader={}B, TraceBank<16>={}B, BoundBank<2>={}B, \
-         AxisTelemetryEntry={}B, AxisTelemetrySnapshot={}B, DomainWholeView={}B, \
+         AxisTelemetryEntry={}B, AxisTelemetrySnapshot={}B, WholeView={}B, \
          BrokerRecencyView={}B",
         size_of::<PortObservation>(),
         size_of::<BoundaryPulse>(),
@@ -117,7 +117,7 @@ fn pod_wire_and_telemetry_size_budgets() {
         size_of::<BoundBank<2>>(),
         size_of::<AxisTelemetryEntry>(),
         size_of::<AxisTelemetrySnapshot>(),
-        size_of::<DomainWholeView<'_>>(),
+        size_of::<WholeView<'_>>(),
         size_of::<BrokerRecencyView<'_>>(),
     );
 }
@@ -152,7 +152,7 @@ fn scale_4096_spaces_graph_and_observer_index_ram_budgets() {
             temporal_kind: TemporalKind::Temporal,
             is_local_only: is_confined,
             locality_sig_hint: (i as u32).wrapping_add(1),
-            domain_tag: (i % 64) as u16,
+            space_tag: (i % 64) as u16,
             topology: if is_confined { sec_topo } else { pub_topo },
             bound_specs: bounds,
             residual,
@@ -193,10 +193,10 @@ fn scale_4096_spaces_graph_and_observer_index_ram_budgets() {
         "4,096-space ObserverIndex RAM exceeded 128 KiB budget (got {observer_ram} B)"
     );
 
-    // DomainRuntime with bounded LRU=32 keeps resident working set strictly <= 32 across 128
+    // Runtime with bounded LRU=32 keeps resident working set strictly <= 32 across 128
     // distinct spaces and hides index RAM telemetry under PublicOnly.
     let origin = WallClockSec::new(1_700_200_000);
-    let mut rt = DomainRuntime::new(
+    let mut rt = Runtime::new(
         &bp,
         Box::new(NoopStateStore),
         LRU_CAP,
@@ -216,8 +216,8 @@ fn scale_4096_spaces_graph_and_observer_index_ram_budgets() {
     for i in 0..128u32 {
         let mut budget = StepBudget::new(4);
         let _ = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(i),
                     base_input: &inp,
                     query_sig: i + 1,

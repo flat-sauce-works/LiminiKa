@@ -14,7 +14,7 @@
 pub enum EnvelopeAxiomId {
     /// EA-01: `ObservedCaps(file) ⊆ AllowedCaps(file)` with fail-closed `RustIr` parsing.
     Ea01CapabilityMonotonicity,
-    /// EA-02: Relative Topology Laws R1-R3 (`Rank 0 / 1 / 2` x `AbstractionDomain`).
+    /// EA-02: Relative Topology Laws R1-R3 (`Rank 0 / 1 / 2` x `AbstractionFamily`).
     Ea02RelativeTopology,
     /// EA-03: FFI pointer flow confinement (`substrate/interpretation/ffi/src/ffi_ptr.rs`).
     Ea03FfiPointerFlow,

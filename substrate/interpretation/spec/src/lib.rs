@@ -88,11 +88,11 @@ space root {{
         sig_hint = 0xAABBCCDD
     }}
 
-    space local_vault {{
+    space local_confined {{
         parent_port = p2
         role = subspace
         local_only = true
-        state = "local/vault.lmnkl"
+        state = "local/confined.lmnkl"
         decay_unit_sec = 60
         restrict = local_only | no_egress
         uses = fast_table
@@ -336,8 +336,8 @@ space r {
         );
         let portable_obs_local = r#"
 space pub_root {
-    observes = priv_vault
-    space priv_vault {
+    observes = priv_confined
+    space priv_confined {
         local_only = true
     }
 }

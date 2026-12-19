@@ -328,7 +328,7 @@ pub fn compile_spec_to_blueprint(
             temporal_kind,
             is_local_only: sp.is_local_only_effective(),
             locality_sig_hint: sp.sig_hint,
-            domain_tag: 0,
+            space_tag: 0,
             topology: compiled_topos[idx],
             bound_specs: default_bounds,
             residual: default_residual,

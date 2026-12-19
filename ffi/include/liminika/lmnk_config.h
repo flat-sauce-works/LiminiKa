@@ -66,42 +66,28 @@
 #endif
 
 /* -------------------------------------------------------------------------- */
-/* Restrict, nodiscard, and noexcept attributes                               */
+/* Nodiscard and noexcept attributes                                          */
 /* -------------------------------------------------------------------------- */
-#ifdef __cplusplus
-    #if defined(_MSC_VER)
-        #define LMNK_RESTRICT __restrict
-    #elif defined(__GNUC__) || defined(__clang__)
-        #define LMNK_RESTRICT __restrict__
-    #else
-        #define LMNK_RESTRICT
-    #endif
-#else
-    #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
-        #define LMNK_RESTRICT restrict
-    #elif defined(_MSC_VER)
-        #define LMNK_RESTRICT __restrict
-    #elif defined(__GNUC__) || defined(__clang__)
-        #define LMNK_RESTRICT __restrict__
-    #else
-        #define LMNK_RESTRICT
-    #endif
-#endif
-
-#if LMNK_CPLUSPLUS >= 201703L
+#if LMNK_CPLUSPLUS >= 201703L || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
     #define LMNK_NODISCARD [[nodiscard]]
+    #define LMNK_MAYBE_UNUSED [[maybe_unused]]
 #elif defined(__GNUC__) || defined(__clang__)
     #define LMNK_NODISCARD __attribute__((warn_unused_result))
-#elif defined(_MSC_VER) && _MSC_VER >= 1900
+    #define LMNK_MAYBE_UNUSED __attribute__((unused))
+#elif defined(_MSC_VER) && _MSC_VER >= 1900 && defined(_Check_return_)
     #define LMNK_NODISCARD _Check_return_
+    #define LMNK_MAYBE_UNUSED
 #else
     #define LMNK_NODISCARD
+    #define LMNK_MAYBE_UNUSED
 #endif
 
 #if LMNK_CPLUSPLUS >= 201103L
     #define LMNK_NOEXCEPT noexcept
+    #define LMNK_CONSTEXPR constexpr
 #else
     #define LMNK_NOEXCEPT
+    #define LMNK_CONSTEXPR
 #endif
 
 /* -------------------------------------------------------------------------- */
@@ -122,20 +108,12 @@
 /* -------------------------------------------------------------------------- */
 /* Compile-time layout assertions                                             */
 /* -------------------------------------------------------------------------- */
-#define LMNK_CONCAT_IMPL(a, b) a##b
-#define LMNK_CONCAT(a, b) LMNK_CONCAT_IMPL(a, b)
-
 #if LMNK_CPLUSPLUS >= 201103L
     #define LMNK_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
     #define LMNK_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
-#elif defined(__GNUC__) || defined(__clang__)
-    #define LMNK_STATIC_ASSERT(cond, msg)                                        \
-        typedef char LMNK_CONCAT(lmnk_static_assert_, __LINE__)[(cond) ? 1 : -1] \
-            __attribute__((unused))
 #else
-    #define LMNK_STATIC_ASSERT(cond, msg) \
-        typedef char LMNK_CONCAT(lmnk_static_assert_, __LINE__)[(cond) ? 1 : -1]
+    #error "LiminiKa C-ABI requires C++11+ or ISO C11+ for compile-time layout assertions."
 #endif
 
 #endif /* LIMINIKA_LMNK_CONFIG_H */

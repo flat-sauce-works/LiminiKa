@@ -20,12 +20,12 @@
 //! }
 //! ```
 //!
-//! 2. `DomainRuntime::release_persistent` cannot omit [`HumanPersistentReleaseWitness`] (`E0061`):
+//! 2. `Runtime::release_persistent` cannot omit [`HumanPersistentReleaseWitness`] (`E0061`):
 //!
 //! ```compile_fail,E0061
-//! use liminika_runtime::DomainRuntime;
+//! use liminika_runtime::Runtime;
 //!
-//! fn missing_witness(rt: &mut DomainRuntime) {
+//! fn missing_witness(rt: &mut Runtime) {
 //!     let _ = rt.release_persistent();
 //! }
 //! ```
@@ -48,11 +48,11 @@ use liminika_liminal::{
     MAX_RULES_PER_CELL, PathBound, Pathless, RejectFilter,
 };
 
-use crate::runtime::{DomainRuntime, DomainRuntimeError};
+use crate::runtime::{Runtime, RuntimeError};
 use crate::topology_graph::SpaceId;
 
 /// Affine (non-`Copy`, non-`Clone`) human authorization witness required by
-/// [`DomainRuntime::release_persistent`] to permanently erase both RAM and persisted `.lmnkl`
+/// [`Runtime::release_persistent`] to permanently erase both RAM and persisted `.lmnkl`
 /// state for a single space.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HumanPersistentReleaseWitness {
@@ -87,8 +87,8 @@ impl HumanPersistentReleaseWitness {
     }
 }
 
-/// Deterministic summary emitted by [`DomainRuntime::release_residency`] and
-/// [`DomainRuntime::release_persistent`].
+/// Deterministic summary emitted by [`Runtime::release_residency`] and
+/// [`Runtime::release_persistent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResidencyReleaseReport {
     /// Space whose residency (and optionally persisted storage) was released.
@@ -99,13 +99,13 @@ pub struct ResidencyReleaseReport {
     pub session_lease_epoch: u64,
     /// Updated monotonic `base_local_epoch` (advanced when releasing a parent space with children).
     pub base_local_epoch: u64,
-    /// `true` for [`DomainRuntime::release_residency`] (disk preserved); `false` for
-    /// [`DomainRuntime::release_persistent`] (persisted slot permanently deleted).
+    /// `true` for [`Runtime::release_residency`] (disk preserved); `false` for
+    /// [`Runtime::release_persistent`] (persisted slot permanently deleted).
     pub disk_preserved: bool,
 }
 
 /// Persistent latch metadata recorded when a space enters `Suspended(FaultIsolated)` via
-/// [`FrameBoundary::bridge_undefined_fault`].
+/// [`FrameBoundary::adapter_undefined_fault`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FaultIsolationRecord {
     /// Logical epoch of the faulted source pulse.
@@ -114,13 +114,13 @@ pub struct FaultIsolationRecord {
     pub fault_digest: u32,
 }
 
-/// Operational lifecycle status of a space tracked by [`DomainRuntime`].
+/// Operational lifecycle status of a space tracked by [`Runtime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpaceOperationalStatus {
     /// Space is eligible to accept turns normally.
     Active,
     /// Space is latched fail-closed after emitting [`Lacuna::Undefined`] and cannot auto-resume
-    /// until explicitly reset via [`DomainRuntime::reset_fault_isolation`].
+    /// until explicitly reset via [`Runtime::reset_fault_isolation`].
     Suspended(FaultIsolationRecord),
 }
 
@@ -148,7 +148,7 @@ pub enum FrameBoundaryError {
     /// Source pulse did not carry [`Lacuna::Undefined`] (gluing applies strictly to `Undefined`).
     SourceNotUndefined(Lacuna),
     /// Underlying runtime release or space-lookup error.
-    Runtime(DomainRuntimeError),
+    Runtime(RuntimeError),
 }
 
 impl fmt::Display for FrameBoundaryError {
@@ -170,8 +170,8 @@ impl fmt::Display for FrameBoundaryError {
 
 impl std::error::Error for FrameBoundaryError {}
 
-impl From<DomainRuntimeError> for FrameBoundaryError {
-    fn from(err: DomainRuntimeError) -> Self {
+impl From<RuntimeError> for FrameBoundaryError {
+    fn from(err: RuntimeError) -> Self {
         Self::Runtime(err)
     }
 }
@@ -259,9 +259,9 @@ where
     /// # Errors
     /// Returns [`FrameBoundaryError`] on same-space transition, non-`Undefined` pulse, or unknown
     /// space identifier.
-    pub fn bridge_undefined_fault(
+    pub fn adapter_undefined_fault(
         &self,
-        runtime: &mut DomainRuntime,
+        runtime: &mut Runtime,
         src_bound: PathBound<BoundaryPulse>,
         src_space: SpaceId,
         dst_space: SpaceId,
@@ -422,7 +422,7 @@ mod tests {
         let errs = [
             FrameBoundaryError::SameSpaceTransition(SpaceId(0)),
             FrameBoundaryError::SourceNotUndefined(Lacuna::Interior),
-            FrameBoundaryError::Runtime(DomainRuntimeError::InvalidSeedPulse),
+            FrameBoundaryError::Runtime(RuntimeError::InvalidSeedPulse),
         ];
         for err in errs {
             assert!(!err.to_string().is_empty());

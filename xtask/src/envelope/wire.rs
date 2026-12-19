@@ -1,7 +1,7 @@
 // name: xtask/src/envelope/wire.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Declarative wire-POD and C-ABI structural contract ledger driving Static Bulwarks 1 and 2
+//! Declarative wire-POD and C-ABI structural contract ledger driving Static Wire & Layout Contracts 1 and 2
 //! (`xtask/src/gates/wire_audit.rs`).
 //!
 //! Pure `const` definitions only (`0` I/O, `0` internal dependencies).
@@ -10,7 +10,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PodDirection {
     /// Caller-to-runtime input POD: every non-reserved field must have >= 1 non-write production
-    /// read in `crates/{liminal,kernel,core,host,ffi}/src`.
+    /// read in `substrate/*/*/src`.
     Input,
     /// Runtime-to-caller output POD: every non-reserved field must have >= 1 production write AND
     /// >= 1 consumer read across host/adapters/FFI/Rust/C tests.
@@ -38,7 +38,7 @@ pub struct MonitoredWirePod {
     pub reserved_fields: &'static [&'static str],
 }
 
-/// Bit-flag constant prefixes audited by Static Bulwark 1a for live non-definition production usage.
+/// Bit-flag constant prefixes audited by Wire Contract 1a for live non-definition production usage.
 pub const MONITORED_FLAG_PREFIXES: &[&str] = &[
     "POLICY_TAG_",
     "RESTRICT_",
@@ -60,7 +60,7 @@ pub const MONITORED_FLAG_PREFIXES: &[&str] = &[
 /// allowlist entry fails as stale). Empty (`0` exceptions) in ABI `0x0000_0A00`.
 pub const CALLER_OR_SPEC_ONLY_FLAGS: &[(&str, &str)] = &[];
 
-/// Rust source files whose `pub const` bit-flag definitions are audited by Static Bulwark 1a.
+/// Rust source files whose `pub const` bit-flag definitions are audited by Wire Contract 1a.
 pub const WIRE_FLAG_LEDGER_FILES: &[&str] = &[
     "substrate/abstraction/liminal/src/invariants.rs",
     "substrate/abstraction/kernel/src/invariants.rs",
@@ -68,7 +68,7 @@ pub const WIRE_FLAG_LEDGER_FILES: &[&str] = &[
     "substrate/interpretation/ffi/src/types.rs",
 ];
 
-/// Public C-ABI header and C++20 smoke-test paths audited by Static Bulwark 2.
+/// Public C-ABI header and C++20 smoke-test paths audited by Layout Contract 2.
 pub const C_ABI_HEADER_REL_PATH: &str = "ffi/include/liminika/lmnk_abi.h";
 
 /// C++20 smoke-test path verified for 100% `sizeof`/`alignof`/`offsetof` coverage.
@@ -138,7 +138,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "pressure_delta_q15",
             "pulse_flags",
             "tension_port_mask",
-            "domain_tag",
+            "space_tag",
             "active_lane_mask",
             "primary_lane",
             "tag_violation_mask",

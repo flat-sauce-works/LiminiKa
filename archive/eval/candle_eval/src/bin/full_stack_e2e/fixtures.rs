@@ -231,8 +231,8 @@ pub fn select_balanced_partition_probes(
 
 /// Generates a structure-only `.lmnk` blueprint exercising:
 /// - Portable multi-space paging (`domain_en_primary`, `domain_ja_primary`, `aux_a..aux_d`)
-/// - External egress space (`egress_gateway`) isolated from the `local_only` secret vault
-/// - `local_only` + `secret` + `no_egress` space (`secret_vault`) for confinement rejection &
+/// - External egress space (`egress_gateway`) isolated from the `local_only` confined space
+/// - `local_only` + `secret` + `no_egress` space (`secret_confined`) for confinement rejection &
 ///   isolation.
 pub fn generate_full_stack_lmnk() -> String {
     "// name: full_stack_e2e.lmnk\n\
@@ -364,13 +364,13 @@ pub fn generate_full_stack_lmnk() -> String {
              decay_unit_sec = 600\n\
          }\n\
      \n\
-         space secret_vault {\n\
+         space secret_confined {\n\
              parent_port = secret_port\n\
              role = subspace | temporal\n\
              local_only = true\n\
              tags = local_only | secret\n\
              restrict = local_only | no_egress\n\
-             state = \"state/secret_vault.lmnkl\"\n\
+             state = \"state/secret_confined.lmnkl\"\n\
              allow_bypass = true\n\
              sig_hint = 0x8899AABB\n\
              decay_unit_sec = 600\n\
@@ -484,7 +484,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> GraphBlueprint {
             temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: space_sig(idx as u32),
-            domain_tag: 0,
+            space_tag: 0,
             topology: if is_hub { hub_topo } else { leaf_topo },
             bound_specs: bounds,
             residual,
@@ -541,7 +541,7 @@ pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
 }
 
 /// Builds an active (non-zero pressure) `Lv.1 KernelInput` to excite `residual_trace` for
-/// `.lmnkl` persistence and absence-evaporation verification.
+/// `.lmnkl` persistence and absence-decay verification.
 pub fn active_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
     let mut input = calm_kernel_input(query_sig, vram_q15);
     input.observations[1] = PortObservation {

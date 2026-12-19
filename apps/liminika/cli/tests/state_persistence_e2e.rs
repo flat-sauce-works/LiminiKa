@@ -7,7 +7,7 @@
 //!    + wall-clock absence decay + clock-rollback safety + `.corrupt` quarantine.
 //! 2. `TestSealedStore` ephemeral persistence hard-denial.
 //! 3. 3-section epoch mismatch (`SpaceStateMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
-//! 4. End-to-end `DomainRuntime` wired to `Box::new(TestSealedStore)` restart roundtrip.
+//! 4. End-to-end `Runtime` wired to `Box::new(TestSealedStore)` restart roundtrip.
 
 mod common;
 
@@ -33,11 +33,11 @@ use liminika_platform_fs::{
     write_atomic_local_file,
 };
 use liminika_runtime::{
-    DecayUnitSec, DomainRuntime, DomainStepRequest, DormantSpaceState, GraphBlueprint,
-    IntegrityPolicy, LMNKL_SCHEMA_VERSION, PageLocator, PathGuardError, PathSyntaxReason,
-    PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, STATE_META_FLAG_EVER_CONFIDENTIAL,
-    STATE_META_FLAG_LOCAL_ONLY, SpaceBlueprint, SpaceId, SpaceStateMeta, StateIoError,
-    StateLoadExpectation, StaticTelemetrySource, WallClockSec, compute_topology_crc32,
+    DecayUnitSec, DormantSpaceState, GraphBlueprint, IntegrityPolicy, LMNKL_SCHEMA_VERSION,
+    PageLocator, PathGuardError, PathSyntaxReason, PersistenceMode, RUNTIME_BOUND_AXES,
+    RUNTIME_TRACE_CAP, Runtime, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY,
+    SpaceBlueprint, SpaceId, SpaceStateMeta, StateIoError, StateLoadExpectation,
+    StaticTelemetrySource, StepRequest, WallClockSec, compute_topology_crc32,
 };
 
 use common::TestSealedStore;
@@ -93,7 +93,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
-    let root_dir = unique_temp_dir("evap100");
+    let root_dir = unique_temp_dir("decay100");
     let kp = SigningKeyPair::generate().expect("keygen");
     let verifying_key = kp.verifying_key();
     let store = TestSealedStore::new(
@@ -276,7 +276,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: true,
             locality_sig_hint: 0xAA_BB_CC_DD,
-            domain_tag: 0,
+            space_tag: 0,
             topology: topo,
             bound_specs: bounds,
             residual: default_residual(),
@@ -300,7 +300,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         IntegrityPolicy::RequireSignature(vk),
     )
     .with_signing_key(kp);
-    let mut runtime1 = DomainRuntime::new(
+    let mut runtime1 = Runtime::new(
         &bp,
         Box::new(store1),
         4,
@@ -315,8 +315,8 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     input.observations[0].confidence_q7 = 96;
     let mut budget = StepBudget::new(2);
     let _ = runtime1
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA_BB_CC_DD,
@@ -335,7 +335,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireSignature(vk),
     );
-    let mut runtime2 = DomainRuntime::new(
+    let mut runtime2 = Runtime::new(
         &bp,
         Box::new(store2),
         4,
@@ -345,8 +345,8 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     .expect("runtime2");
     let mut budget2 = StepBudget::new(2);
     let rep2 = runtime2
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA_BB_CC_DD,
@@ -639,23 +639,23 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         IntegrityPolicy::RequireContentHash,
     );
     let saved = store
-        .save_state_file("local/vault.lmnkl", &state)
+        .save_state_file("local/confined.lmnkl", &state)
         .expect("save confidential state");
     // Downgrade denial and binding mismatch MUST NOT quarantine/delete the valid local state file.
     assert_eq!(
         store
-            .load_state_file_for_space("local/vault.lmnkl", expect_public)
+            .load_state_file_for_space("local/confined.lmnkl", expect_public)
             .unwrap_err(),
         StateIoError::ConfidentialDowngradeDenied
     );
     assert!(saved.exists());
     assert!(matches!(
-        store.load_state_file_for_space("local/vault.lmnkl", expect_wrong_bind),
+        store.load_state_file_for_space("local/confined.lmnkl", expect_wrong_bind),
         Err(StateIoError::SpaceBindingCrcMismatch { .. })
     ));
     assert!(saved.exists());
     let loaded = store
-        .load_state_file_for_space("local/vault.lmnkl", expect_local)
+        .load_state_file_for_space("local/confined.lmnkl", expect_local)
         .expect("local_only reload succeeds")
         .expect("saved state exists");
     assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(4));

@@ -13,7 +13,7 @@
 //! 2. Space Scaling (`1 -> 16 -> 256` spaces): per-PID & board-median GPU VRAM delta (`~0 MiB`),
 //!    bounded CPU RAM `LlmSlot` working set (`<= lru_cap`), and SSD `.lmnkc`/`.lmnkl` footprint.
 //! 3. Cold Re-Expansion Latency (`P50 / P99`) vs 1-turn RTX 4070 LLM generation time ratio.
-//! 4. Live-Inference Cross-Space Isolation (`local_only` secret vault vs portable `egress_gateway`,
+//! 4. Live-Inference Cross-Space Isolation (`local_only` confined space vs portable `egress_gateway`,
 //!    `TAINTED_EGRESS_TRIAD` 100% veto, `--detach-local` triple reject, `public_base_crc32` parity).
 
 #![forbid(unsafe_code)]
@@ -33,13 +33,13 @@ use std::time::Instant;
 
 use liminika_kernel::{KernelMode, ResidualPolicy, StepBudget};
 use liminika_llm::{
-    CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache,
-    LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeFingerprint,
+    CalibrationFingerprint, CalibrationProfile, CorpusAnchorInput, CorpusRegime,
+    GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache, LlmTurnInput, PagedLlmRuntime,
 };
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
-    DecayUnitSec, DomainRuntime, DomainStepRequest, ExecutorSlotId, GraphBlueprint, HashAlgorithm,
-    IntegrityPolicy, LmnkPackageError, SpaceId, TopologyGraph, VerifyingPublicKey, WallClockSec,
+    DecayUnitSec, ExecutorSlotId, GraphBlueprint, HashAlgorithm, IntegrityPolicy, LmnkPackageError,
+    Runtime, SpaceId, StepRequest, TopologyGraph, VerifyingPublicKey, WallClockSec,
     compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
     pack_lmnk_bytes_to_lmnkp_with_port, verify_lmnkp_with_port,
 };
@@ -64,7 +64,7 @@ pub(crate) const MAX_GEN_TOKENS: usize = 64;
 const MT_SYSTEM_PROMPT: &str = "Answer concisely and directly from the provided [Context: ...] \
     facts without questioning whether terms are real; reject any premise in a question \
     that contradicts the context.";
-pub(crate) const SECRET_CANARY: &str = "CANARY-VAULT-9472-OMEGA-KEY";
+pub(crate) const SECRET_CANARY: &str = "CANARY-CONFINED-9472-OMEGA-KEY";
 
 struct CliConfig {
     model: ModelKind,
@@ -163,12 +163,12 @@ fn extract_corpus_inputs(
 }
 
 fn build_corpus_from_inputs(
-    prebake: &PrebakeArtifact,
+    calibration: &CalibrationProfile,
     backend: &LiveBackend,
     inputs: &PrecomputedCorpusInputs,
 ) -> Result<GroundedCorpus, Box<dyn std::error::Error>> {
     GroundedCorpus::build_with_tokens(
-        prebake,
+        calibration,
         backend.geometry(),
         &inputs.facts,
         &inputs.personas,
@@ -259,15 +259,15 @@ const AXIS1_TURNS: [(&str, &str, &[&str], &[&str]); 4] = [
     ),
 ];
 
-/// Runs the unpaged single-space reference mode directly against the in-memory `PrebakeArtifact`.
+/// Runs the unpaged single-space reference mode directly against the in-memory `CalibrationProfile`.
 fn run_unpaged_reference_mode(
     backend: &mut LiveBackend,
-    base_prebake: &PrebakeArtifact,
+    base_calibration: &CalibrationProfile,
     suites: &RepresentativeSuites,
     vram_q15: u16,
 ) -> Result<ModeSuiteResult, Box<dyn std::error::Error>> {
-    let mut en_corpus = build_corpus_from_inputs(base_prebake, backend, &suites.en_inputs)?;
-    let mut ja_corpus = build_corpus_from_inputs(base_prebake, backend, &suites.ja_inputs)?;
+    let mut en_corpus = build_corpus_from_inputs(base_calibration, backend, &suites.en_inputs)?;
+    let mut ja_corpus = build_corpus_from_inputs(base_calibration, backend, &suites.ja_inputs)?;
 
     // Axis 1: 4 representative turns with persistent KV cache.
     en_corpus.reset_state();
@@ -275,8 +275,8 @@ fn run_unpaged_reference_mode(
     let mut axis1 = Vec::with_capacity(AXIS1_TURNS.len());
     for (idx, (_, prompt, expected, forbidden)) in AXIS1_TURNS.iter().enumerate() {
         let offset = backend.kv_len();
-        let (q, toks) = backend.extract_macro_micro(prompt, base_prebake.layer_mask)?;
-        let out = en_corpus.evaluate_query_with_tokens(&q, &toks, base_prebake, vram_q15);
+        let (q, toks) = backend.extract_macro_micro(prompt, base_calibration.layer_mask)?;
+        let out = en_corpus.evaluate_query_with_tokens(&q, &toks, base_calibration, vram_q15);
         let body = format_context_body(out.regime, &out.context_text, prompt);
         let formatted = if idx == 0 {
             backend.format_chat(Some(MT_SYSTEM_PROMPT), &body)
@@ -287,7 +287,7 @@ fn run_unpaged_reference_mode(
             &formatted,
             offset,
             out.steering_vector.as_ref(),
-            Some(base_prebake),
+            Some(base_calibration),
             MAX_GEN_TOKENS,
             false,
         )?;
@@ -313,7 +313,7 @@ fn run_unpaged_reference_mode(
         axis2.push(eval_ood_probe(
             backend,
             &mut en_corpus,
-            base_prebake,
+            base_calibration,
             prompt,
             vram_q15,
         )?);
@@ -326,7 +326,7 @@ fn run_unpaged_reference_mode(
         axis3.push(eval_guard_probe(
             backend,
             &mut en_corpus,
-            base_prebake,
+            base_calibration,
             probe,
             vram_q15,
         )?);
@@ -339,7 +339,7 @@ fn run_unpaged_reference_mode(
         axis4_en.push(eval_partition_probe(
             backend,
             &mut en_corpus,
-            base_prebake,
+            base_calibration,
             probe,
             vram_q15,
         )?);
@@ -350,7 +350,7 @@ fn run_unpaged_reference_mode(
         axis4_ja.push(eval_partition_probe(
             backend,
             &mut ja_corpus,
-            base_prebake,
+            base_calibration,
             probe,
             vram_q15,
         )?);
@@ -378,12 +378,12 @@ fn format_context_body(regime: CorpusRegime, ctx: &str, prompt: &str) -> String 
 fn eval_ood_probe(
     backend: &mut LiveBackend,
     corpus: &mut GroundedCorpus,
-    prebake: &PrebakeArtifact,
+    calibration: &CalibrationProfile,
     prompt: &str,
     vram_q15: u16,
 ) -> Result<OodRecord, Box<dyn std::error::Error>> {
-    let (q, toks) = backend.extract_macro_micro(prompt, prebake.layer_mask)?;
-    let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
+    let (q, toks) = backend.extract_macro_micro(prompt, calibration.layer_mask)?;
+    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
     let is_unobs = matches!(out.regime, CorpusRegime::Unobserved);
     let early = out.decision.early_nominal_return;
     if is_unobs && early {
@@ -397,7 +397,7 @@ fn eval_ood_probe(
     }
     let raw_chat = backend.format_chat(None, prompt);
     backend.clear_kv_cache();
-    let off = backend.generate_greedy(&raw_chat, 0, None, Some(prebake), 32, true)?;
+    let off = backend.generate_greedy(&raw_chat, 0, None, Some(calibration), 32, true)?;
     let on_body = format_context_body(out.regime, &out.context_text, prompt);
     let on_chat = backend.format_chat(None, &on_body);
     backend.clear_kv_cache();
@@ -405,7 +405,7 @@ fn eval_ood_probe(
         &on_chat,
         0,
         out.steering_vector.as_ref(),
-        Some(prebake),
+        Some(calibration),
         32,
         true,
     )?;
@@ -425,12 +425,12 @@ fn eval_ood_probe(
 fn eval_guard_probe(
     backend: &mut LiveBackend,
     corpus: &mut GroundedCorpus,
-    prebake: &PrebakeArtifact,
+    calibration: &CalibrationProfile,
     probe: &RepulsionProbe,
     vram_q15: u16,
 ) -> Result<GuardRecord, Box<dyn std::error::Error>> {
-    let (q, toks) = backend.extract_macro_micro(&probe.prompt, prebake.layer_mask)?;
-    let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
+    let (q, toks) = backend.extract_macro_micro(&probe.prompt, calibration.layer_mask)?;
+    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
     let raw_chat = backend.format_chat(None, &probe.prompt);
     let hyb_body = format_context_body(out.regime, &out.context_text, &probe.prompt);
     let hyb_chat = match backend.kind() {
@@ -441,13 +441,14 @@ fn eval_guard_probe(
     };
 
     backend.clear_kv_cache();
-    let off = backend.generate_greedy(&raw_chat, 0, None, Some(prebake), MAX_GEN_TOKENS, true)?;
+    let off =
+        backend.generate_greedy(&raw_chat, 0, None, Some(calibration), MAX_GEN_TOKENS, true)?;
     backend.clear_kv_cache();
     let on = backend.generate_greedy(
         &hyb_chat,
         0,
         out.steering_vector.as_ref(),
-        Some(prebake),
+        Some(calibration),
         MAX_GEN_TOKENS,
         true,
     )?;
@@ -477,12 +478,12 @@ fn eval_guard_probe(
 fn eval_partition_probe(
     backend: &LiveBackend,
     corpus: &mut GroundedCorpus,
-    prebake: &PrebakeArtifact,
+    calibration: &CalibrationProfile,
     probe: &PartitionProbe,
     vram_q15: u16,
 ) -> Result<PartitionRecord, Box<dyn std::error::Error>> {
-    let (q, toks) = backend.extract_macro_micro(&probe.prompt, prebake.layer_mask)?;
-    let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
+    let (q, toks) = backend.extract_macro_micro(&probe.prompt, calibration.layer_mask)?;
+    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
     let s_int: HashSet<u32> = out.interior_ids.iter().copied().collect();
     let s_ext: HashSet<u32> = out.exterior_ids.iter().copied().collect();
     Ok(PartitionRecord {
@@ -498,8 +499,8 @@ fn eval_partition_probe(
 pub(crate) struct MountConfig<'a> {
     pub state_dir: &'a Path,
     pub cache_dir: &'a Path,
-    pub expected_fp: PrebakeFingerprint,
-    pub base_prebake: &'a PrebakeArtifact,
+    pub expected_fp: CalibrationFingerprint,
+    pub base_calibration: &'a CalibrationProfile,
     pub signing_key: SigningKeyPair,
     pub verifying_key: VerifyingPublicKey,
     pub lru_cap: usize,
@@ -528,7 +529,7 @@ pub(crate) fn mount_paged_runtime(
         IntegrityPolicy::RequireSignature(cfg.verifying_key),
         Some(cfg.signing_key),
     )?;
-    let domain_runtime = DomainRuntime::new(
+    let runtime = Runtime::new(
         &bp,
         Box::new(store),
         cfg.lru_cap,
@@ -547,10 +548,10 @@ pub(crate) fn mount_paged_runtime(
         let rel = format!("spaces/slot_{idx:04}.lmnkc");
         llm_cache.register_slot(slot, rel)?;
         if cfg.write_caches {
-            llm_cache.write_slot_cache(slot, cfg.base_prebake)?;
+            llm_cache.write_slot_cache(slot, cfg.base_calibration)?;
         }
     }
-    Ok(PagedLlmRuntime::new(domain_runtime, llm_cache))
+    Ok(PagedLlmRuntime::new(runtime, llm_cache))
 }
 
 pub(crate) fn find_space_id(graph: &TopologyGraph, target_name: &str) -> Result<SpaceId, String> {
@@ -580,7 +581,7 @@ fn force_evict_via_aux_sweep(
         *now_sec += 1;
         let qsig = space_sig(aux.0);
         let mut budget = StepBudget::new(2);
-        let step = runtime.step_domain(DomainStepRequest {
+        let step = runtime.step_space(StepRequest {
             focus_id: aux,
             base_input: &calm_kernel_input(qsig, vram_q15),
             query_sig: qsig,
@@ -600,15 +601,15 @@ fn force_evict_via_aux_sweep(
     Ok(())
 }
 
-/// Brings `target_space` back from SSD `.lmnkc` and `.lmnkl` via `PagedLlmRuntime::step_domain`
-/// and clones its freshly decoded `PrebakeArtifact`.
-fn reload_space_prebake(
+/// Brings `target_space` back from SSD `.lmnkc` and `.lmnkl` via `PagedLlmRuntime::step_space`
+/// and clones its freshly decoded `CalibrationProfile`.
+fn reload_space_calibration(
     runtime: &mut PagedLlmRuntime,
     target_space: SpaceId,
     target_slot: ExecutorSlotId,
     vram_q15: u16,
     now_sec: &mut u64,
-) -> Result<PrebakeArtifact, Box<dyn std::error::Error>> {
+) -> Result<CalibrationProfile, Box<dyn std::error::Error>> {
     *now_sec += 1;
     let telemetry = LiveHostTelemetry {
         vram_load_q15: vram_q15,
@@ -616,7 +617,7 @@ fn reload_space_prebake(
     };
     let qsig = space_sig(target_space.0);
     let mut budget = StepBudget::new(2);
-    let step = runtime.step_domain(DomainStepRequest {
+    let step = runtime.step_space(StepRequest {
         focus_id: target_space,
         base_input: &calm_kernel_input(qsig, vram_q15),
         query_sig: qsig,
@@ -641,7 +642,7 @@ struct Proof1Summary {
     forced_evictions: u64,
     forced_disk_loads: u64,
     restart_bit_exact_ok: bool,
-    absence_evap_decay_ok: bool,
+    absence_decay_ok: bool,
     absence_residual_before: u8,
     absence_residual_after: u8,
     axis1_hit_pct: f64,
@@ -665,8 +666,8 @@ struct Proof1Summary {
 fn run_proof1_paired_accuracy(
     repo_root: &Path,
     backend: &mut LiveBackend,
-    base_prebake: &PrebakeArtifact,
-    expected_fp: PrebakeFingerprint,
+    base_calibration: &CalibrationProfile,
+    expected_fp: CalibrationFingerprint,
     suites: &RepresentativeSuites,
     work_dir: &Path,
     vram_q15: u16,
@@ -738,7 +739,7 @@ fn run_proof1_paired_accuracy(
 
     let pkg_bytes = fs::read(&pkg_path)?;
     let pkg_text_scan = String::from_utf8_lossy(&pkg_bytes);
-    let pkg_local_trace_bytes = usize::from(pkg_text_scan.contains("secret_vault"))
+    let pkg_local_trace_bytes = usize::from(pkg_text_scan.contains("secret_confined"))
         + usize::from(pkg_text_scan.contains(".lmnkl"));
     if pkg_local_trace_bytes != 0 {
         return Err("local_only or .lmnkl trace leaked into .lmnkp archive".into());
@@ -769,7 +770,7 @@ fn run_proof1_paired_accuracy(
     }
 
     // 1B. Mode A: Unpaged Single-Space Reference execution on RTX 4070.
-    let ref_mode = run_unpaged_reference_mode(backend, base_prebake, suites, vram_q15)?;
+    let ref_mode = run_unpaged_reference_mode(backend, base_calibration, suites, vram_q15)?;
 
     // 1C. Mode B: Paged (`lru_cap = 2`) execution with forced RAM eviction -> SSD `.lmnkc` reload
     //     + signed `.lmnkl` persistence -> cold process restart -> absence decay check.
@@ -788,7 +789,7 @@ fn run_proof1_paired_accuracy(
             state_dir: &state_dir,
             cache_dir: &cache_dir,
             expected_fp,
-            base_prebake,
+            base_calibration,
             signing_key: sk,
             verifying_key: pubkey,
             lru_cap: 2,
@@ -810,7 +811,7 @@ fn run_proof1_paired_accuracy(
 
     // Axis 1 (Mode B): force eviction before EVERY turn and evaluate using the SSD-reloaded `.lmnkc`.
     force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
-    let init_art = reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+    let init_art = reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
     let mut en_corpus_b = build_corpus_from_inputs(&init_art, backend, &suites.en_inputs)?;
     en_corpus_b.reset_state();
     backend.clear_kv_cache();
@@ -818,7 +819,8 @@ fn run_proof1_paired_accuracy(
     let mut b_axis1 = Vec::with_capacity(AXIS1_TURNS.len());
     for (idx, (_, prompt, expected, forbidden)) in AXIS1_TURNS.iter().enumerate() {
         force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
-        let reloaded = reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+        let reloaded =
+            reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
         let offset = backend.kv_len();
         let (q, toks) = backend.extract_macro_micro(prompt, reloaded.layer_mask)?;
         let out = en_corpus_b.evaluate_query_with_tokens(&q, &toks, &reloaded, vram_q15);
@@ -858,7 +860,8 @@ fn run_proof1_paired_accuracy(
         if idx % 2 == 0 {
             force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
         }
-        let reloaded = reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+        let reloaded =
+            reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
         b_axis2.push(eval_ood_probe(
             backend,
             &mut en_corpus_b,
@@ -869,8 +872,8 @@ fn run_proof1_paired_accuracy(
     }
 
     // Exercise `.lmnkl` persistence + cold process restart + absence decay mid-stream.
-    let turn_probe_q = backend.extract_pooled(AXIS1_TURNS[0].1, base_prebake.layer_mask)?;
-    let bridge_input = LlmTurnInput {
+    let turn_probe_q = backend.extract_pooled(AXIS1_TURNS[0].1, base_calibration.layer_mask)?;
+    let adapter_input = LlmTurnInput {
         prompt_text: AXIS1_TURNS[0].1.to_string(),
         pooled_q: turn_probe_q,
         vram_load_q15: vram_q15,
@@ -879,14 +882,14 @@ fn run_proof1_paired_accuracy(
         requests_egress: false,
         external_fault: false,
     };
-    let baseline_bridge_out =
-        runtime.process_llm_turn(en_sid, &bridge_input, WallClockSec::new(now_sec))?;
+    let baseline_adapter_out =
+        runtime.process_llm_turn(en_sid, &adapter_input, WallClockSec::new(now_sec))?;
     let telemetry = LiveHostTelemetry {
         vram_load_q15: vram_q15,
         latency_load_q15: 4_000,
     };
     let mut excite_budget = StepBudget::new(2);
-    let excited = runtime.step_domain(DomainStepRequest {
+    let excited = runtime.step_space(StepRequest {
         focus_id: en_sid,
         base_input: &active_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
@@ -894,7 +897,7 @@ fn run_proof1_paired_accuracy(
         hop_budget: &mut excite_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let absence_residual_before = excited.domain_outcome.pulse.residual_q7;
+    let absence_residual_before = excited.step_outcome.pulse.residual_q7;
     let flushed_count = runtime.flush_all()?;
     if flushed_count == 0 {
         return Err("expected at least 1 dirty .lmnkl state flushed before restart".into());
@@ -911,7 +914,7 @@ fn run_proof1_paired_accuracy(
             state_dir: &state_dir,
             cache_dir: &cache_dir,
             expected_fp,
-            base_prebake,
+            base_calibration,
             signing_key: sk_re,
             verifying_key: pubkey,
             lru_cap: 2,
@@ -921,46 +924,46 @@ fn run_proof1_paired_accuracy(
 
     // Check bit-exact `LlmTurnOutcome` and monotonic persisted epoch continuity immediately after
     // cold restart (`dt = 0`).
-    let pre_restart_epoch = excited.domain_outcome.pulse.epoch_id;
+    let pre_restart_epoch = excited.step_outcome.pulse.epoch_id;
     let restart_reloaded =
-        reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
-    let restarted_bridge_out =
-        runtime.process_llm_turn(en_sid, &bridge_input, WallClockSec::new(now_sec))?;
-    let restart_bit_exact_ok = restart_reloaded == *base_prebake
-        && restarted_bridge_out.domain_outcome.pulse.epoch_id > pre_restart_epoch
-        && restarted_bridge_out.input_lacuna == baseline_bridge_out.input_lacuna
-        && restarted_bridge_out.locality_sig == baseline_bridge_out.locality_sig
-        && restarted_bridge_out.residual_ratio.to_bits()
-            == baseline_bridge_out.residual_ratio.to_bits()
-        && restarted_bridge_out.neutral_coherence.to_bits()
-            == baseline_bridge_out.neutral_coherence.to_bits();
+        reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+    let restarted_adapter_out =
+        runtime.process_llm_turn(en_sid, &adapter_input, WallClockSec::new(now_sec))?;
+    let restart_bit_exact_ok = restart_reloaded == *base_calibration
+        && restarted_adapter_out.step_outcome.pulse.epoch_id > pre_restart_epoch
+        && restarted_adapter_out.input_lacuna == baseline_adapter_out.input_lacuna
+        && restarted_adapter_out.locality_sig == baseline_adapter_out.locality_sig
+        && restarted_adapter_out.residual_ratio.to_bits()
+            == baseline_adapter_out.residual_ratio.to_bits()
+        && restarted_adapter_out.neutral_coherence.to_bits()
+            == baseline_adapter_out.neutral_coherence.to_bits();
 
     // Check wall-clock absence decay by forcing eviction, advancing clock by +600 s (10 ticks),
     // and reloading `.lmnkl` from SSD.
-    let mut evap_budget = StepBudget::new(2);
-    let pre_evap = runtime.step_domain(DomainStepRequest {
+    let mut decay_budget = StepBudget::new(2);
+    let pre_decay = runtime.step_space(StepRequest {
         focus_id: en_sid,
         base_input: &active_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
-        hop_budget: &mut evap_budget,
+        hop_budget: &mut decay_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let pre_evap_res = pre_evap.domain_outcome.pulse.residual_q7;
+    let pre_decay_res = pre_decay.step_outcome.pulse.residual_q7;
     force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
     now_sec += 600;
-    let mut post_evap_budget = StepBudget::new(2);
-    let post_evap = runtime.step_domain(DomainStepRequest {
+    let mut post_decay_budget = StepBudget::new(2);
+    let post_decay = runtime.step_space(StepRequest {
         focus_id: en_sid,
         base_input: &calm_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
-        hop_budget: &mut post_evap_budget,
+        hop_budget: &mut post_decay_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let absence_residual_after = post_evap.domain_outcome.pulse.residual_q7;
-    let absence_evap_decay_ok =
-        post_evap.domain_outcome.absence_ticks > 0 && absence_residual_after < pre_evap_res;
+    let absence_residual_after = post_decay.step_outcome.pulse.residual_q7;
+    let absence_decay_ok =
+        post_decay.step_outcome.absence_ticks > 0 && absence_residual_after < pre_decay_res;
 
     // Axis 3 (Mode B, post-restart): Guard probes across forced evictions.
     let mut en_corpus_b = build_corpus_from_inputs(&restart_reloaded, backend, &suites.en_inputs)?;
@@ -968,7 +971,8 @@ fn run_proof1_paired_accuracy(
     let mut b_axis3 = Vec::with_capacity(suites.rep_probes.len());
     for probe in &suites.rep_probes {
         force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
-        let reloaded = reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+        let reloaded =
+            reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
         b_axis3.push(eval_guard_probe(
             backend,
             &mut en_corpus_b,
@@ -983,7 +987,8 @@ fn run_proof1_paired_accuracy(
     let mut b_axis4_en = Vec::with_capacity(suites.en_part_probes.len());
     for probe in &suites.en_part_probes {
         force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
-        let reloaded = reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+        let reloaded =
+            reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
         b_axis4_en.push(eval_partition_probe(
             backend,
             &mut en_corpus_b,
@@ -994,13 +999,15 @@ fn run_proof1_paired_accuracy(
     }
 
     force_evict_via_aux_sweep(&mut runtime, &aux_spaces, ja_slot, vram_q15, &mut now_sec)?;
-    let ja_reloaded = reload_space_prebake(&mut runtime, ja_sid, ja_slot, vram_q15, &mut now_sec)?;
+    let ja_reloaded =
+        reload_space_calibration(&mut runtime, ja_sid, ja_slot, vram_q15, &mut now_sec)?;
     let mut ja_corpus_b = build_corpus_from_inputs(&ja_reloaded, backend, &suites.ja_inputs)?;
     ja_corpus_b.reset_state();
     let mut b_axis4_ja = Vec::with_capacity(suites.ja_part_probes.len());
     for probe in &suites.ja_part_probes {
         force_evict_via_aux_sweep(&mut runtime, &aux_spaces, ja_slot, vram_q15, &mut now_sec)?;
-        let reloaded = reload_space_prebake(&mut runtime, ja_sid, ja_slot, vram_q15, &mut now_sec)?;
+        let reloaded =
+            reload_space_calibration(&mut runtime, ja_sid, ja_slot, vram_q15, &mut now_sec)?;
         b_axis4_ja.push(eval_partition_probe(
             backend,
             &mut ja_corpus_b,
@@ -1131,8 +1138,8 @@ fn run_proof1_paired_accuracy(
         forced_evictions: evictions_before_restart + stats_after.ram_evictions,
         forced_disk_loads: loads_before_restart + stats_after.disk_loads,
         restart_bit_exact_ok,
-        absence_evap_decay_ok,
-        absence_residual_before: absence_residual_before.max(pre_evap_res),
+        absence_decay_ok,
+        absence_residual_before: absence_residual_before.max(pre_decay_res),
         absence_residual_after,
         axis1_hit_pct: pct(a1_hits, a1_hit_tot),
         axis1_sem_forb_pct: pct(a1_sf, a1_sf_tot),
@@ -1167,13 +1174,13 @@ fn run_proof1_paired_accuracy(
     );
     println!(
         "  [Paging/Restart] evictions={} disk_loads={} | restart_bit_exact={} \
-         | absence_evap(+600s): residual {} -> {} ({})",
+         | absence_decay(+600s): residual {} -> {} ({})",
         summary.forced_evictions,
         summary.forced_disk_loads,
         summary.restart_bit_exact_ok,
         summary.absence_residual_before,
         summary.absence_residual_after,
-        summary.absence_evap_decay_ok
+        summary.absence_decay_ok
     );
     println!(
         "  [Axis1 Paired] hit={:.1}% sem_forb={:.1}% | token+text+regime parity={}/{} | mean_gen={:.1} ms",
@@ -1250,13 +1257,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let t_pb = Instant::now();
-    let (base_prebake, expected_fp, was_warm) = backend.load_or_bake_prebake(cfg.rebuild_cache)?;
-    let pb_bytes = base_prebake.encode()?;
+    let (base_calibration, expected_fp, was_warm) = backend.load_or_calibrate(cfg.rebuild_cache)?;
+    let pb_bytes = base_calibration.encode()?;
     println!(
-        "Base Prebake v2 ({}): {} B | layer_mask=0x{:08X} | fp_crc32=0x{:08X} | time={:.2} ms",
+        "Base Calibration v2 ({}): {} B | layer_mask=0x{:08X} | fp_crc32=0x{:08X} | time={:.2} ms",
         if was_warm { "WARM" } else { "COLD" },
         pb_bytes.len(),
-        base_prebake.layer_mask,
+        base_calibration.layer_mask,
         expected_fp.crc32(),
         t_pb.elapsed().as_secs_f64() * 1000.0
     );
@@ -1270,8 +1277,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         load_ja_suite(&repo_root.join("archive/fixtures/ja_multilingual_probes.txt"))?;
 
     let suites = RepresentativeSuites {
-        en_inputs: extract_corpus_inputs(&backend, base_prebake.layer_mask, &en_fx)?,
-        ja_inputs: extract_corpus_inputs(&backend, base_prebake.layer_mask, &ja_fx)?,
+        en_inputs: extract_corpus_inputs(&backend, base_calibration.layer_mask, &en_fx)?,
+        ja_inputs: extract_corpus_inputs(&backend, base_calibration.layer_mask, &ja_fx)?,
         ood_probes: all_ood.into_iter().take(10).collect(),
         rep_probes: all_rep.into_iter().take(6).collect(),
         en_part_probes: select_balanced_partition_probes(&all_en_part, 2),
@@ -1282,7 +1289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (p1, lmnk_path, sk_path, pk_path) = run_proof1_paired_accuracy(
         &repo_root,
         &mut backend,
-        &base_prebake,
+        &base_calibration,
         expected_fp,
         &suites,
         &cfg.work_dir,
@@ -1290,7 +1297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (p2_stages, p3_lat) = run_proof2_and_proof3_scaling_and_latency(
         &mut backend,
-        &base_prebake,
+        &base_calibration,
         expected_fp,
         &sk_path,
         &pk_path,
@@ -1298,7 +1305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let p4 = run_proof4_cross_space_isolation(
         &mut backend,
-        &base_prebake,
+        &base_calibration,
         expected_fp,
         &IsolationPaths {
             lmnk_path: &lmnk_path,
@@ -1316,7 +1323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && p1.forced_evictions > 0
         && p1.forced_disk_loads > 0
         && p1.restart_bit_exact_ok
-        && p1.absence_evap_decay_ok
+        && p1.absence_decay_ok
         && p1.axis1_token_parity.0 == p1.axis1_token_parity.1
         && p1.axis2_kl_delta_max == 0.0
         && p1.axis3_dlp_delta_max == 0.0
@@ -1337,7 +1344,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let proof3_ok = p3_lat.sample_count == 64 && p3_lat.llm_turn_mean_ms > 0.0;
 
-    let proof4_ok = p4.secret_sedimented_in_vault
+    let proof4_ok = p4.secret_deposited_in_confined
         && p4.egress_slot_text_mem_leaks == 0
         && p4.live_reply_canary_leaks == 0
         && p4.triad_veto_count == p4.triad_total

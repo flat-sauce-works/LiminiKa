@@ -23,7 +23,7 @@ Non-exempt directories enforce `<= 4` immediate subdirectories.
 - `substrate/abstraction/kernel` (`Lv.1`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `step_kernel`, `ValidatedTopology`, `ContactLens`, `lane_select`.
 - `substrate/abstraction/core` (`Lv.2`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Aligned64`, CRC32, `vector_scale`, `LMNK` container, `TraceBank`/`BoundBank`.
 - `substrate/interpretation/spec` (`Lv.3`): `std`, `0 unsafe`/`float`/`fs`/`net`/`ext`, WASM — `.lmnk` parser, 4 root domains (`State`/`Contact`/`Trace`/`Verify`, Active-only-cites-Active), `detach_local`, renderer.
-- `substrate/interpretation/runtime` (`Lv.3`): `std`, `0 unsafe`/`fs`/`net`/`ext`, WASM — `DomainRuntime`, `DomainWholeView`, `FrameBoundary`, `Release`, `TopologyGraph`, `PageManager`, `ObserverIndex`, `OverlayPool`, `ResourceBroker`, R1 `.lmnkl`/`.lmnkp` codecs, `Copy` 0-`String` ports (`RawSlotStore`, `StateSealCipher`, `FileAclEnforcer`, `LocalBlobStore`).
+- `substrate/interpretation/runtime` (`Lv.3`): `std`, `0 unsafe`/`fs`/`net`/`ext`, WASM — `Runtime`, `WholeView`, `FrameBoundary`, `Release`, `TopologyGraph`, `PageManager`, `ObserverIndex`, `OverlayPool`, `ResourceBroker`, R1 `.lmnkl`/`.lmnkp` codecs, `Copy` 0-`String` ports (`RawSlotStore`, `StateSealCipher`, `FileAclEnforcer`, `LocalBlobStore`).
 - `substrate/interpretation/ffi` (`Lv.3`): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`/`alloc`/`float`/`void*` — C-ABI (natural `<= 8 B` PODs, Prefix-Compat, `liminika.h`) over `Lv.0..=Lv.2` only (`0` runtime dep, [`ffi_ptr.rs`](./substrate/interpretation/ffi/src/ffi_ptr.rs)).
 
 ### Adapters, Platform Layers, Apps, Archive & Envelope

@@ -1,21 +1,21 @@
 // name: xtask/src/gates/wire_audit.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Static Bulwark 1 & Static Bulwark 2 structural anti-rot gates driven by [`crate::envelope`]:
-//! - **Bulwark 1a**: Every wire bit-flag constant (`POLICY_TAG_*`, `RESTRICT_*`, `PORT_OBS_FLAG_*`,
+//! Static Wire Contract 1 & Layout Contract 2 structural anti-rot gates driven by [`crate::envelope`]:
+//! - **Wire Contract 1a**: Every wire bit-flag constant (`POLICY_TAG_*`, `RESTRICT_*`, `PORT_OBS_FLAG_*`,
 //!   `PULSE_FLAG_*`, `TOPOLOGY_FLAG_*`, `PORT_ROLE_*`, `LANE_FLAG_*`, `BOUND_FLAG_*`, `LENS_FLAG_*`,
 //!   `JUNCTION_MATCH_FLAG_*`, `TRACE_SLOT_FLAG_*`, `CONTAINER_FLAG_*`, `LMNK_DECISION_FLAG_*`) has
 //!   at least one live non-definition, non-`use` production reference.
-//! - **Bulwark 1b**: Every C-ABI `LMNK_ERR_*` status code (excluding `MONITORED_C_ERR_EXCLUSIONS`)
-//!   is actually emitted in `crates/ffi/src/` production code outside `lmnk_status_to_string`.
-//! - **Bulwark 1c**: Every non-reserved field of every [`MONITORED_WIRE_PODS`] `#[repr(C)]` struct
+//! - **Wire Contract 1b**: Every C-ABI `LMNK_ERR_*` status code (excluding `MONITORED_C_ERR_EXCLUSIONS`)
+//!   is actually emitted in `substrate/interpretation/ffi/src/` production code outside `lmnk_status_to_string`.
+//! - **Wire Contract 1c**: Every non-reserved field of every [`MONITORED_WIRE_PODS`] `#[repr(C)]` struct
 //!   obeys its [`PodDirection`] contract (non-write production reads for `Input`/`Bidirectional`;
 //!   production writes plus consumer reads for `Output`).
-//! - **Bulwark 2a**: Every `typedef struct` in `lmnk_types.h` is transitively reachable from
+//! - **Layout Contract 2a**: Every `typedef struct` in `lmnk_types.h` is transitively reachable from
 //!   `lmnk_abi.h` function declarations (zero unused C structs).
-//! - **Bulwark 2b**: `ffi/tests/test_c_abi_smoke.cpp` carries 100% compile-time `sizeof`, `alignof`,
+//! - **Layout Contract 2b**: `ffi/tests/test_c_abi_smoke.cpp` carries 100% compile-time `sizeof`, `alignof`,
 //!   and per-field `offsetof` assertions for every `typedef struct` in `lmnk_types.h`.
-//! - **Bulwark 2c**: Every monitored `Input`/`Bidirectional` POD carrying a `reserved` field has
+//! - **Layout Contract 2c**: Every monitored `Input`/`Bidirectional` POD carrying a `reserved` field has
 //!   non-zero `reserved` rejection test coverage.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -402,7 +402,7 @@ pub fn has_field_write(code_without_structs: &str, field: &str) -> bool {
     false
 }
 
-/// Pure Bulwark 1a checker: verifies every monitored bit-flag constant appears at least once in
+/// Pure Wire Contract 1a checker: verifies every monitored bit-flag constant appears at least once in
 /// `prod_code_without_ledgers_and_uses` (unless explicitly tracked in `allowlist`, verified
 /// bidirectionally so stale entries fail closed).
 pub fn audit_live_bit_flags(
@@ -421,12 +421,12 @@ pub fn audit_live_bit_flags(
         let is_allowed = allowlist.iter().any(|&(name, _)| name == flag.as_str());
         if !is_live && !is_allowed {
             violations.push(format!(
-                "Wire audit (Bulwark 1a bit-flag): `{flag}` has zero live production references \
+                "Wire audit (Wire Contract 1a bit-flag): `{flag}` has zero live production references \
                  outside invariant ledgers and `use` imports"
             ));
         } else if is_live && is_allowed {
             violations.push(format!(
-                "Wire audit (Bulwark 1a stale allowlist): `{flag}` now has live production \
+                "Wire audit (Wire Contract 1a stale allowlist): `{flag}` now has live production \
                  references; remove from CALLER_OR_SPEC_ONLY_FLAGS"
             ));
         }
@@ -434,7 +434,7 @@ pub fn audit_live_bit_flags(
     for &(name, _) in allowlist {
         if !flag_set.contains(name) {
             violations.push(format!(
-                "Wire audit (Bulwark 1a ghost allowlist): `{name}` in CALLER_OR_SPEC_ONLY_FLAGS \
+                "Wire audit (Wire Contract 1a ghost allowlist): `{name}` in CALLER_OR_SPEC_ONLY_FLAGS \
                  no longer exists in wire flag ledgers"
             ));
         }
@@ -442,7 +442,7 @@ pub fn audit_live_bit_flags(
     violations
 }
 
-/// Pure Bulwark 1b checker: verifies every `LMNK_ERR_*` macro in `c_header_text` (outside
+/// Pure Wire Contract 1b checker: verifies every `LMNK_ERR_*` macro in `c_header_text` (outside
 /// `exclusions`) is actually emitted in `ffi_prod_without_types_or_to_string`.
 pub fn audit_c_err_real_emission(
     c_header_text: &str,
@@ -464,15 +464,15 @@ pub fn audit_c_err_real_emission(
         }
         if !live_idents.contains(name.as_str()) {
             violations.push(format!(
-                "Wire audit (Bulwark 1b C-ABI error): `{name}` is declared in \
-                 {C_TYPES_HEADER_REL_PATH} but never emitted in `crates/ffi/src/` production logic"
+                "Wire audit (Wire Contract 1b C-ABI error): `{name}` is declared in \
+                 {C_TYPES_HEADER_REL_PATH} but never emitted in `substrate/interpretation/ffi/src/` production logic"
             ));
         }
     }
     violations
 }
 
-/// Pure Bulwark 1c checker: verifies every field of every [`MonitoredWirePod`] obeys its
+/// Pure Wire Contract 1c checker: verifies every field of every [`MonitoredWirePod`] obeys its
 /// [`PodDirection`] contract.
 pub fn audit_wire_pod_fields(
     pods: &[MonitoredWirePod],
@@ -487,7 +487,7 @@ pub fn audit_wire_pod_fields(
                 PodDirection::Input | PodDirection::Bidirectional => {
                     if !has_field_read(&prod_no_structs, field) {
                         violations.push(format!(
-                            "Wire audit (Bulwark 1c unread {:?} field): `{}::{field}` (from `{}`) \
+                            "Wire audit (Wire Contract 1c unread {:?} field): `{}::{field}` (from `{}`) \
                              has zero non-write production reads",
                             pod.direction, pod.rust_name, pod.defining_file
                         ));
@@ -496,14 +496,14 @@ pub fn audit_wire_pod_fields(
                 PodDirection::Output => {
                     if !has_field_write(&prod_no_structs, field) {
                         violations.push(format!(
-                            "Wire audit (Bulwark 1c unwritten Output field): `{}::{field}` \
+                            "Wire audit (Wire Contract 1c unwritten Output field): `{}::{field}` \
                              (from `{}`) is never written in production code",
                             pod.rust_name, pod.defining_file
                         ));
                     }
                     if !has_field_read(consumer_code, field) {
                         violations.push(format!(
-                            "Wire audit (Bulwark 1c unread Output field): `{}::{field}` \
+                            "Wire audit (Wire Contract 1c unread Output field): `{}::{field}` \
                              (from `{}`) has zero consumer reads across host/adapters/tests",
                             pod.rust_name, pod.defining_file
                         ));
@@ -692,7 +692,7 @@ fn parse_c_struct_body(body: &str) -> (Vec<String>, BTreeSet<String>) {
     (fields, refs)
 }
 
-/// Pure Bulwark 2a + 2b checker: verifies every `typedef struct` in `types_header` is reachable
+/// Pure Layout Contract 2a + 2b checker: verifies every `typedef struct` in `types_header` is reachable
 /// from `abi_header` and has `sizeof`, `alignof`, and per-field `offsetof` assertions in
 /// `smoke_cpp`.
 pub fn audit_c_abi_structs_and_smoke_layout(
@@ -703,7 +703,7 @@ pub fn audit_c_abi_structs_and_smoke_layout(
     let structs = parse_c_structs(types_header);
     if structs.is_empty() {
         return vec![format!(
-            "Wire audit (Bulwark 2 C-ABI): parsed zero `typedef struct` definitions from \
+            "Wire audit (Layout Contract 2 C-ABI): parsed zero `typedef struct` definitions from \
              {C_TYPES_HEADER_REL_PATH}"
         )];
     }
@@ -738,7 +738,7 @@ pub fn audit_c_abi_structs_and_smoke_layout(
     for s in &structs {
         if !visited.contains(s.alias.as_str()) {
             violations.push(format!(
-                "Wire audit (Bulwark 2a unused C struct): `{}` in {C_TYPES_HEADER_REL_PATH} is \
+                "Wire audit (Layout Contract 2a unused C struct): `{}` in {C_TYPES_HEADER_REL_PATH} is \
                  unreachable from {C_ABI_HEADER_REL_PATH}",
                 s.alias
             ));
@@ -756,14 +756,14 @@ pub fn audit_c_abi_structs_and_smoke_layout(
         let alignof_needle = format!("alignof({})", s.alias);
         if !smoke_compact.contains(&sizeof_needle) {
             violations.push(format!(
-                "Wire audit (Bulwark 2b C layout): {C_ABI_SMOKE_TEST_REL_PATH} missing \
+                "Wire audit (Layout Contract 2b C layout): {C_ABI_SMOKE_TEST_REL_PATH} missing \
                  `sizeof({})` assertion",
                 s.alias
             ));
         }
         if !smoke_compact.contains(&alignof_needle) {
             violations.push(format!(
-                "Wire audit (Bulwark 2b C layout): {C_ABI_SMOKE_TEST_REL_PATH} missing \
+                "Wire audit (Layout Contract 2b C layout): {C_ABI_SMOKE_TEST_REL_PATH} missing \
                  `alignof({})` assertion",
                 s.alias
             ));
@@ -772,7 +772,7 @@ pub fn audit_c_abi_structs_and_smoke_layout(
             let off_needle = format!("offsetof({},{field})", s.alias);
             if !smoke_compact.contains(&off_needle) {
                 violations.push(format!(
-                    "Wire audit (Bulwark 2b C layout): {C_ABI_SMOKE_TEST_REL_PATH} missing \
+                    "Wire audit (Layout Contract 2b C layout): {C_ABI_SMOKE_TEST_REL_PATH} missing \
                      `offsetof({}, {field})` assertion",
                     s.alias
                 ));
@@ -783,7 +783,7 @@ pub fn audit_c_abi_structs_and_smoke_layout(
     violations
 }
 
-/// Pure Bulwark 2c checker: verifies every monitored POD with `reserved_fields` has at least one
+/// Pure Layout Contract 2c checker: verifies every monitored POD with `reserved_fields` has at least one
 /// non-zero reserved-field rejection test across the test corpus.
 pub fn audit_reserved_rejection_test_coverage(
     pods: &[MonitoredWirePod],
@@ -802,7 +802,7 @@ pub fn audit_reserved_rejection_test_coverage(
                 .is_some_and(|c| contains_exact_ident(test_corpus, c));
         if !pod_mentioned {
             violations.push(format!(
-                "Wire audit (Bulwark 2c reserved test): `{}` never appears in reserved-rejection \
+                "Wire audit (Layout Contract 2c reserved test): `{}` never appears in reserved-rejection \
                  test corpus",
                 pod.rust_name
             ));
@@ -811,7 +811,7 @@ pub fn audit_reserved_rejection_test_coverage(
         for &rfield in pod.reserved_fields {
             if !has_field_write(test_corpus, rfield) {
                 violations.push(format!(
-                    "Wire audit (Bulwark 2c reserved test): `{}::{rfield}` has no non-zero \
+                    "Wire audit (Layout Contract 2c reserved test): `{}::{rfield}` has no non-zero \
                      write/mutation in test corpus",
                     pod.rust_name
                 ));
@@ -842,8 +842,8 @@ fn contains_exact_ident(code: &str, needle: &str) -> bool {
     false
 }
 
-/// Runs Static Bulwark 1 and Static Bulwark 2 across the live repository using `tree`.
-pub fn check_wire_and_c_abi_bulwarks(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+/// Runs Static Wire Contract 1 and Static Layout Contract 2 across the live repository using `tree`.
+pub fn check_wire_and_c_abi_contracts(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
 
     // 1a. Collect wire bit-flag definitions from ledger files (cached in RepoTree).
@@ -1006,8 +1006,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn positive_and_negative_controls_for_bulwark1_flags_c_errs_and_pod_direction() {
-        // Bulwark 1a: bit-flag live usage (rejects unused or use-only flags).
+    fn positive_and_negative_controls_for_wire_contract1_flags_c_errs_and_pod_direction() {
+        // Wire Contract 1a: bit-flag live usage (rejects unused or use-only flags).
         let ledger = r#"
 pub const PULSE_FLAG_LIVE: u16 = 1 << 0;
 pub const PULSE_FLAG_DEAD: u16 = 1 << 1;
@@ -1026,7 +1026,7 @@ pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_LIVE | PULSE_FLAG_DEAD;
             audit_live_bit_flags(&flags, &prod_with_use_only, &[("PULSE_FLAG_LIVE", "stale")]);
         assert!(stale_hits.iter().any(|h| h.contains("stale allowlist")));
 
-        // Bulwark 1b: C-ABI error real emission (ignores lmnk_status_to_string).
+        // Wire Contract 1b: C-ABI error real emission (ignores lmnk_status_to_string).
         let hdr = concat!(
             "#define LMNK_OK ((lmnk_status_t)0)\n",
             "#define LMNK_ERR_USED ((lmnk_status_t)-1)\n",
@@ -1045,12 +1045,12 @@ pub fn real_fn() -> i32 { LMNK_ERR_USED }
         assert_eq!(ehits.len(), 1);
         assert!(ehits[0].contains("LMNK_ERR_GHOST"));
 
-        // Bulwark 1c: PodDirection distinguishes write-only assignments from true reads.
+        // Wire Contract 1c: PodDirection distinguishes write-only assignments from true reads.
         let pods = [
             MonitoredWirePod {
                 rust_name: "DemoInput",
                 c_typedef: None,
-                defining_file: "crates/demo/src/lib.rs",
+                defining_file: "substrate/abstraction/demo/src/lib.rs",
                 direction: PodDirection::Input,
                 fields: &["used_field", "write_only_field"],
                 reserved_fields: &["reserved"],
@@ -1058,7 +1058,7 @@ pub fn real_fn() -> i32 { LMNK_ERR_USED }
             MonitoredWirePod {
                 rust_name: "DemoOutput",
                 c_typedef: None,
-                defining_file: "crates/demo/src/lib.rs",
+                defining_file: "substrate/abstraction/demo/src/lib.rs",
                 direction: PodDirection::Output,
                 fields: &["out_ok", "out_shorthand", "out_unread"],
                 reserved_fields: &[],
@@ -1115,7 +1115,7 @@ pub fn step(mut inp: DemoInput) -> DemoOutput {
     }
 
     #[test]
-    fn positive_and_negative_controls_for_bulwark2_c_structs_layout_and_reserved() {
+    fn positive_and_negative_controls_for_layout_contract2_c_structs_layout_and_reserved() {
         let types_h = r#"
 typedef struct lmnk_inner {
     uint16_t alpha;
@@ -1167,11 +1167,11 @@ static_assert(offsetof(lmnk_inner_t, reserved) == 2U);
             audit_c_abi_structs_and_smoke_layout(clean_types, clean_abi, clean_smoke).is_empty()
         );
 
-        // Bulwark 2c reserved rejection coverage positive & negative control.
+        // Layout Contract 2c reserved rejection coverage positive & negative control.
         let pod = [MonitoredWirePod {
             rust_name: "DemoInput",
             c_typedef: Some("lmnk_inner_t"),
-            defining_file: "crates/demo/src/lib.rs",
+            defining_file: "substrate/abstraction/demo/src/lib.rs",
             direction: PodDirection::Input,
             fields: &["alpha"],
             reserved_fields: &["reserved"],

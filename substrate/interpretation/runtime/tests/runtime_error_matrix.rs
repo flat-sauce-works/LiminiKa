@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Deterministic boundary error matrix exercising every reachable variant of [`PathGuardError`],
-//! [`StateStoreError`], [`GraphError`], [`PagerError`], and [`DomainRuntimeError`] (`0 std::fs`,
+//! [`StateStoreError`], [`GraphError`], [`PagerError`], and [`RuntimeError`] (`0 std::fs`,
 //! `0 unsafe`).
 
 #![forbid(unsafe_code)]
@@ -21,13 +21,13 @@ use liminika_liminal::{
     pack_pulse_state,
 };
 use liminika_runtime::{
-    BrokerPolicy, ChildFrame, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainRuntime,
-    DomainRuntimeError, DomainStepRequest, FrameBoundary, FrameBoundaryError, GraphBlueprint,
-    GraphError, HoldTicks, HumanPersistentReleaseWitness, NoopStateStore, PageLocator, PageManager,
-    PagerError, ParentFrame, PathGuardError, RUNTIME_BOUND_AXES, RootDomain, Runtime,
-    SpaceBlueprint, SpaceId, SpaceOperationalStatus, StateStoreError, StaticTelemetrySource,
-    TopologyGraph, WallClockSec, compile_lmnk_source_to_graph, default_runtime_bounds,
-    default_runtime_residual, validate_archive_relative_path, validate_path_segment,
+    BrokerPolicy, ChildFrame, CrossBoundaryLinkBlueprint, DecayUnitSec, FrameBoundary,
+    FrameBoundaryError, GraphBlueprint, GraphError, HoldTicks, HumanPersistentReleaseWitness,
+    NoopStateStore, PageLocator, PageManager, PagerError, ParentFrame, PathGuardError,
+    RUNTIME_BOUND_AXES, RootDomain, Runtime, RuntimeError, SpaceBlueprint, SpaceId,
+    SpaceOperationalStatus, StateStoreError, StaticTelemetrySource, StepRequest, TopologyGraph,
+    WallClockSec, compile_lmnk_source_to_graph, default_runtime_bounds, default_runtime_residual,
+    validate_archive_relative_path, validate_path_segment,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
@@ -80,7 +80,7 @@ fn make_space(
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: 0x1122_3344,
-        domain_tag: 1,
+        space_tag: 1,
         topology: topo,
         bound_specs: default_bounds(),
         residual: default_residual(),
@@ -315,10 +315,10 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
         PagerError::Graph(GraphError::EmptyBlueprint)
     ));
 
-    // 10. DomainRuntimeError::{Pager(UnknownSpace), NotTimelessSpace, InvalidSeedPulse,
+    // 10. RuntimeError::{Pager(UnknownSpace), NotTimelessSpace, InvalidSeedPulse,
     //     InvalidBrokerPolicy}
     let origin = WallClockSec::new(1_760_000_000);
-    let mut rt = DomainRuntime::new(
+    let mut rt = Runtime::new(
         &good_bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -330,8 +330,8 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
     let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
     let mut hop = StepBudget::new(2);
     let unk_err = rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(99),
                 base_input: &KernelInput::empty(),
                 query_sig: 0,
@@ -344,13 +344,13 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
         .expect_err("unknown space id must return PagerError::UnknownSpace");
     assert_eq!(
         unk_err,
-        DomainRuntimeError::Pager(PagerError::UnknownSpace(SpaceId(99)))
+        RuntimeError::Pager(PagerError::UnknownSpace(SpaceId(99)))
     );
 
     let not_tl = rt
         .seed_timeless_pulse(SpaceId(0), BoundaryPulse::zeroed())
         .expect_err("seeding temporal space must return NotTimelessSpace");
-    assert_eq!(not_tl, DomainRuntimeError::NotTimelessSpace(SpaceId(0)));
+    assert_eq!(not_tl, RuntimeError::NotTimelessSpace(SpaceId(0)));
 
     let mut tl_topo = SpaceTopology::empty();
     tl_topo.flags = TOPOLOGY_FLAG_TIMELESS;
@@ -371,7 +371,7 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
         spaces: vec![tl_space],
         cross_links: Vec::new(),
     };
-    let mut tl_rt = DomainRuntime::new(
+    let mut tl_rt = Runtime::new(
         &tl_bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -383,16 +383,14 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
     bad_pulse.reserved[0] = 0xFF;
     assert_eq!(
         tl_rt.seed_timeless_pulse(SpaceId(0), bad_pulse),
-        Err(DomainRuntimeError::InvalidSeedPulse)
+        Err(RuntimeError::InvalidSeedPulse)
     );
 
     let mut conf_pulse = BoundaryPulse::zeroed();
     conf_pulse.active_tag_mask = POLICY_TAG_SECRET;
     assert_eq!(
         tl_rt.seed_timeless_pulse(SpaceId(0), conf_pulse),
-        Err(DomainRuntimeError::ConfidentialInputInPortableSpace(
-            SpaceId(0)
-        ))
+        Err(RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0)))
     );
 
     let bad_broker = BrokerPolicy {
@@ -404,10 +402,10 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
     };
     assert!(matches!(
         tl_rt.with_broker_policy(bad_broker),
-        Err(DomainRuntimeError::InvalidBrokerPolicy)
+        Err(RuntimeError::InvalidBrokerPolicy)
     ));
 
-    // 10b. DomainRuntimeError::ConfidentialInputInPortableSpace (step_domain)
+    // 10b. RuntimeError::ConfidentialInputInPortableSpace (step_space)
     let mut secret_in = KernelInput::empty();
     secret_in.scope = ScopeFrame::new(0b11, 0b11, 0);
     secret_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
@@ -418,8 +416,8 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
     secret_in.observations[1].restrict_mask = RESTRICT_NO_EGRESS;
     let mut hop_conf = StepBudget::new(2);
     assert_eq!(
-        rt.step_domain(
-            DomainStepRequest {
+        rt.step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &secret_in,
                 query_sig: 0,
@@ -430,7 +428,7 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
             None,
         )
         .unwrap_err(),
-        DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+        RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
     );
 
     // Cover SlotHookErrorKind::ResourceExhausted display and matching.
@@ -450,7 +448,7 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
 #[test]
 fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() {
     // 1. Runtime::new_public_in_memory rejects local_only blueprints and accepts public blueprints.
-    let mut local_space = make_space("vault", None, 0, valid_topo(false));
+    let mut local_space = make_space("confined_space", None, 0, valid_topo(false));
     local_space.is_local_only = true;
     let local_bp = GraphBlueprint {
         spaces: vec![local_space],
@@ -458,9 +456,7 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
     };
     assert_eq!(
         Runtime::new_public_in_memory(&local_bp).err(),
-        Some(DomainRuntimeError::ConfidentialInputInPortableSpace(
-            SpaceId(0)
-        ))
+        Some(RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0)))
     );
 
     let pub_bp = GraphBlueprint {
@@ -482,7 +478,7 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
     // Step child and parent so both become resident; step_public_pathless strips BoundaryPath.
     let mut hop = StepBudget::new(2);
     let pathless_pulse = rt
-        .step_public_pathless(DomainStepRequest {
+        .step_public_pathless(StepRequest {
             focus_id: SpaceId(1),
             base_input: &inp,
             query_sig: 0,
@@ -495,8 +491,8 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
 
     let mut hop_root = StepBudget::new(2);
     let _ = rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &inp,
                 query_sig: 0,
@@ -529,7 +525,7 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
     let mut non_undef = BoundaryPulse::zeroed();
     non_undef.state_code = pack_pulse_state(LACUNA_CODE_INTERIOR, 1);
     assert_eq!(
-        boundary.bridge_undefined_fault(
+        boundary.adapter_undefined_fault(
             &mut rt,
             PathBound::new(path, non_undef),
             SpaceId(1),
@@ -543,7 +539,7 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
     fault_pulse.state_code = pack_pulse_state(LACUNA_CODE_UNDEFINED, 0);
     fault_pulse.pulse_flags = PULSE_FLAG_FAULT;
     assert_eq!(
-        boundary.bridge_undefined_fault(
+        boundary.adapter_undefined_fault(
             &mut rt,
             PathBound::new(path, fault_pulse),
             SpaceId(1),
@@ -553,7 +549,7 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
     );
 
     let gap = boundary
-        .bridge_undefined_fault(
+        .adapter_undefined_fault(
             &mut rt,
             PathBound::new(path, fault_pulse),
             SpaceId(1),
@@ -573,8 +569,8 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
     // Anti-DoS latch blocks unconditional auto-resume on SpaceId(1) until explicitly reset.
     let mut hop_blocked = StepBudget::new(2);
     assert_eq!(
-        rt.step_domain(
-            DomainStepRequest {
+        rt.step_space(
+            StepRequest {
                 focus_id: SpaceId(1),
                 base_input: &inp,
                 query_sig: 0,
@@ -585,7 +581,7 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
             None,
         )
         .unwrap_err(),
-        DomainRuntimeError::SpaceFaultIsolated(SpaceId(1))
+        RuntimeError::SpaceFaultIsolated(SpaceId(1))
     );
     assert!(rt.reset_fault_isolation(SpaceId(1)));
     assert_eq!(

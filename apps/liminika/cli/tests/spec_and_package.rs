@@ -250,7 +250,7 @@ space local_parent {
                 temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: topo,
                 bound_specs: default_runtime_bounds(),
                 residual: default_runtime_residual(),
@@ -270,7 +270,7 @@ space local_parent {
                 temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
-                domain_tag: 0,
+                space_tag: 0,
                 topology: topo,
                 bound_specs: default_runtime_bounds(),
                 residual: default_runtime_residual(),
@@ -650,15 +650,15 @@ fn lmnkp_3os_deterministic_reference_sha256_and_privacy_invariants() {
 }
 
 #[test]
-fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_timescale() {
+fn all_example_lmnk_specs_execute_inside_runtime_and_verify_hierarchy_timescale() {
     use liminika_kernel::{KernelInput, StepBudget};
     use liminika_liminal::{
         LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, PULSE_FLAG_NOMINAL_RETURN,
         ScopeFrame, TemporalKind,
     };
     use liminika_runtime::{
-        AbsenceClockMode, DecayUnitSec, DomainMapFilter, DomainRuntime, DomainStepRequest,
-        NoopStateStore, SpaceId, StaticTelemetrySource, WallClockSec,
+        AbsenceClockMode, DecayUnitSec, MapFilter, NoopStateStore, Runtime, SpaceId,
+        StaticTelemetrySource, StepRequest, WallClockSec,
     };
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -672,7 +672,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
     let mut saw_hierarchy_timescale = false;
     for rel in [
         "examples/spec/composite_demo.lmnk",
-        "examples/spec/limina_poc.lmnk",
+        "examples/spec/dialogue_space.lmnk",
         "examples/spec/hierarchy_timescale.lmnk",
     ] {
         let src = fs::read_to_string(root.join(rel)).expect("read example .lmnk");
@@ -684,14 +684,14 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
         )
         .expect("compile example .lmnk");
 
-        let mut rt = DomainRuntime::new(
+        let mut rt = Runtime::new(
             &bp,
             Box::new(NoopStateStore::new()),
             8,
             DecayUnitSec::DISABLED,
             origin,
         )
-        .expect("build DomainRuntime from example .lmnk");
+        .expect("build Runtime from example .lmnk");
 
         let mut nominal_in = KernelInput::empty();
         nominal_in.scope = ScopeFrame::new(0b01, 0b01, 0);
@@ -700,8 +700,8 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
         nominal_in.observations[0].confidence_q7 = 100;
         let mut budget = StepBudget::new(4);
         let out = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(0),
                     base_input: &nominal_in,
                     query_sig: 0x0A0B_0C0D,
@@ -711,7 +711,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
                 },
                 None,
             )
-            .expect("step root in DomainRuntime");
+            .expect("step root in Runtime");
         assert_eq!(out.pulse.epoch_id, LogicalEpoch::new(1));
 
         if rel.ends_with("hierarchy_timescale.lmnk") {
@@ -737,8 +737,8 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
             // Nominal turn on depth-2 fast_monitor -> 0 timeless link consultations.
             let mut b_nominal = StepBudget::new(4);
             let fm_nominal = rt
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: SpaceId(2),
                         base_input: &nominal_in,
                         query_sig: 0x2A2B_2C2D,
@@ -762,8 +762,8 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
             prob_in.observations[1].confidence_q7 = 96;
             let mut b_prob = StepBudget::new(4);
             let fm_prob = rt
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: SpaceId(2),
                         base_input: &prob_in,
                         query_sig: 0x3A3B_3C3D,
@@ -785,7 +785,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
                 LogicalEpoch::ZERO
             );
 
-            let live_mmd = local_view.render_live_mermaid(DomainMapFilter::All);
+            let live_mmd = local_view.render_live_mermaid(MapFilter::All);
             assert!(live_mmd.contains("-.->"));
             assert!(live_mmd.contains("TIMELESS"));
         }
@@ -801,8 +801,8 @@ fn real_disk_lmnkl_v3_epoch_reload_matches_ram_lru_hit_bit_exact() {
     use liminika_kernel::{KernelInput, StepBudget};
     use liminika_liminal::{LACUNA_CODE_INTERIOR, LogicalEpoch, ScopeFrame};
     use liminika_runtime::{
-        DecayUnitSec, DomainRuntime, DomainStepRequest, PersistenceMode, SpaceId,
-        StaticTelemetrySource, WallClockSec,
+        DecayUnitSec, PersistenceMode, Runtime, SpaceId, StaticTelemetrySource, StepRequest,
+        WallClockSec,
     };
 
     let src = r#"
@@ -842,8 +842,8 @@ space root {
     )
     .expect("compile parity .lmnk");
 
-    let dir_ram = unique_temp_dir("domain_runtime_ram_parity");
-    let dir_disk = unique_temp_dir("domain_runtime_disk_parity");
+    let dir_ram = unique_temp_dir("runtime_ram_parity");
+    let dir_disk = unique_temp_dir("runtime_disk_parity");
     let origin = WallClockSec::new(1_700_000_000);
     let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
 
@@ -862,15 +862,14 @@ space root {
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
-        let mut rt =
-            DomainRuntime::new(&bp, Box::new(store), lru_cap, DecayUnitSec::new(60), origin)
-                .expect("runtime");
+        let mut rt = Runtime::new(&bp, Box::new(store), lru_cap, DecayUnitSec::new(60), origin)
+            .expect("runtime");
 
         // 1. Step branch (epoch 1) and leaf (cold birth at parent_epoch=1 -> delta=0).
         let mut b = StepBudget::new(4);
         let _ = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(1),
                     base_input: &make_in(0x1111_2222),
                     query_sig: 0x1111_2222,
@@ -883,8 +882,8 @@ space root {
             .unwrap();
         let mut b = StepBudget::new(4);
         let _ = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(2),
                     base_input: &make_in(0x3333_4444),
                     query_sig: 0x3333_4444,
@@ -901,8 +900,8 @@ space root {
         for step_i in 1..=6u64 {
             let mut b = StepBudget::new(4);
             let _ = rt
-                .step_domain(
-                    DomainStepRequest {
+                .step_space(
+                    StepRequest {
                         focus_id: SpaceId(1),
                         base_input: &make_in(0x1111_2222),
                         query_sig: 0x1111_2222,
@@ -918,8 +917,8 @@ space root {
         // 3. Wake leaf: RAM hit (lru_cap=4) vs real SSD `.lmnkl` v3 reload (lru_cap=1).
         let mut b = StepBudget::new(4);
         let out = rt
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: SpaceId(2),
                     base_input: &make_in(0x3333_4444),
                     query_sig: 0x3333_4444,
@@ -959,7 +958,7 @@ space root {
 }
 
 #[test]
-fn deep_audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
+fn audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
     use liminika_core::{SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE, encode_container};
 
     // 1. P1-1: Strict ZIP framing (reject non-empty CD extra, non-0x4C4D LFH extra, non-zero
@@ -1047,7 +1046,7 @@ space hub {
     port p_slot2 { slot = 2 role = subspace }
     port p_slot3 { slot = 3 role = subspace }
 
-    space priv_vault {
+    space priv_confined {
         local_only = true
         tags = local_only | secret
         restrict = local_only | no_egress

@@ -20,13 +20,13 @@ use liminika_liminal::{
 };
 
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
-use crate::domain_map::is_space_public_eligible;
 use crate::state_store::{
     DormantSpaceState, LMNKL_SCHEMA_VERSION, PersistenceMode, RUNTIME_TRACE_CAP,
     STATE_META_FLAG_LOCAL_ONLY, SpaceStateMeta, SpaceStateStore, StateLoadExpectation,
     StateStoreError,
 };
 use crate::telemetry::RUNTIME_BOUND_AXES;
+use crate::telemetry_map::is_space_public_eligible;
 use crate::topology_graph::{
     DynamicSpaceTable, ExecutorSlotId, GraphBlueprint, GraphError, SpaceId, TopologyGraph,
 };
@@ -937,7 +937,7 @@ impl PageManager {
 fn build_cold_specs(
     graph: &TopologyGraph,
     blueprint: &GraphBlueprint,
-    default_evap: DecayUnitSec,
+    default_decay_unit: DecayUnitSec,
 ) -> Vec<ColdSpaceSpec> {
     blueprint
         .spaces
@@ -949,8 +949,8 @@ fn build_cold_specs(
                 AbsenceClockMode::DISABLED
             } else if let Some(explicit) = sp.absence_mode {
                 explicit
-            } else if node.is_some_and(|n| n.depth <= 1) && !default_evap.is_disabled() {
-                AbsenceClockMode::WallClockSec(default_evap)
+            } else if node.is_some_and(|n| n.depth <= 1) && !default_decay_unit.is_disabled() {
+                AbsenceClockMode::WallClockSec(default_decay_unit)
             } else {
                 AbsenceClockMode::DISABLED
             };

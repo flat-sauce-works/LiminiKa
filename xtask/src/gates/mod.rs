@@ -12,12 +12,12 @@
 mod axioms;
 mod boundary_coverage;
 mod c_header_parity;
-mod code_corrosion;
 mod confinement_constitution;
 mod dag;
 mod dead_audit;
 mod doc_tone;
 mod excisions;
+mod integrity_audit;
 mod passport;
 mod purity;
 mod tree_audit;
@@ -30,9 +30,6 @@ use std::path::Path;
 use self::axioms::check_envelope_axioms;
 use self::boundary_coverage::check_external_boundary_coverage;
 pub use self::c_header_parity::check_c_header_constant_parity;
-use self::code_corrosion::{
-    check_frozen_archive_integrity, check_isolated_crate_hygiene, check_long_term_corrosion,
-};
 use self::confinement_constitution::check_confinement_constitution;
 use self::dag::{
     check_capabilities_and_boundary_roles, check_dependency_dag,
@@ -42,6 +39,9 @@ pub use self::dead_audit::run_dead_audit;
 use self::doc_tone::check_public_docs_terminology_and_tone;
 use self::excisions::check_excision_tombstones;
 pub use self::excisions::query_why_locus;
+use self::integrity_audit::{
+    check_code_integrity_hygiene, check_frozen_archive_integrity, check_isolated_crate_hygiene,
+};
 pub use self::passport::check_single_crate;
 use self::passport::check_workspace_passports;
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
@@ -51,7 +51,7 @@ use self::tree_audit::{
 use self::unsafe_constitution::check_unsafe_constitution;
 pub use self::verification::check_copyleft_keywords;
 use self::verification::run_verification_envelope_checks;
-use self::wire_audit::check_wire_and_c_abi_bulwarks;
+use self::wire_audit::check_wire_and_c_abi_contracts;
 use crate::scanner::RepoTree;
 
 /// Runs all read-only Static Verification Envelope gates across the workspace using a single
@@ -73,12 +73,12 @@ pub fn run_checks_with_tree(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     violations.extend(check_unsafe_constitution(repo_root, tree));
     violations.extend(check_confinement_constitution(repo_root, tree));
     violations.extend(check_isolated_crate_hygiene(repo_root, tree));
-    violations.extend(check_long_term_corrosion(repo_root, tree));
+    violations.extend(check_code_integrity_hygiene(repo_root, tree));
     violations.extend(check_public_docs_terminology_and_tone(repo_root, tree));
     violations.extend(check_workspace_metadata_and_ci_parity(repo_root, tree));
     violations.extend(check_c_header_constant_parity(repo_root));
     violations.extend(check_external_boundary_coverage(repo_root, tree));
-    violations.extend(check_wire_and_c_abi_bulwarks(repo_root, tree));
+    violations.extend(check_wire_and_c_abi_contracts(repo_root, tree));
     violations.extend(check_excision_tombstones(repo_root, tree));
     violations
 }
@@ -88,7 +88,7 @@ mod tests {
     use std::path::Path;
 
     use crate::envelope::{
-        AbstractionDomain, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, LLM_RUNTIME_ISOLATION,
+        AbstractionFamily, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, LLM_RUNTIME_ISOLATION,
         WORKSPACE_CRATES, WorkspaceTier,
     };
     use crate::render::{check_architecture_map_freshness, check_verification_map_freshness};
@@ -465,7 +465,7 @@ mod tests {
         assert!(hits.iter().any(|h| h.contains("SAFETY:")));
         assert!(hits.iter().any(|h| h.contains("Zero-float gate")));
 
-        // Clippy allow/expect gate applies uniformly to crates/ffi as well.
+        // Clippy allow/expect gate applies uniformly to substrate/interpretation/ffi as well.
         let clippy_hits =
             scan_disallowed_clippy_allow_in_source(bad, "substrate/interpretation/ffi/src/bad.rs");
         assert!(clippy_hits.iter().any(|h| h.contains("allow(clippy::")));
@@ -756,7 +756,7 @@ liminika-llm = { path = "../../adapters/llm", version = "0.8.0" }
 
     #[test]
     fn positive_and_negative_controls_for_boundary_role_topology_and_std_net_air_gap() {
-        // 1. crates/host (Interpretation) injecting `use std::net::TcpStream;` MUST FAIL.
+        // 1. substrate/interpretation/runtime (Interpretation) injecting `use std::net::TcpStream;` MUST FAIL.
         let host_net = "use std::net::TcpStream;\npub fn leak() {}\n";
         let host_hits = scan_disallowed_std_net_in_source(
             host_net,
@@ -765,7 +765,7 @@ liminika-llm = { path = "../../adapters/llm", version = "0.8.0" }
         );
         assert!(
             host_hits.iter().any(|v| v.contains("std::net")),
-            "expected std::net violation in crates/host, got: {host_hits:?}"
+            "expected std::net violation in substrate/interpretation/runtime, got: {host_hits:?}"
         );
         let host_braced = "use std::{io, net::SocketAddr};\npub fn leak() {}\n";
         assert!(
@@ -827,7 +827,7 @@ liminika-llm = { path = "../../adapters/llm", version = "0.8.0" }
             "expected Interpretation std::fs violation in packer.rs, got: {packer_hits:?}"
         );
 
-        // 4. Reverse dependency from crates/* (Abstraction/Interpretation) -> bridges/llama MUST FAIL.
+        // 4. Reverse dependency from crates/* (Abstraction/Interpretation) -> apps/liminika/llama MUST FAIL.
         let bad_core_to_bridge = r#"
 [package]
 name = "liminika-kernel"
@@ -835,7 +835,7 @@ version = "0.8.0"
 
 [dependencies]
 liminika-liminal = { path = "../liminal", version = "0.8.0" }
-liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
+liminika-bridge-llama = { path = "../../apps/liminika/llama", version = "0.8.0" }
 "#;
         let kernel_spec = WORKSPACE_CRATES
             .iter()
@@ -866,7 +866,7 @@ liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
             let hits = scan_disallowed_std_clock_in_source(
                 bad_clock,
                 "apps/liminika/llama/src/client.rs",
-                "bridges/llama",
+                "apps/liminika/llama",
             );
             assert!(
                 hits.iter()
@@ -889,7 +889,7 @@ liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
         let clean_clock_hits = scan_disallowed_std_clock_in_source(
             clean_clock,
             "apps/liminika/llama/src/client.rs",
-            "bridges/llama",
+            "apps/liminika/llama",
         );
         assert!(
             clean_clock_hits.is_empty(),
@@ -906,7 +906,7 @@ liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
             let hits = scan_disallowed_std_process_in_source(
                 bad_proc,
                 "apps/liminika/llama/src/transport.rs",
-                "bridges/llama",
+                "apps/liminika/llama",
             );
             assert!(
                 hits.iter()
@@ -926,7 +926,7 @@ liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
             scan_disallowed_std_process_in_source(
                 clean_proc,
                 "apps/liminika/llama/src/transport.rs",
-                "bridges/llama",
+                "apps/liminika/llama",
             )
             .is_empty()
         );
@@ -937,32 +937,32 @@ liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
             RelativeTopologyNode {
                 pkg_name: "liminika-liminal",
                 rank: 0,
-                abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+                abstraction_family: Some(AbstractionFamily::CoreBoundary),
             },
             RelativeTopologyNode {
                 pkg_name: "liminika-kernel",
                 rank: 0,
-                abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+                abstraction_family: Some(AbstractionFamily::CoreBoundary),
             },
             RelativeTopologyNode {
                 pkg_name: "liminika-projection",
                 rank: 0,
-                abstraction_domain: Some(AbstractionDomain::ProjectionMath),
+                abstraction_family: Some(AbstractionFamily::ProjectionMath),
             },
             RelativeTopologyNode {
                 pkg_name: "liminika-runtime",
                 rank: 1,
-                abstraction_domain: None,
+                abstraction_family: None,
             },
             RelativeTopologyNode {
                 pkg_name: "liminika-llm",
                 rank: 1,
-                abstraction_domain: None,
+                abstraction_family: None,
             },
             RelativeTopologyNode {
                 pkg_name: "liminika-platform-fs",
                 rank: 2,
-                abstraction_domain: None,
+                abstraction_family: None,
             },
         ];
         assert!(

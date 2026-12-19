@@ -590,7 +590,7 @@ fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
     out[24..26].copy_from_slice(&p.pressure_delta_q15.to_le_bytes());
     out[26..28].copy_from_slice(&p.pulse_flags.to_le_bytes());
     out[28..30].copy_from_slice(&p.tension_port_mask.to_le_bytes());
-    out[30..32].copy_from_slice(&p.domain_tag.to_le_bytes());
+    out[30..32].copy_from_slice(&p.space_tag.to_le_bytes());
     out[32] = p.active_lane_mask;
     out[33] = p.primary_lane;
     out[34] = p.tag_violation_mask;
@@ -632,7 +632,7 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
         pressure_delta_q15: i16::from_le_bytes([b[24], b[25]]),
         pulse_flags: u16::from_le_bytes([b[26], b[27]]),
         tension_port_mask: u16::from_le_bytes([b[28], b[29]]),
-        domain_tag: u16::from_le_bytes([b[30], b[31]]),
+        space_tag: u16::from_le_bytes([b[30], b[31]]),
         active_lane_mask: b[32],
         primary_lane: b[33],
         tag_violation_mask: b[34],
@@ -863,8 +863,7 @@ mod tests {
     use liminika_core::compute_crc32_ieee;
     use liminika_liminal::{
         POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_CROSS_KIND_TENSION,
-        PULSE_FLAG_TIMELESS_DOMAIN, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-        TENSION_KIND_INTER_TIMELESS,
+        PULSE_FLAG_TIMELESS, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, TENSION_KIND_INTER_TIMELESS,
     };
 
     #[derive(Clone, Copy)]
@@ -918,8 +917,8 @@ mod tests {
         pulse.locality_sig = 0x1234_5678;
         pulse.parent_delta_epochs = 13;
         pulse.tension_port_mask = 0b0110;
-        pulse.domain_tag = 0x0042;
-        pulse.pulse_flags = PULSE_FLAG_TIMELESS_DOMAIN | PULSE_FLAG_CROSS_KIND_TENSION;
+        pulse.space_tag = 0x0042;
+        pulse.pulse_flags = PULSE_FLAG_TIMELESS | PULSE_FLAG_CROSS_KIND_TENSION;
         pulse.tension_q7 = 88;
         pulse.tension_kind = TENSION_KIND_INTER_TIMELESS;
         assert!(pulse.validate_invariants());

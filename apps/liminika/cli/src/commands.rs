@@ -91,7 +91,7 @@ pub enum CliCommand {
         input: PathBuf,
         /// Optional path to a raw 32-byte Ed25519 verifying public key file (`.lmnkp` only).
         pubkey: Option<PathBuf>,
-        /// Run bounded in-memory twin-world simulation, public-seal audit, and `ddmin` shrinking.
+        /// Run bounded in-memory paired-run simulation, public-seal audit, and `ddmin` shrinking.
         simulate: bool,
         /// Bounded simulation event budget (`1..=256`, default `16`).
         steps: usize,

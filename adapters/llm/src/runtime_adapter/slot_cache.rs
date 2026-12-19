@@ -15,10 +15,12 @@ use liminika_runtime::{
     StorageError, validate_archive_relative_path,
 };
 
+use crate::calibration::{
+    CALIBRATION_SCHEMA_VERSION, CalibrationError, CalibrationFingerprint, CalibrationProfile,
+};
 use crate::confinement::REDACTED_LABEL;
 use crate::kernel_adapter::{DEFAULT_MEMORY_CAPACITY, LlmAdapterConfig, ShortTextMemory};
 use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
-use crate::prebake::{PREBAKE_SCHEMA_VERSION, PrebakeArtifact, PrebakeError, PrebakeFingerprint};
 use crate::simhash::{SigMatchPolicy, SimHashEncoder};
 
 use super::{GPU_VRAM_DELTA_BYTES, LlmRuntimeError, MAX_FOCUS_FLOOR_SLOTS, MAX_LMNKC_BYTES};
@@ -29,7 +31,7 @@ use super::{GPU_VRAM_DELTA_BYTES, LlmRuntimeError, MAX_FOCUS_FLOOR_SLOTS, MAX_LM
 /// silently ignored members from [`LlmAdapterConfig`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotMatchConfig {
-    /// Optional override for the prebaked candidate signature prefilter policy (`None` keeps the
+    /// Optional override for the calibrated candidate signature prefilter policy (`None` keeps the
     /// policy stored inside each verified `.lmnkc` artifact).
     pub sig_policy: Option<SigMatchPolicy>,
     /// `true` requires a candidate to also pass exact cosine verification above the calibrated
@@ -59,17 +61,17 @@ impl From<&LlmAdapterConfig> for SlotMatchConfig {
 
 #[derive(Debug, Clone)]
 struct SharedModelEntry {
-    artifact: Arc<PrebakeArtifact>,
+    artifact: Arc<CalibrationProfile>,
     simhash: Arc<SimHashEncoder>,
     ram_bytes: usize,
 }
 
 /// CPU-RAM-resident LLM model-side slot bound to one [`ExecutorSlotId`] (`0 B` GPU VRAM).
 ///
-/// Shares immutable model calibration data ([`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`])
+/// Shares immutable model calibration data ([`Arc<CalibrationProfile>`] and [`Arc<SimHashEncoder>`])
 /// across sibling spaces running on the same model and retains strictly presentation-layer
 /// [`ShortTextMemory`]. All authoritative kernel state banks (`KernelState`, `BoundBank`,
-/// `TraceBank`) live exclusively inside [`liminika_runtime::DomainRuntime`].
+/// `TraceBank`) live exclusively inside [`liminika_runtime::Runtime`].
 ///
 /// Custom [`fmt::Debug`] formatting replaces `cache_rel_path` with `"[REDACTED]"` whenever
 /// [`Self::is_confined`] is `true` so debug output never exposes confidential cache paths.
@@ -79,7 +81,7 @@ pub struct LlmSlot {
     space_id: SpaceId,
     cache_rel_path: String,
     is_confined: bool,
-    artifact: Arc<PrebakeArtifact>,
+    artifact: Arc<CalibrationProfile>,
     simhash: Arc<SimHashEncoder>,
     sig_policy: SigMatchPolicy,
     verify_exact: bool,
@@ -143,17 +145,17 @@ impl LlmSlot {
         &self.cache_rel_path
     }
 
-    /// Borrows the verified [`PrebakeArtifact`] shared across spaces on this model.
+    /// Borrows the verified [`CalibrationProfile`] shared across spaces on this model.
     #[inline]
     #[must_use]
-    pub fn artifact(&self) -> &PrebakeArtifact {
+    pub fn artifact(&self) -> &CalibrationProfile {
         &self.artifact
     }
 
-    /// Borrows the shared [`Arc<PrebakeArtifact>`] handle for pointer-identity verification.
+    /// Borrows the shared [`Arc<CalibrationProfile>`] handle for pointer-identity verification.
     #[inline]
     #[must_use]
-    pub fn shared_artifact(&self) -> &Arc<PrebakeArtifact> {
+    pub fn shared_artifact(&self) -> &Arc<CalibrationProfile> {
         &self.artifact
     }
 
@@ -171,14 +173,14 @@ impl LlmSlot {
         &self.simhash
     }
 
-    /// Borrows the calibrated [`BasePriorProfile`] from the shared [`PrebakeArtifact`].
+    /// Borrows the calibrated [`BasePriorProfile`] from the shared [`CalibrationProfile`].
     #[inline]
     #[must_use]
     pub fn base_prior(&self) -> &BasePriorProfile {
         &self.artifact.base_prior
     }
 
-    /// Borrows the calibrated [`NullCalibrationEnvelope`] from the shared [`PrebakeArtifact`].
+    /// Borrows the calibrated [`NullCalibrationEnvelope`] from the shared [`CalibrationProfile`].
     #[inline]
     #[must_use]
     pub fn null_envelope(&self) -> &NullCalibrationEnvelope {
@@ -226,7 +228,7 @@ impl LlmSlot {
     }
 
     /// Estimates the space-private CPU RAM bytes held exclusively by this slot (excluding the
-    /// model-shared [`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`]).
+    /// model-shared [`Arc<CalibrationProfile>`] and [`Arc<SimHashEncoder>`]).
     #[must_use]
     pub fn private_ram_bytes(&self) -> usize {
         let text_bytes: usize = self
@@ -266,13 +268,13 @@ pub struct LlmSlotStats {
     pub cache_hits: u64,
     /// Number of cold activations loaded and verified from SSD `.lmnkc`.
     pub disk_loads: u64,
-    /// Number of cold loads that reused an already-interned [`Arc<PrebakeArtifact>`].
+    /// Number of cold loads that reused an already-interned [`Arc<CalibrationProfile>`].
     pub shared_model_hits: u64,
     /// Number of resident [`LlmSlot`] entries dropped from CPU RAM (LRU, budget, or broker).
     pub ram_evictions: u64,
     /// Number of resident [`LlmSlot`] evictions specifically triggered by `ram_byte_budget`.
     pub byte_budget_evictions: u64,
-    /// Number of `.lmnkc` loads rejected fail-closed due to [`PrebakeError::FingerprintMismatch`].
+    /// Number of `.lmnkc` loads rejected fail-closed due to [`CalibrationError::FingerprintMismatch`].
     pub fingerprint_rejections: u64,
     /// Peak simultaneous resident [`LlmSlot`] count observed.
     pub peak_resident_slots: usize,
@@ -281,14 +283,14 @@ pub struct LlmSlotStats {
 /// Bounded CPU-RAM LRU cache of [`LlmSlot`] instances backed by confined SSD `.lmnkc` files
 /// (`0 B` GPU VRAM delta regardless of total registered space count).
 ///
-/// Deduplicates identical verified [`PrebakeArtifact`] payloads into a model-level
-/// [`Arc<PrebakeArtifact>`] pool keyed by `(PrebakeFingerprint, payload_crc32)` with exact
+/// Deduplicates identical verified [`CalibrationProfile`] payloads into a model-level
+/// [`Arc<CalibrationProfile>`] pool keyed by `(CalibrationFingerprint, payload_crc32)` with exact
 /// structural equality verification, and enforces per-partition (`public` vs `confined`) slot
 /// capacity (`lru_capacity`) and soft byte budgets (`ram_byte_budget`) so confidential space
 /// activity can never evict public slots or perturb public LRU ordering.
 pub struct LlmSlotCache {
     slot_store: Box<dyn RawSlotStore>,
-    expected_fingerprint: PrebakeFingerprint,
+    expected_fingerprint: CalibrationFingerprint,
     match_config: SlotMatchConfig,
     lru_capacity: usize,
     ram_byte_budget: usize,
@@ -297,7 +299,7 @@ pub struct LlmSlotCache {
     focus_floor_slots: [Option<ExecutorSlotId>; MAX_FOCUS_FLOOR_SLOTS],
     slot_paths: BTreeMap<ExecutorSlotId, String>,
     confined_slots: BTreeSet<ExecutorSlotId>,
-    shared_models: BTreeMap<(PrebakeFingerprint, u32), SharedModelEntry>,
+    shared_models: BTreeMap<(CalibrationFingerprint, u32), SharedModelEntry>,
     resident: BTreeMap<ExecutorSlotId, LlmSlot>,
     stats: LlmSlotStats,
     public_stats: LlmSlotStats,
@@ -329,7 +331,7 @@ impl LlmSlotCache {
     #[must_use]
     pub fn new(
         slot_store: Box<dyn RawSlotStore>,
-        expected_fingerprint: PrebakeFingerprint,
+        expected_fingerprint: CalibrationFingerprint,
         match_config: SlotMatchConfig,
         lru_capacity: usize,
     ) -> Self {
@@ -355,7 +357,7 @@ impl LlmSlotCache {
     /// WASM-compatible).
     #[must_use]
     pub fn in_memory(
-        expected_fingerprint: PrebakeFingerprint,
+        expected_fingerprint: CalibrationFingerprint,
         match_config: SlotMatchConfig,
         lru_capacity: usize,
     ) -> Self {
@@ -371,14 +373,14 @@ impl LlmSlotCache {
     #[must_use]
     pub fn empty_sidecar() -> Self {
         Self::in_memory(
-            PrebakeFingerprint {
+            CalibrationFingerprint {
                 model_hash: 0,
                 probe_set_hash: 0,
                 activation_dim: 0,
                 num_layers: 0,
                 num_q_heads: 0,
                 rotary_dim: 0,
-                schema_version: PREBAKE_SCHEMA_VERSION,
+                schema_version: CALIBRATION_SCHEMA_VERSION,
             },
             SlotMatchConfig::default(),
             1,
@@ -435,10 +437,10 @@ impl LlmSlotCache {
         self.slot_store.as_ref()
     }
 
-    /// Returns the expected model [`PrebakeFingerprint`] enforced fail-closed on every load.
+    /// Returns the expected model [`CalibrationFingerprint`] enforced fail-closed on every load.
     #[inline]
     #[must_use]
-    pub const fn expected_fingerprint(&self) -> PrebakeFingerprint {
+    pub const fn expected_fingerprint(&self) -> CalibrationFingerprint {
         self.expected_fingerprint
     }
 
@@ -456,7 +458,7 @@ impl LlmSlotCache {
         self.resident.len()
     }
 
-    /// Returns the number of unique interned [`Arc<PrebakeArtifact>`] entries currently shared
+    /// Returns the number of unique interned [`Arc<CalibrationProfile>`] entries currently shared
     /// across spaces.
     #[inline]
     #[must_use]
@@ -472,7 +474,7 @@ impl LlmSlotCache {
     }
 
     /// Returns the deduplicated CPU RAM bytes occupied by interned model-level
-    /// [`Arc<PrebakeArtifact>`] + [`Arc<SimHashEncoder>`] entries.
+    /// [`Arc<CalibrationProfile>`] + [`Arc<SimHashEncoder>`] entries.
     #[must_use]
     pub fn shared_model_ram_bytes(&self) -> usize {
         self.shared_models.values().map(|m| m.ram_bytes).sum()
@@ -667,7 +669,7 @@ impl LlmSlotCache {
     pub fn write_shared_cache(
         &self,
         cache_rel_path: &str,
-        artifact: &PrebakeArtifact,
+        artifact: &CalibrationProfile,
     ) -> Result<(), LlmRuntimeError> {
         validate_archive_relative_path(cache_rel_path)?;
         let expected_ext = format!(".{EXT_CACHE}");
@@ -676,7 +678,7 @@ impl LlmSlotCache {
         }
         let encoded = artifact
             .encode()
-            .map_err(|error| LlmRuntimeError::SharedPrebake { error })?;
+            .map_err(|error| LlmRuntimeError::SharedCalibration { error })?;
         self.slot_store
             .write_confined_slot_atomic(cache_rel_path, &encoded, false)
             .map_err(|e| map_storage_err(e, None))
@@ -689,7 +691,7 @@ impl LlmSlotCache {
     pub fn write_slot_cache(
         &self,
         slot: ExecutorSlotId,
-        artifact: &PrebakeArtifact,
+        artifact: &CalibrationProfile,
     ) -> Result<(), LlmRuntimeError> {
         let rel = self
             .slot_paths
@@ -700,7 +702,7 @@ impl LlmSlotCache {
             })?;
         let encoded = artifact
             .encode()
-            .map_err(|error| LlmRuntimeError::Prebake { slot, error })?;
+            .map_err(|error| LlmRuntimeError::Calibration { slot, error })?;
         self.slot_store
             .write_confined_slot_atomic(rel, &encoded, false)
             .map_err(|e| map_storage_err(e, Some(slot)))
@@ -710,8 +712,8 @@ impl LlmSlotCache {
         &mut self,
         slot: ExecutorSlotId,
         payload_crc32: u32,
-        decoded: PrebakeArtifact,
-    ) -> Result<(Arc<PrebakeArtifact>, Arc<SimHashEncoder>), LlmRuntimeError> {
+        decoded: CalibrationProfile,
+    ) -> Result<(Arc<CalibrationProfile>, Arc<SimHashEncoder>), LlmRuntimeError> {
         let key = (decoded.fingerprint, payload_crc32);
         if let Some(existing) = self.shared_models.get(&key)
             && *existing.artifact == decoded
@@ -740,7 +742,7 @@ impl LlmSlotCache {
         Ok(out)
     }
 
-    /// Drops any interned [`Arc<PrebakeArtifact>`] entries no longer referenced by any resident
+    /// Drops any interned [`Arc<CalibrationProfile>`] entries no longer referenced by any resident
     /// slot, returning how many shared model profiles were released.
     pub fn purge_unused_shared_models(&mut self) -> usize {
         let before = self.shared_models.len();
@@ -818,16 +820,16 @@ impl LlmSlotCache {
             })?;
 
         let payload_crc32 = compute_crc32_ieee(&raw);
-        let decoded = match PrebakeArtifact::decode(&raw, &self.expected_fingerprint) {
+        let decoded = match CalibrationProfile::decode(&raw, &self.expected_fingerprint) {
             Ok(a) => a,
             Err(error) => {
-                if error == PrebakeError::FingerprintMismatch {
+                if error == CalibrationError::FingerprintMismatch {
                     self.stats.fingerprint_rejections += 1;
                     if !effective_confined {
                         self.public_stats.fingerprint_rejections += 1;
                     }
                 }
-                return Err(LlmRuntimeError::Prebake { slot, error });
+                return Err(LlmRuntimeError::Calibration { slot, error });
             }
         };
 

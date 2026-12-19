@@ -1,7 +1,7 @@
-// name: xtask/src/gates/code_corrosion.rs
+// name: xtask/src/gates/integrity_audit.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Long-term code corrosion prevention and offline `INV-03` frozen archive SHA-256 integrity gates
+//! Long-term code integrity hygiene and offline `INV-03` frozen archive SHA-256 integrity gates
 //! driven strictly by [`crate::envelope`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -315,7 +315,7 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<St
 }
 
 /// Runs long-term corrosion gates for a single workspace crate using the shared [`RepoTree`] cache.
-pub fn check_single_crate_corrosion(
+pub fn check_single_crate_integrity(
     repo_root: &Path,
     tree: &RepoTree,
     spec: &CrateSpec,
@@ -360,10 +360,10 @@ pub fn check_single_crate_corrosion(
 /// Runs long-term corrosion gates across workspace crates (shared [`RepoTree`] `RustIr` cache):
 /// non-determinism, production panics, library stdout/stderr leaks, secret `#[derive(Debug)]`,
 /// global `#[allow/expect]`, and adapter model hardcoding.
-pub fn check_long_term_corrosion(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+pub fn check_code_integrity_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for spec in WORKSPACE_CRATES {
-        violations.extend(check_single_crate_corrosion(repo_root, tree, spec));
+        violations.extend(check_single_crate_integrity(repo_root, tree, spec));
     }
     violations
 }
@@ -376,34 +376,46 @@ mod tests {
     fn positive_and_negative_controls_for_nondeterminism_panics_stdout_and_secret_debug() {
         let bad_det = "use std::collections::HashMap;\nuse std::env;\n\
             pub fn f() { let _ = SystemTime::now(); let _ = std::env::var(\"X\"); }\n";
-        assert!(scan_nondeterministic_apis(bad_det, "crates/host/src/bad.rs").len() >= 3);
+        assert!(
+            scan_nondeterministic_apis(bad_det, "substrate/interpretation/runtime/src/bad.rs")
+                .len()
+                >= 3
+        );
         let ok_det = "use std::collections::BTreeMap;\n\
             pub fn f() -> BTreeMap<u32, u32> { BTreeMap::new() }\n\
             #[cfg(test)]\nmod tests { use std::collections::HashMap; }\n";
-        assert!(scan_nondeterministic_apis(ok_det, "crates/host/src/ok.rs").is_empty());
+        assert!(
+            scan_nondeterministic_apis(ok_det, "substrate/interpretation/runtime/src/ok.rs")
+                .is_empty()
+        );
 
         let bad_panic = "pub fn f(x: Option<u8>) -> u8 {\n\
             let _ = x.unwrap(); let _ = x.expect(\"e\"); panic!(\"boom\");\n}\n";
         assert_eq!(
-            scan_prod_panic_sources(bad_panic, "crates/core/src/bad.rs").len(),
+            scan_prod_panic_sources(bad_panic, "substrate/abstraction/core/src/bad.rs").len(),
             3
         );
         let ok_panic = "pub fn f(x: Option<u8>) -> u8 { x.unwrap_or(0) }\n\
             #[cfg(test)]\nmod tests { fn t() { Some(1).unwrap(); panic!(); } }\n";
-        assert!(scan_prod_panic_sources(ok_panic, "crates/core/src/ok.rs").is_empty());
+        assert!(
+            scan_prod_panic_sources(ok_panic, "substrate/abstraction/core/src/ok.rs").is_empty()
+        );
 
         let bad_print = "pub fn f() { println!(\"hi\"); dbg!(1); }\n";
         assert_eq!(
-            scan_lib_stdout_macros(bad_print, "crates/host/src/bad.rs").len(),
+            scan_lib_stdout_macros(bad_print, "substrate/interpretation/runtime/src/bad.rs").len(),
             2
         );
         let ok_print = "pub fn f() -> &'static str { \"println!(no)\" }\n";
-        assert!(scan_lib_stdout_macros(ok_print, "crates/host/src/ok.rs").is_empty());
+        assert!(
+            scan_lib_stdout_macros(ok_print, "substrate/interpretation/runtime/src/ok.rs")
+                .is_empty()
+        );
 
         let bad_secret =
             "#[derive(Debug, Clone)]\npub struct LeakKey { seed: Zeroizing<[u8; 32]> }\n";
         assert_eq!(
-            scan_secret_debug_derives(bad_secret, "crates/store/src/bad.rs").len(),
+            scan_secret_debug_derives(bad_secret, "platform/fs/src/bad.rs").len(),
             1
         );
         let bad_cfg_secret = concat!(
@@ -411,11 +423,11 @@ mod tests {
             "pub struct CfgLeakKey { seed: Zeroizing<[u8; 32]> }\n",
         );
         assert_eq!(
-            scan_secret_debug_derives(bad_cfg_secret, "crates/store/src/bad2.rs").len(),
+            scan_secret_debug_derives(bad_cfg_secret, "platform/fs/src/bad2.rs").len(),
             1
         );
         let ok_secret = "#[derive(Clone)]\npub struct SafeKey { seed: Zeroizing<[u8; 32]> }\n";
-        assert!(scan_secret_debug_derives(ok_secret, "crates/store/src/ok.rs").is_empty());
+        assert!(scan_secret_debug_derives(ok_secret, "platform/fs/src/ok.rs").is_empty());
 
         let bad_model = "pub fn route() -> &'static str { \"phi-4\" }\n";
         assert_eq!(

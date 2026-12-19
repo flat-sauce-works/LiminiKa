@@ -177,8 +177,8 @@ fn naive_reference_verify(
     }
 
     // 2. Timeless domain freeze invariant.
-    let is_timeless_domain = (topo.flags & TOPOLOGY_FLAG_TIMELESS) != 0;
-    if is_timeless_domain {
+    let is_timeless_space = (topo.flags & TOPOLOGY_FLAG_TIMELESS) != 0;
+    if is_timeless_space {
         hits.timeless_freeze += 1;
         if state_after.epoch_id != state_before.epoch_id {
             return Err(format!(
@@ -751,7 +751,7 @@ fn topology_validate_fires_every_topology_error_variant() {
 }
 
 #[test]
-fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
+fn regime_hit_count_convergence_and_idle_recovery_properties() {
     use liminika_kernel::ResourceBound;
 
     let mut below_floor_hits = 0usize;

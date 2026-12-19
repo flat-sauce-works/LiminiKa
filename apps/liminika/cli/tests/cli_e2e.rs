@@ -50,7 +50,7 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
 
     let examples = [
         ("examples/spec/composite_demo.lmnk", true),
-        ("examples/spec/limina_poc.lmnk", true),
+        ("examples/spec/dialogue_space.lmnk", true),
         ("examples/spec/hierarchy_timescale.lmnk", false),
     ];
 

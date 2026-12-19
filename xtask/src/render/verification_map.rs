@@ -90,7 +90,7 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
              (Generic Zero-Dep Conformance Primitives)\"]\n\
              Gates[\"gates/{{axioms,dag,passport,purity,verification,tree_audit}}.rs<br/>\
              gates/{{c_header_parity,boundary_coverage,wire_audit,excisions,dead_audit}}.rs<br/>\
-             gates/{{unsafe_constitution,confinement_constitution,code_corrosion,doc_tone}}.rs<br/>\
+             gates/{{unsafe_constitution,confinement_constitution,integrity_audit,doc_tone}}.rs<br/>\
              (Read-Only Checks + Positive Controls)\"]\n\
              Render[\"render/{{architecture_map,verification_map,excision_map,boundary_cell_map,benchmarks}}.rs<br/>\
              (Write-Only Sinks)\"]\n\

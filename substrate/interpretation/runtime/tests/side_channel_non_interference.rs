@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Adversarial non-interference and taint-propagation tests for `MapTelemetryIndex`,
-//! `DomainRuntime`, and `ObserverIndex` Tier-2 warm-pool partitioning.
+//! `Runtime`, and `ObserverIndex` Tier-2 warm-pool partitioning.
 
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
@@ -16,11 +16,11 @@ use liminika_liminal::{
     ScopeFrame, TagClause, TemporalKind,
 };
 use liminika_runtime::{
-    AxisId, AxisReading, AxisTelemetrySource, BrokerDomain, DecayUnitSec, DomainId,
-    DomainMapFilter, DomainRuntime, DomainStepRequest, ExecutorSlotHook, ExecutorSlotId,
-    GraphBlueprint, MapTelemetryIndex, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier,
-    PageLocator, PulseVisibility, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
-    SpaceId, TelemetryPulseUpdate, TelemetryScope, WallClockSec,
+    AxisId, AxisReading, AxisTelemetrySource, BrokerClient, ClientId, DecayUnitSec,
+    ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, MapFilter, MapTelemetryIndex, NoopStateStore,
+    ObserverChannel, ObserverIndex, OffloadTier, PageLocator, PulseVisibility, ReclaimResult,
+    Runtime, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, StepRequest,
+    TelemetryPulseUpdate, TelemetryScope, WallClockSec,
 };
 
 struct StaticTelemetrySource([u16; 2]);
@@ -72,7 +72,7 @@ fn make_portable_egress_view_topo() -> SpaceTopology {
     topo
 }
 
-fn make_secret_vault_topo() -> SpaceTopology {
+fn make_confined_secret_topo() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 2;
     topo.ports[0] = PortSpec::new(
@@ -108,7 +108,7 @@ fn make_space(
         temporal_kind: TemporalKind::Temporal,
         is_local_only,
         locality_sig_hint: sig_hint,
-        domain_tag: 0,
+        space_tag: 0,
         topology,
         bound_specs: default_bounds(),
         residual: default_residual(),
@@ -122,7 +122,7 @@ fn make_space(
     }
 }
 
-fn calm_portable_input(sig: u32) -> KernelInput {
+fn nominal_portable_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
     inp.scope = ScopeFrame::new(0b0010, 0b0011, 0);
     inp.observations[0] = PortObservation {
@@ -198,9 +198,9 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
                 0x1122_3344,
             ),
             make_space(
-                "secret_local_vault",
+                "secret_confined_space",
                 true,
-                make_secret_vault_topo(),
+                make_confined_secret_topo(),
                 0xDEAD_BEEF,
             ),
         ],
@@ -208,8 +208,8 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
     };
     let telemetry = StaticTelemetrySource([1_024, 1_024]);
 
-    // World A (control): step portable observer without ever touching secret_local_vault.
-    let mut rt_control = DomainRuntime::new(
+    // World A (control): step portable observer without ever touching secret_confined_space.
+    let mut rt_control = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -219,10 +219,10 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
     .expect("control runtime");
     let mut b_ctrl = StepBudget::new(8);
     let out_control = rt_control
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
-                base_input: &calm_portable_input(0x1122_3344),
+                base_input: &nominal_portable_input(0x1122_3344),
                 query_sig: 0x1122_3344,
                 telemetry: &telemetry,
                 hop_budget: &mut b_ctrl,
@@ -232,9 +232,9 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
         )
         .expect("control step");
 
-    // World B (adversarial): aggressively step secret_local_vault with high tension first, then
-    // step portable observer calmly. Every bit of portable observer's pulse must stay identical.
-    let mut rt_adv = DomainRuntime::new(
+    // World B (adversarial): aggressively step secret_confined_space with high tension first, then
+    // step portable observer nominally. Every bit of portable observer's pulse must stay identical.
+    let mut rt_adv = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -244,8 +244,8 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
     .expect("adversarial runtime");
     let mut b_sec = StepBudget::new(8);
     let sec_out = rt_adv
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(1),
                 base_input: &secret_tension_input(0xDEAD_BEEF),
                 query_sig: 0xDEAD_BEEF,
@@ -255,18 +255,18 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
             },
             None,
         )
-        .expect("secret vault step");
+        .expect("confined space step");
     assert!(
         sec_out.pulse.tension_q7 > 0 || sec_out.macro_spread_q7 > 0,
-        "positive control: secret vault must emit active tension/spread signal"
+        "positive control: confined space must emit active tension/spread signal"
     );
 
     let mut b_obs = StepBudget::new(8);
     let out_adv = rt_adv
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
-                base_input: &calm_portable_input(0x1122_3344),
+                base_input: &nominal_portable_input(0x1122_3344),
                 query_sig: 0x1122_3344,
                 telemetry: &telemetry,
                 hop_budget: &mut b_obs,
@@ -319,7 +319,7 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
     };
     let telemetry = StaticTelemetrySource([1_024, 1_024]);
 
-    let mut rt_control = DomainRuntime::new(
+    let mut rt_control = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -329,10 +329,10 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
     .expect("control runtime");
     let mut b_ctrl = StepBudget::new(8);
     let out_control = rt_control
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(1),
-                base_input: &calm_portable_input(0x3333_4444),
+                base_input: &nominal_portable_input(0x3333_4444),
                 query_sig: 0x3333_4444,
                 telemetry: &telemetry,
                 hop_budget: &mut b_ctrl,
@@ -343,9 +343,9 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
         .expect("control step");
 
     // World B: portable_peer_a attempts a turn carrying dynamic POLICY_TAG_SECRET + RESTRICT_NO_EGRESS.
-    // Under the two-zone confinement axiom, DomainRuntime rejects confidential input targeting a
+    // Under the two-zone confinement axiom, Runtime rejects confidential input targeting a
     // portable space fail-closed BEFORE touching clocks, telemetry, or residency.
-    let mut rt_adv = DomainRuntime::new(
+    let mut rt_adv = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -353,7 +353,7 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
         origin,
     )
     .expect("adversarial runtime");
-    let mut dyn_secret = calm_portable_input(0xCAFE_BABE);
+    let mut dyn_secret = nominal_portable_input(0xCAFE_BABE);
     dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     dyn_secret.observations[1].conflict_q7 = 100;
     dyn_secret.observations[1].age_epochs = AgeEpochs::new(2);
@@ -362,8 +362,8 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
 
     let mut b_dyn = StepBudget::new(8);
     let dyn_err = rt_adv
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &dyn_secret,
                 query_sig: 0xCAFE_BABE,
@@ -376,15 +376,15 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
         .expect_err("portable space must reject dynamic secret input fail-closed");
     assert_eq!(
         dyn_err,
-        liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+        liminika_runtime::RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
     );
 
     let mut b_obs = StepBudget::new(8);
     let out_adv = rt_adv
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(1),
-                base_input: &calm_portable_input(0x3333_4444),
+                base_input: &nominal_portable_input(0x3333_4444),
                 query_sig: 0x3333_4444,
                 telemetry: &telemetry,
                 hop_budget: &mut b_obs,
@@ -417,16 +417,16 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
                 0x1122_3344,
             ),
             make_space(
-                "secret_local_vault",
+                "secret_confined_space",
                 true,
-                make_secret_vault_topo(),
+                make_confined_secret_topo(),
                 0xDEAD_BEEF,
             ),
         ],
         cross_links: Vec::new(),
     };
     let telemetry = StaticTelemetrySource([1_024, 1_024]);
-    let mut rt = DomainRuntime::new(
+    let mut rt = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -435,11 +435,11 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
     )
     .expect("runtime");
 
-    // Turn 1: secret_local_vault emits active tension.
+    // Turn 1: secret_confined_space emits active tension.
     let mut b1 = StepBudget::new(8);
     let sec_out = rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(1),
                 base_input: &secret_tension_input(0xDEAD_BEEF),
                 query_sig: 0xDEAD_BEEF,
@@ -452,13 +452,13 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
         .expect("secret step");
     assert!(
         sec_out.pulse.tension_q7 > 0 || sec_out.macro_spread_q7 > 0,
-        "positive control: secret vault must emit active tension/spread signal"
+        "positive control: confined space must emit active tension/spread signal"
     );
 
     // Turn 2: local_observer_with_egress reads PORT_ROLE_TOPOLOGY_VIEW (port 2) + UNTRUSTED_IN
     // (port 1) while requesting write to EGRESS_SINK (port 3). Because port 2 receives secret
     // telemetry from local_latch, TAINTED_EGRESS_TRIAD and RESTRICT_NO_EGRESS must veto egress.
-    let mut egress_inp = calm_portable_input(0x1122_3344);
+    let mut egress_inp = nominal_portable_input(0x1122_3344);
     egress_inp.scope = ScopeFrame::new(0b0010, 0b0011, 0b1000);
     egress_inp.observations[3] = PortObservation {
         locality_sig: 0x1122_3344,
@@ -476,8 +476,8 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
 
     let mut b2 = StepBudget::new(8);
     let out = rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &egress_inp,
                 query_sig: 0x1122_3344,
@@ -640,14 +640,19 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
     );
     pub_space.executor_slot = Some(ExecutorSlotId(1));
 
-    let sec_space = make_space("secret_vault", true, make_secret_vault_topo(), 0xDEAD_BEEF);
+    let sec_space = make_space(
+        "secret_confined",
+        true,
+        make_confined_secret_topo(),
+        0xDEAD_BEEF,
+    );
 
     let bp = GraphBlueprint {
         spaces: vec![pub_space, sec_space],
         cross_links: Vec::new(),
     };
     let telemetry = StaticTelemetrySource([1_024, 1_024]);
-    let mut rt = DomainRuntime::new(
+    let mut rt = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -656,7 +661,7 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
     )
     .expect("runtime");
 
-    // Verify DomainRuntime wired ObserverIndex::for_graph partitioning through DomainWholeView.
+    // Verify Runtime wired ObserverIndex::for_graph partitioning through WholeView.
     let pub_init = rt.public_whole_view();
     let loc_init = rt.whole_view(TelemetryScope::LocalInclusive);
     assert!(pub_init.is_space_visible(SpaceId(0)));
@@ -664,20 +669,20 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
     assert_eq!(pub_init.warm_pool_stats().capacity, 192);
     assert_eq!(loc_init.warm_pool_stats().capacity, 256);
 
-    // PublicOnly Mermaid hides secret_vault while LocalInclusive includes it.
-    let m_pub_static = pub_init.render_static_mermaid(DomainMapFilter::All);
-    let m_loc_static = loc_init.render_static_mermaid(DomainMapFilter::All);
+    // PublicOnly Mermaid hides secret_confined while LocalInclusive includes it.
+    let m_pub_static = pub_init.render_static_mermaid(MapFilter::All);
+    let m_loc_static = loc_init.render_static_mermaid(MapFilter::All);
     assert!(m_pub_static.contains("portable_hub"));
-    assert!(!m_pub_static.contains("secret_vault"));
-    assert!(m_loc_static.contains("secret_vault"));
+    assert!(!m_pub_static.contains("secret_confined"));
+    assert!(m_loc_static.contains("secret_confined"));
 
     // Step public once, then fail on second turn -> public_macro_epoch & latches roll back cleanly.
     let mut b1 = StepBudget::new(8);
     let _ = rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
-                base_input: &calm_portable_input(0x1122_3344),
+                base_input: &nominal_portable_input(0x1122_3344),
                 query_sig: 0x1122_3344,
                 telemetry: &telemetry,
                 hop_budget: &mut b1,
@@ -695,10 +700,10 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
     let mut fail_hook = FailSlotHook(ExecutorSlotId(1));
     let mut b2 = StepBudget::new(8);
     let err = rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
-                base_input: &calm_portable_input(0x1122_3344),
+                base_input: &nominal_portable_input(0x1122_3344),
                 query_sig: 0x1122_3344,
                 telemetry: &telemetry,
                 hop_budget: &mut b2,
@@ -716,18 +721,16 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
 
     // Under the two-zone confinement axiom, dynamic confidential input targeting a portable space
     // is rejected fail-closed before touching clocks, epochs, pulses, or live Mermaid output.
-    let m_pub_before_secret = rt
-        .public_whole_view()
-        .render_live_mermaid(DomainMapFilter::All);
-    let mut dyn_secret = calm_portable_input(0x1122_3344);
+    let m_pub_before_secret = rt.public_whole_view().render_live_mermaid(MapFilter::All);
+    let mut dyn_secret = nominal_portable_input(0x1122_3344);
     dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     dyn_secret.observations[1].conflict_q7 = 100;
     dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
     dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
     let mut b3 = StepBudget::new(8);
     let secret_err = rt
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
                 base_input: &dyn_secret,
                 query_sig: 0x1122_3344,
@@ -740,13 +743,11 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
         .expect_err("portable space must reject dynamic secret input fail-closed");
     assert_eq!(
         secret_err,
-        liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+        liminika_runtime::RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
     );
-    let m_pub_live = rt
-        .public_whole_view()
-        .render_live_mermaid(DomainMapFilter::All);
+    let m_pub_live = rt.public_whole_view().render_live_mermaid(MapFilter::All);
     assert_eq!(m_pub_live, m_pub_before_secret);
-    assert!(!m_pub_live.contains("secret_vault"));
+    assert!(!m_pub_live.contains("secret_confined"));
     assert!(
         !m_pub_live.contains("T:"),
         "PublicOnly live Mermaid must not display tension badges from rejected secret probes"
@@ -815,13 +816,13 @@ fn frozen_peak_secret_peer_propagates_taint_into_local_topology_view() {
 
 #[test]
 fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_headroom() {
-    struct InertDomain {
-        id: DomainId,
+    struct InertClient {
+        id: ClientId,
         space: SpaceId,
         mask: u8,
     }
-    impl BrokerDomain for InertDomain {
-        fn domain_id(&self) -> DomainId {
+    impl BrokerClient for InertClient {
+        fn client_id(&self) -> ClientId {
             self.id
         }
         fn space_id(&self) -> SpaceId {
@@ -846,7 +847,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         ) -> ReclaimResult {
             ReclaimResult::AlreadyAtFloor
         }
-        fn suspend_domain(&mut self) -> bool {
+        fn suspend_client(&mut self) -> bool {
             false
         }
         fn restore_one(&mut self, _axis: AxisId) -> bool {
@@ -870,9 +871,9 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
                 0x5566_7788,
             ),
             make_space(
-                "secret_local_vault",
+                "secret_confined_space",
                 true,
-                make_secret_vault_topo(),
+                make_confined_secret_topo(),
                 0xDEAD_BEEF,
             ),
         ],
@@ -889,7 +890,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     ];
 
     // World A (control): portable hub step + broker axis tick only.
-    let mut rt_control = DomainRuntime::new(
+    let mut rt_control = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -900,10 +901,10 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     assert_eq!(rt_control.public_whole_view().tightest_axis(), None);
     let mut b_ctrl = StepBudget::new(8);
     let _ = rt_control
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
-                base_input: &calm_portable_input(0x1122_3344),
+                base_input: &nominal_portable_input(0x1122_3344),
                 query_sig: 0x1122_3344,
                 telemetry: &telemetry,
                 hop_budget: &mut b_ctrl,
@@ -912,16 +913,16 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
             None,
         )
         .expect("control public step");
-    let mut dom_ctrl = [InertDomain {
-        id: DomainId(1),
+    let mut dom_ctrl = [InertClient {
+        id: ClientId(1),
         space: SpaceId(0),
         mask: axis0.bit() | axis1.bit(),
     }];
     let _ = rt_control.arbitrate_resources(&axis_readings, &mut dom_ctrl);
 
     // World B (adversarial): identical public hub step + identical broker tick, PLUS aggressive
-    // secret vault activity at a later wall clock AND a dynamic-secret turn on portable_peer.
-    let mut rt_adv = DomainRuntime::new(
+    // confined space activity at a later wall clock AND a dynamic-secret turn on portable_peer.
+    let mut rt_adv = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
@@ -931,8 +932,8 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     .expect("adversarial runtime");
     let mut b_sec = StepBudget::new(8);
     let sec_out = rt_adv
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(2),
                 base_input: &secret_tension_input(0xDEAD_BEEF),
                 query_sig: 0xDEAD_BEEF,
@@ -942,10 +943,10 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
             },
             None,
         )
-        .expect("secret vault step");
+        .expect("confined space step");
     assert!(sec_out.pulse.tension_q7 > 0 || sec_out.macro_spread_q7 > 0);
 
-    let mut dyn_secret = calm_portable_input(0x5566_7788);
+    let mut dyn_secret = nominal_portable_input(0x5566_7788);
     dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     dyn_secret.observations[1].conflict_q7 = 100;
     dyn_secret.observations[1].age_epochs = AgeEpochs::new(2);
@@ -953,8 +954,8 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
     let mut b_dyn = StepBudget::new(8);
     let dyn_err = rt_adv
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(1),
                 base_input: &dyn_secret,
                 query_sig: 0x5566_7788,
@@ -967,15 +968,15 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         .expect_err("portable peer must reject dynamic secret input fail-closed");
     assert_eq!(
         dyn_err,
-        liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(1))
+        liminika_runtime::RuntimeError::ConfidentialInputInPortableSpace(SpaceId(1))
     );
 
     let mut b_pub = StepBudget::new(8);
     let _ = rt_adv
-        .step_domain(
-            DomainStepRequest {
+        .step_space(
+            StepRequest {
                 focus_id: SpaceId(0),
-                base_input: &calm_portable_input(0x1122_3344),
+                base_input: &nominal_portable_input(0x1122_3344),
                 query_sig: 0x1122_3344,
                 telemetry: &telemetry,
                 hop_budget: &mut b_pub,
@@ -984,18 +985,21 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
             None,
         )
         .expect("adversarial public step");
-    let mut dom_adv = [InertDomain {
-        id: DomainId(1),
+    let mut dom_adv = [InertClient {
+        id: ClientId(1),
         space: SpaceId(0),
         mask: axis0.bit() | axis1.bit(),
     }];
     let _ = rt_adv.arbitrate_resources(&axis_readings, &mut dom_adv);
 
-    // Positive control: LocalInclusive whole view sees secret_local_vault, local epoch, clock,
+    // Positive control: LocalInclusive whole view sees secret_confined_space, local epoch, clock,
     // and physical axis headroom.
     let loc_adv = rt_adv.whole_view(TelemetryScope::LocalInclusive);
     assert_eq!(loc_adv.visible_space_count(), 3);
-    assert_eq!(loc_adv.space_name(SpaceId(2)), Some("secret_local_vault"));
+    assert_eq!(
+        loc_adv.space_name(SpaceId(2)),
+        Some("secret_confined_space")
+    );
     assert_eq!(
         loc_adv.space_epoch_header(SpaceId(2)).unwrap().local_epoch,
         LogicalEpoch::new(1)
@@ -1007,12 +1011,12 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         loc_adv.space_last_active_macro_epoch(SpaceId(0)),
         Some(LogicalEpoch::new(2))
     );
-    let loc_mermaid = loc_adv.render_live_mermaid_with_axes(DomainMapFilter::All);
-    assert!(loc_mermaid.contains("secret_local_vault"));
+    let loc_mermaid = loc_adv.render_live_mermaid_with_axes(MapFilter::All);
+    assert!(loc_mermaid.contains("secret_confined_space"));
     assert!(loc_mermaid.contains("PhysicalAxes"));
     assert!(loc_mermaid.contains("Axis 0"));
 
-    // PublicOnly whole view must have ZERO leakage of secret_local_vault, global macro_epoch,
+    // PublicOnly whole view must have ZERO leakage of secret_confined_space, global macro_epoch,
     // wall-clock high-water, or rejected dynamic-secret probes, while surfacing shared physical headroom.
     let pub_ctrl = rt_control.public_whole_view();
     let pub_adv = rt_adv.public_whole_view();
@@ -1027,7 +1031,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     assert_eq!(pub_adv.warm_pool_stats(), pub_ctrl.warm_pool_stats());
     assert_eq!(pub_adv.visible_space_count(), 2);
     assert_eq!(
-        pub_adv.filter_spaces(DomainMapFilter::All),
+        pub_adv.filter_spaces(MapFilter::All),
         vec![SpaceId(0), SpaceId(1)]
     );
     assert_eq!(pub_adv.space_name(SpaceId(2)), None);
@@ -1068,19 +1072,19 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     );
 
     let pub_mermaid_root_ctrl =
-        pub_ctrl.render_live_mermaid_with_axes(DomainMapFilter::Subtree(SpaceId(0)));
+        pub_ctrl.render_live_mermaid_with_axes(MapFilter::Subtree(SpaceId(0)));
     let pub_mermaid_root_adv =
-        pub_adv.render_live_mermaid_with_axes(DomainMapFilter::Subtree(SpaceId(0)));
+        pub_adv.render_live_mermaid_with_axes(MapFilter::Subtree(SpaceId(0)));
     assert_eq!(
         pub_mermaid_root_adv, pub_mermaid_root_ctrl,
         "PublicOnly live Mermaid + PhysicalAxes for portable_hub must stay byte-exact under secret activity"
     );
 
-    let pub_mermaid = pub_adv.render_live_mermaid_with_axes(DomainMapFilter::All);
+    let pub_mermaid = pub_adv.render_live_mermaid_with_axes(MapFilter::All);
     assert!(pub_mermaid.contains("portable_hub"));
     assert!(pub_mermaid.contains("PhysicalAxes"));
     assert!(pub_mermaid.contains("Axis 0 [PRESSURE TIGHTEST, hr=16/128"));
-    assert!(!pub_mermaid.contains("secret_local_vault"));
+    assert!(!pub_mermaid.contains("secret_confined_space"));
     let peer_line = pub_mermaid
         .lines()
         .find(|line| line.contains("S1[\"portable_peer"))
@@ -1102,7 +1106,7 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
     let origin = WallClockSec::new(1_770_000_000);
     let telemetry = StaticTelemetrySource([1_024, 1_024]);
 
-    let build_world = |local_count: usize| -> DomainRuntime {
+    let build_world = |local_count: usize| -> Runtime {
         let mut spaces = Vec::with_capacity(PUBLIC_COUNT + local_count);
         for i in 0..PUBLIC_COUNT {
             let mut sp = make_space(
@@ -1119,9 +1123,9 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
         }
         for i in 0..local_count {
             spaces.push(make_space(
-                &format!("local_vault_{i}"),
+                &format!("local_confined_{i}"),
                 true,
-                make_secret_vault_topo(),
+                make_confined_secret_topo(),
                 0xDEAD_0000u32.wrapping_add(i as u32),
             ));
         }
@@ -1129,7 +1133,7 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
             spaces,
             cross_links: Vec::new(),
         };
-        DomainRuntime::new(
+        Runtime::new(
             &bp,
             Box::new(NoopStateStore::new()),
             16,
@@ -1143,7 +1147,7 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
     let mut world_256 = build_world(LOCAL_EXTRA);
 
     // Step all 256 local_only spaces in World B with high tension so local_plane populates all 256
-    // records and advances local_plane state, then lower local_vault_0 so local_plane triggers
+    // records and advances local_plane state, then lower local_confined_0 so local_plane triggers
     // top-tension recomputation over its recorded set (positive control).
     let sec_high = secret_tension_input(0xDEAD_BEEF);
     let mut sec_low = secret_tension_input(0xDEAD_BEEF);
@@ -1153,8 +1157,8 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
         let sid = SpaceId((PUBLIC_COUNT + idx) as u32);
         let mut b = StepBudget::new(8);
         let _ = world_256
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: sid,
                     base_input: &sec_high,
                     query_sig: 0xDEAD_0000u32.wrapping_add(idx as u32),
@@ -1170,8 +1174,8 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
         let sid = SpaceId(PUBLIC_COUNT as u32);
         let mut b = StepBudget::new(8);
         let _ = world_256
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: sid,
                     base_input: &sec_low,
                     query_sig: 0xDEAD_0000,
@@ -1188,14 +1192,14 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
     // First raise tension on public spaces under shared subtree root pub_room_0, then drop
     // tension on pub_room_0 so `update_subtree_summary` triggers a deterministic recompute scan
     // on `public_plane` while `pub_room_1` still holds tension.
-    let mut high_pub = calm_portable_input(0x1000_0000);
+    let mut high_pub = nominal_portable_input(0x1000_0000);
     high_pub.observations[0].conflict_q7 = 110;
     high_pub.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
     high_pub.observations[0].age_epochs = AgeEpochs::new(2);
     high_pub.observations[1].conflict_q7 = 110;
     high_pub.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     high_pub.observations[1].age_epochs = AgeEpochs::new(2);
-    let mut low_pub = calm_portable_input(0x1000_0000);
+    let mut low_pub = nominal_portable_input(0x1000_0000);
     low_pub.observations[0].conflict_q7 = 48;
     low_pub.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
     low_pub.observations[1].conflict_q7 = 48;
@@ -1208,7 +1212,7 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
         (1usize, &low_pub),
         (2usize, &low_pub),
         (0usize, &low_pub),
-        (3usize, &calm_portable_input(0x1000_0003)),
+        (3usize, &nominal_portable_input(0x1000_0003)),
     ]
     .into_iter()
     .enumerate()
@@ -1218,8 +1222,8 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
         let mut b0 = StepBudget::new(8);
         let mut b1 = StepBudget::new(8);
         let out_0 = world_0
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: sid,
                     base_input: input,
                     query_sig: sig,
@@ -1231,8 +1235,8 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
             )
             .expect("world_0 public turn");
         let out_256 = world_256
-            .step_domain(
-                DomainStepRequest {
+            .step_space(
+                StepRequest {
                     focus_id: sid,
                     base_input: input,
                     query_sig: sig,
@@ -1271,9 +1275,9 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
         pub_v256.public_resident_space_count()
     );
     for filter in [
-        DomainMapFilter::All,
-        DomainMapFilter::Subtree(SpaceId(0)),
-        DomainMapFilter::BoundedSubtree {
+        MapFilter::All,
+        MapFilter::Subtree(SpaceId(0)),
+        MapFilter::BoundedSubtree {
             root: SpaceId(0),
             max_depth: 1,
         },
@@ -1289,8 +1293,8 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
     }
 
     // Positive control: LocalInclusive graph scan visits all 256 extra local_only spaces.
-    let (_, loc_nodes_scanned_0) = loc_v0.filter_spaces_with_scan_count(DomainMapFilter::All);
-    let (_, loc_nodes_scanned_256) = loc_v256.filter_spaces_with_scan_count(DomainMapFilter::All);
+    let (_, loc_nodes_scanned_0) = loc_v0.filter_spaces_with_scan_count(MapFilter::All);
+    let (_, loc_nodes_scanned_256) = loc_v256.filter_spaces_with_scan_count(MapFilter::All);
     assert_eq!(loc_nodes_scanned_0, PUBLIC_COUNT);
     assert_eq!(loc_nodes_scanned_256, PUBLIC_COUNT + LOCAL_EXTRA);
 
@@ -1309,8 +1313,8 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
     assert_eq!(pub_v0.prior_telemetry(), pub_v256.prior_telemetry());
     assert_eq!(pub_v0.boundary_strain(), pub_v256.boundary_strain());
     assert_eq!(
-        pub_v0.render_live_mermaid(DomainMapFilter::All),
-        pub_v256.render_live_mermaid(DomainMapFilter::All)
+        pub_v0.render_live_mermaid(MapFilter::All),
+        pub_v256.render_live_mermaid(MapFilter::All)
     );
 
     // Positive control: LocalInclusive telemetry scan count grows strictly when 256 local spaces

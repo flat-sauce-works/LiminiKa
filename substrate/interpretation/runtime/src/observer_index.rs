@@ -29,7 +29,7 @@
 //! - **Visibility contract**: static `local_only` / `SECRET` spaces are isolated into the confined
 //!   Tier 2 partition via [`ObserverIndex::for_graph`]. A portable space executing a dynamic
 //!   `POLICY_TAG_SECRET` turn still increments its own cumulative `local_epoch` (redacted by
-//!   [`crate::DomainWholeView`] while that pulse is latest); workloads requiring strict 0-bit
+//!   [`crate::WholeView`] while that pulse is latest); workloads requiring strict 0-bit
 //!   non-interference must run in `local_only` spaces.
 
 use std::mem::{align_of, size_of};
@@ -40,7 +40,7 @@ use liminika_liminal::{
     PULSE_FLAG_POLICY_VETO, TENSION_KIND_NONE,
 };
 
-use crate::domain_map::{TelemetryScope, is_space_public_eligible};
+use crate::telemetry_map::{TelemetryScope, is_space_public_eligible};
 use crate::topology_graph::{SpaceId, TopologyGraph};
 use crate::whole_view::WarmPoolViewStats;
 

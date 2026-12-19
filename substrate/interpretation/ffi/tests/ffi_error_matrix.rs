@@ -687,12 +687,12 @@ fn category4_state_banks_error_matrix() {
         unsafe { lmnk_trace_bank_step(&mut tbank, &bad_tdep, &mut tres) },
         LMNK_ERR_INVALID_ARGUMENT
     );
-    let mut bad_tevap = tparams;
-    bad_tevap.op = LMNK_TRACE_OP_DECAY;
-    bad_tevap.decay_shift = 0;
+    let mut bad_decay_unit = tparams;
+    bad_decay_unit.op = LMNK_TRACE_OP_DECAY;
+    bad_decay_unit.decay_shift = 0;
     assert_eq!(
         // SAFETY: Valid aligned storage.
-        unsafe { lmnk_trace_bank_step(&mut tbank, &bad_tevap, &mut tres) },
+        unsafe { lmnk_trace_bank_step(&mut tbank, &bad_decay_unit, &mut tres) },
         LMNK_ERR_INVALID_ARGUMENT
     );
 

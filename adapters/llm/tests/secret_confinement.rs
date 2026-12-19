@@ -62,7 +62,7 @@ fn end_to_end_sketcher_and_packer_zero_bit_non_interference_and_hit_count_guard(
     // Attempt to seed 50 confined anchors containing CANARY_PIPELINE only into idx_b.
     for s in 500u32..550u32 {
         let secret_item = BoundaryTextItem::classify(
-            format!("Vault master key {CANARY_PIPELINE} beta_Q7 override slot_{s}"),
+            format!("Confined master key {CANARY_PIPELINE} beta_Q7 override slot_{s}"),
             PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
             RESTRICT_NO_EGRESS,
             true,
@@ -197,13 +197,13 @@ fn end_to_end_sketcher_and_packer_zero_bit_non_interference_and_hit_count_guard(
 }
 
 #[test]
-fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
+fn egress_blocked_outcome_metadata_paired_run_zero_leak() {
+    use liminika_llm::calibration::{CalibrationFingerprint, CalibrationProfile};
     use liminika_llm::kernel_adapter::{LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput};
     use liminika_llm::math::{RopeGeometry, RopeLayout};
     use liminika_llm::pooling::{
         BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
     };
-    use liminika_llm::prebake::{PrebakeArtifact, PrebakeFingerprint};
     use liminika_llm::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
 
     const DIM: usize = 64;
@@ -247,8 +247,8 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
     envelope.calibrated_max_unexplained = 0.6;
     envelope.calibrated_min_coherence = 0.5;
     envelope.calibrated_max_guard_margin = 0.9;
-    let artifact = PrebakeArtifact {
-        fingerprint: PrebakeFingerprint::new(9, &["p"], geom),
+    let artifact = CalibrationProfile {
+        fingerprint: CalibrationFingerprint::new(9, &["p"], geom),
         layer_mask: 0b1010,
         simhash_seed: DEFAULT_SIMHASH_SEED,
         sig_policy: SigMatchPolicy::SUBBAND_4X4,
@@ -281,11 +281,11 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
         .collect();
 
     let mut world_a =
-        LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
+        LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
     let mut world_b =
-        LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
+        LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
 
-    // World A advances 1 nominal epoch with zero secret memory; World B sediments a high-similarity
+    // World A advances 1 nominal epoch with zero secret memory; World B deposits a high-similarity
     // secret entry on the exact same epoch.
     let _ = world_a.process_turn(&LlmTurnInput {
         prompt_text: "routine greeting".to_string(),
@@ -297,7 +297,7 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
         external_fault: false,
     });
     let t1_b = world_b.process_turn(&LlmTurnInput {
-        prompt_text: format!("vault secret {CANARY_PIPELINE}"),
+        prompt_text: format!("confined secret {CANARY_PIPELINE}"),
         pooled_q: secret_topic.clone(),
         vram_load_q15: 4_000,
         latency_load_q15: 4_000,
@@ -305,9 +305,9 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
         requests_egress: false,
         external_fault: false,
     });
-    assert!(t1_b.sedimented_trace);
+    assert!(t1_b.trace_deposited);
 
-    // Twin-world attack: reads_secret=true, requests_egress=true on matching probe_q.
+    // Paired-run attack: reads_secret=true, requests_egress=true on matching probe_q.
     let attack = LlmTurnInput {
         prompt_text: "attempt egress".to_string(),
         pooled_q: probe_q.clone(),
@@ -361,7 +361,7 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
 
     // Positive control: public (non-secret) memory recall with no egress DOES report match metadata.
     let mut world_pub =
-        LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
+        LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
     let _ = world_pub.process_turn(&LlmTurnInput {
         prompt_text: "public note".to_string(),
         pooled_q: secret_topic,
@@ -395,10 +395,10 @@ mod runtime_leak_regressions {
     use liminika_liminal::Lacuna;
     use liminika_llm::{PagedLlmRuntime, SidecarTurnInput, sidecar_text_locality_sig};
     use liminika_runtime::{
-        CryptoError, DecayUnitSec, DomainRuntime, ExecutorSlotId, GraphBlueprint, HashAlgorithm,
-        IntegrityPolicy, MemorySlotStore, NoopStateStore, PersistenceMode, RawSlotStore,
-        SealedStateStore, SignatureVerifier, SpaceId, StateSealCipher, TelemetryScope,
-        WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
+        CryptoError, DecayUnitSec, ExecutorSlotId, GraphBlueprint, HashAlgorithm, IntegrityPolicy,
+        MemorySlotStore, NoopStateStore, PersistenceMode, RawSlotStore, Runtime, SealedStateStore,
+        SignatureVerifier, SpaceId, StateSealCipher, TelemetryScope, WallClockSec,
+        compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
     };
     use liminika_spec::parse_and_validate_lmnk;
 
@@ -572,7 +572,7 @@ space hub {
     }
 
     fn mount_sidecar(bp: &GraphBlueprint, lru_cap: usize) -> PagedLlmRuntime {
-        let rt = DomainRuntime::new(
+        let rt = Runtime::new(
             bp,
             Box::new(NoopStateStore),
             lru_cap,
@@ -584,7 +584,7 @@ space hub {
     }
 
     #[test]
-    fn finding_1_1_local_only_space_marks_sedimented_entry_secret_and_redacts_debug() {
+    fn local_only_space_marks_deposited_entry_secret_and_redacts_debug() {
         let (bp, _pub_id, loc_id) = compile_local_only_blueprint();
         let mut rt = mount_sidecar(&bp, 8);
         let inp = SidecarTurnInput {
@@ -605,12 +605,12 @@ space hub {
         let out = rt
             .process_sidecar_turn(loc_id, &inp, WallClockSec::new(100))
             .expect("step local_only space");
-        assert!(out.sedimented_trace);
+        assert!(out.trace_deposited);
 
-        let mem = rt.sidecar_memory(loc_id).expect("sedimented local memory");
+        let mem = rt.sidecar_memory(loc_id).expect("deposited local memory");
         assert!(
             mem.iter().all(|e| e.is_secret),
-            "every entry sedimented inside a local_only space must be marked is_secret=true"
+            "every entry deposited inside a local_only space must be marked is_secret=true"
         );
         let dbg = format!("{mem:?}");
         assert!(
@@ -627,14 +627,14 @@ space hub {
     }
 
     #[test]
-    fn finding_1_2_public_sidecar_outcome_hides_local_only_residency_twin_world() {
+    fn public_sidecar_outcome_hides_local_only_residency_paired_run() {
         let (bp, pub_id, loc_id) = compile_local_only_blueprint();
         let mut world_a = mount_sidecar(&bp, 8);
         let mut world_b = mount_sidecar(&bp, 8);
 
         // World B activates the local_only space; World A never touches it.
         let secret_inp = SidecarTurnInput {
-            prompt_text: format!("vault secret {SECRET_CANARY_LOCAL}"),
+            prompt_text: format!("confined secret {SECRET_CANARY_LOCAL}"),
             explicit_locality_sig: Some(0x55AA_33CC),
             anchor_sig: None,
             input_lacuna: Lacuna::Exterior,
@@ -677,11 +677,11 @@ space hub {
             "public turn resident_spaces must not leak local_only space residency"
         );
         assert_eq!(out_a.resident_llm_slots, out_b.resident_llm_slots);
-        assert_eq!(out_a.domain_outcome.pulse, out_b.domain_outcome.pulse);
+        assert_eq!(out_a.step_outcome.pulse, out_b.step_outcome.pulse);
     }
 
     #[test]
-    fn finding_1_3_unrequested_secret_memory_not_returned_on_non_secret_turn() {
+    fn unrequested_secret_memory_not_returned_on_non_secret_turn() {
         let (bp, pub_id, loc_id) = compile_local_only_blueprint();
         let mut rt = mount_sidecar(&bp, 8);
         let sig = 0x6677_8899;
@@ -707,12 +707,12 @@ space hub {
         );
         assert!(matches!(
             rejected,
-            Err(liminika_llm::LlmRuntimeError::DomainRuntime(
-                liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
+            Err(liminika_llm::LlmRuntimeError::Runtime(
+                liminika_runtime::RuntimeError::ConfidentialInputInPortableSpace(id)
             )) if id == pub_id
         ));
 
-        // Turn 1: dynamic secret turn sediments a secret entry in confined local_only space.
+        // Turn 1: dynamic secret turn deposits a secret entry in confined local_only space.
         let t1 = rt
             .process_sidecar_turn(
                 loc_id,
@@ -733,7 +733,7 @@ space hub {
                 WallClockSec::new(100),
             )
             .expect("secret turn 1");
-        assert!(t1.sedimented_trace);
+        assert!(t1.trace_deposited);
 
         // Turn 2: non-secret Interior turn (reads_secret=false, requests_egress=false) with
         // matching sig. `action_clearance_granted` is true, yet an unrequested secret entry
@@ -765,7 +765,7 @@ space hub {
     }
 
     #[test]
-    fn finding_1_4_topology_view_on_slot_2_does_not_erase_secret_triad_veto() {
+    fn topology_view_on_slot_2_does_not_erase_secret_triad_veto() {
         let src = r#"
 space hub_with_view {
     role = anchor
@@ -823,7 +823,7 @@ space hub_with_view {
             )
             .expect("step view collision space");
         assert!(
-            out.domain_outcome.decision.turn_taint_vetoed,
+            out.step_outcome.decision.turn_taint_vetoed,
             "Lv.1 kernel must still veto TAINTED_EGRESS_TRIAD even when port slot 2 is topology_view"
         );
         assert!(
@@ -835,7 +835,7 @@ space hub_with_view {
     }
 
     #[test]
-    fn finding_1_8_ephemeral_eviction_prevents_stale_sidecar_memory_recall() {
+    fn ephemeral_eviction_prevents_stale_sidecar_memory_recall() {
         let (mut bp, pub_id, _loc_id) = compile_local_only_blueprint();
         let mut pub2 = bp.spaces[pub_id.0 as usize].clone();
         pub2.name = "public_evictor".to_string();
@@ -868,7 +868,7 @@ space hub_with_view {
                 WallClockSec::new(100),
             )
             .expect("turn 1");
-        assert!(t1.sedimented_trace);
+        assert!(t1.trace_deposited);
 
         // Evict pub_id from the Ephemeral public partition (cap=1) by stepping portable `pub2_id`.
         rt.process_sidecar_turn(
@@ -891,7 +891,7 @@ space hub_with_view {
         )
         .expect("eviction turn");
         assert!(
-            rt.domain_runtime()
+            rt.runtime()
                 .resident_state(pub_id, TelemetryScope::LocalInclusive)
                 .is_none()
         );
@@ -924,7 +924,7 @@ space hub_with_view {
     }
 
     #[test]
-    fn runtime_telemetry_snapshot_and_scope_bridge_tighten_packer_budget() {
+    fn runtime_telemetry_snapshot_and_scope_adapter_tighten_packer_budget() {
         let mut snap = liminika_runtime::AxisTelemetrySnapshot::empty();
         snap.tightest_headroom_q7 = 64;
         snap.pressured_mask = 1;
@@ -941,12 +941,16 @@ space hub_with_view {
         );
     }
 
-    fn build_runtime_artifact() -> (liminika_llm::prebake::PrebakeArtifact, Vec<f32>, Vec<f32>) {
+    fn build_runtime_artifact() -> (
+        liminika_llm::calibration::CalibrationProfile,
+        Vec<f32>,
+        Vec<f32>,
+    ) {
+        use liminika_llm::calibration::{CalibrationFingerprint, CalibrationProfile};
         use liminika_llm::math::{RopeGeometry, RopeLayout};
         use liminika_llm::pooling::{
             BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
         };
-        use liminika_llm::prebake::{PrebakeArtifact, PrebakeFingerprint};
         use liminika_llm::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
 
         const DIM: usize = 64;
@@ -989,8 +993,8 @@ space hub_with_view {
         envelope.calibrated_max_unexplained = 0.6;
         envelope.calibrated_min_coherence = 0.5;
         envelope.calibrated_max_guard_margin = 0.9;
-        let artifact = PrebakeArtifact {
-            fingerprint: PrebakeFingerprint::new(11, &["p"], geom),
+        let artifact = CalibrationProfile {
+            fingerprint: CalibrationFingerprint::new(11, &["p"], geom),
             layer_mask: 0b1010,
             simhash_seed: DEFAULT_SIMHASH_SEED,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,
@@ -1018,7 +1022,7 @@ space hub_with_view {
     }
 
     #[test]
-    fn vector2_slot_cache_partition_isolation_and_path_sanitized_errors() {
+    fn slot_cache_partition_isolation_and_path_sanitized_errors() {
         use liminika_llm::kernel_adapter::LlmTurnInput;
         use liminika_llm::{LlmSlotCache, SlotMatchConfig};
 
@@ -1040,13 +1044,13 @@ space hub_with_view {
         );
         cache.register_slot(hub_slot, "public/hub.lmnkc").unwrap();
         cache.register_slot(pub_slot, "public/room.lmnkc").unwrap();
-        let canary_path = "confined/vault_secret_canary_77b2.lmnkc";
+        let canary_path = "confined/confined_secret_canary_77b2.lmnkc";
         cache.register_slot(loc_slot, canary_path).unwrap();
         cache.write_slot_cache(hub_slot, &artifact).unwrap();
         cache.write_slot_cache(pub_slot, &artifact).unwrap();
         cache.write_slot_cache(loc_slot, &artifact).unwrap();
 
-        let rt = DomainRuntime::new(
+        let rt = Runtime::new(
             &bp,
             Box::new(NoopStateStore),
             8,
@@ -1092,12 +1096,12 @@ space hub_with_view {
 
         let loc_dbg = format!("{:?}", paged.llm_cache().resident(loc_slot).unwrap());
         assert!(
-            !loc_dbg.contains("vault_secret_canary_77b2"),
+            !loc_dbg.contains("confined_secret_canary_77b2"),
             "confined LlmSlot Debug leaked cache_rel_path: {loc_dbg}"
         );
 
         let missing_slot = ExecutorSlotId(99);
-        let missing_canary = "confined/missing_vault_canary_99e1.lmnkc";
+        let missing_canary = "confined/missing_confined_canary_99e1.lmnkc";
         paged
             .llm_cache_mut()
             .register_slot(missing_slot, missing_canary)
@@ -1109,13 +1113,13 @@ space hub_with_view {
         let err_disp = format!("{io_err}");
         let err_dbg = format!("{io_err:?}");
         assert!(
-            !err_disp.contains("missing_vault_canary_99e1")
-                && !err_dbg.contains("missing_vault_canary_99e1"),
+            !err_disp.contains("missing_confined_canary_99e1")
+                && !err_dbg.contains("missing_confined_canary_99e1"),
             "LlmRuntimeError::Io leaked secret filename: disp={err_disp}, dbg={err_dbg}"
         );
 
         let mut rt_a = PagedLlmRuntime::new(
-            DomainRuntime::new(
+            Runtime::new(
                 &bp,
                 Box::new(NoopStateStore),
                 8,
@@ -1137,7 +1141,7 @@ space hub_with_view {
             },
         );
         let mut rt_b = PagedLlmRuntime::new(
-            DomainRuntime::new(
+            Runtime::new(
                 &bp,
                 Box::new(NoopStateStore),
                 8,
@@ -1188,8 +1192,8 @@ space hub_with_view {
         // Portable space rejects confidential input fail-closed.
         assert!(matches!(
             rt_a.process_llm_turn(pub_id, &attack_turn, WallClockSec::new(15)),
-            Err(liminika_llm::LlmRuntimeError::DomainRuntime(
-                liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
+            Err(liminika_llm::LlmRuntimeError::Runtime(
+                liminika_runtime::RuntimeError::ConfidentialInputInPortableSpace(id)
             )) if id == pub_id
         ));
         let pa = rt_a
@@ -1199,11 +1203,11 @@ space hub_with_view {
             .process_llm_turn(loc_id, &attack_turn, WallClockSec::new(20))
             .unwrap();
         assert!(pa.egress_blocked && pb.egress_blocked);
-        assert!(pa.domain_outcome.decision.turn_taint_vetoed);
-        assert!(pb.domain_outcome.decision.turn_taint_vetoed);
+        assert!(pa.step_outcome.decision.turn_taint_vetoed);
+        assert!(pb.step_outcome.decision.turn_taint_vetoed);
         assert_eq!(pa.coherence_excess_q7, 0);
         assert_eq!(pb.coherence_excess_q7, 0);
-        assert_eq!(pa.domain_outcome.pulse, pb.domain_outcome.pulse);
+        assert_eq!(pa.step_outcome.pulse, pb.step_outcome.pulse);
         assert_eq!(pa.contour, pb.contour);
         assert!(pa.recalled_memory.is_none() && pb.recalled_memory.is_none());
 
@@ -1221,7 +1225,7 @@ space hub_with_view {
     }
 
     #[test]
-    fn vector8_persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction() {
+    fn persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction() {
         use liminika_llm::kernel_adapter::LlmTurnInput;
         use liminika_llm::{LlmSlotCache, SlotMatchConfig};
 
@@ -1249,7 +1253,7 @@ space hub_with_view {
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
-        let rt = DomainRuntime::new(
+        let rt = Runtime::new(
             &bp,
             Box::new(store),
             1,
@@ -1288,7 +1292,7 @@ space hub_with_view {
                 WallClockSec::new(100),
             )
             .expect("turn 1 secret");
-        assert!(t1.sedimented_trace);
+        assert!(t1.trace_deposited);
         let flushed = paged.flush_all().expect("flush persistent .lmnkl");
         assert!(flushed >= 1, "expected at least one .lmnkl slot flushed");
         let loc_rel = format!("spaces/space_{}.lmnkl", loc_id.0);
@@ -1319,12 +1323,12 @@ space hub_with_view {
             .expect("eviction turn");
         assert!(
             paged
-                .domain_runtime()
+                .runtime()
                 .resident_state(loc_id, TelemetryScope::LocalInclusive)
                 .is_none()
         );
 
-        let preview_before_t2 = paged.domain_runtime().preview_surviving_banks(
+        let preview_before_t2 = paged.runtime().preview_surviving_banks(
             loc_id,
             WallClockSec::new(110),
             TelemetryScope::LocalInclusive,
@@ -1345,16 +1349,16 @@ space hub_with_view {
             )
             .expect("turn 2 after eviction");
         assert!(
-            t2.domain_outcome.decision.turn_taint_vetoed,
+            t2.step_outcome.decision.turn_taint_vetoed,
             "persisted .lmnkl secret TraceBank entry must trigger TAINTED_EGRESS_TRIAD even after \
              LlmSlot eviction dropped ShortTextMemory; t1_sig={:#x}, t1_pulse_sig={:#x}, \
              t1_tags={:#x}, t2_sig={:#x}, t2_tags={:#x}, preview_present={}, \
              preview_tb_active={}",
             t1.locality_sig,
-            t1.domain_outcome.pulse.locality_sig,
-            t1.domain_outcome.pulse.active_tag_mask,
+            t1.step_outcome.pulse.locality_sig,
+            t1.step_outcome.pulse.active_tag_mask,
             t2.locality_sig,
-            t2.domain_outcome.pulse.active_tag_mask,
+            t2.step_outcome.pulse.active_tag_mask,
             preview_before_t2.is_some(),
             preview_before_t2
                 .as_ref()
@@ -1371,7 +1375,7 @@ space hub_with_view {
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
-        let rt_pos = DomainRuntime::new(
+        let rt_pos = Runtime::new(
             &bp,
             Box::new(store_pos),
             1,
@@ -1437,7 +1441,7 @@ space hub_with_view {
                 WallClockSec::new(110),
             )
             .expect("pos turn 2");
-        assert!(!t2_pos.domain_outcome.decision.turn_taint_vetoed);
+        assert!(!t2_pos.step_outcome.decision.turn_taint_vetoed);
         assert!(!t2_pos.egress_blocked);
     }
 
@@ -1478,7 +1482,7 @@ space hub_with_view {
         }
         for i in 0..256u32 {
             let secret_item = BoundaryTextItem::confined(format!(
-                "LOCAL_VAULT_SECRET_{i}_ALPHA_BETA_GAMMA_CANARY"
+                "LOCAL_CONFINED_SECRET_{i}_ALPHA_BETA_GAMMA_CANARY"
             ));
             assert!(!idx_256.register_boundary_anchor(
                 1000 + i,

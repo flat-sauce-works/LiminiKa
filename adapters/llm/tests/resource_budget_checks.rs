@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Deterministic resource budget checks for `liminika-llm` and `liminika-projection`:
-//! 1. Shared `Arc<PrebakeArtifact>` / `Arc<SimHashEncoder>` pointer identity and RAM dedup ceiling
+//! 1. Shared `Arc<CalibrationProfile>` / `Arc<SimHashEncoder>` pointer identity and RAM dedup ceiling
 //!    at `0 B` GPU VRAM delta across multi-slot registration.
 //! 2. `.lmnkc`-free sidecar execution maintains strictly `0` disk loads, `0` resident `.lmnkc`
 //!    slots, `0 B` `.lmnkc` cache RAM, and `0 B` GPU VRAM delta.
@@ -14,20 +14,20 @@ use std::sync::Arc;
 use liminika_kernel::PORT_ROLE_ANCHOR;
 use liminika_liminal::{Lacuna, TemporalKind};
 use liminika_llm::{
-    BakeConfig, GPU_VRAM_DELTA_BYTES, LlmSlotCache, PagedLlmRuntime, PrebakeArtifact,
-    PrebakeFingerprint, RopeGeometry, RopeLayout, SidecarTurnInput, SigMatchPolicy, SimHashMode,
-    SlotMatchConfig, bake_from_probes, build_public_llm_topology,
+    CalibrationConfig, CalibrationFingerprint, CalibrationProfile, GPU_VRAM_DELTA_BYTES,
+    LlmSlotCache, PagedLlmRuntime, RopeGeometry, RopeLayout, SidecarTurnInput, SigMatchPolicy,
+    SimHashMode, SlotMatchConfig, build_public_llm_topology, calibrate_from_probes,
 };
 use liminika_projection::{
     DEFAULT_SIMHASH_SEED, RademacherSimHash, SimHashEncoder, SimHashProjection,
 };
 use liminika_runtime::{
-    AbsenceClockMode, DecayUnitSec, DomainRuntime, ExecutorSlotId, GraphBlueprint, NoopStateStore,
-    PageLocator, SpaceBlueprint, SpaceId, WallClockSec, default_runtime_bounds,
+    AbsenceClockMode, DecayUnitSec, ExecutorSlotId, GraphBlueprint, NoopStateStore, PageLocator,
+    Runtime, SpaceBlueprint, SpaceId, WallClockSec, default_runtime_bounds,
     default_runtime_residual,
 };
 
-fn synthetic_artifact(geom: RopeGeometry, model_hash: u64, probes: &[&str]) -> PrebakeArtifact {
+fn synthetic_artifact(geom: RopeGeometry, model_hash: u64, probes: &[&str]) -> CalibrationProfile {
     let dim = geom.q_rot_len();
     let mut per_layer: Vec<Vec<Vec<f32>>> = Vec::with_capacity(geom.num_layers);
     for l in 0..geom.num_layers {
@@ -42,19 +42,19 @@ fn synthetic_artifact(geom: RopeGeometry, model_hash: u64, probes: &[&str]) -> P
         }
         per_layer.push(layer_vecs);
     }
-    let fp = PrebakeFingerprint::new(model_hash, probes, geom);
-    let cfg = BakeConfig {
+    let fp = CalibrationFingerprint::new(model_hash, probes, geom);
+    let cfg = CalibrationConfig {
         prior_rank: 2,
         cka_target_layers: 2,
         steer_max_rad: 0.12,
         sig_policy: SigMatchPolicy::HAMMING_32,
         simhash_mode: SimHashMode::AlignedRademacher,
     };
-    bake_from_probes(&per_layer, probes, fp, geom, cfg).expect("synthetic prebake")
+    calibrate_from_probes(&per_layer, probes, fp, geom, cfg).expect("synthetic calibration")
 }
 
 #[test]
-fn shared_arc_prebake_pointer_identity_and_ram_dedup_budget() {
+fn shared_arc_calibration_pointer_identity_and_ram_dedup_budget() {
     const SLOTS: usize = 32;
 
     let geom = RopeGeometry {
@@ -76,7 +76,7 @@ fn shared_arc_prebake_pointer_identity_and_ram_dedup_budget() {
         "budget probe 7",
     ];
     let model_hash = 0xB0D6_E700_0000_0001;
-    let fp = PrebakeFingerprint::new(model_hash, &probes, geom);
+    let fp = CalibrationFingerprint::new(model_hash, &probes, geom);
     let art = synthetic_artifact(geom, model_hash, &probes);
 
     let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), SLOTS);
@@ -107,7 +107,7 @@ fn shared_arc_prebake_pointer_identity_and_ram_dedup_budget() {
         let slot = cache.resident(ExecutorSlotId(i as u32)).unwrap();
         assert!(
             Arc::ptr_eq(root_slot.shared_artifact(), slot.shared_artifact()),
-            "slot {i} must share exact Arc<PrebakeArtifact> allocation"
+            "slot {i} must share exact Arc<CalibrationProfile> allocation"
         );
         assert!(
             Arc::ptr_eq(root_slot.shared_simhash(), slot.shared_simhash()),
@@ -140,7 +140,7 @@ fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: 0x51DE_0001,
-            domain_tag: 1,
+            space_tag: 1,
             topology: build_public_llm_topology(),
             bound_specs: default_runtime_bounds(),
             residual: default_runtime_residual(),
@@ -155,7 +155,7 @@ fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
         cross_links: Vec::new(),
     };
     let origin = WallClockSec::new(1_700_300_000);
-    let rt = DomainRuntime::new(
+    let rt = Runtime::new(
         &bp,
         Box::new(NoopStateStore),
         4,

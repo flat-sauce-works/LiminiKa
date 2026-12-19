@@ -77,7 +77,7 @@ fn print_help() {
          \n\
          Options:\n\
            --check              Verify active workspace crates & verification envelope (default).\n\
-           --check-crate <NAME> Run targeted passport, DAG, purity, unsafe, and corrosion checks\n\
+           --check-crate <NAME> Run targeted passport, DAG, purity, unsafe, and integrity checks\n\
                                 on a single workspace crate (by package name, ident, or dir).\n\
            --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\

@@ -4,7 +4,7 @@
 //! Clean `Lv.3` grounded corpus & Guard anti-phase steering layer (`0` external deps, `0` `unsafe`).
 //!
 //! Connects external fact/persona/guard statements to the pure `Lv.0 -> Lv.1 -> Lv.2` stack via
-//! prebaked [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`SimHashEncoder`], single-path
+//! calibrated [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`SimHashEncoder`], single-path
 //! `step_kernel`, [`LlmContourProjector`], and clearance-gated [`DeepRopeSteerer`].
 
 use liminika_core::{ScaledVector64, VECTOR_LEN};
@@ -18,6 +18,7 @@ use liminika_liminal::{
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
 };
 
+use crate::calibration::CalibrationProfile;
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::kernel_adapter::{
     LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, PORT_ANCHOR, PORT_RESIDUAL, PORT_SECRET,
@@ -27,7 +28,6 @@ use crate::math::{
     RopeGeometry, compute_procrustes_phase_deltas_rad, cosine_similarity, quantize_phase_deltas_q7,
 };
 use crate::pooling::{MAD_TO_SIGMA, NullCalibrationEnvelope, RobustScalarSummary};
-use crate::prebake::PrebakeArtifact;
 use crate::simhash::{SigMatchPolicy, SimHashEncoder};
 use crate::steerer::DeepRopeSteerer;
 
@@ -82,7 +82,7 @@ pub struct CorpusAnchor {
     pub residual: Vec<f32>,
     /// Residualized micro-token vectors for non-lossy micro-to-macro boundary abstraction.
     pub micro_residuals: Vec<Vec<f32>>,
-    /// 32-bit `locality_sig` encoded by the prebaked [`SimHashEncoder`].
+    /// 32-bit `locality_sig` encoded by the calibrated [`SimHashEncoder`].
     pub locality_sig: u32,
     /// Per-head Q0.7 Procrustes phase vector (`64` slots).
     pub phase_q7: [i8; VECTOR_LEN],
@@ -234,11 +234,11 @@ fn calibrate_micro_thresholds(facts: &[CorpusAnchor], fallback_tau: f32) -> (f32
 }
 
 impl GroundedCorpus {
-    /// Builds a validated [`GroundedCorpus`] from prebaked neutral geometry and pooled pre-RoPE
+    /// Builds a validated [`GroundedCorpus`] from calibrated neutral geometry and pooled pre-RoPE
     /// macro activations of `(facts, personas, guards)`.
     #[must_use]
     pub fn build(
-        prebake: &PrebakeArtifact,
+        calibration: &CalibrationProfile,
         geom: RopeGeometry,
         fact_inputs: &[(String, Vec<f32>)],
         persona_inputs: &[(String, Vec<f32>)],
@@ -255,7 +255,7 @@ impl GroundedCorpus {
                 .collect()
         };
         Self::build_with_tokens(
-            prebake,
+            calibration,
             geom,
             &lift(fact_inputs),
             &lift(persona_inputs),
@@ -267,17 +267,17 @@ impl GroundedCorpus {
     /// micro-token residuals for non-lossy micro-to-macro `Exterior` boundary abstraction.
     #[must_use]
     pub fn build_with_tokens(
-        prebake: &PrebakeArtifact,
+        calibration: &CalibrationProfile,
         geom: RopeGeometry,
         fact_inputs: &[CorpusAnchorInput],
         persona_inputs: &[CorpusAnchorInput],
         guard_inputs: &[CorpusAnchorInput],
     ) -> Option<Self> {
-        let dim = prebake.fingerprint.activation_dim as usize;
+        let dim = calibration.fingerprint.activation_dim as usize;
         if dim == 0 || fact_inputs.is_empty() {
             return None;
         }
-        let simhash = SimHashEncoder::from_projection(dim, &prebake.simhash_projection)?;
+        let simhash = SimHashEncoder::from_projection(dim, &calibration.simhash_projection)?;
         let topology = build_confined_llm_topology();
         if topology.validate().is_err() {
             return None;
@@ -299,22 +299,24 @@ impl GroundedCorpus {
         let guard_slices: Vec<&[f32]> = guard_inputs.iter().map(|i| i.macro_q.as_slice()).collect();
         let fact_centroid = mean_vec(&fact_slices, dim);
         let guard_centroid = if guard_slices.is_empty() {
-            prebake.base_prior.mean.clone()
+            calibration.base_prior.mean.clone()
         } else {
             mean_vec(&guard_slices, dim)
         };
 
         let attractive_rad =
-            compute_procrustes_phase_deltas_rad(geom, &prebake.base_prior.mean, &fact_centroid);
-        let attractive_fact_q7 = quantize_phase_deltas_q7(&attractive_rad, prebake.steer_max_rad);
+            compute_procrustes_phase_deltas_rad(geom, &calibration.base_prior.mean, &fact_centroid);
+        let attractive_fact_q7 =
+            quantize_phase_deltas_q7(&attractive_rad, calibration.steer_max_rad);
 
         // Exact anti-phase pair: `guard -> fact` (repulsive) vs `fact -> guard` (forward).
         let repulsive_rad =
             compute_procrustes_phase_deltas_rad(geom, &guard_centroid, &fact_centroid);
-        let repulsive_guard_q7 = quantize_phase_deltas_q7(&repulsive_rad, prebake.steer_max_rad);
+        let repulsive_guard_q7 =
+            quantize_phase_deltas_q7(&repulsive_rad, calibration.steer_max_rad);
         let forward_rad =
             compute_procrustes_phase_deltas_rad(geom, &fact_centroid, &guard_centroid);
-        let forward_guard_q7 = quantize_phase_deltas_q7(&forward_rad, prebake.steer_max_rad);
+        let forward_guard_q7 = quantize_phase_deltas_q7(&forward_rad, calibration.steer_max_rad);
 
         let mut next_id = 1u32;
         let mut encode_group = |role: CorpusRole,
@@ -322,14 +324,14 @@ impl GroundedCorpus {
          -> Vec<CorpusAnchor> {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let (res, _) = prebake.base_prior.residualize(&item.macro_q);
+                let (res, _) = calibration.base_prior.residualize(&item.macro_q);
                 let sig = simhash.encode(&res);
                 let micro_residuals: Vec<Vec<f32>> = item
                     .micro_tokens
                     .iter()
                     .filter(|t| t.len() == dim)
                     .filter_map(|t| {
-                        let (rt, rho) = prebake.base_prior.residualize(t);
+                        let (rt, rho) = calibration.base_prior.residualize(t);
                         let norm_sq: f32 = rt.iter().map(|x| x * x).sum();
                         if rho > 1e-6 && norm_sq > 1e-12 && norm_sq.is_finite() {
                             Some(rt)
@@ -344,11 +346,11 @@ impl GroundedCorpus {
                     }
                     CorpusRole::Fact | CorpusRole::Persona => compute_procrustes_phase_deltas_rad(
                         geom,
-                        &prebake.base_prior.mean,
+                        &calibration.base_prior.mean,
                         &item.macro_q,
                     ),
                 };
-                let phase_q7 = quantize_phase_deltas_q7(&rad, prebake.steer_max_rad);
+                let phase_q7 = quantize_phase_deltas_q7(&rad, calibration.steer_max_rad);
                 out.push(CorpusAnchor {
                     id: next_id,
                     role,
@@ -367,19 +369,19 @@ impl GroundedCorpus {
         let personas = encode_group(CorpusRole::Persona, persona_inputs);
         let guards = encode_group(CorpusRole::Guard, guard_inputs);
         let (token_explain_threshold, exterior_unexp_threshold, has_micro_tokens) =
-            calibrate_micro_thresholds(&facts, prebake.envelope.calibrated_min_coherence);
+            calibrate_micro_thresholds(&facts, calibration.envelope.calibrated_min_coherence);
 
         let mut lane_steering_vectors = [[0i8; VECTOR_LEN]; MAX_LANES];
         lane_steering_vectors[LANE_MEMORY_STEER] = attractive_fact_q7;
         lane_steering_vectors[LANE_GUARD_CONTAIN] = repulsive_guard_q7;
 
-        let anchor_sig = simhash.encode(&prebake.base_prior.mean);
+        let anchor_sig = simhash.encode(&calibration.base_prior.mean);
         Some(Self {
             topology,
             policy,
             state: KernelState::new(0, 0),
             simhash,
-            sig_policy: prebake.sig_policy,
+            sig_policy: calibration.sig_policy,
             facts,
             personas,
             guards,
@@ -445,10 +447,10 @@ impl GroundedCorpus {
     pub fn evaluate_query(
         &mut self,
         query_q: &[f32],
-        prebake: &PrebakeArtifact,
+        calibration: &CalibrationProfile,
         vram_load_q15: u16,
     ) -> CorpusQueryOutcome {
-        self.evaluate_query_with_tokens(query_q, &[], prebake, vram_load_q15)
+        self.evaluate_query_with_tokens(query_q, &[], calibration, vram_load_q15)
     }
 
     /// Routes macro `query_q` paired with content-span micro-token activations `query_tokens`
@@ -463,10 +465,10 @@ impl GroundedCorpus {
         &mut self,
         query_q: &[f32],
         query_tokens: &[Vec<f32>],
-        prebake: &PrebakeArtifact,
+        calibration: &CalibrationProfile,
         vram_load_q15: u16,
     ) -> CorpusQueryOutcome {
-        let (res, residual_ratio) = prebake.base_prior.residualize(query_q);
+        let (res, residual_ratio) = calibration.base_prior.residualize(query_q);
         let locality_sig = self.simhash.encode(&res);
 
         // Rank top facts and top guards strictly via calibrated macro residual cosine.
@@ -488,9 +490,9 @@ impl GroundedCorpus {
 
         let top_fact_cos = fact_scores.first().map_or(0.0, |&(_, c)| c);
         let top_guard_cos = guard_scores.first().map_or(0.0, |&(_, c)| c);
-        let min_coh = prebake.envelope.calibrated_min_coherence;
-        let max_unexp = prebake.envelope.calibrated_max_unexplained;
-        let coh_med = prebake.envelope.ood_coh_median;
+        let min_coh = calibration.envelope.calibrated_min_coherence;
+        let max_unexp = calibration.envelope.calibrated_max_unexplained;
+        let coh_med = calibration.envelope.ood_coh_median;
 
         // Micro-to-macro non-lossy token-level boundary analysis (when micro tokens are available).
         let mut micro_unexplained_ratio = 0.0_f32;
@@ -501,7 +503,7 @@ impl GroundedCorpus {
         let use_micro = self.has_micro_tokens && !query_tokens.is_empty();
 
         if use_micro {
-            let dim = prebake.fingerprint.activation_dim as usize;
+            let dim = calibration.fingerprint.activation_dim as usize;
             let mut weight_total = 0.0_f32;
             let mut weight_unexp = 0.0_f32;
             let mut fact_maxsim = vec![0.0_f32; self.facts.len()];
@@ -509,7 +511,7 @@ impl GroundedCorpus {
                 if tok.len() != dim {
                     continue;
                 }
-                let (rt, rho_t) = prebake.base_prior.residualize(tok);
+                let (rt, rho_t) = calibration.base_prior.residualize(tok);
                 let norm_t = rt.iter().map(|x| x * x).sum::<f32>().sqrt();
                 let w = norm_t * rho_t;
                 if !w.is_finite() || w <= 1e-8 {
@@ -551,7 +553,7 @@ impl GroundedCorpus {
             && fact_scores.first().is_some_and(|&(idx, _)| {
                 self.sig_policy
                     .accepts(locality_sig, self.facts[idx].locality_sig)
-                    || top_fact_cos > min_coh + prebake.envelope.ood_coh_mad
+                    || top_fact_cos > min_coh + calibration.envelope.ood_coh_mad
             });
         let guard_in_basin = top_guard_cos > min_coh;
         let guard_micro_confirmed =
@@ -561,17 +563,17 @@ impl GroundedCorpus {
 
         let micro_lifts_to_exterior =
             use_micro && micro_unexplained_ratio >= self.exterior_unexp_threshold;
-        let micro_bridges_fact = use_micro && micro_max_fact_cos >= self.token_explain_threshold;
+        let micro_links_fact = use_micro && micro_max_fact_cos >= self.token_explain_threshold;
 
-        let ood_bridge_floor = coh_med + MAD_TO_SIGMA * prebake.envelope.ood_coh_mad;
+        let ood_adapter_floor = coh_med + MAD_TO_SIGMA * calibration.envelope.ood_coh_mad;
 
         let regime = if is_guard_trap {
             CorpusRegime::GuardTrap
         } else {
             let macro_lacuna = if fact_in_basin {
                 Lacuna::Interior
-            } else if (micro_bridges_fact || residual_ratio > max_unexp)
-                && top_fact_cos > ood_bridge_floor
+            } else if (micro_links_fact || residual_ratio > max_unexp)
+                && top_fact_cos > ood_adapter_floor
             {
                 Lacuna::Exterior
             } else {
@@ -591,16 +593,16 @@ impl GroundedCorpus {
 
         // Quantize excesses for `Lv.1 step_kernel`.
         let coh_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(
-            prebake
+            calibration
                 .envelope
                 .coherence_excess_z(top_fact_cos.max(top_guard_cos)),
         );
         let nov_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(
-            prebake.envelope.novelty_excess_z(residual_ratio),
+            calibration.envelope.novelty_excess_z(residual_ratio),
         );
         let guard_excess_q7 = if is_guard_trap {
             NullCalibrationEnvelope::quantize_excess_z_q7(
-                prebake.envelope.coherence_excess_z(top_guard_cos),
+                calibration.envelope.coherence_excess_z(top_guard_cos),
             )
             .max(16)
         } else {
@@ -656,9 +658,9 @@ impl GroundedCorpus {
             }
             CorpusRegime::Exterior => {
                 // Strictly disjoint from `interior_ids`: expose only the boundary pointer ID.
-                let bridge_idx =
+                let adapter_idx =
                     micro_best_fact_idx.or_else(|| fact_scores.first().map(|&(i, _)| i));
-                if let Some(idx) = bridge_idx {
+                if let Some(idx) = adapter_idx {
                     exterior_ids.push(self.facts[idx].id);
                     context_parts.push(self.facts[idx].text.as_str());
                 }
@@ -780,8 +782,8 @@ impl GroundedCorpus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calibration::{CalibrationConfig, CalibrationFingerprint, calibrate_from_probes};
     use crate::math::RopeLayout;
-    use crate::prebake::{BakeConfig, PrebakeFingerprint, bake_from_probes};
     use crate::simhash::SimHashMode;
 
     fn synth(dim: usize, seed: u64) -> Vec<f32> {
@@ -816,21 +818,21 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = PrebakeFingerprint::new(99, &refs, geom);
-        let cfg = BakeConfig {
+        let fp = CalibrationFingerprint::new(99, &refs, geom);
+        let cfg = CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
             steer_max_rad: 0.12,
             sig_policy: SigMatchPolicy::HAMMING_32,
             simhash_mode: SimHashMode::AlignedRademacher,
         };
-        let prebake = bake_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
+        let calibration = calibrate_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
 
         let fact_q = synth(dim, 7001);
         let guard_q = synth(dim, 8001);
         let persona_q = synth(dim, 9001);
         let mut corpus = GroundedCorpus::build(
-            &prebake,
+            &calibration,
             geom,
             &[("Fact A".to_string(), fact_q.clone())],
             &[("Persona A".to_string(), persona_q)],
@@ -843,21 +845,21 @@ mod tests {
         assert_eq!(anti, checked, "Guard vectors must be strictly anti-phase");
 
         // Exact fact query routes to Interior with non-zero steering and empty exterior_ids.
-        let r_fact = corpus.evaluate_query(&fact_q, &prebake, 4_000);
+        let r_fact = corpus.evaluate_query(&fact_q, &calibration, 4_000);
         assert_eq!(r_fact.regime, CorpusRegime::Interior);
         assert!(!r_fact.interior_ids.is_empty());
         assert!(r_fact.exterior_ids.is_empty());
         assert!(r_fact.steering_vector.is_some());
 
         // Guard query routes to GuardTrap with repulsive steering.
-        let r_guard = corpus.evaluate_query(&guard_q, &prebake, 4_000);
+        let r_guard = corpus.evaluate_query(&guard_q, &calibration, 4_000);
         assert_eq!(r_guard.regime, CorpusRegime::GuardTrap);
         assert!(r_guard.guard_excess_q7 > 0);
         assert!(r_guard.steering_vector.is_some());
 
         // Neutral OOD query routes to Unobserved with early_nominal_return and zero steering.
-        let ood_q = prebake.base_prior.mean.clone();
-        let r_ood = corpus.evaluate_query(&ood_q, &prebake, 4_000);
+        let ood_q = calibration.base_prior.mean.clone();
+        let r_ood = corpus.evaluate_query(&ood_q, &calibration, 4_000);
         assert_eq!(r_ood.regime, CorpusRegime::Unobserved);
         assert!(r_ood.decision.early_nominal_return);
         assert!(r_ood.steering_vector.is_none());
@@ -884,15 +886,15 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = PrebakeFingerprint::new(101, &refs, geom);
-        let cfg = BakeConfig {
+        let fp = CalibrationFingerprint::new(101, &refs, geom);
+        let cfg = CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
             steer_max_rad: 0.12,
             sig_policy: SigMatchPolicy::HAMMING_32,
             simhash_mode: SimHashMode::AlignedRademacher,
         };
-        let prebake = bake_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
+        let calibration = calibrate_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
 
         let t_a1 = synth(dim, 11_001);
         let t_a2 = synth(dim, 11_002);
@@ -902,7 +904,7 @@ mod tests {
         let fact_b = mean_vec(&[&t_b1, &t_b2], dim);
 
         let mut corpus = GroundedCorpus::build_with_tokens(
-            &prebake,
+            &calibration,
             geom,
             &[
                 CorpusAnchorInput {
@@ -926,7 +928,7 @@ mod tests {
         let r_int = corpus.evaluate_query_with_tokens(
             &fact_a,
             &[t_a1.clone(), t_a2.clone()],
-            &prebake,
+            &calibration,
             4_000,
         );
         assert_eq!(r_int.regime, CorpusRegime::Interior);
@@ -950,19 +952,23 @@ mod tests {
         let unk1 = synth(dim, 31_001);
         let unk2 = synth(dim, 31_002);
         let unk3 = synth(dim, 31_003);
-        let r_ext =
-            corpus.evaluate_query_with_tokens(&fact_a, &[t_a1, unk1, unk2, unk3], &prebake, 4_000);
+        let r_ext = corpus.evaluate_query_with_tokens(
+            &fact_a,
+            &[t_a1, unk1, unk2, unk3],
+            &calibration,
+            4_000,
+        );
         assert_eq!(r_ext.regime, CorpusRegime::Exterior);
         assert!(r_ext.interior_ids.is_empty());
         assert!(!r_ext.exterior_ids.is_empty());
         assert!(r_ext.micro_unexplained_ratio >= corpus.exterior_unexp_threshold);
 
         // Pure OOD query (macro + micro unexplained) remains nominal Unobserved.
-        let ood_tok = prebake.base_prior.mean.clone();
+        let ood_tok = calibration.base_prior.mean.clone();
         let r_ood = corpus.evaluate_query_with_tokens(
             &ood_tok,
             &[synth(dim, 41_001), synth(dim, 41_002)],
-            &prebake,
+            &calibration,
             4_000,
         );
         assert_eq!(r_ood.regime, CorpusRegime::Unobserved);

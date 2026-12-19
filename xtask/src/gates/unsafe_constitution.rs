@@ -356,7 +356,8 @@ mod tests {
             "    0\n",
             "}\n",
         );
-        let (ffi_hits, count) = scan_ffi_unsafe_constitution(bad_ffi, "crates/ffi/src/bad.rs");
+        let (ffi_hits, count) =
+            scan_ffi_unsafe_constitution(bad_ffi, "substrate/interpretation/ffi/src/bad.rs");
         assert_eq!(count, 1);
         assert!(ffi_hits.iter().any(|v| v.contains("transmute")));
         assert!(ffi_hits.iter().any(|v| v.contains("too terse")));
@@ -372,22 +373,37 @@ mod tests {
             "    })\n",
             "}\n",
         );
-        let (ok_hits, ok_count) = scan_ffi_unsafe_constitution(good_ffi, "crates/ffi/src/ok.rs");
+        let (ok_hits, ok_count) =
+            scan_ffi_unsafe_constitution(good_ffi, "substrate/interpretation/ffi/src/ok.rs");
         assert_eq!(ok_count, 1);
         assert!(ok_hits.is_empty(), "unexpected FFI hits: {ok_hits:?}");
 
         let bad_allow = "#[allow(dead_code)]\n#[expect(unused)]\npub fn f() {}\n";
         assert_eq!(
-            scan_disallowed_allow_or_expect(bad_allow, "crates/core/src/a.rs", false).len(),
+            scan_disallowed_allow_or_expect(
+                bad_allow,
+                "substrate/abstraction/core/src/a.rs",
+                false
+            )
+            .len(),
             2
         );
         let ffi_item_allow = "#[allow(unsafe_code)]\npub unsafe fn f() {}\n";
         assert!(
-            scan_disallowed_allow_or_expect(ffi_item_allow, "crates/ffi/src/lib.rs", true)
-                .is_empty()
+            scan_disallowed_allow_or_expect(
+                ffi_item_allow,
+                "substrate/interpretation/ffi/src/lib.rs",
+                true
+            )
+            .is_empty()
         );
         assert_eq!(
-            scan_disallowed_allow_or_expect(ffi_item_allow, "crates/core/src/lib.rs", false).len(),
+            scan_disallowed_allow_or_expect(
+                ffi_item_allow,
+                "substrate/abstraction/core/src/lib.rs",
+                false
+            )
+            .len(),
             1
         );
     }

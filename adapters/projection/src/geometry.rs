@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn finite_float_bulwark_guards_nan_inf_and_f32_max_across_projection_math() {
+    fn finite_float_guard_rejects_nan_inf_and_f32_max_across_projection_math() {
         use crate::alignment::linear_gram_alignment;
         use crate::null_calibration::RobustScalarSummary;
         use crate::procrustes::{PairLayout, compute_2d_procrustes_phase_deltas_rad};

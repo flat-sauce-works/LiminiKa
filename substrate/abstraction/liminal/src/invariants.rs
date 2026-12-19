@@ -498,7 +498,7 @@ pub const PULSE_FLAG_JUNCTION_ACTIVE: u16 = 1 << 6;
 pub const PULSE_FLAG_RESIDUAL_EMITTED: u16 = 1 << 7;
 
 /// Pulse flag bit `8`: emitting space is configured as a clockless `Timeless` domain (`0x0100`).
-pub const PULSE_FLAG_TIMELESS_DOMAIN: u16 = 1 << 8;
+pub const PULSE_FLAG_TIMELESS: u16 = 1 << 8;
 
 /// Pulse flag bit `9`: non-veto boundary tension detected during arbitration (`0x0200`).
 pub const PULSE_FLAG_CROSS_KIND_TENSION: u16 = 1 << 9;
@@ -518,7 +518,7 @@ pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_OBSERVED
     | PULSE_FLAG_BOUND_CEILING
     | PULSE_FLAG_JUNCTION_ACTIVE
     | PULSE_FLAG_RESIDUAL_EMITTED
-    | PULSE_FLAG_TIMELESS_DOMAIN
+    | PULSE_FLAG_TIMELESS
     | PULSE_FLAG_CROSS_KIND_TENSION
     | PULSE_FLAG_CLOCK_DRIFT
     | PULSE_FLAG_TOPOLOGY_VIEW;

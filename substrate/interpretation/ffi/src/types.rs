@@ -191,7 +191,7 @@ pub struct LmnkBoundaryPulse {
     /// Bitmask of ports participating in active non-veto boundary tension (offset `28`).
     pub tension_port_mask: u16,
     /// Optional domain classification tag attached by higher layers (`0` = unset, offset `30`).
-    pub domain_tag: u16,
+    pub space_tag: u16,
     /// One-hot bitmask of the single adopted routing lane (`0` or `1 << primary_lane`, offset `32`).
     pub active_lane_mask: u8,
     /// Winning lane index (`0..8`, or sentinel `0xFF` when none, offset `33`).
@@ -260,7 +260,7 @@ impl LmnkBoundaryPulse {
             pressure_delta_q15: p.pressure_delta_q15,
             pulse_flags: p.pulse_flags,
             tension_port_mask: p.tension_port_mask,
-            domain_tag: p.domain_tag,
+            space_tag: p.space_tag,
             active_lane_mask: p.active_lane_mask,
             primary_lane: p.primary_lane,
             tag_violation_mask: p.tag_violation_mask,
@@ -298,7 +298,7 @@ impl LmnkBoundaryPulse {
             pressure_delta_q15: self.pressure_delta_q15,
             pulse_flags: self.pulse_flags,
             tension_port_mask: self.tension_port_mask,
-            domain_tag: self.domain_tag,
+            space_tag: self.space_tag,
             active_lane_mask: self.active_lane_mask,
             primary_lane: self.primary_lane,
             tag_violation_mask: self.tag_violation_mask,
@@ -996,7 +996,7 @@ const _: () = {
         offset_of!(LmnkBoundaryPulse, tension_port_mask)
             == offset_of!(BoundaryPulse, tension_port_mask)
     );
-    assert!(offset_of!(LmnkBoundaryPulse, domain_tag) == offset_of!(BoundaryPulse, domain_tag));
+    assert!(offset_of!(LmnkBoundaryPulse, space_tag) == offset_of!(BoundaryPulse, space_tag));
     assert!(
         offset_of!(LmnkBoundaryPulse, active_lane_mask)
             == offset_of!(BoundaryPulse, active_lane_mask)

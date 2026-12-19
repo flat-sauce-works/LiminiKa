@@ -60,7 +60,7 @@ pub struct BoundaryPulse {
     /// Bitmask of ports participating in active non-veto boundary tension (offset `28`).
     pub tension_port_mask: u16,
     /// Optional domain classification tag attached by higher layers (`0` = unset, offset `30`).
-    pub domain_tag: u16,
+    pub space_tag: u16,
     /// One-hot bitmask of the single adopted routing lane (`0` or `1 << primary_lane`, offset `32`).
     pub active_lane_mask: u8,
     /// Winning lane index (`0..8`, or sentinel `0xFF` when none, offset `33`).
@@ -122,7 +122,7 @@ impl BoundaryPulse {
             pressure_delta_q15: 0,
             pulse_flags: 0,
             tension_port_mask: 0,
-            domain_tag: 0,
+            space_tag: 0,
             active_lane_mask: 0,
             primary_lane: 0,
             tag_violation_mask: 0,
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(offset_of!(BoundaryPulse, pressure_delta_q15), 24);
         assert_eq!(offset_of!(BoundaryPulse, pulse_flags), 26);
         assert_eq!(offset_of!(BoundaryPulse, tension_port_mask), 28);
-        assert_eq!(offset_of!(BoundaryPulse, domain_tag), 30);
+        assert_eq!(offset_of!(BoundaryPulse, space_tag), 30);
         assert_eq!(offset_of!(BoundaryPulse, active_lane_mask), 32);
         assert_eq!(offset_of!(BoundaryPulse, primary_lane), 33);
         assert_eq!(offset_of!(BoundaryPulse, tag_violation_mask), 34);

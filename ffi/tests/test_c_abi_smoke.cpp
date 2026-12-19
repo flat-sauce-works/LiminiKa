@@ -78,7 +78,7 @@ static_assert(offsetof(lmnk_boundary_pulse_t, pressure_q15) == 22U);
 static_assert(offsetof(lmnk_boundary_pulse_t, pressure_delta_q15) == 24U);
 static_assert(offsetof(lmnk_boundary_pulse_t, pulse_flags) == 26U);
 static_assert(offsetof(lmnk_boundary_pulse_t, tension_port_mask) == 28U);
-static_assert(offsetof(lmnk_boundary_pulse_t, domain_tag) == 30U);
+static_assert(offsetof(lmnk_boundary_pulse_t, space_tag) == 30U);
 static_assert(offsetof(lmnk_boundary_pulse_t, active_lane_mask) == 32U);
 static_assert(offsetof(lmnk_boundary_pulse_t, primary_lane) == 33U);
 static_assert(offsetof(lmnk_boundary_pulse_t, tag_violation_mask) == 34U);

@@ -1,14 +1,14 @@
-// name: examples/spec/limina_poc.lmnk
+// name: examples/spec/dialogue_space.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-space limina_root {
+space dialogue_root {
     role = anchor
     allow_bypass = true
     allow_unfold = true
     sig_hint = 0x01020304
     decay_unit_sec = 3600
 
-    space core_dialogue {
+    space active_dialogue {
         parent_port = 1
         role = subspace
         allow_bypass = true
@@ -25,12 +25,12 @@ space limina_root {
         decay_unit_sec = 86400
     }
 
-    space private_journal {
+    space confined_notes {
         parent_port = 3
         role = subspace | temporal
         local_only = true
         restrict = local_only | no_egress
-        state = "state/limina_private.lmnkl"
+        state = "state/confined_notes.lmnkl"
         allow_bypass = true
         sig_hint = 0x31323334
         decay_unit_sec = 7200

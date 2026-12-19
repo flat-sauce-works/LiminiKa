@@ -396,7 +396,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
 
 #[cfg(not(all(miri, windows)))]
 #[test]
-fn counting_alloc_positive_control_canary() {
+fn counting_alloc_positive_control() {
     let guard = AllocGuard::start();
     let boxed = std::hint::black_box(Box::new(1u64));
     let (calls, bytes) = guard.snapshot();

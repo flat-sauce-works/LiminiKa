@@ -2,24 +2,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle adapter synchronizing
-//! `liminika-runtime` [`liminika_runtime::DomainRuntime`] (single state SSOT) and
+//! `liminika-runtime` [`liminika_runtime::Runtime`] (single state SSOT) and
 //! [`liminika_runtime::ResourceBroker`] contention arbitration with a shared-model, byte-budgeted
 //! CPU-RAM LRU <-> `.lmnkc` [`LlmSlotCache`].
 //!
 //! # Single State SSOT & Hybrid Two-Layer Boundary
-//! - `DomainRuntime` is the **sole authoritative owner** of per-space kernel state (`KernelState`,
+//! - `Runtime` is the **sole authoritative owner** of per-space kernel state (`KernelState`,
 //!   `BoundBank`, `TraceBank`, epoch clocks, and `MapTelemetryIndex`).
-//! - [`LlmSlot`] holds strictly model-side calibration artifacts (`Arc<PrebakeArtifact>`,
+//! - [`LlmSlot`] holds strictly model-side calibration artifacts (`Arc<CalibrationProfile>`,
 //!   `Arc<SimHashEncoder>`) and lightweight text lookup memory (`ShortTextMemory`) — zero
 //!   duplicated kernel state banks.
-//! - Every [`PagedLlmRuntime::step_domain`] emits a `.lmnkc`-free [`LlmContourDirective`] via
+//! - Every [`PagedLlmRuntime::step_space`] emits a `.lmnkc`-free [`LlmContourDirective`] via
 //!   [`LlmContourProjector`] (usable directly by sidecar runtimes such as `llama.cpp`), while
 //!   optional deep RoPE phase steering ([`SteeredPhaseOutcome`]) is produced strictly through
 //!   [`DeepRopeSteerer`] under a live `Lv.1` `Clearance<Action, JunctionMatchInfo>` witness.
 //! - Scaling from `16` to `4,096` spaces incurs **`0 B` GPU VRAM growth**: all resident slots
 //!   live in a byte-budgeted CPU RAM LRU working set backed by confined SSD `.lmnkc` caches.
 
-mod broker_domain;
+mod broker_client;
 mod slot_cache;
 mod turn_pipeline;
 
@@ -32,11 +32,12 @@ use liminika_liminal::{
     Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q7_UNIT, Q15_UNIT, RESTRICT_NO_EGRESS,
 };
 use liminika_runtime::{
-    AxisTelemetrySnapshot, DecayUnitSec, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
-    DomainStepRequest, DomainWholeView, EXT_CACHE, ExecutorSlotId, GraphBlueprint, PagerError,
-    PathGuardError, SpaceId, TelemetryScope, TopologyGraph, WallClockSec,
+    AxisTelemetrySnapshot, DecayUnitSec, EXT_CACHE, ExecutorSlotId, GraphBlueprint, PagerError,
+    PathGuardError, Runtime, RuntimeError, SpaceId, StepOutcome, StepRequest, TelemetryScope,
+    TopologyGraph, WallClockSec, WholeView,
 };
 
+use crate::calibration::CalibrationError;
 use crate::confinement::{PackScope, REDACTED_LABEL, TextSensitivity, scrub_string_capacity};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::diagnostics::{DiagnosticEventCode, SanitizedEvent};
@@ -44,11 +45,10 @@ use crate::kernel_adapter::{
     DEFAULT_MEMORY_CAPACITY, LlmTurnInput, ShortTextEntry, ShortTextMemory,
 };
 use crate::packer::BudgetHint;
-use crate::prebake::PrebakeError;
 use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
 
-pub use self::broker_domain::{
-    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, LlmBrokerDomain, MAX_QUARANTINED_RESTORE_SLOTS,
+pub use self::broker_client::{
+    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, LlmBrokerClient, MAX_QUARANTINED_RESTORE_SLOTS,
     MAX_RESTORE_RETRIES,
 };
 pub use self::slot_cache::{LlmSlot, LlmSlotCache, LlmSlotStats, SlotMatchConfig};
@@ -108,11 +108,11 @@ impl BudgetHint {
 }
 
 impl LlmContourProjector {
-    /// Projects a [`LlmContourDirective`] directly from a full `Lv.3` [`DomainStepOutcome`],
+    /// Projects a [`LlmContourDirective`] directly from a full `Lv.3` [`StepOutcome`],
     /// incorporating macro spread, absence decay ticks, and on-demand `Timeless`
     /// cross-boundary consultations.
     #[must_use]
-    pub fn project_from_outcome(outcome: &DomainStepOutcome) -> LlmContourDirective {
+    pub fn project_from_outcome(outcome: &StepOutcome) -> LlmContourDirective {
         let timeless_count = outcome.timeless_links_consulted.min(usize::from(u16::MAX)) as u16;
         Self::project_from_decision_with_context(
             &outcome.decision,
@@ -135,22 +135,22 @@ pub const MAX_FOCUS_FLOOR_SLOTS: usize = 2;
 /// Structured fail-closed error returned by [`LlmSlotCache`] and [`PagedLlmRuntime`].
 #[derive(Debug)]
 pub enum LlmRuntimeError {
-    /// Underlying `liminika-runtime` [`DomainRuntime`] failure.
-    DomainRuntime(DomainRuntimeError),
+    /// Underlying `liminika-runtime` [`Runtime`] failure.
+    Runtime(RuntimeError),
     /// Confined SSD path guard rejection.
     PathGuard(PathGuardError),
-    /// `.lmnkc` prebake codec or model fingerprint mismatch failure for a bound slot (fail-closed).
-    Prebake {
+    /// `.lmnkc` calibration codec or model fingerprint mismatch failure for a bound slot (fail-closed).
+    Calibration {
         /// Offending executor slot handle.
         slot: ExecutorSlotId,
-        /// Underlying codec error (e.g., [`PrebakeError::FingerprintMismatch`]).
-        error: PrebakeError,
+        /// Underlying codec error (e.g., [`CalibrationError::FingerprintMismatch`]).
+        error: CalibrationError,
     },
-    /// Shared `.lmnkc` prebake codec failure not tied to a single executor slot (zero raw path
+    /// Shared `.lmnkc` calibration codec failure not tied to a single executor slot (zero raw path
     /// payload).
-    SharedPrebake {
+    SharedCalibration {
         /// Underlying codec error.
-        error: PrebakeError,
+        error: CalibrationError,
     },
     /// Space or direct slot lookup referenced an unregistered [`ExecutorSlotId`] or had no binding.
     UnregisteredSlot {
@@ -161,7 +161,7 @@ pub enum LlmRuntimeError {
     },
     /// `.lmnkc` path did not use the universal `.lmnkc` extension (zero raw path payload).
     InvalidCacheExtension,
-    /// Decoded [`crate::prebake::PrebakeArtifact`] failed model-slot SimHash or dimension check.
+    /// Decoded [`crate::calibration::CalibrationProfile`] failed model-slot SimHash or dimension check.
     SlotConstructionFailed(ExecutorSlotId),
     /// Sanitized bounded filesystem I/O error (structured `ErrorKind` only; zero raw path text).
     Io {
@@ -175,13 +175,13 @@ pub enum LlmRuntimeError {
 impl fmt::Display for LlmRuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DomainRuntime(e) => write!(f, "domain runtime error: {e}"),
+            Self::Runtime(e) => write!(f, "domain runtime error: {e}"),
             Self::PathGuard(e) => write!(f, "cache path guard error: {e}"),
-            Self::Prebake { slot, error } => {
-                write!(f, "prebake cache fault for slot {}: {error}", slot.0)
+            Self::Calibration { slot, error } => {
+                write!(f, "calibration cache fault for slot {}: {error}", slot.0)
             }
-            Self::SharedPrebake { error } => {
-                write!(f, "shared prebake cache fault: {error}")
+            Self::SharedCalibration { error } => {
+                write!(f, "shared calibration cache fault: {error}")
             }
             Self::UnregisteredSlot { space, slot } => match (space, slot) {
                 (Some(sp), Some(s)) => write!(
@@ -213,15 +213,15 @@ impl fmt::Display for LlmRuntimeError {
 
 impl std::error::Error for LlmRuntimeError {}
 
-impl From<DomainRuntimeError> for LlmRuntimeError {
-    fn from(e: DomainRuntimeError) -> Self {
-        Self::DomainRuntime(e)
+impl From<RuntimeError> for LlmRuntimeError {
+    fn from(e: RuntimeError) -> Self {
+        Self::Runtime(e)
     }
 }
 
 impl From<PagerError> for LlmRuntimeError {
     fn from(e: PagerError) -> Self {
-        Self::DomainRuntime(DomainRuntimeError::Pager(e))
+        Self::Runtime(RuntimeError::Pager(e))
     }
 }
 
@@ -231,21 +231,21 @@ impl From<PathGuardError> for LlmRuntimeError {
     }
 }
 
-/// Combined outcome emitted by [`PagedLlmRuntime::step_domain`].
+/// Combined outcome emitted by [`PagedLlmRuntime::step_space`].
 #[derive(Debug)]
 pub struct PagedLlmStepOutcome {
-    /// Underlying `liminika-runtime` single-SSOT [`DomainStepOutcome`].
-    pub domain_outcome: DomainStepOutcome,
-    /// `.lmnkc`-free structured contour directive projected from `domain_outcome`.
+    /// Underlying `liminika-runtime` single-SSOT [`StepOutcome`].
+    pub step_outcome: StepOutcome,
+    /// `.lmnkc`-free structured contour directive projected from `step_outcome`.
     pub contour: LlmContourDirective,
     /// Optional clearance-gated deep RoPE phase outcome (populated strictly when `focus_id` has a
-    /// resident `.lmnkc` [`LlmSlot`] AND `domain_outcome.decision.action_clearance()` is live).
+    /// resident `.lmnkc` [`LlmSlot`] AND `step_outcome.decision.action_clearance()` is live).
     pub steered: Option<SteeredPhaseOutcome>,
-    /// Resident space count inside [`DomainRuntime`] after this turn.
+    /// Resident space count inside [`Runtime`] after this turn.
     pub resident_spaces: usize,
     /// Resident [`LlmSlot`] count inside [`LlmSlotCache`] after this turn.
     pub resident_llm_slots: usize,
-    /// Number of unique interned [`Arc<crate::prebake::PrebakeArtifact>`] profiles shared in RAM.
+    /// Number of unique interned [`Arc<crate::calibration::CalibrationProfile>`] profiles shared in RAM.
     pub shared_model_count: usize,
     /// Deduplicated CPU system RAM bytes occupied by shared models + resident private slots.
     pub resident_llm_ram_bytes: usize,
@@ -256,9 +256,9 @@ pub struct PagedLlmStepOutcome {
 /// Combined single-SSOT LLM turn outcome emitted by [`PagedLlmRuntime::process_llm_turn`].
 #[derive(Debug)]
 pub struct PagedLlmTurnOutcome {
-    /// Authoritative [`DomainStepOutcome`] emitted by [`DomainRuntime`].
-    pub domain_outcome: DomainStepOutcome,
-    /// Pure-data contour directive projected from `domain_outcome` (`.lmnkc`-free).
+    /// Authoritative [`StepOutcome`] emitted by [`Runtime`].
+    pub step_outcome: StepOutcome,
+    /// Pure-data contour directive projected from `step_outcome` (`.lmnkc`-free).
     pub contour: LlmContourDirective,
     /// Optional clearance-gated deep RoPE steering outcome via [`DeepRopeSteerer`].
     pub steered: Option<SteeredPhaseOutcome>,
@@ -276,17 +276,17 @@ pub struct PagedLlmTurnOutcome {
     pub residual_ratio: f32,
     /// Peak cosine against residualized neutral references.
     pub neutral_coherence: f32,
-    /// `true` when `DomainRuntime` minted a live `Clearance<Action>` witness without egress block.
+    /// `true` when `Runtime` minted a live `Clearance<Action>` witness without egress block.
     pub action_clearance_granted: bool,
-    /// `true` when `DomainRuntime` minted a live `Clearance<Commit>` witness without egress block.
+    /// `true` when `Runtime` minted a live `Clearance<Commit>` witness without egress block.
     pub commit_clearance_granted: bool,
     /// `true` when `TAINTED_EGRESS_TRIAD` or scope egress confinement blocked egress.
     pub egress_blocked: bool,
-    /// `true` when a novel non-vetoed turn sedimented a fragment into `DomainRuntime` + text memory.
-    pub sedimented_trace: bool,
+    /// `true` when a novel non-vetoed turn deposited a fragment into `Runtime` + text memory.
+    pub trace_deposited: bool,
     /// Recalled text fragment strictly gated by `Action` clearance and non-secret confinement.
     pub recalled_memory: Option<ShortTextEntry>,
-    /// Resident space count inside [`DomainRuntime`] after this turn.
+    /// Resident space count inside [`Runtime`] after this turn.
     pub resident_spaces: usize,
     /// Resident [`LlmSlot`] count inside [`LlmSlotCache`] after this turn.
     pub resident_llm_slots: usize,
@@ -383,25 +383,25 @@ impl fmt::Debug for SidecarTurnInput {
 /// [`PagedLlmRuntime::process_sidecar_turn`].
 #[derive(Debug)]
 pub struct PagedLlmSidecarOutcome {
-    /// Authoritative [`DomainStepOutcome`] emitted by [`DomainRuntime`].
-    pub domain_outcome: DomainStepOutcome,
-    /// Pure-data contour directive projected from `domain_outcome` (`.lmnkc`-free).
+    /// Authoritative [`StepOutcome`] emitted by [`Runtime`].
+    pub step_outcome: StepOutcome,
+    /// Pure-data contour directive projected from `step_outcome` (`.lmnkc`-free).
     pub contour: LlmContourDirective,
     /// Input epistemic [`Lacuna`] submitted on this turn.
     pub input_lacuna: Lacuna,
     /// Deterministic 32-bit locality signature used for kernel stepping and memory matching.
     pub locality_sig: u32,
-    /// `true` when `DomainRuntime` minted a live `Clearance<Action>` witness without egress block.
+    /// `true` when `Runtime` minted a live `Clearance<Action>` witness without egress block.
     pub action_clearance_granted: bool,
-    /// `true` when `DomainRuntime` minted a live `Clearance<Commit>` witness without egress block.
+    /// `true` when `Runtime` minted a live `Clearance<Commit>` witness without egress block.
     pub commit_clearance_granted: bool,
     /// `true` when `TAINTED_EGRESS_TRIAD` or scope egress confinement blocked egress.
     pub egress_blocked: bool,
-    /// `true` when a novel non-vetoed turn sedimented a fragment into `DomainRuntime` + sidecar memory.
-    pub sedimented_trace: bool,
+    /// `true` when a novel non-vetoed turn deposited a fragment into `Runtime` + sidecar memory.
+    pub trace_deposited: bool,
     /// Recalled text fragment strictly gated by `Action` clearance and non-secret confinement.
     pub recalled_memory: Option<ShortTextEntry>,
-    /// Resident space count inside [`DomainRuntime`] after this turn.
+    /// Resident space count inside [`Runtime`] after this turn.
     pub resident_spaces: usize,
     /// Resident [`LlmSlot`] count inside [`LlmSlotCache`] after this turn (`0` in pure sidecar mode).
     pub resident_llm_slots: usize,
@@ -409,23 +409,23 @@ pub struct PagedLlmSidecarOutcome {
     pub gpu_vram_delta_bytes: usize,
 }
 
-/// Synchronized single-SSOT runtime composing `liminika-runtime` [`DomainRuntime`] and `liminika-llm`
+/// Synchronized single-SSOT runtime composing `liminika-runtime` [`Runtime`] and `liminika-llm`
 /// [`LlmSlotCache`] strictly through opaque [`ExecutorSlotId`] lifecycle callbacks.
 ///
 /// Supports both `.lmnkc`-free sidecar spaces (emitting [`LlmContourDirective`] only) and
 /// `.lmnkc`-backed deep-steering spaces (emitting both [`LlmContourDirective`] and
-/// clearance-gated [`SteeredPhaseOutcome`]) within one unified [`DomainRuntime`].
+/// clearance-gated [`SteeredPhaseOutcome`]) within one unified [`Runtime`].
 pub struct PagedLlmRuntime {
-    runtime: DomainRuntime,
+    runtime: Runtime,
     llm_cache: LlmSlotCache,
     sidecar_memories: BTreeMap<SpaceId, ShortTextMemory<DEFAULT_MEMORY_CAPACITY>>,
 }
 
 impl PagedLlmRuntime {
-    /// Binds a domain-agnostic single-SSOT [`DomainRuntime`] with a CPU-RAM LRU <-> SSD `.lmnkc`
+    /// Binds a domain-agnostic single-SSOT [`Runtime`] with a CPU-RAM LRU <-> SSD `.lmnkc`
     /// [`LlmSlotCache`].
     #[must_use]
-    pub fn new(runtime: DomainRuntime, llm_cache: LlmSlotCache) -> Self {
+    pub fn new(runtime: Runtime, llm_cache: LlmSlotCache) -> Self {
         Self {
             runtime,
             llm_cache,
@@ -436,7 +436,7 @@ impl PagedLlmRuntime {
     /// Creates a `.lmnkc`-free sidecar runtime over `runtime` with zero registered `.lmnkc` slots
     /// and zero cache filesystem reads.
     #[must_use]
-    pub fn new_sidecar(runtime: DomainRuntime) -> Self {
+    pub fn new_sidecar(runtime: Runtime) -> Self {
         Self {
             runtime,
             llm_cache: LlmSlotCache::empty_sidecar(),
@@ -454,37 +454,37 @@ impl PagedLlmRuntime {
         self.sidecar_memories.get(&space_id)
     }
 
-    /// Borrows the authoritative [`DomainRuntime`].
+    /// Borrows the authoritative [`Runtime`].
     #[inline]
     #[must_use]
-    pub const fn domain_runtime(&self) -> &DomainRuntime {
+    pub const fn runtime(&self) -> &Runtime {
         &self.runtime
     }
 
-    /// Mutably borrows the authoritative [`DomainRuntime`].
+    /// Mutably borrows the authoritative [`Runtime`].
     #[inline]
     #[must_use]
-    pub fn domain_runtime_mut(&mut self) -> &mut DomainRuntime {
+    pub fn runtime_mut(&mut self) -> &mut Runtime {
         &mut self.runtime
     }
 
-    /// Mutably borrows both the owned [`DomainRuntime`] and [`LlmSlotCache`] via a disjoint split
-    /// borrow so callers can wire [`LlmBrokerDomain`] directly into
-    /// [`DomainRuntime::arbitrate_resources`] with zero borrow conflicts.
+    /// Mutably borrows both the owned [`Runtime`] and [`LlmSlotCache`] via a disjoint split
+    /// borrow so callers can wire [`LlmBrokerClient`] directly into
+    /// [`Runtime::arbitrate_resources`] with zero borrow conflicts.
     #[inline]
     #[must_use]
-    pub fn parts_mut(&mut self) -> (&mut DomainRuntime, &mut LlmSlotCache) {
+    pub fn parts_mut(&mut self) -> (&mut Runtime, &mut LlmSlotCache) {
         (&mut self.runtime, &mut self.llm_cache)
     }
 
-    /// Borrows the immutable structural [`TopologyGraph`] owned by [`DomainRuntime`].
+    /// Borrows the immutable structural [`TopologyGraph`] owned by [`Runtime`].
     #[inline]
     #[must_use]
     pub fn graph(&self) -> &Arc<TopologyGraph> {
         self.runtime.graph()
     }
 
-    /// Flushes all dirty persistent spaces in [`DomainRuntime`] to the backing state store.
+    /// Flushes all dirty persistent spaces in [`Runtime`] to the backing state store.
     ///
     /// # Errors
     /// Returns [`LlmRuntimeError`] in ephemeral mode or on backing store I/O failure.
@@ -492,22 +492,22 @@ impl PagedLlmRuntime {
         Ok(self.runtime.flush_all()?)
     }
 
-    /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] over the owned
-    /// [`DomainRuntime`].
+    /// Projects a zero-copy, visibility-scoped read-only [`WholeView`] over the owned
+    /// [`Runtime`].
     #[inline]
     #[must_use]
-    pub fn whole_view(&self, scope: TelemetryScope) -> DomainWholeView<'_> {
+    pub fn whole_view(&self, scope: TelemetryScope) -> WholeView<'_> {
         self.runtime.whole_view(scope)
     }
 
-    /// Projects a strictly [`TelemetryScope::PublicOnly`] zero-copy read-only [`DomainWholeView`].
+    /// Projects a strictly [`TelemetryScope::PublicOnly`] zero-copy read-only [`WholeView`].
     #[inline]
     #[must_use]
-    pub fn public_whole_view(&self) -> DomainWholeView<'_> {
+    pub fn public_whole_view(&self) -> WholeView<'_> {
         self.runtime.public_whole_view()
     }
 
-    /// Atomically replaces the active [`TopologyGraph`] inside [`DomainRuntime`] strictly after
+    /// Atomically replaces the active [`TopologyGraph`] inside [`Runtime`] strictly after
     /// consuming an affine `Lv.1` [`Clearance<Commit, JunctionMatchInfo>`], synchronizing slot
     /// evictions into [`LlmSlotCache`].
     ///
@@ -555,7 +555,7 @@ impl PagedLlmRuntime {
         &mut self.llm_cache
     }
 
-    /// Executes one domain turn through [`DomainRuntime`] while synchronizing [`LlmSlotCache`]
+    /// Executes one domain turn through [`Runtime`] while synchronizing [`LlmSlotCache`]
     /// in lockstep, updating the focus accuracy floor (`focus_id` + immediate parent hub),
     /// projecting a `.lmnkc`-free [`LlmContourDirective`], and optionally computing a
     /// clearance-gated [`SteeredPhaseOutcome`] via [`DeepRopeSteerer`].
@@ -565,12 +565,12 @@ impl PagedLlmRuntime {
     ///
     /// # Errors
     /// Returns [`LlmRuntimeError`] on runtime fault or fail-closed `.lmnkc` cache load error
-    /// (such as [`PrebakeError::FingerprintMismatch`]).
-    pub fn step_domain(
+    /// (such as [`CalibrationError::FingerprintMismatch`]).
+    pub fn step_space(
         &mut self,
-        req: DomainStepRequest<'_>,
+        req: StepRequest<'_>,
     ) -> Result<PagedLlmStepOutcome, LlmRuntimeError> {
-        self.step_domain_inner(req, None)
+        self.step_space_inner(req, None)
     }
 
     fn space_is_confined(graph: &TopologyGraph, space_id: SpaceId) -> bool {
@@ -596,9 +596,9 @@ impl PagedLlmRuntime {
             .public_resident_metrics(|sid| Self::space_is_confined(graph, sid))
     }
 
-    fn step_domain_inner(
+    fn step_space_inner(
         &mut self,
-        req: DomainStepRequest<'_>,
+        req: StepRequest<'_>,
         preloaded_slot: Option<ExecutorSlotId>,
     ) -> Result<PagedLlmStepOutcome, LlmRuntimeError> {
         let prev_focus_floor = self.llm_cache.focus_floor();
@@ -623,13 +623,13 @@ impl PagedLlmRuntime {
             preloaded_slot,
             first_error: None,
         };
-        let step_result = self.runtime.step_domain(req, Some(&mut sync));
+        let step_result = self.runtime.step_space(req, Some(&mut sync));
         if let Some(err) = sync.first_error {
             self.llm_cache
                 .set_focus_floor(prev_focus_floor[0], prev_focus_floor[1]);
             return Err(err);
         }
-        let domain_outcome = match step_result {
+        let step_outcome = match step_result {
             Ok(out) => out,
             Err(err) => {
                 self.llm_cache
@@ -637,17 +637,17 @@ impl PagedLlmRuntime {
                 return Err(err.into());
             }
         };
-        let contour = LlmContourProjector::project_from_outcome(&domain_outcome);
+        let contour = LlmContourProjector::project_from_outcome(&step_outcome);
         let steered = primary_slot
             .and_then(|slot_id| self.llm_cache.resident(slot_id))
             .and_then(|slot| {
-                DeepRopeSteerer::steer_decision(&domain_outcome.decision, slot.artifact())
+                DeepRopeSteerer::steer_decision(&step_outcome.decision, slot.artifact())
             });
         let (resident_llm_slots, resident_llm_ram_bytes, shared_model_count) =
             self.public_slot_metrics();
 
         Ok(PagedLlmStepOutcome {
-            domain_outcome,
+            step_outcome,
             contour,
             steered,
             resident_spaces: self.public_resident_space_count(),
@@ -659,15 +659,15 @@ impl PagedLlmRuntime {
     }
 
     /// Executes one full LLM activation turn on `space_id` strictly through the single
-    /// [`DomainRuntime`] state SSOT (`0` duplicated kernel banks inside [`LlmSlot`]).
+    /// [`Runtime`] state SSOT (`0` duplicated kernel banks inside [`LlmSlot`]).
     ///
     /// Uses `space_id`'s `.lmnkc` [`LlmSlot`] exclusively for residualization, SimHash encoding,
     /// OOD null calibration, and text-memory lookup, then submits a zero-override `KernelInput`
-    /// (`lane_scores_q7 = [0; MAX_LANES]`) to [`Self::step_domain`].
+    /// (`lane_scores_q7 = [0; MAX_LANES]`) to [`Self::step_space`].
     ///
     /// # Errors
     /// Returns [`LlmRuntimeError`] if `space_id` is unknown, lacks a bound slot, `.lmnkc`
-    /// loading fails, or [`DomainRuntime::step_domain`] returns an error.
+    /// loading fails, or [`Runtime::step_space`] returns an error.
     pub fn process_llm_turn(
         &mut self,
         space_id: SpaceId,
@@ -680,7 +680,7 @@ impl PagedLlmRuntime {
             .node(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
         if input.reads_secret && !node.is_local_only {
-            return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(space_id).into());
+            return Err(RuntimeError::ConfidentialInputInPortableSpace(space_id).into());
         }
         let topology = *self
             .runtime
@@ -743,8 +743,8 @@ impl PagedLlmRuntime {
             faults: [input.external_fault, input.external_fault],
         };
         let mut hop_budget = StepBudget::new(8);
-        let step_out = match self.step_domain_inner(
-            DomainStepRequest {
+        let step_out = match self.step_space_inner(
+            StepRequest {
                 focus_id: space_id,
                 base_input: &kernel_input,
                 query_sig: prep.locality_sig,
@@ -774,7 +774,7 @@ impl PagedLlmRuntime {
             evaluate_turn_clearances(
                 &topology,
                 &kernel_input,
-                &step_out.domain_outcome,
+                &step_out.step_outcome,
                 input.requests_egress,
             );
         let mut contour = step_out.contour;
@@ -792,14 +792,14 @@ impl PagedLlmRuntime {
         };
 
         let mut recalled_memory = None;
-        let mut sedimented_trace = false;
-        let record_epoch = step_out.domain_outcome.pulse.epoch_id;
-        let record_id = if step_out.domain_outcome.pulse.locality_sig != 0 {
-            step_out.domain_outcome.pulse.locality_sig
+        let mut trace_deposited = false;
+        let record_epoch = step_out.step_outcome.pulse.epoch_id;
+        let record_id = if step_out.step_outcome.pulse.locality_sig != 0 {
+            step_out.step_outcome.pulse.locality_sig
         } else {
             prep.locality_sig
         };
-        let should_sediment = !step_out.domain_outcome.decision.turn_taint_vetoed
+        let should_deposit = !step_out.step_outcome.decision.turn_taint_vetoed
             && !faulted
             && !egress_blocked
             && matches!(prep.input_lacuna, Lacuna::Exterior);
@@ -819,12 +819,11 @@ impl PagedLlmRuntime {
                         !entry.is_secret || (input.reads_secret && !input.requests_egress)
                     });
             }
-            if should_sediment {
+            if should_deposit {
                 let turn_touched_secret = space_is_confined
                     || input.reads_secret
-                    || (step_out.domain_outcome.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
-                    || (step_out.domain_outcome.pulse.taint_restrict_mask & RESTRICT_NO_EGRESS)
-                        != 0
+                    || (step_out.step_outcome.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
+                    || (step_out.step_outcome.pulse.taint_restrict_mask & RESTRICT_NO_EGRESS) != 0
                     || prep.recalled_policy_tag.has_any(POLICY_TAG_SECRET)
                     || (prep.recalled_restrict_mask & RESTRICT_NO_EGRESS) != 0;
                 slot.text_memory_mut().insert(ShortTextEntry {
@@ -842,8 +841,8 @@ impl PagedLlmRuntime {
             {
                 slot.text_memory_mut().prune_stale(&state.trace_bank);
             }
-            if should_sediment {
-                sedimented_trace = slot.text_memory().by_id(record_id).is_some();
+            if should_deposit {
+                trace_deposited = slot.text_memory().by_id(record_id).is_some();
             }
         }
 
@@ -854,7 +853,7 @@ impl PagedLlmRuntime {
         };
 
         Ok(PagedLlmTurnOutcome {
-            domain_outcome: step_out.domain_outcome,
+            step_outcome: step_out.step_outcome,
             contour,
             steered,
             input_lacuna: prep.input_lacuna,
@@ -867,7 +866,7 @@ impl PagedLlmRuntime {
             action_clearance_granted,
             commit_clearance_granted,
             egress_blocked,
-            sedimented_trace,
+            trace_deposited,
             recalled_memory,
             resident_spaces: step_out.resident_spaces,
             resident_llm_slots: step_out.resident_llm_slots,
@@ -875,15 +874,15 @@ impl PagedLlmRuntime {
         })
     }
 
-    /// Executes one `.lmnkc`-free sidecar turn on `space_id` strictly through [`DomainRuntime`]
+    /// Executes one `.lmnkc`-free sidecar turn on `space_id` strictly through [`Runtime`]
     /// and [`LlmContourProjector`] without loading or mutating any [`LlmSlotCache`] entries.
     ///
     /// Preserves bit-exact `Paged` vs `Unpaged` parity, monotonic secret recall taint propagation,
-    /// 2-hop sedimentation confinement, and [`DomainWholeView`] `PublicOnly` non-interference
+    /// 2-hop deposition confinement, and [`WholeView`] `PublicOnly` non-interference
     /// while keeping `.lmnkc` cache residency and GPU VRAM growth at strictly `0 B`.
     ///
     /// # Errors
-    /// Returns [`LlmRuntimeError`] if `space_id` is unknown or [`DomainRuntime::step_domain`]
+    /// Returns [`LlmRuntimeError`] if `space_id` is unknown or [`Runtime::step_space`]
     /// fails.
     pub fn process_sidecar_turn(
         &mut self,
@@ -897,7 +896,7 @@ impl PagedLlmRuntime {
             .node(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
         if input.reads_secret && !node.is_local_only {
-            return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(space_id).into());
+            return Err(RuntimeError::ConfidentialInputInPortableSpace(space_id).into());
         }
         let topology = *self
             .runtime
@@ -927,8 +926,8 @@ impl PagedLlmRuntime {
             faults: [input.external_fault, input.external_fault],
         };
         let mut hop_budget = StepBudget::new(8);
-        let domain_outcome = self.runtime.step_domain(
-            DomainStepRequest {
+        let step_outcome = self.runtime.step_space(
+            StepRequest {
                 focus_id: space_id,
                 base_input: &kernel_input,
                 query_sig: prep.locality_sig,
@@ -938,12 +937,12 @@ impl PagedLlmRuntime {
             },
             None,
         )?;
-        let mut contour = LlmContourProjector::project_from_outcome(&domain_outcome);
+        let mut contour = LlmContourProjector::project_from_outcome(&step_outcome);
         let (egress_blocked, faulted, action_clearance_granted, commit_clearance_granted) =
             evaluate_turn_clearances(
                 &topology,
                 &kernel_input,
-                &domain_outcome,
+                &step_outcome,
                 input.requests_egress,
             );
         reconcile_contour_clearances(
@@ -955,14 +954,14 @@ impl PagedLlmRuntime {
         );
 
         let mut recalled_memory = None;
-        let mut sedimented_trace = false;
-        let record_epoch = domain_outcome.pulse.epoch_id;
-        let record_id = if domain_outcome.pulse.locality_sig != 0 {
-            domain_outcome.pulse.locality_sig
+        let mut trace_deposited = false;
+        let record_epoch = step_outcome.pulse.epoch_id;
+        let record_id = if step_outcome.pulse.locality_sig != 0 {
+            step_outcome.pulse.locality_sig
         } else {
             prep.locality_sig
         };
-        let should_sediment = !domain_outcome.decision.turn_taint_vetoed
+        let should_deposit = !step_outcome.decision.turn_taint_vetoed
             && !faulted
             && !egress_blocked
             && matches!(prep.input_lacuna, Lacuna::Exterior);
@@ -982,11 +981,11 @@ impl PagedLlmRuntime {
                 .and_then(|id| mem.by_id(id).cloned())
                 .filter(|entry| !entry.is_secret || (input.reads_secret && !input.requests_egress));
         }
-        if should_sediment {
+        if should_deposit {
             let turn_touched_secret = space_is_confined
                 || input.reads_secret
-                || (domain_outcome.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
-                || (domain_outcome.pulse.taint_restrict_mask & RESTRICT_NO_EGRESS) != 0
+                || (step_outcome.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
+                || (step_outcome.pulse.taint_restrict_mask & RESTRICT_NO_EGRESS) != 0
                 || prep.recalled_policy_tag.has_any(POLICY_TAG_SECRET)
                 || (prep.recalled_restrict_mask & RESTRICT_NO_EGRESS) != 0;
             self.sidecar_memories
@@ -1009,8 +1008,8 @@ impl PagedLlmRuntime {
             {
                 mem.prune_stale(&state.trace_bank);
             }
-            if should_sediment {
-                sedimented_trace = mem.by_id(record_id).is_some();
+            if should_deposit {
+                trace_deposited = mem.by_id(record_id).is_some();
             }
             prune_empty = mem.is_empty();
         }
@@ -1022,14 +1021,14 @@ impl PagedLlmRuntime {
         let (resident_llm_slots, _, _) = self.public_slot_metrics();
 
         Ok(PagedLlmSidecarOutcome {
-            domain_outcome,
+            step_outcome,
             contour,
             input_lacuna: prep.input_lacuna,
             locality_sig: prep.locality_sig,
             action_clearance_granted,
             commit_clearance_granted,
             egress_blocked,
-            sedimented_trace,
+            trace_deposited,
             recalled_memory,
             resident_spaces,
             resident_llm_slots,
@@ -1065,7 +1064,7 @@ fn reconcile_contour_clearances(
 fn evaluate_turn_clearances(
     topology: &liminika_kernel::SpaceTopology,
     kernel_input: &liminika_kernel::KernelInput,
-    domain_outcome: &DomainStepOutcome,
+    step_outcome: &StepOutcome,
     requests_egress: bool,
 ) -> (bool, bool, bool, bool) {
     let mut port_restricts = [0u8; liminika_liminal::MAX_PORTS];
@@ -1077,17 +1076,17 @@ fn evaluate_turn_clearances(
             .policy_tag
             .union(kernel_input.observations[i].tags());
     }
-    let egress_blocked = domain_outcome.decision.turn_taint_vetoed
-        || domain_outcome.pulse.egress_blocked_mask != 0
+    let egress_blocked = step_outcome.decision.turn_taint_vetoed
+        || step_outcome.pulse.egress_blocked_mask != 0
         || (requests_egress
             && kernel_input
                 .scope
                 .blocks_write_egress(&port_restricts, &port_tags));
-    let faulted = domain_outcome.pulse.is_fault();
+    let faulted = step_outcome.pulse.is_fault();
     let action_clearance_granted =
-        !faulted && !egress_blocked && domain_outcome.decision.action_clearance().is_some();
+        !faulted && !egress_blocked && step_outcome.decision.action_clearance().is_some();
     let commit_clearance_granted =
-        action_clearance_granted && domain_outcome.decision.commit_clearance().is_some();
+        action_clearance_granted && step_outcome.decision.commit_clearance().is_some();
     (
         egress_blocked,
         faulted,

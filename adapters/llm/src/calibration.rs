@@ -1,9 +1,9 @@
-// name: adapters/llm/src/prebake.rs
+// name: adapters/llm/src/calibration.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Disposable compiled model calibration cache (`.lmnkc`): a pure binary codec for startup
 //! calibration
-//! results plus the deterministic bake routine that produces them.
+//! results plus the deterministic calibrate routine that produces them.
 //!
 //! The codec wraps `Lv.2` [`liminika_core::container`] (64-byte aligned, CRC32-protected, custom
 //! section namespace `0x0100..=0xFEFF`, flags `COMPILED_CACHE | LOCAL`). It performs **no file
@@ -11,7 +11,7 @@
 //! responsibility boundary strictly orthogonal. Every decode path is fail-closed: a fingerprint
 //! mismatch,
 //! schema mismatch, CRC32 corruption, truncation, or any non-finite float yields an error so the
-//! caller can safely fall back to a fresh bake.
+//! caller can safely fall back to a fresh calibrate.
 
 use liminika_core::{
     CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
@@ -34,21 +34,21 @@ use crate::simhash::{
     build_orthogonal_simhash_axes, pack_axes_to_rademacher_signs,
 };
 
-/// Prebake schema version (v2 adds `SECTION_PREBAKE_SIMHASH` and rejects legacy v1 caches).
-pub const PREBAKE_SCHEMA_VERSION: u32 = 2;
+/// Calibration schema version (v2 adds `SECTION_CALIBRATION_SIMHASH` and rejects legacy v1 caches).
+pub const CALIBRATION_SCHEMA_VERSION: u32 = 2;
 
 /// Custom section `0x0100`: fingerprint, layer mask, signature policy, steering scale.
-pub const SECTION_PREBAKE_META: u16 = 0x0100;
+pub const SECTION_CALIBRATION_META: u16 = 0x0100;
 /// Custom section `0x0101`: [`BasePriorProfile`] mean and common-mode basis.
-pub const SECTION_PREBAKE_PRIOR: u16 = 0x0101;
+pub const SECTION_CALIBRATION_PRIOR: u16 = 0x0101;
 /// Custom section `0x0102`: [`NullCalibrationEnvelope`] statistics.
-pub const SECTION_PREBAKE_ENVELOPE: u16 = 0x0102;
+pub const SECTION_CALIBRATION_ENVELOPE: u16 = 0x0102;
 /// Custom section `0x0103`: residualized neutral reference vectors.
-pub const SECTION_PREBAKE_REFS: u16 = 0x0103;
+pub const SECTION_CALIBRATION_REFS: u16 = 0x0103;
 /// Custom section `0x0104`: per-lane signed Q0.7 steering vectors.
-pub const SECTION_PREBAKE_STEER: u16 = 0x0104;
-/// Custom section `0x0105`: prebaked SimHash hyperplane projection (random, aligned, or continuous).
-pub const SECTION_PREBAKE_SIMHASH: u16 = 0x0105;
+pub const SECTION_CALIBRATION_STEER: u16 = 0x0104;
+/// Custom section `0x0105`: calibrated SimHash hyperplane projection (random, aligned, or continuous).
+pub const SECTION_CALIBRATION_SIMHASH: u16 = 0x0105;
 
 /// FNV-1a 64-bit offset basis.
 pub const FNV1A64_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
@@ -75,9 +75,9 @@ pub fn hash_probe_set(texts: &[&str]) -> u64 {
     h
 }
 
-/// Identity of the model and calibration inputs a prebake was derived from.
+/// Identity of the model and calibration inputs a calibration was derived from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PrebakeFingerprint {
+pub struct CalibrationFingerprint {
     /// Caller-computed hash of the model file identity (length plus header and tensor-table bytes).
     pub model_hash: u64,
     /// Hash of the ordered neutral probe set ([`hash_probe_set`]).
@@ -90,11 +90,11 @@ pub struct PrebakeFingerprint {
     pub num_q_heads: u16,
     /// Rotary dimension per head.
     pub rotary_dim: u16,
-    /// Prebake schema version ([`PREBAKE_SCHEMA_VERSION`]).
+    /// Calibration schema version ([`CALIBRATION_SCHEMA_VERSION`]).
     pub schema_version: u32,
 }
 
-impl PrebakeFingerprint {
+impl CalibrationFingerprint {
     /// Builds the expected fingerprint for `geom`, a model hash, and a probe set.
     #[must_use]
     pub fn new(model_hash: u64, probe_texts: &[&str], geom: RopeGeometry) -> Self {
@@ -105,7 +105,7 @@ impl PrebakeFingerprint {
             num_layers: geom.num_layers as u16,
             num_q_heads: geom.num_q_heads as u16,
             rotary_dim: geom.rotary_dim as u16,
-            schema_version: PREBAKE_SCHEMA_VERSION,
+            schema_version: CALIBRATION_SCHEMA_VERSION,
         }
     }
 
@@ -120,7 +120,7 @@ impl PrebakeFingerprint {
         out.extend_from_slice(&self.schema_version.to_le_bytes());
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Self, PrebakeError> {
+    fn read(r: &mut Reader<'_>) -> Result<Self, CalibrationError> {
         let model_hash = r.u64()?;
         let probe_set_hash = r.u64()?;
         let activation_dim = r.u32()?;
@@ -149,14 +149,14 @@ impl PrebakeFingerprint {
     }
 }
 
-/// Fail-closed prebake codec errors (callers should fall back to a fresh bake).
+/// Fail-closed calibration codec errors (callers should fall back to a fresh calibrate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrebakeError {
+pub enum CalibrationError {
     /// `Lv.2` container framing, version, namespace, or CRC32 fault.
     Container(ContainerError),
     /// Fingerprint differs from the expected model, probe set, or geometry.
     FingerprintMismatch,
-    /// Prebake schema version differs from [`PREBAKE_SCHEMA_VERSION`].
+    /// Calibration schema version differs from [`CALIBRATION_SCHEMA_VERSION`].
     SchemaMismatch,
     /// A required section is missing.
     MissingSection,
@@ -166,32 +166,32 @@ pub enum PrebakeError {
     NonFinite,
 }
 
-impl From<ContainerError> for PrebakeError {
+impl From<ContainerError> for CalibrationError {
     fn from(e: ContainerError) -> Self {
         Self::Container(e)
     }
 }
 
-impl std::fmt::Display for PrebakeError {
+impl std::fmt::Display for CalibrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Container(e) => write!(f, "container framing/CRC32 error: {e:?}"),
-            Self::FingerprintMismatch => write!(f, "prebake fingerprint mismatch"),
-            Self::SchemaMismatch => write!(f, "prebake schema version mismatch"),
-            Self::MissingSection => write!(f, "missing required prebake section"),
-            Self::Malformed => write!(f, "malformed prebake payload"),
-            Self::NonFinite => write!(f, "non-finite float in prebake payload"),
+            Self::FingerprintMismatch => write!(f, "calibration fingerprint mismatch"),
+            Self::SchemaMismatch => write!(f, "calibration schema version mismatch"),
+            Self::MissingSection => write!(f, "missing required calibration section"),
+            Self::Malformed => write!(f, "malformed calibration payload"),
+            Self::NonFinite => write!(f, "non-finite float in calibration payload"),
         }
     }
 }
 
-impl std::error::Error for PrebakeError {}
+impl std::error::Error for CalibrationError {}
 
 /// Complete startup calibration result (the disposable `.lmnkc` calibration cache of one model).
 #[derive(Debug, Clone, PartialEq)]
-pub struct PrebakeArtifact {
+pub struct CalibrationProfile {
     /// Identity of the model and calibration inputs.
-    pub fingerprint: PrebakeFingerprint,
+    pub fingerprint: CalibrationFingerprint,
     /// CKA-selected steering and probe layer bitmask.
     pub layer_mask: u64,
     /// Deterministic SimHash seed.
@@ -208,7 +208,7 @@ pub struct PrebakeArtifact {
     pub neutral_refs: Vec<Vec<f32>>,
     /// Per-lane signed Q0.7 steering vectors.
     pub lane_steering: [[i8; VECTOR_LEN]; MAX_LANES],
-    /// Prebaked SimHash projection table (random `+-1`, aligned `+-1`, or continuous `f32`).
+    /// Calibrated SimHash projection table (random `+-1`, aligned `+-1`, or continuous `f32`).
     pub simhash_projection: SimHashProjection,
 }
 
@@ -222,47 +222,50 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0 }
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], PrebakeError> {
-        let end = self.pos.checked_add(n).ok_or(PrebakeError::Malformed)?;
-        let s = self.buf.get(self.pos..end).ok_or(PrebakeError::Malformed)?;
+    fn take(&mut self, n: usize) -> Result<&'a [u8], CalibrationError> {
+        let end = self.pos.checked_add(n).ok_or(CalibrationError::Malformed)?;
+        let s = self
+            .buf
+            .get(self.pos..end)
+            .ok_or(CalibrationError::Malformed)?;
         self.pos = end;
         Ok(s)
     }
 
-    fn u16(&mut self) -> Result<u16, PrebakeError> {
+    fn u16(&mut self) -> Result<u16, CalibrationError> {
         let mut a = [0u8; 2];
         a.copy_from_slice(self.take(2)?);
         Ok(u16::from_le_bytes(a))
     }
 
-    fn u32(&mut self) -> Result<u32, PrebakeError> {
+    fn u32(&mut self) -> Result<u32, CalibrationError> {
         let mut a = [0u8; 4];
         a.copy_from_slice(self.take(4)?);
         Ok(u32::from_le_bytes(a))
     }
 
-    fn u64(&mut self) -> Result<u64, PrebakeError> {
+    fn u64(&mut self) -> Result<u64, CalibrationError> {
         let mut a = [0u8; 8];
         a.copy_from_slice(self.take(8)?);
         Ok(u64::from_le_bytes(a))
     }
 
-    fn f32(&mut self) -> Result<f32, PrebakeError> {
+    fn f32(&mut self) -> Result<f32, CalibrationError> {
         let v = f32::from_bits(self.u32()?);
         if v.is_finite() {
             Ok(v)
         } else {
-            Err(PrebakeError::NonFinite)
+            Err(CalibrationError::NonFinite)
         }
     }
 
-    fn f32_vec(&mut self, n: usize) -> Result<Vec<f32>, PrebakeError> {
-        let bytes = self.take(n.checked_mul(4).ok_or(PrebakeError::Malformed)?)?;
+    fn f32_vec(&mut self, n: usize) -> Result<Vec<f32>, CalibrationError> {
+        let bytes = self.take(n.checked_mul(4).ok_or(CalibrationError::Malformed)?)?;
         let mut out = Vec::with_capacity(n);
         for c in bytes.as_chunks::<4>().0 {
             let v = f32::from_le_bytes(*c);
             if !v.is_finite() {
-                return Err(PrebakeError::NonFinite);
+                return Err(CalibrationError::NonFinite);
             }
             out.push(v);
         }
@@ -274,21 +277,21 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn push_f32_slice(out: &mut Vec<u8>, v: &[f32]) -> Result<(), PrebakeError> {
+fn push_f32_slice(out: &mut Vec<u8>, v: &[f32]) -> Result<(), CalibrationError> {
     for &x in v {
         if !x.is_finite() {
-            return Err(PrebakeError::NonFinite);
+            return Err(CalibrationError::NonFinite);
         }
         out.extend_from_slice(&x.to_le_bytes());
     }
     Ok(())
 }
 
-fn push_f32(out: &mut Vec<u8>, x: f32) -> Result<(), PrebakeError> {
+fn push_f32(out: &mut Vec<u8>, x: f32) -> Result<(), CalibrationError> {
     push_f32_slice(out, &[x])
 }
 
-impl PrebakeArtifact {
+impl CalibrationProfile {
     /// Estimates the heap + struct CPU RAM bytes occupied by this immutable model artifact
     /// (`BasePriorProfile`, `neutral_refs`, and `SimHashProjection`).
     #[must_use]
@@ -321,16 +324,16 @@ impl PrebakeArtifact {
     /// Encodes this artifact into a 64-byte aligned `.lmnkc` container.
     ///
     /// # Errors
-    /// Returns [`PrebakeError::NonFinite`] for non-finite floats, [`PrebakeError::Malformed`] for
-    /// inconsistent dimensions, or a [`PrebakeError::Container`] framing fault.
-    pub fn encode(&self) -> Result<Vec<u8>, PrebakeError> {
+    /// Returns [`CalibrationError::NonFinite`] for non-finite floats, [`CalibrationError::Malformed`] for
+    /// inconsistent dimensions, or a [`CalibrationError::Container`] framing fault.
+    pub fn encode(&self) -> Result<Vec<u8>, CalibrationError> {
         let dim = self.fingerprint.activation_dim as usize;
         if self.base_prior.mean.len() != dim
             || self.base_prior.common_basis.iter().any(|b| b.len() != dim)
             || self.neutral_refs.iter().any(|r| r.len() != dim)
             || self.neutral_refs.is_empty()
         {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
 
         let mut meta = Vec::new();
@@ -388,7 +391,7 @@ impl PrebakeArtifact {
             }
             SimHashProjection::AlignedRademacher { packed_signs } => {
                 if packed_signs.len() != dim {
-                    return Err(PrebakeError::Malformed);
+                    return Err(CalibrationError::Malformed);
                 }
                 simhash_sec.push(SimHashMode::AlignedRademacher as u8);
                 simhash_sec.extend_from_slice(&[0u8; 3]);
@@ -399,7 +402,7 @@ impl PrebakeArtifact {
             }
             SimHashProjection::ContinuousOrthogonal { axes } => {
                 if axes.len() != SIMHASH_BITS || axes.iter().any(|a| a.len() != dim) {
-                    return Err(PrebakeError::Malformed);
+                    return Err(CalibrationError::Malformed);
                 }
                 simhash_sec.push(SimHashMode::ContinuousOrthogonal as u8);
                 simhash_sec.extend_from_slice(&[0u8; 3]);
@@ -412,32 +415,32 @@ impl PrebakeArtifact {
 
         let sections = [
             SectionInput {
-                kind: SECTION_PREBAKE_META,
+                kind: SECTION_CALIBRATION_META,
                 flags: 0,
                 payload: &meta,
             },
             SectionInput {
-                kind: SECTION_PREBAKE_PRIOR,
+                kind: SECTION_CALIBRATION_PRIOR,
                 flags: 0,
                 payload: &prior,
             },
             SectionInput {
-                kind: SECTION_PREBAKE_ENVELOPE,
+                kind: SECTION_CALIBRATION_ENVELOPE,
                 flags: 0,
                 payload: &env,
             },
             SectionInput {
-                kind: SECTION_PREBAKE_REFS,
+                kind: SECTION_CALIBRATION_REFS,
                 flags: 0,
                 payload: &refs,
             },
             SectionInput {
-                kind: SECTION_PREBAKE_STEER,
+                kind: SECTION_CALIBRATION_STEER,
                 flags: 0,
                 payload: &steer,
             },
             SectionInput {
-                kind: SECTION_PREBAKE_SIMHASH,
+                kind: SECTION_CALIBRATION_SIMHASH,
                 flags: 0,
                 payload: &simhash_sec,
             },
@@ -453,8 +456,11 @@ impl PrebakeArtifact {
     /// Decodes and fully validates a `.lmnkc` byte slice against the `expected` fingerprint.
     ///
     /// # Errors
-    /// Returns a [`PrebakeError`] on any container, fingerprint, schema, size, or float fault.
-    pub fn decode(bytes: &[u8], expected: &PrebakeFingerprint) -> Result<Self, PrebakeError> {
+    /// Returns a [`CalibrationError`] on any container, fingerprint, schema, size, or float fault.
+    pub fn decode(
+        bytes: &[u8],
+        expected: &CalibrationFingerprint,
+    ) -> Result<Self, CalibrationError> {
         let view = ContainerView::parse(bytes)?;
         let hdr = view.header();
         let required_flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
@@ -462,24 +468,24 @@ impl PrebakeArtifact {
         if (hdr.container_flags & required_flags) != required_flags
             || (hdr.container_flags & forbidden_flags) != 0
         {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
         if hdr.topology_crc32 != expected.crc32() {
-            return Err(PrebakeError::FingerprintMismatch);
+            return Err(CalibrationError::FingerprintMismatch);
         }
         let section = |kind: u16| {
             view.find_section(kind)
                 .map(|(_, payload)| payload)
-                .ok_or(PrebakeError::MissingSection)
+                .ok_or(CalibrationError::MissingSection)
         };
 
-        let mut meta = Reader::new(section(SECTION_PREBAKE_META)?);
-        let fingerprint = PrebakeFingerprint::read(&mut meta)?;
-        if fingerprint.schema_version != PREBAKE_SCHEMA_VERSION {
-            return Err(PrebakeError::SchemaMismatch);
+        let mut meta = Reader::new(section(SECTION_CALIBRATION_META)?);
+        let fingerprint = CalibrationFingerprint::read(&mut meta)?;
+        if fingerprint.schema_version != CALIBRATION_SCHEMA_VERSION {
+            return Err(CalibrationError::SchemaMismatch);
         }
         if fingerprint != *expected {
-            return Err(PrebakeError::FingerprintMismatch);
+            return Err(CalibrationError::FingerprintMismatch);
         }
         let layer_mask = meta.u64()?;
         let simhash_seed = meta.u64()?;
@@ -489,15 +495,15 @@ impl PrebakeArtifact {
         let _pad = meta.u16()?;
         let steer_max_rad = meta.f32()?;
         if !meta.finished() {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
         let dim = fingerprint.activation_dim as usize;
 
-        let mut prior = Reader::new(section(SECTION_PREBAKE_PRIOR)?);
+        let mut prior = Reader::new(section(SECTION_CALIBRATION_PRIOR)?);
         let sample_count = prior.u32()? as usize;
         let basis_len = prior.u32()? as usize;
         if basis_len > 64 {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
         let mean = prior.f32_vec(dim)?;
         let mut common_basis = Vec::with_capacity(basis_len);
@@ -505,10 +511,10 @@ impl PrebakeArtifact {
             common_basis.push(prior.f32_vec(dim)?);
         }
         if !prior.finished() {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
 
-        let mut env = Reader::new(section(SECTION_PREBAKE_ENVELOPE)?);
+        let mut env = Reader::new(section(SECTION_CALIBRATION_ENVELOPE)?);
         let env_samples = env.u32()? as usize;
         let envelope = NullCalibrationEnvelope {
             sample_count: env_samples,
@@ -523,25 +529,25 @@ impl PrebakeArtifact {
             calibrated_max_guard_margin: env.f32()?,
         };
         if !env.finished() {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
 
-        let mut refs = Reader::new(section(SECTION_PREBAKE_REFS)?);
+        let mut refs = Reader::new(section(SECTION_CALIBRATION_REFS)?);
         let n_refs = refs.u32()? as usize;
         if n_refs == 0 || n_refs > 4096 {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
         let mut neutral_refs = Vec::with_capacity(n_refs);
         for _ in 0..n_refs {
             neutral_refs.push(refs.f32_vec(dim)?);
         }
         if !refs.finished() {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
 
-        let steer_bytes = section(SECTION_PREBAKE_STEER)?;
+        let steer_bytes = section(SECTION_CALIBRATION_STEER)?;
         if steer_bytes.len() != MAX_LANES * VECTOR_LEN {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
         let mut lane_steering = [[0i8; VECTOR_LEN]; MAX_LANES];
         for (lane, chunk) in lane_steering
@@ -553,7 +559,7 @@ impl PrebakeArtifact {
             }
         }
 
-        let mut sh = Reader::new(section(SECTION_PREBAKE_SIMHASH)?);
+        let mut sh = Reader::new(section(SECTION_CALIBRATION_SIMHASH)?);
         let sh_tag = sh.take(1)?[0];
         let _sh_pad = sh.take(3)?;
         let simhash_projection = match sh_tag {
@@ -561,9 +567,9 @@ impl PrebakeArtifact {
             1 => {
                 let count = sh.u32()? as usize;
                 if count != dim {
-                    return Err(PrebakeError::Malformed);
+                    return Err(CalibrationError::Malformed);
                 }
-                let raw = sh.take(count.checked_mul(4).ok_or(PrebakeError::Malformed)?)?;
+                let raw = sh.take(count.checked_mul(4).ok_or(CalibrationError::Malformed)?)?;
                 let mut packed_signs = Vec::with_capacity(count);
                 for c in raw.as_chunks::<4>().0 {
                     packed_signs.push(u32::from_le_bytes(*c));
@@ -573,7 +579,7 @@ impl PrebakeArtifact {
             2 => {
                 let count = sh.u32()? as usize;
                 if count != SIMHASH_BITS {
-                    return Err(PrebakeError::Malformed);
+                    return Err(CalibrationError::Malformed);
                 }
                 let mut axes = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -581,10 +587,10 @@ impl PrebakeArtifact {
                 }
                 SimHashProjection::ContinuousOrthogonal { axes }
             }
-            _ => return Err(PrebakeError::Malformed),
+            _ => return Err(CalibrationError::Malformed),
         };
         if !sh.finished() {
-            return Err(PrebakeError::Malformed);
+            return Err(CalibrationError::Malformed);
         }
 
         Ok(Self {
@@ -610,9 +616,9 @@ impl PrebakeArtifact {
     }
 }
 
-/// Tunables for [`bake_from_probes`].
+/// Tunables for [`calibrate_from_probes`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BakeConfig {
+pub struct CalibrationConfig {
     /// Number of CKA-selected layers.
     pub cka_target_layers: usize,
     /// Common-mode basis rank of the [`BasePriorProfile`].
@@ -621,11 +627,11 @@ pub struct BakeConfig {
     pub steer_max_rad: f32,
     /// Candidate signature policy stored in the artifact.
     pub sig_policy: SigMatchPolicy,
-    /// Hyperplane projection mode stored in `SECTION_PREBAKE_SIMHASH`.
+    /// Hyperplane projection mode stored in `SECTION_CALIBRATION_SIMHASH`.
     pub simhash_mode: SimHashMode,
 }
 
-impl Default for BakeConfig {
+impl Default for CalibrationConfig {
     fn default() -> Self {
         Self {
             cka_target_layers: 4,
@@ -660,38 +666,45 @@ fn pool_layers(per_layer: &[Vec<Vec<f32>>], mask: u64, probe_idx: usize, dim: us
     acc.into_iter().map(|s| (s * inv) as f32).collect()
 }
 
-/// Deterministically bakes a [`PrebakeArtifact`] from per-layer pooled neutral probe activations
+/// Deterministically calibrates a [`CalibrationProfile`] from per-layer pooled neutral probe activations
 /// (`per_layer_probes[layer][probe]`): CKA layer selection, 2-fold cross-fitted null calibration,
 /// anisotropy prior, residualized neutral references, and a Procrustes steering basis.
 ///
 /// Returns `None` fail-closed when the probe set is too small or degenerate.
 #[must_use]
-pub fn bake_from_probes(
+pub fn calibrate_from_probes(
     per_layer_probes: &[Vec<Vec<f32>>],
     probe_texts: &[&str],
-    fingerprint: PrebakeFingerprint,
+    fingerprint: CalibrationFingerprint,
     geom: RopeGeometry,
-    cfg: BakeConfig,
-) -> Option<PrebakeArtifact> {
-    bake_from_probes_with_layer_mask(per_layer_probes, probe_texts, fingerprint, geom, cfg, None)
+    cfg: CalibrationConfig,
+) -> Option<CalibrationProfile> {
+    calibrate_from_probes_with_layer_mask(
+        per_layer_probes,
+        probe_texts,
+        fingerprint,
+        geom,
+        cfg,
+        None,
+    )
 }
 
-/// Same as [`bake_from_probes`] but lets the caller supply an externally chosen steering layer
+/// Same as [`calibrate_from_probes`] but lets the caller supply an externally chosen steering layer
 /// bitmask (`Some(mask)`) instead of the self-selected CKA layers. All scalar calibration
 /// (null envelope, anisotropy prior, neutral references, Procrustes basis) is still fitted on the
 /// activations of the *mask's own layers*, never copied from another model.
 ///
 /// Returns `None` fail-closed when `layer_mask` is zero or selects no layer present in
-/// `per_layer_probes`, in addition to the [`bake_from_probes`] failure conditions.
+/// `per_layer_probes`, in addition to the [`calibrate_from_probes`] failure conditions.
 #[must_use]
-pub fn bake_from_probes_with_layer_mask(
+pub fn calibrate_from_probes_with_layer_mask(
     per_layer_probes: &[Vec<Vec<f32>>],
     probe_texts: &[&str],
-    fingerprint: PrebakeFingerprint,
+    fingerprint: CalibrationFingerprint,
     geom: RopeGeometry,
-    cfg: BakeConfig,
+    cfg: CalibrationConfig,
     layer_mask_override: Option<u64>,
-) -> Option<PrebakeArtifact> {
+) -> Option<CalibrationProfile> {
     let n = probe_texts.len();
     let dim = geom.q_rot_len();
     if n < 8 || dim == 0 || fingerprint.activation_dim as usize != dim {
@@ -790,7 +803,7 @@ pub fn bake_from_probes_with_layer_mask(
         }
     };
 
-    Some(PrebakeArtifact {
+    Some(CalibrationProfile {
         fingerprint,
         layer_mask,
         simhash_seed: DEFAULT_SIMHASH_SEED,
@@ -832,7 +845,9 @@ mod tests {
             .collect()
     }
 
-    fn sample_artifact_with_mode(mode: SimHashMode) -> (PrebakeArtifact, PrebakeFingerprint) {
+    fn sample_artifact_with_mode(
+        mode: SimHashMode,
+    ) -> (CalibrationProfile, CalibrationFingerprint) {
         let texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let dim = geom().q_rot_len();
@@ -843,19 +858,19 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = PrebakeFingerprint::new(0xABCD, &refs, geom());
-        let cfg = BakeConfig {
+        let fp = CalibrationFingerprint::new(0xABCD, &refs, geom());
+        let cfg = CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
             steer_max_rad: 0.12,
             sig_policy: SigMatchPolicy::HAMMING_32,
             simhash_mode: mode,
         };
-        let art = bake_from_probes(&per_layer, &refs, fp, geom(), cfg).expect("bake");
+        let art = calibrate_from_probes(&per_layer, &refs, fp, geom(), cfg).expect("calibrate");
         (art, fp)
     }
 
-    fn sample_artifact() -> (PrebakeArtifact, PrebakeFingerprint) {
+    fn sample_artifact() -> (CalibrationProfile, CalibrationFingerprint) {
         sample_artifact_with_mode(SimHashMode::AlignedRademacher)
     }
 
@@ -871,39 +886,49 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = PrebakeFingerprint::new(0xABCD, &refs, geom());
-        let cfg = BakeConfig {
+        let fp = CalibrationFingerprint::new(0xABCD, &refs, geom());
+        let cfg = CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
-            ..BakeConfig::default()
+            ..CalibrationConfig::default()
         };
         let forced =
-            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b0110))
-                .expect("forced bake");
+            calibrate_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b0110))
+                .expect("forced calibrate");
         assert_eq!(forced.layer_mask, 0b0110);
         let again =
-            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b0110))
-                .expect("forced bake again");
+            calibrate_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b0110))
+                .expect("forced calibrate again");
         assert_eq!(forced, again);
         let other =
-            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b1001))
+            calibrate_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b1001))
                 .expect("other mask");
         assert_ne!(forced.base_prior, other.base_prior);
         assert!(
-            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0)).is_none()
-        );
-        assert!(
-            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(1 << 40))
+            calibrate_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0))
                 .is_none()
         );
-        let selected = bake_from_probes(&per_layer, &refs, fp, geom(), cfg).expect("auto bake");
-        let via_none = bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, None)
-            .expect("none");
+        assert!(
+            calibrate_from_probes_with_layer_mask(
+                &per_layer,
+                &refs,
+                fp,
+                geom(),
+                cfg,
+                Some(1 << 40)
+            )
+            .is_none()
+        );
+        let selected =
+            calibrate_from_probes(&per_layer, &refs, fp, geom(), cfg).expect("auto calibrate");
+        let via_none =
+            calibrate_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, None)
+                .expect("none");
         assert_eq!(selected, via_none);
     }
 
     #[test]
-    fn prebake_roundtrip_is_bit_exact_for_all_three_simhash_modes() {
+    fn calibration_roundtrip_is_bit_exact_for_all_three_simhash_modes() {
         for mode in [
             SimHashMode::RandomRademacher,
             SimHashMode::AlignedRademacher,
@@ -915,35 +940,39 @@ mod tests {
             assert_eq!(art.simhash_projection.mode(), mode);
             let bytes = art.encode().unwrap();
             assert_eq!(bytes.len() % 64, 0);
-            let back = PrebakeArtifact::decode(&bytes, &fp).unwrap();
+            let back = CalibrationProfile::decode(&bytes, &fp).unwrap();
             assert_eq!(back, art);
         }
     }
 
     #[test]
-    fn prebake_v2_rejects_legacy_v1_container_fail_closed() {
+    fn calibration_v2_rejects_legacy_v1_container_fail_closed() {
         let (art, fp_v2) = sample_artifact();
         let bytes_v2 = art.encode().unwrap();
         let view = ContainerView::parse(&bytes_v2).unwrap();
 
-        // Build a valid v1 container (schema_version = 1, missing SECTION_PREBAKE_SIMHASH).
+        // Build a valid v1 container (schema_version = 1, missing SECTION_CALIBRATION_SIMHASH).
         let mut fp_v1 = fp_v2;
         fp_v1.schema_version = 1;
-        let mut meta_v1 = view.find_section(SECTION_PREBAKE_META).unwrap().1.to_vec();
+        let mut meta_v1 = view
+            .find_section(SECTION_CALIBRATION_META)
+            .unwrap()
+            .1
+            .to_vec();
         // Patch schema_version (bytes 28..32 of meta section) to 1.
         meta_v1[28..32].copy_from_slice(&1u32.to_le_bytes());
 
         let payloads: Vec<(u16, Vec<u8>)> = [
-            SECTION_PREBAKE_META,
-            SECTION_PREBAKE_PRIOR,
-            SECTION_PREBAKE_ENVELOPE,
-            SECTION_PREBAKE_REFS,
-            SECTION_PREBAKE_STEER,
-            SECTION_PREBAKE_SIMHASH,
+            SECTION_CALIBRATION_META,
+            SECTION_CALIBRATION_PRIOR,
+            SECTION_CALIBRATION_ENVELOPE,
+            SECTION_CALIBRATION_REFS,
+            SECTION_CALIBRATION_STEER,
+            SECTION_CALIBRATION_SIMHASH,
         ]
         .iter()
         .map(|&k| {
-            let p = if k == SECTION_PREBAKE_META {
+            let p = if k == SECTION_CALIBRATION_META {
                 meta_v1.clone()
             } else {
                 view.find_section(k).unwrap().1.to_vec()
@@ -971,18 +1000,18 @@ mod tests {
 
         // Reject under v2 expected fingerprint (FingerprintMismatch on header CRC32).
         assert_eq!(
-            PrebakeArtifact::decode(&out_v1[..n], &fp_v2),
-            Err(PrebakeError::FingerprintMismatch)
+            CalibrationProfile::decode(&out_v1[..n], &fp_v2),
+            Err(CalibrationError::FingerprintMismatch)
         );
         // Even if caller passes a forged v1 fingerprint, schema_version != 2 fails closed.
         assert_eq!(
-            PrebakeArtifact::decode(&out_v1[..n], &fp_v1),
-            Err(PrebakeError::SchemaMismatch)
+            CalibrationProfile::decode(&out_v1[..n], &fp_v1),
+            Err(CalibrationError::SchemaMismatch)
         );
     }
 
     #[test]
-    fn prebake_decode_fails_closed_on_every_fault_class() {
+    fn calibration_decode_fails_closed_on_every_fault_class() {
         let (art, fp) = sample_artifact();
         let bytes = art.encode().unwrap();
 
@@ -990,17 +1019,17 @@ mod tests {
         let mut other = fp;
         other.model_hash ^= 1;
         assert_eq!(
-            PrebakeArtifact::decode(&bytes, &other),
-            Err(PrebakeError::FingerprintMismatch)
+            CalibrationProfile::decode(&bytes, &other),
+            Err(CalibrationError::FingerprintMismatch)
         );
         let mut other = fp;
         other.probe_set_hash ^= 1;
-        assert!(PrebakeArtifact::decode(&bytes, &other).is_err());
+        assert!(CalibrationProfile::decode(&bytes, &other).is_err());
 
         // Schema mismatch is rejected even when the header CRC matches the expectation.
         let mut other = fp;
         other.schema_version += 1;
-        assert!(PrebakeArtifact::decode(&bytes, &other).is_err());
+        assert!(CalibrationProfile::decode(&bytes, &other).is_err());
 
         // Truncation at every coarse length is rejected.
         for cut in [
@@ -1013,7 +1042,7 @@ mod tests {
             bytes.len() - 1,
         ] {
             assert!(
-                PrebakeArtifact::decode(&bytes[..cut], &fp).is_err(),
+                CalibrationProfile::decode(&bytes[..cut], &fp).is_err(),
                 "cut {cut}"
             );
         }
@@ -1024,7 +1053,7 @@ mod tests {
         for pos in 0..bytes.len() {
             let mut bad = bytes.clone();
             bad[pos] ^= 0x5A;
-            match PrebakeArtifact::decode(&bad, &fp) {
+            match CalibrationProfile::decode(&bad, &fp) {
                 Err(_) => rejected += 1,
                 Ok(decoded) => assert_eq!(decoded, art, "silent corruption at {pos}"),
             }
@@ -1034,21 +1063,21 @@ mod tests {
             let mut bad = bytes.clone();
             bad[pos] ^= 0x01;
             assert!(
-                PrebakeArtifact::decode(&bad, &fp).is_err(),
+                CalibrationProfile::decode(&bad, &fp).is_err(),
                 "header byte {pos}"
             );
         }
         // Version mismatch (container version word at offset 4).
         let mut bad = bytes.clone();
         bad[4] ^= 1;
-        assert!(PrebakeArtifact::decode(&bad, &fp).is_err());
+        assert!(CalibrationProfile::decode(&bad, &fp).is_err());
     }
 
     #[test]
-    fn prebake_rejects_non_finite_floats_on_encode_and_decode() {
+    fn calibration_rejects_non_finite_floats_on_encode_and_decode() {
         let (mut art, fp) = sample_artifact();
         art.base_prior.mean[0] = f32::NAN;
-        assert_eq!(art.encode(), Err(PrebakeError::NonFinite));
+        assert_eq!(art.encode(), Err(CalibrationError::NonFinite));
 
         // Forge a container whose payload CRC is valid but carries an infinity.
         let (good, _) = sample_artifact();
@@ -1061,16 +1090,16 @@ mod tests {
         let bytes = good.encode().unwrap();
         let view = ContainerView::parse(&bytes).unwrap();
         let payloads: Vec<(u16, Vec<u8>)> = [
-            SECTION_PREBAKE_META,
-            SECTION_PREBAKE_PRIOR,
-            SECTION_PREBAKE_ENVELOPE,
-            SECTION_PREBAKE_REFS,
-            SECTION_PREBAKE_STEER,
-            SECTION_PREBAKE_SIMHASH,
+            SECTION_CALIBRATION_META,
+            SECTION_CALIBRATION_PRIOR,
+            SECTION_CALIBRATION_ENVELOPE,
+            SECTION_CALIBRATION_REFS,
+            SECTION_CALIBRATION_STEER,
+            SECTION_CALIBRATION_SIMHASH,
         ]
         .iter()
         .map(|&k| {
-            let p = if k == SECTION_PREBAKE_ENVELOPE {
+            let p = if k == SECTION_CALIBRATION_ENVELOPE {
                 env.clone()
             } else {
                 view.find_section(k).unwrap().1.to_vec()
@@ -1096,23 +1125,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            PrebakeArtifact::decode(&out[..n], &fp),
-            Err(PrebakeError::NonFinite)
+            CalibrationProfile::decode(&out[..n], &fp),
+            Err(CalibrationError::NonFinite)
         );
     }
 
     #[test]
-    fn prebake_decode_rejects_missing_required_or_incompatible_container_flags() {
+    fn calibration_decode_rejects_missing_required_or_incompatible_container_flags() {
         let (good, fp) = sample_artifact();
         let bytes = good.encode().unwrap();
         let view = ContainerView::parse(&bytes).unwrap();
         let payloads: Vec<(u16, Vec<u8>)> = [
-            SECTION_PREBAKE_META,
-            SECTION_PREBAKE_PRIOR,
-            SECTION_PREBAKE_ENVELOPE,
-            SECTION_PREBAKE_REFS,
-            SECTION_PREBAKE_STEER,
-            SECTION_PREBAKE_SIMHASH,
+            SECTION_CALIBRATION_META,
+            SECTION_CALIBRATION_PRIOR,
+            SECTION_CALIBRATION_ENVELOPE,
+            SECTION_CALIBRATION_REFS,
+            SECTION_CALIBRATION_STEER,
+            SECTION_CALIBRATION_SIMHASH,
         ]
         .iter()
         .map(|&k| (k, view.find_section(k).unwrap().1.to_vec()))
@@ -1138,17 +1167,17 @@ mod tests {
             let mut out = vec![0u8; required_container_len(&inputs).unwrap()];
             let n = encode_container(bad_flags, fp.crc32(), 0, &inputs, &mut out).unwrap();
             assert_eq!(
-                PrebakeArtifact::decode(&out[..n], &fp),
-                Err(PrebakeError::Malformed),
+                CalibrationProfile::decode(&out[..n], &fp),
+                Err(CalibrationError::Malformed),
                 "expected container flags 0x{bad_flags:x} to be rejected"
             );
         }
 
-        // Cover PrebakeError::Container (truncated/malformed wire container) and
-        // PrebakeError::MissingSection (missing SECTION_PREBAKE_SIMHASH).
+        // Cover CalibrationError::Container (truncated/malformed wire container) and
+        // CalibrationError::MissingSection (missing SECTION_CALIBRATION_SIMHASH).
         assert!(matches!(
-            PrebakeArtifact::decode(&[0u8; 8], &fp),
-            Err(PrebakeError::Container(_))
+            CalibrationProfile::decode(&[0u8; 8], &fp),
+            Err(CalibrationError::Container(_))
         ));
         let partial_inputs = &inputs[..5];
         let mut partial_out = vec![0u8; required_container_len(partial_inputs).unwrap()];
@@ -1161,8 +1190,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            PrebakeArtifact::decode(&partial_out[..pn], &fp),
-            Err(PrebakeError::MissingSection)
+            CalibrationProfile::decode(&partial_out[..pn], &fp),
+            Err(CalibrationError::MissingSection)
         );
     }
 }

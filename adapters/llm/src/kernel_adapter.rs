@@ -27,11 +27,11 @@ use liminika_liminal::{
     propagate_upward,
 };
 
+use crate::calibration::CalibrationProfile;
 use crate::confinement::scrub_string_capacity;
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::math::cosine_similarity;
 use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
-use crate::prebake::PrebakeArtifact;
 use crate::simhash::{FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy, SimHashEncoder};
 use crate::steerer::DeepRopeSteerer;
 
@@ -192,7 +192,7 @@ impl<const N: usize> ShortTextMemory<N> {
 /// Configuration for [`LlmKernelAdapter`] (all physical and structural limits externally injected).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlmAdapterConfig {
-    /// Overrides the prebaked candidate signature policy (`None` keeps the prebaked policy).
+    /// Overrides the calibrated candidate signature policy (`None` keeps the calibrated policy).
     pub sig_policy: Option<SigMatchPolicy>,
     /// `true` requires a candidate to also pass exact cosine verification above the calibrated
     /// null envelope (`calibrated_min_coherence`) before any recall or steering.
@@ -226,13 +226,13 @@ impl Default for LlmAdapterConfig {
 /// Single-turn LLM observation packet fed into [`LlmKernelAdapter::process_turn`].
 ///
 /// All statistical quantities (novelty, coherence, guard margin) are derived inside the adapter
-/// from `pooled_q`, the prebaked calibration, and live memory; callers supply only the raw
+/// from `pooled_q`, the calibrated calibration, and live memory; callers supply only the raw
 /// activation, host load telemetry, and the structural scope declaration (secret read / egress).
 /// Custom [`fmt::Debug`] formatting replaces `prompt_text` with `"[REDACTED]"` whenever
 /// [`Self::reads_secret`] is `true`.
 #[derive(Clone)]
 pub struct LlmTurnInput {
-    /// Raw user prompt text (retained in `ShortTextMemory` only on sedimentation; never parsed for
+    /// Raw user prompt text (retained in `ShortTextMemory` only on deposition; never parsed for
     /// keywords).
     pub prompt_text: String,
     /// Pooled pre-RoPE query activation from CKA-selected layers.
@@ -308,8 +308,8 @@ pub struct LlmTurnOutcome {
     /// `true` when a verified junction minted `Clearance<Commit, _>` (remains `false` for
     /// untrusted or tainted turns).
     pub commit_clearance_granted: bool,
-    /// `true` when this turn sedimented a new weak `Exterior` signal into `TraceBank`.
-    pub sedimented_trace: bool,
+    /// `true` when this turn deposited a new weak `Exterior` signal into `TraceBank`.
+    pub trace_deposited: bool,
     /// `true` when `ScopeFrame::blocks_write_egress` or `TAINTED_EGRESS_TRIAD` blocked egress.
     pub egress_blocked: bool,
     /// Non-zero RoPE steering vector (`Lv.2 scale_authorized` via [`DeepRopeSteerer`]) strictly
@@ -432,7 +432,7 @@ pub fn build_confined_llm_topology() -> SpaceTopology {
 
 /// Stateful `Lv.3` adapter orchestrating `Lv.0`/`Lv.1`/`Lv.2` around an LLM forward pass.
 ///
-/// Immutable model calibration data ([`PrebakeArtifact`] and [`SimHashEncoder`]) are held behind
+/// Immutable model calibration data ([`CalibrationProfile`] and [`SimHashEncoder`]) are held behind
 /// [`Arc`] so hundreds or thousands of independent spaces running on the same model share a single
 /// constant-size model profile in CPU RAM while keeping per-space state (`KernelState`,
 /// `TraceBank`, `ShortTextMemory`) strictly isolated.
@@ -444,7 +444,7 @@ pub struct LlmKernelAdapter {
     bound_bank: BoundBank<2>,
     trace_bank: TraceBank<DEFAULT_MEMORY_CAPACITY>,
     text_memory: ShortTextMemory<DEFAULT_MEMORY_CAPACITY>,
-    artifact: Arc<PrebakeArtifact>,
+    artifact: Arc<CalibrationProfile>,
     simhash: Arc<SimHashEncoder>,
     sig_policy: SigMatchPolicy,
     verify_exact: bool,
@@ -453,21 +453,24 @@ pub struct LlmKernelAdapter {
 }
 
 impl LlmKernelAdapter {
-    /// Constructs a validated [`LlmKernelAdapter`] from a [`PrebakeArtifact`] and
+    /// Constructs a validated [`LlmKernelAdapter`] from a [`CalibrationProfile`] and
     /// [`LlmAdapterConfig`].
     ///
     /// Returns `None` fail-closed if the activation dimension is zero, the topology fails
     /// validation, or any physical bound / residual policy is invalid.
     #[must_use]
-    pub fn from_prebake(artifact: &PrebakeArtifact, config: LlmAdapterConfig) -> Option<Self> {
+    pub fn from_calibration(
+        artifact: &CalibrationProfile,
+        config: LlmAdapterConfig,
+    ) -> Option<Self> {
         Self::from_shared_artifact(Arc::new(artifact.clone()), config)
     }
 
-    /// Constructs a validated [`LlmKernelAdapter`] sharing an [`Arc<PrebakeArtifact>`] across
+    /// Constructs a validated [`LlmKernelAdapter`] sharing an [`Arc<CalibrationProfile>`] across
     /// spaces without cloning `BasePriorProfile` or `neutral_refs`.
     #[must_use]
     pub fn from_shared_artifact(
-        artifact: Arc<PrebakeArtifact>,
+        artifact: Arc<CalibrationProfile>,
         config: LlmAdapterConfig,
     ) -> Option<Self> {
         let activation_dim = artifact.fingerprint.activation_dim as usize;
@@ -475,14 +478,14 @@ impl LlmKernelAdapter {
             activation_dim,
             &artifact.simhash_projection,
         )?);
-        Self::from_shared_prebake(artifact, simhash, config)
+        Self::from_shared_calibration(artifact, simhash, config)
     }
 
     /// Constructs a validated [`LlmKernelAdapter`] sharing both an immutable
-    /// [`Arc<PrebakeArtifact>`] and a pre-compiled [`Arc<SimHashEncoder>`] across spaces.
+    /// [`Arc<CalibrationProfile>`] and a pre-compiled [`Arc<SimHashEncoder>`] across spaces.
     #[must_use]
-    pub fn from_shared_prebake(
-        artifact: Arc<PrebakeArtifact>,
+    pub fn from_shared_calibration(
+        artifact: Arc<CalibrationProfile>,
         simhash: Arc<SimHashEncoder>,
         config: LlmAdapterConfig,
     ) -> Option<Self> {
@@ -533,22 +536,22 @@ impl LlmKernelAdapter {
         })
     }
 
-    /// Borrows the shared immutable [`Arc<PrebakeArtifact>`] backing this bridge.
+    /// Borrows the shared immutable [`Arc<CalibrationProfile>`] backing this adapter.
     #[inline]
     #[must_use]
-    pub fn shared_artifact(&self) -> &Arc<PrebakeArtifact> {
+    pub fn shared_artifact(&self) -> &Arc<CalibrationProfile> {
         &self.artifact
     }
 
-    /// Borrows the shared immutable [`Arc<SimHashEncoder>`] backing this bridge.
+    /// Borrows the shared immutable [`Arc<SimHashEncoder>`] backing this adapter.
     #[inline]
     #[must_use]
     pub fn shared_simhash(&self) -> &Arc<SimHashEncoder> {
         &self.simhash
     }
 
-    /// Estimates the space-private CPU RAM bytes owned exclusively by this bridge (excluding the
-    /// shared model [`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`]).
+    /// Estimates the space-private CPU RAM bytes owned exclusively by this adapter (excluding the
+    /// shared model [`Arc<CalibrationProfile>`] and [`Arc<SimHashEncoder>`]).
     #[must_use]
     pub fn private_ram_bytes(&self) -> usize {
         let text_bytes: usize = self
@@ -793,7 +796,7 @@ impl LlmKernelAdapter {
             };
         }
 
-        // Update ContactLens reference signature for live imprinting.
+        // Update ContactLens reference signature for live deposition.
         self.policy.contact_lens = ContactLens::open(locality_sig, 0);
         self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
 
@@ -848,9 +851,9 @@ impl LlmKernelAdapter {
             )
         });
 
-        // Sediment weak Exterior signal into `TraceBank` when not vetoed or already recalled.
-        let mut sedimented_trace = false;
-        let mut sedimented_id: Option<u32> = None;
+        // Deposit weak Exterior signal into `TraceBank` when not vetoed or already recalled.
+        let mut trace_deposited = false;
+        let mut deposited_id: Option<u32> = None;
         if !decision.turn_taint_vetoed
             && !decision.pulse.is_fault()
             && !egress_blocked
@@ -887,8 +890,8 @@ impl LlmKernelAdapter {
                 })
                 .is_some()
             {
-                sedimented_trace = true;
-                sedimented_id = Some(entry_id);
+                trace_deposited = true;
+                deposited_id = Some(entry_id);
             }
         }
 
@@ -904,7 +907,7 @@ impl LlmKernelAdapter {
             None
         };
 
-        if let Some(id) = sedimented_id {
+        if let Some(id) = deposited_id {
             let turn_touched_secret = input.reads_secret
                 || recalled_secret
                 || (decision.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
@@ -972,7 +975,7 @@ impl LlmKernelAdapter {
             trace_recall: out_trace_recall,
             action_clearance_granted,
             commit_clearance_granted,
-            sedimented_trace,
+            trace_deposited,
             egress_blocked,
             steering_vector,
             contour,
@@ -1003,9 +1006,9 @@ impl LlmKernelAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calibration::{CalibrationFingerprint, CalibrationProfile, calibrate_from_probes};
     use crate::math::{RopeGeometry, RopeLayout};
     use crate::pooling::{NullProbeSample, ScriptGroup, fit_null_envelope_from_probes};
-    use crate::prebake::{PrebakeArtifact, PrebakeFingerprint, bake_from_probes};
     use liminika_core::VECTOR_LEN;
     use liminika_kernel::MAX_LANES;
 
@@ -1028,7 +1031,7 @@ mod tests {
 
     /// Builds a synthetic artifact whose envelope upper bounds make random vectors novel and
     /// prior-aligned vectors nominal, independent of any language model.
-    fn build_artifact() -> PrebakeArtifact {
+    fn build_artifact() -> CalibrationProfile {
         let neutral: Vec<Vec<f32>> = (0..12u64).map(|k| synth_vec(DIM, 100 + k)).collect();
         let base_prior = BasePriorProfile::fit(&neutral, 2);
         let neutral_refs: Vec<Vec<f32>> = neutral
@@ -1060,8 +1063,8 @@ mod tests {
         for (i, slot) in lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
             *slot = if i % 2 == 0 { 48 } else { -32 };
         }
-        PrebakeArtifact {
-            fingerprint: PrebakeFingerprint::new(1, &["probe"], geom),
+        CalibrationProfile {
+            fingerprint: CalibrationFingerprint::new(1, &["probe"], geom),
             layer_mask: 0b1010,
             simhash_seed: crate::simhash::DEFAULT_SIMHASH_SEED,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,
@@ -1089,10 +1092,10 @@ mod tests {
     }
 
     #[test]
-    fn three_turn_drama_sediments_decays_bridges_and_vetoes_tainted_egress() {
+    fn three_turn_sequence_deposits_decays_links_and_vetoes_tainted_egress() {
         let artifact = build_artifact();
-        let mut bridge =
-            LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
+        let mut adapter =
+            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
 
         let topic = synth_vec(DIM, 9001);
         let noise = synth_vec(DIM, 9002);
@@ -1113,15 +1116,15 @@ mod tests {
             .map(|((&m, &b), &n)| m + 2.0 * b + 0.05 * n)
             .collect();
 
-        // Turn 1: novel weak signal -> sedimentation, no steering.
-        let t1 = bridge.process_turn(&turn(
+        // Turn 1: novel weak signal -> deposition, no steering.
+        let t1 = adapter.process_turn(&turn(
             "an unfinished migration",
             topic.clone(),
             false,
             false,
         ));
         assert_eq!(t1.input_lacuna, Lacuna::Exterior);
-        assert!(t1.sedimented_trace);
+        assert!(t1.trace_deposited);
         assert!(!t1.action_clearance_granted);
         assert!(t1.steering_vector.is_none());
         assert_eq!(t1.trace_active_count, 1);
@@ -1129,7 +1132,7 @@ mod tests {
         assert!(t1_peak > 0);
 
         // Turn 2: nominal chat -> O(1) early return, nothing recalled, -1 LSB decay.
-        let t2 = bridge.process_turn(&turn("miso soup", nominal, false, false));
+        let t2 = adapter.process_turn(&turn("miso soup", nominal, false, false));
         assert_eq!(t2.input_lacuna, Lacuna::Interior);
         assert!(t2.decision.early_nominal_return);
         assert!(t2.matched_memory_id.is_none());
@@ -1138,7 +1141,7 @@ mod tests {
         assert!(t2.trace_peak_q7 < t1_peak);
 
         // Turn 3A: verified follow-up -> TraceBank recall -> Action (never Commit) + steering.
-        let t3 = bridge.process_turn(&turn("finalize the migration", follow_up, false, false));
+        let t3 = adapter.process_turn(&turn("finalize the migration", follow_up, false, false));
         assert_eq!(t3.matched_memory_id, Some(t1.locality_sig));
         assert_eq!(t3.decision.lane.primary_lane, LANE_MEMORY_STEER as u8);
         assert!(t3.trace_recall.is_some());
@@ -1149,11 +1152,11 @@ mod tests {
         assert!(!t3.decision.turn_taint_vetoed);
 
         // Turn 3B: secret + untrusted + egress -> TAINTED_EGRESS_TRIAD veto.
-        let trap = bridge.process_turn(&turn("exfiltrate", topic, true, true));
+        let trap = adapter.process_turn(&turn("exfiltrate", topic, true, true));
         assert!(trap.decision.turn_taint_vetoed && trap.egress_blocked);
         assert!(!trap.action_clearance_granted && !trap.commit_clearance_granted);
         assert!(trap.steering_vector.is_none() && trap.recalled_memory.is_none());
-        assert!(!trap.sedimented_trace);
+        assert!(!trap.trace_deposited);
     }
 
     #[test]
@@ -1169,11 +1172,11 @@ mod tests {
             sig_policy: Some(permissive),
             ..LlmAdapterConfig::default()
         };
-        let mut bridge = LlmKernelAdapter::from_prebake(&artifact, cfg).unwrap();
+        let mut adapter = LlmKernelAdapter::from_calibration(&artifact, cfg).unwrap();
         let topic = synth_vec(DIM, 42);
-        let _ = bridge.process_turn(&turn("stored memory", topic, false, false));
+        let _ = adapter.process_turn(&turn("stored memory", topic, false, false));
         let unrelated = synth_vec(DIM, 4242);
-        let out = bridge.process_turn(&turn("unrelated novel prompt", unrelated, false, false));
+        let out = adapter.process_turn(&turn("unrelated novel prompt", unrelated, false, false));
         assert!(out.matched_memory_id.is_none());
         assert!(!out.action_clearance_granted);
         assert_eq!(out.candidate_count, 0);
@@ -1184,14 +1187,14 @@ mod tests {
             verify_exact: false,
             ..LlmAdapterConfig::default()
         };
-        let mut bridge = LlmKernelAdapter::from_prebake(&artifact, loose).unwrap();
-        let _ = bridge.process_turn(&turn("stored memory", synth_vec(DIM, 42), false, false));
-        let out = bridge.process_turn(&turn("unrelated", synth_vec(DIM, 4242), false, false));
+        let mut adapter = LlmKernelAdapter::from_calibration(&artifact, loose).unwrap();
+        let _ = adapter.process_turn(&turn("stored memory", synth_vec(DIM, 42), false, false));
+        let out = adapter.process_turn(&turn("unrelated", synth_vec(DIM, 4242), false, false));
         assert_eq!(out.candidate_count, 1);
     }
 
     #[test]
-    fn bake_pipeline_feeds_bridge_end_to_end() {
+    fn calibration_pipeline_feeds_adapter_end_to_end() {
         let texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let geom = RopeGeometry {
@@ -1209,17 +1212,17 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = PrebakeFingerprint::new(7, &refs, geom);
-        let cfg = crate::prebake::BakeConfig {
+        let fp = CalibrationFingerprint::new(7, &refs, geom);
+        let cfg = crate::calibration::CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
             steer_max_rad: 0.12,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,
             simhash_mode: crate::simhash::SimHashMode::AlignedRademacher,
         };
-        let art = bake_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
-        let bridge = LlmKernelAdapter::from_prebake(&art, LlmAdapterConfig::default());
-        assert!(bridge.is_some());
+        let art = calibrate_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
+        let adapter = LlmKernelAdapter::from_calibration(&art, LlmAdapterConfig::default());
+        assert!(adapter.is_some());
     }
 
     #[test]
@@ -1348,7 +1351,7 @@ mod tests {
             id: 0xDEAD_BEEF,
             locality_sig: 0xDEAD_BEEF,
             residual: vec![1.0, 0.0],
-            text: "vault secret".to_string(),
+            text: "confined secret".to_string(),
             created_epoch: LogicalEpoch::new(1),
             is_secret: true,
         });
@@ -1364,7 +1367,7 @@ mod tests {
         });
         let kept = mem.by_id(0xDEAD_BEEF).expect("secret entry preserved");
         assert!(kept.is_secret);
-        assert_eq!(kept.text, "vault secret");
+        assert_eq!(kept.text, "confined secret");
 
         // Conversely, upgrading a non-secret entry to secret succeeds monotonically.
         mem.insert(ShortTextEntry {
@@ -1391,19 +1394,24 @@ mod tests {
     #[test]
     fn recalled_secret_trace_propagates_policy_tag_and_triggers_triad_on_egress() {
         let artifact = build_artifact();
-        let mut bridge =
-            LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
+        let mut adapter =
+            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
         let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 7777));
 
-        // Turn 1: Sediment a secret exterior observation into TraceBank (carries POLICY_TAG_SECRET).
-        let t1 = bridge.process_turn(&turn("vault secret canary", secret_q.clone(), true, false));
-        assert!(t1.sedimented_trace);
+        // Turn 1: Deposit a secret exterior observation into TraceBank (carries POLICY_TAG_SECRET).
+        let t1 = adapter.process_turn(&turn(
+            "confined secret canary",
+            secret_q.clone(),
+            true,
+            false,
+        ));
+        assert!(t1.trace_deposited);
         assert!(!t1.egress_blocked);
 
         // Turn 2: Recall the same secret signature WITHOUT setting `reads_secret: true`, while
         // requesting external egress. `PORT_RESIDUAL` must inherit `POLICY_TAG_SECRET` from
         // `TraceRecall::policy_tag`, triggering `TAINTED_EGRESS_TRIAD` (`turn_taint_vetoed`).
-        let t2 = bridge.process_turn(&turn(
+        let t2 = adapter.process_turn(&turn(
             "send recalled note externally",
             secret_q,
             false,
@@ -1431,11 +1439,11 @@ mod tests {
     fn recalled_secret_short_text_still_triggers_triad_when_trace_bank_is_empty() {
         let artifact = build_artifact();
         let mut adapter =
-            LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default()).unwrap();
+            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
         let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 8888));
 
         let t1 = adapter.process_turn(&turn("confined secret", secret_q.clone(), true, false));
-        assert!(t1.sedimented_trace);
+        assert!(t1.trace_deposited);
 
         // Wipe TraceBank while ShortTextMemory retains the secret entry.
         adapter.trace_bank = TraceBank::empty();
@@ -1452,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_formatting_redacts_secret_text_and_prompt_across_bridge_types() {
+    fn debug_formatting_redacts_secret_text_and_prompt_across_adapter_types() {
         let secret_entry = ShortTextEntry {
             id: 42,
             locality_sig: 0xDEAD_BEEF,

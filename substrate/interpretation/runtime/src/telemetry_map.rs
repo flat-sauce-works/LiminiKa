@@ -1,7 +1,7 @@
-// name: substrate/interpretation/runtime/src/domain_map.rs
+// name: substrate/interpretation/runtime/src/telemetry_map.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Time-aware self-cognition domain map SSOT ([`MapTelemetryIndex`], [`DomainMapFilter`],
+//! Time-aware self-cognition domain map SSOT ([`MapTelemetryIndex`], [`MapFilter`],
 //! [`TelemetryScope`]) and two-mode escaped Mermaid view projection (Mode 1 static blueprint,
 //! Mode 2 live runtime state).
 //!
@@ -225,7 +225,7 @@ pub const fn is_pulse_public_eligible(pulse: &BoundaryPulse) -> bool {
 
 /// `O(K)` spatial slice filter over an immutable [`TopologyGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DomainMapFilter {
+pub enum MapFilter {
     /// Include every space registered in the graph.
     All,
     /// Include `root` and all descendants in its precomputed CSR subtree (`O(K)`).
@@ -1125,9 +1125,9 @@ const fn tension_sort_key(entry: TensionEntry) -> u16 {
 /// Under [`TelemetryScope::PublicOnly`], statically local-only or secret-tainted spaces and any
 /// edges touching them are omitted when projecting from the structural [`TopologyGraph`].
 #[must_use]
-pub fn render_static_domain_map_mermaid_scoped(
+pub fn render_static_telemetry_map_mermaid_scoped(
     graph: &TopologyGraph,
-    filter: DomainMapFilter,
+    filter: MapFilter,
     scope: TelemetryScope,
 ) -> String {
     let selected = graph.filter_spaces_scoped(filter, scope);
@@ -1172,11 +1172,11 @@ pub fn render_static_domain_map_mermaid_scoped(
 /// filtered domain topology. Under [`TelemetryScope::PublicOnly`], confidential/local spaces and
 /// dynamically confidential pulse badges are omitted. Strictly write-only view.
 #[must_use]
-pub fn render_live_domain_map_mermaid_scoped(
+pub fn render_live_telemetry_map_mermaid_scoped(
     graph: &TopologyGraph,
     dynamic: &DynamicSpaceTable,
     observer_index: &ObserverIndex,
-    filter: DomainMapFilter,
+    filter: MapFilter,
     scope: TelemetryScope,
 ) -> String {
     let selected = graph.filter_spaces_scoped(filter, scope);

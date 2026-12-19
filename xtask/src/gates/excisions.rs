@@ -6,7 +6,7 @@
 //! - Clause 1: Two-tier lifecycle (`Permanent <= 8` vs `Migration { prune_at }`).
 //! - Clause 2 (`EA-05`): Overdue Migration Fail when `workspace_version >= prune_at`.
 //! - Clause 3: No-Ghost-Path Guard rejecting deleted-path tombstones whose parent vanished.
-//! - Clause 4: Positive-Control Canaries proving every `Permanent` record fires on injection.
+//! - Clause 4: Positive-Control Checks proving every `Permanent` record fires on injection.
 //! - Clause 5: Two-table `docs/maps/EXCISION_MAP.md` separation (`render/excision_map.rs`).
 //!
 //! Enforces three active scanning layers:
@@ -681,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn clause4_positive_control_canaries_fire_for_every_permanent_excision_record() {
+    fn clause4_positive_control_checks_fire_for_every_permanent_excision_record() {
         let perm_ids: Vec<&str> = EXCISIONS
             .iter()
             .filter(|r| r.tier.is_permanent())
@@ -709,11 +709,11 @@ mod tests {
             let hits = scan_ident_tombstones_in_code(
                 EXCISIONS,
                 snippet,
-                "substrate/interpretation/runtime/src/canary.rs",
+                "substrate/interpretation/runtime/src/positive_control.rs",
             );
             assert!(
                 hits.iter().any(|h| h.contains(expected_id)),
-                "Permanent canary `{expected_id}` failed to fire on `{snippet}`; got: {hits:?}"
+                "Permanent positive control `{expected_id}` failed to fire on `{snippet}`; got: {hits:?}"
             );
         }
     }
@@ -791,10 +791,10 @@ mod tests {
             excised_in: "v0.10.0",
             disposition: ExcisionDisposition::Deleted,
             path_tombstones: &[
-                "crates",
+                "legacy_root",
                 "docs/architecture",
                 "substrate/abstraction/kernel/src/ensemble.rs",
-                "crates/store",
+                "legacy_root/sub",
             ],
             ident_tombstones: &[],
             doc_tombstones: &[],

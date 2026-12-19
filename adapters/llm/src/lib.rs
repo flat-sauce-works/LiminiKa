@@ -11,18 +11,20 @@
 //!   (e.g., `llama.cpp`) with zero model-weight hooks.
 //! - **Deep RoPE steering layer ([`steerer`])**: Clearance-gated [`DeepRopeSteerer`] requiring a
 //!   borrowed `Lv.1` `Clearance<Action, JunctionMatchInfo>` witness into `Lv.2`
-//!   [`liminika_core::scale_authorized`] over a verified `.lmnkc` [`PrebakeArtifact`].
+//!   [`liminika_core::scale_authorized`] over a verified `.lmnkc` [`CalibrationProfile`].
 //!
 //! # Feature Flags
 //! - `runtime` *(enabled by default)*: Enables `runtime_adapter` (`LlmSlotCache`,
-//!   `LlmBrokerDomain`, single-SSOT `PagedLlmRuntime` over `liminika_runtime::DomainRuntime`) and
+//!   `LlmBrokerClient`, single-SSOT `PagedLlmRuntime` over `liminika_runtime::Runtime`) and
 //!   re-exports `runtime` and `spec`.
-//! - `--no-default-features`: Builds the pure zero-runtime contour/steerer/math/prebake core
+//! - `--no-default-features`: Builds the pure zero-runtime contour/steerer/math/calibration core
 //!   strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, and `Lv.2 liminika-core`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Disposable compiled calibration cache codec (`.lmnkc`) and deterministic calibrate routine.
+pub mod calibration;
 /// Type-level secret text confinement (`PublicText`, `ConfinedText`, `BoundaryTextItem`, `PackScope`).
 pub mod confinement;
 /// Pure `.lmnkc`-free contour projection (`LlmContourProjector`, `LlmContourDirective`).
@@ -43,10 +45,8 @@ pub mod model_adapter;
 pub mod packer;
 /// Neutral base-prior centering and robust OOD null-calibration envelopes.
 pub mod pooling;
-/// Disposable compiled calibration cache codec (`.lmnkc`) and deterministic bake routine.
-pub mod prebake;
-/// Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle adapter (`LlmSlotCache`, `LlmBrokerDomain`,
-/// `PagedLlmRuntime` over single-SSOT `DomainRuntime`) at `0 B` GPU VRAM delta.
+/// Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle adapter (`LlmSlotCache`, `LlmBrokerClient`,
+/// `PagedLlmRuntime` over single-SSOT `Runtime`) at `0 B` GPU VRAM delta.
 #[cfg(feature = "runtime")]
 pub mod runtime_adapter;
 /// Deterministic 4x8-bit Rademacher SimHash encoder for `PortObservation::locality_sig`.
@@ -62,6 +62,7 @@ pub use liminika_runtime as runtime;
 #[cfg(feature = "runtime")]
 pub use liminika_spec as spec;
 
+pub use self::calibration::*;
 pub use self::confinement::*;
 pub use self::contour::*;
 pub use self::corpus::*;
@@ -71,10 +72,9 @@ pub use self::math::*;
 pub use self::model_adapter::*;
 pub use self::packer::*;
 pub use self::pooling::*;
-pub use self::prebake::*;
 #[cfg(feature = "runtime")]
 pub use self::runtime_adapter::{
-    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmRuntimeError,
+    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerClient, LlmRuntimeError,
     LlmSlot, LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
     MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmSidecarOutcome, PagedLlmStepOutcome,
     PagedLlmTurnOutcome, SidecarTurnInput, SlotMatchConfig, sidecar_text_locality_sig,
@@ -89,6 +89,10 @@ pub use self::steerer::*;
 /// adapter types, or import individual modules (`liminika_llm::contour`, `liminika_llm::steerer`,
 /// `liminika_llm::kernel_adapter`, `liminika_llm::runtime`, `liminika_llm::spec`) directly.
 pub mod prelude {
+    pub use crate::calibration::{
+        CalibrationConfig, CalibrationError, CalibrationFingerprint, CalibrationProfile,
+        calibrate_from_probes, calibrate_from_probes_with_layer_mask,
+    };
     pub use crate::confinement::{
         BoundaryTextItem, ConfinedText, PackScope, PublicText, REDACTED_LABEL, TextSensitivity,
     };
@@ -117,13 +121,9 @@ pub mod prelude {
         BasePriorProfile, CalibrationSample, GeometricDeviation, NullCalibrationEnvelope,
         default_startup_prior_probes, fit_null_envelope_from_probes,
     };
-    pub use crate::prebake::{
-        BakeConfig, PrebakeArtifact, PrebakeError, PrebakeFingerprint, bake_from_probes,
-        bake_from_probes_with_layer_mask,
-    };
     #[cfg(feature = "runtime")]
     pub use crate::runtime_adapter::{
-        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain,
+        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerClient,
         LlmRuntimeError, LlmSlot, LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS,
         MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES, PagedLlmRuntime,
         PagedLlmSidecarOutcome, PagedLlmStepOutcome, PagedLlmTurnOutcome, SidecarTurnInput,
@@ -140,15 +140,14 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use liminika_runtime::{
         AbsenceClockMode, AxisId, AxisReading, AxisTelemetryEntry, AxisTelemetrySnapshot,
-        AxisTelemetrySource, BrokerDomain, BrokerPolicy, BrokerRecencyView, DecayUnitSec, DomainId,
-        DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest,
-        DomainWholeView, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HoldTicks,
-        IntegrityPolicy, MapTelemetrySnapshot, MemorySlotStore, NoopStateStore, ObserverIndex,
-        PageLocator, PageManager, PersistenceMode, PulseVisibility, RawSlotStore, ResourceBroker,
-        SealedStateStore, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
-        SpaceStateStore, TelemetryScope, TopologyGraph, WallClockSec, WarmPoolViewStats,
-        compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_runtime_bounds,
-        default_runtime_residual,
+        AxisTelemetrySource, BrokerClient, BrokerPolicy, BrokerRecencyView, ClientId, DecayUnitSec,
+        ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HoldTicks, IntegrityPolicy, MapFilter,
+        MapTelemetrySnapshot, MemorySlotStore, NoopStateStore, ObserverIndex, PageLocator,
+        PageManager, PersistenceMode, PulseVisibility, RawSlotStore, ResourceBroker, Runtime,
+        RuntimeError, SealedStateStore, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
+        SpaceStateStore, StepOutcome, StepRequest, TelemetryScope, TopologyGraph, WallClockSec,
+        WarmPoolViewStats, WholeView, compile_lmnk_source_to_graph, compile_spec_to_blueprint,
+        default_runtime_bounds, default_runtime_residual,
     };
     #[cfg(feature = "runtime")]
     pub use liminika_spec::{SpecDocument, parse_and_validate_lmnk};

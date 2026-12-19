@@ -29,7 +29,7 @@
 | **多空間スケーリング（`1 -> 16 -> 256` 空間）** | ボード全体 VRAM `4,948 -> 4,948 MiB`（空間増分 `0 B`）、共有 RAM `3.94x` 削減（`532.2 KiB`）、コールド読込中央値 `1.005 ms` | ボード全体 VRAM `4,530 -> 4,530 MiB`（空間増分 `0 B`）、共有 RAM `3.94x` 削減（`945.2 KiB`）、コールド読込中央値 `1.354 ms` | フルスタック E2E（`full_stack_e2e`） |
 
 - **GPU VRAM 値の補足**：`4,948 MiB` / `4,530 MiB` は `nvidia-smi` によるボード全体の使用量（ベースモデル重み・KV キャッシュ・CUDA コンテキスト・OS/WDDM オーバーヘッド込み）であり、LiminiKa の空間スロット追加による VRAM 増分は **`0 B`** です。
-- **純粋 CPU カーネル（`v0.9.0`、`+avx2,+fma`、`0 unsafe`、`0 alloc`、3 回中央値）**：`step_kernel_validated` 平常時（早期リターン） **`65.67 ns/step`**、動的フル経路 **`249.24 ns/step`**、`scale_vector_64_q7` **`0.67 ns`**、`scale_authorized` **`9.53 ns`**、検証済みカーネル〜スケーリング一貫経路 **`258.59 ns`**、`three_state_banks_step` **`52.94 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
+- **純粋 CPU カーネル（`v0.9.0`、`+avx2,+fma`、`0 unsafe`、`0 alloc`、3 回中央値）**：`step_kernel_validated` 平常時（早期リターン） **`65.67 ns/step`**、動的フル経路 **`249.24 ns/step`**、`scale_vector_64_q7` **`0.67 ns`**、`scale_authorized` **`9.53 ns`**、検証済みカーネル〜スケーリング一貫経路 **`258.59 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
 
 アーカイブ済み `v0.8.0` GPU＋CPU ベンチマーク表・観測上の注記・指標定義・再現コマンドは [`archive/eval/benchmarks.md`](./archive/eval/benchmarks.md) にまとめています。
 
@@ -104,16 +104,16 @@ assert_eq!(decision.pulse.epoch_id.raw(), 1);
 ```rust
 use liminika_llm::prelude::*;
 
-// モデル単位の PrebakeArtifact を 1 度生成または読み込み、空間ごとのアダプタを作成します
-let artifact: PrebakeArtifact = bake_from_probes(
+// モデル単位の CalibrationProfile を 1 度生成または読み込み、空間ごとのアダプタを作成します
+let artifact: CalibrationProfile = calibrate_from_probes(
     &per_layer_probes,
     &probe_texts,
     fingerprint,
     geom,
-    BakeConfig::default(),
+    CalibrationConfig::default(),
 ).expect("valid neutral calibration probes");
 
-let mut adapter = LlmKernelAdapter::from_prebake(&artifact, LlmAdapterConfig::default())
+let mut adapter = LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default())
     .expect("valid adapter configuration");
 
 let outcome = adapter.process_turn(&LlmTurnInput {
@@ -194,7 +194,7 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
 
 - **安全性・移植性・検証**：15 クレート中 **14** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `substrate/interpretation/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**14/15** クレートが外部依存ゼロ（監査済み 5 暗号は `platform/crypto` に単独隔離）、**7** 純粋クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0`、ネイティブ C11/C++20 CTest が静的＋共有 `cdylib` とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ 2 層 `ExcisionGuard` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0 で自動検証します。
 - **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および `TemporalKind`（`Temporal`/`Timeless`）に基づく検証済み境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`substrate/interpretation/runtime`）も明確に分けて管理しています。
-- **純粋 `R1` ランタイムと凍結 `R2` 物理層の分離・2 ゾーン秘密隔離**：`substrate/interpretation/runtime` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool`、純粋 `R1` `.lmnkl`［`SpaceStateMeta` v3 ＋ `space_binding_crc32` ダウングレード防波堤 ＋ 3 セクションパリティ］／`.lmnkp` コーデックを含む）を `Copy` 能力ポート越しにインメモリで完結させ、`platform/{fs,crypto,net,process}` が OS・暗号プリミティブへ射影します（`Law R2 = 0`、`Law R3 = 0`）。
+- **純粋 `R1` ランタイムと凍結 `R2` 物理層の分離・2 ゾーン秘密隔離**：`substrate/interpretation/runtime` は単一ゲートウェイ `Runtime`（唯一の可視性強制・読み取り専用観測窓口 `WholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool`、純粋 `R1` `.lmnkl`［`SpaceStateMeta` v3 ＋ `space_binding_crc32` ダウングレード防波堤 ＋ 3 セクションパリティ］／`.lmnkp` コーデックを含む）を `Copy` 能力ポート越しにインメモリで完結させ、`platform/{fs,crypto,net,process}` が OS・暗号プリミティブへ射影します（`Law R2 = 0`、`Law R3 = 0`）。
 - **純粋アダプタ ＆ 公式アプリ**：`adapters/projection`（依存 0・OS I/O 0・WASM）へ純粋連続数学を分離し、`adapters/llm`（外部依存 0・OS I/O 0・WASM）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、`apps/liminika/llama`（外部依存 0・`0 platform/{fs,crypto}`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
 - **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態 v3）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する自然アライン（`align <= 8 B`）最小 **16 関数** C-ABI（`0x0000_0A00`、傘ヘッダ `liminika.h`、双方向 Prefix-Compat）を提供します。
 

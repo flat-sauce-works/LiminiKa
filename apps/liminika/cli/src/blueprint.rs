@@ -8,8 +8,8 @@
 pub const DEFAULT_STARTER_ROOT_NAME: &str = "starter_hub";
 
 /// Renders a self-contained starter `.lmnk` blueprint containing both portable public spaces
-/// (`starter_hub`, `public_workspace`) and a statically confined `local_only` isolation vault
-/// (`local_vault`).
+/// (`starter_hub`, `public_workspace`) and a statically confined `local_only` isolation space
+/// (`local_confined`).
 ///
 /// The emitted specification passes `liminika check`, `liminika verify --simulate`, and
 /// `liminika pack --detach-local` out of the box.
@@ -47,7 +47,7 @@ space {safe_root} {{\n\
         tags = egress_sink\n\
     }}\n\
 \n\
-    port vault_port {{\n\
+    port confined_port {{\n\
         slot = 3\n\
         role = subspace\n\
     }}\n\
@@ -60,7 +60,7 @@ space {safe_root} {{\n\
     }}\n\
 \n\
     lane local_confined_lane {{\n\
-        ports = core_anchor | workspace_port | vault_port\n\
+        ports = core_anchor | workspace_port | confined_port\n\
         required = core_anchor\n\
         bypass_ok = true\n\
     }}\n\
@@ -74,13 +74,13 @@ space {safe_root} {{\n\
         decay_unit_sec = 86400\n\
     }}\n\
 \n\
-    space local_vault {{\n\
-        parent_port = vault_port\n\
+    space local_confined {{\n\
+        parent_port = confined_port\n\
         role = subspace | temporal\n\
         local_only = true\n\
         tags = secret | local_only\n\
         restrict = local_only | no_egress\n\
-        state = \"state/local_vault.lmnkl\"\n\
+        state = \"state/local_confined.lmnkl\"\n\
         allow_bypass = true\n\
         sig_hint = 0x40506070\n\
         decay_unit_sec = 600\n\

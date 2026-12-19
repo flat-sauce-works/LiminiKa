@@ -1,7 +1,7 @@
 // name: xtask/src/gates/c_header_parity.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Mechanical Rust (`crates/{liminal,kernel,core,ffi}`) <-> C header
+//! Mechanical Rust (`substrate/{abstraction/*,interpretation/ffi}`) <-> C header
 //! (`ffi/include/liminika/lmnk_types.h`) wire-constant parity verifier.
 //!
 //! Ensures every numeric `#define LMNK_*` macro and `LMNK_ABI_VERSION_STRING` in `lmnk_types.h`
@@ -512,26 +512,6 @@ pub fn audit_c_header_against_rust_consts(
     }
 
     for (c_name, &c_val) in &c_consts {
-        if c_name == "LMNK_ABI_COMPAT_VERSION_HEX" {
-            let expected = rust_consts
-                .get("LMNK_ABI_VERSION_HEX")
-                .copied()
-                .zip(rust_consts.get("LMNK_ABI_COMPAT_MASK").copied());
-            if let Some((ver, mask)) = expected {
-                if c_val != (ver & mask) {
-                    violations.push(format!(
-                        "C-header parity gate: `{c_name}` = 0x{c_val:X} != Rust (0x{:X})",
-                        ver & mask
-                    ));
-                }
-            } else {
-                violations.push(
-                    "C-header parity gate: missing Rust ABI version/mask constants".to_string(),
-                );
-            }
-            continue;
-        }
-
         let rust_name = explicit_map
             .get(c_name.as_str())
             .copied()
@@ -638,7 +618,7 @@ pub fn check_c_header_constant_parity(repo_root: &Path) -> Vec<String> {
     };
     let mut violations = audit_c_header_against_rust_consts(&header_text, &rust_consts);
 
-    // Also verify `crates/ffi/src/lib.rs` `ABI_VERSION_CSTR` matches `MAJOR.MINOR.PATCH`.
+    // Also verify `substrate/interpretation/ffi/src/lib.rs` `ABI_VERSION_CSTR` matches `MAJOR.MINOR.PATCH`.
     if let (Some(&maj), Some(&min), Some(&pat)) = (
         rust_consts.get("LMNK_ABI_VERSION_MAJOR"),
         rust_consts.get("LMNK_ABI_VERSION_MINOR"),

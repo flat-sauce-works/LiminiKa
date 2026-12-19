@@ -109,7 +109,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         positive_anchor: (
             "xtask/src/gates/excisions.rs",
-            "clause4_positive_control_canaries_fire_for_every_permanent_excision_record",
+            "clause4_positive_control_checks_fire_for_every_permanent_excision_record",
         ),
         veto_anchor: (
             "xtask/src/gates/excisions.rs",
@@ -372,7 +372,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-15",
         anchor_id: "cell-r1-public-non-interference",
-        title: "PublicOnly DomainWholeView 0-Bit Non-Interference & Zero-Touch",
+        title: "PublicOnly WholeView 0-Bit Non-Interference & Zero-Touch",
         segment: CircularSegment::R0R1,
         branch: EnvelopeBranch::Law,
         axis_role: "Interpret (R1)",
@@ -389,7 +389,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         veto_anchor: (
             "substrate/interpretation/runtime/tests/whole_view_dst.rs",
-            "dst_non_interference_positive_control_canary",
+            "dst_non_interference_positive_control",
         ),
     },
     BoundaryCellSpec {
@@ -504,7 +504,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         veto_anchor: (
             "adapters/llm/tests/secret_confinement.rs",
-            "vector8_persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction",
+            "persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction",
         ),
     },
     BoundaryCellSpec {
@@ -615,7 +615,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         positive_anchor: (
             "apps/liminika/llama/tests/stream_arbiter_pipeline.rs",
-            "three_stage_stream_arbiter_elevates_buried_guards_over_43_competing_facts",
+            "three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_facts",
         ),
         veto_anchor: (
             "apps/liminika/llama/tests/fault_injection_and_confinement.rs",
