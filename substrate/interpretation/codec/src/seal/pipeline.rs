@@ -1027,8 +1027,13 @@ mod tests {
     }
 
     impl SignatureVerifier for TestAuthCipher {
-        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
-            if ct_is_zero_32(pubkey) {
+        fn validate_public_key(
+            &self,
+            scheme: crate::framing::SigScheme,
+            pubkey: &[u8],
+        ) -> Result<(), CryptoError> {
+            let arr: &[u8; 32] = pubkey.try_into().map_err(|_| CryptoError::InvalidKey)?;
+            if pubkey.len() != scheme.public_key_len() || ct_is_zero_32(arr) {
                 return Err(CryptoError::InvalidKey);
             }
             Ok(())
@@ -1036,9 +1041,10 @@ mod tests {
 
         fn verify_strict(
             &self,
-            _pubkey: &[u8; 32],
+            _scheme: crate::framing::SigScheme,
+            _pubkey: &[u8],
             _message: &[u8],
-            _signature: &[u8; 64],
+            _signature: &[u8],
         ) -> Result<(), CryptoError> {
             Err(CryptoError::SignatureVerificationFailed)
         }
@@ -1060,13 +1066,14 @@ mod tests {
                 last_active_unix_sec: WallClockSec::new(1_700_000_000 + u64::from(epoch)),
                 decay_unit_sec: DecayUnitSec::new(60),
                 topology_crc32: topo_crc,
-                last_seen_parent_epoch: LogicalEpoch::ZERO,
                 phase_window_bits: 0,
                 origin_flags: if local_only {
                     STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL
                 } else {
                     0
                 },
+                last_seen_parent_epochs: [LogicalEpoch::ZERO; crate::blueprint::MAX_LAYER_PARENTS],
+                bound_axis_count: crate::RUNTIME_BOUND_AXES as u8,
                 last_pulse: pulse,
             },
             kernel_state: ks,
@@ -1215,6 +1222,7 @@ mod tests {
             topology_crc32: 0x1111,
             space_binding_blake3: bind,
             is_local_only: true,
+            parent_count: 0,
         };
         let r1 = pipe.save("spaces/s.lmnkl", bind, &s1).expect("save 1");
         assert_eq!(
@@ -1270,6 +1278,7 @@ mod tests {
             topology_crc32: 0xCAFE_BABE,
             space_binding_blake3: bind,
             is_local_only: true,
+            parent_count: 0,
         };
         let st1 = make_state(0xCAFE_BABE, 1, true);
         let st2 = make_state(0xCAFE_BABE, 2, true);
@@ -1540,6 +1549,7 @@ mod tests {
             topology_crc32: 0x4242,
             space_binding_blake3: bind,
             is_local_only: true,
+            parent_count: 0,
         };
         let st = make_state(0x4242, 7, true);
         pipe.save("rot/s.lmnkl", bind, &st).expect("initial save");
@@ -1656,6 +1666,7 @@ mod tests {
             topology_crc32: 0x5555,
             space_binding_blake3: bind,
             is_local_only: true,
+            parent_count: 0,
         };
         let st = make_state(0x5555, 1, true);
 
@@ -1726,11 +1737,38 @@ mod tests {
             LmslHeader::decode(&bad_scheme).unwrap_err(),
             SlotSealError::UnsupportedSealScheme(9)
         );
+        // PQ self-framing: future PQ expanded header (scheme=2, header_bytes=2048) & fork band
+        // (0x8001) classify as Lacuna::Exterior -> UnsupportedSealScheme, while 1-bit tamper on
+        // header_bytes (@10..12) fails closed as MalformedEnvelope.
         let ring = SlotKeyRing::new(
             SlotKek::from_bytes([0x11; 32]).unwrap(),
             Some(SlotKek::from_bytes([0x22; 32]).unwrap()),
         )
         .unwrap();
+        for ext_scheme in [2u16, 0x8001u16] {
+            let mut future_pq =
+                vec![0u8; 2048 + crate::seal::LMSL_BUCKET_ALIGNMENT + crate::seal::LMSL_TAG_BYTES];
+            future_pq[0..4].copy_from_slice(&crate::seal::LMSL_MAGIC);
+            future_pq[4..6].copy_from_slice(&crate::seal::LMSL_FORMAT_VERSION_V1.to_le_bytes());
+            future_pq[6..8].copy_from_slice(&ext_scheme.to_le_bytes());
+            future_pq[10..12].copy_from_slice(&2048u16.to_le_bytes());
+            future_pq[12..16]
+                .copy_from_slice(&(crate::seal::LMSL_BUCKET_ALIGNMENT as u32).to_le_bytes());
+            assert_eq!(
+                unseal_slot_bytes(&future_pq, SlotId::SlotA, bind, 1, &ring, &TestAuthCipher)
+                    .err()
+                    .unwrap(),
+                SlotSealError::UnsupportedSealScheme(ext_scheme)
+            );
+        }
+        let mut tamper_hb = a_raw.clone();
+        tamper_hb[10] ^= 0x08;
+        assert_eq!(
+            unseal_slot_bytes(&tamper_hb, SlotId::SlotA, bind, 1, &ring, &TestAuthCipher)
+                .err()
+                .unwrap(),
+            SlotSealError::MalformedEnvelope
+        );
         assert_eq!(
             unseal_slot_bytes(&a_raw, SlotId::SlotA, bind, 2, &ring, &TestAuthCipher)
                 .err()

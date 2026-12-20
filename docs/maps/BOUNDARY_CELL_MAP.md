@@ -4,7 +4,7 @@
 > Verified automatically for staleness, `15..=40` cell cap, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 
-Summary: **35 / 40** curated architectural boundary cells, **70** distinct machine-checked test anchors (**35** positive + **35** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **36 / 40** curated architectural boundary cells, **72** distinct machine-checked test anchors (**36** positive + **36** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. Boundary Cell Index (2-Axis Position x RuleMask)
 
@@ -45,6 +45,7 @@ Summary: **35 / 40** curated architectural boundary cells, **70** distinct machi
 | [`CELL-33`](#cell-app-kit-facades-and-llm-wire-split) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-kit` | `0 OS-I/O in kit/src, Law R2=0, Copy KitError, 0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint` |
 | [`CELL-34`](#cell-r0-affine-verified-link-clearance-seal) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-kernel` | `VerifiedLink sealed, non-Copy/Clone JunctionLink, move-only mint(self)` |
 | [`CELL-35`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `18 exports, 36 PODs, 13 align(8) %8==0, 24 B ptr-free SectionView, 18 unsafe` |
+| [`CELL-36`](#cell-r1-axiom-crypto-framing-gate-and-v1-envelopes) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-codec` | `8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first` |
 
 ## 2. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -327,3 +328,11 @@ Summary: **35 / 40** curated architectural boundary cells, **70** distinct machi
 - **Boundary Duality**: Admits header-derived abi_manifest.json IR and atomic lmnk_topology_finalize; rejects stale/malformed IR, alignment traps, and non-atomic error mutations
 - **Positive Witness**: [`abi_manifest_single_ssot_derives_all_18_exports_and_36_pods`](../../xtask/src/render/abi_manifest.rs)
 - **Veto Witness**: [`abi_manifest_freshness_catches_stale_and_malformed_json`](../../xtask/src/render/abi_manifest.rs)
+
+### <a id="cell-r1-axiom-crypto-framing-gate-and-v1-envelopes"></a>`CELL-36` — Axiom-Subordinate Crypto Framing Gate (Unclassified x Lacuna) & Self-Framed v1 Envelopes
+
+- **Position**: Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `Verify` | Crate `liminika-codec`
+- **RuleMask**: `8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first`
+- **Boundary Duality**: Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMR2) through Clearance<Observed>; rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches
+- **Positive Witness**: [`crypto_envelope_gate_classifies_all_four_lacuna_states`](../../substrate/interpretation/codec/src/framing.rs)
+- **Veto Witness**: [`seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade`](../../substrate/interpretation/codec/src/framing.rs)

@@ -487,8 +487,15 @@ mod runtime_leak_regressions {
     }
 
     impl SignatureVerifier for TestStubCrypto {
-        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
-            if pubkey.iter().all(|&b| b == 0) {
+        fn validate_public_key(
+            &self,
+            scheme: liminika_runtime::SigScheme,
+            pubkey: &[u8],
+        ) -> Result<(), CryptoError> {
+            if scheme != liminika_runtime::SigScheme::Ed25519
+                || pubkey.len() != 32
+                || pubkey.iter().all(|&b| b == 0)
+            {
                 return Err(CryptoError::InvalidKey);
             }
             Ok(())
@@ -496,9 +503,10 @@ mod runtime_leak_regressions {
 
         fn verify_strict(
             &self,
-            _pubkey: &[u8; 32],
+            _scheme: liminika_runtime::SigScheme,
+            _pubkey: &[u8],
             _message: &[u8],
-            _signature: &[u8; 64],
+            _signature: &[u8],
         ) -> Result<(), CryptoError> {
             Err(CryptoError::SignatureVerificationFailed)
         }
@@ -540,64 +548,64 @@ space hub {
         required = hub_anchor
         bypass_ok = true
     }
+}
 
-    space public_room {
-        parent_port = pub_sub
-        role = subspace
-        sig_hint = 0x22334455
-        cadence = 1h
+space public_room {
+    parents = hub:pub_sub
+    role = subspace
+    sig_hint = 0x22334455
+    cadence = 1h
 
-        port anchor_p { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
-        port input_p { slot = 1 role = temporal tags = untrusted_in }
-        port sec_p { slot = 2 role = subspace }
-        port eg_p { slot = 3 role = subspace tags = egress_sink }
-        port res_p { slot = 4 role = residual }
+    port anchor_p { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
+    port input_p { slot = 1 role = temporal tags = untrusted_in }
+    port sec_p { slot = 2 role = subspace }
+    port eg_p { slot = 3 role = subspace tags = egress_sink }
+    port res_p { slot = 4 role = residual }
 
-        lane safe_lane {
-            ports = anchor_p | input_p | res_p
-            required = anchor_p
-            bypass_ok = true
-        }
-        lane eg_lane {
-            ports = anchor_p | input_p | eg_p
-            required = anchor_p | eg_p
-            bypass_ok = true
-        }
-        lane sec_lane {
-            ports = anchor_p | input_p | sec_p | res_p
-            required = anchor_p | sec_p
-            bypass_ok = true
-        }
+    lane safe_lane {
+        ports = anchor_p | input_p | res_p
+        required = anchor_p
+        bypass_ok = true
     }
+    lane eg_lane {
+        ports = anchor_p | input_p | eg_p
+        required = anchor_p | eg_p
+        bypass_ok = true
+    }
+    lane sec_lane {
+        ports = anchor_p | input_p | sec_p | res_p
+        required = anchor_p | sec_p
+        bypass_ok = true
+    }
+}
 
-    space quiet_local_only {
-        parent_port = loc_sub
-        zone = confined
-        role = subspace | temporal
-        sig_hint = 0x778899AA
-        cadence = 1h
+space quiet_local_only {
+    parents = hub:loc_sub
+    zone = confined
+    role = subspace | temporal
+    sig_hint = 0x778899AA
+    cadence = 1h
 
-        port anchor_p { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
-        port input_p { slot = 1 role = temporal tags = untrusted_in }
-        port sec_p { slot = 2 role = subspace }
-        port eg_p { slot = 3 role = subspace }
-        port res_p { slot = 4 role = residual }
+    port anchor_p { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
+    port input_p { slot = 1 role = temporal tags = untrusted_in }
+    port sec_p { slot = 2 role = subspace }
+    port eg_p { slot = 3 role = subspace }
+    port res_p { slot = 4 role = residual }
 
-        lane safe_lane {
-            ports = anchor_p | input_p | res_p
-            required = anchor_p
-            bypass_ok = true
-        }
-        lane eg_lane {
-            ports = anchor_p | input_p | eg_p
-            required = anchor_p | eg_p
-            bypass_ok = true
-        }
-        lane sec_lane {
-            ports = anchor_p | input_p | sec_p | res_p
-            required = anchor_p | sec_p
-            bypass_ok = true
-        }
+    lane safe_lane {
+        ports = anchor_p | input_p | res_p
+        required = anchor_p
+        bypass_ok = true
+    }
+    lane eg_lane {
+        ports = anchor_p | input_p | eg_p
+        required = anchor_p | eg_p
+        bypass_ok = true
+    }
+    lane sec_lane {
+        ports = anchor_p | input_p | sec_p | res_p
+        required = anchor_p | sec_p
+        bypass_ok = true
     }
 }
 "#;

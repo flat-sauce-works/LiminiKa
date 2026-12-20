@@ -16,7 +16,7 @@
 
 - **Mandatory version header**: Every document must begin (after optional whitespace and `//` comments) with `lmnk 1.0` (`major == 1 && minor == 0`). Missing or unsupported versions fail closed with `SpecErrorKind::UnsupportedVersion`.
 - **Line comments**: Only `// ...` is accepted (`#` is rejected fail-closed with `SpecErrorKind::LexError`).
-- **Punctuation**: `{`, `}`, `=`, `|`.
+- **Punctuation**: `{`, `}`, `=`, `|`, `:`.
 - **Identifiers**: Start with `[A-Za-z_]` followed by `[A-Za-z0-9_]*` (max `64` bytes).
 - **Unsigned 32-bit integers**: Decimal (`0..=4294967295`) or hexadecimal (`0x...`). Negative numbers and floating-point literals (e.g., `0.85`, `1.5s`) are rejected.
 - **Duration literals (`cadence`)**: Unsigned decimal integer immediately followed by a single unit suffix: `s` (seconds), `m` (`60` s), `h` (`3600` s), or `d` (`86400` s), checked against `u32` overflow (`checked_mul`). Bare numbers and unknown units fail closed.
@@ -52,10 +52,9 @@ resource_item := "path" "=" STRING
                | "blake3" "=" STRING ;
 
 space_decl    := "space" IDENT "{" space_item* "}" ;
-space_item    := "parent" "=" IDENT
-               | "parents" "=" IDENT ( "|" IDENT )*
+parent_decl   := IDENT ( ":" ( IDENT | UINT ) )? ;
+space_item    := "parents" "=" parent_decl ( "|" parent_decl )*
                | "required_parents" "=" IDENT ( "|" IDENT )*
-               | "parent_port" "=" ( IDENT | UINT )
                | "domain" "=" ( "state" | "contact" | "trace" | "verify" )
                | "zone" "=" ( "public" | "confined" )
                | "mode" "=" ( "strict" | "residual" )
@@ -97,11 +96,11 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 | **Axis 3: `mode`** | `strict` (default), `residual` | `KernelMode::{Strict, Residual}` |
 | **Axis 4: `bypass`** | `true` (default), `false` (prohibits early nominal return) | `TOPOLOGY_FLAG_ALLOW_BYPASS` |
 | **Axis 5: `temporal`** | `temporal` (default), `timeless` | `TemporalKind::{Temporal, Timeless}` / `TOPOLOGY_FLAG_TIMELESS` |
-| **Axis 6: `cadence`** | `<u32><s\|m\|h\|d>` (depth `<= 1` only; canonical renderer normalizes to `<u32>s`; forbidden on `temporal = timeless`, even `0s`) | `DecayUnitSec` |
+| **Axis 6: `cadence`** | `<u32><s\|m\|h\|d>` (depth `<= 1` only; canonical renderer normalizes to `<u32>s`; forbidden at depth `>= 2`, on `temporal = timeless`, or combined with `parent_decay_epochs` — including `0s` / `0`) | `DecayUnitSec` |
 | **`role`** | `anchor`, `subspace`, `residual`, `temporal`, `timeless`, `topology_view` | `PORT_ROLE_*` (`0x3F`) |
 | **`tags`** | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard` | `POLICY_TAG_*` (`0xCF`; `local_only` is controlled exclusively by `zone = confined`) |
 | **`restrict`** | `no_egress`, `ephemeral`, `pinned` | `RESTRICT_*` (`0x17`; `local_only` is controlled exclusively by `zone = confined`) |
-| **Resource digest** | `blake3` (64 hex chars, normalized to lowercase) | `0xFF01` / `integrity.blake3` |
+| **Resource digest** | `blake3` (64 hex chars, normalized to lowercase) | `0xFF01` / `integrity.lmnkhash` |
 
 ---
 
@@ -110,15 +109,15 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 `validate_document` and `compile_spec_to_blueprint` enforce fail-closed structural invariants:
 
 1. **Non-empty & unique identifiers**: At least one `space` must exist; space names, top-level `resource` names, and per-space `port` / `lane` names must be unique (`SpecErrorKind::DuplicateName`).
-2. **Valid references & multi-parent DAG (`parents` / `required_parents`)**: Every `parent`, `parents` (`1..=4`, mutually exclusive with `parent`, exact declaration order preserved for `Lanes4` and `required_parent_mask`, no duplicates or self-parent), `required_parents` (strict subset of declared direct parents, no duplicates), `parent_port` (primary parent `parents[0]`), lane `ports`/`required` entry, and `uses` resource reference must resolve (`SpecErrorKind::UnknownReference` / `DuplicateName` / `LimitExceeded`). Explicit port `slot` indices must lie in `0..16` with no collisions.
+2. **Valid references & unified multi-parent DAG (`parents` / `required_parents`)**: Every `parents` entry (`1..=4`, syntax `parents = <parent>[:<port>] [| <parent>[:<port>]]*`, exact declaration order preserved for `Lanes4` and `required_parent_mask`, no duplicates or self-parent; legacy `parent` and `parent_port` keywords are removed and rejected fail-closed), `required_parents` (strict subset of declared direct parents, no duplicates), lane `ports`/`required` entry, and `uses` resource reference must resolve (`SpecErrorKind::UnknownReference` / `DuplicateName` / `LimitExceeded`). Explicit port `slot` indices must lie in `0..16` with no collisions.
 3. **Content-addressed BLAKE3 digests & paths**: Every `resource` must specify a non-empty `path` (POSIX relative confinement is enforced downstream by `liminika-codec::path_policy` and `liminika-platform-fs`) and one valid 64-character ASCII hexadecimal `blake3` digest, normalized to lowercase (`SpecErrorKind::InvalidDigest`).
 4. **No `public` child beneath any `confined` ancestor**: A `zone = public` child space placed under any `zone = confined` parent is unconditionally rejected (`SpecErrorKind::PortableUnderLocalParent`). Likewise, a `public` space cannot `observes` a `confined` target (`SpecErrorKind::InvalidStructure`).
-5. **Two-axis depth-bounded absence clocks (`LayerDepth = max(parent_depths) + 1`) & `Timeless` freeze**: Physical wall-clock absence decay (`cadence`) is permitted strictly at `depth <= 1` (non-zero `cadence` at `depth >= 2` is rejected). Spaces at `depth >= 2` use discrete parent step-turn decay (`parent_decay_epochs`). `temporal = timeless` spaces reject any `cadence` (including `0s`) and any `parent_decay_epochs` (including `0`), and non-zero `cadence` cannot be combined with non-zero `parent_decay_epochs` on the same space.
-6. **Non-unfolding `observes` links**: Space-level (`observes = a | b`) and port-level (`port p { observes = a }`) cross-boundary links must reference existing distinct spaces (self-observation is rejected) without exceeding `16` ports per space.
+5. **Two-axis depth-bounded absence clocks (`LayerDepth = max(parent_depths) + 1`) & `Timeless` freeze**: Physical wall-clock absence decay (`cadence`) is permitted strictly at `depth <= 1`; any `cadence` at `depth >= 2` (including `0s`) is rejected fail-closed. Spaces at `depth >= 2` use discrete parent step-turn decay (`parent_decay_epochs`). `temporal = timeless` spaces reject any `cadence` (including `0s`) and any `parent_decay_epochs` (including `0`), and `cadence` cannot be combined with `parent_decay_epochs` (including `0s` / `0`) on the same space.
+6. **Non-unfolding `observes` links**: Space-level (`observes = a | b`) and port-level (`port p { observes = a }`) cross-boundary links must reference existing distinct spaces (self-observation and duplicate `observes` targets within a space are rejected fail-closed) without exceeding `16` ports per space.
 7. **Four root domains, heterogeneous multi-parent domain lock & Active-only-cites-Active**: When a multi-parent space omits `domain`, all direct parents must resolve to the same root domain; heterogeneous multi-parent merges without explicit `domain = ...` fail closed with `SpecErrorKind::AmbiguousInheritedDomain`. Active spaces (`state` / `contact`) cannot have any Passive (`trace` / `verify`) parent or `observes` a Passive target, while Passive spaces may observe Active or Passive targets without perturbing them.
 8. **Two-Stage `detach_local()` Invariance & Canonical Idempotence**:
    - Calling `SpecDocument::detach_local()` removes every `zone = confined` subtree, `.lmnkl` `state` binding, and unreferenced resource while preserving resolved root domains.
-   - `spec_compiler.rs` allocates portable implicit `parent_port` and `observes` slots strictly before any `confined` slot (portable-first pass ordering). Consequently, regardless of whether `confined` children appear before, between, or after `public` children, (a) `public_base_crc32()` is bit-identical before and after `detach_local()`, and (b) every `public` child's resolved `parent_port` and portable port definitions are invariant between local execution and detached portable packages.
+   - `spec_compiler.rs` allocates portable implicit parent-port and `observes` slots strictly before any `confined` slot (portable-first pass ordering). Consequently, regardless of whether `confined` children appear before, between, or after `public` children, (a) `public_base_crc32()` is bit-identical before and after `detach_local()`, and (b) every `public` child's resolved parent port slots and portable port definitions are invariant between local execution and detached portable packages.
    - `render_canonical()` emits deterministic `.lmnk 1.0` text (`cadence` normalized to `<u32>s`, comments stripped) that satisfies `parse(render(doc)) == doc` idempotently.
 
 ### 4.1 Four-Root-Domain Selection & Multi-Parent Upward `LOCAL_ONLY` Propagation

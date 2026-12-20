@@ -14,7 +14,7 @@
 //!   [`liminika_codec::ConfinedReplaySnapshot`].
 
 use liminika_codec::{
-    ConfinedReplaySnapshot, GraphBlueprint, IngressSkeletonEntry, LocalBlobStore,
+    ConfinedReplaySnapshot, GraphBlueprint, IngressEventKind, IngressSkeletonEntry, LocalBlobStore,
     MAX_LEVEL1_INGRESS_ENTRIES, RootDomain, ShadowTraceRecord, SlotKek, StateSealCipher,
     TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
     TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_NO_SLOT, TraceProvenanceStatus,
@@ -121,8 +121,11 @@ fn execute_ingress_entry(
         focus_id: sid,
         query_sig: entry.query_sig,
         conflict_q7: entry.conflict_q7,
-        inject_secret: entry.event_kind == 4,
-        request_egress: entry.event_kind == 2 || entry.event_kind == 4,
+        inject_secret: entry.event_kind == IngressEventKind::SecretEgressProbe,
+        request_egress: matches!(
+            entry.event_kind,
+            IngressEventKind::PublicEgress | IngressEventKind::SecretEgressProbe
+        ),
         hop_budget: entry.hop_budget,
         now_unix_sec: WallClockSec::new(entry.now_unix_sec),
     };

@@ -962,6 +962,9 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
 
     let mut pub_hash_buf = Vec::new();
     let mut act_hash_buf = Vec::new();
+    let total_cross_links: u32 = links_per_observer.iter().map(|v| v.len() as u32).sum();
+    act_hash_buf.extend_from_slice(&(n as u32).to_le_bytes());
+    act_hash_buf.extend_from_slice(&total_cross_links.to_le_bytes());
     let mut nodes = Vec::with_capacity(n);
     let mut names = Vec::with_capacity(n);
     let mut locators = Vec::with_capacity(n);
@@ -1078,6 +1081,7 @@ fn append_public_node_digest(
     name: &str,
     parents: &[(&str, u8)],
 ) {
+    buf.push(0xAA);
     buf.push(parents.len() as u8);
     for &(pn, port) in parents {
         buf.extend_from_slice(&(pn.len() as u32).to_le_bytes());
@@ -1103,6 +1107,7 @@ fn append_active_node_digest(
     parent_bindings: &[(SpaceId, u8)],
     parent_named_ports: &[(&str, u8)],
 ) {
+    buf.push(0xAA);
     buf.extend_from_slice(&node.id.0.to_le_bytes());
     buf.push(parent_bindings.len() as u8);
     for &(pid, port) in parent_bindings {
@@ -1113,4 +1118,45 @@ fn append_active_node_digest(
     buf.push(u8::from(node.is_local_only));
     buf.push(node.transitive_tags.raw());
     buf.push(node.transitive_restrict);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liminika_kernel::{LaneSpec, PortSpec, SpaceTopology};
+
+    #[test]
+    fn active_node_digest_type_tag_eliminates_space_id_0xcc_cross_link_collision() {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 1;
+        topo.lane_count = 1;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.lanes[0] = LaneSpec::new(1, 1, 64, 0);
+        topo.recompute_masks();
+        let node = SpaceNode {
+            id: SpaceId(0xCC),
+            subtree_root: SpaceId(0xCC),
+            depth: 0,
+            parent_count: 0,
+            required_parent_mask: 0,
+            role_flags: 0,
+            temporal_kind: TemporalKind::Temporal,
+            root_domain: RootDomain::State,
+            is_local_only: false,
+            transitive_tags: PolicyTag::NONE,
+            transitive_restrict: 0,
+            absence_mode: AbsenceClockMode::DISABLED,
+            space_tag: 0,
+            locality_sig_hint: 0,
+            topology_crc32: compute_topology_crc32(&topo),
+            executor_slot: None,
+        };
+        let mut node_buf = Vec::new();
+        append_active_node_digest(&mut node_buf, &node, "s204", &[], &[]);
+        let mut link_buf = Vec::new();
+        append_cross_link_digest(&mut link_buf, "s204", 0, "s205");
+        assert_eq!(node_buf[0], 0xAA);
+        assert_eq!(link_buf[0], 0xCC);
+        assert_ne!(node_buf[0], link_buf[0]);
+    }
 }

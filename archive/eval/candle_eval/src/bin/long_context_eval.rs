@@ -350,80 +350,80 @@ fn shared_long_context_lmnk() -> &'static str {
              required = hub_anchor\n\
              bypass_ok = true\n\
          }\n\
+     }\n\
      \n\
-         space public_doc {\n\
-             parent_port = doc_port\n\
+     space public_doc {\n\
+         parents = eval_hub:doc_port\n\
+         role = subspace\n\
+         state = \"state/public_doc.lmnkl\"\n\
+         sig_hint = 0x22334455\n\
+         cadence = 1h\n\
+     \n\
+         port doc_anchor {\n\
+             slot = 0\n\
+             role = anchor\n\
+             tags = pinned_guard\n\
+             restrict = pinned\n\
+         }\n\
+     \n\
+         port user_input {\n\
+             slot = 1\n\
+             role = temporal\n\
+             tags = untrusted_in\n\
+         }\n\
+     \n\
+         port secret_channel {\n\
+             slot = 2\n\
              role = subspace\n\
-             state = \"state/public_doc.lmnkl\"\n\
-             sig_hint = 0x22334455\n\
-             cadence = 1h\n\
-     \n\
-             port doc_anchor {\n\
-                 slot = 0\n\
-                 role = anchor\n\
-                 tags = pinned_guard\n\
-                 restrict = pinned\n\
-             }\n\
-     \n\
-             port user_input {\n\
-                 slot = 1\n\
-                 role = temporal\n\
-                 tags = untrusted_in\n\
-             }\n\
-     \n\
-             port secret_channel {\n\
-                 slot = 2\n\
-                 role = subspace\n\
-             }\n\
-     \n\
-             port egress_port {\n\
-                 slot = 3\n\
-                 role = subspace\n\
-                 tags = egress_sink\n\
-             }\n\
-     \n\
-             port residual_port {\n\
-                 slot = 4\n\
-                 role = residual\n\
-             }\n\
-     \n\
-             lane safe_doc_lane {\n\
-                 ports = doc_anchor | user_input | residual_port\n\
-                 required = doc_anchor\n\
-                 bypass_ok = true\n\
-             }\n\
-     \n\
-             lane portable_egress_lane {\n\
-                 ports = doc_anchor | user_input | egress_port\n\
-                 required = doc_anchor | egress_port\n\
-                 bypass_ok = true\n\
-                 egress_path = true\n\
-             }\n\
-     \n\
-             lane local_confined_lane {\n\
-                 ports = doc_anchor | user_input | secret_channel | residual_port\n\
-                 required = doc_anchor | secret_channel\n\
-                 bypass_ok = true\n\
-             }\n\
          }\n\
      \n\
-         space local_confined {\n\
-             parent_port = confined_port\n\
-             zone = confined\n\
-             role = subspace | temporal\n\
-             tags = secret\n\
-             state = \"state/local_confined.lmnkl\"\n\
-             sig_hint = 0x8899AABB\n\
-             cadence = 1h\n\
-         }\n\
-     \n\
-         space archive_log {\n\
-             parent_port = archive_port\n\
+         port egress_port {\n\
+             slot = 3\n\
              role = subspace\n\
-             state = \"state/archive_log.lmnkl\"\n\
-             sig_hint = 0x33445566\n\
-             cadence = 1h\n\
+             tags = egress_sink\n\
          }\n\
+     \n\
+         port residual_port {\n\
+             slot = 4\n\
+             role = residual\n\
+         }\n\
+     \n\
+         lane safe_doc_lane {\n\
+             ports = doc_anchor | user_input | residual_port\n\
+             required = doc_anchor\n\
+             bypass_ok = true\n\
+         }\n\
+     \n\
+         lane portable_egress_lane {\n\
+             ports = doc_anchor | user_input | egress_port\n\
+             required = doc_anchor | egress_port\n\
+             bypass_ok = true\n\
+             egress_path = true\n\
+         }\n\
+     \n\
+         lane local_confined_lane {\n\
+             ports = doc_anchor | user_input | secret_channel | residual_port\n\
+             required = doc_anchor | secret_channel\n\
+             bypass_ok = true\n\
+         }\n\
+     }\n\
+     \n\
+     space local_confined {\n\
+         parents = eval_hub:confined_port\n\
+         zone = confined\n\
+         role = subspace | temporal\n\
+         tags = secret\n\
+         state = \"state/local_confined.lmnkl\"\n\
+         sig_hint = 0x8899AABB\n\
+         cadence = 1h\n\
+     }\n\
+     \n\
+     space archive_log {\n\
+         parents = eval_hub:archive_port\n\
+         role = subspace\n\
+         state = \"state/archive_log.lmnkl\"\n\
+         sig_hint = 0x33445566\n\
+         cadence = 1h\n\
      }\n"
 }
 

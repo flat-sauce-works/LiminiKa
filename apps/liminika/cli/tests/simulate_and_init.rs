@@ -19,14 +19,14 @@ use liminika_platform_fs::FsSlotStore;
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    DecayUnitSec, HashAlgorithm, IngressSkeletonEntry, IntegrityPolicy, LMNKP_ENTRY_SOURCE,
-    Level2ReplayPayload, LmnkPackageBuilder, LocalBlobStore, NoopStateStore, Runtime,
-    SEAL_SCHEME_XCHACHA20_POLY1305, ShadowTraceRecord, SlotId, SlotKek, SlotKeyRing,
-    StateSealCipher, TraceChannel, TraceCodecError, WallClockSec,
-    compile_lmnk_source_to_audited_blueprint, compile_spec_to_blueprint,
-    decode_level1_trace_container, default_runtime_bounds, default_runtime_residual,
-    encode_level1_trace_container, replay_level2_sealed_snapshot, seal_slot_bytes,
-    store_level2_replay_blob, unseal_level2_replay_snapshot, unseal_slot_bytes,
+    DecayUnitSec, HashAlgorithm, IngressEventKind, IngressSkeletonEntry, IntegrityPolicy,
+    LMNKP_ENTRY_SOURCE, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload,
+    LmnkPackageBuilder, LocalBlobStore, NoopStateStore, Runtime, SEAL_SCHEME_XCHACHA20_POLY1305,
+    ShadowTraceRecord, SlotId, SlotKek, SlotKeyRing, StateSealCipher, TraceChannel,
+    TraceCodecError, WallClockSec, compile_lmnk_source_to_audited_blueprint,
+    compile_spec_to_blueprint, decode_level1_trace_container, default_runtime_bounds,
+    default_runtime_residual, encode_level1_trace_container, replay_level2_sealed_snapshot,
+    seal_slot_bytes, store_level2_replay_blob, unseal_level2_replay_snapshot, unseal_slot_bytes,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -203,14 +203,14 @@ space parent_hub {\n\
         bypass_ok = true\n\
         egress_path = true\n\
     }\n\
+}\n\
 \n\
-    space narrow_child {\n\
-        parent_port = p1\n\
-        role = subspace | temporal\n\
-        sig_hint = 0x10203040\n\
-        port c0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
-        port c1 { slot = 1 role = temporal }\n\
-    }\n\
+space narrow_child {\n\
+    parents = parent_hub:p1\n\
+    role = subspace | temporal\n\
+    sig_hint = 0x10203040\n\
+    port c0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
+    port c1 { slot = 1 role = temporal }\n\
 }\n";
     fs::write(&fault_lmnk, faulty_spec).expect("write faulty lmnk");
 
@@ -301,7 +301,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     let clean_spec = "// name: clean.lmnk\n// SPDX-License-Identifier: MIT OR Apache-2.0\n\
                       lmnk 1.0\nspace pub_root { role = anchor }\n";
 
-    // Positive control: clean in-memory packed .lmnkp (Option A-1: source.lmnk + integrity.blake3)
+    // Positive control: clean in-memory packed .lmnkp (Option A-1: source.lmnk + integrity.lmnkhash)
     // passes public seal cleanly.
     let clean_bytes = pack_lmnk_bytes_to_lmnkp(clean_spec, &[], false, HashAlgorithm::Blake3, None)
         .expect("pack clean bytes");
@@ -477,14 +477,14 @@ space root_parent {\n\
         bypass_ok = true\n\
         egress_path = true\n\
     }\n\
+}\n\
 \n\
-    space narrow_child {\n\
-        parent_port = p1\n\
-        role = subspace | temporal\n\
-        sig_hint = 0x10203040\n\
-        port c0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
-        port c1 { slot = 1 role = temporal }\n\
-    }\n\
+space narrow_child {\n\
+    parents = root_parent:p1\n\
+    role = subspace | temporal\n\
+    sig_hint = 0x10203040\n\
+    port c0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
+    port c1 { slot = 1 role = temporal }\n\
 }\n";
     let faulty_path = tmp.join("faulty_map.lmnk");
     fs::write(&faulty_path, faulty_spec).expect("write faulty");
@@ -577,7 +577,7 @@ fn cli_level2_lmr2_real_xchacha20_ntfs_replay_and_lmsl_transplant_rejection_e2e(
         now_unix_sec: 1_770_000_005,
         space_id: 0,
         query_sig: 0,
-        event_kind: 0,
+        event_kind: IngressEventKind::PublicNominal,
         conflict_q7: 0,
         hop_budget: 8,
         flags: 0,
@@ -641,7 +641,8 @@ fn cli_level2_lmr2_real_xchacha20_ntfs_replay_and_lmsl_transplant_rejection_e2e(
     )
     .expect("seal real LMSL");
     assert_eq!(
-        unseal_level2_replay_snapshot(&lmsl, &kek, &crypto).unwrap_err(),
+        unseal_level2_replay_snapshot(&lmsl, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, &kek, &crypto)
+            .unwrap_err(),
         TraceCodecError::MalformedEnvelope
     );
     let raw_lmr2 = fs_store

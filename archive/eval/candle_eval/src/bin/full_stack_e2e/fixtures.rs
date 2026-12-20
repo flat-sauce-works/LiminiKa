@@ -306,66 +306,66 @@ pub fn generate_full_stack_lmnk() -> String {
              required = core_anchor\n\
              bypass_ok = true\n\
          }\n\
+     }\n\
      \n\
-         space domain_en_primary {\n\
-             parent_port = en_port\n\
-             role = subspace\n\
-             sig_hint = 0x11223344\n\
-             cadence = 60s\n\
-         }\n\
+     space domain_en_primary {\n\
+         parents = eval_hub:en_port\n\
+         role = subspace\n\
+         sig_hint = 0x11223344\n\
+         cadence = 60s\n\
+     }\n\
      \n\
-         space domain_ja_primary {\n\
-             parent_port = ja_port\n\
-             role = subspace\n\
-             sig_hint = 0x22334455\n\
-             cadence = 60s\n\
-         }\n\
+     space domain_ja_primary {\n\
+         parents = eval_hub:ja_port\n\
+         role = subspace\n\
+         sig_hint = 0x22334455\n\
+         cadence = 60s\n\
+     }\n\
      \n\
-         space aux_space_a {\n\
-             parent_port = aux_a_port\n\
-             role = subspace\n\
-             sig_hint = 0x33445566\n\
-             cadence = 60s\n\
-         }\n\
+     space aux_space_a {\n\
+         parents = eval_hub:aux_a_port\n\
+         role = subspace\n\
+         sig_hint = 0x33445566\n\
+         cadence = 60s\n\
+     }\n\
      \n\
-         space aux_space_b {\n\
-             parent_port = aux_b_port\n\
-             role = subspace\n\
-             sig_hint = 0x44556677\n\
-             cadence = 60s\n\
-         }\n\
+     space aux_space_b {\n\
+         parents = eval_hub:aux_b_port\n\
+         role = subspace\n\
+         sig_hint = 0x44556677\n\
+         cadence = 60s\n\
+     }\n\
      \n\
-         space aux_space_c {\n\
-             parent_port = aux_c_port\n\
-             role = subspace\n\
-             sig_hint = 0x55667788\n\
-             cadence = 60s\n\
-         }\n\
+     space aux_space_c {\n\
+         parents = eval_hub:aux_c_port\n\
+         role = subspace\n\
+         sig_hint = 0x55667788\n\
+         cadence = 60s\n\
+     }\n\
      \n\
-         space aux_space_d {\n\
-             parent_port = aux_d_port\n\
-             role = subspace\n\
-             sig_hint = 0x66778899\n\
-             cadence = 60s\n\
-         }\n\
+     space aux_space_d {\n\
+         parents = eval_hub:aux_d_port\n\
+         role = subspace\n\
+         sig_hint = 0x66778899\n\
+         cadence = 60s\n\
+     }\n\
      \n\
-         space egress_gateway {\n\
-             parent_port = egress_port\n\
-             role = subspace\n\
-             tags = egress_sink\n\
-             sig_hint = 0x778899AA\n\
-             cadence = 10m\n\
-         }\n\
+     space egress_gateway {\n\
+         parents = eval_hub:egress_port\n\
+         role = subspace\n\
+         tags = egress_sink\n\
+         sig_hint = 0x778899AA\n\
+         cadence = 10m\n\
+     }\n\
      \n\
-         space secret_confined {\n\
-             parent_port = secret_port\n\
-             zone = confined\n\
-             role = subspace | temporal\n\
-             tags = secret\n\
-             state = \"state/secret_confined.lmnkl\"\n\
-             sig_hint = 0x8899AABB\n\
-             cadence = 10m\n\
-         }\n\
+     space secret_confined {\n\
+         parents = eval_hub:secret_port\n\
+         zone = confined\n\
+         role = subspace | temporal\n\
+         tags = secret\n\
+         state = \"state/secret_confined.lmnkl\"\n\
+         sig_hint = 0x8899AABB\n\
+         cadence = 10m\n\
      }\n"
     .to_string()
 }

@@ -21,6 +21,7 @@ use liminika_liminal::{
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, restrict_blocks_egress,
 };
 
+use crate::framing::{ARCHIVE_ENTRY_HASH, HashScheme, SigScheme};
 use crate::path_policy::{
     PathGuardError, check_relative_path_pair_collision, validate_archive_relative_path,
 };
@@ -29,27 +30,34 @@ use crate::state_store::{scrub_bytes, scrub_vec_capacity};
 /// Audited canonical cryptographic hash algorithm (BLAKE3 only; zero legacy hash algorithms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HashAlgorithm {
-    /// Canonical high-throughput hash: BLAKE3 (`0xFF01` / `integrity.blake3`).
+    /// Canonical high-throughput hash: BLAKE3 (`0xFF01` / `integrity.lmnkhash`).
     #[default]
     Blake3,
 }
 
 impl HashAlgorithm {
+    /// Returns the paired wire [`HashScheme`] discriminant (`HashScheme::Blake3 = 1`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn scheme(self) -> HashScheme {
+        match self {
+            Self::Blake3 => HashScheme::Blake3,
+        }
+    }
+
     /// Returns the canonical `Lv.2` security section ID (`0xFF01`).
     #[inline(always)]
     #[must_use]
     pub const fn section_kind(self) -> u16 {
-        match self {
-            Self::Blake3 => liminika_core::SECTION_KIND_BLAKE3_DIGEST,
-        }
+        self.scheme().section_kind()
     }
 
-    /// Returns the canonical `.lmnkp` archive integrity entry name (`"integrity.blake3"`).
+    /// Returns the canonical `.lmnkp` archive integrity entry name (`"integrity.lmnkhash"`).
     #[inline(always)]
     #[must_use]
     pub const fn archive_entry_name(self) -> &'static str {
         match self {
-            Self::Blake3 => "integrity.blake3",
+            Self::Blake3 => ARCHIVE_ENTRY_HASH,
         }
     }
 }
@@ -873,46 +881,58 @@ pub trait StateSealCipher: Send + Sync {
     ) -> Result<(), CryptoError>;
 }
 
-/// Cryptographic signature verification port (`platform/crypto` provides Ed25519 `verify_strict`).
+/// Cryptographic signature verification port (`platform/crypto` provides Ed25519 `verify_strict`)
+/// using scheme-tagged bounded byte slices (`MAX_PUBLIC_KEY_BYTES`, `MAX_SIGNATURE_BYTES`).
 pub trait SignatureVerifier: Send + Sync {
-    /// Validates a raw 32-byte verifying public key (rejecting invalid points and weak keys).
+    /// Validates a raw verifying public key slice under `scheme` (rejecting wrong lengths,
+    /// invalid points, and weak keys).
     ///
     /// # Errors
-    /// Returns [`CryptoError::InvalidKey`] if the key is malformed or weak.
-    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError>;
+    /// Returns [`CryptoError::InvalidKey`] if the key is malformed, wrong length, or weak.
+    fn validate_public_key(&self, scheme: SigScheme, pubkey: &[u8]) -> Result<(), CryptoError>;
 
-    /// Strictly verifies a 64-byte detached signature over `message` against `pubkey`.
+    /// Strictly verifies a detached signature slice over `message` against `pubkey` under
+    /// `scheme`.
     ///
     /// # Errors
-    /// Returns [`CryptoError::InvalidKey`] or [`CryptoError::SignatureVerificationFailed`].
+    /// Returns [`CryptoError::InvalidKey`], [`CryptoError::MalformedPayload`], or
+    /// [`CryptoError::SignatureVerificationFailed`].
     fn verify_strict(
         &self,
-        pubkey: &[u8; 32],
+        scheme: SigScheme,
+        pubkey: &[u8],
         message: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
     ) -> Result<(), CryptoError>;
 }
 
-/// Ed25519 signing key port producing detached 64-byte signatures without exposing raw seed bytes.
+/// Scheme-tagged signing key port producing detached signature bytes without exposing raw secret
+/// seed material (`len <= MAX_SIGNATURE_BYTES`).
 pub trait SigningKeyPort: Send + Sync {
-    /// Returns the paired 32-byte verifying public key.
-    fn verifying_key_bytes(&self) -> [u8; 32];
+    /// Returns the signature scheme pinned to this signing key.
+    fn scheme(&self) -> SigScheme;
 
-    /// Signs `message`, returning the 64-byte detached signature.
-    fn sign_message(&self, message: &[u8]) -> [u8; 64];
+    /// Returns the paired verifying public key slice (`len <= MAX_PUBLIC_KEY_BYTES`).
+    fn verifying_key_bytes(&self) -> &[u8];
+
+    /// Signs `message`, returning the detached signature bytes (`len == self.scheme().signature_len()`).
+    ///
+    /// # Errors
+    /// Returns [`CryptoError`] if signing fails.
+    fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError>;
 }
 
-/// Constant-time 32-byte equality helper (`0` external deps, branchless over secret bytes).
+/// Constant-time 32-byte equality helper (`0` external deps, branchless with `black_box` barrier).
 #[inline]
 #[must_use]
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     let mut i = 0usize;
     while i < 32 {
-        diff |= a[i] ^ b[i];
+        diff |= core::hint::black_box(a[i] ^ b[i]);
         i += 1;
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// Constant-time all-zero check for 32-byte cryptographic keys (`0` external deps).

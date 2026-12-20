@@ -84,11 +84,13 @@ fuzz_target!(|data: &[u8]| {
         topology_crc32: expected_crc,
         space_binding_blake3: expected_bind,
         is_local_only: true,
+        parent_count: 0,
     };
     let expect_public = StateLoadExpectation {
         topology_crc32: expected_crc,
         space_binding_blake3: expected_bind,
         is_local_only: false,
+        parent_count: 0,
     };
     let _ = decode_lmnkl_for_space_with_port(
         payload,
@@ -113,7 +115,7 @@ fuzz_target!(|data: &[u8]| {
     );
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 + XChaCha20-Poly1305 LMSL roundtrip path
-    //    targeting all 5 inner `.lmnkl` SSOT decoders (SpaceStateMeta 64B v5, DormantPulse 64B,
+    //    targeting all 5 inner `.lmnkl` SSOT decoders (SpaceStateMeta 64B v1, DormantPulse 64B,
     //    KernelState 20B, TraceBank 256B, BoundBank 32B).
     let Some((&mode, body)) = payload.split_first() else {
         return;
@@ -130,11 +132,12 @@ fuzz_target!(|data: &[u8]| {
     let bound_buf = fill_fixed::<BOUND_BANK_BYTES>(body, &mut cursor);
 
     if (mode & 0x01) != 0 {
-        // Stamp valid schema version v5, topology_crc32, and 28-byte zero reserved tail.
+        // Stamp valid schema version v1, topology_crc32, bound_axis_count, and 15-byte zero tail.
         meta_buf[0..4].copy_from_slice(&LMNKL_SCHEMA_VERSION.to_le_bytes());
         meta_buf[20..24].copy_from_slice(&expected_crc.to_le_bytes());
-        meta_buf[32..36].copy_from_slice(&((u32::from(mode >> 4)) & 0x03).to_le_bytes());
-        meta_buf[36..64].fill(0);
+        meta_buf[32..48].fill(0);
+        meta_buf[48] = 2;
+        meta_buf[49..64].fill(0);
         if (mode & 0x02) != 0 {
             pulse_buf.fill(0);
         }

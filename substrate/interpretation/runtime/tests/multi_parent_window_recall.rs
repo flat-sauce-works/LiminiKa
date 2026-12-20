@@ -121,11 +121,11 @@ space root_a {
     sig_hint = 0x10_20_30_40
 }
 space branch_b {
-    parent = root_a
+    parents = root_a
     sig_hint = 0x10_20_30_41
 }
 space branch_c {
-    parent = root_a
+    parents = root_a
     sig_hint = 0x10_20_30_42
 }
 space join_d {

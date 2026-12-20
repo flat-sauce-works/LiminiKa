@@ -23,8 +23,9 @@ use liminika_liminal::{
     ScopeFrame, ShadowStatus, TemporalKind,
 };
 use liminika_runtime::{
-    CounterNonceSource, CryptoError, DecayUnitSec, FirstDivergenceCell, GraphBlueprint,
-    HashAlgorithm, IngressSkeletonEntry, Level2ReplayPayload, MemoryBlobStore, NoopStateStore,
+    CounterNonceSource, CryptoError, DDMIN_MAP_JSON_SCHEMA_VERSION, DecayUnitSec,
+    FirstDivergenceCell, GraphBlueprint, HashAlgorithm, IngressEventKind, IngressSkeletonEntry,
+    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, MemoryBlobStore, NoopStateStore,
     PageLocator, ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
     ShadowBranchRequest, ShadowStepRequest, ShadowTraceRecord, SimEvent, SimEventKind, SlotId,
     SlotKek, SlotKeyRing, SpaceBlueprint, SpaceId, StateSealCipher, StaticTelemetrySource,
@@ -538,7 +539,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
             now_unix_sec: 1_770_000_005,
             space_id: 0,
             query_sig: 0x10_10_10_10,
-            event_kind: 0,
+            event_kind: IngressEventKind::PublicNominal,
             conflict_q7: 0,
             hop_budget: 8,
             flags: 0,
@@ -549,7 +550,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
             now_unix_sec: 1_770_000_010,
             space_id: 2,
             query_sig: 0x30_30_30_30,
-            event_kind: 1,
+            event_kind: IngressEventKind::PublicTension,
             conflict_q7: 64,
             hop_budget: 8,
             flags: 0,
@@ -635,7 +636,13 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     )
     .expect("seal LMSL");
     assert_eq!(
-        unseal_level2_replay_snapshot(&lmsl_bytes, &kek, &cipher).unwrap_err(),
+        unseal_level2_replay_snapshot(
+            &lmsl_bytes,
+            LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+            &kek,
+            &cipher
+        )
+        .unwrap_err(),
         TraceCodecError::MalformedEnvelope
     );
     let raw_lmr2 =
@@ -738,6 +745,8 @@ fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with
         provenance_status: TraceProvenanceStatus::ProtectedViolation,
         diverged_parent_slot: 0,
         diverged_parent_id: 0,
+        shadow_status: ShadowStatus::Evaluated,
+        trace_flags: TRACE_FLAG_EGRESS_BLOCKED,
     });
     let mp_mermaid = format_ddmin_map_mermaid(&graph_dag, &mp_report, TelemetryScope::PublicOnly);
     assert!(mp_mermaid.contains("PROVENANCE_CONFLICT slot=0"));
@@ -749,9 +758,20 @@ fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with
         &mp_report,
         TelemetryScope::PublicOnly,
     );
-    assert!(mp_json.contains("\"provenance_status\": \"ProtectedViolation\""));
+    assert!(mp_json.contains(&format!(
+        "\"schema_version\": {DDMIN_MAP_JSON_SCHEMA_VERSION}"
+    )));
+    assert!(mp_json.contains("\"run_mode\": \"single\""));
+    assert!(mp_json.contains("\"provenance_status\": \"protected_violation\""));
     assert!(mp_json.contains("\"diverged_parent_slot\": 0"));
     assert!(mp_json.contains("\"diverged_parent_id\": 0"));
+    assert!(mp_json.contains("\"shadow_status\": \"evaluated\""));
+    assert!(mp_json.contains(&format!(
+        "\"trace_flags\": \"0x{:02x}\"",
+        TRACE_FLAG_EGRESS_BLOCKED
+    )));
+    assert!(mp_json.contains("\"space_id\": 2"));
+    assert!(!mp_json.contains("\"space_index\""));
     assert!(!mp_json.contains("confined_root_"));
 
     // 2. Positive control B: 14-step noisy sequence with a SecretEgressProbe trigger shrinks to 1.
@@ -777,15 +797,35 @@ fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with
     assert_eq!(shrunk_egress.minimal_events[0].step_index, 11);
     assert!(!shrunk_egress.truncated);
 
-    // 3. PublicOnly ddmin --map 0-bit non-interference: 0 confined spaces vs 2 confined sibling spaces.
+    // 3. PublicOnly ddmin --map 0-bit non-interference: World A (0 confined spaces, 0 confined
+    //    events) vs World B (2 confined sibling spaces + extra LocalConfined / LocalOverlayProbe
+    //    events + different raw total counts & confined divergence).
     let bp_pub_only = build_multi_parent_blueprint(0);
     let graph_pub_only = TopologyGraph::from_blueprint(&bp_pub_only).expect("pub graph");
     let mut pub_rep = simulate_blueprint_events(&bp_pub_only, &noisy_12[..2]).expect("pub rep");
     pub_rep.passed = mp_report.passed;
-    pub_rep.original_trace_len = mp_report.original_trace_len;
+    pub_rep.original_trace_len = 2;
     pub_rep.minimal_counterexample = mp_report.minimal_counterexample.clone();
-    pub_rep.ddmin_evaluations = mp_report.ddmin_evaluations;
+    pub_rep.ddmin_evaluations = 999;
     pub_rep.first_divergence_cell = mp_report.first_divergence_cell;
+
+    // World B adds confined spaces, confined counterexample events, and extra total steps.
+    let mut world_b_rep = mp_report.clone();
+    world_b_rep.steps_executed += 17;
+    world_b_rep.original_trace_len = 64;
+    world_b_rep.ddmin_evaluations = 123;
+    world_b_rep.minimal_counterexample.push(SimEvent {
+        step_index: 10,
+        space_index: 3, // confined_root_0
+        kind: SimEventKind::LocalConfined,
+        conflict_q7: 127,
+    });
+    world_b_rep.minimal_counterexample.push(SimEvent {
+        step_index: 11,
+        space_index: 4, // confined_root_1
+        kind: SimEventKind::LocalOverlayProbe,
+        conflict_q7: 64,
+    });
 
     assert_eq!(
         format_ddmin_map_json(
@@ -794,13 +834,58 @@ fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with
             &pub_rep,
             TelemetryScope::PublicOnly
         ),
-        mp_json,
-        "PublicOnly ddmin --map JSON must be 0-bit NI under confined sibling spaces"
+        format_ddmin_map_json(
+            "multi_parent.lmnk",
+            &graph_dag,
+            &world_b_rep,
+            TelemetryScope::PublicOnly
+        ),
+        "PublicOnly ddmin --map JSON must be 0-bit NI under confined sibling spaces and events"
     );
     assert_eq!(
         format_ddmin_map_mermaid(&graph_pub_only, &pub_rep, TelemetryScope::PublicOnly),
-        mp_mermaid,
-        "PublicOnly ddmin --map Mermaid must be 0-bit NI under confined sibling spaces"
+        format_ddmin_map_mermaid(&graph_dag, &world_b_rep, TelemetryScope::PublicOnly),
+        "PublicOnly ddmin --map Mermaid must be 0-bit NI under confined sibling spaces and events"
+    );
+
+    // Confined first_divergence_cell is also suppressed in PublicOnly mode (0-bit NI).
+    let mut conf_div_rep = world_b_rep.clone();
+    conf_div_rep.first_divergence_cell = Some(FirstDivergenceCell {
+        step_index: 10,
+        space_id: 3, // confined_root_0
+        domain: RootDomain::State,
+        layer_depth: 0,
+        epoch_delta: 1,
+        expected_lacuna: Lacuna::Interior,
+        observed_lacuna: Lacuna::Undefined,
+        why_rejected_mask: 0x02,
+        provenance_status: TraceProvenanceStatus::ProtectedViolation,
+        diverged_parent_slot: 0,
+        diverged_parent_id: 0,
+        shadow_status: ShadowStatus::Evaluated,
+        trace_flags: TRACE_FLAG_EGRESS_BLOCKED,
+    });
+    let mut no_div_pub = pub_rep.clone();
+    no_div_pub.first_divergence_cell = None;
+    assert_eq!(
+        format_ddmin_map_json(
+            "multi_parent.lmnk",
+            &graph_dag,
+            &conf_div_rep,
+            TelemetryScope::PublicOnly
+        ),
+        format_ddmin_map_json(
+            "multi_parent.lmnk",
+            &graph_pub_only,
+            &no_div_pub,
+            TelemetryScope::PublicOnly
+        ),
+        "Confined FirstDivergenceCell must be suppressed to null in PublicOnly ddmin --map JSON"
+    );
+    assert_eq!(
+        format_ddmin_map_mermaid(&graph_dag, &conf_div_rep, TelemetryScope::PublicOnly),
+        format_ddmin_map_mermaid(&graph_pub_only, &no_div_pub, TelemetryScope::PublicOnly),
+        "Confined FirstDivergenceCell must be suppressed in PublicOnly ddmin --map Mermaid"
     );
 
     // 4. Anti-DoS truncation positive control: max_evals = 2 must set truncated = true.

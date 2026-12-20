@@ -436,6 +436,7 @@ impl PageManager {
             topology_crc32: expected_crc,
             space_binding_blake3: binding,
             is_local_only: node.is_local_only,
+            parent_count: node.parent_count,
         };
 
         let loaded_opt = if let Some(loc) = self.graph.locator(id)
@@ -471,9 +472,11 @@ impl PageManager {
                             last_active_unix_sec: now_unix_sec,
                             decay_unit_sec: decay_unit,
                             topology_crc32: expected_crc,
-                            last_seen_parent_epoch: LogicalEpoch::ZERO,
                             phase_window_bits: 0,
                             origin_flags,
+                            last_seen_parent_epochs: [LogicalEpoch::ZERO;
+                                liminika_codec::MAX_LAYER_PARENTS],
+                            bound_axis_count: RUNTIME_BOUND_AXES as u8,
                             last_pulse: BoundaryPulse::zeroed(),
                         },
                         kernel_state: KernelState::new(0, cold.residual.floor_q7),
@@ -628,6 +631,7 @@ impl PageManager {
                 topology_crc32: node.topology_crc32,
                 space_binding_blake3: binding,
                 is_local_only: node.is_local_only,
+                parent_count: node.parent_count,
             };
             Ok(self.store.load_state(state_rel, expect)?)
         } else {

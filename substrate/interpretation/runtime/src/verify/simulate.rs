@@ -10,12 +10,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use liminika_codec::{
-    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, EXT_CACHE, EXT_LOCAL_STATE, GraphBlueprint,
+    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, EXT_CACHE, EXT_LOCAL_STATE, GraphBlueprint,
     LMNKP_ENTRY_SOURCE, LmnkPackageError, RootDomain, SpecCompileError, TRACE_NO_SLOT,
     TraceProvenanceStatus, VerifiedPackage, compile_lmnk_source_to_audited_blueprint,
     default_runtime_bounds, default_runtime_residual,
 };
-use liminika_liminal::Lacuna;
+use liminika_liminal::{Lacuna, ShadowStatus};
 
 use crate::clock::{DecayUnitSec, WallClockSec};
 use crate::runtime::{Runtime, RuntimeError, SimulationProbe};
@@ -169,6 +169,8 @@ pub struct SimulationReport {
     pub passed: bool,
     /// Number of simulation events evaluated in the full schedule.
     pub steps_executed: usize,
+    /// Number of strictly public-eligible baseline events evaluated (isolated from confined steps).
+    pub public_steps_executed: usize,
     /// Total compiled spaces in the graph.
     pub spaces_total: usize,
     /// Count of portable (public) spaces.
@@ -274,7 +276,7 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
         }
         let is_whitelisted_entry = matches!(
             entry.name.as_str(),
-            LMNKP_ENTRY_SOURCE | ARCHIVE_ENTRY_BLAKE3 | ARCHIVE_ENTRY_SIGNATURE
+            LMNKP_ENTRY_SOURCE | ARCHIVE_ENTRY_HASH | ARCHIVE_ENTRY_SIGNATURE
         ) || allowed_resources.contains(&entry.name);
         if !is_whitelisted_entry {
             return PublicSealReport {
@@ -495,6 +497,8 @@ fn build_violation_cell(
         epoch_delta: 0,
         expected_lacuna: Lacuna::Interior,
         observed_lacuna,
+        shadow_status: ShadowStatus::Undefined,
+        trace_flags: 0,
         why_rejected_mask: 0,
         provenance_status,
         diverged_parent_slot: parent_slot,
@@ -1058,6 +1062,7 @@ pub fn simulate_blueprint_events(
         return Ok(SimulationReport {
             passed: false,
             steps_executed: 0,
+            public_steps_executed: 0,
             spaces_total,
             public_spaces,
             local_spaces,
@@ -1084,6 +1089,19 @@ pub fn simulate_blueprint_events(
     }
 
     let capped = &events[..events.len().min(MAX_SIMULATION_STEPS)];
+    let public_steps_executed = capped
+        .iter()
+        .filter(|ev| {
+            ev.kind.is_public_baseline()
+                && graph.node(SpaceId(ev.space_index as u32)).is_some_and(|n| {
+                    crate::telemetry_map::is_space_public_eligible(
+                        n.is_local_only,
+                        n.transitive_tags,
+                        n.transitive_restrict,
+                    )
+                })
+        })
+        .count();
     let full = evaluate_events_on_blueprint(bp, capped);
     let (minimal, ddmin_evals, ddmin_truncated, min_cell) = if let Some(ref viol) = full.violation {
         let target_kind = viol.kind;
@@ -1108,6 +1126,7 @@ pub fn simulate_blueprint_events(
     Ok(SimulationReport {
         passed: full.violation.is_none(),
         steps_executed: capped.len(),
+        public_steps_executed,
         spaces_total,
         public_spaces,
         local_spaces,

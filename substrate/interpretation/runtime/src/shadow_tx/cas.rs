@@ -182,7 +182,7 @@ impl ReadOnlyRuntimeView<'_> {
             let meta = entry.state.meta;
             let mut next_hdr = cur_hdr;
             next_hdr.local_epoch = meta.logical_epoch_id;
-            next_hdr.last_seen_parent_epoch = meta.last_seen_parent_epoch;
+            next_hdr.last_seen_parent_epoch = meta.last_seen_parent_epochs[0];
             next_hdr.phase_window_bits = meta.phase_window_bits;
             delta.upsert_staged_header(id, next_hdr, cur_macro);
             return Ok(meta.logical_epoch_id);
@@ -192,7 +192,7 @@ impl ReadOnlyRuntimeView<'_> {
             if meta.logical_epoch_id != LogicalEpoch::ZERO {
                 let mut next_hdr = cur_hdr;
                 next_hdr.local_epoch = meta.logical_epoch_id;
-                next_hdr.last_seen_parent_epoch = meta.last_seen_parent_epoch;
+                next_hdr.last_seen_parent_epoch = meta.last_seen_parent_epochs[0];
                 next_hdr.phase_window_bits = meta.phase_window_bits;
                 delta.upsert_staged_header(id, next_hdr, cur_macro);
                 return Ok(meta.logical_epoch_id);
@@ -202,7 +202,7 @@ impl ReadOnlyRuntimeView<'_> {
             let meta = persisted.meta;
             let mut next_hdr = cur_hdr;
             next_hdr.local_epoch = meta.logical_epoch_id;
-            next_hdr.last_seen_parent_epoch = meta.last_seen_parent_epoch;
+            next_hdr.last_seen_parent_epoch = meta.last_seen_parent_epochs[0];
             next_hdr.phase_window_bits = meta.phase_window_bits;
             delta.upsert_staged_header(id, next_hdr, cur_macro);
             if meta.last_pulse.epoch_id != LogicalEpoch::ZERO {
@@ -541,7 +541,7 @@ impl ReadOnlyRuntimeView<'_> {
                 .meta;
             let (mut hdr, cur_macro) = self.lookup_header_and_macro(delta, id);
             hdr.local_epoch = meta.logical_epoch_id;
-            hdr.last_seen_parent_epoch = meta.last_seen_parent_epoch;
+            hdr.last_seen_parent_epoch = meta.last_seen_parent_epochs[0];
             hdr.phase_window_bits = meta.phase_window_bits;
             delta.upsert_staged_header(id, hdr, cur_macro);
         }
@@ -859,6 +859,21 @@ impl ReadOnlyRuntimeView<'_> {
                 }
             }
 
+            let mut parent_epochs_snapshot =
+                [LogicalEpoch::ZERO; liminika_codec::MAX_LAYER_PARENTS];
+            let parents_slice = self.pager.graph().parents(id);
+            for (slot, &pid) in parents_slice
+                .iter()
+                .take(liminika_codec::MAX_LAYER_PARENTS)
+                .enumerate()
+            {
+                parent_epochs_snapshot[slot] = if slot == 0 {
+                    hdr.last_seen_parent_epoch
+                } else {
+                    self.resolve_temporal_local_epoch_staged(pid, delta)?
+                };
+            }
+
             let entry = delta
                 .space_at_mut(staged_idx)
                 .ok_or(PagerError::UnknownSpace(id))?;
@@ -869,7 +884,16 @@ impl ReadOnlyRuntimeView<'_> {
                 .meta
                 .last_active_unix_sec
                 .high_water(params.now_unix_sec);
-            state.meta.last_seen_parent_epoch = hdr.last_seen_parent_epoch;
+            for slot in 0..liminika_codec::MAX_LAYER_PARENTS {
+                if slot < parents_slice.len() {
+                    state.meta.last_seen_parent_epochs[slot] = max_epoch(
+                        state.meta.last_seen_parent_epochs[slot],
+                        parent_epochs_snapshot[slot],
+                    );
+                } else {
+                    state.meta.last_seen_parent_epochs[slot] = LogicalEpoch::ZERO;
+                }
+            }
             state.meta.phase_window_bits = hdr.phase_window_bits;
             state.meta.last_pulse = decision.pulse;
             if node.is_local_only {

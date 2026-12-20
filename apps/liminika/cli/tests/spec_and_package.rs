@@ -83,22 +83,22 @@ space hub_root {{
     state = "state/hub_root.lmnkl"
     cadence = 1h
     uses = anchor_tbl
+}}
 
-    space private_before_portable {{
-        parent_port = 1
-        zone = confined
-        role = subspace | temporal
-        state = "state/private.lmnkl"
-        sig_hint = 0xDEADBEEF
-    }}
+space private_before_portable {{
+    parents = hub_root:1
+    zone = confined
+    role = subspace | temporal
+    state = "state/private.lmnkl"
+    sig_hint = 0xDEADBEEF
+}}
 
-    space portable_branch {{
-        parent_port = 2
-        role = subspace
-        sig_hint = 0x11223344
-        cadence = 10m
-        uses = proj_tbl
-    }}
+space portable_branch {{
+    parents = hub_root:2
+    role = subspace
+    sig_hint = 0x11223344
+    cadence = 10m
+    uses = proj_tbl
 }}
 "#
     );
@@ -203,10 +203,10 @@ fn test_portable_under_local_parent_rejected_at_spec_and_graph_layers() {
 lmnk 1.0
 space local_parent {
     zone = confined
+}
 
-    space portable_child {
-        parent_port = 1
-    }
+space portable_child {
+    parents = local_parent:1
 }
 "#;
     let err = parse_and_validate_lmnk(bad_spec).unwrap_err();
@@ -568,7 +568,7 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
         "    role = anchor\n",
         "}\n",
         "space leaf {\n",
-        "    parent = root\n",
+        "    parents = root\n",
         "    role = temporal\n",
         "}\n",
     );
@@ -587,7 +587,7 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
     // (0x0000), OS-independent version_made_by (20), and zero file attributes/comments.
     let owned_b3 = LmnkPackageOwned::from_bytes(pkg_blake3.clone()).expect("parse b3");
     let names_b3: Vec<&str> = owned_b3.entries().iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names_b3, vec!["integrity.blake3", "source.lmnk"]);
+    assert_eq!(names_b3, vec!["integrity.lmnkhash", "source.lmnk"]);
     // First LFH at offset 0: DOS time 00:00:00 (0x0000), DOS date 1980-01-01 (0x0021).
     assert_eq!(&pkg_blake3[10..12], &0x0000u16.to_le_bytes());
     assert_eq!(&pkg_blake3[12..14], &0x0021u16.to_le_bytes());
@@ -601,8 +601,8 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
     assert_eq!(
         (pkg_blake3.len(), b3_hex.as_str()),
         (
-            358,
-            "4a427c584cd24b3923f28818130ea9a7ef2a03a45a62386a953d1a904937605e",
+            371,
+            "ae1288a4de8ae64e0a6e5ad7048ef9fe951b6bc67d9ebb35c98a1c615d510a9e",
         ),
         "3-OS deterministic reference blake3 .lmnkp length & BLAKE3 diverged"
     );
@@ -771,22 +771,22 @@ space root {
     role = anchor
     cadence = 60s
     state = "local/root.lmnkl"
+}
 
-    space branch {
-        parent_port = 1
-        zone = confined
-        role = subspace
-        cadence = 60s
-        state = "local/branch.lmnkl"
+space branch {
+    parents = root:1
+    zone = confined
+    role = subspace
+    cadence = 60s
+    state = "local/branch.lmnkl"
+}
 
-        space leaf {
-            parent_port = 1
-            zone = confined
-            role = temporal
-            parent_decay_epochs = 2
-            state = "local/leaf.lmnkl"
-        }
-    }
+space leaf {
+    parents = branch:1
+    zone = confined
+    role = temporal
+    parent_decay_epochs = 2
+    state = "local/leaf.lmnkl"
 }
 "#;
     let (_doc, bp, _graph) = compile_lmnk_source_to_graph(
@@ -907,6 +907,156 @@ space root {
     assert_eq!(hdr_disk.last_seen_parent_epoch, LogicalEpoch::new(7));
     assert_eq!(hdr_disk.phase_window_bits, (1u32 << 6) | 1);
     assert_eq!(st_ram, st_disk);
+
+    let _ = fs::remove_dir_all(&dir_ram);
+    let _ = fs::remove_dir_all(&dir_disk);
+}
+
+#[test]
+fn multi_parent_paged_vs_unpaged_lmnkl_v1_reload_bit_exact_parity() {
+    use liminika_kernel::{KernelInput, StepBudget};
+    use liminika_liminal::{LACUNA_CODE_INTERIOR, LogicalEpoch, ScopeFrame};
+    use liminika_runtime::{
+        DecayUnitSec, PersistenceMode, RUNTIME_BOUND_AXES, Runtime, SpaceId, StaticTelemetrySource,
+        StepRequest, WallClockSec,
+    };
+
+    let src = r#"
+lmnk 1.0
+space root {
+    zone = confined
+    role = anchor
+    cadence = 60s
+    state = "local/mp_root.lmnkl"
+}
+space p0 {
+    parents = root:1
+    zone = confined
+    role = subspace
+    cadence = 60s
+    state = "local/mp_p0.lmnkl"
+}
+space p1 {
+    parents = root:2
+    zone = confined
+    role = subspace
+    cadence = 60s
+    state = "local/mp_p1.lmnkl"
+}
+space p2 {
+    parents = root:3
+    zone = confined
+    role = subspace
+    cadence = 60s
+    state = "local/mp_p2.lmnkl"
+}
+space join_leaf {
+    parents = p0:1 | p1:1 | p2:1
+    zone = confined
+    role = temporal
+    parent_decay_epochs = 2
+    state = "local/mp_join_leaf.lmnkl"
+}
+"#;
+    let (_doc, bp, _graph) = compile_lmnk_source_to_graph(
+        src,
+        "mp_parity.lmnk",
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )
+    .expect("compile multi-parent parity .lmnk");
+
+    let dir_ram = unique_temp_dir("mp_ram_parity");
+    let dir_disk = unique_temp_dir("mp_disk_parity");
+    let origin = WallClockSec::new(1_700_000_000);
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+
+    let make_in = |sig: u32| {
+        let mut inp = KernelInput::empty();
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+        inp.observations[0].locality_sig = sig;
+        inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        inp.observations[0].confidence_q7 = 100;
+        inp
+    };
+
+    let run_workload = |dir: &Path, lru_cap: usize| {
+        let store = TestSealedStore::new(
+            dir.to_path_buf(),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let mut rt = Runtime::new(&bp, Box::new(store), lru_cap, DecayUnitSec::new(60), origin)
+            .expect("runtime");
+
+        // 1. Seed each parent (p0=1, p1=2, p2=3) and step join_leaf once so it records [1,2,3,0].
+        let step_n = |rt: &mut Runtime, id: SpaceId, sig: u32, count: u64, t_base: u64| {
+            for k in 0..count {
+                let mut b = StepBudget::new(4);
+                let _ = rt
+                    .step_space(
+                        StepRequest {
+                            focus_id: id,
+                            base_input: &make_in(sig),
+                            query_sig: sig,
+                            telemetry: &telemetry,
+                            hop_budget: &mut b,
+                            now_unix_sec: origin.saturating_add_sec(t_base + k * 5),
+                        },
+                        None,
+                    )
+                    .unwrap();
+            }
+        };
+        step_n(&mut rt, SpaceId(1), 0x1010_0001, 1, 0);
+        step_n(&mut rt, SpaceId(2), 0x1010_0002, 2, 10);
+        step_n(&mut rt, SpaceId(3), 0x1010_0003, 3, 20);
+        step_n(&mut rt, SpaceId(4), 0x2020_0004, 1, 35);
+
+        // 2. Advance parents asymmetrically (p0:+2 -> 3, p1:+4 -> 6, p2:+6 -> 9). With lru_cap=1,
+        //    join_leaf is evicted and persisted through real SpaceStateMeta v1 Slot Seal.
+        step_n(&mut rt, SpaceId(1), 0x1010_0001, 2, 40);
+        step_n(&mut rt, SpaceId(2), 0x1010_0002, 4, 60);
+        step_n(&mut rt, SpaceId(3), 0x1010_0003, 6, 90);
+
+        // 3. Reload join_leaf and compare unpaged RAM vs paged disk reload bit-for-bit.
+        let mut b = StepBudget::new(4);
+        let out = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(4),
+                    base_input: &make_in(0x2020_0004),
+                    query_sig: 0x2020_0004,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(150),
+                },
+                None,
+            )
+            .unwrap();
+        let st = rt
+            .resident_state(SpaceId(4), liminika_runtime::TelemetryScope::LocalInclusive)
+            .unwrap()
+            .clone();
+        (out, st)
+    };
+
+    let (out_ram, st_ram) = run_workload(&dir_ram, 16);
+    let (out_disk, st_disk) = run_workload(&dir_disk, 1);
+
+    assert_eq!(out_ram.pulse, out_disk.pulse);
+    assert_eq!(out_ram.absence_ticks, out_disk.absence_ticks);
+    assert_eq!(st_ram, st_disk);
+    assert_eq!(
+        st_disk.meta.last_seen_parent_epochs,
+        [
+            LogicalEpoch::new(3),
+            LogicalEpoch::new(6),
+            LogicalEpoch::new(9),
+            LogicalEpoch::ZERO,
+        ]
+    );
+    assert_eq!(st_disk.meta.bound_axis_count, RUNTIME_BOUND_AXES as u8);
 
     let _ = fs::remove_dir_all(&dir_ram);
     let _ = fs::remove_dir_all(&dir_disk);
@@ -1148,13 +1298,13 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
             let slot = 3 + i;
             let sig = 0x4000_0000u32 ^ rng.next_u32();
             local_blocks.push(format!(
-                "    space local_child_{i} {{\n\
-                 \x20       parent_port = {slot}\n\
-                 \x20       zone = confined\n\
-                 \x20       role = subspace | temporal\n\
-                 \x20       state = \"state/local_{seed_idx}_{i}.lmnkl\"\n\
-                 \x20       sig_hint = 0x{sig:08X}\n\
-                 \x20   }}\n"
+                "space local_child_{i} {{\n\
+                 \x20   parents = root_{seed_idx}:{slot}\n\
+                 \x20   zone = confined\n\
+                 \x20   role = subspace | temporal\n\
+                 \x20   state = \"state/local_{seed_idx}_{i}.lmnkl\"\n\
+                 \x20   sig_hint = 0x{sig:08X}\n\
+                 }}\n"
             ));
         }
 
@@ -1174,18 +1324,18 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
                     "    port p_loc_{i} {{ slot = {slot} role = subspace }}\n"
                 ));
             }
-            s.push_str(
-                "    lane main_lane { ports = p_anchor | p_pub required = p_anchor bypass_ok = true }\n\
-                 \x20   space portable_child {\n\
-                 \x20       parent_port = p_pub\n\
-                 \x20       role = subspace\n\
-                 \x20       sig_hint = 0x20304050\n\
-                 \x20   }\n",
-            );
+            s.push_str(&format!(
+                "    lane main_lane {{ ports = p_anchor | p_pub required = p_anchor bypass_ok = true }}\n\
+                 }}\n\
+                 space portable_child {{\n\
+                 \x20   parents = root_{seed_idx}:p_pub\n\
+                 \x20   role = subspace\n\
+                 \x20   sig_hint = 0x20304050\n\
+                 }}\n"
+            ));
             for blk in blocks {
                 s.push_str(blk);
             }
-            s.push_str("}\n");
             s
         };
 

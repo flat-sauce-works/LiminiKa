@@ -20,9 +20,9 @@ use std::fmt;
 
 use liminika_codec::{
     RootDomain, ShadowTraceRecord, TRACE_NO_SLOT, TraceCodecError, TraceProvenanceStatus,
-    root_domain_from_code,
+    root_domain_from_code, shadow_status_from_code,
 };
-use liminika_liminal::Lacuna;
+use liminika_liminal::{Lacuna, ShadowStatus};
 
 use crate::runtime::RuntimeError;
 use crate::topology_graph::SpaceId;
@@ -82,6 +82,10 @@ pub struct FirstDivergenceCell {
     pub expected_lacuna: Lacuna,
     /// Observed `Lacuna` classification.
     pub observed_lacuna: Lacuna,
+    /// Observed `Lv.0` [`ShadowStatus`] at the divergence point.
+    pub shadow_status: ShadowStatus,
+    /// Bitwise OR of `TRACE_FLAG_*` bits observed at the divergence point (`0..=0x1F`).
+    pub trace_flags: u8,
     /// Lower 4-bit mask of rejected/vetoed/masked `Shadow` branch slots (`0..=0x0F`).
     pub why_rejected_mask: u8,
     /// `ProvenancePin4` verification status at the divergence point.
@@ -99,6 +103,8 @@ impl FirstDivergenceCell {
     pub fn from_trace_record(expected_lacuna: Lacuna, observed: &ShadowTraceRecord) -> Self {
         let domain = root_domain_from_code(observed.domain).unwrap_or(RootDomain::State);
         let observed_lacuna = Lacuna::from_code(observed.outcome_lacuna);
+        let shadow_status =
+            shadow_status_from_code(observed.shadow_status).unwrap_or(ShadowStatus::Undefined);
         let provenance_status = TraceProvenanceStatus::from_code(observed.provenance_status)
             .unwrap_or(TraceProvenanceStatus::Valid);
         let (slot, pid) = if observed.diverged_parent_slot <= 3 {
@@ -114,6 +120,8 @@ impl FirstDivergenceCell {
             epoch_delta: observed.epoch_delta,
             expected_lacuna,
             observed_lacuna,
+            shadow_status,
+            trace_flags: observed.trace_flags,
             why_rejected_mask: observed.why_rejected_mask & 0x0F,
             provenance_status,
             diverged_parent_slot: slot,

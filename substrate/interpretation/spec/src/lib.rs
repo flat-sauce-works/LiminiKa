@@ -89,25 +89,25 @@ space root {{
         required = p0
         bypass_ok = true
     }}
+}}
 
-    space public_sub {{
-        parent_port = p1
-        mode = residual
-        bypass = false
-        cadence = 10m
-        role = subspace
-        uses = ref_table
-        sig_hint = 0xAABBCCDD
-    }}
+space public_sub {{
+    parents = root:p1
+    mode = residual
+    bypass = false
+    cadence = 10m
+    role = subspace
+    uses = ref_table
+    sig_hint = 0xAABBCCDD
+}}
 
-    space confined_sub {{
-        parent_port = p2
-        zone = confined
-        role = subspace
-        state = "local/confined.lmnkl"
-        cadence = 1d
-        uses = fast_table
-    }}
+space confined_sub {{
+    parents = root:p2
+    zone = confined
+    role = subspace
+    state = "local/confined.lmnkl"
+    cadence = 1d
+    uses = fast_table
 }}
 "#
         );
@@ -173,7 +173,7 @@ space root {{
             SpecErrorKind::LexError
         );
 
-        // 3. Legacy keywords fail closed as unknown properties/values.
+        // 3. Legacy keywords (including removed `parent` and `parent_port`) fail closed as unknown properties.
         for legacy in [
             "lmnk 1.0\nspace r { local_only = true }\n",
             "lmnk 1.0\nspace r { allow_bypass = true }\n",
@@ -182,6 +182,10 @@ space root {{
             "lmnk 1.0\nspace r { allow_unfold = true }\n",
             "lmnk 1.0\nspace r { tags = local_only }\n",
             "lmnk 1.0\nspace r { restrict = local_only }\n",
+            "lmnk 1.0\nspace r {}\nspace c { parent = r }\n",
+            "lmnk 1.0\nspace r { space c { parent_port = 1 } }\n",
+            "lmnk 1.0\nspace r { parent_port = ghost }\n",
+            "lmnk 1.0\nspace r { parent_port = 0 }\n",
         ] {
             assert_eq!(
                 parse_and_validate_lmnk(legacy).unwrap_err().kind,
@@ -248,10 +252,10 @@ space root {
     zone = confined
     port p0 { slot = 0 role = anchor }
     port p1 { slot = 1 role = subspace }
-    space leaked_portable {
-        parent_port = p1
-        role = subspace
-    }
+}
+space leaked_portable {
+    parents = root:p1
+    role = subspace
 }
 "#;
         let err = parse_and_validate_lmnk(bad_tree).unwrap_err();
@@ -286,14 +290,6 @@ space root {}
             parse_and_validate_lmnk(&rejected_legacy).unwrap_err().kind,
             SpecErrorKind::SyntaxError
         );
-
-        for root_with_parent_port in [
-            "lmnk 1.0\nspace root {\n    parent_port = ghost\n}\n",
-            "lmnk 1.0\nspace root {\n    parent_port = 0\n}\n",
-        ] {
-            let err4 = parse_and_validate_lmnk(root_with_parent_port).unwrap_err();
-            assert_eq!(err4.kind, SpecErrorKind::InvalidStructure);
-        }
     }
 
     #[test]
@@ -397,49 +393,60 @@ space root {
     port p_rules { slot = 2 role = timeless observes = shared_rules }
     port p_view { slot = 3 role = topology_view }
 
-    space branch {
-        parent_port = p_branch
-        cadence = 1h
-
-        space leaf {
-            parent_decay_epochs = 8
-            observes = shared_rules
-        }
-    }
-
     space shared_rules {
         temporal = timeless
         role = timeless
     }
 }
+
+space branch {
+    parents = root:p_branch
+    cadence = 1h
+
+    space leaf {
+        parent_decay_epochs = 8
+        observes = shared_rules
+    }
+}
 "#;
         let doc = parse_and_validate_lmnk(valid).expect("valid canonical .lmnk 1.0");
-        assert_eq!(doc.spaces[3].temporal, SpecTemporalKind::Timeless);
-        assert_eq!(doc.spaces[2].parent_decay_epochs, Some(8));
-        assert_eq!(doc.spaces[2].observes, vec!["shared_rules"]);
+        assert_eq!(doc.spaces[1].temporal, SpecTemporalKind::Timeless);
+        assert_eq!(doc.spaces[3].parent_decay_epochs, Some(8));
+        assert_eq!(doc.spaces[3].observes, vec!["shared_rules"]);
         assert_eq!(
             doc.spaces[0].ports[2].observes.as_deref(),
             Some("shared_rules")
         );
         let rendered = doc.render_canonical();
+        assert!(rendered.contains("parents = root:p_branch\n"));
         let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical .lmnk 1.0");
         assert_eq!(reparsed.render_canonical(), rendered);
 
-        // Reject depth >= 2 with non-zero cadence.
-        let bad_depth2 = r#"
-lmnk 1.0
-space r {
-    space b {
-        space leaf {
-            cadence = 60s
+        // Reject depth >= 2 with ANY cadence (including cadence = 0s), cadence +
+        // parent_decay_epochs combination (including 0), and duplicate observes.
+        for bad_clock in [
+            "lmnk 1.0\nspace r { space b { space leaf { cadence = 60s } } }\n",
+            "lmnk 1.0\nspace r { space b { space leaf { cadence = 0s } } }\n",
+            "lmnk 1.0\nspace r { cadence = 0s\n parent_decay_epochs = 4 }\n",
+            "lmnk 1.0\nspace r { cadence = 60s\n parent_decay_epochs = 0 }\n",
+            "lmnk 1.0\nspace r { cadence = 0s\n parent_decay_epochs = 0 }\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(bad_clock).unwrap_err().kind,
+                SpecErrorKind::InvalidStructure,
+                "expected InvalidStructure for {bad_clock:?}"
+            );
         }
-    }
-}
-"#;
-        assert_eq!(
-            parse_and_validate_lmnk(bad_depth2).unwrap_err().kind,
-            SpecErrorKind::InvalidStructure
-        );
+        for dup_obs in [
+            "lmnk 1.0\nspace a { observes = b | b }\nspace b {}\n",
+            "lmnk 1.0\nspace a { observes = b\n port p0 { role = timeless observes = b } }\nspace b {}\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(dup_obs).unwrap_err().kind,
+                SpecErrorKind::DuplicateName,
+                "expected DuplicateName for {dup_obs:?}"
+            );
+        }
 
         // Reject self-observation, unknown target, and portable observing confined.
         assert_eq!(
@@ -547,14 +554,23 @@ space s {
         );
 
         let mut self_cycle = parse_and_validate_lmnk("lmnk 1.0\nspace a {}\n").unwrap();
-        self_cycle.spaces[0].parents = vec!["a".to_string()];
+        self_cycle.spaces[0].parents = vec![ParentDecl {
+            space: "a".to_string(),
+            port: None,
+        }];
         assert_eq!(
             validate_document(&self_cycle).unwrap_err().kind,
             SpecErrorKind::InvalidStructure
         );
         let mut two_cycle = parse_and_validate_lmnk("lmnk 1.0\nspace a {}\nspace b {}\n").unwrap();
-        two_cycle.spaces[0].parents = vec!["b".to_string()];
-        two_cycle.spaces[1].parents = vec!["a".to_string()];
+        two_cycle.spaces[0].parents = vec![ParentDecl {
+            space: "b".to_string(),
+            port: None,
+        }];
+        two_cycle.spaces[1].parents = vec![ParentDecl {
+            space: "a".to_string(),
+            port: None,
+        }];
         assert_eq!(
             validate_document(&two_cycle).unwrap_err().kind,
             SpecErrorKind::InvalidStructure
@@ -610,7 +626,7 @@ space root {
                 "lmnk 1.0\nspace r { port p0 { role = anchor }\n ",
                 "lane l { ports = p0\n bypass_ok = true\n bypass_ok = false } }\n"
             ),
-            "lmnk 1.0\nspace r {\n space c { parent = r }\n}\n",
+            "lmnk 1.0\nspace r {\n space c { parents = r }\n}\n",
         ] {
             assert_eq!(
                 parse_and_validate_lmnk(dup).unwrap_err().kind,
@@ -744,15 +760,22 @@ lmnk 1.0
 space root_a {
     domain = state
     cadence = 60s
+    port p_anchor { slot = 0 role = anchor }
+    port p_z { slot = 1 role = subspace }
+    port p_a { slot = 2 role = subspace }
 }
 space branch_z {
-    parent = root_a
+    parents = root_a:p_z
+    port p_anchor { slot = 0 role = anchor }
+    port p_out { slot = 1 role = subspace }
 }
 space branch_a {
-    parent = root_a
+    parents = root_a:2
+    port p_anchor { slot = 0 role = anchor }
+    port p_in { slot = 2 role = subspace }
 }
 space join_node {
-    parents = branch_z | branch_a
+    parents = branch_z:p_out | branch_a:2
     required_parents = branch_z
     parent_decay_epochs = 4
 }
@@ -776,26 +799,40 @@ space confined_join {
 }
 "#;
         let doc = parse_and_validate_lmnk(diamond).expect("valid multi-parent diamond DAG");
-        assert_eq!(doc.spaces[3].parents, vec!["branch_z", "branch_a"]);
+        assert_eq!(
+            doc.spaces[3].parents,
+            vec![
+                ParentDecl {
+                    space: "branch_z".to_string(),
+                    port: Some(ParentPortRef::Named("p_out".to_string())),
+                },
+                ParentDecl {
+                    space: "branch_a".to_string(),
+                    port: Some(ParentPortRef::Slot(2)),
+                },
+            ]
+        );
         assert_eq!(doc.spaces[3].required_parents, vec!["branch_z"]);
         let rendered = doc.render_canonical();
-        assert!(rendered.contains("parents = branch_z | branch_a"));
+        assert!(rendered.contains("parents = branch_z:p_out | branch_a:2\n"));
+        assert!(rendered.contains("parents = root_a:p_z\n"));
+        assert!(rendered.contains("parents = root_a:2\n"));
         assert!(rendered.contains("required_parents = branch_z\n"));
-        // `explicit_merge` canonicalizes `required_parents` in declared parent order (`branch_z | contact_root`).
         assert!(rendered.contains("required_parents = branch_z | contact_root\n"));
         let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical multi-parent");
         assert_eq!(reparsed.render_canonical(), rendered);
-        assert_eq!(reparsed.spaces[3].parents, vec!["branch_z", "branch_a"]);
+        assert_eq!(reparsed.spaces[3].parents, doc.spaces[3].parents);
 
         // Detached doc preserves portable multi-parent nodes bit-for-bit.
         let detached = doc.detach_local();
         assert!(!detached.has_local_elements());
         assert_eq!(detached.spaces.len(), 6);
-        assert_eq!(detached.spaces[3].parents, vec!["branch_z", "branch_a"]);
+        assert_eq!(detached.spaces[3].parents, doc.spaces[3].parents);
         assert_eq!(detached.spaces[3].required_parents, vec!["branch_z"]);
 
-        // 2. Fail-closed rejections: > 4 parents, parent+parents conflict, duplicate/self parent,
-        //    trailing/double pipe, invalid required_parents, heterogeneous domain omission,
+        // 2. Fail-closed rejections: > 4 parents, legacy parent/parent_port, duplicate/self parent
+        //    (including duplicate parent with different ports `a:p0 | a:p1`), trailing/double pipe or
+        //    colon, unknown port, invalid required_parents, heterogeneous domain omission,
         //    Public->Confined in non-first slot, Active->Passive in non-first slot, depth>=2 cadence,
         //    and multi-parent cycle.
         let cases: &[(&str, SpecErrorKind)] = &[
@@ -813,12 +850,37 @@ space confined_join {
                 SpecErrorKind::SyntaxError,
             ),
             (
+                "lmnk 1.0\nspace a{}\nspace c { parents = a: }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace c { parents = a::1 }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace c { parents = a:1:2 }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
                 "lmnk 1.0\nspace a{}\nspace b{}\nspace c { parents = a || b }\n",
                 SpecErrorKind::SyntaxError,
             ),
             (
                 "lmnk 1.0\nspace a{}\nspace c { parents = a | a }\n",
                 SpecErrorKind::DuplicateName,
+            ),
+            (
+                "lmnk 1.0\nspace a { port p0 { slot = 0 } port p1 { slot = 1 } }\n\
+                 space c { parents = a:p0 | a:p1 }\n",
+                SpecErrorKind::DuplicateName,
+            ),
+            (
+                "lmnk 1.0\nspace a { port p0 { slot = 0 } }\nspace c { parents = a:ghost }\n",
+                SpecErrorKind::UnknownReference,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace c { parents = a:16 }\n",
+                SpecErrorKind::InvalidStructure,
             ),
             (
                 "lmnk 1.0\nspace a{}\nspace c { parents = a | c }\n",
@@ -854,14 +916,14 @@ space confined_join {
             ),
             (
                 // Asymmetric diamond: depth(root)=0, depth(mid)=1 => depth(join)=max(0,1)+1=2 => cadence forbidden.
-                "lmnk 1.0\nspace root {}\nspace mid { parent = root }\n\
+                "lmnk 1.0\nspace root {}\nspace mid { parents = root }\n\
                  space join { parents = root | mid\n cadence = 60s }\n",
                 SpecErrorKind::InvalidStructure,
             ),
             (
                 // Multi-parent 3-cycle: a -> b -> c -> a.
                 "lmnk 1.0\nspace r {}\nspace a { parents = r | c }\n\
-                 space b { parent = a }\nspace c { parent = b }\n",
+                 space b { parents = a }\nspace c { parents = b }\n",
                 SpecErrorKind::InvalidStructure,
             ),
         ];

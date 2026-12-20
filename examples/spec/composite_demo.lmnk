@@ -42,22 +42,22 @@ space composite_hub {
         required = core_anchor
         bypass_ok = true
     }
+}
 
-    space fact_archive {
-        parent_port = fact_port
-        restrict = pinned
-        cadence = 1d
-    }
+space fact_archive {
+    parents = composite_hub:fact_port
+    restrict = pinned
+    cadence = 1d
+}
 
-    space egress_gateway {
-        parent_port = egress_port
-        tags = egress_sink
-    }
+space egress_gateway {
+    parents = composite_hub:egress_port
+    tags = egress_sink
+}
 
-    space history_local {
-        parent_port = local_port
-        zone = confined
-        state = "state/history_local.lmnkl"
-        cadence = 10m
-    }
+space history_local {
+    parents = composite_hub:local_port
+    zone = confined
+    state = "state/history_local.lmnkl"
+    cadence = 10m
 }

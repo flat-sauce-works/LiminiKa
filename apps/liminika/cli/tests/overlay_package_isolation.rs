@@ -34,20 +34,20 @@ lmnk 1.0
 space hub_root {
     role = anchor
     sig_hint = 0x11223300
+}
 
-    space local_confined {
-        parent_port = 1
-        zone = confined
-        role = subspace | temporal
-        state = "state/local_confined.lmnkl"
-        sig_hint = 0x5EC04A99
-    }
+space local_confined {
+    parents = hub_root:1
+    zone = confined
+    role = subspace | temporal
+    state = "state/local_confined.lmnkl"
+    sig_hint = 0x5EC04A99
+}
 
-    space portable_branch {
-        parent_port = 2
-        role = subspace
-        sig_hint = 0x22334455
-    }
+space portable_branch {
+    parents = hub_root:2
+    role = subspace
+    sig_hint = 0x22334455
 }
 "#;
     let doc = parse_and_validate_lmnk(src).expect("valid .lmnk spec");

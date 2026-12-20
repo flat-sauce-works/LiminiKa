@@ -15,6 +15,8 @@
 //!   zero-`String` security errors under the Non-Definition of Realization principle.
 //! - [`state_store`]: Pure in-memory persistence boundary ([`DormantSpaceState`],
 //!   [`SpaceStateStore`], [`NoopStateStore`]) and zero-`unsafe` capacity scrubbers.
+//! - [`framing`]: Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`)
+//!   unifying `integrity.lmnkhash`, `signature.lmnksig`, `LMNK 0xFF01`/`0xFF02`, `LMSL`, and `LMR2`.
 //! - [`integrity_codec`]: Pure `R1` canonical cryptographic integrity transcript framing over
 //!   [`StateSealCipher`], [`SignatureVerifier`], and [`SigningKeyPort`].
 //! - [`state_io`]: Pure `R1` inner `.lmnkl` container codec (`encode_lmnkl_with_port` /
@@ -34,6 +36,8 @@
 pub mod blueprint;
 /// Runtime wall-clock, two-axis absence clock, and broker duration primitives.
 pub mod clock;
+/// Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`).
+pub mod framing;
 /// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.
 pub mod integrity_codec;
 /// Pure `R1` PKZIP Store-only `.lmnkp` package builder and three-stage verifier.
@@ -71,6 +75,7 @@ pub use liminika_spec::SpecDocument;
 
 pub use self::blueprint::*;
 pub use self::clock::*;
+pub use self::framing::*;
 pub use self::integrity_codec::*;
 pub use self::package::*;
 pub use self::path_policy::*;

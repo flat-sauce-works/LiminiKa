@@ -357,19 +357,26 @@ pub enum ParentPortRef {
     Slot(u8),
 }
 
+/// Direct parent binding declared in `.lmnk 1.0` (`parents = <space>[:<port>]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentDecl {
+    /// Declared parent space identifier.
+    pub space: String,
+    /// Optional explicit port binding on [`Self::space`] (named port or numeric slot `0..16`).
+    pub port: Option<ParentPortRef>,
+}
+
 /// Declarative structure-only space node inside a `.lmnk 1.0` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceDecl {
     /// Globally unique space identifier within the `.lmnk` document.
     pub name: String,
-    /// Ordered direct parent space names (`0..=4`; empty for root spaces; auto-populated for
+    /// Ordered direct parent bindings (`0..=4`; empty for root spaces; auto-populated for
     /// nested `space` blocks; declaration order is preserved for `Lanes4` and
     /// `required_parent_mask`).
-    pub parents: Vec<String>,
+    pub parents: Vec<ParentDecl>,
     /// Subset of [`Self::parents`] designated as required guard parents (`required_parents = ...`).
     pub required_parents: Vec<String>,
-    /// Optional explicit port slot on the primary parent (`parents[0]`) where this child folds.
-    pub parent_port: Option<ParentPortRef>,
     /// Axis 1: optional explicit root domain (`state` / `contact` / `trace` / `verify`).
     /// When omitted, root spaces default to [`SpecRootDomain::State`] and child spaces inherit
     /// their parent's resolved root domain.
@@ -383,10 +390,12 @@ pub struct SpaceDecl {
     /// Axis 5: temporal ontology of this space (`temporal` default, or `timeless`).
     pub temporal: SpecTemporalKind,
     /// Axis 6: optional discrete wall-clock cadence in seconds (`cadence = <u32><s|m|h|d>`,
-    /// permitted strictly at `depth <= 1` and forbidden on `temporal = timeless`).
+    /// permitted strictly at `depth <= 1` and forbidden on `temporal = timeless` or alongside
+    /// `parent_decay_epochs`).
     pub cadence_sec: Option<u32>,
-    /// Optional discrete parent step-turn interval for absence decay (required for absence decay
-    /// at `depth >= 2`; forbidden on `temporal = timeless`).
+    /// Optional discrete step-turn interval measured against primary parent `parents[0]`
+    /// (required for absence decay at `depth >= 2`; forbidden on `temporal = timeless` or
+    /// alongside `cadence`).
     pub parent_decay_epochs: Option<u32>,
     /// Structural role flags (`PORT_ROLE_*`).
     pub roles: Vec<SpecPortRole>,
@@ -459,7 +468,7 @@ impl SpecDocument {
             .cloned()
             .map(|mut s| {
                 s.state_path = None;
-                s.parents.retain(|p| kept_names.contains(p.as_str()));
+                s.parents.retain(|p| kept_names.contains(p.space.as_str()));
                 s.required_parents
                     .retain(|p| kept_names.contains(p.as_str()));
                 s.observes.retain(|t| kept_names.contains(t.as_str()));
@@ -506,33 +515,33 @@ impl SpecDocument {
         }
         for sp in &self.spaces {
             out.push_str(&format!("space {} {{\n", sp.name));
-            match sp.parents.as_slice() {
-                [] => {}
-                [single] => {
-                    out.push_str(&format!("    parent = {single}\n"));
-                }
-                many => {
-                    out.push_str(&format!("    parents = {}\n", many.join(" | ")));
-                }
+            if !sp.parents.is_empty() {
+                let formatted_parents: Vec<String> = sp
+                    .parents
+                    .iter()
+                    .map(|p| match &p.port {
+                        None => p.space.clone(),
+                        Some(ParentPortRef::Named(n)) => format!("{}:{n}", p.space),
+                        Some(ParentPortRef::Slot(i)) => format!("{}:{i}", p.space),
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "    parents = {}\n",
+                    formatted_parents.join(" | ")
+                ));
             }
             if !sp.required_parents.is_empty() {
                 let ordered_req: Vec<&str> = sp
                     .parents
                     .iter()
-                    .filter(|p| sp.required_parents.iter().any(|rp| rp == *p))
-                    .map(String::as_str)
+                    .filter(|p| sp.required_parents.iter().any(|rp| rp == &p.space))
+                    .map(|p| p.space.as_str())
                     .collect();
                 if !ordered_req.is_empty() {
                     out.push_str(&format!(
                         "    required_parents = {}\n",
                         ordered_req.join(" | ")
                     ));
-                }
-            }
-            if let Some(ref pp) = sp.parent_port {
-                match pp {
-                    ParentPortRef::Named(n) => out.push_str(&format!("    parent_port = {n}\n")),
-                    ParentPortRef::Slot(i) => out.push_str(&format!("    parent_port = {i}\n")),
                 }
             }
             if let Some(dom) = sp.domain {

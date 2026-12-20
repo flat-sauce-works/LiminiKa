@@ -128,8 +128,15 @@ impl StateSealCipher for TestStubCrypto {
 }
 
 impl SignatureVerifier for TestStubCrypto {
-    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
-        if pubkey.iter().all(|&b| b == 0) {
+    fn validate_public_key(
+        &self,
+        scheme: liminika_runtime::SigScheme,
+        pubkey: &[u8],
+    ) -> Result<(), CryptoError> {
+        if scheme != liminika_runtime::SigScheme::Ed25519
+            || pubkey.len() != 32
+            || pubkey.iter().all(|&b| b == 0)
+        {
             return Err(CryptoError::InvalidKey);
         }
         Ok(())
@@ -137,9 +144,10 @@ impl SignatureVerifier for TestStubCrypto {
 
     fn verify_strict(
         &self,
-        _pubkey: &[u8; 32],
+        _scheme: liminika_runtime::SigScheme,
+        _pubkey: &[u8],
         _message: &[u8],
-        _signature: &[u8; 64],
+        _signature: &[u8],
     ) -> Result<(), CryptoError> {
         Err(CryptoError::SignatureVerificationFailed)
     }

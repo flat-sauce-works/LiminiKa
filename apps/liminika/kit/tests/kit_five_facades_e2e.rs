@@ -34,11 +34,11 @@ use liminika_platform_crypto::AuditedCryptoProvider;
 use liminika_platform_net::LoopbackTransportConfig;
 use liminika_runtime::{
     Action, AgeEpochs, AxisId, Clearance, Commit, DecayUnitSec, HashAlgorithm, HumanExportWitness,
-    IngressSkeletonEntry, IntegrityPolicy, JunctionMatchInfo, KernelInput, LACUNA_CODE_EXTERIOR,
-    Level2ReplayPayload, LogicalEpoch, MapFilter, NetError, PersistenceMode, PortObservation,
-    Q7_MAX, RootDomain, Runtime, ScopeFrame, SlotHealth, SlotId, SlotKek, SlotKeyRing, SpaceId,
-    StateLoadExpectation, StateSealCipher, StaticTelemetrySource, StepBudget, StepRequest,
-    TelemetryScope, WallClockSec, compute_space_binding_blake3,
+    IngressEventKind, IngressSkeletonEntry, IntegrityPolicy, JunctionMatchInfo, KernelInput,
+    LACUNA_CODE_EXTERIOR, Level2ReplayPayload, LogicalEpoch, MapFilter, NetError, PersistenceMode,
+    PortObservation, Q7_MAX, RootDomain, Runtime, ScopeFrame, SlotHealth, SlotId, SlotKek,
+    SlotKeyRing, SpaceId, StateLoadExpectation, StateSealCipher, StaticTelemetrySource, StepBudget,
+    StepRequest, TelemetryScope, WallClockSec, compute_space_binding_blake3,
 };
 
 const KIT_TEST_BLUEPRINT: &str = r#"// name: kit_e2e.lmnk
@@ -85,20 +85,20 @@ space kit_root {
         required = anchor_port
         bypass_ok = true
     }
+}
 
-    space public_branch {
-        parent_port = pub_port
-        restrict = pinned
-        cadence = 1d
-    }
+space public_branch {
+    parents = kit_root:pub_port
+    restrict = pinned
+    cadence = 1d
+}
 
-    space confined_vault {
-        parent_port = local_port
-        zone = confined
-        tags = secret
-        state = "spaces/confined_vault.lmnkl"
-        cadence = 10m
-    }
+space confined_vault {
+    parents = kit_root:local_port
+    zone = confined
+    tags = secret
+    state = "spaces/confined_vault.lmnkl"
+    cadence = 10m
 }
 "#;
 
@@ -315,7 +315,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         now_unix_sec: 1_010,
         space_id: 0,
         query_sig: 0,
-        event_kind: 0,
+        event_kind: IngressEventKind::PublicNominal,
         conflict_q7: 0,
         hop_budget: 4,
         flags: 0,
@@ -409,6 +409,7 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
         topology_crc32: confined_topo_crc,
         space_binding_blake3: binding,
         is_local_only: true,
+        parent_count: 1,
     };
 
     // Mint an authentic DormantSpaceState via a live Runtime turn (0 R0 crates required).

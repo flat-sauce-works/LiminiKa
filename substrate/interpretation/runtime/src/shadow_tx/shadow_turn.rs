@@ -597,7 +597,9 @@ impl Runtime {
             let parent_delta = if self.observer_index.local_epoch(id, scope) != LogicalEpoch::ZERO {
                 self.observer_index.parent_delta_preview(id, parent_epoch)
             } else {
-                parent_epoch.map_or(0, |pe| pe.elapsed_since(res.meta.last_seen_parent_epoch))
+                parent_epoch.map_or(0, |pe| {
+                    pe.elapsed_since(res.meta.last_seen_parent_epochs[0])
+                })
             };
             let absence_ticks = if cold.absence_mode.is_disabled() {
                 0

@@ -62,20 +62,20 @@ space {safe_root} {{\n\
         required = core_anchor\n\
         bypass_ok = true\n\
     }}\n\
+}}\n\
 \n\
-    space public_workspace {{\n\
-        parent_port = workspace_port\n\
-        restrict = pinned\n\
-        cadence = 1d\n\
-    }}\n\
+space public_workspace {{\n\
+    parents = {safe_root}:workspace_port\n\
+    restrict = pinned\n\
+    cadence = 1d\n\
+}}\n\
 \n\
-    space local_confined {{\n\
-        parent_port = confined_port\n\
-        zone = confined\n\
-        tags = secret\n\
-        state = \"state/local_confined.lmnkl\"\n\
-        cadence = 10m\n\
-    }}\n\
+space local_confined {{\n\
+    parents = {safe_root}:confined_port\n\
+    zone = confined\n\
+    tags = secret\n\
+    state = \"state/local_confined.lmnkl\"\n\
+    cadence = 10m\n\
 }}\n"
     )
 }

@@ -328,8 +328,8 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         port_names_by_space.push(p_names);
     }
 
-    // 3. Validate multi-parent DAG references (`0..=4`), required_parents subsets, parent_port
-    //    bindings on the primary parent, and forbid portable spaces under any confined parent.
+    // 3. Validate multi-parent DAG references (`0..=4`), per-parent optional `:port` bindings,
+    //    `required_parents` subsets, and forbid portable spaces under any confined parent.
     let mut parent_indices: Vec<Vec<usize>> = vec![Vec::new(); doc.spaces.len()];
     for (idx, sp) in doc.spaces.iter().enumerate() {
         if sp.parents.len() > LMNK_SPEC_MAX_PARENTS_PER_SPACE {
@@ -344,15 +344,16 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
             ));
         }
         let mut seen_parents: BTreeSet<&str> = BTreeSet::new();
-        for parent_name in &sp.parents {
-            if parent_name == &sp.name {
+        for parent_decl in &sp.parents {
+            let parent_name = parent_decl.space.as_str();
+            if parent_name == sp.name.as_str() {
                 return Err(SpecError::new(
                     SpecErrorKind::InvalidStructure,
                     sp.span,
                     format!("space `{}` cannot declare itself as parent", sp.name),
                 ));
             }
-            if !seen_parents.insert(parent_name.as_str()) {
+            if !seen_parents.insert(parent_name) {
                 return Err(SpecError::new(
                     SpecErrorKind::DuplicateName,
                     sp.span,
@@ -362,7 +363,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     ),
                 ));
             }
-            let Some(&p_idx) = space_index.get(parent_name.as_str()) else {
+            let Some(&p_idx) = space_index.get(parent_name) else {
                 return Err(SpecError::new(
                     SpecErrorKind::UnknownReference,
                     sp.span,
@@ -384,19 +385,15 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     ),
                 ));
             }
-        }
-
-        if let Some(&primary_p_idx) = parent_indices[idx].first() {
-            let primary_parent_name = &sp.parents[0];
-            if let Some(ref pp) = sp.parent_port {
+            if let Some(ref pp) = parent_decl.port {
                 match pp {
                     ParentPortRef::Named(pname) => {
-                        if !port_names_by_space[primary_p_idx].contains_key(pname.as_str()) {
+                        if !port_names_by_space[p_idx].contains_key(pname.as_str()) {
                             return Err(SpecError::new(
                                 SpecErrorKind::UnknownReference,
                                 sp.span,
                                 format!(
-                                    "space `{}` references unknown parent port `{pname}` on `{primary_parent_name}`",
+                                    "space `{}` references unknown parent port `{pname}` on `{parent_name}`",
                                     sp.name
                                 ),
                             ));
@@ -407,21 +404,12 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                             return Err(SpecError::new(
                                 SpecErrorKind::InvalidStructure,
                                 sp.span,
-                                format!("parent_port slot {slot} out of bounds"),
+                                format!("parent port slot {slot} out of bounds"),
                             ));
                         }
                     }
                 }
             }
-        } else if sp.parent_port.is_some() {
-            return Err(SpecError::new(
-                SpecErrorKind::InvalidStructure,
-                sp.span,
-                format!(
-                    "root space `{}` cannot declare `parent_port` without a parent",
-                    sp.name
-                ),
-            ));
         }
 
         let mut seen_req: BTreeSet<&str> = BTreeSet::new();
@@ -571,12 +559,10 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         }
 
         let depth = depths[idx];
-        let has_phys_decay = sp.cadence_sec.is_some_and(|v| v > 0);
-        let has_parent_decay = sp.parent_decay_epochs.is_some_and(|v| v > 0);
+        let has_cadence = sp.cadence_sec.is_some();
+        let has_parent_decay = sp.parent_decay_epochs.is_some();
 
-        if sp.temporal == SpecTemporalKind::Timeless
-            && (sp.cadence_sec.is_some() || sp.parent_decay_epochs.is_some())
-        {
+        if sp.temporal == SpecTemporalKind::Timeless && (has_cadence || has_parent_decay) {
             return Err(SpecError::new(
                 SpecErrorKind::InvalidStructure,
                 sp.span,
@@ -586,29 +572,40 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 ),
             ));
         }
-        if has_phys_decay && has_parent_decay {
+        if has_cadence && has_parent_decay {
             return Err(SpecError::new(
                 SpecErrorKind::InvalidStructure,
                 sp.span,
                 format!(
-                    "space `{}` cannot declare both non-zero `cadence` and `parent_decay_epochs`",
+                    "space `{}` cannot declare both `cadence` and `parent_decay_epochs`",
                     sp.name
                 ),
             ));
         }
-        if depth >= 2 && has_phys_decay {
+        if depth >= 2 && has_cadence {
             return Err(SpecError::new(
                 SpecErrorKind::InvalidStructure,
                 sp.span,
                 format!(
-                    "space `{}` at depth >= 2 cannot declare non-zero `cadence`; use `parent_decay_epochs`",
+                    "space `{}` at depth >= 2 cannot declare `cadence`; use `parent_decay_epochs`",
                     sp.name
                 ),
             ));
         }
 
         let mut total_observes = 0usize;
+        let mut seen_observes: BTreeSet<&str> = BTreeSet::new();
         for target_name in &sp.observes {
+            if !seen_observes.insert(target_name.as_str()) {
+                return Err(SpecError::new(
+                    SpecErrorKind::DuplicateName,
+                    sp.span,
+                    format!(
+                        "space `{}` declares duplicate `observes` target `{target_name}`",
+                        sp.name
+                    ),
+                ));
+            }
             validate_observe_target(
                 doc,
                 &space_index,
@@ -621,6 +618,16 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         }
         for p in &sp.ports {
             if let Some(ref target_name) = p.observes {
+                if !seen_observes.insert(target_name.as_str()) {
+                    return Err(SpecError::new(
+                        SpecErrorKind::DuplicateName,
+                        p.span,
+                        format!(
+                            "space `{}` declares duplicate `observes` target `{target_name}`",
+                            sp.name
+                        ),
+                    ));
+                }
                 validate_observe_target(
                     doc,
                     &space_index,

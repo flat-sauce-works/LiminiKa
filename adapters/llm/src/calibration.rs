@@ -35,9 +35,9 @@ use crate::simhash::{
     build_orthogonal_simhash_axes, pack_axes_to_rademacher_signs,
 };
 
-/// Calibration schema version (v3 adds `tokenizer_hash`, `0x0300..=0x0305` band, zero-pad and
+/// Calibration schema version (`1`: `tokenizer_hash`, `0x0300..=0x0305` band, zero-pad and
 /// semantic validation, and `CONTAINER_PROFILE_CACHE`).
-pub const CALIBRATION_SCHEMA_VERSION: u32 = 3;
+pub const CALIBRATION_SCHEMA_VERSION: u32 = 1;
 
 const CACHE_FP_DOMAIN: &[u8] = b"LMNK-V1-CACHE-FP\0";
 

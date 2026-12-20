@@ -253,14 +253,15 @@ pub fn compile_spec_to_blueprint(
         }
     }
     for sp in &doc.spaces {
-        if let Some(primary_parent_name) = sp.parents.first() {
-            let &p_idx = name_to_idx
-                .get(primary_parent_name.as_str())
-                .ok_or_else(|| SpecCompileError::InvalidParentPortBinding {
+        for parent_decl in &sp.parents {
+            let parent_name = parent_decl.space.as_str();
+            let &p_idx = name_to_idx.get(parent_name).ok_or_else(|| {
+                SpecCompileError::InvalidParentPortBinding {
                     space: sp.name.clone(),
-                    detail: format!("unknown parent space '{primary_parent_name}'"),
-                })?;
-            let explicit_slot = match &sp.parent_port {
+                    detail: format!("unknown parent space '{parent_name}'"),
+                }
+            })?;
+            let explicit_slot = match &parent_decl.port {
                 Some(ParentPortRef::Slot(s)) => Some(*s),
                 Some(ParentPortRef::Named(port_name)) => Some(
                     port_name_maps[p_idx]
@@ -269,7 +270,7 @@ pub fn compile_spec_to_blueprint(
                         .ok_or_else(|| SpecCompileError::InvalidParentPortBinding {
                             space: sp.name.clone(),
                             detail: format!(
-                                "parent space '{primary_parent_name}' has no port named '{port_name}'"
+                                "parent space '{parent_name}' has no port named '{port_name}'"
                             ),
                         })?,
                 ),
@@ -286,34 +287,30 @@ pub fn compile_spec_to_blueprint(
         }
     }
 
-    // Third & fourth passes (portable-first across BOTH multi-parent `parent_port` bindings and
-    // space-level `observes` before any confined allocation) guarantee that confined siblings in
-    // any declaration order never shift or collide with portable auto-assigned slots
+    // Third & fourth passes (portable-first across BOTH multi-parent `parents = a[:port]` bindings
+    // and space-level `observes` before any confined allocation) guarantee that confined siblings
+    // in any declaration order never shift or collide with portable auto-assigned slots
     // (`public_base_crc32()` invariance).
     let mut resolved_parents: Vec<Vec<ParentBinding>> = vec![Vec::new(); doc.spaces.len()];
     let mut next_public_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
     let mut next_local_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
 
     for pass_portable in [true, false] {
-        // Assign child `parent_port` slots across every declared parent (`0..=4`) for this zone pass.
+        // Assign child parent-port slots across every declared parent (`0..=4`) for this zone pass.
         for (idx, sp) in doc.spaces.iter().enumerate() {
             let is_portable = !sp.is_confined_effective();
             if is_portable != pass_portable {
                 continue;
             }
-            for (parent_pos, parent_name) in sp.parents.iter().enumerate() {
-                let &p_idx = name_to_idx.get(parent_name.as_str()).ok_or_else(|| {
+            for parent_decl in &sp.parents {
+                let parent_name = parent_decl.space.as_str();
+                let &p_idx = name_to_idx.get(parent_name).ok_or_else(|| {
                     SpecCompileError::InvalidParentPortBinding {
                         space: sp.name.clone(),
                         detail: format!("unknown parent space '{parent_name}'"),
                     }
                 })?;
-                let explicit_ref = if parent_pos == 0 {
-                    sp.parent_port.as_ref()
-                } else {
-                    None
-                };
-                let slot = match explicit_ref {
+                let slot = match &parent_decl.port {
                     Some(ParentPortRef::Slot(s)) => *s,
                     Some(ParentPortRef::Named(port_name)) => port_name_maps[p_idx]
                         .get(port_name)
@@ -333,7 +330,7 @@ pub fn compile_spec_to_blueprint(
                             return Err(SpecCompileError::TopologyLimit {
                                 space: sp.name.clone(),
                                 detail: format!(
-                                    "parent space '{parent_name}' has no free parent_port slot (max {MAX_PORTS})"
+                                    "parent space '{parent_name}' has no free parent port slot (max {MAX_PORTS})"
                                 ),
                             });
                         }
@@ -341,9 +338,9 @@ pub fn compile_spec_to_blueprint(
                             return Err(SpecCompileError::InvalidParentPortBinding {
                                 space: sp.name.clone(),
                                 detail: format!(
-                                    "auto parent_port slot {s} on '{parent_name}' collides with an \
-                                     explicitly pinned confined sibling (assign explicit parent_port \
-                                     to preserve detach_local invariance)"
+                                    "auto parent port slot {s} on '{parent_name}' collides with an \
+                                     explicitly pinned confined sibling (assign explicit \
+                                     `parents = {parent_name}:<port>` to preserve detach_local invariance)"
                                 ),
                             });
                         }
@@ -361,7 +358,7 @@ pub fn compile_spec_to_blueprint(
                             return Err(SpecCompileError::TopologyLimit {
                                 space: sp.name.clone(),
                                 detail: format!(
-                                    "parent space '{parent_name}' has no free parent_port slot (max {MAX_PORTS})"
+                                    "parent space '{parent_name}' has no free parent port slot (max {MAX_PORTS})"
                                 ),
                             });
                         }
@@ -449,9 +446,9 @@ pub fn compile_spec_to_blueprint(
     for (idx, sp) in doc.spaces.iter().enumerate() {
         let parents = std::mem::take(&mut resolved_parents[idx]);
         let mut required_parent_mask = 0u8;
-        for (bit_idx, p_name) in sp.parents.iter().enumerate() {
+        for (bit_idx, p_decl) in sp.parents.iter().enumerate() {
             if bit_idx < crate::MAX_LAYER_PARENTS
-                && sp.required_parents.iter().any(|rp| rp == p_name)
+                && sp.required_parents.iter().any(|rp| rp == &p_decl.space)
             {
                 required_parent_mask |= 1u8 << bit_idx;
             }
@@ -794,20 +791,21 @@ space hub {
     space auto_child_a {
         role = subspace
     }
+}
 
-    space explicit_slot_1 {
-        parent_port = 1
-        role = subspace
-    }
+space explicit_slot_1 {
+    parents = hub:1
+    role = subspace
+}
 
-    space explicit_named_2 {
-        parent_port = p_named
-        role = subspace
-    }
+space explicit_named_2 {
+    parents = hub:p_named
+    role = subspace
+}
 
-    space auto_child_b {
-        role = subspace
-    }
+space auto_child_b {
+    parents = hub
+    role = subspace
 }
 "#;
         let (_doc, bp, audited) = compile_lmnk_source_to_audited_blueprint(
@@ -974,11 +972,11 @@ space hub {
     port p_anchor { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
     port p_egress { slot = 1 role = subspace tags = egress_sink }
     port p_sub { slot = 2 role = subspace }
+}
 
-    space confined_child {
-        parent_port = p_sub
-        zone = confined
-    }
+space confined_child {
+    parents = hub:p_sub
+    zone = confined
 }
 "#;
         let (_doc, bp, audited) = compile_lmnk_source_to_audited_blueprint(
@@ -1049,10 +1047,10 @@ space confined_local_parent {
     state = "local/conf_parent.lmnkl"
 }
 space branch_left {
-    parent = root_state
+    parents = root_state
 }
 space branch_right {
-    parent = root_state
+    parents = root_state
 }
 space confined_early_merge {
     parents = branch_left | confined_local_parent

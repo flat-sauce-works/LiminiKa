@@ -612,10 +612,10 @@ lmnk 1.0
 space state_root {
     port p_anchor { slot = 0 role = anchor }
     port p_sub { slot = 1 role = subspace }
-    space state_child {
-        parent_port = p_sub
-        observes = contact_root
-    }
+}
+space state_child {
+    parents = state_root:p_sub
+    observes = contact_root
 }
 space contact_root {
     domain = contact
@@ -628,9 +628,9 @@ space trace_root {
     port p_obs_state { slot = 2 role = timeless }
     port p_obs_contact { slot = 3 role = timeless }
     observes = state_root | contact_root
-    space trace_child {
-        parent_port = p_sub
-    }
+}
+space trace_child {
+    parents = trace_root:p_sub
 }
 space verify_root {
     domain = verify

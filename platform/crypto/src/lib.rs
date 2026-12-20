@@ -20,11 +20,11 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use liminika_codec::{
     CONTENT_HASH_BYTES, CryptoError, DormantSpaceState, HashAlgorithm, IntegrityError,
-    IntegrityPolicy, IntegrityReport, LmnkPackageError, PUBLIC_KEY_BYTES, SECRET_KEY_SEED_BYTES,
-    SIGNATURE_BYTES, SignatureVerifier, SigningKeyPort, SlotKek, StateIoError,
-    StateLoadExpectation, StateSealCipher, TempNonceSource, VerifiedPackage, VerifyingPublicKey,
-    build_archive_sig_message, build_container_sig_message, decode_lmnkl_for_space_with_port,
-    encode_lmnkl_with_port, pack_lmnk_bytes_to_lmnkp_with_port,
+    IntegrityPolicy, IntegrityReport, LmnkPackageError, MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES,
+    PUBLIC_KEY_BYTES, SECRET_KEY_SEED_BYTES, SIGNATURE_BYTES, SigScheme, SignatureVerifier,
+    SigningKeyPort, SlotKek, StateIoError, StateLoadExpectation, StateSealCipher, TempNonceSource,
+    VerifiedPackage, VerifyingPublicKey, build_archive_sig_message, build_container_sig_message,
+    decode_lmnkl_for_space_with_port, encode_lmnkl_with_port, pack_lmnk_bytes_to_lmnkp_with_port,
     verify_archive_entries_integrity_with_port, verify_container_integrity_with_port,
     verify_lmnkp_bytes_with_port, verify_lmnkp_with_port,
 };
@@ -175,27 +175,52 @@ impl StateSealCipher for AuditedCryptoProvider {
 }
 
 impl SignatureVerifier for AuditedCryptoProvider {
-    fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
-        let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| CryptoError::InvalidKey)?;
-        if vk.is_weak() {
+    fn validate_public_key(&self, scheme: SigScheme, pubkey: &[u8]) -> Result<(), CryptoError> {
+        if pubkey.len() > MAX_PUBLIC_KEY_BYTES {
             return Err(CryptoError::InvalidKey);
         }
-        Ok(())
+        match scheme {
+            SigScheme::Ed25519 => {
+                let key_arr: &[u8; PUBLIC_KEY_BYTES] =
+                    pubkey.try_into().map_err(|_| CryptoError::InvalidKey)?;
+                let vk = VerifyingKey::from_bytes(key_arr).map_err(|_| CryptoError::InvalidKey)?;
+                if vk.is_weak() {
+                    return Err(CryptoError::InvalidKey);
+                }
+                Ok(())
+            }
+        }
     }
 
     fn verify_strict(
         &self,
-        pubkey: &[u8; 32],
+        scheme: SigScheme,
+        pubkey: &[u8],
         message: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
     ) -> Result<(), CryptoError> {
-        let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| CryptoError::InvalidKey)?;
-        if vk.is_weak() {
+        if pubkey.len() > MAX_PUBLIC_KEY_BYTES {
             return Err(CryptoError::InvalidKey);
         }
-        let sig = Signature::from_bytes(signature);
-        vk.verify_strict(message, &sig)
-            .map_err(|_| CryptoError::SignatureVerificationFailed)
+        if signature.len() > MAX_SIGNATURE_BYTES {
+            return Err(CryptoError::MalformedPayload);
+        }
+        match scheme {
+            SigScheme::Ed25519 => {
+                let key_arr: &[u8; PUBLIC_KEY_BYTES] =
+                    pubkey.try_into().map_err(|_| CryptoError::InvalidKey)?;
+                let vk = VerifyingKey::from_bytes(key_arr).map_err(|_| CryptoError::InvalidKey)?;
+                if vk.is_weak() {
+                    return Err(CryptoError::InvalidKey);
+                }
+                let sig_arr: &[u8; SIGNATURE_BYTES] = signature
+                    .try_into()
+                    .map_err(|_| CryptoError::MalformedPayload)?;
+                let sig = Signature::from_bytes(sig_arr);
+                vk.verify_strict(message, &sig)
+                    .map_err(|_| CryptoError::SignatureVerificationFailed)
+            }
+        }
     }
 }
 
@@ -287,38 +312,44 @@ impl SigningKeyPair {
         sink(self.seed.as_slice())
     }
 
-    /// Signs a 32-byte container digest bound to `algo.section_kind()` (`0xFF01`).
+    /// Signs a 32-byte container digest bound to `algo.section_kind()` (`0xFF01`) and `Ed25519`.
     #[must_use]
     pub fn sign_container_digest(
         &self,
         algo: HashAlgorithm,
         content_hash: &[u8; CONTENT_HASH_BYTES],
     ) -> [u8; SIGNATURE_BYTES] {
-        let msg = build_container_sig_message(algo, content_hash);
-        self.sign_message(msg.as_bytes())
+        let msg = build_container_sig_message(algo, SigScheme::Ed25519, content_hash);
+        let signing = SigningKey::from_bytes(&self.seed);
+        signing.sign(msg.as_bytes()).to_bytes()
     }
 
-    /// Signs a 32-byte `.lmnkp` archive digest bound to `algo.section_kind()`.
+    /// Signs a 32-byte `.lmnkp` archive digest bound to `algo.section_kind()` and `Ed25519`.
     #[must_use]
     pub fn sign_archive_digest(
         &self,
         algo: HashAlgorithm,
         content_hash: &[u8; CONTENT_HASH_BYTES],
     ) -> [u8; SIGNATURE_BYTES] {
-        let msg = build_archive_sig_message(algo, content_hash);
-        self.sign_message(msg.as_bytes())
+        let msg = build_archive_sig_message(algo, SigScheme::Ed25519, content_hash);
+        let signing = SigningKey::from_bytes(&self.seed);
+        signing.sign(msg.as_bytes()).to_bytes()
     }
 }
 
 impl SigningKeyPort for SigningKeyPair {
-    fn verifying_key_bytes(&self) -> [u8; PUBLIC_KEY_BYTES] {
-        *self.public.as_bytes()
+    fn scheme(&self) -> SigScheme {
+        self.public.scheme()
     }
 
-    fn sign_message(&self, message: &[u8]) -> [u8; SIGNATURE_BYTES] {
+    fn verifying_key_bytes(&self) -> &[u8] {
+        self.public.as_slice()
+    }
+
+    fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let signing = SigningKey::from_bytes(&self.seed);
         let sig: Signature = signing.sign(message);
-        sig.to_bytes()
+        Ok(sig.to_bytes().to_vec())
     }
 }
 
@@ -475,8 +506,8 @@ pub fn verify_lmnkp_bytes(
 mod tests {
     use super::*;
     use liminika_codec::{
-        ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, IntegrityTrustLevel, digest_to_hex,
-        parse_hex_digest,
+        ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, HashScheme, IntegrityTrustLevel,
+        digest_to_hex, encode_hash_envelope, encode_signature_envelope, parse_hex_digest,
     };
 
     #[test]
@@ -521,17 +552,45 @@ mod tests {
         assert_eq!(parse_hex_digest(&digest_to_hex(&d)).unwrap(), d);
 
         let provider = AuditedCryptoProvider::new();
-        let sig = kp.sign_message(b"hello-world");
+        let sig = kp.sign_message(b"hello-world").expect("sign");
         assert!(
             provider
-                .verify_strict(kp.verifying_key().as_bytes(), b"hello-world", &sig)
+                .verify_strict(
+                    SigScheme::Ed25519,
+                    kp.verifying_key().as_slice(),
+                    b"hello-world",
+                    &sig,
+                )
                 .is_ok()
         );
         assert_eq!(
             provider
-                .verify_strict(wrong_kp.verifying_key().as_bytes(), b"hello-world", &sig)
+                .verify_strict(
+                    SigScheme::Ed25519,
+                    wrong_kp.verifying_key().as_slice(),
+                    b"hello-world",
+                    &sig,
+                )
                 .unwrap_err(),
             CryptoError::SignatureVerificationFailed
+        );
+        // Truncated/oversized key and signature slices fail closed.
+        assert_eq!(
+            provider
+                .validate_public_key(SigScheme::Ed25519, &[1u8; 16])
+                .unwrap_err(),
+            CryptoError::InvalidKey
+        );
+        assert_eq!(
+            provider
+                .verify_strict(
+                    SigScheme::Ed25519,
+                    kp.verifying_key().as_slice(),
+                    b"hello-world",
+                    &[0u8; 32],
+                )
+                .unwrap_err(),
+            CryptoError::MalformedPayload
         );
 
         // Streaming chunk digest must match single-buffer reference for BLAKE3.
@@ -548,19 +607,20 @@ mod tests {
         );
 
         // Duplicate archive integrity entries fail closed.
-        let fake_hash = [0xAAu8; CONTENT_HASH_BYTES];
-        let fake_sig = [0xBBu8; SIGNATURE_BYTES];
+        let fake_hash = encode_hash_envelope(HashScheme::Blake3, &[0xAAu8; CONTENT_HASH_BYTES]);
+        let fake_sig =
+            encode_signature_envelope(SigScheme::Ed25519, &[0xBBu8; SIGNATURE_BYTES]).unwrap();
         for dup_entries in [
             vec![
                 ("source.lmnk", b"lmnk 1.0\nspace r {}\n" as &[u8]),
-                (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
-                (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
+                (ARCHIVE_ENTRY_HASH, &fake_hash[..]),
+                (ARCHIVE_ENTRY_HASH, &fake_hash[..]),
             ],
             vec![
                 ("source.lmnk", b"lmnk 1.0\nspace r {}\n" as &[u8]),
-                (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
-                (ARCHIVE_ENTRY_SIGNATURE, &fake_sig[..]),
-                (ARCHIVE_ENTRY_SIGNATURE, &fake_sig[..]),
+                (ARCHIVE_ENTRY_HASH, &fake_hash[..]),
+                (ARCHIVE_ENTRY_SIGNATURE, fake_sig.as_slice()),
+                (ARCHIVE_ENTRY_SIGNATURE, fake_sig.as_slice()),
             ],
         ] {
             assert_eq!(

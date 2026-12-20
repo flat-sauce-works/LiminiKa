@@ -226,7 +226,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, LmnkPackageError> {
 }
 
 const NON_ALIGNED_METADATA_ENTRIES: &[&str] =
-    &["source.lmnk", "integrity.blake3", "signature.ed25519"];
+    &["source.lmnk", "integrity.lmnkhash", "signature.lmnksig"];
 
 fn expected_minimal_64b_extra_len(lfh_name_end: usize) -> usize {
     let rem = lfh_name_end & 63;
@@ -241,8 +241,8 @@ fn expected_minimal_64b_extra_len(lfh_name_end: usize) -> usize {
 /// Validates a Local File Header extra buffer strictly against the LiminiKa canonical alignment
 /// format:
 /// - Empty (`0 B`) is always allowed.
-/// - Non-empty extra data is forbidden on metadata entries (`source.lmnk`, `integrity.blake3`,
-///   `signature.ed25519`), and on alignable entries must be a single zero-padded
+/// - Non-empty extra data is forbidden on metadata entries (`source.lmnk`, `integrity.lmnkhash`,
+///   `signature.lmnksig`), and on alignable entries must be a single zero-padded
 ///   `LMNKP_ALIGN_EXTRA_HEADER_ID` (`0x4C4D`) record of the exact minimal length required to place
 ///   the payload at a 64-byte offset (eliminating all unauthenticated framing covert channels).
 fn validate_lfh_extra_tlv(

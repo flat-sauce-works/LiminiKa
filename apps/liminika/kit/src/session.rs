@@ -81,7 +81,7 @@ pub struct PackSummary {
     pub output_label: String,
     /// Number of bytes written to the output `.lmnkp` file.
     pub bytes_written: usize,
-    /// Digest algorithm recorded in `integrity.blake3`.
+    /// Digest algorithm recorded in `integrity.lmnkhash`.
     pub hash: HashAlgorithm,
     /// Whether an Ed25519 signature was attached.
     pub signed: bool,

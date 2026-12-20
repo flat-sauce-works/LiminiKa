@@ -855,4 +855,27 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "abi_manifest_freshness_catches_stale_and_malformed_json",
         ),
     },
+    BoundaryCellSpec {
+        id: "CELL-36",
+        anchor_id: "cell-r1-axiom-crypto-framing-gate-and-v1-envelopes",
+        title: "Axiom-Subordinate Crypto Framing Gate (Unclassified x Lacuna) & Self-Framed v1 Envelopes",
+        segment: CircularSegment::R1R2,
+        branch: EnvelopeBranch::Gate,
+        axis_role: "Interpret (R1)",
+        root_domain: "Verify",
+        owning_crate: "liminika-codec",
+        rule_mask: "8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first",
+        duality: concat!(
+            "Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMR2) through Clearance<Observed>; ",
+            "rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches"
+        ),
+        positive_anchor: (
+            "substrate/interpretation/codec/src/framing.rs",
+            "crypto_envelope_gate_classifies_all_four_lacuna_states",
+        ),
+        veto_anchor: (
+            "substrate/interpretation/codec/src/framing.rs",
+            "seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade",
+        ),
+    },
 ];

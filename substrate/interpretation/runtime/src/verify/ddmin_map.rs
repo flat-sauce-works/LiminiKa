@@ -12,7 +12,11 @@
 
 use std::fmt::Write as _;
 
-use liminika_codec::{RootDomain, TRACE_NO_SLOT};
+use liminika_codec::{RootDomain, TRACE_NO_SLOT, TraceProvenanceStatus};
+use liminika_liminal::{Lacuna, ShadowStatus};
+
+/// Current structured `ddmin --map` JSON schema version (`1`).
+pub const DDMIN_MAP_JSON_SCHEMA_VERSION: u32 = 1;
 
 const fn root_domain_label(domain: RootDomain) -> &'static str {
     match domain {
@@ -21,6 +25,64 @@ const fn root_domain_label(domain: RootDomain) -> &'static str {
         RootDomain::Trace => "trace",
         RootDomain::Verify => "verify",
     }
+}
+
+const fn lacuna_label(lacuna: Lacuna) -> &'static str {
+    match lacuna {
+        Lacuna::Unobserved => "unobserved",
+        Lacuna::Interior => "interior",
+        Lacuna::Exterior => "exterior",
+        Lacuna::Undefined => "undefined",
+    }
+}
+
+const fn shadow_status_label(status: ShadowStatus) -> &'static str {
+    match status {
+        ShadowStatus::Skip => "skip",
+        ShadowStatus::Nominal => "nominal",
+        ShadowStatus::Evaluated => "evaluated",
+        ShadowStatus::Undefined => "undefined",
+    }
+}
+
+const fn provenance_status_label(status: TraceProvenanceStatus) -> &'static str {
+    match status {
+        TraceProvenanceStatus::Valid => "valid",
+        TraceProvenanceStatus::Disabled => "disabled",
+        TraceProvenanceStatus::ProtectedViolation => "protected_violation",
+        TraceProvenanceStatus::BaseDrift => "base_drift",
+    }
+}
+
+fn node_is_visible(graph: &TopologyGraph, sid: SpaceId, scope: TelemetryScope) -> bool {
+    let Some(node) = graph.node(sid) else {
+        return false;
+    };
+    scope == TelemetryScope::LocalInclusive
+        || is_space_public_eligible(
+            node.is_local_only,
+            node.transitive_tags,
+            node.transitive_restrict,
+        )
+}
+
+fn sanitize_cell_for_scope(
+    graph: &TopologyGraph,
+    cell: FirstDivergenceCell,
+    scope: TelemetryScope,
+) -> Option<FirstDivergenceCell> {
+    if !node_is_visible(graph, SpaceId(cell.space_id), scope) {
+        return None;
+    }
+    let mut sanitized = cell;
+    if scope == TelemetryScope::PublicOnly
+        && sanitized.diverged_parent_slot <= 3
+        && !node_is_visible(graph, SpaceId(sanitized.diverged_parent_id), scope)
+    {
+        sanitized.diverged_parent_slot = TRACE_NO_SLOT;
+        sanitized.diverged_parent_id = 0;
+    }
+    Some(sanitized)
 }
 
 use crate::telemetry_map::{TelemetryScope, is_space_public_eligible};
@@ -164,13 +226,23 @@ fn write_first_divergence_json(out: &mut String, cell: &FirstDivergenceCell, ind
     let _ = writeln!(out, "{indent}  \"epoch_delta\": {},", cell.epoch_delta);
     let _ = writeln!(
         out,
-        "{indent}  \"expected_lacuna\": \"{:?}\",",
-        cell.expected_lacuna
+        "{indent}  \"expected_lacuna\": \"{}\",",
+        lacuna_label(cell.expected_lacuna)
     );
     let _ = writeln!(
         out,
-        "{indent}  \"observed_lacuna\": \"{:?}\",",
-        cell.observed_lacuna
+        "{indent}  \"observed_lacuna\": \"{}\",",
+        lacuna_label(cell.observed_lacuna)
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"shadow_status\": \"{}\",",
+        shadow_status_label(cell.shadow_status)
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"trace_flags\": \"0x{:02x}\",",
+        cell.trace_flags
     );
     let _ = writeln!(
         out,
@@ -179,8 +251,8 @@ fn write_first_divergence_json(out: &mut String, cell: &FirstDivergenceCell, ind
     );
     let _ = writeln!(
         out,
-        "{indent}  \"provenance_status\": \"{:?}\",",
-        cell.provenance_status
+        "{indent}  \"provenance_status\": \"{}\",",
+        provenance_status_label(cell.provenance_status)
     );
     if cell.diverged_parent_slot <= 3 {
         let _ = writeln!(
@@ -200,8 +272,8 @@ fn write_first_divergence_json(out: &mut String, cell: &FirstDivergenceCell, ind
     let _ = write!(out, "{indent}}}");
 }
 
-/// Renders structured `ddmin --map` coordinate JSON (`0` external JSON crates, `0 B` host paths,
-/// `0 B` confined secrets when `scope == TelemetryScope::PublicOnly`).
+/// Renders structured `ddmin --map` coordinate JSON v1 (`0` external JSON crates, `0 B` host
+/// paths, `0`-bit confined non-interference under [`TelemetryScope::PublicOnly`]).
 #[must_use]
 pub fn format_ddmin_map_json(
     label: &str,
@@ -209,10 +281,51 @@ pub fn format_ddmin_map_json(
     report: &SimulationReport,
     scope: TelemetryScope,
 ) -> String {
+    let visible_cell = report
+        .first_divergence_cell
+        .and_then(|c| sanitize_cell_for_scope(graph, c, scope));
+    let visible_minimal: Vec<_> = report
+        .minimal_counterexample
+        .iter()
+        .copied()
+        .filter(|ev| {
+            scope == TelemetryScope::LocalInclusive
+                || (ev.kind.is_public_baseline()
+                    && node_is_visible(graph, SpaceId(ev.space_index as u32), scope))
+        })
+        .collect();
+    let (visible_passed, visible_steps, visible_orig_len, visible_probes, visible_truncated) =
+        match scope {
+            TelemetryScope::LocalInclusive => (
+                report.passed,
+                report.steps_executed,
+                report.original_trace_len,
+                report.ddmin_evaluations,
+                report.ddmin_truncated,
+            ),
+            TelemetryScope::PublicOnly => {
+                // Strictly derive all emitted telemetry from public-visible events and cells so
+                // confined-space ddmin probe counts and truncation flags leak 0 bits.
+                let has_public_failure = visible_cell.is_some() || !visible_minimal.is_empty();
+                (
+                    report.passed || !has_public_failure,
+                    report.public_steps_executed,
+                    report.public_steps_executed,
+                    0,
+                    false,
+                )
+            }
+        };
+
     let mut out = String::with_capacity(1024);
     out.push_str("{\n");
+    let _ = writeln!(
+        out,
+        "  \"schema_version\": {DDMIN_MAP_JSON_SCHEMA_VERSION},"
+    );
+    let _ = writeln!(out, "  \"run_mode\": \"single\",");
     let _ = writeln!(out, "  \"target\": \"{}\",", escape_json(label));
-    let _ = writeln!(out, "  \"passed\": {},", report.passed);
+    let _ = writeln!(out, "  \"passed\": {visible_passed},");
     let _ = writeln!(
         out,
         "  \"public_base_crc32\": \"0x{:08x}\",",
@@ -226,32 +339,24 @@ pub fn format_ddmin_map_json(
             TelemetryScope::LocalInclusive => "local_inclusive",
         }
     );
-    let _ = writeln!(out, "  \"steps_executed\": {},", report.steps_executed);
+    let _ = writeln!(out, "  \"steps_executed\": {visible_steps},");
     let _ = writeln!(out, "  \"ddmin\": {{");
-    let _ = writeln!(out, "    \"original_len\": {},", report.original_trace_len);
-    let _ = writeln!(
-        out,
-        "    \"minimal_len\": {},",
-        report.minimal_counterexample.len()
-    );
-    let _ = writeln!(
-        out,
-        "    \"probes_executed\": {},",
-        report.ddmin_evaluations
-    );
-    let _ = writeln!(out, "    \"truncated\": {},", report.ddmin_truncated);
+    let _ = writeln!(out, "    \"original_len\": {visible_orig_len},");
+    let _ = writeln!(out, "    \"minimal_len\": {},", visible_minimal.len());
+    let _ = writeln!(out, "    \"probes_executed\": {visible_probes},");
+    let _ = writeln!(out, "    \"truncated\": {visible_truncated},");
     out.push_str("    \"minimal_events\": [");
-    if !report.minimal_counterexample.is_empty() {
+    if !visible_minimal.is_empty() {
         out.push('\n');
-        for (i, ev) in report.minimal_counterexample.iter().enumerate() {
-            let comma = if i + 1 < report.minimal_counterexample.len() {
+        for (i, ev) in visible_minimal.iter().enumerate() {
+            let comma = if i + 1 < visible_minimal.len() {
                 ","
             } else {
                 ""
             };
             let _ = writeln!(
                 out,
-                "      {{\"step_index\": {}, \"space_index\": {}, \"kind\": \"{}\", \
+                "      {{\"step_index\": {}, \"space_id\": {}, \"kind\": \"{}\", \
                  \"conflict_q7\": {}}}{comma}",
                 ev.step_index,
                 ev.space_index,
@@ -265,14 +370,6 @@ pub fn format_ddmin_map_json(
     }
     out.push_str("  },\n");
 
-    let visible_cell = report.first_divergence_cell.filter(|cell| {
-        if scope == TelemetryScope::LocalInclusive {
-            return true;
-        }
-        graph.node(SpaceId(cell.space_id)).is_some_and(|n| {
-            is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
-        })
-    });
     match visible_cell {
         Some(ref cell) => {
             out.push_str("  \"first_divergence_cell\": ");
@@ -285,15 +382,8 @@ pub fn format_ddmin_map_json(
     let mut visible_nodes: Vec<usize> = Vec::new();
     for idx in 0..graph.len() {
         let sid = SpaceId(idx as u32);
-        if let Some(node) = graph.node(sid) {
-            let is_pub = is_space_public_eligible(
-                node.is_local_only,
-                node.transitive_tags,
-                node.transitive_restrict,
-            );
-            if scope == TelemetryScope::LocalInclusive || is_pub {
-                visible_nodes.push(idx);
-            }
+        if node_is_visible(graph, sid, scope) {
+            visible_nodes.push(idx);
         }
     }
 
@@ -313,7 +403,8 @@ pub fn format_ddmin_map_json(
                     .parents(sid)
                     .iter()
                     .zip(graph.parent_ports(sid))
-                    .map(|(p, port)| format!("{{\"id\": {}, \"port\": {port}}}", p.0))
+                    .filter(|(p, _)| node_is_visible(graph, **p, scope))
+                    .map(|(p, port)| format!("{{\"space_id\": {}, \"port\": {port}}}", p.0))
                     .collect();
                 let comma = if pos + 1 < visible_nodes.len() {
                     ","
@@ -322,7 +413,7 @@ pub fn format_ddmin_map_json(
                 };
                 let _ = writeln!(
                     out,
-                    "    {{\"id\": {}, \"name\": \"{}\", \"domain\": \"{}\", \
+                    "    {{\"space_id\": {}, \"name\": \"{}\", \"domain\": \"{}\", \
                      \"layer_depth\": {}, \"zone\": \"{zone}\", \"parents\": [{}], \
                      \"required_parent_mask\": \"0x{:02x}\"}}{comma}",
                     idx,
@@ -364,25 +455,45 @@ pub fn format_ddmin_map_mermaid(
     scope: TelemetryScope,
 ) -> String {
     let mut out = String::with_capacity(512);
-    let visible_cell = report.first_divergence_cell.filter(|cell| {
-        if scope == TelemetryScope::LocalInclusive {
-            return true;
-        }
-        graph.node(SpaceId(cell.space_id)).is_some_and(|n| {
-            is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
+    let visible_cell = report
+        .first_divergence_cell
+        .and_then(|c| sanitize_cell_for_scope(graph, c, scope));
+    let visible_minimal_len = report
+        .minimal_counterexample
+        .iter()
+        .filter(|ev| {
+            scope == TelemetryScope::LocalInclusive
+                || (ev.kind.is_public_baseline()
+                    && node_is_visible(graph, SpaceId(ev.space_index as u32), scope))
         })
-    });
+        .count();
+    let (visible_passed, visible_orig_len, visible_probes, visible_truncated) = match scope {
+        TelemetryScope::LocalInclusive => (
+            report.passed,
+            report.original_trace_len,
+            report.ddmin_evaluations,
+            report.ddmin_truncated,
+        ),
+        TelemetryScope::PublicOnly => {
+            // Strictly omit combined ddmin probe counts and truncation flags under PublicOnly
+            // so confined-space presence leaks 0 bits.
+            let has_pub_fail = visible_cell.is_some() || visible_minimal_len > 0;
+            (
+                report.passed || !has_pub_fail,
+                report.public_steps_executed,
+                0,
+                false,
+            )
+        }
+    };
 
     out.push_str("flowchart TD\n");
     let _ = writeln!(
         out,
-        "    %% verify_map passed={} public_base_crc32=0x{:08X} ddmin={}/{} probes={} truncated={}",
-        report.passed,
+        "    %% verify_map passed={visible_passed} public_base_crc32=0x{:08X} \
+         ddmin={visible_minimal_len}/{visible_orig_len} probes={visible_probes} \
+         truncated={visible_truncated}",
         report.public_base_crc32,
-        report.minimal_counterexample.len(),
-        report.original_trace_len,
-        report.ddmin_evaluations,
-        report.ddmin_truncated,
     );
 
     let mut visible = vec![false; graph.len()];
@@ -455,13 +566,13 @@ pub fn format_ddmin_map_mermaid(
         let _ = writeln!(out, "    class S{} divergence", cell.space_id);
         let _ = writeln!(
             out,
-            "    %% first_divergence step={} space=S{} domain={} depth={} provenance={:?} \
+            "    %% first_divergence step={} space=S{} domain={} depth={} provenance={} \
              parent_slot={} parent_id={}",
             cell.step_index,
             cell.space_id,
             root_domain_label(cell.domain),
             cell.layer_depth,
-            cell.provenance_status,
+            provenance_status_label(cell.provenance_status),
             cell.diverged_parent_slot,
             cell.diverged_parent_id,
         );

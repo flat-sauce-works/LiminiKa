@@ -171,7 +171,8 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::new(60),
             topology_crc32: topo_crc,
-            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
+            bound_axis_count: liminika_runtime::RUNTIME_BOUND_AXES as u8,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
         },
@@ -185,6 +186,7 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
         topology_crc32: topo_crc,
         space_binding_blake3: bind,
         is_local_only: true,
+        parent_count: 0,
     };
     let (saved_a, r1) = store
         .save_state_file("local/space0.lmnkl", bind, &live)
@@ -245,6 +247,7 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
             topology_crc32: topo_crc ^ 0xFFFF,
             space_binding_blake3: bind,
             is_local_only: true,
+            parent_count: 0,
         },
     );
     assert!(matches!(
@@ -362,7 +365,8 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
-            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
+            bound_axis_count: liminika_runtime::RUNTIME_BOUND_AXES as u8,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
         },
@@ -387,6 +391,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
                 topology_crc32: topo_crc,
                 space_binding_blake3: bind,
                 is_local_only: true,
+                parent_count: 0,
             },
             &IntegrityPolicy::RequireContentHash
         ),
@@ -513,7 +518,8 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
                 decay_unit_sec: DecayUnitSec::DISABLED,
                 topology_crc32: topo_crc,
-                last_seen_parent_epoch: LogicalEpoch::ZERO,
+                last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
+                bound_axis_count: liminika_runtime::RUNTIME_BOUND_AXES as u8,
                 phase_window_bits: 0,
                 last_pulse: pulse,
             },
@@ -526,6 +532,7 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
         topology_crc32: topo_crc,
         space_binding_blake3: bind,
         is_local_only: true,
+        parent_count: 0,
     };
     let state = make_state(1);
 
@@ -602,7 +609,8 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
-            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
+            bound_axis_count: liminika_runtime::RUNTIME_BOUND_AXES as u8,
             phase_window_bits: 0,
             last_pulse: pulse,
         },
@@ -717,7 +725,8 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
             last_active_unix_sec: WallClockSec::new(1_770_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
-            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
+            bound_axis_count: liminika_runtime::RUNTIME_BOUND_AXES as u8,
             phase_window_bits: 0,
             last_pulse,
         },
@@ -731,16 +740,19 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         topology_crc32: topo_crc,
         space_binding_blake3: bind,
         is_local_only: false,
+        parent_count: 0,
     };
     let expect_local = StateLoadExpectation {
         topology_crc32: topo_crc,
         space_binding_blake3: bind,
         is_local_only: true,
+        parent_count: 0,
     };
     let expect_wrong_bind = StateLoadExpectation {
         topology_crc32: topo_crc,
         space_binding_blake3: wrong_bind,
         is_local_only: true,
+        parent_count: 0,
     };
 
     let raw = encode_lmnkl(&state, None).expect("encode inner confidential state");

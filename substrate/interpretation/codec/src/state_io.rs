@@ -7,7 +7,7 @@
 //! - Uses strictly `Lv.1`/`Lv.2` SSOT verified restore APIs (`KernelState::from_verified_parts`,
 //!   `TraceBank::restore_slot`, `BoundBank::from_parts`) across the 3-section parity layout
 //!   (`KernelState`, `TraceBank`, `BoundBank`) paired with `64 B` `0x0100` `SpaceStateMeta`
-//!   (schema v5) and `64 B` `0x0101` dormant `BoundaryPulse`.
+//!   (schema v1) and `64 B` `0x0101` dormant `BoundaryPulse`.
 //! - All physical `.lmnkl` persistence runs exclusively through [`crate::seal::SealedSlotPipeline`]
 //!   (Per-File Slot Seal `<stem>.a.lmnkl` / `<stem>.b.lmnkl`); there is zero unencrypted
 //!   single-file `.lmnkl` persistence path.
@@ -22,9 +22,12 @@ use liminika_core::{
 use liminika_kernel::{
     EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE, PhysicalBoundSpec, ResourceBound,
 };
-use liminika_liminal::{AgeEpochs, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag};
+use liminika_liminal::{
+    AgeEpochs, BOUND_BANK_MAX_AXES, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag,
+};
 
 use crate::RUNTIME_BOUND_AXES;
+use crate::blueprint::MAX_LAYER_PARENTS;
 use crate::clock::{DecayUnitSec, WallClockSec};
 use crate::integrity_codec::{
     IntegrityError, IntegrityPolicy, seal_container_sections_with_port,
@@ -90,7 +93,7 @@ pub enum StateIoError {
     Integrity(IntegrityError),
     /// Container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT` flags.
     MissingLocalSnapshotFlags,
-    /// Space state metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`5`).
+    /// Space state metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`1`).
     UnsupportedSchema(u32),
     /// Persisted `topology_crc32` disagreed with the expected blueprint topology.
     TopologyCrcMismatch {
@@ -197,6 +200,11 @@ pub fn encode_lmnkl_with_port(
     if (state.meta.origin_flags & !STATE_META_KNOWN_FLAGS) != 0 {
         return Err(StateIoError::ReservedBitsNonZero);
     }
+    if usize::from(state.meta.bound_axis_count) != RUNTIME_BOUND_AXES {
+        return Err(StateIoError::InvalidSectionPayload(
+            StateSectionFailure::InvalidBoundBank,
+        ));
+    }
     let mut meta_to_encode = state.meta;
     if state.has_confidential_markers() {
         meta_to_encode.origin_flags |= STATE_META_FLAG_EVER_CONFIDENTIAL;
@@ -248,8 +256,9 @@ pub fn encode_lmnkl_with_port(
 }
 
 /// Structurally decodes and verifies an inner `.lmnkl` container (integrity policy, profile, flags,
-/// header/meta `topology_crc32` self-consistency, schema v5, all 5 sections, and epoch parity)
-/// prior to caller-level semantic checks (`expect.topology_crc32` and `expect.is_local_only`).
+/// header/meta `topology_crc32` self-consistency, schema v1, all 5 sections, and epoch parity)
+/// prior to caller-level semantic checks (`expect.topology_crc32`, `expect.parent_count`, and
+/// `expect.is_local_only`).
 pub(crate) fn decode_lmnkl_structural_with_port(
     bytes: &[u8],
     policy: &IntegrityPolicy,
@@ -310,7 +319,7 @@ pub(crate) fn decode_lmnkl_structural_with_port(
             .ok_or(StateIoError::InvalidSectionPayload(
                 StateSectionFailure::InvalidBoundBank,
             ))?;
-    let bound_bank = decode_bound_bank(bound_raw)?;
+    let bound_bank = decode_bound_bank(bound_raw, meta.bound_axis_count)?;
 
     Ok(DormantSpaceState {
         meta,
@@ -320,9 +329,9 @@ pub(crate) fn decode_lmnkl_structural_with_port(
     })
 }
 
-/// Validates caller-level semantic expectations (`topology_crc32` and irreversible
-/// confidential-to-public downgrade barrier) on an already structurally verified
-/// [`DormantSpaceState`].
+/// Validates caller-level semantic expectations (`topology_crc32`, unused multi-parent epoch
+/// slots `parent_count..4 == 0`, and irreversible confidential-to-public downgrade barrier) on an
+/// already structurally verified [`DormantSpaceState`].
 pub(crate) fn validate_state_load_expectation(
     state: &DormantSpaceState,
     expect: StateLoadExpectation,
@@ -333,6 +342,15 @@ pub(crate) fn validate_state_load_expectation(
             found: state.meta.topology_crc32,
         });
     }
+    let p_count = usize::from(expect.parent_count);
+    if p_count > MAX_LAYER_PARENTS {
+        return Err(StateIoError::ReservedBitsNonZero);
+    }
+    for &unused in &state.meta.last_seen_parent_epochs[p_count..] {
+        if unused != LogicalEpoch::ZERO {
+            return Err(StateIoError::ReservedBitsNonZero);
+        }
+    }
     if !expect.is_local_only && state.has_confidential_markers() {
         return Err(StateIoError::ConfidentialDowngradeDenied);
     }
@@ -340,10 +358,11 @@ pub(crate) fn validate_state_load_expectation(
 }
 
 /// Parses and fail-closed verifies an inner `.lmnkl` byte buffer against [`StateLoadExpectation`],
-/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `timestamp_epoch_sec`, schema v5 (`64 B`
-/// `0x0100 SpaceStateMeta` with `28 B` zero reserved + `64 B` `0x0101 DormantPulse`), 3-section
-/// state parity (`KernelState`, `TraceBank`, `BoundBank`), `topology_crc32`, and irreversible
-/// confidential-to-public downgrade denial.
+/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `timestamp_epoch_sec`, schema v1 (`64 B`
+/// `0x0100 SpaceStateMeta` with `[u32; 4]` parent epochs + `bound_axis_count` + `15 B` zero
+/// reserved + `64 B` `0x0101 DormantPulse`), 3-section state parity (`KernelState`, `TraceBank`,
+/// `BoundBank`), `topology_crc32`, unused parent-slot zeroes, and irreversible confidential-to-public
+/// downgrade denial.
 ///
 /// Note: Space identity binding (`space_binding_blake3`) is enforced cryptographically by the
 /// outer `LMSL` Per-File Slot Seal envelope ([`crate::seal::unseal_slot_bytes`]).
@@ -453,10 +472,14 @@ fn encode_space_state_meta(m: &SpaceStateMeta) -> [u8; SPACE_STATE_META_BYTES] {
     out[8..16].copy_from_slice(&m.last_active_unix_sec.to_le_bytes());
     out[16..20].copy_from_slice(&m.decay_unit_sec.to_le_bytes());
     out[20..24].copy_from_slice(&m.topology_crc32.to_le_bytes());
-    out[24..28].copy_from_slice(&m.last_seen_parent_epoch.to_le_bytes());
-    out[28..32].copy_from_slice(&m.phase_window_bits.to_le_bytes());
-    out[32..36].copy_from_slice(&m.origin_flags.to_le_bytes());
-    // Bytes 36..64 (28 B) remain zero-filled reserved room verified fail-closed on decode.
+    out[24..28].copy_from_slice(&m.phase_window_bits.to_le_bytes());
+    out[28..32].copy_from_slice(&m.origin_flags.to_le_bytes());
+    for (slot, epoch) in m.last_seen_parent_epochs.iter().enumerate() {
+        let off = 32 + slot * 4;
+        out[off..off + 4].copy_from_slice(&epoch.to_le_bytes());
+    }
+    out[48] = m.bound_axis_count;
+    // Bytes 49..64 (15 B) remain zero-filled reserved room verified fail-closed on decode.
     out
 }
 
@@ -478,12 +501,23 @@ fn decode_space_state_meta(
             StateSectionFailure::SpaceStateMetaLengthMismatch,
         ));
     }
-    let origin_flags = u32::from_le_bytes([b[32], b[33], b[34], b[35]]);
+    let origin_flags = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
     if (origin_flags & !STATE_META_KNOWN_FLAGS) != 0 {
         return Err(StateIoError::ReservedBitsNonZero);
     }
-    if b[36..64] != [0u8; 28] {
+    let bound_axis_count = b[48];
+    if bound_axis_count == 0 || usize::from(bound_axis_count) > BOUND_BANK_MAX_AXES {
+        return Err(StateIoError::InvalidSectionPayload(
+            StateSectionFailure::InvalidBoundBank,
+        ));
+    }
+    if b[49..64] != [0u8; 15] {
         return Err(StateIoError::ReservedBitsNonZero);
+    }
+    let mut last_seen_parent_epochs = [LogicalEpoch::ZERO; MAX_LAYER_PARENTS];
+    for (slot, dst) in last_seen_parent_epochs.iter_mut().enumerate() {
+        let off = 32 + slot * 4;
+        *dst = LogicalEpoch::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
     }
     Ok(SpaceStateMeta {
         schema_version,
@@ -493,9 +527,10 @@ fn decode_space_state_meta(
         ]),
         decay_unit_sec: DecayUnitSec::from_le_bytes([b[16], b[17], b[18], b[19]]),
         topology_crc32: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
-        last_seen_parent_epoch: LogicalEpoch::from_le_bytes([b[24], b[25], b[26], b[27]]),
-        phase_window_bits: u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
+        phase_window_bits: u32::from_le_bytes([b[24], b[25], b[26], b[27]]),
         origin_flags,
+        last_seen_parent_epochs,
+        bound_axis_count,
         last_pulse,
     })
 }
@@ -616,15 +651,23 @@ fn encode_bound_bank(bank: &BoundBank<RUNTIME_BOUND_AXES>) -> Vec<u8> {
     out
 }
 
-fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<RUNTIME_BOUND_AXES>, StateIoError> {
-    if b.len() != RUNTIME_BOUND_AXES * BOUND_AXIS_BYTES {
+fn decode_bound_bank(
+    b: &[u8],
+    bound_axis_count: u8,
+) -> Result<BoundBank<RUNTIME_BOUND_AXES>, StateIoError> {
+    let axes = usize::from(bound_axis_count);
+    if axes == 0
+        || axes > BOUND_BANK_MAX_AXES
+        || axes != RUNTIME_BOUND_AXES
+        || b.len() != axes * BOUND_AXIS_BYTES
+    {
         return Err(StateIoError::InvalidSectionPayload(
             StateSectionFailure::InvalidBoundBank,
         ));
     }
     let mut specs = [PhysicalBoundSpec::new(1, 0, 1, 1, 0); RUNTIME_BOUND_AXES];
     let mut bounds = [ResourceBound::new(0); RUNTIME_BOUND_AXES];
-    for i in 0..RUNTIME_BOUND_AXES {
+    for i in 0..axes {
         let off = i * BOUND_AXIS_BYTES;
         let sl = &b[off..off + BOUND_AXIS_BYTES];
         specs[i] = PhysicalBoundSpec {
@@ -645,6 +688,7 @@ fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<RUNTIME_BOUND_AXES>, StateIoE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::SigScheme;
     use crate::ports::{CryptoError, HashAlgorithm};
     use crate::state_store::STATE_META_FLAG_LOCAL_ONLY;
     use liminika_core::compute_crc32_ieee;
@@ -701,8 +745,8 @@ mod tests {
     }
 
     impl SignatureVerifier for StubCrypto {
-        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
-            if pubkey.iter().all(|&b| b == 0) {
+        fn validate_public_key(&self, scheme: SigScheme, pubkey: &[u8]) -> Result<(), CryptoError> {
+            if pubkey.len() != scheme.public_key_len() || pubkey.iter().all(|&b| b == 0) {
                 return Err(CryptoError::InvalidKey);
             }
             Ok(())
@@ -710,16 +754,17 @@ mod tests {
 
         fn verify_strict(
             &self,
-            _pubkey: &[u8; 32],
+            _scheme: SigScheme,
+            _pubkey: &[u8],
             _message: &[u8],
-            _signature: &[u8; 64],
+            _signature: &[u8],
         ) -> Result<(), CryptoError> {
             Err(CryptoError::SignatureVerificationFailed)
         }
     }
 
     #[test]
-    fn inner_lmnkl_v5_roundtrips_and_enforces_schema_downgrade_and_reserved_bytes() {
+    fn inner_lmnkl_v1_roundtrips_and_enforces_schema_downgrade_axes_and_reserved_bytes() {
         let crypto = StubCrypto;
         let mut pulse = BoundaryPulse::zeroed();
         pulse.epoch_id = LogicalEpoch::new(7);
@@ -742,6 +787,7 @@ mod tests {
             topology_crc32: 0xDEAD_BEEF,
             space_binding_blake3: [0x11u8; 32],
             is_local_only: false,
+            parent_count: 2,
         };
         let state = DormantSpaceState {
             meta: SpaceStateMeta {
@@ -750,9 +796,15 @@ mod tests {
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
                 decay_unit_sec: DecayUnitSec::DISABLED,
                 topology_crc32: 0xDEAD_BEEF,
-                last_seen_parent_epoch: LogicalEpoch::new(42),
                 phase_window_bits: 0b1010_0101,
                 origin_flags: 0,
+                last_seen_parent_epochs: [
+                    LogicalEpoch::new(42),
+                    LogicalEpoch::new(19),
+                    LogicalEpoch::ZERO,
+                    LogicalEpoch::ZERO,
+                ],
+                bound_axis_count: RUNTIME_BOUND_AXES as u8,
                 last_pulse: pulse,
             },
             kernel_state: kstate,
@@ -770,6 +822,23 @@ mod tests {
         )
         .expect("decode inner");
         assert_eq!(reloaded, state);
+
+        // Non-zero unused parent slot (parent_count = 1 while slot 1 == 19) fails closed.
+        let bad_parent_count = StateLoadExpectation {
+            parent_count: 1,
+            ..expect
+        };
+        assert_eq!(
+            decode_lmnkl_for_space_with_port(
+                &encoded,
+                bad_parent_count,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto,
+            )
+            .unwrap_err(),
+            StateIoError::ReservedBitsNonZero
+        );
 
         // Wrong topology_crc32 fails closed.
         let bad_topo = StateLoadExpectation {
@@ -791,20 +860,20 @@ mod tests {
             }
         );
 
-        // Unsupported legacy schema v4 fails closed.
+        // Unsupported legacy schema v5 fails closed.
         let mut legacy = state.clone();
-        legacy.meta.schema_version = 4;
-        let v4_bytes = encode_lmnkl_with_port(&legacy, &crypto, None).expect("v4");
+        legacy.meta.schema_version = 5;
+        let v5_bytes = encode_lmnkl_with_port(&legacy, &crypto, None).expect("v5");
         assert_eq!(
             decode_lmnkl_for_space_with_port(
-                &v4_bytes,
+                &v5_bytes,
                 expect,
                 &IntegrityPolicy::RequireContentHash,
                 &crypto,
                 &crypto
             )
             .unwrap_err(),
-            StateIoError::UnsupportedSchema(4)
+            StateIoError::UnsupportedSchema(5)
         );
 
         // Confidential markers fail closed on public target.
@@ -856,7 +925,8 @@ mod tests {
             .is_ok()
         );
 
-        // Reserved origin_flags rejected on encode and reserved 28-byte tail rejected on decode.
+        // Reserved origin_flags, invalid bound_axis_count (0 / 9), and reserved 15-byte tail
+        // (@49..64) fail closed.
         let mut bad_flags = state;
         bad_flags.meta.origin_flags = 1u32 << 5;
         assert_eq!(
@@ -865,13 +935,24 @@ mod tests {
         );
         let mut raw_meta = encode_space_state_meta(&bad_flags.meta);
         assert_eq!(raw_meta.len(), 64);
-        raw_meta[32..36].copy_from_slice(&0u32.to_le_bytes());
-        raw_meta[36] = 1;
+        raw_meta[28..32].copy_from_slice(&0u32.to_le_bytes());
+        raw_meta[48] = 0;
+        assert_eq!(
+            decode_space_state_meta(&raw_meta, pulse).unwrap_err(),
+            StateIoError::InvalidSectionPayload(StateSectionFailure::InvalidBoundBank)
+        );
+        raw_meta[48] = 9;
+        assert_eq!(
+            decode_space_state_meta(&raw_meta, pulse).unwrap_err(),
+            StateIoError::InvalidSectionPayload(StateSectionFailure::InvalidBoundBank)
+        );
+        raw_meta[48] = RUNTIME_BOUND_AXES as u8;
+        raw_meta[49] = 1;
         assert_eq!(
             decode_space_state_meta(&raw_meta, pulse).unwrap_err(),
             StateIoError::ReservedBitsNonZero
         );
-        raw_meta[36] = 0;
+        raw_meta[49] = 0;
         raw_meta[63] = 1;
         assert_eq!(
             decode_space_state_meta(&raw_meta, pulse).unwrap_err(),

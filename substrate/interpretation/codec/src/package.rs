@@ -9,9 +9,10 @@
 //! Option A-1 canonical archive entry set:
 //! - `source.lmnk`: detached canonical `.lmnk 1.0` portable blueprint SSOT
 //! - `resources/<name>.bin`: 64B-aligned raw immutable binaries matching `source.lmnk` `blake3`
-//! - `integrity.blake3`: `LMNK-V1-PKG-HASH\0` length-prefixed transcript digest over `source.lmnk`
-//!   and all `resources/*.bin`
-//! - `signature.ed25519` (optional): `LMNK-V1-PKG-SIG\0` Ed25519 signature over `integrity.blake3`
+//! - `integrity.lmnkhash`: `8 B CryptoEnvelopeHeader` + `32 B` `LMNK-V1-PKG-HASH\0` transcript
+//!   digest over `source.lmnk` and all `resources/*.bin` (`40 B` total)
+//! - `signature.lmnksig` (optional): `8 B CryptoEnvelopeHeader` + `64 B` `LMNK-V1-PKG-SIG\0`
+//!   Ed25519 signature over `integrity.lmnkhash` (`72 B` total)
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -25,16 +26,19 @@ use liminika_spec::{SpecDocument, SpecHash, parse_and_validate_lmnk};
 
 use crate::RUNTIME_BOUND_AXES;
 use crate::blueprint::{AuditedBlueprint, GraphBlueprint, audit_blueprint};
+use crate::framing::{
+    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, encode_hash_envelope, encode_signature_envelope,
+};
 use crate::integrity_codec::{
-    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, IntegrityError, IntegrityPolicy,
-    IntegrityReport, build_archive_sig_message, compute_archive_entries_digest_with_port,
-    parse_hex_digest, verify_archive_entries_integrity_with_port,
+    IntegrityError, IntegrityPolicy, IntegrityReport, build_archive_sig_message,
+    compute_archive_entries_digest_with_port, parse_hex_digest,
+    verify_archive_entries_integrity_with_port,
 };
 use crate::path_policy::{
     PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
     validate_archive_relative_path,
 };
-use crate::ports::{HashAlgorithm, SignatureVerifier, SigningKeyPort, StateSealCipher};
+use crate::ports::{HashAlgorithm, SignatureVerifier, SigningKeyPort, StateSealCipher, ct_eq_32};
 use crate::spec_compiler::{
     SpecCompileError, SpecCompileFailure, compile_spec_to_blueprint, default_runtime_bounds,
     default_runtime_residual,
@@ -334,8 +338,8 @@ impl LmnkPackageBuilder {
         build_zip_from_slices(&self.entries, &[])
     }
 
-    /// Builds a cryptographically sealed `.lmnkp` byte buffer with `integrity.blake3` plus
-    /// optional algorithm-bound `signature.ed25519` via `cipher` and `signing_key`.
+    /// Builds a cryptographically sealed `.lmnkp` byte buffer with `integrity.lmnkhash` (`40 B`)
+    /// plus optional scheme-bound `signature.lmnksig` (`72 B`) via `cipher` and `signing_key`.
     ///
     /// # Errors
     /// Returns [`LmnkPackageError`] on duplicate integrity entries or size/alignment overflow.
@@ -345,7 +349,12 @@ impl LmnkPackageBuilder {
         cipher: &dyn StateSealCipher,
         signing_key: Option<&dyn SigningKeyPort>,
     ) -> Result<Vec<u8>, LmnkPackageError> {
-        for forbidden in [ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE] {
+        for forbidden in [
+            ARCHIVE_ENTRY_HASH,
+            ARCHIVE_ENTRY_SIGNATURE,
+            "integrity.blake3",
+            "signature.ed25519",
+        ] {
             if self.seen_names.contains(forbidden) {
                 return Err(LmnkPackageError::MalformedArchive);
             }
@@ -361,19 +370,25 @@ impl LmnkPackageBuilder {
             .map(|e| (e.name.as_str(), e.payload.as_slice()))
             .collect();
         let digest = compute_archive_entries_digest_with_port(hash_algo, &refs, cipher);
+        let hash_env = encode_hash_envelope(hash_algo.scheme(), &digest);
 
         let mut extra = Vec::with_capacity(extra_entries);
         extra.push(StagedZipEntry {
             name: hash_algo.archive_entry_name().to_string(),
-            payload: digest.to_vec(),
+            payload: hash_env.to_vec(),
             align_64: false,
         });
         if let Some(kp) = signing_key {
-            let msg = build_archive_sig_message(hash_algo, &digest);
-            let sig = kp.sign_message(msg.as_bytes());
+            let sig_scheme = kp.scheme();
+            let msg = build_archive_sig_message(hash_algo, sig_scheme, &digest);
+            let sig = kp
+                .sign_message(msg.as_bytes())
+                .map_err(IntegrityError::from)?;
+            let sig_env = encode_signature_envelope(sig_scheme, &sig)
+                .map_err(|_| IntegrityError::MalformedPayload)?;
             extra.push(StagedZipEntry {
                 name: ARCHIVE_ENTRY_SIGNATURE.to_string(),
-                payload: sig.to_vec(),
+                payload: sig_env,
                 align_64: false,
             });
         }
@@ -425,7 +440,7 @@ impl LmnkPackageOwned {
             .get(entry.data_offset..entry.data_offset + entry.data_len)
     }
 
-    /// Verifies cryptographic archive integrity (`integrity.blake3` + optional `signature.ed25519`)
+    /// Verifies cryptographic archive integrity (`integrity.lmnkhash` + optional `signature.lmnksig`)
     /// under `policy` via `cipher` and `sig_port`.
     ///
     /// # Errors
@@ -510,8 +525,8 @@ impl VerifiedPackage {
 /// Pure `R1` `.lmnkp` Option A-1 packer taking a caller-supplied resource loader closure and
 /// cryptographic ports (`cipher`, `signing_key`).
 ///
-/// Emits `source.lmnk`, 64B-aligned raw `resources/<name>.bin`, `integrity.blake3`, and optional
-/// `signature.ed25519` with zero JSON metadata and zero nested container wrapping.
+/// Emits `source.lmnk`, 64B-aligned raw `resources/<name>.bin`, `integrity.lmnkhash`, and optional
+/// `signature.lmnksig` with zero JSON metadata and zero nested container wrapping.
 ///
 /// # Errors
 /// Returns [`LmnkPackageError`] on `.lmnk 1.0` spec/graph error, local/ephemeral contamination,
@@ -565,7 +580,7 @@ where
         };
         let expected_bytes = parse_hex_digest(expected_hex)?;
         let actual_bytes = cipher.digest(res_algo, &raw_bytes);
-        if actual_bytes != expected_bytes {
+        if !ct_eq_32(&actual_bytes, &expected_bytes) {
             return Err(LmnkPackageError::ResourceDigestMismatch);
         }
 
@@ -612,8 +627,8 @@ pub fn pack_lmnk_bytes_to_lmnkp_with_port(
 
 /// Verifies an untrusted `.lmnkp` Option A-1 byte buffer fail-closed via `cipher` and `sig_port`:
 /// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, and three-stage validation.
-/// 2. Verifies archive-wide BLAKE3 transcript (`integrity.blake3`) + optional/required Ed25519
-///    signature (`signature.ed25519`) under `policy`.
+/// 2. Verifies archive-wide BLAKE3 transcript (`integrity.lmnkhash`) + optional/required Ed25519
+///    signature (`signature.lmnksig`) under `policy`.
 /// 3. Parses `source.lmnk`, compiles and audits its blueprint, enforces exact entry-set equality
 ///    (zero surplus/missing entries), checks 64B alignment on every `resources/<name>.bin`, and
 ///    verifies each raw resource BLAKE3 digest against `source.lmnk`.
@@ -654,7 +669,7 @@ pub fn verify_lmnkp_with_port(
     let mut allowed_entries: BTreeSet<String> = BTreeSet::new();
     allowed_entries.insert(LMNKP_ENTRY_SOURCE.to_string());
     allowed_entries.insert(match verified.integrity.algorithm {
-        HashAlgorithm::Blake3 => ARCHIVE_ENTRY_BLAKE3.to_string(),
+        HashAlgorithm::Blake3 => ARCHIVE_ENTRY_HASH.to_string(),
     });
     if verified
         .archive
@@ -679,7 +694,7 @@ pub fn verify_lmnkp_with_port(
         };
         let expected_bytes = parse_hex_digest(expected_hex)?;
         let actual_bytes = cipher.digest(res_algo, payload);
-        if actual_bytes != expected_bytes {
+        if !ct_eq_32(&actual_bytes, &expected_bytes) {
             return Err(LmnkPackageError::ResourceDigestMismatch);
         }
     }
@@ -704,6 +719,7 @@ pub fn verify_lmnkp_bytes_with_port(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::SigScheme;
     use crate::integrity_codec::digest_to_hex;
     use crate::ports::CryptoError;
     use liminika_core::compute_crc32_ieee;
@@ -756,8 +772,8 @@ mod tests {
     }
 
     impl SignatureVerifier for StubCrypto {
-        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoError> {
-            if pubkey.iter().all(|&b| b == 0) {
+        fn validate_public_key(&self, scheme: SigScheme, pubkey: &[u8]) -> Result<(), CryptoError> {
+            if pubkey.len() != scheme.public_key_len() || pubkey.iter().all(|&b| b == 0) {
                 return Err(CryptoError::InvalidKey);
             }
             Ok(())
@@ -765,9 +781,10 @@ mod tests {
 
         fn verify_strict(
             &self,
-            _pubkey: &[u8; 32],
+            _scheme: SigScheme,
+            _pubkey: &[u8],
             _message: &[u8],
-            _signature: &[u8; 64],
+            _signature: &[u8],
         ) -> Result<(), CryptoError> {
             Err(CryptoError::SignatureVerificationFailed)
         }
@@ -807,7 +824,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["integrity.blake3", "resources/r_mem.bin", "source.lmnk"]
+            vec!["integrity.lmnkhash", "resources/r_mem.bin", "source.lmnk"]
         );
         let extracted = verified
             .extract_resource("r_mem")
@@ -977,7 +994,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "integrity.blake3",
+                "integrity.lmnkhash",
                 "notes/readme.txt",
                 "resources/alpha.bin",
                 "resources/zeta.bin",

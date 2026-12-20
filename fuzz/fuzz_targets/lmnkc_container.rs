@@ -100,7 +100,7 @@ fuzz_target!(|data: &[u8]| {
     let crypto = AuditedCryptoProvider::new();
     let _ = decode_level1_trace_container(data, &crypto);
     if let Ok(fuzz_kek) = SlotKek::from_bytes([0x3Cu8; 32]) {
-        let _ = unseal_level2_replay_snapshot(data, &fuzz_kek, &crypto);
+        let _ = unseal_level2_replay_snapshot(data, 1, &fuzz_kek, &crypto);
     }
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path carving exact-length

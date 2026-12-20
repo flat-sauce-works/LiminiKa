@@ -1021,6 +1021,11 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
+        file: "substrate/interpretation/codec/src/framing.rs",
+        enum_name: "FramingReject",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
         file: "substrate/interpretation/codec/src/integrity_codec.rs",
         enum_name: "IntegrityError",
         forbid_raw_string: true,

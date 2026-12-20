@@ -10,8 +10,9 @@ use std::fmt;
 
 use crate::ast::{
     LMNK_SPEC_MAX_PARENTS_PER_SPACE, LMNK_SPEC_VERSION_MAJOR, LMNK_SPEC_VERSION_MINOR, LaneDecl,
-    ParentPortRef, PortDecl, ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash, SpecKernelMode,
-    SpecPolicyTag, SpecPortRole, SpecRestrict, SpecRootDomain, SpecTemporalKind, SpecZone,
+    ParentDecl, ParentPortRef, PortDecl, ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash,
+    SpecKernelMode, SpecPolicyTag, SpecPortRole, SpecRestrict, SpecRootDomain, SpecTemporalKind,
+    SpecZone,
 };
 
 /// Hard upper bound on `.lmnk` input UTF-8 byte size (`1 MiB`).
@@ -98,6 +99,7 @@ enum LexemeKind<'a> {
     RBrace,
     Eq,
     Pipe,
+    Colon,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +285,17 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                     &mut out,
                     Lexeme {
                         kind: LexemeKind::Pipe,
+                        span,
+                    },
+                )?;
+                i += 1;
+                col += 1;
+            }
+            b':' => {
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Colon,
                         span,
                     },
                 )?;
@@ -651,6 +664,57 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    fn parse_parent_decl(&mut self) -> Result<ParentDecl, SpecError> {
+        let (space, _) = self.expect_ident()?;
+        let port = if matches!(self.peek().map(|l| &l.kind), Some(LexemeKind::Colon)) {
+            let _ = self.next()?;
+            let lex = self.next()?;
+            match lex.kind {
+                LexemeKind::Ident(n) => Some(ParentPortRef::Named(n.to_string())),
+                LexemeKind::Int(v) => {
+                    let slot = u8::try_from(v).map_err(|_| {
+                        SpecError::new(
+                            SpecErrorKind::InvalidStructure,
+                            lex.span,
+                            "parent port slot out of u8 range",
+                        )
+                    })?;
+                    Some(ParentPortRef::Slot(slot))
+                }
+                _ => {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        lex.span,
+                        "expected port identifier or integer slot after `:` in `parents`",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if matches!(self.peek().map(|l| &l.kind), Some(LexemeKind::Colon)) {
+            let extra = self.next()?;
+            return Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                extra.span,
+                "unexpected second `:` in `parents` binding",
+            ));
+        }
+        Ok(ParentDecl {
+            space: space.to_string(),
+            port,
+        })
+    }
+
+    fn parse_pipe_parents(&mut self) -> Result<Vec<ParentDecl>, SpecError> {
+        let mut items = vec![self.parse_parent_decl()?];
+        while matches!(self.peek().map(|l| &l.kind), Some(LexemeKind::Pipe)) {
+            let _ = self.next()?;
+            items.push(self.parse_parent_decl()?);
+        }
+        Ok(items)
+    }
+
     fn parse_version_header(&mut self) -> Result<(), SpecError> {
         let Some(first) = self.peek().cloned() else {
             return Err(SpecError::new(
@@ -846,10 +910,14 @@ impl<'a> Parser<'a> {
         out_spaces.push(SpaceDecl {
             name: name.to_string(),
             parents: enclosing_parent
-                .map(|p| vec![p.to_string()])
+                .map(|p| {
+                    vec![ParentDecl {
+                        space: p.to_string(),
+                        port: None,
+                    }]
+                })
                 .unwrap_or_default(),
             required_parents: Vec::new(),
-            parent_port: None,
             domain: None,
             zone: SpecZone::Public,
             mode: SpecKernelMode::Strict,
@@ -936,10 +1004,8 @@ impl<'a> Parser<'a> {
         seen_scalar_keys: &mut BTreeSet<&'a str>,
     ) -> Result<(), SpecError> {
         const SCALAR_KEYS: &[&str] = &[
-            "parent",
             "parents",
             "required_parents",
-            "parent_port",
             "domain",
             "zone",
             "mode",
@@ -958,24 +1024,6 @@ impl<'a> Parser<'a> {
             ));
         }
         match key {
-            "parent" => {
-                if has_enclosing_parent {
-                    return Err(SpecError::new(
-                        SpecErrorKind::SyntaxError,
-                        kspan,
-                        "explicit `parent` property is forbidden inside nested space block",
-                    ));
-                }
-                if seen_scalar_keys.contains("parents") {
-                    return Err(SpecError::new(
-                        SpecErrorKind::SyntaxError,
-                        kspan,
-                        "space cannot declare both `parent` and `parents`",
-                    ));
-                }
-                let (p, _) = self.expect_ident()?;
-                sp.parents.push(p.to_string());
-            }
             "parents" => {
                 if has_enclosing_parent {
                     return Err(SpecError::new(
@@ -984,14 +1032,7 @@ impl<'a> Parser<'a> {
                         "explicit `parents` property is forbidden inside nested space block",
                     ));
                 }
-                if seen_scalar_keys.contains("parent") {
-                    return Err(SpecError::new(
-                        SpecErrorKind::SyntaxError,
-                        kspan,
-                        "space cannot declare both `parent` and `parents`",
-                    ));
-                }
-                let items = self.parse_pipe_idents()?;
+                let items = self.parse_pipe_parents()?;
                 if items.len() > LMNK_SPEC_MAX_PARENTS_PER_SPACE {
                     return Err(SpecError::new(
                         SpecErrorKind::LimitExceeded,
@@ -1003,9 +1044,7 @@ impl<'a> Parser<'a> {
                         ),
                     ));
                 }
-                for (p, _) in items {
-                    sp.parents.push(p.to_string());
-                }
+                sp.parents.extend(items);
             }
             "required_parents" => {
                 let items = self.parse_pipe_idents()?;
@@ -1022,31 +1061,6 @@ impl<'a> Parser<'a> {
                 }
                 for (p, _) in items {
                     sp.required_parents.push(p.to_string());
-                }
-            }
-            "parent_port" => {
-                let lex = self.next()?;
-                match lex.kind {
-                    LexemeKind::Ident(n) => {
-                        sp.parent_port = Some(ParentPortRef::Named(n.to_string()));
-                    }
-                    LexemeKind::Int(v) => {
-                        let slot = u8::try_from(v).map_err(|_| {
-                            SpecError::new(
-                                SpecErrorKind::InvalidStructure,
-                                lex.span,
-                                "parent_port slot out of u8 range",
-                            )
-                        })?;
-                        sp.parent_port = Some(ParentPortRef::Slot(slot));
-                    }
-                    _ => {
-                        return Err(SpecError::new(
-                            SpecErrorKind::SyntaxError,
-                            lex.span,
-                            "expected port identifier or integer slot for `parent_port`",
-                        ));
-                    }
                 }
             }
             "domain" => {

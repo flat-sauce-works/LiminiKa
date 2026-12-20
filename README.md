@@ -154,14 +154,14 @@ space composite_hub {
         bypass_ok = true
         egress_path = true
     }
+}
 
-    space history_local {
-        parent_port = local_port
-        zone = confined
-        role = subspace | temporal
-        state = "state/history_local.lmnkl"
-        cadence = 10m
-    }
+space history_local {
+    parents = composite_hub:local_port
+    zone = confined
+    role = subspace | temporal
+    state = "state/history_local.lmnkl"
+    cadence = 10m
 }
 ```
 

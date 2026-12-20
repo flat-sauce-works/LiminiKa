@@ -20,13 +20,13 @@ space contact_gateway {
 }
 
 space branch_alpha {
-    parent = core_state
+    parents = core_state
     role = subspace
     sig_hint = 0x10_20_30_40
 }
 
 space branch_beta {
-    parent = core_state
+    parents = core_state
     role = subspace
     sig_hint = 0x10_20_50_60
 }

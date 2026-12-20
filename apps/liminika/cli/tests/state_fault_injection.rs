@@ -100,7 +100,13 @@ fn sample_dormant_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
             last_active_unix_sec: WallClockSec::new(1_760_000_000 + u64::from(epoch)),
             decay_unit_sec: DecayUnitSec::new(60),
             topology_crc32: topo_crc,
-            last_seen_parent_epoch: LogicalEpoch::new(epoch),
+            last_seen_parent_epochs: [
+                LogicalEpoch::new(epoch),
+                LogicalEpoch::ZERO,
+                LogicalEpoch::ZERO,
+                LogicalEpoch::ZERO,
+            ],
+            bound_axis_count: liminika_runtime::RUNTIME_BOUND_AXES as u8,
             phase_window_bits: 0,
             last_pulse: pulse,
         },
@@ -171,6 +177,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         topology_crc32: topo_crc,
         space_binding_blake3: bind,
         is_local_only: true,
+        parent_count: 1,
     };
     let store =
         TestSealedStore::new(dir.clone(), PersistenceMode::Persistent, policy).with_signing_key(kp);
@@ -478,6 +485,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
                 topology_crc32: 0,
                 space_binding_blake3: [0u8; 32],
                 is_local_only: true,
+                parent_count: 0,
             },
             &IntegrityPolicy::AllowUnsigned
         ),
@@ -490,6 +498,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
         topology_crc32: topo_crc,
         space_binding_blake3: [0x11u8; 32],
         is_local_only: true,
+        parent_count: 1,
     };
     let unsigned_lmnkl = encode_lmnkl(&state, None).expect("encode unsigned lmnkl");
     assert!(matches!(
@@ -595,11 +604,14 @@ fn store_error_boundary_matrix_covers_all_variants() {
     assert!(matches!(graph_err, SpecCompileError::Graph(_)));
 
     let mut bad_parent_doc = parse_and_validate_lmnk(
-        "lmnk 1.0\nspace root {\n    role = anchor\n    port p0 { slot = 0 role = anchor }\n\
-         space child { parent_port = p0 role = subspace }\n}\n",
+        "lmnk 1.0\nspace root {\n    role = anchor\n    port p0 { slot = 0 role = anchor }\n}\n\
+         space child { parents = root:p0 role = subspace }\n",
     )
     .unwrap();
-    bad_parent_doc.spaces[1].parents = vec!["ghost_parent".to_string()];
+    bad_parent_doc.spaces[1].parents = vec![liminika_spec::ParentDecl {
+        space: "ghost_parent".to_string(),
+        port: None,
+    }];
     let pp_err = compile_spec_to_blueprint(
         &bad_parent_doc,
         "pp.lmnk",

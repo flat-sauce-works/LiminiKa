@@ -103,10 +103,10 @@ lmnk 1.0
 space confined_space {
     zone = confined
     role = anchor
-    space child {
-        parent_port = 1
-        role = subspace
-    }
+}
+space child {
+    parents = confined_space:1
+    role = subspace
 }
 "#;
     let err = parse_and_validate_lmnk(hier_src).expect_err("portable under confined must fail");

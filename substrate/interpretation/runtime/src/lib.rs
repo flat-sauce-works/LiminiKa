@@ -62,12 +62,13 @@ pub mod window_frame;
 
 pub use liminika_codec::{
     EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE, EXT_PACKAGE, RUNTIME_BOUND_AXES, blueprint, clock,
-    integrity_codec, package, path_policy, ports, seal, spec_compiler, state_io, state_store,
-    trace_codec,
+    framing, integrity_codec, package, path_policy, ports, seal, spec_compiler, state_io,
+    state_store, trace_codec,
 };
 
 pub use liminika_codec::blueprint::*;
 pub use liminika_codec::clock::*;
+pub use liminika_codec::framing::*;
 pub use liminika_codec::integrity_codec::*;
 pub use liminika_codec::package::*;
 pub use liminika_codec::path_policy::*;

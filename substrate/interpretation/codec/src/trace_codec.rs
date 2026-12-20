@@ -18,10 +18,13 @@ use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_TRACE, ContainerView,
     SECTION_KIND_BLAKE3_DIGEST, SectionInput,
 };
-use liminika_liminal::{LACUNA_CODE_UNDEFINED, ShadowStatus};
+use liminika_liminal::{LACUNA_CODE_UNDEFINED, ShadowStatus, Unclassified};
 
 use crate::blueprint::RootDomain;
 use crate::clock::WallClockSec;
+use crate::framing::{
+    FramingReject, MAX_SEAL_HEADER_BYTES, SealFramePolicy, SigScheme, classify_seal_frame,
+};
 use crate::integrity_codec::{
     IntegrityError, IntegrityPolicy, seal_container_sections_with_port,
     verify_container_integrity_with_port,
@@ -32,7 +35,7 @@ use crate::ports::{
 };
 use crate::state_store::{scrub_bytes, scrub_vec_capacity};
 
-/// Layer-local `Trace` section ID `0x0400`: `32 B` canonical LE `TraceHeader`.
+/// Layer-local `Trace` section ID `0x0400`: `64 B` canonical LE `TraceHeader`.
 pub const SECTION_TRACE_HEADER: u16 = 0x0400;
 /// Layer-local `Trace` section ID `0x0401`: packed `N * 64 B` [`ShadowTraceRecord`] array.
 pub const SECTION_TRACE_RECORDS: u16 = 0x0401;
@@ -41,8 +44,8 @@ pub const SECTION_TRACE_INGRESS_SKELETON: u16 = 0x0402;
 
 /// Exact wire byte size of [`ShadowTraceRecord`] (`64 B`, naturally 8-byte aligned).
 pub const SHADOW_TRACE_RECORD_BYTES: usize = 64;
-/// Exact wire byte size of Level-1 `TraceHeader` (`32 B`).
-pub const TRACE_HEADER_BYTES: usize = 32;
+/// Exact wire byte size of naturally 8-byte-aligned Level-1 `TraceHeader` (`64 B`).
+pub const TRACE_HEADER_BYTES: usize = 64;
 /// Exact wire byte size of [`IngressSkeletonEntry`] (`32 B`).
 pub const INGRESS_SKELETON_ENTRY_BYTES: usize = 32;
 /// Sentinel slot value indicating no branch or no diverged parent (`0xFF`).
@@ -122,8 +125,15 @@ pub enum TraceCodecError {
     MalformedEnvelope,
     /// Level-2 `LMR2` format version is unsupported.
     UnsupportedFormatVersion(u16),
-    /// Level-2 `LMR2` seal scheme is unsupported.
+    /// Level-2 `LMR2` seal scheme is unsupported (`Lacuna::Exterior` future PQ or fork band).
     UnsupportedSealScheme(u16),
+    /// Level-2 `LMR2` seal scheme fell below the caller's `min_seal_scheme` floor.
+    SealSchemeDowngrade {
+        /// Minimum acceptable scheme identifier configured by caller policy.
+        min_required: u16,
+        /// Lower scheme identifier observed on the wire.
+        found: u16,
+    },
     /// Level-2 DEK unwrap failed under the supplied [`SlotKek`].
     KeyUnwrapFailed,
     /// Level-2 payload AEAD authentication or zero-padding verification failed.
@@ -151,6 +161,13 @@ impl fmt::Display for TraceCodecError {
                 write!(f, "unsupported LMR2 format version {v}")
             }
             Self::UnsupportedSealScheme(s) => write!(f, "unsupported LMR2 seal scheme {s}"),
+            Self::SealSchemeDowngrade {
+                min_required,
+                found,
+            } => write!(
+                f,
+                "LMR2 seal scheme downgrade rejected: found {found} < min {min_required}"
+            ),
             Self::KeyUnwrapFailed => f.write_str("LMR2 DEK unwrap failed"),
             Self::AuthenticationFailed => f.write_str("LMR2 payload authentication failed"),
             Self::LimitExceeded => f.write_str("trace or replay payload ceiling exceeded"),
@@ -350,15 +367,16 @@ pub const fn root_domain_from_code(code: u8) -> Option<RootDomain> {
 struct HashOnlySigVerifier;
 
 impl SignatureVerifier for HashOnlySigVerifier {
-    fn validate_public_key(&self, _pubkey: &[u8; 32]) -> Result<(), CryptoError> {
+    fn validate_public_key(&self, _scheme: SigScheme, _pubkey: &[u8]) -> Result<(), CryptoError> {
         Err(CryptoError::InvalidKey)
     }
 
     fn verify_strict(
         &self,
-        _pubkey: &[u8; 32],
+        _scheme: SigScheme,
+        _pubkey: &[u8],
         _message: &[u8],
-        _signature: &[u8; 64],
+        _signature: &[u8],
     ) -> Result<(), CryptoError> {
         Err(CryptoError::SignatureVerificationFailed)
     }
@@ -492,6 +510,48 @@ impl ShadowTraceRecord {
     }
 }
 
+/// Strongly typed wire discriminant for [`IngressSkeletonEntry::event_kind`] (`0..=5`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IngressEventKind {
+    /// Nominal public step (`0`).
+    PublicNominal = 0,
+    /// Elevated-tension public step (`1`).
+    PublicTension = 1,
+    /// Public egress request (`2`).
+    PublicEgress = 2,
+    /// Confined local-only step (`3`).
+    LocalConfined = 3,
+    /// Adversarial secret-plus-egress probe (`4`).
+    SecretEgressProbe = 4,
+    /// Bounded local-only ephemeral overlay probe (`5`).
+    LocalOverlayProbe = 5,
+}
+
+impl IngressEventKind {
+    /// Returns the canonical wire byte code (`0..=5`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Parses a wire byte code (`0..=5`) fail-closed.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::PublicNominal),
+            1 => Some(Self::PublicTension),
+            2 => Some(Self::PublicEgress),
+            3 => Some(Self::LocalConfined),
+            4 => Some(Self::SecretEgressProbe),
+            5 => Some(Self::LocalOverlayProbe),
+            _ => None,
+        }
+    }
+}
+
 /// Deterministic `32 B` Level-1 ingress skeleton entry (contains zero secret payloads or host
 /// paths; replays public control pulses offline).
 #[repr(C, align(8))]
@@ -505,8 +565,8 @@ pub struct IngressSkeletonEntry {
     pub space_id: u32,
     /// Query 4x8-bit locality signature (`@20..24`).
     pub query_sig: u32,
-    /// Event kind code (`0..=5`, `@24`).
-    pub event_kind: u8,
+    /// Typed ingress event kind (`0..=5`, `@24`).
+    pub event_kind: IngressEventKind,
     /// Conflict intensity in Q0.7 (`0..=127`, `@25`).
     pub conflict_q7: u8,
     /// Recursive hop budget (`1..=16`, `@26`).
@@ -528,8 +588,7 @@ impl IngressSkeletonEntry {
     /// # Errors
     /// Returns [`TraceCodecError::MalformedRecord`] on out-of-range members or non-zero reserve.
     pub const fn validate(&self) -> Result<(), TraceCodecError> {
-        if self.event_kind > 5
-            || self.conflict_q7 > 127
+        if self.conflict_q7 > 127
             || self.hop_budget == 0
             || self.hop_budget > 16
             || self.flags != 0
@@ -551,7 +610,7 @@ impl IngressSkeletonEntry {
         out[8..16].copy_from_slice(&self.now_unix_sec.to_le_bytes());
         out[16..20].copy_from_slice(&self.space_id.to_le_bytes());
         out[20..24].copy_from_slice(&self.query_sig.to_le_bytes());
-        out[24] = self.event_kind;
+        out[24] = self.event_kind.code();
         out[25] = self.conflict_q7;
         out[26] = self.hop_budget;
         out[27] = self.flags;
@@ -567,6 +626,8 @@ impl IngressSkeletonEntry {
         if raw.len() != INGRESS_SKELETON_ENTRY_BYTES {
             return Err(TraceCodecError::MalformedRecord);
         }
+        let event_kind =
+            IngressEventKind::from_code(raw[24]).ok_or(TraceCodecError::MalformedRecord)?;
         let entry = Self {
             step_index: u64::from_le_bytes([
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
@@ -576,7 +637,7 @@ impl IngressSkeletonEntry {
             ]),
             space_id: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
             query_sig: u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
-            event_kind: raw[24],
+            event_kind,
             conflict_q7: raw[25],
             hop_budget: raw[26],
             flags: raw[27],
@@ -718,7 +779,11 @@ pub fn decode_level1_trace_container(
     let schema = u16::from_le_bytes([hdr[0], hdr[1]]);
     let zone_kind = hdr[2];
     let reserved_u8 = hdr[3];
-    if schema != TRACE_HEADER_SCHEMA_V1 || zone_kind != 0 || reserved_u8 != 0 {
+    if schema != TRACE_HEADER_SCHEMA_V1
+        || zone_kind != 0
+        || reserved_u8 != 0
+        || hdr[32..64] != [0u8; 32]
+    {
         return Err(TraceCodecError::InvalidContainer);
     }
     let public_base_crc32 = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
@@ -737,27 +802,31 @@ pub fn decode_level1_trace_container(
         hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
     ]);
 
-    let mut records = Vec::with_capacity(rec_count);
-    match (rec_count, rec_slice) {
-        (0, None) => {}
+    // Validate exact backing slice presence and byte length strictly BEFORE allocating
+    // `Vec::with_capacity` (R0-D8(3) anti-OOM amplification guard).
+    let records = match (rec_count, rec_slice) {
+        (0, None) => Vec::new(),
         (n, Some(slice)) if n > 0 && slice.len() == n * SHADOW_TRACE_RECORD_BYTES => {
+            let mut out = Vec::with_capacity(n);
             for chunk in slice.as_chunks::<SHADOW_TRACE_RECORD_BYTES>().0 {
-                records.push(ShadowTraceRecord::from_le_bytes(chunk)?);
+                out.push(ShadowTraceRecord::from_le_bytes(chunk)?);
             }
+            out
         }
         _ => return Err(TraceCodecError::InvalidContainer),
-    }
+    };
 
-    let mut ingress = Vec::with_capacity(ing_count);
-    match (ing_count, ing_slice) {
-        (0, None) => {}
+    let ingress = match (ing_count, ing_slice) {
+        (0, None) => Vec::new(),
         (n, Some(slice)) if n > 0 && slice.len() == n * INGRESS_SKELETON_ENTRY_BYTES => {
+            let mut out = Vec::with_capacity(n);
             for chunk in slice.as_chunks::<INGRESS_SKELETON_ENTRY_BYTES>().0 {
-                ingress.push(IngressSkeletonEntry::from_le_bytes(chunk)?);
+                out.push(IngressSkeletonEntry::from_le_bytes(chunk)?);
             }
+            out
         }
         _ => return Err(TraceCodecError::InvalidContainer),
-    }
+    };
 
     Ok((
         Level1TraceBundle {
@@ -815,16 +884,35 @@ impl Drop for Lmr2Dek {
 
 /// Parsed `160 B` naturally 8-byte-aligned `LMR2` plaintext outer header (zero host paths, zero
 /// wall-clock timestamps, strictly disjoint from `LMSL`).
+///
+/// Wire layout (`160 B`, self-framed for PQ expansion):
+/// - `@0..4`: `b"LMR2"`
+/// - `@4..6`: `format_version: u16` (`1`)
+/// - `@6..8`: `seal_scheme_id: u16` (`1 = XChaCha20-Poly1305`)
+/// - `@8..10`: `header_bytes: u16` (`160`, `% 8 == 0`, `<= 8,192`)
+/// - `@10..12`: `flags: u16` (`0`)
+/// - `@12..16`: `bucket_len: u32`
+/// - `@16..20`: `public_base_crc32: u32`
+/// - `@20..24`: `reserved_u32: u32` (`0`)
+/// - `@24..56`: `level1_blake3: [u8; 32]`
+/// - `@56..80`: `kw_nonce: [u8; 24]`
+/// - `@80..128`: `kw_ct_and_tag: [u8; 48]`
+/// - `@128..152`: `payload_nonce: [u8; 24]`
+/// - `@152..160`: `reserved: [u8; 8]` (`[0; 8]`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lmr2Header {
     /// Outer envelope format version (`1`).
     pub format_version: u16,
     /// AEAD seal scheme identifier (`1 = XChaCha20-Poly1305`).
     pub seal_scheme_id: u16,
-    /// Bound topology `public_base_crc32`.
-    pub public_base_crc32: u32,
+    /// Self-framed outer plaintext header byte length (`160` for `seal_scheme_id == 1`).
+    pub header_bytes: u16,
+    /// Reserved outer header flags (`0`).
+    pub flags: u16,
     /// Ciphertext bucket length (positive multiple of `4,096 B`).
     pub bucket_len: u32,
+    /// Bound topology `public_base_crc32`.
+    pub public_base_crc32: u32,
     /// Bound Level-1 `LMNK` trace container BLAKE3 digest.
     pub level1_blake3: [u8; 32],
     /// 192-bit nonce for DEK wrap under `SlotKek`.
@@ -843,23 +931,26 @@ impl Lmr2Header {
         out[0..4].copy_from_slice(&LMR2_MAGIC);
         out[4..6].copy_from_slice(&self.format_version.to_le_bytes());
         out[6..8].copy_from_slice(&self.seal_scheme_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.public_base_crc32.to_le_bytes());
+        out[8..10].copy_from_slice(&self.header_bytes.to_le_bytes());
+        out[10..12].copy_from_slice(&self.flags.to_le_bytes());
         out[12..16].copy_from_slice(&self.bucket_len.to_le_bytes());
-        out[16..48].copy_from_slice(&self.level1_blake3);
-        out[48..72].copy_from_slice(&self.kw_nonce);
-        out[72..120].copy_from_slice(&self.kw_ct_and_tag);
-        out[120..144].copy_from_slice(&self.payload_nonce);
-        // @144..160 reserved == [0; 16]
+        out[16..20].copy_from_slice(&self.public_base_crc32.to_le_bytes());
+        // @20..24 reserved_u32 == 0
+        out[24..56].copy_from_slice(&self.level1_blake3);
+        out[56..80].copy_from_slice(&self.kw_nonce);
+        out[80..128].copy_from_slice(&self.kw_ct_and_tag);
+        out[128..152].copy_from_slice(&self.payload_nonce);
+        // @152..160 reserved == [0; 8]
         out
     }
 
-    /// Parses and structurally validates a `160 B` `LMR2` header fail-closed.
+    /// Parses and structurally validates a self-framed `160 B` `LMR2` header fail-closed.
     ///
     /// # Errors
-    /// Returns [`TraceCodecError`] on magic mismatch, unsupported version/scheme, misaligned
-    /// bucket length, zero nonce, or non-zero reserved tail.
+    /// Returns [`TraceCodecError`] on magic mismatch, unsupported version/scheme, invalid
+    /// `header_bytes`/`flags`, misaligned bucket length, zero nonce, or non-zero reserved tail.
     pub fn decode(raw: &[u8]) -> Result<Self, TraceCodecError> {
-        if raw.len() < LMR2_HEADER_BYTES || raw[0..4] != LMR2_MAGIC {
+        if raw.len() < 16 || raw[0..4] != LMR2_MAGIC {
             return Err(TraceCodecError::MalformedEnvelope);
         }
         let format_version = u16::from_le_bytes([raw[4], raw[5]]);
@@ -867,10 +958,27 @@ impl Lmr2Header {
             return Err(TraceCodecError::UnsupportedFormatVersion(format_version));
         }
         let seal_scheme_id = u16::from_le_bytes([raw[6], raw[7]]);
+        if seal_scheme_id == 0 {
+            return Err(TraceCodecError::MalformedEnvelope);
+        }
+        let header_bytes = u16::from_le_bytes([raw[8], raw[9]]);
+        let header_usize = usize::from(header_bytes);
+        if !(16..=MAX_SEAL_HEADER_BYTES).contains(&header_usize)
+            || !header_usize.is_multiple_of(8)
+            || raw.len() < header_usize
+        {
+            return Err(TraceCodecError::MalformedEnvelope);
+        }
+        let flags = u16::from_le_bytes([raw[10], raw[11]]);
+        if flags != 0 {
+            return Err(TraceCodecError::MalformedEnvelope);
+        }
         if seal_scheme_id != LMR2_SEAL_SCHEME_XCHACHA20_POLY1305 {
             return Err(TraceCodecError::UnsupportedSealScheme(seal_scheme_id));
         }
-        let public_base_crc32 = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if header_usize != LMR2_HEADER_BYTES {
+            return Err(TraceCodecError::MalformedEnvelope);
+        }
         let bucket_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let bucket_usize = bucket_len as usize;
         if bucket_usize < LMR2_BUCKET_ALIGNMENT
@@ -879,25 +987,28 @@ impl Lmr2Header {
         {
             return Err(TraceCodecError::MalformedEnvelope);
         }
-        if raw[144..160] != [0u8; 16] {
+        let public_base_crc32 = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        if raw[20..24] != [0u8; 4] || raw[152..160] != [0u8; 8] {
             return Err(TraceCodecError::MalformedEnvelope);
         }
         let mut level1_blake3 = [0u8; 32];
-        level1_blake3.copy_from_slice(&raw[16..48]);
+        level1_blake3.copy_from_slice(&raw[24..56]);
         let mut kw_nonce = [0u8; 24];
-        kw_nonce.copy_from_slice(&raw[48..72]);
+        kw_nonce.copy_from_slice(&raw[56..80]);
         let mut kw_ct_and_tag = [0u8; 48];
-        kw_ct_and_tag.copy_from_slice(&raw[72..120]);
+        kw_ct_and_tag.copy_from_slice(&raw[80..128]);
         let mut payload_nonce = [0u8; 24];
-        payload_nonce.copy_from_slice(&raw[120..144]);
+        payload_nonce.copy_from_slice(&raw[128..152]);
         if kw_nonce == [0u8; 24] || payload_nonce == [0u8; 24] {
             return Err(TraceCodecError::MalformedEnvelope);
         }
         Ok(Self {
             format_version,
             seal_scheme_id,
-            public_base_crc32,
+            header_bytes,
+            flags,
             bucket_len,
+            public_base_crc32,
             level1_blake3,
             kw_nonce,
             kw_ct_and_tag,
@@ -1096,8 +1207,10 @@ pub fn seal_level2_replay_snapshot(
     let header = Lmr2Header {
         format_version: LMR2_FORMAT_VERSION_V1,
         seal_scheme_id: LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
-        public_base_crc32,
+        header_bytes: LMR2_HEADER_BYTES as u16,
+        flags: 0,
         bucket_len: bucket_len as u32,
+        public_base_crc32,
         level1_blake3,
         kw_nonce,
         kw_ct_and_tag,
@@ -1148,28 +1261,54 @@ pub fn seal_level2_replay_snapshot(
     Ok(out)
 }
 
-/// Verifies and decrypts a Level-2 `LMR2` replay snapshot under `kek`, scrubbing all temporary
-/// plaintext buffers on any failure.
+/// Verifies and decrypts a Level-2 `LMR2` replay snapshot under `kek` and `min_seal_scheme`
+/// through the single `framing::classify_seal_frame` gate, scrubbing all temporary plaintext
+/// buffers on any failure.
 ///
 /// # Errors
-/// Returns [`TraceCodecError`] on framing mismatch, cross-format `LMSL` rejection, DEK unwrap
-/// failure, AEAD authentication failure, non-zero bucket padding, or malformed inner payload.
+/// Returns [`TraceCodecError`] on framing mismatch, scheme downgrade, unsupported future PQ or
+/// fork scheme, cross-format `LMSL` rejection, DEK unwrap failure, AEAD authentication failure,
+/// non-zero bucket padding, or malformed inner payload.
 pub fn unseal_level2_replay_snapshot(
     envelope_bytes: &[u8],
+    min_seal_scheme: u16,
     kek: &SlotKek,
     cipher: &dyn StateSealCipher,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
     if (envelope_bytes.len() as u64) > LMR2_MAX_ENVELOPE_BYTES {
         return Err(TraceCodecError::LimitExceeded);
     }
-    let header = Lmr2Header::decode(envelope_bytes)?;
-    let expected_total = LMR2_HEADER_BYTES
-        .checked_add(header.bucket_len as usize)
-        .and_then(|v| v.checked_add(LMR2_TAG_BYTES))
-        .ok_or(TraceCodecError::MalformedEnvelope)?;
-    if envelope_bytes.len() != expected_total {
-        return Err(TraceCodecError::MalformedEnvelope);
-    }
+    let frame = classify_seal_frame(
+        Unclassified::new(envelope_bytes),
+        SealFramePolicy {
+            magic: LMR2_MAGIC,
+            expected_version: LMR2_FORMAT_VERSION_V1,
+            active_scheme: LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+            active_header_bytes: LMR2_HEADER_BYTES,
+            header_bytes_offset: 8,
+            flags_offset: Some(10),
+            min_seal_scheme,
+            bucket_alignment: LMR2_BUCKET_ALIGNMENT,
+            max_bucket_bytes: LMR2_MAX_BUCKET_BYTES,
+            tag_bytes: LMR2_TAG_BYTES,
+        },
+    )
+    .map_err(|rej| match rej {
+        FramingReject::UnsupportedVersion(v) => TraceCodecError::UnsupportedFormatVersion(v),
+        FramingReject::SchemeDowngrade {
+            min_required,
+            found,
+        } => TraceCodecError::SealSchemeDowngrade {
+            min_required,
+            found,
+        },
+        FramingReject::UnsupportedScheme(s) => TraceCodecError::UnsupportedSealScheme(s),
+        FramingReject::Malformed
+        | FramingReject::MissingRequired
+        | FramingReject::KeySchemeMismatch { .. } => TraceCodecError::MalformedEnvelope,
+    })?
+    .into_inner();
+    let header = Lmr2Header::decode(frame.header)?;
 
     let kw_aad = build_lmr2_kw_aad(
         header.format_version,
@@ -1198,14 +1337,12 @@ pub fn unseal_level2_replay_snapshot(
     scrub_bytes(&mut kw_buf);
 
     let mut header_raw = [0u8; LMR2_HEADER_BYTES];
-    header_raw.copy_from_slice(&envelope_bytes[0..LMR2_HEADER_BYTES]);
+    header_raw.copy_from_slice(frame.header);
     let payload_aad = build_lmr2_payload_aad(&header_raw);
 
-    let ct_start = LMR2_HEADER_BYTES;
-    let ct_end = ct_start + (header.bucket_len as usize);
-    let mut bucket = envelope_bytes[ct_start..ct_end].to_vec();
+    let mut bucket = frame.bucket.to_vec();
     let mut payload_tag = [0u8; 16];
-    payload_tag.copy_from_slice(&envelope_bytes[ct_end..expected_total]);
+    payload_tag.copy_from_slice(frame.tag);
 
     if cipher
         .open_aead_in_place(
@@ -1311,13 +1448,15 @@ pub fn load_level2_replay_blob(
     let Some(mut raw) = store.get_blob(key, LMR2_MAX_ENVELOPE_BYTES)? else {
         return Err(TraceCodecError::MissingBlob);
     };
-    let snap = match unseal_level2_replay_snapshot(&raw, kek, cipher) {
-        Ok(s) => s,
-        Err(e) => {
-            scrub_vec_capacity(&mut raw);
-            return Err(e);
-        }
-    };
+    let snap =
+        match unseal_level2_replay_snapshot(&raw, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, kek, cipher)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                scrub_vec_capacity(&mut raw);
+                return Err(e);
+            }
+        };
     scrub_vec_capacity(&mut raw);
     if snap.public_base_crc32 != expected_public_base_crc32
         || !ct_eq_32(&snap.level1_blake3, &expected_level1_blake3)
@@ -1476,7 +1615,7 @@ mod tests {
             now_unix_sec: 1_770_000_005,
             space_id: 2,
             query_sig: 0x1122_3344,
-            event_kind: 1,
+            event_kind: IngressEventKind::PublicTension,
             conflict_q7: 40,
             hop_budget: 8,
             flags: 0,
@@ -1501,6 +1640,55 @@ mod tests {
         flipped[last] ^= 0x01;
         assert!(decode_level1_trace_container(&flipped, &cipher).is_err());
         assert!(decode_level1_trace_container(&encoded[..encoded.len() - 8], &cipher).is_err());
+
+        // R0-D8(3) OOM amplification guard: forged TraceHeader claiming 4,096 records with absent
+        // SECTION_TRACE_RECORDS section MUST fail closed before allocation.
+        let mut forged_hdr = [0u8; TRACE_HEADER_BYTES];
+        forged_hdr[0..2].copy_from_slice(&TRACE_HEADER_SCHEMA_V1.to_le_bytes());
+        forged_hdr[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        forged_hdr[8..12].copy_from_slice(&(MAX_LEVEL1_TRACE_RECORDS as u32).to_le_bytes());
+        let forged_l1 = seal_container_sections_with_port(
+            CONTAINER_PROFILE_TRACE,
+            CONTAINER_FLAG_SNAPSHOT,
+            0x1234_5678,
+            WallClockSec::new(0),
+            &[SectionInput {
+                kind: SECTION_TRACE_HEADER,
+                flags: 0,
+                payload: &forged_hdr,
+            }],
+            &cipher,
+            None,
+        )
+        .expect("seal forged L1");
+        assert_eq!(
+            decode_level1_trace_container(&forged_l1, &cipher).unwrap_err(),
+            TraceCodecError::InvalidContainer
+        );
+
+        // Non-zero reserved bytes in 64 B TraceHeader (@32..64) fail closed.
+        let mut bad_res_hdr = [0u8; TRACE_HEADER_BYTES];
+        bad_res_hdr[0..2].copy_from_slice(&TRACE_HEADER_SCHEMA_V1.to_le_bytes());
+        bad_res_hdr[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        bad_res_hdr[63] = 1;
+        let bad_res_l1 = seal_container_sections_with_port(
+            CONTAINER_PROFILE_TRACE,
+            CONTAINER_FLAG_SNAPSHOT,
+            0x1234_5678,
+            WallClockSec::new(0),
+            &[SectionInput {
+                kind: SECTION_TRACE_HEADER,
+                flags: 0,
+                payload: &bad_res_hdr,
+            }],
+            &cipher,
+            None,
+        )
+        .expect("seal bad_res L1");
+        assert_eq!(
+            decode_level1_trace_container(&bad_res_l1, &cipher).unwrap_err(),
+            TraceCodecError::InvalidContainer
+        );
     }
 
     #[test]
@@ -1557,12 +1745,24 @@ mod tests {
         )
         .expect("seal LMSL");
         assert_eq!(
-            unseal_level2_replay_snapshot(&lmsl, &kek, &cipher).unwrap_err(),
+            unseal_level2_replay_snapshot(
+                &lmsl,
+                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &kek,
+                &cipher
+            )
+            .unwrap_err(),
             TraceCodecError::MalformedEnvelope
         );
 
         // Round-trip + redacted Debug + constant-time opaque payload digest verification.
-        let snap = unseal_level2_replay_snapshot(&lmr2, &kek, &cipher).expect("unseal LMR2");
+        let snap = unseal_level2_replay_snapshot(
+            &lmr2,
+            LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+            &kek,
+            &cipher,
+        )
+        .expect("unseal LMR2");
         assert_eq!(format!("{snap:?}"), "ConfinedReplaySnapshot([REDACTED])");
         assert_eq!(snap.public_base_crc32(), 0xCAFE_BABE);
         assert_eq!(snap.level1_blake3(), l1_digest);
@@ -1572,9 +1772,45 @@ mod tests {
         let expected_opaque_hash = cipher.digest_chunks(HashAlgorithm::Blake3, &[secret_payload]);
         assert!(snap.verify_opaque_payload_digest(&cipher, &expected_opaque_hash));
 
+        // Scheme downgrade (min_seal_scheme = 2 vs active 1) -> SealSchemeDowngrade.
+        assert_eq!(
+            unseal_level2_replay_snapshot(&lmr2, 2, &kek, &cipher).unwrap_err(),
+            TraceCodecError::SealSchemeDowngrade {
+                min_required: 2,
+                found: 1,
+            }
+        );
+
+        // Future PQ expanded header (scheme=2, header_bytes=2048) & fork band (0x8001) -> Exterior
+        // UnsupportedSealScheme.
+        for ext_scheme in [2u16, 0x8001u16] {
+            let mut future = vec![0u8; 2048 + LMR2_BUCKET_ALIGNMENT + LMR2_TAG_BYTES];
+            future[0..4].copy_from_slice(&LMR2_MAGIC);
+            future[4..6].copy_from_slice(&LMR2_FORMAT_VERSION_V1.to_le_bytes());
+            future[6..8].copy_from_slice(&ext_scheme.to_le_bytes());
+            future[8..10].copy_from_slice(&2048u16.to_le_bytes());
+            future[12..16].copy_from_slice(&(LMR2_BUCKET_ALIGNMENT as u32).to_le_bytes());
+            assert_eq!(
+                unseal_level2_replay_snapshot(
+                    &future,
+                    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                    &kek,
+                    &cipher
+                )
+                .unwrap_err(),
+                TraceCodecError::UnsupportedSealScheme(ext_scheme)
+            );
+        }
+
         // Wrong KEK -> KeyUnwrapFailed.
         assert_eq!(
-            unseal_level2_replay_snapshot(&lmr2, &wrong_kek, &cipher).unwrap_err(),
+            unseal_level2_replay_snapshot(
+                &lmr2,
+                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &wrong_kek,
+                &cipher
+            )
+            .unwrap_err(),
             TraceCodecError::KeyUnwrapFailed
         );
 
@@ -1582,27 +1818,63 @@ mod tests {
         let mut tamper_ct = lmr2.clone();
         tamper_ct[LMR2_HEADER_BYTES + 12] ^= 0x01;
         assert_eq!(
-            unseal_level2_replay_snapshot(&tamper_ct, &kek, &cipher).unwrap_err(),
+            unseal_level2_replay_snapshot(
+                &tamper_ct,
+                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &kek,
+                &cipher
+            )
+            .unwrap_err(),
             TraceCodecError::AuthenticationFailed
         );
 
-        // Unsupported version / scheme / non-zero reserved tail.
+        // Unsupported version / scheme / non-zero flags / non-zero reserved tail.
         let mut bad_ver = lmr2.clone();
         bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
         assert_eq!(
-            unseal_level2_replay_snapshot(&bad_ver, &kek, &cipher).unwrap_err(),
+            unseal_level2_replay_snapshot(
+                &bad_ver,
+                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &kek,
+                &cipher
+            )
+            .unwrap_err(),
             TraceCodecError::UnsupportedFormatVersion(99)
         );
         let mut bad_scheme = lmr2.clone();
         bad_scheme[6..8].copy_from_slice(&7u16.to_le_bytes());
         assert_eq!(
-            unseal_level2_replay_snapshot(&bad_scheme, &kek, &cipher).unwrap_err(),
+            unseal_level2_replay_snapshot(
+                &bad_scheme,
+                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &kek,
+                &cipher
+            )
+            .unwrap_err(),
             TraceCodecError::UnsupportedSealScheme(7)
+        );
+        let mut bad_flags = lmr2.clone();
+        bad_flags[10..12].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            unseal_level2_replay_snapshot(
+                &bad_flags,
+                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &kek,
+                &cipher
+            )
+            .unwrap_err(),
+            TraceCodecError::MalformedEnvelope
         );
         let mut bad_res = lmr2.clone();
         bad_res[159] = 1;
         assert_eq!(
-            unseal_level2_replay_snapshot(&bad_res, &kek, &cipher).unwrap_err(),
+            unseal_level2_replay_snapshot(
+                &bad_res,
+                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &kek,
+                &cipher
+            )
+            .unwrap_err(),
             TraceCodecError::MalformedEnvelope
         );
 
@@ -1663,6 +1935,10 @@ mod tests {
             TraceCodecError::MalformedEnvelope,
             TraceCodecError::UnsupportedFormatVersion(2),
             TraceCodecError::UnsupportedSealScheme(2),
+            TraceCodecError::SealSchemeDowngrade {
+                min_required: 2,
+                found: 1,
+            },
             TraceCodecError::KeyUnwrapFailed,
             TraceCodecError::AuthenticationFailed,
             TraceCodecError::LimitExceeded,
