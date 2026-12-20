@@ -19,33 +19,29 @@ use crate::path_policy::{
 };
 use crate::state_store::scrub_vec_capacity;
 
-/// Audited two-choice cryptographic hash algorithm (zero weak legacy hashes at type level).
+/// Audited canonical cryptographic hash algorithm (BLAKE3 only; zero legacy hash algorithms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HashAlgorithm {
-    /// Modern high-throughput default: BLAKE3 (`0xFF03` / `integrity.blake3`).
+    /// Canonical high-throughput hash: BLAKE3 (`0xFF01` / `integrity.blake3`).
     #[default]
     Blake3,
-    /// Explicit compatibility option: SHA-256 (`0xFF01` / `integrity.sha256`).
-    Sha256,
 }
 
 impl HashAlgorithm {
-    /// Returns the canonical `Lv.2` security section ID (`0xFF01` or `0xFF03`).
+    /// Returns the canonical `Lv.2` security section ID (`0xFF01`).
     #[inline(always)]
     #[must_use]
     pub const fn section_kind(self) -> u16 {
         match self {
-            Self::Sha256 => liminika_core::SECTION_KIND_CONTENT_HASH,
             Self::Blake3 => liminika_core::SECTION_KIND_BLAKE3_DIGEST,
         }
     }
 
-    /// Returns the canonical `.lmnkp` archive integrity entry name.
+    /// Returns the canonical `.lmnkp` archive integrity entry name (`"integrity.blake3"`).
     #[inline(always)]
     #[must_use]
     pub const fn archive_entry_name(self) -> &'static str {
         match self {
-            Self::Sha256 => "integrity.sha256",
             Self::Blake3 => "integrity.blake3",
         }
     }
@@ -54,7 +50,6 @@ impl HashAlgorithm {
 impl fmt::Display for HashAlgorithm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sha256 => f.write_str("sha256"),
             Self::Blake3 => f.write_str("blake3"),
         }
     }
@@ -70,7 +65,7 @@ pub enum IntegrityFailureKind {
     InvalidKey,
     /// Integrity payload had invalid byte length, ordering, flags, or conflicting dual digests.
     MalformedPayload,
-    /// Detached signature appeared without a paired SHA-256 or BLAKE3 content hash.
+    /// Detached signature appeared without a paired BLAKE3 content hash (`0xFF01`).
     SignatureWithoutContentHash,
     /// Embedded content hash disagreed with recomputed canonical transcript digest.
     ContentHashMismatch,

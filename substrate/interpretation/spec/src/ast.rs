@@ -5,8 +5,8 @@
 //! `#![forbid(unsafe_code)]`).
 //!
 //! Declares strictly structural elements:
-//! - Content-addressed immutable [`ResourceDecl`] references (`sha256` or `blake3`, zero weak
-//!   legacy hashes).
+//! - Content-addressed immutable [`ResourceDecl`] references (BLAKE3 only, zero weak or legacy
+//!   hashes).
 //! - Hierarchical [`SpaceDecl`] nodes (`parent`, `parent_port`, `kind`, `role`, `tags`,
 //!   `restrict`, `local_only`, optional `state`, optional `sig_hint`, optional discrete
 //!   `decay_unit_sec` / `parent_decay_epochs`, optional non-unfolding `observes`).
@@ -33,21 +33,18 @@ impl fmt::Display for Span {
     }
 }
 
-/// Two-choice cryptographic hash specification for immutable `.lmnk` resource references.
+/// Cryptographic hash specification for immutable `.lmnk` resource references (BLAKE3 only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecHash {
-    /// Explicit compatibility option: lowercase 64-hex SHA-256 digest.
-    Sha256(String),
-    /// Modern parallel default: lowercase 64-hex BLAKE3 digest.
+    /// Canonical lowercase 64-hex BLAKE3 digest.
     Blake3(String),
 }
 
 impl SpecHash {
-    /// Returns the keyword name (`"sha256"` or `"blake3"`).
+    /// Returns the keyword name (`"blake3"`).
     #[must_use]
     pub const fn keyword(&self) -> &'static str {
         match self {
-            Self::Sha256(_) => "sha256",
             Self::Blake3(_) => "blake3",
         }
     }
@@ -56,7 +53,7 @@ impl SpecHash {
     #[must_use]
     pub fn hex(&self) -> &str {
         match self {
-            Self::Sha256(s) | Self::Blake3(s) => s.as_str(),
+            Self::Blake3(s) => s.as_str(),
         }
     }
 }
@@ -68,7 +65,7 @@ pub struct ResourceDecl {
     pub name: String,
     /// Strict POSIX relative path to the immutable asset.
     pub path: String,
-    /// Required SHA-256 or BLAKE3 content digest.
+    /// Required BLAKE3 content digest.
     pub digest: SpecHash,
     /// Source span of the `resource` keyword.
     pub span: Span,

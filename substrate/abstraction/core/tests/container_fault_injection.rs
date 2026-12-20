@@ -11,9 +11,11 @@
 use liminika_core::{
     CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
     CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN,
-    CONTAINER_RESERVED_LEN, ContainerError, ContainerView, HDR_OFF_HEADER_CRC32, HDR_OFF_RESERVED,
-    HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS,
-    SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+    CONTAINER_PROFILE_CACHE, CONTAINER_PROFILE_FORK_MIN, CONTAINER_PROFILE_PACKAGE_ASSET,
+    CONTAINER_PROFILE_STATE, CONTAINER_RESERVED_LEN, ContainerError, ContainerView,
+    HDR_OFF_FORMAT_MINOR, HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_RESERVED, HDR_OFF_PROFILE_KIND,
+    HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS,
+    SEC_OFF_FLAGS, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
     SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compute_crc32_ieee, encode_container,
     encode_container_with_len, required_container_len, scale_authorized, scale_vector_64_q7,
 };
@@ -113,8 +115,15 @@ fn build_sample_lmnkc() -> Vec<u8> {
     let flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
     let len = required_container_len(&sections).expect("required len");
     let mut buf = vec![0u8; len];
-    let written =
-        encode_container(flags, 0x1234_5678, 1_760_000_000, &sections, &mut buf).expect("encode");
+    let written = encode_container(
+        CONTAINER_PROFILE_CACHE,
+        flags,
+        0x1234_5678,
+        1_760_000_000,
+        &sections,
+        &mut buf,
+    )
+    .expect("encode");
     buf.truncate(written);
     buf
 }
@@ -172,11 +181,19 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
         payload: &[1u8; 20],
     }];
     assert_eq!(
-        encode_container(CONTAINER_FLAG_SNAPSHOT, 0, 0, &one_sec, &mut small),
+        encode_container(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_SNAPSHOT,
+            0,
+            0,
+            &one_sec,
+            &mut small
+        ),
         Err(ContainerError::BufferTooSmall)
     );
     assert_eq!(
         encode_container(
+            CONTAINER_PROFILE_PACKAGE_ASSET,
             CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE,
             0,
             0,
@@ -374,7 +391,7 @@ fn scale_vector_and_scale_authorized_match_independent_i64_reference() {
 }
 
 #[test]
-fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len_atomicity() {
+fn container_section_boundaries_profile_minor_reserved_and_encode_with_len_atomicity() {
     fn recompute_header_crc(buf: &mut [u8]) {
         let crc = compute_crc32_ieee(&buf[..CONTAINER_HEADER_CRC_SPAN]);
         buf[HDR_OFF_HEADER_CRC32..HDR_OFF_HEADER_CRC32 + 4].copy_from_slice(&crc.to_le_bytes());
@@ -385,6 +402,7 @@ fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len
     assert_eq!(empty_len, CONTAINER_HEADER_BYTES);
     let mut empty_buf = vec![0u8; empty_len];
     let empty_written = encode_container(
+        CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_SNAPSHOT,
         0x1122_3344,
         99,
@@ -396,9 +414,32 @@ fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len
     let empty_view = ContainerView::parse(&empty_buf).unwrap();
     assert_eq!(empty_view.header().section_count, 0);
     assert_eq!(empty_view.header().section_table_crc32, 0);
+    assert_eq!(empty_view.header().profile_kind, CONTAINER_PROFILE_STATE);
+    assert_eq!(empty_view.header().format_minor, 0);
+    assert_eq!(empty_view.header().header_reserved, 0);
     assert_eq!(
         empty_view.header().total_size,
         CONTAINER_HEADER_BYTES as u64
+    );
+
+    // Fork-extension profile band (0x8000) succeeds cleanly.
+    let mut fork_buf = vec![0u8; empty_len];
+    let fork_written = encode_container(
+        CONTAINER_PROFILE_FORK_MIN,
+        CONTAINER_FLAG_SNAPSHOT,
+        0,
+        0,
+        &[],
+        &mut fork_buf,
+    )
+    .unwrap();
+    assert_eq!(fork_written, CONTAINER_HEADER_BYTES);
+    assert_eq!(
+        ContainerView::parse(&fork_buf)
+            .unwrap()
+            .header()
+            .profile_kind,
+        CONTAINER_PROFILE_FORK_MIN
     );
 
     // 2. section_count == MAX_CONTAINER_SECTIONS (32) round-trip + 33 rejected fail-closed.
@@ -411,13 +452,21 @@ fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len
     {
         secs32.push(SectionInput {
             kind: 0x0100 + (idx as u16),
-            flags: idx as u16,
+            flags: 0,
             payload,
         });
     }
     let len32 = required_container_len(&secs32).unwrap();
     let mut buf32 = vec![0u8; len32];
-    let w32 = encode_container(CONTAINER_FLAG_SNAPSHOT, 0xABCD, 123, &secs32, &mut buf32).unwrap();
+    let w32 = encode_container(
+        CONTAINER_PROFILE_STATE,
+        CONTAINER_FLAG_SNAPSHOT,
+        0xABCD,
+        123,
+        &secs32,
+        &mut buf32,
+    )
+    .unwrap();
     assert_eq!(w32, len32);
     let view32 = ContainerView::parse(&buf32).unwrap();
     assert_eq!(view32.header().section_count, MAX_CONTAINER_SECTIONS);
@@ -434,11 +483,19 @@ fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len
         Err(ContainerError::InvalidArgument)
     );
     assert_eq!(
-        encode_container(CONTAINER_FLAG_SNAPSHOT, 0, 0, &secs33, &mut vec![0u8; 4096]),
+        encode_container(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_SNAPSHOT,
+            0,
+            0,
+            &secs33,
+            &mut vec![0u8; 4096]
+        ),
         Err(ContainerError::InvalidArgument)
     );
     assert_eq!(
         encode_container_with_len(
+            CONTAINER_PROFILE_STATE,
             CONTAINER_FLAG_SNAPSHOT,
             0,
             0,
@@ -526,7 +583,15 @@ fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len
     ] {
         let mut buf = sentinel;
         assert_eq!(
-            encode_container_with_len(CONTAINER_FLAG_SNAPSHOT, 0, 0, &secs, total_len, &mut buf),
+            encode_container_with_len(
+                CONTAINER_PROFILE_STATE,
+                CONTAINER_FLAG_SNAPSHOT,
+                0,
+                0,
+                &secs,
+                total_len,
+                &mut buf
+            ),
             Err(ContainerError::InvalidArgument),
             "encode_container_with_len must fail closed on `{label}`"
         );
@@ -536,7 +601,8 @@ fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len
         );
     }
 
-    // 6. Direct `ContainerHeader.reserved_future` struct-field mutation fails closed on parse.
+    // 6. Direct `ContainerHeader` field mutations (`reserved_future`, `header_reserved`,
+    //    `profile_kind = 0`, `format_minor = 1`) and non-zero `SectionEntry::flags` fail closed.
     let mut hdr_bytes = [0u8; 64];
     hdr_bytes.copy_from_slice(&valid[..64]);
     let mut hdr = liminika_core::ContainerHeader::from_le_bytes(&hdr_bytes).expect("valid hdr");
@@ -547,5 +613,42 @@ fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len
     assert_eq!(
         ContainerView::parse(&tampered_struct).unwrap_err(),
         ContainerError::Corrupted
+    );
+
+    let mut hdr_res = liminika_core::ContainerHeader::from_le_bytes(&hdr_bytes).expect("valid hdr");
+    hdr_res.header_reserved = 1;
+    let mut tampered_hres = valid.clone();
+    tampered_hres[..64].copy_from_slice(&hdr_res.to_le_bytes());
+    recompute_header_crc(&mut tampered_hres);
+    assert_eq!(
+        ContainerView::parse(&tampered_hres).unwrap_err(),
+        ContainerError::Corrupted
+    );
+
+    for (off, val, expected) in [
+        (HDR_OFF_PROFILE_KIND, 0u16, ContainerError::Corrupted),
+        (HDR_OFF_FORMAT_MINOR, 1u16, ContainerError::VersionMismatch),
+        (
+            HDR_OFF_HEADER_RESERVED,
+            0x00FFu16,
+            ContainerError::Corrupted,
+        ),
+    ] {
+        let mut m = valid.clone();
+        m[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        recompute_header_crc(&mut m);
+        assert_eq!(ContainerView::parse(&m).unwrap_err(), expected);
+    }
+
+    let mut bad_flags_sec = valid.clone();
+    bad_flags_sec[CONTAINER_HEADER_BYTES + SEC_OFF_FLAGS] = 1;
+    let table_end = CONTAINER_HEADER_BYTES + 3 * SECTION_ENTRY_BYTES;
+    let tbl_crc = compute_crc32_ieee(&bad_flags_sec[CONTAINER_HEADER_BYTES..table_end]);
+    bad_flags_sec[HDR_OFF_SECTION_TABLE_CRC32..HDR_OFF_SECTION_TABLE_CRC32 + 4]
+        .copy_from_slice(&tbl_crc.to_le_bytes());
+    recompute_header_crc(&mut bad_flags_sec);
+    assert_eq!(
+        ContainerView::parse(&bad_flags_sec).unwrap_err(),
+        ContainerError::InvalidArgument
     );
 }

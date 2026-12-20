@@ -387,6 +387,7 @@ impl LlmSlotCache {
         Self::in_memory(
             CalibrationFingerprint {
                 model_hash: 0,
+                tokenizer_hash: [0u8; 32],
                 probe_set_hash: 0,
                 activation_dim: 0,
                 num_layers: 0,
@@ -1071,7 +1072,7 @@ mod tests {
             num_kv_heads: 1,
             num_layers: 1,
         };
-        let fp = CalibrationFingerprint::new(0xAA, &texts, geom);
+        let fp = CalibrationFingerprint::new(0xAA, [0u8; 32], &texts, geom);
         let profile =
             calibrate_from_probes(&[probes], &texts, fp, geom, CalibrationConfig::default())
                 .expect("calibrate");

@@ -14,9 +14,9 @@ use core::ptr;
 
 use liminika_core::{
     Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
-    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, ContainerView,
-    SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
-    TraceBank, TraceDeposit, encode_container, required_container_len,
+    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
+    ContainerView, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK,
+    SectionInput, TraceBank, TraceDeposit, encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -26,8 +26,8 @@ use liminika_kernel::{
     SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, CanonicalLacuna4, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
-    LACUNA_CODE_UNOBSERVED, Lacuna, LacunaRuleTable, POLICY_TAG_EGRESS_SINK,
+    AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNOBSERVED,
+    LANES4_ACTIVE_MASK_ALL, Lacuna, LacunaRuleTable, Lanes4, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
     PortObservation, Q7_MAX, Q15_UNIT, REJECT_CODE_VETO_UNDEFINED, RESTRICT_LOCAL_ONLY,
     RESTRICT_PINNED, RejectFilter, ScopeFrame, TagClause,
@@ -384,26 +384,28 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     hits.kernel_step_ok += 1;
 
     // 2b. Default public evaluation + 64B Lacuna rule-table exports (4 new 0x0000_0A00 exports).
-    let canon_raw = CanonicalLacuna4::pack_left([
+    let lanes4 = Lanes4::from_all_lanes([
         Lacuna::from_code((rng.next_u32() & 0x03) as u8),
         Lacuna::from_code((rng.next_u32() & 0x03) as u8),
         Lacuna::from_code((rng.next_u32() & 0x03) as u8),
         Lacuna::from_code((rng.next_u32() & 0x03) as u8),
-    ])
-    .raw();
+    ]);
+    let lanes_raw = lanes4.raw();
+    let lanes_mask = LANES4_ACTIVE_MASK_ALL;
     let pub_params = LmnkPublicEvalParams {
         struct_size: size_of::<LmnkPublicEvalParams>() as u32,
         locality_sig: rng.next_u32(),
         pressure_q15: (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16,
         load_sample_q15: (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16,
-        raw_lanes4: canon_raw,
+        raw_lanes4: lanes_raw,
         policy_tag: 0,
         restrict_mask: 0,
         conflict_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
         deficit_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
         confidence_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
         external_fault: u8::from(rng.next_u32().is_multiple_of(13)),
-        reserved: [0; 5],
+        active_mask: lanes_mask,
+        reserved: [0; 4],
     };
     let mut pub_pulse_uninit = MaybeUninit::<LmnkBoundaryPulse>::uninit();
     assert_eq!(
@@ -425,18 +427,18 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let mut eval_out = 0xFFu8;
     assert_eq!(
         // SAFETY: Valid disjoint pointers.
-        unsafe { lmnk_lacuna_table_eval(&ffi_table, canon_raw, &mut eval_out) },
+        unsafe { lmnk_lacuna_table_eval(&ffi_table, lanes_raw, lanes_mask, &mut eval_out) },
         LMNK_OK
     );
     assert_eq!(
         eval_out,
-        LacunaRuleTable::eval_raw_checked(rust_table.as_bytes(), canon_raw)
+        LacunaRuleTable::eval_raw_checked(rust_table.as_bytes(), lanes_raw, lanes_mask)
             .unwrap()
             .code()
     );
-    let rust_filter = if canon_raw != 0 {
+    let rust_filter = if lanes_raw != 0 {
         RejectFilter::allow_all()
-            .with_entry(canon_raw, REJECT_CODE_VETO_UNDEFINED)
+            .with_entry(lanes_raw, REJECT_CODE_VETO_UNDEFINED)
             .unwrap()
     } else {
         RejectFilter::allow_all()
@@ -597,12 +599,14 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: cflags,
         topology_crc32: sig,
-        reserved: 0,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000 + iter as u64,
     };
     let req_len = required_container_len(&rust_secs).unwrap();
     let mut rust_buf = vec![0u8; req_len];
     let rust_written = encode_container(
+        wp.profile_kind,
         cflags,
         wp.topology_crc32,
         wp.timestamp_epoch_sec,
@@ -640,13 +644,14 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(rep.version, rh.version);
     assert_eq!(rep.topology_crc32, rh.topology_crc32);
     assert_eq!(rep.container_flags, rh.container_flags);
-    assert_eq!(rep.section_table_offset, rh.section_table_offset);
+    assert_eq!(rep.profile_kind, rh.profile_kind);
+    assert_eq!(rep.format_minor, rh.format_minor);
     assert_eq!(rep.total_size, rh.total_size);
     assert_eq!(rep.timestamp_epoch_sec, rh.timestamp_epoch_sec);
     assert_eq!(rep.header_crc32, rh.header_crc32);
     assert_eq!(rep.section_table_crc32, rh.section_table_crc32);
     assert_eq!(rep.section_count, rh.section_count);
-    assert_eq!(rep.header_size, rh.header_size);
+    assert_eq!(rep.header_reserved, rh.header_reserved);
     assert_eq!(
         rep.is_local,
         u8::from((rh.container_flags & CONTAINER_FLAG_LOCAL) != 0)

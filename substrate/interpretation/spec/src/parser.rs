@@ -596,22 +596,12 @@ impl<'a> Parser<'a> {
                     }
                     path = Some(val.to_string());
                 }
-                "sha256" => {
-                    if digest.is_some() {
-                        return Err(SpecError::new(
-                            SpecErrorKind::InvalidDigest,
-                            kspan,
-                            "resource must declare exactly one digest (`sha256` or `blake3`)",
-                        ));
-                    }
-                    digest = Some(SpecHash::Sha256(val.to_ascii_lowercase()));
-                }
                 "blake3" => {
                     if digest.is_some() {
                         return Err(SpecError::new(
                             SpecErrorKind::InvalidDigest,
                             kspan,
-                            "resource must declare exactly one digest (`sha256` or `blake3`)",
+                            "resource must declare exactly one `blake3` digest",
                         ));
                     }
                     digest = Some(SpecHash::Blake3(val.to_ascii_lowercase()));
@@ -637,7 +627,7 @@ impl<'a> Parser<'a> {
             SpecError::new(
                 SpecErrorKind::InvalidDigest,
                 kw_span,
-                format!("resource `{name}` missing required `sha256` or `blake3` digest"),
+                format!("resource `{name}` missing required `blake3` digest"),
             )
         })?;
 

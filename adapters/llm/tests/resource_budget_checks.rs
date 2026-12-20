@@ -42,7 +42,7 @@ fn synthetic_artifact(geom: RopeGeometry, model_hash: u64, probes: &[&str]) -> C
         }
         per_layer.push(layer_vecs);
     }
-    let fp = CalibrationFingerprint::new(model_hash, probes, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], probes, geom);
     let cfg = CalibrationConfig {
         prior_rank: 2,
         cka_target_layers: 2,
@@ -76,7 +76,7 @@ fn shared_arc_calibration_pointer_identity_and_ram_dedup_budget() {
         "budget probe 7",
     ];
     let model_hash = 0xB0D6_E700_0000_0001;
-    let fp = CalibrationFingerprint::new(model_hash, &probes, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probes, geom);
     let art = synthetic_artifact(geom, model_hash, &probes);
 
     let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), SLOTS);

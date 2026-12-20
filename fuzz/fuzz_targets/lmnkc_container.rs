@@ -7,8 +7,8 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
-    CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, ContainerView, SectionInput,
-    encode_container, required_container_len,
+    CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_PROFILE_CACHE, ContainerView,
+    SectionInput, encode_container, required_container_len,
 };
 use liminika_llm::{
     CalibrationFingerprint, CalibrationProfile, RopeGeometry, RopeLayout,
@@ -22,7 +22,7 @@ use liminika_projection::{
     extract_principal_components, linear_gram_alignment, normalize_in_place,
 };
 use liminika_runtime::{
-    HashAlgorithm, IntegrityPolicy, KeyProvider, VerifyingPublicKey, WallClockSec,
+    IntegrityPolicy, KeyProvider, VerifyingPublicKey, WallClockSec,
     seal_container_sections_with_port,
 };
 
@@ -42,6 +42,7 @@ const CALIBRATION_SECTION_KINDS: [u16; 6] = [
 
 fn write_fingerprint_prefix(fp: &CalibrationFingerprint, out: &mut Vec<u8>) {
     out.extend_from_slice(&fp.model_hash.to_le_bytes());
+    out.extend_from_slice(&fp.tokenizer_hash);
     out.extend_from_slice(&fp.probe_set_hash.to_le_bytes());
     out.extend_from_slice(&fp.activation_dim.to_le_bytes());
     out.extend_from_slice(&fp.num_layers.to_le_bytes());
@@ -51,9 +52,9 @@ fn write_fingerprint_prefix(fp: &CalibrationFingerprint, out: &mut Vec<u8>) {
     out.extend_from_slice(&fp.schema_version.to_le_bytes());
 }
 
-const PREBAKE_META_TAIL_BYTES: usize = 28;
-const PREBAKE_ENVELOPE_BYTES: usize = 40;
-const PREBAKE_STEER_BYTES: usize = 512;
+const CALIBRATION_META_TAIL_BYTES: usize = 28;
+const CALIBRATION_ENVELOPE_BYTES: usize = 40;
+const CALIBRATION_STEER_BYTES: usize = 512;
 
 fn take_fixed<const N: usize>(src: &[u8], cursor: &mut usize) -> [u8; N] {
     let mut out = [0u8; N];
@@ -93,11 +94,11 @@ fuzz_target!(|data: &[u8]| {
         num_kv_heads: 2,
         num_layers: 4,
     };
-    let fp = CalibrationFingerprint::new(0x4C4D_4E4B_4655_5A5A, &["probe"], geom);
+    let fp = CalibrationFingerprint::new(0x4C4D_4E4B_4655_5A5A, [0x5Au8; 32], &["probe"], geom);
     let _ = CalibrationProfile::decode(data, &fp);
 
-    // 2. Structure-aware CRC32 + BLAKE3/SHA-256 + Ed25519 re-sealing path carving exact-length
-    //    section payloads (META 60B, ENVELOPE 40B, STEER 512B, plus variable PRIOR/REFS/SIMHASH).
+    // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path carving exact-length
+    //    section payloads (META 92B, ENVELOPE 40B, STEER 512B, plus variable PRIOR/REFS/SIMHASH).
     let Some((&mode, body)) = data.split_first() else {
         return;
     };
@@ -106,9 +107,9 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let mut cursor = 0usize;
-    let meta_tail = take_fixed::<PREBAKE_META_TAIL_BYTES>(body, &mut cursor);
-    let envelope_buf = take_fixed::<PREBAKE_ENVELOPE_BYTES>(body, &mut cursor);
-    let steer_buf = take_fixed::<PREBAKE_STEER_BYTES>(body, &mut cursor);
+    let meta_tail = take_fixed::<CALIBRATION_META_TAIL_BYTES>(body, &mut cursor);
+    let envelope_buf = take_fixed::<CALIBRATION_ENVELOPE_BYTES>(body, &mut cursor);
+    let steer_buf = take_fixed::<CALIBRATION_STEER_BYTES>(body, &mut cursor);
     let rem = body.len().saturating_sub(cursor);
     let prior_slice = take_slice(body, &mut cursor, (rem / 2).max(264));
     let refs_slice = take_slice(body, &mut cursor, (rem / 4).max(260));
@@ -118,7 +119,7 @@ fuzz_target!(|data: &[u8]| {
         &[0u8; 4]
     };
 
-    let mut meta_buf = Vec::with_capacity(32 + PREBAKE_META_TAIL_BYTES);
+    let mut meta_buf = Vec::with_capacity(64 + CALIBRATION_META_TAIL_BYTES);
     let meta_payload: &[u8] = if (mode & 0x01) != 0 {
         write_fingerprint_prefix(&fp, &mut meta_buf);
         meta_buf.extend_from_slice(&meta_tail);
@@ -163,18 +164,20 @@ fuzz_target!(|data: &[u8]| {
     let cache_flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
     if let Ok(req_len) = required_container_len(&sections) {
         let mut raw_container = vec![0u8; req_len];
-        if let Ok(written) = encode_container(cache_flags, 0, 0, &sections, &mut raw_container) {
+        if let Ok(written) = encode_container(
+            CONTAINER_PROFILE_CACHE,
+            cache_flags,
+            fp.crc32(),
+            0,
+            &sections,
+            &mut raw_container,
+        ) {
             raw_container.truncate(written);
             let _ = ContainerView::parse(&raw_container);
             let _ = CalibrationProfile::decode(&raw_container, &fp);
         }
     }
 
-    let algo = if (mode & 0x02) != 0 {
-        HashAlgorithm::Sha256
-    } else {
-        HashAlgorithm::Blake3
-    };
     let signer: Option<&dyn KeyProvider> = if (mode & 0x04) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
@@ -182,9 +185,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let crypto = AuditedCryptoProvider::new();
     if let Ok(sealed) = seal_container_sections_with_port(
-        algo,
+        CONTAINER_PROFILE_CACHE,
         cache_flags,
-        0,
+        fp.crc32(),
         WallClockSec::ZERO,
         &sections,
         &crypto,

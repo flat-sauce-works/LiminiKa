@@ -6,7 +6,7 @@
 //!
 //! Supported subcommands:
 //! - `check <file.lmnk> [--detach-local] [--json]`
-//! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3|sha256]`
+//! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3]`
 //!   `[--sign-key <key>] [--asset-root <dir>] [--json]`
 //! - `verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] [--steps N] [--json]`
 //! - `inspect <file.lmnk> [--mermaid] [--detach-local] [--json]`
@@ -72,7 +72,7 @@ pub enum CliCommand {
         output: PathBuf,
         /// Strip `local_only` subtrees before packing.
         detach_local: bool,
-        /// Cryptographic content digest algorithm (`blake3` default or `sha256` compat).
+        /// Cryptographic content digest algorithm (`blake3`).
         hash: HashAlgorithm,
         /// Optional path to a raw 32-byte Ed25519 signing seed file.
         sign_key: Option<PathBuf>,
@@ -82,7 +82,7 @@ pub enum CliCommand {
         json: bool,
     },
     /// Verify a `.lmnkp` package (or `.lmnk` blueprint with `--simulate`) fail-closed:
-    /// 64B Store-ZIP framing, three-stage validation, SHA-256/BLAKE3 digest, optional strict
+    /// 64B Store-ZIP framing, three-stage validation, BLAKE3 digest, optional strict
     /// Ed25519 signature, immutable resources, graph audit, and optional bounded in-memory
     /// simulation with `ddmin` counterexample shrinking and public-seal verification.
     Verify {
@@ -331,7 +331,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
             "--detach-local" => detach_local = true,
             "--hash" => {
                 let val = it.next().ok_or_else(|| {
-                    CliError::Usage("missing value for `--hash blake3|sha256`".to_string())
+                    CliError::Usage("missing value for `--hash blake3`".to_string())
                 })?;
                 hash = parse_hash_algorithm(&val)?;
             }
@@ -367,7 +367,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     let (Some(input), Some(output)) = (input, output) else {
         return Err(CliError::Usage(
             "liminika pack <file.lmnk> --out <out.lmnkp> [--detach-local] \
-             [--hash blake3|sha256] [--sign-key <key>] [--asset-root <dir>] [--json]"
+             [--hash blake3] [--sign-key <key>] [--asset-root <dir>] [--json]"
                 .to_string(),
         ));
     };
@@ -590,10 +590,9 @@ fn parse_keygen_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
 
 fn parse_hash_algorithm(raw: &str) -> Result<HashAlgorithm, CliError> {
     match raw.to_ascii_lowercase().as_str() {
-        "sha256" => Ok(HashAlgorithm::Sha256),
         "blake3" => Ok(HashAlgorithm::Blake3),
         other => Err(CliError::Usage(format!(
-            "unsupported hash algorithm '{other}' (expected `sha256` or `blake3`)"
+            "unsupported hash algorithm '{other}' (expected `blake3`)"
         ))),
     }
 }
@@ -683,7 +682,7 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
              Usage:\n\
                liminika check <file.{EXT_BLUEPRINT}> [--detach-local] [--json]\n\
                liminika pack <file.{EXT_BLUEPRINT}> --out <out.{EXT_PACKAGE}> [--detach-local] \
-             [--hash blake3|sha256] [--sign-key <key>] [--asset-root <dir>] [--json]\n\
+             [--hash blake3] [--sign-key <key>] [--asset-root <dir>] [--json]\n\
                liminika verify <file.{EXT_PACKAGE}|file.{EXT_BLUEPRINT}> [--pubkey <pub>] \
              [--simulate] [--steps N] [--json]\n\
                liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local] [--json]\n\
@@ -1473,7 +1472,7 @@ mod tests {
                 "a.lmnkp",
                 "--detach-local",
                 "--hash",
-                "sha256",
+                "blake3",
                 "--sign-key",
                 "k.key",
                 "--json",
@@ -1483,11 +1482,14 @@ mod tests {
                 input: PathBuf::from("a.lmnk"),
                 output: PathBuf::from("a.lmnkp"),
                 detach_local: true,
-                hash: HashAlgorithm::Sha256,
+                hash: HashAlgorithm::Blake3,
                 sign_key: Some(PathBuf::from("k.key")),
                 asset_root: None,
                 json: true,
             }
+        );
+        assert!(
+            parse_cli_args(["pack", "a.lmnk", "--out", "b.lmnkp", "--hash", "sha256"]).is_err()
         );
         assert_eq!(
             parse_cli_args(["verify", "a.lmnkp", "--pubkey", "k.pub", "--json"]).unwrap(),

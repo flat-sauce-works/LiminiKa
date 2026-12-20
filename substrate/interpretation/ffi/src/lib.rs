@@ -7,7 +7,7 @@
 //! Design guarantees:
 //! - **16 `extern "C"` exports** covering handshake, single-path spatial kernel + minimal public
 //!   default evaluation, 64-byte universal `LacunaRuleTable`/`RejectFilter` frame evaluation, two
-//!   in-place fixed-capacity state banks, and `LMNK` Container v3 (`0x0000_0A00`) binary I/O.
+//!   in-place fixed-capacity state banks, and `LMNK` (`0x0000_0A00`) binary container I/O.
 //! - **Zero heap allocation**, **zero opaque handles**, **100% reentrant / thread-safe** (zero
 //!   global mutable state), and **natural alignment (`<= 8 B`) across all 33 PODs**.
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
@@ -29,7 +29,7 @@ use liminika_core::BoundSummary;
 use liminika_kernel::{KernelState, SpaceTopology};
 use liminika_liminal::{CONTAINER_FORMAT_VERSION, CONTAINER_SIGNATURE, PortObservation};
 
-/// Generic `LMNK` Container v3 (`0x0000_0A00`) 64B-aligned binary container FFI exports.
+/// Generic `LMNK` (`0x0000_0A00`) 64B-aligned binary container FFI exports.
 pub mod container;
 /// Audited raw-pointer thin shell confining all pointer dereferences and Prefix-Compat byte copies.
 pub(crate) mod ffi_ptr;
@@ -119,7 +119,7 @@ const fn compiled_capability_flags() -> u64 {
     let mut caps = LMNK_CAP_SWAR_BASELINE
         | LMNK_CAP_ZERO_ALLOC_CORE
         | LMNK_CAP_ZERO_FLOAT_KERNEL
-        | LMNK_CAP_CONTAINER_V3_CRC32
+        | LMNK_CAP_CONTAINER_CRC32
         | LMNK_CAP_LACUNA_TABLE_64B;
     if cfg!(target_feature = "avx2") {
         caps |= LMNK_CAP_SIMD_AVX2;

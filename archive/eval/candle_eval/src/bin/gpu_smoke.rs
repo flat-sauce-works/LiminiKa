@@ -93,7 +93,8 @@ fn load_or_calibrate(
     let probes = default_startup_prior_probes();
     let geom = phi4_geometry();
     let model_hash = compute_single_file_hash(gguf_path)?;
-    let expected_fp = CalibrationFingerprint::new(model_hash, &probes, geom);
+    let tokenizer_hash = liminika_candle_eval::models::compute_tokenizer_hash(tokenizer)?;
+    let expected_fp = CalibrationFingerprint::new(model_hash, tokenizer_hash, &probes, geom);
 
     if !rebuild_cache && cache_path.exists() {
         let t_warm = Instant::now();

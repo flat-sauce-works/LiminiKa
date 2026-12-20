@@ -15,7 +15,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 | [`CELL-03`](#cell-envelope-excision-guard) | `1. Human <-> Envelope` | `StaticEnvelope` | `Envelope` | `Envelope` | `xtask` | `Permanent <= 8, workspace_ver < prune_at` |
 | [`CELL-04`](#cell-envelope-unsafe-declassify) | `2. Envelope <-> System` | `StaticEnvelope` | `Envelope` | `Envelope` | `xtask` | `forbid(unsafe_code), declassify <= 1, NoStringError` |
 | [`CELL-05`](#cell-r0-lacuna-clearance) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `State` | `liminika-liminal` | `U < I < E < Undef (acyclic), mint_verified confined` |
-| [`CELL-06`](#cell-r0-width4-rule-table) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `State` | `liminika-liminal` | `ALLOWED[max_in] = [0b0001, 0b1011, 0b1101, 0b1000]` |
+| [`CELL-06`](#cell-r0-width4-rule-table) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `State` | `liminika-liminal` | `ALLOWED[max_in] = [0b0001, 0b1011, 0b1101, 0b1000], active_mask <= 0x0F` |
 | [`CELL-07`](#cell-r0-reject-filter-pathless) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Verify` | `liminika-liminal` | `Base o Filter >= Base, depth <= 4, strip_path()` |
 | [`CELL-08`](#cell-r0-cross-space-folding) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-liminal` | `strip(LOCAL_PRIVILEGE), validate(BoundaryPulse)` |
 | [`CELL-09`](#cell-r0-validated-topology) | `3. R0 <-> R1` | `GateEnvelope` | `Abstract (R0)` | `State` | `liminika-kernel` | `ports <= 16, lanes <= 4, reserved == 0` |
@@ -78,13 +78,13 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Positive Witness**: [`lacuna_fold_lossless_satisfies_bounded_join_semilattice_laws`](../../substrate/abstraction/liminal/src/axiom.rs)
 - **Veto Witness**: [`contact_proof_gating_and_downward_relaxation_preserve_invariants`](../../substrate/abstraction/liminal/src/axiom.rs)
 
-### <a id="cell-r0-width4-rule-table"></a>`CELL-06` — Universal Width-4 Frame (CanonicalLacuna4 & 64 B LacunaRuleTable)
+### <a id="cell-r0-width4-rule-table"></a>`CELL-06` — Universal Width-4 Frame (Lanes4 & 64 B LacunaRuleTable)
 
 - **Position**: Ring `3. R0 <-> R1` | Branch `LawEnvelope` | Axis `Abstract (R0)` | Domain `State` | Crate `liminika-liminal`
-- **RuleMask**: `ALLOWED[max_in] = [0b0001, 0b1011, 0b1101, 0b1000]`
-- **Boundary Duality**: Admits left-packed width-4 states and constitutional 256-entry tables; rejects gapped lanes and fault-masking rules
+- **RuleMask**: `ALLOWED[max_in] = [0b0001, 0b1011, 0b1101, 0b1000], active_mask <= 0x0F`
+- **Boundary Duality**: Admits position-preserving 256-state width-4 frames under active_mask and constitutional tables; rejects inactive-lane garbage, invalid masks, and fault-masking rules
 - **Positive Witness**: [`lacuna_rule_table_enforces_four_partition_constitution_across_all_256_states`](../../substrate/abstraction/liminal/src/frame.rs)
-- **Veto Witness**: [`canonical_lacuna4_rejects_gaps_and_preserves_left_packed_states`](../../substrate/abstraction/liminal/src/frame.rs)
+- **Veto Witness**: [`lanes4_enforces_active_mask_boundary_cases_and_preserves_all_256_positions`](../../substrate/abstraction/liminal/src/frame.rs)
 
 ### <a id="cell-r0-reject-filter-pathless"></a>`CELL-07` — Monotone RejectFilter & PathBound -> Pathless Boundary Stripping
 

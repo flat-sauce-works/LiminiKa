@@ -617,7 +617,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n=== [CALIBRATION] Compiled Cache v2 & Cross-Model Fingerprint Gate ===");
     let probes = default_startup_prior_probes();
     let geom = model.spec().geometry();
-    let expected_fp = CalibrationFingerprint::new(model_hash, &probes, geom);
+    let tokenizer_hash = liminika_candle_eval::models::compute_tokenizer_hash(&tokenizer)?;
+    let expected_fp = CalibrationFingerprint::new(model_hash, tokenizer_hash, &probes, geom);
 
     let warm_calibration = if !rebuild_cache && cache_path.exists() {
         match fs::read(&cache_path) {
@@ -724,13 +725,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut foreign_fps: Vec<(&str, CalibrationFingerprint)> = vec![(
             "phi4",
-            CalibrationFingerprint::new(model_hash ^ 0x55AA, &probes, phi4_geom),
+            CalibrationFingerprint::new(model_hash ^ 0x55AA, tokenizer_hash, &probes, phi4_geom),
         )];
         if cli.kind != ModelKind::Ministral {
             let h3 = compute_dir_model_hash(&model_dir)?;
             foreign_fps.push((
                 "ministral3b",
-                CalibrationFingerprint::new(h3, &probes, ministral3_geometry()),
+                CalibrationFingerprint::new(h3, tokenizer_hash, &probes, ministral3_geometry()),
             ));
         }
         for (label, fp) in &foreign_fps {

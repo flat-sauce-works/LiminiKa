@@ -165,16 +165,16 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-06",
         anchor_id: "cell-r0-width4-rule-table",
-        title: "Universal Width-4 Frame (CanonicalLacuna4 & 64 B LacunaRuleTable)",
+        title: "Universal Width-4 Frame (Lanes4 & 64 B LacunaRuleTable)",
         segment: CircularSegment::R0R1,
         branch: EnvelopeBranch::Law,
         axis_role: "Abstract (R0)",
         root_domain: "State",
         owning_crate: "liminika-liminal",
-        rule_mask: "ALLOWED[max_in] = [0b0001, 0b1011, 0b1101, 0b1000]",
+        rule_mask: "ALLOWED[max_in] = [0b0001, 0b1011, 0b1101, 0b1000], active_mask <= 0x0F",
         duality: concat!(
-            "Admits left-packed width-4 states and constitutional 256-entry tables; ",
-            "rejects gapped lanes and fault-masking rules"
+            "Admits position-preserving 256-state width-4 frames under active_mask and constitutional ",
+            "tables; rejects inactive-lane garbage, invalid masks, and fault-masking rules"
         ),
         positive_anchor: (
             "substrate/abstraction/liminal/src/frame.rs",
@@ -182,7 +182,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         veto_anchor: (
             "substrate/abstraction/liminal/src/frame.rs",
-            "canonical_lacuna4_rejects_gaps_and_preserves_left_packed_states",
+            "lanes4_enforces_active_mask_boundary_cases_and_preserves_all_256_positions",
         ),
     },
     BoundaryCellSpec {

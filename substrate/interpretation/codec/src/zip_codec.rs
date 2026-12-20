@@ -246,7 +246,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, LmnkPackageError> {
 const NON_ALIGNED_METADATA_ENTRIES: &[&str] = &[
     "manifest.json",
     "source.lmnk",
-    "integrity.sha256",
     "integrity.blake3",
     "signature.ed25519",
 ];

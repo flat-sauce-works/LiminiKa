@@ -472,7 +472,7 @@ mod tests {
             "source.lmnk",
             "compiled.lmnkc",
             "state/space_0001.lmnkl",
-            "integrity.sha256",
+            "integrity.blake3",
             "signature.ed25519",
             "assets/space_v1/profile.lmnk",
             "console.lmnkc",

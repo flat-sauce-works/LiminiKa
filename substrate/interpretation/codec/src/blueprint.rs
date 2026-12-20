@@ -477,9 +477,9 @@ pub fn compute_topology_crc32(topology: &SpaceTopology) -> u32 {
     compute_crc32_ieee(&buf)
 }
 
-/// Computes a deterministic IEEE 802.3 CRC32 binding a `.lmnkl` v3 dormant state file to one
-/// specific space identity (`space_name`, `parent_name`, `is_local_only`, and canonical
-/// ASCII-lowercase `state_rel`).
+/// Computes a deterministic IEEE 802.3 CRC32 binding a `.lmnkl` dormant state file to one
+/// specific space identity (`LMNK-V1-SPACE-BIND\0`, `space_name`, `parent_name`, `is_local_only`,
+/// and canonical ASCII-lowercase `state_rel`).
 #[must_use]
 pub fn compute_space_binding_crc32(
     space_name: &str,
@@ -488,7 +488,7 @@ pub fn compute_space_binding_crc32(
     state_rel: Option<&str>,
 ) -> u32 {
     let mut buf = Vec::with_capacity(64);
-    buf.extend_from_slice(b"LMNKL-BIND-V3");
+    buf.extend_from_slice(b"LMNK-V1-SPACE-BIND\0");
     buf.extend_from_slice(&(space_name.len() as u32).to_le_bytes());
     buf.extend_from_slice(space_name.as_bytes());
     let parent = parent_name.unwrap_or("");

@@ -9,8 +9,8 @@ use core::ptr;
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
     Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_SNAPSHOT,
-    ContainerView, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, TraceDeposit,
-    encode_container, required_container_len,
+    CONTAINER_PROFILE_STATE, ContainerView, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank,
+    TraceDeposit, encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -20,7 +20,7 @@ use liminika_kernel::{
     step_kernel,
 };
 use liminika_liminal::{
-    AgeEpochs, CanonicalLacuna4, LACUNA_CODE_INTERIOR, Lacuna, LacunaRuleTable,
+    AgeEpochs, LACUNA_CODE_INTERIOR, LANES4_ACTIVE_MASK_ALL, Lacuna, LacunaRuleTable, Lanes4,
     POLICY_TAG_KNOWN_MASK, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
     RESTRICT_KNOWN_MASK, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
@@ -193,26 +193,44 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(ffi_state, rust_state);
 
     // 2b. Public default eval & 64B Lacuna rule-table exports.
-    let canon_raw = CanonicalLacuna4::pack_left([
-        Lacuna::from_code(cur.next_u8() & 3),
-        Lacuna::from_code(cur.next_u8() & 3),
-        Lacuna::from_code(cur.next_u8() & 3),
-        Lacuna::from_code(cur.next_u8() & 3),
-    ])
-    .raw();
+    let active_mask = cur.next_u8() & LANES4_ACTIVE_MASK_ALL;
+    let lanes = [
+        if (active_mask & 0x01) != 0 {
+            Lacuna::from_code(cur.next_u8() & 3)
+        } else {
+            Lacuna::Unobserved
+        },
+        if (active_mask & 0x02) != 0 {
+            Lacuna::from_code(cur.next_u8() & 3)
+        } else {
+            Lacuna::Unobserved
+        },
+        if (active_mask & 0x04) != 0 {
+            Lacuna::from_code(cur.next_u8() & 3)
+        } else {
+            Lacuna::Unobserved
+        },
+        if (active_mask & 0x08) != 0 {
+            Lacuna::from_code(cur.next_u8() & 3)
+        } else {
+            Lacuna::Unobserved
+        },
+    ];
+    let lanes4_raw = Lanes4::from_all_lanes(lanes).raw();
     let pub_params = LmnkPublicEvalParams {
         struct_size: size_of::<LmnkPublicEvalParams>() as u32,
         locality_sig: cur.next_u32(),
         pressure_q15: cur.next_u16() % (Q15_UNIT + 1),
         load_sample_q15: cur.next_u16() % (Q15_UNIT + 1),
-        raw_lanes4: canon_raw,
+        raw_lanes4: lanes4_raw,
         policy_tag: 0,
         restrict_mask: 0,
         conflict_q7: cur.next_u8() % (Q7_MAX + 1),
         deficit_q7: cur.next_u8() % (Q7_MAX + 1),
         confidence_q7: cur.next_u8() % (Q7_MAX + 1),
         external_fault: cur.next_u8() & 1,
-        reserved: [0; 5],
+        active_mask,
+        reserved: [0; 4],
     };
     let mut pub_pulse = LmnkBoundaryPulse::zeroed();
     // SAFETY: Valid aligned disjoint buffers.
@@ -232,7 +250,8 @@ fuzz_target!(|data: &[u8]| {
     );
     let mut eval_out = 0u8;
     // SAFETY: Valid disjoint pointers.
-    let te_st = unsafe { lmnk_lacuna_table_eval(&fuzzed_tbl, cur.next_u8(), &mut eval_out) };
+    let te_st =
+        unsafe { lmnk_lacuna_table_eval(&fuzzed_tbl, cur.next_u8(), cur.next_u8(), &mut eval_out) };
     if tv_st == LMNK_OK {
         assert!(te_st == LMNK_OK || te_st == LMNK_ERR_INVALID_ARGUMENT);
     }
@@ -325,14 +344,22 @@ fuzz_target!(|data: &[u8]| {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_IMMUTABLE,
         topology_crc32: sig,
-        reserved: 0,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 0,
         timestamp_epoch_sec: 1,
     };
     let mut ffi_buf = vec![0u8; req_len];
     let mut rust_buf = vec![0u8; req_len];
     let mut written = 0usize;
-    let rust_written =
-        encode_container(wp.container_flags, sig, 1, &rust_sec, &mut rust_buf).unwrap();
+    let rust_written = encode_container(
+        CONTAINER_PROFILE_STATE,
+        wp.container_flags,
+        sig,
+        1,
+        &rust_sec,
+        &mut rust_buf,
+    )
+    .unwrap();
     let write_st = {
         // SAFETY: Aligned disjoint buffers with exact capacity `req_len`.
         unsafe {

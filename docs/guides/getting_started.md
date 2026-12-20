@@ -59,7 +59,7 @@ cargo xtask --fix
 
 ## 3. Using `liminika-cli`
 
-The `liminika` binary (`apps/liminika/cli`) scaffolds starter blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyGraph` (`inspect`), packs `.lmnkp` archives (`pack`, BLAKE3 default or `--hash sha256`), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate`). Every subcommand supports host-path-free `--json` output and deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation):
+The `liminika` binary (`apps/liminika/cli`) scaffolds starter blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyGraph` (`inspect`), packs `.lmnkp` archives (`pack`, BLAKE3), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate`). Every subcommand supports host-path-free `--json` output and deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation):
 
 ```bash
 # Scaffold a starter public + local_only blueprint and validate it with deterministic simulation
@@ -77,9 +77,9 @@ cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk \
 cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub
 cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub --simulate
 
-# Pack a 100% portable blueprint using explicit SHA-256 compatibility mode
+# Pack a 100% portable blueprint with BLAKE3 integrity
 cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \
-  --out hierarchy.lmnkp --hash sha256
+  --out hierarchy.lmnkp
 cargo run --locked -p liminika-cli -- verify hierarchy.lmnkp
 ```
 

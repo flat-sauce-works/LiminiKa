@@ -12,7 +12,7 @@
  * 2. Single-path spatial kernel arbitration & minimal public evaluation (4 functions)
  * 3. Universal 64-byte `LacunaRuleTable` & `RejectFilter` frame algebra (3 functions)
  * 4. In-place fixed-capacity state banks: `TraceBank`, `BoundBank` (2 functions)
- * 5. Generic 64B-aligned `LMNK` Container v3 (`0x00000A00`) I/O & verification (3 functions)
+ * 5. Generic 64B-aligned `LMNK` (`0x00000A00`) binary container I/O & verification (3 functions)
  *
  * Uniform Error-Atomicity, Alignment & Reentrancy Contract:
  * - Every function is 100% reentrant and thread-safe (zero global mutable state).
@@ -88,10 +88,11 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_kernel_step(
 
 /**
  * Evaluates a minimal 24-byte Prefix-Compat `lmnk_public_eval_params_t` packet against the
- * built-in 4-port public default topology (mapping `raw_lanes4` lanes `0..=3` 1:1 to public ports
- * `0..=3`) and emits a naturally aligned 64-byte `lmnk_boundary_pulse_t` (`0 alloc`, `0 float`).
- * Secret/local-only tags, egress-blocking restrictions, gapped `raw_lanes4`, and out-of-range
- * fields are rejected fail-closed with `LMNK_ERR_INVALID_ARGUMENT`.
+ * built-in 4-port public default topology (mapping position-preserving `raw_lanes4` lanes `0..=3`
+ * validated by `active_mask` 1:1 to public ports `0..=3`) and emits a naturally aligned 64-byte
+ * `lmnk_boundary_pulse_t` (`0 alloc`, `0 float`). Secret/local-only tags, egress-blocking
+ * restrictions, invalid `active_mask` or inactive non-zero lanes, and out-of-range fields are
+ * rejected fail-closed with `LMNK_ERR_INVALID_ARGUMENT`.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_eval_public_default(
     const lmnk_public_eval_params_t* params, lmnk_boundary_pulse_t* pulse_out) LMNK_NOEXCEPT;
@@ -108,12 +109,14 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_lacuna_table_validate(const lmnk_lacuna_rule_table_t* table) LMNK_NOEXCEPT;
 
 /**
- * Evaluates left-packed canonical `raw_lanes4` in O(1) time against a 64-byte (`align(1)`)
- * `lmnk_lacuna_rule_table_t`, enforcing both left-packed canonicality and O(1) point-wise
- * `ALLOWED[max_in]` constitutional safety even on unvalidated tables (`0 alloc`, `0 float`).
+ * Evaluates position-preserving `raw_lanes4` validated against `active_mask` (`0x00..=0x0F`) in
+ * O(1) time against a 64-byte (`align(1)`) `lmnk_lacuna_rule_table_t`, enforcing both active-mask
+ * hygiene and O(1) point-wise `ALLOWED[max_in]` constitutional safety even on unvalidated tables
+ * (`0 alloc`, `0 float`).
  */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_lacuna_table_eval(
-    const lmnk_lacuna_rule_table_t* table, uint8_t raw_lanes4, uint8_t* out_lacuna) LMNK_NOEXCEPT;
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_lacuna_table_eval(const lmnk_lacuna_rule_table_t* table, uint8_t raw_lanes4,
+                       uint8_t active_mask, uint8_t* out_lacuna) LMNK_NOEXCEPT;
 
 /**
  * Exhaustively validates `base` (all 256 states) and `filter` (2-bit codes in `{0, 1, 2}`), checks
@@ -147,30 +150,31 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_bound_bank_observe(
     lmnk_bound_summary_t* summary_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 5. Generic `LMNK` Container v3 (`0x00000A00`) I/O (3 functions)            */
+/* 5. Generic `LMNK` (`0x00000A00`) Binary Container I/O (3 functions)        */
 /* -------------------------------------------------------------------------- */
 
 /**
- * Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` Container v3
- * (`0x00000A00`) inside `out_buf` (`0 alloc`, `0 void*`). `params` supports bidirectional
- * Prefix-Compat. Passing `out_buf == NULL` with `out_capacity == 0` queries the exact required
- * byte count into `*out_written` and returns `LMNK_ERR_BUFFER_TOO_SMALL`.
+ * Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` (`0x00000A00`) binary
+ * container inside `out_buf` (`0 alloc`, `0 void*`). `params` supports bidirectional Prefix-Compat.
+ * Passing `out_buf == NULL` with `out_capacity == 0` queries the exact required byte count into
+ * `*out_written` and returns `LMNK_ERR_BUFFER_TOO_SMALL`.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_container_write(
     const lmnk_container_write_params_t* params, const lmnk_section_input_t* sections,
     size_t section_count, uint8_t* out_buf, size_t out_capacity, size_t* out_written) LMNK_NOEXCEPT;
 
 /**
- * Exhaustively verifies a `LMNK` Container v3 (`0x00000A00`) buffer (signature, version, flags,
- * local vs. portable isolation, 64B alignment, namespaces, and all header, section-table, and
- * payload CRC32s) (`0 alloc`). `report_out` supports bidirectional Prefix-Compat.
+ * Exhaustively verifies a `LMNK` (`0x00000A00`) binary container buffer (signature, version,
+ * profile_kind, format_minor, flags, local vs. portable isolation, 64B alignment, namespaces, and
+ * all header, section-table, and payload CRC32s) (`0 alloc`). `report_out` supports bidirectional
+ * Prefix-Compat.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_container_verify(const uint8_t* bytes, size_t byte_len,
                       lmnk_container_verify_report_t* report_out) LMNK_NOEXCEPT;
 
 /**
- * Verifies a `LMNK` Container v3 (`0x00000A00`) buffer and emits a zero-copy typed view of
+ * Verifies a `LMNK` (`0x00000A00`) binary container buffer and emits a zero-copy typed view of
  * section `kind` pointing directly inside `bytes` (`0 alloc`, `0 void*`). `view_out` supports
  * bidirectional Prefix-Compat; GC languages may slice `bytes` via `(offset, payload_len)`.
  * Returns `LMNK_ERR_NOT_FOUND` when the container is valid but `kind` is absent (leaving

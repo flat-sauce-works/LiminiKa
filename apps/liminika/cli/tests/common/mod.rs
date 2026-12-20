@@ -152,24 +152,7 @@ pub fn load_lmnkp_from_path(path: &Path) -> Result<LmnkPackageOwned, LmnkPackage
 }
 
 pub fn seal_container_sections(
-    container_flags: u32,
-    topology_crc32: u32,
-    timestamp: WallClockSec,
-    sections: &[SectionInput<'_>],
-    signing_key: Option<&SigningKeyPair>,
-) -> Result<Vec<u8>, IntegrityError> {
-    seal_container_sections_with_hash(
-        HashAlgorithm::default(),
-        container_flags,
-        topology_crc32,
-        timestamp,
-        sections,
-        signing_key,
-    )
-}
-
-pub fn seal_container_sections_with_hash(
-    algo: HashAlgorithm,
+    profile_kind: u16,
     container_flags: u32,
     topology_crc32: u32,
     timestamp: WallClockSec,
@@ -178,7 +161,7 @@ pub fn seal_container_sections_with_hash(
 ) -> Result<Vec<u8>, IntegrityError> {
     let kp: Option<&dyn KeyProvider> = signing_key.map(|k| k as &dyn KeyProvider);
     seal_container_sections_with_port(
-        algo,
+        profile_kind,
         container_flags,
         topology_crc32,
         timestamp,
@@ -217,14 +200,7 @@ type PackLmnkFn = fn(
     Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, LmnkPackageError>;
 type SealSectionsFn = fn(
-    u32,
-    u32,
-    WallClockSec,
-    &[SectionInput<'_>],
-    Option<&SigningKeyPair>,
-) -> Result<Vec<u8>, IntegrityError>;
-type SealSectionsHashFn = fn(
-    HashAlgorithm,
+    u16,
     u32,
     u32,
     WallClockSec,
@@ -239,5 +215,3 @@ static _ANCHOR_LOAD_PKG: fn(&Path) -> Result<LmnkPackageOwned, LmnkPackageError>
     load_lmnkp_from_path;
 #[used]
 static _ANCHOR_SEAL: SealSectionsFn = seal_container_sections;
-#[used]
-static _ANCHOR_SEAL_HASH: SealSectionsHashFn = seal_container_sections_with_hash;

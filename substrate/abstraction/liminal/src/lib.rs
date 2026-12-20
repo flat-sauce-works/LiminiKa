@@ -27,7 +27,7 @@
 pub mod axiom;
 /// Clockless zero-overhead logical epoch and saturating age primitives.
 pub mod epoch;
-/// Universal width-4 frame primitives (`CanonicalLacuna4`, `LacunaRuleTable`, `RejectFilter`,
+/// Universal width-4 frame primitives (`Lanes4`, `LacunaRuleTable`, `RejectFilter`,
 /// `BoundaryPath`, `PathBound`, and `Pathless`).
 pub mod frame;
 /// Single ledger of irreducible mathematical, structural, and safety invariants.

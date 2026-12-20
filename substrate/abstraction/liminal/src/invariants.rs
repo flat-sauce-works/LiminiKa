@@ -98,6 +98,9 @@ pub const REJECT_CODE_MASK_UNOBSERVED: u8 = 1;
 /// Two-bit `RejectFilter` code `2`: veto verdict upward to terminal `Undefined`.
 pub const REJECT_CODE_VETO_UNDEFINED: u8 = 2;
 
+/// Bitmask isolating all four active lane bits in a 4-lane `active_mask` (`0x0F`).
+pub const LANES4_ACTIVE_MASK_ALL: u8 = 0x0F;
+
 /// Bit width of one 4-state `Lacuna` or `RejectFilter` lane code (`2`).
 pub const LACUNA_LANE_BITS: u8 = 2;
 
@@ -211,30 +214,41 @@ pub const CONTAINER_KNOWN_FLAGS: u32 = CONTAINER_FLAG_SNAPSHOT
     | CONTAINER_FLAG_IMMUTABLE
     | CONTAINER_FLAG_LOCAL;
 
+/// Container profile ID `1`: local space state capsule (`.lmnkl`).
+pub const CONTAINER_PROFILE_STATE: u16 = 1;
+
+/// Container profile ID `2`: disposable compiled calibration cache (`.lmnkc`).
+pub const CONTAINER_PROFILE_CACHE: u16 = 2;
+
+/// Container profile ID `3`: immutable portable package asset (`.lmnkp`).
+pub const CONTAINER_PROFILE_PACKAGE_ASSET: u16 = 3;
+
+/// Container profile ID `4`: structured execution or replay trace container.
+pub const CONTAINER_PROFILE_TRACE: u16 = 4;
+
+/// Lower bound of the open fork-extension container profile range (`0x8000..=0xFFFF`).
+pub const CONTAINER_PROFILE_FORK_MIN: u16 = 0x8000;
+
 /// Strict core section namespace upper bound (`0x0000..=0x00FF`).
 pub const SECTION_NS_STRICT_MAX: u16 = 0x00FF;
 
 /// Security section namespace lower bound (`0xFF00..=0xFFFF`).
 pub const SECTION_NS_SECURITY_MIN: u16 = 0xFF00;
 
-/// Canonical Container v3 (`0x0000_0A00`) core section ID `1`: serialized `TraceBank` state.
+/// Canonical `LMNK` core section ID `1`: serialized `TraceBank` state.
 pub const SECTION_KIND_TRACE_BANK: u16 = 1;
 
-/// Canonical Container v3 (`0x0000_0A00`) core section ID `2`: serialized `BoundBank` state.
-/// Core section IDs `3`, `4`, and `5` are reserved.
+/// Canonical `LMNK` core section ID `2`: serialized `BoundBank` state.
 pub const SECTION_KIND_BOUND_BANK: u16 = 2;
 
-/// Canonical Container v3 (`0x0000_0A00`) core section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
-pub const SECTION_KIND_KERNEL_STATE: u16 = 6;
+/// Canonical `LMNK` core section ID `3`: serialized `Lv.1` `KernelState` (`20` bytes LE).
+pub const SECTION_KIND_KERNEL_STATE: u16 = 3;
 
-/// Reserved security section ID `0xFF01`: cryptographic content hash.
-pub const SECTION_KIND_CONTENT_HASH: u16 = 0xFF01;
+/// Reserved security section ID `0xFF01`: cryptographic BLAKE3 content digest (`32` bytes).
+pub const SECTION_KIND_BLAKE3_DIGEST: u16 = 0xFF01;
 
-/// Reserved security section ID `0xFF02`: detached container signature.
+/// Reserved security section ID `0xFF02`: detached Ed25519 container signature (`64` bytes).
 pub const SECTION_KIND_SIGNATURE: u16 = 0xFF02;
-
-/// Reserved security section ID `0xFF03`: cryptographic BLAKE3 content hash (`32` bytes).
-pub const SECTION_KIND_BLAKE3_DIGEST: u16 = 0xFF03;
 
 /// Major version of the LiminiKa `0x0000_0A00` C-ABI (`0`).
 pub const ABI_VERSION_MAJOR: u32 = 0;

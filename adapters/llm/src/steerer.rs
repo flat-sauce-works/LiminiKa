@@ -188,7 +188,7 @@ mod tests {
             *slot = if i % 2 == 0 { 64 } else { -48 };
         }
         CalibrationProfile {
-            fingerprint: CalibrationFingerprint::new(0x57EE_CAFE, &["probe"], geom),
+            fingerprint: CalibrationFingerprint::new(0x57EE_CAFE, [0u8; 32], &["probe"], geom),
             layer_mask: 0b0110,
             simhash_seed: DEFAULT_SIMHASH_SEED,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,

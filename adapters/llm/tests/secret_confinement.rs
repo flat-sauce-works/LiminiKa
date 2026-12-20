@@ -248,7 +248,7 @@ fn egress_blocked_outcome_metadata_paired_run_zero_leak() {
     envelope.calibrated_min_coherence = 0.5;
     envelope.calibrated_max_guard_margin = 0.9;
     let artifact = CalibrationProfile {
-        fingerprint: CalibrationFingerprint::new(9, &["p"], geom),
+        fingerprint: CalibrationFingerprint::new(9, [0u8; 32], &["p"], geom),
         layer_mask: 0b1010,
         simhash_seed: DEFAULT_SIMHASH_SEED,
         sig_policy: SigMatchPolicy::SUBBAND_4X4,
@@ -994,7 +994,7 @@ space hub_with_view {
         envelope.calibrated_min_coherence = 0.5;
         envelope.calibrated_max_guard_margin = 0.9;
         let artifact = CalibrationProfile {
-            fingerprint: CalibrationFingerprint::new(11, &["p"], geom),
+            fingerprint: CalibrationFingerprint::new(11, [0u8; 32], &["p"], geom),
             layer_mask: 0b1010,
             simhash_seed: DEFAULT_SIMHASH_SEED,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,

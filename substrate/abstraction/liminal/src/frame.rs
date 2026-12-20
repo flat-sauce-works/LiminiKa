@@ -3,8 +3,9 @@
 
 //! Universal width-4 boundary frame primitives (`Lv.0`, `#![no_std]`, `0 alloc`, `0 float`,
 //! `0 unsafe`):
-//! - [`CanonicalLacuna4`]: left-packed canonical 4-lane [`Lacuna`] input rejecting gapped raw bytes
-//!   at ingress so hot-path table lookup executes branchlessly.
+//! - [`Lanes4`]: position-preserving 4-lane [`Lacuna`] input (all `256` states) validated against
+//!   an explicit 4-bit `active_mask` at ingress so inactive lanes cannot carry stray bits and
+//!   hot-path table lookup executes branchlessly.
 //! - [`LacunaRuleTable`]: 64-byte flat 256-state × 2-bit evaluation table obeying the 4-partition
 //!   constitution (`1` Arity-0, `15` pure `Interior`, `65` `Exterior` contact, `175` `Undefined`),
 //!   with O(1) point-wise verification ([`check_entry_constitution`]) and `0 float` structural diff.
@@ -13,11 +14,11 @@
 //! - [`BoundaryPath`], [`PathBound`], and [`Pathless`]: zero-alloc window-relative macro path
 //!   tracking (`MAX_PATH_DEPTH <= 4`) and irreversible path stripping at micro/physical boundaries.
 //!
-//! 1. Downstream code cannot forge [`CanonicalLacuna4`] bypassing left-packed validation (`E0451`):
+//! 1. Downstream code cannot forge [`Lanes4`] bypassing `active_mask` validation (`E0451`):
 //!
 //! ```compile_fail,E0451
-//! use liminika_liminal::CanonicalLacuna4;
-//! let _forged = CanonicalLacuna4(0b00_00_01_00);
+//! use liminika_liminal::Lanes4;
+//! let _forged = Lanes4(0b00_00_01_00);
 //! ```
 //!
 //! 2. [`Pathless`] strips [`BoundaryPath`] irreversibly and exposes no `.path()` accessor (`E0599`):
@@ -36,8 +37,8 @@ use crate::invariants::{
     ATOMIC_FRAME_BYTES, BOUNDARY_PATH_ALIGN, BOUNDARY_PATH_BYTES, LACUNA_CODE_UNDEFINED,
     LACUNA_CODE_UNOBSERVED, LACUNA_CONSTITUTION_ALLOWED_MASKS, LACUNA_LANE_BITS, LACUNA_LANE_MASK,
     LACUNA_LANE1_SHIFT, LACUNA_LANE2_SHIFT, LACUNA_LANE3_SHIFT, LACUNA_PAIR_DIFF_MASK,
-    LACUNA_TABLE_STATES, MAX_PATH_DEPTH, MAX_RULES_PER_CELL, REJECT_CODE_ALLOW,
-    REJECT_CODE_MASK_UNOBSERVED, REJECT_CODE_VETO_UNDEFINED,
+    LACUNA_TABLE_STATES, LANES4_ACTIVE_MASK_ALL, MAX_PATH_DEPTH, MAX_RULES_PER_CELL,
+    REJECT_CODE_ALLOW, REJECT_CODE_MASK_UNOBSERVED, REJECT_CODE_VETO_UNDEFINED,
 };
 
 /// Fail-closed error returned by [`LacunaRuleTable`] and [`RejectFilter`] validation/evaluation.
@@ -57,10 +58,13 @@ pub enum LacunaTableError {
         /// Invalid 2-bit code (`3`).
         code: u8,
     },
-    /// Raw 4-lane byte violated left-packed canonical ordering (contained an `Unobserved` gap).
-    NonCanonicalInput {
+    /// Raw 4-lane byte or `active_mask` violated lane-mask bounds (`(active_mask & !0x0F) != 0` or
+    /// an inactive lane carried a non-`Unobserved` 2-bit code).
+    InvalidLaneInput {
         /// Rejected packed 8-bit lane byte.
         raw_lanes4: u8,
+        /// Rejected 4-bit active parent/lane mask.
+        active_mask: u8,
     },
 }
 
@@ -78,9 +82,12 @@ impl fmt::Display for LacunaTableError {
                 f,
                 "reject filter carries invalid 2-bit code {code} at state {state_index}"
             ),
-            Self::NonCanonicalInput { raw_lanes4 } => write!(
+            Self::InvalidLaneInput {
+                raw_lanes4,
+                active_mask,
+            } => write!(
                 f,
-                "non-canonical gapped 4-lane lacuna input: 0x{raw_lanes4:02X}"
+                "invalid 4-lane lacuna input 0x{raw_lanes4:02X} for active_mask 0x{active_mask:02X}"
             ),
         }
     }
@@ -99,16 +106,23 @@ pub const fn max_lane_code4(raw_lanes4: u8) -> u8 {
     if m01 >= m23 { m01 } else { m23 }
 }
 
-/// Returns `true` iff `raw_lanes4` is left-packed canonical (no non-`Unobserved` lane appears
-/// after an `Unobserved` lane).
+/// Returns `true` iff `active_mask` uses only the low 4 bits (`0x00..=0x0F`) and every inactive
+/// lane (`(active_mask & (1 << i)) == 0`) carries `LACUNA_CODE_UNOBSERVED` (`0`).
 #[inline(always)]
 #[must_use]
-pub const fn is_canonical_raw_lanes4(raw_lanes4: u8) -> bool {
-    let nz0 = (raw_lanes4 & LACUNA_LANE_MASK) != LACUNA_CODE_UNOBSERVED;
-    let nz1 = ((raw_lanes4 >> LACUNA_LANE1_SHIFT) & LACUNA_LANE_MASK) != LACUNA_CODE_UNOBSERVED;
-    let nz2 = ((raw_lanes4 >> LACUNA_LANE2_SHIFT) & LACUNA_LANE_MASK) != LACUNA_CODE_UNOBSERVED;
-    let nz3 = ((raw_lanes4 >> LACUNA_LANE3_SHIFT) & LACUNA_LANE_MASK) != LACUNA_CODE_UNOBSERVED;
-    (!nz1 | nz0) & (!nz2 | nz1) & (!nz3 | nz2)
+pub const fn is_valid_raw_lanes4(raw_lanes4: u8, active_mask: u8) -> bool {
+    if (active_mask & !LANES4_ACTIVE_MASK_ALL) != 0 {
+        return false;
+    }
+    let mut i = 0u8;
+    while (i as usize) < MAX_RULES_PER_CELL {
+        let code = (raw_lanes4 >> (i * LACUNA_LANE1_SHIFT)) & LACUNA_LANE_MASK;
+        if (active_mask & (1u8 << i)) == 0 && code != LACUNA_CODE_UNOBSERVED {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// O(1) point-wise constitutional verification for a single `(raw_lanes4, output)` table entry.
@@ -134,66 +148,74 @@ const fn write_packed_2bit(packed: &mut [u8; ATOMIC_FRAME_BYTES], state_index: u
         (packed[byte_idx] & !(LACUNA_LANE_MASK << shift)) | ((code & LACUNA_LANE_MASK) << shift);
 }
 
-/// Left-packed canonical 4-lane [`Lacuna`] input validated at ingress (`#[repr(transparent)]`).
+/// Position-preserving 4-lane [`Lacuna`] input validated at ingress (`#[repr(transparent)]`,
+/// covering all `256` 4-lane slot states without collapsing parent identity).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct CanonicalLacuna4(u8);
+pub struct Lanes4(u8);
 
-impl CanonicalLacuna4 {
-    /// Empty Arity-0 canonical input (`[Unobserved; 4]`).
+impl Lanes4 {
+    /// Empty Arity-0 input (`[Unobserved; 4]`).
     pub const EMPTY: Self = Self(0);
 
-    /// Validates that `raw_lanes4` is left-packed canonical, returning `None` on any gap.
+    /// Validates `raw_lanes4` against `active_mask` (`0x00..=0x0F`), rejecting upper mask bits
+    /// (`(active_mask & !0x0F) != 0`) and any non-`Unobserved` value in an inactive lane.
+    ///
+    /// # Errors
+    /// Returns [`LacunaTableError::InvalidLaneInput`] on invalid `active_mask` or inactive-lane
+    /// garbage bits.
     #[inline(always)]
-    #[must_use]
-    pub const fn try_from_raw(raw_lanes4: u8) -> Option<Self> {
-        if is_canonical_raw_lanes4(raw_lanes4) {
-            Some(Self(raw_lanes4))
+    pub const fn try_from_raw(raw_lanes4: u8, active_mask: u8) -> Result<Self, LacunaTableError> {
+        if is_valid_raw_lanes4(raw_lanes4, active_mask) {
+            Ok(Self(raw_lanes4))
         } else {
-            None
+            Err(LacunaTableError::InvalidLaneInput {
+                raw_lanes4,
+                active_mask,
+            })
         }
     }
 
-    /// Packs 4 [`Lacuna`] readings into a left-packed [`CanonicalLacuna4`], returning `None` if an
-    /// `Unobserved` gap precedes an active lane.
+    /// Packs 4 position-preserving [`Lacuna`] readings into [`Lanes4`] validated against
+    /// `active_mask` (`0x00..=0x0F`).
+    ///
+    /// # Errors
+    /// Returns [`LacunaTableError::InvalidLaneInput`] if `active_mask` has upper bits set or any
+    /// inactive slot carries a non-`Unobserved` reading.
     #[inline(always)]
-    #[must_use]
-    pub const fn try_from_lanes(lanes: [Lacuna; MAX_RULES_PER_CELL]) -> Option<Self> {
+    pub const fn try_from_lanes(
+        lanes: [Lacuna; MAX_RULES_PER_CELL],
+        active_mask: u8,
+    ) -> Result<Self, LacunaTableError> {
         let [l0, l1, l2, l3] = lanes;
         let raw = l0.code()
             | (l1.code() << LACUNA_LANE1_SHIFT)
             | (l2.code() << LACUNA_LANE2_SHIFT)
             | (l3.code() << LACUNA_LANE3_SHIFT);
-        Self::try_from_raw(raw)
+        Self::try_from_raw(raw, active_mask)
     }
 
-    /// Compacts 4 [`Lacuna`] readings into left-packed canonical order while preserving active
-    /// lane order.
+    /// Packs 4 [`Lacuna`] readings where all 4 lane positions are wired (`active_mask = 0x0F`).
     #[inline(always)]
     #[must_use]
-    pub const fn pack_left(lanes: [Lacuna; MAX_RULES_PER_CELL]) -> Self {
-        let mut raw = 0u8;
-        let mut shift = 0u8;
-        let mut i = 0usize;
-        while i < MAX_RULES_PER_CELL {
-            let code = lanes[i].code();
-            if code != LACUNA_CODE_UNOBSERVED {
-                raw |= code << shift;
-                shift += LACUNA_LANE_BITS;
-            }
-            i += 1;
-        }
-        Self(raw)
+    pub const fn from_all_lanes(lanes: [Lacuna; MAX_RULES_PER_CELL]) -> Self {
+        let [l0, l1, l2, l3] = lanes;
+        Self(
+            l0.code()
+                | (l1.code() << LACUNA_LANE1_SHIFT)
+                | (l2.code() << LACUNA_LANE2_SHIFT)
+                | (l3.code() << LACUNA_LANE3_SHIFT),
+        )
     }
 
-    /// Returns the packed canonical 8-bit representation.
+    /// Returns the packed 8-bit position-preserving representation.
     #[inline(always)]
     #[must_use]
     pub const fn raw(self) -> u8 {
         self.0
     }
 
-    /// Unpacks the 4 lanes in canonical order (`lanes[0..arity]` are non-`Unobserved`).
+    /// Unpacks the 4 lanes in exact slot position order (`0..4`).
     #[inline(always)]
     #[must_use]
     pub const fn lanes(self) -> [Lacuna; MAX_RULES_PER_CELL] {
@@ -205,15 +227,27 @@ impl CanonicalLacuna4 {
         ]
     }
 
-    /// Returns the number of active (non-`Unobserved`) lanes (`0..=4`).
+    /// Returns the 4-bit bitmask of observed (non-`Unobserved`) lanes (`0x00..=0x0F`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn observed_mask(self) -> u8 {
+        let mut mask = 0u8;
+        let mut i = 0u8;
+        while (i as usize) < MAX_RULES_PER_CELL {
+            let code = (self.0 >> (i * LACUNA_LANE1_SHIFT)) & LACUNA_LANE_MASK;
+            if code != LACUNA_CODE_UNOBSERVED {
+                mask |= 1u8 << i;
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    /// Returns the number of observed (non-`Unobserved`) lanes (`0..=4`).
     #[inline(always)]
     #[must_use]
     pub const fn arity(self) -> u8 {
-        let n0 = ((self.0 & LACUNA_LANE_MASK) != 0) as u8;
-        let n1 = (((self.0 >> LACUNA_LANE1_SHIFT) & LACUNA_LANE_MASK) != 0) as u8;
-        let n2 = (((self.0 >> LACUNA_LANE2_SHIFT) & LACUNA_LANE_MASK) != 0) as u8;
-        let n3 = (((self.0 >> LACUNA_LANE3_SHIFT) & LACUNA_LANE_MASK) != 0) as u8;
-        n0 + n1 + n2 + n3
+        self.observed_mask().count_ones() as u8
     }
 
     /// Returns the lossless dominant [`Lacuna`] across all 4 lanes.
@@ -300,27 +334,32 @@ impl LacunaRuleTable {
         &self.packed
     }
 
-    /// Branchless `O(1)` evaluation of a validated [`CanonicalLacuna4`] input.
+    /// Branchless `O(1)` evaluation of a validated position-preserving [`Lanes4`] input.
     #[inline(always)]
     #[must_use]
-    pub const fn eval(&self, input: CanonicalLacuna4) -> Lacuna {
+    pub const fn eval(&self, input: Lanes4) -> Lacuna {
         Lacuna::from_code(read_packed_2bit(&self.packed, input.raw()))
     }
 
-    /// `O(1)` point-wise checked evaluation over raw untrusted table bytes and raw `raw_lanes4`,
-    /// rejecting gapped inputs and constitutional violations without scanning all 256 entries.
+    /// `O(1)` point-wise checked evaluation over raw untrusted table bytes, `raw_lanes4`, and
+    /// `active_mask`, rejecting invalid masks, inactive-lane garbage bits, and constitutional
+    /// violations without scanning all 256 entries.
     ///
     /// # Errors
-    /// Returns [`LacunaTableError::NonCanonicalInput`] if `raw_lanes4` has an `Unobserved` gap, or
-    /// [`LacunaTableError::ConstitutionViolation`] if the indexed entry violates the 4-partition
-    /// constitution.
+    /// Returns [`LacunaTableError::InvalidLaneInput`] if `active_mask` has upper bits set or any
+    /// inactive lane is non-`Unobserved`, or [`LacunaTableError::ConstitutionViolation`] if the
+    /// indexed entry violates the 4-partition constitution.
     #[inline]
     pub const fn eval_raw_checked(
         packed: &[u8; ATOMIC_FRAME_BYTES],
         raw_lanes4: u8,
+        active_mask: u8,
     ) -> Result<Lacuna, LacunaTableError> {
-        if !is_canonical_raw_lanes4(raw_lanes4) {
-            return Err(LacunaTableError::NonCanonicalInput { raw_lanes4 });
+        if !is_valid_raw_lanes4(raw_lanes4, active_mask) {
+            return Err(LacunaTableError::InvalidLaneInput {
+                raw_lanes4,
+                active_mask,
+            });
         }
         let output = Lacuna::from_code(read_packed_2bit(packed, raw_lanes4));
         if !check_entry_constitution(raw_lanes4, output) {
@@ -615,8 +654,8 @@ impl<T> Pathless<T> {
 }
 
 const _: () = {
-    assert!(size_of::<CanonicalLacuna4>() == 1);
-    assert!(align_of::<CanonicalLacuna4>() == 1);
+    assert!(size_of::<Lanes4>() == 1);
+    assert!(align_of::<Lanes4>() == 1);
     assert!(size_of::<LacunaRuleTable>() == ATOMIC_FRAME_BYTES);
     assert!(align_of::<LacunaRuleTable>() == ATOMIC_FRAME_BYTES);
     assert!(size_of::<RejectFilter>() == ATOMIC_FRAME_BYTES);
@@ -636,44 +675,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_lacuna4_rejects_gaps_and_preserves_left_packed_states() {
-        assert_eq!(CanonicalLacuna4::EMPTY.raw(), 0);
-        assert_eq!(CanonicalLacuna4::EMPTY.arity(), 0);
-        assert_eq!(CanonicalLacuna4::EMPTY.max_lacuna(), Lacuna::Unobserved);
+    fn lanes4_enforces_active_mask_boundary_cases_and_preserves_all_256_positions() {
+        assert_eq!(Lanes4::EMPTY.raw(), 0);
+        assert_eq!(Lanes4::EMPTY.arity(), 0);
+        assert_eq!(Lanes4::EMPTY.observed_mask(), 0);
+        assert_eq!(Lanes4::EMPTY.max_lacuna(), Lacuna::Unobserved);
 
-        let mut canonical_count = 0usize;
-        for raw in 0u8..=255 {
-            let opt = CanonicalLacuna4::try_from_raw(raw);
-            if is_canonical_raw_lanes4(raw) {
-                let c = opt.expect("canonical byte accepted");
-                assert_eq!(c.raw(), raw);
-                let lanes = c.lanes();
-                assert_eq!(CanonicalLacuna4::try_from_lanes(lanes), Some(c));
-                canonical_count += 1;
-            } else {
-                assert!(opt.is_none(), "gapped byte 0x{raw:02X} must fail closed");
-            }
+        // Case 1: active_mask == 0 && raw_lanes4 == 0 -> valid Arity-0 Unobserved.
+        assert_eq!(Lanes4::try_from_raw(0x00, 0x00), Ok(Lanes4::EMPTY));
+
+        // Case 2: active_mask == 0 && raw_lanes4 != 0 -> Fail-Closed InvalidLaneInput.
+        for raw in 1u8..=255 {
+            assert_eq!(
+                Lanes4::try_from_raw(raw, 0x00),
+                Err(LacunaTableError::InvalidLaneInput {
+                    raw_lanes4: raw,
+                    active_mask: 0x00,
+                })
+            );
         }
-        // Valid left-packed states over 4 lanes with 3 non-zero codes: 1 + 3 + 9 + 27 + 81 = 121.
-        assert_eq!(canonical_count, 121);
 
-        let compacted = CanonicalLacuna4::pack_left([
-            Lacuna::Unobserved,
-            Lacuna::Interior,
-            Lacuna::Unobserved,
-            Lacuna::Exterior,
-        ]);
-        assert_eq!(
-            compacted.lanes(),
+        // Case 3: upper 4 bits of active_mask non-zero -> Fail-Closed InvalidLaneInput.
+        for bad_mask in [0x10u8, 0x20, 0x40, 0x80, 0x1F, 0xFF] {
+            assert_eq!(
+                Lanes4::try_from_raw(0x00, bad_mask),
+                Err(LacunaTableError::InvalidLaneInput {
+                    raw_lanes4: 0x00,
+                    active_mask: bad_mask,
+                })
+            );
+        }
+
+        // Case 4: gapped position-preserving (U, I, U, U) = 0x04 valid for 0b0010, rejected for 0b0001.
+        let gapped = Lanes4::try_from_lanes(
             [
-                Lacuna::Interior,
-                Lacuna::Exterior,
                 Lacuna::Unobserved,
-                Lacuna::Unobserved
-            ]
+                Lacuna::Interior,
+                Lacuna::Unobserved,
+                Lacuna::Unobserved,
+            ],
+            0b0010,
+        )
+        .expect("gapped position-preserving lane 1 accepted");
+        assert_eq!(gapped.raw(), 0x04);
+        assert_eq!(gapped.observed_mask(), 0b0010);
+        assert_eq!(gapped.arity(), 1);
+        assert_eq!(
+            Lanes4::try_from_raw(0x04, 0b0001),
+            Err(LacunaTableError::InvalidLaneInput {
+                raw_lanes4: 0x04,
+                active_mask: 0b0001,
+            })
         );
-        assert_eq!(compacted.arity(), 2);
-        assert_eq!(compacted.max_lacuna(), Lacuna::Exterior);
+
+        // Full 256-state roundtrip under active_mask = 0x0F.
+        for raw in 0u8..=255 {
+            let l4 = Lanes4::try_from_raw(raw, LANES4_ACTIVE_MASK_ALL).expect("all 256 valid");
+            assert_eq!(l4.raw(), raw);
+            let lanes = l4.lanes();
+            assert_eq!(Lanes4::from_all_lanes(lanes), l4);
+            assert_eq!(Lanes4::try_from_lanes(lanes, l4.observed_mask()), Ok(l4));
+        }
     }
 
     #[test]
@@ -688,19 +750,24 @@ mod tests {
         assert!(join.validate().is_ok());
 
         for s in 0u8..=255 {
-            if let Some(c) = CanonicalLacuna4::try_from_raw(s) {
-                assert_eq!(join.eval(c), c.max_lacuna());
-                assert_eq!(
-                    LacunaRuleTable::eval_raw_checked(join.as_bytes(), s),
-                    Ok(c.max_lacuna())
-                );
-            } else {
-                assert_eq!(
-                    LacunaRuleTable::eval_raw_checked(join.as_bytes(), s),
-                    Err(LacunaTableError::NonCanonicalInput { raw_lanes4: s })
-                );
-            }
+            let l4 = Lanes4::try_from_raw(s, LANES4_ACTIVE_MASK_ALL).expect("valid state");
+            assert_eq!(join.eval(l4), l4.max_lacuna());
+            assert_eq!(
+                LacunaRuleTable::eval_raw_checked(join.as_bytes(), s, LANES4_ACTIVE_MASK_ALL),
+                Ok(l4.max_lacuna())
+            );
         }
+        assert_eq!(
+            LacunaRuleTable::eval_raw_checked(join.as_bytes(), 0x04, 0b0010),
+            Ok(Lacuna::Interior)
+        );
+        assert_eq!(
+            LacunaRuleTable::eval_raw_checked(join.as_bytes(), 0x04, 0b0001),
+            Err(LacunaTableError::InvalidLaneInput {
+                raw_lanes4: 0x04,
+                active_mask: 0b0001,
+            })
+        );
 
         // Mutating one entry in each partition to an illegal output fails both validate and O(1) eval.
         let illegal_cases = [
@@ -720,7 +787,7 @@ mod tests {
                 })
             );
             assert_eq!(
-                LacunaRuleTable::eval_raw_checked(&raw, state),
+                LacunaRuleTable::eval_raw_checked(&raw, state, LANES4_ACTIVE_MASK_ALL),
                 Err(LacunaTableError::ConstitutionViolation {
                     state_index: state,
                     output: bad_out,
@@ -754,11 +821,11 @@ mod tests {
         let composed = f_mask.compose(&f_veto);
         let filtered = composed.apply_to(&join).expect("valid filtered table");
         assert_eq!(
-            filtered.eval(CanonicalLacuna4::try_from_raw(0x01).unwrap()),
+            filtered.eval(Lanes4::try_from_raw(0x01, 0b0001).unwrap()),
             Lacuna::Undefined
         );
         assert_eq!(
-            filtered.eval(CanonicalLacuna4::try_from_raw(0x02).unwrap()),
+            filtered.eval(Lanes4::try_from_raw(0x02, 0b0001).unwrap()),
             Lacuna::Unobserved
         );
         // Undefined state 0x03 is never demoted even under MaskToUnobserved.
@@ -767,7 +834,7 @@ mod tests {
             .unwrap();
         let kept_undef = mask_undef.apply_to(&join).expect("undef stays undef");
         assert_eq!(
-            kept_undef.eval(CanonicalLacuna4::try_from_raw(0x03).unwrap()),
+            kept_undef.eval(Lanes4::try_from_raw(0x03, 0b0001).unwrap()),
             Lacuna::Undefined
         );
         assert_eq!(join.structural_diff(&filtered), 2);
@@ -818,7 +885,10 @@ mod tests {
                 state_index: 1,
                 code: 3,
             },
-            LacunaTableError::NonCanonicalInput { raw_lanes4: 0x04 },
+            LacunaTableError::InvalidLaneInput {
+                raw_lanes4: 0x04,
+                active_mask: 0b0001,
+            },
         ];
         for err in errs {
             let mut sink = CountSink(0);

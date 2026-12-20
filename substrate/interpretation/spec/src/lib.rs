@@ -38,8 +38,10 @@ pub fn parse_and_validate_lmnk(src: &str) -> Result<SpecDocument, SpecError> {
 mod tests {
     use super::*;
 
-    const SAMPLE_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const SAMPLE_BLAKE3: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const SAMPLE_BLAKE3_A: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SAMPLE_BLAKE3_B: &str =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     #[test]
     fn parses_structure_only_hierarchy_resources_and_detaches_local_cleanly() {
@@ -48,12 +50,12 @@ mod tests {
 // Universal structure-only blueprint
 resource ref_table {{
     path = "assets/ref_table.bin"
-    sha256 = "{SAMPLE_SHA256}"
+    blake3 = "{SAMPLE_BLAKE3_A}"
 }}
 
 resource fast_table {{
     path = "assets/fast_table.bin"
-    blake3 = "{SAMPLE_BLAKE3}"
+    blake3 = "{SAMPLE_BLAKE3_B}"
 }}
 
 space root {{
@@ -150,12 +152,21 @@ space root {
         let bad_digest = r#"
 resource bad {
     path = "a.bin"
-    sha256 = "not_a_64_char_hex"
+    blake3 = "not_a_64_char_hex"
 }
 space root {}
 "#;
         let err3 = parse_and_validate_lmnk(bad_digest).unwrap_err();
         assert_eq!(err3.kind, SpecErrorKind::InvalidDigest);
+
+        // Legacy `sha256` property is rejected fail-closed as an unknown property.
+        let rejected_legacy = format!(
+            "resource legacy {{\n    path = \"a.bin\"\n    sha256 = \"{SAMPLE_BLAKE3_A}\"\n}}\nspace root {{}}\n"
+        );
+        assert_eq!(
+            parse_and_validate_lmnk(&rejected_legacy).unwrap_err().kind,
+            SpecErrorKind::SyntaxError
+        );
 
         for root_with_parent_port in [
             "space root {\n    parent_port = ghost\n}\n",

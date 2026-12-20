@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/src/container.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Category 5: Generic `LMNK` Container v3 (`0x0000_0A00`) 64B-aligned binary container C-ABI
+//! Category 5: Generic `LMNK` (`0x0000_0A00`) 64B-aligned binary container C-ABI
 //! exports (`lmnk_container_write`, `lmnk_container_verify`, `lmnk_container_find_section`).
 
 use core::mem::size_of;
@@ -9,7 +9,7 @@ use core::mem::size_of;
 use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_KNOWN_FLAGS, ContainerError,
     ContainerView, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SectionInput,
-    encode_container_with_len, required_container_len,
+    encode_container_with_len, is_valid_container_profile_kind, required_container_len,
 };
 
 use crate::types::{
@@ -97,7 +97,7 @@ pub unsafe extern "C" fn lmnk_container_write(
                 let p_copy =
                     ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &[out_range, written_range])?;
                 let p = p_copy.get();
-                if p.reserved != 0
+                if p.format_minor != 0
                     || section_count > (MAX_CONTAINER_SECTIONS as usize)
                     || (p.container_flags & !CONTAINER_KNOWN_FLAGS) != 0
                 {
@@ -155,6 +155,9 @@ pub unsafe extern "C" fn lmnk_container_write(
         };
 
         let p = p_copy.get();
+        if !is_valid_container_profile_kind(p.profile_kind) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
         let active = &stack_sections[..section_count];
         let required = match required_container_len(active) {
             Ok(len) => len,
@@ -174,6 +177,7 @@ pub unsafe extern "C" fn lmnk_container_write(
         };
 
         match encode_container_with_len(
+            p.profile_kind,
             p.container_flags,
             p.topology_crc32,
             p.timestamp_epoch_sec,
@@ -247,13 +251,14 @@ pub unsafe extern "C" fn lmnk_container_verify(
             version: hdr.version,
             topology_crc32: hdr.topology_crc32,
             container_flags: hdr.container_flags,
-            section_table_offset: hdr.section_table_offset,
+            profile_kind: hdr.profile_kind,
+            format_minor: hdr.format_minor,
             total_size: hdr.total_size,
             timestamp_epoch_sec: hdr.timestamp_epoch_sec,
             header_crc32: hdr.header_crc32,
             section_table_crc32: hdr.section_table_crc32,
             section_count: hdr.section_count,
-            header_size: hdr.header_size,
+            header_reserved: hdr.header_reserved,
             is_local: u8::from((hdr.container_flags & CONTAINER_FLAG_LOCAL) != 0),
             is_portable: u8::from((hdr.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0),
             reserved: [0; 10],

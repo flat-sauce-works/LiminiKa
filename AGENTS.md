@@ -19,7 +19,7 @@ Non-exempt directories enforce `<= 4` immediate subdirectories.
 
 ### Pure Substrate (`substrate/`, Domain-Agnostic, `0` Ext Deps, `0` OS I/O, WASM)
 
-- `substrate/abstraction/liminal` (`Lv.0`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Lacuna`, `CanonicalLacuna4`, `64 B` `LacunaRuleTable`, `RejectFilter`, `BoundaryPath`/`PathBound`/`Pathless`, `Clearance`, `BoundaryPulse`, wire SSOT [`invariants.rs`](./substrate/abstraction/liminal/src/invariants.rs).
+- `substrate/abstraction/liminal` (`Lv.0`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Lacuna`, `Lanes4`, `64 B` `LacunaRuleTable`, `RejectFilter`, `BoundaryPath`/`PathBound`/`Pathless`, `Clearance`, `BoundaryPulse`, wire SSOT [`invariants.rs`](./substrate/abstraction/liminal/src/invariants.rs).
 - `substrate/abstraction/kernel` (`Lv.1`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `step_kernel`, `ValidatedTopology`, `ContactLens`, `lane_select`.
 - `substrate/abstraction/core` (`Lv.2`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Aligned64`, CRC32, `vector_scale`, `LMNK` container, `TraceBank`/`BoundBank`.
 - `substrate/interpretation/spec` (`Lv.3`): `std`, `0 unsafe`/`float`/`fs`/`net`/`ext`, WASM — `.lmnk` parser, 4 root domains (`State`/`Contact`/`Trace`/`Verify`, Active-only-cites-Active), `detach_local`, renderer.

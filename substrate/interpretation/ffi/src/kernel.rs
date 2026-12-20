@@ -14,7 +14,7 @@ use liminika_kernel::{
     ValidatedTopologyRef, step_kernel_validated,
 };
 use liminika_liminal::{
-    CanonicalLacuna4, MAX_PORTS, MAX_RULES_PER_CELL, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY,
+    Lanes4, MAX_PORTS, MAX_RULES_PER_CELL, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_SECRET, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK,
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, TagClause,
 };
@@ -315,13 +315,14 @@ pub unsafe extern "C" fn lmnk_kernel_step(
 }
 
 /// Evaluates a minimal 24-byte Prefix-Compat [`LmnkPublicEvalParams`] packet over the built-in
-/// 4-port public default topology (mapping `raw_lanes4` lanes `0..4` 1:1 onto public ports `0..4`)
-/// and writes a natural-aligned 64-byte [`LmnkBoundaryPulse`] into `pulse_out` (`0 alloc`,
-/// `0 float`, `0 liminika-runtime` dependency).
+/// 4-port public default topology (mapping position-preserving `raw_lanes4` lanes `0..=3` validated
+/// by `active_mask` 1:1 onto public ports `0..=3`) and writes a natural-aligned 64-byte
+/// [`LmnkBoundaryPulse`] into `pulse_out` (`0 alloc`, `0 float`, `0 liminika-runtime` dependency).
 ///
-/// Rejects secret/local-only or unknown `policy_tag`/`restrict_mask` bits, non-canonical gapped
-/// `raw_lanes4`, `external_fault >= 2`, out-of-range Q15/Q7 inputs, and non-zero `reserved` bytes
-/// fail-closed with [`LMNK_ERR_INVALID_ARGUMENT`]. On any error, `*pulse_out` is left unchanged.
+/// Rejects secret/local-only or unknown `policy_tag`/`restrict_mask` bits, invalid `active_mask`
+/// or inactive non-zero lanes in `raw_lanes4`, `external_fault >= 2`, out-of-range Q15/Q7 inputs,
+/// and non-zero `reserved` bytes fail-closed with [`LMNK_ERR_INVALID_ARGUMENT`]. On any error,
+/// `*pulse_out` is left unchanged.
 ///
 /// # Safety
 /// `params` and `pulse_out` must either be `NULL` (rejected fail-closed) or point to valid
@@ -353,7 +354,7 @@ pub unsafe extern "C" fn lmnk_eval_public_default(
         const FORBIDDEN_PUBLIC_RESTRICT: u8 =
             !RESTRICT_KNOWN_MASK | RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
 
-        if p.reserved != [0; 5]
+        if p.reserved != [0; 4]
             || p.external_fault >= 2
             || p.pressure_q15 > Q15_UNIT
             || p.load_sample_q15 > Q15_UNIT
@@ -365,7 +366,7 @@ pub unsafe extern "C" fn lmnk_eval_public_default(
         {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        let Some(canonical) = CanonicalLacuna4::try_from_raw(p.raw_lanes4) else {
+        let Ok(lanes4) = Lanes4::try_from_raw(p.raw_lanes4, p.active_mask) else {
             return LMNK_ERR_INVALID_ARGUMENT;
         };
         let Ok(validated_topo) = ValidatedTopologyRef::try_from_ref(&DEFAULT_PUBLIC_TOPOLOGY)
@@ -373,7 +374,7 @@ pub unsafe extern "C" fn lmnk_eval_public_default(
             return LMNK_ERR_TOPOLOGY_INVALID;
         };
 
-        let lanes = canonical.lanes();
+        let lanes = lanes4.lanes();
         let mut observations = [PortObservation::unobserved(); MAX_PORTS];
         let mut active_mask = 0u16;
         let mut i = 0usize;

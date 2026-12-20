@@ -60,9 +60,9 @@ pub const LMNK_CAP_ZERO_ALLOC_CORE: u64 = 1 << 4;
 /// Capability bit `5`: strictly zero floating-point arithmetic across all kernel & bank paths.
 pub const LMNK_CAP_ZERO_FLOAT_KERNEL: u64 = 1 << 5;
 
-/// Capability bit `6`: container codec supports `LMNK` Container v3 (`0x0000_0A00`) with full
-/// header, section-table, and payload CRC32 verification.
-pub const LMNK_CAP_CONTAINER_V3_CRC32: u64 = 1 << 6;
+/// Capability bit `6`: container codec supports `LMNK` container framing with full header,
+/// section-table, and payload CRC32 verification.
+pub const LMNK_CAP_CONTAINER_CRC32: u64 = 1 << 6;
 
 /// Capability bit `7`: 64-byte flat 256-state `LacunaRuleTable` & `RejectFilter` exports available.
 pub const LMNK_CAP_LACUNA_TABLE_64B: u64 = 1 << 7;
@@ -383,7 +383,7 @@ pub struct LmnkPublicEvalParams {
     pub pressure_q15: u16,
     /// Live load sample in Q0.15 (`0..=32768`, offset `10`).
     pub load_sample_q15: u16,
-    /// Left-packed canonical 4-lane `Lacuna` reading mapped 1:1 onto default public ports `0..4`
+    /// Position-preserving 4-lane `Lacuna` reading mapped 1:1 onto default public ports `0..=3`
     /// (offset `12`).
     pub raw_lanes4: u8,
     /// Public `PolicyTag` bits (secret, local-only, and reserved bits fail closed, offset `13`).
@@ -398,8 +398,11 @@ pub struct LmnkPublicEvalParams {
     pub confidence_q7: u8,
     /// External fault sentinel (`0` = normal, `1` = fault; `>= 2` rejected fail-closed, offset `18`).
     pub external_fault: u8,
-    /// Explicit zero-initialized reserved tail bytes (must be zero, offset `19..24`).
-    pub reserved: [u8; 5],
+    /// Four-bit active lane mask (`0x00..=0x0F`; upper bits or inactive non-zero lanes fail closed,
+    /// offset `19`).
+    pub active_mask: u8,
+    /// Explicit zero-initialized reserved tail bytes (must be zero, offset `20..24`).
+    pub reserved: [u8; 4],
 }
 
 /// Versioned 64-byte (`#[repr(C)]`, natural `align(8)`) ABI handshake and layout summary populated
@@ -682,9 +685,12 @@ pub struct LmnkContainerWriteParams {
     pub container_flags: u32,
     /// Bound topology integrity CRC32 (`0` if unbound).
     pub topology_crc32: u32,
-    /// Explicit zero-initialized reserved word (must be zero).
-    pub reserved: u32,
-    /// Logical or wall-clock epoch timestamp in seconds.
+    /// Container profile discriminator (`1=State`, `2=Cache`, `3=PackageAsset`, `4=Trace`, or
+    /// `0x8000..=0xFFFF`; `0` rejected fail-closed, offset `12`).
+    pub profile_kind: u16,
+    /// Container minor format revision (currently `0`; non-zero rejected fail-closed, offset `14`).
+    pub format_minor: u16,
+    /// Logical or wall-clock epoch timestamp in seconds (offset `16`).
     pub timestamp_epoch_sec: u64,
 }
 
@@ -703,25 +709,27 @@ pub struct LmnkContainerVerifyReport {
     pub topology_crc32: u32,
     /// Validated `CONTAINER_FLAG_*` bitmask.
     pub container_flags: u32,
-    /// Byte offset of section directory (`64`).
-    pub section_table_offset: u32,
-    /// Exact validated container byte length.
+    /// Validated container profile discriminator (`1..=4` or `0x8000..=0xFFFF`, offset `20`).
+    pub profile_kind: u16,
+    /// Validated container minor format revision (`0`, offset `22`).
+    pub format_minor: u16,
+    /// Exact validated container byte length (offset `24`).
     pub total_size: u64,
-    /// Header timestamp in epoch seconds.
+    /// Header timestamp in epoch seconds (offset `32`).
     pub timestamp_epoch_sec: u64,
-    /// Validated header IEEE 802.3 CRC32.
+    /// Validated header IEEE 802.3 CRC32 (offset `40`).
     pub header_crc32: u32,
-    /// Validated section-table IEEE 802.3 CRC32 (`0` when `section_count == 0`).
+    /// Validated section-table IEEE 802.3 CRC32 (`0` when `section_count == 0`, offset `44`).
     pub section_table_crc32: u32,
-    /// Number of validated sections (`0..=32`).
+    /// Number of validated sections (`0..=32`, offset `48`).
     pub section_count: u16,
-    /// Fixed header byte size (`64`).
-    pub header_size: u16,
-    /// `1` if `CONTAINER_FLAG_LOCAL` is set, else `0`.
+    /// Validated header reserved word (`0`, offset `50`).
+    pub header_reserved: u16,
+    /// `1` if `CONTAINER_FLAG_LOCAL` is set, else `0` (offset `52`).
     pub is_local: u8,
-    /// `1` if `CONTAINER_FLAG_PORTABLE_PACKAGE` is set, else `0`.
+    /// `1` if `CONTAINER_FLAG_PORTABLE_PACKAGE` is set, else `0` (offset `53`).
     pub is_portable: u8,
-    /// Explicit zero-initialized reserved tail bytes.
+    /// Explicit zero-initialized reserved tail bytes (offset `54..64`).
     pub reserved: [u8; 10],
 }
 
@@ -1053,7 +1061,8 @@ const _: () = {
     assert!(offset_of!(LmnkPublicEvalParams, deficit_q7) == 16);
     assert!(offset_of!(LmnkPublicEvalParams, confidence_q7) == 17);
     assert!(offset_of!(LmnkPublicEvalParams, external_fault) == 18);
-    assert!(offset_of!(LmnkPublicEvalParams, reserved) == 19);
+    assert!(offset_of!(LmnkPublicEvalParams, active_mask) == 19);
+    assert!(offset_of!(LmnkPublicEvalParams, reserved) == 20);
 
     // FFI versioned parameter, state, and report structs (all natural align <= 8 B).
     assert!(size_of::<LmnkAbiInfo>() == 64);
@@ -1127,15 +1136,20 @@ const _: () = {
 
     assert!(size_of::<LmnkContainerWriteParams>() == 24);
     assert!(align_of::<LmnkContainerWriteParams>() == 8);
+    assert!(offset_of!(LmnkContainerWriteParams, profile_kind) == 12);
+    assert!(offset_of!(LmnkContainerWriteParams, format_minor) == 14);
     assert!(offset_of!(LmnkContainerWriteParams, timestamp_epoch_sec) == 16);
 
     assert!(size_of::<LmnkContainerVerifyReport>() == 64);
     assert!(align_of::<LmnkContainerVerifyReport>() == 8);
     assert!(offset_of!(LmnkContainerVerifyReport, signature) == 4);
+    assert!(offset_of!(LmnkContainerVerifyReport, profile_kind) == 20);
+    assert!(offset_of!(LmnkContainerVerifyReport, format_minor) == 22);
     assert!(offset_of!(LmnkContainerVerifyReport, total_size) == 24);
     assert!(offset_of!(LmnkContainerVerifyReport, header_crc32) == 40);
     assert!(offset_of!(LmnkContainerVerifyReport, section_table_crc32) == 44);
     assert!(offset_of!(LmnkContainerVerifyReport, section_count) == 48);
+    assert!(offset_of!(LmnkContainerVerifyReport, header_reserved) == 50);
     assert!(offset_of!(LmnkContainerVerifyReport, is_local) == 52);
     assert!(offset_of!(LmnkContainerVerifyReport, reserved) == 54);
 

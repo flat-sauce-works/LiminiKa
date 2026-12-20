@@ -107,12 +107,12 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         );
 
         let stem = lmnk_path.file_stem().unwrap().to_str().unwrap();
-        let pkg_sha = tmp.join(format!("{stem}_sha256.lmnkp"));
+        let pkg_unsigned = tmp.join(format!("{stem}_blake3.lmnkp"));
         let pkg_b3 = tmp.join(format!("{stem}_blake3_signed.lmnkp"));
 
         if has_local {
             // 4a. Triple hard-reject: pack without --detach-local MUST fail.
-            let rejected = run_bin(&["pack", lmnk_str, "--out", pkg_sha.to_str().unwrap()]);
+            let rejected = run_bin(&["pack", lmnk_str, "--out", pkg_unsigned.to_str().unwrap()]);
             assert!(
                 !rejected.status.success(),
                 "pack without --detach-local must fail for {rel}"
@@ -123,47 +123,47 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
                 "expected local contamination reason, got: {err_text}"
             );
 
-            // 4b. Pack with --detach-local (SHA-256) and verify.
-            let packed_sha = run_bin(&[
+            // 4b. Pack with --detach-local (BLAKE3 unsigned) and verify.
+            let packed_b3_unsigned = run_bin(&[
                 "pack",
                 lmnk_str,
                 "--out",
-                pkg_sha.to_str().unwrap(),
+                pkg_unsigned.to_str().unwrap(),
                 "--detach-local",
                 "--hash",
-                "sha256",
+                "blake3",
             ]);
             assert!(
-                packed_sha.status.success(),
-                "pack sha256 failed for {rel}: {}",
-                String::from_utf8_lossy(&packed_sha.stderr)
+                packed_b3_unsigned.status.success(),
+                "pack blake3 failed for {rel}: {}",
+                String::from_utf8_lossy(&packed_b3_unsigned.stderr)
             );
         } else {
             // Pure portable blueprint packs cleanly without --detach-local.
-            let packed_sha = run_bin(&[
+            let packed_b3_unsigned = run_bin(&[
                 "pack",
                 lmnk_str,
                 "--out",
-                pkg_sha.to_str().unwrap(),
+                pkg_unsigned.to_str().unwrap(),
                 "--hash",
-                "sha256",
+                "blake3",
             ]);
             assert!(
-                packed_sha.status.success(),
-                "portable pack sha256 failed for {rel}: {}",
-                String::from_utf8_lossy(&packed_sha.stderr)
+                packed_b3_unsigned.status.success(),
+                "portable pack blake3 failed for {rel}: {}",
+                String::from_utf8_lossy(&packed_b3_unsigned.stderr)
             );
         }
 
-        let ver_sha = run_bin(&["verify", pkg_sha.to_str().unwrap()]);
+        let ver_unsigned = run_bin(&["verify", pkg_unsigned.to_str().unwrap()]);
         assert!(
-            ver_sha.status.success(),
-            "verify sha256 failed for {rel}: {}",
-            String::from_utf8_lossy(&ver_sha.stderr)
+            ver_unsigned.status.success(),
+            "verify blake3 failed for {rel}: {}",
+            String::from_utf8_lossy(&ver_unsigned.stderr)
         );
-        let ver_sha_out = String::from_utf8(ver_sha.stdout).unwrap();
-        assert!(ver_sha_out.contains("trust=ContentHashVerified"));
-        assert!(ver_sha_out.contains("hash=sha256"));
+        let ver_unsigned_out = String::from_utf8(ver_unsigned.stdout).unwrap();
+        assert!(ver_unsigned_out.contains("trust=ContentHashVerified"));
+        assert!(ver_unsigned_out.contains("hash=blake3"));
 
         // 5. Pack with default hash (BLAKE3) + Ed25519 signature and verify with matching & wrong keys.
         let mut pack_args = vec![

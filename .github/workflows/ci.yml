@@ -898,13 +898,13 @@ jobs:
           KEY_PK="$TMP_DIR/ci.pub"
           cargo run --locked -p liminika-cli -- keygen --secret "$KEY_SK" --public "$KEY_PK"
 
-          TMP_PACK_SHA="$TMP_DIR/composite_demo_sha256.lmnkp"
-          if cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_SHA" 2>/dev/null; then
+          TMP_PACK_COMP="$TMP_DIR/composite_demo_blake3.lmnkp"
+          if cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_COMP" 2>/dev/null; then
             echo "Error: pack without --detach-local unexpectedly accepted composite_demo.lmnk."
             exit 1
           fi
-          cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_SHA" --detach-local --hash sha256
-          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_SHA"
+          cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_COMP" --detach-local --hash blake3
+          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_COMP" | grep -q 'hash=blake3'
 
           TMP_PACK_B3="$TMP_DIR/dialogue_space_blake3.lmnkp"
           if cargo run --locked -p liminika-cli -- pack examples/spec/dialogue_space.lmnk --out "$TMP_PACK_B3" 2>/dev/null; then

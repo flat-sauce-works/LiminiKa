@@ -269,10 +269,13 @@ fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
 }
 
 #[test]
-fn test3_reserved_section_kind_3_rejected_and_three_section_reversible_paging() {
-    assert!(!is_valid_section_kind(3));
+fn test3_reserved_section_kinds_rejected_and_three_section_reversible_paging() {
+    assert!(is_valid_section_kind(1));
+    assert!(is_valid_section_kind(2));
+    assert!(is_valid_section_kind(3));
     assert!(!is_valid_section_kind(4));
     assert!(!is_valid_section_kind(5));
+    assert!(!is_valid_section_kind(6));
 
     let mut topo = SpaceTopology::empty();
     topo.port_count = 2;

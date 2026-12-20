@@ -45,10 +45,11 @@ pub unsafe extern "C" fn lmnk_lacuna_table_validate(
     })
 }
 
-/// Evaluates a single left-packed canonical 4-lane input (`raw_lanes4`) against a 64-byte
-/// (`align(1)`) [`LmnkLacunaRuleTable`] in `O(1)` time (`0 alloc`, `0 float`), enforcing BOTH
-/// left-packed canonicality and the `O(1)` point-wise `ALLOWED[max_in]` constitutional check even
-/// if the caller skipped `lmnk_lacuna_table_validate`.
+/// Evaluates a single position-preserving 4-lane input (`raw_lanes4`, validated against
+/// `active_mask`) against a 64-byte (`align(1)`) [`LmnkLacunaRuleTable`] in `O(1)` time
+/// (`0 alloc`, `0 float`), enforcing BOTH `active_mask` validity (`0x00..=0x0F`, inactive lanes
+/// zero) and the `O(1)` point-wise `ALLOWED[max_in]` constitutional check even if the caller
+/// skipped `lmnk_lacuna_table_validate`.
 ///
 /// On any error, `*out_lacuna` is left completely unchanged.
 ///
@@ -60,6 +61,7 @@ pub unsafe extern "C" fn lmnk_lacuna_table_validate(
 pub unsafe extern "C" fn lmnk_lacuna_table_eval(
     table: *const LmnkLacunaRuleTable,
     raw_lanes4: u8,
+    active_mask: u8,
     out_lacuna: *mut u8,
 ) -> LmnkStatus {
     ffi_guard(|| {
@@ -83,12 +85,12 @@ pub unsafe extern "C" fn lmnk_lacuna_table_eval(
             Ok(v) => v,
             Err(code) => return code,
         };
-        match LacunaRuleTable::eval_raw_checked(&table_slice[0].packed, raw_lanes4) {
+        match LacunaRuleTable::eval_raw_checked(&table_slice[0].packed, raw_lanes4, active_mask) {
             Ok(lacuna) => {
                 out_slot.write(lacuna.code());
                 LMNK_OK
             }
-            Err(LacunaTableError::NonCanonicalInput { .. }) => LMNK_ERR_INVALID_ARGUMENT,
+            Err(LacunaTableError::InvalidLaneInput { .. }) => LMNK_ERR_INVALID_ARGUMENT,
             Err(
                 LacunaTableError::ConstitutionViolation { .. }
                 | LacunaTableError::InvalidFilterCode { .. },

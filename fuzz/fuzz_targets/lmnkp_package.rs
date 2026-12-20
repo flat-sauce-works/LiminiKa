@@ -6,7 +6,10 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use liminika_core::{CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_PORTABLE_PACKAGE, SectionInput};
+use liminika_core::{
+    CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_PROFILE_PACKAGE_ASSET,
+    SectionInput,
+};
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, compute_digest_bytes};
 use liminika_runtime::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageBuilder, SECTION_KIND_IMMUTABLE_ASSET,
@@ -47,17 +50,12 @@ fuzz_target!(|data: &[u8]| {
         let _ = validate_archive_relative_path(path);
 
         // 2. End-to-end .lmnk -> .lmnkp pack & verify round-trip for valid UTF-8 inputs.
-        let algo = if data.first().is_some_and(|b| (b & 0x01) != 0) {
-            HashAlgorithm::Sha256
-        } else {
-            HashAlgorithm::Blake3
-        };
         let detach_local = data.first().is_some_and(|b| (b & 0x02) != 0);
         if let Ok(pkg) = pack_lmnk_bytes_to_lmnkp_with_port(
             path,
             &[],
             detach_local,
-            algo,
+            HashAlgorithm::Blake3,
             &crypto,
             Some(&*TEST_SIGNING_KEY),
         ) {
@@ -70,7 +68,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 3. Structure-aware Store-only PKZIP + BLAKE3/SHA-256 + Ed25519 re-sealing path (bypasses
+    // 3. Structure-aware Store-only PKZIP + BLAKE3 + Ed25519 re-sealing path (bypasses
     //    ZIP framing/CRC32 rejection to exercise manifest, resource alignment, and tamper paths).
     let Some((&mode, body)) = data.split_first() else {
         return;
@@ -79,11 +77,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let algo = if (mode & 0x01) != 0 {
-        HashAlgorithm::Sha256
-    } else {
-        HashAlgorithm::Blake3
-    };
+    let algo = HashAlgorithm::Blake3;
     let signer: Option<&dyn liminika_runtime::KeyProvider> = if (mode & 0x02) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
@@ -104,12 +98,8 @@ fuzz_target!(|data: &[u8]| {
     }
     let source_spec = if (mode & 0x08) != 0 {
         let digest_hex = digest_to_hex(&compute_digest_bytes(algo, body));
-        let digest_kw = match algo {
-            HashAlgorithm::Sha256 => "sha256",
-            HashAlgorithm::Blake3 => "blake3",
-        };
         format!(
-            "resource fuzz_res {{\n    path = \"assets/fuzz_res.bin\"\n    {digest_kw} = \
+            "resource fuzz_res {{\n    path = \"assets/fuzz_res.bin\"\n    blake3 = \
              \"{digest_hex}\"\n}}\n\nspace root {{\n    uses = fuzz_res\n    port p0 {{\n        \
              role = anchor\n    }}\n}}\n"
         )
@@ -126,7 +116,7 @@ fuzz_target!(|data: &[u8]| {
             payload: body,
         };
         if let Ok(res_container) = seal_container_sections_with_port(
-            algo,
+            CONTAINER_PROFILE_PACKAGE_ASSET,
             CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
             0,
             WallClockSec::ZERO,

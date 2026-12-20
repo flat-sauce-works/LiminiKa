@@ -13,8 +13,8 @@ use std::ptr;
 
 use liminika_core::{
     BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_TRACE_BANK,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE, SECTION_KIND_BLAKE3_DIGEST,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -151,7 +151,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         deficit_q7: 0,
         confidence_q7: 100,
         external_fault: 0,
-        reserved: [0; 5],
+        active_mask: 0x01,
+        reserved: [0; 4],
     };
     let mut pub_pulse = LmnkBoundaryPulse::zeroed();
     let rule_table = LmnkLacunaRuleTable {
@@ -226,7 +227,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_IMMUTABLE,
         topology_crc32: 0x1234_5678,
-        reserved: 0,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000,
     };
     let mut cbuf = [0u8; 512];
@@ -279,7 +281,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     let s_tv = unsafe { lmnk_lacuna_table_validate(&rule_table) };
     // SAFETY: Valid disjoint Lacuna rule-table eval arguments.
     let s_te =
-        unsafe { lmnk_lacuna_table_eval(&rule_table, LACUNA_CODE_INTERIOR, &mut out_lacuna) };
+        unsafe { lmnk_lacuna_table_eval(&rule_table, LACUNA_CODE_INTERIOR, 0x01, &mut out_lacuna) };
     // SAFETY: Valid disjoint Lacuna rule-table reject arguments.
     let s_tr =
         unsafe { lmnk_lacuna_table_apply_reject(&rule_table, &reject_filter, &mut out_table) };
@@ -363,9 +365,15 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     };
     // SAFETY: Testing fail-closed NULL on new `0x0000_0A00` exports.
     let e_pub = unsafe { lmnk_eval_public_default(ptr::null(), &mut pub_pulse) };
-    // SAFETY: Testing fail-closed non-left-packed lane code.
-    let e_te =
-        unsafe { lmnk_lacuna_table_eval(&rule_table, LACUNA_CODE_INTERIOR << 2, &mut out_lacuna) };
+    // SAFETY: Testing fail-closed inactive-lane rejection.
+    let e_te = unsafe {
+        lmnk_lacuna_table_eval(
+            &rule_table,
+            LACUNA_CODE_INTERIOR << 2,
+            0x01,
+            &mut out_lacuna,
+        )
+    };
 
     let (calls, bytes) = guard.snapshot();
     drop(guard);

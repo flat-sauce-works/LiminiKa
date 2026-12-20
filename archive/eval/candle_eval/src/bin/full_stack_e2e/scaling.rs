@@ -51,8 +51,12 @@ pub(crate) fn verify_cross_model_fingerprint_gate(
         fs::write(&slot_disk_path, foreign_bytes)?;
     } else {
         let probes = default_startup_prior_probes();
-        let foreign_fp =
-            CalibrationFingerprint::new(0xBAD0_C0DE_55AA_1234, &probes, backend.geometry());
+        let foreign_fp = CalibrationFingerprint::new(
+            0xBAD0_C0DE_55AA_1234,
+            [0xFEu8; 32],
+            &probes,
+            backend.geometry(),
+        );
         let mut bad_art = runtime
             .llm_cache()
             .resident(ExecutorSlotId(1))

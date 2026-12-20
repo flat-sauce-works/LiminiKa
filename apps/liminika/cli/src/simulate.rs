@@ -10,11 +10,11 @@ use std::fmt::Write as _;
 
 use liminika_platform_crypto::verify_lmnkp_bytes;
 use liminika_runtime::{
-    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, AxisTelemetrySource,
-    DecayUnitSec, EXT_CACHE, EXT_LOCAL_STATE, GraphBlueprint, IntegrityPolicy,
-    LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE, LmnkPackageError, MapFilter, NoopStateStore, Runtime,
-    RuntimeError, SimulationProbe, SpaceId, SpecCompileError, TopologyGraph, VerifiedPackage,
-    WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
+    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, AxisTelemetrySource, DecayUnitSec, EXT_CACHE,
+    EXT_LOCAL_STATE, GraphBlueprint, IntegrityPolicy, LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE,
+    LmnkPackageError, MapFilter, NoopStateStore, Runtime, RuntimeError, SimulationProbe, SpaceId,
+    SpecCompileError, TopologyGraph, VerifiedPackage, WallClockSec, compile_spec_to_blueprint,
+    default_runtime_bounds, default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -337,7 +337,6 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
             entry.name.as_str(),
             LMNKP_ENTRY_MANIFEST
                 | LMNKP_ENTRY_SOURCE
-                | ARCHIVE_ENTRY_SHA256
                 | ARCHIVE_ENTRY_BLAKE3
                 | ARCHIVE_ENTRY_SIGNATURE
         ) || allowed_resources.contains(&entry.name);

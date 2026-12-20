@@ -17,7 +17,8 @@ use core::ptr;
 
 use liminika_core::{
     Aligned64, BoundSummary, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, MAX_CONTAINER_BYTES, SECTION_KIND_KERNEL_STATE,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE, MAX_CONTAINER_BYTES,
+    SECTION_KIND_KERNEL_STATE,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -855,7 +856,8 @@ fn category5_container_exports_error_matrix() {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: CONTAINER_FLAG_SNAPSHOT,
         topology_crc32: 0x1122_3344,
-        reserved: 0,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000,
     };
     let mut out_buf = Aligned64([0u8; 512]);
@@ -1134,9 +1136,10 @@ fn category5_container_exports_error_matrix() {
             LMNK_ERR_STRUCT_SIZE
         );
     }
-    for shift in [0u32, 8, 16, 24] {
+    for (bad_profile, bad_minor) in [(0u16, 0u16), (5u16, 0u16), (CONTAINER_PROFILE_STATE, 1u16)] {
         let mut bad_wp = wp;
-        bad_wp.reserved = 1u32 << shift;
+        bad_wp.profile_kind = bad_profile;
+        bad_wp.format_minor = bad_minor;
         assert_eq!(
             // SAFETY: Valid aligned storage.
             unsafe {
@@ -1487,7 +1490,8 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE,
         topology_crc32: 0x1234_5678,
-        reserved: 0,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 0,
         timestamp_epoch_sec: 1,
     };
     let mut out_buf = [0xA5u8; 256];
@@ -1515,7 +1519,8 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: CONTAINER_FLAG_SNAPSHOT,
         topology_crc32: 0x1234_5678,
-        reserved: 0,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 0,
         timestamp_epoch_sec: 1,
     };
     let mut small_written = 0usize;
@@ -1776,7 +1781,8 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
         deficit_q7: 2,
         confidence_q7: 96,
         external_fault: 0,
-        reserved: [0; 5],
+        active_mask: 0x01,
+        reserved: [0; 4],
     };
     let mut pulse = LmnkBoundaryPulse::zeroed();
     pulse.locality_sig = 0xCAFE_1234;
@@ -1817,7 +1823,7 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
             LMNK_ERR_STRUCT_SIZE
         );
     }
-    for idx in 0..5 {
+    for idx in 0..4 {
         let mut p = valid_eval;
         p.reserved[idx] = 1;
         assert_eq!(
@@ -1871,6 +1877,19 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
             external_fault: 2,
             ..valid_eval
         },
+        LmnkPublicEvalParams {
+            active_mask: 0x00,
+            ..valid_eval
+        },
+        LmnkPublicEvalParams {
+            active_mask: 0x11,
+            ..valid_eval
+        },
+        LmnkPublicEvalParams {
+            raw_lanes4: LACUNA_CODE_EXTERIOR << 2,
+            active_mask: 0x01,
+            ..valid_eval
+        },
     ] {
         bad_p.struct_size = size_of::<LmnkPublicEvalParams>() as u32;
         assert_eq!(
@@ -1916,11 +1935,11 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
             LMNK_ERR_NULL_POINTER
         );
         assert_eq!(
-            lmnk_lacuna_table_eval(ptr::null(), 0, &mut out_code),
+            lmnk_lacuna_table_eval(ptr::null(), 0, 0, &mut out_code),
             LMNK_ERR_NULL_POINTER
         );
         assert_eq!(
-            lmnk_lacuna_table_eval(&valid_table, 0, ptr::null_mut()),
+            lmnk_lacuna_table_eval(&valid_table, 0, 0, ptr::null_mut()),
             LMNK_ERR_NULL_POINTER
         );
         assert_eq!(
@@ -1939,7 +1958,7 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
         let mut tbl_arena = Aligned64([0u8; 256]);
         let base = tbl_arena.0.as_mut_ptr();
         assert_eq!(
-            lmnk_lacuna_table_eval(base.cast(), 0, base.add(4)),
+            lmnk_lacuna_table_eval(base.cast(), 0, 0, base.add(4)),
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
@@ -1962,8 +1981,20 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
     );
     assert_eq!(out_table, out_table_before);
     assert_eq!(
-        // SAFETY: Valid disjoint pointers; non-left-packed `(U, E, U, U)` rejected fail-closed.
-        unsafe { lmnk_lacuna_table_eval(&valid_table, LACUNA_CODE_EXTERIOR << 2, &mut out_code) },
+        // SAFETY: Valid disjoint pointers; inactive lane 1 non-zero under mask 0b0001 rejected.
+        unsafe {
+            lmnk_lacuna_table_eval(&valid_table, LACUNA_CODE_EXTERIOR << 2, 0x01, &mut out_code)
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers; upper active_mask bits rejected fail-closed.
+        unsafe { lmnk_lacuna_table_eval(&valid_table, 0, 0x10, &mut out_code) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers; active_mask=0 with non-zero lanes rejected fail-closed.
+        unsafe { lmnk_lacuna_table_eval(&valid_table, LACUNA_CODE_INTERIOR, 0, &mut out_code) },
         LMNK_ERR_INVALID_ARGUMENT
     );
     assert_eq!(out_code, 0xEE);

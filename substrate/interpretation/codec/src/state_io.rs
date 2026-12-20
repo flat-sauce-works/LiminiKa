@@ -14,9 +14,10 @@
 use std::fmt;
 
 use liminika_core::{
-    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
-    MAX_CONTAINER_BYTES, POD_SIZE_TRACE_SLOT, SECTION_KIND_BOUND_BANK, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceSlot,
+    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
+    ContainerError, ContainerView, MAX_CONTAINER_BYTES, POD_SIZE_TRACE_SLOT,
+    SECTION_KIND_BOUND_BANK, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
+    TraceBank, TraceSlot,
 };
 use liminika_kernel::{
     EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE, PhysicalBoundSpec, ResourceBound,
@@ -31,17 +32,17 @@ use crate::integrity_codec::{
 };
 use crate::path_policy::PathGuardError;
 use crate::ports::{
-    HashAlgorithm, IntegrityFailureKind, KeyProvider, RawSlotStore, SignatureVerifier,
-    StateSealCipher, StorageError,
+    IntegrityFailureKind, KeyProvider, RawSlotStore, SignatureVerifier, StateSealCipher,
+    StorageError,
 };
 use crate::state_store::{
     DormantSpaceState, LMNKL_SCHEMA_VERSION, PersistenceMode, RUNTIME_TRACE_CAP,
-    SECTION_SPACE_STATE_META, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_KNOWN_FLAGS,
-    SpaceStateMeta, SpaceStateStore, StateLoadExpectation, StateStoreError,
+    SECTION_DORMANT_PULSE, SECTION_SPACE_STATE_META, STATE_META_FLAG_EVER_CONFIDENTIAL,
+    STATE_META_KNOWN_FLAGS, SpaceStateMeta, SpaceStateStore, StateLoadExpectation, StateStoreError,
     StateVerificationFailure, scrub_vec_capacity,
 };
 
-const SPACE_STATE_META_BYTES: usize = 112;
+const SPACE_STATE_META_BYTES: usize = 64;
 const KERNEL_STATE_BYTES: usize = POD_SIZE_KERNEL_STATE;
 const TRACE_SLOT_BYTES: usize = POD_SIZE_TRACE_SLOT;
 const BOUND_AXIS_BYTES: usize = 16;
@@ -53,9 +54,9 @@ const BOUND_AXIS_BYTES: usize = 16;
 pub enum StateSectionFailure {
     /// Required `0x0100` `SpaceStateMeta` section was absent.
     MissingSpaceStateMeta,
-    /// `SpaceStateMeta` payload was shorter or longer than `112` bytes.
+    /// `SpaceStateMeta` payload was shorter or longer than `64` bytes.
     SpaceStateMetaLengthMismatch,
-    /// Embedded dormant `BoundaryPulse` was not `64` bytes or failed invariant checks.
+    /// Embedded `0x0101` dormant `BoundaryPulse` was absent, not `64` bytes, or failed invariants.
     InvalidBoundaryPulse,
     /// Required `KernelState` section was absent, wrong length, or failed verified restore.
     InvalidKernelState,
@@ -240,9 +241,10 @@ impl From<StateIoError> for StateStoreError {
     }
 }
 
-/// Encodes [`DormantSpaceState`] into canonical Little-Endian `.lmnkl` v3 bytes sealed with
-/// `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, BLAKE3 (`0xFF03`), and optional Ed25519
-/// signature (`0xFF02`) via `cipher` and optional `signing_key`.
+/// Encodes [`DormantSpaceState`] into canonical Little-Endian `.lmnkl` bytes sealed with
+/// `CONTAINER_PROFILE_STATE`, `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, zero outer
+/// `timestamp_epoch_sec` (`last_active_unix_sec` lives solely inside `0x0100 SpaceStateMeta`),
+/// BLAKE3 (`0xFF01`), and optional Ed25519 signature (`0xFF02`) via `cipher` and `signing_key`.
 ///
 /// Monotonically latches `STATE_META_FLAG_EVER_CONFIDENTIAL` whenever `state` carries any
 /// confidential marker, and rejects unknown `origin_flags` bits fail-closed.
@@ -262,6 +264,7 @@ pub fn encode_lmnkl_with_port(
         meta_to_encode.origin_flags |= STATE_META_FLAG_EVER_CONFIDENTIAL;
     }
     let meta_bytes = encode_space_state_meta(&meta_to_encode);
+    let pulse_bytes = encode_pulse_le(&meta_to_encode.last_pulse);
     let kstate_bytes = encode_kernel_state(&state.kernel_state);
     let trace_bytes = encode_trace_bank(&state.trace_bank);
     let bound_bytes = encode_bound_bank(&state.bound_bank);
@@ -271,6 +274,11 @@ pub fn encode_lmnkl_with_port(
             kind: SECTION_SPACE_STATE_META,
             flags: 0,
             payload: &meta_bytes,
+        },
+        SectionInput {
+            kind: SECTION_DORMANT_PULSE,
+            flags: 0,
+            payload: &pulse_bytes,
         },
         SectionInput {
             kind: SECTION_KIND_KERNEL_STATE,
@@ -290,10 +298,10 @@ pub fn encode_lmnkl_with_port(
     ];
     let flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
     let sealed = seal_container_sections_with_port(
-        HashAlgorithm::default(),
+        CONTAINER_PROFILE_STATE,
         flags,
         state.meta.topology_crc32,
-        state.meta.last_active_unix_sec,
+        WallClockSec::ZERO,
         &sections,
         cipher,
         signing_key,
@@ -301,8 +309,9 @@ pub fn encode_lmnkl_with_port(
     Ok(sealed)
 }
 
-/// Parses and fail-closed verifies a `.lmnkl` v3 byte buffer against [`StateLoadExpectation`],
-/// enforcing schema v3 (`112 B` `SpaceStateMeta`), 3-section state parity (`KernelState`,
+/// Parses and fail-closed verifies a `.lmnkl` byte buffer against [`StateLoadExpectation`],
+/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `timestamp_epoch_sec`, schema v4 (`64 B`
+/// `0x0100 SpaceStateMeta` + `64 B` `0x0101 DormantPulse`), 3-section state parity (`KernelState`,
 /// `TraceBank`, `BoundBank`), `topology_crc32`, irreversible confidential-to-public downgrade
 /// denial, and per-space `space_binding_crc32`.
 ///
@@ -319,6 +328,9 @@ pub fn decode_lmnkl_for_space_with_port(
     let _report = verify_container_integrity_with_port(bytes, policy, cipher, sig_port)?;
     let view = ContainerView::parse(bytes)?;
     let hdr = view.header();
+    if hdr.profile_kind != CONTAINER_PROFILE_STATE || hdr.timestamp_epoch_sec != 0 {
+        return Err(StateIoError::Container(ContainerError::Corrupted));
+    }
     let req_flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
     if (hdr.container_flags & req_flags) != req_flags {
         return Err(StateIoError::MissingLocalSnapshotFlags);
@@ -335,7 +347,13 @@ pub fn decode_lmnkl_for_space_with_port(
             .ok_or(StateIoError::InvalidSectionPayload(
                 StateSectionFailure::MissingSpaceStateMeta,
             ))?;
-    let meta = decode_space_state_meta(meta_raw)?;
+    let (_, pulse_raw) =
+        view.find_section(SECTION_DORMANT_PULSE)
+            .ok_or(StateIoError::InvalidSectionPayload(
+                StateSectionFailure::InvalidBoundaryPulse,
+            ))?;
+    let last_pulse = decode_pulse_le(pulse_raw)?;
+    let meta = decode_space_state_meta(meta_raw, last_pulse)?;
     if meta.topology_crc32 != expect.topology_crc32 {
         return Err(StateIoError::TopologyCrcMismatch {
             expected: expect.topology_crc32,
@@ -670,11 +688,14 @@ fn encode_space_state_meta(m: &SpaceStateMeta) -> [u8; SPACE_STATE_META_BYTES] {
     out[28..32].copy_from_slice(&m.phase_window_bits.to_le_bytes());
     out[32..36].copy_from_slice(&m.origin_flags.to_le_bytes());
     out[36..40].copy_from_slice(&m.space_binding_crc32.to_le_bytes());
-    out[48..112].copy_from_slice(&encode_pulse_le(&m.last_pulse));
+    // Bytes 40..64 remain zero-filled reserved room verified fail-closed on decode.
     out
 }
 
-fn decode_space_state_meta(b: &[u8]) -> Result<SpaceStateMeta, StateIoError> {
+fn decode_space_state_meta(
+    b: &[u8],
+    last_pulse: BoundaryPulse,
+) -> Result<SpaceStateMeta, StateIoError> {
     if b.len() < 4 {
         return Err(StateIoError::InvalidSectionPayload(
             StateSectionFailure::SpaceStateMetaLengthMismatch,
@@ -693,7 +714,7 @@ fn decode_space_state_meta(b: &[u8]) -> Result<SpaceStateMeta, StateIoError> {
     if (origin_flags & !STATE_META_KNOWN_FLAGS) != 0 {
         return Err(StateIoError::ReservedBitsNonZero);
     }
-    if b[40..48] != [0u8; 8] {
+    if b[40..64] != [0u8; 24] {
         return Err(StateIoError::ReservedBitsNonZero);
     }
     Ok(SpaceStateMeta {
@@ -708,7 +729,7 @@ fn decode_space_state_meta(b: &[u8]) -> Result<SpaceStateMeta, StateIoError> {
         phase_window_bits: u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
         origin_flags,
         space_binding_crc32: u32::from_le_bytes([b[36], b[37], b[38], b[39]]),
-        last_pulse: decode_pulse_le(&b[48..112])?,
+        last_pulse,
     })
 }
 
@@ -858,7 +879,7 @@ fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<RUNTIME_BOUND_AXES>, StateIoE
 mod tests {
     use super::*;
     use crate::blueprint::compute_space_binding_crc32;
-    use crate::ports::{CryptoError, MemorySlotStore};
+    use crate::ports::{CryptoError, HashAlgorithm, MemorySlotStore};
     use crate::state_store::STATE_META_FLAG_LOCAL_ONLY;
     use liminika_core::compute_crc32_ieee;
     use liminika_liminal::{
@@ -1065,14 +1086,22 @@ mod tests {
             StateIoError::ReservedBitsNonZero
         );
         let mut raw_meta = encode_space_state_meta(&bad_flags.meta);
+        assert_eq!(raw_meta.len(), 64);
         raw_meta[32..36].copy_from_slice(&0u32.to_le_bytes());
         raw_meta[40] = 1;
         assert_eq!(
-            decode_space_state_meta(&raw_meta).unwrap_err(),
+            decode_space_state_meta(&raw_meta, pulse).unwrap_err(),
+            StateIoError::ReservedBitsNonZero
+        );
+        raw_meta[40] = 0;
+        raw_meta[63] = 1;
+        assert_eq!(
+            decode_space_state_meta(&raw_meta, pulse).unwrap_err(),
             StateIoError::ReservedBitsNonZero
         );
 
-        // Reserved section kind `3` fails closed at container layer.
-        assert!(!liminika_core::is_valid_section_kind(3));
+        // Compacted core section kind `3` is valid (`KernelState`), reserved `4` fails closed.
+        assert!(liminika_core::is_valid_section_kind(3));
+        assert!(!liminika_core::is_valid_section_kind(4));
     }
 }

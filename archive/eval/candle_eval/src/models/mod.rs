@@ -23,10 +23,24 @@ use liminika_llm::{
     SimHashMode, active_layers_mask, calibrate_from_probes_with_layer_mask,
     default_startup_prior_probes, scaled_vector_phase_deltas_rad,
 };
+use liminika_platform_crypto::compute_blake3_bytes;
 use tokenizers::Tokenizer;
 
 use crate::metrics::kl_and_max_abs;
 use crate::telemetry::{compute_ministral_dir_hash, compute_single_file_hash};
+
+/// Computes the canonical 32-byte BLAKE3 identity digest of a loaded HuggingFace [`Tokenizer`].
+///
+/// # Errors
+/// Returns an error if the tokenizer fails to serialize to canonical JSON.
+pub fn compute_tokenizer_hash(
+    tokenizer: &Tokenizer,
+) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let serialized = tokenizer
+        .to_string(false)
+        .map_err(|e| format!("serialize tokenizer for fingerprint: {e}"))?;
+    Ok(compute_blake3_bytes(serialized.as_bytes()))
+}
 
 /// Default maximum context length (`8,192` tokens).
 pub const DEFAULT_MAX_SEQ_LEN: usize = 8_192;
@@ -673,7 +687,8 @@ impl LiveBackend {
         let probes = default_startup_prior_probes();
         let geom = self.geometry();
         let model_hash = self.model_file_hash()?;
-        let expected_fp = CalibrationFingerprint::new(model_hash, &probes, geom);
+        let tokenizer_hash = compute_tokenizer_hash(self.tokenizer())?;
+        let expected_fp = CalibrationFingerprint::new(model_hash, tokenizer_hash, &probes, geom);
         let cache_path = match self {
             Self::Phi4 {
                 default_cache_path, ..

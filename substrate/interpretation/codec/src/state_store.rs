@@ -24,13 +24,15 @@ use crate::RUNTIME_BOUND_AXES;
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
 
-/// Runtime custom section ID `0x0100`: `.lmnkl` space state metadata and dormant `64 B`
-/// [`BoundaryPulse`].
+/// `.lmnkl` section ID `0x0100`: `64 B` space state metadata header (`SpaceStateMeta`).
 pub const SECTION_SPACE_STATE_META: u16 = 0x0100;
 
-/// Current `.lmnkl` space state metadata schema version (`3`, `112 B` with `origin_flags` and
-/// `space_binding_crc32`).
-pub const LMNKL_SCHEMA_VERSION: u32 = 3;
+/// `.lmnkl` section ID `0x0101`: `64 B` dormant [`BoundaryPulse`] for zero-unfold startup seeding.
+pub const SECTION_DORMANT_PULSE: u16 = 0x0101;
+
+/// Current `.lmnkl` space state metadata schema version (`4`: `64 B` `SpaceStateMeta` at `0x0100`
+/// + `64 B` `BoundaryPulse` at `0x0101`).
+pub const LMNKL_SCHEMA_VERSION: u32 = 4;
 
 /// `SpaceStateMeta::origin_flags` bit `0`: space originated from a `local_only` space
 /// (irreversible).
@@ -94,15 +96,16 @@ pub fn scrub_string_capacity(s: &mut String) {
     scrub_vec_capacity(&mut bytes);
 }
 
-/// Space state metadata stored in section `0x0100` of a `.lmnkl` v3 local state container
-/// (`112 B`).
+/// Space state metadata stored in section `0x0100` (`64 B`) paired with `0x0101` dormant
+/// `BoundaryPulse` (`64 B`) inside a `.lmnkl` local state container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpaceStateMeta {
-    /// Space state metadata schema version ([`LMNKL_SCHEMA_VERSION`] = `3`).
+    /// Space state metadata schema version ([`LMNKL_SCHEMA_VERSION`] = `4`).
     pub schema_version: u32,
     /// Logical epoch identifier mirrored from [`KernelState::epoch_id`].
     pub logical_epoch_id: LogicalEpoch,
-    /// Wall-clock timestamp in Unix seconds when this state was last active.
+    /// Wall-clock timestamp in Unix seconds when this state was last active (sole SSOT; outer
+    /// container header `timestamp_epoch_sec` stays `0`).
     pub last_active_unix_sec: WallClockSec,
     /// Seconds per absence decay tick (`DecayUnitSec::DISABLED` disables decay).
     pub decay_unit_sec: DecayUnitSec,
@@ -115,10 +118,10 @@ pub struct SpaceStateMeta {
     /// Monotonic origin and confidentiality latch flags ([`STATE_META_FLAG_LOCAL_ONLY`] and
     /// [`STATE_META_FLAG_EVER_CONFIDENTIAL`]; unknown bits rejected fail-closed).
     pub origin_flags: u32,
-    /// Structural space-identity binding CRC32 over `(LMNKL-BIND-V3, space_name, parent_name,
-    /// is_local_only, ascii_lowercase(state_rel))` defeating cross-space `.lmnkl` swaps.
+    /// Structural space-identity binding CRC32 over `(LMNK-V1-SPACE-BIND\0, space_name,
+    /// parent_name, is_local_only, ascii_lowercase(state_rel))` defeating cross-space swaps.
     pub space_binding_crc32: u32,
-    /// Latest dormant `64 B` [`BoundaryPulse`] for zero-unfold startup seeding.
+    /// Latest dormant `64 B` [`BoundaryPulse`] persisted in section `0x0101`.
     pub last_pulse: BoundaryPulse,
 }
 

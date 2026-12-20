@@ -5,7 +5,7 @@
 `liminika-spec` (`substrate/interpretation/spec`) is a zero-dependency (`0` internal deps, `0` external deps), `#![forbid(unsafe_code)]`, zero-float, zero-`std::fs`, `wasm32-unknown-unknown`-compatible recursive-descent lexer, parser, structural validator, local-subtree detacher, and canonical renderer for `.lmnk` boundary blueprints (`parse_and_validate_lmnk`).
 
 - **Structure-Only Design**: `.lmnk` files declare strictly structural topology, root domain classification (`domain = state | contact | trace | verify`), temporal ontology (`kind = temporal | timeless`), non-unfolding cross-boundary links (`observes`), roles, policy tags, confinement restrictions, content-addressed resources, and discrete absence-decay clocks (`decay_unit_sec` at `depth <= 1`, `parent_decay_epochs` at `depth >= 2`). Floating-point tuning weights and empirical thresholds are lexically rejected (`SpecErrorKind::LexError`).
-- **Compilation Layer**: `substrate/interpretation/runtime/src/spec_compiler.rs` (`compile_spec_to_blueprint`, `compile_lmnk_source_to_graph`) compiles a validated `SpecDocument` into a `liminika-runtime::TopologyGraph` (Kahn DAG ordering, Active-only-cites-Active domain check, indirect egress audit, `SpaceTopology` template interning, and sibling-order-invariant `public_base_crc32`).
+- **Compilation Layer**: `substrate/interpretation/codec/src/spec_compiler.rs` (`compile_spec_to_blueprint`, `compile_lmnk_source_to_audited`) and `liminika-runtime::TopologyGraph` compile a validated `SpecDocument` into an audited graph (Kahn DAG ordering, Active-only-cites-Active domain check, indirect egress audit, `SpaceTopology` template interning, and sibling-order-invariant `public_base_crc32`).
 
 ---
 
@@ -45,8 +45,7 @@ document      := ( resource_decl | space_decl )+ ;
 
 resource_decl := "resource" IDENT "{" resource_item* "}" ;
 resource_item := "path" "=" STRING
-               | "blake3" "=" STRING
-               | "sha256" "=" STRING ;
+               | "blake3" "=" STRING ;
 
 space_decl    := "space" IDENT "{" space_item* "}" ;
 space_item    := "parent" "=" IDENT
@@ -92,7 +91,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 | **`role`** (`SpecPortRole`) | `anchor`, `subspace`, `residual`, `temporal`, `timeless`, `topology_view` | `PORT_ROLE_*` (`0x3F`) |
 | **`tags`** (`SpecPolicyTag`) | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard`, `local_only` | `POLICY_TAG_*` (`0xCF`; bits `4..=5` reserved) |
 | **`restrict`** (`SpecRestrict`) | `local_only`, `no_egress`, `ephemeral`, `pinned` | `RESTRICT_*` (`0x17`; bit `3` reserved) |
-| **Resource digest** (`SpecHash`) | `blake3` (64 hex chars, normalized to lowercase; default), `sha256` (64 hex chars, normalized to lowercase; compat) | `0xFF03` / `0xFF01` |
+| **Resource digest** (`SpecHash`) | `blake3` (64 hex chars, normalized to lowercase) | `0xFF01` |
 
 ---
 
@@ -102,7 +101,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 
 1. **Non-empty & unique identifiers**: At least one `space` must exist; space names, top-level `resource` names, and per-space `port` / `lane` names must be unique (`SpecErrorKind::DuplicateName`).
 2. **Valid references**: Every `parent`, `parent_port`, lane `ports`/`required` entry, and `uses` resource reference must resolve (`SpecErrorKind::UnknownReference`). Explicit port `slot` indices must lie in `0..16` with no collisions.
-3. **Content-addressed digests & paths**: Every `resource` must specify a non-empty `path` (control bytes are rejected by the lexer; POSIX relative path confinement such as `..` and reserved Win32 names is enforced downstream by `liminika-runtime::path_policy` and `liminika-platform-fs`) and exactly one valid 64-character ASCII hexadecimal `blake3` or `sha256` digest, normalized to lowercase on parse (`SpecErrorKind::InvalidDigest`).
+3. **Content-addressed digests & paths**: Every `resource` must specify a non-empty `path` (control bytes are rejected by the lexer; POSIX relative path confinement such as `..` and reserved Win32 names is enforced downstream by `liminika-codec::path_policy` and `liminika-platform-fs`) and one valid 64-character ASCII hexadecimal `blake3` digest, normalized to lowercase on parse (`SpecErrorKind::InvalidDigest`).
 4. **No portable child beneath a `local_only` ancestor**: A portable child space placed under a `local_only` parent is unconditionally rejected (`SpecErrorKind::PortableUnderLocalParent`) so stripping local subtrees can never orphan a portable space. Similarly, a portable space cannot `observes` a `local_only` target (`SpecErrorKind::InvalidStructure`).
 5. **Two-axis depth-bounded absence clocks & `Timeless` freeze**: Physical wall-clock absence decay (`decay_unit_sec > 0`) is permitted strictly at `depth <= 1` (root and direct depth-1 children). Spaces at `depth >= 2` must use discrete parent step-turn decay (`parent_decay_epochs`). Passive `kind = timeless` spaces cannot declare non-zero `decay_unit_sec` or `parent_decay_epochs`, and `decay_unit_sec > 0` cannot be combined with `parent_decay_epochs > 0` on the same space.
 6. **Non-unfolding `observes` links**: Space-level (`observes = a | b`) and port-level (`port p { observes = a }`) cross-boundary links must reference existing distinct spaces (self-observation is rejected) without exceeding `16` ports per space.
@@ -135,14 +134,14 @@ cargo run --locked -p liminika-cli -- verify examples/spec/composite_demo.lmnk -
 # 2. Emit write-only Mermaid diagram from TopologyGraph or space summary
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 
-# 3. Generate Ed25519 keys (--force required to overwrite), pack (BLAKE3 default, or --hash sha256), and verify
+# 3. Generate Ed25519 keys (--force required to overwrite), pack (BLAKE3), and verify
 cargo run --locked -p liminika-cli -- keygen --secret dev.key --public dev.pub
 cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk \
   --out composite_demo.lmnkp --detach-local --sign-key dev.key
 cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub --simulate
 
-# 4. Pack a 100% portable blueprint with explicit SHA-256 compatibility option
+# 4. Pack a 100% portable blueprint with BLAKE3 integrity
 cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \
-  --out hierarchy_sha256.lmnkp --hash sha256
-cargo run --locked -p liminika-cli -- verify hierarchy_sha256.lmnkp
+  --out hierarchy.lmnkp
+cargo run --locked -p liminika-cli -- verify hierarchy.lmnkp
 ```

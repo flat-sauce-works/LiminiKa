@@ -10,7 +10,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "Audited cryptographic primitive realization for LiminiKa (BLAKE3, SHA-256, Ed25519 verify_strict, CSPRNG, zeroize; zero OS I/O)"
+description = "Audited cryptographic primitive realization for LiminiKa (BLAKE3, Ed25519 verify_strict, CSPRNG, zeroize; zero OS I/O)"
 
 [lib]
 name = "liminika_platform_crypto"
@@ -21,7 +21,6 @@ blake3.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 liminika-codec = { version = "0.10.0", path = "../../substrate/interpretation/codec" }
-sha2.workspace = true
 zeroize.workspace = true
 
 [package.metadata.liminika]

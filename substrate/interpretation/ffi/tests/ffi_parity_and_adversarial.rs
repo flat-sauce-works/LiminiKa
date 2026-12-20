@@ -13,7 +13,7 @@ use core::ptr;
 use liminika_core::{
     BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
     CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_FORMAT_VERSION,
-    CONTAINER_SIGNATURE, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_CONTENT_HASH,
+    CONTAINER_PROFILE_STATE, CONTAINER_SIGNATURE, SECTION_KIND_BLAKE3_DIGEST,
     SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, TraceBank,
     TraceDeposit,
 };
@@ -137,7 +137,7 @@ fn handshake_exports_and_adversarial_checks() {
     assert_eq!(info.reserved, [0; 2]);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_ALLOC_CORE, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_FLOAT_KERNEL, 0);
-    assert_ne!(info.capability_flags & LMNK_CAP_CONTAINER_V3_CRC32, 0);
+    assert_ne!(info.capability_flags & LMNK_CAP_CONTAINER_CRC32, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_LACUNA_TABLE_64B, 0);
 
     // Adversarial: NULL, wrong struct_size, unaligned raw byte pointer (+1).
@@ -533,7 +533,6 @@ fn state_banks_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
 fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     let sec_state = [0x11u8; 20];
     let sec_b3 = [0x33u8; 32];
-    let sec_sha = [0x44u8; 32];
     let sec_sig = [0x55u8; 64];
     let sec_custom = b"custom-runtime-ext";
 
@@ -553,13 +552,6 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
             reserved: 0,
         },
         LmnkSectionInput {
-            payload: sec_sha.as_ptr(),
-            payload_len: sec_sha.len(),
-            kind: SECTION_KIND_CONTENT_HASH,
-            flags: 0,
-            reserved: 0,
-        },
-        LmnkSectionInput {
             payload: sec_sig.as_ptr(),
             payload_len: sec_sig.len(),
             kind: SECTION_KIND_SIGNATURE,
@@ -570,7 +562,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
             payload: sec_custom.as_ptr(),
             payload_len: sec_custom.len(),
             kind: 0x0200,
-            flags: 1,
+            flags: 0,
             reserved: 0,
         },
     ];
@@ -579,7 +571,8 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_IMMUTABLE,
         topology_crc32: 0xCAFE_BABE,
-        reserved: 0,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000,
     };
 
@@ -630,7 +623,10 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     );
     assert_eq!(rep.signature, CONTAINER_SIGNATURE);
     assert_eq!(rep.version, CONTAINER_FORMAT_VERSION);
-    assert_eq!(rep.section_count, 5);
+    assert_eq!(rep.section_count, 4);
+    assert_eq!(rep.profile_kind, CONTAINER_PROFILE_STATE);
+    assert_eq!(rep.format_minor, 0);
+    assert_eq!(rep.header_reserved, 0);
     assert_eq!(rep.topology_crc32, 0xCAFE_BABE);
     assert_ne!(rep.section_table_crc32, 0);
 
@@ -1023,7 +1019,8 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: CONTAINER_FLAG_SNAPSHOT,
         topology_crc32: 0xDEAD_BEEF,
-        reserved: 0,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000,
     };
     let mut raw_uninit = [MaybeUninit::<u8>::uninit(); 256];
@@ -1278,7 +1275,8 @@ fn public_default_lacuna_table_and_prefix_compat_parity() {
         deficit_q7: 0,
         confidence_q7: 112,
         external_fault: 0,
-        reserved: [0; 5],
+        active_mask: 0x03,
+        reserved: [0; 4],
     };
     assert_eq!(
         // SAFETY: Valid aligned disjoint buffers.
@@ -1316,16 +1314,22 @@ fn public_default_lacuna_table_and_prefix_compat_parity() {
     let lanes_int_ext = LACUNA_CODE_INTERIOR | (LACUNA_CODE_EXTERIOR << 2);
     assert_eq!(
         // SAFETY: Valid disjoint pointers.
-        unsafe { lmnk_lacuna_table_eval(&ffi_table, lanes_int_ext, &mut out_code) },
+        unsafe { lmnk_lacuna_table_eval(&ffi_table, lanes_int_ext, 0x03, &mut out_code) },
         LMNK_OK
     );
     assert_eq!(out_code, LACUNA_CODE_EXTERIOR);
 
-    // Non-left-packed lane code (U, I, U, U) fails closed.
-    let non_packed = LACUNA_CODE_INTERIOR << 2;
+    // Position-preserving gapped lane `(U, I, U, U)`: legal for 0b0010, rejected for 0b0001.
+    let gapped_lane1 = LACUNA_CODE_INTERIOR << 2;
     assert_eq!(
         // SAFETY: Valid disjoint pointers.
-        unsafe { lmnk_lacuna_table_eval(&ffi_table, non_packed, &mut out_code) },
+        unsafe { lmnk_lacuna_table_eval(&ffi_table, gapped_lane1, 0x02, &mut out_code) },
+        LMNK_OK
+    );
+    assert_eq!(out_code, LACUNA_CODE_INTERIOR);
+    assert_eq!(
+        // SAFETY: Valid disjoint pointers.
+        unsafe { lmnk_lacuna_table_eval(&ffi_table, gapped_lane1, 0x01, &mut out_code) },
         LMNK_ERR_INVALID_ARGUMENT
     );
 
@@ -1342,7 +1346,9 @@ fn public_default_lacuna_table_and_prefix_compat_parity() {
     );
     assert_eq!(
         // SAFETY: Valid disjoint pointers; O(1) constitutional guard rejects unvalidated corrupt table.
-        unsafe { lmnk_lacuna_table_eval(&corrupt_table, LACUNA_CODE_EXTERIOR, &mut out_code) },
+        unsafe {
+            lmnk_lacuna_table_eval(&corrupt_table, LACUNA_CODE_EXTERIOR, 0x01, &mut out_code)
+        },
         LMNK_ERR_INVALID_STATE
     );
 
@@ -1363,12 +1369,12 @@ fn public_default_lacuna_table_and_prefix_compat_parity() {
     assert_eq!(out_table.packed, *expected_table.as_bytes());
     assert_eq!(
         // SAFETY: Valid disjoint pointers.
-        unsafe { lmnk_lacuna_table_eval(&out_table, lanes_int_ext, &mut out_code) },
+        unsafe { lmnk_lacuna_table_eval(&out_table, lanes_int_ext, 0x03, &mut out_code) },
         LMNK_OK
     );
     assert_eq!(out_code, LACUNA_CODE_UNDEFINED);
     assert_eq!(
-        LacunaRuleTable::eval_raw_checked(expected_table.as_bytes(), lanes_int_ext),
+        LacunaRuleTable::eval_raw_checked(expected_table.as_bytes(), lanes_int_ext, 0x03),
         Ok(Lacuna::Undefined)
     );
 

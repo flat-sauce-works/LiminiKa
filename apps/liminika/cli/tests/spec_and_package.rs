@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Integration proofs for structure-only `.lmnk` spec (`liminika-spec`), `spec_compiler`,
-//! `.lmnkp` triple hard-reject packer/verifier, SHA-256 / BLAKE3 + Ed25519 integrity, and
+//! `.lmnkp` triple hard-reject packer/verifier, BLAKE3 + Ed25519 integrity, and
 //! validation of all `examples/spec/*.lmnk` blueprints.
 
 mod common;
@@ -13,7 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
     CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, SECTION_KIND_TRACE_BANK, SectionInput,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_PACKAGE_ASSET, CONTAINER_PROFILE_STATE,
+    SECTION_KIND_TRACE_BANK, SectionInput,
 };
 use liminika_kernel::{
     LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
@@ -33,10 +34,7 @@ use liminika_runtime::{
 };
 use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
 
-use common::{
-    TestSealedStore, load_lmnkp_from_path, pack_lmnk_to_lmnkp, seal_container_sections,
-    seal_container_sections_with_hash,
-};
+use common::{TestSealedStore, load_lmnkp_from_path, pack_lmnk_to_lmnkp, seal_container_sections};
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -57,12 +55,12 @@ fn test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resou
     let assets_dir = dir.join("assets");
     fs::create_dir_all(&assets_dir).expect("create assets dir");
 
-    let sha_payload = b"immutable-anchor-table-v07-sha256-bytes";
-    let blake_payload = b"immutable-projection-table-v07-blake3-bytes";
-    fs::write(assets_dir.join("anchor_sha.bin"), sha_payload).expect("write sha asset");
+    let anchor_payload = b"immutable-anchor-table-v1-blake3-bytes";
+    let blake_payload = b"immutable-projection-table-v1-blake3-bytes";
+    fs::write(assets_dir.join("anchor_tbl.bin"), anchor_payload).expect("write anchor asset");
     fs::write(assets_dir.join("proj_blake.bin"), blake_payload).expect("write blake asset");
 
-    let sha_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Sha256, sha_payload));
+    let anchor_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Blake3, anchor_payload));
     let blake_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Blake3, blake_payload));
 
     // Deliberately place the `local_only` sibling BEFORE the portable sibling so index shifting
@@ -70,8 +68,8 @@ fn test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resou
     let src = format!(
         r#"
 resource anchor_tbl {{
-    path = "assets/anchor_sha.bin"
-    sha256 = "{sha_hex}"
+    path = "assets/anchor_tbl.bin"
+    blake3 = "{anchor_hex}"
 }}
 
 resource proj_tbl {{
@@ -122,12 +120,13 @@ space hub_root {{
 
     // 1. Packing with `detach_local = false` must hard-reject local contamination.
     assert!(matches!(
-        pack_lmnk_to_lmnkp(&src, Some(&dir), false, HashAlgorithm::Sha256, Some(&kp)),
+        pack_lmnk_to_lmnkp(&src, Some(&dir), false, HashAlgorithm::Blake3, Some(&kp)),
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // 2. Packing with `detach_local = true` succeeds for both SHA-256 and BLAKE3 + Ed25519.
-    for algo in [HashAlgorithm::Sha256, HashAlgorithm::Blake3] {
+    // 2. Packing with `detach_local = true` succeeds for BLAKE3 + Ed25519.
+    let algo = HashAlgorithm::Blake3;
+    {
         let pkg_bytes = pack_lmnk_to_lmnkp(&src, Some(&dir), true, algo, Some(&kp))
             .expect("pack detached .lmnkp");
 
@@ -166,7 +165,7 @@ space hub_root {{
         );
 
         // Sealed immutable resource payloads match byte-for-byte and are 64B-aligned.
-        let got_sha = verified
+        let got_anchor = verified
             .extract_immutable_resource_with_port(
                 "anchor_tbl",
                 &policy,
@@ -182,7 +181,7 @@ space hub_root {{
                 &AuditedCryptoProvider,
             )
             .expect("extract proj_tbl");
-        assert_eq!(got_sha, sha_payload);
+        assert_eq!(got_anchor, anchor_payload);
         assert_eq!(got_blake, blake_payload);
 
         // 1-bit tamper in the middle of the .lmnkp archive MUST fail closed.
@@ -201,9 +200,9 @@ space hub_root {{
     }
 
     // 3. Mismatched immutable resource digest fails closed during pack.
-    fs::write(assets_dir.join("anchor_sha.bin"), b"corrupted-asset-bytes").expect("corrupt asset");
+    fs::write(assets_dir.join("anchor_tbl.bin"), b"corrupted-asset-bytes").expect("corrupt asset");
     assert!(matches!(
-        pack_lmnk_to_lmnkp(&src, Some(&dir), true, HashAlgorithm::Sha256, Some(&kp)),
+        pack_lmnk_to_lmnkp(&src, Some(&dir), true, HashAlgorithm::Blake3, Some(&kp)),
         Err(LmnkPackageError::ResourceDigestMismatch { .. })
     ));
 
@@ -311,11 +310,11 @@ fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
         flags: 0,
         payload: b"local-trace-payload",
     };
-    let local_container = seal_container_sections_with_hash(
-        HashAlgorithm::Sha256,
+    let local_container = seal_container_sections(
+        CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
         0x1122_3344,
-        WallClockSec::new(1_700_000_000),
+        WallClockSec::ZERO,
         &[sec],
         None,
     )
@@ -417,31 +416,30 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
         )
         .unwrap_or_else(|e| panic!("failed to compile {}: {e}", path.display()));
 
-        for algo in [HashAlgorithm::Sha256, HashAlgorithm::Blake3] {
-            let pkg = pack_lmnk_to_lmnkp(&src, None, true, algo, Some(&kp))
-                .unwrap_or_else(|e| panic!("failed to pack {} ({algo}): {e}", path.display()));
-            let verified = verify_lmnkp(pkg, &policy)
-                .unwrap_or_else(|e| panic!("failed to verify {} ({algo}): {e}", path.display()));
-            let (_bp_p, audited_p) = verified
-                .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
-                .expect("rebuild example blueprint");
-            let graph_p = TopologyGraph::from_audited_blueprint(audited_p);
-            assert_eq!(
-                graph_p.public_base_crc32(),
-                graph_full.public_base_crc32(),
-                "public_base_crc32 mismatch on {}",
-                path.display()
-            );
-        }
+        let pkg = pack_lmnk_to_lmnkp(&src, None, true, HashAlgorithm::Blake3, Some(&kp))
+            .unwrap_or_else(|e| panic!("failed to pack {}: {e}", path.display()));
+        let verified = verify_lmnkp(pkg, &policy)
+            .unwrap_or_else(|e| panic!("failed to verify {}: {e}", path.display()));
+        let (_bp_p, audited_p) = verified
+            .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
+            .expect("rebuild example blueprint");
+        let graph_p = TopologyGraph::from_audited_blueprint(audited_p);
+        assert_eq!(
+            graph_p.public_base_crc32(),
+            graph_full.public_base_crc32(),
+            "public_base_crc32 mismatch on {}",
+            path.display()
+        );
     }
 }
 
 #[test]
 fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
     let portable_container = seal_container_sections(
+        CONTAINER_PROFILE_PACKAGE_ASSET,
         CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
         0x1122_3344,
-        WallClockSec::new(1_700_000_000),
+        WallClockSec::ZERO,
         &[SectionInput {
             kind: SECTION_KIND_TRACE_BANK,
             flags: 0,
@@ -451,9 +449,10 @@ fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
     )
     .expect("seal portable container");
     let local_container = seal_container_sections(
+        CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
         0x1122_3344,
-        WallClockSec::new(1_700_000_000),
+        WallClockSec::ZERO,
         &[SectionInput {
             kind: 0x0001,
             flags: 0,
@@ -570,7 +569,7 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
 }
 
 #[test]
-fn lmnkp_3os_deterministic_reference_sha256_and_privacy_invariants() {
+fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
     use liminika_platform_crypto::{AuditedCryptoProvider, pack_lmnk_bytes_to_lmnkp};
     use liminika_runtime::StateSealCipher;
 
@@ -587,19 +586,12 @@ fn lmnkp_3os_deterministic_reference_sha256_and_privacy_invariants() {
 
     let pkg_blake3 = pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Blake3, None)
         .expect("deterministic blake3 pack");
-    let pkg_sha256 = pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Sha256, None)
-        .expect("deterministic sha256 pack");
 
     // Re-packing must be 100% byte-identical and independent of wall clock or host OS.
     assert_eq!(
         pkg_blake3,
         pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Blake3, None)
             .expect("second blake3 pack")
-    );
-    assert_eq!(
-        pkg_sha256,
-        pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Sha256, None)
-            .expect("second sha256 pack")
     );
 
     // Verify canonical sorted order, 1980-01-01 DOS date (0x0021), 00:00:00 time (0x0000),
@@ -610,44 +602,23 @@ fn lmnkp_3os_deterministic_reference_sha256_and_privacy_invariants() {
         names_b3,
         vec!["integrity.blake3", "manifest.json", "source.lmnk"]
     );
-    let owned_s256 = LmnkPackageOwned::from_bytes(pkg_sha256.clone()).expect("parse sha256");
-    let names_s256: Vec<&str> = owned_s256
-        .entries()
-        .iter()
-        .map(|e| e.name.as_str())
-        .collect();
-    assert_eq!(
-        names_s256,
-        vec!["integrity.sha256", "manifest.json", "source.lmnk"]
-    );
-    for raw in [&pkg_blake3, &pkg_sha256] {
-        // First LFH at offset 0: DOS time 00:00:00 (0x0000), DOS date 1980-01-01 (0x0021).
-        assert_eq!(&raw[10..12], &0x0000u16.to_le_bytes());
-        assert_eq!(&raw[12..14], &0x0021u16.to_le_bytes());
-        // EOCD at tail: comment length 0.
-        let eocd = raw.len() - 22;
-        assert_eq!(&raw[eocd..eocd + 4], &0x0605_4B50u32.to_le_bytes());
-        assert_eq!(&raw[eocd + 20..eocd + 22], &0u16.to_le_bytes());
-    }
+    // First LFH at offset 0: DOS time 00:00:00 (0x0000), DOS date 1980-01-01 (0x0021).
+    assert_eq!(&pkg_blake3[10..12], &0x0000u16.to_le_bytes());
+    assert_eq!(&pkg_blake3[12..14], &0x0021u16.to_le_bytes());
+    // EOCD at tail: comment length 0.
+    let eocd = pkg_blake3.len() - 22;
+    assert_eq!(&pkg_blake3[eocd..eocd + 4], &0x0605_4B50u32.to_le_bytes());
+    assert_eq!(&pkg_blake3[eocd + 20..eocd + 22], &0u16.to_le_bytes());
 
     let crypto = AuditedCryptoProvider;
-    let b3_sha = digest_to_hex(&crypto.digest(HashAlgorithm::Sha256, &pkg_blake3));
-    let s256_sha = digest_to_hex(&crypto.digest(HashAlgorithm::Sha256, &pkg_sha256));
+    let b3_hex = digest_to_hex(&crypto.digest(HashAlgorithm::Blake3, &pkg_blake3));
     assert_eq!(
-        (pkg_blake3.len(), b3_sha.as_str()),
+        (pkg_blake3.len(), b3_hex.as_str()),
         (
             686,
-            "a16dfde9d1bde8f42c1dfcf7f35cfb47a140d8d7572ad8a306da3705677db8f1"
+            "4abfeb684de53d8ed8f1d5b289ea7df4018280e76eb7378b7ddbb479734a0929"
         ),
-        "3-OS deterministic reference blake3 .lmnkp length & SHA-256 diverged"
-    );
-    assert_eq!(
-        (pkg_sha256.len(), s256_sha.as_str()),
-        (
-            686,
-            "1db543d6209ae9ddf5dd4c3d66929287d51367023a582582479da46acf72307c"
-        ),
-        "3-OS deterministic reference sha256 .lmnkp length & SHA-256 diverged"
+        "3-OS deterministic reference blake3 .lmnkp length & BLAKE3 diverged"
     );
 }
 
@@ -961,7 +932,10 @@ space root {
 
 #[test]
 fn audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
-    use liminika_core::{SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE, encode_container};
+    use liminika_core::{
+        CONTAINER_PROFILE_STATE, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+        encode_container,
+    };
 
     // 1. P1-1: Strict ZIP framing (reject non-empty CD extra, non-0x4C4D LFH extra, non-zero
     //    0x4C4D padding, non-zero cd_external_attr, and LFH/CD mod_time mismatch).
@@ -1086,44 +1060,43 @@ space hub {
         "P1-2: public_base_crc32 must be invariant under detach_local regardless of local_only order"
     );
 
-    // 3. P1-6: Reject security section (`0xFF01`) with `flags != 0` and non-security sections
-    //    placed after security sections.
+    // 3. P1-6: Reject security section (`0xFF01`) with `flags != 0` at container encode/parse
+    //    and non-security sections placed after security sections.
     let payload = [0x11u8; 16];
-    let digest = compute_digest_bytes(HashAlgorithm::Sha256, &payload);
+    let digest = compute_digest_bytes(HashAlgorithm::Blake3, &payload);
     let mut bad_sec_flags = vec![0u8; 512];
-    let n1 = encode_container(
-        CONTAINER_FLAG_SNAPSHOT,
-        0x1234_5678,
-        1_700_000_000,
-        &[
-            SectionInput {
-                kind: SECTION_KIND_KERNEL_STATE,
-                flags: 0,
-                payload: &payload,
-            },
-            SectionInput {
-                kind: SECTION_KIND_CONTENT_HASH,
-                flags: 1, // non-zero flags on security section must be rejected
-                payload: &digest,
-            },
-        ],
-        &mut bad_sec_flags,
-    )
-    .expect("write bad-flags container");
-    bad_sec_flags.truncate(n1);
-    assert!(matches!(
-        verify_container_integrity(&bad_sec_flags, &IntegrityPolicy::RequireContentHash),
-        Err(IntegrityError::MalformedPayload)
-    ));
+    assert!(
+        encode_container(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_SNAPSHOT,
+            0x1234_5678,
+            0,
+            &[
+                SectionInput {
+                    kind: SECTION_KIND_KERNEL_STATE,
+                    flags: 0,
+                    payload: &payload,
+                },
+                SectionInput {
+                    kind: SECTION_KIND_BLAKE3_DIGEST,
+                    flags: 1, // non-zero flags rejected fail-closed at Lv.2
+                    payload: &digest,
+                },
+            ],
+            &mut bad_sec_flags,
+        )
+        .is_err()
+    );
 
     let mut bad_order = vec![0u8; 512];
     let n2 = encode_container(
+        CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_SNAPSHOT,
         0x1234_5678,
-        1_700_000_000,
+        0,
         &[
             SectionInput {
-                kind: SECTION_KIND_CONTENT_HASH,
+                kind: SECTION_KIND_BLAKE3_DIGEST,
                 flags: 0,
                 payload: &digest,
             },
@@ -1142,8 +1115,8 @@ space hub {
         Err(IntegrityError::MalformedPayload)
     ));
 
-    // Non-canonical case variant of reserved integrity entry (`INTEGRITY.SHA256`) rejected.
-    let case_entries: [(&str, &[u8]); 1] = [("INTEGRITY.SHA256", &[0u8; 32])];
+    // Non-canonical case variant of reserved integrity entry (`INTEGRITY.BLAKE3`) rejected.
+    let case_entries: [(&str, &[u8]); 1] = [("INTEGRITY.BLAKE3", &[0u8; 32])];
     assert!(matches!(
         verify_archive_entries_integrity(&case_entries, &IntegrityPolicy::RequireContentHash),
         Err(IntegrityError::MalformedPayload)
@@ -1161,7 +1134,7 @@ space hub {
         .add_entry("manifest.json", b"not-json".to_vec(), false)
         .unwrap();
     let bad_pkg_bytes = bad_pkg
-        .build_sealed_with_port(HashAlgorithm::Sha256, &AuditedCryptoProvider, Some(&kp))
+        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, Some(&kp))
         .unwrap();
     assert!(matches!(
         verify_lmnkp(bad_pkg_bytes, &IntegrityPolicy::RequireSignature(vk)),

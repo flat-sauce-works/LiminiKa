@@ -1064,7 +1064,7 @@ mod tests {
             *slot = if i % 2 == 0 { 48 } else { -32 };
         }
         CalibrationProfile {
-            fingerprint: CalibrationFingerprint::new(1, &["probe"], geom),
+            fingerprint: CalibrationFingerprint::new(1, [0u8; 32], &["probe"], geom),
             layer_mask: 0b1010,
             simhash_seed: crate::simhash::DEFAULT_SIMHASH_SEED,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,
@@ -1212,7 +1212,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = CalibrationFingerprint::new(7, &refs, geom);
+        let fp = CalibrationFingerprint::new(7, [0u8; 32], &refs, geom);
         let cfg = crate::calibration::CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,

@@ -37,7 +37,7 @@ Four self-contained headers live under [`ffi/include/liminika/`](../../ffi/inclu
 | `LMNK_CAP_SIMD_WASM128` | `1 << 3` | Compiled with WebAssembly 128-bit SIMD enabled |
 | `LMNK_CAP_ZERO_ALLOC_CORE` | `1 << 4` | Zero heap allocations across all C-ABI entry points |
 | `LMNK_CAP_ZERO_FLOAT_KERNEL` | `1 << 5` | Zero floating-point arithmetic across kernel and state-bank paths |
-| `LMNK_CAP_CONTAINER_V3_CRC32` | `1 << 6` | Container codec supports `LMNK` Container v3 (`0x0000_0A00`) with full header, section-table, and payload CRC32 verification |
+| `LMNK_CAP_CONTAINER_CRC32` | `1 << 6` | Container codec supports unified `LMNK` Container (`0x0000_0A00`) with full header, section-table, and payload CRC32 verification |
 | `LMNK_CAP_LACUNA_TABLE_64B` | `1 << 7` | Supports 64-byte flat 256-state `LacunaRuleTable` and monotone `RejectFilter` exports |
 
 ---
@@ -62,14 +62,14 @@ Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,lacuna_table,state_b
 | `lmnk_topology_validate` | `(const lmnk_space_topology_t* topology) -> lmnk_status_t` | Validates a 216-byte `lmnk_space_topology_t` fail-closed (`0 alloc`). |
 | `lmnk_kernel_state_init` | `(uint16_t initial_load_q15, uint8_t residual_floor_q7, lmnk_kernel_state_t* state_out) -> lmnk_status_t` | Initializes a 20-byte `lmnk_kernel_state_t` (`initial_load_q15 <= 32768`, `residual_floor_q7 <= 127`). |
 | `lmnk_kernel_step` | `(const lmnk_space_topology_t*, const lmnk_kernel_policy_t*, lmnk_kernel_state_t*, const lmnk_kernel_step_params_t*, lmnk_boundary_pulse_t*, lmnk_kernel_step_decision_t*) -> lmnk_status_t` | Validates topology once via `ValidatedTopologyRef`, executes one single-path `Lv.1` arbitration step (`k <= 1` single best lane), updates `state_inout`, emits a 64-byte (`align(4)`) `lmnk_boundary_pulse_t`, and optionally fills a 24-byte `lmnk_kernel_step_decision_t` (`NULL` permitted). |
-| `lmnk_eval_public_default` | `(const lmnk_public_eval_params_t*, lmnk_boundary_pulse_t*) -> lmnk_status_t` | Evaluates a 24-byte Prefix-Compat public packet over the built-in 4-port public default topology (mapping left-packed `raw_lanes4` lanes `0..4` 1:1 onto public ports `0..4`, rejecting secret/local-only/unknown tags or restrictions fail-closed) and emits a 64-byte (`align(4)`) `lmnk_boundary_pulse_t` (`0 alloc`, `0` runtime dep). |
+| `lmnk_eval_public_default` | `(const lmnk_public_eval_params_t*, lmnk_boundary_pulse_t*) -> lmnk_status_t` | Evaluates a 24-byte Prefix-Compat public packet over the built-in 4-port public default topology (mapping position-preserving `raw_lanes4` under `active_mask` (`@19`, `0..=0x0F`) onto public ports `0..4`, rejecting inactive-lane garbage and secret/local-only/unknown tags or restrictions fail-closed) and emits a 64-byte (`align(4)`) `lmnk_boundary_pulse_t` (`0 alloc`, `0` runtime dep). |
 
 ### 2.3 Universal 64-Byte `LacunaRuleTable` & `RejectFilter` (3 Functions)
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
 | `lmnk_lacuna_table_validate` | `(const lmnk_lacuna_rule_table_t* table) -> lmnk_status_t` | Exhaustively validates all 256 states of a 64-byte (`align(1)`) `LacunaRuleTable` against the 4-partition constitution (`LMNK_ERR_INVALID_STATE` on violation). |
-| `lmnk_lacuna_table_eval` | `(const lmnk_lacuna_rule_table_t* table, uint8_t raw_lanes4, uint8_t* out_lacuna) -> lmnk_status_t` | Evaluates one left-packed canonical 4-lane byte in `O(1)` time while enforcing left-packed canonicality (`LMNK_ERR_INVALID_ARGUMENT`) and the point-wise `ALLOWED[max_in]` constitutional check (`LMNK_ERR_INVALID_STATE`) even if `validate` was skipped. |
+| `lmnk_lacuna_table_eval` | `(const lmnk_lacuna_rule_table_t* table, uint8_t raw_lanes4, uint8_t active_mask, uint8_t* out_lacuna) -> lmnk_status_t` | Evaluates one position-preserving 4-lane byte in `O(1)` time while enforcing `active_mask <= 0x0F` and zero inactive-lane bits (`LMNK_ERR_INVALID_ARGUMENT`) plus the point-wise `ALLOWED[max_in]` constitutional check (`LMNK_ERR_INVALID_STATE`) even if `validate` was skipped. |
 | `lmnk_lacuna_table_apply_reject` | `(const lmnk_lacuna_rule_table_t* base, const lmnk_reject_filter_t* filter, lmnk_lacuna_rule_table_t* out_table) -> lmnk_status_t` | Validates all 256 states of `base`, all 256 2-bit codes of `filter` (rejecting code `3` and Arity-0 state-0 veto), enforces strict pointer non-overlap, and writes `base o filter` into `out_table`. |
 
 ### 2.4 In-Place Fixed-Capacity State Banks (2 Functions)
@@ -79,12 +79,12 @@ Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,lacuna_table,state_b
 | `lmnk_trace_bank_step` | `(lmnk_trace_bank_t*, const lmnk_trace_bank_step_params_t*, lmnk_trace_bank_step_result_t*) -> lmnk_status_t` | Runs `INIT`, `DEPOSIT`, `RECALL` (with `forbid_tags` / `forbid_restrict` filtering), or `DECAY` directly in place on a caller-owned 256-byte `TraceBank<16>`. |
 | `lmnk_bound_bank_observe` | `(lmnk_bound_bank_t*, const lmnk_bound_bank_observe_params_t*, lmnk_bound_summary_t*) -> lmnk_status_t` | Runs `INIT` or `OBSERVE` directly in place on a caller-owned 132-byte (`align(2)`) multi-axis `BoundBank<1..=8>` (enforcing exact `axis_count` and zero unused tails) and emits an 8-byte folded `lmnk_bound_summary_t`. |
 
-### 2.5 Generic `LMNK` Container v3 (`0x0000_0A00`) Binary I/O (3 Functions)
+### 2.5 Generic `LMNK` Container (`0x0000_0A00`) Binary I/O (3 Functions)
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
-| `lmnk_container_write` | `(const lmnk_container_write_params_t*, const lmnk_section_input_t*, size_t section_count, uint8_t* out_buf, size_t out_capacity, size_t* out_written) -> lmnk_status_t` | Encodes typed sections into a 64 B-aligned `LMNK` Container v3 (`0x0000_0A00`) container. Passing `out_buf == NULL && out_capacity == 0` (or an undersized buffer) returns `LMNK_ERR_BUFFER_TOO_SMALL` and writes the exact required byte length to `*out_written`. |
-| `lmnk_container_verify` | `(const uint8_t* bytes, size_t byte_len, lmnk_container_verify_report_t* report_out) -> lmnk_status_t` | Exhaustively verifies format signature, version (`0x0000_0A00`), flags, local-vs-portable isolation, 64 B alignment, namespaces, and header / section-table / payload CRC32s. |
+| `lmnk_container_write` | `(const lmnk_container_write_params_t*, const lmnk_section_input_t*, size_t section_count, uint8_t* out_buf, size_t out_capacity, size_t* out_written) -> lmnk_status_t` | Encodes typed sections into a 64 B-aligned unified `LMNK` Container (`0x0000_0A00`, with explicit `profile_kind` and `format_minor == 0`). Passing `out_buf == NULL && out_capacity == 0` (or an undersized buffer) returns `LMNK_ERR_BUFFER_TOO_SMALL` and writes the exact required byte length to `*out_written`. |
+| `lmnk_container_verify` | `(const uint8_t* bytes, size_t byte_len, lmnk_container_verify_report_t* report_out) -> lmnk_status_t` | Exhaustively verifies format signature, version (`0x0000_0A00`), `profile_kind`, `format_minor == 0`, flags, `SectionEntry::flags == 0`, local-vs-portable isolation, 64 B alignment, namespaces, and header / section-table / payload CRC32s. |
 | `lmnk_container_find_section` | `(const uint8_t* bytes, size_t byte_len, uint16_t kind, lmnk_container_section_view_t* view_out) -> lmnk_status_t` | Verifies container and returns a zero-copy typed view (`offset`, `payload_ptr`, `payload_len`) of section `kind`, or `LMNK_ERR_NOT_FOUND` if absent. |
 
 ---

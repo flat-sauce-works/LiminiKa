@@ -44,7 +44,7 @@ use core::marker::PhantomData;
 
 use liminika_core::compute_crc32_ieee;
 use liminika_liminal::{
-    BoundaryPulse, CanonicalLacuna4, Lacuna, LacunaRuleTable, LacunaTableError, LogicalEpoch,
+    BoundaryPulse, Lacuna, LacunaRuleTable, LacunaTableError, Lanes4, LogicalEpoch,
     MAX_RULES_PER_CELL, PathBound, Pathless, RejectFilter,
 };
 
@@ -322,8 +322,19 @@ pub fn fold_dynamic_lanes_with_rule_table(lanes: &[Lacuna], table: &LacunaRuleTa
             return Lacuna::Undefined;
         }
     }
-    // Pass 2: compact up to `MAX_RULES_PER_CELL` (4) non-Unobserved lanes into CanonicalLacuna4,
-    // retaining Exterior readings ahead of Interior readings if more than 4 active lanes exist.
+    // Preserve exact slot positions directly when lanes.len() <= 4.
+    if lanes.len() <= MAX_RULES_PER_CELL {
+        let mut arr = [Lacuna::Unobserved; MAX_RULES_PER_CELL];
+        let mut mask = 0u8;
+        for (i, &lane) in lanes.iter().enumerate() {
+            arr[i] = lane;
+            mask |= 1u8 << i;
+        }
+        let input = Lanes4::try_from_lanes(arr, mask).unwrap_or(Lanes4::EMPTY);
+        return table.eval(input);
+    }
+    // Pass 2: compact up to `MAX_RULES_PER_CELL` (4) non-Unobserved lanes into Lanes4,
+    // retaining Exterior readings ahead of Interior readings when more than 4 lanes exist.
     let mut packed = [Lacuna::Unobserved; MAX_RULES_PER_CELL];
     let mut count = 0usize;
     for &lane in lanes {
@@ -338,8 +349,9 @@ pub fn fold_dynamic_lanes_with_rule_table(lanes: &[Lacuna], table: &LacunaRuleTa
             count += 1;
         }
     }
-    let canonical = CanonicalLacuna4::pack_left(packed);
-    table.eval(canonical)
+    let mask = if count == 0 { 0u8 } else { (1u8 << count) - 1 };
+    let input = Lanes4::try_from_lanes(packed, mask).unwrap_or(Lanes4::EMPTY);
+    table.eval(input)
 }
 
 /// Macro-to-micro `R1` evaluation gateway: applies an optional [`RejectFilter`] to `table`,

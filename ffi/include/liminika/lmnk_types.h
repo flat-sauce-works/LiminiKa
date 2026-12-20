@@ -8,7 +8,7 @@
  *        (`substrate/interpretation/ffi/src/types.rs`) 1:1.
  *
  * Portable Wire & Caller-Owned Storage Contract:
- * - Canonical byte order across the C-ABI and `LMNK` Container v3 surface is Little-Endian.
+ * - Canonical byte order across the C-ABI and `LMNK` container surface is Little-Endian.
  * - All 33 state, observation, pulse, table, filter, topology, and bank structures are
  *   caller-owned, fixed-capacity PODs with zero implicit padding, zero floating-point members,
  *   zero `void*`, and natural alignment (`<= 8 B`) compatible with standard `malloc`, Python
@@ -68,7 +68,7 @@ lmnk_abi_is_compatible(uint32_t runtime_hex, uint32_t caller_hex) LMNK_NOEXCEPT 
 #define LMNK_CAP_SIMD_WASM128 (1ULL << 3)
 #define LMNK_CAP_ZERO_ALLOC_CORE (1ULL << 4)
 #define LMNK_CAP_ZERO_FLOAT_KERNEL (1ULL << 5)
-#define LMNK_CAP_CONTAINER_V3_CRC32 (1ULL << 6)
+#define LMNK_CAP_CONTAINER_CRC32 (1ULL << 6)
 #define LMNK_CAP_LACUNA_TABLE_64B (1ULL << 7)
 
 /* -------------------------------------------------------------------------- */
@@ -121,6 +121,8 @@ typedef int32_t lmnk_status_t;
 #define LMNK_LACUNA_INTERIOR 1U
 #define LMNK_LACUNA_EXTERIOR 2U
 #define LMNK_LACUNA_UNDEFINED 3U
+
+#define LMNK_LANES4_ACTIVE_MASK_ALL 0x0FU
 
 #define LMNK_PACK_LANES4(l0, l1, l2, l3)                                        \
     ((uint8_t)((((uint32_t)(l0)) & 0x03U) | ((((uint32_t)(l1)) & 0x03U) << 2) | \
@@ -240,13 +242,19 @@ typedef int32_t lmnk_status_t;
 #define LMNK_BOUND_OP_INIT 0U
 #define LMNK_BOUND_OP_OBSERVE 1U
 
-/* LMNK Container v3 (0x0000_0A00) binary container constants */
+/* LMNK (0x0000_0A00) binary container constants */
 #define LMNK_CONTAINER_SIGNATURE 0x4B4E4D4CU /* "LMNK" in Little-Endian ASCII */
 #define LMNK_CONTAINER_FORMAT_VERSION 0x00000A00U
 #define LMNK_CONTAINER_HEADER_BYTES 64U
 #define LMNK_SECTION_ENTRY_BYTES 16U
 #define LMNK_MAX_CONTAINER_SECTIONS 32U
 #define LMNK_MAX_CONTAINER_BYTES (64U * 1024U * 1024U)
+
+#define LMNK_CONTAINER_PROFILE_STATE 1U
+#define LMNK_CONTAINER_PROFILE_CACHE 2U
+#define LMNK_CONTAINER_PROFILE_PACKAGE_ASSET 3U
+#define LMNK_CONTAINER_PROFILE_TRACE 4U
+#define LMNK_CONTAINER_PROFILE_FORK_MIN 0x8000U
 
 #define LMNK_CONTAINER_FLAG_SNAPSHOT (1U << 0)
 #define LMNK_CONTAINER_FLAG_COMPILED_CACHE (1U << 1)
@@ -257,10 +265,9 @@ typedef int32_t lmnk_status_t;
 
 #define LMNK_SECTION_TRACE_BANK 1U
 #define LMNK_SECTION_BOUND_BANK 2U
-#define LMNK_SECTION_KERNEL_STATE 6U
-#define LMNK_SECTION_CONTENT_HASH 0xFF01U
+#define LMNK_SECTION_KERNEL_STATE 3U
+#define LMNK_SECTION_BLAKE3_DIGEST 0xFF01U
 #define LMNK_SECTION_SIGNATURE 0xFF02U
-#define LMNK_SECTION_BLAKE3_DIGEST 0xFF03U
 
 /* -------------------------------------------------------------------------- */
 /* Lv.0 / Lv.1 / Lv.2 Wire POD Structures (natural align <= 8 B, 1:1 parity)  */
@@ -511,7 +518,8 @@ typedef struct lmnk_public_eval_params {
     uint8_t deficit_q7;
     uint8_t confidence_q7;
     uint8_t external_fault;
-    uint8_t reserved[5];
+    uint8_t active_mask;
+    uint8_t reserved[4];
 } lmnk_public_eval_params_t;
 
 typedef struct lmnk_trace_bank {
@@ -581,7 +589,8 @@ typedef struct lmnk_container_write_params {
     uint32_t struct_size;
     uint32_t container_flags;
     uint32_t topology_crc32;
-    uint32_t reserved;
+    uint16_t profile_kind;
+    uint16_t format_minor;
     uint64_t timestamp_epoch_sec;
 } lmnk_container_write_params_t;
 
@@ -591,13 +600,14 @@ typedef struct lmnk_container_verify_report {
     uint32_t version;
     uint32_t topology_crc32;
     uint32_t container_flags;
-    uint32_t section_table_offset;
+    uint16_t profile_kind;
+    uint16_t format_minor;
     uint64_t total_size;
     uint64_t timestamp_epoch_sec;
     uint32_t header_crc32;
     uint32_t section_table_crc32;
     uint16_t section_count;
-    uint16_t header_size;
+    uint16_t header_reserved;
     uint8_t is_local;
     uint8_t is_portable;
     uint8_t reserved[10];

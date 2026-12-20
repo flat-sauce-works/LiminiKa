@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_core::{
-    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError,
-    SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, encode_container, required_container_len,
+    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_PACKAGE_ASSET,
+    CONTAINER_PROFILE_STATE, ContainerError, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank,
+    encode_container, required_container_len,
 };
 use liminika_kernel::{
     KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
@@ -45,7 +46,7 @@ use liminika_spec::parse_and_validate_lmnk;
 
 use common::{
     TestSealedStore, load_lmnkp_from_path, load_verifying_key_raw_file, pack_lmnk_to_lmnkp,
-    seal_container_sections_with_hash,
+    seal_container_sections,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -232,7 +233,39 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         hits.lmnkl_bitrot_all_bytes += 1;
     }
 
-    // 5. Disk-level corrupt write into target file fails closed through `TestSealedStore::load_state`.
+    // 5. Non-zero outer `timestamp_epoch_sec` and wrong `profile_kind` on `.lmnkl` must fail closed.
+    let bad_ts_lmnkl = seal_container_sections(
+        CONTAINER_PROFILE_STATE,
+        CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+        topo_crc,
+        WallClockSec::new(1_760_000_000),
+        &[],
+        None,
+    )
+    .expect("seal non-zero timestamp .lmnkl");
+    assert_eq!(
+        decode_lmnkl_for_space(&bad_ts_lmnkl, expect, &IntegrityPolicy::RequireContentHash),
+        Err(StateIoError::Container(ContainerError::Corrupted))
+    );
+    let bad_prof_lmnkl = seal_container_sections(
+        CONTAINER_PROFILE_PACKAGE_ASSET,
+        CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+        topo_crc,
+        WallClockSec::ZERO,
+        &[],
+        None,
+    )
+    .expect("seal wrong-profile .lmnkl");
+    assert_eq!(
+        decode_lmnkl_for_space(
+            &bad_prof_lmnkl,
+            expect,
+            &IntegrityPolicy::RequireContentHash
+        ),
+        Err(StateIoError::Container(ContainerError::Corrupted))
+    );
+
+    // 6. Disk-level corrupt write into target file fails closed through `TestSealedStore::load_state`.
     let mut disk_corrupt = valid_bytes;
     disk_corrupt[66] ^= 0x01; // SectionEntry::flags bit
     fs::write(&target_file, &disk_corrupt).expect("write corrupt disk state");
@@ -347,8 +380,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
         flags: 0,
         payload: &[1u8; 20],
     }];
-    let unsigned_hash = seal_container_sections_with_hash(
-        HashAlgorithm::Blake3,
+    let unsigned_hash = seal_container_sections(
+        CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
         0,
         WallClockSec::ZERO,
@@ -365,6 +398,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let missing_flags_len = required_container_len(&unsigned_sec).unwrap();
     let mut missing_flags_buf = vec![0u8; missing_flags_len];
     let n = encode_container(
+        CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_SNAPSHOT, // missing CONTAINER_FLAG_LOCAL
         0,
         0,
@@ -583,8 +617,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
          \"resource_count\": 1,\n  \"hash_algorithm\": \"blake3\",\n  \
          \"source_entry\": \"source.lmnk\"\n}}\n"
     );
-    let res_container = seal_container_sections_with_hash(
-        HashAlgorithm::Blake3,
+    let res_container = seal_container_sections(
+        CONTAINER_PROFILE_PACKAGE_ASSET,
         liminika_core::CONTAINER_FLAG_PORTABLE_PACKAGE | liminika_core::CONTAINER_FLAG_IMMUTABLE,
         pub_crc,
         WallClockSec::ZERO,

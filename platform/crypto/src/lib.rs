@@ -3,8 +3,8 @@
 
 //! Frozen physical cryptographic capability layer (`liminika-platform-crypto`, `Rank 2`).
 //!
-//! Sole workspace confinement room for the 5 audited cryptographic crates (`blake3`,
-//! `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`):
+//! Sole workspace confinement room for the 4 audited cryptographic crates (`blake3`,
+//! `ed25519-dalek`, `getrandom`, `zeroize`):
 //! - `0` `std::fs`, `0` `std::net`, `0` `std::process`, `0` `std::env`.
 //! - `0` `Rank 0` imports (`Law R2 = 0`).
 //! - Implements [`liminika_codec::TempNonceSource`], [`liminika_codec::StateSealCipher`],
@@ -26,7 +26,6 @@ use liminika_codec::{
     verify_archive_entries_integrity_with_port, verify_container_integrity_with_port,
     verify_lmnkp_bytes_with_port, verify_lmnkp_with_port,
 };
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// OS CSPRNG-backed [`TempNonceSource`] powered by `getrandom`.
@@ -52,39 +51,7 @@ impl TempNonceSource for OsNonceSource {
     }
 }
 
-enum StreamHasher {
-    Blake3(Box<blake3::Hasher>),
-    Sha256(Sha256),
-}
-
-impl StreamHasher {
-    fn new(algo: HashAlgorithm) -> Self {
-        match algo {
-            HashAlgorithm::Blake3 => Self::Blake3(Box::new(blake3::Hasher::new())),
-            HashAlgorithm::Sha256 => Self::Sha256(Sha256::new()),
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        match self {
-            Self::Blake3(hasher) => {
-                hasher.update(data);
-            }
-            Self::Sha256(hasher) => {
-                hasher.update(data);
-            }
-        }
-    }
-
-    fn finalize(self) -> [u8; CONTENT_HASH_BYTES] {
-        match self {
-            Self::Blake3(hasher) => *hasher.finalize().as_bytes(),
-            Self::Sha256(hasher) => hasher.finalize().into(),
-        }
-    }
-}
-
-/// Audited physical cryptographic provider implementing [`StateSealCipher`] (BLAKE3 / SHA-256) and
+/// Audited physical cryptographic provider implementing [`StateSealCipher`] (BLAKE3) and
 /// [`SignatureVerifier`] (Ed25519 `verify_strict`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AuditedCryptoProvider;
@@ -103,11 +70,15 @@ impl StateSealCipher for AuditedCryptoProvider {
     }
 
     fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
-        let mut hasher = StreamHasher::new(algo);
-        for chunk in chunks {
-            hasher.update(chunk);
+        match algo {
+            HashAlgorithm::Blake3 => {
+                let mut hasher = Box::new(blake3::Hasher::new());
+                for chunk in chunks {
+                    hasher.update(chunk);
+                }
+                *hasher.finalize().as_bytes()
+            }
         }
-        hasher.finalize()
     }
 }
 
@@ -222,7 +193,7 @@ impl SigningKeyPair {
         sink(self.seed.as_slice())
     }
 
-    /// Signs a 32-byte container digest bound to `algo.section_kind()` (`0xFF01` or `0xFF03`).
+    /// Signs a 32-byte container digest bound to `algo.section_kind()` (`0xFF01`).
     #[must_use]
     pub fn sign_container_digest(
         &self,
@@ -261,11 +232,6 @@ impl KeyProvider for SigningKeyPair {
 #[must_use]
 pub fn compute_digest_bytes(algo: HashAlgorithm, data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
     match algo {
-        HashAlgorithm::Sha256 => {
-            let mut hasher = Sha256::new();
-            hasher.update(data);
-            hasher.finalize().into()
-        }
         HashAlgorithm::Blake3 => *blake3::hash(data).as_bytes(),
     }
 }
@@ -415,8 +381,8 @@ pub fn verify_lmnkp_bytes(
 mod tests {
     use super::*;
     use liminika_codec::{
-        ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, IntegrityTrustLevel,
-        digest_to_hex, parse_hex_digest,
+        ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, IntegrityTrustLevel, digest_to_hex,
+        parse_hex_digest,
     };
 
     #[test]
@@ -474,7 +440,7 @@ mod tests {
             CryptoError::SignatureVerificationFailed
         );
 
-        // Streaming chunk digest must match single-buffer reference for both BLAKE3 and SHA-256.
+        // Streaming chunk digest must match single-buffer reference for BLAKE3.
         let big_a: Vec<u8> = (0..(128 * 1024usize)).map(|i| (i & 0xFF) as u8).collect();
         let big_b: Vec<u8> = (0..(64 * 1024usize))
             .map(|i| ((i.wrapping_mul(17)) & 0xFF) as u8)
@@ -482,12 +448,10 @@ mod tests {
         let mut concat = Vec::with_capacity(big_a.len() + big_b.len());
         concat.extend_from_slice(&big_a);
         concat.extend_from_slice(&big_b);
-        for algo in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
-            assert_eq!(
-                provider.digest_chunks(algo, &[&big_a, &big_b]),
-                compute_digest_bytes(algo, &concat)
-            );
-        }
+        assert_eq!(
+            provider.digest_chunks(HashAlgorithm::Blake3, &[&big_a, &big_b]),
+            compute_digest_bytes(HashAlgorithm::Blake3, &concat)
+        );
 
         // Duplicate archive integrity entries fail closed.
         let fake_hash = [0xAAu8; CONTENT_HASH_BYTES];
@@ -497,11 +461,6 @@ mod tests {
                 ("manifest.json", b"{}" as &[u8]),
                 (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
                 (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
-            ],
-            vec![
-                ("manifest.json", b"{}" as &[u8]),
-                (ARCHIVE_ENTRY_SHA256, &fake_hash[..]),
-                (ARCHIVE_ENTRY_SHA256, &fake_hash[..]),
             ],
             vec![
                 ("manifest.json", b"{}" as &[u8]),
@@ -520,18 +479,16 @@ mod tests {
             );
         }
 
-        // Signed .lmnkp roundtrip across both algorithms.
+        // Signed .lmnkp roundtrip with BLAKE3.
         let src = "space root { role = anchor }\n";
-        for algo in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
-            let pkg = pack_lmnk_bytes_to_lmnkp(src, &[], false, algo, Some(&kp)).expect("pack");
-            let verified =
-                verify_lmnkp(pkg, &IntegrityPolicy::RequireSignature(kp.verifying_key()))
-                    .expect("verify");
-            assert_eq!(
-                verified.integrity.trust_level,
-                IntegrityTrustLevel::SignatureVerified
-            );
-            assert_eq!(verified.integrity.algorithm, algo);
-        }
+        let pkg = pack_lmnk_bytes_to_lmnkp(src, &[], false, HashAlgorithm::Blake3, Some(&kp))
+            .expect("pack");
+        let verified = verify_lmnkp(pkg, &IntegrityPolicy::RequireSignature(kp.verifying_key()))
+            .expect("verify");
+        assert_eq!(
+            verified.integrity.trust_level,
+            IntegrityTrustLevel::SignatureVerified
+        );
+        assert_eq!(verified.integrity.algorithm, HashAlgorithm::Blake3);
     }
 }

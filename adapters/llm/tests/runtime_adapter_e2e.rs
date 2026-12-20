@@ -184,7 +184,7 @@ fn calibrate_space_profile(
 ) -> CalibrationProfile {
     let dim = geom.q_rot_len();
     let per_layer = synthetic_probes(dim, space_seed);
-    let fp = CalibrationFingerprint::new(model_hash, probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], probe_texts, geom);
     let cfg = CalibrationConfig {
         cka_target_layers: 2,
         prior_rank: 2,
@@ -336,7 +336,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
         "mu neutral probe eleven",
     ];
     let model_hash: u64 = 0x5048_4934_4D49_4E49;
-    let expected_fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let expected_fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
 
     let blueprint = build_32_space_blueprint();
     let lru_cap = 4usize;
@@ -585,7 +585,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
         "probe eleven mu",
     ];
     let model_hash: u64 = 0x4D49_4E49_5354_5241;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
 
     // Construct a 3-level hierarchy where every branch and its leaves share 2 resonant bands
     // with `branch_query`, so stepping `SpaceId(0)` unfolds branch -> leaf recursively across
@@ -698,7 +698,7 @@ fn shared_arc_calibration_deduplicates_model_profile_across_512_spaces() {
         "shared probe eleven",
     ];
     let model_hash: u64 = 0x5348_4152_4544_4D4F;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let shared_art = calibrate_space_profile(model_hash, geom, &probe_texts, 0xCAFE);
 
     // Register 512 independent spaces all pointing at a single shared `.lmnkc` model artifact.
@@ -782,7 +782,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
         "broker probe eleven",
     ];
     let model_hash: u64 = 0x4252_4F4B_4552_3031;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let art = calibrate_space_profile(model_hash, geom, &probe_texts, 0x7777);
 
     // Part A: Byte-budget LRU protects focus floor (primary + parent) while evicting unfocused.
@@ -1015,7 +1015,7 @@ fn broker_client_requeues_slot_and_holds_tier1_when_tier1_restore_fails() {
         "restore probe 7",
     ];
     let model_hash: u64 = 0xCAFE_1024;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let art = calibrate_space_profile(model_hash, geom, &probe_texts, 0x1024);
 
     let slots = Arc::new(MemorySlotStore::new());
@@ -1082,7 +1082,7 @@ fn slot_cache_purges_unused_shared_models_on_eviction_and_avoids_byte_budget_ove
         "purge probe 7",
     ];
     let model_hash: u64 = 0x5055_5247_4500_0001;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
 
     // Part A: Sweeping 32 distinct per-slot artifacts with lru_cap = 4 must keep
     // `shared_model_count <= 4` instead of leaking 28 orphaned entries.
@@ -1179,7 +1179,7 @@ fn broker_client_deduplicates_restore_queue_and_skips_already_resident_entries()
         "dedup probe 7",
     ];
     let model_hash: u64 = 0x4445_4455_5000_0001;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let art = calibrate_space_profile(model_hash, geom, &probe_texts, 0xBEEF);
 
     let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 4);
@@ -1264,7 +1264,7 @@ fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks(
         "atomic probe 7",
     ];
     let model_hash: u64 = 0x5555_6666_7777_8888;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let art = calibrate_space_profile(model_hash, geom, &probe_texts, 0xCAFE);
 
     let cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 2);
@@ -1335,7 +1335,7 @@ fn broker_client_restore_one_rotates_failing_slot_instead_of_livelocking() {
         "rotate probe 7",
     ];
     let model_hash: u64 = 0x6666_7777_8888_9999;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let art = calibrate_space_profile(model_hash, geom, &probe_texts, 0xBEEF);
 
     let rot_slots = Arc::new(MemorySlotStore::new());
@@ -1407,7 +1407,7 @@ fn single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_st
         "hybrid probe 7",
     ];
     let model_hash: u64 = 0x5353_4F54_0000_0800;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let mut art = calibrate_space_profile(model_hash, geom, &probe_texts, 0xA11C);
     for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
         *cell = if i % 2 == 0 { 60 } else { -40 };
@@ -1713,7 +1713,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
     let dim = geom.q_rot_len();
     let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
     let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
-    let fp = CalibrationFingerprint::new(0x5150, &probe_refs, geom);
+    let fp = CalibrationFingerprint::new(0x5150, [0u8; 32], &probe_refs, geom);
     // Realistic low-rank neutral activation cone on dims 0..4 with small full-rank background
     // jitter so neutral probes stay `Interior` while orthogonal novel prompts yield strong
     // `Lacuna::Exterior` novelty and distinct 32-bit Rademacher SimHash signatures.
@@ -1976,7 +1976,7 @@ fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantin
     let dim = geom.q_rot_len();
     let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
     let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
-    let fp = CalibrationFingerprint::new(0x5151, &probe_refs, geom);
+    let fp = CalibrationFingerprint::new(0x5151, [0u8; 32], &probe_refs, geom);
     let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
         .map(|l| {
             (0..12)
@@ -2177,7 +2177,7 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
     let dim = geom.q_rot_len();
     let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
     let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
-    let fp = CalibrationFingerprint::new(0x5252, &probe_refs, geom);
+    let fp = CalibrationFingerprint::new(0x5252, [0u8; 32], &probe_refs, geom);
     let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
         .map(|l| {
             (0..12)
@@ -2382,7 +2382,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
         num_layers: 4,
     };
     let dim = geom.q_rot_len();
-    let fp = CalibrationFingerprint::new(1, &["secret_triad_model"], geom);
+    let fp = CalibrationFingerprint::new(1, [0u8; 32], &["secret_triad_model"], geom);
     let probes: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
     let probe_refs: Vec<&str> = probes.iter().map(String::as_str).collect();
     let per_layer: Vec<Vec<Vec<f32>>> = (0..geom.num_layers)
@@ -2634,7 +2634,7 @@ fn broker_client_quarantined_suspend_must_not_spurious_wake_after_tick_7() {
         "phantom probe 7",
     ];
     let model_hash: u64 = 0x5048_414E_544F_4D01;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let art = calibrate_space_profile(model_hash, geom, &probe_texts, 0xFACE);
 
     let unreferenced_slots = Arc::new(MemorySlotStore::new());
@@ -2745,7 +2745,7 @@ fn broker_client_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
         "qcap probe 7",
     ];
     let model_hash: u64 = 0x5143_4150_0000_0001;
-    let fp = CalibrationFingerprint::new(model_hash, &probe_texts, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probe_texts, geom);
     let art = calibrate_space_profile(model_hash, geom, &probe_texts, 0x7711);
 
     let q_slots = Arc::new(MemorySlotStore::new());
@@ -2912,7 +2912,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_client_via_recency_view_without_borro
         "direct broker probe 7",
     ];
     let model_hash: u64 = 0x51A7_000D;
-    let fp = CalibrationFingerprint::new(model_hash, &probes, geom);
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &probes, geom);
     let art = calibrate_space_profile(model_hash, geom, &probes, 0x000D);
 
     let hub_topo = build_hub_topology();
@@ -3067,7 +3067,7 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
         num_layers: 4,
     };
     let dim = geom.q_rot_len();
-    let fp = CalibrationFingerprint::new(0xC01D_CAFE_0001, &["cold_pager_model"], geom);
+    let fp = CalibrationFingerprint::new(0xC01D_CAFE_0001, [0u8; 32], &["cold_pager_model"], geom);
     let probes: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
     let probe_refs: Vec<&str> = probes.iter().map(String::as_str).collect();
     let per_layer: Vec<Vec<Vec<f32>>> = (0..geom.num_layers)
@@ -3741,7 +3741,7 @@ fn runtime_error_variants_are_sanitized_and_exercised() {
         num_kv_heads: 2,
         num_layers: 2,
     };
-    let fp = CalibrationFingerprint::new(0x1111, &["alpha"], geom);
+    let fp = CalibrationFingerprint::new(0x1111, [0u8; 32], &["alpha"], geom);
     let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 4);
 
     // 1. LlmRuntimeError::InvalidCacheExtension

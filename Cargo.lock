@@ -256,7 +256,6 @@ dependencies = [
  "ed25519-dalek",
  "getrandom",
  "liminika-codec",
- "sha2",
  "zeroize",
 ]
 

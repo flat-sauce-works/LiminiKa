@@ -15,8 +15,9 @@
 
 use liminika_core::{
     CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView, SectionInput, VECTOR_LEN,
-    compute_crc32_ieee, encode_container, required_container_len,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_CACHE, ContainerError, ContainerView,
+    SECTION_NS_SECURITY_MIN, SectionInput, VECTOR_LEN, compute_crc32_ieee, encode_container,
+    required_container_len,
 };
 use liminika_kernel::MAX_LANES;
 
@@ -34,21 +35,24 @@ use crate::simhash::{
     build_orthogonal_simhash_axes, pack_axes_to_rademacher_signs,
 };
 
-/// Calibration schema version (v2 adds `SECTION_CALIBRATION_SIMHASH` and rejects legacy v1 caches).
-pub const CALIBRATION_SCHEMA_VERSION: u32 = 2;
+/// Calibration schema version (v3 adds `tokenizer_hash`, `0x0300..=0x0305` band, zero-pad and
+/// semantic validation, and `CONTAINER_PROFILE_CACHE`).
+pub const CALIBRATION_SCHEMA_VERSION: u32 = 3;
 
-/// Custom section `0x0100`: fingerprint, layer mask, signature policy, steering scale.
-pub const SECTION_CALIBRATION_META: u16 = 0x0100;
-/// Custom section `0x0101`: [`BasePriorProfile`] mean and common-mode basis.
-pub const SECTION_CALIBRATION_PRIOR: u16 = 0x0101;
-/// Custom section `0x0102`: [`NullCalibrationEnvelope`] statistics.
-pub const SECTION_CALIBRATION_ENVELOPE: u16 = 0x0102;
-/// Custom section `0x0103`: residualized neutral reference vectors.
-pub const SECTION_CALIBRATION_REFS: u16 = 0x0103;
-/// Custom section `0x0104`: per-lane signed Q0.7 steering vectors.
-pub const SECTION_CALIBRATION_STEER: u16 = 0x0104;
-/// Custom section `0x0105`: calibrated SimHash hyperplane projection (random, aligned, or continuous).
-pub const SECTION_CALIBRATION_SIMHASH: u16 = 0x0105;
+const CACHE_FP_DOMAIN: &[u8] = b"LMNK-V1-CACHE-FP\0";
+
+/// `.lmnkc` section `0x0300`: fingerprint, layer mask, signature policy, steering scale.
+pub const SECTION_CALIBRATION_META: u16 = 0x0300;
+/// `.lmnkc` section `0x0301`: [`BasePriorProfile`] mean and common-mode basis.
+pub const SECTION_CALIBRATION_PRIOR: u16 = 0x0301;
+/// `.lmnkc` section `0x0302`: [`NullCalibrationEnvelope`] statistics.
+pub const SECTION_CALIBRATION_ENVELOPE: u16 = 0x0302;
+/// `.lmnkc` section `0x0303`: residualized neutral reference vectors.
+pub const SECTION_CALIBRATION_REFS: u16 = 0x0303;
+/// `.lmnkc` section `0x0304`: per-lane signed Q0.7 steering vectors.
+pub const SECTION_CALIBRATION_STEER: u16 = 0x0304;
+/// `.lmnkc` section `0x0305`: calibrated SimHash hyperplane projection (random, aligned, or continuous).
+pub const SECTION_CALIBRATION_SIMHASH: u16 = 0x0305;
 
 /// FNV-1a 64-bit offset basis.
 pub const FNV1A64_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
@@ -75,11 +79,13 @@ pub fn hash_probe_set(texts: &[&str]) -> u64 {
     h
 }
 
-/// Identity of the model and calibration inputs a calibration was derived from.
+/// Identity of the model, tokenizer, and calibration inputs a calibration was derived from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CalibrationFingerprint {
     /// Caller-computed hash of the model file identity (length plus header and tensor-table bytes).
     pub model_hash: u64,
+    /// Caller-computed 32-byte tokenizer identity digest (e.g., BLAKE3 of tokenizer asset bytes).
+    pub tokenizer_hash: [u8; 32],
     /// Hash of the ordered neutral probe set ([`hash_probe_set`]).
     pub probe_set_hash: u64,
     /// Flattened pooled activation dimension (`num_q_heads * rotary_dim`).
@@ -95,11 +101,18 @@ pub struct CalibrationFingerprint {
 }
 
 impl CalibrationFingerprint {
-    /// Builds the expected fingerprint for `geom`, a model hash, and a probe set.
+    /// Builds the expected fingerprint for `geom`, a model hash, a 32-byte tokenizer hash, and a
+    /// probe set.
     #[must_use]
-    pub fn new(model_hash: u64, probe_texts: &[&str], geom: RopeGeometry) -> Self {
+    pub fn new(
+        model_hash: u64,
+        tokenizer_hash: [u8; 32],
+        probe_texts: &[&str],
+        geom: RopeGeometry,
+    ) -> Self {
         Self {
             model_hash,
+            tokenizer_hash,
             probe_set_hash: hash_probe_set(probe_texts),
             activation_dim: geom.q_rot_len() as u32,
             num_layers: geom.num_layers as u16,
@@ -111,6 +124,7 @@ impl CalibrationFingerprint {
 
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.model_hash.to_le_bytes());
+        out.extend_from_slice(&self.tokenizer_hash);
         out.extend_from_slice(&self.probe_set_hash.to_le_bytes());
         out.extend_from_slice(&self.activation_dim.to_le_bytes());
         out.extend_from_slice(&self.num_layers.to_le_bytes());
@@ -122,15 +136,20 @@ impl CalibrationFingerprint {
 
     fn read(r: &mut Reader<'_>) -> Result<Self, CalibrationError> {
         let model_hash = r.u64()?;
+        let mut tokenizer_hash = [0u8; 32];
+        tokenizer_hash.copy_from_slice(r.take(32)?);
         let probe_set_hash = r.u64()?;
         let activation_dim = r.u32()?;
         let num_layers = r.u16()?;
         let num_q_heads = r.u16()?;
         let rotary_dim = r.u16()?;
-        let _pad = r.u16()?;
+        if r.u16()? != 0 {
+            return Err(CalibrationError::Malformed);
+        }
         let schema_version = r.u32()?;
         Ok(Self {
             model_hash,
+            tokenizer_hash,
             probe_set_hash,
             activation_dim,
             num_layers,
@@ -140,10 +159,12 @@ impl CalibrationFingerprint {
         })
     }
 
-    /// Returns the CRC32 of the canonical fingerprint bytes (stored in the container header).
+    /// Returns the domain-separated CRC32 (`LMNK-V1-CACHE-FP\0`) of the canonical fingerprint
+    /// bytes (stored in the `.lmnkc` container header `topology_crc32`).
     #[must_use]
     pub fn crc32(&self) -> u32 {
-        let mut buf = Vec::with_capacity(32);
+        let mut buf = Vec::with_capacity(CACHE_FP_DOMAIN.len() + 64);
+        buf.extend_from_slice(CACHE_FP_DOMAIN);
         self.write(&mut buf);
         compute_crc32_ieee(&buf)
     }
@@ -328,11 +349,24 @@ impl CalibrationProfile {
     /// inconsistent dimensions, or a [`CalibrationError::Container`] framing fault.
     pub fn encode(&self) -> Result<Vec<u8>, CalibrationError> {
         let dim = self.fingerprint.activation_dim as usize;
-        if self.base_prior.mean.len() != dim
+        if dim == 0
+            || self.sig_policy.min_bands > 4
+            || self.sig_policy.max_hamming > 32
+            || self.base_prior.mean.len() != dim
             || self.base_prior.common_basis.iter().any(|b| b.len() != dim)
             || self.neutral_refs.iter().any(|r| r.len() != dim)
             || self.neutral_refs.is_empty()
+            || self
+                .lane_steering
+                .iter()
+                .any(|lane| lane.contains(&i8::MIN))
         {
+            return Err(CalibrationError::Malformed);
+        }
+        if !self.steer_max_rad.is_finite() {
+            return Err(CalibrationError::NonFinite);
+        }
+        if self.steer_max_rad < 0.0 {
             return Err(CalibrationError::Malformed);
         }
 
@@ -448,7 +482,14 @@ impl CalibrationProfile {
         let flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
         let total = required_container_len(&sections)?;
         let mut out = vec![0u8; total];
-        let written = encode_container(flags, self.fingerprint.crc32(), 0, &sections, &mut out)?;
+        let written = encode_container(
+            CONTAINER_PROFILE_CACHE,
+            flags,
+            self.fingerprint.crc32(),
+            0,
+            &sections,
+            &mut out,
+        )?;
         out.truncate(written);
         Ok(out)
     }
@@ -463,12 +504,30 @@ impl CalibrationProfile {
     ) -> Result<Self, CalibrationError> {
         let view = ContainerView::parse(bytes)?;
         let hdr = view.header();
+        if hdr.profile_kind != CONTAINER_PROFILE_CACHE || hdr.timestamp_epoch_sec != 0 {
+            return Err(CalibrationError::Malformed);
+        }
         let required_flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
         let forbidden_flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_PORTABLE_PACKAGE;
         if (hdr.container_flags & required_flags) != required_flags
             || (hdr.container_flags & forbidden_flags) != 0
         {
             return Err(CalibrationError::Malformed);
+        }
+        for idx in 0..view.section_count() {
+            let (entry, _) = view.section_at(idx).ok_or(CalibrationError::Malformed)?;
+            let is_known_calib = matches!(
+                entry.kind,
+                SECTION_CALIBRATION_META
+                    | SECTION_CALIBRATION_PRIOR
+                    | SECTION_CALIBRATION_ENVELOPE
+                    | SECTION_CALIBRATION_REFS
+                    | SECTION_CALIBRATION_STEER
+                    | SECTION_CALIBRATION_SIMHASH
+            );
+            if !is_known_calib && entry.kind < SECTION_NS_SECURITY_MIN {
+                return Err(CalibrationError::Malformed);
+            }
         }
         if hdr.topology_crc32 != expected.crc32() {
             return Err(CalibrationError::FingerprintMismatch);
@@ -492,9 +551,16 @@ impl CalibrationProfile {
         let band_mask = meta.u32()?;
         let min_bands = meta.take(1)?[0];
         let max_hamming = meta.take(1)?[0];
-        let _pad = meta.u16()?;
+        if meta.u16()? != 0 {
+            return Err(CalibrationError::Malformed);
+        }
         let steer_max_rad = meta.f32()?;
-        if !meta.finished() {
+        if !meta.finished()
+            || min_bands > 4
+            || max_hamming > 32
+            || steer_max_rad < 0.0
+            || fingerprint.activation_dim == 0
+        {
             return Err(CalibrationError::Malformed);
         }
         let dim = fingerprint.activation_dim as usize;
@@ -555,13 +621,19 @@ impl CalibrationProfile {
             .zip(steer_bytes.as_chunks::<VECTOR_LEN>().0)
         {
             for (dst, &b) in lane.iter_mut().zip(chunk.iter()) {
-                *dst = b as i8;
+                let v = b as i8;
+                if v == i8::MIN {
+                    return Err(CalibrationError::Malformed);
+                }
+                *dst = v;
             }
         }
 
         let mut sh = Reader::new(section(SECTION_CALIBRATION_SIMHASH)?);
         let sh_tag = sh.take(1)?[0];
-        let _sh_pad = sh.take(3)?;
+        if sh.take(3)? != [0, 0, 0] {
+            return Err(CalibrationError::Malformed);
+        }
         let simhash_projection = match sh_tag {
             0 => SimHashProjection::RandomRademacher { seed: sh.u64()? },
             1 => {
@@ -858,7 +930,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = CalibrationFingerprint::new(0xABCD, &refs, geom());
+        let fp = CalibrationFingerprint::new(0xABCD, [0x11u8; 32], &refs, geom());
         let cfg = CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
@@ -886,7 +958,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = CalibrationFingerprint::new(0xABCD, &refs, geom());
+        let fp = CalibrationFingerprint::new(0xABCD, [0x11u8; 32], &refs, geom());
         let cfg = CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
@@ -951,16 +1023,16 @@ mod tests {
         let bytes_v2 = art.encode().unwrap();
         let view = ContainerView::parse(&bytes_v2).unwrap();
 
-        // Build a valid v1 container (schema_version = 1, missing SECTION_CALIBRATION_SIMHASH).
+        // Build a valid legacy container (schema_version = 2).
         let mut fp_v1 = fp_v2;
-        fp_v1.schema_version = 1;
+        fp_v1.schema_version = 2;
         let mut meta_v1 = view
             .find_section(SECTION_CALIBRATION_META)
             .unwrap()
             .1
             .to_vec();
-        // Patch schema_version (bytes 28..32 of meta section) to 1.
-        meta_v1[28..32].copy_from_slice(&1u32.to_le_bytes());
+        // Patch schema_version (bytes 60..64 of meta section) to 2.
+        meta_v1[60..64].copy_from_slice(&2u32.to_le_bytes());
 
         let payloads: Vec<(u16, Vec<u8>)> = [
             SECTION_CALIBRATION_META,
@@ -990,6 +1062,7 @@ mod tests {
             .collect();
         let mut out_v1 = vec![0u8; required_container_len(&inputs).unwrap()];
         let n = encode_container(
+            CONTAINER_PROFILE_CACHE,
             CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
             fp_v1.crc32(),
             0,
@@ -1117,6 +1190,7 @@ mod tests {
             .collect();
         let mut out = vec![0u8; required_container_len(&inputs).unwrap()];
         let n = encode_container(
+            CONTAINER_PROFILE_CACHE,
             CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
             fp.crc32(),
             0,
@@ -1165,7 +1239,15 @@ mod tests {
             CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
         ] {
             let mut out = vec![0u8; required_container_len(&inputs).unwrap()];
-            let n = encode_container(bad_flags, fp.crc32(), 0, &inputs, &mut out).unwrap();
+            let n = encode_container(
+                CONTAINER_PROFILE_CACHE,
+                bad_flags,
+                fp.crc32(),
+                0,
+                &inputs,
+                &mut out,
+            )
+            .unwrap();
             assert_eq!(
                 CalibrationProfile::decode(&out[..n], &fp),
                 Err(CalibrationError::Malformed),
@@ -1182,6 +1264,7 @@ mod tests {
         let partial_inputs = &inputs[..5];
         let mut partial_out = vec![0u8; required_container_len(partial_inputs).unwrap()];
         let pn = encode_container(
+            CONTAINER_PROFILE_CACHE,
             CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
             fp.crc32(),
             0,
@@ -1193,5 +1276,136 @@ mod tests {
             CalibrationProfile::decode(&partial_out[..pn], &fp),
             Err(CalibrationError::MissingSection)
         );
+
+        // Non-zero timestamp_epoch_sec and wrong profile_kind rejected fail-closed.
+        let mut ts_out = vec![0u8; required_container_len(&inputs).unwrap()];
+        let tsn = encode_container(
+            CONTAINER_PROFILE_CACHE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            1_700_000_000,
+            &inputs,
+            &mut ts_out,
+        )
+        .unwrap();
+        assert_eq!(
+            CalibrationProfile::decode(&ts_out[..tsn], &fp),
+            Err(CalibrationError::Malformed)
+        );
+        let mut pk_out = vec![0u8; required_container_len(&inputs).unwrap()];
+        let pkn = encode_container(
+            liminika_core::CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            0,
+            &inputs,
+            &mut pk_out,
+        )
+        .unwrap();
+        assert_eq!(
+            CalibrationProfile::decode(&pk_out[..pkn], &fp),
+            Err(CalibrationError::Malformed)
+        );
+
+        // Tokenizer hash mismatch rejected fail-closed.
+        let mut other_tok = fp;
+        other_tok.tokenizer_hash[0] ^= 0xFF;
+        assert_eq!(
+            CalibrationProfile::decode(&bytes, &other_tok),
+            Err(CalibrationError::FingerprintMismatch)
+        );
+
+        // Unknown non-security section rejected fail-closed.
+        let mut extra_inputs = inputs.clone();
+        extra_inputs.push(SectionInput {
+            kind: 0x0399,
+            flags: 0,
+            payload: b"rogue",
+        });
+        let mut extra_out = vec![0u8; required_container_len(&extra_inputs).unwrap()];
+        let en = encode_container(
+            CONTAINER_PROFILE_CACHE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            0,
+            &extra_inputs,
+            &mut extra_out,
+        )
+        .unwrap();
+        assert_eq!(
+            CalibrationProfile::decode(&extra_out[..en], &fp),
+            Err(CalibrationError::Malformed)
+        );
+
+        // All 3 padding locations (fingerprint@58..60, meta@86..88, simhash@1..4) rejected fail-closed.
+        for (sec_idx, byte_off) in [(0usize, 58usize), (0usize, 86usize), (5usize, 1usize)] {
+            let mut mutated = payloads.clone();
+            mutated[sec_idx].1[byte_off] = 0x01;
+            let m_in: Vec<SectionInput<'_>> = mutated
+                .iter()
+                .map(|(k, p)| SectionInput {
+                    kind: *k,
+                    flags: 0,
+                    payload: p,
+                })
+                .collect();
+            let mut m_out = vec![0u8; required_container_len(&m_in).unwrap()];
+            let mn = encode_container(
+                CONTAINER_PROFILE_CACHE,
+                CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+                fp.crc32(),
+                0,
+                &m_in,
+                &mut m_out,
+            )
+            .unwrap();
+            assert_eq!(
+                CalibrationProfile::decode(&m_out[..mn], &fp),
+                Err(CalibrationError::Malformed),
+                "non-zero pad at section {sec_idx} offset {byte_off} must fail closed"
+            );
+        }
+
+        // Semantic checks: i8::MIN in STEER, min_bands > 4, max_hamming > 32, steer_max_rad < 0, dim == 0.
+        let mut bad_steer = payloads.clone();
+        bad_steer[4].1[0] = i8::MIN as u8;
+        let bs_in: Vec<SectionInput<'_>> = bad_steer
+            .iter()
+            .map(|(k, p)| SectionInput {
+                kind: *k,
+                flags: 0,
+                payload: p,
+            })
+            .collect();
+        let mut bs_out = vec![0u8; required_container_len(&bs_in).unwrap()];
+        let bsn = encode_container(
+            CONTAINER_PROFILE_CACHE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            0,
+            &bs_in,
+            &mut bs_out,
+        )
+        .unwrap();
+        assert_eq!(
+            CalibrationProfile::decode(&bs_out[..bsn], &fp),
+            Err(CalibrationError::Malformed)
+        );
+
+        let mut bad_art = good.clone();
+        bad_art.sig_policy.min_bands = 5;
+        assert_eq!(bad_art.encode(), Err(CalibrationError::Malformed));
+        let mut bad_art = good.clone();
+        bad_art.sig_policy.max_hamming = 33;
+        assert_eq!(bad_art.encode(), Err(CalibrationError::Malformed));
+        let mut bad_art = good.clone();
+        bad_art.steer_max_rad = -0.1;
+        assert_eq!(bad_art.encode(), Err(CalibrationError::Malformed));
+        let mut bad_art = good.clone();
+        bad_art.lane_steering[0][0] = i8::MIN;
+        assert_eq!(bad_art.encode(), Err(CalibrationError::Malformed));
+        let mut bad_art = good;
+        bad_art.fingerprint.activation_dim = 0;
+        assert_eq!(bad_art.encode(), Err(CalibrationError::Malformed));
     }
 }

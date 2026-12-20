@@ -6,7 +6,7 @@
  * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.10.0 (`0x00000A00`) C-ABI.
  *
  * Demonstrates zero-allocation caller-owned POD execution across ABI handshake, minimal public
- * default evaluation, spatial kernel arbitration, and `LMNK` Container v3 (`0x00000A00`) I/O.
+ * default evaluation, spatial kernel arbitration, and `LMNK` (`0x00000A00`) binary container I/O.
  */
 
 #include <liminika/liminika.h>
@@ -38,6 +38,7 @@ int main(void) {
     pub_params.struct_size = (uint32_t)sizeof(pub_params);
     pub_params.raw_lanes4 = LMNK_PACK_LANES4(LMNK_LACUNA_INTERIOR, LMNK_LACUNA_UNOBSERVED,
                                              LMNK_LACUNA_UNOBSERVED, LMNK_LACUNA_UNOBSERVED);
+    pub_params.active_mask = 0x01U;
     pub_params.confidence_q7 = 100U;
     lmnk_boundary_pulse_t pub_pulse;
     memset(&pub_pulse, 0, sizeof(pub_pulse));
@@ -121,7 +122,7 @@ int main(void) {
         return 6;
     }
 
-    /* 5. Pack the kernel state into a 64B-aligned LMNK Container v3 and verify */
+    /* 5. Pack the kernel state into a 64B-aligned LMNK binary container and verify */
     uint8_t state_bytes[sizeof(lmnk_kernel_state_t)];
     memcpy(state_bytes, &state, sizeof(state_bytes));
 
@@ -135,7 +136,8 @@ int main(void) {
     memset(&write_params, 0, sizeof(write_params));
     write_params.struct_size = (uint32_t)sizeof(write_params);
     write_params.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT | LMNK_CONTAINER_FLAG_LOCAL;
-    write_params.timestamp_epoch_sec = 1700000000ULL;
+    write_params.profile_kind = (uint16_t)LMNK_CONTAINER_PROFILE_STATE;
+    write_params.timestamp_epoch_sec = 0ULL;
 
     uint8_t container_buf[256];
     size_t written = 0U;

@@ -818,7 +818,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = CalibrationFingerprint::new(99, &refs, geom);
+        let fp = CalibrationFingerprint::new(99, [0u8; 32], &refs, geom);
         let cfg = CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
@@ -886,7 +886,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let fp = CalibrationFingerprint::new(101, &refs, geom);
+        let fp = CalibrationFingerprint::new(101, [0u8; 32], &refs, geom);
         let cfg = CalibrationConfig {
             cka_target_layers: 2,
             prior_rank: 2,
