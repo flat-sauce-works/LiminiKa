@@ -27,7 +27,7 @@ The repository contains **16 unified root workspace crates** organized under **N
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure `Lv.0..=Lv.2` core; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
 - **Frozen Physical Capability Layers (`platform/{fs,crypto,net,process}`, `0 runtime`, `0` cross-platform or adapter deps, `Law R2 = 0`)**:
   - `platform/fs`: `FsSlotStore`, atomic I/O, symlink/reparse `path_guard` (`0` ext deps, mandatory Windows `FileAclEnforcer`).
-  - `platform/crypto`: sole crate permitted the 4 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `zeroize`).
+  - `platform/crypto`: sole crate permitted the 6 audited Ed2024 crypto crates (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`).
   - `platform/net`: strict loopback (`127.x.y.z` / `[::1]`) TCP transport (`0` ext deps).
   - `platform/process`: `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` (`0` ext deps).
 - **Official Applications (`apps/liminika/{cli,llama}`)**:

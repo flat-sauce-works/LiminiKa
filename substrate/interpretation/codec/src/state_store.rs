@@ -21,8 +21,9 @@ use liminika_liminal::{
 };
 
 use crate::RUNTIME_BOUND_AXES;
+use crate::blueprint::RootDomain;
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
-use crate::path_policy::{PathGuardError, validate_archive_relative_path};
+use crate::path_policy::{PathGuardError, validate_logical_state_locator};
 
 /// `.lmnkl` section ID `0x0100`: `64 B` space state metadata header (`SpaceStateMeta`).
 pub const SECTION_SPACE_STATE_META: u16 = 0x0100;
@@ -30,9 +31,10 @@ pub const SECTION_SPACE_STATE_META: u16 = 0x0100;
 /// `.lmnkl` section ID `0x0101`: `64 B` dormant [`BoundaryPulse`] for zero-unfold startup seeding.
 pub const SECTION_DORMANT_PULSE: u16 = 0x0101;
 
-/// Current `.lmnkl` space state metadata schema version (`4`: `64 B` `SpaceStateMeta` at `0x0100`
-/// + `64 B` `BoundaryPulse` at `0x0101`).
-pub const LMNKL_SCHEMA_VERSION: u32 = 4;
+/// Current `.lmnkl` inner space state metadata schema version (`5`: `64 B` `SpaceStateMeta` at
+/// `0x0100` with `28 B` zero-reserved tail + `64 B` `BoundaryPulse` at `0x0101`, sealed inside
+/// an authenticated `LMSL` Per-File Slot Seal envelope).
+pub const LMNKL_SCHEMA_VERSION: u32 = 5;
 
 /// `SpaceStateMeta::origin_flags` bit `0`: space originated from a `local_only` space
 /// (irreversible).
@@ -100,16 +102,17 @@ pub fn scrub_string_capacity(s: &mut String) {
 /// `BoundaryPulse` (`64 B`) inside a `.lmnkl` local state container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpaceStateMeta {
-    /// Space state metadata schema version ([`LMNKL_SCHEMA_VERSION`] = `4`).
+    /// Space state metadata schema version ([`LMNKL_SCHEMA_VERSION`] = `5`).
     pub schema_version: u32,
     /// Logical epoch identifier mirrored from [`KernelState::epoch_id`].
     pub logical_epoch_id: LogicalEpoch,
     /// Wall-clock timestamp in Unix seconds when this state was last active (sole SSOT; outer
-    /// container header `timestamp_epoch_sec` stays `0`).
+    /// container header `timestamp_epoch_sec` stays `0` and outer `LMSL` header carries zero wall
+    /// clock).
     pub last_active_unix_sec: WallClockSec,
     /// Seconds per absence decay tick (`DecayUnitSec::DISABLED` disables decay).
     pub decay_unit_sec: DecayUnitSec,
-    /// Bound `SpaceTopology` IEEE CRC32 verified fail-closed on reload.
+    /// Bound `SpaceTopology` IEEE CRC32 verified fail-closed inside the encrypted inner container.
     pub topology_crc32: u32,
     /// Parent space's `local_epoch` observed at this space's prior active cut (flagless freeze).
     pub last_seen_parent_epoch: LogicalEpoch,
@@ -118,9 +121,6 @@ pub struct SpaceStateMeta {
     /// Monotonic origin and confidentiality latch flags ([`STATE_META_FLAG_LOCAL_ONLY`] and
     /// [`STATE_META_FLAG_EVER_CONFIDENTIAL`]; unknown bits rejected fail-closed).
     pub origin_flags: u32,
-    /// Structural space-identity binding CRC32 over `(LMNK-V1-SPACE-BIND\0, space_name,
-    /// parent_name, is_local_only, ascii_lowercase(state_rel))` defeating cross-space swaps.
-    pub space_binding_crc32: u32,
     /// Latest dormant `64 B` [`BoundaryPulse`] persisted in section `0x0101`.
     pub last_pulse: BoundaryPulse,
 }
@@ -152,7 +152,6 @@ impl DormantSpaceState {
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             origin_flags: 0,
-            space_binding_crc32: 0,
             last_pulse: BoundaryPulse::zeroed(),
         };
         self.kernel_state = KernelState::default();
@@ -297,13 +296,28 @@ pub enum PersistenceMode {
     Ephemeral,
 }
 
-/// Expected space-binding and confinement metadata enforced fail-closed when loading `.lmnkl` v3.
+/// Pathless logical space identity hashed with BLAKE3 (`LMNK-V1-SPACE-BIND\0`) into Per-File
+/// Slot Seal headers and AADs (strictly excludes host paths, `state_rel`, `topology_crc32`, and
+/// wall-clock timestamps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SpaceBindingSpec<'a> {
+    /// Blueprint scope identifier (e.g., canonical `blueprint_rel`).
+    pub blueprint_scope: &'a str,
+    /// Space name within the blueprint.
+    pub space_name: &'a str,
+    /// Resolved 4-root-domain classification (`State` / `Contact` / `Trace` / `Verify`).
+    pub domain: RootDomain,
+    /// Static confinement zone (`false` = `public`, `true` = `confined`).
+    pub is_local_only: bool,
+}
+
+/// Expected space-binding and confinement metadata enforced fail-closed when loading `.lmnkl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateLoadExpectation {
-    /// Expected `SpaceTopology` IEEE CRC32.
+    /// Expected `SpaceTopology` IEEE CRC32 verified inside the decrypted inner `LMNK` container.
     pub topology_crc32: u32,
-    /// Expected space-identity binding CRC32 (`compute_space_binding_crc32`).
-    pub space_binding_crc32: u32,
+    /// Expected Pathless BLAKE3 space-identity binding (`compute_space_binding_blake3`).
+    pub space_binding_blake3: [u8; 32],
     /// Static confinement zone of the target space (`false` rejects any confidential/local state).
     pub is_local_only: bool,
 }
@@ -317,18 +331,24 @@ pub enum StateVerificationFailure {
     IntegrityFailed,
     /// Container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT` flags.
     MissingLocalSnapshotFlags,
-    /// Space state metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`3`).
+    /// Space state metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`].
     UnsupportedSchema,
     /// Persisted `topology_crc32` disagreed with the active blueprint topology.
     TopologyCrcMismatch,
-    /// Persisted `space_binding_crc32` disagreed with the target space identity.
-    SpaceBindingCrcMismatch,
+    /// Persisted `space_binding_blake3` disagreed with the target space identity.
+    SpaceBindingMismatch,
     /// Attempted to downgrade-load a `local_only` or ever-confidential snapshot into a public space.
     ConfidentialDowngradeDenied,
-    /// Unknown `origin_flags` bits or non-zero reserved bytes were present in `SpaceStateMeta` v3.
+    /// Unknown `origin_flags` bits or non-zero reserved bytes were present in `SpaceStateMeta`.
     ReservedBitsNonZero,
     /// Required section was absent, truncated, or failed `Lv.1`/`Lv.2` SSOT restore invariants.
     InvalidSectionPayload,
+    /// Per-File Slot Seal `KeyWrap` unwrap failed (unconditionally fail-closed against rollback).
+    KeyUnwrapFailed,
+    /// Observed `save_seq` regressed below the process-local monotonic high-water mark.
+    RollbackDetected,
+    /// Outer Slot Seal envelope failed structural, slot-ID, scheme, or AEAD verification.
+    SlotIntegrityUndefined,
 }
 
 impl fmt::Display for StateVerificationFailure {
@@ -341,12 +361,15 @@ impl fmt::Display for StateVerificationFailure {
             }
             Self::UnsupportedSchema => "unsupported .lmnkl schema version",
             Self::TopologyCrcMismatch => "topology_crc32 mismatch",
-            Self::SpaceBindingCrcMismatch => "space_binding_crc32 mismatch",
+            Self::SpaceBindingMismatch => "space_binding_blake3 mismatch",
             Self::ConfidentialDowngradeDenied => {
                 "confidential or local_only snapshot cannot downgrade-load into a public space"
             }
             Self::ReservedBitsNonZero => "non-zero reserved bytes or unknown origin_flags bits",
             Self::InvalidSectionPayload => "invalid or truncated .lmnkl section payload",
+            Self::KeyUnwrapFailed => "slot seal KEK unwrap failed",
+            Self::RollbackDetected => "slot seal save_seq rollback detected",
+            Self::SlotIntegrityUndefined => "slot seal envelope or A/B pair integrity undefined",
         };
         f.write_str(msg)
     }
@@ -397,7 +420,10 @@ pub trait SpaceStateStore {
     /// Returns the configured [`PersistenceMode`].
     fn mode(&self) -> PersistenceMode;
 
-    /// Loads and verifies dormant space state for `rel_path` against `expect`.
+    /// Computes the deterministic Pathless 32-byte `space_binding_blake3` for `spec`.
+    fn compute_space_binding(&self, spec: SpaceBindingSpec<'_>) -> [u8; 32];
+
+    /// Loads and verifies dormant space state for logical `rel_path` against `expect`.
     ///
     /// Returns `Ok(None)` when no persisted state exists yet for `rel_path`.
     ///
@@ -410,18 +436,24 @@ pub trait SpaceStateStore {
         expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError>;
 
-    /// Persists `state` at `rel_path`.
+    /// Persists `state` at logical `rel_path` bound cryptographically to `space_binding_blake3`.
     ///
     /// # Errors
     /// Returns [`StateStoreError::EphemeralPersistDenied`] in ephemeral mode, or path/I/O errors.
-    fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError>;
+    fn save_state(
+        &self,
+        rel_path: &str,
+        space_binding_blake3: [u8; 32],
+        state: &DormantSpaceState,
+    ) -> Result<(), StateStoreError>;
 
-    /// Permanently removes persisted state at `rel_path` (idempotent when absent).
+    /// Permanently removes persisted state at logical `rel_path` (all physical slots and `.corrupt`
+    /// artifacts; idempotent when absent).
     ///
     /// # Errors
     /// Returns [`StateStoreError`] on invalid relative path or backing-store I/O failure.
     fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
-        validate_archive_relative_path(rel_path)?;
+        validate_logical_state_locator(rel_path)?;
         Ok(())
     }
 }
@@ -447,25 +479,31 @@ impl SpaceStateStore for NoopStateStore {
         PersistenceMode::Ephemeral
     }
 
+    #[inline(always)]
+    fn compute_space_binding(&self, _spec: SpaceBindingSpec<'_>) -> [u8; 32] {
+        [0u8; 32]
+    }
+
     fn load_state(
         &self,
         rel_path: &str,
         _expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        validate_archive_relative_path(rel_path)?;
+        validate_logical_state_locator(rel_path)?;
         Ok(None)
     }
 
     fn save_state(
         &self,
         _rel_path: &str,
+        _space_binding_blake3: [u8; 32],
         _state: &DormantSpaceState,
     ) -> Result<(), StateStoreError> {
         Err(StateStoreError::EphemeralPersistDenied)
     }
 
     fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
-        validate_archive_relative_path(rel_path)?;
+        validate_logical_state_locator(rel_path)?;
         Ok(())
     }
 }
@@ -506,7 +544,6 @@ mod tests {
                 last_seen_parent_epoch: LogicalEpoch::new(7),
                 phase_window_bits: 0xFFFF,
                 origin_flags: STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL,
-                space_binding_crc32: 0x8765_4321,
                 last_pulse: pulse,
             },
             kernel_state: KernelState::new(12_000, 10),
@@ -522,7 +559,6 @@ mod tests {
         assert!(!state.has_confidential_markers());
         assert_eq!(state.meta.origin_flags, 0);
         assert_eq!(state.meta.topology_crc32, 0);
-        assert_eq!(state.meta.space_binding_crc32, 0);
         assert_eq!(state.meta.last_pulse, BoundaryPulse::zeroed());
         assert_eq!(state.trace_bank.active_count(), 0);
     }

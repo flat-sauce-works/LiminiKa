@@ -194,7 +194,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         ],
         replacement: concat!(
             "PublicTurnResult / ConfinedTurnResult, nominal_bypass, render_telemetry_map_mermaid_scoped, ",
-            "decode_lmnkl_for_space / load_state_file_for_space (SpaceStateMeta v3 + ",
+            "decode_lmnkl_for_space / SealedSlotPipeline (Per-File Slot Seal + SpaceStateMeta v5 + ",
             "StateLoadExpectation), effective_deviation_window, map_crc32(scope), ",
             "deviation_epoch(scope), build_public_llm_topology / build_confined_llm_topology"
         ),

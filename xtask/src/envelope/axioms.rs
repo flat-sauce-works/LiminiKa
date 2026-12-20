@@ -240,6 +240,24 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/state_store.rs"),
     },
     ConfinedSecretTypeSpec {
+        type_name: "SlotKek",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/ports.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "SlotKeyRing",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::VerifiedWrapper("substrate/interpretation/codec/src/ports.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "SealedExportLease",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/seal/mod.rs"),
+    },
+    ConfinedSecretTypeSpec {
         type_name: "OverlayTransientState",
         forbid_derives: true,
         move_only: true,

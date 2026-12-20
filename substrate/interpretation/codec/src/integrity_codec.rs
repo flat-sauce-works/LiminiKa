@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure `R1` canonical cryptographic integrity transcript framing and verification over
-//! [`StateSealCipher`], [`SignatureVerifier`], and [`KeyProvider`] (`0` external deps,
+//! [`StateSealCipher`], [`SignatureVerifier`], and [`SigningKeyPort`] (`0` external deps,
 //! `0 std::fs`, `0 unsafe`, WASM-compatible).
 //!
 //! Defines the domain-separated container (`0xFF01`/`0xFF02`) and `.lmnkp` archive
@@ -21,7 +21,7 @@ use liminika_core::{
 use crate::clock::WallClockSec;
 use crate::path_policy::PathGuardError;
 use crate::ports::{
-    CryptoError, HashAlgorithm, IntegrityFailureKind, KeyProvider, SignatureVerifier,
+    CryptoError, HashAlgorithm, IntegrityFailureKind, SignatureVerifier, SigningKeyPort,
     StateSealCipher, StorageError,
 };
 
@@ -169,7 +169,8 @@ impl From<CryptoError> for IntegrityError {
             CryptoError::RngFailed => Self::RngFailed,
             CryptoError::InvalidKey => Self::InvalidKey,
             CryptoError::SignatureVerificationFailed => Self::SignatureVerificationFailed,
-            CryptoError::MalformedPayload => Self::MalformedPayload,
+            CryptoError::InvalidNonce => Self::RngFailed,
+            CryptoError::AeadAuthFailed | CryptoError::MalformedPayload => Self::MalformedPayload,
         }
     }
 }
@@ -233,7 +234,7 @@ impl VerifyingPublicKey {
     }
 
     /// Constructs a [`VerifyingPublicKey`] from raw bytes already validated by a trusted
-    /// [`KeyProvider`] (internal/platform constructor).
+    /// [`SigningKeyPort`] (internal/platform constructor).
     #[inline(always)]
     #[must_use]
     pub const fn from_validated_raw(bytes: [u8; PUBLIC_KEY_BYTES]) -> Self {
@@ -440,7 +441,7 @@ pub fn seal_container_sections_with_port(
     timestamp: WallClockSec,
     sections: &[SectionInput<'_>],
     cipher: &dyn StateSealCipher,
-    signing_key: Option<&dyn KeyProvider>,
+    signing_key: Option<&dyn SigningKeyPort>,
 ) -> Result<Vec<u8>, IntegrityError> {
     for sec in sections {
         if is_security_section_kind(sec.kind) {
@@ -705,6 +706,28 @@ mod tests {
                 }
             }
             out
+        }
+
+        fn seal_aead_in_place(
+            &self,
+            _key: &[u8; 32],
+            _nonce: &[u8; 24],
+            _aad: &[u8],
+            _buffer: &mut [u8],
+        ) -> Result<[u8; 16], CryptoError> {
+            Err(CryptoError::AeadAuthFailed)
+        }
+
+        fn open_aead_in_place(
+            &self,
+            _key: &[u8; 32],
+            _nonce: &[u8; 24],
+            _aad: &[u8],
+            buffer: &mut [u8],
+            _tag: &[u8; 16],
+        ) -> Result<(), CryptoError> {
+            crate::state_store::scrub_bytes(buffer);
+            Err(CryptoError::AeadAuthFailed)
         }
     }
 

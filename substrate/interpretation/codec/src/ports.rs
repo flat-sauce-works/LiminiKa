@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::path_policy::{
     PathGuardError, check_relative_path_pair_collision, validate_archive_relative_path,
 };
-use crate::state_store::scrub_vec_capacity;
+use crate::state_store::{scrub_bytes, scrub_vec_capacity};
 
 /// Audited canonical cryptographic hash algorithm (BLAKE3 only; zero legacy hash algorithms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -79,8 +79,8 @@ pub enum IntegrityFailureKind {
     UnsupportedSchema,
     /// Persisted `topology_crc32` disagreed with expected graph topology.
     TopologyCrcMismatch,
-    /// Persisted `space_binding_crc32` disagreed with expected space identity.
-    SpaceBindingCrcMismatch,
+    /// Persisted `space_binding_blake3` disagreed with expected space identity.
+    SpaceBindingMismatch,
     /// `SpaceStateMeta` carried unknown `origin_flags` bits or non-zero reserved bytes.
     ReservedBitsNonZero,
     /// Required `.lmnkl` section was missing, truncated, or failed SSOT restore checks.
@@ -104,7 +104,7 @@ impl fmt::Display for IntegrityFailureKind {
             Self::RngFailed => "cryptographic randomness source failure",
             Self::UnsupportedSchema => "unsupported .lmnkl schema version",
             Self::TopologyCrcMismatch => "topology_crc32 mismatch",
-            Self::SpaceBindingCrcMismatch => "space_binding_crc32 mismatch",
+            Self::SpaceBindingMismatch => "space_binding_blake3 mismatch",
             Self::ReservedBitsNonZero => "reserved bits or unknown origin_flags non-zero",
             Self::InvalidSectionPayload => "invalid or missing .lmnkl section payload",
             Self::ConfidentialDowngradeDenied => "confidential downgrade-load denied",
@@ -171,6 +171,10 @@ pub enum CryptoError {
     RngFailed,
     /// Key bytes had an invalid length, non-canonical encoding, or weak curve point.
     InvalidKey,
+    /// Nonce bytes were degenerate (e.g., all-zero).
+    InvalidNonce,
+    /// AEAD authentication tag verification failed (plaintext scrubbed).
+    AeadAuthFailed,
     /// Strict signature verification failed.
     SignatureVerificationFailed,
     /// Malformed digest or signature payload.
@@ -182,6 +186,8 @@ impl fmt::Display for CryptoError {
         let msg = match self {
             Self::RngFailed => "CSPRNG failure",
             Self::InvalidKey => "invalid cryptographic key",
+            Self::InvalidNonce => "invalid cryptographic nonce",
+            Self::AeadAuthFailed => "AEAD authentication failed",
             Self::SignatureVerificationFailed => "signature verification failed",
             Self::MalformedPayload => "malformed cryptographic payload",
         };
@@ -385,14 +391,27 @@ impl EgressPermit {
 // R1 Abstract Capability Ports
 // ===================================================================
 
-/// Entropy port supplying 128-bit nonces for atomic temporary file names (`platform/crypto`
-/// supplies OS CSPRNG; in-memory/WASM tests supply [`CounterNonceSource`]).
+/// Entropy port supplying 128-bit temp-file nonces, 192-bit XChaCha20-Poly1305 AEAD nonces, and
+/// 256-bit ephemeral DEK material (`platform/crypto` supplies OS CSPRNG; in-memory/WASM tests
+/// supply [`CounterNonceSource`]).
 pub trait TempNonceSource: Send + Sync {
     /// Produces a fresh 16-byte nonce.
     ///
     /// # Errors
     /// Returns [`CryptoError::RngFailed`] if entropy generation fails.
     fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError>;
+
+    /// Produces a fresh non-zero 24-byte nonce for XChaCha20-Poly1305 sealing.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::RngFailed`] if entropy generation fails or yields all zeroes.
+    fn next_nonce_24(&self) -> Result<[u8; 24], CryptoError>;
+
+    /// Produces a fresh non-zero 32-byte random key (e.g., per-save DEK).
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::RngFailed`] if entropy generation fails or yields all zeroes.
+    fn next_random_32(&self) -> Result<[u8; 32], CryptoError>;
 }
 
 /// Deterministic counter-based [`TempNonceSource`] for pure in-memory and WASM tests.
@@ -417,6 +436,25 @@ impl TempNonceSource for CounterNonceSource {
         let mut out = [0u8; 16];
         out[0..8].copy_from_slice(&seq.to_le_bytes());
         out[8..16].copy_from_slice(&(seq ^ 0xA5A5_5A5A_1357_2468).to_le_bytes());
+        Ok(out)
+    }
+
+    fn next_nonce_24(&self) -> Result<[u8; 24], CryptoError> {
+        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+        let mut out = [0u8; 24];
+        out[0..8].copy_from_slice(&seq.to_le_bytes());
+        out[8..16].copy_from_slice(&(seq ^ 0xA5A5_5A5A_1357_2468).to_le_bytes());
+        out[16..24].copy_from_slice(&(seq.wrapping_add(1) ^ 0x5A5A_A5A5_9BDF_ECA8).to_le_bytes());
+        Ok(out)
+    }
+
+    fn next_random_32(&self) -> Result<[u8; 32], CryptoError> {
+        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&(seq.wrapping_add(0x1111_2222_3333_4444)).to_le_bytes());
+        out[8..16].copy_from_slice(&(seq ^ 0xC3C3_3C3C_7654_3210).to_le_bytes());
+        out[16..24].copy_from_slice(&(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
+        out[24..32].copy_from_slice(&(seq ^ 0xF0F0_0F0F_89AB_CDEF).to_le_bytes());
         Ok(out)
     }
 }
@@ -466,6 +504,22 @@ pub trait RawSlotStore: Send + Sync {
         owner_only: bool,
     ) -> Result<(), StorageError>;
 
+    /// Atomically creates a brand-new confined slot at `rel_path`, failing closed with
+    /// [`StorageError::AlreadyExists`] if the target already exists (never overwriting).
+    ///
+    /// When `owner_only` is `true`, implementations must apply owner-only permissions/ACLs before
+    /// publishing the file via atomic link/create-new.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation, existing target (`AlreadyExists`), ACL
+    /// failure, or I/O error.
+    fn write_confined_slot_create_new(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        owner_only: bool,
+    ) -> Result<(), StorageError>;
+
     /// Quarantines a corrupted slot at `rel_path` fail-closed (best-effort on missing slots).
     fn quarantine_corrupt(&self, rel_path: &str);
 
@@ -492,6 +546,15 @@ impl<T: RawSlotStore + ?Sized> RawSlotStore for std::sync::Arc<T> {
         owner_only: bool,
     ) -> Result<(), StorageError> {
         (**self).write_confined_slot_atomic(rel_path, bytes, owner_only)
+    }
+
+    fn write_confined_slot_create_new(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        owner_only: bool,
+    ) -> Result<(), StorageError> {
+        (**self).write_confined_slot_create_new(rel_path, bytes, owner_only)
     }
 
     fn quarantine_corrupt(&self, rel_path: &str) {
@@ -573,6 +636,27 @@ impl RawSlotStore for MemorySlotStore {
         Ok(())
     }
 
+    fn write_confined_slot_create_new(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        _owner_only: bool,
+    ) -> Result<(), StorageError> {
+        validate_archive_relative_path(rel_path)?;
+        let mut guard = self
+            .slots
+            .lock()
+            .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        for existing in guard.keys() {
+            check_relative_path_pair_collision(existing, rel_path)?;
+        }
+        if guard.contains_key(rel_path) {
+            return Err(StorageError::AlreadyExists);
+        }
+        guard.insert(rel_path.to_string(), bytes.to_vec());
+        Ok(())
+    }
+
     fn quarantine_corrupt(&self, rel_path: &str) {
         if validate_archive_relative_path(rel_path).is_err() {
             return;
@@ -641,14 +725,46 @@ impl Drop for MemorySlotStore {
     }
 }
 
-/// Cryptographic digest and future AEAD seal port (`platform/crypto` provides audited BLAKE3 and
-/// SHA-256).
+/// Cryptographic digest and XChaCha20-Poly1305 AEAD seal port (`platform/crypto` provides audited
+/// BLAKE3 and XChaCha20-Poly1305).
 pub trait StateSealCipher: Send + Sync {
     /// Computes a 32-byte digest over contiguous `data`.
     fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32];
 
     /// Computes a 32-byte digest over an ordered sequence of byte slices.
     fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32];
+
+    /// Encrypts `buffer` in place under XChaCha20-Poly1305 using 256-bit `key`, 192-bit `nonce`,
+    /// and associated data `aad`, returning the 16-byte detached authentication tag.
+    ///
+    /// Implementations must reject all-zero keys (`InvalidKey`) and all-zero nonces
+    /// (`InvalidNonce`), and scrub `buffer` on error.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError`] on invalid key/nonce or AEAD failure.
+    fn seal_aead_in_place(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 24],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; 16], CryptoError>;
+
+    /// Authenticates and decrypts `buffer` in place under XChaCha20-Poly1305 using 256-bit `key`,
+    /// 192-bit `nonce`, associated data `aad`, and 16-byte detached `tag`.
+    ///
+    /// Implementations MUST zero-scrub `buffer` whenever authentication fails.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError`] on invalid key/nonce or tag authentication failure.
+    fn open_aead_in_place(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 24],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), CryptoError>;
 }
 
 /// Cryptographic signature verification port (`platform/crypto` provides Ed25519 `verify_strict`).
@@ -671,13 +787,142 @@ pub trait SignatureVerifier: Send + Sync {
     ) -> Result<(), CryptoError>;
 }
 
-/// Signing key port producing detached 64-byte signatures without exposing raw seed bytes.
-pub trait KeyProvider: Send + Sync {
+/// Ed25519 signing key port producing detached 64-byte signatures without exposing raw seed bytes.
+pub trait SigningKeyPort: Send + Sync {
     /// Returns the paired 32-byte verifying public key.
     fn verifying_key_bytes(&self) -> [u8; 32];
 
     /// Signs `message`, returning the 64-byte detached signature.
     fn sign_message(&self, message: &[u8]) -> [u8; 64];
+}
+
+/// Constant-time 32-byte equality helper (`0` external deps, branchless over secret bytes).
+#[inline]
+#[must_use]
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+/// Constant-time all-zero check for 32-byte cryptographic keys (`0` external deps).
+#[inline]
+#[must_use]
+pub(crate) fn ct_is_zero_32(a: &[u8; 32]) -> bool {
+    ct_eq_32(a, &[0u8; 32])
+}
+
+/// Move-only, zero-scrubbing 256-bit Key Encryption Key (KEK) for Per-File Slot Seal (`EA-04`).
+///
+/// Rejects degenerate all-zero keys fail-closed and never exposes raw key getters outside
+/// `liminika-codec`.
+///
+/// ```compile_fail,E0382
+/// use liminika_codec::SlotKek;
+///
+/// fn consume(_: SlotKek) {}
+/// fn cannot_reuse(k: SlotKek) {
+///     consume(k);
+///     consume(k);
+/// }
+/// ```
+pub struct SlotKek {
+    bytes: [u8; 32],
+}
+
+impl SlotKek {
+    /// Constructs a [`SlotKek`] from raw 32-byte key material, rejecting all-zero keys fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidKey`] when all 32 bytes are zero.
+    pub fn from_bytes(mut raw: [u8; 32]) -> Result<Self, CryptoError> {
+        if ct_is_zero_32(&raw) {
+            scrub_bytes(&mut raw);
+            return Err(CryptoError::InvalidKey);
+        }
+        let kek = Self { bytes: raw };
+        scrub_bytes(&mut raw);
+        Ok(kek)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
+    #[inline]
+    pub(crate) fn ct_eq(&self, other: &Self) -> bool {
+        ct_eq_32(&self.bytes, &other.bytes)
+    }
+}
+
+impl Drop for SlotKek {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.bytes);
+    }
+}
+
+/// Abstract Key Encryption Key (KEK) provider port for Per-File Slot Seal (`KeyWrap[0]` Primary
+/// Device KEK and optional `KeyWrap[1]` Recovery Portable KEK).
+pub trait KeyProvider: Send + Sync {
+    /// Returns the Primary Device KEK (`KeyWrap[0]`), or `None` during Recovery-only boot.
+    fn primary_kek(&self) -> Option<&SlotKek>;
+
+    /// Returns the optional Recovery Portable KEK (`KeyWrap[1]`).
+    fn recovery_kek(&self) -> Option<&SlotKek>;
+}
+
+/// Move-only in-memory [`KeyProvider`] holding a Primary Device KEK and/or Recovery Portable KEK
+/// (`EA-04` verified wrapper).
+pub struct SlotKeyRing {
+    primary: Option<SlotKek>,
+    recovery: Option<SlotKek>,
+}
+
+impl SlotKeyRing {
+    /// Constructs a normal-mode [`SlotKeyRing`] with a mandatory Primary Device KEK and an optional
+    /// distinct Recovery Portable KEK.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidKey`] if `recovery` equals `primary` (enforcing key
+    /// separation).
+    pub fn new(primary: SlotKek, recovery: Option<SlotKek>) -> Result<Self, CryptoError> {
+        if let Some(ref rec) = recovery
+            && primary.ct_eq(rec)
+        {
+            return Err(CryptoError::InvalidKey);
+        }
+        Ok(Self {
+            primary: Some(primary),
+            recovery,
+        })
+    }
+
+    /// Constructs a Recovery-only [`SlotKeyRing`] (`primary_kek() == None`) for read-only recovery
+    /// boots and human-witnessed key rotation.
+    #[must_use]
+    pub const fn recovery_only(recovery: SlotKek) -> Self {
+        Self {
+            primary: None,
+            recovery: Some(recovery),
+        }
+    }
+}
+
+impl KeyProvider for SlotKeyRing {
+    #[inline(always)]
+    fn primary_kek(&self) -> Option<&SlotKek> {
+        self.primary.as_ref()
+    }
+
+    #[inline(always)]
+    fn recovery_kek(&self) -> Option<&SlotKek> {
+        self.recovery.as_ref()
+    }
 }
 
 /// Optional Level-2 deterministic replay blob storage port (active `R1` contract).
@@ -796,6 +1041,47 @@ mod tests {
         let n1 = nonce_src.next_nonce_16().expect("n1");
         let n2 = nonce_src.next_nonce_16().expect("n2");
         assert_ne!(n1, n2);
+        let n24_a = nonce_src.next_nonce_24().expect("n24_a");
+        let n24_b = nonce_src.next_nonce_24().expect("n24_b");
+        assert_ne!(n24_a, [0u8; 24]);
+        assert_ne!(n24_a, n24_b);
+        let k32_a = nonce_src.next_random_32().expect("k32_a");
+        let k32_b = nonce_src.next_random_32().expect("k32_b");
+        assert_ne!(k32_a, [0u8; 32]);
+        assert_ne!(k32_a, k32_b);
+
+        // SlotKek and SlotKeyRing reject zero keys and primary==recovery aliasing.
+        assert!(matches!(
+            SlotKek::from_bytes([0u8; 32]),
+            Err(CryptoError::InvalidKey)
+        ));
+        let pk1 = SlotKek::from_bytes([0x11u8; 32]).expect("pk1");
+        let pk1_dup = SlotKek::from_bytes([0x11u8; 32]).expect("pk1_dup");
+        assert!(matches!(
+            SlotKeyRing::new(pk1, Some(pk1_dup)),
+            Err(CryptoError::InvalidKey)
+        ));
+        let pk2 = SlotKek::from_bytes([0x22u8; 32]).expect("pk2");
+        let rk2 = SlotKek::from_bytes([0x33u8; 32]).expect("rk2");
+        let ring = SlotKeyRing::new(pk2, Some(rk2)).expect("distinct ring");
+        assert!(ring.primary_kek().is_some());
+        assert!(ring.recovery_kek().is_some());
+        let rec_only = SlotKeyRing::recovery_only(SlotKek::from_bytes([0x44u8; 32]).expect("rec"));
+        assert!(rec_only.primary_kek().is_none());
+        assert!(rec_only.recovery_kek().is_some());
+
+        // MemorySlotStore::write_confined_slot_create_new fails closed on duplicate.
+        let mem = MemorySlotStore::new();
+        mem.write_confined_slot_create_new("slots/new.a.lmnkl", b"first", true)
+            .expect("create_new first");
+        assert_eq!(
+            mem.write_confined_slot_create_new("slots/new.a.lmnkl", b"second", true),
+            Err(StorageError::AlreadyExists)
+        );
+        assert_eq!(
+            mem.read_confined_slot("slots/new.a.lmnkl", 32).unwrap(),
+            Some(b"first".to_vec())
+        );
 
         let launch = VerifiedLaunchPermit::new(0x1234, 7);
         assert_eq!(launch.topology_crc32(), 0x1234);
@@ -819,6 +1105,8 @@ mod tests {
         let crypto_errs = [
             CryptoError::RngFailed,
             CryptoError::InvalidKey,
+            CryptoError::InvalidNonce,
+            CryptoError::AeadAuthFailed,
             CryptoError::SignatureVerificationFailed,
             CryptoError::MalformedPayload,
         ];

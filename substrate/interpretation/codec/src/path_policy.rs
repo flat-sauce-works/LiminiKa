@@ -41,6 +41,9 @@ pub enum PathSyntaxReason {
     ParentTraversalInRoot,
     /// Filesystem metadata inspection failed while checking symlink/reparse status.
     MetadataInspectionFailed,
+    /// Logical `.lmnkl` locator used a reserved physical slot suffix (`.a.lmnkl` / `.b.lmnkl`)
+    /// or lacked a valid `.lmnkl` state extension and non-empty stem.
+    ReservedSlotSuffix,
 }
 
 impl fmt::Display for PathSyntaxReason {
@@ -63,6 +66,9 @@ impl fmt::Display for PathSyntaxReason {
             Self::DriveRelativePath => "drive-relative path without root separator",
             Self::ParentTraversalInRoot => "parent traversal in confined root path",
             Self::MetadataInspectionFailed => "failed to inspect path component metadata",
+            Self::ReservedSlotSuffix => {
+                "logical state locator uses a reserved .a/.b slot suffix or invalid .lmnkl stem"
+            }
         };
         f.write_str(msg)
     }
@@ -372,6 +378,67 @@ pub fn validate_archive_relative_path(path: &str) -> Result<(), PathGuardError> 
     Ok(())
 }
 
+/// Validates a logical `.lmnkl` state locator before deriving physical `<stem>.a.lmnkl` and
+/// `<stem>.b.lmnkl` slot paths.
+///
+/// Rejects any path failing [`validate_archive_relative_path`], any path not ending with
+/// `.lmnkl` (ASCII case-insensitive), empty stems, stems ending with `.` or `' '`, reserved
+/// physical slot suffixes (`.a.lmnkl` / `.b.lmnkl`, ASCII case-insensitive), and paths whose
+/// derived physical slot length (`path.len() + 2`) exceeds [`MAX_ARCHIVE_PATH_BYTES`] (`256`).
+///
+/// # Errors
+/// Returns [`PathGuardError`] when the logical state locator violates any slot derivation rule.
+pub fn validate_logical_state_locator(path: &str) -> Result<(), PathGuardError> {
+    validate_archive_relative_path(path)?;
+    if path.len() + 2 > MAX_ARCHIVE_PATH_BYTES {
+        return Err(PathGuardError::LengthExceeded {
+            len: path.len() + 2,
+            max: MAX_ARCHIVE_PATH_BYTES,
+        });
+    }
+    let Some(ext_start) = path.len().checked_sub(6) else {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::ReservedSlotSuffix,
+        ));
+    };
+    let (stem, ext) = path.split_at(ext_start);
+    if !ext.eq_ignore_ascii_case(".lmnkl") || stem.is_empty() || stem.ends_with('/') {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::ReservedSlotSuffix,
+        ));
+    }
+    if stem.ends_with('.') || stem.ends_with(' ') {
+        return Err(PathGuardError::TrailingDotOrSpace {
+            segment_index: path.bytes().filter(|&b| b == b'/').count(),
+        });
+    }
+    if stem.len() >= 2 {
+        let tail = &stem[stem.len() - 2..];
+        if tail.eq_ignore_ascii_case(".a") || tail.eq_ignore_ascii_case(".b") {
+            return Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::ReservedSlotSuffix,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Derives the canonical physical A/B slot relative paths (`<stem>.a.lmnkl`, `<stem>.b.lmnkl`)
+/// from a validated logical `.lmnkl` state locator.
+///
+/// # Errors
+/// Returns [`PathGuardError`] if `logical_rel` fails [`validate_logical_state_locator`] or either
+/// derived physical path fails [`validate_archive_relative_path`].
+pub fn derive_physical_slot_paths(logical_rel: &str) -> Result<(String, String), PathGuardError> {
+    validate_logical_state_locator(logical_rel)?;
+    let stem = &logical_rel[..logical_rel.len() - 6];
+    let slot_a = format!("{stem}.a.lmnkl");
+    let slot_b = format!("{stem}.b.lmnkl");
+    validate_archive_relative_path(&slot_a)?;
+    validate_archive_relative_path(&slot_b)?;
+    Ok((slot_a, slot_b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,6 +630,67 @@ mod tests {
             Err(PathGuardError::DisallowedPathSyntax(
                 PathSyntaxReason::CaseFoldingCollision
             ))
+        );
+    }
+
+    #[test]
+    fn logical_state_locator_rejects_reserved_ab_suffixes_and_length_overflow() {
+        assert_eq!(
+            derive_physical_slot_paths("local/root.lmnkl").unwrap(),
+            (
+                "local/root.a.lmnkl".to_string(),
+                "local/root.b.lmnkl".to_string()
+            )
+        );
+        assert_eq!(
+            derive_physical_slot_paths("space.v1.lmnkl").unwrap(),
+            (
+                "space.v1.a.lmnkl".to_string(),
+                "space.v1.b.lmnkl".to_string()
+            )
+        );
+
+        for bad in [
+            "local/root.a.lmnkl",
+            "local/root.A.lmnkl",
+            "local/root.b.lmnkl",
+            "local/root.B.LMNKL",
+            "local/root.a.LMNKL",
+            ".lmnkl",
+            "dir/.lmnkl",
+            "local/root.bin",
+            "local/root",
+        ] {
+            assert_eq!(
+                validate_logical_state_locator(bad),
+                Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::ReservedSlotSuffix
+                )),
+                "expected ReservedSlotSuffix for {bad}"
+            );
+        }
+        assert!(matches!(
+            validate_logical_state_locator("local/root..lmnkl"),
+            Err(PathGuardError::TrailingDotOrSpace { .. })
+        ));
+        assert!(matches!(
+            validate_logical_state_locator("local/root .lmnkl"),
+            Err(PathGuardError::TrailingDotOrSpace { .. })
+        ));
+
+        // Exact boundary: 254-byte logical path -> 256-byte physical slot OK; 255 -> rejected.
+        let max_stem = "s".repeat(MAX_ARCHIVE_PATH_BYTES - 8);
+        let ok_logical = format!("{max_stem}.lmnkl");
+        assert_eq!(ok_logical.len(), 254);
+        assert!(derive_physical_slot_paths(&ok_logical).is_ok());
+        let too_long_logical = format!("{max_stem}x.lmnkl");
+        assert_eq!(too_long_logical.len(), 255);
+        assert_eq!(
+            validate_logical_state_locator(&too_long_logical),
+            Err(PathGuardError::LengthExceeded {
+                len: 257,
+                max: MAX_ARCHIVE_PATH_BYTES,
+            })
         );
     }
 }

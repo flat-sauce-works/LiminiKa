@@ -26,7 +26,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 | [`CELL-14`](#cell-r1-frame-boundary-release) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Src != Dst, A::Undefined == B::Unobserved, HumanWitness` |
 | [`CELL-15`](#cell-r1-public-non-interference) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `PublicOnly cap Confined == empty (0-bit delta)` |
 | [`CELL-16`](#cell-r1-ephemeral-overlay-commit) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `Unpromoted => 0 B in .lmnkp, Promote requires Commit` |
-| [`CELL-17`](#cell-r1-r2-port-codecs) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-codec` | `3-section .lmnkl parity, 3-stage .lmnkp ZIP reject` |
+| [`CELL-17`](#cell-r1-r2-port-codecs) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-codec` | `25-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject` |
 | [`CELL-18`](#cell-ffi-prefix-compat-atomicity) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `align <= 8, Case A/B Miri 0 UB, 0 B error delta` |
 | [`CELL-19`](#cell-ffi-public-eval-table) | `3. R0 <-> R1` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `0 alloc, 0 runtime dep, O(1) ALLOWED[max_in]` |
 | [`CELL-20`](#cell-adapter-llm-confinement) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Contact` | `liminika-llm` | `Zero-touch(Public vs Confined), TraceBank egress veto` |
@@ -166,12 +166,12 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Positive Witness**: [`ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotion`](../../substrate/interpretation/runtime/tests/ephemeral_overlay.rs)
 - **Veto Witness**: [`unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package`](../../apps/liminika/cli/tests/overlay_package_isolation.rs)
 
-### <a id="cell-r1-r2-port-codecs"></a>`CELL-17` — R1 Pure .lmnkl/.lmnkp Codecs Over Copy 0-String Capability Ports
+### <a id="cell-r1-r2-port-codecs"></a>`CELL-17` — R1 Per-File Slot Seal (.a/.b.lmnkl) & .lmnkp Codecs Over Copy 0-String Ports
 
 - **Position**: Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-codec`
-- **RuleMask**: `3-section .lmnkl parity, 3-stage .lmnkp ZIP reject`
-- **Boundary Duality**: Admits sealed portable archives and authenticated slot bytes over abstract ports; rejects downgrade, smuggling, and surplus entries
-- **Positive Witness**: [`lmnkl_v3_roundtrips_and_enforces_downgrade_and_binding_over_memory_slot_store`](../../substrate/interpretation/codec/src/state_io.rs)
+- **RuleMask**: `25-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject`
+- **Boundary Duality**: Admits authenticated A/B sealed slots and portable archives over abstract ports; rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries
+- **Positive Witness**: [`exhaustive_25_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense`](../../substrate/interpretation/codec/src/seal/pipeline.rs)
 - **Veto Witness**: [`canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts`](../../substrate/interpretation/codec/src/package.rs)
 
 ### <a id="cell-ffi-prefix-compat-atomicity"></a>`CELL-18` — C-ABI 0x0000_0A00 Bidirectional Prefix-Compat & Error Atomicity

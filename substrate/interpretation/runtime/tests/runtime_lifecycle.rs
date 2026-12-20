@@ -135,14 +135,36 @@ fn make_space(
     }
 }
 
+type StoredStateMap = BTreeMap<String, ([u8; 32], DormantSpaceState)>;
+
 #[derive(Clone, Default)]
 struct MemStateStore {
-    files: Rc<RefCell<BTreeMap<String, DormantSpaceState>>>,
+    files: Rc<RefCell<StoredStateMap>>,
+}
+
+fn lifecycle_binding(spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+    let mut acc = Vec::new();
+    acc.extend_from_slice(spec.blueprint_scope.as_bytes());
+    acc.push(0);
+    acc.extend_from_slice(spec.space_name.as_bytes());
+    acc.push(spec.domain.code());
+    acc.push(u8::from(spec.is_local_only));
+    let mut out = [0u8; 32];
+    for i in 0..8usize {
+        acc.push(i as u8);
+        let c = liminika_core::compute_crc32_ieee(&acc);
+        out[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
+    }
+    out
 }
 
 impl SpaceStateStore for MemStateStore {
     fn mode(&self) -> PersistenceMode {
         PersistenceMode::Persistent
+    }
+
+    fn compute_space_binding(&self, spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+        lifecycle_binding(spec)
     }
 
     fn load_state(
@@ -152,7 +174,7 @@ impl SpaceStateStore for MemStateStore {
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         let guard = self.files.borrow();
-        let Some(st) = guard.get(rel_path) else {
+        let Some((saved_bind, st)) = guard.get(rel_path) else {
             return Ok(None);
         };
         if st.meta.topology_crc32 != expect.topology_crc32 {
@@ -160,9 +182,9 @@ impl SpaceStateStore for MemStateStore {
                 StateVerificationFailure::TopologyCrcMismatch,
             ));
         }
-        if st.meta.space_binding_crc32 != expect.space_binding_crc32 {
+        if *saved_bind != expect.space_binding_blake3 {
             return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::SpaceBindingCrcMismatch,
+                StateVerificationFailure::SpaceBindingMismatch,
             ));
         }
         if !expect.is_local_only && st.has_confidential_markers() {
@@ -173,11 +195,16 @@ impl SpaceStateStore for MemStateStore {
         Ok(Some(st.clone()))
     }
 
-    fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError> {
+    fn save_state(
+        &self,
+        rel_path: &str,
+        space_binding_blake3: [u8; 32],
+        state: &DormantSpaceState,
+    ) -> Result<(), StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         self.files
             .borrow_mut()
-            .insert(rel_path.to_string(), state.clone());
+            .insert(rel_path.to_string(), (space_binding_blake3, state.clone()));
         Ok(())
     }
 }
@@ -329,7 +356,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
     assert_eq!(rt.flush_all().expect("flush"), 1);
     {
         let mut guard = store.files.borrow_mut();
-        let saved = guard.get_mut("local/root.lmnkl").unwrap();
+        let (_, saved) = guard.get_mut("local/root.lmnkl").unwrap();
         let _ = saved.trace_bank.deposit(TraceDeposit {
             id: 777,
             locality_sig: 0xAABB_CCDD,
@@ -2328,6 +2355,9 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
         fn mode(&self) -> liminika_runtime::PersistenceMode {
             self.inner.mode()
         }
+        fn compute_space_binding(&self, spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+            self.inner.compute_space_binding(spec)
+        }
         fn load_state(
             &self,
             state_rel: &str,
@@ -2348,9 +2378,11 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
         fn save_state(
             &self,
             state_rel: &str,
+            space_binding_blake3: [u8; 32],
             state: &liminika_runtime::DormantSpaceState,
         ) -> Result<(), liminika_runtime::StateStoreError> {
-            self.inner.save_state(state_rel, state)
+            self.inner
+                .save_state(state_rel, space_binding_blake3, state)
         }
     }
 

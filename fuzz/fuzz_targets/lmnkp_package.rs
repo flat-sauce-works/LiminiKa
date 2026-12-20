@@ -72,7 +72,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let algo = HashAlgorithm::Blake3;
-    let signer: Option<&dyn liminika_runtime::KeyProvider> = if (mode & 0x02) != 0 {
+    let signer: Option<&dyn liminika_runtime::SigningKeyPort> = if (mode & 0x02) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
         None

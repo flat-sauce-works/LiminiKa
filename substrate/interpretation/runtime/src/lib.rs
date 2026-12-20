@@ -51,7 +51,7 @@ pub mod whole_view;
 
 pub use liminika_codec::{
     EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE, EXT_PACKAGE, RUNTIME_BOUND_AXES, blueprint, clock,
-    integrity_codec, package, path_policy, ports, spec_compiler, state_io, state_store,
+    integrity_codec, package, path_policy, ports, seal, spec_compiler, state_io, state_store,
 };
 
 pub use liminika_codec::blueprint::*;
@@ -60,6 +60,7 @@ pub use liminika_codec::integrity_codec::*;
 pub use liminika_codec::package::*;
 pub use liminika_codec::path_policy::*;
 pub use liminika_codec::ports::*;
+pub use liminika_codec::seal::*;
 pub use liminika_codec::spec_compiler::*;
 pub use liminika_codec::state_io::*;
 pub use liminika_codec::state_store::*;

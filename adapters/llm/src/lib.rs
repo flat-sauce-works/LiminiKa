@@ -144,10 +144,10 @@ pub mod prelude {
         ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, HoldTicks, IntegrityPolicy, MapFilter,
         MapTelemetrySnapshot, MemorySlotStore, NoopStateStore, ObserverIndex, PageLocator,
         PageManager, PersistenceMode, PulseVisibility, RawSlotStore, ResourceBroker,
-        SealedStateStore, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
-        SpaceStateStore, StepOutcome, StepRequest, TelemetryScope, TopologyGraph, WallClockSec,
-        WarmPoolViewStats, WholeView, compile_lmnk_source_to_graph, compile_spec_to_blueprint,
-        default_runtime_bounds, default_runtime_residual,
+        SealedSlotPipeline, SlotHookError, SlotHookErrorKind, SlotKek, SlotKeyRing, SpaceBlueprint,
+        SpaceId, SpaceStateStore, StepOutcome, StepRequest, TelemetryScope, TopologyGraph,
+        WallClockSec, WarmPoolViewStats, WholeView, compile_lmnk_source_to_graph,
+        compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
     };
     #[cfg(feature = "runtime")]
     pub use liminika_spec::{SpecDocument, parse_and_validate_lmnk};

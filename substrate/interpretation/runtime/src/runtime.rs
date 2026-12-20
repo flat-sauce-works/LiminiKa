@@ -1509,7 +1509,6 @@ impl Runtime {
             state.meta.last_seen_parent_epoch = hdr.last_seen_parent_epoch;
             state.meta.phase_window_bits = hdr.phase_window_bits;
             state.meta.last_pulse = decision.pulse;
-            state.meta.space_binding_crc32 = node.space_binding_crc32;
             if node.is_local_only {
                 state.meta.origin_flags |= STATE_META_FLAG_LOCAL_ONLY;
             }
@@ -1524,7 +1523,6 @@ impl Runtime {
             decision.pulse.space_tag = node.space_tag;
             let state = self.pager.resident_state_mut(res_idx);
             state.meta.last_pulse = decision.pulse;
-            state.meta.space_binding_crc32 = node.space_binding_crc32;
             if node.is_local_only {
                 state.meta.origin_flags |= STATE_META_FLAG_LOCAL_ONLY;
             }

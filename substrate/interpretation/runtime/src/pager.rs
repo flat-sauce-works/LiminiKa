@@ -22,8 +22,8 @@ use liminika_liminal::{
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
 use crate::state_store::{
     DormantSpaceState, LMNKL_SCHEMA_VERSION, PersistenceMode, RUNTIME_TRACE_CAP,
-    STATE_META_FLAG_LOCAL_ONLY, SpaceStateMeta, SpaceStateStore, StateLoadExpectation,
-    StateStoreError,
+    STATE_META_FLAG_LOCAL_ONLY, SpaceBindingSpec, SpaceStateMeta, SpaceStateStore,
+    StateLoadExpectation, StateStoreError,
 };
 use crate::telemetry::RUNTIME_BOUND_AXES;
 use crate::telemetry_map::is_space_public_eligible;
@@ -473,6 +473,18 @@ impl PageManager {
             .restore_entry(id, prev_pulse, prev_step_count, prev_dirty);
     }
 
+    fn space_binding_for(&self, id: SpaceId) -> Option<[u8; 32]> {
+        let node = self.graph.node(id)?;
+        let loc = self.graph.locator(id)?;
+        let name = self.graph.name(id)?;
+        Some(self.store.compute_space_binding(SpaceBindingSpec {
+            blueprint_scope: &loc.blueprint_rel,
+            space_name: name,
+            domain: node.root_domain,
+            is_local_only: node.is_local_only,
+        }))
+    }
+
     /// Flushes deferred uncommitted evictions to persistent cold storage right before atomic turn
     /// commit. Fails closed on store error so the caller can roll back cleanly.
     pub(crate) fn flush_deferred_evictions(
@@ -490,8 +502,9 @@ impl PageManager {
             }
             if let Some(loc) = self.graph.locator(*id)
                 && let Some(ref state_rel) = loc.state_rel
+                && let Some(binding) = self.space_binding_for(*id)
             {
-                self.store.save_state(state_rel, state)?;
+                self.store.save_state(state_rel, binding, state)?;
                 self.dynamic.clear_dirty(*id);
             }
         }
@@ -525,10 +538,11 @@ impl PageManager {
         };
         if let Some(loc) = self.graph.locator(id)
             && let Some(ref state_rel) = loc.state_rel
+            && let Some(binding) = self.space_binding_for(id)
         {
             let expect = StateLoadExpectation {
                 topology_crc32: node.topology_crc32,
-                space_binding_crc32: node.space_binding_crc32,
+                space_binding_blake3: binding,
                 is_local_only: node.is_local_only,
             };
             Ok(self.store.load_state(state_rel, expect)?)
@@ -667,8 +681,9 @@ impl PageManager {
             if self.dynamic.is_dirty(slot.id)
                 && let Some(loc) = self.graph.locator(slot.id)
                 && let Some(ref state_rel) = loc.state_rel
+                && let Some(binding) = self.space_binding_for(slot.id)
             {
-                self.store.save_state(state_rel, &slot.state)?;
+                self.store.save_state(state_rel, binding, &slot.state)?;
                 self.dynamic.clear_dirty(slot.id);
                 flushed += 1;
             }
@@ -781,9 +796,10 @@ impl PageManager {
         let node = *self.graph.node(id).ok_or(PagerError::UnknownSpace(id))?;
         let expected_crc = node.topology_crc32;
         let exec_slot = node.executor_slot;
+        let binding = self.space_binding_for(id).unwrap_or([0u8; 32]);
         let expect = StateLoadExpectation {
             topology_crc32: expected_crc,
-            space_binding_crc32: node.space_binding_crc32,
+            space_binding_blake3: binding,
             is_local_only: node.is_local_only,
         };
 
@@ -823,7 +839,6 @@ impl PageManager {
                             last_seen_parent_epoch: LogicalEpoch::ZERO,
                             phase_window_bits: 0,
                             origin_flags,
-                            space_binding_crc32: node.space_binding_crc32,
                             last_pulse: BoundaryPulse::zeroed(),
                         },
                         kernel_state: KernelState::new(0, cold.residual.floor_q7),
@@ -869,8 +884,11 @@ impl PageManager {
                     ResidencyPartition::Public => &self.public_resident[victim_pos].state,
                     ResidencyPartition::Confined => &self.confined_resident[victim_pos].state,
                 };
-                self.store.save_state(state_rel, victim_state)?;
-                self.dynamic.clear_dirty(victim_id);
+                if let Some(victim_binding) = self.space_binding_for(victim_id) {
+                    self.store
+                        .save_state(state_rel, victim_binding, victim_state)?;
+                    self.dynamic.clear_dirty(victim_id);
+                }
             }
             let victim = match partition {
                 ResidencyPartition::Public => self.public_resident.remove(victim_pos),

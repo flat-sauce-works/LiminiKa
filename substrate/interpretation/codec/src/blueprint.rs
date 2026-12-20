@@ -27,7 +27,7 @@ use crate::RUNTIME_BOUND_AXES;
 use crate::clock::AbsenceClockMode;
 use crate::path_policy::{
     PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
-    validate_archive_relative_path,
+    validate_archive_relative_path, validate_logical_state_locator,
 };
 
 /// Four invariant colorless root domains (`LayerDepth = 1`) partitioned into Active
@@ -230,9 +230,6 @@ pub struct SpaceNode {
     pub locality_sig_hint: u32,
     /// Deterministic IEEE CRC32 over this space's canonical [`SpaceTopology`].
     pub topology_crc32: u32,
-    /// Deterministic IEEE CRC32 binding this space's identity (`name`, parent, `is_local_only`,
-    /// canonical `state_rel`) to its `.lmnkl` v3 state file.
-    pub space_binding_crc32: u32,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
 }
@@ -477,32 +474,6 @@ pub fn compute_topology_crc32(topology: &SpaceTopology) -> u32 {
     compute_crc32_ieee(&buf)
 }
 
-/// Computes a deterministic IEEE 802.3 CRC32 binding a `.lmnkl` dormant state file to one
-/// specific space identity (`LMNK-V1-SPACE-BIND\0`, `space_name`, `parent_name`, `is_local_only`,
-/// and canonical ASCII-lowercase `state_rel`).
-#[must_use]
-pub fn compute_space_binding_crc32(
-    space_name: &str,
-    parent_name: Option<&str>,
-    is_local_only: bool,
-    state_rel: Option<&str>,
-) -> u32 {
-    let mut buf = Vec::with_capacity(64);
-    buf.extend_from_slice(b"LMNK-V1-SPACE-BIND\0");
-    buf.extend_from_slice(&(space_name.len() as u32).to_le_bytes());
-    buf.extend_from_slice(space_name.as_bytes());
-    let parent = parent_name.unwrap_or("");
-    buf.extend_from_slice(&(parent.len() as u32).to_le_bytes());
-    buf.extend_from_slice(parent.as_bytes());
-    buf.push(u8::from(is_local_only));
-    let rel = state_rel.unwrap_or("");
-    buf.extend_from_slice(&(rel.len() as u32).to_le_bytes());
-    for byte in rel.bytes() {
-        buf.push(byte.to_ascii_lowercase());
-    }
-    compute_crc32_ieee(&buf)
-}
-
 /// Verified structural payloads extracted from an [`AuditedBlueprint`] for runtime CSR
 /// construction.
 #[derive(Debug, Clone)]
@@ -630,7 +601,7 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
             });
         }
         if let Some(ref state_rel) = sp.page_locator.state_rel {
-            if let Err(error) = validate_archive_relative_path(state_rel) {
+            if let Err(error) = validate_logical_state_locator(state_rel) {
                 return Err(GraphError::InvalidLocator {
                     space_index: idx,
                     error,
@@ -947,12 +918,6 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
         topology_indices.push(tmpl_idx);
 
         let parent_name = sp.parent.map(|p| blueprint.spaces[p].name.as_str());
-        let space_binding_crc32 = compute_space_binding_crc32(
-            &sp.name,
-            parent_name,
-            sp.is_local_only,
-            sp.page_locator.state_rel.as_deref(),
-        );
         let node = SpaceNode {
             id: SpaceId(idx as u32),
             parent: sp.parent.map(|p| SpaceId(p as u32)),
@@ -969,7 +934,6 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
             space_tag: sp.space_tag,
             locality_sig_hint: sp.locality_sig_hint,
             topology_crc32: topo_crc,
-            space_binding_crc32,
             executor_slot: sp.executor_slot,
         };
         append_active_node_digest(&mut act_hash_buf, &node, &sp.name, parent_name);

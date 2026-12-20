@@ -12,15 +12,23 @@ use liminika_core::{
 };
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
-    IntegrityPolicy, KeyProvider, LMNKL_SCHEMA_VERSION, SECTION_DORMANT_PULSE,
-    SECTION_SPACE_STATE_META, StateLoadExpectation, VerifyingPublicKey, WallClockSec,
-    decode_lmnkl_for_space_with_port, seal_container_sections_with_port,
+    CounterNonceSource, IntegrityPolicy, LMNKL_SCHEMA_VERSION, LmslHeader, SECTION_DORMANT_PULSE,
+    SECTION_SPACE_STATE_META, SigningKeyPort, SlotId, SlotKek, SlotKeyRing, StateLoadExpectation,
+    VerifyingPublicKey, WallClockSec, decode_lmnkl_for_space_with_port,
+    seal_container_sections_with_port, seal_slot_bytes, unseal_slot_bytes,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
     LazyLock::new(|| SigningKeyPair::from_seed([0x42u8; 32]).expect("non-zero seed"));
 static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
     LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
+static TEST_KEY_RING: LazyLock<SlotKeyRing> = LazyLock::new(|| {
+    SlotKeyRing::new(
+        SlotKek::from_bytes([0xA1u8; 32]).expect("primary kek"),
+        Some(SlotKek::from_bytes([0xB2u8; 32]).expect("recovery kek")),
+    )
+    .expect("keyring")
+});
 
 const SPACE_META_BYTES: usize = 64;
 const DORMANT_PULSE_BYTES: usize = 64;
@@ -39,28 +47,49 @@ fn fill_fixed<const N: usize>(src: &[u8], cursor: &mut usize) -> [u8; N] {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Raw byte path with decoupled 4-byte expected topology CRC32 and 4-byte space_binding_crc32.
-    let (expected_crc, expected_binding_crc, payload) =
-        if let Some((head, tail)) = data.split_at_checked(8) {
+    let crypto = AuditedCryptoProvider::new();
+
+    // 1. Raw outer LMSL Per-File Slot Seal envelope fuzzing (header + XChaCha20-Poly1305 unseal).
+    let (expected_crc, expected_bind, payload) =
+        if let Some((head, tail)) = data.split_at_checked(36) {
+            let mut bind = [0u8; 32];
+            bind.copy_from_slice(&head[4..36]);
             (
                 u32::from_le_bytes([head[0], head[1], head[2], head[3]]),
-                u32::from_le_bytes([head[4], head[5], head[6], head[7]]),
+                bind,
                 tail,
             )
         } else {
-            (0, 0, data)
+            (0, [0x11u8; 32], data)
         };
+    let _ = LmslHeader::decode(payload);
+    let _ = unseal_slot_bytes(
+        payload,
+        SlotId::SlotA,
+        expected_bind,
+        1,
+        &*TEST_KEY_RING,
+        &crypto,
+    );
+    let _ = unseal_slot_bytes(
+        payload,
+        SlotId::Export,
+        expected_bind,
+        1,
+        &*TEST_KEY_RING,
+        &crypto,
+    );
+
     let expect_local = StateLoadExpectation {
         topology_crc32: expected_crc,
-        space_binding_crc32: expected_binding_crc,
+        space_binding_blake3: expected_bind,
         is_local_only: true,
     };
     let expect_public = StateLoadExpectation {
         topology_crc32: expected_crc,
-        space_binding_crc32: expected_binding_crc,
+        space_binding_blake3: expected_bind,
         is_local_only: false,
     };
-    let crypto = AuditedCryptoProvider::new();
     let _ = decode_lmnkl_for_space_with_port(
         payload,
         expect_local,
@@ -83,9 +112,9 @@ fuzz_target!(|data: &[u8]| {
         &crypto,
     );
 
-    // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path targeting all 5 inner `.lmnkl`
-    //    SSOT decoders (SpaceStateMeta 64B, DormantPulse 64B, KernelState 20B, TraceBank 256B,
-    //    BoundBank 32B).
+    // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 + XChaCha20-Poly1305 LMSL roundtrip path
+    //    targeting all 5 inner `.lmnkl` SSOT decoders (SpaceStateMeta 64B v5, DormantPulse 64B,
+    //    KernelState 20B, TraceBank 256B, BoundBank 32B).
     let Some((&mode, body)) = payload.split_first() else {
         return;
     };
@@ -101,17 +130,14 @@ fuzz_target!(|data: &[u8]| {
     let bound_buf = fill_fixed::<BOUND_BANK_BYTES>(body, &mut cursor);
 
     if (mode & 0x01) != 0 {
-        // Stamp valid schema version, topology_crc32, space_binding_crc32, and zero reserved.
+        // Stamp valid schema version v5, topology_crc32, and 28-byte zero reserved tail.
         meta_buf[0..4].copy_from_slice(&LMNKL_SCHEMA_VERSION.to_le_bytes());
         meta_buf[20..24].copy_from_slice(&expected_crc.to_le_bytes());
         meta_buf[32..36].copy_from_slice(&((u32::from(mode >> 4)) & 0x03).to_le_bytes());
-        meta_buf[36..40].copy_from_slice(&expected_binding_crc.to_le_bytes());
-        meta_buf[40..64].fill(0);
+        meta_buf[36..64].fill(0);
         if (mode & 0x02) != 0 {
-            // Zero the 64-byte DormantPulse section so fuzzing reaches the 3 state banks.
             pulse_buf.fill(0);
         }
-        // Synchronize kernel_state.epoch_id with SpaceStateMeta.logical_epoch_id and zero reserved.
         kstate_buf[0..4].copy_from_slice(&meta_buf[4..8]);
         if (mode & 0x02) != 0 {
             kstate_buf[16..20].fill(0);
@@ -146,12 +172,12 @@ fuzz_target!(|data: &[u8]| {
         },
     ];
 
-    let signer: Option<&dyn KeyProvider> = if (mode & 0x04) != 0 {
+    let signer: Option<&dyn SigningKeyPort> = if (mode & 0x04) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
         None
     };
-    if let Ok(sealed) = seal_container_sections_with_port(
+    if let Ok(inner) = seal_container_sections_with_port(
         CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
         expected_crc,
@@ -170,6 +196,31 @@ fuzz_target!(|data: &[u8]| {
         } else {
             expect_local
         };
-        let _ = decode_lmnkl_for_space_with_port(&sealed, expect, &policy, &crypto, &crypto);
+        let _ = decode_lmnkl_for_space_with_port(&inner, expect, &policy, &crypto, &crypto);
+        let nonce_src = CounterNonceSource::new(u64::from(mode) + 1);
+        if let Ok(env) = seal_slot_bytes(
+            &inner,
+            SlotId::SlotA,
+            1,
+            expected_bind,
+            &*TEST_KEY_RING,
+            &crypto,
+            &nonce_src,
+        ) && let Ok(unsealed) = unseal_slot_bytes(
+            &env,
+            SlotId::SlotA,
+            expected_bind,
+            1,
+            &*TEST_KEY_RING,
+            &crypto,
+        ) {
+            let _ = decode_lmnkl_for_space_with_port(
+                &unsealed.inner_lmnk,
+                expect,
+                &policy,
+                &crypto,
+                &crypto,
+            );
+        }
     }
 });

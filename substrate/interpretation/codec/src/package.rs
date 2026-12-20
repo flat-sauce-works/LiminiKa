@@ -34,7 +34,7 @@ use crate::path_policy::{
     PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
     validate_archive_relative_path,
 };
-use crate::ports::{HashAlgorithm, KeyProvider, SignatureVerifier, StateSealCipher};
+use crate::ports::{HashAlgorithm, SignatureVerifier, SigningKeyPort, StateSealCipher};
 use crate::spec_compiler::{
     SpecCompileError, SpecCompileFailure, compile_spec_to_blueprint, default_runtime_bounds,
     default_runtime_residual,
@@ -343,7 +343,7 @@ impl LmnkPackageBuilder {
         &self,
         hash_algo: HashAlgorithm,
         cipher: &dyn StateSealCipher,
-        signing_key: Option<&dyn KeyProvider>,
+        signing_key: Option<&dyn SigningKeyPort>,
     ) -> Result<Vec<u8>, LmnkPackageError> {
         for forbidden in [ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE] {
             if self.seen_names.contains(forbidden) {
@@ -521,7 +521,7 @@ pub fn pack_lmnk_with_loader_and_port<F>(
     detach_local: bool,
     hash_algo: HashAlgorithm,
     cipher: &dyn StateSealCipher,
-    signing_key: Option<&dyn KeyProvider>,
+    signing_key: Option<&dyn SigningKeyPort>,
     mut load_resource: F,
 ) -> Result<Vec<u8>, LmnkPackageError>
 where
@@ -587,7 +587,7 @@ pub fn pack_lmnk_bytes_to_lmnkp_with_port(
     detach_local: bool,
     hash_algo: HashAlgorithm,
     cipher: &dyn StateSealCipher,
-    signing_key: Option<&dyn KeyProvider>,
+    signing_key: Option<&dyn SigningKeyPort>,
 ) -> Result<Vec<u8>, LmnkPackageError> {
     pack_lmnk_with_loader_and_port(
         spec_src,
@@ -730,6 +730,28 @@ mod tests {
                 out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
             }
             out
+        }
+
+        fn seal_aead_in_place(
+            &self,
+            _key: &[u8; 32],
+            _nonce: &[u8; 24],
+            _aad: &[u8],
+            _buffer: &mut [u8],
+        ) -> Result<[u8; 16], CryptoError> {
+            Err(CryptoError::AeadAuthFailed)
+        }
+
+        fn open_aead_in_place(
+            &self,
+            _key: &[u8; 32],
+            _nonce: &[u8; 24],
+            _aad: &[u8],
+            buffer: &mut [u8],
+            _tag: &[u8; 16],
+        ) -> Result<(), CryptoError> {
+            crate::state_store::scrub_bytes(buffer);
+            Err(CryptoError::AeadAuthFailed)
         }
     }
 

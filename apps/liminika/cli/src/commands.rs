@@ -31,8 +31,8 @@ use liminika_platform_fs::{
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError, IntegrityPolicy, KeyProvider,
-    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PathGuardError, SpecCompileError,
+    EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError, IntegrityPolicy,
+    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PathGuardError, SigningKeyPort, SpecCompileError,
     SpecCompileFailure, StateSealCipher, TelemetryScope, TopologyGraph, VerifyingPublicKey,
     compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
     pack_lmnk_with_loader_and_port, scrub_vec_capacity,
@@ -918,7 +918,8 @@ fn cmd_pack<W: Write>(args: &PackArgs<'_>, out: &mut W) -> Result<(), CliError> 
             .or(Some(Path::new("."))),
     };
 
-    let key_ref: Option<&dyn KeyProvider> = signing_key.as_ref().map(|k| k as &dyn KeyProvider);
+    let key_ref: Option<&dyn SigningKeyPort> =
+        signing_key.as_ref().map(|k| k as &dyn SigningKeyPort);
     let pkg_bytes = pack_lmnk_with_loader_and_port(
         &raw,
         args.detach_local,

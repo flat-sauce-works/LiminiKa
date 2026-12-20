@@ -55,8 +55,10 @@ readme = "README.md"
 
 [workspace.dependencies]
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.4"
+subtle = { version = "2.6.1", default-features = false }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]

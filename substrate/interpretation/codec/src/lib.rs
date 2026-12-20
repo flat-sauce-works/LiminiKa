@@ -16,8 +16,11 @@
 //! - [`state_store`]: Pure in-memory persistence boundary ([`DormantSpaceState`],
 //!   [`SpaceStateStore`], [`NoopStateStore`]) and zero-`unsafe` capacity scrubbers.
 //! - [`integrity_codec`]: Pure `R1` canonical cryptographic integrity transcript framing over
-//!   [`StateSealCipher`], [`SignatureVerifier`], and [`KeyProvider`].
-//! - [`state_io`]: Pure `R1` `.lmnkl` v3 codec and generic port-backed [`SealedStateStore`].
+//!   [`StateSealCipher`], [`SignatureVerifier`], and [`SigningKeyPort`].
+//! - [`state_io`]: Pure `R1` inner `.lmnkl` container codec (`encode_lmnkl_with_port` /
+//!   `decode_lmnkl_for_space_with_port`).
+//! - [`seal`]: Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, `KeyWrap[2]`, 4 KiB
+//!   buckets, 25-state [`SealedSlotPipeline`], [`SealedExportLease`]).
 //! - [`blueprint`]: Static graph blueprint types, deterministic CRC32 digests, public-eligibility
 //!   predicate, and fail-closed [`audit_blueprint`] SSOT producing [`AuditedBlueprint`].
 //! - [`spec_compiler`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
@@ -39,9 +42,11 @@ pub mod package;
 pub mod path_policy;
 /// Pure `R1` abstract capability ports, affine permits, and `Copy` zero-`String` error types.
 pub mod ports;
+/// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, 25-state `SealedSlotPipeline`).
+pub mod seal;
 /// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `AuditedBlueprint`.
 pub mod spec_compiler;
-/// Pure `R1` `.lmnkl` v3 codec and generic port-backed `SealedStateStore`.
+/// Pure `R1` inner `.lmnkl` dormant state container codec.
 pub mod state_io;
 /// Pure in-memory persistence boundary (`DormantSpaceState`, `SpaceStateStore`, `NoopStateStore`).
 pub mod state_store;
@@ -68,6 +73,7 @@ pub use self::integrity_codec::*;
 pub use self::package::*;
 pub use self::path_policy::*;
 pub use self::ports::*;
+pub use self::seal::*;
 pub use self::spec_compiler::*;
 pub use self::state_io::*;
 pub use self::state_store::*;

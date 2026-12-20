@@ -30,17 +30,19 @@ use liminika_liminal::{
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause,
 };
 use liminika_platform_crypto::{
-    AuditedCryptoProvider, SigningKeyPair, compute_blake3_bytes, decode_lmnkl_for_space,
-    encode_lmnkl, verify_container_integrity, verify_lmnkp,
+    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, compute_blake3_bytes,
+    decode_lmnkl_for_space, encode_lmnkl, verify_container_integrity, verify_lmnkp,
 };
 use liminika_platform_fs::validate_local_output_path;
 use liminika_runtime::{
     DecayUnitSec, DormantSpaceState, HashAlgorithm, IntegrityError, IntegrityPolicy,
     LMNKL_SCHEMA_VERSION, LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, PathGuardError,
-    PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, STATE_META_FLAG_LOCAL_ONLY,
-    SpaceStateMeta, SpaceStateStore, SpecCompileError, StateIoError, StateLoadExpectation,
-    StateStoreError, WallClockSec, compile_lmnk_source_to_graph, compile_spec_to_blueprint,
-    compute_topology_crc32, default_runtime_bounds, default_runtime_residual, digest_to_hex,
+    PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RootDomain, STATE_META_FLAG_LOCAL_ONLY,
+    SealedSlotPipeline, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceStateMeta,
+    SpaceStateStore, SpecCompileError, StateIoError, StateLoadExpectation, StateStoreError,
+    WallClockSec, compile_lmnk_source_to_graph, compile_spec_to_blueprint,
+    compute_space_binding_blake3, compute_topology_crc32, default_runtime_bounds,
+    default_runtime_residual, digest_to_hex, unseal_slot_bytes,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -98,7 +100,6 @@ fn sample_dormant_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
             last_active_unix_sec: WallClockSec::new(1_760_000_000 + u64::from(epoch)),
             decay_unit_sec: DecayUnitSec::new(60),
             topology_crc32: topo_crc,
-            space_binding_crc32: 0x1020_3040,
             last_seen_parent_epoch: LogicalEpoch::new(epoch),
             phase_window_bits: 0,
             last_pulse: pulse,
@@ -159,16 +160,23 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     let topo_crc = compute_topology_crc32(&topo);
     let state = sample_dormant_state(topo_crc, 42);
 
+    let bind = compute_space_binding_blake3(
+        &AuditedCryptoProvider::new(),
+        "fault.lmnk",
+        "space_a",
+        RootDomain::State,
+        true,
+    );
     let expect = StateLoadExpectation {
         topology_crc32: topo_crc,
-        space_binding_crc32: 0x1020_3040,
+        space_binding_blake3: bind,
         is_local_only: true,
     };
     let store =
         TestSealedStore::new(dir.clone(), PersistenceMode::Persistent, policy).with_signing_key(kp);
     let rel = "state/space_a.lmnkl";
     store
-        .save_state(rel, &state)
+        .save_state(rel, bind, &state)
         .expect("save healthy epoch 42");
     let loaded = store
         .load_state(rel, expect)
@@ -179,9 +187,9 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     let mut hits = StoreFaultHits::default();
 
     // 1. Simulated power loss mid-atomic-save: orphaned partial `.tmp.*` sibling must NOT corrupt
-    //    the already-committed healthy `.lmnkl` state.
-    let target_file = dir.join("state").join("space_a.lmnkl");
-    let orphan_tmp = dir.join("state").join("space_a.lmnkl.tmp.99999");
+    //    the already-committed healthy `.a.lmnkl` state.
+    let target_file = dir.join("state").join("space_a.a.lmnkl");
+    let orphan_tmp = dir.join("state").join("space_a.a.lmnkl.tmp.99999");
     fs::write(&orphan_tmp, b"PARTIAL_TORN_WRITE_BYTES").expect("write orphan tmp");
     let recovered = store
         .load_state(rel, expect)
@@ -190,11 +198,39 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     assert_eq!(recovered.meta.logical_epoch_id, LogicalEpoch::new(42));
     hits.lmnkl_atomic_tmp_recovery += 1;
 
-    // Read raw sealed `.lmnkl` bytes for exhaustive byte-level fault injection.
-    let valid_bytes = fs::read(&target_file).expect("read committed .lmnkl");
-    assert!(decode_lmnkl_for_space(&valid_bytes, expect, &policy).is_ok());
+    // Read raw sealed XChaCha20-Poly1305 `.a.lmnkl` bytes for exhaustive byte-level fault injection.
+    let valid_envelope = fs::read(&target_file).expect("read committed .a.lmnkl");
+    let ring = SlotKeyRing::new(
+        SlotKek::from_bytes([0xA1u8; 32]).unwrap(),
+        Some(SlotKek::from_bytes([0xB2u8; 32]).unwrap()),
+    )
+    .unwrap();
+    let unsealed = unseal_slot_bytes(
+        &valid_envelope,
+        SlotId::SlotA,
+        bind,
+        1,
+        &ring,
+        &AuditedCryptoProvider::new(),
+    )
+    .expect("unseal valid LMSL envelope");
+    let valid_inner = unsealed.inner_lmnk.clone();
+    assert!(decode_lmnkl_for_space(&valid_inner, expect, &policy).is_ok());
 
-    // 2. 0-byte truncation.
+    // 2. 0-byte truncation (both outer LMSL and inner LMNK).
+    assert_eq!(
+        unseal_slot_bytes(
+            &[],
+            SlotId::SlotA,
+            bind,
+            1,
+            &ring,
+            &AuditedCryptoProvider::new()
+        )
+        .err()
+        .unwrap(),
+        SlotSealError::MalformedEnvelope
+    );
     assert!(matches!(
         decode_lmnkl_for_space(&[], expect, &policy),
         Err(StateIoError::Integrity(IntegrityError::Container(
@@ -207,33 +243,60 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     ));
     hits.lmnkl_zero_trunc += 1;
 
-    // 3. Torn-Write (sampled prefix cuts across every region 1..len-1).
-    let step = (valid_bytes.len() / 64).max(1);
+    // 3. Torn-Write across outer LMSL (header, KeyWrap[2], bucket, tag) and inner LMNK.
+    let step = (valid_envelope.len() / 64).max(1);
     let mut cut = 1usize;
-    while cut < valid_bytes.len() {
+    while cut < valid_envelope.len() {
         assert!(
-            decode_lmnkl_for_space(&valid_bytes[..cut], expect, &policy).is_err(),
-            "torn-write cut at {cut}/{} must fail closed",
-            valid_bytes.len()
+            unseal_slot_bytes(
+                &valid_envelope[..cut],
+                SlotId::SlotA,
+                bind,
+                1,
+                &ring,
+                &AuditedCryptoProvider::new()
+            )
+            .is_err(),
+            "LMSL torn-write cut at {cut}/{} must fail closed",
+            valid_envelope.len()
         );
         hits.lmnkl_torn_write += 1;
         cut += step;
     }
 
-    // 4. Silent Bitrot across EVERY byte position (including SectionEntry::{kind, flags} at
-    //    bytes 64..64+16*N — sealed by BLAKE3 + Ed25519!).
-    for off in 0..valid_bytes.len() {
-        let mut flipped = valid_bytes.clone();
+    // 4. Silent Bitrot across EVERY byte position of the outer XChaCha20-Poly1305 LMSL envelope
+    //    (all 224B header + KeyWrap[2] + 4096B ciphertext + 16B Poly1305 tag) AND every byte of
+    //    the inner LMNK container.
+    for off in 0..valid_envelope.len() {
+        let mut flipped = valid_envelope.clone();
+        flipped[off] ^= 1u8 << ((off % 8) as u8);
+        assert!(
+            unseal_slot_bytes(
+                &flipped,
+                SlotId::SlotA,
+                bind,
+                1,
+                &ring,
+                &AuditedCryptoProvider::new()
+            )
+            .is_err(),
+            "1-bit bitrot at LMSL offset {off}/{} must be rejected",
+            valid_envelope.len()
+        );
+        hits.lmnkl_bitrot_all_bytes += 1;
+    }
+    for off in 0..valid_inner.len() {
+        let mut flipped = valid_inner.clone();
         flipped[off] ^= 1u8 << ((off % 8) as u8);
         assert!(
             decode_lmnkl_for_space(&flipped, expect, &policy).is_err(),
-            "1-bit bitrot at offset {off}/{} must be rejected by sealed .lmnkl v3",
-            valid_bytes.len()
+            "1-bit bitrot at inner LMNK offset {off}/{} must be rejected",
+            valid_inner.len()
         );
         hits.lmnkl_bitrot_all_bytes += 1;
     }
 
-    // 5. Non-zero outer `timestamp_epoch_sec` and wrong `profile_kind` on `.lmnkl` must fail closed.
+    // 5. Non-zero outer `timestamp_epoch_sec` and wrong `profile_kind` on inner `.lmnkl` fail closed.
     let bad_ts_lmnkl = seal_container_sections(
         CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
@@ -265,13 +328,13 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         Err(StateIoError::Container(ContainerError::Corrupted))
     );
 
-    // 6. Disk-level corrupt write into target file fails closed through `TestSealedStore::load_state`.
-    let mut disk_corrupt = valid_bytes;
-    disk_corrupt[66] ^= 0x01; // SectionEntry::flags bit
+    // 6. Disk-level corrupt write into `.a.lmnkl` fails closed through `TestSealedStore::load_state`.
+    let mut disk_corrupt = valid_envelope;
+    disk_corrupt[240] ^= 0x01; // ciphertext byte inside 4 KiB bucket
     fs::write(&target_file, &disk_corrupt).expect("write corrupt disk state");
     let err = store
         .load_state(rel, expect)
-        .expect_err("corrupt .lmnkl on disk must fail closed");
+        .expect_err("corrupt .a.lmnkl on disk must fail closed");
     assert!(matches!(err, StateStoreError::VerificationFailed(_)));
 
     hits.assert_lmnkl_all_hit()
@@ -413,7 +476,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
             &missing_flags_buf,
             StateLoadExpectation {
                 topology_crc32: 0,
-                space_binding_crc32: 0,
+                space_binding_blake3: [0u8; 32],
                 is_local_only: true,
             },
             &IntegrityPolicy::AllowUnsigned
@@ -425,7 +488,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let state = sample_dormant_state(topo_crc, 7);
     let expect_local = StateLoadExpectation {
         topology_crc32: topo_crc,
-        space_binding_crc32: 0x1020_3040,
+        space_binding_blake3: [0x11u8; 32],
         is_local_only: true,
     };
     let unsigned_lmnkl = encode_lmnkl(&state, None).expect("encode unsigned lmnkl");
@@ -439,8 +502,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
             IntegrityError::PolicyRequirementUnmet
         ))
     ));
-    let dir_as_state = dir.join("dir_as_state.lmnkl");
-    fs::create_dir_all(&dir_as_state).expect("create directory at state path");
+    let dir_as_state = dir.join("dir_as_state.a.lmnkl");
+    fs::create_dir_all(&dir_as_state).expect("create directory at slot A path");
     let state_store = TestSealedStore::new(
         dir.clone(),
         PersistenceMode::Persistent,
@@ -448,10 +511,10 @@ fn store_error_boundary_matrix_covers_all_variants() {
     );
     let dir_collision_err = state_store
         .load_state_file_for_space("dir_as_state.lmnkl", expect_local)
-        .expect_err("loading a directory as a .lmnkl state file must fail closed");
+        .expect_err("loading a directory as a .a.lmnkl slot must fail closed");
     assert!(matches!(
         dir_collision_err,
-        StateIoError::PathGuard(liminika_runtime::PathGuardError::DisallowedPathSyntax(
+        SlotSealError::PathGuard(liminika_runtime::PathGuardError::DisallowedPathSyntax(
             liminika_runtime::PathSyntaxReason::FileDirectoryCollision
         ))
     ));
@@ -477,6 +540,16 @@ fn store_error_boundary_matrix_covers_all_variants() {
                 std::io::ErrorKind::Interrupted,
             ))
         }
+        fn write_confined_slot_create_new(
+            &self,
+            _rel_path: &str,
+            _bytes: &[u8],
+            _owner_only: bool,
+        ) -> Result<(), liminika_runtime::StorageError> {
+            Err(liminika_runtime::StorageError::TransientIo(
+                std::io::ErrorKind::Interrupted,
+            ))
+        }
         fn quarantine_corrupt(&self, _rel_path: &str) {}
         fn delete_slot(&self, _rel_path: &str) -> Result<(), liminika_runtime::StorageError> {
             Err(liminika_runtime::StorageError::TransientIo(
@@ -484,18 +557,20 @@ fn store_error_boundary_matrix_covers_all_variants() {
             ))
         }
     }
-    let fault_store = liminika_runtime::SealedStateStore::new(
+    let fault_store = SealedSlotPipeline::new(
         FaultIoSlotStore,
-        liminika_platform_crypto::AuditedCryptoProvider,
+        AuditedCryptoProvider,
+        OsNonceSource::new(),
+        Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x55; 32]).unwrap(), None).unwrap()),
         PersistenceMode::Persistent,
         IntegrityPolicy::AllowUnsigned,
     );
     let io_err_check = fault_store
-        .load_state_slot_for_space("spaces/fault.lmnkl", expect_local)
-        .expect_err("transient slot I/O fault must map to StateIoError::Io");
+        .load_with_health("spaces/fault.lmnkl", expect_local)
+        .expect_err("transient slot I/O fault must map to SlotSealError::TransientIo");
     assert!(matches!(
         io_err_check,
-        StateIoError::Io(std::io::ErrorKind::Interrupted)
+        SlotSealError::TransientIo(std::io::ErrorKind::Interrupted)
     ));
 
     // 4. SpecCompileError::{Spec, Graph, InvalidParentPortBinding, TopologyLimit}

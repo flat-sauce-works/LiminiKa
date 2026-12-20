@@ -1,23 +1,23 @@
 // name: substrate/interpretation/codec/src/state_io.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure `R1` `.lmnkl` dormant state codec (`CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`) and
-//! generic port-backed [`SealedStateStore`] (`0` external deps, `0 std::fs`, `0 unsafe`, WASM).
+//! Pure `R1` inner `.lmnkl` dormant state container codec (`CONTAINER_FLAG_SNAPSHOT |
+//! CONTAINER_FLAG_LOCAL`, `0` external deps, `0 std::fs`, `0 unsafe`, WASM).
 //!
 //! - Uses strictly `Lv.1`/`Lv.2` SSOT verified restore APIs (`KernelState::from_verified_parts`,
 //!   `TraceBank::restore_slot`, `BoundBank::from_parts`) across the 3-section parity layout
-//!   (`KernelState`, `TraceBank`, `BoundBank`) paired with `0x0100` `SpaceStateMeta`.
-//! - Implements [`SpaceStateStore`] over [`RawSlotStore`] + [`StateSealCipher`] +
-//!   [`SignatureVerifier`] so physical disk and cryptographic primitives stay strictly in
-//!   `platform/{fs,crypto}`.
+//!   (`KernelState`, `TraceBank`, `BoundBank`) paired with `64 B` `0x0100` `SpaceStateMeta`
+//!   (schema v5) and `64 B` `0x0101` dormant `BoundaryPulse`.
+//! - All physical `.lmnkl` persistence runs exclusively through [`crate::seal::SealedSlotPipeline`]
+//!   (Per-File Slot Seal `<stem>.a.lmnkl` / `<stem>.b.lmnkl`); there is zero unencrypted
+//!   single-file `.lmnkl` persistence path.
 
 use std::fmt;
 
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
-    ContainerError, ContainerView, MAX_CONTAINER_BYTES, POD_SIZE_TRACE_SLOT,
-    SECTION_KIND_BOUND_BANK, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
-    TraceBank, TraceSlot,
+    ContainerError, ContainerView, POD_SIZE_TRACE_SLOT, SECTION_KIND_BOUND_BANK,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceSlot,
 };
 use liminika_kernel::{
     EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE, PhysicalBoundSpec, ResourceBound,
@@ -30,16 +30,11 @@ use crate::integrity_codec::{
     IntegrityError, IntegrityPolicy, seal_container_sections_with_port,
     verify_container_integrity_with_port,
 };
-use crate::path_policy::PathGuardError;
-use crate::ports::{
-    IntegrityFailureKind, KeyProvider, RawSlotStore, SignatureVerifier, StateSealCipher,
-    StorageError,
-};
+use crate::ports::{SignatureVerifier, SigningKeyPort, StateSealCipher};
 use crate::state_store::{
-    DormantSpaceState, LMNKL_SCHEMA_VERSION, PersistenceMode, RUNTIME_TRACE_CAP,
-    SECTION_DORMANT_PULSE, SECTION_SPACE_STATE_META, STATE_META_FLAG_EVER_CONFIDENTIAL,
-    STATE_META_KNOWN_FLAGS, SpaceStateMeta, SpaceStateStore, StateLoadExpectation, StateStoreError,
-    StateVerificationFailure, scrub_vec_capacity,
+    DormantSpaceState, LMNKL_SCHEMA_VERSION, RUNTIME_TRACE_CAP, SECTION_DORMANT_PULSE,
+    SECTION_SPACE_STATE_META, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_KNOWN_FLAGS,
+    SpaceStateMeta, StateLoadExpectation, StateStoreError, StateVerificationFailure,
 };
 
 const SPACE_STATE_META_BYTES: usize = 64;
@@ -47,8 +42,8 @@ const KERNEL_STATE_BYTES: usize = POD_SIZE_KERNEL_STATE;
 const TRACE_SLOT_BYTES: usize = POD_SIZE_TRACE_SLOT;
 const BOUND_AXIS_BYTES: usize = 16;
 
-/// Structured fail-closed taxonomy for `.lmnkl` section payload validation failures (`Copy`, zero
-/// raw strings).
+/// Structured fail-closed taxonomy for inner `.lmnkl` section payload validation failures (`Copy`,
+/// zero raw strings).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StateSectionFailure {
@@ -85,21 +80,17 @@ impl fmt::Display for StateSectionFailure {
     }
 }
 
-/// Structured fail-closed error returned by `.lmnkl` v3 codec and [`SealedStateStore`] (`Copy`,
-/// zero raw strings; satisfies `EA-04` `NoRawStringInSecurityError`).
+/// Structured fail-closed error returned by the inner `.lmnkl` container codec (`Copy`, zero raw
+/// strings; satisfies `EA-04` `NoRawStringInSecurityError`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateIoError {
     /// Underlying `Lv.2` container error.
     Container(ContainerError),
     /// Cryptographic integrity verification or sealing error.
     Integrity(IntegrityError),
-    /// Path guard validation error.
-    PathGuard(PathGuardError),
-    /// Backing-store I/O failure exposing strictly its coarse [`std::io::ErrorKind`].
-    Io(std::io::ErrorKind),
     /// Container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT` flags.
     MissingLocalSnapshotFlags,
-    /// Space state metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`3`).
+    /// Space state metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`5`).
     UnsupportedSchema(u32),
     /// Persisted `topology_crc32` disagreed with the expected blueprint topology.
     TopologyCrcMismatch {
@@ -108,19 +99,10 @@ pub enum StateIoError {
         /// Observed CRC32 inside the `.lmnkl` container.
         found: u32,
     },
-    /// Persisted `space_binding_crc32` disagreed with the expected target space identity.
-    SpaceBindingCrcMismatch {
-        /// Expected space binding CRC32 from the active graph node.
-        expected: u32,
-        /// Observed space binding CRC32 inside the `.lmnkl` v3 `SpaceStateMeta`.
-        found: u32,
-    },
     /// `SpaceStateMeta` carried unknown `origin_flags` bits or non-zero `reserved` bytes.
     ReservedBitsNonZero,
     /// Required section was absent, truncated, or failed `Lv.1`/`Lv.2` SSOT restore validation.
     InvalidSectionPayload(StateSectionFailure),
-    /// Attempted to persist state while store is configured in [`PersistenceMode::Ephemeral`].
-    EphemeralPersistDenied,
     /// Attempted to downgrade-load a `.lmnkl` snapshot carrying persisted confidential or
     /// `local_only` markers (`origin_flags`, `last_pulse`, or `trace_bank`) into a strictly
     /// non-`local_only` public target space.
@@ -132,8 +114,6 @@ impl fmt::Display for StateIoError {
         match self {
             Self::Container(e) => write!(f, "container error: {e:?}"),
             Self::Integrity(e) => write!(f, "integrity error: {e}"),
-            Self::PathGuard(e) => write!(f, "path guard error: {e}"),
-            Self::Io(kind) => write!(f, "state I/O error: {kind:?}"),
             Self::MissingLocalSnapshotFlags => f.write_str(
                 ".lmnkl container missing CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT",
             ),
@@ -142,17 +122,10 @@ impl fmt::Display for StateIoError {
                 f,
                 ".lmnkl topology_crc32 mismatch: expected 0x{expected:08X}, found 0x{found:08X}"
             ),
-            Self::SpaceBindingCrcMismatch { expected, found } => write!(
-                f,
-                ".lmnkl space_binding_crc32 mismatch: expected 0x{expected:08X}, found 0x{found:08X}"
-            ),
             Self::ReservedBitsNonZero => {
                 f.write_str(".lmnkl SpaceStateMeta reserved bits or unknown origin_flags non-zero")
             }
             Self::InvalidSectionPayload(kind) => write!(f, "invalid .lmnkl section payload: {kind}"),
-            Self::EphemeralPersistDenied => {
-                f.write_str("disk persistence denied in ephemeral mode")
-            }
             Self::ConfidentialDowngradeDenied => f.write_str(
                 "persisted .lmnkl carries confidential/local_only markers and cannot downgrade-load \
                  into a public space",
@@ -175,41 +148,9 @@ impl From<IntegrityError> for StateIoError {
     }
 }
 
-impl From<PathGuardError> for StateIoError {
-    fn from(e: PathGuardError) -> Self {
-        Self::PathGuard(e)
-    }
-}
-
-impl From<StorageError> for StateIoError {
-    fn from(e: StorageError) -> Self {
-        match e {
-            StorageError::PathGuard(pg) => Self::PathGuard(pg),
-            StorageError::LimitExceeded => Self::Container(ContainerError::Corrupted),
-            StorageError::TransientIo(kind) => Self::Io(kind),
-            StorageError::EphemeralPersistDenied => Self::EphemeralPersistDenied,
-            StorageError::AlreadyExists => Self::Io(std::io::ErrorKind::AlreadyExists),
-            StorageError::Acl(_) => Self::Io(std::io::ErrorKind::PermissionDenied),
-            StorageError::IntegrityUndefined(IntegrityFailureKind::ConfidentialDowngradeDenied) => {
-                Self::ConfidentialDowngradeDenied
-            }
-            StorageError::IntegrityUndefined(IntegrityFailureKind::ReservedBitsNonZero) => {
-                Self::ReservedBitsNonZero
-            }
-            StorageError::IntegrityUndefined(IntegrityFailureKind::MissingLocalSnapshotFlags) => {
-                Self::MissingLocalSnapshotFlags
-            }
-            StorageError::IntegrityUndefined(_) => Self::Container(ContainerError::Corrupted),
-        }
-    }
-}
-
 impl From<StateIoError> for StateStoreError {
     fn from(err: StateIoError) -> Self {
         match err {
-            StateIoError::EphemeralPersistDenied => Self::EphemeralPersistDenied,
-            StateIoError::PathGuard(e) => Self::PathGuard(e),
-            StateIoError::Io(kind) => Self::Io(kind),
             StateIoError::Container(_) => {
                 Self::VerificationFailed(StateVerificationFailure::ContainerCorrupted)
             }
@@ -225,9 +166,6 @@ impl From<StateIoError> for StateStoreError {
             StateIoError::TopologyCrcMismatch { .. } => {
                 Self::VerificationFailed(StateVerificationFailure::TopologyCrcMismatch)
             }
-            StateIoError::SpaceBindingCrcMismatch { .. } => {
-                Self::VerificationFailed(StateVerificationFailure::SpaceBindingCrcMismatch)
-            }
             StateIoError::ReservedBitsNonZero => {
                 Self::VerificationFailed(StateVerificationFailure::ReservedBitsNonZero)
             }
@@ -241,8 +179,8 @@ impl From<StateIoError> for StateStoreError {
     }
 }
 
-/// Encodes [`DormantSpaceState`] into canonical Little-Endian `.lmnkl` bytes sealed with
-/// `CONTAINER_PROFILE_STATE`, `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, zero outer
+/// Encodes [`DormantSpaceState`] into canonical Little-Endian inner `.lmnkl` container bytes sealed
+/// with `CONTAINER_PROFILE_STATE`, `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, zero outer
 /// `timestamp_epoch_sec` (`last_active_unix_sec` lives solely inside `0x0100 SpaceStateMeta`),
 /// BLAKE3 (`0xFF01`), and optional Ed25519 signature (`0xFF02`) via `cipher` and `signing_key`.
 ///
@@ -254,7 +192,7 @@ impl From<StateIoError> for StateStoreError {
 pub fn encode_lmnkl_with_port(
     state: &DormantSpaceState,
     cipher: &dyn StateSealCipher,
-    signing_key: Option<&dyn KeyProvider>,
+    signing_key: Option<&dyn SigningKeyPort>,
 ) -> Result<Vec<u8>, StateIoError> {
     if (state.meta.origin_flags & !STATE_META_KNOWN_FLAGS) != 0 {
         return Err(StateIoError::ReservedBitsNonZero);
@@ -309,18 +247,11 @@ pub fn encode_lmnkl_with_port(
     Ok(sealed)
 }
 
-/// Parses and fail-closed verifies a `.lmnkl` byte buffer against [`StateLoadExpectation`],
-/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `timestamp_epoch_sec`, schema v4 (`64 B`
-/// `0x0100 SpaceStateMeta` + `64 B` `0x0101 DormantPulse`), 3-section state parity (`KernelState`,
-/// `TraceBank`, `BoundBank`), `topology_crc32`, irreversible confidential-to-public downgrade
-/// denial, and per-space `space_binding_crc32`.
-///
-/// # Errors
-/// Returns [`StateIoError`] on integrity, framing, schema, `topology_crc32`, reserved bits,
-/// state-bank, confidential downgrade-load, or space-binding mismatch violations.
-pub fn decode_lmnkl_for_space_with_port(
+/// Structurally decodes and verifies an inner `.lmnkl` container (integrity policy, profile, flags,
+/// header/meta `topology_crc32` self-consistency, schema v5, all 5 sections, and epoch parity)
+/// prior to caller-level semantic checks (`expect.topology_crc32` and `expect.is_local_only`).
+pub(crate) fn decode_lmnkl_structural_with_port(
     bytes: &[u8],
-    expect: StateLoadExpectation,
     policy: &IntegrityPolicy,
     cipher: &dyn StateSealCipher,
     sig_port: &dyn SignatureVerifier,
@@ -335,12 +266,6 @@ pub fn decode_lmnkl_for_space_with_port(
     if (hdr.container_flags & req_flags) != req_flags {
         return Err(StateIoError::MissingLocalSnapshotFlags);
     }
-    if hdr.topology_crc32 != expect.topology_crc32 {
-        return Err(StateIoError::TopologyCrcMismatch {
-            expected: expect.topology_crc32,
-            found: hdr.topology_crc32,
-        });
-    }
 
     let (_, meta_raw) =
         view.find_section(SECTION_SPACE_STATE_META)
@@ -354,9 +279,9 @@ pub fn decode_lmnkl_for_space_with_port(
             ))?;
     let last_pulse = decode_pulse_le(pulse_raw)?;
     let meta = decode_space_state_meta(meta_raw, last_pulse)?;
-    if meta.topology_crc32 != expect.topology_crc32 {
+    if hdr.topology_crc32 != meta.topology_crc32 {
         return Err(StateIoError::TopologyCrcMismatch {
-            expected: expect.topology_crc32,
+            expected: hdr.topology_crc32,
             found: meta.topology_crc32,
         });
     }
@@ -387,211 +312,55 @@ pub fn decode_lmnkl_for_space_with_port(
             ))?;
     let bound_bank = decode_bound_bank(bound_raw)?;
 
-    let state = DormantSpaceState {
+    Ok(DormantSpaceState {
         meta,
         kernel_state,
         trace_bank,
         bound_bank,
-    };
+    })
+}
+
+/// Validates caller-level semantic expectations (`topology_crc32` and irreversible
+/// confidential-to-public downgrade barrier) on an already structurally verified
+/// [`DormantSpaceState`].
+pub(crate) fn validate_state_load_expectation(
+    state: &DormantSpaceState,
+    expect: StateLoadExpectation,
+) -> Result<(), StateIoError> {
+    if state.meta.topology_crc32 != expect.topology_crc32 {
+        return Err(StateIoError::TopologyCrcMismatch {
+            expected: expect.topology_crc32,
+            found: state.meta.topology_crc32,
+        });
+    }
     if !expect.is_local_only && state.has_confidential_markers() {
         return Err(StateIoError::ConfidentialDowngradeDenied);
     }
-    if state.meta.space_binding_crc32 != expect.space_binding_crc32 {
-        return Err(StateIoError::SpaceBindingCrcMismatch {
-            expected: expect.space_binding_crc32,
-            found: state.meta.space_binding_crc32,
-        });
-    }
+    Ok(())
+}
+
+/// Parses and fail-closed verifies an inner `.lmnkl` byte buffer against [`StateLoadExpectation`],
+/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `timestamp_epoch_sec`, schema v5 (`64 B`
+/// `0x0100 SpaceStateMeta` with `28 B` zero reserved + `64 B` `0x0101 DormantPulse`), 3-section
+/// state parity (`KernelState`, `TraceBank`, `BoundBank`), `topology_crc32`, and irreversible
+/// confidential-to-public downgrade denial.
+///
+/// Note: Space identity binding (`space_binding_blake3`) is enforced cryptographically by the
+/// outer `LMSL` Per-File Slot Seal envelope ([`crate::seal::unseal_slot_bytes`]).
+///
+/// # Errors
+/// Returns [`StateIoError`] on integrity, framing, schema, `topology_crc32`, reserved bits,
+/// state-bank, or confidential downgrade-load violations.
+pub fn decode_lmnkl_for_space_with_port(
+    bytes: &[u8],
+    expect: StateLoadExpectation,
+    policy: &IntegrityPolicy,
+    cipher: &dyn StateSealCipher,
+    sig_port: &dyn SignatureVerifier,
+) -> Result<DormantSpaceState, StateIoError> {
+    let state = decode_lmnkl_structural_with_port(bytes, policy, cipher, sig_port)?;
+    validate_state_load_expectation(&state, expect)?;
     Ok(state)
-}
-
-/// Port-backed `.lmnkl` v3 [`SpaceStateStore`] combining any [`RawSlotStore`] (in-memory or
-/// `platform/fs`), cryptographic port (`StateSealCipher + SignatureVerifier`), optional
-/// [`KeyProvider`], `.corrupt` quarantine, and hard refusal in [`PersistenceMode::Ephemeral`].
-pub struct SealedStateStore<S, C> {
-    slots: S,
-    crypto: C,
-    mode: PersistenceMode,
-    integrity_policy: IntegrityPolicy,
-    signing_key: Option<Box<dyn KeyProvider>>,
-}
-
-impl<S, C> fmt::Debug for SealedStateStore<S, C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "SealedStateStore {{ mode: {:?}, integrity_policy: {:?}, has_signing_key: {} }}",
-            self.mode,
-            self.integrity_policy,
-            self.signing_key.is_some()
-        )
-    }
-}
-
-impl<S, C> SealedStateStore<S, C>
-where
-    S: RawSlotStore,
-    C: StateSealCipher + SignatureVerifier,
-{
-    /// Creates a [`SealedStateStore`] over `slots` and `crypto` without an attached signing key.
-    #[must_use]
-    pub fn new(
-        slots: S,
-        crypto: C,
-        mode: PersistenceMode,
-        integrity_policy: IntegrityPolicy,
-    ) -> Self {
-        Self {
-            slots,
-            crypto,
-            mode,
-            integrity_policy,
-            signing_key: None,
-        }
-    }
-
-    /// Attaches a [`KeyProvider`] used to sign persisted `.lmnkl` containers.
-    #[must_use]
-    pub fn with_signing_key(mut self, signing_key: Box<dyn KeyProvider>) -> Self {
-        self.signing_key = Some(signing_key);
-        self
-    }
-
-    /// Attaches an optional [`KeyProvider`] used to sign persisted `.lmnkl` containers.
-    #[must_use]
-    pub fn with_optional_signing_key(mut self, signing_key: Option<Box<dyn KeyProvider>>) -> Self {
-        self.signing_key = signing_key;
-        self
-    }
-
-    /// Returns the configured [`PersistenceMode`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn mode(&self) -> PersistenceMode {
-        self.mode
-    }
-
-    /// Borrows the underlying [`RawSlotStore`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn raw_store(&self) -> &S {
-        &self.slots
-    }
-
-    /// Atomically saves `state` to confined slot `rel_path`, scrubbing the encoded buffer across
-    /// full capacity before return.
-    ///
-    /// # Errors
-    /// Returns [`StateIoError::EphemeralPersistDenied`] in ephemeral mode, or path/encoding/I/O
-    /// errors on failure.
-    pub fn save_state_slot(
-        &self,
-        rel_path: &str,
-        state: &DormantSpaceState,
-    ) -> Result<(), StateIoError> {
-        if self.mode == PersistenceMode::Ephemeral {
-            return Err(StateIoError::EphemeralPersistDenied);
-        }
-        let mut encoded = encode_lmnkl_with_port(state, &self.crypto, self.signing_key.as_deref())?;
-        let res = self
-            .slots
-            .write_confined_slot_atomic(rel_path, &encoded, true);
-        scrub_vec_capacity(&mut encoded);
-        res.map_err(StateIoError::from)
-    }
-
-    /// Loads and verifies `.lmnkl` v3 state from confined slot `rel_path` against `expect`,
-    /// enforcing the irreversible confidential downgrade barrier and per-space identity binding.
-    ///
-    /// Returns `Ok(None)` when the slot does not yet exist. Does NOT quarantine valid files on
-    /// `ConfidentialDowngradeDenied` or `SpaceBindingCrcMismatch`.
-    ///
-    /// # Errors
-    /// Returns [`StateIoError`] on path guard rejection, I/O error, verification failure,
-    /// confidential downgrade attempt, or space-binding mismatch.
-    pub fn load_state_slot_for_space(
-        &self,
-        rel_path: &str,
-        expect: StateLoadExpectation,
-    ) -> Result<Option<DormantSpaceState>, StateIoError> {
-        let Some(mut bytes) = (match self
-            .slots
-            .read_confined_slot(rel_path, MAX_CONTAINER_BYTES as u64)
-        {
-            Ok(opt) => opt,
-            Err(StorageError::LimitExceeded) => {
-                if self.mode == PersistenceMode::Persistent {
-                    self.slots.quarantine_corrupt(rel_path);
-                }
-                return Err(StateIoError::Container(ContainerError::Corrupted));
-            }
-            Err(err) => return Err(StateIoError::from(err)),
-        }) else {
-            return Ok(None);
-        };
-        let decoded = decode_lmnkl_for_space_with_port(
-            &bytes,
-            expect,
-            &self.integrity_policy,
-            &self.crypto,
-            &self.crypto,
-        );
-        scrub_vec_capacity(&mut bytes);
-        match decoded {
-            Ok(state) => Ok(Some(state)),
-            Err(
-                err @ (StateIoError::ConfidentialDowngradeDenied
-                | StateIoError::SpaceBindingCrcMismatch { .. }),
-            ) => Err(err),
-            Err(err) => {
-                if self.mode == PersistenceMode::Persistent {
-                    self.slots.quarantine_corrupt(rel_path);
-                }
-                Err(err)
-            }
-        }
-    }
-    /// Permanently deletes the persisted `.lmnkl` slot at `rel_path` (idempotent when absent).
-    ///
-    /// # Errors
-    /// Returns [`StateIoError`] on path guard violation or backing-store I/O failure.
-    pub fn delete_state_slot(&self, rel_path: &str) -> Result<(), StateIoError> {
-        if self.mode == PersistenceMode::Ephemeral {
-            crate::path_policy::validate_archive_relative_path(rel_path)?;
-            return Ok(());
-        }
-        self.slots.delete_slot(rel_path).map_err(StateIoError::from)
-    }
-}
-
-impl<S, C> SpaceStateStore for SealedStateStore<S, C>
-where
-    S: RawSlotStore,
-    C: StateSealCipher + SignatureVerifier,
-{
-    #[inline(always)]
-    fn mode(&self) -> PersistenceMode {
-        self.mode
-    }
-
-    fn load_state(
-        &self,
-        rel_path: &str,
-        expect: StateLoadExpectation,
-    ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        self.load_state_slot_for_space(rel_path, expect)
-            .map_err(StateStoreError::from)
-    }
-
-    fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError> {
-        self.save_state_slot(rel_path, state)
-            .map_err(StateStoreError::from)
-    }
-
-    fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
-        self.delete_state_slot(rel_path)
-            .map_err(StateStoreError::from)
-    }
 }
 
 fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
@@ -687,8 +456,7 @@ fn encode_space_state_meta(m: &SpaceStateMeta) -> [u8; SPACE_STATE_META_BYTES] {
     out[24..28].copy_from_slice(&m.last_seen_parent_epoch.to_le_bytes());
     out[28..32].copy_from_slice(&m.phase_window_bits.to_le_bytes());
     out[32..36].copy_from_slice(&m.origin_flags.to_le_bytes());
-    out[36..40].copy_from_slice(&m.space_binding_crc32.to_le_bytes());
-    // Bytes 40..64 remain zero-filled reserved room verified fail-closed on decode.
+    // Bytes 36..64 (28 B) remain zero-filled reserved room verified fail-closed on decode.
     out
 }
 
@@ -714,7 +482,7 @@ fn decode_space_state_meta(
     if (origin_flags & !STATE_META_KNOWN_FLAGS) != 0 {
         return Err(StateIoError::ReservedBitsNonZero);
     }
-    if b[40..64] != [0u8; 24] {
+    if b[36..64] != [0u8; 28] {
         return Err(StateIoError::ReservedBitsNonZero);
     }
     Ok(SpaceStateMeta {
@@ -728,7 +496,6 @@ fn decode_space_state_meta(
         last_seen_parent_epoch: LogicalEpoch::from_le_bytes([b[24], b[25], b[26], b[27]]),
         phase_window_bits: u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
         origin_flags,
-        space_binding_crc32: u32::from_le_bytes([b[36], b[37], b[38], b[39]]),
         last_pulse,
     })
 }
@@ -878,8 +645,7 @@ fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<RUNTIME_BOUND_AXES>, StateIoE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blueprint::compute_space_binding_crc32;
-    use crate::ports::{CryptoError, HashAlgorithm, MemorySlotStore};
+    use crate::ports::{CryptoError, HashAlgorithm};
     use crate::state_store::STATE_META_FLAG_LOCAL_ONLY;
     use liminika_core::compute_crc32_ieee;
     use liminika_liminal::{
@@ -910,6 +676,28 @@ mod tests {
             }
             out
         }
+
+        fn seal_aead_in_place(
+            &self,
+            _key: &[u8; 32],
+            _nonce: &[u8; 24],
+            _aad: &[u8],
+            _buffer: &mut [u8],
+        ) -> Result<[u8; 16], CryptoError> {
+            Err(CryptoError::AeadAuthFailed)
+        }
+
+        fn open_aead_in_place(
+            &self,
+            _key: &[u8; 32],
+            _nonce: &[u8; 24],
+            _aad: &[u8],
+            buffer: &mut [u8],
+            _tag: &[u8; 16],
+        ) -> Result<(), CryptoError> {
+            crate::state_store::scrub_bytes(buffer);
+            Err(CryptoError::AeadAuthFailed)
+        }
     }
 
     impl SignatureVerifier for StubCrypto {
@@ -931,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn lmnkl_v3_roundtrips_and_enforces_downgrade_and_binding_over_memory_slot_store() {
+    fn inner_lmnkl_v5_roundtrips_and_enforces_schema_downgrade_and_reserved_bytes() {
         let crypto = StubCrypto;
         let mut pulse = BoundaryPulse::zeroed();
         pulse.epoch_id = LogicalEpoch::new(7);
@@ -950,10 +738,9 @@ mod tests {
             PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
             PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
         ];
-        let bind_crc = compute_space_binding_crc32("root", None, false, Some("spaces/root.lmnkl"));
         let expect = StateLoadExpectation {
             topology_crc32: 0xDEAD_BEEF,
-            space_binding_crc32: bind_crc,
+            space_binding_blake3: [0x11u8; 32],
             is_local_only: false,
         };
         let state = DormantSpaceState {
@@ -966,7 +753,6 @@ mod tests {
                 last_seen_parent_epoch: LogicalEpoch::new(42),
                 phase_window_bits: 0b1010_0101,
                 origin_flags: 0,
-                space_binding_crc32: bind_crc,
                 last_pulse: pulse,
             },
             kernel_state: kstate,
@@ -974,54 +760,54 @@ mod tests {
             bound_bank: BoundBank::new(bounds, [4_000, 4_000]).unwrap(),
         };
 
-        let store = SealedStateStore::new(
-            MemorySlotStore::new(),
-            crypto,
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        store
-            .save_state_slot("spaces/root.lmnkl", &state)
-            .expect("save state");
-        let reloaded = store
-            .load_state_slot_for_space("spaces/root.lmnkl", expect)
-            .expect("reload")
-            .expect("present");
+        let encoded = encode_lmnkl_with_port(&state, &crypto, None).expect("encode inner");
+        let reloaded = decode_lmnkl_for_space_with_port(
+            &encoded,
+            expect,
+            &IntegrityPolicy::RequireContentHash,
+            &crypto,
+            &crypto,
+        )
+        .expect("decode inner");
         assert_eq!(reloaded, state);
 
-        // Wrong space_binding_crc32 must NOT quarantine the valid slot.
-        let wrong_expect = StateLoadExpectation {
-            space_binding_crc32: bind_crc ^ 1,
+        // Wrong topology_crc32 fails closed.
+        let bad_topo = StateLoadExpectation {
+            topology_crc32: 0xBEEF_DEAD,
             ..expect
         };
         assert_eq!(
-            store
-                .load_state_slot_for_space("spaces/root.lmnkl", wrong_expect)
-                .unwrap_err(),
-            StateIoError::SpaceBindingCrcMismatch {
-                expected: bind_crc ^ 1,
-                found: bind_crc,
+            decode_lmnkl_for_space_with_port(
+                &encoded,
+                bad_topo,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto
+            )
+            .unwrap_err(),
+            StateIoError::TopologyCrcMismatch {
+                expected: 0xBEEF_DEAD,
+                found: 0xDEAD_BEEF,
             }
         );
-        assert_eq!(store.raw_store().quarantined_count(), 0);
 
-        // Unsupported schema v2 fails closed.
+        // Unsupported legacy schema v4 fails closed.
         let mut legacy = state.clone();
-        legacy.meta.schema_version = 2;
-        let v2_bytes = encode_lmnkl_with_port(&legacy, &crypto, None).expect("v2");
+        legacy.meta.schema_version = 4;
+        let v4_bytes = encode_lmnkl_with_port(&legacy, &crypto, None).expect("v4");
         assert_eq!(
             decode_lmnkl_for_space_with_port(
-                &v2_bytes,
+                &v4_bytes,
                 expect,
                 &IntegrityPolicy::RequireContentHash,
                 &crypto,
                 &crypto
             )
             .unwrap_err(),
-            StateIoError::UnsupportedSchema(2)
+            StateIoError::UnsupportedSchema(4)
         );
 
-        // Confidential markers fail closed on public target and preserve slot without quarantine.
+        // Confidential markers fail closed on public target.
         let mut secret_state = state.clone();
         secret_state.meta.origin_flags = STATE_META_FLAG_LOCAL_ONLY;
         secret_state.meta.last_pulse.active_tag_mask = POLICY_TAG_SECRET;
@@ -1043,42 +829,34 @@ mod tests {
                 flags: liminika_core::TRACE_SLOT_FLAG_OCCUPIED,
             },
         ));
-
-        store
-            .save_state_slot("spaces/secret.lmnkl", &secret_state)
-            .expect("save secret");
+        let secret_bytes = encode_lmnkl_with_port(&secret_state, &crypto, None).expect("secret");
         assert_eq!(
-            store
-                .load_state_slot_for_space("spaces/secret.lmnkl", expect)
-                .unwrap_err(),
+            decode_lmnkl_for_space_with_port(
+                &secret_bytes,
+                expect,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto
+            )
+            .unwrap_err(),
             StateIoError::ConfidentialDowngradeDenied
         );
-        assert_eq!(store.raw_store().quarantined_count(), 0);
         let expect_local = StateLoadExpectation {
             is_local_only: true,
             ..expect
         };
         assert!(
-            store
-                .load_state_slot_for_space("spaces/secret.lmnkl", expect_local)
-                .expect("local reload")
-                .is_some()
+            decode_lmnkl_for_space_with_port(
+                &secret_bytes,
+                expect_local,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto
+            )
+            .is_ok()
         );
 
-        // Ephemeral mode rejects persistence.
-        let eph = SealedStateStore::new(
-            MemorySlotStore::new(),
-            crypto,
-            PersistenceMode::Ephemeral,
-            IntegrityPolicy::RequireContentHash,
-        );
-        assert_eq!(
-            eph.save_state_slot("spaces/root.lmnkl", &state)
-                .unwrap_err(),
-            StateIoError::EphemeralPersistDenied
-        );
-
-        // Reserved origin_flags rejected on encode and reserved SpaceStateMeta bytes on decode.
+        // Reserved origin_flags rejected on encode and reserved 28-byte tail rejected on decode.
         let mut bad_flags = state;
         bad_flags.meta.origin_flags = 1u32 << 5;
         assert_eq!(
@@ -1088,20 +866,16 @@ mod tests {
         let mut raw_meta = encode_space_state_meta(&bad_flags.meta);
         assert_eq!(raw_meta.len(), 64);
         raw_meta[32..36].copy_from_slice(&0u32.to_le_bytes());
-        raw_meta[40] = 1;
+        raw_meta[36] = 1;
         assert_eq!(
             decode_space_state_meta(&raw_meta, pulse).unwrap_err(),
             StateIoError::ReservedBitsNonZero
         );
-        raw_meta[40] = 0;
+        raw_meta[36] = 0;
         raw_meta[63] = 1;
         assert_eq!(
             decode_space_state_meta(&raw_meta, pulse).unwrap_err(),
             StateIoError::ReservedBitsNonZero
         );
-
-        // Compacted core section kind `3` is valid (`KernelState`), reserved `4` fails closed.
-        assert!(liminika_core::is_valid_section_kind(3));
-        assert!(!liminika_core::is_valid_section_kind(4));
     }
 }

@@ -1015,6 +1015,11 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
+        file: "substrate/interpretation/codec/src/seal/mod.rs",
+        enum_name: "SlotSealError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
         file: "platform/fs/src/fs_io.rs",
         enum_name: "LocalFileIoError",
         forbid_raw_string: true,

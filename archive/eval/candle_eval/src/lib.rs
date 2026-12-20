@@ -18,8 +18,8 @@ use liminika_platform_fs::{
     write_atomic_secret_seed_checked,
 };
 use liminika_runtime::{
-    IntegrityPolicy, PersistenceMode, SealedStateStore, StateIoError, StorageError,
-    VerifyingPublicKey,
+    IntegrityPolicy, PersistenceMode, SealedSlotPipeline, SlotKek, SlotKeyRing, SlotSealError,
+    StorageError, VerifyingPublicKey,
 };
 
 /// Shared Read-Only parsers for frozen `archive/fixtures/` suites.
@@ -35,8 +35,10 @@ pub mod ruler;
 /// Hardware VRAM, process RAM, disk footprint, and model fingerprint telemetry.
 pub mod telemetry;
 
-/// Type alias for disk-backed sealed `.lmnkl` state storage used by evaluation harnesses.
-pub type EvalLocalStateStore = SealedStateStore<FsSlotStore, AuditedCryptoProvider>;
+/// Type alias for disk-backed Per-File Slot Seal `.lmnkl` state storage used by evaluation
+/// harnesses.
+pub type EvalLocalStateStore =
+    SealedSlotPipeline<FsSlotStore, AuditedCryptoProvider, OsNonceSource>;
 
 /// Resolves the LiminiKa repository root from `archive/eval/candle_eval` (depth 3).
 #[must_use]
@@ -80,16 +82,22 @@ pub fn open_eval_fs_slot_store(root_dir: &Path) -> Result<FsSlotStore, StorageEr
     }
 }
 
-/// Opens a disk-backed `.lmnkl` [`EvalLocalStateStore`] over `platform/{fs,crypto,process}`.
+/// Opens a disk-backed Per-File Slot Seal `.lmnkl` [`EvalLocalStateStore`] over
+/// `platform/{fs,crypto,process}`.
 pub fn open_eval_local_state_store(
     root_dir: &Path,
     policy: IntegrityPolicy,
     signer: Option<SigningKeyPair>,
-) -> Result<EvalLocalStateStore, StateIoError> {
-    let raw_store = open_eval_fs_slot_store(root_dir).map_err(StateIoError::from)?;
-    let mut store = SealedStateStore::new(
+) -> Result<EvalLocalStateStore, SlotSealError> {
+    let raw_store = open_eval_fs_slot_store(root_dir).map_err(SlotSealError::from)?;
+    let eval_kek_raw = liminika_platform_crypto::compute_blake3_bytes(b"LMNK-EVAL-PRIMARY-KEK\0");
+    let primary = SlotKek::from_bytes(eval_kek_raw)?;
+    let ring = SlotKeyRing::new(primary, None)?;
+    let mut store = SealedSlotPipeline::new(
         raw_store,
         AuditedCryptoProvider::new(),
+        OsNonceSource::new(),
+        Box::new(ring),
         PersistenceMode::Persistent,
         policy,
     );

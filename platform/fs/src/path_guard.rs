@@ -13,7 +13,8 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 pub use liminika_codec::path_policy::{
     MAX_ARCHIVE_PATH_BYTES, PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
-    is_windows_reserved_device_name, validate_archive_relative_path, validate_path_segment,
+    derive_physical_slot_paths, is_windows_reserved_device_name, validate_archive_relative_path,
+    validate_logical_state_locator, validate_path_segment,
 };
 
 /// **Track B**: Validates a local filesystem output file path via `Path::components()`.
@@ -436,6 +437,19 @@ mod tests {
 
         let root = std::env::temp_dir();
         assert!(validate_confined_relative_path(&root, "spaces/root.lmnkl").is_ok());
+        assert!(validate_logical_state_locator("spaces/root.lmnkl").is_ok());
+        assert_eq!(
+            validate_logical_state_locator("spaces/root.a.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::ReservedSlotSuffix
+            ))
+        );
+        assert_eq!(
+            validate_logical_state_locator("spaces/root.B.LMNKL"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::ReservedSlotSuffix
+            ))
+        );
         assert!(validate_confined_relative_path(&root, "../escape.lmnkl").is_err());
         assert!(validate_confined_relative_path(Path::new(""), "spaces/root.lmnkl").is_err());
         let parent_traversal_root = root.join("sub").join("..");

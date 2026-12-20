@@ -395,15 +395,47 @@ mod runtime_leak_regressions {
     use liminika_liminal::Lacuna;
     use liminika_llm::{PagedLlmRuntime, SidecarTurnInput, sidecar_text_locality_sig};
     use liminika_runtime::{
-        CryptoError, DecayUnitSec, ExecutorSlotId, GraphBlueprint, HashAlgorithm, IntegrityPolicy,
-        MemorySlotStore, NoopStateStore, PersistenceMode, RawSlotStore, Runtime, SealedStateStore,
-        SignatureVerifier, SpaceId, StateSealCipher, TelemetryScope, WallClockSec,
-        compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
+        CounterNonceSource, CryptoError, DecayUnitSec, ExecutorSlotId, GraphBlueprint,
+        HashAlgorithm, IntegrityPolicy, MemorySlotStore, NoopStateStore, PersistenceMode,
+        RawSlotStore, Runtime, SealedSlotPipeline, SignatureVerifier, SlotKek, SlotKeyRing,
+        SpaceId, StateSealCipher, TelemetryScope, WallClockSec, compile_spec_to_blueprint,
+        default_runtime_bounds, default_runtime_residual, scrub_bytes,
     };
     use liminika_spec::parse_and_validate_lmnk;
 
     #[derive(Clone, Copy)]
     struct TestStubCrypto;
+
+    impl TestStubCrypto {
+        fn tag(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+            let mut acc = Vec::with_capacity(64 + aad.len() + ct.len());
+            acc.extend_from_slice(key);
+            acc.extend_from_slice(nonce);
+            acc.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+            acc.extend_from_slice(aad);
+            acc.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+            acc.extend_from_slice(ct);
+            let mut out = [0u8; 16];
+            for i in 0..4usize {
+                acc.push(i as u8);
+                out[i * 4..(i + 1) * 4].copy_from_slice(&compute_crc32_ieee(&acc).to_le_bytes());
+            }
+            out
+        }
+
+        fn keystream(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) {
+            let mut seed = [0u8; 60];
+            seed[0..32].copy_from_slice(key);
+            seed[32..56].copy_from_slice(nonce);
+            for (idx, chunk) in buf.chunks_mut(4).enumerate() {
+                seed[56..60].copy_from_slice(&(idx as u32).to_le_bytes());
+                let mask = compute_crc32_ieee(&seed).to_le_bytes();
+                for (b, m) in chunk.iter_mut().zip(mask.iter()) {
+                    *b ^= *m;
+                }
+            }
+        }
+    }
 
     impl StateSealCipher for TestStubCrypto {
         fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
@@ -424,6 +456,33 @@ mod runtime_leak_regressions {
                 out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
             }
             out
+        }
+
+        fn seal_aead_in_place(
+            &self,
+            key: &[u8; 32],
+            nonce: &[u8; 24],
+            aad: &[u8],
+            buffer: &mut [u8],
+        ) -> Result<[u8; 16], CryptoError> {
+            Self::keystream(key, nonce, buffer);
+            Ok(Self::tag(key, nonce, aad, buffer))
+        }
+
+        fn open_aead_in_place(
+            &self,
+            key: &[u8; 32],
+            nonce: &[u8; 24],
+            aad: &[u8],
+            buffer: &mut [u8],
+            tag: &[u8; 16],
+        ) -> Result<(), CryptoError> {
+            if Self::tag(key, nonce, aad, buffer) != *tag {
+                scrub_bytes(buffer);
+                return Err(CryptoError::AeadAuthFailed);
+            }
+            Self::keystream(key, nonce, buffer);
+            Ok(())
         }
     }
 
@@ -1258,9 +1317,11 @@ space hub_with_view {
         let loc2_slot = bp.spaces[loc2_id.0 as usize].executor_slot.unwrap();
         let hub_slot = bp.spaces[0].executor_slot.unwrap();
 
-        let store = SealedStateStore::new(
+        let store = SealedSlotPipeline::new(
             Arc::clone(&state_slots),
             TestStubCrypto,
+            CounterNonceSource::new(1),
+            Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x51; 32]).unwrap(), None).unwrap()),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
@@ -1306,13 +1367,13 @@ space hub_with_view {
         assert!(t1.trace_deposited);
         let flushed = paged.flush_all().expect("flush persistent .lmnkl");
         assert!(flushed >= 1, "expected at least one .lmnkl slot flushed");
-        let loc_rel = format!("spaces/space_{}.lmnkl", loc_id.0);
+        let loc_rel_a = format!("spaces/space_{}.a.lmnkl", loc_id.0);
         assert!(
             state_slots
-                .read_confined_slot(&loc_rel, 1024 * 1024)
+                .read_confined_slot(&loc_rel_a, 1024 * 1024)
                 .unwrap()
                 .is_some(),
-            "persisted .lmnkl slot must exist in state store"
+            "persisted .a.lmnkl slot must exist in state store"
         );
 
         assert!(paged.llm_cache_mut().evict_slot(loc_slot));
@@ -1380,9 +1441,11 @@ space hub_with_view {
         assert_eq!(t2.coherence_excess_q7, 0);
         assert!(t2.recalled_memory.is_none());
 
-        let store_pos = SealedStateStore::new(
+        let store_pos = SealedSlotPipeline::new(
             MemorySlotStore::new(),
             TestStubCrypto,
+            CounterNonceSource::new(2),
+            Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x52; 32]).unwrap(), None).unwrap()),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );

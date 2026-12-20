@@ -202,7 +202,7 @@ where
 
 #[derive(Debug, Default)]
 struct FaultyStoreInner {
-    entries: BTreeMap<String, DormantSpaceState>,
+    entries: BTreeMap<String, ([u8; 32], DormantSpaceState)>,
     fail_next_save: bool,
     fail_next_load: bool,
     corrupt_next_load: bool,
@@ -242,13 +242,38 @@ impl FaultyMemStore {
     }
 
     fn snapshot_entries(&self) -> BTreeMap<String, DormantSpaceState> {
-        self.inner.borrow().entries.clone()
+        self.inner
+            .borrow()
+            .entries
+            .iter()
+            .map(|(k, (_, v))| (k.clone(), v.clone()))
+            .collect()
     }
+}
+
+fn dst_binding_bytes(spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+    let mut acc = Vec::new();
+    acc.extend_from_slice(spec.blueprint_scope.as_bytes());
+    acc.push(0);
+    acc.extend_from_slice(spec.space_name.as_bytes());
+    acc.push(spec.domain.code());
+    acc.push(u8::from(spec.is_local_only));
+    let mut out = [0u8; 32];
+    for i in 0..8usize {
+        acc.push(i as u8);
+        let c = liminika_core::compute_crc32_ieee(&acc);
+        out[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
+    }
+    out
 }
 
 impl SpaceStateStore for FaultyMemStore {
     fn mode(&self) -> PersistenceMode {
         PersistenceMode::Persistent
+    }
+
+    fn compute_space_binding(&self, spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+        dst_binding_bytes(spec)
     }
 
     fn load_state(
@@ -261,7 +286,7 @@ impl SpaceStateStore for FaultyMemStore {
             inner.fail_next_load = false;
             return Err(StateStoreError::Io(std::io::ErrorKind::Interrupted));
         }
-        let Some(mut st) = inner.entries.get(rel_path).cloned() else {
+        let Some((saved_bind, mut st)) = inner.entries.get(rel_path).cloned() else {
             return Ok(None);
         };
         if inner.corrupt_next_load {
@@ -273,9 +298,9 @@ impl SpaceStateStore for FaultyMemStore {
                 StateVerificationFailure::TopologyCrcMismatch,
             ));
         }
-        if st.meta.space_binding_crc32 != expect.space_binding_crc32 {
+        if saved_bind != expect.space_binding_blake3 {
             return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::SpaceBindingCrcMismatch,
+                StateVerificationFailure::SpaceBindingMismatch,
             ));
         }
         if !expect.is_local_only && st.has_confidential_markers() {
@@ -287,7 +312,12 @@ impl SpaceStateStore for FaultyMemStore {
         Ok(Some(st))
     }
 
-    fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError> {
+    fn save_state(
+        &self,
+        rel_path: &str,
+        space_binding_blake3: [u8; 32],
+        state: &DormantSpaceState,
+    ) -> Result<(), StateStoreError> {
         let mut inner = self.inner.borrow_mut();
         if inner.fail_next_save {
             inner.fail_next_save = false;
@@ -300,7 +330,9 @@ impl SpaceStateStore for FaultyMemStore {
             }
             inner.fail_after_saves = Some(rem - 1);
         }
-        inner.entries.insert(rel_path.to_string(), state.clone());
+        inner
+            .entries
+            .insert(rel_path.to_string(), (space_binding_blake3, state.clone()));
         inner.saves += 1;
         Ok(())
     }
@@ -2856,33 +2888,37 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                 },
                 None,
             )
-            .expect_err("swapped space_binding_crc32 must fail closed");
+            .expect_err("swapped space_binding_blake3 must fail closed");
         assert!(matches!(
             swap_err,
             RuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(
-                StateVerificationFailure::SpaceBindingCrcMismatch
+                StateVerificationFailure::SpaceBindingMismatch
             )))
         ));
         hits.space_binding_crc_mismatch += 1;
 
         // E6. Confidential downgrade denied (confidential origin_flags loaded into portable space).
-        let mut conf_a_state = part_store
+        let (_conf_bind, conf_a_state) = part_store
             .inner
             .borrow()
             .entries
             .get("state/conf_a.lmnkl")
             .cloned()
             .expect("conf_a saved");
-        conf_a_state.meta.space_binding_crc32 = part_rt
-            .graph()
-            .node(SpaceId(1))
-            .unwrap()
-            .space_binding_crc32;
+        let pub_b_node = part_rt.graph().node(SpaceId(1)).unwrap();
+        let pub_b_loc = part_rt.graph().locator(SpaceId(1)).unwrap();
+        let pub_b_name = part_rt.graph().name(SpaceId(1)).unwrap();
+        let pub_b_bind = dst_binding_bytes(liminika_runtime::SpaceBindingSpec {
+            blueprint_scope: &pub_b_loc.blueprint_rel,
+            space_name: pub_b_name,
+            domain: pub_b_node.root_domain,
+            is_local_only: pub_b_node.is_local_only,
+        });
         part_store
             .inner
             .borrow_mut()
             .entries
-            .insert("state/pub_b.lmnkl".to_string(), conf_a_state);
+            .insert("state/pub_b.lmnkl".to_string(), (pub_b_bind, conf_a_state));
         let mut b_down = StepBudget::new(4);
         let down_err = part_rt
             .step_space(

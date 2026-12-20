@@ -1138,6 +1138,61 @@ impl RawSlotStore for FsSlotStore {
         Ok(())
     }
 
+    fn write_confined_slot_create_new(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        owner_only: bool,
+    ) -> Result<(), StorageError> {
+        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
+        reject_symlink_or_reparse_at(&target, 0)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
+                }
+                return Err(StorageError::AlreadyExists);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
+        }
+
+        let parent_dir = parent_dir_for_save(&target);
+        ensure_safe_dir_all(parent_dir)?;
+
+        #[cfg(windows)]
+        if owner_only {
+            write_secret_seed_windows(
+                parent_dir,
+                &target,
+                bytes,
+                false,
+                self.nonce_source.as_ref(),
+                self.acl_enforcer.as_ref(),
+            )?;
+            return Ok(());
+        }
+
+        let (tmp_path, file) =
+            create_nonce_temp_file(parent_dir, &target, owner_only, self.nonce_source.as_ref())?;
+        let mut guard = TempFileGuard::armed(tmp_path.clone());
+        {
+            let mut file = file;
+            file.write_all(bytes)
+                .map_err(|e| StorageError::TransientIo(e.kind()))?;
+            file.sync_all()
+                .map_err(|e| StorageError::TransientIo(e.kind()))?;
+        }
+        reject_symlink_or_reparse_at(&target, 0)?;
+        hard_link_create_new(&tmp_path, &target)?;
+        let _ = fs::remove_file(&tmp_path);
+        guard.disarm();
+        sync_parent_dir(parent_dir)?;
+        Ok(())
+    }
+
     fn quarantine_corrupt(&self, rel_path: &str) {
         quarantine_corrupt_confined(&self.root_dir, rel_path);
     }
@@ -1209,6 +1264,26 @@ mod tests {
             store.write_confined_slot_atomic("../escape.lmnkl", b"bad", true),
             Err(StorageError::PathGuard(_))
         ));
+        assert!(matches!(
+            store.write_confined_slot_create_new("../escape.lmnkl", b"bad", true),
+            Err(StorageError::PathGuard(_))
+        ));
+        store
+            .write_confined_slot_create_new("spaces/exclusive.a.lmnkl", b"first-only", true)
+            .expect("create_new first");
+        assert_eq!(
+            store.write_confined_slot_create_new("spaces/exclusive.a.lmnkl", b"clobber", true),
+            Err(StorageError::AlreadyExists)
+        );
+        assert_eq!(
+            store
+                .read_confined_slot("spaces/exclusive.a.lmnkl", 64)
+                .unwrap(),
+            Some(b"first-only".to_vec())
+        );
+        store
+            .delete_slot("spaces/exclusive.a.lmnkl")
+            .expect("cleanup exclusive");
         assert_eq!(
             store
                 .read_confined_slot("spaces/missing.lmnkl", 64)
@@ -1327,7 +1402,7 @@ mod tests {
         assert_raw_slot_store_contract(&fs_store);
         assert!(dir.join("spaces/slot.lmnkl.corrupt").is_file());
         #[cfg(windows)]
-        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 4);
+        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 5);
 
         let _ = fs::remove_dir_all(&dir);
     }

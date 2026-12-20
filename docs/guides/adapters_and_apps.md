@@ -9,7 +9,7 @@ LiminiKa separates its domain-agnostic pure substrate (`substrate/`), pure offic
         +--> adapters/llm (`liminika-llm`)                 # Pure 0-ext, 0-OS-I/O, WASM LLM adapter (ConfinedText, StreamSketcher, BoundaryBudgetPacker, EventSink)
         +--> adapters/projection (`liminika-projection`)   # 0-dep WASM continuous geometry, PCA, null calibration, SimHash, Procrustes, Gram alignment
         +--> substrate/{abstraction,interpretation}/*      # Domain-agnostic pure substrate (0 LLM, 0 ext deps, 0 OS I/O, WASM-ready)
-        +--> platform/{fs,crypto,net,process}              # 4 frozen single-capability layers over `codec` only (FsSlotStore, 4 audited crypto crates, loopback net, verified process)
+        +--> platform/{fs,crypto,net,process}              # 4 frozen single-capability layers over `codec` only (FsSlotStore, 6 audited crypto crates, loopback net, verified process)
         +--> substrate/interpretation/ffi (`liminika-ffi`) # Native C11 / C++20 16-fn 0x0000_0A00 C-ABI
 ```
 
@@ -38,7 +38,7 @@ liminika-llm = { path = "../LiminiKa/adapters/llm" }
 
 **Multi-space two-zone single-SSOT runtime flow (`0 B` GPU VRAM delta)**:
 1. Parse and compile a `.lmnk` topology into a `GraphBlueprint` with `compile_spec_to_blueprint(...)` (or use `build_public_llm_topology` / `build_confined_llm_topology` to preserve two-zone confinement).
-2. Mount a single-SSOT `Runtime` (with 2-partition `PageManager` separating `public_resident` and `confined_resident` LRU pools) over `SealedStateStore` (wiring `FsSlotStore` + `AuditedCryptoProvider` for `.lmnkl` v4 on disk) or `NoopStateStore` (in-memory) and bind it to a partitioned `LlmSlotCache` (configured with explicit `SlotMatchConfig` over `Box<dyn RawSlotStore>`) inside `PagedLlmRuntime`.
+2. Mount a single-SSOT `Runtime` (with 2-partition `PageManager` separating `public_resident` and `confined_resident` LRU pools) over `SealedSlotPipeline` (wiring `FsSlotStore` + `AuditedCryptoProvider` + `OsNonceSource` + `SlotKeyRing` for Per-File Slot Seal `.a`/`.b.lmnkl` on disk) or `NoopStateStore` (in-memory) and bind it to a partitioned `LlmSlotCache` (configured with explicit `SlotMatchConfig` over `Box<dyn RawSlotStore>`) inside `PagedLlmRuntime`.
 3. `Runtime` remains the sole authoritative owner of `KernelState`, `BoundBank`, `TraceBank`, space-epoch clocks, and `MapTelemetryIndex`, while `LlmSlotCache` shares one immutable `Arc<CalibrationProfile>` + `Arc<SimHashEncoder>` per `CalibrationFingerprint` (`< 1 MiB` constant calibration RAM) and preserves a 2-slot focus floor.
 4. Drive turns through `PagedLlmRuntime::step_space`, `process_sidecar_turn` (emitting disjoint `PublicTurnResult` / `ConfinedTurnResult`), or `process_llm_turn`, inspect visibility-scoped live telemetry and write-only Mermaid diagrams strictly through `PagedLlmRuntime::whole_view(scope)` / `public_whole_view()` (`WholeView::render_live_mermaid`, `render_live_mermaid_with_axes`, `live_telemetry()`, `axis_telemetry()`), and optionally couple `ResourceBroker` + `LlmBrokerClient` via `PagedLlmRuntime::parts_mut()` and `Runtime::arbitrate_resources` for borrow-free elastic contention arbitration.
 
@@ -64,13 +64,13 @@ Non-LLM applications—such as game AI agents, real-time control loops, browser/
 | Minimal `#![no_std]` kernel arbitration | `liminika-liminal`, `liminika-kernel`, `liminika-core` | `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, `0 alloc`, WASM |
 | Declarative `.lmnk` parsing & detachment | `+ liminika-spec` | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `0 ext`, WASM |
 | Multi-space paging, observers, broker & pure codecs | `+ liminika-codec`, `+ liminika-runtime` | `std`, `0 unsafe`, `0 std::fs`, `0 ext`, WASM |
-| Atomic `.lmnkl` persistence & `.lmnkp` signing | `+ liminika-platform-{fs,crypto,process}` | `std`, `0 unsafe`, 4 audited Ed2024 crypto crates confined to `platform/crypto` |
+| Atomic `.lmnkl` persistence & `.lmnkp` signing | `+ liminika-platform-{fs,crypto,process}` | `std`, `0 unsafe`, 6 audited Ed2024 crypto crates confined to `platform/crypto` |
 
 ### Extension Traits in `substrate/interpretation/runtime`
 
 Custom adapters integrate cleanly by implementing four domain-agnostic traits in `liminika-runtime`:
 
-- **`SpaceStateStore`**: Persists and restores serialized `.lmnkl` dormant state bytes (use `NoopStateStore` for pure in-memory/WASM hosts or `SealedStateStore<FsSlotStore, AuditedCryptoProvider>` for atomic filesystem persistence).
+- **`SpaceStateStore`**: Persists and restores serialized `.lmnkl` dormant state bytes (use `NoopStateStore` for pure in-memory/WASM hosts or `SealedSlotPipeline<FsSlotStore, AuditedCryptoProvider, OsNonceSource>` for Per-File Slot Seal filesystem persistence).
 - **`ExecutorSlotHook`**: Receives `on_slot_activated(&mut self, space_id, slot) -> Result<(), SlotHookError>` (aborting activation without inserting cold entries or dropping existing dirty residents on `Err`) and infallible `on_slot_evicted` (for RAM/handle reclamation only) from `PageManager` to manage domain-specific executor payloads (e.g., physics snapshots, audio graphs, or model caches).
 - **`AxisTelemetrySource`**: Supplies normalized Q0.15 (`0..=32768`) runtime load samples (`sample_q15`) and per-axis external fault latches (`faults`) across `RUNTIME_BOUND_AXES` (`2`) axes feeding `Lv.2` `BoundBank` and `PageManager` loops (distinct from `ResourceBroker`, which consumes `AxisReading` headroom snapshots across `AxisId(0..8)`, optionally derived from `BoundBank` via `AxisReading::from_bound_bank`).
 - **`BrokerClient`**: Receives `reclaim_one(&mut self, axis, recency: BrokerRecencyView<'_>)`, `suspend_client`, and `restore_one` commands from `ResourceBroker` so each adapter domain participates in single-broker contention arbitration with live `max Delta t` ordering and zero `&ObserverIndex` borrow conflicts.

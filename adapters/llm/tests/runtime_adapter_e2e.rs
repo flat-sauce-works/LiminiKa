@@ -36,16 +36,47 @@ use liminika_llm::{
 };
 use liminika_runtime::{
     AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySource, BrokerAction, BrokerClient,
-    BrokerPolicy, ClientId, CrossBoundaryLinkBlueprint, CryptoError, DecayUnitSec, ExecutorSlotId,
-    GraphBlueprint, HashAlgorithm, HoldTicks, IntegrityPolicy, MapFilter, MemorySlotStore,
-    NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier, PageLocator, PersistenceMode,
-    RawSlotStore, ResourceBroker, Runtime, SealedStateStore, SignatureVerifier, SpaceBlueprint,
-    SpaceId, StateSealCipher, StepRequest, TelemetryScope, WallClockSec, default_runtime_bounds,
-    default_runtime_residual,
+    BrokerPolicy, ClientId, CounterNonceSource, CrossBoundaryLinkBlueprint, CryptoError,
+    DecayUnitSec, ExecutorSlotId, GraphBlueprint, HashAlgorithm, HoldTicks, IntegrityPolicy,
+    MapFilter, MemorySlotStore, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier,
+    PageLocator, PersistenceMode, RawSlotStore, ResourceBroker, Runtime, SealedSlotPipeline,
+    SignatureVerifier, SlotKek, SlotKeyRing, SpaceBlueprint, SpaceId, StateSealCipher, StepRequest,
+    TelemetryScope, WallClockSec, default_runtime_bounds, default_runtime_residual, scrub_bytes,
 };
 
 #[derive(Clone, Copy)]
 struct TestStubCrypto;
+
+impl TestStubCrypto {
+    fn tag(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        let mut acc = Vec::with_capacity(64 + aad.len() + ct.len());
+        acc.extend_from_slice(key);
+        acc.extend_from_slice(nonce);
+        acc.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+        acc.extend_from_slice(aad);
+        acc.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+        acc.extend_from_slice(ct);
+        let mut out = [0u8; 16];
+        for i in 0..4usize {
+            acc.push(i as u8);
+            out[i * 4..(i + 1) * 4].copy_from_slice(&compute_crc32_ieee(&acc).to_le_bytes());
+        }
+        out
+    }
+
+    fn keystream(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) {
+        let mut seed = [0u8; 60];
+        seed[0..32].copy_from_slice(key);
+        seed[32..56].copy_from_slice(nonce);
+        for (idx, chunk) in buf.chunks_mut(4).enumerate() {
+            seed[56..60].copy_from_slice(&(idx as u32).to_le_bytes());
+            let mask = compute_crc32_ieee(&seed).to_le_bytes();
+            for (b, m) in chunk.iter_mut().zip(mask.iter()) {
+                *b ^= *m;
+            }
+        }
+    }
+}
 
 impl StateSealCipher for TestStubCrypto {
     fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
@@ -66,6 +97,33 @@ impl StateSealCipher for TestStubCrypto {
             out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
         }
         out
+    }
+
+    fn seal_aead_in_place(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 24],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; 16], CryptoError> {
+        Self::keystream(key, nonce, buffer);
+        Ok(Self::tag(key, nonce, aad, buffer))
+    }
+
+    fn open_aead_in_place(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 24],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), CryptoError> {
+        if Self::tag(key, nonce, aad, buffer) != *tag {
+            scrub_bytes(buffer);
+            return Err(CryptoError::AeadAuthFailed);
+        }
+        Self::keystream(key, nonce, buffer);
+        Ok(())
     }
 }
 
@@ -3122,9 +3180,11 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
     };
 
     let origin = WallClockSec::new(1_700_000_000);
-    let store = SealedStateStore::new(
+    let store = SealedSlotPipeline::new(
         MemorySlotStore::new(),
         TestStubCrypto,
+        CounterNonceSource::new(1),
+        Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x41; 32]).unwrap(), None).unwrap()),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
     );
@@ -3323,9 +3383,11 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     let origin = WallClockSec::new(1_700_100_000);
     let rt_paged = Runtime::new(
         &bp,
-        Box::new(SealedStateStore::new(
+        Box::new(SealedSlotPipeline::new(
             MemorySlotStore::new(),
             TestStubCrypto,
+            CounterNonceSource::new(10),
+            Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x42; 32]).unwrap(), None).unwrap()),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         )),
@@ -3336,9 +3398,11 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     .expect("paged domain runtime");
     let rt_unpaged = Runtime::new(
         &bp,
-        Box::new(SealedStateStore::new(
+        Box::new(SealedSlotPipeline::new(
             MemorySlotStore::new(),
             TestStubCrypto,
+            CounterNonceSource::new(10),
+            Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x42; 32]).unwrap(), None).unwrap()),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         )),

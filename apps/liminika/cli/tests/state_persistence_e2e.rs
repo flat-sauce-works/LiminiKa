@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Disk-backed persistence and cryptographic integrity integration proofs over
-//! `liminika-runtime` + `platform/{fs,crypto}`:
-//! 1. 100-generation absence decay + Ed25519-signed `.lmnkl` restart roundtrip via `TestSealedStore`
-//!    + wall-clock absence decay + clock-rollback safety + `.corrupt` quarantine.
-//! 2. `TestSealedStore` ephemeral persistence hard-denial.
-//! 3. 3-section epoch mismatch (`SpaceStateMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
-//! 4. End-to-end `Runtime` wired to `Box::new(TestSealedStore)` restart roundtrip.
+//! `liminika-runtime` + `platform/{fs,crypto,process}` using real XChaCha20-Poly1305 Per-File
+//! Slot Seal (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`):
+//! 1. 100-generation absence decay + Ed25519 + XChaCha20-Poly1305 `.a`/`.b` restart roundtrip,
+//!    power-loss single-slot corruption -> read-only load -> explicit `N+1` heal ->
+//!    `SealedExportLease` cloud backup & chimera import rejection -> 4-file `Persistent Release`.
+//! 2. `TestSealedStore` ephemeral persistence hard-denial + `Runtime` disk restart roundtrip.
+//! 3. Stale `.tmp` cleanup + alternating A/B overwrite + symlink refusal.
+//! 4. Explicit `.corrupt` quarantine symlink/junction/directory refusal.
+//! 5. Confidential downgrade barrier + space-binding isolation without quarantining valid slots.
 
 mod common;
 
@@ -26,18 +29,19 @@ use liminika_liminal::{
     PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 use liminika_platform_crypto::{
-    OsNonceSource, SigningKeyPair, decode_lmnkl_for_space, encode_lmnkl,
+    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, decode_lmnkl_for_space, encode_lmnkl,
 };
 use liminika_platform_fs::{
     LocalFileIoError, read_confined_regular_file, write_atomic_confined_file,
     write_atomic_local_file,
 };
 use liminika_runtime::{
-    DecayUnitSec, DormantSpaceState, GraphBlueprint, IntegrityPolicy, LMNKL_SCHEMA_VERSION,
-    PageLocator, PathGuardError, PathSyntaxReason, PersistenceMode, RUNTIME_BOUND_AXES,
-    RUNTIME_TRACE_CAP, Runtime, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY,
-    SpaceBlueprint, SpaceId, SpaceStateMeta, StateIoError, StateLoadExpectation,
-    StaticTelemetrySource, StepRequest, WallClockSec, compute_topology_crc32,
+    DecayUnitSec, DormantSpaceState, GraphBlueprint, HumanExportWitness, IntegrityPolicy,
+    LMNKL_SCHEMA_VERSION, PageLocator, PathGuardError, PathSyntaxReason, PersistenceMode,
+    RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RootDomain, Runtime, STATE_META_FLAG_EVER_CONFIDENTIAL,
+    STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SlotHealth, SlotId, SlotSealError, SpaceBlueprint,
+    SpaceId, SpaceStateMeta, StateIoError, StateLoadExpectation, StaticTelemetrySource,
+    StepRequest, WallClockSec, compute_space_binding_blake3, compute_topology_crc32,
 };
 
 use common::TestSealedStore;
@@ -89,6 +93,16 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
+}
+
+fn real_space_binding(scope: &str, name: &str, local_only: bool) -> [u8; 32] {
+    compute_space_binding_blake3(
+        &AuditedCryptoProvider::new(),
+        scope,
+        name,
+        RootDomain::State,
+        local_only,
+    )
 }
 
 #[test]
@@ -157,7 +171,6 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::new(60),
             topology_crc32: topo_crc,
-            space_binding_crc32: 0x1122_3344,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -167,21 +180,52 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
         bound_bank: bbank,
     };
 
+    let bind = real_space_binding("decay100.lmnk", "space0", true);
     let expect_ok = StateLoadExpectation {
         topology_crc32: topo_crc,
-        space_binding_crc32: 0x1122_3344,
+        space_binding_blake3: bind,
         is_local_only: true,
     };
-    let saved_path = store
-        .save_state_file("local/space0.lmnkl", &live)
-        .expect("save signed .lmnkl");
-    assert!(saved_path.exists());
+    let (saved_a, r1) = store
+        .save_state_file("local/space0.lmnkl", bind, &live)
+        .expect("save signed slot A");
+    assert_eq!(
+        r1,
+        SaveReceipt {
+            slot: SlotId::SlotA,
+            save_seq: 1,
+        }
+    );
+    assert!(saved_a.ends_with("space0.a.lmnkl"));
+    assert!(saved_a.exists());
 
-    let mut reloaded = store
+    // Second save alternates cleanly to slot B (save_seq = 2).
+    let (saved_b, r2) = store
+        .save_state_file("local/space0.lmnkl", bind, &live)
+        .expect("save signed slot B");
+    assert_eq!(
+        r2,
+        SaveReceipt {
+            slot: SlotId::SlotB,
+            save_seq: 2,
+        }
+    );
+    assert!(saved_b.ends_with("space0.b.lmnkl"));
+    assert!(saved_b.exists());
+
+    let (mut reloaded, health) = store
         .load_state_file_for_space("local/space0.lmnkl", expect_ok)
         .expect("load verified")
         .expect("some state");
     assert_eq!(reloaded, live);
+    assert_eq!(
+        health,
+        SlotHealth::Healthy {
+            active_slot: SlotId::SlotB,
+            save_seq: 2,
+            used_recovery_only: false,
+        }
+    );
     assert!(reloaded.bound_bank.summary().has_ceiling_or_fault());
 
     let rollback_ticks = reloaded.apply_absence_decay(WallClockSec::new(1_699_999_000), 2, 0);
@@ -194,21 +238,104 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     assert_eq!(reloaded.trace_bank.get(0).unwrap().trace.level_q7, 90);
     assert!(reloaded.trace_bank.get(1).unwrap().trace.level_q7 < before_unpinned);
 
+    // TopologyCrcMismatch fails closed inside inner LMNK while load() remains strictly read-only.
     let mismatch = store.load_state_file_for_space(
         "local/space0.lmnkl",
         StateLoadExpectation {
             topology_crc32: topo_crc ^ 0xFFFF,
-            space_binding_crc32: 0x1122_3344,
+            space_binding_blake3: bind,
             is_local_only: true,
         },
     );
     assert!(matches!(
         mismatch,
-        Err(StateIoError::TopologyCrcMismatch { .. })
+        Err(SlotSealError::StateIo(
+            StateIoError::TopologyCrcMismatch { .. }
+        ))
     ));
-    let corrupt_path = root_dir.join("local/space0.lmnkl.corrupt");
-    assert!(corrupt_path.exists());
-    assert!(!saved_path.exists());
+    assert!(saved_a.exists());
+    assert!(saved_b.exists());
+
+    // Simulated power loss corrupting Slot A -> read-only load returns Slot B + DegradedCorruptPeer
+    // -> explicit N+1 heal repairs Slot A to save_seq = 3 on real NTFS.
+    fs::write(&saved_a, b"TRUNCATED_POWER_LOSS").expect("corrupt slot A");
+    let (degraded_state, degraded_health) = store
+        .load_state_file_for_space("local/space0.lmnkl", expect_ok)
+        .expect("degraded read-only load")
+        .expect("present");
+    assert_eq!(degraded_state, live);
+    assert_eq!(
+        degraded_health,
+        SlotHealth::DegradedCorruptPeer {
+            active_slot: SlotId::SlotB,
+            corrupt_slot: SlotId::SlotA,
+            save_seq: 2,
+            used_recovery_only: false,
+        }
+    );
+    assert_eq!(fs::read(&saved_a).unwrap(), b"TRUNCATED_POWER_LOSS");
+
+    let healed = store
+        .heal_degraded_slot("local/space0.lmnkl", expect_ok)
+        .expect("explicit N+1 heal on real NTFS");
+    assert_eq!(
+        healed,
+        SaveReceipt {
+            slot: SlotId::SlotA,
+            save_seq: 3,
+        }
+    );
+
+    // Export SealedExportLease -> import rejects existing target -> clean import succeeds.
+    let lease = store
+        .export_sealed_capsule(
+            HumanExportWitness::for_human_export(),
+            "local/space0.lmnkl",
+            expect_ok,
+        )
+        .expect("export lease");
+    assert_eq!(
+        store
+            .import_sealed_export("local/space0.lmnkl", lease.as_bytes(), expect_ok)
+            .unwrap_err(),
+        SlotSealError::AlreadyExists
+    );
+    let imp_receipt = store
+        .import_sealed_export("local/restored.lmnkl", lease.as_bytes(), expect_ok)
+        .expect("import create_new");
+    assert_eq!(
+        imp_receipt,
+        SaveReceipt {
+            slot: SlotId::SlotA,
+            save_seq: 3,
+        }
+    );
+    let (restored_state, _) = store
+        .load_state_file_for_space("local/restored.lmnkl", expect_ok)
+        .expect("reload restored")
+        .expect("present");
+    assert_eq!(restored_state, live);
+
+    // Explicit quarantine + 4-file Persistent Release erases .a, .b, .a.corrupt, .b.corrupt.
+    store
+        .quarantine_corrupt_slot("local/space0.lmnkl", SlotId::SlotB)
+        .expect("explicit quarantine B");
+    let corrupt_b = root_dir.join("local").join("space0.b.lmnkl.corrupt");
+    assert!(corrupt_b.exists());
+    assert!(!saved_b.exists());
+
+    store
+        .persistent_release_space("local/space0.lmnkl")
+        .expect("4-file persistent release");
+    assert!(!saved_a.exists());
+    assert!(!saved_b.exists());
+    assert!(!corrupt_b.exists());
+    assert_eq!(
+        store
+            .load_state_file_for_space("local/space0.lmnkl", expect_ok)
+            .unwrap(),
+        None
+    );
 
     let _ = fs::remove_dir_all(&root_dir);
 }
@@ -219,6 +346,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     let topo = make_leaf_topology(true);
     let topo_crc = compute_topology_crc32(&topo);
     let bounds = default_bounds();
+    let bind = real_space_binding("root.lmnk", "root", true);
 
     // 1. Ephemeral TestSealedStore refuses disk persistence.
     let eph_store = TestSealedStore::new(
@@ -234,7 +362,6 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
-            space_binding_crc32: 0x2233_4455,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -245,12 +372,12 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     };
     assert_eq!(
         eph_store
-            .save_state_file("state.lmnkl", &state)
+            .save_state_file("state.lmnkl", bind, &state)
             .unwrap_err(),
-        StateIoError::EphemeralPersistDenied
+        SlotSealError::EphemeralPersistDenied
     );
 
-    // 2. 3-section epoch mismatch (SpaceStateMeta vs KernelState) fails closed on `.lmnkl` decode.
+    // 2. 3-section epoch mismatch (SpaceStateMeta vs KernelState) fails closed on inner `.lmnkl`.
     state.kernel_state.epoch_id = LogicalEpoch::new(10);
     let encoded = encode_lmnkl(&state, None).expect("encode mismatched fixture");
     assert!(matches!(
@@ -258,7 +385,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             &encoded,
             StateLoadExpectation {
                 topology_crc32: topo_crc,
-                space_binding_crc32: 0x2233_4455,
+                space_binding_blake3: bind,
                 is_local_only: true,
             },
             &IntegrityPolicy::RequireContentHash
@@ -266,7 +393,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         Err(StateIoError::InvalidSectionPayload(_))
     ));
 
-    // 3. PageManager wired to Box<TestSealedStore> flushes and reloads cleanly across restart.
+    // 3. PageManager wired to Box<TestSealedStore> flushes to .a.lmnkl and reloads across restart.
     let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "root".to_string(),
@@ -328,7 +455,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         )
         .expect("step1");
     assert_eq!(runtime1.flush_all().expect("flush"), 1);
-    assert!(root_dir.join("local/root.lmnkl").exists());
+    assert!(root_dir.join("local").join("root.a.lmnkl").exists());
 
     let store2 = TestSealedStore::new(
         root_dir.clone(),
@@ -372,6 +499,7 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
     );
     let topo = make_leaf_topology(true);
     let topo_crc = compute_topology_crc32(&topo);
+    let bind = real_space_binding("tmp.lmnk", "space", true);
     let make_state = |epoch: u32| {
         let mut ks = KernelState::new(0, 0);
         ks.epoch_id = LogicalEpoch::new(epoch);
@@ -385,7 +513,6 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
                 decay_unit_sec: DecayUnitSec::DISABLED,
                 topology_crc32: topo_crc,
-                space_binding_crc32: 0x3344_5566,
                 last_seen_parent_epoch: LogicalEpoch::ZERO,
                 phase_window_bits: 0,
                 last_pulse: pulse,
@@ -397,54 +524,56 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
     };
     let expect_local = StateLoadExpectation {
         topology_crc32: topo_crc,
-        space_binding_crc32: 0x3344_5566,
+        space_binding_blake3: bind,
         is_local_only: true,
     };
     let state = make_state(1);
 
-    // 1. Pre-existing regular stale `.tmp` is cleaned and replaced cleanly without orphan `.tmp`.
-    let target = root_dir.join("local/space.lmnkl");
-    fs::create_dir_all(target.parent().unwrap()).expect("mkdir");
-    let tmp_path = root_dir.join("local/space.lmnkl.tmp");
-    fs::write(&tmp_path, b"stale-temp-bytes").expect("write stale tmp");
-    let saved = store
-        .save_state_file("local/space.lmnkl", &state)
+    // 1. Pre-existing regular stale `.a.lmnkl.tmp` is cleaned and replaced without orphan `.tmp`.
+    let target_a = root_dir.join("local").join("space.a.lmnkl");
+    fs::create_dir_all(target_a.parent().unwrap()).expect("mkdir");
+    let tmp_path_a = root_dir.join("local").join("space.a.lmnkl.tmp");
+    fs::write(&tmp_path_a, b"stale-temp-bytes").expect("write stale tmp");
+    let (saved_a, r1) = store
+        .save_state_file("local/space.lmnkl", bind, &state)
         .expect("save over stale tmp");
-    assert_eq!(saved, target);
-    assert!(!tmp_path.exists());
-    let loaded = store
+    assert_eq!(r1.slot, SlotId::SlotA);
+    assert_eq!(saved_a, target_a);
+    assert!(!tmp_path_a.exists());
+    let (loaded, _) = store
         .load_state_file_for_space("local/space.lmnkl", expect_local)
         .expect("load")
         .expect("some state");
     assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(1));
 
-    // 2. Overwriting an existing state file succeeds cleanly and leaves no orphan `.tmp`.
+    // 2. Second save alternates to `.b.lmnkl` cleanly and leaves no orphan `.tmp`.
     let state2 = make_state(2);
-    store
-        .save_state_file("local/space.lmnkl", &state2)
-        .expect("overwrite save");
-    assert!(!tmp_path.exists());
-    let loaded2 = store
+    let (saved_b, r2) = store
+        .save_state_file("local/space.lmnkl", bind, &state2)
+        .expect("second alternating save");
+    assert_eq!(r2.slot, SlotId::SlotB);
+    assert!(saved_b.ends_with("space.b.lmnkl"));
+    let (loaded2, _) = store
         .load_state_file_for_space("local/space.lmnkl", expect_local)
         .expect("load2")
         .expect("some state2");
     assert_eq!(loaded2.meta.logical_epoch_id, LogicalEpoch::new(2));
 
-    // 3. If `.tmp` is a symlink on Unix, save fails closed without following it.
+    // 3. If next target slot's `.tmp` is a symlink on Unix, save fails closed without following it.
     #[cfg(unix)]
     {
-        let outside = root_dir.join("local/victim.bin");
+        let outside = root_dir.join("local").join("victim.bin");
         fs::write(&outside, b"untouched").expect("write victim");
-        std::os::unix::fs::symlink(&outside, &tmp_path).expect("symlink");
+        std::os::unix::fs::symlink(&outside, &tmp_path_a).expect("symlink");
         let err = store
-            .save_state_file("local/space.lmnkl", &state2)
+            .save_state_file("local/space.lmnkl", bind, &state2)
             .unwrap_err();
         assert!(matches!(
             err,
-            StateIoError::PathGuard(liminika_runtime::PathGuardError::SymlinkComponent { .. })
+            SlotSealError::PathGuard(liminika_runtime::PathGuardError::SymlinkComponent { .. })
         ));
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(&tmp_path_a);
     }
 
     let _ = fs::remove_dir_all(&root_dir);
@@ -460,6 +589,7 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
     );
     let topo = make_leaf_topology(true);
     let topo_crc = compute_topology_crc32(&topo);
+    let bind = real_space_binding("quarantine.lmnk", "q", true);
     let mut ks = KernelState::new(0, 0);
     ks.epoch_id = LogicalEpoch::new(3);
     let mut pulse = BoundaryPulse::zeroed();
@@ -472,7 +602,6 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
-            space_binding_crc32: 0x4455_6677,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: pulse,
@@ -481,40 +610,37 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
     };
-    let mismatch_expect = StateLoadExpectation {
-        topology_crc32: topo_crc ^ 0xFFFF,
-        space_binding_crc32: 0x4455_6677,
-        is_local_only: true,
-    };
 
-    // 1. Pre-existing directory at `.corrupt` is never removed or overwritten on quarantine.
-    let dir_target = store
-        .save_state_file("local/dir_case.lmnkl", &state)
+    // 1. Pre-existing directory at `.a.lmnkl.corrupt` is never removed or overwritten on quarantine.
+    let (dir_target, _) = store
+        .save_state_file("local/dir_case.lmnkl", bind, &state)
         .expect("save dir_case");
-    let dir_corrupt = root_dir.join("local/dir_case.lmnkl.corrupt");
+    let dir_corrupt = root_dir.join("local").join("dir_case.a.lmnkl.corrupt");
     fs::create_dir_all(&dir_corrupt).expect("mkdir .corrupt");
     let marker = dir_corrupt.join("keep.txt");
     fs::write(&marker, b"keep").expect("write marker");
-    let err = store.load_state_file_for_space("local/dir_case.lmnkl", mismatch_expect);
-    assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+    store
+        .quarantine_corrupt_slot("local/dir_case.lmnkl", SlotId::SlotA)
+        .expect("quarantine call");
     assert!(
         dir_target.exists(),
         "target must stay intact when .corrupt is a dir"
     );
     assert_eq!(fs::read(&marker).unwrap(), b"keep");
 
-    // 2. Unix symlink at `.corrupt` is refused without overwriting the symlink target.
+    // 2. Unix symlink at `.a.lmnkl.corrupt` is refused without overwriting the symlink target.
     #[cfg(unix)]
     {
-        let sym_target = store
-            .save_state_file("local/sym_case.lmnkl", &state)
+        let (sym_target, _) = store
+            .save_state_file("local/sym_case.lmnkl", bind, &state)
             .expect("save sym_case");
-        let victim = root_dir.join("local/corrupt_victim.bin");
+        let victim = root_dir.join("local").join("corrupt_victim.bin");
         fs::write(&victim, b"victim-untouched").expect("write victim");
-        let sym_corrupt = root_dir.join("local/sym_case.lmnkl.corrupt");
+        let sym_corrupt = root_dir.join("local").join("sym_case.a.lmnkl.corrupt");
         std::os::unix::fs::symlink(&victim, &sym_corrupt).expect("symlink .corrupt");
-        let err = store.load_state_file_for_space("local/sym_case.lmnkl", mismatch_expect);
-        assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+        store
+            .quarantine_corrupt_slot("local/sym_case.lmnkl", SlotId::SlotA)
+            .expect("quarantine call");
         assert_eq!(fs::read(&victim).unwrap(), b"victim-untouched");
         assert!(
             sym_target.exists(),
@@ -529,17 +655,17 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
         let _ = fs::remove_file(&sym_corrupt);
     }
 
-    // 3. Windows junction at `.corrupt` (when permitted by the host environment) is refused.
+    // 3. Windows junction at `.a.lmnkl.corrupt` (when permitted by the host environment) is refused.
     #[cfg(windows)]
     {
-        let junc_target = store
-            .save_state_file("local/junc_case.lmnkl", &state)
+        let (junc_target, _) = store
+            .save_state_file("local/junc_case.lmnkl", bind, &state)
             .expect("save junc_case");
         let victim_dir = root_dir.join("local").join("junc_victim_dir");
         fs::create_dir_all(&victim_dir).expect("mkdir victim_dir");
         let victim_file = victim_dir.join("sentinel.txt");
         fs::write(&victim_file, b"junction-untouched").expect("write sentinel");
-        let junc_corrupt = root_dir.join("local").join("junc_case.lmnkl.corrupt");
+        let junc_corrupt = root_dir.join("local").join("junc_case.a.lmnkl.corrupt");
         let mklink = std::process::Command::new("cmd")
             .args([
                 "/C",
@@ -550,8 +676,9 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
             ])
             .output();
         if mklink.is_ok_and(|o| o.status.success()) {
-            let err = store.load_state_file_for_space("local/junc_case.lmnkl", mismatch_expect);
-            assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+            store
+                .quarantine_corrupt_slot("local/junc_case.lmnkl", SlotId::SlotA)
+                .expect("quarantine call");
             assert_eq!(fs::read(&victim_file).unwrap(), b"junction-untouched");
             assert!(
                 junc_target.exists(),
@@ -572,7 +699,9 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
     let topo = make_leaf_topology(true);
     let topo_crc = compute_topology_crc32(&topo);
     let bounds = default_bounds();
-    let bind_crc = 0x5566_7788u32;
+    let bind = real_space_binding("barrier.lmnk", "confined", true);
+    let mut wrong_bind = bind;
+    wrong_bind[0] ^= 0xFF;
 
     let mut last_pulse = BoundaryPulse::zeroed();
     last_pulse.active_tag_mask = POLICY_TAG_SECRET;
@@ -588,7 +717,6 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
             last_active_unix_sec: WallClockSec::new(1_770_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
-            space_binding_crc32: bind_crc,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse,
@@ -601,34 +729,26 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
 
     let expect_public = StateLoadExpectation {
         topology_crc32: topo_crc,
-        space_binding_crc32: bind_crc,
+        space_binding_blake3: bind,
         is_local_only: false,
     };
     let expect_local = StateLoadExpectation {
         topology_crc32: topo_crc,
-        space_binding_crc32: bind_crc,
+        space_binding_blake3: bind,
         is_local_only: true,
     };
     let expect_wrong_bind = StateLoadExpectation {
         topology_crc32: topo_crc,
-        space_binding_crc32: bind_crc ^ 0xFF,
+        space_binding_blake3: wrong_bind,
         is_local_only: true,
     };
 
-    let raw = encode_lmnkl(&state, None).expect("encode confidential state");
+    let raw = encode_lmnkl(&state, None).expect("encode inner confidential state");
     assert_eq!(
         decode_lmnkl_for_space(&raw, expect_public, &IntegrityPolicy::RequireContentHash)
             .unwrap_err(),
         StateIoError::ConfidentialDowngradeDenied
     );
-    assert!(matches!(
-        decode_lmnkl_for_space(
-            &raw,
-            expect_wrong_bind,
-            &IntegrityPolicy::RequireContentHash
-        ),
-        Err(StateIoError::SpaceBindingCrcMismatch { .. })
-    ));
     let ok = decode_lmnkl_for_space(&raw, expect_local, &IntegrityPolicy::RequireContentHash)
         .expect("local_only space accepts confidential state");
     assert!(ok.has_confidential_markers());
@@ -638,23 +758,25 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
     );
-    let saved = store
-        .save_state_file("local/confined.lmnkl", &state)
-        .expect("save confidential state");
-    // Downgrade denial and binding mismatch MUST NOT quarantine/delete the valid local state file.
+    let (saved, _) = store
+        .save_state_file("local/confined.lmnkl", bind, &state)
+        .expect("save confidential slot");
+    // Downgrade denial and space-binding mismatch MUST leave the valid slot untouched.
     assert_eq!(
         store
             .load_state_file_for_space("local/confined.lmnkl", expect_public)
             .unwrap_err(),
-        StateIoError::ConfidentialDowngradeDenied
+        SlotSealError::StateIo(StateIoError::ConfidentialDowngradeDenied)
     );
     assert!(saved.exists());
-    assert!(matches!(
-        store.load_state_file_for_space("local/confined.lmnkl", expect_wrong_bind),
-        Err(StateIoError::SpaceBindingCrcMismatch { .. })
-    ));
+    assert_eq!(
+        store
+            .load_state_file_for_space("local/confined.lmnkl", expect_wrong_bind)
+            .unwrap_err(),
+        SlotSealError::SpaceBindingMismatch
+    );
     assert!(saved.exists());
-    let loaded = store
+    let (loaded, _) = store
         .load_state_file_for_space("local/confined.lmnkl", expect_local)
         .expect("local_only reload succeeds")
         .expect("saved state exists");

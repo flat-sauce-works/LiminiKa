@@ -95,15 +95,37 @@ fn make_leaf_topology(local_only: bool) -> SpaceTopology {
     topo
 }
 
+type StoredStateMap = BTreeMap<String, ([u8; 32], DormantSpaceState)>;
+
 /// Pure in-memory `SpaceStateStore` used to test `PageManager` persistence without touching disk.
 #[derive(Clone, Default)]
 struct MemoryStateStore {
-    entries: Rc<RefCell<BTreeMap<String, DormantSpaceState>>>,
+    entries: Rc<RefCell<StoredStateMap>>,
+}
+
+fn test_binding_bytes(spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+    let mut acc = Vec::new();
+    acc.extend_from_slice(spec.blueprint_scope.as_bytes());
+    acc.push(0);
+    acc.extend_from_slice(spec.space_name.as_bytes());
+    acc.push(spec.domain.code());
+    acc.push(u8::from(spec.is_local_only));
+    let mut out = [0u8; 32];
+    for i in 0..8usize {
+        acc.push(i as u8);
+        let c = liminika_core::compute_crc32_ieee(&acc);
+        out[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
+    }
+    out
 }
 
 impl SpaceStateStore for MemoryStateStore {
     fn mode(&self) -> PersistenceMode {
         PersistenceMode::Persistent
+    }
+
+    fn compute_space_binding(&self, spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+        test_binding_bytes(spec)
     }
 
     fn load_state(
@@ -112,7 +134,7 @@ impl SpaceStateStore for MemoryStateStore {
         expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         validate_archive_relative_path(rel_path)?;
-        let Some(state) = self.entries.borrow().get(rel_path).cloned() else {
+        let Some((saved_bind, state)) = self.entries.borrow().get(rel_path).cloned() else {
             return Ok(None);
         };
         if state.meta.topology_crc32 != expect.topology_crc32 {
@@ -120,9 +142,9 @@ impl SpaceStateStore for MemoryStateStore {
                 StateVerificationFailure::TopologyCrcMismatch,
             ));
         }
-        if state.meta.space_binding_crc32 != expect.space_binding_crc32 {
+        if saved_bind != expect.space_binding_blake3 {
             return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::SpaceBindingCrcMismatch,
+                StateVerificationFailure::SpaceBindingMismatch,
             ));
         }
         if !expect.is_local_only && state.has_confidential_markers() {
@@ -133,11 +155,16 @@ impl SpaceStateStore for MemoryStateStore {
         Ok(Some(state))
     }
 
-    fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError> {
+    fn save_state(
+        &self,
+        rel_path: &str,
+        space_binding_blake3: [u8; 32],
+        state: &DormantSpaceState,
+    ) -> Result<(), StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         self.entries
             .borrow_mut()
-            .insert(rel_path.to_string(), state.clone());
+            .insert(rel_path.to_string(), (space_binding_blake3, state.clone()));
         Ok(())
     }
 }
@@ -699,7 +726,6 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
             last_active_unix_sec: WallClockSec::new(100),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: compute_topology_crc32(&pub_child_topo),
-            space_binding_crc32: 0,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -710,7 +736,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
     };
     assert_eq!(
         eph_store
-            .save_state("state.lmnkl", &dummy_state)
+            .save_state("state.lmnkl", [0u8; 32], &dummy_state)
             .unwrap_err(),
         StateStoreError::EphemeralPersistDenied
     );
@@ -1122,7 +1148,6 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
-            space_binding_crc32: 0,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -1169,6 +1194,10 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
             PersistenceMode::Persistent
         }
 
+        fn compute_space_binding(&self, spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+            test_binding_bytes(spec)
+        }
+
         fn load_state(
             &self,
             _rel_path: &str,
@@ -1180,6 +1209,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         fn save_state(
             &self,
             _rel_path: &str,
+            _space_binding_blake3: [u8; 32],
             _state: &DormantSpaceState,
         ) -> Result<(), StateStoreError> {
             Err(StateStoreError::Io(std::io::ErrorKind::StorageFull))
@@ -1303,6 +1333,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             PersistenceMode::Persistent
         }
 
+        fn compute_space_binding(&self, spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+            test_binding_bytes(spec)
+        }
+
         fn load_state(
             &self,
             rel_path: &str,
@@ -1314,6 +1348,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         fn save_state(
             &self,
             rel_path: &str,
+            _space_binding_blake3: [u8; 32],
             state: &DormantSpaceState,
         ) -> Result<(), StateStoreError> {
             self.0
@@ -1925,6 +1960,10 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
             PersistenceMode::Persistent
         }
 
+        fn compute_space_binding(&self, spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+            test_binding_bytes(spec)
+        }
+
         fn load_state(
             &self,
             state_rel: &str,
@@ -1941,6 +1980,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         fn save_state(
             &self,
             _state_rel: &str,
+            _space_binding_blake3: [u8; 32],
             _state: &DormantSpaceState,
         ) -> Result<(), StateStoreError> {
             Ok(())

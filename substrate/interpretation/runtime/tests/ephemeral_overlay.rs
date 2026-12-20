@@ -49,6 +49,10 @@ impl SpaceStateStore for MemStore {
         PersistenceMode::Persistent
     }
 
+    fn compute_space_binding(&self, _spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
+        [0x11u8; 32]
+    }
+
     fn load_state(
         &self,
         rel_path: &str,
@@ -57,7 +61,12 @@ impl SpaceStateStore for MemStore {
         Ok(self.entries.borrow().get(rel_path).cloned())
     }
 
-    fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError> {
+    fn save_state(
+        &self,
+        rel_path: &str,
+        _space_binding_blake3: [u8; 32],
+        state: &DormantSpaceState,
+    ) -> Result<(), StateStoreError> {
         *self.saves.borrow_mut() += 1;
         self.entries
             .borrow_mut()

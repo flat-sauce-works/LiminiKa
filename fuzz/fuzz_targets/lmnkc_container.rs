@@ -22,7 +22,7 @@ use liminika_projection::{
     extract_principal_components, linear_gram_alignment, normalize_in_place,
 };
 use liminika_runtime::{
-    IntegrityPolicy, KeyProvider, VerifyingPublicKey, WallClockSec,
+    IntegrityPolicy, SigningKeyPort, VerifyingPublicKey, WallClockSec,
     seal_container_sections_with_port,
 };
 
@@ -178,7 +178,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    let signer: Option<&dyn KeyProvider> = if (mode & 0x04) != 0 {
+    let signer: Option<&dyn SigningKeyPort> = if (mode & 0x04) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
         None

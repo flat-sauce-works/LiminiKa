@@ -33,7 +33,7 @@ use liminika_liminal::{
 pub use liminika_codec::blueprint::{
     AuditedBlueprint, CrossBoundaryLink, CrossBoundaryLinkBlueprint, ExecutorSlotId,
     GraphBlueprint, GraphError, PageLocator, RootDomain, SpaceBlueprint, SpaceId, SpaceNode,
-    audit_blueprint, compute_space_binding_crc32, compute_topology_crc32,
+    audit_blueprint, compute_topology_crc32,
 };
 
 use crate::telemetry_map::{

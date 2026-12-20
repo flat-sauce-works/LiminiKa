@@ -443,8 +443,14 @@ impl CrateSpec {
 }
 
 /// Audited permissive external cryptographic crates permitted exclusively in `liminika-platform-crypto`.
-pub const ALLOWED_CRYPTO_EXTERNAL_DEPS: &[&str] =
-    &["blake3", "ed25519-dalek", "getrandom", "zeroize"];
+pub const ALLOWED_CRYPTO_EXTERNAL_DEPS: &[&str] = &[
+    "blake3",
+    "chacha20poly1305",
+    "ed25519-dalek",
+    "getrandom",
+    "subtle",
+    "zeroize",
+];
 
 /// Runtime-adapter feature-isolation rule for `adapters/llm`.
 pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolation {

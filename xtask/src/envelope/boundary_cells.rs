@@ -418,20 +418,20 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-17",
         anchor_id: "cell-r1-r2-port-codecs",
-        title: "R1 Pure .lmnkl/.lmnkp Codecs Over Copy 0-String Capability Ports",
+        title: "R1 Per-File Slot Seal (.a/.b.lmnkl) & .lmnkp Codecs Over Copy 0-String Ports",
         segment: CircularSegment::R1R2,
         branch: EnvelopeBranch::Gate,
         axis_role: "Interpret (R1)",
         root_domain: "State",
         owning_crate: "liminika-codec",
-        rule_mask: "3-section .lmnkl parity, 3-stage .lmnkp ZIP reject",
+        rule_mask: "25-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject",
         duality: concat!(
-            "Admits sealed portable archives and authenticated slot bytes over abstract ports; ",
-            "rejects downgrade, smuggling, and surplus entries"
+            "Admits authenticated A/B sealed slots and portable archives over abstract ports; ",
+            "rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries"
         ),
         positive_anchor: (
-            "substrate/interpretation/codec/src/state_io.rs",
-            "lmnkl_v3_roundtrips_and_enforces_downgrade_and_binding_over_memory_slot_store",
+            "substrate/interpretation/codec/src/seal/pipeline.rs",
+            "exhaustive_25_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense",
         ),
         veto_anchor: (
             "substrate/interpretation/codec/src/package.rs",
