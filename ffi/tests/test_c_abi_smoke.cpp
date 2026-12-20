@@ -4,7 +4,7 @@
 /**
  * @file test_c_abi_smoke.cpp
  * @brief End-to-end C++20 ABI layout, parity, natural-alignment, Prefix-Compat, and adversarial
- *        verification for LiminiKa v0.10.0 (`0x00000A00`, 17 `extern "C"` exports, 36 PODs, 100%
+ *        verification for LiminiKa v0.10.0 (`0x00000A00`, 18 `extern "C"` exports, 36 PODs, 100%
  *        sizeof/alignof/offsetof coverage).
  */
 
@@ -33,6 +33,19 @@ static_assert(LMNK_CONTAINER_FORMAT_VERSION == 0x00000A00U);
 static_assert(LMNK_CONTAINER_PROFILE_TRACE == 3U);
 static_assert(LMNK_CPLUSPLUS >= 202002L);
 static_assert(noexcept(lmnk_abi_version_hex()));
+static_assert(lmnk_abi_info_init().struct_size == 64U);
+static_assert(lmnk_kernel_policy_init().struct_size == 64U);
+static_assert(lmnk_kernel_step_params_init().struct_size == 288U);
+static_assert(lmnk_kernel_step_decision_init().struct_size == 32U);
+static_assert(lmnk_public_eval_params_init().struct_size == 32U);
+static_assert(lmnk_trace_bank_step_params_init().struct_size == 40U);
+static_assert(lmnk_trace_bank_step_result_init().struct_size == 32U);
+static_assert(lmnk_bound_bank_observe_params_init().struct_size == 104U);
+static_assert(lmnk_container_write_params_init().struct_size == 32U);
+static_assert(lmnk_container_verify_report_init().struct_size == 64U);
+static_assert(lmnk_container_section_view_init().struct_size == 24U);
+static_assert(lmnk_shadow_select_params_init().struct_size == 80U);
+static_assert(lmnk_shadow_verdict_init().struct_size == 24U);
 
 // 1. lmnk_policy_clause_t
 static_assert(sizeof(lmnk_policy_clause_t) == 4U && alignof(lmnk_policy_clause_t) == 2U);
@@ -209,7 +222,7 @@ static_assert(offsetof(lmnk_bound_summary_t, permit_irreversible) == 4U);
 static_assert(offsetof(lmnk_bound_summary_t, reserved) == 5U);
 
 // 20. lmnk_abi_info_t
-static_assert(sizeof(lmnk_abi_info_t) == 64U && alignof(lmnk_abi_info_t) == 8U);
+static_assert(sizeof(lmnk_abi_info_t) == 64U && alignof(lmnk_abi_info_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_abi_info_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_abi_info_t, abi_version_hex) == 4U);
 static_assert(offsetof(lmnk_abi_info_t, capability_flags) == 8U);
@@ -223,10 +236,11 @@ static_assert(offsetof(lmnk_abi_info_t, size_trace_bank) == 40U);
 static_assert(offsetof(lmnk_abi_info_t, size_bound_bank) == 44U);
 static_assert(offsetof(lmnk_abi_info_t, size_rule_table) == 48U);
 static_assert(offsetof(lmnk_abi_info_t, size_bound_summary) == 52U);
-static_assert(offsetof(lmnk_abi_info_t, reserved) == 56U);
+static_assert(offsetof(lmnk_abi_info_t, reserved_tail) == 56U);
 
 // 21. lmnk_kernel_policy_t
-static_assert(sizeof(lmnk_kernel_policy_t) == 52U && alignof(lmnk_kernel_policy_t) == 4U);
+static_assert(sizeof(lmnk_kernel_policy_t) == 64U &&
+              alignof(lmnk_kernel_policy_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_kernel_policy_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_kernel_policy_t, bound_spec) == 4U);
 static_assert(offsetof(lmnk_kernel_policy_t, residual) == 12U);
@@ -234,10 +248,11 @@ static_assert(offsetof(lmnk_kernel_policy_t, contact_lens) == 16U);
 static_assert(offsetof(lmnk_kernel_policy_t, junction_policy) == 32U);
 static_assert(offsetof(lmnk_kernel_policy_t, step_budget_limit) == 48U);
 static_assert(offsetof(lmnk_kernel_policy_t, reserved) == 49U);
+static_assert(offsetof(lmnk_kernel_policy_t, reserved_tail) == 56U);
 
 // 22. lmnk_kernel_step_params_t
 static_assert(sizeof(lmnk_kernel_step_params_t) == 288U &&
-              alignof(lmnk_kernel_step_params_t) == 4U);
+              alignof(lmnk_kernel_step_params_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_kernel_step_params_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_kernel_step_params_t, scope) == 4U);
 static_assert(offsetof(lmnk_kernel_step_params_t, observations) == 12U);
@@ -248,8 +263,8 @@ static_assert(offsetof(lmnk_kernel_step_params_t, lane_scores_q7) == 272U);
 static_assert(offsetof(lmnk_kernel_step_params_t, reserved_tail) == 280U);
 
 // 23. lmnk_kernel_step_decision_t
-static_assert(sizeof(lmnk_kernel_step_decision_t) == 24U &&
-              alignof(lmnk_kernel_step_decision_t) == 4U);
+static_assert(sizeof(lmnk_kernel_step_decision_t) == 32U &&
+              alignof(lmnk_kernel_step_decision_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_kernel_step_decision_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_kernel_step_decision_t, resolved_port_mask) == 4U);
 static_assert(offsetof(lmnk_kernel_step_decision_t, dropped_port_mask) == 6U);
@@ -265,9 +280,11 @@ static_assert(offsetof(lmnk_kernel_step_decision_t, junction_vetoed_pairs) == 18
 static_assert(offsetof(lmnk_kernel_step_decision_t, action_clearance_count) == 19U);
 static_assert(offsetof(lmnk_kernel_step_decision_t, commit_clearance_count) == 20U);
 static_assert(offsetof(lmnk_kernel_step_decision_t, reserved) == 21U);
+static_assert(offsetof(lmnk_kernel_step_decision_t, reserved_tail) == 24U);
 
 // 24. lmnk_public_eval_params_t
-static_assert(sizeof(lmnk_public_eval_params_t) == 24U && alignof(lmnk_public_eval_params_t) == 4U);
+static_assert(sizeof(lmnk_public_eval_params_t) == 32U &&
+              alignof(lmnk_public_eval_params_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_public_eval_params_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_public_eval_params_t, locality_sig) == 4U);
 static_assert(offsetof(lmnk_public_eval_params_t, pressure_q15) == 8U);
@@ -281,14 +298,15 @@ static_assert(offsetof(lmnk_public_eval_params_t, confidence_q7) == 17U);
 static_assert(offsetof(lmnk_public_eval_params_t, external_fault) == 18U);
 static_assert(offsetof(lmnk_public_eval_params_t, active_mask) == 19U);
 static_assert(offsetof(lmnk_public_eval_params_t, reserved) == 20U);
+static_assert(offsetof(lmnk_public_eval_params_t, reserved_tail) == 24U);
 
 // 25. lmnk_trace_bank_t
 static_assert(sizeof(lmnk_trace_bank_t) == 256U && alignof(lmnk_trace_bank_t) == 4U);
 static_assert(offsetof(lmnk_trace_bank_t, slots) == 0U);
 
 // 26. lmnk_trace_bank_step_params_t
-static_assert(sizeof(lmnk_trace_bank_step_params_t) == 32U &&
-              alignof(lmnk_trace_bank_step_params_t) == 4U);
+static_assert(sizeof(lmnk_trace_bank_step_params_t) == 40U &&
+              alignof(lmnk_trace_bank_step_params_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_trace_bank_step_params_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_trace_bank_step_params_t, op) == 4U);
 static_assert(offsetof(lmnk_trace_bank_step_params_t, id) == 8U);
@@ -304,10 +322,11 @@ static_assert(offsetof(lmnk_trace_bank_step_params_t, decay_shift) == 26U);
 static_assert(offsetof(lmnk_trace_bank_step_params_t, forbid_tags) == 27U);
 static_assert(offsetof(lmnk_trace_bank_step_params_t, forbid_restrict) == 28U);
 static_assert(offsetof(lmnk_trace_bank_step_params_t, reserved) == 29U);
+static_assert(offsetof(lmnk_trace_bank_step_params_t, reserved_tail) == 32U);
 
 // 27. lmnk_trace_bank_step_result_t
-static_assert(sizeof(lmnk_trace_bank_step_result_t) == 24U &&
-              alignof(lmnk_trace_bank_step_result_t) == 4U);
+static_assert(sizeof(lmnk_trace_bank_step_result_t) == 32U &&
+              alignof(lmnk_trace_bank_step_result_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_trace_bank_step_result_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_trace_bank_step_result_t, id) == 4U);
 static_assert(offsetof(lmnk_trace_bank_step_result_t, slot_index) == 8U);
@@ -320,6 +339,7 @@ static_assert(offsetof(lmnk_trace_bank_step_result_t, matched_bands) == 18U);
 static_assert(offsetof(lmnk_trace_bank_step_result_t, policy_tag) == 19U);
 static_assert(offsetof(lmnk_trace_bank_step_result_t, restrict_mask) == 20U);
 static_assert(offsetof(lmnk_trace_bank_step_result_t, reserved) == 21U);
+static_assert(offsetof(lmnk_trace_bank_step_result_t, reserved_tail) == 24U);
 
 // 28. lmnk_bound_bank_t (natural align(2), 132 B)
 static_assert(sizeof(lmnk_bound_bank_t) == 132U && alignof(lmnk_bound_bank_t) == 2U);
@@ -329,8 +349,8 @@ static_assert(offsetof(lmnk_bound_bank_t, specs) == 4U);
 static_assert(offsetof(lmnk_bound_bank_t, bounds) == 68U);
 
 // 29. lmnk_bound_bank_observe_params_t
-static_assert(sizeof(lmnk_bound_bank_observe_params_t) == 96U &&
-              alignof(lmnk_bound_bank_observe_params_t) == 4U);
+static_assert(sizeof(lmnk_bound_bank_observe_params_t) == 104U &&
+              alignof(lmnk_bound_bank_observe_params_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_bound_bank_observe_params_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_bound_bank_observe_params_t, op) == 4U);
 static_assert(offsetof(lmnk_bound_bank_observe_params_t, axis_count) == 8U);
@@ -338,7 +358,8 @@ static_assert(offsetof(lmnk_bound_bank_observe_params_t, reserved) == 9U);
 static_assert(offsetof(lmnk_bound_bank_observe_params_t, specs) == 12U);
 static_assert(offsetof(lmnk_bound_bank_observe_params_t, samples_q15) == 76U);
 static_assert(offsetof(lmnk_bound_bank_observe_params_t, fault_mask) == 92U);
-static_assert(offsetof(lmnk_bound_bank_observe_params_t, reserved_tail) == 93U);
+static_assert(offsetof(lmnk_bound_bank_observe_params_t, reserved_pad) == 93U);
+static_assert(offsetof(lmnk_bound_bank_observe_params_t, reserved_tail) == 96U);
 
 // 30. lmnk_section_input_t
 static_assert(sizeof(lmnk_section_input_t) == sizeof(const uint8_t*) + sizeof(size_t) + 8U);
@@ -352,18 +373,19 @@ static_assert(offsetof(lmnk_section_input_t, reserved) ==
               sizeof(const uint8_t*) + sizeof(size_t) + 4U);
 
 // 31. lmnk_container_write_params_t
-static_assert(sizeof(lmnk_container_write_params_t) == 24U &&
-              alignof(lmnk_container_write_params_t) == 8U);
+static_assert(sizeof(lmnk_container_write_params_t) == 32U &&
+              alignof(lmnk_container_write_params_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_container_write_params_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_container_write_params_t, container_flags) == 4U);
 static_assert(offsetof(lmnk_container_write_params_t, topology_crc32) == 8U);
 static_assert(offsetof(lmnk_container_write_params_t, profile_kind) == 12U);
 static_assert(offsetof(lmnk_container_write_params_t, format_minor) == 14U);
 static_assert(offsetof(lmnk_container_write_params_t, timestamp_epoch_sec) == 16U);
+static_assert(offsetof(lmnk_container_write_params_t, reserved_tail) == 24U);
 
 // 32. lmnk_container_verify_report_t
 static_assert(sizeof(lmnk_container_verify_report_t) == 64U &&
-              alignof(lmnk_container_verify_report_t) == 8U);
+              alignof(lmnk_container_verify_report_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_container_verify_report_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_container_verify_report_t, signature) == 4U);
 static_assert(offsetof(lmnk_container_verify_report_t, version) == 8U);
@@ -380,18 +402,17 @@ static_assert(offsetof(lmnk_container_verify_report_t, header_reserved) == 50U);
 static_assert(offsetof(lmnk_container_verify_report_t, is_local) == 52U);
 static_assert(offsetof(lmnk_container_verify_report_t, is_portable) == 53U);
 static_assert(offsetof(lmnk_container_verify_report_t, reserved) == 54U);
+static_assert(offsetof(lmnk_container_verify_report_t, reserved_tail) == 56U);
 
-// 33. lmnk_container_section_view_t
-static_assert(sizeof(lmnk_container_section_view_t) ==
-              16U + sizeof(const uint8_t*) + sizeof(size_t));
-static_assert(alignof(lmnk_container_section_view_t) == alignof(const uint8_t*));
+// 33. lmnk_container_section_view_t (pointer-free fixed 24 B across 32-bit and 64-bit)
+static_assert(sizeof(lmnk_container_section_view_t) == 24U &&
+              alignof(lmnk_container_section_view_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_container_section_view_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_container_section_view_t, kind) == 4U);
 static_assert(offsetof(lmnk_container_section_view_t, flags) == 6U);
 static_assert(offsetof(lmnk_container_section_view_t, offset) == 8U);
-static_assert(offsetof(lmnk_container_section_view_t, payload_crc32) == 12U);
-static_assert(offsetof(lmnk_container_section_view_t, payload_ptr) == 16U);
-static_assert(offsetof(lmnk_container_section_view_t, payload_len) == 16U + sizeof(const uint8_t*));
+static_assert(offsetof(lmnk_container_section_view_t, payload_len) == 12U);
+static_assert(offsetof(lmnk_container_section_view_t, reserved_tail) == 16U);
 
 // 34. lmnk_shadow_branch_t (natural align(4), 16 B)
 static_assert(sizeof(lmnk_shadow_branch_t) == 16U && alignof(lmnk_shadow_branch_t) == 4U);
@@ -402,19 +423,20 @@ static_assert(offsetof(lmnk_shadow_branch_t, cost) == 4U);
 static_assert(offsetof(lmnk_shadow_branch_t, branch_tag) == 8U);
 static_assert(offsetof(lmnk_shadow_branch_t, reserved_tail) == 12U);
 
-// 35. lmnk_shadow_select_params_t (natural align(4), 80 B)
+// 35. lmnk_shadow_select_params_t (natural alignof(uint64_t), 80 B)
 static_assert(sizeof(lmnk_shadow_select_params_t) == 80U &&
-              alignof(lmnk_shadow_select_params_t) == 4U);
+              alignof(lmnk_shadow_select_params_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_shadow_select_params_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_shadow_select_params_t, zone_mode) == 4U);
 static_assert(offsetof(lmnk_shadow_select_params_t, active_mask) == 5U);
 static_assert(offsetof(lmnk_shadow_select_params_t, required_mask) == 6U);
 static_assert(offsetof(lmnk_shadow_select_params_t, flags) == 7U);
 static_assert(offsetof(lmnk_shadow_select_params_t, branches) == 8U);
-static_assert(offsetof(lmnk_shadow_select_params_t, reserved) == 72U);
+static_assert(offsetof(lmnk_shadow_select_params_t, reserved_tail) == 72U);
 
-// 36. lmnk_shadow_verdict_t (natural align(4), 24 B)
-static_assert(sizeof(lmnk_shadow_verdict_t) == 24U && alignof(lmnk_shadow_verdict_t) == 4U);
+// 36. lmnk_shadow_verdict_t (natural alignof(uint64_t), 24 B)
+static_assert(sizeof(lmnk_shadow_verdict_t) == 24U &&
+              alignof(lmnk_shadow_verdict_t) == alignof(uint64_t));
 static_assert(offsetof(lmnk_shadow_verdict_t, struct_size) == 0U);
 static_assert(offsetof(lmnk_shadow_verdict_t, status) == 4U);
 static_assert(offsetof(lmnk_shadow_verdict_t, outcome_lacuna) == 5U);
@@ -422,7 +444,7 @@ static_assert(offsetof(lmnk_shadow_verdict_t, selected_slot) == 6U);
 static_assert(offsetof(lmnk_shadow_verdict_t, why_rejected_mask) == 7U);
 static_assert(offsetof(lmnk_shadow_verdict_t, selected_cost) == 8U);
 static_assert(offsetof(lmnk_shadow_verdict_t, selected_branch_tag) == 12U);
-static_assert(offsetof(lmnk_shadow_verdict_t, reserved) == 16U);
+static_assert(offsetof(lmnk_shadow_verdict_t, reserved_tail) == 16U);
 
 namespace {
 
@@ -457,8 +479,7 @@ void test_handshake_and_prefix_compat() {
     LMNK_CHECK(std::strcmp(lmnk_status_to_string(LMNK_ERR_STRUCT_SIZE), "LMNK_ERR_STRUCT_SIZE") ==
                0);
 
-    lmnk_abi_info_t info{};
-    info.struct_size = static_cast<uint32_t>(sizeof(info));
+    lmnk_abi_info_t info = lmnk_abi_info_init();
     LMNK_CHECK(lmnk_abi_info(&info) == LMNK_OK);
     LMNK_CHECK(info.abi_version_hex == LMNK_ABI_VERSION_HEX);
     LMNK_CHECK((info.capability_flags & LMNK_CAP_ZERO_ALLOC_CORE) != 0ULL);
@@ -476,7 +497,7 @@ void test_handshake_and_prefix_compat() {
     LMNK_CHECK(info.size_bound_bank == sizeof(lmnk_bound_bank_t));
     LMNK_CHECK(info.size_rule_table == sizeof(lmnk_lacuna_rule_table_t));
     LMNK_CHECK(info.size_bound_summary == sizeof(lmnk_bound_summary_t));
-    LMNK_CHECK(info.reserved[0] == 0U && info.reserved[1] == 0U);
+    LMNK_CHECK(info.reserved_tail == 0ULL);
 
     // Case B Prefix-Compat output: caller allocates larger 72 B buffer; DLL stamps 64 and zeros
     // trailing 8 bytes.
@@ -505,8 +526,6 @@ void test_spatial_kernel_and_natural_alignment() {
     lmnk_space_topology_t topo{};
     topo.flags = LMNK_TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.port_count = 3U;
-    topo.valid_port_mask = 0x0007U;
-    topo.pinned_port_mask = 0x0001U;
     topo.ports[0] = {static_cast<uint8_t>(LMNK_POLICY_TAG_PINNED_GUARD),
                      static_cast<uint8_t>(LMNK_RESTRICT_PINNED),
                      static_cast<uint8_t>(LMNK_PORT_ROLE_ANCHOR), 0U};
@@ -520,7 +539,21 @@ void test_spatial_kernel_and_natural_alignment() {
     topo.tag_clauses[0] = {static_cast<uint8_t>(LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD),
                            static_cast<uint8_t>(LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD)};
 
+    // Finalize derives masks deterministically, is idempotent, and rejects dirty tails atomically.
+    LMNK_CHECK(lmnk_topology_finalize(nullptr) == LMNK_ERR_NULL_POINTER);
+    LMNK_CHECK(lmnk_topology_finalize(&topo) == LMNK_OK);
+    LMNK_CHECK(topo.valid_port_mask == 0x0007U && topo.pinned_port_mask == 0x0001U);
+    const lmnk_space_topology_t after_first_finalize = topo;
+    LMNK_CHECK(lmnk_topology_finalize(&topo) == LMNK_OK);
+    LMNK_CHECK(std::memcmp(&topo, &after_first_finalize, sizeof(topo)) == 0);
     LMNK_CHECK(lmnk_topology_validate(&topo) == LMNK_OK);
+
+    lmnk_space_topology_t dirty_tail = topo;
+    dirty_tail.valid_port_mask = 0xFFFFU;
+    dirty_tail.ports[3].policy_tag = 1U;
+    const lmnk_space_topology_t dirty_before = dirty_tail;
+    LMNK_CHECK(lmnk_topology_finalize(&dirty_tail) == LMNK_ERR_TOPOLOGY_INVALID);
+    LMNK_CHECK(std::memcmp(&dirty_tail, &dirty_before, sizeof(dirty_before)) == 0);
 
     lmnk_space_topology_t bad_topo = topo;
     bad_topo.lanes[0].port_mask = 0x0010U;
@@ -530,8 +563,7 @@ void test_spatial_kernel_and_natural_alignment() {
     LMNK_CHECK(lmnk_kernel_state_init(8192U, 0U, &state) == LMNK_OK);
     LMNK_CHECK(lmnk_kernel_state_init(40000U, 0U, &state) == LMNK_ERR_INVALID_ARGUMENT);
 
-    lmnk_kernel_policy_t policy{};
-    policy.struct_size = static_cast<uint32_t>(sizeof(policy));
+    lmnk_kernel_policy_t policy = lmnk_kernel_policy_init();
     policy.bound_spec = {24576U, 2048U, 3U, 8U, 32U, 0U};
     policy.residual = {static_cast<uint8_t>(LMNK_KERNEL_MODE_STRICT), 2U, 16U, 0U};
     policy.contact_lens.channel_mask = static_cast<uint16_t>(LMNK_FULL_CHANNEL_MASK);
@@ -546,15 +578,13 @@ void test_spatial_kernel_and_natural_alignment() {
     } holder{};
     LMNK_CHECK((reinterpret_cast<std::uintptr_t>(&holder.pulse) % 64U) == 8U);
 
-    lmnk_kernel_step_params_t params{};
-    params.struct_size = static_cast<uint32_t>(sizeof(params));
+    lmnk_kernel_step_params_t params = lmnk_kernel_step_params_init();
     params.scope = {0x0001U, 0x0001U, 0x0002U, 0U};
     params.load_sample_q15 = 8192U;
     params.observations[0].lacuna_code = static_cast<uint8_t>(LMNK_LACUNA_INTERIOR);
     params.observations[0].confidence_q7 = 100U;
 
-    lmnk_kernel_step_decision_t dec{};
-    dec.struct_size = static_cast<uint32_t>(sizeof(dec));
+    lmnk_kernel_step_decision_t dec = lmnk_kernel_step_decision_init();
     LMNK_CHECK(lmnk_kernel_step(&topo, &policy, &state, &params, &holder.pulse, &dec) == LMNK_OK);
     LMNK_CHECK(holder.pulse.epoch_id == 1U);
     LMNK_CHECK(LMNK_PULSE_STATE_LACUNA(holder.pulse.state_code) == LMNK_LACUNA_INTERIOR);
@@ -565,7 +595,8 @@ void test_spatial_kernel_and_natural_alignment() {
     for (size_t i = 0U; i < sizeof(holder.pulse.reserved); ++i) {
         LMNK_CHECK(holder.pulse.reserved[i] == 0U);
     }
-    LMNK_CHECK(dec.reserved[0] == 0U && dec.reserved[1] == 0U && dec.reserved[2] == 0U);
+    LMNK_CHECK(dec.reserved[0] == 0U && dec.reserved[1] == 0U && dec.reserved[2] == 0U &&
+               dec.reserved_tail == 0ULL);
 
     // 1B. Strict reserved == 0 check rejects non-zero reserved bytes without mutating state.
     lmnk_kernel_step_params_t bad_res = params;
@@ -627,11 +658,15 @@ void test_spatial_kernel_and_natural_alignment() {
     LMNK_CHECK(lmnk_eval_public_default(&pub.base, &holder.pulse) == LMNK_ERR_INVALID_ARGUMENT);
     pub.future_tail[3] = 0U;
 
-    // Confidential tag and non-zero reserved rejected fail-closed.
+    // Confidential tag fails with LOCAL_CONTAMINATION; non-zero reserved fails with
+    // INVALID_ARGUMENT.
     pub.base.policy_tag = static_cast<uint8_t>(LMNK_POLICY_TAG_SECRET);
-    LMNK_CHECK(lmnk_eval_public_default(&pub.base, &holder.pulse) == LMNK_ERR_INVALID_ARGUMENT);
+    LMNK_CHECK(lmnk_eval_public_default(&pub.base, &holder.pulse) == LMNK_ERR_LOCAL_CONTAMINATION);
     pub.base.policy_tag = 0U;
     pub.base.reserved[0] = 1U;
+    LMNK_CHECK(lmnk_eval_public_default(&pub.base, &holder.pulse) == LMNK_ERR_INVALID_ARGUMENT);
+    pub.base.reserved[0] = 0U;
+    pub.base.reserved_tail = 1ULL;
     LMNK_CHECK(lmnk_eval_public_default(&pub.base, &holder.pulse) == LMNK_ERR_INVALID_ARGUMENT);
 }
 
@@ -789,15 +824,15 @@ void test_container() {
     sections[1] = {payload_b3, sizeof(payload_b3),
                    static_cast<uint16_t>(LMNK_SECTION_BLAKE3_DIGEST), 0U, 0U};
 
-    lmnk_container_write_params_t wp{};
-    wp.struct_size = static_cast<uint32_t>(sizeof(wp));
+    lmnk_container_write_params_t wp = lmnk_container_write_params_init();
     wp.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT;
     wp.topology_crc32 = 0x12345678U;
     wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_STATE);
     wp.format_minor = 0U;
     wp.timestamp_epoch_sec = 1700000000ULL;
 
-    // profile_kind == 0, undefined upstream 4..=0x7FFF, and non-zero format_minor fail closed.
+    // profile_kind == 0, undefined upstream 4..=0x7FFF fail closed; format_minor != 0 returns
+    // VERSION_MISMATCH.
     lmnk_container_write_params_t bad_wp = wp;
     size_t required = 0U;
     const uint16_t bad_profiles[4] = {0U, 4U, 5U, 0x7FFFU};
@@ -809,24 +844,37 @@ void test_container() {
     bad_wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_STATE);
     bad_wp.format_minor = 1U;
     LMNK_CHECK(lmnk_container_write(&bad_wp, sections, 2U, nullptr, 0U, &required) ==
-               LMNK_ERR_INVALID_ARGUMENT);
+               LMNK_ERR_VERSION_MISMATCH);
 
-    // Size-query protocol: NULL out_buf with out_capacity == 0 returns exact required size.
-    LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, nullptr, 0U, &required) ==
-               LMNK_ERR_BUFFER_TOO_SMALL);
+    // Size-query protocol: NULL out_buf with out_capacity == 0 returns LMNK_OK and exact required
+    // size.
+    LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, nullptr, 0U, &required) == LMNK_OK);
     LMNK_CHECK(required == 256U);
 
-    // NULL out_buf with non-zero out_capacity is still rejected with NULL_POINTER.
-    LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, nullptr, 64U, &required) ==
+    // NULL out_buf with non-zero out_capacity is rejected with NULL_POINTER leaving *out_written
+    // unchanged.
+    size_t written_sentinel = 0xBEEFU;
+    LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, nullptr, 64U, &written_sentinel) ==
                LMNK_ERR_NULL_POINTER);
+    LMNK_CHECK(written_sentinel == 0xBEEFU);
+
+    // Non-NULL undersized buffer returns LMNK_ERR_BUFFER_TOO_SMALL leaving BOTH out_buf and
+    // *out_written untouched.
+    uint8_t small_buf[64];
+    std::memset(small_buf, 0x5A, sizeof(small_buf));
+    uint8_t small_before[64];
+    std::memcpy(small_before, small_buf, sizeof(small_buf));
+    LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, small_buf, sizeof(small_buf),
+                                    &written_sentinel) == LMNK_ERR_BUFFER_TOO_SMALL);
+    LMNK_CHECK(written_sentinel == 0xBEEFU);
+    LMNK_CHECK(std::memcmp(small_buf, small_before, sizeof(small_buf)) == 0);
 
     uint8_t buf[512]{};
     size_t written = 0U;
     LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, buf, sizeof(buf), &written) == LMNK_OK);
     LMNK_CHECK(written == required);
 
-    lmnk_container_verify_report_t rep{};
-    rep.struct_size = static_cast<uint32_t>(sizeof(rep));
+    lmnk_container_verify_report_t rep = lmnk_container_verify_report_init();
     LMNK_CHECK(lmnk_container_verify(buf, written, &rep) == LMNK_OK);
     LMNK_CHECK(rep.signature == LMNK_CONTAINER_SIGNATURE);
     LMNK_CHECK(rep.version == LMNK_CONTAINER_FORMAT_VERSION);
@@ -836,18 +884,15 @@ void test_container() {
     LMNK_CHECK(rep.section_count == 2U);
     LMNK_CHECK(rep.section_table_crc32 != 0U);
     LMNK_CHECK(rep.total_size == written);
-    for (size_t i = 0U; i < sizeof(rep.reserved); ++i) {
-        LMNK_CHECK(rep.reserved[i] == 0U);
-    }
+    LMNK_CHECK(rep.reserved[0] == 0U && rep.reserved[1] == 0U && rep.reserved_tail == 0ULL);
 
-    lmnk_container_section_view_t view{};
-    view.struct_size = static_cast<uint32_t>(sizeof(view));
+    lmnk_container_section_view_t view = lmnk_container_section_view_init();
     LMNK_CHECK(lmnk_container_find_section(buf, written,
                                            static_cast<uint16_t>(LMNK_SECTION_BLAKE3_DIGEST),
                                            &view) == LMNK_OK);
+    LMNK_CHECK((view.offset % 64U) == 0U);
     LMNK_CHECK(view.payload_len == sizeof(payload_b3));
-    LMNK_CHECK(std::memcmp(view.payload_ptr, payload_b3, sizeof(payload_b3)) == 0);
-    // GC-language safe slicing via `(offset, payload_len)` matches `payload_ptr` byte-for-byte.
+    LMNK_CHECK(view.reserved_tail == 0ULL);
     LMNK_CHECK(std::memcmp(buf + view.offset, payload_b3, view.payload_len) == 0);
 
     // Absent section returns LMNK_ERR_NOT_FOUND and leaves `view` completely unchanged.
@@ -886,19 +931,15 @@ void test_container() {
 
 void test_shadow_select_best() {
     // 1. active_mask == 0 -> Skip.
-    lmnk_shadow_select_params_t params{};
-    params.struct_size = static_cast<uint32_t>(sizeof(params));
+    lmnk_shadow_select_params_t params = lmnk_shadow_select_params_init();
     params.zone_mode = static_cast<uint8_t>(LMNK_SHADOW_ZONE_PUBLIC_ONLY);
-    lmnk_shadow_verdict_t verdict{};
-    verdict.struct_size = static_cast<uint32_t>(sizeof(verdict));
+    lmnk_shadow_verdict_t verdict = lmnk_shadow_verdict_init();
     LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_OK);
     LMNK_CHECK(verdict.status == LMNK_SHADOW_STATUS_SKIP);
     LMNK_CHECK(verdict.outcome_lacuna == LMNK_LACUNA_UNOBSERVED);
     LMNK_CHECK(verdict.selected_slot == LMNK_SHADOW_NO_SELECTION);
     LMNK_CHECK(verdict.why_rejected_mask == 0U);
-    for (uint8_t b : verdict.reserved) {
-        LMNK_CHECK(b == 0U);
-    }
+    LMNK_CHECK(verdict.reserved_tail == 0ULL);
 
     // 2. 4-tier tie-break + why_rejected_mask excludes legal runners-up.
     params.active_mask = 0x0FU;
@@ -945,7 +986,7 @@ void test_shadow_select_best() {
                           777U,
                           0U};
     const lmnk_shadow_verdict_t sentinel = verdict;
-    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_ERR_INVALID_ARGUMENT);
+    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_ERR_LOCAL_CONTAMINATION);
     LMNK_CHECK(std::memcmp(&verdict, &sentinel, sizeof(sentinel)) == 0);
 
     params.zone_mode = static_cast<uint8_t>(LMNK_SHADOW_ZONE_CONFINED);
@@ -993,6 +1034,6 @@ int main() {
     test_shadow_select_best();
     test_state_banks();
     test_container();
-    std::printf("All LiminiKa v0.10.0 C++20 C-ABI smoke tests passed (17 exports, 36 PODs).\n");
+    std::printf("All LiminiKa v0.10.0 C++20 C-ABI smoke tests passed (18 exports, 36 PODs).\n");
     return 0;
 }

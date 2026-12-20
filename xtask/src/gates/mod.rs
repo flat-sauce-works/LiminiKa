@@ -272,6 +272,48 @@ mod tests {
                 .any(|h| h.contains("Clearance confinement gate"))
         );
 
+        let bad_match_verified = concat!(
+            "pub fn forge_link(a: &ChannelFace, b: &ChannelFace, p: &JunctionPolicy) {\n",
+            "    if let Some(link) = match_verified(a, b, p) {\n",
+            "        let _ = link.mint_commit_clearance(p);\n",
+            "    }\n",
+            "}\n",
+        );
+        let mhits = scan_disallowed_clearance_grant_in_source(
+            bad_match_verified,
+            "substrate/interpretation/runtime/src/fake.rs",
+        );
+        assert!(mhits.iter().any(|h| h.contains("`match_verified`")));
+        assert!(mhits.iter().any(|h| h.contains("`mint_commit_clearance`")));
+
+        let bad_ret_clearance = concat!(
+            "pub fn launder(c: Clearance<Commit, JunctionMatchInfo>) -> Clearance<Commit, JunctionMatchInfo> {\n",
+            "    c\n",
+            "}\n",
+        );
+        let rhits = scan_disallowed_clearance_grant_in_source(
+            bad_ret_clearance,
+            "substrate/interpretation/codec/src/fake.rs",
+        );
+        assert!(
+            rhits
+                .iter()
+                .any(|h| h.contains("returning `Clearance<Action|Commit>`"))
+        );
+
+        let ok_observed_ret = concat!(
+            "pub fn wrap(u: Unclassified<u8>) -> Result<Clearance<Observed, u8>, Unclassified<u8>> {\n",
+            "    u.classify(Lacuna::Interior)\n",
+            "}\n",
+        );
+        assert!(
+            scan_disallowed_clearance_grant_in_source(
+                ok_observed_ret,
+                "substrate/interpretation/codec/src/ok.rs",
+            )
+            .is_empty()
+        );
+
         let bad_host = "use crate::host::AnchorPager;\npub fn f() {}\n";
         let hhits =
             scan_llm_runtime_isolation_in_source(bad_host, "adapters/llm/src/kernel_adapter.rs");

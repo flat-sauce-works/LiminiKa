@@ -69,11 +69,17 @@ pub const WIRE_FLAG_LEDGER_FILES: &[&str] = &[
     "substrate/interpretation/ffi/src/types.rs",
 ];
 
+/// Public C-ABI types header path audited by parity, wire, and manifest SSOT pipelines.
+pub const C_TYPES_HEADER_REL_PATH: &str = "ffi/include/liminika/lmnk_types.h";
+
 /// Public C-ABI header and C++20 smoke-test paths audited by Layout Contract 2.
 pub const C_ABI_HEADER_REL_PATH: &str = "ffi/include/liminika/lmnk_abi.h";
 
 /// C++20 smoke-test path verified for 100% `sizeof`/`alignof`/`offsetof` coverage.
 pub const C_ABI_SMOKE_TEST_REL_PATH: &str = "ffi/tests/test_c_abi_smoke.cpp";
+
+/// Auto-generated static C-ABI contract IR derived strictly from C headers and layout proofs.
+pub const ABI_MANIFEST_REL_PATH: &str = "ffi/abi_manifest.json";
 
 /// Canonical list of all monitored `#[repr(C)]` wire PODs across `Lv.0..=Lv.3`.
 pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
@@ -385,7 +391,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "external_fault",
             "active_mask",
         ],
-        reserved_fields: &["reserved"],
+        reserved_fields: &["reserved", "reserved_tail"],
     },
     MonitoredWirePod {
         rust_name: "LmnkKernelPolicy",
@@ -399,7 +405,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "junction_policy",
             "step_budget_limit",
         ],
-        reserved_fields: &["reserved"],
+        reserved_fields: &["reserved", "reserved_tail"],
     },
     MonitoredWirePod {
         rust_name: "LmnkKernelStepParams",
@@ -457,7 +463,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "forbid_tags",
             "forbid_restrict",
         ],
-        reserved_fields: &["reserved"],
+        reserved_fields: &["reserved", "reserved_tail"],
     },
     MonitoredWirePod {
         rust_name: "LmnkTraceBankStepResult",
@@ -492,7 +498,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
         defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Input,
         fields: &["op", "axis_count", "specs", "samples_q15", "fault_mask"],
-        reserved_fields: &["reserved", "reserved_tail"],
+        reserved_fields: &["reserved", "reserved_pad", "reserved_tail"],
     },
     MonitoredWirePod {
         rust_name: "LmnkSectionInput",
@@ -514,7 +520,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "format_minor",
             "timestamp_epoch_sec",
         ],
-        reserved_fields: &[],
+        reserved_fields: &["reserved_tail"],
     },
     MonitoredWirePod {
         rust_name: "LmnkContainerVerifyReport",
@@ -544,14 +550,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
         c_typedef: Some("lmnk_container_section_view_t"),
         defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Output,
-        fields: &[
-            "kind",
-            "flags",
-            "offset",
-            "payload_crc32",
-            "payload_ptr",
-            "payload_len",
-        ],
+        fields: &["kind", "flags", "offset", "payload_len"],
         reserved_fields: &[],
     },
     MonitoredWirePod {
@@ -574,7 +573,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "flags",
             "branches",
         ],
-        reserved_fields: &["reserved"],
+        reserved_fields: &["reserved_tail"],
     },
     MonitoredWirePod {
         rust_name: "LmnkShadowVerdict",

@@ -37,7 +37,8 @@
 *.gz binary
 *.zst binary
 
-# Auto-generated lockfiles and generated maps (collapse in GitHub diffs and language stats)
+# Auto-generated lockfiles, maps, and ABI contract IR (collapse in GitHub diffs and language stats)
 Cargo.lock linguist-generated=true
 **/Cargo.lock linguist-generated=true
 docs/maps/*.md linguist-generated=true
+ffi/abi_manifest.json linguist-generated=true

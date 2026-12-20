@@ -20,17 +20,17 @@ use std::rc::Rc;
 
 use liminika_core::TraceDeposit;
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK,
-    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
     PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResidualPolicy,
-    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, match_verified,
+    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
 };
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN,
     PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_TOPOLOGY_VIEW, PolicyTag,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
-    TensionKind,
+    PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
+    TagClause, TemporalKind, TensionKind,
 };
 use liminika_runtime::{
     AbsenceClockMode, CrossBoundaryLinkBlueprint, DecayUnitSec, DormantSpaceState,
@@ -950,12 +950,41 @@ fn runtime_nominal_skips_timeless_problem_reevaluates_once_and_drives_banks_and_
     assert!(m2.contains("ACTIVE") || m2.contains("FROZEN"));
 
     // 5. Affine Clearance<Commit, JunctionMatchInfo> mutation consumes the witness by value.
-    let policy = JunctionPolicy::with_egress_triad();
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let fa = ChannelFace::new(0, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
-    let fb = ChannelFace::new(1, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
-    let link = match_verified(&fa, &fb, &policy).unwrap();
-    let commit_clearance = link.mint_commit_clearance(&policy).unwrap();
+    let step_commit = |tag_b: PolicyTag| {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 2;
+        topo.lane_count = 1;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(tag_b, 0, 0);
+        topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+        topo.recompute_masks();
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+            contact_lens: ContactLens::open(0x1122_3344, 0),
+            junction_policy: JunctionPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+        };
+        let mut state = KernelState::new(0, 0);
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(0b11, 0b11, 0);
+        input.observations[0] = PortObservation {
+            locality_sig: 0x1122_3344,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        input.observations[1] = PortObservation {
+            locality_sig: 0x1122_3344,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        step_kernel(&topo, &policy, &mut state, &input).take_commit_clearance()
+    };
+    let commit_clearance = step_commit(PolicyTag::NONE).unwrap();
 
     // Untrusted clearance cannot commit (verified via compile/runtime policy): move commit witness.
     let next_bp = GraphBlueprint {
@@ -984,10 +1013,7 @@ fn runtime_nominal_skips_timeless_problem_reevaluates_once_and_drives_banks_and_
     assert_eq!(rt.graph().len(), 2);
     assert_eq!(rt.graph().name(SpaceId(0)), Some("root_v2"));
     // Verify untrusted/ephemeral junction cannot mint commit clearance in the first place.
-    let untrusted =
-        ChannelFace::new(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
-    let link_u = match_verified(&fa, &untrusted, &policy).unwrap();
-    assert!(link_u.mint_commit_clearance(&policy).is_none());
+    assert!(step_commit(PolicyTag::new(POLICY_TAG_UNTRUSTED_IN)).is_none());
 }
 
 #[derive(Default)]

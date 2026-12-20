@@ -19,16 +19,16 @@ use std::time::Instant;
 
 use liminika_core::{BoundBank, TraceBank, TraceDeposit};
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, KernelState,
-    LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    ContactLens, JunctionMatchInfo, JunctionPolicy, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
     PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, StepBudget,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, match_verified,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_CROSS_SPACE,
-    PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
-    TemporalKind,
+    BoundaryPulse, Clearance, Commit, LACUNA_CODE_EXTERIOR, Lacuna, LogicalEpoch,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_CROSS_SPACE, PolicyTag, PortObservation, Q7_MAX,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
 };
 use liminika_runtime::{
     AbsenceClockMode, DecayUnitSec, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId,
@@ -39,6 +39,41 @@ use liminika_runtime::{
     StepRequest, TelemetryScope, TopologyGraph, WallClockSec, compute_topology_crc32,
     validate_archive_relative_path,
 };
+
+fn step_test_commit_clearance(tag_b: PolicyTag) -> Option<Clearance<Commit, JunctionMatchInfo>> {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 2;
+    topo.lane_count = 1;
+    topo.ports[0] = PortSpec::new(PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, PORT_ROLE_ANCHOR);
+    topo.ports[1] = PortSpec::new(tag_b, 0, 0);
+    topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+    topo.recompute_masks();
+    let policy = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        contact_lens: ContactLens::open(0x1122_3344, 0),
+        junction_policy: JunctionPolicy::with_egress_triad(),
+        step_budget_limit: 8,
+    };
+    let mut state = KernelState::new(0, 0);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.observations[0] = PortObservation {
+        locality_sig: 0x1122_3344,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        conflict_q7: 64,
+        confidence_q7: Q7_MAX,
+        ..PortObservation::unobserved()
+    };
+    input.observations[1] = PortObservation {
+        locality_sig: 0x1122_3344,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        conflict_q7: 64,
+        confidence_q7: Q7_MAX,
+        ..PortObservation::unobserved()
+    };
+    step_kernel(&topo, &policy, &mut state, &input).take_commit_clearance()
+}
 
 fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
     [
@@ -815,20 +850,10 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
     .expect("pager");
     assert_eq!(pager.graph().len(), 1);
 
-    let policy = JunctionPolicy::with_egress_triad();
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let trusted_a =
-        ChannelFace::new(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
-    let untrusted_b =
-        ChannelFace::new(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
-    let untrusted_link = match_verified(&trusted_a, &untrusted_b, &policy).unwrap();
-    assert!(untrusted_link.mint_commit_clearance(&policy).is_none());
+    assert!(step_test_commit_clearance(PolicyTag::new(POLICY_TAG_UNTRUSTED_IN)).is_none());
 
-    let trusted_b = ChannelFace::new(3, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
-    let verified_link = match_verified(&trusted_a, &trusted_b, &policy).unwrap();
-    let commit_clearance = verified_link
-        .mint_commit_clearance(&policy)
-        .expect("trusted commit clearance");
+    let commit_clearance =
+        step_test_commit_clearance(PolicyTag::NONE).expect("trusted commit clearance");
     pager
         .commit_graph_mutation(commit_clearance, &bp2, DecayUnitSec::DISABLED)
         .expect("atomic graph swap");
@@ -879,7 +904,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
         ],
         cross_links: Vec::new(),
     };
-    let commit_clearance_2 = verified_link.mint_commit_clearance(&policy).unwrap();
+    let commit_clearance_2 = step_test_commit_clearance(PolicyTag::NONE).unwrap();
     assert_eq!(
         TopologyGraph::commit_mutation(commit_clearance_2, &cyclic_bp).unwrap_err(),
         GraphError::CycleDetected
@@ -1896,19 +1921,12 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         .unwrap();
     assert!(!before_slots.is_empty());
 
-    let policy = JunctionPolicy::with_egress_triad();
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let trusted_a =
-        ChannelFace::new(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
-    let trusted_b = ChannelFace::new(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
-    let verified_link = match_verified(&trusted_a, &trusted_b, &policy).unwrap();
-
     // Failed blueprint audit must not notify on_slot_evicted and must leave residents intact.
     let bad_bp = GraphBlueprint {
         spaces: Vec::new(),
         cross_links: Vec::new(),
     };
-    let bad_clearance = verified_link.mint_commit_clearance(&policy).unwrap();
+    let bad_clearance = step_test_commit_clearance(PolicyTag::NONE).unwrap();
     assert!(
         runtime
             .commit_topology_mutation(
@@ -1952,7 +1970,7 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         }],
         cross_links: Vec::new(),
     };
-    let ok_clearance = verified_link.mint_commit_clearance(&policy).unwrap();
+    let ok_clearance = step_test_commit_clearance(PolicyTag::NONE).unwrap();
     runtime
         .commit_topology_mutation(
             ok_clearance,

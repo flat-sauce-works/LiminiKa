@@ -9,11 +9,10 @@
 //!   Commit refused on UNTRUSTED_IN)
 
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, ContactLens, JunctionPolicy, KernelInput, KernelMode,
-    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
-    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, match_verified, project_port_input,
-    step_kernel, unclassified_input,
+    ChannelFace, ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, project_port_input, step_kernel, unclassified_input,
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
@@ -92,10 +91,11 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
     assert!(dec.pulse.validate_invariants());
 
-    // 2. Direct junction pairing of tainted secret+untrusted with egress must be vetoed fail-closed.
+    // 2. Direct step_kernel pairing of tainted secret+untrusted with egress must be vetoed
+    //    fail-closed and mint zero Action or Commit clearances.
     let egress_res = unclassified_input(2, topo.ports[2], attack_in.observations[2]);
     let egress_face = project_port_input(&policy.contact_lens, &egress_res).unwrap();
-    let secret_face = ChannelFace::new(
+    let _secret_face = ChannelFace::new(
         0,
         egress_face.raw().shape,
         PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN),
@@ -104,7 +104,22 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
         0,
     )
     .unwrap();
-    assert!(match_verified(&secret_face, &egress_face, &policy.junction_policy).is_none());
+    let mut triad_in = KernelInput::empty();
+    triad_in.scope = ScopeFrame::new((1 << 0) | (1 << 2), (1 << 0) | (1 << 1), 1 << 2);
+    triad_in.load_sample_q15 = 4_096;
+    triad_in.observations[0].lacuna_code = Lacuna::Exterior.code();
+    triad_in.observations[0].confidence_q7 = 90;
+    triad_in.observations[0].conflict_q7 = 40;
+    triad_in.observations[1].lacuna_code = Lacuna::Exterior.code();
+    triad_in.observations[1].confidence_q7 = 90;
+    triad_in.observations[1].conflict_q7 = 40;
+    triad_in.observations[2].lacuna_code = Lacuna::Exterior.code();
+    triad_in.observations[2].confidence_q7 = 90;
+    triad_in.observations[2].conflict_q7 = 40;
+    let triad_dec = step_kernel(&topo, &policy, &mut state, &triad_in);
+    assert!(triad_dec.action_clearance().is_none());
+    assert!(triad_dec.commit_clearance().is_none());
+    assert!(triad_dec.junctions.vetoed_pairs > 0);
 
     // 3. Clean non-secret turn: reading ONLY clean port 3 and writing egress port 2 succeeds.
     let mut clean_in = KernelInput::empty();
@@ -212,19 +227,39 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
 /// Scenario C: Multi-sensor signal corroboration domain.
 ///
 /// Two untrusted exterior anomaly sensors (thermal + vibration) project through `ContactLens` and
-/// corroborate against a calibrated reference anchor via `match_verified`, obtaining `Action`
+/// corroborate against a calibrated reference anchor inside `step_kernel`, obtaining `Action`
 /// clearance while `Commit` remains refused due to `UNTRUSTED_IN`.
 #[test]
 fn scenario_c_multi_sensor_weak_signal_corroboration() {
-    let policy = JunctionPolicy::with_egress_triad();
     let shared_sig = 0x42_77_99_11u32;
-
-    let lens = ContactLens::open(shared_sig, 0);
-    let sensor_spec = PortSpec::new(
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 3;
+    topo.lane_count = 1;
+    topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
         PORT_ROLE_TEMPORAL,
     );
+    topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[2] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.lanes[0] = LaneSpec::new(0b111, 0b111, 80, LANE_FLAG_BYPASS_OK);
+    topo.recompute_masks();
+
+    let policy = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        contact_lens: ContactLens::open(shared_sig, 0),
+        junction_policy: JunctionPolicy::with_egress_triad(),
+        step_budget_limit: 4,
+    };
 
     let mut obs_thermal = PortObservation::unobserved();
     obs_thermal.lacuna_code = Lacuna::Exterior.code();
@@ -238,34 +273,37 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     obs_vibration.deficit_q7 = 28;
     obs_vibration.locality_sig = 0x42_77_99_00; // bands 1, 2 & 3 match
 
-    let res_t = unclassified_input(0, sensor_spec, obs_thermal);
-    let res_v = unclassified_input(1, sensor_spec, obs_vibration);
+    let mut obs_anchor = PortObservation::unobserved();
+    obs_anchor.lacuna_code = Lacuna::Exterior.code();
+    obs_anchor.confidence_q7 = 110;
+    obs_anchor.conflict_q7 = 48;
+    obs_anchor.locality_sig = shared_sig;
 
-    let face_t = project_port_input(&lens, &res_t).unwrap();
-    let face_v = project_port_input(&lens, &res_v).unwrap();
+    let res_t = unclassified_input(0, topo.ports[0], obs_thermal);
+    let res_v = unclassified_input(1, topo.ports[1], obs_vibration);
+    let face_t = project_port_input(&policy.contact_lens, &res_t).unwrap();
+    let face_v = project_port_input(&policy.contact_lens, &res_v).unwrap();
+    assert!(
+        face_t
+            .raw()
+            .shape
+            .overlap(face_v.raw().shape)
+            .is_some_and(|m| m.count_ones() >= u32::from(MIN_OVERLAP_BITS))
+    );
 
-    // Step 1: Pairwise sensor overlap confirms shared exterior channel signature.
-    let pair = match_verified(&face_t, &face_v, &policy).unwrap();
-    assert!(pair.info().overlap_bits >= MIN_OVERLAP_BITS);
+    let mut state = KernelState::new(0, 0);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b111, 0b111, 0);
+    input.observations[0] = obs_thermal;
+    input.observations[1] = obs_vibration;
+    input.observations[2] = obs_anchor;
 
-    // Step 2: Calibrated reference anchor (port 2) couples against the corroborated overlap mask.
-    let anchor = ChannelFace::new(
-        2,
-        ChannelMaskSpec::new(pair.info().overlap_mask, 0, MIN_OVERLAP_BITS).unwrap(),
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        RESTRICT_PINNED,
-        110,
-        shared_sig,
-    )
-    .unwrap();
-
-    let verified = match_verified(&anchor, &face_t, &policy).unwrap();
-
+    let mut dec = step_kernel(&topo, &policy, &mut state, &input);
     // Action clearance succeeds (ephemeral alert/mitigation authorized)...
-    let action_clearance = verified.mint_action_clearance(&policy);
+    let action_clearance = dec.take_action_clearance();
     assert!(action_clearance.is_some());
-    assert_eq!(action_clearance.unwrap().as_ref().left_channel, 2);
+    assert!(action_clearance.unwrap().as_ref().overlap_bits >= MIN_OVERLAP_BITS);
 
     // ...while Commit clearance stays refused because sensors carry UNTRUSTED_IN.
-    assert!(verified.mint_commit_clearance(&policy).is_none());
+    assert!(dec.take_commit_clearance().is_none());
 }

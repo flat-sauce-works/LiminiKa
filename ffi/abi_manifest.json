@@ -1,0 +1,888 @@
+{
+  "schema_version": 1,
+  "generated_by": "cargo xtask --abi-manifest",
+  "sources": ["ffi/include/liminika/lmnk_types.h", "ffi/include/liminika/lmnk_abi.h", "ffi/tests/test_c_abi_smoke.cpp"],
+  "abi": {
+    "version_major": 0,
+    "version_minor": 10,
+    "version_patch": 0,
+    "version_string": "0.10.0",
+    "version_hex": "0x00000A00",
+    "compat_mask": "0xFFFF0000",
+    "container_format_version": "0x00000A00",
+    "byte_order": "little_endian",
+    "error_atomicity_exceptions": 0
+  },
+  "status_bands": [
+    {"band": "ok", "min": 0, "max": 0},
+    {"band": "call_boundary", "min": -9, "max": -1},
+    {"band": "domain_state", "min": -19, "max": -10},
+    {"band": "wire_container", "min": -29, "max": -20},
+    {"band": "confinement_security", "min": -39, "max": -30}
+  ],
+  "status_codes": [
+    {"name": "LMNK_OK", "code": 0, "band": "ok"},
+    {"name": "LMNK_ERR_INVALID_ARGUMENT", "code": -1, "band": "call_boundary"},
+    {"name": "LMNK_ERR_NULL_POINTER", "code": -2, "band": "call_boundary"},
+    {"name": "LMNK_ERR_ALIGNMENT", "code": -3, "band": "call_boundary"},
+    {"name": "LMNK_ERR_STRUCT_SIZE", "code": -4, "band": "call_boundary"},
+    {"name": "LMNK_ERR_BUFFER_TOO_SMALL", "code": -5, "band": "call_boundary"},
+    {"name": "LMNK_ERR_PANIC_CAUGHT", "code": -6, "band": "call_boundary"},
+    {"name": "LMNK_ERR_INVALID_STATE", "code": -10, "band": "domain_state"},
+    {"name": "LMNK_ERR_TOPOLOGY_INVALID", "code": -11, "band": "domain_state"},
+    {"name": "LMNK_ERR_CAPACITY_EXHAUSTED", "code": -12, "band": "domain_state"},
+    {"name": "LMNK_ERR_NOT_FOUND", "code": -13, "band": "domain_state"},
+    {"name": "LMNK_ERR_VERSION_MISMATCH", "code": -20, "band": "wire_container"},
+    {"name": "LMNK_ERR_CONTAINER_CORRUPTED", "code": -21, "band": "wire_container"},
+    {"name": "LMNK_ERR_LOCAL_CONTAMINATION", "code": -30, "band": "confinement_security"}
+  ],
+  "capability_flags": [
+    {"name": "LMNK_CAP_SWAR_BASELINE", "bit": 0, "mask": 1},
+    {"name": "LMNK_CAP_SIMD_AVX2", "bit": 1, "mask": 2},
+    {"name": "LMNK_CAP_SIMD_NEON", "bit": 2, "mask": 4},
+    {"name": "LMNK_CAP_SIMD_WASM128", "bit": 3, "mask": 8},
+    {"name": "LMNK_CAP_ZERO_ALLOC_CORE", "bit": 4, "mask": 16},
+    {"name": "LMNK_CAP_ZERO_FLOAT_KERNEL", "bit": 5, "mask": 32},
+    {"name": "LMNK_CAP_CONTAINER_CRC32", "bit": 6, "mask": 64},
+    {"name": "LMNK_CAP_LACUNA_TABLE_64B", "bit": 7, "mask": 128},
+    {"name": "LMNK_CAP_SHADOW_SELECT", "bit": 8, "mask": 256}
+  ],
+  "functions": [
+    {
+      "name": "lmnk_abi_version_hex",
+      "return_type": "uint32_t",
+      "params": []
+    },
+    {
+      "name": "lmnk_abi_version_string",
+      "return_type": "const char*",
+      "params": []
+    },
+    {
+      "name": "lmnk_status_to_string",
+      "return_type": "const char*",
+      "params": [
+        {"name": "status", "c_type": "lmnk_status_t"}
+      ]
+    },
+    {
+      "name": "lmnk_abi_info",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "info_out", "c_type": "lmnk_abi_info_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_topology_validate",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "topology", "c_type": "const lmnk_space_topology_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_topology_finalize",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "topology_inout", "c_type": "lmnk_space_topology_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_kernel_state_init",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "initial_load_q15", "c_type": "uint16_t"},
+        {"name": "residual_floor_q7", "c_type": "uint8_t"},
+        {"name": "state_out", "c_type": "lmnk_kernel_state_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_kernel_step",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "topology", "c_type": "const lmnk_space_topology_t*"},
+        {"name": "policy", "c_type": "const lmnk_kernel_policy_t*"},
+        {"name": "state_inout", "c_type": "lmnk_kernel_state_t*"},
+        {"name": "params", "c_type": "const lmnk_kernel_step_params_t*"},
+        {"name": "pulse_out", "c_type": "lmnk_boundary_pulse_t*"},
+        {"name": "decision_out", "c_type": "lmnk_kernel_step_decision_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_eval_public_default",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "params", "c_type": "const lmnk_public_eval_params_t*"},
+        {"name": "pulse_out", "c_type": "lmnk_boundary_pulse_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_lacuna_table_validate",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "table", "c_type": "const lmnk_lacuna_rule_table_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_lacuna_table_eval",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "table", "c_type": "const lmnk_lacuna_rule_table_t*"},
+        {"name": "raw_lanes4", "c_type": "uint8_t"},
+        {"name": "active_mask", "c_type": "uint8_t"},
+        {"name": "out_lacuna", "c_type": "uint8_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_lacuna_table_apply_reject",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "base", "c_type": "const lmnk_lacuna_rule_table_t*"},
+        {"name": "filter", "c_type": "const lmnk_reject_filter_t*"},
+        {"name": "out_table", "c_type": "lmnk_lacuna_rule_table_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_shadow_select_best",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "params", "c_type": "const lmnk_shadow_select_params_t*"},
+        {"name": "out_verdict", "c_type": "lmnk_shadow_verdict_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_trace_bank_step",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "bank_inout", "c_type": "lmnk_trace_bank_t*"},
+        {"name": "params", "c_type": "const lmnk_trace_bank_step_params_t*"},
+        {"name": "result_out", "c_type": "lmnk_trace_bank_step_result_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_bound_bank_observe",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "bank_inout", "c_type": "lmnk_bound_bank_t*"},
+        {"name": "params", "c_type": "const lmnk_bound_bank_observe_params_t*"},
+        {"name": "summary_out", "c_type": "lmnk_bound_summary_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_container_write",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "params", "c_type": "const lmnk_container_write_params_t*"},
+        {"name": "sections", "c_type": "const lmnk_section_input_t*"},
+        {"name": "section_count", "c_type": "size_t"},
+        {"name": "out_buf", "c_type": "uint8_t*"},
+        {"name": "out_capacity", "c_type": "size_t"},
+        {"name": "out_written", "c_type": "size_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_container_verify",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "bytes", "c_type": "const uint8_t*"},
+        {"name": "byte_len", "c_type": "size_t"},
+        {"name": "report_out", "c_type": "lmnk_container_verify_report_t*"}
+      ]
+    },
+    {
+      "name": "lmnk_container_find_section",
+      "return_type": "lmnk_status_t",
+      "params": [
+        {"name": "bytes", "c_type": "const uint8_t*"},
+        {"name": "byte_len", "c_type": "size_t"},
+        {"name": "kind", "c_type": "uint16_t"},
+        {"name": "view_out", "c_type": "lmnk_container_section_view_t*"}
+      ]
+    }
+  ],
+  "pods": [
+    {
+      "c_type": "lmnk_policy_clause_t",
+      "rust_type": "PolicyClause",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 4,
+      "align": 2,
+      "fields": [
+        {"name": "watch_mask", "c_type": "uint16_t", "offset": 0},
+        {"name": "bad_pattern", "c_type": "uint16_t", "offset": 2}
+      ]
+    },
+    {
+      "c_type": "lmnk_tag_clause_t",
+      "rust_type": "TagClause",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 2,
+      "align": 1,
+      "fields": [
+        {"name": "watch_mask", "c_type": "uint8_t", "offset": 0},
+        {"name": "bad_pattern", "c_type": "uint8_t", "offset": 1}
+      ]
+    },
+    {
+      "c_type": "lmnk_scope_frame_t",
+      "rust_type": "ScopeFrame",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 8,
+      "align": 2,
+      "fields": [
+        {"name": "focal_mask", "c_type": "uint16_t", "offset": 0},
+        {"name": "read_mask", "c_type": "uint16_t", "offset": 2},
+        {"name": "write_mask", "c_type": "uint16_t", "offset": 4},
+        {"name": "reserved", "c_type": "uint16_t", "offset": 6}
+      ]
+    },
+    {
+      "c_type": "lmnk_port_observation_t",
+      "rust_type": "PortObservation",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {"name": "locality_sig", "c_type": "uint32_t", "offset": 0},
+        {"name": "pressure_q15", "c_type": "uint16_t", "offset": 4},
+        {"name": "reserved", "c_type": "uint16_t", "offset": 6},
+        {"name": "lacuna_code", "c_type": "uint8_t", "offset": 8},
+        {"name": "policy_tag", "c_type": "uint8_t", "offset": 9},
+        {"name": "restrict_mask", "c_type": "uint8_t", "offset": 10},
+        {"name": "conflict_q7", "c_type": "uint8_t", "offset": 11},
+        {"name": "deficit_q7", "c_type": "uint8_t", "offset": 12},
+        {"name": "confidence_q7", "c_type": "uint8_t", "offset": 13},
+        {"name": "obs_flags", "c_type": "uint8_t", "offset": 14},
+        {"name": "age_epochs", "c_type": "uint8_t", "offset": 15}
+      ]
+    },
+    {
+      "c_type": "lmnk_boundary_pulse_t",
+      "rust_type": "BoundaryPulse",
+      "direction": "output",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 64,
+      "align": 4,
+      "fields": [
+        {"name": "epoch_id", "c_type": "uint32_t", "offset": 0},
+        {"name": "locality_sig", "c_type": "uint32_t", "offset": 4},
+        {"name": "parent_delta_epochs", "c_type": "uint32_t", "offset": 8},
+        {"name": "source_port_mask", "c_type": "uint16_t", "offset": 12},
+        {"name": "selected_port_mask", "c_type": "uint16_t", "offset": 14},
+        {"name": "dropped_port_mask", "c_type": "uint16_t", "offset": 16},
+        {"name": "vetoed_clause_mask", "c_type": "uint16_t", "offset": 18},
+        {"name": "egress_blocked_mask", "c_type": "uint16_t", "offset": 20},
+        {"name": "pressure_q15", "c_type": "uint16_t", "offset": 22},
+        {"name": "pressure_delta_q15", "c_type": "int16_t", "offset": 24},
+        {"name": "pulse_flags", "c_type": "uint16_t", "offset": 26},
+        {"name": "tension_port_mask", "c_type": "uint16_t", "offset": 28},
+        {"name": "space_tag", "c_type": "uint16_t", "offset": 30},
+        {"name": "active_lane_mask", "c_type": "uint8_t", "offset": 32},
+        {"name": "primary_lane", "c_type": "uint8_t", "offset": 33},
+        {"name": "tag_violation_mask", "c_type": "uint8_t", "offset": 34},
+        {"name": "active_tag_mask", "c_type": "uint8_t", "offset": 35},
+        {"name": "taint_restrict_mask", "c_type": "uint8_t", "offset": 36},
+        {"name": "state_code", "c_type": "uint8_t", "offset": 37},
+        {"name": "trigger_code", "c_type": "uint8_t", "offset": 38},
+        {"name": "headroom_q7", "c_type": "uint8_t", "offset": 39},
+        {"name": "deficit_q7", "c_type": "uint8_t", "offset": 40},
+        {"name": "conflict_q7", "c_type": "uint8_t", "offset": 41},
+        {"name": "residual_q7", "c_type": "uint8_t", "offset": 42},
+        {"name": "verified_link_count", "c_type": "uint8_t", "offset": 43},
+        {"name": "budget_remaining", "c_type": "uint8_t", "offset": 44},
+        {"name": "confidence_q7", "c_type": "uint8_t", "offset": 45},
+        {"name": "tension_q7", "c_type": "uint8_t", "offset": 46},
+        {"name": "tension_kind", "c_type": "uint8_t", "offset": 47},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 16, "offset": 48}
+      ]
+    },
+    {
+      "c_type": "lmnk_lacuna_rule_table_t",
+      "rust_type": "LmnkLacunaRuleTable",
+      "direction": "bidirectional",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 64,
+      "align": 1,
+      "fields": [
+        {"name": "packed", "c_type": "uint8_t", "array_len": 64, "offset": 0}
+      ]
+    },
+    {
+      "c_type": "lmnk_reject_filter_t",
+      "rust_type": "LmnkRejectFilter",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 64,
+      "align": 1,
+      "fields": [
+        {"name": "packed", "c_type": "uint8_t", "array_len": 64, "offset": 0}
+      ]
+    },
+    {
+      "c_type": "lmnk_port_spec_t",
+      "rust_type": "PortSpec",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 4,
+      "align": 1,
+      "fields": [
+        {"name": "policy_tag", "c_type": "uint8_t", "offset": 0},
+        {"name": "restrict_mask", "c_type": "uint8_t", "offset": 1},
+        {"name": "role_flags", "c_type": "uint8_t", "offset": 2},
+        {"name": "reserved", "c_type": "uint8_t", "offset": 3}
+      ]
+    },
+    {
+      "c_type": "lmnk_lane_spec_t",
+      "rust_type": "LaneSpec",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 8,
+      "align": 2,
+      "fields": [
+        {"name": "port_mask", "c_type": "uint16_t", "offset": 0},
+        {"name": "required_mask", "c_type": "uint16_t", "offset": 2},
+        {"name": "base_priority_q7", "c_type": "uint8_t", "offset": 4},
+        {"name": "lane_flags", "c_type": "uint8_t", "offset": 5},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 2, "offset": 6}
+      ]
+    },
+    {
+      "c_type": "lmnk_space_topology_t",
+      "rust_type": "SpaceTopology",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 216,
+      "align": 2,
+      "fields": [
+        {"name": "valid_port_mask", "c_type": "uint16_t", "offset": 0},
+        {"name": "pinned_port_mask", "c_type": "uint16_t", "offset": 2},
+        {"name": "port_count", "c_type": "uint8_t", "offset": 4},
+        {"name": "lane_count", "c_type": "uint8_t", "offset": 5},
+        {"name": "flags", "c_type": "uint8_t", "offset": 6},
+        {"name": "reserved", "c_type": "uint8_t", "offset": 7},
+        {"name": "ports", "c_type": "lmnk_port_spec_t", "array_len": 16, "offset": 8},
+        {"name": "lanes", "c_type": "lmnk_lane_spec_t", "array_len": 8, "offset": 72},
+        {"name": "policy_clauses", "c_type": "lmnk_policy_clause_t", "array_len": 16, "offset": 136},
+        {"name": "tag_clauses", "c_type": "lmnk_tag_clause_t", "array_len": 8, "offset": 200}
+      ]
+    },
+    {
+      "c_type": "lmnk_physical_bound_spec_t",
+      "rust_type": "PhysicalBoundSpec",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 8,
+      "align": 2,
+      "fields": [
+        {"name": "ceiling_q15", "c_type": "uint16_t", "offset": 0},
+        {"name": "floor_q15", "c_type": "uint16_t", "offset": 2},
+        {"name": "ema_shift", "c_type": "uint8_t", "offset": 4},
+        {"name": "recovery_q7", "c_type": "uint8_t", "offset": 5},
+        {"name": "min_headroom_q7", "c_type": "uint8_t", "offset": 6},
+        {"name": "reserved", "c_type": "uint8_t", "offset": 7}
+      ]
+    },
+    {
+      "c_type": "lmnk_resource_bound_t",
+      "rust_type": "ResourceBound",
+      "direction": "bidirectional",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 8,
+      "align": 2,
+      "fields": [
+        {"name": "baseline_q15", "c_type": "uint16_t", "offset": 0},
+        {"name": "headroom_q7", "c_type": "uint8_t", "offset": 2},
+        {"name": "deficit_q7", "c_type": "uint8_t", "offset": 3},
+        {"name": "status_flags", "c_type": "uint8_t", "offset": 4},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 3, "offset": 5}
+      ]
+    },
+    {
+      "c_type": "lmnk_energy_trace_t",
+      "rust_type": "EnergyTrace",
+      "direction": "bidirectional",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 4,
+      "align": 1,
+      "fields": [
+        {"name": "level_q7", "c_type": "uint8_t", "offset": 0},
+        {"name": "floor_q7", "c_type": "uint8_t", "offset": 1},
+        {"name": "deposit_count", "c_type": "uint8_t", "offset": 2},
+        {"name": "emit_count", "c_type": "uint8_t", "offset": 3}
+      ]
+    },
+    {
+      "c_type": "lmnk_kernel_state_t",
+      "rust_type": "KernelState",
+      "direction": "bidirectional",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 20,
+      "align": 4,
+      "fields": [
+        {"name": "epoch_id", "c_type": "uint32_t", "offset": 0},
+        {"name": "resource_bound", "c_type": "lmnk_resource_bound_t", "offset": 4},
+        {"name": "residual_trace", "c_type": "lmnk_energy_trace_t", "offset": 12},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 4, "offset": 16}
+      ]
+    },
+    {
+      "c_type": "lmnk_residual_policy_t",
+      "rust_type": "ResidualPolicy",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 4,
+      "align": 1,
+      "fields": [
+        {"name": "mode", "c_type": "uint8_t", "offset": 0},
+        {"name": "decay_shift", "c_type": "uint8_t", "offset": 1},
+        {"name": "emit_cost_q7", "c_type": "uint8_t", "offset": 2},
+        {"name": "floor_q7", "c_type": "uint8_t", "offset": 3}
+      ]
+    },
+    {
+      "c_type": "lmnk_contact_lens_t",
+      "rust_type": "ContactLens",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {"name": "reference_sig", "c_type": "uint32_t", "offset": 0},
+        {"name": "sig_band_mask", "c_type": "uint32_t", "offset": 4},
+        {"name": "channel_mask", "c_type": "uint16_t", "offset": 8},
+        {"name": "accept_roles", "c_type": "uint8_t", "offset": 10},
+        {"name": "forbid_roles", "c_type": "uint8_t", "offset": 11},
+        {"name": "accept_tags", "c_type": "uint8_t", "offset": 12},
+        {"name": "forbid_tags", "c_type": "uint8_t", "offset": 13},
+        {"name": "lens_flags", "c_type": "uint8_t", "offset": 14},
+        {"name": "reserved", "c_type": "uint8_t", "offset": 15}
+      ]
+    },
+    {
+      "c_type": "lmnk_junction_policy_t",
+      "rust_type": "JunctionPolicy",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 16,
+      "align": 1,
+      "fields": [
+        {"name": "tag_clauses", "c_type": "lmnk_tag_clause_t", "array_len": 8, "offset": 0}
+      ]
+    },
+    {
+      "c_type": "lmnk_trace_slot_t",
+      "rust_type": "TraceSlot",
+      "direction": "bidirectional",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {"name": "id", "c_type": "uint32_t", "offset": 0},
+        {"name": "locality_sig", "c_type": "uint32_t", "offset": 4},
+        {"name": "trace", "c_type": "lmnk_energy_trace_t", "offset": 8},
+        {"name": "policy_tag", "c_type": "uint8_t", "offset": 12},
+        {"name": "restrict_mask", "c_type": "uint8_t", "offset": 13},
+        {"name": "age_epochs", "c_type": "uint8_t", "offset": 14},
+        {"name": "flags", "c_type": "uint8_t", "offset": 15}
+      ]
+    },
+    {
+      "c_type": "lmnk_bound_summary_t",
+      "rust_type": "BoundSummary",
+      "direction": "output",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 8,
+      "align": 1,
+      "fields": [
+        {"name": "min_headroom_q7", "c_type": "uint8_t", "offset": 0},
+        {"name": "max_deficit_q7", "c_type": "uint8_t", "offset": 1},
+        {"name": "bottleneck_axis", "c_type": "uint8_t", "offset": 2},
+        {"name": "any_ceiling_or_fault", "c_type": "uint8_t", "offset": 3},
+        {"name": "permit_irreversible", "c_type": "uint8_t", "offset": 4},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 3, "offset": 5}
+      ]
+    },
+    {
+      "c_type": "lmnk_abi_info_t",
+      "rust_type": "LmnkAbiInfo",
+      "direction": "output",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_abi_info_init",
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "abi_version_hex", "c_type": "uint32_t", "offset": 4},
+        {"name": "capability_flags", "c_type": "lmnk_capability_flags_t", "offset": 8},
+        {"name": "container_signature", "c_type": "uint32_t", "offset": 16},
+        {"name": "container_version_hex", "c_type": "uint32_t", "offset": 20},
+        {"name": "size_port_observation", "c_type": "uint32_t", "offset": 24},
+        {"name": "size_boundary_pulse", "c_type": "uint32_t", "offset": 28},
+        {"name": "size_space_topology", "c_type": "uint32_t", "offset": 32},
+        {"name": "size_kernel_state", "c_type": "uint32_t", "offset": 36},
+        {"name": "size_trace_bank", "c_type": "uint32_t", "offset": 40},
+        {"name": "size_bound_bank", "c_type": "uint32_t", "offset": 44},
+        {"name": "size_rule_table", "c_type": "uint32_t", "offset": 48},
+        {"name": "size_bound_summary", "c_type": "uint32_t", "offset": 52},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 56}
+      ]
+    },
+    {
+      "c_type": "lmnk_kernel_policy_t",
+      "rust_type": "LmnkKernelPolicy",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_kernel_policy_init",
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "bound_spec", "c_type": "lmnk_physical_bound_spec_t", "offset": 4},
+        {"name": "residual", "c_type": "lmnk_residual_policy_t", "offset": 12},
+        {"name": "contact_lens", "c_type": "lmnk_contact_lens_t", "offset": 16},
+        {"name": "junction_policy", "c_type": "lmnk_junction_policy_t", "offset": 32},
+        {"name": "step_budget_limit", "c_type": "uint8_t", "offset": 48},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 7, "offset": 49},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 56}
+      ]
+    },
+    {
+      "c_type": "lmnk_kernel_step_params_t",
+      "rust_type": "LmnkKernelStepParams",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_kernel_step_params_init",
+      "size": 288,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "scope", "c_type": "lmnk_scope_frame_t", "offset": 4},
+        {"name": "observations", "c_type": "lmnk_port_observation_t", "array_len": 16, "offset": 12},
+        {"name": "load_sample_q15", "c_type": "uint16_t", "offset": 268},
+        {"name": "external_fault", "c_type": "uint8_t", "offset": 270},
+        {"name": "reserved", "c_type": "uint8_t", "offset": 271},
+        {"name": "lane_scores_q7", "c_type": "uint8_t", "array_len": 8, "offset": 272},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 280}
+      ]
+    },
+    {
+      "c_type": "lmnk_kernel_step_decision_t",
+      "rust_type": "LmnkKernelStepDecision",
+      "direction": "output",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_kernel_step_decision_init",
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "resolved_port_mask", "c_type": "uint16_t", "offset": 4},
+        {"name": "dropped_port_mask", "c_type": "uint16_t", "offset": 6},
+        {"name": "egress_blocked_mask", "c_type": "uint16_t", "offset": 8},
+        {"name": "candidate_mask", "c_type": "uint16_t", "offset": 10},
+        {"name": "primary_lane", "c_type": "uint8_t", "offset": 12},
+        {"name": "active_lane_mask", "c_type": "uint8_t", "offset": 13},
+        {"name": "decision_flags", "c_type": "uint8_t", "offset": 14},
+        {"name": "emitted_residual_q7", "c_type": "uint8_t", "offset": 15},
+        {"name": "budget_remaining", "c_type": "uint8_t", "offset": 16},
+        {"name": "junction_link_count", "c_type": "uint8_t", "offset": 17},
+        {"name": "junction_vetoed_pairs", "c_type": "uint8_t", "offset": 18},
+        {"name": "action_clearance_count", "c_type": "uint8_t", "offset": 19},
+        {"name": "commit_clearance_count", "c_type": "uint8_t", "offset": 20},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 3, "offset": 21},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 24}
+      ]
+    },
+    {
+      "c_type": "lmnk_public_eval_params_t",
+      "rust_type": "LmnkPublicEvalParams",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_public_eval_params_init",
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "locality_sig", "c_type": "uint32_t", "offset": 4},
+        {"name": "pressure_q15", "c_type": "uint16_t", "offset": 8},
+        {"name": "load_sample_q15", "c_type": "uint16_t", "offset": 10},
+        {"name": "raw_lanes4", "c_type": "uint8_t", "offset": 12},
+        {"name": "policy_tag", "c_type": "uint8_t", "offset": 13},
+        {"name": "restrict_mask", "c_type": "uint8_t", "offset": 14},
+        {"name": "conflict_q7", "c_type": "uint8_t", "offset": 15},
+        {"name": "deficit_q7", "c_type": "uint8_t", "offset": 16},
+        {"name": "confidence_q7", "c_type": "uint8_t", "offset": 17},
+        {"name": "external_fault", "c_type": "uint8_t", "offset": 18},
+        {"name": "active_mask", "c_type": "uint8_t", "offset": 19},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 4, "offset": 20},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 24}
+      ]
+    },
+    {
+      "c_type": "lmnk_trace_bank_t",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 256,
+      "align": 4,
+      "fields": [
+        {"name": "slots", "c_type": "lmnk_trace_slot_t", "array_len": 16, "offset": 0}
+      ]
+    },
+    {
+      "c_type": "lmnk_trace_bank_step_params_t",
+      "rust_type": "LmnkTraceBankStepParams",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_trace_bank_step_params_init",
+      "size": 40,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "op", "c_type": "uint32_t", "offset": 4},
+        {"name": "id", "c_type": "uint32_t", "offset": 8},
+        {"name": "locality_sig", "c_type": "uint32_t", "offset": 12},
+        {"name": "sig_band_mask", "c_type": "uint32_t", "offset": 16},
+        {"name": "policy_tag", "c_type": "uint8_t", "offset": 20},
+        {"name": "restrict_mask", "c_type": "uint8_t", "offset": 21},
+        {"name": "amount_q7", "c_type": "uint8_t", "offset": 22},
+        {"name": "floor_q7", "c_type": "uint8_t", "offset": 23},
+        {"name": "threshold_q7", "c_type": "uint8_t", "offset": 24},
+        {"name": "emit_cost_q7", "c_type": "uint8_t", "offset": 25},
+        {"name": "decay_shift", "c_type": "uint8_t", "offset": 26},
+        {"name": "forbid_tags", "c_type": "uint8_t", "offset": 27},
+        {"name": "forbid_restrict", "c_type": "uint8_t", "offset": 28},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 3, "offset": 29},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 32}
+      ]
+    },
+    {
+      "c_type": "lmnk_trace_bank_step_result_t",
+      "rust_type": "LmnkTraceBankStepResult",
+      "direction": "output",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_trace_bank_step_result_init",
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "id", "c_type": "uint32_t", "offset": 4},
+        {"name": "slot_index", "c_type": "uint16_t", "offset": 8},
+        {"name": "active_count", "c_type": "uint16_t", "offset": 10},
+        {"name": "pinned_count", "c_type": "uint16_t", "offset": 12},
+        {"name": "reclaimed_count", "c_type": "uint16_t", "offset": 14},
+        {"name": "found", "c_type": "uint8_t", "offset": 16},
+        {"name": "emitted_q7", "c_type": "uint8_t", "offset": 17},
+        {"name": "matched_bands", "c_type": "uint8_t", "offset": 18},
+        {"name": "policy_tag", "c_type": "uint8_t", "offset": 19},
+        {"name": "restrict_mask", "c_type": "uint8_t", "offset": 20},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 3, "offset": 21},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 24}
+      ]
+    },
+    {
+      "c_type": "lmnk_bound_bank_t",
+      "rust_type": "LmnkBoundBank",
+      "direction": "bidirectional",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 132,
+      "align": 2,
+      "fields": [
+        {"name": "axis_count", "c_type": "uint8_t", "offset": 0},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 3, "offset": 1},
+        {"name": "specs", "c_type": "lmnk_physical_bound_spec_t", "array_len": 8, "offset": 4},
+        {"name": "bounds", "c_type": "lmnk_resource_bound_t", "array_len": 8, "offset": 68}
+      ]
+    },
+    {
+      "c_type": "lmnk_bound_bank_observe_params_t",
+      "rust_type": "LmnkBoundBankObserveParams",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_bound_bank_observe_params_init",
+      "size": 104,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "op", "c_type": "uint32_t", "offset": 4},
+        {"name": "axis_count", "c_type": "uint8_t", "offset": 8},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 3, "offset": 9},
+        {"name": "specs", "c_type": "lmnk_physical_bound_spec_t", "array_len": 8, "offset": 12},
+        {"name": "samples_q15", "c_type": "uint16_t", "array_len": 8, "offset": 76},
+        {"name": "fault_mask", "c_type": "uint8_t", "offset": 92},
+        {"name": "reserved_pad", "c_type": "uint8_t", "array_len": 3, "offset": 93},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 96}
+      ]
+    },
+    {
+      "c_type": "lmnk_section_input_t",
+      "rust_type": "LmnkSectionInput",
+      "direction": "input",
+      "pointer_free": false,
+      "struct_size_versioned": false,
+      "size_64": 24,
+      "size_32": 16,
+      "align_64": 8,
+      "align_32": 4,
+      "fields": [
+        {"name": "payload", "c_type": "const uint8_t*", "offset": 0},
+        {"name": "payload_len", "c_type": "size_t", "offset_64": 8, "offset_32": 4},
+        {"name": "kind", "c_type": "uint16_t", "offset_64": 16, "offset_32": 8},
+        {"name": "flags", "c_type": "uint16_t", "offset_64": 18, "offset_32": 10},
+        {"name": "reserved", "c_type": "uint32_t", "offset_64": 20, "offset_32": 12}
+      ]
+    },
+    {
+      "c_type": "lmnk_container_write_params_t",
+      "rust_type": "LmnkContainerWriteParams",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_container_write_params_init",
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "container_flags", "c_type": "uint32_t", "offset": 4},
+        {"name": "topology_crc32", "c_type": "uint32_t", "offset": 8},
+        {"name": "profile_kind", "c_type": "uint16_t", "offset": 12},
+        {"name": "format_minor", "c_type": "uint16_t", "offset": 14},
+        {"name": "timestamp_epoch_sec", "c_type": "uint64_t", "offset": 16},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 24}
+      ]
+    },
+    {
+      "c_type": "lmnk_container_verify_report_t",
+      "rust_type": "LmnkContainerVerifyReport",
+      "direction": "output",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_container_verify_report_init",
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "signature", "c_type": "uint32_t", "offset": 4},
+        {"name": "version", "c_type": "uint32_t", "offset": 8},
+        {"name": "topology_crc32", "c_type": "uint32_t", "offset": 12},
+        {"name": "container_flags", "c_type": "uint32_t", "offset": 16},
+        {"name": "profile_kind", "c_type": "uint16_t", "offset": 20},
+        {"name": "format_minor", "c_type": "uint16_t", "offset": 22},
+        {"name": "total_size", "c_type": "uint64_t", "offset": 24},
+        {"name": "timestamp_epoch_sec", "c_type": "uint64_t", "offset": 32},
+        {"name": "header_crc32", "c_type": "uint32_t", "offset": 40},
+        {"name": "section_table_crc32", "c_type": "uint32_t", "offset": 44},
+        {"name": "section_count", "c_type": "uint16_t", "offset": 48},
+        {"name": "header_reserved", "c_type": "uint16_t", "offset": 50},
+        {"name": "is_local", "c_type": "uint8_t", "offset": 52},
+        {"name": "is_portable", "c_type": "uint8_t", "offset": 53},
+        {"name": "reserved", "c_type": "uint8_t", "array_len": 2, "offset": 54},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 56}
+      ]
+    },
+    {
+      "c_type": "lmnk_container_section_view_t",
+      "rust_type": "LmnkContainerSectionView",
+      "direction": "output",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_container_section_view_init",
+      "size": 24,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "kind", "c_type": "uint16_t", "offset": 4},
+        {"name": "flags", "c_type": "uint16_t", "offset": 6},
+        {"name": "offset", "c_type": "uint32_t", "offset": 8},
+        {"name": "payload_len", "c_type": "uint32_t", "offset": 12},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 16}
+      ]
+    },
+    {
+      "c_type": "lmnk_shadow_branch_t",
+      "rust_type": "LmnkShadowBranch",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": false,
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {"name": "lacuna", "c_type": "uint8_t", "offset": 0},
+        {"name": "flags", "c_type": "uint8_t", "offset": 1},
+        {"name": "reserved", "c_type": "uint16_t", "offset": 2},
+        {"name": "cost", "c_type": "uint32_t", "offset": 4},
+        {"name": "branch_tag", "c_type": "uint32_t", "offset": 8},
+        {"name": "reserved_tail", "c_type": "uint32_t", "offset": 12}
+      ]
+    },
+    {
+      "c_type": "lmnk_shadow_select_params_t",
+      "rust_type": "LmnkShadowSelectParams",
+      "direction": "input",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_shadow_select_params_init",
+      "size": 80,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "zone_mode", "c_type": "uint8_t", "offset": 4},
+        {"name": "active_mask", "c_type": "uint8_t", "offset": 5},
+        {"name": "required_mask", "c_type": "uint8_t", "offset": 6},
+        {"name": "flags", "c_type": "uint8_t", "offset": 7},
+        {"name": "branches", "c_type": "lmnk_shadow_branch_t", "array_len": 4, "offset": 8},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 72}
+      ]
+    },
+    {
+      "c_type": "lmnk_shadow_verdict_t",
+      "rust_type": "LmnkShadowVerdict",
+      "direction": "output",
+      "pointer_free": true,
+      "struct_size_versioned": true,
+      "init_helper": "lmnk_shadow_verdict_init",
+      "size": 24,
+      "align": 8,
+      "fields": [
+        {"name": "struct_size", "c_type": "uint32_t", "offset": 0},
+        {"name": "status", "c_type": "uint8_t", "offset": 4},
+        {"name": "outcome_lacuna", "c_type": "uint8_t", "offset": 5},
+        {"name": "selected_slot", "c_type": "uint8_t", "offset": 6},
+        {"name": "why_rejected_mask", "c_type": "uint8_t", "offset": 7},
+        {"name": "selected_cost", "c_type": "uint32_t", "offset": 8},
+        {"name": "selected_branch_tag", "c_type": "uint32_t", "offset": 12},
+        {"name": "reserved_tail", "c_type": "uint64_t", "offset": 16}
+      ]
+    }
+  ]
+}

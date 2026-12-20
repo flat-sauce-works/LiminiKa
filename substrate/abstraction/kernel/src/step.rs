@@ -205,6 +205,13 @@ impl KernelDecision {
         self.junctions.primary_commit_clearance.as_ref()
     }
 
+    /// Consumes and returns the one-shot `Action` clearance witness via move semantics.
+    #[inline(always)]
+    #[must_use]
+    pub fn take_action_clearance(&mut self) -> Option<Clearance<Action, JunctionMatchInfo>> {
+        self.junctions.primary_action_clearance.take()
+    }
+
     /// Consumes and returns the one-shot `Commit` clearance witness via move semantics.
     #[inline(always)]
     #[must_use]

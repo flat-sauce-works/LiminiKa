@@ -2,14 +2,15 @@
 
 ## 1. Overview & Binary Contract
 
-`liminika-ffi` (`substrate/interpretation/ffi`, built as `cdylib` + `staticlib` + `rlib`) exposes a minimal, zero-allocation, zero-external-dependency C11/C++20 ABI strictly over the pure LiminiKa kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
+`liminika-ffi` (`substrate/interpretation/ffi`, built as `cdylib` + `staticlib` + `rlib`) exposes a minimal, zero-allocation, zero-external-dependency C11/C++20 boundary gate strictly over the pure LiminiKa kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 
-Four self-contained headers live under [`ffi/include/liminika/`](../../ffi/include/liminika/):
+Four self-contained headers live under [`ffi/include/liminika/`](../../ffi/include/liminika/), paired with a single-SSOT derived static contract IR at [`ffi/abi_manifest.json`](../../ffi/abi_manifest.json):
 
 - [`liminika.h`](../../ffi/include/liminika/liminika.h): Canonical umbrella header (includes `lmnk_config.h`, `lmnk_types.h`, and `lmnk_abi.h`).
 - [`lmnk_config.h`](../../ffi/include/liminika/lmnk_config.h): Portability, natural alignment (`LMNK_ALIGNOF`), visibility (`LMNK_API` / `LMNK_CALL`), `LMNK_NODISCARD`, `LMNK_MAYBE_UNUSED`, `LMNK_NOEXCEPT`, `LMNK_CONSTEXPR`, and `LMNK_STATIC_ASSERT`.
-- [`lmnk_types.h`](../../ffi/include/liminika/lmnk_types.h): Version and capability constants, 14 status codes, structural capacities, flags, `LMNK_PACK_LANES4(l0, l1, l2, l3)`, **36** zero-padding natural-aligned (`align <= 8 B`) `#[repr(C)]` POD layouts, and compile-time `sizeof`/`alignof` assertions matching `substrate/interpretation/ffi/src/types.rs` 1:1.
-- [`lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h): Exactly **17** exported `lmnk_*` C-ABI functions (100% reentrant and thread-safe with zero global mutable state).
+- [`lmnk_types.h`](../../ffi/include/liminika/lmnk_types.h): Version and capability constants, 14 status codes organized into 4 semantic bands, structural capacities, flags, `LMNK_PACK_LANES4(l0, l1, l2, l3)`, **36** zero-padding natural-aligned (`align <= 8 B`) `#[repr(C)]` POD layouts, **13** `LMNK_CONSTEXPR` `lmnk_*_init(void)` constructors for every versioned POD, and compile-time `sizeof`/`alignof` assertions matching `substrate/interpretation/ffi/src/types.rs` 1:1.
+- [`lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h): Exactly **18** exported `lmnk_*` C-ABI functions (100% reentrant and thread-safe with zero global mutable state).
+- [`abi_manifest.json`](../../ffi/abi_manifest.json): Auto-generated RFC 8259 static contract IR derived strictly from `lmnk_types.h`, `lmnk_abi.h`, and `ffi/tests/test_c_abi_smoke.cpp` via `cargo xtask --abi-manifest` / `cargo xtask --sync-maps` for downstream thin language bindings (C++20, Python, C#, Go).
 
 ### 1.1 ABI Invariants
 
@@ -18,13 +19,21 @@ Four self-contained headers live under [`ffi/include/liminika/`](../../ffi/inclu
   - `LMNK_ABI_VERSION_HEX = 0x0000_0A00`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_0000` (major-level bitmask), `LMNK_ABI_VERSION_STRING = "0.10.0"`.
   - `LMNK_CONTAINER_FORMAT_VERSION = 0x0000_0A00`.
   - SemVer handshake helper `LMNK_ABI_IS_COMPATIBLE(runtime_ver, compiled_ver)` enforces exact minor equality while `major == 0`, and same-major with `runtime_minor >= compiled_minor` for `major >= 1`.
-- **Natural Alignment (`<= 8 B`) Across All 36 PODs**: Over-aligned (`align(64)`) C-ABI POD requirements are completely eliminated so standard heap allocators, Python `ctypes`, C# `P/Invoke`, and Go `cgo` interoperate without custom aligned buffers or compiler padding warnings. `lmnk_boundary_pulse_t` is `64 B` (`align(4)`), `lmnk_lacuna_rule_table_t` and `lmnk_reject_filter_t` are `64 B` (`align(1)`, endian-independent), `lmnk_shadow_branch_t` / `lmnk_shadow_select_params_t` / `lmnk_shadow_verdict_t` are `16 B` / `80 B` / `24 B` (`align(4)`), and `lmnk_bound_bank_t` is `132 B` (`align(2)`).
-- **Bidirectional Prefix-Compat (`struct_size`)**: All 12 versioned `struct_size`-prefixed PODs route through `InPrefixCopy<T>` and `OutPrefixSlot<'a, T>` (`ffi_ptr.rs`) without forming `&T`/`&mut T` over caller storage:
+- **Natural Alignment (`<= 8 B`) & 10-Year Versioned POD Freeze**:
+  - Over-aligned (`align(64)`) C-ABI POD requirements are completely eliminated so standard heap allocators, Python `ctypes`, C# `P/Invoke`, and Go `cgo` interoperate without custom aligned buffers or compiler padding warnings.
+  - All **13** `struct_size`-versioned PODs satisfy `sizeof(T) % 8 == 0`, `LMNK_ALIGNOF(T) == LMNK_ALIGNOF(uint64_t)` (`8 B`), `0 B` implicit padding, an 8-byte-aligned trailing `uint64_t reserved_tail` zero-enforced forward-extension reserve, and a matching `LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR <type> <prefix>_init(void) LMNK_NOEXCEPT` constructor.
+  - `lmnk_container_section_view_t` is a fixed **24-byte** pointer-free descriptor across 32-bit and 64-bit targets (`offset`, `payload_len`, with guaranteed postconditions `offset % 64 == 0`, `payload_len > 0`, and `offset + payload_len <= byte_len`); callers in every language slice container payloads directly from their verified input byte buffer.
+  - `lmnk_boundary_pulse_t` is `64 B` (`align(4)`), `lmnk_lacuna_rule_table_t` and `lmnk_reject_filter_t` are `64 B` (`align(1)`, endian-independent), `lmnk_shadow_branch_t` is `16 B` (`align(4)`), and `lmnk_bound_bank_t` is `132 B` (`align(2)`).
+- **Bidirectional Prefix-Compat (`struct_size`)**: All **13** versioned `struct_size`-prefixed PODs route through safe byte-level prefix decoding (`decode_prefix_input`) and `MaybeUninit<u8>` output writers (`OutPrefixSlot<'a, T>`) in `ffi_ptr.rs` without forming `&T`/`&mut T` over caller storage:
   - Case A (older caller `caller_size < dll_size`, `>= MIN_PREFIX_SIZE`): reads/writes strictly `caller_size` bytes with Zero-Is-Safest tail fill on input.
   - Case B (newer caller `size_of::<T>() < caller_size <= size_of::<T>() + 256`): enforces zero tail on input (`LMNK_ERR_INVALID_ARGUMENT` on non-zero unknown tail) and zero-fills `dll_size..caller_size` on output while stamping `struct_size = dll_size`.
-- **Zero Heap Allocation, Zero Opaque Handles, & Reentrancy**: All kernel state, state banks, rule tables, shadow descriptors, observations, pulses, and buffers are caller-owned fixed-capacity PODs operated directly in place (`0 calls / 0 B` verified across all 17 exports by `substrate/interpretation/ffi/tests/zero_alloc.rs`, zero global mutable state). For GC-managed languages (`ctypes`/`P/Invoke`), `lmnk_container_find_section` exposes stable `(offset, payload_len)` coordinates alongside `payload_ptr` so callers can slice without retaining raw pointers across GC moves.
+- **Zero Heap Allocation, Zero Opaque Handles, & Reentrancy**: All kernel state, state banks, rule tables, shadow descriptors, observations, pulses, and buffers are caller-owned fixed-capacity PODs operated directly in place (`0 calls / 0 B` verified across all 18 exports by `substrate/interpretation/ffi/tests/zero_alloc.rs`, zero global mutable state).
 - **Zero `void*` & Zero Floating-Point**: Every pointer parameter is strongly typed (`const uint8_t*`, `uint8_t*`, or concrete POD struct pointers), and zero `f32`/`f64` values cross the ABI.
-- **Strict `reserved == 0`, Zero-UB POD Validation & Error Atomicity**: Every C-readable struct uses fixed-width integer primitives only with zero implicit padding. All pointer inputs route through `substrate/interpretation/ffi/src/ffi_ptr.rs` (capped at `19` audited `unsafe` blocks under `EA-03`) and check `is_null()`, Strict Provenance `ptr.is_aligned()`, `caller_size`-width byte-range disjointness, leading `uint32_t struct_size`, strict `reserved == 0` across all input PODs, Q15/Q7 numeric ranges, and execute inside root `ffi_guard`/`std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`). Every error return — including `LMNK_ERR_NOT_FOUND` — preserves caller output/inout buffers byte-for-byte unchanged (except documented size-query `*out_written` on `LMNK_ERR_BUFFER_TOO_SMALL`). All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
+- **Zero-Exception Error Atomicity, Strict `reserved == 0`, & Audited `unsafe` Cap (`<= 18`)**:
+  - All pointer inputs route through `substrate/interpretation/ffi/src/ffi_ptr.rs` (3 audited `unsafe` blocks in `ffi_ptr.rs` + 15 pointer-taking exports = **18** total audited `unsafe` blocks under `EA-03`, with zero `assume_init`, zero `transmute`, zero `c_void`, zero `cast_mut`) and check `is_null()`, Strict Provenance `ptr.is_aligned()`, `caller_size`-width byte-range disjointness, leading `uint32_t struct_size`, strict `reserved == 0` across all input PODs, Q15/Q7 numeric ranges, and execute inside root `ffi_guard`/`std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`).
+  - **Zero exceptions to Error Atomicity**: On ANY non-`LMNK_OK` return across all 18 exports — including `LMNK_ERR_BUFFER_TOO_SMALL` and `LMNK_ERR_NOT_FOUND` — every caller `*out` and `*inout` buffer remains byte-for-byte unchanged. Size-query mode on `lmnk_container_write` (`out_buf == NULL && out_capacity == 0`) validates inputs, writes `*out_written = required`, and returns `LMNK_OK`.
+  - `lmnk_shadow_select_best` scrubs stack temporaries on `SHADOW_ZONE_CONFINED` paths before returning.
+  - All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
 - **Mandatory Result Checking**: Every export carries `LMNK_NODISCARD`. Canonical byte order is Little-Endian.
 
 ### 1.2 Capability Flags (`lmnk_abi_info_t.capability_flags`)
@@ -43,9 +52,9 @@ Four self-contained headers live under [`ffi/include/liminika/`](../../ffi/inclu
 
 ---
 
-## 2. Exported Function Surface (17 Functions)
+## 2. Exported Function Surface (18 Functions)
 
-Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,lacuna_table,shadow,state_banks,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests.
+Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,lacuna_table,shadow,state_banks,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests and `ffi/abi_manifest.json`.
 
 ### 2.1 Version Handshake & Diagnostics (4 Functions)
 
@@ -54,16 +63,17 @@ Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,lacuna_table,shadow,
 | `lmnk_abi_version_hex` | `(void) -> uint32_t` | Returns `0x00000A00U`. |
 | `lmnk_abi_version_string` | `(void) -> const char*` | Returns static NUL-terminated `"0.10.0"`. |
 | `lmnk_status_to_string` | `(lmnk_status_t) -> const char*` | Maps status code to a static ASCII symbolic name. |
-| `lmnk_abi_info` | `(lmnk_abi_info_t* info_out) -> lmnk_status_t` | Validates `info_out->struct_size` (Prefix-Compat) and populates ABI version, capabilities, container constants (`container_signature`, `container_version_hex = 0x0000_0A00`), and key POD sizes (`size_rule_table = 64`, `size_bound_summary = 8`, etc.) (`0 alloc`). |
+| `lmnk_abi_info` | `(lmnk_abi_info_t* info_out) -> lmnk_status_t` | Validates `info_out->struct_size` (Prefix-Compat, `64 B`) and populates ABI version, capabilities, container constants (`container_signature`, `container_version_hex = 0x0000_0A00`), and key POD sizes (`0 alloc`). |
 
-### 2.2 Spatial Kernel Single-Path Arbitration & Public Default Evaluation (4 Functions)
+### 2.2 Spatial Kernel Single-Path Arbitration, Topology Finalization & Public Default (5 Functions)
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
 | `lmnk_topology_validate` | `(const lmnk_space_topology_t* topology) -> lmnk_status_t` | Validates a 216-byte `lmnk_space_topology_t` fail-closed (`0 alloc`). |
+| `lmnk_topology_finalize` | `(lmnk_space_topology_t* topology_inout) -> lmnk_status_t` | Copies onto stack, checks `port_count <= 16`, derives `valid_port_mask` and `pinned_port_mask` via `recompute_masks()`, validates fail-closed, and writes back strictly on `LMNK_OK` (`0 alloc`, idempotent, unchanged on error). |
 | `lmnk_kernel_state_init` | `(uint16_t initial_load_q15, uint8_t residual_floor_q7, lmnk_kernel_state_t* state_out) -> lmnk_status_t` | Initializes a 20-byte `lmnk_kernel_state_t` (`initial_load_q15 <= 32768`, `residual_floor_q7 <= 127`). |
-| `lmnk_kernel_step` | `(const lmnk_space_topology_t*, const lmnk_kernel_policy_t*, lmnk_kernel_state_t*, const lmnk_kernel_step_params_t*, lmnk_boundary_pulse_t*, lmnk_kernel_step_decision_t*) -> lmnk_status_t` | Validates topology once via `ValidatedTopologyRef`, executes one single-path `Lv.1` arbitration step (`k <= 1` single best lane), updates `state_inout`, emits a 64-byte (`align(4)`) `lmnk_boundary_pulse_t`, and optionally fills a 24-byte `lmnk_kernel_step_decision_t` (`NULL` permitted). |
-| `lmnk_eval_public_default` | `(const lmnk_public_eval_params_t*, lmnk_boundary_pulse_t*) -> lmnk_status_t` | Evaluates a 24-byte Prefix-Compat public packet over the built-in 4-port public default topology (mapping position-preserving `raw_lanes4` under `active_mask` (`@19`, `0..=0x0F`) onto public ports `0..4`, rejecting inactive-lane garbage and secret/local-only/unknown tags or restrictions fail-closed) and emits a 64-byte (`align(4)`) `lmnk_boundary_pulse_t` (`0 alloc`, `0` runtime dep). |
+| `lmnk_kernel_step` | `(const lmnk_space_topology_t*, const lmnk_kernel_policy_t*, lmnk_kernel_state_t*, const lmnk_kernel_step_params_t*, lmnk_boundary_pulse_t*, lmnk_kernel_step_decision_t*) -> lmnk_status_t` | Validates topology once via `ValidatedTopologyRef`, executes one single-path `Lv.1` arbitration step (`k <= 1` single best lane), updates `state_inout`, emits a 64-byte (`align(4)`) `lmnk_boundary_pulse_t`, and optionally fills a 32-byte `lmnk_kernel_step_decision_t` (`NULL` permitted). |
+| `lmnk_eval_public_default` | `(const lmnk_public_eval_params_t*, lmnk_boundary_pulse_t*) -> lmnk_status_t` | Evaluates a 32-byte Prefix-Compat public packet over the built-in 4-port public default topology (mapping position-preserving `raw_lanes4` under `active_mask` (`@19`, `0..=0x0F`) onto public ports `0..4`, rejecting secret/local/egress-blocking tags or restrictions with `LMNK_ERR_LOCAL_CONTAMINATION`) and emits a 64-byte `lmnk_boundary_pulse_t` (`0 alloc`, `0` runtime dep). |
 
 ### 2.3 Universal 64-Byte `LacunaRuleTable`, `RejectFilter` & Width-4 `Shadow` (4 Functions)
 
@@ -72,7 +82,7 @@ Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,lacuna_table,shadow,
 | `lmnk_lacuna_table_validate` | `(const lmnk_lacuna_rule_table_t* table) -> lmnk_status_t` | Exhaustively validates all 256 states of a 64-byte (`align(1)`) `LacunaRuleTable` against the 4-partition constitution (`LMNK_ERR_INVALID_STATE` on violation). |
 | `lmnk_lacuna_table_eval` | `(const lmnk_lacuna_rule_table_t* table, uint8_t raw_lanes4, uint8_t active_mask, uint8_t* out_lacuna) -> lmnk_status_t` | Evaluates one position-preserving 4-lane byte in `O(1)` time while enforcing `active_mask <= 0x0F` and zero inactive-lane bits (`LMNK_ERR_INVALID_ARGUMENT`) plus the point-wise `ALLOWED[max_in]` constitutional check (`LMNK_ERR_INVALID_STATE`) even if `validate` was skipped. |
 | `lmnk_lacuna_table_apply_reject` | `(const lmnk_lacuna_rule_table_t* base, const lmnk_reject_filter_t* filter, lmnk_lacuna_rule_table_t* out_table) -> lmnk_status_t` | Validates all 256 states of `base`, all 256 2-bit codes of `filter` (rejecting code `3` and Arity-0 state-0 veto), enforces strict pointer non-overlap, and writes `base o filter` into `out_table`. |
-| `lmnk_shadow_select_best` | `(const lmnk_shadow_select_params_t* params, lmnk_shadow_verdict_t* out_verdict) -> lmnk_status_t` | Runs strict width-4 zone-typed `Shadow` convergence (`0 = PublicOnly` via `PublicShadowFrame`, `1 = Confined` via `ConfinedShadowFrame`) enforcing `min_size = 80/24 B` with `v1.x` forward-extension tails, `required_mask` non-fallback guards, `VETOED | MASKED` conflict rejection, `why_rejected_mask` disqualification accounting, and 4-tier integer total-order tie-breaking. |
+| `lmnk_shadow_select_best` | `(const lmnk_shadow_select_params_t* params, lmnk_shadow_verdict_t* out_verdict) -> lmnk_status_t` | Runs strict width-4 zone-typed `Shadow` convergence (`0 = PublicOnly` via `PublicShadowFrame`, `1 = Confined` via `ConfinedShadowFrame` with stack scrubbing) enforcing `min_size = 80/24 B` with `v1.x` forward-extension tails, `required_mask` non-fallback guards, `VETOED | MASKED` conflict rejection, `CONFINED`-in-`PublicOnly` rejection with `LMNK_ERR_LOCAL_CONTAMINATION`, `why_rejected_mask` accounting, and 4-tier integer total-order tie-breaking. |
 
 ### 2.4 In-Place Fixed-Capacity State Banks (2 Functions)
 
@@ -85,17 +95,17 @@ Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,lacuna_table,shadow,
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
-| `lmnk_container_write` | `(const lmnk_container_write_params_t*, const lmnk_section_input_t*, size_t section_count, uint8_t* out_buf, size_t out_capacity, size_t* out_written) -> lmnk_status_t` | Encodes typed sections into a 64 B-aligned unified `LMNK` Container (`0x0000_0A00`, with explicit `profile_kind` and `format_minor == 0`). Passing `out_buf == NULL && out_capacity == 0` (or an undersized buffer) returns `LMNK_ERR_BUFFER_TOO_SMALL` and writes the exact required byte length to `*out_written`. |
-| `lmnk_container_verify` | `(const uint8_t* bytes, size_t byte_len, lmnk_container_verify_report_t* report_out) -> lmnk_status_t` | Exhaustively verifies format signature, version (`0x0000_0A00`), `profile_kind`, `format_minor == 0`, flags, `SectionEntry::flags == 0`, local-vs-portable isolation, 64 B alignment, namespaces, and header / section-table / payload CRC32s. |
-| `lmnk_container_find_section` | `(const uint8_t* bytes, size_t byte_len, uint16_t kind, lmnk_container_section_view_t* view_out) -> lmnk_status_t` | Verifies container and returns a zero-copy typed view (`offset`, `payload_ptr`, `payload_len`) of section `kind`, or `LMNK_ERR_NOT_FOUND` if absent. |
+| `lmnk_container_write` | `(const lmnk_container_write_params_t*, const lmnk_section_input_t*, size_t section_count, uint8_t* out_buf, size_t out_capacity, size_t* out_written) -> lmnk_status_t` | Encodes typed sections into a 64 B-aligned unified `LMNK` Container (`0x0000_0A00`, `format_minor == 0` enforced with `LMNK_ERR_VERSION_MISMATCH`). Passing `out_buf == NULL && out_capacity == 0` validates all inputs, writes the exact required byte count into `*out_written`, and returns `LMNK_OK`. Passing `out_buf == NULL && out_capacity > 0` returns `LMNK_ERR_NULL_POINTER`, and `out_buf != NULL && out_capacity < required` returns `LMNK_ERR_BUFFER_TOO_SMALL` leaving both `out_buf` and `*out_written` unchanged. |
+| `lmnk_container_verify` | `(const uint8_t* bytes, size_t byte_len, lmnk_container_verify_report_t* report_out) -> lmnk_status_t` | Exhaustively verifies format signature, version (`0x0000_0A00`), `profile_kind`, `format_minor == 0` (`LMNK_ERR_VERSION_MISMATCH`), flags, `SectionEntry::flags == 0`, local-vs-portable isolation (`LMNK_ERR_LOCAL_CONTAMINATION`), 64 B alignment, namespaces, and header / section-table / payload CRC32s. `byte_len > LMNK_MAX_CONTAINER_BYTES` returns `LMNK_ERR_INVALID_ARGUMENT`. |
+| `lmnk_container_find_section` | `(const uint8_t* bytes, size_t byte_len, uint16_t kind, lmnk_container_section_view_t* view_out) -> lmnk_status_t` | Verifies container and writes a pointer-free 24-byte `lmnk_container_section_view_t` (`offset`, `payload_len`) for section `kind`, or `LMNK_ERR_NOT_FOUND` if absent (leaving `*view_out` unchanged). |
 
 ---
 
 ## 3. Verified Zero-Padding Natural-Aligned POD Layouts (36 Structs, `align <= 8 B`)
 
-All sizes, alignments, and member offsets below are enforced at compile time on both sides (`LMNK_STATIC_ASSERT` in `lmnk_types.h`, 100% `offsetof` checks in `ffi/tests/test_c_abi_smoke.cpp`, and `const _` `offset_of!` assertions in `substrate/interpretation/ffi/src/types.rs`):
+All sizes, alignments, and member offsets below are enforced at compile time on both sides (`LMNK_STATIC_ASSERT` in `lmnk_types.h`, 100% `offsetof` checks in `ffi/tests/test_c_abi_smoke.cpp`, `const _` `offset_of!` assertions in `substrate/interpretation/ffi/src/types.rs`) and exported into [`ffi/abi_manifest.json`](../../ffi/abi_manifest.json):
 
-| C Type (`lmnk_types.h`) | Rust Counterpart | Size (B) | Align (B) | Leading `struct_size` |
+| C Type (`lmnk_types.h`) | Rust Counterpart | Size (B) | Align (B) | Versioned (`struct_size` + `init()`) |
 | :--- | :--- | ---: | ---: | :---: |
 | `lmnk_policy_clause_t` | `liminika_liminal::PolicyClause` | `4` | `2` | No |
 | `lmnk_tag_clause_t` | `liminika_liminal::TagClause` | `2` | `1` | No |
@@ -118,25 +128,25 @@ All sizes, alignments, and member offsets below are enforced at compile time on 
 | `lmnk_bound_summary_t` | `liminika_core::BoundSummary` | `8` | `1` | No |
 | `lmnk_trace_bank_t` | `liminika_ffi::LmnkTraceBank` | `256` | `4` | No |
 | `lmnk_bound_bank_t` | `liminika_ffi::LmnkBoundBank` | `132` | `2` | No |
-| `lmnk_abi_info_t` | `liminika_ffi::LmnkAbiInfo` | `64` | `8` | Yes (`64`) |
-| `lmnk_kernel_policy_t` | `liminika_ffi::LmnkKernelPolicy` | `52` | `4` | Yes (`52`) |
-| `lmnk_kernel_step_params_t` | `liminika_ffi::LmnkKernelStepParams` | `288` | `4` | Yes (`288`) |
-| `lmnk_kernel_step_decision_t` | `liminika_ffi::LmnkKernelStepDecision` | `24` | `4` | Yes (`24`) |
-| `lmnk_public_eval_params_t` | `liminika_ffi::LmnkPublicEvalParams` | `24` | `4` | Yes (`24`) |
-| `lmnk_trace_bank_step_params_t` | `liminika_ffi::LmnkTraceBankStepParams` | `32` | `4` | Yes (`32`) |
-| `lmnk_trace_bank_step_result_t` | `liminika_ffi::LmnkTraceBankStepResult` | `24` | `4` | Yes (`24`) |
-| `lmnk_bound_bank_observe_params_t` | `liminika_ffi::LmnkBoundBankObserveParams` | `96` | `4` | Yes (`96`) |
-| `lmnk_container_write_params_t` | `liminika_ffi::LmnkContainerWriteParams` | `24` | `8` | Yes (`24`) |
-| `lmnk_container_verify_report_t` | `liminika_ffi::LmnkContainerVerifyReport` | `64` | `8` | Yes (`64`) |
 | `lmnk_section_input_t` | `liminika_ffi::LmnkSectionInput` | `24` (64b) / `16` (32b) | `ptr` | No |
-| `lmnk_container_section_view_t` | `liminika_ffi::LmnkContainerSectionView` | `32` (64b) / `24` (32b) | `ptr` | Yes (`sizeof`) |
 | `lmnk_shadow_branch_t` | `liminika_ffi::LmnkShadowBranch` | `16` | `4` | No |
-| `lmnk_shadow_select_params_t` | `liminika_ffi::LmnkShadowSelectParams` | `80` | `4` | Yes (`80`) |
-| `lmnk_shadow_verdict_t` | `liminika_ffi::LmnkShadowVerdict` | `24` | `4` | Yes (`24`) |
+| `lmnk_abi_info_t` | `liminika_ffi::LmnkAbiInfo` | `64` | `8` | Yes (`64`, `lmnk_abi_info_init`) |
+| `lmnk_kernel_policy_t` | `liminika_ffi::LmnkKernelPolicy` | `64` | `8` | Yes (`64`, `lmnk_kernel_policy_init`) |
+| `lmnk_kernel_step_params_t` | `liminika_ffi::LmnkKernelStepParams` | `288` | `8` | Yes (`288`, `lmnk_kernel_step_params_init`) |
+| `lmnk_kernel_step_decision_t` | `liminika_ffi::LmnkKernelStepDecision` | `32` | `8` | Yes (`32`, `lmnk_kernel_step_decision_init`) |
+| `lmnk_public_eval_params_t` | `liminika_ffi::LmnkPublicEvalParams` | `32` | `8` | Yes (`32`, `lmnk_public_eval_params_init`) |
+| `lmnk_trace_bank_step_params_t` | `liminika_ffi::LmnkTraceBankStepParams` | `40` | `8` | Yes (`40`, `lmnk_trace_bank_step_params_init`) |
+| `lmnk_trace_bank_step_result_t` | `liminika_ffi::LmnkTraceBankStepResult` | `32` | `8` | Yes (`32`, `lmnk_trace_bank_step_result_init`) |
+| `lmnk_bound_bank_observe_params_t` | `liminika_ffi::LmnkBoundBankObserveParams` | `104` | `8` | Yes (`104`, `lmnk_bound_bank_observe_params_init`) |
+| `lmnk_container_write_params_t` | `liminika_ffi::LmnkContainerWriteParams` | `32` | `8` | Yes (`32`, `lmnk_container_write_params_init`) |
+| `lmnk_container_verify_report_t` | `liminika_ffi::LmnkContainerVerifyReport` | `64` | `8` | Yes (`64`, `lmnk_container_verify_report_init`) |
+| `lmnk_container_section_view_t` | `liminika_ffi::LmnkContainerSectionView` | `24` | `8` | Yes (`24`, `lmnk_container_section_view_init`) |
+| `lmnk_shadow_select_params_t` | `liminika_ffi::LmnkShadowSelectParams` | `80` | `8` | Yes (`80`, `lmnk_shadow_select_params_init`) |
+| `lmnk_shadow_verdict_t` | `liminika_ffi::LmnkShadowVerdict` | `24` | `8` | Yes (`24`, `lmnk_shadow_verdict_init`) |
 
 ---
 
-## 4. Four-State `Lacuna` & Status Codes
+## 4. Four-State `Lacuna` & Four-Band Status Codes
 
 ### 4.1 Four-State `Lacuna` (`LMNK_LACUNA_*`)
 
@@ -147,24 +157,24 @@ All sizes, alignments, and member offsets below are enforced at compile time on 
 | `LMNK_LACUNA_EXTERIOR` | `2` | Observed beyond the interior deadband (isolated processing) |
 | `LMNK_LACUNA_UNDEFINED` | `3` | Fault or invariant violation (immediate fail-closed isolation) |
 
-### 4.2 Status Codes (`lmnk_status_t`, 14 Codes)
+### 4.2 Status Codes (`lmnk_status_t`, 14 Codes in 4 Semantic Bands)
 
-| Code | Constant | Meaning |
-| ---: | :--- | :--- |
-| `0` | `LMNK_OK` | Success |
-| `-1` | `LMNK_ERR_INVALID_ARGUMENT` | Out-of-range value, non-zero reserved byte, unknown op tag, or unknown flag |
-| `-3` | `LMNK_ERR_BUFFER_TOO_SMALL` | Caller buffer smaller than required bytes (or `NULL`/`0` size query) |
-| `-4` | `LMNK_ERR_PANIC_CAUGHT` | Internal panic trapped at FFI boundary |
-| `-5` | `LMNK_ERR_NULL_POINTER` | Unexpected `NULL` pointer |
-| `-6` | `LMNK_ERR_INVALID_STATE` | Caller-supplied state POD violated structural invariants |
-| `-7` | `LMNK_ERR_VERSION_MISMATCH` | Container or payload version did not match `0x0000_0A00` |
-| `-8` | `LMNK_ERR_ALIGNMENT` | Pointer did not satisfy required alignment |
-| `-10` | `LMNK_ERR_CAPACITY_EXHAUSTED` | Fixed-capacity state bank saturated (e.g., all slots pinned) |
-| `-20` | `LMNK_ERR_NOT_FOUND` | Requested container section or entry absent |
-| `-50` | `LMNK_ERR_CONTAINER_CORRUPTED` | Container format signature, alignment, span, reserved bytes, or CRC32 failed |
-| `-52` | `LMNK_ERR_TOPOLOGY_INVALID` | `SpaceTopology` failed structural, mask, or TCAM validation |
-| `-102` | `LMNK_ERR_LOCAL_CONTAMINATION` | `CONTAINER_FLAG_LOCAL` contaminated a portable container |
-| `-110` | `LMNK_ERR_STRUCT_SIZE` | Leading `struct_size` did not satisfy Prefix-Compat bounds for this ABI version |
+| Band | Code | Constant | Meaning |
+| :--- | ---: | :--- | :--- |
+| Success (`0`) | `0` | `LMNK_OK` | Success (including `lmnk_container_write(NULL, 0)` size query) |
+| Band 1: Call / Boundary (`-1..-9`) | `-1` | `LMNK_ERR_INVALID_ARGUMENT` | Out-of-range value, non-zero reserved byte, pointer overlap, unknown op/flag, or `byte_len > LMNK_MAX_CONTAINER_BYTES` |
+| Band 1: Call / Boundary (`-1..-9`) | `-2` | `LMNK_ERR_NULL_POINTER` | Unexpected `NULL` pointer (including `lmnk_container_write(NULL, >0)`) |
+| Band 1: Call / Boundary (`-1..-9`) | `-3` | `LMNK_ERR_ALIGNMENT` | Pointer did not satisfy required natural alignment |
+| Band 1: Call / Boundary (`-1..-9`) | `-4` | `LMNK_ERR_STRUCT_SIZE` | Leading `struct_size` did not satisfy Prefix-Compat bounds for this ABI version |
+| Band 1: Call / Boundary (`-1..-9`) | `-5` | `LMNK_ERR_BUFFER_TOO_SMALL` | Caller buffer smaller than required bytes (outputs left untouched) |
+| Band 1: Call / Boundary (`-1..-9`) | `-6` | `LMNK_ERR_PANIC_CAUGHT` | Internal panic trapped at FFI boundary |
+| Band 2: Domain / State (`-10..-19`) | `-10` | `LMNK_ERR_INVALID_STATE` | Caller-supplied state POD or rule table violated structural invariants |
+| Band 2: Domain / State (`-10..-19`) | `-11` | `LMNK_ERR_TOPOLOGY_INVALID` | `SpaceTopology` failed structural, mask, or TCAM validation |
+| Band 2: Domain / State (`-10..-19`) | `-12` | `LMNK_ERR_CAPACITY_EXHAUSTED` | Fixed-capacity state bank saturated (e.g., all slots pinned) |
+| Band 2: Domain / State (`-10..-19`) | `-13` | `LMNK_ERR_NOT_FOUND` | Requested container section or entry absent |
+| Band 3: Wire / Container (`-20..-29`) | `-20` | `LMNK_ERR_VERSION_MISMATCH` | Container major/minor version or `format_minor != 0` did not match `0x0000_0A00` |
+| Band 3: Wire / Container (`-20..-29`) | `-21` | `LMNK_ERR_CONTAINER_CORRUPTED` | Container format signature, alignment, span, reserved bytes, or CRC32 failed |
+| Band 4: Confinement / Security (`-30..-39`) | `-30` | `LMNK_ERR_LOCAL_CONTAMINATION` | Confidential/local/egress-blocked data crossed a public-only or portable boundary |
 
 ---
 
@@ -184,4 +194,4 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-On Windows, run from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`). Header self-containment and `clang-format` compliance can also be checked with `cargo xtask --check-cpp`.
+On Windows, run from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`). Header self-containment and `clang-format` compliance can also be checked with `cargo xtask --check-cpp`, and `ffi/abi_manifest.json` freshness is enforced by `cargo xtask --check`.

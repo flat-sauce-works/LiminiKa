@@ -5,18 +5,20 @@
 //! kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 //!
 //! Design guarantees:
-//! - **17 `extern "C"` exports** covering handshake, single-path spatial kernel + minimal public
-//!   default evaluation, 64-byte universal `LacunaRuleTable`/`RejectFilter` frame evaluation +
-//!   strict width-4 zone-typed `Shadow` selection, two in-place fixed-capacity state banks, and
-//!   `LMNK` (`0x0000_0A00`) binary container I/O.
+//! - **18 `extern "C"` exports** covering handshake, single-path spatial kernel + topology
+//!   finalization + minimal public default evaluation, 64-byte universal `LacunaRuleTable` /
+//!   `RejectFilter` frame evaluation + strict width-4 zone-typed `Shadow` selection, two in-place
+//!   fixed-capacity state banks, and `LMNK` (`0x0000_0A00`) binary container I/O.
 //! - **Zero heap allocation**, **zero opaque handles**, **100% reentrant / thread-safe** (zero
-//!   global mutable state), and **natural alignment (`<= 8 B`) across all 36 PODs**.
+//!   global mutable state), and **natural alignment (`<= 8 B`) across all 36 PODs** (with all 13
+//!   versioned PODs unified to `size % 8 == 0`, `align_of::<u64>()`, and an 8-byte `reserved_tail`).
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
 //! - **Bidirectional Prefix-Compat**: all `struct_size`-prefixed PODs safely support both smaller
-//!   and larger `caller_size` prefixes under Strict Provenance Miri (`0 UB`) and Error Atomicity.
+//!   and larger `caller_size` prefixes under Strict Provenance Miri (`0 UB`) and zero-exception
+//!   Error Atomicity.
 //! - **Isolated FFI pointer shell**: all raw pointer operations are confined to
-//!   `substrate/interpretation/ffi/src/ffi_ptr.rs` (`EA-03`), and every `extern "C"` export is
-//!   wrapped in `std::panic::catch_unwind`.
+//!   `substrate/interpretation/ffi/src/ffi_ptr.rs` (`EA-03`, `3` shell `unsafe` blocks), and every
+//!   `extern "C"` export is wrapped in `std::panic::catch_unwind`.
 
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -49,7 +51,8 @@ pub use self::container::{
     lmnk_container_find_section, lmnk_container_verify, lmnk_container_write,
 };
 pub use self::kernel::{
-    lmnk_eval_public_default, lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_validate,
+    lmnk_eval_public_default, lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_finalize,
+    lmnk_topology_validate,
 };
 pub use self::lacuna_table::{
     lmnk_lacuna_table_apply_reject, lmnk_lacuna_table_eval, lmnk_lacuna_table_validate,
@@ -208,7 +211,18 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
                     LMNK_ERR_STRUCT_SIZE,
                     &[],
                 )?;
-                ffi_ptr::OutPrefixSlot::from_raw_versioned_head(info_out, head, &[])
+                let caller_size = ffi_ptr::validate_prefix_size::<LmnkAbiInfo>(
+                    ffi_ptr::mut_ptr_addr(info_out),
+                    head,
+                    &[],
+                )?;
+                let raw = ffi_ptr::raw_mut_uninit_bytes(
+                    ffi_ptr::out_bytes_ptr(info_out),
+                    caller_size,
+                    ffi_ptr::max_prefix_size::<LmnkAbiInfo>(),
+                    &[],
+                )?;
+                Ok(ffi_ptr::OutPrefixSlot::from_versioned_bytes(raw))
             })()
         } {
             Ok(slot) => slot,
@@ -228,7 +242,7 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             size_bound_bank: size_of::<LmnkBoundBank>() as u32,
             size_rule_table: size_of::<LmnkLacunaRuleTable>() as u32,
             size_bound_summary: size_of::<BoundSummary>() as u32,
-            reserved: [0; 2],
+            reserved_tail: 0,
         };
         out_slot.write(info);
         LMNK_OK

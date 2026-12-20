@@ -24,7 +24,7 @@ const RUST_WIRE_CONST_FILES: &[&str] = &[
 ];
 
 /// Relative path to the public C-ABI types header.
-pub const C_TYPES_HEADER_REL_PATH: &str = "ffi/include/liminika/lmnk_types.h";
+pub use crate::envelope::C_TYPES_HEADER_REL_PATH;
 
 /// Explicit 1:1 mapping from C `#define` macro names in `lmnk_types.h` to Rust `pub const` names
 /// whenever the C macro differs from `LMNK_<RUST_NAME>`.

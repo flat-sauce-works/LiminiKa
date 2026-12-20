@@ -2,25 +2,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Sole thin-shell module in `substrate/interpretation/ffi/src/` permitted to perform raw pointer
-//! dereferencing, slice reconstruction, and bidirectional Prefix-Compat byte copies (`EA-03`).
+//! dereferencing, slice reconstruction, and bidirectional Prefix-Compat byte access (`EA-03`).
 //!
-//! Confines ALL raw pointer operations to exactly `5` audited `unsafe` blocks using strict
+//! Confines ALL raw pointer operations to strictly `3` audited `unsafe` blocks using strict
 //! provenance (`pointer::is_aligned()`, `pointer::addr()`, zero `c_void`, zero `transmute`, zero
-//! `assume_init`, zero heap allocation):
-//! 1. [`read_slice_bounded`] (immutable slice, unversioned POD, and versioned `struct_size` head reads)
-//! 2. [`MutRef::from_raw_disjoint`] (initialized in-out POD borrow)
-//! 3. [`InPrefixCopy::from_raw_disjoint`] (bidirectional Prefix-Compat input copy)
-//! 4. [`OutPrefixSlot::write`] (unversioned write or bidirectional Prefix-Compat copy-out + zeroing)
-//! 5. [`OutBuf::zero_and_take`] (zero-initialized mutable byte output buffer)
+//! `assume_init`, zero `copy_nonoverlapping`, zero `write_bytes`, zero heap allocation):
+//! 1. [`read_slice_bounded`] (immutable slice, unversioned POD, versioned `struct_size` head, and
+//!    Prefix-Compat raw input byte reads)
+//! 2. [`raw_mut_uninit_bytes`] (write-only `&mut [MaybeUninit<u8>]` backing both [`OutPrefixSlot`]
+//!    and [`OutBuf`] without ever reading uninitialized caller memory)
+//! 3. [`MutRef::from_raw_disjoint`] (initialized in-out POD borrow for zero-copy in-place state
+//!    banks and kernel state)
 
 use core::marker::PhantomData;
-use core::mem::{align_of, size_of};
+use core::mem::{MaybeUninit, align_of, size_of};
 
 use liminika_core::MAX_CONTAINER_BYTES;
 
 use crate::types::{
     LMNK_ERR_ALIGNMENT, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_NULL_POINTER, LMNK_ERR_STRUCT_SIZE,
-    LmnkSectionInput, LmnkStatus, OutSlotWrite, PrefixPod,
+    LmnkSectionInput, LmnkStatus, MAX_VERSIONED_POD_BYTES, OutSlotWrite, PrefixPod,
 };
 
 /// Maximum forward-extension byte slack accepted above `size_of::<T>()` in bidirectional
@@ -43,6 +44,45 @@ pub(crate) fn prefix_head_ptr<T: PrefixPod>(
     debug_assert!(size_of::<T>() >= PREFIX_HEAD_BYTES);
     debug_assert!(align_of::<T>() >= align_of::<u32>());
     Ok(ptr.cast::<u32>())
+}
+
+/// Validates non-null, alignment, and `MIN_PREFIX_SIZE` disjointness for a versioned input POD
+/// and returns its leading `u32` `struct_size` pointer for audited reading via
+/// [`read_slice_bounded`].
+#[inline]
+pub(crate) fn prefix_const_head_ptr<T: PrefixPod>(
+    ptr: *const T,
+    disjoint_ranges: &[(usize, usize)],
+) -> Result<*const u32, LmnkStatus> {
+    check_ptr_align(ptr)?;
+    check_disjoint((ptr.addr(), T::MIN_PREFIX_SIZE), disjoint_ranges)?;
+    debug_assert!(size_of::<T>() >= PREFIX_HEAD_BYTES);
+    debug_assert!(align_of::<T>() >= align_of::<u32>());
+    Ok(ptr.cast::<u32>())
+}
+
+/// Casts an already-validated const POD pointer to `*const u8` (provenance-preserving).
+#[inline(always)]
+pub(crate) fn prefix_const_bytes_ptr<T>(ptr: *const T) -> *const u8 {
+    ptr.cast::<u8>()
+}
+
+/// Returns the integer address of a const pointer (provenance-aware, for `EA-03` call sites).
+#[inline(always)]
+pub(crate) fn const_ptr_addr<T>(ptr: *const T) -> usize {
+    ptr.addr()
+}
+
+/// Returns the integer address of a mutable pointer (provenance-aware, for `EA-03` call sites).
+#[inline(always)]
+pub(crate) fn mut_ptr_addr<T>(ptr: *mut T) -> usize {
+    ptr.addr()
+}
+
+/// Casts an already-validated mutable POD pointer to `*mut u8` (provenance-preserving).
+#[inline(always)]
+pub(crate) fn out_bytes_ptr<T>(ptr: *mut T) -> *mut u8 {
+    ptr.cast::<u8>()
 }
 
 /// Returns the inclusive upper byte cap accepted for versioned POD `T` (`size_of::<T>() + 256`).
@@ -92,14 +132,32 @@ pub(crate) fn check_disjoint(
     Ok(())
 }
 
-/// Returns the `(addr, caller_size)` byte span of an acquired [`OutPrefixSlot`].
-#[inline(always)]
-pub(crate) fn out_slot_range<T>(slot: &OutPrefixSlot<'_, T>) -> (usize, usize) {
-    (slot.ptr.addr(), slot.caller_size)
+/// Validates the single-element `struct_size` head read at `ptr` against Prefix-Compat bounds
+/// `[MIN_PREFIX_SIZE, size_of::<T>() + 256]` and full `caller_size`-width disjointness.
+#[inline]
+pub(crate) fn validate_prefix_size<T: PrefixPod>(
+    ptr_addr: usize,
+    head: &[u32],
+    disjoint_ranges: &[(usize, usize)],
+) -> Result<usize, LmnkStatus> {
+    if head.len() != 1 || head.as_ptr().addr() != ptr_addr {
+        return Err(LMNK_ERR_STRUCT_SIZE);
+    }
+    let caller_size = head[0] as usize;
+    if caller_size < T::MIN_PREFIX_SIZE || caller_size > max_prefix_size::<T>() {
+        return Err(LMNK_ERR_STRUCT_SIZE);
+    }
+    check_disjoint((ptr_addr, caller_size), disjoint_ranges)?;
+    Ok(caller_size)
 }
 
-/// Returns the `(addr, caller_size)` byte span of an optional [`OutPrefixSlot`] (`(0, 0)` when
-/// `None`).
+/// Returns the `(addr, byte_len)` span of an acquired [`OutPrefixSlot`].
+#[inline(always)]
+pub(crate) fn out_slot_range<T>(slot: &OutPrefixSlot<'_, T>) -> (usize, usize) {
+    (slot.raw.as_ptr().addr(), slot.raw.len())
+}
+
+/// Returns the `(addr, byte_len)` span of an optional [`OutPrefixSlot`] (`(0, 0)` when `None`).
 #[inline(always)]
 pub(crate) fn opt_out_slot_range<T>(slot: &Option<OutPrefixSlot<'_, T>>) -> (usize, usize) {
     match slot {
@@ -131,74 +189,25 @@ pub(crate) fn validate_section_entry(
     )
 }
 
-/// Owned stack copy of a caller's `struct_size`-prefixed input POD decoded via bidirectional
-/// Prefix-Compat without ever forming `&T` over the caller's raw storage.
-pub(crate) struct InPrefixCopy<T> {
-    value: T,
-}
-
-impl<T> InPrefixCopy<T> {
-    /// Borrows the validated owned copy.
-    #[inline(always)]
-    pub(crate) fn get(&self) -> &T {
-        &self.value
+/// Safely decodes a `struct_size`-prefixed input byte slice via bidirectional Prefix-Compat (`0 unsafe`):
+/// - **Case A (`caller_size < size_of::<T>()`)**: missing tail bytes default to zero (`Zero-Is-Safest`).
+/// - **Case B (`caller_size > size_of::<T>()`)**: rejects any non-zero byte in `size_of::<T>()..caller_size`
+///   with [`LMNK_ERR_INVALID_ARGUMENT`].
+#[inline]
+pub(crate) fn decode_prefix_input<T: PrefixPod>(raw: &[u8]) -> Result<T, LmnkStatus> {
+    let dll_size = size_of::<T>();
+    debug_assert!(dll_size <= MAX_VERSIONED_POD_BYTES);
+    let actual = raw.len();
+    if actual < T::MIN_PREFIX_SIZE || actual > max_prefix_size::<T>() {
+        return Err(LMNK_ERR_STRUCT_SIZE);
     }
-}
-
-impl<T: PrefixPod> InPrefixCopy<T> {
-    /// Validates alignment, leading `struct_size`, disjointness against `disjoint_ranges` at full
-    /// `caller_size` width, and bidirectional Prefix-Compat byte rules before copying into stack
-    /// `T`:
-    /// - **Case A (`caller_size < size_of::<T>()`)**: copies `caller_size` bytes; missing tail
-    ///   defaults to zero (`Zero-Is-Safest`).
-    /// - **Case B (`caller_size > size_of::<T>()`)**: copies `size_of::<T>()` bytes and rejects
-    ///   any non-zero byte in `size_of::<T>()..caller_size` with [`LMNK_ERR_INVALID_ARGUMENT`].
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and aligned, caller must guarantee readable initialized bytes at
-    /// `ptr` for at least `4` bytes (and full `caller_size` bytes once `struct_size` is valid and
-    /// disjoint from mutable outputs).
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn from_raw_disjoint(
-        ptr: *const T,
-        disjoint_ranges: &[(usize, usize)],
-    ) -> Result<Self, LmnkStatus> {
-        check_ptr_align(ptr)?;
-        check_disjoint((ptr.addr(), T::MIN_PREFIX_SIZE), disjoint_ranges)?;
-        debug_assert!(size_of::<T>() >= size_of::<u32>());
-        debug_assert!(align_of::<T>() >= align_of::<u32>());
-        let dll_size = size_of::<T>();
-        let max_size = max_prefix_size::<T>();
-        let mut copy = T::zeroed_pod();
-        // SAFETY: Non-null, alignment, and `MIN_PREFIX_SIZE` disjointness for `T` (with
-        // `struct_size: u32` at offset 0) were verified above. Only the leading `u32` is read
-        // first; full `caller_size` disjointness and `[MIN_PREFIX_SIZE, dll_size + 256]` bounds
-        // are verified BEFORE reading bytes `0..caller_size`, and `&T` is never formed over caller
-        // memory.
-        let _caller_size = unsafe {
-            let actual = ptr.cast::<u32>().read() as usize;
-            if actual < T::MIN_PREFIX_SIZE || actual > max_size {
-                return Err(LMNK_ERR_STRUCT_SIZE);
-            }
-            check_disjoint((ptr.addr(), actual), disjoint_ranges)?;
-            let copy_len = actual.min(dll_size);
-            core::ptr::copy_nonoverlapping(
-                ptr.cast::<u8>(),
-                (&raw mut copy).cast::<u8>(),
-                copy_len,
-            );
-            if actual > dll_size {
-                let tail =
-                    core::slice::from_raw_parts(ptr.cast::<u8>().add(dll_size), actual - dll_size);
-                if tail.iter().any(|&b| b != 0) {
-                    return Err(LMNK_ERR_INVALID_ARGUMENT);
-                }
-            }
-            actual
-        };
-        Ok(Self { value: copy })
+    if actual > dll_size && raw[dll_size..].iter().any(|&b| b != 0) {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
+    let mut padded = [0u8; MAX_VERSIONED_POD_BYTES];
+    let copy_len = actual.min(dll_size);
+    padded[..copy_len].copy_from_slice(&raw[..copy_len]);
+    Ok(T::decode_le_bytes(&padded[..dll_size]))
 }
 
 /// Validated exclusive reference acquired from a caller-owned initialized in-out POD pointer.
@@ -230,158 +239,84 @@ impl<'a, T> MutRef<'a, T> {
     }
 }
 
-/// Validated exclusive write-only output slot supporting both fixed-size unversioned PODs and
-/// bidirectional Prefix-Compat `struct_size` PODs without ever forming `&mut T` over caller
-/// storage (`0` reads of uninitialized tail bytes, strict Error Atomicity).
+/// Validated exclusive write-only output slot over `&'a mut [MaybeUninit<u8>]` supporting both
+/// fixed-size unversioned PODs and bidirectional Prefix-Compat `struct_size` PODs (`0 unsafe` on
+/// write, `0` reads of uninitialized tail bytes, strict Error Atomicity).
 pub(crate) struct OutPrefixSlot<'a, T> {
-    ptr: *mut T,
-    caller_size: usize,
+    raw: &'a mut [MaybeUninit<u8>],
     versioned: bool,
     _marker: PhantomData<&'a mut T>,
 }
 
 impl<'a, T> OutPrefixSlot<'a, T> {
-    /// Validates non-null, alignment, and disjointness for an unversioned fixed-size output POD
-    /// without touching caller memory (`0` reads/writes).
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and aligned, caller must guarantee exclusive writable storage for
-    /// `size_of::<T>()` bytes valid for `'a`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn from_raw_unversioned(
-        ptr: *mut T,
-        disjoint_ranges: &[(usize, usize)],
-    ) -> Result<Self, LmnkStatus> {
-        check_ptr_align(ptr)?;
-        let sz = size_of::<T>();
-        check_disjoint((ptr.addr(), sz), disjoint_ranges)?;
-        Ok(Self {
-            ptr,
-            caller_size: sz,
+    /// Wraps a previously validated unversioned mutable uninit byte slice of length `size_of::<T>()`.
+    #[inline(always)]
+    pub(crate) fn from_unversioned_bytes(raw: &'a mut [MaybeUninit<u8>]) -> Self {
+        debug_assert_eq!(raw.len(), size_of::<T>());
+        Self {
+            raw,
             versioned: false,
             _marker: PhantomData,
-        })
+        }
     }
-}
 
-impl<'a, T: PrefixPod> OutPrefixSlot<'a, T> {
-    /// Validates `caller_size` from the single-element `head` slice previously read at `ptr` via
-    /// [`read_slice_bounded`] (`MIN_PREFIX_SIZE..=size_of + 256`) and disjointness at full
-    /// `caller_size` width without forming `&mut T` or reading bytes beyond offset `4`.
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and aligned, caller must guarantee exclusive writable storage for
-    /// `caller_size` bytes valid for `'a`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn from_raw_versioned_head(
-        ptr: *mut T,
-        head: &[u32],
-        disjoint_ranges: &[(usize, usize)],
-    ) -> Result<Self, LmnkStatus> {
-        check_ptr_align(ptr)?;
-        if head.len() != 1 || head.as_ptr().addr() != ptr.addr() {
-            return Err(LMNK_ERR_STRUCT_SIZE);
-        }
-        let caller_size = head[0] as usize;
-        let max_size = max_prefix_size::<T>();
-        if caller_size < T::MIN_PREFIX_SIZE || caller_size > max_size {
-            return Err(LMNK_ERR_STRUCT_SIZE);
-        }
-        check_disjoint((ptr.addr(), caller_size), disjoint_ranges)?;
-        Ok(Self {
-            ptr,
-            caller_size,
+    /// Wraps a previously validated versioned mutable uninit byte slice of length `caller_size`.
+    #[inline(always)]
+    pub(crate) fn from_versioned_bytes(raw: &'a mut [MaybeUninit<u8>]) -> Self {
+        Self {
+            raw,
             versioned: true,
             _marker: PhantomData,
-        })
+        }
     }
 }
 
 impl<T: OutSlotWrite> OutPrefixSlot<'_, T> {
-    /// Writes `val` into the validated output slot:
-    /// - Unversioned: single `ptr::write(val)`.
+    /// Writes `val` into the validated uninitialized byte slot (`0 unsafe`):
+    /// - Unversioned: encodes exact `size_of::<T>()` little-endian bytes.
     /// - Versioned Case A (`caller_size <= size_of::<T>()`): stamps `struct_size = caller_size`
-    ///   and copies strictly `caller_size` bytes (never writing past the caller's allocation).
+    ///   and writes strictly `caller_size` bytes.
     /// - Versioned Case B (`caller_size > size_of::<T>()`): stamps `struct_size = size_of::<T>()`,
-    ///   copies `size_of::<T>()` bytes, and zero-fills `size_of::<T>()..caller_size`.
+    ///   writes `size_of::<T>()` bytes, and zero-fills `size_of::<T>()..caller_size`.
     #[inline]
-    #[allow(unsafe_code)]
     pub(crate) fn write(self, mut val: T) {
-        // SAFETY: Construction verified non-null, alignment, disjointness, and caller-guaranteed
-        // exclusive writable storage for `self.caller_size` bytes. No prior uninitialized bytes
-        // are read, and Case A/B bounds ensure zero out-of-bounds writes.
-        unsafe {
-            if !self.versioned {
-                self.ptr.write(val);
-            } else {
-                let dll_size = size_of::<T>();
-                let write_len = self.caller_size.min(dll_size);
-                val.stamp_prefix_size(write_len as u32);
-                core::ptr::copy_nonoverlapping(
-                    (&raw const val).cast::<u8>(),
-                    self.ptr.cast::<u8>(),
-                    write_len,
-                );
-                if self.caller_size > dll_size {
-                    self.ptr
-                        .cast::<u8>()
-                        .add(dll_size)
-                        .write_bytes(0, self.caller_size - dll_size);
-                }
-            }
+        let dll_size = size_of::<T>();
+        let caller_size = self.raw.len();
+        let write_len = caller_size.min(dll_size);
+        if self.versioned {
+            val.stamp_prefix_size(write_len as u32);
+        }
+        val.encode_le_prefix(&mut self.raw[..write_len]);
+        if caller_size > dll_size {
+            self.raw[dll_size..].fill(MaybeUninit::new(0));
         }
     }
 }
 
-/// Validated caller-owned byte output buffer that remains completely untouched until
-/// [`Self::zero_and_take`] is explicitly invoked after all input checks succeed.
+/// Validated caller-owned uninitialized byte output buffer that remains completely untouched until
+/// [`Self::take_uninit`] is explicitly invoked after all input checks succeed (`0 unsafe`).
 pub(crate) struct OutBuf<'a> {
-    ptr: *mut u8,
-    capacity: usize,
-    _marker: PhantomData<&'a mut [u8]>,
+    raw: &'a mut [MaybeUninit<u8>],
 }
 
 impl<'a> OutBuf<'a> {
-    /// Validates non-null, alignment, and `isize::MAX` capacity cap without writing a single byte.
-    ///
-    /// # Safety
-    /// Caller must guarantee `capacity` exclusively writable bytes at `ptr` valid for `'a` and
-    /// disjoint from all other active borrows.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn from_raw(ptr: *mut u8, capacity: usize) -> Result<Self, LmnkStatus> {
-        check_ptr_align(ptr)?;
-        if capacity > (isize::MAX as usize) {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
-        }
-        Ok(Self {
-            ptr,
-            capacity,
-            _marker: PhantomData,
-        })
+    /// Wraps a validated mutable uninitialized byte slice from [`raw_mut_uninit_bytes`].
+    #[inline(always)]
+    pub(crate) fn from_uninit_bytes(raw: &'a mut [MaybeUninit<u8>]) -> Self {
+        Self { raw }
     }
 
-    /// Zero-initializes exactly `len` bytes (`len <= capacity && len <= max_bytes`) and returns
-    /// an exclusive initialized byte slice.
+    /// Slices out the exact `len` uninitialized output bytes (`len <= capacity && len <= max_bytes`).
     #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) fn zero_and_take(
+    pub(crate) fn take_uninit(
         self,
         len: usize,
         max_bytes: usize,
-    ) -> Result<&'a mut [u8], LmnkStatus> {
-        if len > self.capacity || len > max_bytes || len > (isize::MAX as usize) {
+    ) -> Result<&'a mut [MaybeUninit<u8>], LmnkStatus> {
+        if len > self.raw.len() || len > max_bytes || len > (isize::MAX as usize) {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
-        // SAFETY: `from_raw` verified non-null, alignment, and exclusive writability for
-        // `capacity >= len` bytes; zeroing first guarantees every byte in `&mut [u8]` is
-        // initialized.
-        unsafe {
-            self.ptr.write_bytes(0, len);
-            Ok(core::slice::from_raw_parts_mut(self.ptr, len))
-        }
+        Ok(&mut self.raw[..len])
     }
 }
 
@@ -426,21 +361,61 @@ pub(crate) unsafe fn read_slice_bounded<'a, T>(
     Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
 }
 
-/// Returns a provenance-preserving pointer to `&base[offset..offset + len]` using strictly safe
-/// slice indexing (zero raw pointer arithmetic).
+/// Validates non-null, byte-length cap (`max_bytes` and `isize::MAX`), and disjointness BEFORE
+/// forming `&'a mut [MaybeUninit<u8>]` (never reads or assumes initialization of caller storage).
+///
+/// # Safety
+/// Caller must guarantee `len` exclusively writable bytes at `ptr` valid for `'a` and disjoint
+/// from all other active borrows.
 #[inline]
-pub(crate) fn subslice_ptr(
-    base: &[u8],
-    offset: usize,
+#[allow(unsafe_code)]
+pub(crate) unsafe fn raw_mut_uninit_bytes<'a>(
+    ptr: *mut u8,
     len: usize,
-) -> Result<*const u8, LmnkStatus> {
-    let Some(end) = offset.checked_add(len) else {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    };
-    if end > base.len() {
+    max_bytes: usize,
+    disjoint_ranges: &[(usize, usize)],
+) -> Result<&'a mut [MaybeUninit<u8>], LmnkStatus> {
+    check_ptr_align(ptr)?;
+    if len > max_bytes || len > (isize::MAX as usize) {
         return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
-    Ok(base[offset..end].as_ptr())
+    check_disjoint((ptr.addr(), len), disjoint_ranges)?;
+    // SAFETY: Non-null, `max_bytes`, `isize::MAX`, and disjointness were verified above;
+    // `MaybeUninit<u8>` imposes no initialization precondition on caller storage.
+    Ok(unsafe { core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), len) })
+}
+
+/// Validates alignment for `T` and returns `&'a mut [MaybeUninit<u8>]` for an unversioned output
+/// slot (`size_of::<T>()` bytes) via [`raw_mut_uninit_bytes`].
+#[inline]
+pub(crate) fn check_out_unversioned_ptr<T>(
+    ptr: *mut T,
+    disjoint_ranges: &[(usize, usize)],
+) -> Result<(*mut u8, usize), LmnkStatus> {
+    check_ptr_align(ptr)?;
+    let len = size_of::<T>();
+    check_disjoint((ptr.addr(), len), disjoint_ranges)?;
+    Ok((ptr.cast::<u8>(), len))
+}
+
+/// Safe free-function wrapper constructing a versioned [`OutPrefixSlot`] (for `EA-03` call-site clarity).
+#[inline]
+pub(crate) fn out_slot_versioned<'a, T>(bytes: &'a mut [MaybeUninit<u8>]) -> OutPrefixSlot<'a, T> {
+    OutPrefixSlot::from_versioned_bytes(bytes)
+}
+
+/// Safe free-function wrapper constructing an unversioned [`OutPrefixSlot`] (for `EA-03` call-site clarity).
+#[inline]
+pub(crate) fn out_slot_unversioned<'a, T>(
+    bytes: &'a mut [MaybeUninit<u8>],
+) -> OutPrefixSlot<'a, T> {
+    OutPrefixSlot::from_unversioned_bytes(bytes)
+}
+
+/// Safe free-function wrapper constructing an [`OutBuf`] (for `EA-03` call-site clarity).
+#[inline]
+pub(crate) fn out_buf_from_uninit<'a>(bytes: &'a mut [MaybeUninit<u8>]) -> OutBuf<'a> {
+    OutBuf::from_uninit_bytes(bytes)
 }
 
 #[cfg(test)]
@@ -472,14 +447,30 @@ mod tests {
     impl PrefixPod for SynthV11Pod {
         const MIN_PREFIX_SIZE: usize = size_of::<SynthV10Pod>();
 
-        fn zeroed_pod() -> Self {
-            Self::default()
+        fn decode_le_bytes(b: &[u8]) -> Self {
+            Self {
+                struct_size: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                a: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                b: u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+                c_v11_tail: u64::from_le_bytes([
+                    b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23],
+                ]),
+            }
         }
     }
 
     impl OutSlotWrite for SynthV11Pod {
         fn stamp_prefix_size(&mut self, size: u32) {
             self.struct_size = size;
+        }
+
+        fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+            let mut buf = [0u8; size_of::<Self>()];
+            buf[0..4].copy_from_slice(&self.struct_size.to_le_bytes());
+            buf[4..8].copy_from_slice(&self.a.to_le_bytes());
+            buf[8..16].copy_from_slice(&self.b.to_le_bytes());
+            buf[16..24].copy_from_slice(&self.c_v11_tail.to_le_bytes());
+            dst.write_copy_of_slice(&buf[..dst.len()]);
         }
     }
 
@@ -488,6 +479,53 @@ mod tests {
     struct SynthV12OversizedPod {
         head: SynthV11Pod,
         future_tail: [u8; 8],
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn test_read_prefix<T: PrefixPod>(
+        ptr: *const T,
+        disjoint: &[(usize, usize)],
+    ) -> Result<T, LmnkStatus> {
+        let hp = prefix_const_head_ptr(ptr, disjoint)?;
+        // SAFETY: Test helper delegates to audited `read_slice_bounded`.
+        let head = unsafe {
+            read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, disjoint)
+        }?;
+        let caller_size = validate_prefix_size::<T>(ptr.addr(), head, disjoint)?;
+        // SAFETY: `caller_size` bounds and disjointness verified above.
+        let raw = unsafe {
+            read_slice_bounded(
+                prefix_const_bytes_ptr(ptr),
+                caller_size,
+                max_prefix_size::<T>(),
+                LMNK_ERR_STRUCT_SIZE,
+                disjoint,
+            )
+        }?;
+        decode_prefix_input::<T>(raw)
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn test_out_slot<'a, T: PrefixPod>(
+        ptr: *mut T,
+        disjoint: &[(usize, usize)],
+    ) -> Result<OutPrefixSlot<'a, T>, LmnkStatus> {
+        let hp = prefix_head_ptr(ptr, disjoint)?;
+        // SAFETY: Test helper delegates to audited `read_slice_bounded` and `raw_mut_uninit_bytes`.
+        let head = unsafe {
+            read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, disjoint)
+        }?;
+        let caller_size = validate_prefix_size::<T>(ptr.addr(), head, disjoint)?;
+        // SAFETY: `caller_size` bounds and disjointness verified above.
+        let raw = unsafe {
+            raw_mut_uninit_bytes(
+                out_bytes_ptr(ptr),
+                caller_size,
+                max_prefix_size::<T>(),
+                disjoint,
+            )
+        }?;
+        Ok(OutPrefixSlot::from_versioned_bytes(raw))
     }
 
     #[test]
@@ -503,17 +541,12 @@ mod tests {
             a: 0x1122_3344,
             b: 0x5566_7788_99AA_BBCC,
         };
-        // SAFETY: `old_in` is a valid initialized 16 B allocation; `InPrefixCopy` reads strictly 16 B.
-        let decoded_a = unsafe {
-            InPrefixCopy::<SynthV11Pod>::from_raw_disjoint(
-                (&raw const old_in).cast::<SynthV11Pod>(),
-                &[],
-            )
-        }
-        .expect("Case A 16 B input must succeed");
-        assert_eq!(decoded_a.get().a, 0x1122_3344);
-        assert_eq!(decoded_a.get().b, 0x5566_7788_99AA_BBCC);
-        assert_eq!(decoded_a.get().c_v11_tail, 0);
+        // SAFETY: `old_in` is a valid initialized 16 B allocation; reader reads strictly 16 B.
+        let decoded_a = unsafe { test_read_prefix((&raw const old_in).cast::<SynthV11Pod>(), &[]) }
+            .expect("Case A 16 B input must succeed");
+        assert_eq!(decoded_a.a, 0x1122_3344);
+        assert_eq!(decoded_a.b, 0x5566_7788_99AA_BBCC);
+        assert_eq!(decoded_a.c_v11_tail, 0);
 
         // Case A Output (old v1.0 16 B uninitialized output buffer -> new v1.1 24 B DLL):
         // only leading `struct_size = 16` is initialized; DLL writes strictly 16 B without UB.
@@ -523,14 +556,8 @@ mod tests {
             old_out.as_mut_ptr().cast::<u32>().write(16u32);
         }
         // SAFETY: `old_out` has 16 exclusive writable bytes with `struct_size = 16` initialized.
-        let slot_a = unsafe {
-            let p = old_out.as_mut_ptr().cast::<SynthV11Pod>();
-            let hp = prefix_head_ptr(p, &[]).expect("head ptr");
-            let head = read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[])
-                .expect("read head");
-            OutPrefixSlot::<SynthV11Pod>::from_raw_versioned_head(p, head, &[])
-        }
-        .expect("Case A 16 B output slot must succeed");
+        let slot_a = unsafe { test_out_slot(old_out.as_mut_ptr().cast::<SynthV11Pod>(), &[]) }
+            .expect("Case A 16 B output slot must succeed");
         slot_a.write(SynthV11Pod {
             struct_size: 24,
             a: 0xCAFE_BABE,
@@ -554,23 +581,13 @@ mod tests {
             future_tail: [0u8; 8],
         };
         // SAFETY: `new_in` is an initialized 32 B allocation.
-        let decoded_b = unsafe {
-            InPrefixCopy::<SynthV11Pod>::from_raw_disjoint(
-                (&raw const new_in).cast::<SynthV11Pod>(),
-                &[],
-            )
-        }
-        .expect("Case B zero-tail 32 B input must succeed");
-        assert_eq!(decoded_b.get().c_v11_tail, 11);
+        let decoded_b = unsafe { test_read_prefix((&raw const new_in).cast::<SynthV11Pod>(), &[]) }
+            .expect("Case B zero-tail 32 B input must succeed");
+        assert_eq!(decoded_b.c_v11_tail, 11);
 
         new_in.future_tail[7] = 1;
         // SAFETY: `new_in` is initialized; non-zero tail byte must fail closed.
-        let err_b = unsafe {
-            InPrefixCopy::<SynthV11Pod>::from_raw_disjoint(
-                (&raw const new_in).cast::<SynthV11Pod>(),
-                &[],
-            )
-        };
+        let err_b = unsafe { test_read_prefix((&raw const new_in).cast::<SynthV11Pod>(), &[]) };
         assert_eq!(err_b.err(), Some(LMNK_ERR_INVALID_ARGUMENT));
 
         // Case B Output (new v1.2 32 B uninitialized output buffer -> older v1.1 24 B DLL):
@@ -581,14 +598,8 @@ mod tests {
             new_out.as_mut_ptr().cast::<u32>().write(32u32);
         }
         // SAFETY: `new_out` has 32 writable bytes with leading `struct_size = 32`.
-        let slot_b = unsafe {
-            let p = new_out.as_mut_ptr().cast::<SynthV11Pod>();
-            let hp = prefix_head_ptr(p, &[]).expect("head ptr");
-            let head = read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[])
-                .expect("read head");
-            OutPrefixSlot::<SynthV11Pod>::from_raw_versioned_head(p, head, &[])
-        }
-        .expect("Case B 32 B output slot must succeed");
+        let slot_b = unsafe { test_out_slot(new_out.as_mut_ptr().cast::<SynthV11Pod>(), &[]) }
+            .expect("Case B 32 B output slot must succeed");
         slot_b.write(SynthV11Pod {
             struct_size: 0,
             a: 42,
@@ -612,14 +623,7 @@ mod tests {
         };
         assert_eq!(
             // SAFETY: Testing undersized `struct_size = 15 < 16`.
-            unsafe {
-                let p: *mut SynthV11Pod = &mut sentinel_out;
-                let hp = prefix_head_ptr(p, &[]).expect("head ptr");
-                let head = read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[])
-                    .expect("read head");
-                OutPrefixSlot::<SynthV11Pod>::from_raw_versioned_head(p, head, &[])
-            }
-            .err(),
+            unsafe { test_out_slot(&mut sentinel_out, &[]) }.err(),
             Some(LMNK_ERR_STRUCT_SIZE)
         );
         assert_eq!(sentinel_out.a, 0xAA);
@@ -629,14 +633,7 @@ mod tests {
         sentinel_out.struct_size = (size_of::<SynthV11Pod>() + MAX_PREFIX_TAIL_SLACK + 1) as u32;
         assert_eq!(
             // SAFETY: Testing oversized `struct_size > size_of + 256`.
-            unsafe {
-                let p: *mut SynthV11Pod = &mut sentinel_out;
-                let hp = prefix_head_ptr(p, &[]).expect("head ptr");
-                let head = read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[])
-                    .expect("read head");
-                OutPrefixSlot::<SynthV11Pod>::from_raw_versioned_head(p, head, &[])
-            }
-            .err(),
+            unsafe { test_out_slot(&mut sentinel_out, &[]) }.err(),
             Some(LMNK_ERR_STRUCT_SIZE)
         );
         assert_eq!(sentinel_out.a, 0xAA);
@@ -646,12 +643,8 @@ mod tests {
         let tail_overlap = (base_addr + 28, 4);
         new_in.future_tail = [0u8; 8];
         // SAFETY: Testing caller_size-width overlap rejection before reading tail bytes.
-        let overlap_res = unsafe {
-            InPrefixCopy::<SynthV11Pod>::from_raw_disjoint(
-                (&raw const new_in).cast::<SynthV11Pod>(),
-                &[tail_overlap],
-            )
-        };
+        let overlap_res =
+            unsafe { test_read_prefix((&raw const new_in).cast::<SynthV11Pod>(), &[tail_overlap]) };
         assert_eq!(overlap_res.err(), Some(LMNK_ERR_INVALID_ARGUMENT));
     }
 }

@@ -18,16 +18,16 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK,
-    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
     PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
-    StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, match_verified,
+    StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
-    TemporalKind,
+    PortObservation, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_PINNED, ScopeFrame, TemporalKind,
 };
 use liminika_runtime::{
     AbsenceClockMode, BOUNDARY_STRAIN_MAX, BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain,
@@ -253,18 +253,46 @@ fn mint_commit(
     untrusted: bool,
     ephemeral: bool,
 ) -> liminika_liminal::Clearance<liminika_liminal::Commit, liminika_kernel::JunctionMatchInfo> {
-    let policy = JunctionPolicy::with_egress_triad();
-    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
     let tag_b = if untrusted {
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN)
     } else {
         PolicyTag::NONE
     };
     let restrict_b = if ephemeral { RESTRICT_EPHEMERAL } else { 0 };
-    let a = ChannelFace::new(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-    let b = ChannelFace::new(2, shape, tag_b, restrict_b, 100, 0).unwrap();
-    let link = match_verified(&a, &b, &policy).unwrap();
-    link.mint_commit_clearance_at(&policy, epoch)
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 2;
+    topo.lane_count = 1;
+    topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+    topo.ports[1] = PortSpec::new(tag_b, restrict_b, 0);
+    topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+    topo.recompute_masks();
+    let policy = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        contact_lens: ContactLens::open(0x1122_3344, 0),
+        junction_policy: JunctionPolicy::with_egress_triad(),
+        step_budget_limit: 8,
+    };
+    let mut state = KernelState::new(0, 0);
+    state.epoch_id = LogicalEpoch::new(epoch.raw().wrapping_sub(1));
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.observations[0] = PortObservation {
+        locality_sig: 0x1122_3344,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        conflict_q7: 64,
+        confidence_q7: Q7_MAX,
+        ..PortObservation::unobserved()
+    };
+    input.observations[1] = PortObservation {
+        locality_sig: 0x1122_3344,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        conflict_q7: 64,
+        confidence_q7: Q7_MAX,
+        ..PortObservation::unobserved()
+    };
+    step_kernel(&topo, &policy, &mut state, &input)
+        .take_commit_clearance()
         .expect("trusted commit clearance")
 }
 

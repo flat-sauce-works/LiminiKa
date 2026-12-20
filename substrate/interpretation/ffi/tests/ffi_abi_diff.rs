@@ -253,7 +253,8 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         contact_lens,
         junction_policy,
         step_budget_limit: 4,
-        reserved: [0; 3],
+        reserved: [0; 7],
+        reserved_tail: 0,
     };
     let rust_policy = KernelPolicy {
         bound_spec,
@@ -317,7 +318,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         external_fault: u8::from(rust_input.external_fault),
         reserved: 0,
         lane_scores_q7: rust_input.lane_scores_q7,
-        reserved_tail: [0; 8],
+        reserved_tail: 0,
     };
 
     let rust_dec = step_kernel(&topo, &rust_policy, &mut rust_state, &rust_input);
@@ -384,6 +385,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         rust_dec.junctions.commit_clearances
     );
     assert_eq!(ffi_dec.reserved, [0; 3]);
+    assert_eq!(ffi_dec.reserved_tail, 0);
     hits.kernel_step_ok += 1;
 
     // 2b. Default public evaluation + 64B Lacuna rule-table exports (4 new 0x0000_0A00 exports).
@@ -409,6 +411,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         external_fault: u8::from(rng.next_u32().is_multiple_of(13)),
         active_mask: lanes_mask,
         reserved: [0; 4],
+        reserved_tail: 0,
     };
     let mut pub_pulse_uninit = MaybeUninit::<LmnkBoundaryPulse>::uninit();
     assert_eq!(
@@ -497,7 +500,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         required_mask: sh_required,
         flags: 0,
         branches: ffi_branches,
-        reserved: [0; 8],
+        reserved_tail: 0,
     };
     let mut sh_verdict_uninit = MaybeUninit::<LmnkShadowVerdict>::uninit();
     // SAFETY: Initialize only leading `struct_size` to verify Miri write-only output soundness.
@@ -514,7 +517,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     );
     // SAFETY: `lmnk_shadow_select_best` initialized all 24 B on `LMNK_OK`.
     let sh_v = unsafe { sh_verdict_uninit.assume_init() };
-    assert_eq!(sh_v.reserved, [0; 8]);
+    assert_eq!(sh_v.reserved_tail, 0);
     if sh_zone == SHADOW_ZONE_PUBLIC_ONLY {
         let rv = PublicShadowFrame::try_new(rust_branches, sh_active, sh_required)
             .unwrap()
@@ -637,7 +640,8 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         specs: bspecs,
         samples_q15: [s0, s1, 0, 0, 0, 0, 0, 0],
         fault_mask: 0,
-        reserved_tail: [0; 3],
+        reserved_pad: [0; 3],
+        reserved_tail: 0,
     };
     let rust_bb = BoundBank::new([bp.specs[0], bp.specs[1]], [s0, s1]).unwrap();
     let mut bsum = MaybeUninit::<BoundSummary>::uninit();
@@ -688,6 +692,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000 + iter as u64,
+        reserved_tail: 0,
     };
     let req_len = required_container_len(&rust_secs).unwrap();
     let mut rust_buf = vec![0u8; req_len];
@@ -746,16 +751,12 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         rep.is_portable,
         u8::from((rh.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0)
     );
-    assert_eq!(rep.reserved, [0; 10]);
+    assert_eq!(rep.reserved, [0; 2]);
+    assert_eq!(rep.reserved_tail, 0);
 
     let mut view = LmnkContainerSectionView {
         struct_size: size_of::<LmnkContainerSectionView>() as u32,
-        kind: 0,
-        flags: 0,
-        offset: 0,
-        payload_crc32: 0,
-        payload_ptr: ptr::null(),
-        payload_len: 0,
+        ..Default::default()
     };
     // SAFETY: Valid encoded container and writable `view`.
     let cf_st = unsafe {
@@ -767,9 +768,13 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         )
     };
     assert_eq!(cf_st, LMNK_OK);
-    // SAFETY: `payload_ptr` points inside `ffi_buf` for `payload_len` bytes.
-    let found = unsafe { core::slice::from_raw_parts(view.payload_ptr, view.payload_len) };
-    assert_eq!(found, &payload_b);
+    assert_eq!(view.offset % 64, 0);
+    assert!(view.payload_len > 0);
+    assert_eq!(view.reserved_tail, 0);
+    let start = view.offset as usize;
+    let end = start + (view.payload_len as usize);
+    assert!(end <= ffi_written);
+    assert_eq!(&ffi_buf[start..end], &payload_b);
     hits.container_ok += 1;
 
     // 6. Adversarial fault injection rotating across every error class (strictly Miri-sound).
@@ -813,12 +818,12 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         }
         3 => {
             let mut arena = Aligned64([0u8; 640]);
-            // SAFETY: Both pointers are 4-byte aligned inside `arena.0`; overlap rejected before
+            // SAFETY: Both pointers are 8-byte aligned inside `arena.0`; overlap rejected before
             // forming any Rust references.
             unsafe {
                 let base = arena.0.as_mut_ptr();
                 assert_eq!(
-                    lmnk_trace_bank_step(base.cast(), base.add(4).cast(), &mut tr),
+                    lmnk_trace_bank_step(base.cast(), base.add(8).cast(), &mut tr),
                     LMNK_ERR_INVALID_ARGUMENT
                 );
             }

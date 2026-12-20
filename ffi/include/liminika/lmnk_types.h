@@ -3,9 +3,9 @@
 
 /**
  * @file lmnk_types.h
- * @brief LiminiKa v0.10.0 (`0x00000A00`) minimal zero-alloc C-ABI types, constants, status codes,
- *        and naturally aligned (`<= 8 B`) zero-padding POD layouts matching `liminika-ffi`
- *        (`substrate/interpretation/ffi/src/types.rs`) 1:1.
+ * @brief LiminiKa v0.10.0 (`0x00000A00`) minimal zero-alloc C-ABI types, constants, 4-band status
+ *        codes, naturally aligned (`<= 8 B`) zero-padding POD layouts, and `lmnk_*_init()` helpers
+ *        matching `liminika-ffi` (`substrate/interpretation/ffi/src/types.rs`) 1:1.
  *
  * Portable Wire & Caller-Owned Storage Contract:
  * - Canonical byte order across the C-ABI and `LMNK` container surface is Little-Endian.
@@ -13,18 +13,21 @@
  *   caller-owned, fixed-capacity PODs with zero implicit padding, zero floating-point members,
  *   zero `void*`, and natural alignment (`<= 8 B`) compatible with standard `malloc`, Python
  *   `ctypes`, C# `P/Invoke`, and Go `cgo` without over-aligned allocator requirements.
- * - Every `reserved` field on every input POD MUST be zero-initialized (`reserved == 0` is
- *   enforced fail-closed across the C-ABI boundary); every output POD zero-fills its `reserved`
- *   bytes.
+ * - All 13 `struct_size`-versioned PODs satisfy `sizeof(T) % 8 == 0`,
+ *   `LMNK_ALIGNOF(T) == LMNK_ALIGNOF(uint64_t)`, `0 B` implicit padding, and an 8-byte-aligned
+ *   `uint64_t reserved_tail` zero-enforced forward-extension reserve.
+ * - Every `reserved` / `reserved_pad` / `reserved_tail` field on every input POD MUST be
+ *   zero-initialized (`== 0` enforced fail-closed across the C-ABI boundary); every output POD
+ *   zero-fills its reserved bytes.
  * - Versioned parameter and report structs carry a leading `uint32_t struct_size` member
  *   supporting bidirectional Prefix-Compat (`MIN_PREFIX_SIZE..=sizeof(T) + 256` bytes):
  *   - Larger `caller_size > sizeof(T)` inputs must zero-fill trailing bytes beyond `sizeof(T)`;
  *     non-zero tail bytes fail closed with `LMNK_ERR_INVALID_ARGUMENT`.
  *   - Larger `caller_size > sizeof(T)` outputs receive `sizeof(T)` stamped into `struct_size`
  *     with trailing bytes `sizeof(T)..caller_size` zero-filled.
- * - GC-managed language wrappers (`Python`, `C#`, `Go`) may index container section payloads via
- *   `lmnk_container_section_view_t::{offset, payload_len}` directly on the caller's byte buffer
- *   without pinning `payload_ptr`.
+ * - `lmnk_container_section_view_t` is a fixed 24-byte pointer-free descriptor across 32-bit and
+ *   64-bit targets; every language slices container payloads via `(offset, payload_len)` on the
+ *   caller's verified byte buffer.
  * - Every export is 100% reentrant and thread-safe (zero global mutable state).
  *
  * Canonical 4-State Lacuna Classification:
@@ -73,25 +76,33 @@ lmnk_abi_is_compatible(uint32_t runtime_hex, uint32_t caller_hex) LMNK_NOEXCEPT 
 #define LMNK_CAP_SHADOW_SELECT (1ULL << 8)
 
 /* -------------------------------------------------------------------------- */
-/* Primitive scalar aliases & status codes                                    */
+/* Primitive scalar aliases & 4-band status codes                             */
 /* -------------------------------------------------------------------------- */
 typedef uint64_t lmnk_capability_flags_t;
 typedef int32_t lmnk_status_t;
 
 #define LMNK_OK ((lmnk_status_t)0)
+
+/* Band 1: Call / Boundary Errors (-1..-9) */
 #define LMNK_ERR_INVALID_ARGUMENT ((lmnk_status_t) - 1)
-#define LMNK_ERR_BUFFER_TOO_SMALL ((lmnk_status_t) - 3)
-#define LMNK_ERR_PANIC_CAUGHT ((lmnk_status_t) - 4)
-#define LMNK_ERR_NULL_POINTER ((lmnk_status_t) - 5)
-#define LMNK_ERR_INVALID_STATE ((lmnk_status_t) - 6)
-#define LMNK_ERR_VERSION_MISMATCH ((lmnk_status_t) - 7)
-#define LMNK_ERR_ALIGNMENT ((lmnk_status_t) - 8)
-#define LMNK_ERR_CAPACITY_EXHAUSTED ((lmnk_status_t) - 10)
-#define LMNK_ERR_NOT_FOUND ((lmnk_status_t) - 20)
-#define LMNK_ERR_CONTAINER_CORRUPTED ((lmnk_status_t) - 50)
-#define LMNK_ERR_TOPOLOGY_INVALID ((lmnk_status_t) - 52)
-#define LMNK_ERR_LOCAL_CONTAMINATION ((lmnk_status_t) - 102)
-#define LMNK_ERR_STRUCT_SIZE ((lmnk_status_t) - 110)
+#define LMNK_ERR_NULL_POINTER ((lmnk_status_t) - 2)
+#define LMNK_ERR_ALIGNMENT ((lmnk_status_t) - 3)
+#define LMNK_ERR_STRUCT_SIZE ((lmnk_status_t) - 4)
+#define LMNK_ERR_BUFFER_TOO_SMALL ((lmnk_status_t) - 5)
+#define LMNK_ERR_PANIC_CAUGHT ((lmnk_status_t) - 6)
+
+/* Band 2: Domain / State Errors (-10..-19) */
+#define LMNK_ERR_INVALID_STATE ((lmnk_status_t) - 10)
+#define LMNK_ERR_TOPOLOGY_INVALID ((lmnk_status_t) - 11)
+#define LMNK_ERR_CAPACITY_EXHAUSTED ((lmnk_status_t) - 12)
+#define LMNK_ERR_NOT_FOUND ((lmnk_status_t) - 13)
+
+/* Band 3: Wire / Container Errors (-20..-29) */
+#define LMNK_ERR_VERSION_MISMATCH ((lmnk_status_t) - 20)
+#define LMNK_ERR_CONTAINER_CORRUPTED ((lmnk_status_t) - 21)
+
+/* Band 4: Confinement / Security Errors (-30..-39) */
+#define LMNK_ERR_LOCAL_CONTAMINATION ((lmnk_status_t) - 30)
 
 #define LMNK_SUCCEEDED(status) ((status) == LMNK_OK)
 #define LMNK_FAILED(status) ((status) != LMNK_OK)
@@ -478,7 +489,7 @@ typedef struct lmnk_abi_info {
     uint32_t size_bound_bank;
     uint32_t size_rule_table;
     uint32_t size_bound_summary;
-    uint32_t reserved[2];
+    uint64_t reserved_tail;
 } lmnk_abi_info_t;
 
 typedef struct lmnk_kernel_policy {
@@ -488,7 +499,8 @@ typedef struct lmnk_kernel_policy {
     lmnk_contact_lens_t contact_lens;
     lmnk_junction_policy_t junction_policy;
     uint8_t step_budget_limit;
-    uint8_t reserved[3];
+    uint8_t reserved[7];
+    uint64_t reserved_tail;
 } lmnk_kernel_policy_t;
 
 typedef struct lmnk_kernel_step_params {
@@ -499,7 +511,7 @@ typedef struct lmnk_kernel_step_params {
     uint8_t external_fault;
     uint8_t reserved;
     uint8_t lane_scores_q7[LMNK_MAX_LANES];
-    uint8_t reserved_tail[8];
+    uint64_t reserved_tail;
 } lmnk_kernel_step_params_t;
 
 typedef struct lmnk_kernel_step_decision {
@@ -518,6 +530,7 @@ typedef struct lmnk_kernel_step_decision {
     uint8_t action_clearance_count;
     uint8_t commit_clearance_count;
     uint8_t reserved[3];
+    uint64_t reserved_tail;
 } lmnk_kernel_step_decision_t;
 
 typedef struct lmnk_public_eval_params {
@@ -534,6 +547,7 @@ typedef struct lmnk_public_eval_params {
     uint8_t external_fault;
     uint8_t active_mask;
     uint8_t reserved[4];
+    uint64_t reserved_tail;
 } lmnk_public_eval_params_t;
 
 typedef struct lmnk_trace_bank {
@@ -556,6 +570,7 @@ typedef struct lmnk_trace_bank_step_params {
     uint8_t forbid_tags;
     uint8_t forbid_restrict;
     uint8_t reserved[3];
+    uint64_t reserved_tail;
 } lmnk_trace_bank_step_params_t;
 
 typedef struct lmnk_trace_bank_step_result {
@@ -571,6 +586,7 @@ typedef struct lmnk_trace_bank_step_result {
     uint8_t policy_tag;
     uint8_t restrict_mask;
     uint8_t reserved[3];
+    uint64_t reserved_tail;
 } lmnk_trace_bank_step_result_t;
 
 typedef struct lmnk_bound_bank {
@@ -588,7 +604,8 @@ typedef struct lmnk_bound_bank_observe_params {
     lmnk_physical_bound_spec_t specs[LMNK_BOUND_BANK_MAX_AXES];
     uint16_t samples_q15[LMNK_BOUND_BANK_MAX_AXES];
     uint8_t fault_mask;
-    uint8_t reserved_tail[3];
+    uint8_t reserved_pad[3];
+    uint64_t reserved_tail;
 } lmnk_bound_bank_observe_params_t;
 
 typedef struct lmnk_section_input {
@@ -606,6 +623,7 @@ typedef struct lmnk_container_write_params {
     uint16_t profile_kind;
     uint16_t format_minor;
     uint64_t timestamp_epoch_sec;
+    uint64_t reserved_tail;
 } lmnk_container_write_params_t;
 
 typedef struct lmnk_container_verify_report {
@@ -624,7 +642,8 @@ typedef struct lmnk_container_verify_report {
     uint16_t header_reserved;
     uint8_t is_local;
     uint8_t is_portable;
-    uint8_t reserved[10];
+    uint8_t reserved[2];
+    uint64_t reserved_tail;
 } lmnk_container_verify_report_t;
 
 typedef struct lmnk_container_section_view {
@@ -632,9 +651,8 @@ typedef struct lmnk_container_section_view {
     uint16_t kind;
     uint16_t flags;
     uint32_t offset;
-    uint32_t payload_crc32;
-    const uint8_t* payload_ptr;
-    size_t payload_len;
+    uint32_t payload_len;
+    uint64_t reserved_tail;
 } lmnk_container_section_view_t;
 
 typedef struct lmnk_shadow_branch {
@@ -653,7 +671,7 @@ typedef struct lmnk_shadow_select_params {
     uint8_t required_mask;
     uint8_t flags;
     lmnk_shadow_branch_t branches[LMNK_SHADOW_MAX_BRANCHES];
-    uint8_t reserved[8];
+    uint64_t reserved_tail;
 } lmnk_shadow_select_params_t;
 
 typedef struct lmnk_shadow_verdict {
@@ -664,8 +682,155 @@ typedef struct lmnk_shadow_verdict {
     uint8_t why_rejected_mask;
     uint32_t selected_cost;
     uint32_t selected_branch_tag;
-    uint8_t reserved[8];
+    uint64_t reserved_tail;
 } lmnk_shadow_verdict_t;
+
+/* -------------------------------------------------------------------------- */
+/* Zero-initialized `struct_size` constructor helpers (all 13 versioned PODs) */
+/* -------------------------------------------------------------------------- */
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_abi_info_t lmnk_abi_info_init(void)
+    LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_abi_info_t out{};
+#else
+    lmnk_abi_info_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_kernel_policy_t lmnk_kernel_policy_init(void)
+    LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_kernel_policy_t out{};
+#else
+    lmnk_kernel_policy_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_kernel_step_params_t
+lmnk_kernel_step_params_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_kernel_step_params_t out{};
+#else
+    lmnk_kernel_step_params_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_kernel_step_decision_t
+lmnk_kernel_step_decision_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_kernel_step_decision_t out{};
+#else
+    lmnk_kernel_step_decision_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_public_eval_params_t
+lmnk_public_eval_params_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_public_eval_params_t out{};
+#else
+    lmnk_public_eval_params_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_trace_bank_step_params_t
+lmnk_trace_bank_step_params_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_trace_bank_step_params_t out{};
+#else
+    lmnk_trace_bank_step_params_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_trace_bank_step_result_t
+lmnk_trace_bank_step_result_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_trace_bank_step_result_t out{};
+#else
+    lmnk_trace_bank_step_result_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_bound_bank_observe_params_t
+lmnk_bound_bank_observe_params_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_bound_bank_observe_params_t out{};
+#else
+    lmnk_bound_bank_observe_params_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_container_write_params_t
+lmnk_container_write_params_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_container_write_params_t out{};
+#else
+    lmnk_container_write_params_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_container_verify_report_t
+lmnk_container_verify_report_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_container_verify_report_t out{};
+#else
+    lmnk_container_verify_report_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_container_section_view_t
+lmnk_container_section_view_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_container_section_view_t out{};
+#else
+    lmnk_container_section_view_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_shadow_select_params_t
+lmnk_shadow_select_params_init(void) LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_shadow_select_params_t out{};
+#else
+    lmnk_shadow_select_params_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
+
+LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR lmnk_shadow_verdict_t lmnk_shadow_verdict_init(void)
+    LMNK_NOEXCEPT {
+#if defined(__cplusplus)
+    lmnk_shadow_verdict_t out{};
+#else
+    lmnk_shadow_verdict_t out = {0};
+#endif
+    out.struct_size = (uint32_t)sizeof(out);
+    return out;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Compile-time size & natural alignment assertions (1:1 Rust, all 36 PODs)   */
@@ -730,69 +895,70 @@ LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_slot_t) == 4U,
 LMNK_STATIC_ASSERT(sizeof(lmnk_bound_summary_t) == 8U, "lmnk_bound_summary_t must be 8 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_summary_t) == 1U,
                    "lmnk_bound_summary_t must be 1-byte aligned");
-
-LMNK_STATIC_ASSERT(sizeof(lmnk_abi_info_t) == 64U, "lmnk_abi_info_t must be 64 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_abi_info_t) == 8U, "lmnk_abi_info_t must be 8-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_policy_t) == 52U, "lmnk_kernel_policy_t must be 52 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_policy_t) == 4U,
-                   "lmnk_kernel_policy_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_params_t) == 288U,
-                   "lmnk_kernel_step_params_t must be 288 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_params_t) == 4U,
-                   "lmnk_kernel_step_params_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_decision_t) == 24U,
-                   "lmnk_kernel_step_decision_t must be 24 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_decision_t) == 4U,
-                   "lmnk_kernel_step_decision_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_public_eval_params_t) == 24U,
-                   "lmnk_public_eval_params_t must be 24 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_public_eval_params_t) == 4U,
-                   "lmnk_public_eval_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_t) == 256U, "lmnk_trace_bank_t must be 256 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_t) == 4U,
                    "lmnk_trace_bank_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_step_params_t) == 32U,
-                   "lmnk_trace_bank_step_params_t must be 32 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_step_params_t) == 4U,
-                   "lmnk_trace_bank_step_params_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_step_result_t) == 24U,
-                   "lmnk_trace_bank_step_result_t must be 24 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_step_result_t) == 4U,
-                   "lmnk_trace_bank_step_result_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_bound_bank_t) == 132U, "lmnk_bound_bank_t must be 132 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_bank_t) == 2U,
                    "lmnk_bound_bank_t must be 2-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_bound_bank_observe_params_t) == 96U,
-                   "lmnk_bound_bank_observe_params_t must be 96 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_bank_observe_params_t) == 4U,
-                   "lmnk_bound_bank_observe_params_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_container_write_params_t) == 24U,
-                   "lmnk_container_write_params_t must be 24 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_write_params_t) == 8U,
-                   "lmnk_container_write_params_t must be 8-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_container_verify_report_t) == 64U,
-                   "lmnk_container_verify_report_t must be 64 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_verify_report_t) == 8U,
-                   "lmnk_container_verify_report_t must be 8-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_section_input_t) == sizeof(const uint8_t*) + sizeof(size_t) + 8U,
                    "lmnk_section_input_t must have zero implicit padding");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_section_input_t) == LMNK_ALIGNOF(const uint8_t*),
                    "lmnk_section_input_t must be pointer-aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_container_section_view_t) ==
-                       16U + sizeof(const uint8_t*) + sizeof(size_t),
-                   "lmnk_container_section_view_t must have zero implicit padding");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_section_view_t) == LMNK_ALIGNOF(const uint8_t*),
-                   "lmnk_container_section_view_t must be pointer-aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_shadow_branch_t) == 16U, "lmnk_shadow_branch_t must be 16 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_shadow_branch_t) == 4U,
                    "lmnk_shadow_branch_t must be 4-byte aligned");
+
+/* All 13 versioned PODs: size % 8 == 0 and natural alignof(uint64_t). */
+LMNK_STATIC_ASSERT(sizeof(lmnk_abi_info_t) == 64U, "lmnk_abi_info_t must be 64 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_abi_info_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_abi_info_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_policy_t) == 64U, "lmnk_kernel_policy_t must be 64 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_policy_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_kernel_policy_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_params_t) == 288U,
+                   "lmnk_kernel_step_params_t must be 288 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_params_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_kernel_step_params_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_decision_t) == 32U,
+                   "lmnk_kernel_step_decision_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_decision_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_kernel_step_decision_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_public_eval_params_t) == 32U,
+                   "lmnk_public_eval_params_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_public_eval_params_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_public_eval_params_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_step_params_t) == 40U,
+                   "lmnk_trace_bank_step_params_t must be 40 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_step_params_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_trace_bank_step_params_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_step_result_t) == 32U,
+                   "lmnk_trace_bank_step_result_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_step_result_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_trace_bank_step_result_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_bound_bank_observe_params_t) == 104U,
+                   "lmnk_bound_bank_observe_params_t must be 104 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_bank_observe_params_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_bound_bank_observe_params_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_container_write_params_t) == 32U,
+                   "lmnk_container_write_params_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_write_params_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_container_write_params_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_container_verify_report_t) == 64U,
+                   "lmnk_container_verify_report_t must be 64 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_verify_report_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_container_verify_report_t must match alignof(uint64_t)");
+LMNK_STATIC_ASSERT(sizeof(lmnk_container_section_view_t) == 24U,
+                   "lmnk_container_section_view_t must be 24 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_section_view_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_container_section_view_t must match alignof(uint64_t)");
 LMNK_STATIC_ASSERT(sizeof(lmnk_shadow_select_params_t) == 80U,
                    "lmnk_shadow_select_params_t must be 80 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_shadow_select_params_t) == 4U,
-                   "lmnk_shadow_select_params_t must be 4-byte aligned");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_shadow_select_params_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_shadow_select_params_t must match alignof(uint64_t)");
 LMNK_STATIC_ASSERT(sizeof(lmnk_shadow_verdict_t) == 24U, "lmnk_shadow_verdict_t must be 24 bytes");
-LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_shadow_verdict_t) == 4U,
-                   "lmnk_shadow_verdict_t must be 4-byte aligned");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_shadow_verdict_t) == LMNK_ALIGNOF(uint64_t),
+                   "lmnk_shadow_verdict_t must match alignof(uint64_t)");
 
 LMNK_EXTERN_C_END
 

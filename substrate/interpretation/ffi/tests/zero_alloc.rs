@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/zero_alloc.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across ALL 17 C-ABI
+//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across ALL 18 C-ABI
 //! `extern "C"` exports on both happy paths and fail-closed adversarial error paths, using a
 //! `const`-initialized thread-local RAII guard (safe under parallel `libtest` execution).
 
@@ -113,7 +113,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         contact_lens: ContactLens::open(0, 0),
         junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        reserved: [0; 3],
+        reserved: [0; 7],
+        reserved_tail: 0,
     };
 
     let mut obs = [PortObservation::unobserved(); 16];
@@ -127,7 +128,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: [0; 8],
-        reserved_tail: [0; 8],
+        reserved_tail: 0,
     };
 
     let mut info = LmnkAbiInfo {
@@ -154,6 +155,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         external_fault: 0,
         active_mask: 0x01,
         reserved: [0; 4],
+        reserved_tail: 0,
     };
     let mut pub_pulse = LmnkBoundaryPulse::zeroed();
     let rule_table = LmnkLacunaRuleTable {
@@ -169,7 +171,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         required_mask: 0x01,
         flags: 0,
         branches: [LmnkShadowBranch::default(); 4],
-        reserved: [0; 8],
+        reserved_tail: 0,
     };
     shadow_params.branches[0] = LmnkShadowBranch {
         lacuna: LACUNA_CODE_EXTERIOR,
@@ -231,7 +233,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         specs: bp_specs,
         samples_q15: bp_samples,
         fault_mask: 0,
-        reserved_tail: [0; 3],
+        reserved_pad: [0; 3],
+        reserved_tail: 0,
     };
     let mut bsum = BoundSummary::default();
 
@@ -260,6 +263,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000,
+        reserved_tail: 0,
     };
     let mut cbuf = [0u8; 512];
     let mut written = 0usize;
@@ -269,12 +273,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     };
     let mut sview = LmnkContainerSectionView {
         struct_size: size_of::<LmnkContainerSectionView>() as u32,
-        kind: 0,
-        flags: 0,
-        offset: 0,
-        payload_crc32: 0,
-        payload_ptr: ptr::null(),
-        payload_len: 0,
+        ..Default::default()
     };
     let mut unalign_backing = [0u64; 16];
     let unaligned_info = unalign_backing
@@ -283,15 +282,21 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         .wrapping_add(1)
         .cast::<LmnkAbiInfo>();
 
+    let mut topo_to_finalize = topo;
+    topo_to_finalize.valid_port_mask = 0;
+    topo_to_finalize.pinned_port_mask = 0;
+
     let guard = AllocGuard::start();
-    // Happy paths across all 17 exports.
+    // Happy paths across all 18 exports.
     let v_hex = lmnk_abi_version_hex();
     let v_str = lmnk_abi_version_string();
     let s_str = lmnk_status_to_string(LMNK_OK);
     // SAFETY: All pointers are valid, aligned, and initialized above.
     let s_info = unsafe { lmnk_abi_info(&mut info) };
+    // SAFETY: Valid aligned topology finalized in place.
+    let s_fin = unsafe { lmnk_topology_finalize(&mut topo_to_finalize) };
     // SAFETY: Valid aligned topology.
-    let s_topo = unsafe { lmnk_topology_validate(&topo) };
+    let s_topo = unsafe { lmnk_topology_validate(&topo_to_finalize) };
     // SAFETY: Valid aligned kernel state.
     let s_init = unsafe { lmnk_kernel_state_init(8_192, 0, &mut state) };
     // SAFETY: Valid aligned kernel step arguments.
@@ -406,6 +411,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
             &mut out_lacuna,
         )
     };
+    // SAFETY: Testing fail-closed NULL on `lmnk_topology_finalize`.
+    let e_fin = unsafe { lmnk_topology_finalize(ptr::null_mut()) };
     shadow_params.branches[0].flags = SHADOW_BRANCH_FLAG_CONFINED;
     // SAFETY: Testing fail-closed public zone violation on `lmnk_shadow_select_best`.
     let e_sh = unsafe { lmnk_shadow_select_best(&shadow_params, &mut shadow_verdict) };
@@ -416,8 +423,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     assert_eq!(v_hex, LMNK_ABI_VERSION_HEX);
     assert!(!v_str.is_null() && !s_str.is_null());
     for st in [
-        s_info, s_topo, s_init, s_step, s_pub, s_tv, s_te, s_tr, s_sh, s_t0, s_t1, s_t2, s_t3,
-        s_b0, s_b1, s_cw, s_cv, s_cf,
+        s_info, s_fin, s_topo, s_init, s_step, s_pub, s_tv, s_te, s_tr, s_sh, s_t0, s_t1, s_t2,
+        s_t3, s_b0, s_b1, s_cw, s_cv, s_cf,
     ] {
         assert_eq!(st, LMNK_OK);
     }
@@ -430,12 +437,13 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     assert_eq!(e_loc, LMNK_ERR_LOCAL_CONTAMINATION);
     assert_eq!(e_pub, LMNK_ERR_NULL_POINTER);
     assert_eq!(e_te, LMNK_ERR_INVALID_ARGUMENT);
-    assert_eq!(e_sh, LMNK_ERR_INVALID_ARGUMENT);
+    assert_eq!(e_fin, LMNK_ERR_NULL_POINTER);
+    assert_eq!(e_sh, LMNK_ERR_LOCAL_CONTAMINATION);
     assert_eq!(
         calls, 0,
-        "expected 0 heap allocations across all 17 FFI exports"
+        "expected 0 heap allocations across all 18 FFI exports"
     );
-    assert_eq!(bytes, 0, "expected 0 heap bytes across all 17 FFI exports");
+    assert_eq!(bytes, 0, "expected 0 heap bytes across all 18 FFI exports");
 }
 
 #[cfg(not(all(miri, windows)))]

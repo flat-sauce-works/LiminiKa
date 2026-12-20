@@ -1,9 +1,9 @@
 // name: substrate/interpretation/ffi/src/kernel.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Category 2: Single-path spatial kernel and public-default C-ABI exports
-//! (`lmnk_topology_validate`, `lmnk_kernel_state_init`, `lmnk_kernel_step`,
-//! `lmnk_eval_public_default`).
+//! Category 2: Single-path spatial kernel, topology finalization, and public-default C-ABI exports
+//! (`lmnk_topology_validate`, `lmnk_topology_finalize`, `lmnk_kernel_state_init`,
+//! `lmnk_kernel_step`, `lmnk_eval_public_default`).
 
 use core::mem::size_of;
 
@@ -22,8 +22,9 @@ use liminika_liminal::{
 use crate::types::{
     LMNK_DECISION_FLAG_BYPASS_OK, LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN,
     LMNK_DECISION_FLAG_TURN_TAINT_VETOED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE,
-    LMNK_ERR_STRUCT_SIZE, LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK, LmnkBoundaryPulse, LmnkKernelPolicy,
-    LmnkKernelStepDecision, LmnkKernelStepParams, LmnkPublicEvalParams, LmnkStatus,
+    LMNK_ERR_LOCAL_CONTAMINATION, LMNK_ERR_STRUCT_SIZE, LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK,
+    LmnkBoundaryPulse, LmnkKernelPolicy, LmnkKernelStepDecision, LmnkKernelStepParams,
+    LmnkPublicEvalParams, LmnkStatus,
 };
 use crate::{ffi_guard, ffi_ptr};
 
@@ -54,7 +55,7 @@ const DEFAULT_PUBLIC_POLICY: KernelPolicy = KernelPolicy {
 };
 
 fn decode_kernel_policy(raw: &LmnkKernelPolicy) -> Result<KernelPolicy, LmnkStatus> {
-    if raw.reserved != [0; 3] {
+    if raw.reserved != [0; 7] || raw.reserved_tail != 0 {
         return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
     let mode = match raw.residual.mode {
@@ -113,6 +114,42 @@ pub unsafe extern "C" fn lmnk_topology_validate(topology: *const SpaceTopology) 
     })
 }
 
+/// Deterministically derives `valid_port_mask` and `pinned_port_mask` on a 216-byte
+/// [`SpaceTopology`] in place, then validates all counts, unused tail slots, reserved bytes,
+/// flags, lanes, and TCAM clauses fail-closed (`0 alloc`, idempotent).
+///
+/// Copies into a stack temporary before calling `recompute_masks()` and `validate()`, writing back
+/// to `*topology_inout` ONLY on success. On any error (`LMNK_ERR_NULL_POINTER`,
+/// `LMNK_ERR_ALIGNMENT`, `LMNK_ERR_TOPOLOGY_INVALID`), `*topology_inout` remains byte-for-byte
+/// unchanged (strict Error Atomicity).
+///
+/// # Safety
+/// `topology_inout` must either be `NULL` (rejected fail-closed) or point to valid, aligned,
+/// initialized writable [`SpaceTopology`] storage.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lmnk_topology_finalize(topology_inout: *mut SpaceTopology) -> LmnkStatus {
+    ffi_guard(|| {
+        // SAFETY: Delegates strictly to audited `ffi_ptr::MutRef::from_raw_disjoint`, which checks
+        // non-null and alignment before forming `&mut SpaceTopology`.
+        let mut topo_ref = match unsafe { ffi_ptr::MutRef::from_raw_disjoint(topology_inout, &[]) }
+        {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let mut candidate = *topo_ref.get_mut();
+        if (candidate.port_count as usize) > MAX_PORTS {
+            return LMNK_ERR_TOPOLOGY_INVALID;
+        }
+        candidate.recompute_masks();
+        if candidate.validate().is_err() {
+            return LMNK_ERR_TOPOLOGY_INVALID;
+        }
+        *topo_ref.get_mut() = candidate;
+        LMNK_OK
+    })
+}
+
 /// Initializes a clean full-headroom 20-byte [`KernelState`] seeded at `initial_load_q15`
 /// (`0..=32768`) and `residual_floor_q7` (`0..=127`). On any error, `*state_out` is left unchanged.
 ///
@@ -127,10 +164,17 @@ pub unsafe extern "C" fn lmnk_kernel_state_init(
     state_out: *mut KernelState,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: Delegates strictly to audited `ffi_ptr::OutPrefixSlot::from_raw_unversioned`,
-        // which validates non-null and alignment without reading uninitialized storage.
-        let out_slot = match unsafe { ffi_ptr::OutPrefixSlot::from_raw_unversioned(state_out, &[]) }
-        {
+        // SAFETY: Delegates strictly to audited `ffi_ptr::raw_mut_uninit_bytes`, which validates
+        // non-null and alignment without reading uninitialized storage.
+        let out_slot = match unsafe {
+            (|| -> Result<_, LmnkStatus> {
+                let (p, len) = ffi_ptr::check_out_unversioned_ptr(state_out, &[])?;
+                let raw = ffi_ptr::raw_mut_uninit_bytes(p, len, len, &[])?;
+                let slot: ffi_ptr::OutPrefixSlot<'_, KernelState> =
+                    ffi_ptr::out_slot_unversioned(raw);
+                Ok(slot)
+            })()
+        } {
             Ok(slot) => slot,
             Err(code) => return code,
         };
@@ -187,14 +231,16 @@ pub unsafe extern "C" fn lmnk_kernel_step(
         }
 
         let state_r = (state_inout.addr(), size_of::<KernelState>());
-
         let topo_bytes = size_of::<SpaceTopology>();
         // SAFETY: Alignment was verified above; delegates strictly to audited `ffi_ptr::*`
-        // constructors that enforce caller_size-width pairwise disjointness BEFORE copying
+        // constructors that enforce caller_size-width pairwise disjointness BEFORE decoding
         // versioned inputs or forming `&mut KernelState`.
-        let (topo_slice, policy_copy, mut state_ref, params_copy, pulse_slot, dec_slot) = match unsafe {
+        let (topo_slice, policy_val, mut state_ref, step_params, pulse_slot, dec_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let pulse_slot = ffi_ptr::OutPrefixSlot::from_raw_unversioned(pulse_out, &[])?;
+                let (pp, plen) = ffi_ptr::check_out_unversioned_ptr(pulse_out, &[])?;
+                let pulse_raw = ffi_ptr::raw_mut_uninit_bytes(pp, plen, plen, &[])?;
+                let pulse_slot: ffi_ptr::OutPrefixSlot<'_, LmnkBoundaryPulse> =
+                    ffi_ptr::out_slot_unversioned(pulse_raw);
                 let pulse_r = ffi_ptr::out_slot_range(&pulse_slot);
                 let dec_slot = if decision_out.is_null() {
                     None
@@ -207,11 +253,20 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                         LMNK_ERR_STRUCT_SIZE,
                         &[pulse_r],
                     )?;
-                    Some(ffi_ptr::OutPrefixSlot::from_raw_versioned_head(
-                        decision_out,
+                    let dec_sz = ffi_ptr::validate_prefix_size::<LmnkKernelStepDecision>(
+                        ffi_ptr::mut_ptr_addr(decision_out),
                         dec_head,
                         &[pulse_r],
-                    )?)
+                    )?;
+                    let dec_raw = ffi_ptr::raw_mut_uninit_bytes(
+                        ffi_ptr::out_bytes_ptr(decision_out),
+                        dec_sz,
+                        ffi_ptr::max_prefix_size::<LmnkKernelStepDecision>(),
+                        &[pulse_r],
+                    )?;
+                    let slot: ffi_ptr::OutPrefixSlot<'_, LmnkKernelStepDecision> =
+                        ffi_ptr::out_slot_versioned(dec_raw);
+                    Some(slot)
                 };
                 let dec_r = ffi_ptr::opt_out_slot_range(&dec_slot);
                 ffi_ptr::check_disjoint(state_r, &[pulse_r, dec_r])?;
@@ -223,14 +278,55 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                     LMNK_ERR_INVALID_ARGUMENT,
                     &mut_ranges,
                 )?;
-                let policy_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(policy, &mut_ranges)?;
-                let params_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &mut_ranges)?;
+                let pol_hp = ffi_ptr::prefix_const_head_ptr(policy, &mut_ranges)?;
+                let pol_head = ffi_ptr::read_slice_bounded(
+                    pol_hp,
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    LMNK_ERR_STRUCT_SIZE,
+                    &mut_ranges,
+                )?;
+                let pol_sz = ffi_ptr::validate_prefix_size::<LmnkKernelPolicy>(
+                    ffi_ptr::const_ptr_addr(policy),
+                    pol_head,
+                    &mut_ranges,
+                )?;
+                let pol_raw = ffi_ptr::read_slice_bounded(
+                    ffi_ptr::prefix_const_bytes_ptr(policy),
+                    pol_sz,
+                    ffi_ptr::max_prefix_size::<LmnkKernelPolicy>(),
+                    LMNK_ERR_STRUCT_SIZE,
+                    &mut_ranges,
+                )?;
+                let policy_val = ffi_ptr::decode_prefix_input::<LmnkKernelPolicy>(pol_raw)?;
+
+                let par_hp = ffi_ptr::prefix_const_head_ptr(params, &mut_ranges)?;
+                let par_head = ffi_ptr::read_slice_bounded(
+                    par_hp,
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    LMNK_ERR_STRUCT_SIZE,
+                    &mut_ranges,
+                )?;
+                let par_sz = ffi_ptr::validate_prefix_size::<LmnkKernelStepParams>(
+                    ffi_ptr::const_ptr_addr(params),
+                    par_head,
+                    &mut_ranges,
+                )?;
+                let par_raw = ffi_ptr::read_slice_bounded(
+                    ffi_ptr::prefix_const_bytes_ptr(params),
+                    par_sz,
+                    ffi_ptr::max_prefix_size::<LmnkKernelStepParams>(),
+                    LMNK_ERR_STRUCT_SIZE,
+                    &mut_ranges,
+                )?;
+                let step_params = ffi_ptr::decode_prefix_input::<LmnkKernelStepParams>(par_raw)?;
                 let state_ref = ffi_ptr::MutRef::from_raw_disjoint(state_inout, &[])?;
                 Ok((
                     topo_slice,
-                    policy_copy,
+                    policy_val,
                     state_ref,
-                    params_copy,
+                    step_params,
                     pulse_slot,
                     dec_slot,
                 ))
@@ -240,9 +336,8 @@ pub unsafe extern "C" fn lmnk_kernel_step(
             Err(code) => return code,
         };
 
-        let step_params = params_copy.get();
         if step_params.reserved != 0
-            || step_params.reserved_tail != [0; 8]
+            || step_params.reserved_tail != 0
             || step_params.external_fault > 1
             || step_params.load_sample_q15 > Q15_UNIT
         {
@@ -265,7 +360,7 @@ pub unsafe extern "C" fn lmnk_kernel_step(
         let Ok(validated_topo) = ValidatedTopologyRef::try_from_ref(&topo_slice[0]) else {
             return LMNK_ERR_TOPOLOGY_INVALID;
         };
-        let decoded_policy = match decode_kernel_policy(policy_copy.get()) {
+        let decoded_policy = match decode_kernel_policy(&policy_val) {
             Ok(p) => p,
             Err(code) => return code,
         };
@@ -317,21 +412,23 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                 action_clearance_count: decision.junctions.action_clearances,
                 commit_clearance_count: decision.junctions.commit_clearances,
                 reserved: [0; 3],
+                reserved_tail: 0,
             });
         }
         LMNK_OK
     })
 }
 
-/// Evaluates a minimal 24-byte Prefix-Compat [`LmnkPublicEvalParams`] packet over the built-in
+/// Evaluates a minimal 32-byte Prefix-Compat [`LmnkPublicEvalParams`] packet over the built-in
 /// 4-port public default topology (mapping position-preserving `raw_lanes4` lanes `0..=3` validated
 /// by `active_mask` 1:1 onto public ports `0..=3`) and writes a natural-aligned 64-byte
 /// [`LmnkBoundaryPulse`] into `pulse_out` (`0 alloc`, `0 float`, `0 liminika-runtime` dependency).
 ///
-/// Rejects secret/local-only or unknown `policy_tag`/`restrict_mask` bits, invalid `active_mask`
-/// or inactive non-zero lanes in `raw_lanes4`, `external_fault >= 2`, out-of-range Q15/Q7 inputs,
-/// and non-zero `reserved` bytes fail-closed with [`LMNK_ERR_INVALID_ARGUMENT`]. On any error,
-/// `*pulse_out` is left unchanged.
+/// Rejects unknown/reserved bits, invalid `active_mask` or inactive non-zero lanes in `raw_lanes4`,
+/// `external_fault >= 2`, out-of-range Q15/Q7 inputs, and non-zero reserved bytes with
+/// [`LMNK_ERR_INVALID_ARGUMENT`]. Rejects confidential/local/no-egress tags or restrictions
+/// (`SECRET`, `LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, `RESTRICT_NO_EGRESS`) with
+/// [`LMNK_ERR_LOCAL_CONTAMINATION`]. On any error, `*pulse_out` is left unchanged.
 ///
 /// # Safety
 /// `params` and `pulse_out` must either be `NULL` (rejected fail-closed) or point to valid
@@ -345,35 +442,58 @@ pub unsafe extern "C" fn lmnk_eval_public_default(
     ffi_guard(|| {
         // SAFETY: Delegates strictly to audited `ffi_ptr::*` constructors enforcing non-null,
         // alignment, caller_size-width disjointness, and bidirectional Prefix-Compat.
-        let (params_copy, pulse_slot) = match unsafe {
+        let (p, pulse_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let pulse_slot = ffi_ptr::OutPrefixSlot::from_raw_unversioned(pulse_out, &[])?;
+                let (pp, plen) = ffi_ptr::check_out_unversioned_ptr(pulse_out, &[])?;
+                let pulse_raw = ffi_ptr::raw_mut_uninit_bytes(pp, plen, plen, &[])?;
+                let pulse_slot: ffi_ptr::OutPrefixSlot<'_, LmnkBoundaryPulse> =
+                    ffi_ptr::out_slot_unversioned(pulse_raw);
                 let pulse_r = ffi_ptr::out_slot_range(&pulse_slot);
-                let params_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &[pulse_r])?;
-                Ok((params_copy, pulse_slot))
+                let par_hp = ffi_ptr::prefix_const_head_ptr(params, &[pulse_r])?;
+                let par_head = ffi_ptr::read_slice_bounded(
+                    par_hp,
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    LMNK_ERR_STRUCT_SIZE,
+                    &[pulse_r],
+                )?;
+                let par_sz = ffi_ptr::validate_prefix_size::<LmnkPublicEvalParams>(
+                    ffi_ptr::const_ptr_addr(params),
+                    par_head,
+                    &[pulse_r],
+                )?;
+                let par_raw = ffi_ptr::read_slice_bounded(
+                    ffi_ptr::prefix_const_bytes_ptr(params),
+                    par_sz,
+                    ffi_ptr::max_prefix_size::<LmnkPublicEvalParams>(),
+                    LMNK_ERR_STRUCT_SIZE,
+                    &[pulse_r],
+                )?;
+                let p = ffi_ptr::decode_prefix_input::<LmnkPublicEvalParams>(par_raw)?;
+                Ok((p, pulse_slot))
             })()
         } {
             Ok(v) => v,
             Err(code) => return code,
         };
 
-        let p = params_copy.get();
-        const FORBIDDEN_PUBLIC_TAGS: u8 =
-            !POLICY_TAG_KNOWN_MASK | POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
-        const FORBIDDEN_PUBLIC_RESTRICT: u8 =
-            !RESTRICT_KNOWN_MASK | RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
-
         if p.reserved != [0; 4]
+            || p.reserved_tail != 0
             || p.external_fault >= 2
             || p.pressure_q15 > Q15_UNIT
             || p.load_sample_q15 > Q15_UNIT
             || p.conflict_q7 > Q7_MAX
             || p.deficit_q7 > Q7_UNIT
             || p.confidence_q7 > Q7_UNIT
-            || (p.policy_tag & FORBIDDEN_PUBLIC_TAGS) != 0
-            || (p.restrict_mask & FORBIDDEN_PUBLIC_RESTRICT) != 0
+            || (p.policy_tag & !POLICY_TAG_KNOWN_MASK) != 0
+            || (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
         {
             return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        if (p.policy_tag & (POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)) != 0
+            || (p.restrict_mask & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0
+        {
+            return LMNK_ERR_LOCAL_CONTAMINATION;
         }
         let Ok(lanes4) = Lanes4::try_from_raw(p.raw_lanes4, p.active_mask) else {
             return LMNK_ERR_INVALID_ARGUMENT;

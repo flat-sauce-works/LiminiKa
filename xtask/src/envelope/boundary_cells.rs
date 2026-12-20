@@ -45,7 +45,7 @@ pub struct BoundaryCellSpec {
     pub veto_anchor: (&'static str, &'static str),
 }
 
-/// Curated true architectural boundary cells (`30` cells across all 5 ring segments and 4 branches).
+/// Curated true architectural boundary cells (`35` cells across all 5 ring segments and 4 branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-01",
@@ -807,6 +807,52 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         veto_anchor: (
             "apps/liminika/llama/tests/wire_replay.rs",
             "loopback_endpoint_and_target_have_zero_differential_interpretation",
+        ),
+    },
+    BoundaryCellSpec {
+        id: "CELL-34",
+        anchor_id: "cell-r0-affine-verified-link-clearance-seal",
+        title: "Affine VerifiedLink Clearance Non-Forgery & Safe-Rust Minting Closure",
+        segment: CircularSegment::R0R1,
+        branch: EnvelopeBranch::Law,
+        axis_role: "Abstract (R0)",
+        root_domain: "Contact",
+        owning_crate: "liminika-kernel",
+        rule_mask: "VerifiedLink sealed, non-Copy/Clone JunctionLink, move-only mint(self)",
+        duality: concat!(
+            "Admits single-use Action/Commit clearances minted strictly inside step_kernel; ",
+            "rejects Safe-Rust VerifiedLink forgery, replay clones, and unauthorized mint returns"
+        ),
+        positive_anchor: (
+            "substrate/abstraction/kernel/src/junction.rs",
+            "affine_verified_link_mints_action_and_commit_clearances_by_value",
+        ),
+        veto_anchor: (
+            "xtask/src/gates/mod.rs",
+            "forbid_unsafe_and_clearance_confinement_gates_work",
+        ),
+    },
+    BoundaryCellSpec {
+        id: "CELL-35",
+        anchor_id: "cell-ffi-single-ssot-abi-manifest-and-topology-finalize",
+        title: "Single-SSOT C-ABI Manifest IR, 18 Exports & 8B-Aligned 13 Versioned PODs",
+        segment: CircularSegment::R2Physical,
+        branch: EnvelopeBranch::Physical,
+        axis_role: "Interpret (R1)",
+        root_domain: "Contact",
+        owning_crate: "liminika-ffi",
+        rule_mask: "18 exports, 36 PODs, 13 align(8) %8==0, 24 B ptr-free SectionView, 18 unsafe",
+        duality: concat!(
+            "Admits header-derived abi_manifest.json IR and atomic lmnk_topology_finalize; ",
+            "rejects stale/malformed IR, alignment traps, and non-atomic error mutations"
+        ),
+        positive_anchor: (
+            "xtask/src/render/abi_manifest.rs",
+            "abi_manifest_single_ssot_derives_all_18_exports_and_36_pods",
+        ),
+        veto_anchor: (
+            "xtask/src/render/abi_manifest.rs",
+            "abi_manifest_freshness_catches_stale_and_malformed_json",
         ),
     },
 ];

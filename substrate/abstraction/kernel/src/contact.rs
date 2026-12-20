@@ -12,15 +12,16 @@
 //!
 //! # Compile-Time Unclassified Isolation
 //!
-//! An [`UnclassifiedInput`] cannot bypass contact channel projection into
-//! [`crate::junction::match_verified`] (`E0308`):
+//! An [`UnclassifiedInput`] cannot bypass contact channel projection into a
+//! [`crate::junction::ChannelFace`] consumer (`E0308`):
 //!
 //! ```compile_fail,E0308
 //! use liminika_kernel::contact::UnclassifiedInput;
-//! use liminika_kernel::junction::{JunctionPolicy, match_verified};
+//! use liminika_kernel::junction::ChannelFace;
 //!
-//! fn deny_unclassified(a: &UnclassifiedInput, b: &UnclassifiedInput) {
-//!     let _ = match_verified(a, b, &JunctionPolicy::with_egress_triad());
+//! fn consume_face(_face: &ChannelFace) {}
+//! fn deny_unclassified(a: &UnclassifiedInput) {
+//!     consume_face(a);
 //! }
 //! ```
 

@@ -4,7 +4,7 @@
 > Verified automatically for staleness, `15..=40` cell cap, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 
-Summary: **33 / 40** curated architectural boundary cells, **66** distinct machine-checked test anchors (**33** positive + **33** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **35 / 40** curated architectural boundary cells, **70** distinct machine-checked test anchors (**35** positive + **35** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. Boundary Cell Index (2-Axis Position x RuleMask)
 
@@ -43,6 +43,8 @@ Summary: **33 / 40** curated architectural boundary cells, **66** distinct machi
 | [`CELL-31`](#cell-r1-trace-zone-zero-alloc) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `64 B record, Skip/Nominal 0-emit, Critical pinned, 0 B abort, Public!=Confined` |
 | [`CELL-32`](#cell-r1-verify-replay-ddmin-map) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `L1 LMNK profile=3, L2 LMR2!=LMSL, parent-slot coords, bounded ddmin --map` |
 | [`CELL-33`](#cell-app-kit-facades-and-llm-wire-split) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-kit` | `0 OS-I/O in kit/src, Law R2=0, Copy KitError, 0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint` |
+| [`CELL-34`](#cell-r0-affine-verified-link-clearance-seal) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-kernel` | `VerifiedLink sealed, non-Copy/Clone JunctionLink, move-only mint(self)` |
+| [`CELL-35`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `18 exports, 36 PODs, 13 align(8) %8==0, 24 B ptr-free SectionView, 18 unsafe` |
 
 ## 2. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -309,3 +311,19 @@ Summary: **33 / 40** curated architectural boundary cells, **66** distinct machi
 - **Boundary Duality**: Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; rejects internal-memory clearance forgery, Slot Seal chimeras, and endpoint parser drift
 - **Positive Witness**: [`facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e`](../../apps/liminika/kit/tests/kit_five_facades_e2e.rs)
 - **Veto Witness**: [`loopback_endpoint_and_target_have_zero_differential_interpretation`](../../apps/liminika/llama/tests/wire_replay.rs)
+
+### <a id="cell-r0-affine-verified-link-clearance-seal"></a>`CELL-34` — Affine VerifiedLink Clearance Non-Forgery & Safe-Rust Minting Closure
+
+- **Position**: Ring `3. R0 <-> R1` | Branch `LawEnvelope` | Axis `Abstract (R0)` | Domain `Contact` | Crate `liminika-kernel`
+- **RuleMask**: `VerifiedLink sealed, non-Copy/Clone JunctionLink, move-only mint(self)`
+- **Boundary Duality**: Admits single-use Action/Commit clearances minted strictly inside step_kernel; rejects Safe-Rust VerifiedLink forgery, replay clones, and unauthorized mint returns
+- **Positive Witness**: [`affine_verified_link_mints_action_and_commit_clearances_by_value`](../../substrate/abstraction/kernel/src/junction.rs)
+- **Veto Witness**: [`forbid_unsafe_and_clearance_confinement_gates_work`](../../xtask/src/gates/mod.rs)
+
+### <a id="cell-ffi-single-ssot-abi-manifest-and-topology-finalize"></a>`CELL-35` — Single-SSOT C-ABI Manifest IR, 18 Exports & 8B-Aligned 13 Versioned PODs
+
+- **Position**: Ring `5. R2 <-> Physical` | Branch `PhysicalEnvelope` | Axis `Interpret (R1)` | Domain `Contact` | Crate `liminika-ffi`
+- **RuleMask**: `18 exports, 36 PODs, 13 align(8) %8==0, 24 B ptr-free SectionView, 18 unsafe`
+- **Boundary Duality**: Admits header-derived abi_manifest.json IR and atomic lmnk_topology_finalize; rejects stale/malformed IR, alignment traps, and non-atomic error mutations
+- **Positive Witness**: [`abi_manifest_single_ssot_derives_all_18_exports_and_36_pods`](../../xtask/src/render/abi_manifest.rs)
+- **Veto Witness**: [`abi_manifest_freshness_catches_stale_and_malformed_json`](../../xtask/src/render/abi_manifest.rs)

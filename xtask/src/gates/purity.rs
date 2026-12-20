@@ -286,26 +286,72 @@ pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String>
     violations
 }
 
-/// Confines production calls to `Clearance::mint_verified` strictly to
-/// `ALLOWED_CLEARANCE_GRANT_FILES` so downstream modules cannot bypass junction verification.
+/// Confines production calls to clearance-minting primitives (`mint_verified`, `match_verified`,
+/// `mint_*_clearance*`) and unauthorized `Clearance<Action|Commit>` return paths strictly to
+/// `ALLOWED_CLEARANCE_GRANT_FILES` (plus `step.rs` for `KernelDecision` accessors).
 #[cfg(test)]
 pub fn scan_disallowed_clearance_grant_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
     scan_disallowed_clearance_grant_code(parsed.prod_code(), rel_path)
 }
 
+const CONFINED_CLEARANCE_GRANT_IDENTS: &[&str] = &[
+    "mint_verified",
+    "mint_verified_at",
+    "match_verified",
+    "mint_action_clearance",
+    "mint_action_clearance_at",
+    "mint_commit_clearance",
+    "mint_commit_clearance_at",
+];
+
+const ALLOWED_CLEARANCE_RETURN_FILES: &[&str] = &[
+    "substrate/abstraction/liminal/src/axiom.rs",
+    "substrate/abstraction/kernel/src/junction.rs",
+    "substrate/abstraction/kernel/src/step.rs",
+];
+
 fn scan_disallowed_clearance_grant_code(code_only: &str, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
+    let allowed_list = ALLOWED_CLEARANCE_GRANT_FILES.join("` and `");
     for (offset, ident) in iter_idents(code_only) {
-        if ident == "mint_verified" || ident == "mint_verified_at" {
+        if CONFINED_CLEARANCE_GRANT_IDENTS.contains(&ident) {
             let lineno = line_number_at(code_only, offset);
-            let allowed_list = ALLOWED_CLEARANCE_GRANT_FILES.join("` and `");
             violations.push(format!(
                 "Clearance confinement gate: {rel_path}:{lineno}: `{ident}` is confined to \
                  `{allowed_list}`"
             ));
         }
     }
+
+    if !ALLOWED_CLEARANCE_RETURN_FILES.contains(&rel_path) {
+        let bytes = code_only.as_bytes();
+        let mut idx = 0usize;
+        while idx + 2 < bytes.len() {
+            if bytes[idx] == b'-' && bytes[idx + 1] == b'>' {
+                let tail = &code_only[idx + 2..];
+                let end = tail.find(['{', ';']).unwrap_or(tail.len());
+                let ret_ty = &tail[..end];
+                if let Some(c_pos) = ret_ty.find("Clearance") {
+                    let after_c = &ret_ty[c_pos + "Clearance".len()..];
+                    if after_c.contains('<')
+                        && (after_c.contains("Action") || after_c.contains("Commit"))
+                    {
+                        let lineno = line_number_at(code_only, idx);
+                        violations.push(format!(
+                            "Clearance confinement gate: {rel_path}:{lineno}: returning \
+                             `Clearance<Action|Commit>` is confined to `liminal/axiom.rs`, \
+                             `kernel/junction.rs`, and `kernel/step.rs`"
+                        ));
+                    }
+                }
+                idx += 2 + end;
+                continue;
+            }
+            idx += 1;
+        }
+    }
+
     violations
 }
 

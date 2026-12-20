@@ -1,15 +1,16 @@
 // name: substrate/interpretation/ffi/src/types.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Canonical `0x0000_0A00` C-ABI constants, status codes, and natural-alignment (`<= 8 B`)
+//! Canonical `0x0000_0A00` C-ABI constants, 4-band status codes, and natural-alignment (`<= 8 B`)
 //! zero-padding `#[repr(C)]` POD structures shared 1:1 with `ffi/include/liminika/lmnk_types.h`.
 //!
 //! Every C-facing struct in this module uses fixed-width integer primitives only (zero Rust enums,
 //! zero `bool`, zero `NonZero`, zero `void*`/`c_void`, zero implicit compiler padding, and natural
-//! alignment `<= 8 B`), allowing polyglot wrappers (`C11`, `C++20`, `ctypes`, `P/Invoke`, `cgo`)
-//! to allocate structures natively while arbitrary caller byte patterns are validated fail-closed.
+//! alignment `<= 8 B`). All 13 `struct_size`-versioned PODs satisfy `size % 8 == 0`, natural
+//! `align_of::<u64>()`, `0 B` implicit padding, and an 8-byte-aligned zero-enforced
+//! `reserved_tail: u64` forward-extension reserve.
 
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 
 use liminika_core::{BoundSummary, TraceSlot};
 use liminika_kernel::{
@@ -18,9 +19,9 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     ABI_COMPAT_MASK, ABI_VERSION_HEX, ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH,
-    ATOMIC_FRAME_BYTES, ATOMIC_OBSERVATION_BYTES, BOUND_BANK_MAX_AXES, BoundaryPulse, LogicalEpoch,
-    MAX_PORTS, PULSE_RESERVED_LEN, PolicyClause, PortObservation, SHADOW_MAX_BRANCHES, ScopeFrame,
-    TRACE_BANK_CAPACITY, TagClause,
+    ATOMIC_FRAME_BYTES, ATOMIC_OBSERVATION_BYTES, AgeEpochs, BOUND_BANK_MAX_AXES, BoundaryPulse,
+    LogicalEpoch, MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, PULSE_RESERVED_LEN, PolicyClause,
+    PortObservation, SHADOW_MAX_BRANCHES, ScopeFrame, TRACE_BANK_CAPACITY, TagClause,
 };
 
 // ===================================================================
@@ -72,7 +73,7 @@ pub const LMNK_CAP_LACUNA_TABLE_64B: u64 = 1 << 7;
 pub const LMNK_CAP_SHADOW_SELECT: u64 = 1 << 8;
 
 // ===================================================================
-// 2. Status Codes (`lmnk_status_t = i32`)
+// 2. Status Codes (`lmnk_status_t = i32`, 4 Semantic Bands)
 // ===================================================================
 
 /// Signed 32-bit C-ABI status code (`0` indicates success, negative values indicate errors).
@@ -81,44 +82,49 @@ pub type LmnkStatus = i32;
 /// Operation succeeded.
 pub const LMNK_OK: LmnkStatus = 0;
 
+// Band 1: Call / Boundary Errors (-1 ..= -9)
 /// Caller supplied an out-of-range value, unknown op tag, unknown flag, or invalid argument.
 pub const LMNK_ERR_INVALID_ARGUMENT: LmnkStatus = -1;
 
-/// Caller-supplied output or input buffer is smaller than required.
-pub const LMNK_ERR_BUFFER_TOO_SMALL: LmnkStatus = -3;
-
-/// Internal panic was caught at the `extern "C"` boundary without unwinding into C.
-pub const LMNK_ERR_PANIC_CAUGHT: LmnkStatus = -4;
-
 /// Required pointer argument was `NULL`.
-pub const LMNK_ERR_NULL_POINTER: LmnkStatus = -5;
-
-/// Caller-supplied state POD violated structural or invariant constraints.
-pub const LMNK_ERR_INVALID_STATE: LmnkStatus = -6;
-
-/// Container or payload format version did not match `0x0000_0A00`.
-pub const LMNK_ERR_VERSION_MISMATCH: LmnkStatus = -7;
+pub const LMNK_ERR_NULL_POINTER: LmnkStatus = -2;
 
 /// Pointer argument did not satisfy the target type's required byte alignment.
-pub const LMNK_ERR_ALIGNMENT: LmnkStatus = -8;
-
-/// Fixed-capacity state bank could not accept a new entry (for example, all slots are pinned).
-pub const LMNK_ERR_CAPACITY_EXHAUSTED: LmnkStatus = -10;
-
-/// Requested section or entry was not present.
-pub const LMNK_ERR_NOT_FOUND: LmnkStatus = -20;
-
-/// Binary container failed format signature, alignment, span, reserved-byte, or CRC32 check.
-pub const LMNK_ERR_CONTAINER_CORRUPTED: LmnkStatus = -50;
-
-/// `SpaceTopology` failed fail-closed structural, mask, flag, or TCAM clause validation.
-pub const LMNK_ERR_TOPOLOGY_INVALID: LmnkStatus = -52;
-
-/// `CONTAINER_FLAG_LOCAL` contaminated a `CONTAINER_FLAG_PORTABLE_PACKAGE` container.
-pub const LMNK_ERR_LOCAL_CONTAMINATION: LmnkStatus = -102;
+pub const LMNK_ERR_ALIGNMENT: LmnkStatus = -3;
 
 /// Leading `struct_size` member did not satisfy Prefix-Compat bounds for this ABI version.
-pub const LMNK_ERR_STRUCT_SIZE: LmnkStatus = -110;
+pub const LMNK_ERR_STRUCT_SIZE: LmnkStatus = -4;
+
+/// Caller-supplied output or input buffer is smaller than required.
+pub const LMNK_ERR_BUFFER_TOO_SMALL: LmnkStatus = -5;
+
+/// Internal panic was caught at the `extern "C"` boundary without unwinding into C.
+pub const LMNK_ERR_PANIC_CAUGHT: LmnkStatus = -6;
+
+// Band 2: Domain / State Errors (-10 ..= -19)
+/// Caller-supplied state POD violated structural or invariant constraints.
+pub const LMNK_ERR_INVALID_STATE: LmnkStatus = -10;
+
+/// `SpaceTopology` failed fail-closed structural, mask, flag, or TCAM clause validation.
+pub const LMNK_ERR_TOPOLOGY_INVALID: LmnkStatus = -11;
+
+/// Fixed-capacity state bank could not accept a new entry (for example, all slots are pinned).
+pub const LMNK_ERR_CAPACITY_EXHAUSTED: LmnkStatus = -12;
+
+/// Requested section or entry was not present.
+pub const LMNK_ERR_NOT_FOUND: LmnkStatus = -13;
+
+// Band 3: Wire / Container Errors (-20 ..= -29)
+/// Container format version or minor revision (`format_minor != 0`) did not match this ABI.
+pub const LMNK_ERR_VERSION_MISMATCH: LmnkStatus = -20;
+
+/// Binary container failed format signature, alignment, span, reserved-byte, or CRC32 check.
+pub const LMNK_ERR_CONTAINER_CORRUPTED: LmnkStatus = -21;
+
+// Band 4: Confinement / Security Errors (-30 ..= -39)
+/// Confidential/local material violated a public-only or portable boundary (`LOCAL`+`PORTABLE`,
+/// secret/local-only tags on `lmnk_eval_public_default`, or `CONFINED` branch in `PublicOnly`).
+pub const LMNK_ERR_LOCAL_CONTAMINATION: LmnkStatus = -30;
 
 // ===================================================================
 // 3. State-Bank Capacities & Operation Discriminants
@@ -163,10 +169,6 @@ pub const LMNK_DECISION_FLAG_BYPASS_OK: u8 = 1 << 2;
 
 /// Natural-alignment (`#[repr(C)]`, `64 B`, `align(4)`, zero implicit padding) C-ABI boundary
 /// mirror of `liminika_liminal::BoundaryPulse` (`align(64)` internally).
-///
-/// Compile-time `offset_of!` assertions below lock every member byte-for-byte to `BoundaryPulse`
-/// while permitting standard 4/8-byte aligned buffers across C11, C++20, Python `ctypes`, and C#
-/// `P/Invoke`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LmnkBoundaryPulse {
@@ -338,7 +340,7 @@ impl From<LmnkBoundaryPulse> for BoundaryPulse {
     }
 }
 
-/// Natural-alignment (`#[repr(C)]`, `64 B`, `align(1)`, endian-independent) 256-state × 2-bit
+/// Natural-alignment (`#[repr(C)]`, `64 B`, `align(1)`, endian-independent) 256-state x 2-bit
 /// flat `LacunaRuleTable` wire POD.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,7 +358,7 @@ impl Default for LmnkLacunaRuleTable {
     }
 }
 
-/// Natural-alignment (`#[repr(C)]`, `64 B`, `align(1)`, endian-independent) 256-state × 2-bit
+/// Natural-alignment (`#[repr(C)]`, `64 B`, `align(1)`, endian-independent) 256-state x 2-bit
 /// monotone `RejectFilter` wire POD (`0 = Allow`, `1 = MaskToUnobserved`, `2 = VetoToUndefined`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,12 +376,12 @@ impl Default for LmnkRejectFilter {
     }
 }
 
-/// Versioned 24-byte (`#[repr(C)]`, natural `align(4)`) minimal public-default evaluation packet
-/// accepted by `lmnk_eval_public_default`.
+/// Versioned 32-byte (`#[repr(C)]`, natural `alignof(u64)`) minimal public-default evaluation
+/// packet accepted by `lmnk_eval_public_default`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkPublicEvalParams {
-    /// Caller must initialize to `sizeof(lmnk_public_eval_params_t)` (`24`, offset `0`).
+    /// Caller must initialize to `sizeof(lmnk_public_eval_params_t)` (`32`, offset `0`).
     pub struct_size: u32,
     /// 4x8-bit locality signature applied to active public ports (offset `4`).
     pub locality_sig: u32,
@@ -390,9 +392,9 @@ pub struct LmnkPublicEvalParams {
     /// Position-preserving 4-lane `Lacuna` reading mapped 1:1 onto default public ports `0..=3`
     /// (offset `12`).
     pub raw_lanes4: u8,
-    /// Public `PolicyTag` bits (secret, local-only, and reserved bits fail closed, offset `13`).
+    /// Public `PolicyTag` bits (secret/local-only fail closed with `LOCAL_CONTAMINATION`, offset `13`).
     pub policy_tag: u8,
-    /// Public `RESTRICT_*` bits (local-only, no-egress, and reserved bits fail closed, offset `14`).
+    /// Public `RESTRICT_*` bits (local-only/no-egress fail closed with `LOCAL_CONTAMINATION`, offset `14`).
     pub restrict_mask: u8,
     /// Conflict excess in Q0.7 (`0..=127`, offset `15`).
     pub conflict_q7: u8,
@@ -405,47 +407,48 @@ pub struct LmnkPublicEvalParams {
     /// Four-bit active lane mask (`0x00..=0x0F`; upper bits or inactive non-zero lanes fail closed,
     /// offset `19`).
     pub active_mask: u8,
-    /// Explicit zero-initialized reserved tail bytes (must be zero, offset `20..24`).
+    /// Explicit zero-initialized reserved bytes (must be zero, offset `20..24`).
     pub reserved: [u8; 4],
+    /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `24..32`).
+    pub reserved_tail: u64,
 }
 
-/// Versioned 64-byte (`#[repr(C)]`, natural `align(8)`) ABI handshake and layout summary populated
-/// by `lmnk_abi_info`.
+/// Versioned 64-byte (`#[repr(C)]`, natural `alignof(u64)`) ABI handshake and layout summary
+/// populated by `lmnk_abi_info`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkAbiInfo {
-    /// Caller must initialize to `sizeof(lmnk_abi_info_t)` (`64`).
+    /// Caller must initialize to `sizeof(lmnk_abi_info_t)` (`64`, offset `0`).
     pub struct_size: u32,
-    /// Packed hexadecimal ABI version (`0x0000_0A00`).
+    /// Packed hexadecimal ABI version (`0x0000_0A00`, offset `4`).
     pub abi_version_hex: u32,
-    /// Bitwise OR of `LMNK_CAP_*` compile-time and architectural capability flags.
+    /// Bitwise OR of `LMNK_CAP_*` compile-time and architectural capability flags (offset `8`).
     pub capability_flags: u64,
-    /// Binary container format signature (`0x4B4E_4D4C`, ASCII `"LMNK"` little-endian).
+    /// Binary container format signature (`0x4B4E_4D4C`, ASCII `"LMNK"` little-endian, offset `16`).
     pub container_signature: u32,
-    /// Binary container format version (`0x0000_0A00`).
+    /// Binary container format version (`0x0000_0A00`, offset `20`).
     pub container_version_hex: u32,
-    /// Exact byte size of `PortObservation` (`16`).
+    /// Exact byte size of `PortObservation` (`16`, offset `24`).
     pub size_port_observation: u32,
-    /// Exact byte size of `LmnkBoundaryPulse` (`64`).
+    /// Exact byte size of `LmnkBoundaryPulse` (`64`, offset `28`).
     pub size_boundary_pulse: u32,
-    /// Exact byte size of `SpaceTopology` (`216`).
+    /// Exact byte size of `SpaceTopology` (`216`, offset `32`).
     pub size_space_topology: u32,
-    /// Exact byte size of `KernelState` (`20`).
+    /// Exact byte size of `KernelState` (`20`, offset `36`).
     pub size_kernel_state: u32,
-    /// Exact byte size of `LmnkTraceBank` (`256`).
+    /// Exact byte size of `LmnkTraceBank` (`256`, offset `40`).
     pub size_trace_bank: u32,
-    /// Exact byte size of `LmnkBoundBank` (`132`).
+    /// Exact byte size of `LmnkBoundBank` (`132`, offset `44`).
     pub size_bound_bank: u32,
     /// Exact byte size of `LmnkLacunaRuleTable` (`64`, offset `48`).
     pub size_rule_table: u32,
     /// Exact byte size of `BoundSummary` (`8`, offset `52`).
     pub size_bound_summary: u32,
-    /// Zero-initialized forward-extension words (`8` bytes, 8-byte aligned).
-    pub reserved: [u32; 2],
+    /// Zero-initialized `v1.x` forward-extension reserve (`8` bytes, 8-byte aligned, offset `56..64`).
+    pub reserved_tail: u64,
 }
 
-/// Raw integer-only 4-byte (`#[repr(C)]`) C-ABI mirror of `ResidualPolicy` (avoids invalid Rust
-/// enum discriminants when reading untrusted C memory).
+/// Raw integer-only 4-byte (`#[repr(C)]`) C-ABI mirror of `ResidualPolicy`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkResidualPolicy {
@@ -459,57 +462,58 @@ pub struct LmnkResidualPolicy {
     pub floor_q7: u8,
 }
 
-/// Versioned 52-byte (`#[repr(C)]`, natural `align(4)`) externally injected policy for
+/// Versioned 64-byte (`#[repr(C)]`, natural `alignof(u64)`) externally injected policy for
 /// `lmnk_kernel_step`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LmnkKernelPolicy {
-    /// Caller must initialize to `sizeof(lmnk_kernel_policy_t)` (`52`).
+    /// Caller must initialize to `sizeof(lmnk_kernel_policy_t)` (`64`, offset `0`).
     pub struct_size: u32,
-    /// Turn-cadence continuous physical bound specification (`8` bytes).
+    /// Turn-cadence continuous physical bound specification (`8` bytes, offset `4`).
     pub bound_spec: PhysicalBoundSpec,
-    /// Residual energy trace mode and decay parameters (`4` bytes).
+    /// Residual energy trace mode and decay parameters (`4` bytes, offset `12`).
     pub residual: LmnkResidualPolicy,
-    /// Parameter-free channel contact lens (`16` bytes).
+    /// Parameter-free channel contact lens (`16` bytes, offset `16`).
     pub contact_lens: ContactLens,
-    /// Pairwise junction TCAM policy (`16` bytes).
+    /// Pairwise junction TCAM policy (`16` bytes, offset `32`).
     pub junction_policy: JunctionPolicy,
-    /// Chain-cadence discrete step budget minted fresh per turn.
+    /// Chain-cadence discrete step budget minted fresh per turn (offset `48`).
     pub step_budget_limit: u8,
-    /// Explicit zero-initialized reserved bytes (must be zero).
-    pub reserved: [u8; 3],
+    /// Explicit zero-initialized reserved bytes (must be zero, offset `49..56`).
+    pub reserved: [u8; 7],
+    /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `56..64`).
+    pub reserved_tail: u64,
 }
 
-/// Versioned 288-byte (`#[repr(C)]`, natural `align(4)`) per-turn input packet for
+/// Versioned 288-byte (`#[repr(C)]`, natural `alignof(u64)`) per-turn input packet for
 /// `lmnk_kernel_step`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LmnkKernelStepParams {
-    /// Caller must initialize to `sizeof(lmnk_kernel_step_params_t)` (`288`).
+    /// Caller must initialize to `sizeof(lmnk_kernel_step_params_t)` (`288`, offset `0`).
     pub struct_size: u32,
-    /// Directed focal / read / write port scope (`8` bytes).
+    /// Directed focal / read / write port scope (`8` bytes, offset `4`).
     pub scope: ScopeFrame,
-    /// Per-port 16-byte observations (`16 x 16 = 256` bytes).
+    /// Per-port 16-byte observations (`16 x 16 = 256` bytes, offset `12`).
     pub observations: [PortObservation; MAX_PORTS],
-    /// Live hardware or domain load sample in Q0.15 (`0..=32768`).
+    /// Live hardware or domain load sample in Q0.15 (`0..=32768`, offset `268`).
     pub load_sample_q15: u16,
-    /// External fault sentinel (`0` = normal, `1` = fault; values `> 1` rejected fail-closed).
+    /// External fault sentinel (`0` = normal, `1` = fault; values `> 1` rejected fail-closed, offset `270`).
     pub external_fault: u8,
-    /// Explicit zero-initialized alignment byte (must be zero).
+    /// Explicit zero-initialized alignment byte (must be zero, offset `271`).
     pub reserved: u8,
-    /// Optional dynamic per-lane scores in Q0.7 (`0..=127`).
+    /// Optional dynamic per-lane scores in Q0.7 (`0..=127`, offset `272`).
     pub lane_scores_q7: [u8; MAX_LANES],
-    /// Explicit zero-initialized forward-extension tail (`8` bytes at 8-byte-aligned offset `280`;
-    /// must be zero).
-    pub reserved_tail: [u8; 8],
+    /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `280..288`).
+    pub reserved_tail: u64,
 }
 
-/// Optional versioned 24-byte (`#[repr(C)]`, natural `align(4)`) detailed decision report emitted
-/// alongside the 64-byte `LmnkBoundaryPulse` by `lmnk_kernel_step`.
+/// Optional versioned 32-byte (`#[repr(C)]`, natural `alignof(u64)`) detailed decision report
+/// emitted alongside the 64-byte `LmnkBoundaryPulse` by `lmnk_kernel_step`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkKernelStepDecision {
-    /// Caller must initialize to `sizeof(lmnk_kernel_step_decision_t)` (`24`, offset `0`).
+    /// Caller must initialize to `sizeof(lmnk_kernel_step_decision_t)` (`32`, offset `0`).
     pub struct_size: u32,
     /// Final legal port wiring mask (offset `4`).
     pub resolved_port_mask: u16,
@@ -539,6 +543,8 @@ pub struct LmnkKernelStepDecision {
     pub commit_clearance_count: u8,
     /// Explicit zero-initialized reserved bytes (offset `21..24`).
     pub reserved: [u8; 3],
+    /// Zero-initialized `v1.x` forward-extension reserve (offset `24..32`).
+    pub reserved_tail: u64,
 }
 
 /// Fixed-capacity 256-byte (`#[repr(C)]`, natural `align(4)`) in-place `TraceBank<16>` state POD.
@@ -557,71 +563,76 @@ impl Default for LmnkTraceBank {
     }
 }
 
-/// Versioned 32-byte (`#[repr(C)]`, natural `align(4)`) operation descriptor for
+/// Versioned 40-byte (`#[repr(C)]`, natural `alignof(u64)`) operation descriptor for
 /// `lmnk_trace_bank_step`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkTraceBankStepParams {
-    /// Caller must initialize to `sizeof(lmnk_trace_bank_step_params_t)` (`32`).
+    /// Caller must initialize to `sizeof(lmnk_trace_bank_step_params_t)` (`40`, offset `0`).
     pub struct_size: u32,
-    /// Operation tag (`LMNK_TRACE_OP_*`: `0=INIT`, `1=DEPOSIT`, `2=RECALL`, `3=DECAY`).
+    /// Operation tag (`LMNK_TRACE_OP_*`: `0=INIT`, `1=DEPOSIT`, `2=RECALL`, `3=DECAY`, offset `4`).
     pub op: u32,
-    /// Record identifier for `DEPOSIT`.
+    /// Record identifier for `DEPOSIT` (offset `8`).
     pub id: u32,
-    /// 4x8-bit locality signature for `DEPOSIT` or query signature for `RECALL`.
+    /// 4x8-bit locality signature for `DEPOSIT` or query signature for `RECALL` (offset `12`).
     pub locality_sig: u32,
-    /// Band mask for `RECALL` (`0` matches all occupied slots).
+    /// Band mask for `RECALL` (`0` matches all occupied slots, offset `16`).
     pub sig_band_mask: u32,
-    /// Effective 8-bit `PolicyTag` for `DEPOSIT`.
+    /// Effective 8-bit `PolicyTag` for `DEPOSIT` (offset `20`).
     pub policy_tag: u8,
-    /// 5-bit `RESTRICT_*` mask for `DEPOSIT`.
+    /// 5-bit `RESTRICT_*` mask for `DEPOSIT` (offset `21`).
     pub restrict_mask: u8,
-    /// Energy increment in Q0.7 (`0..=127`) for `DEPOSIT`.
+    /// Energy increment in Q0.7 (`0..=127`) for `DEPOSIT` (offset `22`).
     pub amount_q7: u8,
-    /// Protected lower floor in Q0.7 (`0..=127`) for `DEPOSIT`.
+    /// Protected lower floor in Q0.7 (`0..=127`) for `DEPOSIT` (offset `23`).
     pub floor_q7: u8,
-    /// Minimum Q0.7 recall threshold for `RECALL`.
+    /// Minimum Q0.7 recall threshold for `RECALL` (offset `24`).
     pub threshold_q7: u8,
-    /// Q0.7 consumption cost for `RECALL`.
+    /// Q0.7 consumption cost for `RECALL` (offset `25`).
     pub emit_cost_q7: u8,
-    /// Integer decay right-shift (`1..=7`) for `DECAY`.
+    /// Integer decay right-shift (`1..=7`) for `DECAY` (offset `26`).
     pub decay_shift: u8,
-    /// Forbidden `PolicyTag` bits rejected during `RECALL` (e.g. `POLICY_TAG_SECRET`).
+    /// Forbidden `PolicyTag` bits rejected during `RECALL` (offset `27`).
     pub forbid_tags: u8,
-    /// Forbidden `RESTRICT_*` bits rejected during `RECALL` (e.g. `RESTRICT_LOCAL_ONLY`).
+    /// Forbidden `RESTRICT_*` bits rejected during `RECALL` (offset `28`).
     pub forbid_restrict: u8,
-    /// Explicit zero-initialized reserved bytes (must be zero).
+    /// Explicit zero-initialized reserved bytes (must be zero, offset `29..32`).
     pub reserved: [u8; 3],
+    /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `32..40`).
+    pub reserved_tail: u64,
 }
 
-/// Versioned 24-byte (`#[repr(C)]`, natural `align(4)`) result emitted by `lmnk_trace_bank_step`.
+/// Versioned 32-byte (`#[repr(C)]`, natural `alignof(u64)`) result emitted by
+/// `lmnk_trace_bank_step`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkTraceBankStepResult {
-    /// Caller must initialize to `sizeof(lmnk_trace_bank_step_result_t)` (`24`).
+    /// Caller must initialize to `sizeof(lmnk_trace_bank_step_result_t)` (`32`, offset `0`).
     pub struct_size: u32,
-    /// Matched or deposited record identifier (`0` if none).
+    /// Matched or deposited record identifier (`0` if none, offset `4`).
     pub id: u32,
-    /// Slot index touched (`0..16`, or `0xFFFF` if none).
+    /// Slot index touched (`0..16`, or `0xFFFF` if none, offset `8`).
     pub slot_index: u16,
-    /// Total occupied slots after this operation.
+    /// Total occupied slots after this operation (offset `10`).
     pub active_count: u16,
-    /// Total occupied pinned slots after this operation.
+    /// Total occupied pinned slots after this operation (offset `12`).
     pub pinned_count: u16,
-    /// Number of settled unpinned slots reclaimed during `DECAY`.
+    /// Number of settled unpinned slots reclaimed during `DECAY` (offset `14`).
     pub reclaimed_count: u16,
-    /// `1` if `RECALL` found a matching slot or `DEPOSIT` succeeded, else `0`.
+    /// `1` if `RECALL` found a matching slot or `DEPOSIT` succeeded, else `0` (offset `16`).
     pub found: u8,
-    /// Emitted Q0.7 energy prior to consumption during `RECALL`.
+    /// Emitted Q0.7 energy prior to consumption during `RECALL` (offset `17`).
     pub emitted_q7: u8,
-    /// Number of matching 8-bit locality bands during `RECALL` (`0..=4`).
+    /// Number of matching 8-bit locality bands during `RECALL` (`0..=4`, offset `18`).
     pub matched_bands: u8,
-    /// `PolicyTag` carried by a recalled slot.
+    /// `PolicyTag` carried by a recalled slot (offset `19`).
     pub policy_tag: u8,
-    /// Restriction mask carried by a recalled slot.
+    /// Restriction mask carried by a recalled slot (offset `20`).
     pub restrict_mask: u8,
-    /// Explicit zero-initialized reserved bytes.
+    /// Explicit zero-initialized reserved bytes (offset `21..24`).
     pub reserved: [u8; 3],
+    /// Zero-initialized `v1.x` forward-extension reserve (offset `24..32`).
+    pub reserved_tail: u64,
 }
 
 /// Fixed-capacity 132-byte (`#[repr(C)]`, natural `align(2)`) in-place multi-axis `BoundBank`
@@ -639,27 +650,29 @@ pub struct LmnkBoundBank {
     pub bounds: [ResourceBound; LMNK_BOUND_BANK_MAX_AXES],
 }
 
-/// Versioned 96-byte (`#[repr(C)]`, natural `align(4)`) operation descriptor for
+/// Versioned 104-byte (`#[repr(C)]`, natural `alignof(u64)`) operation descriptor for
 /// `lmnk_bound_bank_observe`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LmnkBoundBankObserveParams {
-    /// Caller must initialize to `sizeof(lmnk_bound_bank_observe_params_t)` (`96`).
+    /// Caller must initialize to `sizeof(lmnk_bound_bank_observe_params_t)` (`104`, offset `0`).
     pub struct_size: u32,
-    /// Operation tag (`LMNK_BOUND_OP_INIT = 0`, `LMNK_BOUND_OP_OBSERVE = 1`).
+    /// Operation tag (`LMNK_BOUND_OP_INIT = 0`, `LMNK_BOUND_OP_OBSERVE = 1`, offset `4`).
     pub op: u32,
-    /// Active axis count (`1..=8`, used during `INIT` and checked during `OBSERVE`).
+    /// Active axis count (`1..=8`, used during `INIT` and checked during `OBSERVE`, offset `8`).
     pub axis_count: u8,
-    /// Explicit zero-initialized reserved bytes (must be zero).
+    /// Explicit zero-initialized reserved bytes (must be zero, offset `9..12`).
     pub reserved: [u8; 3],
-    /// Per-axis physical bound specs (consumed on `INIT`; ignored on `OBSERVE`).
+    /// Per-axis physical bound specs (consumed on `INIT`; ignored on `OBSERVE`, offset `12`).
     pub specs: [PhysicalBoundSpec; LMNK_BOUND_BANK_MAX_AXES],
-    /// Per-axis Q0.15 samples (initial baselines on `INIT`, live loads on `OBSERVE`).
+    /// Per-axis Q0.15 samples (initial baselines on `INIT`, live loads on `OBSERVE`, offset `76`).
     pub samples_q15: [u16; LMNK_BOUND_BANK_MAX_AXES],
-    /// Per-axis fault bitmask (bit `i` = fault on axis `i`, consumed on `OBSERVE`).
+    /// Per-axis fault bitmask (bit `i` = fault on axis `i`, consumed on `OBSERVE`, offset `92`).
     pub fault_mask: u8,
-    /// Explicit zero-initialized reserved tail bytes (must be zero).
-    pub reserved_tail: [u8; 3],
+    /// Explicit zero-initialized alignment bytes (must be zero, offset `93..96`).
+    pub reserved_pad: [u8; 3],
+    /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `96..104`).
+    pub reserved_tail: u64,
 }
 
 /// Transient typed section descriptor passed to `lmnk_container_write` (`0 void*`).
@@ -678,43 +691,43 @@ pub struct LmnkSectionInput {
     pub reserved: u32,
 }
 
-/// Versioned 24-byte (`#[repr(C)]`, natural `align(8)`) header parameters for
+/// Versioned 32-byte (`#[repr(C)]`, natural `alignof(u64)`) header parameters for
 /// `lmnk_container_write`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkContainerWriteParams {
-    /// Caller must initialize to `sizeof(lmnk_container_write_params_t)` (`24`).
+    /// Caller must initialize to `sizeof(lmnk_container_write_params_t)` (`32`, offset `0`).
     pub struct_size: u32,
-    /// Bitwise OR of `CONTAINER_FLAG_*` flags.
+    /// Bitwise OR of `CONTAINER_FLAG_*` flags (offset `4`).
     pub container_flags: u32,
-    /// Bound topology integrity CRC32 (`0` if unbound).
+    /// Bound topology integrity CRC32 (`0` if unbound, offset `8`).
     pub topology_crc32: u32,
-    /// Container profile discriminator (`1=State`, `2=Cache`, or `0x8000..=0xFFFF`; `0` and
-    /// `3..=0x7FFF` rejected fail-closed, offset `12`).
+    /// Container profile discriminator (`1=State`, `2=Cache`, `3=Trace`, or `0x8000..=0xFFFF`, offset `12`).
     pub profile_kind: u16,
-    /// Container minor format revision (currently `0`; non-zero rejected fail-closed, offset `14`).
+    /// Container minor format revision (currently `0`; non-zero fails with `VERSION_MISMATCH`, offset `14`).
     pub format_minor: u16,
     /// Logical or wall-clock epoch timestamp in seconds (offset `16`).
     pub timestamp_epoch_sec: u64,
+    /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `24..32`).
+    pub reserved_tail: u64,
 }
 
-/// Versioned 64-byte (`#[repr(C)]`, natural `align(8)`) verification summary emitted by
+/// Versioned 64-byte (`#[repr(C)]`, natural `alignof(u64)`) verification summary emitted by
 /// `lmnk_container_verify`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkContainerVerifyReport {
-    /// Caller must initialize to `sizeof(lmnk_container_verify_report_t)` (`64`).
+    /// Caller must initialize to `sizeof(lmnk_container_verify_report_t)` (`64`, offset `0`).
     pub struct_size: u32,
-    /// Validated container format signature (`0x4B4E_4D4C`).
+    /// Validated container format signature (`0x4B4E_4D4C`, offset `4`).
     pub signature: u32,
-    /// Validated container format version (`0x0000_0A00`).
+    /// Validated container format version (`0x0000_0A00`, offset `8`).
     pub version: u32,
-    /// Bound topology integrity CRC32 (`0` if unbound).
+    /// Bound topology integrity CRC32 (`0` if unbound, offset `12`).
     pub topology_crc32: u32,
-    /// Validated `CONTAINER_FLAG_*` bitmask.
+    /// Validated `CONTAINER_FLAG_*` bitmask (offset `16`).
     pub container_flags: u32,
-    /// Validated container profile discriminator (`1=State`, `2=Cache`, or `0x8000..=0xFFFF`,
-    /// offset `20`).
+    /// Validated container profile discriminator (offset `20`).
     pub profile_kind: u16,
     /// Validated container minor format revision (`0`, offset `22`).
     pub format_minor: u16,
@@ -734,31 +747,34 @@ pub struct LmnkContainerVerifyReport {
     pub is_local: u8,
     /// `1` if `CONTAINER_FLAG_PORTABLE_PACKAGE` is set, else `0` (offset `53`).
     pub is_portable: u8,
-    /// Explicit zero-initialized reserved tail bytes (offset `54..64`).
-    pub reserved: [u8; 10],
+    /// Explicit zero-initialized reserved bytes (offset `54..56`).
+    pub reserved: [u8; 2],
+    /// Zero-initialized `v1.x` forward-extension reserve (offset `56..64`).
+    pub reserved_tail: u64,
 }
 
-/// Versioned zero-copy section view emitted by `lmnk_container_find_section` (`0 void*`).
+/// Versioned 24-byte pointer-free (`#[repr(C)]`, natural `alignof(u64)`) section slice descriptor
+/// emitted by `lmnk_container_find_section`.
 ///
-/// GC-managed language wrappers (`Python`, `C#`, `Go`) may index directly into the caller's input
-/// container buffer via `(offset, payload_len)` without pinning `payload_ptr`.
+/// Carries zero pointers (`offset` + `payload_len` only) so every language (`C`, `C++`, `Python`,
+/// `C#`, `Go`) slices the caller's verified container byte buffer with identical 24-byte layout
+/// across 32-bit and 64-bit targets (`offset % 64 == 0`, `payload_len > 0`,
+/// `offset + payload_len <= byte_len`).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkContainerSectionView {
-    /// Caller must initialize to `sizeof(lmnk_container_section_view_t)`.
+    /// Caller must initialize to `sizeof(lmnk_container_section_view_t)` (`24`, offset `0`).
     pub struct_size: u32,
-    /// Matched section kind identifier.
+    /// Matched section kind identifier (offset `4`).
     pub kind: u16,
-    /// Matched section flags.
+    /// Matched section flags (offset `6`).
     pub flags: u16,
-    /// 64-byte aligned byte offset from container start.
+    /// 64-byte aligned byte offset from container start (offset `8`).
     pub offset: u32,
-    /// Validated IEEE 802.3 CRC32 of the section payload.
-    pub payload_crc32: u32,
-    /// Zero-copy pointer into the caller's input container buffer.
-    pub payload_ptr: *const u8,
-    /// Exact payload byte length.
-    pub payload_len: usize,
+    /// Exact validated payload byte length (`> 0`, `offset + payload_len <= byte_len`, offset `12`).
+    pub payload_len: u32,
+    /// Zero-initialized `v1.x` forward-extension reserve (offset `16..24`).
+    pub reserved_tail: u64,
 }
 
 /// Natural-alignment 16-byte (`#[repr(C)]`, `align(4)`) wire candidate branch for
@@ -780,7 +796,7 @@ pub struct LmnkShadowBranch {
     pub reserved_tail: u32,
 }
 
-/// Versioned 80-byte (`#[repr(C)]`, natural `align(4)`, `MIN_PREFIX_SIZE = 80`) strict width-4
+/// Versioned 80-byte (`#[repr(C)]`, natural `alignof(u64)`, `MIN_PREFIX_SIZE = 80`) strict width-4
 /// zone-typed `Shadow` selection input packet accepted by `lmnk_shadow_select_best`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -798,11 +814,11 @@ pub struct LmnkShadowSelectParams {
     /// Fixed width-4 candidate branch array (`4 x 16 = 64 B`, offset `8..72`).
     pub branches: [LmnkShadowBranch; SHADOW_MAX_BRANCHES],
     /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `72..80`).
-    pub reserved: [u8; 8],
+    pub reserved_tail: u64,
 }
 
-/// Versioned 24-byte (`#[repr(C)]`, natural `align(4)`, `MIN_PREFIX_SIZE = 24`) convergence verdict
-/// emitted by `lmnk_shadow_select_best`.
+/// Versioned 24-byte (`#[repr(C)]`, natural `alignof(u64)`, `MIN_PREFIX_SIZE = 24`) convergence
+/// verdict emitted by `lmnk_shadow_select_best`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkShadowVerdict {
@@ -821,29 +837,387 @@ pub struct LmnkShadowVerdict {
     /// Winning branch `Pathless` identifier (`0` when `selected_slot == 0xFF`, offset `12..16`).
     pub selected_branch_tag: u32,
     /// Zero-initialized `v1.x` forward-extension reserve (offset `16..24`).
-    pub reserved: [u8; 8],
+    pub reserved_tail: u64,
 }
 
 // ===================================================================
-// 5. Bidirectional Prefix-Compat & Output-Slot Traits (Internal)
+// 5. Pure-Safe Little-Endian Prefix-Compat & Output-Slot Codecs
 // ===================================================================
 
-/// Internal contract for `struct_size`-prefixed PODs supporting bidirectional Prefix-Compat across
-/// `ffi_ptr::InPrefixCopy` and `ffi_ptr::OutPrefixSlot`.
+/// Maximum byte width of any versioned Prefix-Compat POD (`LmnkKernelStepParams = 288 B`).
+pub(crate) const MAX_VERSIONED_POD_BYTES: usize = size_of::<LmnkKernelStepParams>();
+
+/// Internal contract for `struct_size`-prefixed PODs supporting bidirectional Prefix-Compat using
+/// strictly safe little-endian byte decoding (`0 unsafe`, zero `transmute`, zero `copy_nonoverlapping`).
 pub(crate) trait PrefixPod: Copy {
     /// Minimum accepted `caller_size` (for `0x0000_0A00` production types, `size_of::<Self>()`).
     const MIN_PREFIX_SIZE: usize = size_of::<Self>();
 
-    /// Returns a zero-initialized instance (Zero-Is-Safest fallback for Case A missing tail).
-    fn zeroed_pod() -> Self;
+    /// Decodes `Self` from a zero-extended little-endian buffer of exact length `size_of::<Self>()`.
+    fn decode_le_bytes(src: &[u8]) -> Self;
 }
 
 /// Internal contract allowing [`crate::ffi_ptr::OutPrefixSlot`] to write both unversioned and
-/// `struct_size`-prefixed output PODs through a single audited `unsafe` write block.
+/// `struct_size`-prefixed output PODs into `&mut [MaybeUninit<u8>]` with `0 unsafe`.
 pub(crate) trait OutSlotWrite: Sized {
     /// Stamps `struct_size` when writing a versioned Prefix-Compat POD (no-op for unversioned).
     #[inline(always)]
     fn stamp_prefix_size(&mut self, _size: u32) {}
+
+    /// Encodes `self` into `dst` (`dst.len() <= size_of::<Self>()`) without reading `dst`.
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]);
+}
+
+#[inline(always)]
+fn rd_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline(always)]
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline(always)]
+fn rd_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+#[inline(always)]
+fn wr_u16(dst: &mut [u8], off: usize, v: u16) {
+    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline(always)]
+fn wr_i16(dst: &mut [u8], off: usize, v: i16) {
+    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline(always)]
+fn wr_u32(dst: &mut [u8], off: usize, v: u32) {
+    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline(always)]
+fn wr_u64(dst: &mut [u8], off: usize, v: u64) {
+    dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline(always)]
+fn rd_bound_spec(b: &[u8], off: usize) -> PhysicalBoundSpec {
+    PhysicalBoundSpec {
+        ceiling_q15: rd_u16(b, off),
+        floor_q15: rd_u16(b, off + 2),
+        ema_shift: b[off + 4],
+        recovery_q7: b[off + 5],
+        min_headroom_q7: b[off + 6],
+        reserved: b[off + 7],
+    }
+}
+
+#[inline(always)]
+fn wr_bound_spec(dst: &mut [u8], off: usize, s: PhysicalBoundSpec) {
+    wr_u16(dst, off, s.ceiling_q15);
+    wr_u16(dst, off + 2, s.floor_q15);
+    dst[off + 4] = s.ema_shift;
+    dst[off + 5] = s.recovery_q7;
+    dst[off + 6] = s.min_headroom_q7;
+    dst[off + 7] = s.reserved;
+}
+
+#[inline(always)]
+fn wr_resource_bound(dst: &mut [u8], off: usize, r: ResourceBound) {
+    wr_u16(dst, off, r.baseline_q15);
+    dst[off + 2] = r.headroom_q7;
+    dst[off + 3] = r.deficit_q7;
+    dst[off + 4] = r.status_flags;
+    dst[off + 5..off + 8].copy_from_slice(&r.reserved);
+}
+
+#[inline(always)]
+fn wr_energy_trace(dst: &mut [u8], off: usize, e: EnergyTrace) {
+    dst[off] = e.level_q7;
+    dst[off + 1] = e.floor_q7;
+    dst[off + 2] = e.deposit_count;
+    dst[off + 3] = e.emit_count;
+}
+
+impl PrefixPod for LmnkAbiInfo {
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        Self {
+            struct_size: rd_u32(b, 0),
+            abi_version_hex: rd_u32(b, 4),
+            capability_flags: rd_u64(b, 8),
+            container_signature: rd_u32(b, 16),
+            container_version_hex: rd_u32(b, 20),
+            size_port_observation: rd_u32(b, 24),
+            size_boundary_pulse: rd_u32(b, 28),
+            size_space_topology: rd_u32(b, 32),
+            size_kernel_state: rd_u32(b, 36),
+            size_trace_bank: rd_u32(b, 40),
+            size_bound_bank: rd_u32(b, 44),
+            size_rule_table: rd_u32(b, 48),
+            size_bound_summary: rd_u32(b, 52),
+            reserved_tail: rd_u64(b, 56),
+        }
+    }
+}
+
+impl OutSlotWrite for LmnkAbiInfo {
+    fn stamp_prefix_size(&mut self, size: u32) {
+        self.struct_size = size;
+    }
+
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u32(&mut buf, 0, self.struct_size);
+        wr_u32(&mut buf, 4, self.abi_version_hex);
+        wr_u64(&mut buf, 8, self.capability_flags);
+        wr_u32(&mut buf, 16, self.container_signature);
+        wr_u32(&mut buf, 20, self.container_version_hex);
+        wr_u32(&mut buf, 24, self.size_port_observation);
+        wr_u32(&mut buf, 28, self.size_boundary_pulse);
+        wr_u32(&mut buf, 32, self.size_space_topology);
+        wr_u32(&mut buf, 36, self.size_kernel_state);
+        wr_u32(&mut buf, 40, self.size_trace_bank);
+        wr_u32(&mut buf, 44, self.size_bound_bank);
+        wr_u32(&mut buf, 48, self.size_rule_table);
+        wr_u32(&mut buf, 52, self.size_bound_summary);
+        wr_u64(&mut buf, 56, self.reserved_tail);
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl PrefixPod for LmnkKernelPolicy {
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
+        let mut i = 0usize;
+        while i < MAX_TAG_CLAUSES {
+            let off = 32 + i * 2;
+            clauses[i] = TagClause {
+                watch_mask: b[off],
+                bad_pattern: b[off + 1],
+            };
+            i += 1;
+        }
+        let mut reserved = [0u8; 7];
+        reserved.copy_from_slice(&b[49..56]);
+        Self {
+            struct_size: rd_u32(b, 0),
+            bound_spec: rd_bound_spec(b, 4),
+            residual: LmnkResidualPolicy {
+                mode: b[12],
+                decay_shift: b[13],
+                emit_cost_q7: b[14],
+                floor_q7: b[15],
+            },
+            contact_lens: ContactLens {
+                reference_sig: rd_u32(b, 16),
+                sig_band_mask: rd_u32(b, 20),
+                channel_mask: rd_u16(b, 24),
+                accept_roles: b[26],
+                forbid_roles: b[27],
+                accept_tags: b[28],
+                forbid_tags: b[29],
+                lens_flags: b[30],
+                reserved: b[31],
+            },
+            junction_policy: JunctionPolicy {
+                tag_clauses: clauses,
+            },
+            step_budget_limit: b[48],
+            reserved,
+            reserved_tail: rd_u64(b, 56),
+        }
+    }
+}
+
+impl PrefixPod for LmnkKernelStepParams {
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        let mut observations = [PortObservation::unobserved(); MAX_PORTS];
+        let mut p = 0usize;
+        while p < MAX_PORTS {
+            let off = 12 + p * ATOMIC_OBSERVATION_BYTES;
+            observations[p] = PortObservation {
+                locality_sig: rd_u32(b, off),
+                pressure_q15: rd_u16(b, off + 4),
+                reserved: rd_u16(b, off + 6),
+                lacuna_code: b[off + 8],
+                policy_tag: b[off + 9],
+                restrict_mask: b[off + 10],
+                conflict_q7: b[off + 11],
+                deficit_q7: b[off + 12],
+                confidence_q7: b[off + 13],
+                obs_flags: b[off + 14],
+                age_epochs: AgeEpochs::new(b[off + 15]),
+            };
+            p += 1;
+        }
+        let mut lane_scores_q7 = [0u8; MAX_LANES];
+        lane_scores_q7.copy_from_slice(&b[272..280]);
+        Self {
+            struct_size: rd_u32(b, 0),
+            scope: ScopeFrame {
+                focal_mask: rd_u16(b, 4),
+                read_mask: rd_u16(b, 6),
+                write_mask: rd_u16(b, 8),
+                reserved: rd_u16(b, 10),
+            },
+            observations,
+            load_sample_q15: rd_u16(b, 268),
+            external_fault: b[270],
+            reserved: b[271],
+            lane_scores_q7,
+            reserved_tail: rd_u64(b, 280),
+        }
+    }
+}
+
+impl PrefixPod for LmnkKernelStepDecision {
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        Self {
+            struct_size: rd_u32(b, 0),
+            resolved_port_mask: rd_u16(b, 4),
+            dropped_port_mask: rd_u16(b, 6),
+            egress_blocked_mask: rd_u16(b, 8),
+            candidate_mask: rd_u16(b, 10),
+            primary_lane: b[12],
+            active_lane_mask: b[13],
+            decision_flags: b[14],
+            emitted_residual_q7: b[15],
+            budget_remaining: b[16],
+            junction_link_count: b[17],
+            junction_vetoed_pairs: b[18],
+            action_clearance_count: b[19],
+            commit_clearance_count: b[20],
+            reserved: [b[21], b[22], b[23]],
+            reserved_tail: rd_u64(b, 24),
+        }
+    }
+}
+
+impl OutSlotWrite for LmnkKernelStepDecision {
+    fn stamp_prefix_size(&mut self, size: u32) {
+        self.struct_size = size;
+    }
+
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u32(&mut buf, 0, self.struct_size);
+        wr_u16(&mut buf, 4, self.resolved_port_mask);
+        wr_u16(&mut buf, 6, self.dropped_port_mask);
+        wr_u16(&mut buf, 8, self.egress_blocked_mask);
+        wr_u16(&mut buf, 10, self.candidate_mask);
+        buf[12] = self.primary_lane;
+        buf[13] = self.active_lane_mask;
+        buf[14] = self.decision_flags;
+        buf[15] = self.emitted_residual_q7;
+        buf[16] = self.budget_remaining;
+        buf[17] = self.junction_link_count;
+        buf[18] = self.junction_vetoed_pairs;
+        buf[19] = self.action_clearance_count;
+        buf[20] = self.commit_clearance_count;
+        buf[21..24].copy_from_slice(&self.reserved);
+        wr_u64(&mut buf, 24, self.reserved_tail);
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl PrefixPod for LmnkPublicEvalParams {
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        Self {
+            struct_size: rd_u32(b, 0),
+            locality_sig: rd_u32(b, 4),
+            pressure_q15: rd_u16(b, 8),
+            load_sample_q15: rd_u16(b, 10),
+            raw_lanes4: b[12],
+            policy_tag: b[13],
+            restrict_mask: b[14],
+            conflict_q7: b[15],
+            deficit_q7: b[16],
+            confidence_q7: b[17],
+            external_fault: b[18],
+            active_mask: b[19],
+            reserved: [b[20], b[21], b[22], b[23]],
+            reserved_tail: rd_u64(b, 24),
+        }
+    }
+}
+
+impl PrefixPod for LmnkTraceBankStepParams {
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        Self {
+            struct_size: rd_u32(b, 0),
+            op: rd_u32(b, 4),
+            id: rd_u32(b, 8),
+            locality_sig: rd_u32(b, 12),
+            sig_band_mask: rd_u32(b, 16),
+            policy_tag: b[20],
+            restrict_mask: b[21],
+            amount_q7: b[22],
+            floor_q7: b[23],
+            threshold_q7: b[24],
+            emit_cost_q7: b[25],
+            decay_shift: b[26],
+            forbid_tags: b[27],
+            forbid_restrict: b[28],
+            reserved: [b[29], b[30], b[31]],
+            reserved_tail: rd_u64(b, 32),
+        }
+    }
+}
+
+impl PrefixPod for LmnkTraceBankStepResult {
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        Self {
+            struct_size: rd_u32(b, 0),
+            id: rd_u32(b, 4),
+            slot_index: rd_u16(b, 8),
+            active_count: rd_u16(b, 10),
+            pinned_count: rd_u16(b, 12),
+            reclaimed_count: rd_u16(b, 14),
+            found: b[16],
+            emitted_q7: b[17],
+            matched_bands: b[18],
+            policy_tag: b[19],
+            restrict_mask: b[20],
+            reserved: [b[21], b[22], b[23]],
+            reserved_tail: rd_u64(b, 24),
+        }
+    }
+}
+
+impl OutSlotWrite for LmnkTraceBankStepResult {
+    fn stamp_prefix_size(&mut self, size: u32) {
+        self.struct_size = size;
+    }
+
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u32(&mut buf, 0, self.struct_size);
+        wr_u32(&mut buf, 4, self.id);
+        wr_u16(&mut buf, 8, self.slot_index);
+        wr_u16(&mut buf, 10, self.active_count);
+        wr_u16(&mut buf, 12, self.pinned_count);
+        wr_u16(&mut buf, 14, self.reclaimed_count);
+        buf[16] = self.found;
+        buf[17] = self.emitted_q7;
+        buf[18] = self.matched_bands;
+        buf[19] = self.policy_tag;
+        buf[20] = self.restrict_mask;
+        buf[21..24].copy_from_slice(&self.reserved);
+        wr_u64(&mut buf, 24, self.reserved_tail);
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
 }
 
 const ZERO_BOUND_SPEC_POD: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -855,107 +1229,65 @@ const ZERO_BOUND_SPEC_POD: PhysicalBoundSpec = PhysicalBoundSpec {
     reserved: 0,
 };
 
-impl PrefixPod for LmnkAbiInfo {
-    fn zeroed_pod() -> Self {
-        Self::default()
-    }
-}
-
-impl OutSlotWrite for LmnkAbiInfo {
-    fn stamp_prefix_size(&mut self, size: u32) {
-        self.struct_size = size;
-    }
-}
-
-impl PrefixPod for LmnkKernelPolicy {
-    fn zeroed_pod() -> Self {
-        Self {
-            struct_size: 0,
-            bound_spec: ZERO_BOUND_SPEC_POD,
-            residual: LmnkResidualPolicy::default(),
-            contact_lens: ContactLens::open(0, 0),
-            junction_policy: JunctionPolicy::default(),
-            step_budget_limit: 0,
-            reserved: [0; 3],
-        }
-    }
-}
-
-impl PrefixPod for LmnkKernelStepParams {
-    fn zeroed_pod() -> Self {
-        Self {
-            struct_size: 0,
-            scope: ScopeFrame::empty(),
-            observations: [PortObservation::unobserved(); MAX_PORTS],
-            load_sample_q15: 0,
-            external_fault: 0,
-            reserved: 0,
-            lane_scores_q7: [0; MAX_LANES],
-            reserved_tail: [0; 8],
-        }
-    }
-}
-
-impl PrefixPod for LmnkKernelStepDecision {
-    fn zeroed_pod() -> Self {
-        Self::default()
-    }
-}
-
-impl OutSlotWrite for LmnkKernelStepDecision {
-    fn stamp_prefix_size(&mut self, size: u32) {
-        self.struct_size = size;
-    }
-}
-
-impl PrefixPod for LmnkPublicEvalParams {
-    fn zeroed_pod() -> Self {
-        Self::default()
-    }
-}
-
-impl PrefixPod for LmnkTraceBankStepParams {
-    fn zeroed_pod() -> Self {
-        Self::default()
-    }
-}
-
-impl PrefixPod for LmnkTraceBankStepResult {
-    fn zeroed_pod() -> Self {
-        Self::default()
-    }
-}
-
-impl OutSlotWrite for LmnkTraceBankStepResult {
-    fn stamp_prefix_size(&mut self, size: u32) {
-        self.struct_size = size;
-    }
-}
-
 impl PrefixPod for LmnkBoundBankObserveParams {
-    fn zeroed_pod() -> Self {
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        let mut specs = [ZERO_BOUND_SPEC_POD; LMNK_BOUND_BANK_MAX_AXES];
+        let mut samples_q15 = [0u16; LMNK_BOUND_BANK_MAX_AXES];
+        let mut i = 0usize;
+        while i < LMNK_BOUND_BANK_MAX_AXES {
+            specs[i] = rd_bound_spec(b, 12 + i * 8);
+            samples_q15[i] = rd_u16(b, 76 + i * 2);
+            i += 1;
+        }
         Self {
-            struct_size: 0,
-            op: 0,
-            axis_count: 0,
-            reserved: [0; 3],
-            specs: [ZERO_BOUND_SPEC_POD; LMNK_BOUND_BANK_MAX_AXES],
-            samples_q15: [0; LMNK_BOUND_BANK_MAX_AXES],
-            fault_mask: 0,
-            reserved_tail: [0; 3],
+            struct_size: rd_u32(b, 0),
+            op: rd_u32(b, 4),
+            axis_count: b[8],
+            reserved: [b[9], b[10], b[11]],
+            specs,
+            samples_q15,
+            fault_mask: b[92],
+            reserved_pad: [b[93], b[94], b[95]],
+            reserved_tail: rd_u64(b, 96),
         }
     }
 }
 
 impl PrefixPod for LmnkContainerWriteParams {
-    fn zeroed_pod() -> Self {
-        Self::default()
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        Self {
+            struct_size: rd_u32(b, 0),
+            container_flags: rd_u32(b, 4),
+            topology_crc32: rd_u32(b, 8),
+            profile_kind: rd_u16(b, 12),
+            format_minor: rd_u16(b, 14),
+            timestamp_epoch_sec: rd_u64(b, 16),
+            reserved_tail: rd_u64(b, 24),
+        }
     }
 }
 
 impl PrefixPod for LmnkContainerVerifyReport {
-    fn zeroed_pod() -> Self {
-        Self::default()
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        Self {
+            struct_size: rd_u32(b, 0),
+            signature: rd_u32(b, 4),
+            version: rd_u32(b, 8),
+            topology_crc32: rd_u32(b, 12),
+            container_flags: rd_u32(b, 16),
+            profile_kind: rd_u16(b, 20),
+            format_minor: rd_u16(b, 22),
+            total_size: rd_u64(b, 24),
+            timestamp_epoch_sec: rd_u64(b, 32),
+            header_crc32: rd_u32(b, 40),
+            section_table_crc32: rd_u32(b, 44),
+            section_count: rd_u16(b, 48),
+            header_reserved: rd_u16(b, 50),
+            is_local: b[52],
+            is_portable: b[53],
+            reserved: [b[54], b[55]],
+            reserved_tail: rd_u64(b, 56),
+        }
     }
 }
 
@@ -963,18 +1295,39 @@ impl OutSlotWrite for LmnkContainerVerifyReport {
     fn stamp_prefix_size(&mut self, size: u32) {
         self.struct_size = size;
     }
+
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u32(&mut buf, 0, self.struct_size);
+        wr_u32(&mut buf, 4, self.signature);
+        wr_u32(&mut buf, 8, self.version);
+        wr_u32(&mut buf, 12, self.topology_crc32);
+        wr_u32(&mut buf, 16, self.container_flags);
+        wr_u16(&mut buf, 20, self.profile_kind);
+        wr_u16(&mut buf, 22, self.format_minor);
+        wr_u64(&mut buf, 24, self.total_size);
+        wr_u64(&mut buf, 32, self.timestamp_epoch_sec);
+        wr_u32(&mut buf, 40, self.header_crc32);
+        wr_u32(&mut buf, 44, self.section_table_crc32);
+        wr_u16(&mut buf, 48, self.section_count);
+        wr_u16(&mut buf, 50, self.header_reserved);
+        buf[52] = self.is_local;
+        buf[53] = self.is_portable;
+        buf[54..56].copy_from_slice(&self.reserved);
+        wr_u64(&mut buf, 56, self.reserved_tail);
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
 }
 
 impl PrefixPod for LmnkContainerSectionView {
-    fn zeroed_pod() -> Self {
+    fn decode_le_bytes(b: &[u8]) -> Self {
         Self {
-            struct_size: 0,
-            kind: 0,
-            flags: 0,
-            offset: 0,
-            payload_crc32: 0,
-            payload_ptr: core::ptr::null(),
-            payload_len: 0,
+            struct_size: rd_u32(b, 0),
+            kind: rd_u16(b, 4),
+            flags: rd_u16(b, 6),
+            offset: rd_u32(b, 8),
+            payload_len: rd_u32(b, 12),
+            reserved_tail: rd_u64(b, 16),
         }
     }
 }
@@ -983,17 +1336,59 @@ impl OutSlotWrite for LmnkContainerSectionView {
     fn stamp_prefix_size(&mut self, size: u32) {
         self.struct_size = size;
     }
+
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u32(&mut buf, 0, self.struct_size);
+        wr_u16(&mut buf, 4, self.kind);
+        wr_u16(&mut buf, 6, self.flags);
+        wr_u32(&mut buf, 8, self.offset);
+        wr_u32(&mut buf, 12, self.payload_len);
+        wr_u64(&mut buf, 16, self.reserved_tail);
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
 }
 
 impl PrefixPod for LmnkShadowSelectParams {
-    fn zeroed_pod() -> Self {
-        Self::default()
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        let mut branches = [LmnkShadowBranch::default(); SHADOW_MAX_BRANCHES];
+        let mut i = 0usize;
+        while i < SHADOW_MAX_BRANCHES {
+            let off = 8 + i * 16;
+            branches[i] = LmnkShadowBranch {
+                lacuna: b[off],
+                flags: b[off + 1],
+                reserved: rd_u16(b, off + 2),
+                cost: rd_u32(b, off + 4),
+                branch_tag: rd_u32(b, off + 8),
+                reserved_tail: rd_u32(b, off + 12),
+            };
+            i += 1;
+        }
+        Self {
+            struct_size: rd_u32(b, 0),
+            zone_mode: b[4],
+            active_mask: b[5],
+            required_mask: b[6],
+            flags: b[7],
+            branches,
+            reserved_tail: rd_u64(b, 72),
+        }
     }
 }
 
 impl PrefixPod for LmnkShadowVerdict {
-    fn zeroed_pod() -> Self {
-        Self::default()
+    fn decode_le_bytes(b: &[u8]) -> Self {
+        Self {
+            struct_size: rd_u32(b, 0),
+            status: b[4],
+            outcome_lacuna: b[5],
+            selected_slot: b[6],
+            why_rejected_mask: b[7],
+            selected_cost: rd_u32(b, 8),
+            selected_branch_tag: rd_u32(b, 12),
+            reserved_tail: rd_u64(b, 16),
+        }
     }
 }
 
@@ -1001,16 +1396,185 @@ impl OutSlotWrite for LmnkShadowVerdict {
     fn stamp_prefix_size(&mut self, size: u32) {
         self.struct_size = size;
     }
+
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u32(&mut buf, 0, self.struct_size);
+        buf[4] = self.status;
+        buf[5] = self.outcome_lacuna;
+        buf[6] = self.selected_slot;
+        buf[7] = self.why_rejected_mask;
+        wr_u32(&mut buf, 8, self.selected_cost);
+        wr_u32(&mut buf, 12, self.selected_branch_tag);
+        wr_u64(&mut buf, 16, self.reserved_tail);
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
 }
 
-impl OutSlotWrite for KernelState {}
-impl OutSlotWrite for LmnkBoundaryPulse {}
-impl OutSlotWrite for LmnkTraceBank {}
-impl OutSlotWrite for LmnkBoundBank {}
-impl OutSlotWrite for BoundSummary {}
-impl OutSlotWrite for LmnkLacunaRuleTable {}
-impl OutSlotWrite for u8 {}
-impl OutSlotWrite for usize {}
+impl OutSlotWrite for KernelState {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u32(&mut buf, 0, self.epoch_id.raw());
+        wr_resource_bound(&mut buf, 4, self.resource_bound);
+        wr_energy_trace(&mut buf, 12, self.residual_trace);
+        buf[16..20].copy_from_slice(&self.reserved);
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl OutSlotWrite for SpaceTopology {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u16(&mut buf, 0, self.valid_port_mask);
+        wr_u16(&mut buf, 2, self.pinned_port_mask);
+        buf[4] = self.port_count;
+        buf[5] = self.lane_count;
+        buf[6] = self.flags;
+        buf[7] = self.reserved;
+        let mut i = 0usize;
+        while i < MAX_PORTS {
+            let off = 8 + i * 4;
+            buf[off] = self.ports[i].policy_tag.raw();
+            buf[off + 1] = self.ports[i].restrict_mask;
+            buf[off + 2] = self.ports[i].role_flags;
+            buf[off + 3] = self.ports[i].reserved;
+            i += 1;
+        }
+        let mut l = 0usize;
+        while l < MAX_LANES {
+            let off = 72 + l * 8;
+            wr_u16(&mut buf, off, self.lanes[l].port_mask);
+            wr_u16(&mut buf, off + 2, self.lanes[l].required_mask);
+            buf[off + 4] = self.lanes[l].base_priority_q7;
+            buf[off + 5] = self.lanes[l].lane_flags;
+            buf[off + 6..off + 8].copy_from_slice(&self.lanes[l].reserved);
+            l += 1;
+        }
+        let mut c = 0usize;
+        while c < MAX_POLICY_CLAUSES {
+            let off = 136 + c * 4;
+            wr_u16(&mut buf, off, self.policy_clauses[c].watch_mask);
+            wr_u16(&mut buf, off + 2, self.policy_clauses[c].bad_pattern);
+            c += 1;
+        }
+        let mut t = 0usize;
+        while t < MAX_TAG_CLAUSES {
+            let off = 200 + t * 2;
+            buf[off] = self.tag_clauses[t].watch_mask;
+            buf[off + 1] = self.tag_clauses[t].bad_pattern;
+            t += 1;
+        }
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl OutSlotWrite for LmnkBoundaryPulse {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        wr_u32(&mut buf, 0, self.epoch_id.raw());
+        wr_u32(&mut buf, 4, self.locality_sig);
+        wr_u32(&mut buf, 8, self.parent_delta_epochs);
+        wr_u16(&mut buf, 12, self.source_port_mask);
+        wr_u16(&mut buf, 14, self.selected_port_mask);
+        wr_u16(&mut buf, 16, self.dropped_port_mask);
+        wr_u16(&mut buf, 18, self.vetoed_clause_mask);
+        wr_u16(&mut buf, 20, self.egress_blocked_mask);
+        wr_u16(&mut buf, 22, self.pressure_q15);
+        wr_i16(&mut buf, 24, self.pressure_delta_q15);
+        wr_u16(&mut buf, 26, self.pulse_flags);
+        wr_u16(&mut buf, 28, self.tension_port_mask);
+        wr_u16(&mut buf, 30, self.space_tag);
+        buf[32] = self.active_lane_mask;
+        buf[33] = self.primary_lane;
+        buf[34] = self.tag_violation_mask;
+        buf[35] = self.active_tag_mask;
+        buf[36] = self.taint_restrict_mask;
+        buf[37] = self.state_code;
+        buf[38] = self.trigger_code;
+        buf[39] = self.headroom_q7;
+        buf[40] = self.deficit_q7;
+        buf[41] = self.conflict_q7;
+        buf[42] = self.residual_q7;
+        buf[43] = self.verified_link_count;
+        buf[44] = self.budget_remaining;
+        buf[45] = self.confidence_q7;
+        buf[46] = self.tension_q7;
+        buf[47] = self.tension_kind;
+        buf[48..64].copy_from_slice(&self.reserved);
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl OutSlotWrite for LmnkTraceBank {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        let mut i = 0usize;
+        while i < LMNK_TRACE_BANK_CAPACITY {
+            let off = i * 16;
+            let s = self.slots[i];
+            wr_u32(&mut buf, off, s.id);
+            wr_u32(&mut buf, off + 4, s.locality_sig);
+            wr_energy_trace(&mut buf, off + 8, s.trace);
+            buf[off + 12] = s.policy_tag.raw();
+            buf[off + 13] = s.restrict_mask;
+            buf[off + 14] = s.age_epochs.raw();
+            buf[off + 15] = s.flags;
+            i += 1;
+        }
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl OutSlotWrite for LmnkBoundBank {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let mut buf = [0u8; size_of::<Self>()];
+        buf[0] = self.axis_count;
+        buf[1..4].copy_from_slice(&self.reserved);
+        let mut i = 0usize;
+        while i < LMNK_BOUND_BANK_MAX_AXES {
+            wr_bound_spec(&mut buf, 4 + i * 8, self.specs[i]);
+            wr_resource_bound(&mut buf, 68 + i * 8, self.bounds[i]);
+            i += 1;
+        }
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl OutSlotWrite for BoundSummary {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let buf = [
+            self.min_headroom_q7,
+            self.max_deficit_q7,
+            self.bottleneck_axis,
+            self.any_ceiling_or_fault,
+            self.permit_irreversible,
+            self.reserved[0],
+            self.reserved[1],
+            self.reserved[2],
+        ];
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl OutSlotWrite for LmnkLacunaRuleTable {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        dst.write_copy_of_slice(&self.packed[..dst.len()]);
+    }
+}
+
+impl OutSlotWrite for u8 {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let buf = [*self];
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
+
+impl OutSlotWrite for usize {
+    fn encode_le_prefix(&self, dst: &mut [MaybeUninit<u8>]) {
+        let buf = self.to_le_bytes();
+        dst.write_copy_of_slice(&buf[..dst.len()]);
+    }
+}
 
 // ===================================================================
 // 6. Compile-Time Layout, Natural Alignment & 1:1 Offset Proofs
@@ -1129,14 +1693,78 @@ const _: () = {
     assert!(offset_of!(LmnkBoundaryPulse, tension_kind) == offset_of!(BoundaryPulse, tension_kind));
     assert!(offset_of!(LmnkBoundaryPulse, reserved) == offset_of!(BoundaryPulse, reserved));
 
-    // Universal frame 64B table & filter PODs (natural align(1), 64 B) + 24 B public eval params.
+    // Universal frame 64B table & filter PODs (natural align(1), 64 B).
     assert!(size_of::<LmnkLacunaRuleTable>() == ATOMIC_FRAME_BYTES);
     assert!(align_of::<LmnkLacunaRuleTable>() == 1);
     assert!(size_of::<LmnkRejectFilter>() == ATOMIC_FRAME_BYTES);
     assert!(align_of::<LmnkRejectFilter>() == 1);
 
-    assert!(size_of::<LmnkPublicEvalParams>() == 24);
-    assert!(align_of::<LmnkPublicEvalParams>() == 4);
+    // Non-versioned helper PODs.
+    assert!(size_of::<LmnkResidualPolicy>() == 4);
+    assert!(align_of::<LmnkResidualPolicy>() == 1);
+    assert!(size_of::<LmnkTraceBank>() == 256);
+    assert!(align_of::<LmnkTraceBank>() == 4);
+    assert!(size_of::<LmnkBoundBank>() == 132);
+    assert!(align_of::<LmnkBoundBank>() == 2);
+    assert!(offset_of!(LmnkBoundBank, specs) == 4);
+    assert!(offset_of!(LmnkBoundBank, bounds) == 68);
+    assert!(size_of::<LmnkShadowBranch>() == 16);
+    assert!(align_of::<LmnkShadowBranch>() == 4);
+    assert!(offset_of!(LmnkShadowBranch, lacuna) == 0);
+    assert!(offset_of!(LmnkShadowBranch, flags) == 1);
+    assert!(offset_of!(LmnkShadowBranch, reserved) == 2);
+    assert!(offset_of!(LmnkShadowBranch, cost) == 4);
+    assert!(offset_of!(LmnkShadowBranch, branch_tag) == 8);
+    assert!(offset_of!(LmnkShadowBranch, reserved_tail) == 12);
+    assert!(size_of::<LmnkSectionInput>() == size_of::<*const u8>() + size_of::<usize>() + 8);
+    assert!(align_of::<LmnkSectionInput>() == align_of::<*const u8>());
+    assert!(offset_of!(LmnkSectionInput, payload_len) == size_of::<*const u8>());
+    assert!(offset_of!(LmnkSectionInput, kind) == size_of::<*const u8>() + size_of::<usize>());
+
+    // All 13 struct_size-versioned PODs: size % 8 == 0, align == align_of::<u64>(), >= 8 B u64 tail.
+    assert!(size_of::<LmnkAbiInfo>() == 64);
+    assert!(align_of::<LmnkAbiInfo>() == align_of::<u64>());
+    assert!(offset_of!(LmnkAbiInfo, capability_flags) == 8);
+    assert!(offset_of!(LmnkAbiInfo, container_signature) == 16);
+    assert!(offset_of!(LmnkAbiInfo, size_port_observation) == 24);
+    assert!(offset_of!(LmnkAbiInfo, size_trace_bank) == 40);
+    assert!(offset_of!(LmnkAbiInfo, size_bound_bank) == 44);
+    assert!(offset_of!(LmnkAbiInfo, size_rule_table) == 48);
+    assert!(offset_of!(LmnkAbiInfo, size_bound_summary) == 52);
+    assert!(offset_of!(LmnkAbiInfo, reserved_tail) == 56);
+
+    assert!(size_of::<LmnkKernelPolicy>() == 64);
+    assert!(align_of::<LmnkKernelPolicy>() == align_of::<u64>());
+    assert!(offset_of!(LmnkKernelPolicy, bound_spec) == 4);
+    assert!(offset_of!(LmnkKernelPolicy, residual) == 12);
+    assert!(offset_of!(LmnkKernelPolicy, contact_lens) == 16);
+    assert!(offset_of!(LmnkKernelPolicy, junction_policy) == 32);
+    assert!(offset_of!(LmnkKernelPolicy, step_budget_limit) == 48);
+    assert!(offset_of!(LmnkKernelPolicy, reserved) == 49);
+    assert!(offset_of!(LmnkKernelPolicy, reserved_tail) == 56);
+
+    assert!(size_of::<LmnkKernelStepParams>() == 288);
+    assert!(align_of::<LmnkKernelStepParams>() == align_of::<u64>());
+    assert!(offset_of!(LmnkKernelStepParams, scope) == 4);
+    assert!(offset_of!(LmnkKernelStepParams, observations) == 12);
+    assert!(offset_of!(LmnkKernelStepParams, load_sample_q15) == 268);
+    assert!(offset_of!(LmnkKernelStepParams, lane_scores_q7) == 272);
+    assert!(offset_of!(LmnkKernelStepParams, reserved_tail) == 280);
+
+    assert!(size_of::<LmnkKernelStepDecision>() == 32);
+    assert!(align_of::<LmnkKernelStepDecision>() == align_of::<u64>());
+    assert!(offset_of!(LmnkKernelStepDecision, resolved_port_mask) == 4);
+    assert!(offset_of!(LmnkKernelStepDecision, candidate_mask) == 10);
+    assert!(offset_of!(LmnkKernelStepDecision, primary_lane) == 12);
+    assert!(offset_of!(LmnkKernelStepDecision, active_lane_mask) == 13);
+    assert!(offset_of!(LmnkKernelStepDecision, decision_flags) == 14);
+    assert!(offset_of!(LmnkKernelStepDecision, action_clearance_count) == 19);
+    assert!(offset_of!(LmnkKernelStepDecision, commit_clearance_count) == 20);
+    assert!(offset_of!(LmnkKernelStepDecision, reserved) == 21);
+    assert!(offset_of!(LmnkKernelStepDecision, reserved_tail) == 24);
+
+    assert!(size_of::<LmnkPublicEvalParams>() == 32);
+    assert!(align_of::<LmnkPublicEvalParams>() == align_of::<u64>());
     assert!(offset_of!(LmnkPublicEvalParams, locality_sig) == 4);
     assert!(offset_of!(LmnkPublicEvalParams, pressure_q15) == 8);
     assert!(offset_of!(LmnkPublicEvalParams, load_sample_q15) == 10);
@@ -1149,85 +1777,40 @@ const _: () = {
     assert!(offset_of!(LmnkPublicEvalParams, external_fault) == 18);
     assert!(offset_of!(LmnkPublicEvalParams, active_mask) == 19);
     assert!(offset_of!(LmnkPublicEvalParams, reserved) == 20);
+    assert!(offset_of!(LmnkPublicEvalParams, reserved_tail) == 24);
 
-    // FFI versioned parameter, state, and report structs (all natural align <= 8 B).
-    assert!(size_of::<LmnkAbiInfo>() == 64);
-    assert!(align_of::<LmnkAbiInfo>() == 8);
-    assert!(offset_of!(LmnkAbiInfo, capability_flags) == 8);
-    assert!(offset_of!(LmnkAbiInfo, container_signature) == 16);
-    assert!(offset_of!(LmnkAbiInfo, size_port_observation) == 24);
-    assert!(offset_of!(LmnkAbiInfo, size_trace_bank) == 40);
-    assert!(offset_of!(LmnkAbiInfo, size_bound_bank) == 44);
-    assert!(offset_of!(LmnkAbiInfo, size_rule_table) == 48);
-    assert!(offset_of!(LmnkAbiInfo, size_bound_summary) == 52);
-    assert!(offset_of!(LmnkAbiInfo, reserved) == 56);
-
-    assert!(size_of::<LmnkResidualPolicy>() == 4);
-    assert!(align_of::<LmnkResidualPolicy>() == 1);
-
-    assert!(size_of::<LmnkKernelPolicy>() == 52);
-    assert!(align_of::<LmnkKernelPolicy>() == 4);
-    assert!(offset_of!(LmnkKernelPolicy, bound_spec) == 4);
-    assert!(offset_of!(LmnkKernelPolicy, residual) == 12);
-    assert!(offset_of!(LmnkKernelPolicy, contact_lens) == 16);
-    assert!(offset_of!(LmnkKernelPolicy, junction_policy) == 32);
-    assert!(offset_of!(LmnkKernelPolicy, step_budget_limit) == 48);
-    assert!(offset_of!(LmnkKernelPolicy, reserved) == 49);
-
-    assert!(size_of::<LmnkKernelStepParams>() == 288);
-    assert!(align_of::<LmnkKernelStepParams>() == 4);
-    assert!(offset_of!(LmnkKernelStepParams, scope) == 4);
-    assert!(offset_of!(LmnkKernelStepParams, observations) == 12);
-    assert!(offset_of!(LmnkKernelStepParams, load_sample_q15) == 268);
-    assert!(offset_of!(LmnkKernelStepParams, lane_scores_q7) == 272);
-    assert!(offset_of!(LmnkKernelStepParams, reserved_tail) == 280);
-
-    assert!(size_of::<LmnkKernelStepDecision>() == 24);
-    assert!(align_of::<LmnkKernelStepDecision>() == 4);
-    assert!(offset_of!(LmnkKernelStepDecision, resolved_port_mask) == 4);
-    assert!(offset_of!(LmnkKernelStepDecision, candidate_mask) == 10);
-    assert!(offset_of!(LmnkKernelStepDecision, primary_lane) == 12);
-    assert!(offset_of!(LmnkKernelStepDecision, active_lane_mask) == 13);
-    assert!(offset_of!(LmnkKernelStepDecision, decision_flags) == 14);
-    assert!(offset_of!(LmnkKernelStepDecision, action_clearance_count) == 19);
-    assert!(offset_of!(LmnkKernelStepDecision, commit_clearance_count) == 20);
-    assert!(offset_of!(LmnkKernelStepDecision, reserved) == 21);
-
-    assert!(size_of::<LmnkTraceBank>() == 256);
-    assert!(align_of::<LmnkTraceBank>() == 4);
-
-    assert!(size_of::<LmnkTraceBankStepParams>() == 32);
-    assert!(align_of::<LmnkTraceBankStepParams>() == 4);
+    assert!(size_of::<LmnkTraceBankStepParams>() == 40);
+    assert!(align_of::<LmnkTraceBankStepParams>() == align_of::<u64>());
     assert!(offset_of!(LmnkTraceBankStepParams, policy_tag) == 20);
     assert!(offset_of!(LmnkTraceBankStepParams, forbid_tags) == 27);
     assert!(offset_of!(LmnkTraceBankStepParams, forbid_restrict) == 28);
     assert!(offset_of!(LmnkTraceBankStepParams, reserved) == 29);
+    assert!(offset_of!(LmnkTraceBankStepParams, reserved_tail) == 32);
 
-    assert!(size_of::<LmnkTraceBankStepResult>() == 24);
-    assert!(align_of::<LmnkTraceBankStepResult>() == 4);
+    assert!(size_of::<LmnkTraceBankStepResult>() == 32);
+    assert!(align_of::<LmnkTraceBankStepResult>() == align_of::<u64>());
     assert!(offset_of!(LmnkTraceBankStepResult, slot_index) == 8);
     assert!(offset_of!(LmnkTraceBankStepResult, found) == 16);
     assert!(offset_of!(LmnkTraceBankStepResult, reserved) == 21);
+    assert!(offset_of!(LmnkTraceBankStepResult, reserved_tail) == 24);
 
-    assert!(size_of::<LmnkBoundBank>() == 132);
-    assert!(align_of::<LmnkBoundBank>() == 2);
-    assert!(offset_of!(LmnkBoundBank, specs) == 4);
-    assert!(offset_of!(LmnkBoundBank, bounds) == 68);
-
-    assert!(size_of::<LmnkBoundBankObserveParams>() == 96);
-    assert!(align_of::<LmnkBoundBankObserveParams>() == 4);
+    assert!(size_of::<LmnkBoundBankObserveParams>() == 104);
+    assert!(align_of::<LmnkBoundBankObserveParams>() == align_of::<u64>());
     assert!(offset_of!(LmnkBoundBankObserveParams, specs) == 12);
     assert!(offset_of!(LmnkBoundBankObserveParams, samples_q15) == 76);
     assert!(offset_of!(LmnkBoundBankObserveParams, fault_mask) == 92);
+    assert!(offset_of!(LmnkBoundBankObserveParams, reserved_pad) == 93);
+    assert!(offset_of!(LmnkBoundBankObserveParams, reserved_tail) == 96);
 
-    assert!(size_of::<LmnkContainerWriteParams>() == 24);
-    assert!(align_of::<LmnkContainerWriteParams>() == 8);
+    assert!(size_of::<LmnkContainerWriteParams>() == 32);
+    assert!(align_of::<LmnkContainerWriteParams>() == align_of::<u64>());
     assert!(offset_of!(LmnkContainerWriteParams, profile_kind) == 12);
     assert!(offset_of!(LmnkContainerWriteParams, format_minor) == 14);
     assert!(offset_of!(LmnkContainerWriteParams, timestamp_epoch_sec) == 16);
+    assert!(offset_of!(LmnkContainerWriteParams, reserved_tail) == 24);
 
     assert!(size_of::<LmnkContainerVerifyReport>() == 64);
-    assert!(align_of::<LmnkContainerVerifyReport>() == 8);
+    assert!(align_of::<LmnkContainerVerifyReport>() == align_of::<u64>());
     assert!(offset_of!(LmnkContainerVerifyReport, signature) == 4);
     assert!(offset_of!(LmnkContainerVerifyReport, profile_kind) == 20);
     assert!(offset_of!(LmnkContainerVerifyReport, format_minor) == 22);
@@ -1238,43 +1821,29 @@ const _: () = {
     assert!(offset_of!(LmnkContainerVerifyReport, header_reserved) == 50);
     assert!(offset_of!(LmnkContainerVerifyReport, is_local) == 52);
     assert!(offset_of!(LmnkContainerVerifyReport, reserved) == 54);
+    assert!(offset_of!(LmnkContainerVerifyReport, reserved_tail) == 56);
 
-    // Pointer-carrying transient descriptors: exact zero-padding and alignment across pointer widths.
-    assert!(size_of::<LmnkSectionInput>() == size_of::<*const u8>() + size_of::<usize>() + 8);
-    assert!(align_of::<LmnkSectionInput>() == align_of::<*const u8>());
-    assert!(offset_of!(LmnkSectionInput, payload_len) == size_of::<*const u8>());
-    assert!(offset_of!(LmnkSectionInput, kind) == size_of::<*const u8>() + size_of::<usize>());
-
-    assert!(
-        size_of::<LmnkContainerSectionView>() == 16 + size_of::<*const u8>() + size_of::<usize>()
-    );
-    assert!(align_of::<LmnkContainerSectionView>() == align_of::<*const u8>());
-    assert!(offset_of!(LmnkContainerSectionView, payload_crc32) == 12);
-    assert!(offset_of!(LmnkContainerSectionView, payload_ptr) == 16);
-    assert!(offset_of!(LmnkContainerSectionView, payload_len) == 16 + size_of::<*const u8>());
-
-    // Strict width-4 Shadow selector PODs (natural align(4), zero implicit padding).
-    assert!(size_of::<LmnkShadowBranch>() == 16);
-    assert!(align_of::<LmnkShadowBranch>() == 4);
-    assert!(offset_of!(LmnkShadowBranch, lacuna) == 0);
-    assert!(offset_of!(LmnkShadowBranch, flags) == 1);
-    assert!(offset_of!(LmnkShadowBranch, reserved) == 2);
-    assert!(offset_of!(LmnkShadowBranch, cost) == 4);
-    assert!(offset_of!(LmnkShadowBranch, branch_tag) == 8);
-    assert!(offset_of!(LmnkShadowBranch, reserved_tail) == 12);
+    assert!(size_of::<LmnkContainerSectionView>() == 24);
+    assert!(align_of::<LmnkContainerSectionView>() == align_of::<u64>());
+    assert!(offset_of!(LmnkContainerSectionView, struct_size) == 0);
+    assert!(offset_of!(LmnkContainerSectionView, kind) == 4);
+    assert!(offset_of!(LmnkContainerSectionView, flags) == 6);
+    assert!(offset_of!(LmnkContainerSectionView, offset) == 8);
+    assert!(offset_of!(LmnkContainerSectionView, payload_len) == 12);
+    assert!(offset_of!(LmnkContainerSectionView, reserved_tail) == 16);
 
     assert!(size_of::<LmnkShadowSelectParams>() == 80);
-    assert!(align_of::<LmnkShadowSelectParams>() == 4);
+    assert!(align_of::<LmnkShadowSelectParams>() == align_of::<u64>());
     assert!(offset_of!(LmnkShadowSelectParams, struct_size) == 0);
     assert!(offset_of!(LmnkShadowSelectParams, zone_mode) == 4);
     assert!(offset_of!(LmnkShadowSelectParams, active_mask) == 5);
     assert!(offset_of!(LmnkShadowSelectParams, required_mask) == 6);
     assert!(offset_of!(LmnkShadowSelectParams, flags) == 7);
     assert!(offset_of!(LmnkShadowSelectParams, branches) == 8);
-    assert!(offset_of!(LmnkShadowSelectParams, reserved) == 72);
+    assert!(offset_of!(LmnkShadowSelectParams, reserved_tail) == 72);
 
     assert!(size_of::<LmnkShadowVerdict>() == 24);
-    assert!(align_of::<LmnkShadowVerdict>() == 4);
+    assert!(align_of::<LmnkShadowVerdict>() == align_of::<u64>());
     assert!(offset_of!(LmnkShadowVerdict, struct_size) == 0);
     assert!(offset_of!(LmnkShadowVerdict, status) == 4);
     assert!(offset_of!(LmnkShadowVerdict, outcome_lacuna) == 5);
@@ -1282,5 +1851,5 @@ const _: () = {
     assert!(offset_of!(LmnkShadowVerdict, why_rejected_mask) == 7);
     assert!(offset_of!(LmnkShadowVerdict, selected_cost) == 8);
     assert!(offset_of!(LmnkShadowVerdict, selected_branch_tag) == 12);
-    assert!(offset_of!(LmnkShadowVerdict, reserved) == 16);
+    assert!(offset_of!(LmnkShadowVerdict, reserved_tail) == 16);
 };

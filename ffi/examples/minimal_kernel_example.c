@@ -5,8 +5,9 @@
  * @file minimal_kernel_example.c
  * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.10.0 (`0x00000A00`) C-ABI.
  *
- * Demonstrates zero-allocation caller-owned POD execution across ABI handshake, minimal public
- * default evaluation, spatial kernel arbitration, and `LMNK` (`0x00000A00`) binary container I/O.
+ * Demonstrates zero-allocation caller-owned POD execution using `lmnk_*_init()` constructors,
+ * `lmnk_topology_finalize`, spatial kernel arbitration, width-4 `Shadow`, and `LMNK` (`0x00000A00`)
+ * binary container I/O with pointer-free `24 B` section slicing.
  */
 
 #include <liminika/liminika.h>
@@ -23,25 +24,20 @@ int main(void) {
         return 1;
     }
 
-    lmnk_abi_info_t info;
-    memset(&info, 0, sizeof(info));
-    info.struct_size = (uint32_t)sizeof(info);
+    lmnk_abi_info_t info = lmnk_abi_info_init();
     lmnk_status_t st = lmnk_abi_info(&info);
     if (LMNK_FAILED(st)) {
         fprintf(stderr, "lmnk_abi_info failed: %s\n", lmnk_status_to_string(st));
         return 2;
     }
 
-    /* 2. Minimal 24B public-default evaluation */
-    lmnk_public_eval_params_t pub_params;
-    memset(&pub_params, 0, sizeof(pub_params));
-    pub_params.struct_size = (uint32_t)sizeof(pub_params);
+    /* 2. Minimal 32B public-default evaluation */
+    lmnk_public_eval_params_t pub_params = lmnk_public_eval_params_init();
     pub_params.raw_lanes4 = LMNK_PACK_LANES4(LMNK_LACUNA_INTERIOR, LMNK_LACUNA_UNOBSERVED,
                                              LMNK_LACUNA_UNOBSERVED, LMNK_LACUNA_UNOBSERVED);
     pub_params.active_mask = 0x01U;
     pub_params.confidence_q7 = 100U;
-    lmnk_boundary_pulse_t pub_pulse;
-    memset(&pub_pulse, 0, sizeof(pub_pulse));
+    lmnk_boundary_pulse_t pub_pulse = {0};
     st = lmnk_eval_public_default(&pub_params, &pub_pulse);
     if (LMNK_FAILED(st) || LMNK_PULSE_STATE_LACUNA(pub_pulse.state_code) != LMNK_LACUNA_INTERIOR) {
         fprintf(stderr, "lmnk_eval_public_default failed: %s\n", lmnk_status_to_string(st));
@@ -49,9 +45,7 @@ int main(void) {
     }
 
     /* 2b. Strict width-4 public Shadow convergence */
-    lmnk_shadow_select_params_t shadow_params;
-    memset(&shadow_params, 0, sizeof(shadow_params));
-    shadow_params.struct_size = (uint32_t)sizeof(shadow_params);
+    lmnk_shadow_select_params_t shadow_params = lmnk_shadow_select_params_init();
     shadow_params.zone_mode = (uint8_t)LMNK_SHADOW_ZONE_PUBLIC_ONLY;
     shadow_params.active_mask = 0x03U;
     shadow_params.branches[0].lacuna = (uint8_t)LMNK_LACUNA_EXTERIOR;
@@ -60,9 +54,7 @@ int main(void) {
     shadow_params.branches[1].lacuna = (uint8_t)LMNK_LACUNA_INTERIOR;
     shadow_params.branches[1].cost = 20U;
     shadow_params.branches[1].branch_tag = 2U;
-    lmnk_shadow_verdict_t shadow_verdict;
-    memset(&shadow_verdict, 0, sizeof(shadow_verdict));
-    shadow_verdict.struct_size = (uint32_t)sizeof(shadow_verdict);
+    lmnk_shadow_verdict_t shadow_verdict = lmnk_shadow_verdict_init();
     st = lmnk_shadow_select_best(&shadow_params, &shadow_verdict);
     if (LMNK_FAILED(st) || shadow_verdict.status != LMNK_SHADOW_STATUS_EVALUATED ||
         shadow_verdict.selected_slot != 1U) {
@@ -70,12 +62,9 @@ int main(void) {
         return 3;
     }
 
-    /* 3. Build and validate a flat 2-port, 1-lane topology */
-    lmnk_space_topology_t topo;
-    memset(&topo, 0, sizeof(topo));
+    /* 3. Build and finalize a flat 2-port, 1-lane topology (no manual bitmask derivation) */
+    lmnk_space_topology_t topo = {0};
     topo.port_count = 2U;
-    topo.valid_port_mask = 0x0003U;
-    topo.pinned_port_mask = 0x0001U;
     topo.flags = LMNK_TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.ports[0].policy_tag = (uint8_t)LMNK_POLICY_TAG_PINNED_GUARD;
     topo.ports[0].restrict_mask = (uint8_t)LMNK_RESTRICT_PINNED;
@@ -88,6 +77,11 @@ int main(void) {
     topo.tag_clauses[0].watch_mask = (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
     topo.tag_clauses[0].bad_pattern = (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
 
+    st = lmnk_topology_finalize(&topo);
+    if (LMNK_FAILED(st) || topo.valid_port_mask != 0x0003U || topo.pinned_port_mask != 0x0001U) {
+        fprintf(stderr, "lmnk_topology_finalize failed: %s\n", lmnk_status_to_string(st));
+        return 4;
+    }
     st = lmnk_topology_validate(&topo);
     if (LMNK_FAILED(st)) {
         fprintf(stderr, "lmnk_topology_validate failed: %s\n", lmnk_status_to_string(st));
@@ -102,9 +96,7 @@ int main(void) {
         return 5;
     }
 
-    lmnk_kernel_policy_t policy;
-    memset(&policy, 0, sizeof(policy));
-    policy.struct_size = (uint32_t)sizeof(policy);
+    lmnk_kernel_policy_t policy = lmnk_kernel_policy_init();
     policy.bound_spec.ceiling_q15 = 24576U;
     policy.bound_spec.floor_q15 = 2048U;
     policy.bound_spec.ema_shift = 3U;
@@ -120,9 +112,7 @@ int main(void) {
         (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
     policy.step_budget_limit = 4U;
 
-    lmnk_kernel_step_params_t params;
-    memset(&params, 0, sizeof(params));
-    params.struct_size = (uint32_t)sizeof(params);
+    lmnk_kernel_step_params_t params = lmnk_kernel_step_params_init();
     params.scope.focal_mask = 0x0001U;
     params.scope.read_mask = 0x0001U;
     params.scope.write_mask = 0x0002U;
@@ -130,11 +120,8 @@ int main(void) {
     params.observations[0].lacuna_code = (uint8_t)LMNK_LACUNA_INTERIOR;
     params.observations[0].confidence_q7 = 100U;
 
-    lmnk_boundary_pulse_t pulse;
-    memset(&pulse, 0, sizeof(pulse));
-    lmnk_kernel_step_decision_t decision;
-    memset(&decision, 0, sizeof(decision));
-    decision.struct_size = (uint32_t)sizeof(decision);
+    lmnk_boundary_pulse_t pulse = {0};
+    lmnk_kernel_step_decision_t decision = lmnk_kernel_step_decision_init();
 
     st = lmnk_kernel_step(&topo, &policy, &state, &params, &pulse, &decision);
     if (LMNK_FAILED(st) ||
@@ -144,39 +131,50 @@ int main(void) {
         return 6;
     }
 
-    /* 5. Pack the kernel state into a 64B-aligned LMNK binary container and verify */
+    /* 5. Query exact container size (LMNK_OK), pack kernel state, verify, and slice section */
     uint8_t state_bytes[sizeof(lmnk_kernel_state_t)];
     memcpy(state_bytes, &state, sizeof(state_bytes));
 
-    lmnk_section_input_t section;
-    memset(&section, 0, sizeof(section));
+    lmnk_section_input_t section = {0};
     section.payload = state_bytes;
     section.payload_len = sizeof(state_bytes);
     section.kind = (uint16_t)LMNK_SECTION_KERNEL_STATE;
 
-    lmnk_container_write_params_t write_params;
-    memset(&write_params, 0, sizeof(write_params));
-    write_params.struct_size = (uint32_t)sizeof(write_params);
+    lmnk_container_write_params_t write_params = lmnk_container_write_params_init();
     write_params.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT | LMNK_CONTAINER_FLAG_LOCAL;
     write_params.profile_kind = (uint16_t)LMNK_CONTAINER_PROFILE_STATE;
     write_params.timestamp_epoch_sec = 0ULL;
+
+    size_t required = 0U;
+    st = lmnk_container_write(&write_params, &section, 1U, NULL, 0U, &required);
+    if (LMNK_FAILED(st) || required == 0U || required > 256U) {
+        fprintf(stderr, "lmnk_container_write size query failed: %s\n", lmnk_status_to_string(st));
+        return 7;
+    }
 
     uint8_t container_buf[256];
     size_t written = 0U;
     st = lmnk_container_write(&write_params, &section, 1U, container_buf, sizeof(container_buf),
                               &written);
-    if (LMNK_FAILED(st) || written == 0U) {
+    if (LMNK_FAILED(st) || written != required) {
         fprintf(stderr, "lmnk_container_write failed: %s\n", lmnk_status_to_string(st));
         return 7;
     }
 
-    lmnk_container_verify_report_t report;
-    memset(&report, 0, sizeof(report));
-    report.struct_size = (uint32_t)sizeof(report);
+    lmnk_container_verify_report_t report = lmnk_container_verify_report_init();
     st = lmnk_container_verify(container_buf, written, &report);
     if (LMNK_FAILED(st) || report.section_count != 1U || report.is_local != 1U) {
         fprintf(stderr, "lmnk_container_verify failed: %s\n", lmnk_status_to_string(st));
         return 8;
+    }
+
+    lmnk_container_section_view_t view = lmnk_container_section_view_init();
+    st = lmnk_container_find_section(container_buf, written, (uint16_t)LMNK_SECTION_KERNEL_STATE,
+                                     &view);
+    if (LMNK_FAILED(st) || view.payload_len != sizeof(state_bytes) ||
+        memcmp(container_buf + view.offset, state_bytes, view.payload_len) != 0) {
+        fprintf(stderr, "lmnk_container_find_section failed: %s\n", lmnk_status_to_string(st));
+        return 9;
     }
 
     printf("LiminiKa C-ABI v%s example passed (epoch=%" PRIu32 ", nominal=%u, container=%zu B).\n",

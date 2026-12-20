@@ -954,10 +954,52 @@ mod tests {
     use crate::clock::{AbsenceClockMode, DecayUnitSec};
     use crate::topology_graph::{GraphBlueprint, PageLocator, SpaceBlueprint};
     use liminika_kernel::{
-        ChannelFace, ChannelMaskSpec, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS,
-        PORT_ROLE_ANCHOR, PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, match_verified,
+        ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
+        LaneSpec, PORT_ROLE_ANCHOR, PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
+        step_kernel,
     };
-    use liminika_liminal::{POLICY_TAG_PINNED_GUARD, RESTRICT_PINNED, TemporalKind};
+    use liminika_liminal::{
+        LACUNA_CODE_EXTERIOR, POLICY_TAG_PINNED_GUARD, PortObservation, Q7_MAX, RESTRICT_PINNED,
+        ScopeFrame, TemporalKind,
+    };
+
+    fn step_commit_clearance_at(epoch: LogicalEpoch) -> Clearance<Commit, JunctionMatchInfo> {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 2;
+        topo.lane_count = 1;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+        topo.recompute_masks();
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+            contact_lens: ContactLens::open(0x1122_3344, 0),
+            junction_policy: JunctionPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+        };
+        let mut state = KernelState::new(0, 0);
+        state.epoch_id = LogicalEpoch::new(epoch.raw().wrapping_sub(1));
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(0b11, 0b11, 0);
+        input.observations[0] = PortObservation {
+            locality_sig: 0x1122_3344,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        input.observations[1] = PortObservation {
+            locality_sig: 0x1122_3344,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        step_kernel(&topo, &policy, &mut state, &input)
+            .take_commit_clearance()
+            .expect("commit clearance")
+    }
 
     fn local_only_graph() -> std::sync::Arc<TopologyGraph> {
         let mut topo = SpaceTopology::empty();
@@ -1033,14 +1075,7 @@ mod tests {
             .expect("spawn overlay");
         pool.force_zero_energy_for_test(handle);
 
-        let policy = JunctionPolicy::with_egress_triad();
-        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let a = ChannelFace::new(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-        let b = ChannelFace::new(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
-        let link = match_verified(&a, &b, &policy).unwrap();
-        let commit = link
-            .mint_commit_clearance_at(&policy, LogicalEpoch::new(1))
-            .expect("commit");
+        let commit = step_commit_clearance_at(LogicalEpoch::new(1));
 
         let err = pool
             .promote(
@@ -1073,11 +1108,6 @@ mod tests {
             consecutive_nominal_turns: 0,
             total_deviation_events: 4,
         };
-        let policy = JunctionPolicy::with_egress_triad();
-        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let a = ChannelFace::new(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-        let b = ChannelFace::new(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
-
         let total_promotions = MAX_PROMOTED_OVERLAY_RECORDS + 36;
         for step in 1..=(total_promotions as u32) {
             let epoch = LogicalEpoch::new(step);
@@ -1092,8 +1122,7 @@ mod tests {
                     OverlaySpawnRequest::for_local_space(SpaceId(0), 0x1000_0000 | step),
                 )
                 .expect("spawn overlay");
-            let link = match_verified(&a, &b, &policy).unwrap();
-            let commit = link.mint_commit_clearance_at(&policy, epoch).unwrap();
+            let commit = step_commit_clearance_at(epoch);
             let _ = pool
                 .promote(
                     &graph,

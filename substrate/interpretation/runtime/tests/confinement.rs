@@ -10,9 +10,10 @@
 //!    `.lmnk` unknown-attribute fail-closed rejection.
 
 use liminika_kernel::{
-    ChannelFace, ChannelMaskSpec, JunctionMatchInfo, JunctionPolicy, KernelInput, KernelMode,
-    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy,
-    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, match_verified,
+    ContactLens, JunctionMatchInfo, JunctionPolicy, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
+    ResidualPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
+    step_kernel,
 };
 use liminika_liminal::{
     BoundaryPulse, Clearance, Commit, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
@@ -162,27 +163,40 @@ fn confined_input(sig: u32) -> KernelInput {
 }
 
 fn mint_commit(epoch: LogicalEpoch) -> Clearance<Commit, JunctionMatchInfo> {
-    let policy = JunctionPolicy::with_egress_triad();
-    let a = ChannelFace::new(
-        0,
-        ChannelMaskSpec::new(0b0011_1100, 0, 2).unwrap(),
-        PolicyTag::NONE,
-        0,
-        120,
-        0x1122_3344,
-    )
-    .expect("face a");
-    let b = ChannelFace::new(
-        1,
-        ChannelMaskSpec::new(0b0000_1111, 0, 2).unwrap(),
-        PolicyTag::NONE,
-        0,
-        120,
-        0x1122_3344,
-    )
-    .expect("face b");
-    let link = match_verified(&a, &b, &policy).expect("verified link");
-    link.mint_commit_clearance_at(&policy, epoch)
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 2;
+    topo.lane_count = 1;
+    topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+    topo.recompute_masks();
+    let policy = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        contact_lens: ContactLens::open(0x1122_3344, 0),
+        junction_policy: JunctionPolicy::with_egress_triad(),
+        step_budget_limit: 8,
+    };
+    let mut state = KernelState::new(0, 0);
+    state.epoch_id = LogicalEpoch::new(epoch.raw().wrapping_sub(1));
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.observations[0] = PortObservation {
+        locality_sig: 0x1122_3344,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        conflict_q7: 64,
+        confidence_q7: Q7_MAX,
+        ..PortObservation::unobserved()
+    };
+    input.observations[1] = PortObservation {
+        locality_sig: 0x1122_3344,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        conflict_q7: 64,
+        confidence_q7: Q7_MAX,
+        ..PortObservation::unobserved()
+    };
+    step_kernel(&topo, &policy, &mut state, &input)
+        .take_commit_clearance()
         .expect("commit clearance")
 }
 

@@ -1189,46 +1189,64 @@ mod tests {
             Some(b"first".to_vec())
         );
 
-        let verified_link = |tags: liminika_liminal::PolicyTag, restrict: u8| {
-            let policy = liminika_kernel::JunctionPolicy::with_egress_triad();
-            let a = liminika_kernel::ChannelFace::new(
-                0,
-                liminika_kernel::ChannelMaskSpec::new(0b0011_1100, 0, 2).unwrap(),
-                tags,
-                restrict,
-                120,
-                0x1122_3344,
-            )
-            .expect("face a");
-            let b = liminika_kernel::ChannelFace::new(
-                1,
-                liminika_kernel::ChannelMaskSpec::new(0b0000_1111, 0, 2).unwrap(),
-                liminika_liminal::PolicyTag::NONE,
-                0,
-                120,
-                0x1122_3344,
-            )
-            .expect("face b");
-            (
-                liminika_kernel::match_verified(&a, &b, &policy).expect("verified link"),
-                policy,
-            )
+        let step_clearances = |tags: liminika_liminal::PolicyTag, restrict: u8, epoch: u32| {
+            let mut topo = liminika_kernel::SpaceTopology::empty();
+            topo.port_count = 2;
+            topo.lane_count = 1;
+            topo.ports[0] =
+                liminika_kernel::PortSpec::new(tags, restrict, liminika_kernel::PORT_ROLE_ANCHOR);
+            topo.ports[1] = liminika_kernel::PortSpec::new(liminika_liminal::PolicyTag::NONE, 0, 0);
+            topo.lanes[0] = liminika_kernel::LaneSpec::new(
+                0b11,
+                0b10,
+                64,
+                liminika_kernel::LANE_FLAG_BYPASS_OK,
+            );
+            topo.recompute_masks();
+            let policy = liminika_kernel::KernelPolicy {
+                bound_spec: liminika_kernel::PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+                residual: liminika_kernel::ResidualPolicy::new(
+                    liminika_kernel::KernelMode::Strict,
+                    2,
+                    8,
+                    0,
+                ),
+                contact_lens: liminika_kernel::ContactLens::open(0x1122_3344, 0),
+                junction_policy: liminika_kernel::JunctionPolicy::with_egress_triad(),
+                step_budget_limit: 8,
+            };
+            let mut state = liminika_kernel::KernelState::new(0, 0);
+            state.epoch_id = liminika_liminal::LogicalEpoch::new(epoch.wrapping_sub(1));
+            let mut input = liminika_kernel::KernelInput::empty();
+            input.scope = liminika_liminal::ScopeFrame::new(0b11, 0b11, 0);
+            input.observations[0] = liminika_liminal::PortObservation {
+                locality_sig: 0x1122_3344,
+                lacuna_code: liminika_liminal::LACUNA_CODE_EXTERIOR,
+                conflict_q7: 64,
+                confidence_q7: liminika_liminal::Q7_MAX,
+                ..liminika_liminal::PortObservation::unobserved()
+            };
+            input.observations[1] = liminika_liminal::PortObservation {
+                locality_sig: 0x1122_3344,
+                lacuna_code: liminika_liminal::LACUNA_CODE_EXTERIOR,
+                conflict_q7: 64,
+                confidence_q7: liminika_liminal::Q7_MAX,
+                ..liminika_liminal::PortObservation::unobserved()
+            };
+            let mut dec = liminika_kernel::step_kernel(&topo, &policy, &mut state, &input);
+            (dec.take_action_clearance(), dec.take_commit_clearance())
         };
 
         // Positive control: clean Commit clearance mints VerifiedLaunchPermit; clean Action
         // clearance mints EgressPermit.
-        let (clean_link, policy) = verified_link(liminika_liminal::PolicyTag::NONE, 0);
-        let commit_c = clean_link
-            .mint_commit_clearance_at(&policy, liminika_liminal::LogicalEpoch::new(7))
-            .expect("clean commit clearance");
+        let (action_opt, commit_opt) = step_clearances(liminika_liminal::PolicyTag::NONE, 0, 7);
+        let commit_c = commit_opt.expect("clean commit clearance");
         let launch = VerifiedLaunchPermit::from_commit_clearance(commit_c, 0x1234, 7)
             .expect("valid launch permit");
         assert_eq!(launch.topology_crc32(), 0x1234);
         assert_eq!(launch.epoch(), 7);
 
-        let action_c = clean_link
-            .mint_action_clearance(&policy)
-            .expect("clean action clearance");
+        let action_c = action_opt.expect("clean action clearance");
         let permit = EgressPermit::from_action_clearance(action_c, 0x5678, true)
             .expect("valid egress permit");
         assert_eq!(permit.topology_crc32(), 0x5678);
@@ -1237,46 +1255,25 @@ mod tests {
         // Negative controls: zero CRC32, zero epoch, mismatched bound_epoch, and tainted internal
         // clearances (SECRET / LOCAL_ONLY / RESTRICT_NO_EGRESS / RESTRICT_LOCAL_ONLY) MUST fail
         // closed so internal clearances can never forge egress or launch permits.
+        let (act_zero_crc, com_zero_crc) = step_clearances(liminika_liminal::PolicyTag::NONE, 0, 7);
         assert_eq!(
-            EgressPermit::from_action_clearance(
-                clean_link.mint_action_clearance(&policy).unwrap(),
-                0,
-                true,
-            )
-            .unwrap_err(),
+            EgressPermit::from_action_clearance(act_zero_crc.unwrap(), 0, true).unwrap_err(),
             NetError::EgressDenied
         );
         assert_eq!(
-            VerifiedLaunchPermit::from_commit_clearance(
-                clean_link
-                    .mint_commit_clearance_at(&policy, liminika_liminal::LogicalEpoch::new(7))
-                    .unwrap(),
-                0,
-                7,
-            )
-            .unwrap_err(),
+            VerifiedLaunchPermit::from_commit_clearance(com_zero_crc.unwrap(), 0, 7).unwrap_err(),
             ProcessError::InvalidPermit
         );
+        let (_, com_zero_epoch) = step_clearances(liminika_liminal::PolicyTag::NONE, 0, 7);
         assert_eq!(
-            VerifiedLaunchPermit::from_commit_clearance(
-                clean_link
-                    .mint_commit_clearance_at(&policy, liminika_liminal::LogicalEpoch::new(7))
-                    .unwrap(),
-                0x1234,
-                0,
-            )
-            .unwrap_err(),
+            VerifiedLaunchPermit::from_commit_clearance(com_zero_epoch.unwrap(), 0x1234, 0)
+                .unwrap_err(),
             ProcessError::InvalidPermit
         );
+        let (_, com_mismatch_epoch) = step_clearances(liminika_liminal::PolicyTag::NONE, 0, 7);
         assert_eq!(
-            VerifiedLaunchPermit::from_commit_clearance(
-                clean_link
-                    .mint_commit_clearance_at(&policy, liminika_liminal::LogicalEpoch::new(7))
-                    .unwrap(),
-                0x1234,
-                8,
-            )
-            .unwrap_err(),
+            VerifiedLaunchPermit::from_commit_clearance(com_mismatch_epoch.unwrap(), 0x1234, 8)
+                .unwrap_err(),
             ProcessError::InvalidPermit
         );
 
@@ -1286,19 +1283,25 @@ mod tests {
             (liminika_liminal::PolicyTag::new(POLICY_TAG_LOCAL_ONLY), 0),
             (liminika_liminal::PolicyTag::new(POLICY_TAG_SECRET), 0),
         ] {
-            let (internal_link, pol) = verified_link(bad_tag, bad_restrict);
-            let forged_action = internal_link
-                .mint_action_clearance(&pol)
-                .expect("internal memory action clearance exists without egress sink");
+            let (forged_action, forged_commit) = step_clearances(bad_tag, bad_restrict, 7);
             assert_eq!(
-                EgressPermit::from_action_clearance(forged_action, 0x5678, true).unwrap_err(),
+                EgressPermit::from_action_clearance(
+                    forged_action
+                        .expect("internal memory action clearance exists without egress sink"),
+                    0x5678,
+                    true,
+                )
+                .unwrap_err(),
                 NetError::EgressDenied
             );
-            let forged_commit = internal_link
-                .mint_commit_clearance_at(&pol, liminika_liminal::LogicalEpoch::new(7))
-                .expect("internal memory commit clearance exists without egress sink");
             assert_eq!(
-                VerifiedLaunchPermit::from_commit_clearance(forged_commit, 0x1234, 7).unwrap_err(),
+                VerifiedLaunchPermit::from_commit_clearance(
+                    forged_commit
+                        .expect("internal memory commit clearance exists without egress sink"),
+                    0x1234,
+                    7,
+                )
+                .unwrap_err(),
                 ProcessError::InvalidPermit
             );
         }

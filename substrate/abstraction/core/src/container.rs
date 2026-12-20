@@ -501,6 +501,108 @@ fn encode_container_inner(
     Ok(total_len)
 }
 
+/// Encodes `sections` directly into an uninitialized caller-owned byte buffer (`0 alloc`,
+/// `0 unsafe`, zero reads of uninitialized memory) using precomputed `total_len` from
+/// [`required_container_len`].
+///
+/// # Errors
+/// Returns [`ContainerError`] on invalid flags, `LOCAL`/`PORTABLE` contamination, section count
+/// overflow, or insufficient `out_buf` capacity.
+#[inline]
+pub fn encode_container_into_uninit(
+    profile_kind: u16,
+    container_flags: u32,
+    topology_crc32: u32,
+    timestamp_epoch_sec: u64,
+    sections: &[SectionInput<'_>],
+    total_len: usize,
+    out_buf: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<usize, ContainerError> {
+    if !is_valid_container_profile_kind(profile_kind)
+        || (container_flags & !CONTAINER_KNOWN_FLAGS) != 0
+    {
+        return Err(ContainerError::InvalidArgument);
+    }
+    let is_local = (container_flags & CONTAINER_FLAG_LOCAL) != 0;
+    let is_portable = (container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0;
+    if is_local && is_portable {
+        return Err(ContainerError::LocalContamination);
+    }
+    if sections.len() > (MAX_CONTAINER_SECTIONS as usize) || total_len > MAX_CONTAINER_BYTES {
+        return Err(ContainerError::InvalidArgument);
+    }
+    if out_buf.len() < total_len {
+        return Err(ContainerError::BufferTooSmall);
+    }
+
+    let table_bytes = sections.len() * SECTION_ENTRY_BYTES;
+    let table_end = CONTAINER_HEADER_BYTES + table_bytes;
+    let first_payload_off = align_up_64(table_end).ok_or(ContainerError::InvalidArgument)?;
+    if first_payload_off > total_len {
+        return Err(ContainerError::InvalidArgument);
+    }
+
+    let mut table_buf = [0u8; (MAX_CONTAINER_SECTIONS as usize) * SECTION_ENTRY_BYTES];
+    out_buf[table_end..first_payload_off].fill(core::mem::MaybeUninit::new(0));
+
+    let mut cursor = first_payload_off;
+    let mut i = 0usize;
+    while i < sections.len() {
+        let sec = sections[i];
+        let off = align_up_64(cursor).ok_or(ContainerError::InvalidArgument)?;
+        let len = sec.payload.len();
+        let end = off
+            .checked_add(len)
+            .ok_or(ContainerError::InvalidArgument)?;
+        let next_cursor = align_up_64(end).ok_or(ContainerError::InvalidArgument)?;
+        if next_cursor > total_len {
+            return Err(ContainerError::InvalidArgument);
+        }
+        out_buf[off..end].write_copy_of_slice(sec.payload);
+        out_buf[end..next_cursor].fill(core::mem::MaybeUninit::new(0));
+
+        let entry = SectionEntry {
+            kind: sec.kind,
+            flags: sec.flags,
+            offset: off as u32,
+            length: len as u32,
+            payload_crc32: compute_crc32_ieee(sec.payload),
+        };
+        let entry_rel = i * SECTION_ENTRY_BYTES;
+        entry.write_le_bytes(&mut table_buf[entry_rel..entry_rel + SECTION_ENTRY_BYTES]);
+
+        cursor = next_cursor;
+        i += 1;
+    }
+    if cursor != total_len {
+        return Err(ContainerError::InvalidArgument);
+    }
+
+    out_buf[CONTAINER_HEADER_BYTES..table_end].write_copy_of_slice(&table_buf[..table_bytes]);
+    let section_table_crc32 = compute_crc32_ieee(&table_buf[..table_bytes]);
+    let mut hdr = ContainerHeader {
+        signature: CONTAINER_SIGNATURE,
+        version: CONTAINER_FORMAT_VERSION,
+        topology_crc32,
+        container_flags,
+        total_size: total_len as u64,
+        timestamp_epoch_sec,
+        profile_kind,
+        format_minor: 0,
+        section_count: sections.len() as u16,
+        header_reserved: 0,
+        section_table_crc32,
+        reserved_future: [0; CONTAINER_RESERVED_LEN],
+        header_crc32: 0,
+    };
+    let raw_pre = hdr.to_le_bytes();
+    hdr.header_crc32 = compute_crc32_ieee(&raw_pre[..CONTAINER_HEADER_CRC_SPAN]);
+    let raw_final = hdr.to_le_bytes();
+    out_buf[..CONTAINER_HEADER_BYTES].write_copy_of_slice(&raw_final);
+
+    Ok(total_len)
+}
+
 impl<'a> ContainerView<'a> {
     /// Parses and exhaustively validates a `.lmnk` container buffer fail-closed (`0 alloc`,
     /// `0 unsafe`): verifies format signature, version, flags, local-portable isolation, header CRC32,
@@ -729,10 +831,12 @@ mod tests {
         assert_eq!(view.header().profile_kind, CONTAINER_PROFILE_STATE);
         assert_eq!(view.header().format_minor, 0);
         assert_eq!(view.header().header_reserved, 0);
-        let (_, payload_a) = view.find_section(SECTION_KIND_TRACE_BANK).unwrap();
+        let (entry_a, payload_a) = view.find_section(SECTION_KIND_TRACE_BANK).unwrap();
         assert_eq!(payload_a, b"trace-bank-snapshot");
-        let (_, payload_c) = view.find_section(0x0400).unwrap();
+        assert_eq!(entry_a.payload_crc32, compute_crc32_ieee(payload_a));
+        let (entry_c, payload_c) = view.find_section(0x0400).unwrap();
         assert_eq!(payload_c, b"host-custom-section");
+        assert_eq!(entry_c.payload_crc32, compute_crc32_ieee(payload_c));
 
         // Bit-flip tamper inside payload must fail CRC32 validation.
         let mut tampered = buf;

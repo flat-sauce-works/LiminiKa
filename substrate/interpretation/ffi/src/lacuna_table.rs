@@ -70,7 +70,10 @@ pub unsafe extern "C" fn lmnk_lacuna_table_eval(
         // alignment, and pairwise disjointness before reading `table` or preparing `out_lacuna`.
         let (table_slice, out_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let out_slot = ffi_ptr::OutPrefixSlot::from_raw_unversioned(out_lacuna, &[])?;
+                let (op, olen) = ffi_ptr::check_out_unversioned_ptr(out_lacuna, &[])?;
+                let out_raw = ffi_ptr::raw_mut_uninit_bytes(op, olen, olen, &[])?;
+                let out_slot: ffi_ptr::OutPrefixSlot<'_, u8> =
+                    ffi_ptr::out_slot_unversioned(out_raw);
                 let out_r = ffi_ptr::out_slot_range(&out_slot);
                 let table_slice = ffi_ptr::read_slice_bounded(
                     table,
@@ -123,7 +126,10 @@ pub unsafe extern "C" fn lmnk_lacuna_table_apply_reject(
         // non-overlap across `(base, filter, out_table)` before reading inputs.
         let (base_slice, filter_slice, out_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let out_slot = ffi_ptr::OutPrefixSlot::from_raw_unversioned(out_table, &[])?;
+                let (op, olen) = ffi_ptr::check_out_unversioned_ptr(out_table, &[])?;
+                let out_raw = ffi_ptr::raw_mut_uninit_bytes(op, olen, olen, &[])?;
+                let out_slot: ffi_ptr::OutPrefixSlot<'_, LmnkLacunaRuleTable> =
+                    ffi_ptr::out_slot_unversioned(out_raw);
                 let out_r = ffi_ptr::out_slot_range(&out_slot);
                 let base_slice = ffi_ptr::read_slice_bounded(
                     base,

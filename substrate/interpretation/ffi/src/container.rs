@@ -9,14 +9,14 @@ use core::mem::size_of;
 use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_KNOWN_FLAGS, ContainerError,
     ContainerView, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SectionInput,
-    encode_container_with_len, is_valid_container_profile_kind, required_container_len,
+    encode_container_into_uninit, is_valid_container_profile_kind, required_container_len,
 };
 
 use crate::types::{
-    LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED, LMNK_ERR_INVALID_ARGUMENT,
-    LMNK_ERR_LOCAL_CONTAMINATION, LMNK_ERR_NOT_FOUND, LMNK_ERR_VERSION_MISMATCH, LMNK_OK,
-    LmnkContainerSectionView, LmnkContainerVerifyReport, LmnkContainerWriteParams,
-    LmnkSectionInput, LmnkStatus,
+    LMNK_ERR_ALIGNMENT, LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED,
+    LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_LOCAL_CONTAMINATION, LMNK_ERR_NOT_FOUND,
+    LMNK_ERR_STRUCT_SIZE, LMNK_ERR_VERSION_MISMATCH, LMNK_OK, LmnkContainerSectionView,
+    LmnkContainerVerifyReport, LmnkContainerWriteParams, LmnkSectionInput, LmnkStatus,
 };
 use crate::{ffi_guard, ffi_ptr};
 
@@ -30,17 +30,20 @@ fn map_container_err(err: ContainerError) -> LmnkStatus {
     }
 }
 
-/// Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` Container v3
-/// (`0x0000_0A00`) binary container inside caller-owned `out_buf` (`0 alloc`, `0 void*`).
-/// `params` supports bidirectional Prefix-Compat.
+/// Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` (`0x0000_0A00`) binary
+/// container inside caller-owned `out_buf` (`0 alloc`, `0 void*`). `params` supports bidirectional
+/// Prefix-Compat.
 ///
-/// Size-query mode: passing `out_buf == NULL` with `out_capacity == 0` validates all inputs,
-/// writes the exact required container byte length into `*out_written`, and returns
-/// [`LMNK_ERR_BUFFER_TOO_SMALL`]. Passing `out_buf == NULL` with `out_capacity > 0` returns
-/// [`crate::types::LMNK_ERR_NULL_POINTER`]. If `out_capacity` is smaller than required, writes
-/// the required byte length into `*out_written` without touching `out_buf` and returns
-/// [`LMNK_ERR_BUFFER_TOO_SMALL`]. On all other errors, both `out_buf` and `*out_written` remain
-/// completely unchanged.
+/// Size-query mode (zero exceptions to Error Atomicity):
+/// - `out_buf == NULL && out_capacity == 0`: validates all inputs, writes the exact required
+///   container byte length into `*out_written`, and returns [`LMNK_OK`].
+/// - `out_buf == NULL && out_capacity != 0`: returns [`crate::types::LMNK_ERR_NULL_POINTER`]
+///   without touching `*out_written`.
+/// - `out_buf != NULL && out_capacity < required`: returns [`LMNK_ERR_BUFFER_TOO_SMALL`] while
+///   leaving BOTH `out_buf` AND `*out_written` completely unchanged.
+/// - `format_minor != 0`: returns [`LMNK_ERR_VERSION_MISMATCH`].
+/// - `byte_len` / payload exceeding `MAX_CONTAINER_BYTES` (`64 MiB`): returns
+///   [`LMNK_ERR_INVALID_ARGUMENT`].
 ///
 /// # Safety
 /// Every non-null pointer must satisfy alignment and validity requirements. When `section_count`
@@ -80,7 +83,7 @@ pub unsafe extern "C" fn lmnk_container_write(
             return code;
         }
         if section_count == 0 && !sections.is_null() && !sections.is_aligned() {
-            return crate::types::LMNK_ERR_ALIGNMENT;
+            return LMNK_ERR_ALIGNMENT;
         }
 
         let mut stack_sections = [SectionInput {
@@ -92,16 +95,37 @@ pub unsafe extern "C" fn lmnk_container_write(
 
         // SAFETY: Alignment, capacity cap, and output disjointness verified above; delegates
         // strictly to audited `ffi_ptr::*` constructors without touching `out_buf`.
-        let (p_copy, written_slot, out_buf_guard) = match unsafe {
+        let (p, written_slot, out_buf_guard) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let p_copy =
-                    ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &[out_range, written_range])?;
-                let p = p_copy.get();
-                if p.format_minor != 0
+                let in_hp = ffi_ptr::prefix_const_head_ptr(params, &[out_range, written_range])?;
+                let in_head = ffi_ptr::read_slice_bounded(
+                    in_hp,
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    LMNK_ERR_STRUCT_SIZE,
+                    &[out_range, written_range],
+                )?;
+                let in_sz = ffi_ptr::validate_prefix_size::<LmnkContainerWriteParams>(
+                    ffi_ptr::const_ptr_addr(params),
+                    in_head,
+                    &[out_range, written_range],
+                )?;
+                let in_raw = ffi_ptr::read_slice_bounded(
+                    ffi_ptr::prefix_const_bytes_ptr(params),
+                    in_sz,
+                    ffi_ptr::max_prefix_size::<LmnkContainerWriteParams>(),
+                    LMNK_ERR_STRUCT_SIZE,
+                    &[out_range, written_range],
+                )?;
+                let p = ffi_ptr::decode_prefix_input::<LmnkContainerWriteParams>(in_raw)?;
+                if p.reserved_tail != 0
                     || section_count > (MAX_CONTAINER_SECTIONS as usize)
                     || (p.container_flags & !CONTAINER_KNOWN_FLAGS) != 0
                 {
                     return Err(LMNK_ERR_INVALID_ARGUMENT);
+                }
+                if p.format_minor != 0 {
+                    return Err(LMNK_ERR_VERSION_MISMATCH);
                 }
                 if (p.container_flags & CONTAINER_FLAG_LOCAL) != 0
                     && (p.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0
@@ -141,20 +165,28 @@ pub unsafe extern "C" fn lmnk_container_write(
                         i += 1;
                     }
                 }
-                let written_slot = ffi_ptr::OutPrefixSlot::from_raw_unversioned(out_written, &[])?;
+                let (wp, wlen) = ffi_ptr::check_out_unversioned_ptr(out_written, &[])?;
+                let wraw = ffi_ptr::raw_mut_uninit_bytes(wp, wlen, wlen, &[])?;
+                let written_slot: ffi_ptr::OutPrefixSlot<'_, usize> =
+                    ffi_ptr::out_slot_unversioned(wraw);
                 let out_buf_guard = if is_size_query {
                     None
                 } else {
-                    Some(ffi_ptr::OutBuf::from_raw(out_buf, out_capacity)?)
+                    let braw = ffi_ptr::raw_mut_uninit_bytes(
+                        out_buf,
+                        out_capacity,
+                        isize::MAX as usize,
+                        &[written_range],
+                    )?;
+                    Some(ffi_ptr::out_buf_from_uninit(braw))
                 };
-                Ok((p_copy, written_slot, out_buf_guard))
+                Ok((p, written_slot, out_buf_guard))
             })()
         } {
             Ok(v) => v,
             Err(code) => return code,
         };
 
-        let p = p_copy.get();
         if !is_valid_container_profile_kind(p.profile_kind) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
@@ -163,20 +195,19 @@ pub unsafe extern "C" fn lmnk_container_write(
             Ok(len) => len,
             Err(e) => return map_container_err(e),
         };
-        if out_capacity < required {
-            written_slot.write(required);
-            return LMNK_ERR_BUFFER_TOO_SMALL;
-        }
         let Some(buf_guard) = out_buf_guard else {
             written_slot.write(required);
-            return LMNK_ERR_BUFFER_TOO_SMALL;
+            return LMNK_OK;
         };
-        let out_slice = match buf_guard.zero_and_take(required, MAX_CONTAINER_BYTES) {
+        if out_capacity < required {
+            return LMNK_ERR_BUFFER_TOO_SMALL;
+        }
+        let out_slice = match buf_guard.take_uninit(required, MAX_CONTAINER_BYTES) {
             Ok(s) => s,
             Err(code) => return code,
         };
 
-        match encode_container_with_len(
+        match encode_container_into_uninit(
             p.profile_kind,
             p.container_flags,
             p.topology_crc32,
@@ -194,10 +225,13 @@ pub unsafe extern "C" fn lmnk_container_write(
     })
 }
 
-/// Exhaustively verifies a `LMNK` Container v3 (`0x0000_0A00`) binary container buffer (format
-/// signature, version, flags, `LOCAL`/`PORTABLE` isolation, 64B alignment, namespaces, and all
-/// header, section-table, and payload CRC32s) and populates `report_out` (`0 alloc`, `0 void*`).
-/// `report_out` supports bidirectional Prefix-Compat. On any error, `*report_out` is unchanged.
+/// Exhaustively verifies a `LMNK` (`0x0000_0A00`) binary container buffer (format signature,
+/// version, `format_minor == 0`, flags, `LOCAL`/`PORTABLE` isolation, 64B alignment, namespaces,
+/// and all header, section-table, and payload CRC32s) and populates `report_out` (`0 alloc`,
+/// `0 void*`). `report_out` supports bidirectional Prefix-Compat. On any error, `*report_out` is
+/// unchanged.
+///
+/// Passing `byte_len > MAX_CONTAINER_BYTES` (`64 MiB`) returns [`LMNK_ERR_INVALID_ARGUMENT`].
 ///
 /// # Safety
 /// `bytes` must reference `byte_len` readable bytes and `report_out` must be aligned, writable
@@ -217,10 +251,10 @@ pub unsafe extern "C" fn lmnk_container_verify(
             return code;
         }
         if byte_len > MAX_CONTAINER_BYTES {
-            return LMNK_ERR_CONTAINER_CORRUPTED;
+            return LMNK_ERR_INVALID_ARGUMENT;
         }
 
-        // SAFETY: Alignment and byte_len cap verified above; `OutPrefixSlot` validates
+        // SAFETY: Alignment and byte_len cap verified above; `validate_prefix_size` verifies
         // `caller_size` FIRST so `read_slice_bounded` enforces full caller_size-width disjointness.
         let (report_slot, slice) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
@@ -229,17 +263,28 @@ pub unsafe extern "C" fn lmnk_container_verify(
                     rep_head_ptr,
                     1,
                     ffi_ptr::PREFIX_HEAD_BYTES,
-                    crate::types::LMNK_ERR_STRUCT_SIZE,
+                    LMNK_ERR_STRUCT_SIZE,
                     &[],
                 )?;
-                let report_slot =
-                    ffi_ptr::OutPrefixSlot::from_raw_versioned_head(report_out, rep_head, &[])?;
+                let rep_sz = ffi_ptr::validate_prefix_size::<LmnkContainerVerifyReport>(
+                    ffi_ptr::mut_ptr_addr(report_out),
+                    rep_head,
+                    &[],
+                )?;
+                let rep_raw = ffi_ptr::raw_mut_uninit_bytes(
+                    ffi_ptr::out_bytes_ptr(report_out),
+                    rep_sz,
+                    ffi_ptr::max_prefix_size::<LmnkContainerVerifyReport>(),
+                    &[],
+                )?;
+                let report_slot: ffi_ptr::OutPrefixSlot<'_, LmnkContainerVerifyReport> =
+                    ffi_ptr::out_slot_versioned(rep_raw);
                 let report_r = ffi_ptr::out_slot_range(&report_slot);
                 let slice = ffi_ptr::read_slice_bounded(
                     bytes,
                     byte_len,
                     MAX_CONTAINER_BYTES,
-                    LMNK_ERR_CONTAINER_CORRUPTED,
+                    LMNK_ERR_INVALID_ARGUMENT,
                     &[report_r],
                 )?;
                 Ok((report_slot, slice))
@@ -270,18 +315,21 @@ pub unsafe extern "C" fn lmnk_container_verify(
             header_reserved: hdr.header_reserved,
             is_local: u8::from((hdr.container_flags & CONTAINER_FLAG_LOCAL) != 0),
             is_portable: u8::from((hdr.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0),
-            reserved: [0; 10],
+            reserved: [0; 2],
+            reserved_tail: 0,
         });
         LMNK_OK
     })
 }
 
-/// Verifies a `LMNK` Container v3 (`0x0000_0A00`) binary container buffer and returns a zero-copy
-/// typed view of section `kind` pointing directly inside `bytes` (`0 alloc`, `0 void*`).
-/// `view_out` supports bidirectional Prefix-Compat; GC-managed wrappers may slice `bytes` via
-/// `(offset, payload_len)` without pinning `payload_ptr`.
+/// Verifies a `LMNK` (`0x0000_0A00`) binary container buffer and writes a pointer-free 24-byte
+/// [`LmnkContainerSectionView`] (`offset`, `payload_len`) for section `kind` (`0 alloc`, `0 void*`).
+/// `view_out` supports bidirectional Prefix-Compat; every language slices `bytes` via
+/// `(offset, payload_len)` with guaranteed postconditions `offset % 64 == 0`, `payload_len > 0`,
+/// and `offset + payload_len <= byte_len`.
 ///
-/// Returns [`LMNK_ERR_NOT_FOUND`] when the container is valid but `kind` is absent. On ANY error
+/// Returns [`LMNK_ERR_NOT_FOUND`] when the container is valid but `kind` is absent. Passing
+/// `byte_len > MAX_CONTAINER_BYTES` returns [`LMNK_ERR_INVALID_ARGUMENT`]. On ANY error
 /// (including [`LMNK_ERR_NOT_FOUND`]), `*view_out` is left completely unchanged.
 ///
 /// # Safety
@@ -303,10 +351,10 @@ pub unsafe extern "C" fn lmnk_container_find_section(
             return code;
         }
         if byte_len > MAX_CONTAINER_BYTES {
-            return LMNK_ERR_CONTAINER_CORRUPTED;
+            return LMNK_ERR_INVALID_ARGUMENT;
         }
 
-        // SAFETY: Alignment and byte_len cap verified above; `OutPrefixSlot` validates
+        // SAFETY: Alignment and byte_len cap verified above; `validate_prefix_size` verifies
         // `caller_size` FIRST so `read_slice_bounded` enforces full caller_size-width disjointness.
         let (view_slot, slice) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
@@ -315,17 +363,28 @@ pub unsafe extern "C" fn lmnk_container_find_section(
                     view_head_ptr,
                     1,
                     ffi_ptr::PREFIX_HEAD_BYTES,
-                    crate::types::LMNK_ERR_STRUCT_SIZE,
+                    LMNK_ERR_STRUCT_SIZE,
                     &[],
                 )?;
-                let view_slot =
-                    ffi_ptr::OutPrefixSlot::from_raw_versioned_head(view_out, view_head, &[])?;
+                let view_sz = ffi_ptr::validate_prefix_size::<LmnkContainerSectionView>(
+                    ffi_ptr::mut_ptr_addr(view_out),
+                    view_head,
+                    &[],
+                )?;
+                let view_raw = ffi_ptr::raw_mut_uninit_bytes(
+                    ffi_ptr::out_bytes_ptr(view_out),
+                    view_sz,
+                    ffi_ptr::max_prefix_size::<LmnkContainerSectionView>(),
+                    &[],
+                )?;
+                let view_slot: ffi_ptr::OutPrefixSlot<'_, LmnkContainerSectionView> =
+                    ffi_ptr::out_slot_versioned(view_raw);
                 let view_r = ffi_ptr::out_slot_range(&view_slot);
                 let slice = ffi_ptr::read_slice_bounded(
                     bytes,
                     byte_len,
                     MAX_CONTAINER_BYTES,
-                    LMNK_ERR_CONTAINER_CORRUPTED,
+                    LMNK_ERR_INVALID_ARGUMENT,
                     &[view_r],
                 )?;
                 Ok((view_slot, slice))
@@ -342,18 +401,22 @@ pub unsafe extern "C" fn lmnk_container_find_section(
         let Some((entry, payload)) = view.find_section(kind) else {
             return LMNK_ERR_NOT_FOUND;
         };
-        let payload_ptr = match ffi_ptr::subslice_ptr(slice, entry.offset as usize, payload.len()) {
-            Ok(p) => p,
-            Err(code) => return code,
+        let Ok(payload_len) = u32::try_from(payload.len()) else {
+            return LMNK_ERR_CONTAINER_CORRUPTED;
         };
+        let Some(end) = (entry.offset as usize).checked_add(payload_len as usize) else {
+            return LMNK_ERR_CONTAINER_CORRUPTED;
+        };
+        if (entry.offset & 63) != 0 || payload_len == 0 || end > slice.len() {
+            return LMNK_ERR_CONTAINER_CORRUPTED;
+        }
         view_slot.write(LmnkContainerSectionView {
             struct_size: size_of::<LmnkContainerSectionView>() as u32,
             kind: entry.kind,
             flags: entry.flags,
             offset: entry.offset,
-            payload_crc32: entry.payload_crc32,
-            payload_ptr,
-            payload_len: payload.len(),
+            payload_len,
+            reserved_tail: 0,
         });
         LMNK_OK
     })

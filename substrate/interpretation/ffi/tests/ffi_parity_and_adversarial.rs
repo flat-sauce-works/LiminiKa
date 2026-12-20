@@ -79,7 +79,8 @@ fn build_test_policy() -> (LmnkKernelPolicy, KernelPolicy) {
         contact_lens,
         junction_policy,
         step_budget_limit: 4,
-        reserved: [0; 3],
+        reserved: [0; 7],
+        reserved_tail: 0,
     };
     let rust_policy = KernelPolicy {
         bound_spec,
@@ -137,7 +138,7 @@ fn handshake_exports_and_adversarial_checks() {
     assert_eq!(info.size_bound_bank, 132);
     assert_eq!(info.size_rule_table, 64);
     assert_eq!(info.size_bound_summary, 8);
-    assert_eq!(info.reserved, [0; 2]);
+    assert_eq!(info.reserved_tail, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_ALLOC_CORE, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_FLOAT_KERNEL, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_CONTAINER_CRC32, 0);
@@ -217,7 +218,7 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: rust_input.lane_scores_q7,
-        reserved_tail: [0; 8],
+        reserved_tail: 0,
     };
     let mut ffi_pulse = LmnkBoundaryPulse::zeroed();
     let mut ffi_dec = LmnkKernelStepDecision {
@@ -498,7 +499,8 @@ fn state_banks_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
         specs: bspecs,
         samples_q15: [8_000, 8_000, 0, 0, 0, 0, 0, 0],
         fault_mask: 0,
-        reserved_tail: [0; 3],
+        reserved_pad: [0; 3],
+        reserved_tail: 0,
     };
     let mut rust_bbank = BoundBank::new([bp.specs[0], bp.specs[1]], [8_000, 8_000]).unwrap();
     let mut bsum = BoundSummary::default();
@@ -577,12 +579,32 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000,
+        reserved_tail: 0,
     };
 
-    let mut tiny = [0u8; 64];
+    // Exact size-query returns LMNK_OK with required size; undersized non-NULL buffer returns
+    // BUFFER_TOO_SMALL while leaving BOTH `tiny` and `small_written` completely unchanged.
     let mut required = 0usize;
     assert_eq!(
-        // SAFETY: Testing exact required-size reporting on `LMNK_ERR_BUFFER_TOO_SMALL`.
+        // SAFETY: Testing exact required-size query (`NULL`, `0`) -> `LMNK_OK`.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                inputs.as_ptr(),
+                inputs.len(),
+                ptr::null_mut(),
+                0,
+                &mut required,
+            )
+        },
+        LMNK_OK
+    );
+    assert_eq!(required % 64, 0);
+    let mut tiny = [0xA5u8; 64];
+    let tiny_before = tiny;
+    let mut small_written = 0x1234usize;
+    assert_eq!(
+        // SAFETY: Testing undersized non-NULL buffer -> `BUFFER_TOO_SMALL`, 0 bytes modified.
         unsafe {
             lmnk_container_write(
                 &wp,
@@ -590,12 +612,13 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
                 inputs.len(),
                 tiny.as_mut_ptr(),
                 tiny.len(),
-                &mut required,
+                &mut small_written,
             )
         },
         LMNK_ERR_BUFFER_TOO_SMALL
     );
-    assert_eq!(required % 64, 0);
+    assert_eq!(tiny, tiny_before);
+    assert_eq!(small_written, 0x1234usize);
 
     let mut buf = [0u8; 1024];
     let mut written = 0usize;
@@ -633,15 +656,10 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     assert_eq!(rep.topology_crc32, 0xCAFE_BABE);
     assert_ne!(rep.section_table_crc32, 0);
 
-    // Zero-copy section lookup preserves provenance and bytes under Miri Strict Provenance.
+    // Pointer-free 24 B section lookup verifies `(offset, payload_len)` postconditions.
     let mut view = LmnkContainerSectionView {
         struct_size: size_of::<LmnkContainerSectionView>() as u32,
-        kind: 0,
-        flags: 0,
-        offset: 0,
-        payload_crc32: 0,
-        payload_ptr: ptr::null(),
-        payload_len: 0,
+        ..Default::default()
     };
     assert_eq!(
         // SAFETY: Valid container and view output.
@@ -655,15 +673,14 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         },
         LMNK_OK
     );
+    assert_eq!(view.offset % 64, 0);
     assert_eq!(view.payload_len, 32);
-    // SAFETY: `payload_ptr` points inside `buf` for `payload_len` bytes.
-    let found_slice = unsafe { core::slice::from_raw_parts(view.payload_ptr, view.payload_len) };
+    assert_eq!(view.reserved_tail, 0);
+    let found_slice = &buf[view.offset as usize..(view.offset + view.payload_len) as usize];
     assert_eq!(found_slice, &sec_b3);
 
     // Absent section returns LMNK_ERR_NOT_FOUND and leaves `view` completely unchanged.
-    let prev_ptr = view.payload_ptr;
-    let prev_len = view.payload_len;
-    let prev_kind = view.kind;
+    let prev_view = view;
     assert_eq!(
         // SAFETY: Valid container and view output.
         unsafe {
@@ -671,9 +688,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         },
         LMNK_ERR_NOT_FOUND
     );
-    assert_eq!(view.payload_ptr, prev_ptr);
-    assert_eq!(view.payload_len, prev_len);
-    assert_eq!(view.kind, prev_kind);
+    assert_eq!(view, prev_view);
 
     // 0-section empty container accepts NULL `sections` pointer.
     let mut empty_buf = [0u8; 64];
@@ -807,12 +822,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     );
     let mut view_alias = LmnkContainerSectionView {
         struct_size: size_of::<LmnkContainerSectionView>() as u32,
-        kind: 0,
-        flags: 0,
-        offset: 0,
-        payload_crc32: 0,
-        payload_ptr: ptr::null(),
-        payload_len: 0,
+        ..Default::default()
     };
     let view_mut = ptr::from_mut(&mut view_alias);
     let view_bytes_ptr = view_mut.cast::<u8>().cast_const();
@@ -836,8 +846,8 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     assert_eq!(align_of::<LmnkBoundBank>(), 2);
     assert_eq!(align_of::<LmnkLacunaRuleTable>(), 1);
     assert_eq!(align_of::<LmnkRejectFilter>(), 1);
-    assert_eq!(align_of::<LmnkPublicEvalParams>(), 4);
-    assert_eq!(size_of::<LmnkPublicEvalParams>(), 24);
+    assert_eq!(align_of::<LmnkPublicEvalParams>(), align_of::<u64>());
+    assert_eq!(size_of::<LmnkPublicEvalParams>(), 32);
 }
 
 #[test]
@@ -884,7 +894,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: input.lane_scores_q7,
-        reserved_tail: [0; 8],
+        reserved_tail: 0,
     };
     let mut pulse_uninit = MaybeUninit::<LmnkBoundaryPulse>::uninit();
     let mut dec_uninit = MaybeUninit::<LmnkKernelStepDecision>::uninit();
@@ -955,13 +965,15 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         LMNK_OK
     );
     // SAFETY: `lmnk_trace_bank_step(INIT)` initialized both `tbank_uninit` and `tr_uninit`.
-    let mut tbank = unsafe { tbank_uninit.assume_init() };
+    let tbank = unsafe { tbank_uninit.assume_init() };
     // SAFETY: `tr_uninit` was initialized by `lmnk_trace_bank_step`.
     let tr = unsafe { tr_uninit.assume_init() };
     assert_eq!(tr.active_count, 0);
-    let tbank_ptr = ptr::from_mut(&mut tbank);
+    let mut tbank_aligned = liminika_core::Aligned64(tbank);
+    let tbank_ptr = ptr::from_mut(&mut tbank_aligned.0);
     assert_eq!(
-        // SAFETY: Testing fail-closed overlap rejection between `bank_inout` and `result_out`.
+        // SAFETY: Testing fail-closed overlap rejection between `bank_inout` and `result_out`
+        // using 64-byte aligned storage so alignment checks pass first.
         unsafe {
             lmnk_trace_bank_step(
                 tbank_ptr,
@@ -984,7 +996,8 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         specs: bspecs_init,
         samples_q15: [8_000, 0, 0, 0, 0, 0, 0, 0],
         fault_mask: 0,
-        reserved_tail: [0; 3],
+        reserved_pad: [0; 3],
+        reserved_tail: 0,
     };
     let mut bsum_uninit = MaybeUninit::<BoundSummary>::uninit();
     assert_eq!(
@@ -1025,6 +1038,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
         timestamp_epoch_sec: 1_700_000_000,
+        reserved_tail: 0,
     };
     let mut raw_uninit = [MaybeUninit::<u8>::uninit(); 256];
     let mut written_uninit = MaybeUninit::<usize>::uninit();
@@ -1085,7 +1099,9 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
     );
     // SAFETY: `lmnk_container_find_section` initialized `view_uninit`.
     let view = unsafe { view_uninit.assume_init() };
-    assert_eq!(view.payload_len, payload.len());
+    assert_eq!(view.payload_len, payload.len() as u32);
+    assert_eq!(view.offset % 64, 0);
+    assert_eq!(view.reserved_tail, 0);
 }
 
 #[test]
@@ -1126,7 +1142,7 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: [0; MAX_LANES],
-        reserved_tail: [0; 8],
+        reserved_tail: 0,
     };
 
     // 1a. Undersized LmnkKernelPolicy.
@@ -1242,7 +1258,8 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
         specs: [PhysicalBoundSpec::new(24_576, 2_048, 2, 8, 32); LMNK_BOUND_BANK_MAX_AXES],
         samples_q15: [0; LMNK_BOUND_BANK_MAX_AXES],
         fault_mask: 0,
-        reserved_tail: [0; 3],
+        reserved_pad: [0; 3],
+        reserved_tail: 0,
     };
     for (i, sample) in bp8.samples_q15.iter_mut().enumerate() {
         *sample = (i as u16) * 2_000;
@@ -1280,6 +1297,7 @@ fn public_default_lacuna_table_and_prefix_compat_parity() {
         external_fault: 0,
         active_mask: 0x03,
         reserved: [0; 4],
+        reserved_tail: 0,
     };
     assert_eq!(
         // SAFETY: Valid aligned disjoint buffers.
@@ -1458,7 +1476,7 @@ fn shadow_select_best_rust_ffi_parity_and_zone_isolation() {
         required_mask: 0,
         flags: 0,
         branches: [LmnkShadowBranch::default(); 4],
-        reserved: [0; 8],
+        reserved_tail: 0,
     };
     let mut verdict = LmnkShadowVerdict {
         struct_size: size_of::<LmnkShadowVerdict>() as u32,

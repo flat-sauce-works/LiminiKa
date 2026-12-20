@@ -562,7 +562,7 @@ pub const ALLOWED_FFI_UNSAFE_FILES: &[&str] = &[
 ];
 
 /// Strict upper ceiling on audited `unsafe { ... }` blocks across `substrate/interpretation/ffi/src/`.
-pub const MAX_FFI_UNSAFE_BLOCKS: usize = 19;
+pub const MAX_FFI_UNSAFE_BLOCKS: usize = 18;
 
 /// Minimum non-whitespace character count required after `SAFETY:` in `// SAFETY:` comments.
 pub const MIN_SAFETY_COMMENT_BODY_CHARS: usize = 12;
@@ -777,8 +777,8 @@ pub const ALLOWED_REPO_EXACT_FILENAMES: &[&str] = &[
 
 /// Lowercase file extensions explicitly permitted in the non-ignored repository tree.
 pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
-    "c", "cff", "cmake", "cpp", "h", "hpp", "lmnk", "lock", "md", "py", "rs", "sh", "toml", "txt",
-    "yaml", "yml",
+    "c", "cff", "cmake", "cpp", "h", "hpp", "json", "lmnk", "lock", "md", "py", "rs", "sh", "toml",
+    "txt", "yaml", "yml",
 ];
 
 /// Lowercase dangerous, secret, temporary, container, or compiled artifact extensions strictly

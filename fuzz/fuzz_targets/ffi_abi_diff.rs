@@ -4,7 +4,6 @@
 #![no_main]
 
 use core::mem::size_of;
-use core::ptr;
 
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
@@ -96,11 +95,14 @@ fuzz_target!(|data: &[u8]| {
         cur.next_u8() & 0x07,
         PORT_ROLE_TEMPORAL,
     );
-    topo.recompute_masks();
     topo.lane_count = 1;
     topo.lanes[0] = LaneSpec::new(0b11, 0b01, 96, LANE_FLAG_BYPASS_OK);
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo.valid_port_mask = 0;
+    topo.pinned_port_mask = 0;
 
+    // SAFETY: `topo` is valid and aligned.
+    assert_eq!(unsafe { lmnk_topology_finalize(&mut topo) }, LMNK_OK);
     // SAFETY: `topo` is valid and aligned.
     assert_eq!(unsafe { lmnk_topology_validate(&topo) }, LMNK_OK);
 
@@ -130,7 +132,8 @@ fuzz_target!(|data: &[u8]| {
         contact_lens,
         junction_policy,
         step_budget_limit: 4,
-        reserved: [0; 3],
+        reserved: [0; 7],
+        reserved_tail: 0,
     };
     let rust_policy = KernelPolicy {
         bound_spec,
@@ -170,7 +173,7 @@ fuzz_target!(|data: &[u8]| {
         external_fault: u8::from(rust_input.external_fault),
         reserved: 0,
         lane_scores_q7: rust_input.lane_scores_q7,
-        reserved_tail: [0; 8],
+        reserved_tail: 0,
     };
     let mut ffi_pulse = LmnkBoundaryPulse::zeroed();
     let mut ffi_dec = LmnkKernelStepDecision {
@@ -234,6 +237,7 @@ fuzz_target!(|data: &[u8]| {
         external_fault: cur.next_u8() & 1,
         active_mask,
         reserved: [0; 4],
+        reserved_tail: 0,
     };
     let mut pub_pulse = LmnkBoundaryPulse::zeroed();
     // SAFETY: Valid aligned disjoint buffers.
@@ -295,7 +299,7 @@ fuzz_target!(|data: &[u8]| {
         required_mask: sh_required,
         flags: 0,
         branches: ffi_branches,
-        reserved: [0; 8],
+        reserved_tail: 0,
     };
     let mut sh_out = LmnkShadowVerdict {
         struct_size: size_of::<LmnkShadowVerdict>() as u32,
@@ -379,7 +383,8 @@ fuzz_target!(|data: &[u8]| {
         specs: bspecs,
         samples_q15: [load0, 0, 0, 0, 0, 0, 0, 0],
         fault_mask: 0,
-        reserved_tail: [0; 3],
+        reserved_pad: [0; 3],
+        reserved_tail: 0,
     };
     let mut bsum = BoundSummary::default();
     let bound_st = {
@@ -420,6 +425,7 @@ fuzz_target!(|data: &[u8]| {
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
         timestamp_epoch_sec: 1,
+        reserved_tail: 0,
     };
     let mut ffi_buf = vec![0u8; req_len];
     let mut rust_buf = vec![0u8; req_len];
@@ -452,12 +458,7 @@ fuzz_target!(|data: &[u8]| {
 
     let mut view = LmnkContainerSectionView {
         struct_size: size_of::<LmnkContainerSectionView>() as u32,
-        kind: 0,
-        flags: 0,
-        offset: 0,
-        payload_crc32: 0,
-        payload_ptr: ptr::null(),
-        payload_len: 0,
+        ..Default::default()
     };
     let find_st = {
         // SAFETY: Valid encoded container and writable `view`.

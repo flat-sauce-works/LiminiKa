@@ -24,8 +24,8 @@ use std::process::{Command, ExitCode};
 use crate::ci_local::CiLocalOptions;
 use crate::cpp_check::CppCheckMode;
 use crate::envelope::{
-    ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH, EXCISION_MAP_REL_PATH,
-    UNIX_CHECK_TARGET, VERIFICATION_MAP_REL_PATH,
+    ABI_MANIFEST_REL_PATH, ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH,
+    EXCISION_MAP_REL_PATH, UNIX_CHECK_TARGET, VERIFICATION_MAP_REL_PATH,
 };
 use crate::fix::FixMode;
 
@@ -55,6 +55,7 @@ struct CliArgs {
     verification_map: bool,
     excision_map: bool,
     boundary_cell_map: bool,
+    abi_manifest: bool,
     why_locus: Option<String>,
     audit_dead: bool,
     with_rustc: bool,
@@ -92,7 +93,7 @@ fn print_help() {
            --allow-approved-delta\n\
                                 Allow `+15%` / `+15 ns` delta in `--perf-radar` while staying `< 100.0 ns`.\n\
            --fast               Run `< 10 s` Fast Inner Loop (envelope + fmt + workspace check).\n\
-           --sync-maps          Regenerate all 4 auto-generated maps under `docs/maps/`.\n\
+           --sync-maps          Regenerate all 4 maps under `docs/maps/` and `ffi/abi_manifest.json`.\n\
            --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
            --full               Include 5x `zero_alloc`, 4-crate Miri, and CMake/CTest in `--ci-local`.\n\
            --skip-deny          Skip `cargo deny` inside `--ci-local`.\n\
@@ -106,6 +107,7 @@ fn print_help() {
            --verification-map   Emit `VERIFICATION_MAP.md` from the Static Verification Envelope.\n\
            --excision-map       Emit `EXCISION_MAP.md` from the Topological Excision Ledger.\n\
            --boundary-cell-map  Emit `BOUNDARY_CELL_MAP.md` from the BoundaryCell Ledger.\n\
+           --abi-manifest       Emit `ffi/abi_manifest.json` static C-ABI contract IR.\n\
            --why-locus <QUERY>  Reverse-lookup excised symbols, offsets, or files by locus/token.\n\
            --audit-dead         Run non-blocking 3-bucket zero-consumer `pub` export audit\n\
                                 (combine with `--with-rustc` for compiler dead-code diagnostics).\n\
@@ -165,6 +167,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--verification-map" => args.verification_map = true,
             "--excision-map" => args.excision_map = true,
             "--boundary-cell-map" => args.boundary_cell_map = true,
+            "--abi-manifest" => args.abi_manifest = true,
             "--why-locus" => {
                 let Some(q) = it.next() else {
                     return Err("missing query for `--why-locus`".to_string());
@@ -224,6 +227,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.verification_map
             || args.excision_map
             || args.boundary_cell_map
+            || args.abi_manifest
             || args.why_locus.is_some()
             || args.audit_dead
             || args.render_benchmarks.is_some()
@@ -428,6 +432,13 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        let abi_json = match render::render_abi_manifest_json(&root) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         let targets = [
             (
                 ARCHITECTURE_MAP_REL_PATH,
@@ -448,6 +459,11 @@ fn main() -> ExitCode {
                 BOUNDARY_CELL_MAP_REL_PATH,
                 render::render_boundary_cell_map_md(&root),
                 "boundary cell map",
+            ),
+            (
+                ABI_MANIFEST_REL_PATH,
+                abi_json,
+                "C-ABI contract IR manifest",
             ),
         ];
         for (rel, content, label) in targets {
@@ -582,6 +598,7 @@ fn main() -> ExitCode {
         violations.extend(render::check_verification_map_freshness(&root));
         violations.extend(render::check_excision_map_freshness(&root));
         violations.extend(render::check_boundary_cell_map_freshness(&root));
+        violations.extend(render::check_abi_manifest_freshness(&root));
         if !violations.is_empty() {
             println!("Error: architecture, purity, verification envelope, or hygiene violation:");
             for v in violations {
@@ -758,6 +775,26 @@ fn main() -> ExitCode {
         printed_any = true;
     }
 
+    if args.abi_manifest {
+        let rendered = match render::render_abi_manifest_json(&root) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = emit_diagram(
+            &rendered,
+            args.output.as_deref(),
+            "C-ABI contract IR manifest",
+            printed_any,
+        ) {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
     if let Some(ref query) = args.why_locus {
         if printed_any {
             println!();
@@ -857,6 +894,10 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let cell_map = parse_args(vec!["--boundary-cell-map".to_string()]).unwrap();
         assert!(cell_map.boundary_cell_map);
         assert!(!cell_map.check);
+
+        let abi_man = parse_args(vec!["--abi-manifest".to_string()]).unwrap();
+        assert!(abi_man.abi_manifest);
+        assert!(!abi_man.check);
 
         let copyleft = parse_args(vec!["--check-copyleft".to_string()]).unwrap();
         assert!(copyleft.check_copyleft);

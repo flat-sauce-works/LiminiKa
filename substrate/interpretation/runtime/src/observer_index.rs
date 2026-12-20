@@ -976,9 +976,14 @@ const _: () = {
 mod tests {
     use super::*;
     use liminika_kernel::{
-        ChannelFace, ChannelMaskSpec, JunctionPolicy, MIN_OVERLAP_BITS, match_verified,
+        ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+        LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
+        ResidualPolicy, SpaceTopology, step_kernel,
     };
-    use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED};
+    use liminika_liminal::{
+        LACUNA_CODE_EXTERIOR, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX,
+        RESTRICT_PINNED, ScopeFrame,
+    };
 
     #[test]
     fn memory_footprint_matches_tier1_epoch_header_budget_at_4096_spaces() {
@@ -1161,12 +1166,39 @@ mod tests {
         assert!(idx.has_cross_observer_overlap(s, ch0, ch1, 0, TelemetryScope::LocalInclusive));
 
         // Even with exact 0-epoch residual, an UNTRUSTED_IN junction still cannot mint Commit.
-        let policy = JunctionPolicy::with_egress_triad();
-        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let a = ChannelFace::new(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-        let b =
-            ChannelFace::new(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
-        let link = match_verified(&a, &b, &policy).unwrap();
-        assert!(link.mint_commit_clearance(&policy).is_none());
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 2;
+        topo.lane_count = 1;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 0);
+        topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+        topo.recompute_masks();
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+            contact_lens: ContactLens::open(0x1122_3344, 0),
+            junction_policy: JunctionPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+        };
+        let mut state = KernelState::new(0, 0);
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(0b11, 0b11, 0);
+        input.observations[0] = PortObservation {
+            locality_sig: 0x1122_3344,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        input.observations[1] = PortObservation {
+            locality_sig: 0x1122_3344,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        let mut dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert!(dec.take_action_clearance().is_some());
+        assert!(dec.take_commit_clearance().is_none());
     }
 }

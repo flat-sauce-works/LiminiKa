@@ -6,52 +6,45 @@
 //!
 //! # Compile-Time Capability Soundness
 //!
-//! Valid confirmed pairs yield [`JunctionLink<VerifiedLink>`] which may mint
+//! [`JunctionLink<VerifiedLink>`] is strictly affine (neither `Copy` nor `Clone`), and its
+//! constructors are crate-private so downstream crates can obtain
 //! [`liminika_liminal::Action`] and [`liminika_liminal::Commit`] [`liminika_liminal::Clearance`]
-//! witnesses strictly when policy clauses clear and no confinement or egress conflict exists:
+//! witnesses exclusively through [`crate::step_kernel`] / [`crate::step_kernel_validated`].
 //!
-//! ```
-//! use liminika_kernel::junction::{
-//!     ActionAuthorized, ChannelFace, ChannelMaskSpec, JunctionLink, JunctionPolicy, VerifiedLink,
-//!     match_verified,
-//! };
-//! use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag};
-//!
-//! fn take_action<M: ActionAuthorized>(link: &JunctionLink<M>) -> u16 {
-//!     link.info().overlap_mask
-//! }
-//!
-//! let policy = JunctionPolicy::with_egress_triad();
-//! let a = ChannelFace::new(
-//!     1,
-//!     ChannelMaskSpec::new(0b0011_1100, 0, 2).unwrap(),
-//!     PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-//!     0,
-//!     120,
-//!     0,
-//! )
-//! .unwrap();
-//! let b = ChannelFace::new(
-//!     2,
-//!     ChannelMaskSpec::new(0b0000_1111, 0, 2).unwrap(),
-//!     PolicyTag::NONE,
-//!     0,
-//!     120,
-//!     0,
-//! )
-//! .unwrap();
-//! let verified: JunctionLink<VerifiedLink> = match_verified(&a, &b, &policy).unwrap();
-//! assert_eq!(take_action(&verified), 0b0000_1100);
-//! assert!(verified.mint_action_clearance(&policy).is_some());
-//! assert!(verified.mint_commit_clearance(&policy).is_some());
-//! ```
-//!
-//! Downstream crates cannot implement [`JunctionMode`] (`E0277`):
+//! 1. Downstream crates cannot implement [`JunctionMode`] (`E0277`):
 //!
 //! ```compile_fail,E0277
 //! use liminika_kernel::junction::JunctionMode;
 //! struct RogueMode;
 //! impl JunctionMode for RogueMode {}
+//! ```
+//!
+//! 2. Downstream crates cannot call `match_verified` to forge a [`JunctionLink`] outside
+//! [`crate::step_kernel`] (`E0603`):
+//!
+//! ```compile_fail,E0603
+//! use liminika_kernel::junction::match_verified;
+//! let _ = match_verified;
+//! ```
+//!
+//! 3. [`JunctionLink<VerifiedLink>`] is non-`Copy` and non-`Clone` (`E0277`):
+//!
+//! ```compile_fail,E0277
+//! use liminika_kernel::junction::{JunctionLink, VerifiedLink};
+//! fn require_copy<T: Copy>() {}
+//! fn deny_copy() {
+//!     require_copy::<JunctionLink<VerifiedLink>>();
+//! }
+//! ```
+//!
+//! 4. Minting a clearance consumes [`JunctionLink<VerifiedLink>`] by value (`E0382`):
+//!
+//! ```compile_fail,E0382
+//! use liminika_kernel::junction::{JunctionLink, JunctionPolicy, VerifiedLink};
+//! fn deny_double_mint(link: JunctionLink<VerifiedLink>, policy: &JunctionPolicy) {
+//!     let _ = link.mint_action_clearance(policy);
+//!     let _ = link.mint_commit_clearance(policy);
+//! }
 //! ```
 
 #![forbid(unsafe_code)]
@@ -340,8 +333,10 @@ impl ChannelFace {
 // ===================================================================
 
 /// Coupling mode marker: verified physical observation link (`ActionAuthorized + CommitAuthorized`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct VerifiedLink;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VerifiedLink {
+    _private: (),
+}
 
 impl sealed::Sealed for VerifiedLink {}
 
@@ -438,9 +433,18 @@ impl JunctionMatchInfo {
     }
 }
 
-/// Mode-typed dynamic junction link (`#[repr(transparent)]` over [`JunctionMatchInfo`]).
+/// Single-pass `(Action, Commit)` clearance pair minted inside [`resolve_junctions_in_step`].
+type StepClearancePair = (
+    Option<Clearance<Action, JunctionMatchInfo>>,
+    Option<Clearance<Commit, JunctionMatchInfo>>,
+);
+
+/// Affine mode-typed dynamic junction link (`#[repr(transparent)]` over [`JunctionMatchInfo`]).
+///
+/// Intentionally non-`Copy` and non-`Clone` so a verified pair cannot be duplicated to mint
+/// multiple clearances.
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct JunctionLink<M: JunctionMode> {
     info: JunctionMatchInfo,
     _mode: PhantomData<M>,
@@ -467,7 +471,7 @@ impl<M: JunctionMode> JunctionLink<M> {
 impl JunctionLink<VerifiedLink> {
     #[inline(always)]
     fn mint_action_with_report(
-        &self,
+        self,
         report: &PolicyEvalReport,
         epoch: Option<LogicalEpoch>,
     ) -> Option<Clearance<Action, JunctionMatchInfo>> {
@@ -481,7 +485,7 @@ impl JunctionLink<VerifiedLink> {
 
     #[inline(always)]
     fn mint_commit_with_report(
-        &self,
+        self,
         report: &PolicyEvalReport,
         epoch: Option<LogicalEpoch>,
     ) -> Option<Clearance<Commit, JunctionMatchInfo>> {
@@ -495,24 +499,47 @@ impl JunctionLink<VerifiedLink> {
         }
     }
 
-    /// Grants ephemeral [`Clearance<Action, JunctionMatchInfo>`] after evaluating `policy` into a
-    /// [`PolicyEvalReport`] witness and verifying confinement rules.
+    #[inline(always)]
+    fn mint_step_clearances(
+        self,
+        report: &PolicyEvalReport,
+        epoch: LogicalEpoch,
+        allow_commit: bool,
+    ) -> StepClearancePair {
+        let info = self.info;
+        let base_ok =
+            report.active_tag_mask() == info.combined_tags.raw() && !has_egress_conflict(info);
+        let action = Clearance::<Action, _>::mint_verified_at(report, base_ok, epoch, info);
+        let commit_ok = allow_commit
+            && base_ok
+            && !info.combined_tags.has_any(POLICY_TAG_UNTRUSTED_IN)
+            && (info.combined_restrict & RESTRICT_EPHEMERAL) == 0;
+        let commit = if commit_ok {
+            Clearance::<Commit, _>::mint_verified_at(report, true, epoch, info)
+        } else {
+            None
+        };
+        (action, commit)
+    }
+
+    /// Consumes this affine link and grants ephemeral [`Clearance<Action, JunctionMatchInfo>`]
+    /// after evaluating `policy` into a [`PolicyEvalReport`] witness and verifying confinement.
     #[inline]
     #[must_use]
     pub fn mint_action_clearance(
-        &self,
+        self,
         policy: &JunctionPolicy,
     ) -> Option<Clearance<Action, JunctionMatchInfo>> {
         let report = policy.eval(self.info.combined_tags);
         self.mint_action_with_report(&report, None)
     }
 
-    /// Grants epoch-bound [`Clearance<Action, JunctionMatchInfo>`] locked to `epoch` so the witness
-    /// cannot be replayed against a different turn's decision.
+    /// Consumes this affine link and grants epoch-bound [`Clearance<Action, JunctionMatchInfo>`]
+    /// locked to `epoch` so the witness cannot be replayed against another turn's decision.
     #[inline]
     #[must_use]
     pub fn mint_action_clearance_at(
-        &self,
+        self,
         policy: &JunctionPolicy,
         epoch: LogicalEpoch,
     ) -> Option<Clearance<Action, JunctionMatchInfo>> {
@@ -520,23 +547,25 @@ impl JunctionLink<VerifiedLink> {
         self.mint_action_with_report(&report, Some(epoch))
     }
 
-    /// Grants persistent [`Clearance<Commit, JunctionMatchInfo>`] ONLY when `policy` clears
-    /// `combined_tags`, `UNTRUSTED_IN` and `EPHEMERAL` are absent, and no egress conflict exists.
+    /// Consumes this affine link and grants persistent [`Clearance<Commit, JunctionMatchInfo>`]
+    /// ONLY when `policy` clears `combined_tags`, `UNTRUSTED_IN` and `EPHEMERAL` are absent, and
+    /// no egress conflict exists.
     #[inline]
     #[must_use]
     pub fn mint_commit_clearance(
-        &self,
+        self,
         policy: &JunctionPolicy,
     ) -> Option<Clearance<Commit, JunctionMatchInfo>> {
         let report = policy.eval(self.info.combined_tags);
         self.mint_commit_with_report(&report, None)
     }
 
-    /// Grants epoch-bound persistent [`Clearance<Commit, JunctionMatchInfo>`] locked to `epoch`.
+    /// Consumes this affine link and grants epoch-bound persistent
+    /// [`Clearance<Commit, JunctionMatchInfo>`] locked to `epoch`.
     #[inline]
     #[must_use]
     pub fn mint_commit_clearance_at(
-        &self,
+        self,
         policy: &JunctionPolicy,
         epoch: LogicalEpoch,
     ) -> Option<Clearance<Commit, JunctionMatchInfo>> {
@@ -581,6 +610,7 @@ const fn build_match_info(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 const fn match_raw_pair(
     a: &ChannelFaceRaw,
@@ -600,10 +630,11 @@ const fn match_raw_pair(
     Some(build_match_info(a, b, overlap_mask, combined_tags))
 }
 
-/// Evaluates a verified pair under `policy`, yielding [`JunctionLink<VerifiedLink>`].
+/// Crate-private verified pair evaluator; external callers must traverse [`crate::step_kernel`].
 #[inline]
 #[must_use]
-pub const fn match_verified(
+#[cfg(test)]
+pub(crate) const fn match_verified(
     a: &ChannelFace,
     b: &ChannelFace,
     policy: &JunctionPolicy,
@@ -860,11 +891,12 @@ pub(crate) fn resolve_junctions_in_step(
                         res.vetoed_pairs = res.vetoed_pairs.saturating_add(1);
                     } else {
                         let info = build_match_info(&a, &b, overlap_mask, combined_tags);
-                        let step_epoch = Some(step_ctx.step_epoch);
                         let allow_commit = !step_ctx.turn_blocks_commit;
                         res.verified_count = res.verified_count.saturating_add(1);
                         let link = JunctionLink::<VerifiedLink>::from_info(info);
-                        if let Some(act_c) = link.mint_action_with_report(&report, step_epoch) {
+                        let (act_opt, com_opt) =
+                            link.mint_step_clearances(&report, step_ctx.step_epoch, allow_commit);
+                        if let Some(act_c) = act_opt {
                             res.action_clearances = res.action_clearances.saturating_add(1);
                             let ld = a.channel_id as usize;
                             if ld < MAX_PORTS
@@ -886,9 +918,7 @@ pub(crate) fn resolve_junctions_in_step(
                                 res.primary_action_clearance = Some(act_c);
                             }
                         }
-                        if allow_commit
-                            && let Some(com_c) = link.mint_commit_with_report(&report, step_epoch)
-                        {
+                        if let Some(com_c) = com_opt {
                             res.commit_clearances = res.commit_clearances.saturating_add(1);
                             let replace = match &res.primary_commit_clearance {
                                 None => true,
@@ -993,6 +1023,40 @@ mod tests {
         let egress =
             ChannelFace::new(2, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0).unwrap();
         assert!(match_verified(&secret_untrusted, &egress, &policy).is_none());
+    }
+
+    #[test]
+    fn affine_verified_link_mints_action_and_commit_clearances_by_value() {
+        let policy = JunctionPolicy::with_egress_triad();
+        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let a = ChannelFace::new(1, shape, PolicyTag::NONE, 0, 120, 0xAA).unwrap();
+        let b = ChannelFace::new(2, shape, PolicyTag::NONE, 0, 120, 0xAA).unwrap();
+
+        let act = match_verified(&a, &b, &policy)
+            .unwrap()
+            .mint_action_clearance(&policy)
+            .unwrap();
+        assert_eq!(act.as_ref().left_channel, 1);
+        assert_eq!(act.bound_epoch(), None);
+
+        let ep = LogicalEpoch::new(9);
+        let act_ep = match_verified(&a, &b, &policy)
+            .unwrap()
+            .mint_action_clearance_at(&policy, ep)
+            .unwrap();
+        assert_eq!(act_ep.bound_epoch(), Some(ep));
+
+        let com = match_verified(&a, &b, &policy)
+            .unwrap()
+            .mint_commit_clearance(&policy)
+            .unwrap();
+        assert_eq!(com.bound_epoch(), None);
+
+        let com_ep = match_verified(&a, &b, &policy)
+            .unwrap()
+            .mint_commit_clearance_at(&policy, ep)
+            .unwrap();
+        assert_eq!(com_ep.bound_epoch(), Some(ep));
     }
 
     #[test]

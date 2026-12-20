@@ -3,31 +3,32 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.10.0 (`0x00000A00`) Public Interface (17 exports).
+ * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.10.0 (`0x00000A00`) Public Interface (18 exports).
  *
  * Exposes a zero-allocation, zero-external-dependency, zero-`void*`, 100% reentrant and
  * thread-safe C11/C++20 surface over `liminika-ffi` (`substrate/interpretation/ffi`, depending
  * strictly on `liminika-liminal`, `liminika-kernel`, and `liminika-core`):
  * 1. Version handshake & diagnostics (4 functions)
- * 2. Single-path spatial kernel arbitration & minimal public evaluation (4 functions)
+ * 2. Single-path spatial kernel arbitration, topology finalization & public default (5 functions)
  * 3. Universal 64-byte `LacunaRuleTable`, `RejectFilter` & width-4 `Shadow` (4 functions)
  * 4. In-place fixed-capacity state banks: `TraceBank`, `BoundBank` (2 functions)
  * 5. Generic 64B-aligned `LMNK` (`0x00000A00`) binary container I/O & verification (3 functions)
  *
  * Uniform Error-Atomicity, Alignment & Reentrancy Contract:
  * - Every function is 100% reentrant and thread-safe (zero global mutable state).
- * - All 36 POD structures use natural alignment (`<= 8 B`); standard `malloc`, Python `ctypes`,
- *   C# `P/Invoke`, and Go `cgo` allocations require zero over-alignment.
+ * - All 36 POD structures use natural alignment (`<= 8 B`), and all 13 `struct_size`-versioned
+ *   PODs satisfy `sizeof(T) % 8 == 0`, `LMNK_ALIGNOF(T) == LMNK_ALIGNOF(uint64_t)`, and an 8-byte
+ *   `reserved_tail` forward-extension reserve.
  * - Every function validates all pointers, alignments, `caller_size`-width overlaps,
  *   Prefix-Compat `struct_size`, and arguments before mutating any output or in-out storage. On
- *   any non-`LMNK_OK` return (including `LMNK_ERR_NOT_FOUND`), caller `*out` and `*inout` structs
- *   remain completely unchanged (the sole exception is `lmnk_container_write` writing the required
- *   byte count into `*out_written` on `LMNK_ERR_BUFFER_TOO_SMALL`, while leaving `out_buf`
- *   untouched). Because overlapping pointers have defined fail-closed behavior
+ *   ANY non-`LMNK_OK` return (with ZERO exceptions across all 18 exports), every caller `*out` and
+ *   `*inout` argument remains byte-for-byte unchanged. Size-query mode on `lmnk_container_write`
+ *   (`out_buf == NULL && out_capacity == 0`) writes `*out_written = required` and returns
+ *   `LMNK_OK`. Because overlapping pointers have defined fail-closed behavior
  *   (`LMNK_ERR_INVALID_ARGUMENT`) rather than caller-side undefined behavior, parameter
  *   declarations omit `restrict` qualifiers (analogous to ISO C11 `memmove` vs. `memcpy`).
- * - GC-managed wrappers may slice container payloads via `lmnk_container_section_view_t::offset`
- *   and `payload_len` against the caller's byte buffer without pinning `payload_ptr`.
+ * - `lmnk_container_section_view_t` is pointer-free (`24 B` fixed across 32-bit and 64-bit);
+ *   callers slice container payloads directly via `(offset, payload_len)` on their input buffer.
  */
 
 #ifndef LIMINIKA_LMNK_ABI_H
@@ -54,18 +55,27 @@ LMNK_NODISCARD LMNK_API const char* LMNK_CALL lmnk_status_to_string(lmnk_status_
 /**
  * Populates a versioned handshake struct with ABI version, capability flags, container constants,
  * and key POD byte sizes (`0 alloc`, bidirectional Prefix-Compat).
- * Caller must set `info_out->struct_size = sizeof(lmnk_abi_info_t)` (`64`) before calling.
+ * Caller must initialize via `lmnk_abi_info_init()` (`struct_size = 64`) before calling.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_abi_info(lmnk_abi_info_t* info_out)
     LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 2. Spatial Kernel Single-Path Arbitration & Public Default (4 functions)   */
+/* 2. Spatial Kernel, Topology Finalization & Public Default (5 functions)    */
 /* -------------------------------------------------------------------------- */
 
 /** Validates a 216-byte `lmnk_space_topology_t` fail-closed (`0 alloc`). */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_topology_validate(const lmnk_space_topology_t* topology) LMNK_NOEXCEPT;
+
+/**
+ * Deterministically derives `valid_port_mask` and `pinned_port_mask` from `ports[0..port_count]`
+ * and validates all counts, unused tail slots, reserved bytes, flags, lanes, and TCAM clauses
+ * fail-closed (`0 alloc`, idempotent). On any error, `*topology_inout` is left byte-for-byte
+ * unchanged.
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_topology_finalize(lmnk_space_topology_t* topology_inout) LMNK_NOEXCEPT;
 
 /**
  * Initializes a clean 20-byte `lmnk_kernel_state_t` with `initial_load_q15` (`0..=32768`) and
@@ -87,12 +97,12 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_kernel_step(
     lmnk_boundary_pulse_t* pulse_out, lmnk_kernel_step_decision_t* decision_out) LMNK_NOEXCEPT;
 
 /**
- * Evaluates a minimal 24-byte Prefix-Compat `lmnk_public_eval_params_t` packet against the
+ * Evaluates a minimal 32-byte Prefix-Compat `lmnk_public_eval_params_t` packet against the
  * built-in 4-port public default topology (mapping position-preserving `raw_lanes4` lanes `0..=3`
  * validated by `active_mask` 1:1 to public ports `0..=3`) and emits a naturally aligned 64-byte
- * `lmnk_boundary_pulse_t` (`0 alloc`, `0 float`). Secret/local-only tags, egress-blocking
- * restrictions, invalid `active_mask` or inactive non-zero lanes, and out-of-range fields are
- * rejected fail-closed with `LMNK_ERR_INVALID_ARGUMENT`.
+ * `lmnk_boundary_pulse_t` (`0 alloc`, `0 float`). Confidential/local/egress-blocking tags or
+ * restrictions fail closed with `LMNK_ERR_LOCAL_CONTAMINATION`; invalid masks, unknown bits,
+ * non-zero reserved fields, or out-of-range fields fail closed with `LMNK_ERR_INVALID_ARGUMENT`.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_eval_public_default(
     const lmnk_public_eval_params_t* params, lmnk_boundary_pulse_t* pulse_out) LMNK_NOEXCEPT;
@@ -131,8 +141,9 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_lacuna_table_apply_reject(
  * Executes one strict width-4 zone-typed `Shadow` branch convergence step (`0 alloc`, `0 float`,
  * `0 liminika-runtime` dependency). Enforces `min_size = 80 B` on `params` and `min_size = 24 B`
  * on `out_verdict` with `v1.x` forward-extension support, `required_mask` non-fallback guards,
- * `zone_mode` confinement (`0 = PublicOnly`, `1 = Confined`), and 4-tier total-order selection.
- * On any error, `*out_verdict` is left completely unchanged.
+ * `zone_mode` confinement (`0 = PublicOnly`, `1 = Confined`; `CONFINED` branch in `PublicOnly`
+ * fails closed with `LMNK_ERR_LOCAL_CONTAMINATION`), and 4-tier total-order selection. On any
+ * error, `*out_verdict` is left completely unchanged.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_shadow_select_best(
     const lmnk_shadow_select_params_t* params, lmnk_shadow_verdict_t* out_verdict) LMNK_NOEXCEPT;
@@ -166,8 +177,10 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_bound_bank_observe(
 /**
  * Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` (`0x00000A00`) binary
  * container inside `out_buf` (`0 alloc`, `0 void*`). `params` supports bidirectional Prefix-Compat.
- * Passing `out_buf == NULL` with `out_capacity == 0` queries the exact required byte count into
- * `*out_written` and returns `LMNK_ERR_BUFFER_TOO_SMALL`.
+ * Passing `out_buf == NULL` with `out_capacity == 0` validates all inputs, writes the exact
+ * required byte count into `*out_written`, and returns `LMNK_OK`. On `LMNK_ERR_BUFFER_TOO_SMALL`
+ * (`out_buf != NULL && out_capacity < required`) or any other error, BOTH `out_buf` AND
+ * `*out_written` remain completely unchanged.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_container_write(
     const lmnk_container_write_params_t* params, const lmnk_section_input_t* sections,
@@ -175,20 +188,22 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_container_write(
 
 /**
  * Exhaustively verifies a `LMNK` (`0x00000A00`) binary container buffer (signature, version,
- * profile_kind, format_minor, flags, local vs. portable isolation, 64B alignment, namespaces, and
- * all header, section-table, and payload CRC32s) (`0 alloc`). `report_out` supports bidirectional
- * Prefix-Compat.
+ * profile_kind, format_minor == 0, flags, local vs. portable isolation, 64B alignment, namespaces,
+ * and all header, section-table, and payload CRC32s) (`0 alloc`). `report_out` supports
+ * bidirectional Prefix-Compat. Passing `byte_len > LMNK_MAX_CONTAINER_BYTES` returns
+ * `LMNK_ERR_INVALID_ARGUMENT`.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_container_verify(const uint8_t* bytes, size_t byte_len,
                       lmnk_container_verify_report_t* report_out) LMNK_NOEXCEPT;
 
 /**
- * Verifies a `LMNK` (`0x00000A00`) binary container buffer and emits a zero-copy typed view of
- * section `kind` pointing directly inside `bytes` (`0 alloc`, `0 void*`). `view_out` supports
- * bidirectional Prefix-Compat; GC languages may slice `bytes` via `(offset, payload_len)`.
- * Returns `LMNK_ERR_NOT_FOUND` when the container is valid but `kind` is absent (leaving
- * `*view_out` unchanged).
+ * Verifies a `LMNK` (`0x00000A00`) binary container buffer and writes a pointer-free 24-byte
+ * `lmnk_container_section_view_t` (`offset`, `payload_len`) for section `kind` (`0 alloc`,
+ * `0 void*`). `view_out` supports bidirectional Prefix-Compat; callers slice `bytes` via
+ * `(offset, payload_len)` with guaranteed postconditions `offset % 64 == 0`, `payload_len > 0`,
+ * and `offset + payload_len <= byte_len`. Returns `LMNK_ERR_NOT_FOUND` when the container is valid
+ * but `kind` is absent (leaving `*view_out` unchanged).
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_container_find_section(const uint8_t* bytes, size_t byte_len, uint16_t kind,

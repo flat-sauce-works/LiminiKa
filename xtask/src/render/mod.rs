@@ -1,18 +1,21 @@
 // name: xtask/src/render/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure write-only Markdown and Mermaid rendering sinks (`ARCHITECTURE_MAP.md`,
-//! `VERIFICATION_MAP.md`, `EXCISION_MAP.md`, and `BOUNDARY_CELL_MAP.md`).
+//! Pure write-only Markdown, Mermaid, and ABI contract IR rendering sinks
+//! (`ARCHITECTURE_MAP.md`, `VERIFICATION_MAP.md`, `EXCISION_MAP.md`, `BOUNDARY_CELL_MAP.md`, and
+//! `ffi/abi_manifest.json`).
 //!
 //! Depends strictly on `crate::envelope` and `crate::scanner` (never on `crate::gates`, enforcing
 //! an acyclic unidirectional dataflow with zero backflow from rendered diagrams).
 
+pub mod abi_manifest;
 pub mod architecture_map;
 pub mod benchmarks;
 pub mod boundary_cell_map;
 pub mod excision_map;
 pub mod verification_map;
 
+pub use self::abi_manifest::{check_abi_manifest_freshness, render_abi_manifest_json};
 #[cfg(test)]
 pub use self::architecture_map::check_architecture_map_freshness;
 pub use self::architecture_map::{
