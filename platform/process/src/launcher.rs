@@ -108,32 +108,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(windows))]
+    fn resolve_verified_unix_test_binary() -> (PathBuf, &'static [&'static str]) {
+        // Select a non-symlink OS binary so Ubuntu 25.10+/26.04 rust-coreutils (where
+        // `/usr/bin/true` is a leaf symlink) does not trip the production leaf-symlink guard.
+        const CANDIDATES: &[(&str, &[&str])] = &[
+            ("/usr/bin/true", &[]),
+            ("/bin/true", &[]),
+            ("/usr/bin/env", &[]),
+            ("/usr/bin/bash", &["--version"]),
+            ("/bin/bash", &["--version"]),
+            ("/usr/bin/sed", &["--version"]),
+            ("/usr/bin/grep", &["--version"]),
+            ("/usr/bin/dash", &["-c", "exit 0"]),
+        ];
+        for &(raw_path, args) in CANDIDATES {
+            let path = Path::new(raw_path);
+            if validate_executable_path(path).is_ok() {
+                return (path.to_path_buf(), args);
+            }
+        }
+        if let Ok(canon) = std::fs::canonicalize("/bin/sh")
+            && validate_executable_path(&canon).is_ok()
+        {
+            return (canon, &["-c", "exit 0"]);
+        }
+        panic!("no non-symlink OS test binary found for launcher verification");
+    }
+
     #[test]
     fn launcher_spawns_verified_binary_with_cleared_environment() {
         let launcher = VerifiedProcessLauncher::new();
         #[cfg(windows)]
-        let (exe, args): (PathBuf, [&str; 2]) = (
+        let (exe, args): (PathBuf, &[&str]) = (
             crate::acl::resolve_system32_tool("whoami.exe").expect("resolve whoami"),
-            ["/user", "/nh"],
+            &["/user", "/nh"],
         );
         #[cfg(not(windows))]
-        let (exe, args): (PathBuf, [&str; 0]) = {
-            let p = if Path::new("/usr/bin/true").is_file() {
-                PathBuf::from("/usr/bin/true")
-            } else {
-                PathBuf::from("/bin/true")
-            };
-            (p, [])
-        };
+        let (exe, args): (PathBuf, &[&str]) = resolve_verified_unix_test_binary();
 
         // Ensure an inherited environment variable does not prevent spawn or leak into child.
         // We verify exit status directly; on Windows we also spawn cmd.exe /C to assert PATH/TEMP
         // are absent from the child environment.
         let mut child = launcher
-            .spawn_verified(VerifiedLaunchPermit::new(0xABCD_1234, 1), &exe, &args)
+            .spawn_verified(VerifiedLaunchPermit::new(0xABCD_1234, 1), &exe, args)
             .expect("verified spawn must succeed with cleared env");
         let status = child.wait().expect("wait child");
         assert!(status.success());
+
+        #[cfg(unix)]
+        {
+            // Negative control: a leaf symlink targeting the verified binary must still be
+            // rejected fail-closed with InvalidPermit.
+            let dir =
+                std::env::temp_dir().join(format!("lmnk_launcher_sym_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let sym_exe = dir.join("alias_bin");
+            std::os::unix::fs::symlink(&exe, &sym_exe).expect("create leaf symlink");
+            assert_eq!(
+                launcher
+                    .spawn_verified(VerifiedLaunchPermit::new(0xABCD_1235, 2), &sym_exe, args)
+                    .unwrap_err(),
+                ProcessError::InvalidPermit
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         #[cfg(windows)]
         {

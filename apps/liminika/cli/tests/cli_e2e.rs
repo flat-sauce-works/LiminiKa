@@ -43,6 +43,17 @@ fn run_bin(args: &[&str]) -> Output {
         .expect("spawn liminika binary")
 }
 
+fn assert_exit_code(label: &str, out: &Output, expected: i32) {
+    assert_eq!(
+        out.status.code(),
+        Some(expected),
+        "{label} expected exit code {expected}, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
 #[test]
 fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
     let root = repo_root();
@@ -67,7 +78,7 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         "--public",
         public_key.to_str().unwrap(),
     ]);
-    assert!(kg.status.success(), "keygen failed: {:?}", kg);
+    assert_exit_code("keygen", &kg, 0);
     assert_eq!(fs::metadata(&secret_key).unwrap().len(), 32);
     assert_eq!(fs::metadata(&public_key).unwrap().len(), 32);
 
@@ -76,7 +87,7 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         wrong_secret.to_str().unwrap(),
         wrong_public.to_str().unwrap(),
     ]);
-    assert!(kg2.status.success(), "positional keygen failed: {:?}", kg2);
+    assert_exit_code("positional keygen", &kg2, 0);
 
     for (rel, has_local) in examples {
         let lmnk_path = root.join(rel);
@@ -260,17 +271,14 @@ fn cli_packs_and_verifies_immutable_blake3_resource_and_rejects_mismatch() {
     let out_pkg = tmp.join("with_resource.lmnkp");
     let sk = tmp.join("res.key");
     let pk = tmp.join("res.pub");
-    assert!(
-        run_bin(&[
-            "keygen",
-            "--secret",
-            sk.to_str().unwrap(),
-            "--public",
-            pk.to_str().unwrap(),
-        ])
-        .status
-        .success()
-    );
+    let kg_res = run_bin(&[
+        "keygen",
+        "--secret",
+        sk.to_str().unwrap(),
+        "--public",
+        pk.to_str().unwrap(),
+    ]);
+    assert_exit_code("immutable resource keygen", &kg_res, 0);
 
     let packed = run_bin(&[
         "pack",
@@ -453,7 +461,7 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         pk.to_str().unwrap(),
         "--json",
     ]);
-    assert_eq!(kg1.status.code(), Some(0));
+    assert_exit_code("keygen --json", &kg1, 0);
     assert_no_host_path("keygen --json", &kg1);
     let sk_bytes_1 = fs::read(&sk).unwrap();
     assert_eq!(sk_bytes_1.len(), 32);
@@ -472,7 +480,7 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         pk.to_str().unwrap(),
         "--json",
     ]);
-    assert_eq!(kg_refuse.status.code(), Some(1));
+    assert_exit_code("keygen refuse --json", &kg_refuse, 1);
     assert_no_host_path("keygen refuse --json", &kg_refuse);
     assert_eq!(fs::read(&sk).unwrap(), sk_bytes_1);
     let refuse_stdout = String::from_utf8(kg_refuse.stdout).unwrap();
@@ -488,7 +496,7 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         "--force",
         "--json",
     ]);
-    assert_eq!(kg_force.status.code(), Some(0));
+    assert_exit_code("keygen --force --json", &kg_force, 0);
     assert_no_host_path("keygen --force --json", &kg_force);
     assert_ne!(fs::read(&sk).unwrap(), sk_bytes_1);
 
@@ -497,16 +505,16 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
     let pkg = tmp.join("agent_c3.lmnkp");
 
     let init_res = run_bin(&["init", starter.to_str().unwrap(), "--json"]);
-    assert_eq!(init_res.status.code(), Some(0));
+    assert_exit_code("init --json", &init_res, 0);
     assert_no_host_path("init --json", &init_res);
     assert!(String::from_utf8_lossy(&init_res.stdout).contains("\"target\": \"agent_c3.lmnk\""));
 
     let check_res = run_bin(&["check", starter.to_str().unwrap(), "--json"]);
-    assert_eq!(check_res.status.code(), Some(0));
+    assert_exit_code("check --json", &check_res, 0);
     assert_no_host_path("check --json", &check_res);
 
     let inspect_res = run_bin(&["inspect", starter.to_str().unwrap(), "--mermaid", "--json"]);
-    assert_eq!(inspect_res.status.code(), Some(0));
+    assert_exit_code("inspect --json", &inspect_res, 0);
     assert_no_host_path("inspect --json", &inspect_res);
     assert!(String::from_utf8_lossy(&inspect_res.stdout).contains("\"mermaid\":"));
 
@@ -518,7 +526,7 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         pkg.to_str().unwrap(),
         "--json",
     ]);
-    assert_eq!(pack_policy_fail.status.code(), Some(3));
+    assert_exit_code("pack policy fail --json", &pack_policy_fail, 3);
     assert_no_host_path("pack policy fail --json", &pack_policy_fail);
     assert!(
         String::from_utf8_lossy(&pack_policy_fail.stdout)
@@ -535,7 +543,7 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         sk.to_str().unwrap(),
         "--json",
     ]);
-    assert_eq!(pack_ok.status.code(), Some(0));
+    assert_exit_code("pack --json", &pack_ok, 0);
     assert_no_host_path("pack --json", &pack_ok);
 
     let ver_ok = run_bin(&[
@@ -545,7 +553,7 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         pk.to_str().unwrap(),
         "--json",
     ]);
-    assert_eq!(ver_ok.status.code(), Some(0));
+    assert_exit_code("verify --json", &ver_ok, 0);
     assert_no_host_path("verify --json", &ver_ok);
     assert!(String::from_utf8_lossy(&ver_ok.stdout).contains("\"target\": \"agent_c3.lmnkp\""));
 
@@ -557,33 +565,29 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         "12",
         "--json",
     ]);
-    assert_eq!(sim_ok.status.code(), Some(0));
+    assert_exit_code("verify --simulate --json", &sim_ok, 0);
     assert_no_host_path("verify --simulate --json", &sim_ok);
     assert!(String::from_utf8_lossy(&sim_ok.stdout).contains("\"target\": \"agent_c3.lmnk\""));
 
     // 3. Exit code contract: 1 (I/O / parse), 2 (usage), 3 (policy / integrity / path guard).
     let missing_io = run_bin(&["check", tmp.join("nope.lmnk").to_str().unwrap(), "--json"]);
-    assert_eq!(missing_io.status.code(), Some(1));
+    assert_exit_code("missing io --json", &missing_io, 1);
     assert_no_host_path("missing io --json", &missing_io);
 
     let bad_usage = run_bin(&["verify", pkg.to_str().unwrap(), "--steps", "8", "--json"]);
-    assert_eq!(bad_usage.status.code(), Some(2));
+    assert_exit_code("usage error --json", &bad_usage, 2);
     assert_no_host_path("usage error --json", &bad_usage);
 
     let wrong_sk = tmp.join("wrong2.key");
     let wrong_pk = tmp.join("wrong2.pub");
-    assert_eq!(
-        run_bin(&[
-            "keygen",
-            "--secret",
-            wrong_sk.to_str().unwrap(),
-            "--public",
-            wrong_pk.to_str().unwrap(),
-        ])
-        .status
-        .code(),
-        Some(0)
-    );
+    let wrong_kg = run_bin(&[
+        "keygen",
+        "--secret",
+        wrong_sk.to_str().unwrap(),
+        "--public",
+        wrong_pk.to_str().unwrap(),
+    ]);
+    assert_exit_code("wrong keygen", &wrong_kg, 0);
     let sig_fail = run_bin(&[
         "verify",
         pkg.to_str().unwrap(),
@@ -591,11 +595,11 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         wrong_pk.to_str().unwrap(),
         "--json",
     ]);
-    assert_eq!(sig_fail.status.code(), Some(3));
+    assert_exit_code("verify bad sig --json", &sig_fail, 3);
     assert_no_host_path("verify bad sig --json", &sig_fail);
 
     let path_guard_fail = run_bin(&["check", "", "--json"]);
-    assert_eq!(path_guard_fail.status.code(), Some(3));
+    assert_exit_code("path guard --json", &path_guard_fail, 3);
     assert_no_host_path("path guard --json", &path_guard_fail);
 
     // 4. Unix symlink target must be rejected by keygen even with --force.
@@ -615,7 +619,7 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
             "--force",
             "--json",
         ]);
-        assert_eq!(sym_res.status.code(), Some(3));
+        assert_exit_code("keygen symlink --force --json", &sym_res, 3);
         assert_no_host_path("keygen symlink --force --json", &sym_res);
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
     }
@@ -633,12 +637,7 @@ fn cli_hash_computes_exact_blake3_and_rejects_missing_dir_and_symlink() {
 
     // 1. Happy path: exact 64 lowercase hex chars + LF only.
     let ok = run_bin(&["hash", asset.to_str().unwrap()]);
-    assert_eq!(
-        ok.status.code(),
-        Some(0),
-        "hash failed: {}",
-        String::from_utf8_lossy(&ok.stderr)
-    );
+    assert_exit_code("hash payload", &ok, 0);
     let stdout = String::from_utf8(ok.stdout).expect("utf8 stdout");
     assert_eq!(stdout, expected);
     assert_eq!(stdout.len(), 65);
@@ -647,15 +646,20 @@ fn cli_hash_computes_exact_blake3_and_rejects_missing_dir_and_symlink() {
 
     // 2. Missing file -> non-zero exit code 1.
     let missing = run_bin(&["hash", tmp.join("does_not_exist.bin").to_str().unwrap()]);
-    assert_eq!(missing.status.code(), Some(1));
+    assert_exit_code("hash missing file", &missing, 1);
 
     // 3. Non-regular directory target -> rejected fail-closed.
     let dir_res = run_bin(&["hash", tmp.to_str().unwrap()]);
-    assert!(!dir_res.status.success());
+    assert!(
+        !dir_res.status.success(),
+        "hash directory unexpectedly succeeded: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&dir_res.stdout),
+        String::from_utf8_lossy(&dir_res.stderr),
+    );
 
     // 4. Empty path -> PathGuard exit code 3.
     let empty_res = run_bin(&["hash", ""]);
-    assert_eq!(empty_res.status.code(), Some(3));
+    assert_exit_code("hash empty path", &empty_res, 3);
 
     // 5. Unix symlink -> rejected fail-closed by read_bounded_file O_NOFOLLOW.
     #[cfg(unix)]

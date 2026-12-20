@@ -535,11 +535,11 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
         let junc_target = store
             .save_state_file("local/junc_case.lmnkl", &state)
             .expect("save junc_case");
-        let victim_dir = root_dir.join("local/junc_victim_dir");
+        let victim_dir = root_dir.join("local").join("junc_victim_dir");
         fs::create_dir_all(&victim_dir).expect("mkdir victim_dir");
         let victim_file = victim_dir.join("sentinel.txt");
         fs::write(&victim_file, b"junction-untouched").expect("write sentinel");
-        let junc_corrupt = root_dir.join("local/junc_case.lmnkl.corrupt");
+        let junc_corrupt = root_dir.join("local").join("junc_case.lmnkl.corrupt");
         let mklink = std::process::Command::new("cmd")
             .args([
                 "/C",

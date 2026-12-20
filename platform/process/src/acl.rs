@@ -264,11 +264,15 @@ pub fn resolve_system32_tool(tool_name: &str) -> Result<PathBuf, AclEnforceError
 pub fn parse_whoami_csv_sid(raw: &[u8]) -> Result<String, AclEnforceError> {
     const MAX_SID_BYTES: usize = 184;
 
+    let mut start = 0usize;
+    while start < raw.len() && matches!(raw[start], b'\r' | b'\n') {
+        start += 1;
+    }
     let mut end = raw.len();
-    while end > 0 && matches!(raw[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+    while end > start && matches!(raw[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
         end -= 1;
     }
-    let trimmed = &raw[..end];
+    let trimmed = &raw[start..end];
     if trimmed.is_empty() || trimmed[trimmed.len() - 1] != b'"' {
         return Err(AclEnforceError::CommandFailed);
     }
@@ -372,10 +376,101 @@ fn trustee_matches_owner_sid(trustee: &str, owner_sid: &str) -> bool {
     if owner_sid.eq_ignore_ascii_case("S-1-5-18") && trustee.eq_ignore_ascii_case("SY") {
         return true;
     }
-    if owner_sid.ends_with("-500") && trustee.eq_ignore_ascii_case("LA") {
+    if owner_sid.eq_ignore_ascii_case("S-1-5-19") && trustee.eq_ignore_ascii_case("LS") {
+        return true;
+    }
+    if owner_sid.eq_ignore_ascii_case("S-1-5-20") && trustee.eq_ignore_ascii_case("NS") {
+        return true;
+    }
+    if owner_sid.starts_with("S-1-5-21-")
+        && owner_sid.ends_with("-500")
+        && trustee.eq_ignore_ascii_case("LA")
+    {
         return true;
     }
     false
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_canonical_sid(s: &str) -> bool {
+    const MAX_SID_BYTES: usize = 184;
+    let bytes = s.as_bytes();
+    if bytes.len() > MAX_SID_BYTES || !bytes.starts_with(b"S-1-") {
+        return false;
+    }
+    let mut sub_count = 0usize;
+    for part in bytes[4..].split(|&b| b == b'-') {
+        if part.is_empty() || !part.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        sub_count += 1;
+    }
+    sub_count >= 2
+}
+
+#[cfg(any(windows, test))]
+fn sddl_trustee_to_canonical_sid(trustee: &str, owner_sid: &str) -> Option<String> {
+    if is_valid_canonical_sid(trustee) {
+        return Some(trustee.to_string());
+    }
+    let well_known = match trustee.to_ascii_uppercase().as_str() {
+        "WD" => Some("S-1-1-0"),
+        "CO" => Some("S-1-3-0"),
+        "CG" => Some("S-1-3-1"),
+        "OW" => Some("S-1-3-4"),
+        "IU" => Some("S-1-5-4"),
+        "SU" => Some("S-1-5-6"),
+        "AN" => Some("S-1-5-7"),
+        "PS" => Some("S-1-5-10"),
+        "AU" => Some("S-1-5-11"),
+        "RC" => Some("S-1-5-12"),
+        "SY" => Some("S-1-5-18"),
+        "LS" => Some("S-1-5-19"),
+        "NS" => Some("S-1-5-20"),
+        "WR" => Some("S-1-5-33"),
+        "BA" => Some("S-1-5-32-544"),
+        "BU" => Some("S-1-5-32-545"),
+        "BG" => Some("S-1-5-32-546"),
+        "PU" => Some("S-1-5-32-547"),
+        "AO" => Some("S-1-5-32-548"),
+        "SO" => Some("S-1-5-32-549"),
+        "PO" => Some("S-1-5-32-550"),
+        "BO" => Some("S-1-5-32-551"),
+        "RE" => Some("S-1-5-32-552"),
+        "RU" => Some("S-1-5-32-554"),
+        "RD" => Some("S-1-5-32-555"),
+        "NO" => Some("S-1-5-32-556"),
+        "AC" => Some("S-1-15-2-1"),
+        _ => None,
+    };
+    if let Some(sid) = well_known {
+        return Some(sid.to_string());
+    }
+    if owner_sid.starts_with("S-1-5-21-")
+        && let Some((domain_prefix, _rid)) = owner_sid.rsplit_once('-')
+    {
+        let rid = match trustee.to_ascii_uppercase().as_str() {
+            "LA" => Some("500"),
+            "LG" => Some("501"),
+            "DA" => Some("512"),
+            "DU" => Some("513"),
+            "DG" => Some("514"),
+            "DC" => Some("515"),
+            "DD" => Some("516"),
+            "CA" => Some("517"),
+            "SA" => Some("518"),
+            "EA" => Some("519"),
+            "PA" => Some("520"),
+            _ => None,
+        };
+        if let Some(r) = rid {
+            let candidate = format!("{domain_prefix}-{r}");
+            if is_valid_canonical_sid(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn extract_dacl_section(sddl: &str) -> Result<&str, AclEnforceError> {
@@ -383,6 +478,7 @@ fn extract_dacl_section(sddl: &str) -> Result<&str, AclEnforceError> {
     let mut depth = 0usize;
     let mut dacl_start: Option<usize> = None;
     let mut dacl_end = sddl.len();
+    let mut saw_sacl = false;
 
     let mut i = 0usize;
     while i < bytes.len() {
@@ -401,9 +497,9 @@ fn extract_dacl_section(sddl: &str) -> Result<&str, AclEnforceError> {
                         return Err(AclEnforceError::VerificationFailed);
                     }
                     dacl_start = Some(i + 1);
-                } else if tag == b'S' && dacl_start.is_some() {
+                } else if tag == b'S' && dacl_start.is_some() && !saw_sacl {
                     dacl_end = i - 1;
-                    break;
+                    saw_sacl = true;
                 }
             }
             _ => {}
@@ -461,7 +557,11 @@ fn validate_owner_ace(ace_body: &str, owner_sid: &str) -> Result<(), AclEnforceE
     }
     let is_full_rights = rights.eq_ignore_ascii_case("FA")
         || rights.eq_ignore_ascii_case("GA")
-        || rights.eq_ignore_ascii_case("0x1f01ff");
+        || rights
+            .strip_prefix("0x")
+            .or_else(|| rights.strip_prefix("0X"))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .is_some_and(|mask| mask == 0x001F_01FF || mask == 0x1000_0000);
     if !is_full_rights {
         return Err(AclEnforceError::VerificationFailed);
     }
@@ -525,6 +625,62 @@ pub fn verify_icacls_save_sddl(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn extract_non_owner_dacl_sids(
+    raw: &[u8],
+    expected_file_name: &str,
+    owner_sid: &str,
+) -> Result<Vec<String>, AclEnforceError> {
+    const MAX_RESIDUAL_TRUSTEES: usize = 32;
+    let text = decode_icacls_save_text(raw)?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 2 {
+        return Err(AclEnforceError::VerificationFailed);
+    }
+    let saved_name = lines[0].trim_start_matches('\u{FEFF}');
+    if !saved_name.eq_ignore_ascii_case(expected_file_name) {
+        return Err(AclEnforceError::VerificationFailed);
+    }
+    let dacl = extract_dacl_section(lines[1].trim())?;
+    let Some(first_paren) = dacl.find('(') else {
+        return Ok(Vec::new());
+    };
+    let mut rest = &dacl[first_paren..];
+    let mut extra_sids: Vec<String> = Vec::new();
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix('(') else {
+            return Err(AclEnforceError::VerificationFailed);
+        };
+        let Some(close_idx) = after_open.find(')') else {
+            return Err(AclEnforceError::VerificationFailed);
+        };
+        let ace_body = &after_open[..close_idx];
+        let parts: Vec<&str> = ace_body.split(';').collect();
+        if parts.len() >= 6 {
+            let trustee = parts[5];
+            if !trustee_matches_owner_sid(trustee, owner_sid) {
+                let Some(sid) = sddl_trustee_to_canonical_sid(trustee, owner_sid) else {
+                    return Err(AclEnforceError::VerificationFailed);
+                };
+                if !sid.eq_ignore_ascii_case(owner_sid)
+                    && !extra_sids.iter().any(|s| s.eq_ignore_ascii_case(&sid))
+                {
+                    if extra_sids.len() >= MAX_RESIDUAL_TRUSTEES {
+                        return Err(AclEnforceError::VerificationFailed);
+                    }
+                    extra_sids.push(sid);
+                }
+            }
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+    Ok(extra_sids)
+}
+
 #[cfg(windows)]
 fn absolutize_and_check_reparse(path: &Path) -> Result<PathBuf, AclEnforceError> {
     let abs_path = if path.is_absolute() {
@@ -539,11 +695,10 @@ fn absolutize_and_check_reparse(path: &Path) -> Result<PathBuf, AclEnforceError>
 }
 
 #[cfg(windows)]
-fn verify_owner_only_with_tools(
+fn read_icacls_save_sddl(
     abs_path: &Path,
     icacls_exe: &Path,
-    owner_sid: &str,
-) -> Result<(), AclEnforceError> {
+) -> Result<(String, Vec<u8>), AclEnforceError> {
     use std::io::Read as _;
 
     reject_ancestor_and_leaf_reparse(abs_path)?;
@@ -555,7 +710,8 @@ fn verify_owner_only_with_tools(
     let expected_name = abs_path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or(AclEnforceError::VerificationFailed)?;
+        .ok_or(AclEnforceError::VerificationFailed)?
+        .to_string();
 
     let tmp_guard = SddlTempDirGuard::create()?;
     let save_status = std::process::Command::new(icacls_exe)
@@ -585,38 +741,81 @@ fn verify_owner_only_with_tools(
         return Err(AclEnforceError::VerificationFailed);
     }
 
-    verify_icacls_save_sddl(&raw, expected_name, owner_sid)
+    Ok((expected_name, raw))
+}
+
+#[cfg(windows)]
+fn verify_owner_only_with_tools(
+    abs_path: &Path,
+    icacls_exe: &Path,
+    owner_sid: &str,
+) -> Result<(), AclEnforceError> {
+    let (expected_name, raw) = read_icacls_save_sddl(abs_path, icacls_exe)?;
+    verify_icacls_save_sddl(&raw, &expected_name, owner_sid)
+}
+
+#[cfg(windows)]
+fn apply_icacls_owner_only(
+    abs_path: &Path,
+    icacls_exe: &Path,
+    owner_sid: &str,
+    remove_sids: &[&str],
+) -> Result<(), AclEnforceError> {
+    let mut cmd = std::process::Command::new(icacls_exe);
+    cmd.arg(abs_path).arg("/inheritance:r");
+    for sid in remove_sids {
+        if !sid.eq_ignore_ascii_case(owner_sid) {
+            cmd.arg("/remove").arg(format!("*{sid}"));
+        }
+    }
+    cmd.arg("/grant:r")
+        .arg(format!("*{owner_sid}:(F)"))
+        .args(["/L", "/Q"]);
+    let status = cmd
+        .output()
+        .map_err(|e| AclEnforceError::Io(e.kind()))?
+        .status;
+    if !status.success() {
+        return Err(AclEnforceError::CommandFailed);
+    }
+    Ok(())
 }
 
 impl FileAclEnforcer for WindowsSystem32AclEnforcer {
     #[cfg(windows)]
     fn enforce_owner_only(&self, path: &Path) -> Result<(), AclEnforceError> {
+        // Strip inherited ACEs plus well-known explicit trustees that Windows Server / elevated
+        // admin accounts (`CREATOR OWNER`, Default DACL `BA`/`SY`) may stamp onto newly created
+        // temp files before granting strictly `owner_sid` Full Control.
+        const BASE_REMOVE_SIDS: &[&str] = &[
+            "S-1-1-0",      // Everyone (WD)
+            "S-1-5-11",     // Authenticated Users (AU)
+            "S-1-5-32-545", // BUILTIN\Users (BU)
+            "S-1-5-32-544", // BUILTIN\Administrators (BA)
+            "S-1-5-18",     // NT AUTHORITY\SYSTEM (SY)
+            "S-1-3-0",      // CREATOR OWNER (CO)
+            "S-1-3-1",      // CREATOR GROUP (CG)
+        ];
+
         let icacls_exe = resolve_system32_tool("icacls.exe")?;
         let owner_sid = cached_windows_owner_sid()?;
         let abs_path = absolutize_and_check_reparse(path)?;
 
-        let grant_arg = format!("*{owner_sid}:(F)");
-        let acl_status = std::process::Command::new(&icacls_exe)
-            .arg(&abs_path)
-            .args([
-                "/inheritance:r",
-                "/remove",
-                "*S-1-1-0",
-                "/remove",
-                "*S-1-5-11",
-                "/remove",
-                "*S-1-5-32-545",
-                "/grant:r",
-                &grant_arg,
-                "/L",
-                "/Q",
-            ])
-            .output()
-            .map_err(|e| AclEnforceError::Io(e.kind()))?
-            .status;
-        if !acl_status.success() {
-            return Err(AclEnforceError::CommandFailed);
+        apply_icacls_owner_only(&abs_path, &icacls_exe, &owner_sid, BASE_REMOVE_SIDS)?;
+
+        let (expected_name, raw) = read_icacls_save_sddl(&abs_path, &icacls_exe)?;
+        if verify_icacls_save_sddl(&raw, &expected_name, &owner_sid).is_ok() {
+            return Ok(());
         }
+
+        // One bounded cleanup pass for any unexpected explicit host trustee (e.g. AD group,
+        // logon SID, capability SID) observed in the DACL, followed by strict fail-closed verify.
+        let residual = extract_non_owner_dacl_sids(&raw, &expected_name, &owner_sid)?;
+        if residual.is_empty() {
+            return Err(AclEnforceError::VerificationFailed);
+        }
+        let residual_refs: Vec<&str> = residual.iter().map(String::as_str).collect();
+        apply_icacls_owner_only(&abs_path, &icacls_exe, &owner_sid, &residual_refs)?;
 
         verify_owner_only_with_tools(&abs_path, &icacls_exe, &owner_sid)
     }
@@ -703,16 +902,25 @@ mod tests {
             verify_icacls_save_sddl(&valid_pai_bom, "secret.key", owner),
             Ok(())
         );
-        // Valid with trailing SACL section.
-        let valid_with_sacl = to_utf16le(
-            &format!("secret.key\r\nD:P(A;;FA;;;{owner})S:(ML;;NW;;;LW)\r\n"),
-            false,
-        );
-        assert_eq!(
-            verify_icacls_save_sddl(&valid_with_sacl, "secret.key", owner),
-            Ok(())
-        );
-        // Built-in Administrator (-500) abbreviated as LA and SYSTEM as SY.
+        // Valid with trailing SACL sections (elevated Windows Server SeSecurityPrivilege outputs).
+        for valid_elevated in [
+            format!("secret.key\r\nD:P(A;;FA;;;{owner})S:(ML;;NW;;;LW)\r\n"),
+            format!("secret.key\r\nD:PAI(A;;FA;;;{owner})S:AI(ML;;NW;;;HI)\r\n"),
+            format!("secret.key\r\nD:P(A;;FA;;;{owner})S:AI\r\n"),
+            format!("secret.key\r\nD:P(A;;FA;;;{owner})S:NO_ACCESS_CONTROL\r\n"),
+            format!("secret.key\r\nD:PARAI(A;;0x001f01ff;;;{owner})S:\r\n"),
+            format!(
+                "secret.key\r\nO:BAG:S-1-5-21-100-200-300-513D:P(A;;FA;;;{owner})S:(ML;;NW;;;HI)\r\n"
+            ),
+        ] {
+            let encoded = to_utf16le(&valid_elevated, false);
+            assert_eq!(
+                verify_icacls_save_sddl(&encoded, "secret.key", owner),
+                Ok(()),
+                "expected elevated SDDL to pass: {valid_elevated}"
+            );
+        }
+        // Built-in Administrator (-500) abbreviated as LA, SYSTEM as SY, services as LS/NS.
         let valid_la = to_utf16le("secret.key\r\nD:P(A;;FA;;;LA)\r\n", false);
         assert_eq!(
             verify_icacls_save_sddl(&valid_la, "secret.key", "S-1-5-21-1-2-3-500"),
@@ -722,6 +930,41 @@ mod tests {
         assert_eq!(
             verify_icacls_save_sddl(&valid_sy, "secret.key", "S-1-5-18"),
             Ok(())
+        );
+        let valid_ls = to_utf16le("secret.key\r\nD:P(A;;FA;;;LS)\r\n", false);
+        assert_eq!(
+            verify_icacls_save_sddl(&valid_ls, "secret.key", "S-1-5-19"),
+            Ok(())
+        );
+        let valid_ns = to_utf16le("secret.key\r\nD:P(A;;FA;;;NS)\r\n", false);
+        assert_eq!(
+            verify_icacls_save_sddl(&valid_ns, "secret.key", "S-1-5-20"),
+            Ok(())
+        );
+
+        // Residual non-owner trustee extraction handles elevated BA/SY/domain/capability SIDs
+        // while rejecting unknown non-SID strings fail-closed.
+        let elevated_residual = to_utf16le(
+            &format!(
+                "secret.key\r\nD:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;S-1-15-3-1024-1)(A;;FA;;;{owner})S:AI\r\n"
+            ),
+            false,
+        );
+        assert_eq!(
+            extract_non_owner_dacl_sids(&elevated_residual, "secret.key", owner).unwrap(),
+            vec![
+                "S-1-5-32-544".to_string(),
+                "S-1-5-18".to_string(),
+                "S-1-15-3-1024-1".to_string(),
+            ]
+        );
+        let bad_trustee = to_utf16le(
+            &format!("secret.key\r\nD:P(A;;FA;;;BOGUS_TRUSTEE)(A;;FA;;;{owner})\r\n"),
+            false,
+        );
+        assert_eq!(
+            extract_non_owner_dacl_sids(&bad_trustee, "secret.key", owner),
+            Err(AclEnforceError::VerificationFailed)
         );
 
         // Negative controls: localized/broad SIDs, unprotected DACL, inherited ACE, extra trustees.
@@ -743,7 +986,8 @@ mod tests {
             // Deny ACE or non-owner user SID.
             format!("secret.key\r\nD:P(D;;FA;;;{owner})\r\n"),
             "secret.key\r\nD:P(A;;FA;;;S-1-5-21-100-200-300-1002)\r\n".to_string(),
-            // Wrong filename or empty DACL.
+            // Duplicate DACL section after SACL or wrong filename or empty DACL.
+            format!("secret.key\r\nD:P(A;;FA;;;{owner})S:AI()D:P(A;;FA;;;WD)\r\n"),
             format!("other.key\r\nD:P(A;;FA;;;{owner})\r\n"),
             "secret.key\r\nD:P\r\n".to_string(),
         ] {
@@ -778,6 +1022,28 @@ mod tests {
         let enforcer = WindowsSystem32AclEnforcer::new();
         enforcer.enforce_owner_only(&f).expect("enforce acl");
         enforcer.verify_owner_only(&f).expect("verify acl");
+
+        // Positive regression for elevated Windows Server (`runneradmin`): explicitly stamp
+        // `BUILTIN\Administrators` (`*S-1-5-32-544:(F)`) onto the file, verify `verify_owner_only`
+        // rejects it fail-closed, then verify `enforce_owner_only` strips it and passes verification.
+        let icacls = resolve_system32_tool("icacls.exe").expect("resolve icacls");
+        let stamp_status = std::process::Command::new(&icacls)
+            .arg(&f)
+            .args(["/grant", "*S-1-5-32-544:(F)", "/L", "/Q"])
+            .output()
+            .expect("stamp explicit BA ACE")
+            .status;
+        assert!(stamp_status.success(), "icacls stamp BA must succeed");
+        assert_eq!(
+            enforcer.verify_owner_only(&f),
+            Err(AclEnforceError::VerificationFailed)
+        );
+        enforcer
+            .enforce_owner_only(&f)
+            .expect("enforce acl must strip explicit BA ACE");
+        enforcer
+            .verify_owner_only(&f)
+            .expect("verify acl after stripping BA ACE");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

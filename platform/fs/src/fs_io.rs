@@ -954,12 +954,47 @@ fn write_secret_seed_windows(
     reject_symlink_or_reparse_at(&tmp_path, 0)?;
 
     {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&tmp_path)
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        const MAX_OPEN_ATTEMPTS: usize = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+
+        let mut file = {
+            let mut opened = None;
+            let mut last_err = None;
+            for attempt in 0..MAX_OPEN_ATTEMPTS {
+                match OpenOptions::new()
+                    .write(true)
+                    .share_mode(0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&tmp_path)
+                {
+                    Ok(f) => {
+                        opened = Some(f);
+                        break;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ) && attempt + 1 < MAX_OPEN_ATTEMPTS =>
+                    {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            (attempt as u64 + 1) * 5,
+                        ));
+                    }
+                    Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+                }
+            }
+            match opened {
+                Some(f) => f,
+                None => {
+                    return Err(LocalFileIoError::Io {
+                        kind: last_err.map_or(std::io::ErrorKind::PermissionDenied, |e| e.kind()),
+                    });
+                }
+            }
+        };
         let meta = file
             .metadata()
             .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
