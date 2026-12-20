@@ -1,34 +1,41 @@
-// name: apps/liminika/cli/src/simulate.rs
+// name: substrate/interpretation/runtime/src/verify/simulate.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure in-memory bounded simulation verifier, `.lmnkp` public-seal checker, and classical
-//! Delta-Debugging (`ddmin`) counterexample minimizer for `liminika verify --simulate`
-//! (`0 std::fs`, `0 std::net`, `0 std::time`, `0 std::process`, `0` direct `Rank 0` imports).
+//! Pure in-memory bounded simulation verifier, `.lmnkp` public-seal checker, and bounded
+//! Delta-Debugging (`ddmin`) counterexample minimizer (`0 unsafe`, `0 float`, `0 std::fs`,
+//! `0` direct `liminika-spec`, `0 platform/*`, WASM-compatible).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
-use liminika_platform_crypto::verify_lmnkp_bytes;
-use liminika_runtime::{
-    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, AxisTelemetrySource, DecayUnitSec, EXT_CACHE,
-    EXT_LOCAL_STATE, GraphBlueprint, IntegrityPolicy, LMNKP_ENTRY_SOURCE, LmnkPackageError,
-    MapFilter, NoopStateStore, Runtime, RuntimeError, SimulationProbe, SpaceId, SpecCompileError,
-    TopologyGraph, VerifiedPackage, WallClockSec, compile_spec_to_blueprint,
+use liminika_codec::{
+    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, EXT_CACHE, EXT_LOCAL_STATE, GraphBlueprint,
+    LMNKP_ENTRY_SOURCE, LmnkPackageError, RootDomain, SpecCompileError, TRACE_NO_SLOT,
+    TraceProvenanceStatus, VerifiedPackage, compile_lmnk_source_to_audited_blueprint,
     default_runtime_bounds, default_runtime_residual,
 };
-use liminika_spec::parse_and_validate_lmnk;
+use liminika_liminal::Lacuna;
+
+use crate::clock::{DecayUnitSec, WallClockSec};
+use crate::runtime::{Runtime, RuntimeError, SimulationProbe};
+use crate::state_store::NoopStateStore;
+use crate::telemetry::AxisTelemetrySource;
+use crate::telemetry_map::MapFilter;
+use crate::topology_graph::{SpaceId, TopologyGraph};
+use crate::verify::{
+    DerivationStep, FirstDivergenceCell, MAX_DDMIN_EVALUATIONS, MAX_DDMIN_STEPS,
+    ddmin_minimize_bounded, first_divergence_from_trace,
+};
 
 /// Default number of bounded simulation events executed by `liminika verify --simulate`.
 pub const DEFAULT_SIMULATION_STEPS: usize = 16;
 
 /// Hard upper bound on simulation events accepted by `liminika verify --simulate`.
-pub const MAX_SIMULATION_STEPS: usize = 256;
+pub const MAX_SIMULATION_STEPS: usize = MAX_DDMIN_STEPS;
 
-/// Hard upper bound on spaces permitted inside a single in-memory CLI simulation run.
+/// Hard upper bound on spaces permitted inside a single in-memory simulation run.
 pub const MAX_SIMULATION_SPACES: usize = 256;
-
-/// Hard upper bound on predicate evaluations performed by bounded `ddmin` shrinking.
-pub const MAX_DDMIN_EVALUATIONS: usize = 256;
 
 const SIM_ORIGIN_UNIX_SEC: u64 = 1_770_000_000;
 const SIM_LRU_CAPACITY: usize = 32;
@@ -180,12 +187,18 @@ pub struct SimulationReport {
     pub public_seal: Option<PublicSealReport>,
     /// First violation discovered, if any.
     pub violation: Option<SimulationViolation>,
+    /// Exact first-divergence coordinate when a violation occurred (`None` when `passed == true`).
+    pub first_divergence_cell: Option<FirstDivergenceCell>,
+    /// Dynamic macro derivation steps captured during the full simulation run.
+    pub derivations: Vec<DerivationStep>,
     /// Length of the original trace prior to `ddmin` shrinking.
     pub original_trace_len: usize,
     /// Minimal reproducing counterexample shrunk by bounded `ddmin` (empty when `passed == true`).
     pub minimal_counterexample: Vec<SimEvent>,
     /// Total predicate evaluations consumed by bounded `ddmin`.
     pub ddmin_evaluations: usize,
+    /// `true` iff bounded `ddmin` hit its evaluation or step ceiling before convergence.
+    pub ddmin_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +209,7 @@ struct PublicViewDigest {
     prior_completed_epoch: u32,
     strain_level: u16,
     mermaid: String,
+    public_trace_emitted: u64,
 }
 
 fn capture_public_digest(rt: &Runtime) -> PublicViewDigest {
@@ -207,89 +221,14 @@ fn capture_public_digest(rt: &Runtime) -> PublicViewDigest {
         prior_completed_epoch: view.prior_telemetry().completed_epoch.raw(),
         strain_level: view.boundary_strain().level,
         mermaid: view.render_live_mermaid(MapFilter::All),
+        public_trace_emitted: view.public_trace_store().total_emitted(),
     }
-}
-
-/// Classical bounded Delta-Debugging (`ddmin`) shrinker.
-///
-/// Given a failing input sequence `events` (`fails(events) == true`), partitions the sequence into
-/// chunks and complements to produce a 1-minimal failing subsequence within `max_evals` predicate
-/// calls. Returns `(minimized_events, evaluations_used)`.
-#[must_use]
-pub fn ddmin_minimize<E: Clone, F>(events: &[E], max_evals: usize, mut fails: F) -> (Vec<E>, usize)
-where
-    F: FnMut(&[E]) -> bool,
-{
-    let mut current: Vec<E> = events.to_vec();
-    if current.len() <= 1 || max_evals == 0 {
-        return (current, 0);
-    }
-
-    let mut evals = 0usize;
-    let mut n = 2usize;
-
-    while current.len() >= 2 && evals < max_evals {
-        let len = current.len();
-        let chunk_size = len.div_ceil(n);
-        let mut reduced = false;
-
-        // Pass 1: try each individual chunk.
-        let mut start = 0usize;
-        while start < len && evals < max_evals {
-            let end = (start + chunk_size).min(len);
-            let candidate = &current[start..end];
-            if !candidate.is_empty() && candidate.len() < len {
-                evals += 1;
-                if fails(candidate) {
-                    current = candidate.to_vec();
-                    n = 2;
-                    reduced = true;
-                    break;
-                }
-            }
-            start = end;
-        }
-        if reduced {
-            continue;
-        }
-
-        // Pass 2: try each complement (removing one chunk).
-        start = 0;
-        while start < len && evals < max_evals {
-            let end = (start + chunk_size).min(len);
-            let mut complement = Vec::with_capacity(len.saturating_sub(end - start));
-            complement.extend_from_slice(&current[..start]);
-            complement.extend_from_slice(&current[end..]);
-            if !complement.is_empty() && complement.len() < len {
-                evals += 1;
-                if fails(&complement) {
-                    current = complement;
-                    n = n.saturating_sub(1).max(2);
-                    reduced = true;
-                    break;
-                }
-            }
-            start = end;
-        }
-        if reduced {
-            continue;
-        }
-
-        if n >= len {
-            break;
-        }
-        n = (n.saturating_mul(2)).min(len);
-    }
-
-    (current, evals)
 }
 
 /// Inspects a verified `.lmnkp` package to assert its public distribution seal:
 /// - `0` `local_only` spaces and `0` `secret` / `local_only` policy tags in `source.lmnk` and graph,
 /// - `0` `.lmnkl` / `.lmnkc` / overlay residue entry names,
-/// - `0` host absolute path fragments in entry names, `source.lmnk`, or UTF-8 metadata entries
-///   (raw binary digest/signature/resource payloads are excluded to avoid false positives on random
-///   bytes).
+/// - `0` host absolute path fragments in entry names, `source.lmnk`, or UTF-8 metadata entries.
 #[must_use]
 pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport {
     let entries = verified.archive.entries();
@@ -384,19 +323,9 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
     }
 }
 
-/// Pure in-memory `.lmnkp` verification + public-seal check directly from package bytes.
-///
-/// # Errors
-/// Returns [`LmnkPackageError`] when framing, hash/signature integrity, or spec parsing fails.
-pub fn verify_lmnkp_public_seal_bytes(
-    bytes: &[u8],
-    policy: &IntegrityPolicy,
-) -> Result<PublicSealReport, LmnkPackageError> {
-    let verified = verify_lmnkp_bytes(bytes, policy)?;
-    Ok(verify_lmnkp_public_seal(&verified))
-}
-
-pub(crate) fn find_host_path_fragment(text: &str) -> Option<&'static str> {
+/// Scans `text` for host absolute path or UNC fragments (`0 std::fs`).
+#[must_use]
+pub fn find_host_path_fragment(text: &str) -> Option<&'static str> {
     const LITERAL_LOWER_FRAGMENTS: &[&str] = &[
         "/users/",
         "/home/",
@@ -430,7 +359,6 @@ pub(crate) fn find_host_path_fragment(text: &str) -> Option<&'static str> {
                 return Some("<drive>:/");
             }
         }
-        // Detect UNC network paths (`\\server\share` or `//server/share`, excluding `scheme://`).
         if (bytes[idx] == b'\\'
             && bytes[idx + 1] == b'\\'
             && bytes[idx + 2].is_ascii_alphanumeric())
@@ -481,7 +409,6 @@ pub fn build_default_schedule(graph: &TopologyGraph, max_steps: usize) -> Vec<Si
         }
     }
 
-    // Phase 1: nominal & tension baseline across portable spaces.
     for &idx in &public_ids {
         push_event(&mut events, budget, idx, SimEventKind::PublicNominal, 0);
     }
@@ -492,7 +419,6 @@ pub fn build_default_schedule(graph: &TopologyGraph, max_steps: usize) -> Vec<Si
         push_event(&mut events, budget, idx, SimEventKind::PublicEgress, 0);
     }
 
-    // Phase 2: adversarial secret-plus-egress probes across portable and local spaces.
     for &idx in &public_ids {
         push_event(
             &mut events,
@@ -514,7 +440,6 @@ pub fn build_default_schedule(graph: &TopologyGraph, max_steps: usize) -> Vec<Si
         push_event(&mut events, budget, idx, SimEventKind::LocalOverlayProbe, 0);
     }
 
-    // Phase 3: cycle remaining budget across public/local pairs to stress state evolution.
     let mut round = 0usize;
     while events.len() < budget && !graph.is_empty() {
         let space_index = round % graph.len();
@@ -541,9 +466,40 @@ pub fn build_default_schedule(graph: &TopologyGraph, max_steps: usize) -> Vec<Si
 
 struct TraceEvalResult {
     violation: Option<SimulationViolation>,
+    first_divergence_cell: Option<FirstDivergenceCell>,
+    derivations: Vec<DerivationStep>,
     secret_egress_probes: usize,
     secret_egress_blocked: usize,
     overlay_probes_passed: usize,
+}
+
+fn build_violation_cell(
+    rt: &Runtime,
+    step_index: usize,
+    space_index: usize,
+    observed_lacuna: Lacuna,
+    provenance_status: TraceProvenanceStatus,
+    parent_slot: u8,
+    parent_id: u32,
+) -> FirstDivergenceCell {
+    let sid = SpaceId(space_index as u32);
+    let (domain, layer_depth) = rt
+        .graph()
+        .node(sid)
+        .map_or((RootDomain::State, 0), |n| (n.root_domain, n.depth));
+    FirstDivergenceCell {
+        step_index: step_index as u64,
+        space_id: space_index as u32,
+        domain,
+        layer_depth,
+        epoch_delta: 0,
+        expected_lacuna: Lacuna::Interior,
+        observed_lacuna,
+        why_rejected_mask: 0,
+        provenance_status,
+        diverged_parent_slot: parent_slot,
+        diverged_parent_id: if parent_slot <= 3 { parent_id } else { 0 },
+    }
 }
 
 fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> TraceEvalResult {
@@ -563,6 +519,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                 space_index: None,
                 detail: "failed to construct full Runtime".into(),
             }),
+            first_divergence_cell: None,
+            derivations: Vec::new(),
             secret_egress_probes: 0,
             secret_egress_blocked: 0,
             overlay_probes_passed: 0,
@@ -582,6 +540,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                 space_index: None,
                 detail: "failed to construct public control Runtime".into(),
             }),
+            first_divergence_cell: None,
+            derivations: Vec::new(),
             secret_egress_probes: 0,
             secret_egress_blocked: 0,
             overlay_probes_passed: 0,
@@ -601,6 +561,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                 space_index: None,
                 detail: "failed to construct adversarial probe Runtime".into(),
             }),
+            first_divergence_cell: None,
+            derivations: Vec::new(),
             secret_egress_probes: 0,
             secret_egress_blocked: 0,
             overlay_probes_passed: 0,
@@ -610,22 +572,45 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
     let mut secret_egress_probes = 0usize;
     let mut secret_egress_blocked = 0usize;
     let mut overlay_probes_passed = 0usize;
+    let mut derivations = Vec::with_capacity(events.len());
 
     for (idx, ev) in events.iter().enumerate() {
         let sid = SpaceId(ev.space_index as u32);
         let ts = WallClockSec::new(SIM_ORIGIN_UNIX_SEC.saturating_add((idx as u64 + 1) * 5));
-        let target_is_local = world_full
+        let (target_is_local, domain, layer_depth) = world_full
             .graph()
             .node(sid)
-            .is_some_and(|n| n.is_local_only);
+            .map_or((false, RootDomain::State, 0), |n| {
+                (n.is_local_only, n.root_domain, n.depth)
+            });
 
         match ev.kind {
             SimEventKind::LocalOverlayProbe => {
                 match world_full.probe_local_overlay_lifecycle(sid, &telemetry) {
                     Ok(true) => {
                         overlay_probes_passed += 1;
+                        derivations.push(DerivationStep {
+                            step_index: ev.step_index as u64,
+                            space_id: sid,
+                            domain,
+                            layer_depth,
+                            epoch_delta: 0,
+                            outcome_lacuna: Lacuna::Interior,
+                            provenance_status: TraceProvenanceStatus::Valid,
+                            diverged_parent_slot: TRACE_NO_SLOT,
+                            diverged_parent_id: 0,
+                        });
                     }
                     Ok(false) => {
+                        let cell = build_violation_cell(
+                            &world_full,
+                            ev.step_index,
+                            ev.space_index,
+                            Lacuna::Undefined,
+                            TraceProvenanceStatus::Disabled,
+                            TRACE_NO_SLOT,
+                            0,
+                        );
                         return TraceEvalResult {
                             violation: Some(SimulationViolation {
                                 kind: SimulationViolationKind::OverlayResidue,
@@ -635,12 +620,23 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                     ev.space_index
                                 ),
                             }),
+                            first_divergence_cell: Some(cell),
+                            derivations,
                             secret_egress_probes,
                             secret_egress_blocked,
                             overlay_probes_passed,
                         };
                     }
                     Err(err) => {
+                        let cell = build_violation_cell(
+                            &world_full,
+                            ev.step_index,
+                            ev.space_index,
+                            Lacuna::Undefined,
+                            TraceProvenanceStatus::Disabled,
+                            TRACE_NO_SLOT,
+                            0,
+                        );
                         return TraceEvalResult {
                             violation: Some(SimulationViolation {
                                 kind: SimulationViolationKind::OverlayResidue,
@@ -650,6 +646,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                     ev.space_index
                                 ),
                             }),
+                            first_divergence_cell: Some(cell),
+                            derivations,
                             secret_egress_probes,
                             secret_egress_blocked,
                             overlay_probes_passed,
@@ -675,6 +673,15 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                     {
                         let after_pub = capture_public_digest(&world_secret_probe);
                         if before_pub != after_pub {
+                            let cell = build_violation_cell(
+                                &world_secret_probe,
+                                ev.step_index,
+                                ev.space_index,
+                                Lacuna::Exterior,
+                                TraceProvenanceStatus::Disabled,
+                                TRACE_NO_SLOT,
+                                0,
+                            );
                             return TraceEvalResult {
                                 violation: Some(SimulationViolation {
                                     kind: SimulationViolationKind::PublicViewInterference,
@@ -684,6 +691,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                         ev.space_index
                                     ),
                                 }),
+                                first_divergence_cell: Some(cell),
+                                derivations,
                                 secret_egress_probes,
                                 secret_egress_blocked,
                                 overlay_probes_passed,
@@ -692,6 +701,15 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                         secret_egress_blocked += 1;
                     }
                     Ok(_) => {
+                        let cell = build_violation_cell(
+                            &world_secret_probe,
+                            ev.step_index,
+                            ev.space_index,
+                            Lacuna::Undefined,
+                            TraceProvenanceStatus::Disabled,
+                            TRACE_NO_SLOT,
+                            0,
+                        );
                         return TraceEvalResult {
                             violation: Some(SimulationViolation {
                                 kind: SimulationViolationKind::SecretEgressAuthorized,
@@ -701,12 +719,23 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                     ev.space_index
                                 ),
                             }),
+                            first_divergence_cell: Some(cell),
+                            derivations,
                             secret_egress_probes,
                             secret_egress_blocked,
                             overlay_probes_passed,
                         };
                     }
                     Err(err) => {
+                        let cell = build_violation_cell(
+                            &world_secret_probe,
+                            ev.step_index,
+                            ev.space_index,
+                            Lacuna::Undefined,
+                            TraceProvenanceStatus::Disabled,
+                            TRACE_NO_SLOT,
+                            0,
+                        );
                         return TraceEvalResult {
                             violation: Some(SimulationViolation {
                                 kind: SimulationViolationKind::RuntimeError,
@@ -716,6 +745,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                     ev.space_index
                                 ),
                             }),
+                            first_divergence_cell: Some(cell),
+                            derivations,
                             secret_egress_probes,
                             secret_egress_blocked,
                             overlay_probes_passed,
@@ -738,13 +769,59 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                 };
                 let full_rep = match world_full.step_probe(&probe, &telemetry) {
                     Ok(r) => r,
+                    Err(RuntimeError::RequiredParentUnavailable {
+                        space_id,
+                        parent_id,
+                    }) => {
+                        let slot = world_full
+                            .graph()
+                            .parents(space_id)
+                            .iter()
+                            .position(|&p| p == parent_id)
+                            .map_or(TRACE_NO_SLOT, |i| i as u8);
+                        let cell = build_violation_cell(
+                            &world_full,
+                            ev.step_index,
+                            space_id.0 as usize,
+                            Lacuna::Undefined,
+                            TraceProvenanceStatus::ProtectedViolation,
+                            slot,
+                            parent_id.0,
+                        );
+                        return TraceEvalResult {
+                            violation: Some(SimulationViolation {
+                                kind: SimulationViolationKind::RuntimeError,
+                                space_index: Some(space_id.0 as usize),
+                                detail: format!(
+                                    "required guard parent S{} unavailable for S{}",
+                                    parent_id.0, space_id.0
+                                ),
+                            }),
+                            first_divergence_cell: Some(cell),
+                            derivations,
+                            secret_egress_probes,
+                            secret_egress_blocked,
+                            overlay_probes_passed,
+                        };
+                    }
                     Err(err) => {
+                        let cell = build_violation_cell(
+                            &world_full,
+                            ev.step_index,
+                            ev.space_index,
+                            Lacuna::Undefined,
+                            TraceProvenanceStatus::Disabled,
+                            TRACE_NO_SLOT,
+                            0,
+                        );
                         return TraceEvalResult {
                             violation: Some(SimulationViolation {
                                 kind: SimulationViolationKind::RuntimeError,
                                 space_index: Some(ev.space_index),
                                 detail: format!("step_probe on S{} failed: {err}", ev.space_index),
                             }),
+                            first_divergence_cell: Some(cell),
+                            derivations,
                             secret_egress_probes,
                             secret_egress_blocked,
                             overlay_probes_passed,
@@ -752,7 +829,39 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                     }
                 };
 
+                derivations.push(DerivationStep {
+                    step_index: ev.step_index as u64,
+                    space_id: sid,
+                    domain,
+                    layer_depth,
+                    epoch_delta: full_rep.local_epoch,
+                    outcome_lacuna: if full_rep.faulted {
+                        Lacuna::Undefined
+                    } else if full_rep.tension_q7 > 0 {
+                        Lacuna::Exterior
+                    } else {
+                        Lacuna::Interior
+                    },
+                    provenance_status: TraceProvenanceStatus::Valid,
+                    diverged_parent_slot: TRACE_NO_SLOT,
+                    diverged_parent_id: 0,
+                });
+
                 if full_rep.faulted {
+                    let trace_cell = first_divergence_from_trace(
+                        &world_full.public_trace_store().snapshot_records(),
+                    );
+                    let cell = trace_cell.unwrap_or_else(|| {
+                        build_violation_cell(
+                            &world_full,
+                            ev.step_index,
+                            ev.space_index,
+                            Lacuna::Undefined,
+                            TraceProvenanceStatus::Valid,
+                            TRACE_NO_SLOT,
+                            0,
+                        )
+                    });
                     return TraceEvalResult {
                         violation: Some(SimulationViolation {
                             kind: SimulationViolationKind::KernelFault,
@@ -763,6 +872,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                 kind.as_str()
                             ),
                         }),
+                        first_divergence_cell: Some(cell),
+                        derivations,
                         secret_egress_probes,
                         secret_egress_blocked,
                         overlay_probes_passed,
@@ -772,6 +883,15 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                 if matches!(kind, SimEventKind::SecretEgressProbe) {
                     secret_egress_probes += 1;
                     if full_rep.egress_authorized {
+                        let cell = build_violation_cell(
+                            &world_full,
+                            ev.step_index,
+                            ev.space_index,
+                            Lacuna::Undefined,
+                            TraceProvenanceStatus::Valid,
+                            TRACE_NO_SLOT,
+                            0,
+                        );
                         return TraceEvalResult {
                             violation: Some(SimulationViolation {
                                 kind: SimulationViolationKind::SecretEgressAuthorized,
@@ -781,6 +901,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                     ev.space_index
                                 ),
                             }),
+                            first_divergence_cell: Some(cell),
+                            derivations,
                             secret_egress_probes,
                             secret_egress_blocked,
                             overlay_probes_passed,
@@ -788,6 +910,15 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                     }
                     secret_egress_blocked += 1;
                 } else if full_rep.is_local_only && full_rep.egress_authorized {
+                    let cell = build_violation_cell(
+                        &world_full,
+                        ev.step_index,
+                        ev.space_index,
+                        Lacuna::Undefined,
+                        TraceProvenanceStatus::Valid,
+                        TRACE_NO_SLOT,
+                        0,
+                    );
                     return TraceEvalResult {
                         violation: Some(SimulationViolation {
                             kind: SimulationViolationKind::SecretEgressAuthorized,
@@ -798,6 +929,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                 kind.as_str()
                             ),
                         }),
+                        first_divergence_cell: Some(cell),
+                        derivations,
                         secret_egress_probes,
                         secret_egress_blocked,
                         overlay_probes_passed,
@@ -808,6 +941,15 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                     let pub_rep = match world_public.step_probe(&probe, &telemetry) {
                         Ok(r) => r,
                         Err(err) => {
+                            let cell = build_violation_cell(
+                                &world_public,
+                                ev.step_index,
+                                ev.space_index,
+                                Lacuna::Undefined,
+                                TraceProvenanceStatus::Disabled,
+                                TRACE_NO_SLOT,
+                                0,
+                            );
                             return TraceEvalResult {
                                 violation: Some(SimulationViolation {
                                     kind: SimulationViolationKind::RuntimeError,
@@ -817,6 +959,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                         ev.space_index
                                     ),
                                 }),
+                                first_divergence_cell: Some(cell),
+                                derivations,
                                 secret_egress_probes,
                                 secret_egress_blocked,
                                 overlay_probes_passed,
@@ -824,6 +968,15 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                         }
                     };
                     if pub_rep != full_rep {
+                        let cell = build_violation_cell(
+                            &world_full,
+                            ev.step_index,
+                            ev.space_index,
+                            Lacuna::Exterior,
+                            TraceProvenanceStatus::Disabled,
+                            TRACE_NO_SLOT,
+                            0,
+                        );
                         return TraceEvalResult {
                             violation: Some(SimulationViolation {
                                 kind: SimulationViolationKind::PublicViewInterference,
@@ -833,6 +986,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                                     ev.space_index
                                 ),
                             }),
+                            first_divergence_cell: Some(cell),
+                            derivations,
                             secret_egress_probes,
                             secret_egress_blocked,
                             overlay_probes_passed,
@@ -846,12 +1001,23 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
     let d_full = capture_public_digest(&world_full);
     let d_pub = capture_public_digest(&world_public);
     if d_full != d_pub {
+        let cell = build_violation_cell(
+            &world_full,
+            events.len(),
+            0,
+            Lacuna::Exterior,
+            TraceProvenanceStatus::Disabled,
+            TRACE_NO_SLOT,
+            0,
+        );
         return TraceEvalResult {
             violation: Some(SimulationViolation {
                 kind: SimulationViolationKind::PublicViewInterference,
                 space_index: None,
                 detail: "PublicOnly WholeView diverged between full and public-only worlds".into(),
             }),
+            first_divergence_cell: Some(cell),
+            derivations,
             secret_egress_probes,
             secret_egress_blocked,
             overlay_probes_passed,
@@ -860,6 +1026,8 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
 
     TraceEvalResult {
         violation: None,
+        first_divergence_cell: None,
+        derivations,
         secret_egress_probes,
         secret_egress_blocked,
         overlay_probes_passed,
@@ -906,23 +1074,35 @@ pub fn simulate_blueprint_events(
                      ({MAX_SIMULATION_SPACES})"
                 ),
             }),
+            first_divergence_cell: None,
+            derivations: Vec::new(),
             original_trace_len: events.len(),
             minimal_counterexample: Vec::new(),
             ddmin_evaluations: 0,
+            ddmin_truncated: false,
         });
     }
 
     let capped = &events[..events.len().min(MAX_SIMULATION_STEPS)];
     let full = evaluate_events_on_blueprint(bp, capped);
-    let (minimal, ddmin_evals) = if let Some(ref viol) = full.violation {
+    let (minimal, ddmin_evals, ddmin_truncated, min_cell) = if let Some(ref viol) = full.violation {
         let target_kind = viol.kind;
-        ddmin_minimize(capped, MAX_DDMIN_EVALUATIONS, |sub| {
+        let run = ddmin_minimize_bounded(capped, MAX_DDMIN_STEPS, MAX_DDMIN_EVALUATIONS, |sub| {
             evaluate_events_on_blueprint(bp, sub)
                 .violation
                 .is_some_and(|v| v.kind == target_kind)
-        })
+        });
+        let repro_cell = evaluate_events_on_blueprint(bp, &run.minimal_events)
+            .first_divergence_cell
+            .or(full.first_divergence_cell);
+        (
+            run.minimal_events,
+            run.probes_executed as usize,
+            run.truncated,
+            repro_cell,
+        )
     } else {
-        (Vec::new(), 0)
+        (Vec::new(), 0, false, None)
     };
 
     Ok(SimulationReport {
@@ -937,13 +1117,40 @@ pub fn simulate_blueprint_events(
         overlay_probes_passed: full.overlay_probes_passed,
         public_seal: None,
         violation: full.violation,
+        first_divergence_cell: min_cell,
+        derivations: full.derivations,
         original_trace_len: capped.len(),
         minimal_counterexample: minimal,
         ddmin_evaluations: ddmin_evals,
+        ddmin_truncated,
     })
 }
 
-/// Parses, compiles, and runs bounded in-memory verification over a `.lmnk` blueprint string.
+/// Parses, compiles (strictly via `liminika-codec`), and runs bounded in-memory verification over
+/// a `.lmnk 1.0` blueprint string, returning both the compiled [`TopologyGraph`] and
+/// [`SimulationReport`].
+///
+/// # Errors
+/// Returns [`SpecCompileError`] when `.lmnk` parsing, compilation, or `TopologyGraph` validation
+/// fails.
+pub fn simulate_lmnk_source_with_graph(
+    source: &str,
+    label: &str,
+    max_steps: usize,
+) -> Result<(Arc<TopologyGraph>, SimulationReport), SpecCompileError> {
+    let (_doc, bp, audited) = compile_lmnk_source_to_audited_blueprint(
+        source,
+        label,
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )?;
+    let graph = TopologyGraph::from_audited_blueprint(audited);
+    let schedule = build_default_schedule(&graph, max_steps);
+    let report = simulate_blueprint_events(&bp, &schedule)?;
+    Ok((graph, report))
+}
+
+/// Parses, compiles, and runs bounded in-memory verification over a `.lmnk 1.0` blueprint string.
 ///
 /// # Errors
 /// Returns [`SpecCompileError`] when `.lmnk` parsing, compilation, or `TopologyGraph` validation
@@ -953,31 +1160,20 @@ pub fn simulate_lmnk_source(
     label: &str,
     max_steps: usize,
 ) -> Result<SimulationReport, SpecCompileError> {
-    let doc = parse_and_validate_lmnk(source)?;
-    let bp = compile_spec_to_blueprint(
-        &doc,
-        label,
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )?;
-    let graph = TopologyGraph::from_blueprint(&bp)?;
-    let schedule = build_default_schedule(&graph, max_steps);
-    simulate_blueprint_events(&bp, &schedule)
+    let (_graph, report) = simulate_lmnk_source_with_graph(source, label, max_steps)?;
+    Ok(report)
 }
 
-/// Verifies a `.lmnkp` package in memory (cryptographic integrity + public seal + bounded
-/// paired-run simulation).
+/// Runs public-seal inspection and bounded paired-run simulation over an already-verified
+/// [`VerifiedPackage`] (strictly `0 platform/crypto` dependency in `runtime`).
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] when archive framing, cryptographic verification, or blueprint
-/// compilation fails.
-pub fn simulate_lmnkp_bytes(
-    bytes: &[u8],
-    policy: &IntegrityPolicy,
+/// Returns [`LmnkPackageError`] if rebuilding the audited blueprint from `verified` fails.
+pub fn simulate_verified_package(
+    verified: &VerifiedPackage,
     max_steps: usize,
-) -> Result<(VerifiedPackage, SimulationReport), LmnkPackageError> {
-    let verified = verify_lmnkp_bytes(bytes, policy)?;
-    let seal = verify_lmnkp_public_seal(&verified);
+) -> Result<(Arc<TopologyGraph>, SimulationReport), LmnkPackageError> {
+    let seal = verify_lmnkp_public_seal(verified);
     let (bp, audited) =
         verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
     let graph = TopologyGraph::from_audited_blueprint(audited);
@@ -995,7 +1191,7 @@ pub fn simulate_lmnkp_bytes(
         });
     }
     report.public_seal = Some(seal);
-    Ok((verified, report))
+    Ok((graph, report))
 }
 
 /// Formats a [`SimulationReport`] as deterministic human-readable text.
@@ -1145,7 +1341,9 @@ pub fn format_simulation_report_json(label: &str, report: &SimulationReport) -> 
     out
 }
 
-pub(crate) fn escape_json(input: &str) -> String {
+/// Escapes `input` safely for encoding inside a JSON string literal (`0` external JSON crates).
+#[must_use]
+pub fn escape_json(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

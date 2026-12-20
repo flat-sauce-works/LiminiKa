@@ -4,7 +4,7 @@
 > Verified automatically for staleness, `15..=40` cell cap, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 
-Summary: **30 / 40** curated architectural boundary cells, **60** distinct machine-checked test anchors (**30** positive + **30** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **32 / 40** curated architectural boundary cells, **64** distinct machine-checked test anchors (**32** positive + **32** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. Boundary Cell Index (2-Axis Position x RuleMask)
 
@@ -40,6 +40,8 @@ Summary: **30 / 40** curated architectural boundary cells, **60** distinct machi
 | [`CELL-28`](#cell-r1-shadow-cas-zero-alloc) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Reserved->Active|Disabled, 4-tuple CAS, 0 B nominal, 0 premature evict` |
 | [`CELL-29`](#cell-r1-multiparent-dag-provenance-pin4) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `parents <= 4, required_parent_mask non-fallback, Protected vs Frozen pin` |
 | [`CELL-30`](#cell-r1-window-frame-zone-recall) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `rel_depth in -4..=4, Undefined precedes release, PublicRecall != ConfinedRecall` |
+| [`CELL-31`](#cell-r1-trace-zone-zero-alloc) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `64 B record, Skip/Nominal 0-emit, Critical pinned, 0 B abort, Public!=Confined` |
+| [`CELL-32`](#cell-r1-verify-replay-ddmin-map) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `L1 LMNK profile=3, L2 LMR2!=LMSL, parent-slot coords, bounded ddmin --map` |
 
 ## 2. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -282,3 +284,19 @@ Summary: **30 / 40** curated architectural boundary cells, **60** distinct machi
 - **Boundary Duality**: Admits double-buffered +-4 window focus and 0-bit NI public recall; rejects Undefined focus release, confined recall under lockout, and cross-zone leaks
 - **Positive Witness**: [`window_frame_double_buffer_short_circuit_and_zero_bit_non_interference`](../../substrate/interpretation/runtime/tests/multi_parent_window_recall.rs)
 - **Veto Witness**: [`zone_separated_recall_ea04_scrub_and_zero_bit_non_interference`](../../substrate/interpretation/runtime/tests/multi_parent_window_recall.rs)
+
+### <a id="cell-r1-trace-zone-zero-alloc"></a>`CELL-31` — Zone-Separated Fixed-Capacity Zero-Alloc Trace Stores & Broadcast Scrub
+
+- **Position**: Ring `3. R0 <-> R1` | Branch `LawEnvelope` | Axis `Interpret (R1)` | Domain `Trace` | Crate `liminika-runtime`
+- **RuleMask**: `64 B record, Skip/Nominal 0-emit, Critical pinned, 0 B abort, Public!=Confined`
+- **Boundary Duality**: Admits 0-alloc critical/routine tracing with 0-bit paired-world NI and LMNK profile=3; rejects SpaceId(0) slot ambiguity, silent critical drops, and confined leaks under lockout
+- **Positive Witness**: [`trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
+- **Veto Witness**: [`trace_critical_pinning_saturation_routine_coalescing_and_shadow_eval_emission`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
+
+### <a id="cell-r1-verify-replay-ddmin-map"></a>`CELL-32` — Two-Level Ingress-Snapshot Replay (LMR2), FirstDivergenceCell & ddmin --map
+
+- **Position**: Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `Verify` | Crate `liminika-runtime`
+- **RuleMask**: `L1 LMNK profile=3, L2 LMR2!=LMSL, parent-slot coords, bounded ddmin --map`
+- **Boundary Duality**: Admits deterministic L1/L2 replay, parent-divergence pinpointing, and 0-bit NI ddmin maps; rejects same-KEK LMSL<->LMR2 transplants, tampered snapshots, and unbounded shrinking
+- **Positive Witness**: [`verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
+- **Veto Witness**: [`verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with_public_ni`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)

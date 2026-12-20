@@ -8,7 +8,7 @@
 //! - `check <file.lmnk> [--detach-local] [--json]`
 //! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3]`
 //!   `[--sign-key <key>] [--asset-root <dir>] [--json]`
-//! - `verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] [--steps N] [--json]`
+//! - `verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] [--map] [--steps N] [--json]`
 //! - `inspect <file.lmnk> [--mermaid] [--detach-local] [--json]`
 //! - `keygen --secret <secret.key> --public <public.pub> [--force] [--json]`
 //! - `init <out.lmnk> [--force] [--json]`
@@ -20,7 +20,7 @@ use std::path::{Component, Path, PathBuf};
 
 use liminika_platform_crypto::{
     AuditedCryptoProvider, OsNonceSource, SigningKeyPair, validate_verifying_key_slice,
-    verify_lmnkp,
+    verify_lmnkp, verify_lmnkp_bytes,
 };
 use liminika_platform_fs::{
     LocalFileIoError, ensure_local_output_creatable, read_bounded_file, read_confined_bounded_file,
@@ -31,21 +31,32 @@ use liminika_platform_fs::{
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError, IntegrityPolicy,
-    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PathGuardError, RuleTablePartitionSummary,
-    SigningKeyPort, SpecCompileError, SpecCompileFailure, StateSealCipher, TelemetryScope,
-    TopologyGraph, VerifyingPublicKey, canonical_lossless_rule_table_summary,
-    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
-    pack_lmnk_with_loader_and_port, scrub_vec_capacity,
+    DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError,
+    IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, MAX_SIMULATION_STEPS,
+    PathGuardError, PublicSealReport, RuleTablePartitionSummary, SigningKeyPort, SpecCompileError,
+    SpecCompileFailure, StateSealCipher, TelemetryScope, TopologyGraph, VerifyingPublicKey,
+    canonical_lossless_rule_table_summary, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual, digest_to_hex, escape_json, find_host_path_fragment,
+    format_ddmin_map_json, format_ddmin_map_mermaid, format_simulation_report_json,
+    format_simulation_report_text, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
+    simulate_lmnk_source_with_graph, simulate_verified_package, verify_lmnkp_public_seal,
 };
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
-use crate::simulate::{
-    DEFAULT_SIMULATION_STEPS, MAX_SIMULATION_STEPS, escape_json, find_host_path_fragment,
-    format_simulation_report_json, format_simulation_report_text, simulate_lmnk_source,
-    simulate_lmnkp_bytes,
-};
+
+/// Verifies a `.lmnkp` package's cryptographic integrity via `platform/crypto` and audits its
+/// public distribution seal strictly through [`liminika_runtime::verify_lmnkp_public_seal`].
+///
+/// # Errors
+/// Returns [`LmnkPackageError`] when framing, hash/signature integrity, or spec parsing fails.
+pub fn verify_lmnkp_public_seal_bytes(
+    bytes: &[u8],
+    policy: &IntegrityPolicy,
+) -> Result<PublicSealReport, LmnkPackageError> {
+    let verified = verify_lmnkp_bytes(bytes, policy)?;
+    Ok(verify_lmnkp_public_seal(&verified))
+}
 
 /// Upper byte bound enforced when reading a `.lmnk` source file from disk (`1 MiB`).
 const MAX_LMNK_READ_BYTES: u64 = LMNK_SPEC_MAX_INPUT_BYTES as u64;
@@ -95,6 +106,9 @@ pub enum CliCommand {
         pubkey: Option<PathBuf>,
         /// Run bounded in-memory paired-run simulation, public-seal audit, and `ddmin` shrinking.
         simulate: bool,
+        /// Emit single-run `ddmin --map` structured coordinate JSON (`--json`) or layered Mermaid
+        /// verification map (requires `--simulate`; duplicate `--map` fails closed).
+        map: bool,
         /// Bounded simulation event budget (`1..=256`, default `16`).
         steps: usize,
         /// Emit canonical machine-readable JSON output with zero host paths.
@@ -395,6 +409,7 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
     let mut input: Option<PathBuf> = None;
     let mut pubkey: Option<PathBuf> = None;
     let mut simulate = false;
+    let mut map = false;
     let mut steps = DEFAULT_SIMULATION_STEPS;
     let mut steps_explicit = false;
     let mut json = false;
@@ -408,6 +423,14 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
                 pubkey = Some(PathBuf::from(val));
             }
             "--simulate" => simulate = true,
+            "--map" => {
+                if map {
+                    return Err(CliError::Usage(
+                        "duplicate `--map` flag on `verify`".to_string(),
+                    ));
+                }
+                map = true;
+            }
             "--steps" => {
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--steps <N>`".to_string())
@@ -444,7 +467,7 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
     let Some(input) = input else {
         return Err(CliError::Usage(
             "liminika verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] \
-             [--steps N] [--json]"
+             [--map] [--steps N] [--json]"
                 .to_string(),
         ));
     };
@@ -453,10 +476,16 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
             "`--steps` requires `--simulate` on `verify`".to_string(),
         ));
     }
+    if map && !simulate {
+        return Err(CliError::Usage(
+            "`--map` requires `--simulate` on `verify`".to_string(),
+        ));
+    }
     Ok(CliCommand::Verify {
         input,
         pubkey,
         simulate,
+        map,
         steps,
         json,
     })
@@ -683,9 +712,20 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             input,
             pubkey,
             simulate,
+            map,
             steps,
             json,
-        } => cmd_verify(input, pubkey.as_deref(), *simulate, *steps, *json, out),
+        } => cmd_verify(
+            &VerifyArgs {
+                input,
+                pubkey_path: pubkey.as_deref(),
+                simulate: *simulate,
+                map: *map,
+                steps: *steps,
+                json: *json,
+            },
+            out,
+        ),
         CliCommand::Inspect {
             input,
             mermaid,
@@ -718,7 +758,7 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
                liminika pack <file.{EXT_BLUEPRINT}> --out <out.{EXT_PACKAGE}> [--detach-local] \
              [--hash blake3] [--sign-key <key>] [--asset-root <dir>] [--json]\n\
                liminika verify <file.{EXT_PACKAGE}|file.{EXT_BLUEPRINT}> [--pubkey <pub>] \
-             [--simulate] [--steps N] [--json]\n\
+             [--simulate] [--map] [--steps N] [--json]\n\
                liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local] [--json]\n\
                liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]\n\
                liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]\n\
@@ -972,14 +1012,23 @@ fn cmd_pack<W: Write>(args: &PackArgs<'_>, out: &mut W) -> Result<(), CliError> 
     )
 }
 
-fn cmd_verify<W: Write>(
-    input: &Path,
-    pubkey_path: Option<&Path>,
+struct VerifyArgs<'a> {
+    input: &'a Path,
+    pubkey_path: Option<&'a Path>,
     simulate: bool,
+    map: bool,
     steps: usize,
     json: bool,
-    out: &mut W,
-) -> Result<(), CliError> {
+}
+
+fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliError> {
+    let input = args.input;
+    let pubkey_path = args.pubkey_path;
+    let simulate = args.simulate;
+    let map = args.map;
+    let steps = args.steps;
+    let json = args.json;
+
     let is_lmnk_ext = input
         .extension()
         .and_then(|e| e.to_str())
@@ -993,8 +1042,14 @@ fn cmd_verify<W: Write>(
         }
         let raw = read_lmnk_bounded(input)?;
         let rel = blueprint_rel_label(input);
-        let report = simulate_lmnk_source(&raw, &rel, steps)?;
-        let rendered = if json {
+        let (graph, report) = simulate_lmnk_source_with_graph(&raw, &rel, steps)?;
+        let rendered = if map {
+            if json {
+                format_ddmin_map_json(&rel, &graph, &report, TelemetryScope::LocalInclusive)
+            } else {
+                format_ddmin_map_mermaid(&graph, &report, TelemetryScope::LocalInclusive)
+            }
+        } else if json {
             format_simulation_report_json(&rel, &report)
         } else {
             let target_label = input.display().to_string();
@@ -1018,8 +1073,17 @@ fn cmd_verify<W: Write>(
     };
 
     if simulate {
-        let (verified, report) = simulate_lmnkp_bytes(&bytes, &policy, steps)?;
-        if json {
+        let verified = verify_lmnkp_bytes(&bytes, &policy)?;
+        let (graph, report) = simulate_verified_package(&verified, steps)?;
+        if map {
+            let safe_target = sanitized_logical_name(input, "package.lmnkp");
+            let rendered = if json {
+                format_ddmin_map_json(&safe_target, &graph, &report, TelemetryScope::PublicOnly)
+            } else {
+                format_ddmin_map_mermaid(&graph, &report, TelemetryScope::PublicOnly)
+            };
+            write_line(out, &rendered)?;
+        } else if json {
             let safe_target = sanitized_logical_name(input, "package.lmnkp");
             write_line(out, &format_simulation_report_json(&safe_target, &report))?;
         } else {
@@ -1568,20 +1632,33 @@ mod tests {
                 input: PathBuf::from("a.lmnkp"),
                 pubkey: Some(PathBuf::from("k.pub")),
                 simulate: false,
+                map: false,
                 steps: DEFAULT_SIMULATION_STEPS,
                 json: true,
             }
         );
         assert_eq!(
-            parse_cli_args(["verify", "a.lmnk", "--simulate", "--steps", "24", "--json",]).unwrap(),
+            parse_cli_args([
+                "verify",
+                "a.lmnk",
+                "--simulate",
+                "--map",
+                "--steps",
+                "24",
+                "--json",
+            ])
+            .unwrap(),
             CliCommand::Verify {
                 input: PathBuf::from("a.lmnk"),
                 pubkey: None,
                 simulate: true,
+                map: true,
                 steps: 24,
                 json: true,
             }
         );
+        assert!(parse_cli_args(["verify", "a.lmnk", "--map"]).is_err());
+        assert!(parse_cli_args(["verify", "a.lmnk", "--simulate", "--map", "--map"]).is_err());
         assert_eq!(
             parse_cli_args(["init", "starter.lmnk", "--force", "--json"]).unwrap(),
             CliCommand::Init {
@@ -1692,6 +1769,7 @@ mod tests {
                     input: bad_pkg,
                     pubkey: None,
                     simulate: false,
+                    map: false,
                     steps: DEFAULT_SIMULATION_STEPS,
                     json: false,
                 },
@@ -1724,6 +1802,7 @@ mod tests {
                     input: valid_pkg,
                     pubkey: Some(bad_pub),
                     simulate: false,
+                    map: false,
                     steps: DEFAULT_SIMULATION_STEPS,
                     json: false,
                 },
@@ -1736,7 +1815,7 @@ mod tests {
         // MAX_SIMULATION_SPACES (256).
         let oversize_lmnk = tmp.join("oversize_sim.lmnk");
         let mut oversize_src = String::from("lmnk 1.0\n");
-        for i in 0..=crate::simulate::MAX_SIMULATION_SPACES {
+        for i in 0..=liminika_runtime::MAX_SIMULATION_SPACES {
             oversize_src.push_str(&format!("space s{i} {{ role = anchor }}\n"));
         }
         fs::write(&oversize_lmnk, oversize_src).expect("write oversize sim lmnk");
@@ -1745,6 +1824,7 @@ mod tests {
                 input: oversize_lmnk,
                 pubkey: None,
                 simulate: true,
+                map: false,
                 steps: DEFAULT_SIMULATION_STEPS,
                 json: false,
             },

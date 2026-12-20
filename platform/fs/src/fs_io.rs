@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use liminika_codec::FileAclEnforcer;
 use liminika_codec::{
-    AclEnforceError, CryptoError, IntegrityFailureKind, PathGuardError, RawSlotStore, StorageError,
-    TempNonceSource, scrub_vec_capacity,
+    AclEnforceError, CryptoError, IntegrityFailureKind, LocalBlobStore, PathGuardError,
+    RawSlotStore, StorageError, TempNonceSource, scrub_vec_capacity,
 };
 
 use crate::path_guard::{
@@ -1220,6 +1220,53 @@ impl RawSlotStore for FsSlotStore {
     }
 }
 
+impl LocalBlobStore for FsSlotStore {
+    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.write_confined_slot_atomic(key, bytes, true)
+    }
+
+    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        let target = validate_confined_relative_path(&self.root_dir, key)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
+        }
+        #[cfg(windows)]
+        self.acl_enforcer.verify_owner_only(&target)?;
+        let file = match open_regular_file_nofollow(&target, true) {
+            Ok(f) => f,
+            Err(LocalFileIoError::Io {
+                kind: std::io::ErrorKind::NotFound,
+            }) => return Ok(None),
+            Err(e) => return Err(StorageError::from(e)),
+        };
+        let mut bytes = Vec::new();
+        if let Err(e) = file
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+        {
+            scrub_vec_capacity(&mut bytes);
+            return Err(StorageError::TransientIo(e.kind()));
+        }
+        if (bytes.len() as u64) > max_bytes {
+            scrub_vec_capacity(&mut bytes);
+            return Err(StorageError::LimitExceeded);
+        }
+        Ok(Some(bytes))
+    }
+
+    fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+        self.delete_slot(key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1403,8 +1450,33 @@ mod tests {
         assert!(dir.join("spaces/slot.lmnkl.corrupt").is_file());
         #[cfg(windows)]
         assert_eq!(acl_calls.load(AtomOrd::SeqCst), 5);
+        assert_local_blob_store_contract(&liminika_codec::MemoryBlobStore::new());
+        assert_local_blob_store_contract(&fs_store);
+        #[cfg(windows)]
+        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 8);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_local_blob_store_contract(store: &dyn LocalBlobStore) {
+        assert!(matches!(
+            store.put_blob("../escape.blob", b"bad"),
+            Err(StorageError::PathGuard(_))
+        ));
+        assert_eq!(store.get_blob("replay/missing.lmr2", 64).unwrap(), None);
+        store
+            .put_blob("replay/snap0.lmr2", b"sealed-l2-blob")
+            .expect("put_blob");
+        assert_eq!(
+            store.get_blob("replay/snap0.lmr2", 64).unwrap(),
+            Some(b"sealed-l2-blob".to_vec())
+        );
+        assert_eq!(
+            store.get_blob("replay/snap0.lmr2", 4),
+            Err(StorageError::LimitExceeded)
+        );
+        store.delete_blob("replay/snap0.lmr2").expect("delete_blob");
+        assert_eq!(store.get_blob("replay/snap0.lmr2", 64).unwrap(), None);
     }
 
     #[test]

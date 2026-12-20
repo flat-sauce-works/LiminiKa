@@ -6,17 +6,22 @@
 
 use std::collections::BTreeMap;
 
+use liminika_codec::{
+    ShadowTraceRecord, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
+    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus,
+};
 use liminika_core::TraceDeposit;
 use liminika_kernel::{
     ContactLens, CrossKindTension, JunctionPolicy, KernelInput, KernelPolicy, KernelState,
     StepBudget, step_kernel_validated,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, LogicalEpoch, MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
-    PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION,
-    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
-    PULSE_FLAG_POLICY_VETO, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, TENSION_KIND_CLOCK_DRIFT,
-    TemporalKind, TensionKind, propagate_upward, restrict_blocks_egress,
+    AgeEpochs, BoundaryPulse, LACUNA_CODE_UNDEFINED, Lacuna, LogicalEpoch, MAX_PORTS,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PORT_OBS_FLAG_TIMELESS_SOURCE,
+    PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT,
+    PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PolicyTag,
+    PortObservation, Q7_MAX, Q15_UNIT, ShadowStatus, TENSION_KIND_CLOCK_DRIFT, TemporalKind,
+    TensionKind, propagate_upward, restrict_blocks_egress,
 };
 
 use crate::clock::WallClockSec;
@@ -1124,41 +1129,46 @@ impl Runtime {
         req: StepRequest<'_>,
         hook: Option<&mut dyn ExecutorSlotHook>,
     ) -> Result<StepOutcome, RuntimeError> {
+        let focus_id = req.focus_id;
+        let turn_input_confidential = input_has_confidential_observation(req.base_input);
         // Phase 0: read-only pre-validation (zero mutations, 0 B heap).
-        if self.fault_isolated.contains_key(&req.focus_id) {
-            return Err(RuntimeError::SpaceFaultIsolated(req.focus_id));
+        if self.fault_isolated.contains_key(&focus_id) {
+            let err = RuntimeError::SpaceFaultIsolated(focus_id);
+            self.record_step_error_trace(focus_id, turn_input_confidential, &err);
+            return Err(err);
         }
         let focus_node = *self
             .pager
             .graph()
-            .node(req.focus_id)
-            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(req.focus_id)))?;
-        if self.pager.cold_spec(req.focus_id).is_none()
+            .node(focus_id)
+            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(focus_id)))?;
+        if self.pager.cold_spec(focus_id).is_none()
             || self
                 .pager
                 .graph()
-                .validated_topology_owned(req.focus_id)
+                .validated_topology_owned(focus_id)
                 .is_none()
         {
-            return Err(RuntimeError::Pager(PagerError::UnknownSpace(req.focus_id)));
+            return Err(RuntimeError::Pager(PagerError::UnknownSpace(focus_id)));
         }
-        let turn_input_confidential = input_has_confidential_observation(req.base_input);
         let focus_public = is_space_public_eligible(
             focus_node.is_local_only,
             focus_node.transitive_tags,
             focus_node.transitive_restrict,
         );
         if self.is_public_only_locked() && !focus_public {
-            return Err(RuntimeError::BroadcastLockoutActive(req.focus_id));
+            return Err(RuntimeError::BroadcastLockoutActive(focus_id));
         }
         if turn_input_confidential && !focus_node.is_local_only {
-            return Err(RuntimeError::ConfidentialInputInPortableSpace(req.focus_id));
+            let err = RuntimeError::ConfidentialInputInPortableSpace(focus_id);
+            self.record_step_error_trace(focus_id, true, &err);
+            return Err(err);
         }
 
         let is_confined_turn = !focus_public || turn_input_confidential;
-        let has_children = !self.pager.graph().children(req.focus_id).is_empty();
+        let has_children = !self.pager.graph().children(focus_id).is_empty();
 
-        let precondition = self.capture_cas_precondition(req.focus_id);
+        let precondition = self.capture_cas_precondition(focus_id);
         let mut staged_clock = self.physical_clock;
         let (physical_sec_epoch, _delta_phys) = staged_clock.observe(req.now_unix_sec);
         let turn_macro_epoch = self.macro_epoch.next();
@@ -1183,18 +1193,17 @@ impl Runtime {
 
         // Single-space leaf path (no children -> guaranteed <= 1 space): stack `InlineDelta` (`0 B`
         // heap allocation across the entire turn and `StepOutcome` drop).
-        if !has_children {
+        let final_res = if !has_children {
             let mut inline_delta = StagedTurnDelta::empty_stack();
             inline_delta.begin_reserved(init);
             let exec = {
                 let view = self.read_only_view();
-                view.stage_space_recursive(req.focus_id, 0, &stage_params, &mut inline_delta)
+                view.stage_space_recursive(focus_id, 0, &stage_params, &mut inline_delta)
             };
             match exec {
                 Ok(focus_exec) => {
                     inline_delta.focus_exec = Some(focus_exec);
-                    let res =
-                        self.commit_delta(req.focus_id, &mut inline_delta, hook, req.hop_budget);
+                    let res = self.commit_delta(focus_id, &mut inline_delta, hook, req.hop_budget);
                     if res.is_err() {
                         inline_delta.lifecycle.mark_disabled();
                     }
@@ -1221,14 +1230,14 @@ impl Runtime {
                 };
                 let slot = self.confined_shadow_arena.slot_mut(0);
                 slot.begin_reserved(init);
-                view.stage_space_recursive(req.focus_id, 0, &stage_params, slot)
+                view.stage_space_recursive(focus_id, 0, &stage_params, slot)
             };
             let result = match stage_res {
                 Ok(focus_exec) => {
                     let mut stolen = StagedTurnDelta::empty_stack();
                     std::mem::swap(self.confined_shadow_arena.slot_mut(0), &mut stolen);
                     stolen.focus_exec = Some(focus_exec);
-                    let res = self.commit_delta(req.focus_id, &mut stolen, hook, req.hop_budget);
+                    let res = self.commit_delta(focus_id, &mut stolen, hook, req.hop_budget);
                     if res.is_err() {
                         stolen.lifecycle.mark_disabled();
                     }
@@ -1253,14 +1262,14 @@ impl Runtime {
                 };
                 let slot = self.public_shadow_arena.slot_mut(0);
                 slot.begin_reserved(init);
-                view.stage_space_recursive(req.focus_id, 0, &stage_params, slot)
+                view.stage_space_recursive(focus_id, 0, &stage_params, slot)
             };
             let result = match stage_res {
                 Ok(focus_exec) => {
                     let mut stolen = StagedTurnDelta::empty_stack();
                     std::mem::swap(self.public_shadow_arena.slot_mut(0), &mut stolen);
                     stolen.focus_exec = Some(focus_exec);
-                    let res = self.commit_delta(req.focus_id, &mut stolen, hook, req.hop_budget);
+                    let res = self.commit_delta(focus_id, &mut stolen, hook, req.hop_budget);
                     if res.is_err() {
                         stolen.lifecycle.mark_disabled();
                     }
@@ -1271,6 +1280,163 @@ impl Runtime {
             };
             self.public_shadow_arena.clear_all();
             result
+        };
+
+        match &final_res {
+            Ok(outcome) => self.record_step_outcome_trace(focus_id, is_confined_turn, outcome),
+            Err(err) => self.record_step_error_trace(focus_id, is_confined_turn, err),
+        }
+        final_res
+    }
+
+    fn record_step_outcome_trace(
+        &mut self,
+        focus_id: SpaceId,
+        is_confined_turn: bool,
+        outcome: &StepOutcome,
+    ) {
+        let mut trace_flags = 0u8;
+        if outcome.pulse.is_fault() || matches!(outcome.pulse.lacuna(), Lacuna::Undefined) {
+            trace_flags |= TRACE_FLAG_FAULT_ISOLATED;
+        }
+        if outcome.pulse.egress_blocked_mask != 0
+            || outcome.decision.turn_taint_vetoed
+            || (outcome.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
+        {
+            trace_flags |= TRACE_FLAG_EGRESS_BLOCKED;
+        }
+        if outcome.budget_remaining == 0 {
+            trace_flags |= TRACE_FLAG_CUTOFF;
+        }
+        let shadow_status = if (trace_flags & TRACE_FLAG_FAULT_ISOLATED) != 0 {
+            ShadowStatus::Undefined
+        } else {
+            ShadowStatus::Nominal
+        };
+        if shadow_status == ShadowStatus::Nominal && trace_flags == 0 {
+            // Quiet Nominal hop: strictly 0 emissions, 0 writes, 0 heap allocations.
+            return;
+        }
+        let Some(node) = self.pager.graph().node(focus_id).copied() else {
+            return;
+        };
+        let mut rec = ShadowTraceRecord::empty();
+        rec.space_id = focus_id.0;
+        rec.space_epoch = outcome.pulse.epoch_id.raw();
+        rec.epoch_delta = outcome.pulse.parent_delta_epochs;
+        rec.domain = node.root_domain.code();
+        rec.layer_depth = node.depth;
+        rec.channel = if (trace_flags
+            & (TRACE_FLAG_FAULT_ISOLATED | TRACE_FLAG_EGRESS_BLOCKED | TRACE_FLAG_CUTOFF))
+            != 0
+        {
+            TraceChannel::Critical.code()
+        } else {
+            TraceChannel::Routine.code()
+        };
+        rec.shadow_status = shadow_status.code();
+        rec.outcome_lacuna = outcome.pulse.lacuna().code();
+        rec.selected_slot = TRACE_NO_SLOT;
+        rec.provenance_status = TraceProvenanceStatus::Valid.code();
+        rec.diverged_parent_slot = TRACE_NO_SLOT;
+        rec.trace_flags = trace_flags;
+
+        if !is_confined_turn && is_pulse_public_eligible(&outcome.pulse) {
+            self.emit_public_trace(rec);
+        } else {
+            self.emit_confined_trace(rec);
+        }
+    }
+
+    fn record_step_error_trace(
+        &mut self,
+        focus_id: SpaceId,
+        is_confined_turn: bool,
+        err: &RuntimeError,
+    ) {
+        let Some(node) = self.pager.graph().node(focus_id).copied() else {
+            return;
+        };
+        let is_public_space = is_space_public_eligible(
+            node.is_local_only,
+            node.transitive_tags,
+            node.transitive_restrict,
+        );
+        let route_public = is_public_space
+            && !is_confined_turn
+            && !matches!(
+                err,
+                RuntimeError::ConfidentialInputInPortableSpace(_)
+                    | RuntimeError::BroadcastLockoutActive(_)
+            );
+        let ep = self
+            .observer_index
+            .local_epoch(
+                focus_id,
+                if route_public {
+                    TelemetryScope::PublicOnly
+                } else {
+                    TelemetryScope::LocalInclusive
+                },
+            )
+            .raw();
+        let mut rec = ShadowTraceRecord::empty();
+        rec.space_id = focus_id.0;
+        rec.space_epoch = ep;
+        rec.domain = node.root_domain.code();
+        rec.layer_depth = node.depth;
+        rec.selected_slot = TRACE_NO_SLOT;
+        rec.diverged_parent_slot = TRACE_NO_SLOT;
+
+        match *err {
+            RuntimeError::RequiredParentUnavailable {
+                space_id,
+                parent_id,
+            } => {
+                rec.space_id = space_id.0;
+                rec.channel = TraceChannel::Critical.code();
+                rec.shadow_status = ShadowStatus::Undefined.code();
+                rec.outcome_lacuna = LACUNA_CODE_UNDEFINED;
+                rec.provenance_status = TraceProvenanceStatus::ProtectedViolation.code();
+                rec.trace_flags = TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE;
+                if let Some(slot_idx) = self
+                    .pager
+                    .graph()
+                    .parents(space_id)
+                    .iter()
+                    .position(|&p| p == parent_id)
+                {
+                    rec.diverged_parent_slot = slot_idx as u8;
+                    rec.diverged_parent_id = parent_id.0;
+                }
+            }
+            RuntimeError::SpaceFaultIsolated(_) => {
+                rec.channel = TraceChannel::Critical.code();
+                rec.shadow_status = ShadowStatus::Undefined.code();
+                rec.outcome_lacuna = LACUNA_CODE_UNDEFINED;
+                rec.provenance_status = TraceProvenanceStatus::Valid.code();
+                rec.trace_flags = TRACE_FLAG_FAULT_ISOLATED;
+            }
+            RuntimeError::ConfidentialInputInPortableSpace(_) => {
+                rec.channel = TraceChannel::Critical.code();
+                rec.shadow_status = ShadowStatus::Undefined.code();
+                rec.outcome_lacuna = LACUNA_CODE_UNDEFINED;
+                rec.provenance_status = TraceProvenanceStatus::Valid.code();
+                rec.trace_flags = TRACE_FLAG_EGRESS_BLOCKED;
+            }
+            RuntimeError::CasPreconditionFailed | RuntimeError::Pager(_) => {
+                rec.channel = TraceChannel::Routine.code();
+                rec.shadow_status = ShadowStatus::Evaluated.code();
+                rec.outcome_lacuna = 0;
+                rec.provenance_status = TraceProvenanceStatus::Disabled.code();
+            }
+            _ => return,
+        }
+
+        if route_public {
+            self.emit_public_trace(rec);
+        } else {
+            self.emit_confined_trace(rec);
         }
     }
 

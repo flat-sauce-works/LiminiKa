@@ -1137,7 +1137,7 @@ fn category5_container_exports_error_matrix() {
             LMNK_ERR_STRUCT_SIZE
         );
     }
-    for (bad_profile, bad_minor) in [(0u16, 0u16), (5u16, 0u16), (CONTAINER_PROFILE_STATE, 1u16)] {
+    for (bad_profile, bad_minor) in [(0u16, 0u16), (4u16, 0u16), (CONTAINER_PROFILE_STATE, 1u16)] {
         let mut bad_wp = wp;
         bad_wp.profile_kind = bad_profile;
         bad_wp.format_minor = bad_minor;

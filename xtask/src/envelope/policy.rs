@@ -991,6 +991,11 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
+        file: "substrate/interpretation/runtime/src/verify/mod.rs",
+        enum_name: "VerifyError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
         file: "substrate/interpretation/codec/src/ports.rs",
         enum_name: "StorageError",
         forbid_raw_string: true,
@@ -1038,6 +1043,11 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
         file: "substrate/interpretation/codec/src/seal/mod.rs",
         enum_name: "SlotSealError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "substrate/interpretation/codec/src/trace_codec.rs",
+        enum_name: "TraceCodecError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {

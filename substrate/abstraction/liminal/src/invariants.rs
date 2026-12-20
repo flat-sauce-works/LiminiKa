@@ -278,6 +278,9 @@ pub const CONTAINER_PROFILE_STATE: u16 = 1;
 /// Container profile ID `2`: disposable compiled calibration cache (`.lmnkc`).
 pub const CONTAINER_PROFILE_CACHE: u16 = 2;
 
+/// Container profile ID `3`: deterministic shadow-trace and skeleton replay container.
+pub const CONTAINER_PROFILE_TRACE: u16 = 3;
+
 /// Lower bound of the open fork-extension container profile range (`0x8000..=0xFFFF`).
 pub const CONTAINER_PROFILE_FORK_MIN: u16 = 0x8000;
 

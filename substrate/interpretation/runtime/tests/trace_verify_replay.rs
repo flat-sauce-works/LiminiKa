@@ -1,0 +1,810 @@
+// name: substrate/interpretation/runtime/tests/trace_verify_replay.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Integration verification for Phase 3B `Trace` and `Verify` root domains (`CELL-31` & `CELL-32`):
+//! - Zone-separated fixed-capacity `0`-alloc `PublicTraceStore` / `ConfinedTraceStore`
+//!   (`0`-bit paired-world non-interference, `Skip`/`Nominal` `0`-emit, `CriticalChannel` pinning +
+//!   saturation, `RoutineChannel` coalescing, `BroadcastProfile` scrub).
+//! - Two-level `Ingress-Snapshot` Replay (Level-1 `LMNK` `CONTAINER_PROFILE_TRACE = 3` offline
+//!   determinism + Level-1-only `ProvenancePin4` parent divergence pinpointing; Level-2 `LMR2`
+//!   AEAD sealed replay + same-`SlotKek` `LMSL` <-> `LMR2` cross-format rejection).
+//! - Non-vacuous positive-control `ddmin --map` shrinking (`12..=16 -> <= 2` steps) on both
+//!   multi-parent `required_parent_mask` / `ProvenancePin4` violations and `SecretEgressProbe`
+//!   violations, plus `PublicOnly` `ddmin --map` `0`-bit non-interference.
+
+use liminika_kernel::{
+    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, StepBudget,
+    TOPOLOGY_FLAG_ALLOW_BYPASS,
+};
+use liminika_liminal::{
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, Lacuna,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    ScopeFrame, ShadowStatus, TemporalKind,
+};
+use liminika_runtime::{
+    CounterNonceSource, CryptoError, DecayUnitSec, FirstDivergenceCell, GraphBlueprint,
+    HashAlgorithm, IngressSkeletonEntry, Level2ReplayPayload, MemoryBlobStore, NoopStateStore,
+    PageLocator, ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
+    ShadowBranchRequest, ShadowStepRequest, ShadowTraceRecord, SimEvent, SimEventKind, SlotId,
+    SlotKek, SlotKeyRing, SpaceBlueprint, SpaceId, StateSealCipher, StaticTelemetrySource,
+    StepRequest, TRACE_CRITICAL_CAPACITY, TRACE_FLAG_EGRESS_BLOCKED, TRACE_ROUTINE_CAPACITY,
+    TelemetryScope, TopologyGraph, TraceChannel, TraceCodecError, TraceProvenanceStatus,
+    VerifyError, WallClockSec, ddmin_minimize_bounded, decode_level1_trace_container,
+    encode_level1_trace_container, find_first_divergence_cell, first_divergence_from_trace,
+    format_ddmin_map_json, format_ddmin_map_mermaid, replay_level1_skeleton,
+    replay_level2_sealed_snapshot, scrub_bytes, seal_slot_bytes, simulate_blueprint_events,
+    store_level2_replay_blob, unseal_level2_replay_snapshot, unseal_slot_bytes,
+};
+
+struct DeterministicTestCipher;
+
+fn fnv_mix(seed: u64, data: &[u8]) -> u64 {
+    let mut h = seed ^ 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+impl StateSealCipher for DeterministicTestCipher {
+    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
+        self.digest_chunks(algo, &[data])
+    }
+
+    fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let mut h = 0x517c_c1b7_2722_0a95u64.wrapping_add((lane as u64).wrapping_mul(0x9e37));
+            for c in chunks {
+                h = fnv_mix(h, c);
+                h = fnv_mix(h, &(c.len() as u64).to_le_bytes());
+            }
+            dst.copy_from_slice(&h.to_le_bytes());
+        }
+        out
+    }
+
+    fn seal_aead_in_place(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 24],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; 16], CryptoError> {
+        let ks = self.digest_chunks(HashAlgorithm::Blake3, &[b"KS", key, nonce]);
+        for (i, b) in buffer.iter_mut().enumerate() {
+            *b ^= ks[i % 32] ^ (i.wrapping_mul(31) as u8);
+        }
+        let mac = self.digest_chunks(HashAlgorithm::Blake3, &[b"MAC", key, nonce, aad, buffer]);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&mac[..16]);
+        Ok(tag)
+    }
+
+    fn open_aead_in_place(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 24],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), CryptoError> {
+        let mac = self.digest_chunks(HashAlgorithm::Blake3, &[b"MAC", key, nonce, aad, buffer]);
+        if mac[..16] != *tag {
+            scrub_bytes(buffer);
+            return Err(CryptoError::AeadAuthFailed);
+        }
+        let ks = self.digest_chunks(HashAlgorithm::Blake3, &[b"KS", key, nonce]);
+        for (i, b) in buffer.iter_mut().enumerate() {
+            *b ^= ks[i % 32] ^ (i.wrapping_mul(31) as u8);
+        }
+        Ok(())
+    }
+}
+
+fn make_topology(ports: u8, local_only: bool) -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.port_count = ports;
+    for (i, slot) in topo.ports.iter_mut().enumerate().take(usize::from(ports)) {
+        let tag = if local_only {
+            PolicyTag::new(POLICY_TAG_LOCAL_ONLY)
+        } else {
+            PolicyTag::NONE
+        };
+        let restrict = if local_only {
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS
+        } else {
+            0
+        };
+        let role = if i == 0 {
+            PORT_ROLE_ANCHOR
+        } else {
+            PORT_ROLE_SUBSPACE
+        };
+        *slot = PortSpec::new(tag, restrict, role);
+    }
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    let mask = (1u16 << ports) - 1;
+    topo.lanes[0] = LaneSpec::new(mask, 0b01, 64, LANE_FLAG_BYPASS_OK);
+    topo
+}
+
+fn build_multi_parent_blueprint(extra_confined_roots: usize) -> GraphBlueprint {
+    let bounds = [
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+    ];
+    let res = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
+    let mk = |name: &str,
+              parents: Vec<ParentBinding>,
+              req_mask: u8,
+              local_only: bool,
+              sig: u32,
+              ports: u8,
+              domain: RootDomain| SpaceBlueprint {
+        name: name.to_string(),
+        parents,
+        required_parent_mask: req_mask,
+        role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: TemporalKind::Temporal,
+        is_local_only: local_only,
+        locality_sig_hint: sig,
+        space_tag: 1,
+        topology: make_topology(ports, local_only),
+        bound_specs: bounds,
+        residual: res,
+        page_locator: PageLocator {
+            blueprint_rel: format!("{name}.lmnk"),
+            state_rel: None,
+        },
+        executor_slot: None,
+        absence_mode: None,
+        root_domain: Some(domain),
+    };
+
+    // S0: guard_a (public root), S1: helper_b (public root),
+    // S2: join_child (parents = S0 | S1, required_parents = S0 [mask = 0b01]).
+    let mut spaces = vec![
+        mk(
+            "guard_a",
+            Vec::new(),
+            0,
+            false,
+            0x10_10_10_10,
+            4,
+            RootDomain::State,
+        ),
+        mk(
+            "helper_b",
+            Vec::new(),
+            0,
+            false,
+            0x20_20_20_20,
+            4,
+            RootDomain::Contact,
+        ),
+        mk(
+            "join_child",
+            vec![
+                ParentBinding { parent: 0, port: 1 },
+                ParentBinding { parent: 1, port: 1 },
+            ],
+            0b01,
+            false,
+            0x30_30_30_30,
+            2,
+            RootDomain::State,
+        ),
+    ];
+    for c in 0..extra_confined_roots {
+        spaces.push(mk(
+            &format!("confined_root_{c}"),
+            Vec::new(),
+            0,
+            true,
+            0xA0_00_00_01u32.wrapping_add(c as u32),
+            2,
+            RootDomain::State,
+        ));
+    }
+    GraphBlueprint {
+        spaces,
+        cross_links: Vec::new(),
+    }
+}
+
+#[test]
+fn trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub() {
+    let bp_zero = build_multi_parent_blueprint(0);
+    let bp_many = build_multi_parent_blueprint(3);
+    let origin = WallClockSec::new(1_770_000_000);
+    let mut w0 = Runtime::new(
+        &bp_zero,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("w0");
+    let mut wn = Runtime::new(
+        &bp_many,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("wn");
+
+    let tel = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut pub_nom = KernelInput::empty();
+    pub_nom.scope = ScopeFrame::new(0b01, 0b01, 0);
+    pub_nom.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    pub_nom.observations[0].confidence_q7 = 100;
+    pub_nom.observations[0].locality_sig = 0x10_10_10_10;
+
+    let mut pub_alt = pub_nom;
+    pub_alt.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
+    pub_alt.observations[0].locality_sig = 0x20_20_20_20;
+
+    let mut secret_in = pub_nom;
+    secret_in.observations[0].policy_tag |= POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    secret_in.observations[0].restrict_mask |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+
+    // 1. Quiet Nominal steps emit strictly 0 trace records in both worlds.
+    for rt in [&mut w0, &mut wn] {
+        let mut b = StepBudget::new(4);
+        let _ = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &pub_nom,
+                    query_sig: 0x10_10_10_10,
+                    telemetry: &tel,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(5),
+                },
+                None,
+            )
+            .expect("nominal public step");
+        assert_eq!(rt.public_trace_store().total_emitted(), 0);
+    }
+
+    // 2. Heavy confined activity in World N (confined steps, confined residency release,
+    //    confined shadow convergence, and confidential-in-portable rejection).
+    for c_idx in 3..6u32 {
+        let mut b = StepBudget::new(4);
+        let _ = wn
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(c_idx),
+                    base_input: &secret_in,
+                    query_sig: 0xA0_00_00_01,
+                    telemetry: &tel,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(10 + u64::from(c_idx)),
+                },
+                None,
+            )
+            .expect("confined step");
+        let _ = wn
+            .release_residency(SpaceId(c_idx))
+            .expect("confined release");
+    }
+    let mut b_conf_sh = StepBudget::new(4);
+    let _ = wn
+        .step_shadow_confined(
+            ShadowStepRequest {
+                branches: [
+                    Some(ShadowBranchRequest {
+                        focus_id: SpaceId(3),
+                        base_input: &secret_in,
+                        query_sig: 0xA0_00_00_01,
+                        cost: 10,
+                        branch_tag: 101,
+                        masked: false,
+                    }),
+                    Some(ShadowBranchRequest {
+                        focus_id: SpaceId(4),
+                        base_input: &secret_in,
+                        query_sig: 0xA0_00_00_02,
+                        cost: 20,
+                        branch_tag: 102,
+                        masked: false,
+                    }),
+                    None,
+                    None,
+                ],
+                required_mask: 0,
+                telemetry: &tel,
+                hop_budget: &mut b_conf_sh,
+                now_unix_sec: origin.saturating_add_sec(25),
+            },
+            None,
+        )
+        .expect("confined shadow");
+    let mut b_bad = StepBudget::new(4);
+    assert!(matches!(
+        wn.step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &secret_in,
+                query_sig: 0x10_10_10_10,
+                telemetry: &tel,
+                hop_budget: &mut b_bad,
+                now_unix_sec: origin.saturating_add_sec(30),
+            },
+            None,
+        ),
+        Err(RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0)))
+    ));
+    assert!(wn.confined_trace_total_emitted() >= 5);
+    assert_eq!(wn.public_trace_store().total_emitted(), 0);
+
+    // 3. Identical public Shadow convergence + public residency release in both worlds.
+    for rt in [&mut w0, &mut wn] {
+        let mut b = StepBudget::new(4);
+        let sh = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &pub_nom,
+                            query_sig: 0x10_10_10_10,
+                            cost: 15,
+                            branch_tag: 700,
+                            masked: false,
+                        }),
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(1),
+                            base_input: &pub_alt,
+                            query_sig: 0x20_20_20_20,
+                            cost: 25,
+                            branch_tag: 701,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                    ],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(40),
+                },
+                None,
+            )
+            .expect("public shadow");
+        assert_eq!(sh.verdict.status(), ShadowStatus::Evaluated);
+        let _ = rt.release_residency(SpaceId(0)).expect("public release");
+    }
+
+    // 4. Bit-exact 0-bit NI on PublicTraceStore AND Level-1 LMNK (profile_kind = 3) bytes!
+    assert_eq!(
+        w0.public_trace_store().total_emitted(),
+        wn.public_trace_store().total_emitted()
+    );
+    assert_eq!(
+        w0.public_trace_store().snapshot_records(),
+        wn.public_trace_store().snapshot_records()
+    );
+    assert_eq!(w0.public_trace_store().total_emitted(), 2);
+
+    let cipher = DeterministicTestCipher;
+    let l1_0 = encode_level1_trace_container(
+        &w0.public_trace_store()
+            .to_level1_bundle(w0.graph().public_base_crc32(), Vec::new()),
+        &cipher,
+    )
+    .expect("encode L1 w0");
+    let l1_n = encode_level1_trace_container(
+        &wn.public_trace_store()
+            .to_level1_bundle(wn.graph().public_base_crc32(), Vec::new()),
+        &cipher,
+    )
+    .expect("encode L1 wn");
+    assert_eq!(l1_0, l1_n, "Level-1 LMNK trace bytes must be 0-bit NI");
+
+    // 5. BroadcastProfile lockout scrubs ConfinedTraceStore irreversibly.
+    let batch_before = wn
+        .confined_trace_snapshot()
+        .expect("confined batch before lock");
+    assert!(!batch_before.is_empty());
+    let _profile = wn.lock_broadcast_profile();
+    assert!(wn.confined_trace_snapshot().is_none());
+    assert_eq!(wn.confined_trace_total_emitted(), 0);
+}
+
+#[test]
+fn trace_critical_pinning_saturation_routine_coalescing_and_shadow_eval_emission() {
+    let mut store = liminika_runtime::PublicTraceStore::new();
+    for i in 0..(TRACE_CRITICAL_CAPACITY + 7) {
+        let mut r = ShadowTraceRecord::empty();
+        r.step_index = i as u64 + 1;
+        r.space_id = (i % 4) as u32;
+        r.channel = TraceChannel::Critical.code();
+        r.shadow_status = ShadowStatus::Undefined.code();
+        r.outcome_lacuna = LACUNA_CODE_UNDEFINED;
+        r.trace_flags = TRACE_FLAG_EGRESS_BLOCKED;
+        assert!(store.record(r));
+    }
+    assert_eq!(store.critical_len(), TRACE_CRITICAL_CAPACITY);
+    assert_eq!(store.critical_overflow_count(), 7);
+    assert_eq!(store.critical_records()[0].step_index, 1);
+
+    for i in 0..(TRACE_ROUTINE_CAPACITY + 9) {
+        let mut r = ShadowTraceRecord::empty();
+        r.step_index = 1_000 + i as u64;
+        r.space_id = 1;
+        r.channel = TraceChannel::Routine.code();
+        r.shadow_status = ShadowStatus::Evaluated.code();
+        r.outcome_lacuna = LACUNA_CODE_INTERIOR;
+        r.selected_slot = 0;
+        assert!(store.record(r));
+    }
+    assert_eq!(store.routine_len(), TRACE_ROUTINE_CAPACITY);
+    assert_eq!(store.routine_coalesced_count(), 9);
+}
+
+#[test]
+fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
+    let bp = build_multi_parent_blueprint(1);
+    let graph = TopologyGraph::from_blueprint(&bp).expect("graph");
+    let cipher = DeterministicTestCipher;
+    let nonces = CounterNonceSource::new(77);
+    let origin = WallClockSec::new(1_770_000_000);
+
+    // 1. Trigger a real FaultIsolated on parent S0 (SpaceId(0)!) via an Undefined pulse,
+    //    then step S2 (`required_parents = S0 [slot 0]`) so `RequiredParentUnavailable` fires
+    //    and records `diverged_parent_slot = 0, diverged_parent_id = 0`.
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt");
+    let tel = StaticTelemetrySource::new([1_024, 1_024]);
+    let mut fault_in = KernelInput::empty();
+    fault_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    fault_in.observations[0].lacuna_code = LACUNA_CODE_UNDEFINED;
+    fault_in.observations[0].confidence_q7 = 100;
+    let mut b1 = StepBudget::new(4);
+    let fault_out = rt
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &fault_in,
+                query_sig: 0x10_10_10_10,
+                telemetry: &tel,
+                hop_budget: &mut b1,
+                now_unix_sec: origin.saturating_add_sec(5),
+            },
+            None,
+        )
+        .expect("fault latches S0");
+    assert!(fault_out.pulse.is_fault());
+
+    let mut nom_in = KernelInput::empty();
+    nom_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    nom_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    nom_in.observations[0].confidence_q7 = 100;
+    let mut b2 = StepBudget::new(4);
+    let req_err = rt
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(2),
+                base_input: &nom_in,
+                query_sig: 0x30_30_30_30,
+                telemetry: &tel,
+                hop_budget: &mut b2,
+                now_unix_sec: origin.saturating_add_sec(10),
+            },
+            None,
+        )
+        .expect_err("S2 must fail closed on unavailable required parent S0");
+    assert_eq!(
+        req_err,
+        RuntimeError::RequiredParentUnavailable {
+            space_id: SpaceId(2),
+            parent_id: SpaceId(0),
+        }
+    );
+
+    // Encode Level-1 trace container (profile_kind = 3) and pinpoint FirstDivergenceCell
+    // strictly from Level 1 without decrypting Level 2.
+    let records = rt.public_trace_store().snapshot_records();
+    let req_cell = records
+        .iter()
+        .find(|r| r.provenance_status == TraceProvenanceStatus::ProtectedViolation.code())
+        .map(|r| FirstDivergenceCell::from_trace_record(Lacuna::Interior, r))
+        .expect("ProtectedViolation trace record");
+    assert_eq!(req_cell.space_id, 2);
+    assert_eq!(
+        req_cell.provenance_status,
+        TraceProvenanceStatus::ProtectedViolation
+    );
+    assert_eq!(req_cell.diverged_parent_slot, 0);
+    assert_eq!(req_cell.diverged_parent_id, 0);
+
+    // 2. Full Level-1 deterministic Ingress-Snapshot Replay (INV-10).
+    let ingress = vec![
+        IngressSkeletonEntry {
+            step_index: 0,
+            now_unix_sec: 1_770_000_005,
+            space_id: 0,
+            query_sig: 0x10_10_10_10,
+            event_kind: 0,
+            conflict_q7: 0,
+            hop_budget: 8,
+            flags: 0,
+            reserved_u32: 0,
+        },
+        IngressSkeletonEntry {
+            step_index: 1,
+            now_unix_sec: 1_770_000_010,
+            space_id: 2,
+            query_sig: 0x30_30_30_30,
+            event_kind: 1,
+            conflict_q7: 64,
+            hop_budget: 8,
+            flags: 0,
+            reserved_u32: 0,
+        },
+    ];
+    let baseline_rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("baseline rt");
+    let baseline_bundle = baseline_rt
+        .public_trace_store()
+        .to_level1_bundle(graph.public_base_crc32(), ingress.clone());
+    let l1_bytes = encode_level1_trace_container(&baseline_bundle, &cipher).expect("encode L1");
+    let (_dec, l1_digest) = decode_level1_trace_container(&l1_bytes, &cipher).expect("decode L1");
+
+    let l1_rep = replay_level1_skeleton(&bp, &l1_bytes, &cipher).expect("replay L1");
+    assert!(l1_rep.deterministic_match);
+    assert_eq!(l1_rep.steps_replayed, 2);
+    assert_eq!(l1_rep.derivations.len(), 2);
+    assert_eq!(l1_rep.first_divergence, None);
+
+    // Comparing clean baseline against faulted trace pinpoints the exact first divergence cell.
+    let diff_cell =
+        find_first_divergence_cell(&l1_rep.replayed_records, &records).expect("divergence");
+    assert_eq!(diff_cell.space_id, 0);
+    assert_eq!(diff_cell.observed_lacuna, Lacuna::Undefined);
+    assert!(first_divergence_from_trace(&records).is_some());
+
+    // 3. Level-2 LMR2 AEAD Replay over LocalBlobStore + same-KEK LMSL <-> LMR2 mutual rejection.
+    let kek_raw = [0x6Bu8; 32];
+    let kek = SlotKek::from_bytes(kek_raw).expect("kek");
+    let ring =
+        SlotKeyRing::new(SlotKek::from_bytes(kek_raw).expect("ring kek"), None).expect("ring");
+    let blobs = MemoryBlobStore::new();
+    let conf_rec = *records.last().expect("rec");
+    let secret_payload = b"confined-level2-replay-payload";
+    let payload = Level2ReplayPayload {
+        public_base_crc32: graph.public_base_crc32(),
+        level1_blake3: l1_digest,
+        confined_records: &[conf_rec],
+        opaque_payload: secret_payload,
+    };
+    let stored_len = store_level2_replay_blob(
+        &blobs,
+        "replay/session0.lmr2",
+        &payload,
+        &kek,
+        &cipher,
+        &nonces,
+    )
+    .expect("store L2");
+    assert!(stored_len > 4096);
+
+    let (rep2, snap) = replay_level2_sealed_snapshot(
+        &bp,
+        &l1_bytes,
+        &blobs,
+        "replay/session0.lmr2",
+        &kek,
+        &cipher,
+    )
+    .expect("replay L2");
+    assert!(rep2.deterministic_match);
+    assert_eq!(snap.confined_record_count(), 1);
+    assert_eq!(snap.confined_record_at(0), Some(conf_rec));
+    let expected_hash = cipher.digest(HashAlgorithm::Blake3, secret_payload);
+    assert!(snap.verify_opaque_payload_digest(&cipher, &expected_hash));
+
+    // Same-KEK LMSL <-> LMR2 cross-format transplant fails closed.
+    let lmsl_bytes = seal_slot_bytes(
+        b"inner-lmnk-bytes",
+        SlotId::SlotA,
+        1,
+        [0x11u8; 32],
+        &ring,
+        &cipher,
+        &nonces,
+    )
+    .expect("seal LMSL");
+    assert_eq!(
+        unseal_level2_replay_snapshot(&lmsl_bytes, &kek, &cipher).unwrap_err(),
+        TraceCodecError::MalformedEnvelope
+    );
+    let raw_lmr2 =
+        liminika_runtime::LocalBlobStore::get_blob(&blobs, "replay/session0.lmr2", 1_048_576)
+            .unwrap()
+            .expect("lmr2 bytes");
+    assert!(
+        unseal_slot_bytes(
+            &raw_lmr2,
+            SlotId::SlotA,
+            [0x11u8; 32],
+            SEAL_SCHEME_XCHACHA20_POLY1305,
+            &ring,
+            &cipher,
+        )
+        .is_err()
+    );
+
+    // Fire all VerifyError variants for 100% Display & branch coverage.
+    let empty_bundle = baseline_rt
+        .public_trace_store()
+        .to_level1_bundle(graph.public_base_crc32(), Vec::new());
+    let empty_l1 = encode_level1_trace_container(&empty_bundle, &cipher).expect("empty L1");
+    assert_eq!(
+        replay_level1_skeleton(&bp, &empty_l1, &cipher).unwrap_err(),
+        VerifyError::EmptyIngress
+    );
+    for err in [
+        VerifyError::TraceCodec(TraceCodecError::MissingBlob),
+        VerifyError::Runtime(RuntimeError::CasPreconditionFailed),
+        VerifyError::TopologyBaseMismatch {
+            expected_crc32: 1,
+            observed_crc32: 2,
+        },
+        VerifyError::Level2BindingMismatch,
+        VerifyError::StepLimitExceeded,
+        VerifyError::EmptyIngress,
+    ] {
+        assert!(!err.to_string().is_empty());
+    }
+}
+
+#[test]
+fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with_public_ni() {
+    // 1. Positive control A: 12-step noisy sequence on a multi-parent DAG where step 9 triggers
+    //    a `RequiredParentUnavailable` / `ProvenancePin4` fault -> ddmin shrinks to <= 2 steps
+    //    and renders both coordinate JSON + PROVENANCE_CONFLICT Mermaid edge.
+    let bp_dag = build_multi_parent_blueprint(2);
+    let graph_dag = TopologyGraph::from_blueprint(&bp_dag).expect("dag graph");
+    let mut noisy_12: Vec<SimEvent> = (0..12)
+        .map(|i| SimEvent {
+            step_index: i,
+            space_index: i % 2,
+            kind: SimEventKind::PublicNominal,
+            conflict_q7: 0,
+        })
+        .collect();
+    // Inject trigger pair at steps 4 (fault parent S0) and 9 (step child S2 requiring parent S0).
+    noisy_12[4] = SimEvent {
+        step_index: 4,
+        space_index: 0,
+        kind: SimEventKind::PublicTension,
+        conflict_q7: 127,
+    };
+    noisy_12[9] = SimEvent {
+        step_index: 9,
+        space_index: 2,
+        kind: SimEventKind::PublicNominal,
+        conflict_q7: 0,
+    };
+    let shrunk_mp = ddmin_minimize_bounded(&noisy_12, 256, 256, |sub| {
+        let has_fault_parent = sub
+            .iter()
+            .position(|e| e.space_index == 0 && e.conflict_q7 == 127);
+        let has_child_after = has_fault_parent
+            .is_some_and(|p_pos| sub[p_pos + 1..].iter().any(|e| e.space_index == 2));
+        has_fault_parent.is_some() && has_child_after
+    });
+    assert_eq!(shrunk_mp.original_len, 12);
+    assert_eq!(shrunk_mp.minimal_events.len(), 2);
+    assert!(!shrunk_mp.truncated);
+    assert!(shrunk_mp.probes_executed > 0);
+    assert_eq!(shrunk_mp.minimal_events[0].step_index, 4);
+    assert_eq!(shrunk_mp.minimal_events[1].step_index, 9);
+
+    let mut mp_report = simulate_blueprint_events(&bp_dag, &noisy_12[..2]).expect("base rep");
+    mp_report.passed = false;
+    mp_report.original_trace_len = 12;
+    mp_report.minimal_counterexample = shrunk_mp.minimal_events;
+    mp_report.ddmin_evaluations = shrunk_mp.probes_executed as usize;
+    mp_report.first_divergence_cell = Some(FirstDivergenceCell {
+        step_index: 9,
+        space_id: 2,
+        domain: RootDomain::State,
+        layer_depth: 1,
+        epoch_delta: 1,
+        expected_lacuna: Lacuna::Interior,
+        observed_lacuna: Lacuna::Undefined,
+        why_rejected_mask: 0x01,
+        provenance_status: TraceProvenanceStatus::ProtectedViolation,
+        diverged_parent_slot: 0,
+        diverged_parent_id: 0,
+    });
+    let mp_mermaid = format_ddmin_map_mermaid(&graph_dag, &mp_report, TelemetryScope::PublicOnly);
+    assert!(mp_mermaid.contains("PROVENANCE_CONFLICT slot=0"));
+    assert!(mp_mermaid.contains("[FIRST_DIVERGENCE]"));
+    assert!(!mp_mermaid.contains("confined_root_"));
+    let mp_json = format_ddmin_map_json(
+        "multi_parent.lmnk",
+        &graph_dag,
+        &mp_report,
+        TelemetryScope::PublicOnly,
+    );
+    assert!(mp_json.contains("\"provenance_status\": \"ProtectedViolation\""));
+    assert!(mp_json.contains("\"diverged_parent_slot\": 0"));
+    assert!(mp_json.contains("\"diverged_parent_id\": 0"));
+    assert!(!mp_json.contains("confined_root_"));
+
+    // 2. Positive control B: 14-step noisy sequence with a SecretEgressProbe trigger shrinks to 1.
+    let mut noisy_14: Vec<SimEvent> = (0..14)
+        .map(|i| SimEvent {
+            step_index: i,
+            space_index: i % 2,
+            kind: SimEventKind::PublicNominal,
+            conflict_q7: 0,
+        })
+        .collect();
+    noisy_14[11] = SimEvent {
+        step_index: 11,
+        space_index: 1,
+        kind: SimEventKind::SecretEgressProbe,
+        conflict_q7: 64,
+    };
+    let shrunk_egress = ddmin_minimize_bounded(&noisy_14, 256, 256, |sub| {
+        sub.iter()
+            .any(|e| e.kind == SimEventKind::SecretEgressProbe && e.space_index == 1)
+    });
+    assert_eq!(shrunk_egress.minimal_events.len(), 1);
+    assert_eq!(shrunk_egress.minimal_events[0].step_index, 11);
+    assert!(!shrunk_egress.truncated);
+
+    // 3. PublicOnly ddmin --map 0-bit non-interference: 0 confined spaces vs 2 confined sibling spaces.
+    let bp_pub_only = build_multi_parent_blueprint(0);
+    let graph_pub_only = TopologyGraph::from_blueprint(&bp_pub_only).expect("pub graph");
+    let mut pub_rep = simulate_blueprint_events(&bp_pub_only, &noisy_12[..2]).expect("pub rep");
+    pub_rep.passed = mp_report.passed;
+    pub_rep.original_trace_len = mp_report.original_trace_len;
+    pub_rep.minimal_counterexample = mp_report.minimal_counterexample.clone();
+    pub_rep.ddmin_evaluations = mp_report.ddmin_evaluations;
+    pub_rep.first_divergence_cell = mp_report.first_divergence_cell;
+
+    assert_eq!(
+        format_ddmin_map_json(
+            "multi_parent.lmnk",
+            &graph_pub_only,
+            &pub_rep,
+            TelemetryScope::PublicOnly
+        ),
+        mp_json,
+        "PublicOnly ddmin --map JSON must be 0-bit NI under confined sibling spaces"
+    );
+    assert_eq!(
+        format_ddmin_map_mermaid(&graph_pub_only, &pub_rep, TelemetryScope::PublicOnly),
+        mp_mermaid,
+        "PublicOnly ddmin --map Mermaid must be 0-bit NI under confined sibling spaces"
+    );
+
+    // 4. Anti-DoS truncation positive control: max_evals = 2 must set truncated = true.
+    let trunc = ddmin_minimize_bounded(&noisy_14, 256, 2, |_| true);
+    assert!(trunc.truncated);
+    assert_eq!(trunc.probes_executed, 2);
+}

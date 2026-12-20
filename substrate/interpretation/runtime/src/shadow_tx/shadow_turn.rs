@@ -5,6 +5,7 @@
 //! ([`crate::Runtime::step_shadow_public`], [`crate::Runtime::step_shadow_confined`]) and
 //! non-mutating runtime preview/probe helpers (`0 unsafe`, `0 float`, `0 std::fs`, WASM).
 
+use liminika_codec::{ShadowTraceRecord, TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus};
 use liminika_core::TraceBank;
 use liminika_kernel::{KernelInput, LANE_FLAG_EGRESS_PATH, SpaceTopology, StepBudget};
 use liminika_liminal::{
@@ -15,7 +16,7 @@ use liminika_liminal::{
     PublicShadowFrame, Q7_MAX, Q7_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
     RESTRICT_UPWARD_TAINT_MASK, SHADOW_BRANCH_FLAG_BYPASS_OK, SHADOW_BRANCH_FLAG_CONFINED,
     SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED, SHADOW_MAX_BRANCHES, ScopeFrame,
-    ShadowBranch, ShadowError, TemporalKind, pack_pulse_state,
+    ShadowBranch, ShadowError, ShadowStatus, TemporalKind, pack_pulse_state,
 };
 
 use crate::clock::{AbsenceClockMode, WallClockSec};
@@ -32,6 +33,17 @@ use crate::topology_graph::{SpaceId, SpaceNode};
 use super::arena::{ReservedTurnInit, StagedTurnDelta, TxLifecycleState};
 use super::cas::{ReadOnlyRuntimeView, StageTurnParams, input_has_confidential_observation};
 use super::{ConfinedShadowTurnOutcome, PublicShadowTurnOutcome, ShadowStepRequest};
+
+struct ShadowVerdictTrace {
+    space_id: SpaceId,
+    status: ShadowStatus,
+    outcome_lacuna: Lacuna,
+    selected_slot: Option<u8>,
+    why_rejected_mask: u8,
+    selected_cost: u32,
+    selected_branch_tag: u32,
+    confined_zone: bool,
+}
 
 impl Runtime {
     /// Evaluates up to `4` independent public-zone candidate branches against the current live
@@ -197,6 +209,16 @@ impl Runtime {
 
         let Some(winner_slot) = verdict.selected_slot() else {
             self.public_shadow_arena.clear_all();
+            self.record_shadow_verdict_trace(ShadowVerdictTrace {
+                space_id: branch_focus_ids[0],
+                status: verdict.status(),
+                outcome_lacuna: verdict.outcome_lacuna(),
+                selected_slot: None,
+                why_rejected_mask: verdict.why_rejected_mask(),
+                selected_cost: 0,
+                selected_branch_tag: 0,
+                confined_zone: false,
+            });
             return Ok(PublicShadowTurnOutcome {
                 verdict,
                 committed_outcome: None,
@@ -222,6 +244,16 @@ impl Runtime {
         self.public_shadow_arena.clear_all();
 
         let outcome = commit_res?;
+        self.record_shadow_verdict_trace(ShadowVerdictTrace {
+            space_id: branch_focus_ids[w],
+            status: verdict.status(),
+            outcome_lacuna: verdict.outcome_lacuna(),
+            selected_slot: Some(winner_slot),
+            why_rejected_mask: verdict.why_rejected_mask(),
+            selected_cost: verdict.selected_cost(),
+            selected_branch_tag: verdict.selected_branch_tag(),
+            confined_zone: false,
+        });
         Ok(PublicShadowTurnOutcome {
             verdict,
             committed_outcome: Some(outcome),
@@ -412,6 +444,16 @@ impl Runtime {
 
         let Some(winner_slot) = verdict.selected_slot() else {
             self.confined_shadow_arena.scrub_turn();
+            self.record_shadow_verdict_trace(ShadowVerdictTrace {
+                space_id: branch_focus_ids[0],
+                status: verdict.status(),
+                outcome_lacuna: verdict.outcome_lacuna(),
+                selected_slot: None,
+                why_rejected_mask: verdict.why_rejected_mask(),
+                selected_cost: 0,
+                selected_branch_tag: 0,
+                confined_zone: true,
+            });
             return Ok(ConfinedShadowTurnOutcome::new(
                 verdict,
                 None,
@@ -437,11 +479,64 @@ impl Runtime {
         self.confined_shadow_arena.scrub_turn();
 
         let outcome = commit_res?;
+        self.record_shadow_verdict_trace(ShadowVerdictTrace {
+            space_id: branch_focus_ids[w],
+            status: verdict.status(),
+            outcome_lacuna: verdict.outcome_lacuna(),
+            selected_slot: Some(winner_slot),
+            why_rejected_mask: verdict.why_rejected_mask(),
+            selected_cost: verdict.selected_cost(),
+            selected_branch_tag: verdict.selected_branch_tag(),
+            confined_zone: true,
+        });
         Ok(ConfinedShadowTurnOutcome::new(
             verdict,
             Some(outcome),
             TxLifecycleState::Active,
         ))
+    }
+
+    fn record_shadow_verdict_trace(&mut self, trace: ShadowVerdictTrace) {
+        if matches!(trace.status, ShadowStatus::Skip | ShadowStatus::Nominal) {
+            return;
+        }
+        let Some(node) = self.pager.graph().node(trace.space_id).copied() else {
+            return;
+        };
+        let ep = self
+            .observer_index
+            .local_epoch(
+                trace.space_id,
+                if trace.confined_zone {
+                    TelemetryScope::LocalInclusive
+                } else {
+                    TelemetryScope::PublicOnly
+                },
+            )
+            .raw();
+        let mut rec = ShadowTraceRecord::empty();
+        rec.space_id = trace.space_id.0;
+        rec.space_epoch = ep;
+        rec.selected_cost = trace.selected_cost;
+        rec.selected_branch_tag = trace.selected_branch_tag;
+        rec.domain = node.root_domain.code();
+        rec.layer_depth = node.depth;
+        rec.channel = if trace.status == ShadowStatus::Undefined {
+            TraceChannel::Critical.code()
+        } else {
+            TraceChannel::Routine.code()
+        };
+        rec.shadow_status = trace.status.code();
+        rec.outcome_lacuna = trace.outcome_lacuna.code();
+        rec.selected_slot = trace.selected_slot.unwrap_or(TRACE_NO_SLOT);
+        rec.why_rejected_mask = trace.why_rejected_mask & 0x0F;
+        rec.provenance_status = TraceProvenanceStatus::Valid.code();
+        rec.diverged_parent_slot = TRACE_NO_SLOT;
+        if trace.confined_zone {
+            self.emit_confined_trace(rec);
+        } else {
+            self.emit_public_trace(rec);
+        }
     }
 
     /// Non-mutating preview of `id`'s surviving `TraceBank` after applying the

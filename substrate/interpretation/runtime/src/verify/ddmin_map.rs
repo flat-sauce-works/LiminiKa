@@ -1,0 +1,471 @@
+// name: substrate/interpretation/runtime/src/verify/ddmin_map.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Bounded single-run `ddmin --map` counterexample minimizer and dual-format renderers
+//! (`0 unsafe`, `0 float`, `0 std::fs`, `0` external JSON crates, WASM-compatible):
+//! 1. **Structured coordinate JSON** (`Domain x LayerDepth x epoch_delta x why_rejected_mask x
+//!    provenance_status x diverged_parent_slot x diverged_parent_id`; zero host paths, zero
+//!    secret payloads).
+//! 2. **Layered Mermaid / terminal DAG map** highlighting [`FirstDivergenceCell`] and
+//!    `ProvenancePin4` parent-conflict edges while enforcing `TelemetryScope::PublicOnly`
+//!    `0`-bit non-interference.
+
+use std::fmt::Write as _;
+
+use liminika_codec::{RootDomain, TRACE_NO_SLOT};
+
+const fn root_domain_label(domain: RootDomain) -> &'static str {
+    match domain {
+        RootDomain::State => "state",
+        RootDomain::Contact => "contact",
+        RootDomain::Trace => "trace",
+        RootDomain::Verify => "verify",
+    }
+}
+
+use crate::telemetry_map::{TelemetryScope, is_space_public_eligible};
+use crate::topology_graph::{SpaceId, TopologyGraph};
+use crate::verify::{FirstDivergenceCell, SimulationReport, escape_json};
+
+/// Hard upper bound on input events accepted by bounded single-run `ddmin --map`.
+pub const MAX_DDMIN_STEPS: usize = 256;
+
+/// Hard upper bound on predicate evaluations performed by bounded `ddmin` shrinking.
+pub const MAX_DDMIN_EVALUATIONS: usize = 256;
+
+/// Bounded single-run `ddmin` shrinking report with anti-DoS truncation telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdminRunReport<E> {
+    /// Original event slice length (after capping to `max_steps`).
+    pub original_len: usize,
+    /// Minimized reproducing subsequence.
+    pub minimal_events: Vec<E>,
+    /// Total predicate probes executed during shrinking.
+    pub probes_executed: u32,
+    /// `true` iff shrinking stopped early because `max_steps` or `max_evals` ceiling was hit.
+    pub truncated: bool,
+}
+
+/// Classical bounded Delta-Debugging (`ddmin`) shrinker returning full anti-DoS probe telemetry
+/// (`probes_executed`, `truncated`).
+#[must_use]
+pub fn ddmin_minimize_bounded<E: Clone, F>(
+    events: &[E],
+    max_steps: usize,
+    max_evals: usize,
+    mut fails: F,
+) -> DdminRunReport<E>
+where
+    F: FnMut(&[E]) -> bool,
+{
+    let step_cap = max_steps.min(MAX_DDMIN_STEPS);
+    let step_truncated = events.len() > step_cap;
+    let capped = &events[..events.len().min(step_cap)];
+    let mut current: Vec<E> = capped.to_vec();
+    if current.len() <= 1 || max_evals == 0 {
+        return DdminRunReport {
+            original_len: capped.len(),
+            minimal_events: current,
+            probes_executed: 0,
+            truncated: step_truncated || (capped.len() > 1 && max_evals == 0),
+        };
+    }
+
+    let mut evals = 0usize;
+    let mut n = 2usize;
+    let mut converged = false;
+
+    while current.len() >= 2 && evals < max_evals {
+        let len = current.len();
+        let chunk_size = len.div_ceil(n);
+        let mut reduced = false;
+
+        // Pass 1: try each individual chunk.
+        let mut start = 0usize;
+        while start < len && evals < max_evals {
+            let end = (start + chunk_size).min(len);
+            let candidate = &current[start..end];
+            if !candidate.is_empty() && candidate.len() < len {
+                evals += 1;
+                if fails(candidate) {
+                    current = candidate.to_vec();
+                    n = 2;
+                    reduced = true;
+                    break;
+                }
+            }
+            start = end;
+        }
+        if reduced {
+            continue;
+        }
+
+        // Pass 2: try each complement (removing one chunk).
+        start = 0;
+        while start < len && evals < max_evals {
+            let end = (start + chunk_size).min(len);
+            let mut complement = Vec::with_capacity(len.saturating_sub(end - start));
+            complement.extend_from_slice(&current[..start]);
+            complement.extend_from_slice(&current[end..]);
+            if !complement.is_empty() && complement.len() < len {
+                evals += 1;
+                if fails(&complement) {
+                    current = complement;
+                    n = n.saturating_sub(1).max(2);
+                    reduced = true;
+                    break;
+                }
+            }
+            start = end;
+        }
+        if reduced {
+            continue;
+        }
+
+        if n >= len {
+            converged = true;
+            break;
+        }
+        n = (n.saturating_mul(2)).min(len);
+    }
+
+    if current.len() <= 1 {
+        converged = true;
+    }
+
+    DdminRunReport {
+        original_len: capped.len(),
+        minimal_events: current,
+        probes_executed: evals.min(u32::MAX as usize) as u32,
+        truncated: step_truncated || !converged,
+    }
+}
+
+/// Classical bounded Delta-Debugging (`ddmin`) shrinker returning `(minimized_events, evals)`.
+#[must_use]
+pub fn ddmin_minimize<E: Clone, F>(events: &[E], max_evals: usize, fails: F) -> (Vec<E>, usize)
+where
+    F: FnMut(&[E]) -> bool,
+{
+    let rep = ddmin_minimize_bounded(events, MAX_DDMIN_STEPS, max_evals, fails);
+    (rep.minimal_events, rep.probes_executed as usize)
+}
+
+fn write_first_divergence_json(out: &mut String, cell: &FirstDivergenceCell, indent: &str) {
+    out.push_str("{\n");
+    let _ = writeln!(out, "{indent}  \"step_index\": {},", cell.step_index);
+    let _ = writeln!(out, "{indent}  \"space_id\": {},", cell.space_id);
+    let _ = writeln!(
+        out,
+        "{indent}  \"domain\": \"{}\",",
+        root_domain_label(cell.domain)
+    );
+    let _ = writeln!(out, "{indent}  \"layer_depth\": {},", cell.layer_depth);
+    let _ = writeln!(out, "{indent}  \"epoch_delta\": {},", cell.epoch_delta);
+    let _ = writeln!(
+        out,
+        "{indent}  \"expected_lacuna\": \"{:?}\",",
+        cell.expected_lacuna
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"observed_lacuna\": \"{:?}\",",
+        cell.observed_lacuna
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"why_rejected_mask\": \"0x{:02x}\",",
+        cell.why_rejected_mask
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"provenance_status\": \"{:?}\",",
+        cell.provenance_status
+    );
+    if cell.diverged_parent_slot <= 3 {
+        let _ = writeln!(
+            out,
+            "{indent}  \"diverged_parent_slot\": {},",
+            cell.diverged_parent_slot
+        );
+        let _ = writeln!(
+            out,
+            "{indent}  \"diverged_parent_id\": {}",
+            cell.diverged_parent_id
+        );
+    } else {
+        let _ = writeln!(out, "{indent}  \"diverged_parent_slot\": null,");
+        let _ = writeln!(out, "{indent}  \"diverged_parent_id\": null");
+    }
+    let _ = write!(out, "{indent}}}");
+}
+
+/// Renders structured `ddmin --map` coordinate JSON (`0` external JSON crates, `0 B` host paths,
+/// `0 B` confined secrets when `scope == TelemetryScope::PublicOnly`).
+#[must_use]
+pub fn format_ddmin_map_json(
+    label: &str,
+    graph: &TopologyGraph,
+    report: &SimulationReport,
+    scope: TelemetryScope,
+) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"target\": \"{}\",", escape_json(label));
+    let _ = writeln!(out, "  \"passed\": {},", report.passed);
+    let _ = writeln!(
+        out,
+        "  \"public_base_crc32\": \"0x{:08x}\",",
+        report.public_base_crc32
+    );
+    let _ = writeln!(
+        out,
+        "  \"scope\": \"{}\",",
+        match scope {
+            TelemetryScope::PublicOnly => "public_only",
+            TelemetryScope::LocalInclusive => "local_inclusive",
+        }
+    );
+    let _ = writeln!(out, "  \"steps_executed\": {},", report.steps_executed);
+    let _ = writeln!(out, "  \"ddmin\": {{");
+    let _ = writeln!(out, "    \"original_len\": {},", report.original_trace_len);
+    let _ = writeln!(
+        out,
+        "    \"minimal_len\": {},",
+        report.minimal_counterexample.len()
+    );
+    let _ = writeln!(
+        out,
+        "    \"probes_executed\": {},",
+        report.ddmin_evaluations
+    );
+    let _ = writeln!(out, "    \"truncated\": {},", report.ddmin_truncated);
+    out.push_str("    \"minimal_events\": [");
+    if !report.minimal_counterexample.is_empty() {
+        out.push('\n');
+        for (i, ev) in report.minimal_counterexample.iter().enumerate() {
+            let comma = if i + 1 < report.minimal_counterexample.len() {
+                ","
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "      {{\"step_index\": {}, \"space_index\": {}, \"kind\": \"{}\", \
+                 \"conflict_q7\": {}}}{comma}",
+                ev.step_index,
+                ev.space_index,
+                ev.kind.as_str(),
+                ev.conflict_q7,
+            );
+        }
+        out.push_str("    ]\n");
+    } else {
+        out.push_str("]\n");
+    }
+    out.push_str("  },\n");
+
+    let visible_cell = report.first_divergence_cell.filter(|cell| {
+        if scope == TelemetryScope::LocalInclusive {
+            return true;
+        }
+        graph.node(SpaceId(cell.space_id)).is_some_and(|n| {
+            is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
+        })
+    });
+    match visible_cell {
+        Some(ref cell) => {
+            out.push_str("  \"first_divergence_cell\": ");
+            write_first_divergence_json(&mut out, cell, "  ");
+            out.push_str(",\n");
+        }
+        None => out.push_str("  \"first_divergence_cell\": null,\n"),
+    }
+
+    let mut visible_nodes: Vec<usize> = Vec::new();
+    for idx in 0..graph.len() {
+        let sid = SpaceId(idx as u32);
+        if let Some(node) = graph.node(sid) {
+            let is_pub = is_space_public_eligible(
+                node.is_local_only,
+                node.transitive_tags,
+                node.transitive_restrict,
+            );
+            if scope == TelemetryScope::LocalInclusive || is_pub {
+                visible_nodes.push(idx);
+            }
+        }
+    }
+
+    out.push_str("  \"nodes\": [");
+    if !visible_nodes.is_empty() {
+        out.push('\n');
+        for (pos, &idx) in visible_nodes.iter().enumerate() {
+            let sid = SpaceId(idx as u32);
+            if let Some(node) = graph.node(sid) {
+                let name = graph.name(sid).unwrap_or("space");
+                let zone = if node.is_local_only {
+                    "confined"
+                } else {
+                    "public"
+                };
+                let parents_json: Vec<String> = graph
+                    .parents(sid)
+                    .iter()
+                    .zip(graph.parent_ports(sid))
+                    .map(|(p, port)| format!("{{\"id\": {}, \"port\": {port}}}", p.0))
+                    .collect();
+                let comma = if pos + 1 < visible_nodes.len() {
+                    ","
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "    {{\"id\": {}, \"name\": \"{}\", \"domain\": \"{}\", \
+                     \"layer_depth\": {}, \"zone\": \"{zone}\", \"parents\": [{}], \
+                     \"required_parent_mask\": \"0x{:02x}\"}}{comma}",
+                    idx,
+                    escape_json(name),
+                    root_domain_label(node.root_domain),
+                    node.depth,
+                    parents_json.join(", "),
+                    graph.required_parent_mask(sid),
+                );
+            }
+        }
+        out.push_str("  ]\n");
+    } else {
+        out.push_str("]\n");
+    }
+    out.push('}');
+    out
+}
+
+fn mermaid_safe_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// Renders a layered Mermaid (`flowchart TD`) verification map with terminal summary header,
+/// highlighting [`FirstDivergenceCell`] and `ProvenancePin4` parent-conflict edges while strictly
+/// omitting confined nodes under [`TelemetryScope::PublicOnly`].
+#[must_use]
+pub fn format_ddmin_map_mermaid(
+    graph: &TopologyGraph,
+    report: &SimulationReport,
+    scope: TelemetryScope,
+) -> String {
+    let mut out = String::with_capacity(512);
+    let visible_cell = report.first_divergence_cell.filter(|cell| {
+        if scope == TelemetryScope::LocalInclusive {
+            return true;
+        }
+        graph.node(SpaceId(cell.space_id)).is_some_and(|n| {
+            is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
+        })
+    });
+
+    out.push_str("flowchart TD\n");
+    let _ = writeln!(
+        out,
+        "    %% verify_map passed={} public_base_crc32=0x{:08X} ddmin={}/{} probes={} truncated={}",
+        report.passed,
+        report.public_base_crc32,
+        report.minimal_counterexample.len(),
+        report.original_trace_len,
+        report.ddmin_evaluations,
+        report.ddmin_truncated,
+    );
+
+    let mut visible = vec![false; graph.len()];
+    for (idx, vis) in visible.iter_mut().enumerate() {
+        let sid = SpaceId(idx as u32);
+        if let Some(node) = graph.node(sid) {
+            let is_pub = is_space_public_eligible(
+                node.is_local_only,
+                node.transitive_tags,
+                node.transitive_restrict,
+            );
+            if scope == TelemetryScope::LocalInclusive || is_pub {
+                *vis = true;
+                let safe_name = mermaid_safe_label(graph.name(sid).unwrap_or("space"));
+                let marker = if visible_cell.is_some_and(|c| c.space_id == idx as u32) {
+                    " [FIRST_DIVERGENCE]"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "    S{idx}[\"S{idx} {safe_name} ({} d={}){marker}\"]",
+                    root_domain_label(node.root_domain),
+                    node.depth,
+                );
+            }
+        }
+    }
+
+    for (idx, &is_vis) in visible.iter().enumerate() {
+        if !is_vis {
+            continue;
+        }
+        let sid = SpaceId(idx as u32);
+        let req_mask = graph.required_parent_mask(sid);
+        for (slot, (&pid, &port)) in graph
+            .parents(sid)
+            .iter()
+            .zip(graph.parent_ports(sid))
+            .enumerate()
+        {
+            let p_idx = pid.0 as usize;
+            if p_idx >= visible.len() || !visible[p_idx] {
+                continue;
+            }
+            let is_conflict_edge = visible_cell.is_some_and(|c| {
+                c.space_id == idx as u32
+                    && c.diverged_parent_slot != TRACE_NO_SLOT
+                    && usize::from(c.diverged_parent_slot) == slot
+                    && c.diverged_parent_id == pid.0
+            });
+            if is_conflict_edge {
+                let _ = writeln!(
+                    out,
+                    "    S{p_idx} -.->|\"PROVENANCE_CONFLICT slot={slot} port={port}\"| S{idx}"
+                );
+            } else if ((req_mask >> slot) & 1) != 0 {
+                let _ = writeln!(out, "    S{p_idx} ==>|\"req p{port}\"| S{idx}");
+            } else {
+                let _ = writeln!(out, "    S{p_idx} -->|\"p{port}\"| S{idx}");
+            }
+        }
+    }
+
+    if let Some(cell) = visible_cell {
+        let _ = writeln!(
+            out,
+            "    classDef divergence fill:#fdd,stroke:#b00,stroke-width:2px"
+        );
+        let _ = writeln!(out, "    class S{} divergence", cell.space_id);
+        let _ = writeln!(
+            out,
+            "    %% first_divergence step={} space=S{} domain={} depth={} provenance={:?} \
+             parent_slot={} parent_id={}",
+            cell.step_index,
+            cell.space_id,
+            root_domain_label(cell.domain),
+            cell.layer_depth,
+            cell.provenance_status,
+            cell.diverged_parent_slot,
+            cell.diverged_parent_id,
+        );
+    }
+
+    out
+}

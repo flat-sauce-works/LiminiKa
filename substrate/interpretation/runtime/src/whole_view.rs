@@ -30,6 +30,7 @@ use crate::telemetry_map::{
     render_static_telemetry_map_mermaid_scoped,
 };
 use crate::topology_graph::{ExecutorSlotId, SpaceId, SpaceNode};
+use crate::trace::PublicTraceStore;
 
 /// Visibility-scoped Tier-2 warm-pool occupancy and eviction summary (`Copy`).
 ///
@@ -61,6 +62,7 @@ pub struct WholeView<'a> {
     overlay_pool: &'a OverlayPool,
     macro_epoch: LogicalEpoch,
     physical_clock: &'a MonotonicWallClock,
+    public_trace_store: &'a PublicTraceStore,
 }
 
 impl fmt::Debug for WholeView<'_> {
@@ -85,6 +87,7 @@ pub(crate) struct WholeViewSources<'a> {
     pub(crate) overlay_pool: &'a OverlayPool,
     pub(crate) macro_epoch: LogicalEpoch,
     pub(crate) physical_clock: &'a MonotonicWallClock,
+    pub(crate) public_trace_store: &'a PublicTraceStore,
 }
 
 impl<'a> WholeView<'a> {
@@ -100,7 +103,15 @@ impl<'a> WholeView<'a> {
             overlay_pool: src.overlay_pool,
             macro_epoch: src.macro_epoch,
             physical_clock: src.physical_clock,
+            public_trace_store: src.public_trace_store,
         }
+    }
+
+    /// Borrows the public-zone [`PublicTraceStore`] (`0` confined entries; safe in both scopes).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_trace_store(&self) -> &'a PublicTraceStore {
+        self.public_trace_store
     }
 
     /// Returns the visibility partition enforced by this projection.

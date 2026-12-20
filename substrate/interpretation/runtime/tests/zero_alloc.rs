@@ -321,6 +321,16 @@ fn nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes() {
         let (c3, b3) = guard.snapshot();
         assert_eq!((c3, b3), (0, 0), "confined leaf nominal tick={tick}");
     }
+    assert_eq!(
+        rt.public_trace_store().total_emitted(),
+        0,
+        "48 resident nominal turns must emit strictly 0 public trace records"
+    );
+    assert_eq!(
+        rt.confined_trace_total_emitted(),
+        0,
+        "resident nominal confined turns must emit strictly 0 confined trace records"
+    );
 
     // 2. Fail-closed `Disabled` aborts must also allocate strictly 0 B.
     let mut b_err1 = StepBudget::new(4);
@@ -375,6 +385,14 @@ fn nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes() {
         e_hook.err(),
         Some(RuntimeError::Pager(PagerError::SlotHook(_)))
     ));
+    assert!(
+        rt.public_trace_store().total_emitted() >= 1,
+        "Disabled slot-hook abort must record into fixed-capacity PublicTraceStore at 0 B heap"
+    );
+    assert!(
+        rt.confined_trace_total_emitted() >= 1,
+        "ConfidentialInputInPortableSpace must route strictly to ConfinedTraceStore at 0 B heap"
+    );
     assert_eq!(
         calls, 0,
         "expected 0 heap allocations across resident nominal turns and Disabled aborts"
@@ -515,6 +533,11 @@ fn multi_parent_diamond_dag_resident_nominal_turn_allocates_zero_bytes() {
         );
     }
     drop(guard);
+    assert_eq!(
+        rt.public_trace_store().total_emitted(),
+        0,
+        "16 resident multi-parent diamond nominal turns must emit strictly 0 trace records"
+    );
 }
 
 #[cfg(not(all(miri, windows)))]

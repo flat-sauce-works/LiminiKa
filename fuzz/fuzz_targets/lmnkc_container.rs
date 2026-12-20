@@ -22,8 +22,9 @@ use liminika_projection::{
     extract_principal_components, linear_gram_alignment, normalize_in_place,
 };
 use liminika_runtime::{
-    IntegrityPolicy, SigningKeyPort, VerifyingPublicKey, WallClockSec,
-    seal_container_sections_with_port,
+    IntegrityPolicy, SigningKeyPort, SlotKek, VerifyingPublicKey, WallClockSec,
+    decode_level1_trace_container, seal_container_sections_with_port,
+    unseal_level2_replay_snapshot,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
@@ -96,6 +97,11 @@ fuzz_target!(|data: &[u8]| {
     };
     let fp = CalibrationFingerprint::new(0x4C4D_4E4B_4655_5A5A, [0x5Au8; 32], &["probe"], geom);
     let _ = CalibrationProfile::decode(data, &fp);
+    let crypto = AuditedCryptoProvider::new();
+    let _ = decode_level1_trace_container(data, &crypto);
+    if let Ok(fuzz_kek) = SlotKek::from_bytes([0x3Cu8; 32]) {
+        let _ = unseal_level2_replay_snapshot(data, &fuzz_kek, &crypto);
+    }
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path carving exact-length
     //    section payloads (META 92B, ENVELOPE 40B, STEER 512B, plus variable PRIOR/REFS/SIMHASH).

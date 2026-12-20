@@ -51,6 +51,10 @@ pub mod telemetry;
 pub mod telemetry_map;
 /// Immutable structural `TopologyGraph` SSOT, separated `DynamicSpaceTable`, and Mermaid export.
 pub mod topology_graph;
+/// Fixed-capacity `0`-alloc zone-separated `Trace` stores (`PublicTraceStore`, `ConfinedTraceStore`).
+pub mod trace;
+/// Pure `R1` `Verify` engine (two-level Replay, `FirstDivergenceCell`, bounded `ddmin --map`, simulation).
+pub mod verify;
 /// Visibility-scoped, zero-copy read-only whole-view projection (`WholeView`).
 pub mod whole_view;
 /// Active/Staging double-buffered `+-4` hop window over multi-parent DAG topologies.
@@ -59,6 +63,7 @@ pub mod window_frame;
 pub use liminika_codec::{
     EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE, EXT_PACKAGE, RUNTIME_BOUND_AXES, blueprint, clock,
     integrity_codec, package, path_policy, ports, seal, spec_compiler, state_io, state_store,
+    trace_codec,
 };
 
 pub use liminika_codec::blueprint::*;
@@ -71,6 +76,7 @@ pub use liminika_codec::seal::*;
 pub use liminika_codec::spec_compiler::*;
 pub use liminika_codec::state_io::*;
 pub use liminika_codec::state_store::*;
+pub use liminika_codec::trace_codec::*;
 
 pub use self::broker::*;
 pub use self::confinement::*;
@@ -84,5 +90,7 @@ pub use self::shadow_tx::*;
 pub use self::telemetry::*;
 pub use self::telemetry_map::*;
 pub use self::topology_graph::*;
+pub use self::trace::*;
+pub use self::verify::*;
 pub use self::whole_view::*;
 pub use self::window_frame::*;

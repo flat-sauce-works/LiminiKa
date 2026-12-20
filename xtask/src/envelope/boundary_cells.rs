@@ -737,4 +737,50 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "zone_separated_recall_ea04_scrub_and_zero_bit_non_interference",
         ),
     },
+    BoundaryCellSpec {
+        id: "CELL-31",
+        anchor_id: "cell-r1-trace-zone-zero-alloc",
+        title: "Zone-Separated Fixed-Capacity Zero-Alloc Trace Stores & Broadcast Scrub",
+        segment: CircularSegment::R0R1,
+        branch: EnvelopeBranch::Law,
+        axis_role: "Interpret (R1)",
+        root_domain: "Trace",
+        owning_crate: "liminika-runtime",
+        rule_mask: "64 B record, Skip/Nominal 0-emit, Critical pinned, 0 B abort, Public!=Confined",
+        duality: concat!(
+            "Admits 0-alloc critical/routine tracing with 0-bit paired-world NI and LMNK profile=3; ",
+            "rejects SpaceId(0) slot ambiguity, silent critical drops, and confined leaks under lockout"
+        ),
+        positive_anchor: (
+            "substrate/interpretation/runtime/tests/trace_verify_replay.rs",
+            "trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub",
+        ),
+        veto_anchor: (
+            "substrate/interpretation/runtime/tests/trace_verify_replay.rs",
+            "trace_critical_pinning_saturation_routine_coalescing_and_shadow_eval_emission",
+        ),
+    },
+    BoundaryCellSpec {
+        id: "CELL-32",
+        anchor_id: "cell-r1-verify-replay-ddmin-map",
+        title: "Two-Level Ingress-Snapshot Replay (LMR2), FirstDivergenceCell & ddmin --map",
+        segment: CircularSegment::R1R2,
+        branch: EnvelopeBranch::Gate,
+        axis_role: "Interpret (R1)",
+        root_domain: "Verify",
+        owning_crate: "liminika-runtime",
+        rule_mask: "L1 LMNK profile=3, L2 LMR2!=LMSL, parent-slot coords, bounded ddmin --map",
+        duality: concat!(
+            "Admits deterministic L1/L2 replay, parent-divergence pinpointing, and 0-bit NI ddmin maps; ",
+            "rejects same-KEK LMSL<->LMR2 transplants, tampered snapshots, and unbounded shrinking"
+        ),
+        positive_anchor: (
+            "substrate/interpretation/runtime/tests/trace_verify_replay.rs",
+            "verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation",
+        ),
+        veto_anchor: (
+            "substrate/interpretation/runtime/tests/trace_verify_replay.rs",
+            "verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with_public_ni",
+        ),
+    },
 ];

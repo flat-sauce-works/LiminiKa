@@ -29,12 +29,16 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use liminika_codec::{
+    ShadowTraceRecord, TRACE_FLAG_RESIDENCY_RELEASE, TRACE_NO_SLOT, TraceChannel,
+    TraceProvenanceStatus,
+};
 use liminika_kernel::{
     CrossKindTension, JunctionMatchInfo, KernelDecision, KernelInput, StepBudget,
 };
 use liminika_liminal::{
     BoundaryPath, BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS, PULSE_FLAG_TIMELESS,
-    PathBound, Pathless, PolicyTag, ShadowError, TemporalKind, propagate_upward,
+    PathBound, Pathless, PolicyTag, ShadowError, ShadowStatus, TemporalKind, propagate_upward,
 };
 
 use crate::broker::{AxisReading, BrokerClient, BrokerDecision, BrokerPolicy, ResourceBroker};
@@ -67,6 +71,7 @@ use crate::telemetry_map::{
     MapTelemetryIndex, TelemetryScope, is_pulse_public_eligible, is_space_public_eligible,
 };
 use crate::topology_graph::{ExecutorSlotId, GraphBlueprint, GraphError, SpaceId, TopologyGraph};
+use crate::trace::{ConfinedTraceBatch, ConfinedTraceStore, PublicTraceStore};
 use crate::whole_view::{WholeView, WholeViewSources};
 use crate::window_frame::{
     WINDOW_DEFAULT_MAX_ENTRIES, WindowEntry, WindowFocusError, WindowFrame, WindowTransition,
@@ -291,6 +296,10 @@ pub struct Runtime {
     local_window: WindowFrame,
     pub(crate) public_recall_index: PublicRecallIndex,
     pub(crate) confined_recall_index: ConfinedRecallIndex,
+    pub(crate) public_trace_store: PublicTraceStore,
+    pub(crate) confined_trace_store: ConfinedTraceStore,
+    pub(crate) public_trace_seq: u64,
+    pub(crate) confined_trace_seq: u64,
 }
 
 impl Runtime {
@@ -324,6 +333,8 @@ impl Runtime {
         let pub_crc = rt.pager.graph().public_base_crc32();
         rt.public_only_lock = Some(PublicOnlyLockWitness::new(rt.macro_epoch.raw(), pub_crc));
         rt.confined_recall_index.zero_scrub();
+        rt.confined_trace_store.zero_scrub();
+        rt.confined_trace_seq = 0;
         Ok(rt)
     }
 
@@ -397,6 +408,10 @@ impl Runtime {
             local_window: WindowFrame::new(WINDOW_DEFAULT_MAX_ENTRIES),
             public_recall_index: PublicRecallIndex::new(),
             confined_recall_index: ConfinedRecallIndex::new(),
+            public_trace_store: PublicTraceStore::new(),
+            confined_trace_store: ConfinedTraceStore::new(),
+            public_trace_seq: 0,
+            confined_trace_seq: 0,
         };
         rt.rebuild_recall_indices();
         Ok(rt)
@@ -498,6 +513,8 @@ impl Runtime {
         self.confined_shadow_arena.zero_scrub();
         self.local_window.clear();
         self.confined_recall_index.zero_scrub();
+        self.confined_trace_store.zero_scrub();
+        self.confined_trace_seq = 0;
         let space_count = self.pager.graph().len();
         for idx in 0..space_count {
             let sid = SpaceId(idx as u32);
@@ -575,6 +592,7 @@ impl Runtime {
             self.base_local_epoch = self.base_local_epoch.saturating_add(1);
         }
         self.index_dormant_space_for_recall(space_id);
+        self.record_residency_release_trace(space_id);
         Ok(ResidencyReleaseReport {
             space_id,
             was_resident,
@@ -601,6 +619,7 @@ impl Runtime {
         self.fault_isolated.remove(&space_id);
         self.public_recall_index.remove(space_id);
         self.confined_recall_index.remove(space_id);
+        self.record_residency_release_trace(space_id);
         self.session_lease_epoch = self.session_lease_epoch.saturating_add(1);
         if self.pager.has_children(space_id) {
             self.base_local_epoch = self.base_local_epoch.saturating_add(1);
@@ -1202,6 +1221,89 @@ impl Runtime {
         Some(res)
     }
 
+    /// Borrows the public-zone [`PublicTraceStore`] (`0` confined entries; `0`-bit non-interfering
+    /// under confined activity).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_trace_store(&self) -> &PublicTraceStore {
+        &self.public_trace_store
+    }
+
+    /// Snapshots retained confined-zone trace records into an `EA-04` [`ConfinedTraceBatch`]
+    /// (`None` when irreversible `PublicOnly` broadcast lockout is active).
+    #[must_use]
+    pub fn confined_trace_snapshot(&self) -> Option<ConfinedTraceBatch> {
+        if self.is_public_only_locked() {
+            return None;
+        }
+        Some(self.confined_trace_store.snapshot_batch())
+    }
+
+    /// Returns total confined trace records emitted (`0` while broadcast lockout is active).
+    #[inline(always)]
+    #[must_use]
+    pub fn confined_trace_total_emitted(&self) -> u64 {
+        if self.is_public_only_locked() {
+            0
+        } else {
+            self.confined_trace_store.total_emitted()
+        }
+    }
+
+    pub(crate) fn emit_public_trace(&mut self, mut rec: ShadowTraceRecord) {
+        self.public_trace_seq = self.public_trace_seq.saturating_add(1);
+        rec.step_index = self.public_trace_seq;
+        let _ = self.public_trace_store.record(rec);
+    }
+
+    pub(crate) fn emit_confined_trace(&mut self, mut rec: ShadowTraceRecord) {
+        if self.is_public_only_locked() {
+            return;
+        }
+        self.confined_trace_seq = self.confined_trace_seq.saturating_add(1);
+        rec.step_index = self.confined_trace_seq;
+        let _ = self.confined_trace_store.record(rec);
+    }
+
+    fn record_residency_release_trace(&mut self, space_id: SpaceId) {
+        let Some(node) = self.pager.graph().node(space_id).copied() else {
+            return;
+        };
+        let is_public = is_space_public_eligible(
+            node.is_local_only,
+            node.transitive_tags,
+            node.transitive_restrict,
+        );
+        let ep = self
+            .observer_index
+            .local_epoch(
+                space_id,
+                if is_public {
+                    TelemetryScope::PublicOnly
+                } else {
+                    TelemetryScope::LocalInclusive
+                },
+            )
+            .raw();
+        let mut rec = ShadowTraceRecord::empty();
+        rec.space_id = space_id.0;
+        rec.space_epoch = ep;
+        rec.domain = node.root_domain.code();
+        rec.layer_depth = node.depth;
+        rec.channel = TraceChannel::Routine.code();
+        rec.shadow_status = ShadowStatus::Nominal.code();
+        rec.outcome_lacuna = 0;
+        rec.selected_slot = TRACE_NO_SLOT;
+        rec.provenance_status = TraceProvenanceStatus::Valid.code();
+        rec.diverged_parent_slot = TRACE_NO_SLOT;
+        rec.trace_flags = TRACE_FLAG_RESIDENCY_RELEASE;
+        if is_public {
+            self.emit_public_trace(rec);
+        } else {
+            self.emit_confined_trace(rec);
+        }
+    }
+
     /// Projects a zero-copy, visibility-scoped read-only [`WholeView`] unifying structural
     /// topology, temporal/tension telemetry, epoch headers, residency state, and physical axis
     /// headroom.
@@ -1226,6 +1328,7 @@ impl Runtime {
                 overlay_pool: &self.overlay_pool,
                 macro_epoch: self.macro_epoch,
                 physical_clock: &self.physical_clock,
+                public_trace_store: &self.public_trace_store,
             },
         )
     }

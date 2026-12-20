@@ -258,6 +258,12 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/seal/mod.rs"),
     },
     ConfinedSecretTypeSpec {
+        type_name: "ConfinedReplaySnapshot",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/trace_codec.rs"),
+    },
+    ConfinedSecretTypeSpec {
         type_name: "OverlayTransientState",
         forbid_derives: true,
         move_only: true,
@@ -294,6 +300,18 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         forbid_derives: true,
         move_only: true,
         scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/recall.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedTraceStore",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedTraceBatch",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "ConfinedText",
@@ -418,4 +436,5 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = &[
     "confined_latency_filter",
     "confined_shadow_arena",
     "confined_recall_index",
+    "confined_trace_store",
 ];

@@ -12,10 +12,10 @@ use liminika_core::{
     CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
     CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN,
     CONTAINER_PROFILE_CACHE, CONTAINER_PROFILE_FORK_MIN, CONTAINER_PROFILE_STATE,
-    CONTAINER_RESERVED_LEN, ContainerError, ContainerView, HDR_OFF_FORMAT_MINOR,
-    HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_RESERVED, HDR_OFF_PROFILE_KIND, HDR_OFF_RESERVED,
-    HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS, SEC_OFF_FLAGS,
-    SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+    CONTAINER_PROFILE_TRACE, CONTAINER_RESERVED_LEN, ContainerError, ContainerView,
+    HDR_OFF_FORMAT_MINOR, HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_RESERVED, HDR_OFF_PROFILE_KIND,
+    HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS,
+    SEC_OFF_FLAGS, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
     SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compute_crc32_ieee, encode_container,
     encode_container_with_len, required_container_len, scale_authorized, scale_vector_64_q7,
 };
@@ -422,7 +422,26 @@ fn container_section_boundaries_profile_minor_reserved_and_encode_with_len_atomi
         CONTAINER_HEADER_BYTES as u64
     );
 
-    // Fork-extension profile band (0x8000) succeeds cleanly.
+    // Trace profile (3) and fork-extension profile band (0x8000) succeed cleanly.
+    let mut trace_buf = vec![0u8; empty_len];
+    let trace_written = encode_container(
+        CONTAINER_PROFILE_TRACE,
+        CONTAINER_FLAG_SNAPSHOT,
+        0,
+        0,
+        &[],
+        &mut trace_buf,
+    )
+    .unwrap();
+    assert_eq!(trace_written, CONTAINER_HEADER_BYTES);
+    assert_eq!(
+        ContainerView::parse(&trace_buf)
+            .unwrap()
+            .header()
+            .profile_kind,
+        CONTAINER_PROFILE_TRACE
+    );
+
     let mut fork_buf = vec![0u8; empty_len];
     let fork_written = encode_container(
         CONTAINER_PROFILE_FORK_MIN,

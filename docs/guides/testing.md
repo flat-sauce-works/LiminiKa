@@ -104,6 +104,7 @@ cargo test --locked -p liminika-ffi --test zero_alloc
 cargo test --locked -p liminika-runtime --test zero_alloc
 cargo test --locked -p liminika-runtime --test shadow_cas_properties
 cargo test --locked -p liminika-runtime --test multi_parent_window_recall
+cargo test --locked -p liminika-runtime --test trace_verify_replay
 
 # Dynamic Verification Envelope: whole-view deterministic simulation + 18-category Hit-Count Guard + ddmin shrinker
 # (override seed/count with LMNK_DST_SEED / LMNK_DST_SEEDS; runs < 1 s in CI)

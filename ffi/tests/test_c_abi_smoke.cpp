@@ -30,6 +30,7 @@ static_assert(LMNK_ABI_IS_COMPATIBLE(0x00010302U, 0x000103FFU));
 static_assert(!LMNK_ABI_IS_COMPATIBLE(0x00010302U, 0x00010400U));
 static_assert(!LMNK_ABI_IS_COMPATIBLE(0x00010302U, 0x00020000U));
 static_assert(LMNK_CONTAINER_FORMAT_VERSION == 0x00000A00U);
+static_assert(LMNK_CONTAINER_PROFILE_TRACE == 3U);
 static_assert(LMNK_CPLUSPLUS >= 202002L);
 static_assert(noexcept(lmnk_abi_version_hex()));
 
@@ -796,10 +797,10 @@ void test_container() {
     wp.format_minor = 0U;
     wp.timestamp_epoch_sec = 1700000000ULL;
 
-    // profile_kind == 0, undefined upstream 3..=0x7FFF, and non-zero format_minor fail closed.
+    // profile_kind == 0, undefined upstream 4..=0x7FFF, and non-zero format_minor fail closed.
     lmnk_container_write_params_t bad_wp = wp;
     size_t required = 0U;
-    const uint16_t bad_profiles[4] = {0U, 3U, 4U, 0x7FFFU};
+    const uint16_t bad_profiles[4] = {0U, 4U, 5U, 0x7FFFU};
     for (size_t i = 0U; i < 4U; ++i) {
         bad_wp.profile_kind = bad_profiles[i];
         LMNK_CHECK(lmnk_container_write(&bad_wp, sections, 2U, nullptr, 0U, &required) ==
@@ -871,6 +872,16 @@ void test_container() {
     wp.container_flags = LMNK_CONTAINER_FLAG_LOCAL | LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE;
     LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, buf, sizeof(buf), &written) ==
                LMNK_ERR_LOCAL_CONTAMINATION);
+
+    // Trace profile (3) round-trips cleanly; undefined profile 4 fails closed.
+    wp.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT;
+    wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_TRACE);
+    LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, buf, sizeof(buf), &written) == LMNK_OK);
+    LMNK_CHECK(lmnk_container_verify(buf, written, &rep) == LMNK_OK);
+    LMNK_CHECK(rep.profile_kind == static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_TRACE));
+    wp.profile_kind = 4U;
+    LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, buf, sizeof(buf), &written) ==
+               LMNK_ERR_INVALID_ARGUMENT);
 }
 
 void test_shadow_select_best() {

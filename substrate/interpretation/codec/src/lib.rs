@@ -50,6 +50,8 @@ pub mod spec_compiler;
 pub mod state_io;
 /// Pure in-memory persistence boundary (`DormantSpaceState`, `SpaceStateStore`, `NoopStateStore`).
 pub mod state_store;
+/// Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`) and Level-2 `LMR2` replay codec.
+pub mod trace_codec;
 mod zip_codec;
 
 /// Number of default turn-cadence physical bound axes tracked by `liminika-runtime` (`2`, e.g.,
@@ -77,3 +79,4 @@ pub use self::seal::*;
 pub use self::spec_compiler::*;
 pub use self::state_io::*;
 pub use self::state_store::*;
+pub use self::trace_codec::*;

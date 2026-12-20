@@ -26,8 +26,8 @@ Implemented in `substrate/abstraction/core/src/container.rs` (`#![no_std]`, `0 a
 | `8..12` | `u32` | `topology_crc32` | Bound topology or fingerprint CRC32 (`0` when unbound) |
 | `12..16` | `u32` | `container_flags` | Known mask `0x17` (bit `3` reserved): `SNAPSHOT (1<<0)`, `COMPILED_CACHE (1<<1)`, `PORTABLE_PACKAGE (1<<2)`, `LOCAL (1<<4)` |
 | `16..24` | `u64` | `total_size` | Exact container byte length (`<= 64 MiB`, `MAX_CONTAINER_BYTES`) |
-| `24..32` | `u64` | `timestamp_epoch_sec` | Logical timestamp (`0` strictly enforced on `State` and `Cache` profiles) |
-| `32..34` | `u16` | `profile_kind` | Active upstream profiles: `1=State`, `2=Cache`; open fork band `0x8000..=0xFFFF` (`0` and `3..=0x7FFF` fail closed) |
+| `24..32` | `u64` | `timestamp_epoch_sec` | Logical timestamp (`0` strictly enforced on `State`, `Cache`, and `Trace` profiles) |
+| `32..34` | `u16` | `profile_kind` | Active upstream profiles: `1=State`, `2=Cache`, `3=Trace`; open fork band `0x8000..=0xFFFF` (`0` and `4..=0x7FFF` fail closed) |
 | `34..36` | `u16` | `format_minor` | Minor profile version (must be `0`; non-zero fails closed with `VersionMismatch`) |
 | `36..38` | `u16` | `section_count` | `0..=32` (`MAX_CONTAINER_SECTIONS`) |
 | `38..40` | `u16` | `header_reserved` | Must be `0` (`ReservedBitsNonZero` otherwise) |
@@ -46,7 +46,7 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 - Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`. Duplicate `kind` IDs are unconditionally rejected.
 - **Namespace Policy (`is_valid_section_kind`)**:
   - `0x0000..=0x00FF` (Core registry): zero-gap IDs `1`, `2`, and `3` only (`0` and `4..=0x00FF` fail closed).
-  - `0x0100..=0xFEFF` (Layer-local extension bands): `0x0100..` (`.lmnkl` state) and `0x0300..` (`.lmnkc` calibration cache).
+  - `0x0100..=0xFEFF` (Layer-local extension bands): `0x0100..` (`.lmnkl` state), `0x0300..` (`.lmnkc` calibration cache), and `0x0400..=0x0402` (`Trace` Level-1 skeleton & records).
   - `0xFF00..=0xFFFF` (Reserved security): `0xFF01` (BLAKE3) and `0xFF02` (Ed25519) only (`0xFF03` reserved for future AEAD; all unknown `>= 0xFF00` IDs fail closed).
 
 ### 2.3 Canonical Section Kind Registry
@@ -59,6 +59,7 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 | `0x0100` | `SECTION_SPACE_STATE_META` | `Lv.3 codec` | Inner `.lmnkl` `SpaceStateMeta` (`64 B`, schema v5, sole `last_active_unix_sec` & `topology_crc32` SSOT + `28 B` zero-enforced reserved) |
 | `0x0101` | `SECTION_DORMANT_PULSE` | `Lv.3 codec` | `.lmnkl` dormant `BoundaryPulse` snapshot (`64 B`) |
 | `0x0300..=0x0305` | `SECTION_CALIBRATION_*` | `adapters/llm` | `.lmnkc` Calibration v3 (`CONTAINER_PROFILE_CACHE`, `COMPILED_CACHE \| LOCAL`, `timestamp_epoch_sec == 0`): metadata + `tokenizer_hash`, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0305` SimHash hyperplanes |
+| `0x0400..=0x0402` | `SECTION_TRACE_*` | `Lv.3 codec` | Level-1 `Trace` (`CONTAINER_PROFILE_TRACE = 3`, `SNAPSHOT`, `timestamp_epoch_sec == 0`): `32 B` `TraceHeader`, `64 B` `ShadowTraceRecord`s, and `32 B` `IngressSkeletonEntry` array (opt-in Level-2 snapshots use independent `LMR2` 2-tier DEK-wrap AEAD over `LocalBlobStore`) |
 | `0xFF01` | `SECTION_KIND_BLAKE3_DIGEST` | `Lv.0 / Lv.3 codec` | `32 B` BLAKE3 content digest |
 | `0xFF02` | `SECTION_KIND_SIGNATURE` | `Lv.0 / Lv.3 codec` | `64 B` Ed25519 signature (`verify_strict`), bound to `SECTION_KIND_BLAKE3_DIGEST` |
 
