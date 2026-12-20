@@ -668,4 +668,27 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "category10_shadow_select_best_error_matrix_and_atomicity",
         ),
     },
+    BoundaryCellSpec {
+        id: "CELL-28",
+        anchor_id: "cell-r1-shadow-cas-zero-alloc",
+        title: "Runtime Tree-Borrows CAS, Nominal Zero-Alloc InlineList & Width-4 Shadow",
+        segment: CircularSegment::R0R1,
+        branch: EnvelopeBranch::Gate,
+        axis_role: "Interpret (R1)",
+        root_domain: "State",
+        owning_crate: "liminika-runtime",
+        rule_mask: "Reserved->Active|Disabled, 4-tuple CAS, 0 B nominal, 0 premature evict",
+        duality: concat!(
+            "Admits 0-alloc nominal single-space turns and single-winner width-4 Shadow commits; ",
+            "rejects cross-zone arena sharing, required_mask fallback, and premature on_slot_evicted"
+        ),
+        positive_anchor: (
+            "substrate/interpretation/runtime/tests/zero_alloc.rs",
+            "nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes",
+        ),
+        veto_anchor: (
+            "substrate/interpretation/runtime/tests/shadow_cas_properties.rs",
+            "deferred_eviction_hook_never_fires_on_hook_sibling_or_cross_link_failure",
+        ),
+    },
 ];

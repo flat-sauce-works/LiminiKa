@@ -270,6 +270,20 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/overlay.rs"),
     },
     ConfinedSecretTypeSpec {
+        type_name: "ConfinedShadowArena",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub(
+            "substrate/interpretation/runtime/src/shadow_tx/arena.rs",
+        ),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedShadowTurnOutcome",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::None,
+    },
+    ConfinedSecretTypeSpec {
         type_name: "ConfinedText",
         forbid_derives: true,
         move_only: true,
@@ -390,4 +404,5 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = &[
     "expose_confined_str",
     "expose_for_local_scope",
     "confined_latency_filter",
+    "confined_shadow_arena",
 ];

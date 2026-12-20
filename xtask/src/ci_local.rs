@@ -386,13 +386,14 @@ fn run_full_deep_checks(root: &Path, results: &mut Vec<StepResult>) {
     let cargo = cargo_bin();
     run_step(
         results,
-        "5x consecutive zero_alloc (kernel/core/ffi)",
+        "5x consecutive zero_alloc (kernel/core/ffi/runtime)",
         || {
             for run_idx in 1..=5 {
                 for (pkg, test_name) in [
                     ("liminika-kernel", "zero_alloc"),
                     ("liminika-core", "zero_alloc_and_bench"),
                     ("liminika-ffi", "zero_alloc"),
+                    ("liminika-runtime", "zero_alloc"),
                 ] {
                     run_cmd_checked(
                         &cargo,

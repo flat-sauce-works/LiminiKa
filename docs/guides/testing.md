@@ -97,10 +97,12 @@ cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
 cargo test --locked -p liminika-llm --no-default-features
 
-# Zero-heap-allocation proofs (0 calls / 0 B on kernel, core, and ffi)
+# Zero-heap-allocation proofs (0 calls / 0 B on kernel, core, ffi, and runtime nominal turns)
 cargo test --locked -p liminika-kernel --test zero_alloc
 cargo test --locked -p liminika-core --test zero_alloc_and_bench
 cargo test --locked -p liminika-ffi --test zero_alloc
+cargo test --locked -p liminika-runtime --test zero_alloc
+cargo test --locked -p liminika-runtime --test shadow_cas_properties
 
 # Dynamic Verification Envelope: whole-view deterministic simulation + 18-category Hit-Count Guard + ddmin shrinker
 # (override seed/count with LMNK_DST_SEED / LMNK_DST_SEEDS; runs < 1 s in CI)

@@ -513,6 +513,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
+                file: "substrate/interpretation/runtime/tests/zero_alloc.rs",
+                fn_name: "nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
                 file: "substrate/interpretation/runtime/tests/resource_budget_checks.rs",
                 fn_name: "pod_wire_and_telemetry_size_budgets",
                 allow_ignored: false,

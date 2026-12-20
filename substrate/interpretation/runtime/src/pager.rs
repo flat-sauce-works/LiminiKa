@@ -20,6 +20,7 @@ use liminika_liminal::{
 };
 
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
+use crate::shadow_tx::arena::{StagedSpaceEntry, StagedTurnDelta};
 use crate::state_store::{
     DormantSpaceState, LMNKL_SCHEMA_VERSION, PersistenceMode, RUNTIME_TRACE_CAP,
     STATE_META_FLAG_LOCAL_ONLY, SpaceBindingSpec, SpaceStateMeta, SpaceStateStore,
@@ -51,28 +52,6 @@ pub(crate) struct ColdSpaceSpec {
     pub(crate) absence_mode: AbsenceClockMode,
 }
 
-/// Mutable eviction/activation trace accumulated during a paged turn.
-#[derive(Debug, Default)]
-pub(crate) struct ResidencyTrace {
-    pub(crate) evictions: usize,
-    pub(crate) evicted_spaces: Vec<SpaceId>,
-    pub(crate) evicted_slots: Vec<ExecutorSlotId>,
-    pub(crate) activated_slots: Vec<ExecutorSlotId>,
-    /// Uncommitted in-flight spaces evicted mid-turn under tight `lru_capacity`; flushed to
-    /// persistent cold storage strictly upon atomic turn commit (never mid-turn).
-    pub(crate) deferred_uncommitted_flushes: Vec<(SpaceId, DormantSpaceState)>,
-}
-
-/// Parameters bundled for [`PageManager::rollback_space_execution`].
-pub(crate) struct SpaceRollbackRestore {
-    pub(crate) id: SpaceId,
-    pub(crate) prev_state: DormantSpaceState,
-    pub(crate) prev_pulse: BoundaryPulse,
-    pub(crate) prev_step_count: u32,
-    pub(crate) prev_dirty: bool,
-    pub(crate) was_resident_before_turn: bool,
-}
-
 /// Visibility partition of a resident LRU slot inside [`PageManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResidencyPartition {
@@ -80,19 +59,12 @@ pub(crate) enum ResidencyPartition {
     Confined,
 }
 
-/// Partition-qualified handle referencing one active slot inside [`PageManager`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ResidentSlotRef {
-    pub(crate) partition: ResidencyPartition,
-    pub(crate) index: usize,
-}
-
 /// Active unfolded space resident inside the bounded LRU working set.
 #[derive(Debug, Clone)]
-struct ResidentSpace {
-    id: SpaceId,
-    lru_tick: u64,
-    state: DormantSpaceState,
+pub(crate) struct ResidentSpace {
+    pub(crate) id: SpaceId,
+    pub(crate) lru_tick: u64,
+    pub(crate) state: DormantSpaceState,
 }
 
 /// Summary of one child subspace unfolded during a paged hierarchical turn.
@@ -110,6 +82,22 @@ pub struct UnfoldedChildOutcome {
     pub folded_observation: PortObservation,
     /// Resulting `64 B` [`BoundaryPulse`] recorded into [`DynamicSpaceTable`].
     pub child_pulse: BoundaryPulse,
+}
+
+impl UnfoldedChildOutcome {
+    /// Returns an inert zeroed sentinel used for inline pre-fill (`0 unsafe`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn zeroed() -> Self {
+        Self {
+            child_id: SpaceId(0),
+            parent_port: 0,
+            hop_depth: 0,
+            child_internal_lacuna: Lacuna::Unobserved,
+            folded_observation: PortObservation::unobserved(),
+            child_pulse: BoundaryPulse::zeroed(),
+        }
+    }
 }
 
 /// Domain-agnostic category of a slot activation failure reported by [`ExecutorSlotHook`].
@@ -400,7 +388,7 @@ impl PageManager {
     }
 
     #[inline(always)]
-    fn partition_for(&self, id: SpaceId) -> ResidencyPartition {
+    pub(crate) fn partition_for(&self, id: SpaceId) -> ResidencyPartition {
         match self.graph.node(id) {
             Some(node)
                 if is_space_public_eligible(
@@ -416,61 +404,183 @@ impl PageManager {
     }
 
     #[inline(always)]
-    pub(crate) fn resident_state_mut(&mut self, slot: ResidentSlotRef) -> &mut DormantSpaceState {
-        match slot.partition {
-            ResidencyPartition::Public => &mut self.public_resident[slot.index].state,
-            ResidencyPartition::Confined => &mut self.confined_resident[slot.index].state,
+    pub(crate) fn resident_slice(&self, partition: ResidencyPartition) -> &[ResidentSpace] {
+        match partition {
+            ResidencyPartition::Public => &self.public_resident,
+            ResidencyPartition::Confined => &self.confined_resident,
         }
     }
 
-    /// Rolls back a space's state and dynamic pulse table entry to their pre-execution values.
-    ///
-    /// Restores strictly inside `id`'s assigned visibility partition so rolling back a confined
-    /// space never disturbs `public_resident` or `public_lru_clock`.
-    pub(crate) fn rollback_space_execution(
-        &mut self,
-        restore: SpaceRollbackRestore,
-        newly_loaded_spaces: &[SpaceId],
-    ) {
-        let SpaceRollbackRestore {
-            id,
-            prev_state,
-            prev_pulse,
-            prev_step_count,
-            prev_dirty,
-            was_resident_before_turn,
-        } = restore;
-        let partition = self.partition_for(id);
-        let lru_cap = self.lru_capacity;
-        let (vec, clock) = match partition {
-            ResidencyPartition::Public => (&mut self.public_resident, &mut self.public_lru_clock),
-            ResidencyPartition::Confined => {
-                (&mut self.confined_resident, &mut self.confined_lru_clock)
+    #[inline(always)]
+    pub(crate) const fn lru_clock(&self, partition: ResidencyPartition) -> u64 {
+        match partition {
+            ResidencyPartition::Public => self.public_lru_clock,
+            ResidencyPartition::Confined => self.confined_lru_clock,
+        }
+    }
+
+    /// Strictly read-only cold-load or fresh-state initialization used during `Reserved` staging.
+    pub(crate) fn load_or_init_space_readonly(
+        &self,
+        id: SpaceId,
+        now_unix_sec: WallClockSec,
+    ) -> Result<(DormantSpaceState, Option<BoundaryPulse>, bool), PagerError> {
+        let cold = *self
+            .cold_specs
+            .get(id.index())
+            .ok_or(PagerError::UnknownSpace(id))?;
+        let node = *self.graph.node(id).ok_or(PagerError::UnknownSpace(id))?;
+        let expected_crc = node.topology_crc32;
+        let binding = self.space_binding_for(id).unwrap_or([0u8; 32]);
+        let expect = StateLoadExpectation {
+            topology_crc32: expected_crc,
+            space_binding_blake3: binding,
+            is_local_only: node.is_local_only,
+        };
+
+        let loaded_opt = if let Some(loc) = self.graph.locator(id)
+            && let Some(ref state_rel) = loc.state_rel
+        {
+            self.store.load_state(state_rel, expect)?
+        } else {
+            None
+        };
+
+        match loaded_opt {
+            Some(persisted) => {
+                let pulse = persisted.meta.last_pulse;
+                Ok((persisted, Some(pulse), true))
+            }
+            None => {
+                let bound_bank = BoundBank::new(cold.bound_specs, [0; RUNTIME_BOUND_AXES])
+                    .ok_or(PagerError::InvalidBoundSpec(id))?;
+                let decay_unit = match cold.absence_mode {
+                    AbsenceClockMode::WallClockSec(u) => u,
+                    AbsenceClockMode::ParentTurns(_) => DecayUnitSec::DISABLED,
+                };
+                let origin_flags = if node.is_local_only {
+                    STATE_META_FLAG_LOCAL_ONLY
+                } else {
+                    0
+                };
+                Ok((
+                    DormantSpaceState {
+                        meta: SpaceStateMeta {
+                            schema_version: LMNKL_SCHEMA_VERSION,
+                            logical_epoch_id: LogicalEpoch::ZERO,
+                            last_active_unix_sec: now_unix_sec,
+                            decay_unit_sec: decay_unit,
+                            topology_crc32: expected_crc,
+                            last_seen_parent_epoch: LogicalEpoch::ZERO,
+                            phase_window_bits: 0,
+                            origin_flags,
+                            last_pulse: BoundaryPulse::zeroed(),
+                        },
+                        kernel_state: KernelState::new(0, cold.residual.floor_q7),
+                        trace_bank: TraceBank::<RUNTIME_TRACE_CAP>::empty(),
+                        bound_bank,
+                    },
+                    None,
+                    false,
+                ))
+            }
+        }
+    }
+
+    /// Persists `state` for `id` via the configured [`SpaceStateStore`] when in `Persistent` mode
+    /// and `id` carries a `state_rel` locator (read-only borrow of `PageManager`).
+    pub(crate) fn save_space_state(
+        &self,
+        id: SpaceId,
+        state: &DormantSpaceState,
+    ) -> Result<(), PagerError> {
+        if self.store.mode() != PersistenceMode::Persistent {
+            return Ok(());
+        }
+        if let Some(loc) = self.graph.locator(id)
+            && let Some(ref state_rel) = loc.state_rel
+            && let Some(binding) = self.space_binding_for(id)
+        {
+            self.store.save_state(state_rel, binding, state)?;
+        }
+        Ok(())
+    }
+
+    /// Infallibly commits all staged LRU residency updates, evictions, and `DynamicSpaceTable`
+    /// pulses at the single `Active` CAS commit point.
+    pub(crate) fn apply_cas_residency_commit(&mut self, delta: &mut StagedTurnDelta) {
+        self.public_lru_clock = delta.sim_public_lru_clock;
+        self.confined_lru_clock = delta.sim_confined_lru_clock;
+
+        for idx in 0..delta.eviction_count_entries() {
+            if let Some(ev) = delta.eviction_at(idx) {
+                let vec = match ev.partition {
+                    ResidencyPartition::Public => &mut self.public_resident,
+                    ResidencyPartition::Confined => &mut self.confined_resident,
+                };
+                if let Some(pos) = vec.iter().position(|r| r.id == ev.victim_id) {
+                    let mut removed = vec.remove(pos);
+                    removed.state.zero_scrub();
+                }
+                if ev.flush_prior_committed {
+                    self.dynamic.clear_dirty(ev.victim_id);
+                }
+            }
+        }
+
+        let commit_entry = |mut entry: StagedSpaceEntry,
+                            public_resident: &mut Vec<ResidentSpace>,
+                            confined_resident: &mut Vec<ResidentSpace>| {
+            if entry.evicted_mid_turn {
+                entry.zero_scrub();
+                return;
+            }
+            let vec = match entry.partition {
+                ResidencyPartition::Public => public_resident,
+                ResidencyPartition::Confined => confined_resident,
+            };
+            if let Some(slot) = vec.iter_mut().find(|r| r.id == entry.space_id) {
+                slot.lru_tick = entry.lru_tick;
+                std::mem::swap(&mut slot.state, &mut entry.state);
+                entry.zero_scrub();
+            } else {
+                vec.push(ResidentSpace {
+                    id: entry.space_id,
+                    lru_tick: entry.lru_tick,
+                    state: entry.state,
+                });
             }
         };
-        if let Some(slot) = vec.iter_mut().find(|r| r.id == id) {
-            if was_resident_before_turn {
-                slot.state = prev_state;
-            } else if let Some(pos) = vec.iter().position(|r| r.id == id) {
-                vec.remove(pos);
-            }
-        } else if was_resident_before_turn {
-            if vec.len() >= lru_cap {
-                let drop_pos = vec
-                    .iter()
-                    .position(|r| newly_loaded_spaces.contains(&r.id))
-                    .unwrap_or(0);
-                vec.remove(drop_pos);
-            }
-            *clock = clock.saturating_add(1);
-            vec.push(ResidentSpace {
-                id,
-                lru_tick: *clock,
-                state: prev_state,
-            });
+
+        if let Some(sp) = delta.inline_space.take() {
+            commit_entry(sp, &mut self.public_resident, &mut self.confined_resident);
         }
-        self.dynamic
-            .restore_entry(id, prev_pulse, prev_step_count, prev_dirty);
+        for sp in delta.extra_spaces.drain(..) {
+            commit_entry(sp, &mut self.public_resident, &mut self.confined_resident);
+        }
+
+        for upd in delta.staged_pulses.as_slice() {
+            if upd.is_step_record {
+                self.dynamic.record_pulse(upd.space_id, upd.pulse);
+            } else {
+                self.dynamic.seed_dormant_pulse(upd.space_id, upd.pulse);
+            }
+        }
+
+        if self.store.mode() == PersistenceMode::Persistent {
+            for idx in 0..delta.eviction_count_entries() {
+                if let Some(ev) = delta.eviction_at(idx)
+                    && ev.uncommitted_state.is_some()
+                    && self.resident_state(ev.victim_id).is_none()
+                    && self
+                        .graph
+                        .locator(ev.victim_id)
+                        .is_some_and(|l| l.state_rel.is_some())
+                {
+                    self.dynamic.clear_dirty(ev.victim_id);
+                }
+            }
+        }
     }
 
     fn space_binding_for(&self, id: SpaceId) -> Option<[u8; 32]> {
@@ -483,32 +593,6 @@ impl PageManager {
             domain: node.root_domain,
             is_local_only: node.is_local_only,
         }))
-    }
-
-    /// Flushes deferred uncommitted evictions to persistent cold storage right before atomic turn
-    /// commit. Fails closed on store error so the caller can roll back cleanly.
-    pub(crate) fn flush_deferred_evictions(
-        &mut self,
-        deferred: &[(SpaceId, DormantSpaceState)],
-    ) -> Result<(), PagerError> {
-        if self.store.mode() != PersistenceMode::Persistent {
-            return Ok(());
-        }
-        for (id, state) in deferred {
-            if self.public_resident.iter().any(|r| r.id == *id)
-                || self.confined_resident.iter().any(|r| r.id == *id)
-            {
-                continue;
-            }
-            if let Some(loc) = self.graph.locator(*id)
-                && let Some(ref state_rel) = loc.state_rel
-                && let Some(binding) = self.space_binding_for(*id)
-            {
-                self.store.save_state(state_rel, binding, state)?;
-                self.dynamic.clear_dirty(*id);
-            }
-        }
-        Ok(())
     }
 
     /// Borrows the live [`DormantSpaceState`] of `id` if it is currently resident in the LRU
@@ -743,212 +827,6 @@ impl PageManager {
     #[must_use]
     pub(crate) fn has_children(&self, id: SpaceId) -> bool {
         !self.graph.children(id).is_empty()
-    }
-
-    pub(crate) fn ensure_resident_raw(
-        &mut self,
-        id: SpaceId,
-        now_unix_sec: WallClockSec,
-        protected_spaces: &[SpaceId],
-        uncommitted_spaces: &[SpaceId],
-        mut hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
-        trace: &mut ResidencyTrace,
-    ) -> Result<(ResidentSlotRef, bool, bool), PagerError> {
-        let partition = self.partition_for(id);
-        let existing_pos = match partition {
-            ResidencyPartition::Public => self.public_resident.iter().position(|r| r.id == id),
-            ResidencyPartition::Confined => self.confined_resident.iter().position(|r| r.id == id),
-        };
-        if let Some(pos) = existing_pos {
-            let exec_slot = self.graph.node(id).and_then(|n| n.executor_slot);
-            if let Some(exec_slot) = exec_slot
-                && let Some(h) = hook.as_deref_mut()
-            {
-                h.on_slot_activated(id, exec_slot)?;
-            }
-            match partition {
-                ResidencyPartition::Public => {
-                    self.public_lru_clock = self.public_lru_clock.saturating_add(1);
-                    self.public_resident[pos].lru_tick = self.public_lru_clock;
-                }
-                ResidencyPartition::Confined => {
-                    self.confined_lru_clock = self.confined_lru_clock.saturating_add(1);
-                    self.confined_resident[pos].lru_tick = self.confined_lru_clock;
-                }
-            }
-            if let Some(exec_slot) = exec_slot {
-                trace.activated_slots.push(exec_slot);
-            }
-            return Ok((
-                ResidentSlotRef {
-                    partition,
-                    index: pos,
-                },
-                false,
-                true,
-            ));
-        }
-
-        let cold = *self
-            .cold_specs
-            .get(id.index())
-            .ok_or(PagerError::UnknownSpace(id))?;
-        let node = *self.graph.node(id).ok_or(PagerError::UnknownSpace(id))?;
-        let expected_crc = node.topology_crc32;
-        let exec_slot = node.executor_slot;
-        let binding = self.space_binding_for(id).unwrap_or([0u8; 32]);
-        let expect = StateLoadExpectation {
-            topology_crc32: expected_crc,
-            space_binding_blake3: binding,
-            is_local_only: node.is_local_only,
-        };
-
-        let loaded_opt = if let Some(loc) = self.graph.locator(id)
-            && let Some(ref state_rel) = loc.state_rel
-        {
-            self.store.load_state(state_rel, expect)?
-        } else {
-            None
-        };
-
-        let (state, dormant_seed_pulse, loaded_from_store) = match loaded_opt {
-            Some(persisted) => {
-                let pulse = persisted.meta.last_pulse;
-                (persisted, Some(pulse), true)
-            }
-            None => {
-                let bound_bank = BoundBank::new(cold.bound_specs, [0; RUNTIME_BOUND_AXES])
-                    .ok_or(PagerError::InvalidBoundSpec(id))?;
-                let decay_unit = match cold.absence_mode {
-                    AbsenceClockMode::WallClockSec(u) => u,
-                    AbsenceClockMode::ParentTurns(_) => DecayUnitSec::DISABLED,
-                };
-                let origin_flags = if node.is_local_only {
-                    STATE_META_FLAG_LOCAL_ONLY
-                } else {
-                    0
-                };
-                (
-                    DormantSpaceState {
-                        meta: SpaceStateMeta {
-                            schema_version: LMNKL_SCHEMA_VERSION,
-                            logical_epoch_id: LogicalEpoch::ZERO,
-                            last_active_unix_sec: now_unix_sec,
-                            decay_unit_sec: decay_unit,
-                            topology_crc32: expected_crc,
-                            last_seen_parent_epoch: LogicalEpoch::ZERO,
-                            phase_window_bits: 0,
-                            origin_flags,
-                            last_pulse: BoundaryPulse::zeroed(),
-                        },
-                        kernel_state: KernelState::new(0, cold.residual.floor_q7),
-                        trace_bank: TraceBank::<RUNTIME_TRACE_CAP>::empty(),
-                        bound_bank,
-                    },
-                    None,
-                    false,
-                )
-            }
-        };
-
-        let partition_len = match partition {
-            ResidencyPartition::Public => self.public_resident.len(),
-            ResidencyPartition::Confined => self.confined_resident.len(),
-        };
-        if partition_len >= self.lru_capacity {
-            let victim_pos = {
-                let vec = match partition {
-                    ResidencyPartition::Public => &self.public_resident,
-                    ResidencyPartition::Confined => &self.confined_resident,
-                };
-                vec.iter()
-                    .enumerate()
-                    .filter(|(_, r)| !protected_spaces.contains(&r.id))
-                    .min_by_key(|(_, r)| r.lru_tick)
-                    .or_else(|| vec.iter().enumerate().min_by_key(|(_, r)| r.lru_tick))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
-            };
-            let victim_id = match partition {
-                ResidencyPartition::Public => self.public_resident[victim_pos].id,
-                ResidencyPartition::Confined => self.confined_resident[victim_pos].id,
-            };
-            let victim_is_uncommitted = uncommitted_spaces.contains(&victim_id);
-            if !victim_is_uncommitted
-                && self.store.mode() == PersistenceMode::Persistent
-                && self.dynamic.is_dirty(victim_id)
-                && let Some(loc) = self.graph.locator(victim_id)
-                && let Some(ref state_rel) = loc.state_rel
-            {
-                let victim_state = match partition {
-                    ResidencyPartition::Public => &self.public_resident[victim_pos].state,
-                    ResidencyPartition::Confined => &self.confined_resident[victim_pos].state,
-                };
-                if let Some(victim_binding) = self.space_binding_for(victim_id) {
-                    self.store
-                        .save_state(state_rel, victim_binding, victim_state)?;
-                    self.dynamic.clear_dirty(victim_id);
-                }
-            }
-            let victim = match partition {
-                ResidencyPartition::Public => self.public_resident.remove(victim_pos),
-                ResidencyPartition::Confined => self.confined_resident.remove(victim_pos),
-            };
-            if victim_is_uncommitted {
-                trace
-                    .deferred_uncommitted_flushes
-                    .push((victim.id, victim.state));
-            }
-            trace.evictions += 1;
-            trace.evicted_spaces.push(victim.id);
-            if let Some(victim_slot) = self.graph.node(victim.id).and_then(|n| n.executor_slot) {
-                trace.evicted_slots.push(victim_slot);
-                if let Some(h) = hook.as_deref_mut() {
-                    h.on_slot_evicted(victim.id, victim_slot);
-                }
-            }
-        }
-
-        if let Some(exec_slot) = exec_slot
-            && let Some(h) = hook
-        {
-            h.on_slot_activated(id, exec_slot)?;
-        }
-
-        if let Some(pulse) = dormant_seed_pulse {
-            self.dynamic.seed_dormant_pulse(id, pulse);
-        }
-        let new_index = match partition {
-            ResidencyPartition::Public => {
-                self.public_lru_clock = self.public_lru_clock.saturating_add(1);
-                self.public_resident.push(ResidentSpace {
-                    id,
-                    lru_tick: self.public_lru_clock,
-                    state,
-                });
-                self.public_resident.len() - 1
-            }
-            ResidencyPartition::Confined => {
-                self.confined_lru_clock = self.confined_lru_clock.saturating_add(1);
-                self.confined_resident.push(ResidentSpace {
-                    id,
-                    lru_tick: self.confined_lru_clock,
-                    state,
-                });
-                self.confined_resident.len() - 1
-            }
-        };
-        if let Some(exec_slot) = exec_slot {
-            trace.activated_slots.push(exec_slot);
-        }
-        Ok((
-            ResidentSlotRef {
-                partition,
-                index: new_index,
-            },
-            loaded_from_store,
-            false,
-        ))
     }
 }
 

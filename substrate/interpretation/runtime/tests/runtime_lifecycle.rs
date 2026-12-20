@@ -2426,17 +2426,16 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
         LogicalEpoch::ZERO,
         "parent must remain unloaded in ObserverIndex"
     );
+    // Atomic CAS `Disabled` rollback must never leak `child` into RAM on parent load failure.
     assert!(
         rt2.resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
-            .expect("child must be resident")
-            .trace_bank
-            .active_count()
-            > 0
+            .is_none(),
+        "aborted turn must not leak child into RAM residency"
     );
 
     let preview_tb = rt2
         .preview_surviving_banks(SpaceId(1), origin, TelemetryScope::LocalInclusive)
-        .expect("resident child preview");
+        .expect("cold persisted child preview");
     assert_eq!(
         preview_tb.active_count(),
         0,

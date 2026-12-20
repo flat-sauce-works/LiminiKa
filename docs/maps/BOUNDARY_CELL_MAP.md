@@ -4,7 +4,7 @@
 > Verified automatically for staleness, `15..=40` cell cap, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 
-Summary: **27 / 40** curated architectural boundary cells, **54** distinct machine-checked test anchors (**27** positive + **27** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **28 / 40** curated architectural boundary cells, **56** distinct machine-checked test anchors (**28** positive + **28** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. Boundary Cell Index (2-Axis Position x RuleMask)
 
@@ -37,6 +37,7 @@ Summary: **27 / 40** curated architectural boundary cells, **54** distinct machi
 | [`CELL-25`](#cell-app-llama-wire-arbiter) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-llama` | `cache_prompt=false (confined), 0 canary leak` |
 | [`CELL-26`](#cell-r1-confinement-biba-broadcast) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `Biba(public_base_crc32, base_macro_epoch), monotonic BroadcastProfile, release OFF` |
 | [`CELL-27`](#cell-r0-ffi-width4-shadow) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-liminal` | `width=4, required_mask non-fallback, Public!=Confined, min_size=80/24` |
+| [`CELL-28`](#cell-r1-shadow-cas-zero-alloc) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Reserved->Active|Disabled, 4-tuple CAS, 0 B nominal, 0 premature evict` |
 
 ## 2. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -255,3 +256,11 @@ Summary: **27 / 40** curated architectural boundary cells, **54** distinct machi
 - **Boundary Duality**: Admits deterministic 4-tier total-order convergence across Public/Confined zones; rejects zone leaks, VETOED|MASKED conflicts, inactive garbage, and mid-array truncation
 - **Positive Witness**: [`shadow_select_best_rust_ffi_parity_and_zone_isolation`](../../substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs)
 - **Veto Witness**: [`category10_shadow_select_best_error_matrix_and_atomicity`](../../substrate/interpretation/ffi/tests/ffi_error_matrix.rs)
+
+### <a id="cell-r1-shadow-cas-zero-alloc"></a>`CELL-28` — Runtime Tree-Borrows CAS, Nominal Zero-Alloc InlineList & Width-4 Shadow
+
+- **Position**: Ring `3. R0 <-> R1` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-runtime`
+- **RuleMask**: `Reserved->Active|Disabled, 4-tuple CAS, 0 B nominal, 0 premature evict`
+- **Boundary Duality**: Admits 0-alloc nominal single-space turns and single-winner width-4 Shadow commits; rejects cross-zone arena sharing, required_mask fallback, and premature on_slot_evicted
+- **Positive Witness**: [`nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes`](../../substrate/interpretation/runtime/tests/zero_alloc.rs)
+- **Veto Witness**: [`deferred_eviction_hook_never_fires_on_hook_sibling_or_cross_link_failure`](../../substrate/interpretation/runtime/tests/shadow_cas_properties.rs)

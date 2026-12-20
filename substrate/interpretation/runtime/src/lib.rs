@@ -41,13 +41,14 @@ pub mod overlay;
 pub mod pager;
 /// Single unified runtime execution gateway (`Runtime`).
 pub mod runtime;
+/// Monotonic Tree-Borrows CAS transaction engine, zero-alloc `InlineList`, and width-4 `Shadow`.
+pub mod shadow_tx;
 /// Domain-agnostic physical telemetry source trait.
 pub mod telemetry;
 /// Time-aware typed domain telemetry SSOT, `O(K)` spatial filters, and two-mode Mermaid views.
 pub mod telemetry_map;
 /// Immutable structural `TopologyGraph` SSOT, separated `DynamicSpaceTable`, and Mermaid export.
 pub mod topology_graph;
-mod turn_tx;
 /// Visibility-scoped, zero-copy read-only whole-view projection (`WholeView`).
 pub mod whole_view;
 
@@ -74,6 +75,7 @@ pub use self::observer_index::*;
 pub use self::overlay::*;
 pub use self::pager::*;
 pub use self::runtime::*;
+pub use self::shadow_tx::*;
 pub use self::telemetry::*;
 pub use self::telemetry_map::*;
 pub use self::topology_graph::*;

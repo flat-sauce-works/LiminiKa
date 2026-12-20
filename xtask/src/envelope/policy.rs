@@ -585,6 +585,7 @@ pub const ALLOWED_TEST_UNSAFE_FILES: &[&str] = &[
     "substrate/interpretation/ffi/tests/ffi_error_matrix.rs",
     "substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs",
     "substrate/interpretation/ffi/tests/zero_alloc.rs",
+    "substrate/interpretation/runtime/tests/zero_alloc.rs",
 ];
 
 /// Fuzz targets explicitly authorized to invoke `extern "C"` C-ABI exports via audited `unsafe`
