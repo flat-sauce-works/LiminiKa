@@ -442,8 +442,13 @@ impl CrateSpec {
     }
 }
 
-/// Audited permissive external cryptographic crates permitted exclusively in `liminika-platform-crypto`.
-pub const ALLOWED_CRYPTO_EXTERNAL_DEPS: &[&str] = &[
+/// Per-crate explicit external dependency allowlists for all four frozen `platform/*` layers
+/// (never shared across platform crates; only `platform/crypto` carries audited crypto crates).
+pub const ALLOWED_PLATFORM_FS_EXTERNAL_DEPS: &[&str] = &[];
+
+/// Audited permissive external cryptographic crates permitted exclusively in
+/// `liminika-platform-crypto`.
+pub const ALLOWED_PLATFORM_CRYPTO_EXTERNAL_DEPS: &[&str] = &[
     "blake3",
     "chacha20poly1305",
     "ed25519-dalek",
@@ -451,6 +456,12 @@ pub const ALLOWED_CRYPTO_EXTERNAL_DEPS: &[&str] = &[
     "subtle",
     "zeroize",
 ];
+
+/// External dependency allowlist for `liminika-platform-net` (`0` external deps).
+pub const ALLOWED_PLATFORM_NET_EXTERNAL_DEPS: &[&str] = &[];
+
+/// External dependency allowlist for `liminika-platform-process` (`0` external deps).
+pub const ALLOWED_PLATFORM_PROCESS_EXTERNAL_DEPS: &[&str] = &[];
 
 /// Runtime-adapter feature-isolation rule for `adapters/llm`.
 pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolation {
@@ -789,7 +800,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         node_id: "PlatformFs",
         level: "Platform FS",
         allowed_internal_deps: &["liminika-codec"],
-        allowed_external_deps: &[],
+        allowed_external_deps: ALLOWED_PLATFORM_FS_EXTERNAL_DEPS,
         zero_external_deps_transitive: true,
         no_std: false,
         unsafe_policy: UnsafePolicy::Forbid,
@@ -820,7 +831,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         node_id: "PlatformCrypto",
         level: "Platform Crypto",
         allowed_internal_deps: &["liminika-codec"],
-        allowed_external_deps: ALLOWED_CRYPTO_EXTERNAL_DEPS,
+        allowed_external_deps: ALLOWED_PLATFORM_CRYPTO_EXTERNAL_DEPS,
         zero_external_deps_transitive: false,
         no_std: false,
         unsafe_policy: UnsafePolicy::Forbid,
@@ -851,7 +862,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         node_id: "PlatformNet",
         level: "Platform Net",
         allowed_internal_deps: &["liminika-codec"],
-        allowed_external_deps: &[],
+        allowed_external_deps: ALLOWED_PLATFORM_NET_EXTERNAL_DEPS,
         zero_external_deps_transitive: true,
         no_std: false,
         unsafe_policy: UnsafePolicy::Forbid,
@@ -882,7 +893,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         node_id: "PlatformProcess",
         level: "Platform Process",
         allowed_internal_deps: &["liminika-codec"],
-        allowed_external_deps: &[],
+        allowed_external_deps: ALLOWED_PLATFORM_PROCESS_EXTERNAL_DEPS,
         zero_external_deps_transitive: true,
         no_std: false,
         unsafe_policy: UnsafePolicy::Forbid,

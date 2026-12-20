@@ -40,6 +40,7 @@ use liminika_liminal::{
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, scrub_bytes_in_place,
 };
 
+use crate::confinement::BibaIntegrityPin;
 use crate::state_store::RUNTIME_TRACE_CAP;
 use crate::telemetry::{AxisTelemetrySource, RUNTIME_BOUND_AXES};
 use crate::telemetry_map::{BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain};
@@ -104,12 +105,17 @@ pub const DEFAULT_OVERLAY_DECAY_SHIFT: u8 = 2;
 pub struct OverlayHandle {
     slot: u16,
     generation: u32,
+    biba_pin: BibaIntegrityPin,
 }
 
 impl OverlayHandle {
     #[inline(always)]
-    pub(crate) const fn new(slot: u16, generation: u32) -> Self {
-        Self { slot, generation }
+    pub(crate) const fn new(slot: u16, generation: u32, biba_pin: BibaIntegrityPin) -> Self {
+        Self {
+            slot,
+            generation,
+            biba_pin,
+        }
     }
 
     /// Returns the bounded slot index inside [`OverlayPool`] (`0..capacity`).
@@ -125,11 +131,19 @@ impl OverlayHandle {
     pub const fn generation(self) -> u32 {
         self.generation
     }
+
+    /// Returns the orthogonal [`BibaIntegrityPin`] (`public_base_crc32`, `base_macro_epoch`)
+    /// stamped onto this overlay at spawn time.
+    #[inline(always)]
+    #[must_use]
+    pub const fn biba_pin(self) -> BibaIntegrityPin {
+        self.biba_pin
+    }
 }
 
 /// Structured fail-closed error returned by [`OverlayPool`] and [`crate::Runtime`] overlay
-/// lifecycle APIs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// lifecycle APIs (`Copy`, zero raw strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayError {
     /// Target anchor space does not exist in the immutable [`TopologyGraph`].
     UnknownAnchorSpace(SpaceId),
@@ -157,6 +171,17 @@ pub enum OverlayError {
     /// Anchor space is currently fault-isolated (`Suspended(FaultIsolated)`) and refuses overlay
     /// spawn, stepping, or promotion fail-closed.
     AnchorFaultIsolated(SpaceId),
+    /// Handle or slot [`BibaIntegrityPin`] disagreed with the runtime's current
+    /// `(public_base_crc32, base_macro_epoch)` (cross-runtime injection or public-plane drift).
+    IntegrityPinMismatch {
+        /// Pin recorded inside the overlay handle or slot at spawn time.
+        expected: BibaIntegrityPin,
+        /// Current runtime `(public_base_crc32, base_macro_epoch)`.
+        observed: BibaIntegrityPin,
+    },
+    /// Irreversible `PublicOnly` broadcast lockout is active; all confined overlay operations are
+    /// denied fail-closed.
+    BroadcastLockoutActive,
 }
 
 impl fmt::Display for OverlayError {
@@ -196,6 +221,18 @@ impl fmt::Display for OverlayError {
                 f,
                 "overlay anchor space {} is fault-isolated; overlay operation denied",
                 id.0
+            ),
+            Self::IntegrityPinMismatch { expected, observed } => write!(
+                f,
+                "overlay Biba integrity pin mismatch (expected crc=0x{:08X}/ep={}, \
+                 observed crc=0x{:08X}/ep={})",
+                expected.public_base_crc32,
+                expected.base_macro_epoch,
+                observed.public_base_crc32,
+                observed.base_macro_epoch,
+            ),
+            Self::BroadcastLockoutActive => f.write_str(
+                "public-only broadcast lockout is active; confined overlay operation denied",
             ),
         }
     }
@@ -309,6 +346,7 @@ pub struct OverlayPoolSummary {
 
 struct OverlayTransientState {
     anchor_space: SpaceId,
+    biba_pin: BibaIntegrityPin,
     energy: EnergyTrace,
     decay_shift: u8,
     kernel_state: KernelState,
@@ -323,6 +361,7 @@ struct OverlayTransientState {
 impl OverlayTransientState {
     fn new(
         anchor_space: SpaceId,
+        biba_pin: BibaIntegrityPin,
         bound_bank: BoundBank<RUNTIME_BOUND_AXES>,
         initial_energy_q7: u8,
         decay_shift: u8,
@@ -332,6 +371,7 @@ impl OverlayTransientState {
         let clamped_energy = initial_energy_q7.clamp(1, Q7_MAX);
         Self {
             anchor_space,
+            biba_pin,
             // Floor is strictly 0 so unpromoted overlays always decay cleanly to empty.
             energy: EnergyTrace::new(clamped_energy, 0),
             decay_shift: decay_shift.min(7),
@@ -350,6 +390,7 @@ impl OverlayTransientState {
     /// leave zero RAM residue.
     fn zero_scrub(&mut self) {
         self.anchor_space = SpaceId(0);
+        self.biba_pin = BibaIntegrityPin::capture(0, 0);
         self.energy = EnergyTrace::empty();
         self.decay_shift = 0;
         self.kernel_state = KernelState::new(0, 0);
@@ -365,6 +406,7 @@ impl OverlayTransientState {
         self.step_count = 0;
         self.locality_sig = 0;
         let _ = black_box(&self.anchor_space);
+        let _ = black_box(&self.biba_pin);
         let _ = black_box(&self.energy);
         let _ = black_box(&self.kernel_state);
         let _ = black_box(&self.bound_bank);
@@ -504,7 +546,8 @@ impl OverlayPool {
         }
     }
 
-    /// Returns a read-only [`OverlaySnapshot`] when `handle` is live and generation-matched.
+    /// Returns a read-only [`OverlaySnapshot`] when `handle` is live, generation-matched, and
+    /// carries the slot's [`BibaIntegrityPin`].
     #[must_use]
     pub(crate) fn snapshot(&self, handle: OverlayHandle) -> Option<OverlaySnapshot> {
         let slot = self.slots.get(usize::from(handle.slot))?;
@@ -512,6 +555,9 @@ impl OverlayPool {
             return None;
         }
         let st = slot.state.as_ref()?;
+        if st.biba_pin != handle.biba_pin {
+            return None;
+        }
         Some(OverlaySnapshot {
             handle,
             anchor_space: st.anchor_space,
@@ -542,6 +588,7 @@ impl OverlayPool {
         local_strain: BoundaryStrain,
         bound_specs: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
         prior_epoch: LogicalEpoch,
+        biba_pin: BibaIntegrityPin,
         req: OverlaySpawnRequest,
     ) -> Result<OverlayHandle, OverlayError> {
         let Some(node) = graph.node(req.anchor_space) else {
@@ -570,9 +617,10 @@ impl OverlayPool {
             });
         };
 
-        let handle = OverlayHandle::new(slot_idx as u16, slot.generation);
+        let handle = OverlayHandle::new(slot_idx as u16, slot.generation, biba_pin);
         slot.state = Some(OverlayTransientState::new(
             req.anchor_space,
+            biba_pin,
             bound_bank,
             req.initial_energy_q7,
             req.decay_shift,
@@ -583,7 +631,17 @@ impl OverlayPool {
         Ok(handle)
     }
 
-    pub(crate) fn anchor_of(&self, handle: OverlayHandle) -> Result<SpaceId, OverlayError> {
+    pub(crate) fn anchor_of(
+        &self,
+        handle: OverlayHandle,
+        current_pin: BibaIntegrityPin,
+    ) -> Result<SpaceId, OverlayError> {
+        if !handle.biba_pin.matches_runtime(current_pin) {
+            return Err(OverlayError::IntegrityPinMismatch {
+                expected: handle.biba_pin,
+                observed: current_pin,
+            });
+        }
         let slot = self
             .slots
             .get(usize::from(handle.slot))
@@ -595,14 +653,27 @@ impl OverlayPool {
             .state
             .as_ref()
             .ok_or(OverlayError::StaleHandle(handle))?;
+        if !st.biba_pin.matches_runtime(current_pin) {
+            return Err(OverlayError::IntegrityPinMismatch {
+                expected: st.biba_pin,
+                observed: current_pin,
+            });
+        }
         Ok(st.anchor_space)
     }
 
     pub(crate) fn step_overlay(
         &mut self,
         handle: OverlayHandle,
+        current_pin: BibaIntegrityPin,
         params: OverlayStepParams<'_>,
     ) -> Result<OverlayStepOutcome, OverlayError> {
+        if !handle.biba_pin.matches_runtime(current_pin) {
+            return Err(OverlayError::IntegrityPinMismatch {
+                expected: handle.biba_pin,
+                observed: current_pin,
+            });
+        }
         let slot = self
             .slots
             .get_mut(usize::from(handle.slot))
@@ -614,6 +685,12 @@ impl OverlayPool {
             .state
             .as_mut()
             .ok_or(OverlayError::StaleHandle(handle))?;
+        if !st.biba_pin.matches_runtime(current_pin) {
+            return Err(OverlayError::IntegrityPinMismatch {
+                expected: st.biba_pin,
+                observed: current_pin,
+            });
+        }
 
         let loads = params.telemetry.sample_q15();
         let faults = params.telemetry.faults();
@@ -719,13 +796,31 @@ impl OverlayPool {
         expired_now
     }
 
-    pub(crate) fn delete_state(&mut self, handle: OverlayHandle) -> Result<(), OverlayError> {
+    pub(crate) fn delete_state(
+        &mut self,
+        handle: OverlayHandle,
+        current_pin: BibaIntegrityPin,
+    ) -> Result<(), OverlayError> {
+        if !handle.biba_pin.matches_graph(current_pin) {
+            return Err(OverlayError::IntegrityPinMismatch {
+                expected: handle.biba_pin,
+                observed: current_pin,
+            });
+        }
         let slot = self
             .slots
             .get_mut(usize::from(handle.slot))
             .ok_or(OverlayError::StaleHandle(handle))?;
         if slot.generation != handle.generation || slot.state.is_none() {
             return Err(OverlayError::StaleHandle(handle));
+        }
+        if let Some(st) = slot.state.as_ref()
+            && st.biba_pin != handle.biba_pin
+        {
+            return Err(OverlayError::IntegrityPinMismatch {
+                expected: handle.biba_pin,
+                observed: st.biba_pin,
+            });
         }
         if slot.delete_state() {
             self.active_count = self.active_count.saturating_sub(1);
@@ -748,10 +843,17 @@ impl OverlayPool {
         &mut self,
         graph: &TopologyGraph,
         handle: OverlayHandle,
+        current_pin: BibaIntegrityPin,
         clearance: Clearance<Commit, JunctionMatchInfo>,
         expected_epoch: LogicalEpoch,
         current_macro_epoch: LogicalEpoch,
     ) -> Result<PromotedOverlayRecord, OverlayError> {
+        if !handle.biba_pin.matches_runtime(current_pin) {
+            return Err(OverlayError::IntegrityPinMismatch {
+                expected: handle.biba_pin,
+                observed: current_pin,
+            });
+        }
         let slot_idx = usize::from(handle.slot);
         let slot = self
             .slots
@@ -764,6 +866,12 @@ impl OverlayPool {
             .state
             .as_ref()
             .ok_or(OverlayError::StaleHandle(handle))?;
+        if !st.biba_pin.matches_runtime(current_pin) {
+            return Err(OverlayError::IntegrityPinMismatch {
+                expected: st.biba_pin,
+                observed: current_pin,
+            });
+        }
         if st.energy.level_q7 == 0 {
             return Err(OverlayError::OverlayDecayed(handle));
         }
@@ -890,12 +998,14 @@ mod tests {
             consecutive_nominal_turns: 0,
             total_deviation_events: 4,
         };
+        let pin = BibaIntegrityPin::capture(graph.public_base_crc32(), 1);
         let handle = pool
             .spawn(
                 &graph,
                 strain,
                 bounds,
                 LogicalEpoch::new(1),
+                pin,
                 OverlaySpawnRequest::for_local_space(SpaceId(0), 0x1122_3344),
             )
             .expect("spawn overlay");
@@ -914,6 +1024,7 @@ mod tests {
             .promote(
                 &graph,
                 handle,
+                pin,
                 commit,
                 LogicalEpoch::new(1),
                 LogicalEpoch::new(1),
@@ -945,19 +1056,21 @@ mod tests {
         let total_promotions = MAX_PROMOTED_OVERLAY_RECORDS + 36;
         for step in 1..=(total_promotions as u32) {
             let epoch = LogicalEpoch::new(step);
+            let pin = BibaIntegrityPin::capture(graph.public_base_crc32(), step);
             let h = pool
                 .spawn(
                     &graph,
                     strain,
                     bounds,
                     epoch,
+                    pin,
                     OverlaySpawnRequest::for_local_space(SpaceId(0), 0x1000_0000 | step),
                 )
                 .expect("spawn overlay");
             let link = match_verified(&a, &b, &policy).unwrap();
             let commit = link.mint_commit_clearance_at(&policy, epoch).unwrap();
             let _ = pool
-                .promote(&graph, h, commit, epoch, epoch)
+                .promote(&graph, h, pin, commit, epoch, epoch)
                 .expect("promote overlay");
         }
         assert_eq!(pool.promoted_records().len(), MAX_PROMOTED_OVERLAY_RECORDS);

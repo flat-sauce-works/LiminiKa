@@ -14,6 +14,13 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use liminika_kernel::JunctionMatchInfo;
+use liminika_liminal::{
+    Action, Clearance, Commit, MIN_OVERLAP_BITS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    restrict_blocks_egress,
+};
+
 use crate::path_policy::{
     PathGuardError, check_relative_path_pair_collision, validate_archive_relative_path,
 };
@@ -303,7 +310,21 @@ impl std::error::Error for NetError {}
 // Affine Enforcement Permits (`!Copy`, `!Clone`)
 // ===================================================================
 
+#[inline]
+const fn junction_match_shape_valid(info: &JunctionMatchInfo) -> bool {
+    info.reserved == 0
+        && info.overlap_mask != 0
+        && info.overlap_bits >= MIN_OVERLAP_BITS
+        && info.link_energy_q7 > 0
+}
+
 /// Affine (non-`Copy`, non-`Clone`) witness authorizing one verified local process launch.
+///
+/// Can only be minted by consuming an `Lv.1` [`Clearance<Commit, JunctionMatchInfo>`] free of
+/// untrusted, ephemeral, secret, local-only, and egress-blocking markers via
+/// [`Self::from_commit_clearance`].
+///
+/// 1. Affine move-only reuse is rejected (`E0382`):
 ///
 /// ```compile_fail,E0382
 /// use liminika_codec::VerifiedLaunchPermit;
@@ -314,6 +335,26 @@ impl std::error::Error for NetError {}
 ///     consume(permit);
 /// }
 /// ```
+///
+/// 2. No raw constructor exists (`E0599`):
+///
+/// ```compile_fail,E0599
+/// use liminika_codec::VerifiedLaunchPermit;
+///
+/// let _forged = VerifiedLaunchPermit::new(0x1234, 1);
+/// ```
+///
+/// 3. Ephemeral `Action` clearance cannot mint a launch permit (`E0308`):
+///
+/// ```compile_fail,E0308
+/// use liminika_codec::VerifiedLaunchPermit;
+/// use liminika_kernel::JunctionMatchInfo;
+/// use liminika_liminal::{Action, Clearance};
+///
+/// fn reject_action(c: Clearance<Action, JunctionMatchInfo>) {
+///     let _ = VerifiedLaunchPermit::from_commit_clearance(c, 0x1234, 1);
+/// }
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedLaunchPermit {
     topology_crc32: u32,
@@ -321,13 +362,42 @@ pub struct VerifiedLaunchPermit {
 }
 
 impl VerifiedLaunchPermit {
-    /// Mints an affine launch witness bound to `(topology_crc32, epoch)`.
-    #[must_use]
-    pub const fn new(topology_crc32: u32, epoch: u32) -> Self {
-        Self {
+    /// Mints an affine launch permit by consuming an `Lv.1` [`Clearance<Commit, JunctionMatchInfo>`]
+    /// and fail-closed validating `(topology_crc32, epoch)` plus every confinement/taint marker on
+    /// [`JunctionMatchInfo`].
+    ///
+    /// Rejects zero `topology_crc32`, zero `epoch`, epoch-bound mismatch, malformed junction
+    /// geometry, and any `UNTRUSTED_IN | SECRET | LOCAL_ONLY` tag or
+    /// `EPHEMERAL | NO_EGRESS | LOCAL_ONLY` restriction bit.
+    ///
+    /// # Errors
+    /// Returns [`ProcessError::InvalidPermit`] whenever any invariant fails.
+    pub fn from_commit_clearance(
+        clearance: Clearance<Commit, JunctionMatchInfo>,
+        topology_crc32: u32,
+        epoch: u32,
+    ) -> Result<Self, ProcessError> {
+        if topology_crc32 == 0 || epoch == 0 {
+            return Err(ProcessError::InvalidPermit);
+        }
+        if let Some(bound) = clearance.bound_epoch()
+            && bound.raw() != epoch
+        {
+            return Err(ProcessError::InvalidPermit);
+        }
+        let info = clearance.into_inner();
+        let forbidden_tags = POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+        let forbidden_restrict = RESTRICT_EPHEMERAL | RESTRICT_NO_EGRESS | RESTRICT_LOCAL_ONLY;
+        if !junction_match_shape_valid(&info)
+            || info.combined_tags.has_any(forbidden_tags)
+            || (info.combined_restrict & forbidden_restrict) != 0
+        {
+            return Err(ProcessError::InvalidPermit);
+        }
+        Ok(Self {
             topology_crc32,
             epoch,
-        }
+        })
     }
 
     /// Returns the bound `topology_crc32`.
@@ -347,6 +417,12 @@ impl VerifiedLaunchPermit {
 
 /// Affine (non-`Copy`, non-`Clone`) witness authorizing one loopback network egress operation.
 ///
+/// Can only be minted by consuming an `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] whose
+/// [`JunctionMatchInfo`] carries zero secret, local-only, or egress-blocking markers via
+/// [`Self::from_action_clearance`].
+///
+/// 1. Affine move-only reuse is rejected (`E0382`):
+///
 /// ```compile_fail,E0382
 /// use liminika_codec::EgressPermit;
 ///
@@ -356,6 +432,14 @@ impl VerifiedLaunchPermit {
 ///     consume(p);
 /// }
 /// ```
+///
+/// 2. No raw constructor exists (`E0599`):
+///
+/// ```compile_fail,E0599
+/// use liminika_codec::EgressPermit;
+///
+/// let _forged = EgressPermit::new(0x5678, true);
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct EgressPermit {
     topology_crc32: u32,
@@ -363,13 +447,35 @@ pub struct EgressPermit {
 }
 
 impl EgressPermit {
-    /// Mints an affine egress permit bound to `topology_crc32`.
-    #[must_use]
-    pub const fn new(topology_crc32: u32, public_only: bool) -> Self {
-        Self {
+    /// Mints an affine egress permit by consuming an `Lv.1` [`Clearance<Action, JunctionMatchInfo>`]
+    /// and fail-closed verifying that `topology_crc32 != 0` and that [`JunctionMatchInfo`] carries
+    /// zero `RESTRICT_NO_EGRESS`, `RESTRICT_LOCAL_ONLY`, `POLICY_TAG_LOCAL_ONLY`, or
+    /// `POLICY_TAG_SECRET` bits.
+    ///
+    /// Prevents forging an external egress permit out of an internal-memory `Action` clearance.
+    ///
+    /// # Errors
+    /// Returns [`NetError::EgressDenied`] whenever any invariant fails.
+    pub fn from_action_clearance(
+        clearance: Clearance<Action, JunctionMatchInfo>,
+        topology_crc32: u32,
+        public_only: bool,
+    ) -> Result<Self, NetError> {
+        if topology_crc32 == 0 {
+            return Err(NetError::EgressDenied);
+        }
+        let info = clearance.into_inner();
+        let forbidden_tags = POLICY_TAG_LOCAL_ONLY | POLICY_TAG_SECRET;
+        if !junction_match_shape_valid(&info)
+            || restrict_blocks_egress(info.combined_restrict)
+            || info.combined_tags.has_any(forbidden_tags)
+        {
+            return Err(NetError::EgressDenied);
+        }
+        Ok(Self {
             topology_crc32,
             public_only,
-        }
+        })
     }
 
     /// Returns the bound `topology_crc32`.
@@ -1083,12 +1189,119 @@ mod tests {
             Some(b"first".to_vec())
         );
 
-        let launch = VerifiedLaunchPermit::new(0x1234, 7);
+        let verified_link = |tags: liminika_liminal::PolicyTag, restrict: u8| {
+            let policy = liminika_kernel::JunctionPolicy::with_egress_triad();
+            let a = liminika_kernel::ChannelFace::new(
+                0,
+                liminika_kernel::ChannelMaskSpec::new(0b0011_1100, 0, 2).unwrap(),
+                tags,
+                restrict,
+                120,
+                0x1122_3344,
+            )
+            .expect("face a");
+            let b = liminika_kernel::ChannelFace::new(
+                1,
+                liminika_kernel::ChannelMaskSpec::new(0b0000_1111, 0, 2).unwrap(),
+                liminika_liminal::PolicyTag::NONE,
+                0,
+                120,
+                0x1122_3344,
+            )
+            .expect("face b");
+            (
+                liminika_kernel::match_verified(&a, &b, &policy).expect("verified link"),
+                policy,
+            )
+        };
+
+        // Positive control: clean Commit clearance mints VerifiedLaunchPermit; clean Action
+        // clearance mints EgressPermit.
+        let (clean_link, policy) = verified_link(liminika_liminal::PolicyTag::NONE, 0);
+        let commit_c = clean_link
+            .mint_commit_clearance_at(&policy, liminika_liminal::LogicalEpoch::new(7))
+            .expect("clean commit clearance");
+        let launch = VerifiedLaunchPermit::from_commit_clearance(commit_c, 0x1234, 7)
+            .expect("valid launch permit");
         assert_eq!(launch.topology_crc32(), 0x1234);
         assert_eq!(launch.epoch(), 7);
-        let permit = EgressPermit::new(0x5678, true);
+
+        let action_c = clean_link
+            .mint_action_clearance(&policy)
+            .expect("clean action clearance");
+        let permit = EgressPermit::from_action_clearance(action_c, 0x5678, true)
+            .expect("valid egress permit");
         assert_eq!(permit.topology_crc32(), 0x5678);
         assert!(permit.is_public_only());
+
+        // Negative controls: zero CRC32, zero epoch, mismatched bound_epoch, and tainted internal
+        // clearances (SECRET / LOCAL_ONLY / RESTRICT_NO_EGRESS / RESTRICT_LOCAL_ONLY) MUST fail
+        // closed so internal clearances can never forge egress or launch permits.
+        assert_eq!(
+            EgressPermit::from_action_clearance(
+                clean_link.mint_action_clearance(&policy).unwrap(),
+                0,
+                true,
+            )
+            .unwrap_err(),
+            NetError::EgressDenied
+        );
+        assert_eq!(
+            VerifiedLaunchPermit::from_commit_clearance(
+                clean_link
+                    .mint_commit_clearance_at(&policy, liminika_liminal::LogicalEpoch::new(7))
+                    .unwrap(),
+                0,
+                7,
+            )
+            .unwrap_err(),
+            ProcessError::InvalidPermit
+        );
+        assert_eq!(
+            VerifiedLaunchPermit::from_commit_clearance(
+                clean_link
+                    .mint_commit_clearance_at(&policy, liminika_liminal::LogicalEpoch::new(7))
+                    .unwrap(),
+                0x1234,
+                0,
+            )
+            .unwrap_err(),
+            ProcessError::InvalidPermit
+        );
+        assert_eq!(
+            VerifiedLaunchPermit::from_commit_clearance(
+                clean_link
+                    .mint_commit_clearance_at(&policy, liminika_liminal::LogicalEpoch::new(7))
+                    .unwrap(),
+                0x1234,
+                8,
+            )
+            .unwrap_err(),
+            ProcessError::InvalidPermit
+        );
+
+        for (bad_tag, bad_restrict) in [
+            (liminika_liminal::PolicyTag::NONE, RESTRICT_NO_EGRESS),
+            (liminika_liminal::PolicyTag::NONE, RESTRICT_LOCAL_ONLY),
+            (liminika_liminal::PolicyTag::new(POLICY_TAG_LOCAL_ONLY), 0),
+            (liminika_liminal::PolicyTag::new(POLICY_TAG_SECRET), 0),
+        ] {
+            let (internal_link, pol) = verified_link(bad_tag, bad_restrict);
+            let forged_action = internal_link
+                .mint_action_clearance(&pol)
+                .expect("internal memory action clearance exists without egress sink");
+            assert_eq!(
+                EgressPermit::from_action_clearance(forged_action, 0x5678, true).unwrap_err(),
+                NetError::EgressDenied
+            );
+            let forged_commit = internal_link
+                .mint_commit_clearance_at(&pol, liminika_liminal::LogicalEpoch::new(7))
+                .expect("internal memory commit clearance exists without egress sink");
+            assert_eq!(
+                VerifiedLaunchPermit::from_commit_clearance(forged_commit, 0x1234, 7).unwrap_err(),
+                ProcessError::InvalidPermit
+            );
+        }
 
         let storage_errs = [
             StorageError::TransientIo(std::io::ErrorKind::NotFound),

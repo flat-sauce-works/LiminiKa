@@ -18,6 +18,10 @@ readme.workspace = true
 name = "liminika_runtime"
 crate-type = ["rlib"]
 
+[features]
+default = []
+debug-inspector = []
+
 [dependencies]
 liminika-codec = { version = "0.10.0", path = "../codec" }
 liminika-core = { version = "0.10.0", path = "../../abstraction/core" }

@@ -741,6 +741,10 @@ pub const REQUIRED_WORKSPACE_RESOLVER: &str = "3";
 pub const ISOLATED_MANIFEST_PATHS: &[&str] =
     &["archive/eval/candle_eval/Cargo.toml", "fuzz/Cargo.toml"];
 
+/// Cargo feature names strictly forbidden inside `[features].default` of any workspace or isolated
+/// manifest (including `crate/feature` forwarding syntax).
+pub const FORBIDDEN_DEFAULT_FEATURES: &[&str] = &["debug-inspector"];
+
 /// Maximum permitted total byte size across all non-ignored repository files (`16 MiB`; baseline
 /// is ~3.6 MiB — catches accidental `target/`, dataset, or model weight `.gitignore` leaks).
 pub const MAX_REPO_TREE_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
@@ -967,6 +971,11 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
         file: "substrate/interpretation/runtime/src/overlay.rs",
         enum_name: "OverlayError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "substrate/interpretation/runtime/src/confinement/broadcast.rs",
+        enum_name: "BroadcastError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {

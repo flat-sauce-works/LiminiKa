@@ -44,6 +44,7 @@ use liminika_liminal::{
 
 use crate::broker::{AxisReading, BrokerClient, BrokerDecision, BrokerPolicy, ResourceBroker};
 use crate::clock::{DecayUnitSec, HoldTicks, MonotonicWallClock, WallClockSec};
+use crate::confinement::{BibaIntegrityPin, BroadcastProfile, PublicOnlyLockWitness};
 use crate::frame_boundary::{
     FaultIsolatedGap, FaultIsolationRecord, HumanPersistentReleaseWitness, ResidencyReleaseReport,
     SpaceOperationalStatus,
@@ -75,36 +76,6 @@ use crate::turn_tx::{
     seed_all_timeless_anchors,
 };
 use crate::whole_view::{WholeView, WholeViewSources};
-
-/// Affine (non-`Copy`, non-`Clone`) lock witness proving `ScopeFrame::PublicOnly` confinement.
-///
-/// ```compile_fail,E0277
-/// use liminika_runtime::PublicOnlyLockWitness;
-///
-/// fn require_clone<T: Clone>(_: T) {}
-/// fn cannot_clone(w: PublicOnlyLockWitness) {
-///     require_clone(w);
-/// }
-/// ```
-#[derive(Debug, PartialEq, Eq)]
-pub struct PublicOnlyLockWitness {
-    base_macro_epoch: u32,
-}
-
-impl PublicOnlyLockWitness {
-    /// Mints an affine public-only lock witness stamped with `base_macro_epoch`.
-    #[must_use]
-    pub const fn new(base_macro_epoch: u32) -> Self {
-        Self { base_macro_epoch }
-    }
-
-    /// Returns the macro epoch at which public-only lock was acquired.
-    #[inline(always)]
-    #[must_use]
-    pub const fn base_macro_epoch(&self) -> u32 {
-        self.base_macro_epoch
-    }
-}
 
 /// Compact, topology-aware probe parameters for bounded in-memory verification of a
 /// [`Runtime`] without exposing `Lv.0`/`Lv.1` wire structs to thin outer shells.
@@ -227,6 +198,9 @@ pub enum RuntimeError {
     /// Target space is latched in `Suspended(FaultIsolated)` after emitting `Lacuna::Undefined`
     /// and cannot resume until explicitly reset via [`Runtime::reset_fault_isolation`].
     SpaceFaultIsolated(SpaceId),
+    /// Irreversible `PublicOnly` broadcast lockout is active; confined spaces, confidential
+    /// pulses, and non-public topology mutations are denied fail-closed.
+    BroadcastLockoutActive(SpaceId),
 }
 
 impl fmt::Display for RuntimeError {
@@ -248,6 +222,11 @@ impl fmt::Display for RuntimeError {
             Self::SpaceFaultIsolated(id) => write!(
                 f,
                 "space {} is suspended under fault isolation until explicitly reset",
+                id.0
+            ),
+            Self::BroadcastLockoutActive(id) => write!(
+                f,
+                "space {} operation denied while irreversible broadcast lockout is active",
                 id.0
             ),
         }
@@ -277,13 +256,13 @@ pub struct Runtime {
     pub(crate) observer_index: ObserverIndex,
     broker: ResourceBroker,
     physical_clock: MonotonicWallClock,
-    telemetry_index: MapTelemetryIndex,
-    overlay_pool: OverlayPool,
-    macro_epoch: LogicalEpoch,
+    pub(crate) telemetry_index: MapTelemetryIndex,
+    pub(crate) overlay_pool: OverlayPool,
+    pub(crate) macro_epoch: LogicalEpoch,
     session_lease_epoch: u64,
     base_local_epoch: u64,
     public_only_lock: Option<PublicOnlyLockWitness>,
-    fault_isolated: BTreeMap<SpaceId, FaultIsolationRecord>,
+    pub(crate) fault_isolated: BTreeMap<SpaceId, FaultIsolationRecord>,
     critical_fault_log: Vec<FaultIsolatedGap>,
 }
 
@@ -315,7 +294,8 @@ impl Runtime {
                 return Err(RuntimeError::ConfidentialInputInPortableSpace(sid));
             }
         }
-        rt.public_only_lock = Some(PublicOnlyLockWitness::new(rt.macro_epoch.raw()));
+        let pub_crc = rt.pager.graph().public_base_crc32();
+        rt.public_only_lock = Some(PublicOnlyLockWitness::new(rt.macro_epoch.raw(), pub_crc));
         Ok(rt)
     }
 
@@ -386,12 +366,61 @@ impl Runtime {
         })
     }
 
-    /// Returns `true` when this runtime was constructed with the strict public-only in-memory
-    /// lock witness ([`Self::new_public_in_memory`]).
+    /// Returns `true` when this runtime has irreversibly latched the strict `PublicOnly` lock
+    /// witness ([`Self::new_public_in_memory`] or [`Self::lock_broadcast_profile`]).
     #[inline(always)]
     #[must_use]
     pub fn is_public_only_locked(&self) -> bool {
         self.public_only_lock.is_some()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn public_only_lock_witness(&self) -> Option<&PublicOnlyLockWitness> {
+        self.public_only_lock.as_ref()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn current_biba_pin(&self) -> BibaIntegrityPin {
+        BibaIntegrityPin::capture(
+            self.pager.graph().public_base_crc32(),
+            self.telemetry_index.public_macro_epoch().raw(),
+        )
+    }
+
+    /// Irreversibly latches `PublicOnly` broadcast confinement for the remainder of this
+    /// [`Runtime`]'s lifetime, zero-scrubbing all active ephemeral overlays and releasing RAM
+    /// residency of every non-public space (disk slots remain intact).
+    ///
+    /// Monotonic one-way latch: no unlock API exists on [`Runtime`] or [`BroadcastProfile`].
+    #[must_use]
+    pub fn lock_broadcast_profile(&mut self) -> BroadcastProfile {
+        let pub_crc = self.pager.graph().public_base_crc32();
+        if self.public_only_lock.is_none() {
+            self.public_only_lock =
+                Some(PublicOnlyLockWitness::new(self.macro_epoch.raw(), pub_crc));
+        }
+        self.overlay_pool.clear_all();
+        let space_count = self.pager.graph().len();
+        for idx in 0..space_count {
+            let sid = SpaceId(idx as u32);
+            let is_public = self.pager.graph().node(sid).is_some_and(|n| {
+                is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
+            });
+            if !is_public {
+                let _ = self.pager.release_residency(sid);
+            }
+        }
+        let locked_macro = self.public_only_lock.as_ref().map_or(
+            self.macro_epoch.raw(),
+            PublicOnlyLockWitness::base_macro_epoch,
+        );
+        BroadcastProfile::new(
+            pub_crc,
+            self.telemetry_index.public_macro_epoch().raw(),
+            locked_macro,
+        )
     }
 
     /// Returns the monotonic `session_lease_epoch` incremented on every residency/persistent
@@ -562,6 +591,14 @@ impl Runtime {
         if node.temporal_kind != TemporalKind::Timeless {
             return Err(RuntimeError::NotTimelessSpace(space_id));
         }
+        let space_public = is_space_public_eligible(
+            node.is_local_only,
+            node.transitive_tags,
+            node.transitive_restrict,
+        );
+        if self.is_public_only_locked() && (!space_public || !is_pulse_public_eligible(&pulse)) {
+            return Err(RuntimeError::BroadcastLockoutActive(space_id));
+        }
         if !node.is_local_only && !is_pulse_public_eligible(&pulse) {
             return Err(RuntimeError::ConfidentialInputInPortableSpace(space_id));
         }
@@ -607,6 +644,15 @@ impl Runtime {
             return Err(RuntimeError::Pager(PagerError::UnknownSpace(req.focus_id)));
         }
         let turn_input_confidential = input_has_confidential_observation(req.base_input);
+        if self.is_public_only_locked()
+            && !is_space_public_eligible(
+                focus_node.is_local_only,
+                focus_node.transitive_tags,
+                focus_node.transitive_restrict,
+            )
+        {
+            return Err(RuntimeError::BroadcastLockoutActive(req.focus_id));
+        }
         if turn_input_confidential && !focus_node.is_local_only {
             return Err(RuntimeError::ConfidentialInputInPortableSpace(req.focus_id));
         }
@@ -728,6 +774,20 @@ impl Runtime {
         default_decay_unit: DecayUnitSec,
         hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
     ) -> Result<(), RuntimeError> {
+        if self.is_public_only_locked() {
+            for (idx, sp) in next_blueprint.spaces.iter().enumerate() {
+                let mut agg_tags = PolicyTag::NONE;
+                let mut agg_restrict = 0u8;
+                let p_limit = (sp.topology.port_count as usize).min(MAX_PORTS);
+                for port in sp.topology.ports.iter().take(p_limit) {
+                    agg_tags = agg_tags.union(port.policy_tag);
+                    agg_restrict = propagate_upward(agg_restrict, port.restrict_mask);
+                }
+                if !is_space_public_eligible(sp.is_local_only, agg_tags, agg_restrict) {
+                    return Err(RuntimeError::BroadcastLockoutActive(SpaceId(idx as u32)));
+                }
+            }
+        }
         self.pager.commit_graph_mutation_impl(
             clearance,
             next_blueprint,
@@ -747,15 +807,19 @@ impl Runtime {
     /// when local-plane [`crate::BoundaryStrain`] meets `req.min_strain_threshold`.
     ///
     /// Never mutates immutable [`TopologyGraph`], `public_plane`, `public_macro_epoch`, or backing
-    /// [`SpaceStateStore`] persistence.
+    /// [`SpaceStateStore`] persistence. Stamps an orthogonal [`BibaIntegrityPin`] binding the
+    /// handle to `(public_base_crc32, public_macro_epoch)`.
     ///
     /// # Errors
-    /// Returns [`OverlayError`] if the anchor space is unknown, not `local_only`, local strain is
-    /// below threshold, or the bounded overlay pool is full.
+    /// Returns [`OverlayError`] if broadcast lockout is active, the anchor space is unknown,
+    /// not `local_only`, fault-isolated, local strain is below threshold, or the pool is full.
     pub fn spawn_ephemeral_overlay(
         &mut self,
         req: OverlaySpawnRequest,
     ) -> Result<OverlayHandle, OverlayError> {
+        if self.is_public_only_locked() {
+            return Err(OverlayError::BroadcastLockoutActive);
+        }
         if self.fault_isolated.contains_key(&req.anchor_space) {
             return Err(OverlayError::AnchorFaultIsolated(req.anchor_space));
         }
@@ -770,11 +834,13 @@ impl Runtime {
             .telemetry_index
             .prior_epoch_snapshot(TelemetryScope::LocalInclusive)
             .completed_epoch;
+        let biba_pin = self.current_biba_pin();
         self.overlay_pool.spawn(
             self.pager.graph(),
             local_strain,
             cold.bound_specs,
             prior_epoch,
+            biba_pin,
             req,
         )
     }
@@ -787,14 +853,20 @@ impl Runtime {
     /// decays to `0` on this step.
     ///
     /// # Errors
-    /// Returns [`OverlayError::StaleHandle`] if `handle` is stale, expired, or generation-mismatched.
+    /// Returns [`OverlayError`] if broadcast lockout is active, `handle`'s [`BibaIntegrityPin`]
+    /// disagrees with `(public_base_crc32, public_macro_epoch)`, the anchor is fault-isolated, or
+    /// `handle` is stale.
     pub fn step_ephemeral_overlay(
         &mut self,
         handle: OverlayHandle,
         base_input: &KernelInput,
         telemetry: &dyn AxisTelemetrySource,
     ) -> Result<OverlayStepOutcome, OverlayError> {
-        let anchor_space = self.overlay_pool.anchor_of(handle)?;
+        if self.is_public_only_locked() {
+            return Err(OverlayError::BroadcastLockoutActive);
+        }
+        let current_pin = self.current_biba_pin();
+        let anchor_space = self.overlay_pool.anchor_of(handle, current_pin)?;
         if self.fault_isolated.contains_key(&anchor_space) {
             return Err(OverlayError::AnchorFaultIsolated(anchor_space));
         }
@@ -822,6 +894,7 @@ impl Runtime {
 
         self.overlay_pool.step_overlay(
             handle,
+            current_pin,
             OverlayStepParams {
                 topology: validated_topology.as_ref(),
                 bound_specs: cold.bound_specs,
@@ -846,37 +919,49 @@ impl Runtime {
     /// generation so subsequent accesses fail closed with [`OverlayError::StaleHandle`].
     ///
     /// # Errors
-    /// Returns [`OverlayError::StaleHandle`] if `handle` is already deleted, expired, or mismatched.
+    /// Returns [`OverlayError`] if broadcast lockout is active, `handle` belongs to a foreign
+    /// graph (`public_base_crc32` mismatch), or `handle` is stale.
     pub fn delete_ephemeral_overlay_state(
         &mut self,
         handle: OverlayHandle,
     ) -> Result<(), OverlayError> {
-        self.overlay_pool.delete_state(handle)
+        if self.is_public_only_locked() {
+            return Err(OverlayError::BroadcastLockoutActive);
+        }
+        let current_pin = self.current_biba_pin();
+        self.overlay_pool.delete_state(handle, current_pin)
     }
 
     /// Promotes an active `local_only` ephemeral overlay into the local-only promoted ledger
     /// **only** after consuming an affine, epoch-bound `Lv.1`
-    /// [`Clearance<Commit, JunctionMatchInfo>`] free of `UNTRUSTED_IN` and `RESTRICT_EPHEMERAL`.
+    /// [`Clearance<Commit, JunctionMatchInfo>`] free of `UNTRUSTED_IN` and `RESTRICT_EPHEMERAL`,
+    /// and verifying exact [`BibaIntegrityPin`] parity.
     ///
-    /// Error-atomic: any failed quarantine check leaves the overlay slot untouched. On success,
-    /// the promoted record remains strictly `local_only` and the transient slot is scrubbed via
-    /// `delete_state`.
+    /// Error-atomic: any failed quarantine or integrity-pin check leaves the overlay slot
+    /// untouched. On success, the promoted record remains strictly `local_only` and the transient
+    /// slot is scrubbed via `delete_state`.
     ///
     /// # Errors
-    /// Returns [`OverlayError`] on stale handle, decayed overlay, or invalid/mismatched clearance.
+    /// Returns [`OverlayError`] on broadcast lockout, Biba pin mismatch, stale handle, decayed
+    /// overlay, fault-isolated anchor, or invalid/mismatched clearance.
     pub fn promote_ephemeral_overlay(
         &mut self,
         handle: OverlayHandle,
         clearance: Clearance<Commit, JunctionMatchInfo>,
         expected_epoch: LogicalEpoch,
     ) -> Result<PromotedOverlayRecord, OverlayError> {
-        let anchor_space = self.overlay_pool.anchor_of(handle)?;
+        if self.is_public_only_locked() {
+            return Err(OverlayError::BroadcastLockoutActive);
+        }
+        let current_pin = self.current_biba_pin();
+        let anchor_space = self.overlay_pool.anchor_of(handle, current_pin)?;
         if self.fault_isolated.contains_key(&anchor_space) {
             return Err(OverlayError::AnchorFaultIsolated(anchor_space));
         }
         self.overlay_pool.promote(
             self.pager.graph(),
             handle,
+            current_pin,
             clearance,
             expected_epoch,
             self.macro_epoch,
@@ -927,9 +1012,14 @@ impl Runtime {
         id: SpaceId,
         scope: TelemetryScope,
     ) -> Option<&crate::state_store::DormantSpaceState> {
+        let effective_scope = if self.is_public_only_locked() {
+            TelemetryScope::PublicOnly
+        } else {
+            scope
+        };
         let node = self.pager.graph().node(id)?;
         let res = self.pager.resident_state(id)?;
-        if scope == TelemetryScope::PublicOnly
+        if effective_scope == TelemetryScope::PublicOnly
             && (!is_space_public_eligible(
                 node.is_local_only,
                 node.transitive_tags,
@@ -944,11 +1034,19 @@ impl Runtime {
     /// Projects a zero-copy, visibility-scoped read-only [`WholeView`] unifying structural
     /// topology, temporal/tension telemetry, epoch headers, residency state, and physical axis
     /// headroom.
+    ///
+    /// While [`Self::is_public_only_locked`] holds, `scope` is unconditionally clamped to
+    /// [`TelemetryScope::PublicOnly`].
     #[inline(always)]
     #[must_use]
     pub fn whole_view(&self, scope: TelemetryScope) -> WholeView<'_> {
+        let effective_scope = if self.is_public_only_locked() {
+            TelemetryScope::PublicOnly
+        } else {
+            scope
+        };
         WholeView::new(
-            scope,
+            effective_scope,
             WholeViewSources {
                 pager: &self.pager,
                 observer_index: &self.observer_index,
@@ -1566,16 +1664,5 @@ impl Runtime {
             timeless_links_consulted,
             trace_deposited,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn public_only_lock_witness_records_base_macro_epoch() {
-        let lock = PublicOnlyLockWitness::new(9);
-        assert_eq!(lock.base_macro_epoch(), 9);
     }
 }

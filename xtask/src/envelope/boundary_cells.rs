@@ -45,7 +45,7 @@ pub struct BoundaryCellSpec {
     pub veto_anchor: (&'static str, &'static str),
 }
 
-/// Curated true architectural boundary cells (`25` cells across all 5 ring segments and 4 branches).
+/// Curated true architectural boundary cells (`26` cells across all 5 ring segments and 4 branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-01",
@@ -556,47 +556,47 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-23",
         anchor_id: "cell-platform-net-loopback",
-        title: "Platform Net Strict Numeric Loopback & Egress Permit Gate",
+        title: "Platform Net Strict Numeric Loopback & Clearance-Gated EgressPermit",
         segment: CircularSegment::R2Physical,
         branch: EnvelopeBranch::Gate,
         axis_role: "Realize (R2)",
         root_domain: "Contact",
         owning_crate: "liminika-platform-net",
-        rule_mask: "127.0.0.1/[::1] only, port != 0, crc32 != 0",
+        rule_mask: "127.0.0.1/[::1] only, Clearance<Action> + clean JunctionMatchInfo",
         duality: concat!(
-            "Admits numeric loopback connections backed by non-zero egress permits; ",
-            "rejects DNS, LAN/WAN, port 0, and unpermitted connects"
+            "Admits numeric loopback connections backed by Lv.1 Action-minted egress permits; ",
+            "rejects DNS, LAN/WAN, port 0, zero CRC, and secret/no-egress internal clearances"
         ),
         positive_anchor: (
             "platform/net/src/endpoint.rs",
             "accepts_strict_numeric_loopback_and_rejects_dns_lan_public_and_port_zero",
         ),
         veto_anchor: (
-            "platform/net/src/transport.rs",
-            "connector_rejects_zero_crc_egress_permit_fail_closed",
+            "apps/liminika/llama/tests/permit_egress_e2e.rs",
+            "real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forgery",
         ),
     },
     BoundaryCellSpec {
         id: "CELL-24",
         anchor_id: "cell-platform-process-acl-launcher",
-        title: "Platform Process System32 ACL Parsing & Verified Launcher",
+        title: "Platform Process System32 ACL & Clearance-Gated Verified Launcher",
         segment: CircularSegment::R2Physical,
         branch: EnvelopeBranch::Physical,
         axis_role: "Realize (R2)",
         root_domain: "Verify",
         owning_crate: "liminika-platform-process",
-        rule_mask: "System32 absolute path, strict SID, non-zero permit",
+        rule_mask: "System32 absolute path, strict SID, Clearance<Commit> + clean JunctionMatchInfo",
         duality: concat!(
-            "Admits validated owner SIDs and verified absolute executables; ",
-            "rejects malformed SIDs, relative paths, and zero-CRC permits"
+            "Admits validated owner SIDs and Lv.1 Commit-minted verified spawns; ",
+            "rejects malformed SIDs, relative/symlink paths, and tainted clearances"
         ),
         positive_anchor: (
             "platform/process/src/acl.rs",
             "whoami_csv_sid_parser_handles_cp932_commas_and_rejects_malformed_sids",
         ),
         veto_anchor: (
-            "platform/process/src/launcher.rs",
-            "launcher_rejects_zero_crc_or_relative_executable_fail_closed",
+            "apps/liminika/cli/tests/permit_enforcement_e2e.rs",
+            "real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn",
         ),
     },
     BoundaryCellSpec {
@@ -620,6 +620,29 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         veto_anchor: (
             "apps/liminika/llama/tests/fault_injection_and_confinement.rs",
             "secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch",
+        ),
+    },
+    BoundaryCellSpec {
+        id: "CELL-26",
+        anchor_id: "cell-r1-confinement-biba-broadcast",
+        title: "Runtime Confinement: Biba Integrity Pinning, BroadcastProfile & Debug Inspector",
+        segment: CircularSegment::R0R1,
+        branch: EnvelopeBranch::Gate,
+        axis_role: "Interpret (R1)",
+        root_domain: "Verify",
+        owning_crate: "liminika-runtime",
+        rule_mask: "Biba(public_base_crc32, base_macro_epoch), monotonic BroadcastProfile, release OFF",
+        duality: concat!(
+            "Admits matched-pin confined overlays and PublicOnly broadcast frames with 0-bit NI; ",
+            "rejects cross-runtime handles, public-epoch drift, confined ops under lockout, and release debug-inspector"
+        ),
+        positive_anchor: (
+            "substrate/interpretation/runtime/tests/confinement.rs",
+            "biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift",
+        ),
+        veto_anchor: (
+            "substrate/interpretation/runtime/tests/confinement.rs",
+            "broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference",
         ),
     },
 ];

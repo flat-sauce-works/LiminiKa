@@ -1056,4 +1056,89 @@ liminika-bridge-llama = { path = "../../apps/liminika/llama", version = "0.8.0" 
             Some(1)
         );
     }
+
+    #[test]
+    fn platform_crates_enforce_per_crate_external_dep_allowlists_and_zero_runtime_dev_deps() {
+        let platform_specs: Vec<_> = WORKSPACE_CRATES
+            .iter()
+            .filter(|c| c.tier == WorkspaceTier::Platform)
+            .collect();
+        assert_eq!(platform_specs.len(), 4);
+
+        for spec in &platform_specs {
+            assert_eq!(
+                spec.allowed_internal_deps,
+                &["liminika-codec"],
+                "platform crate {} must depend strictly on liminika-codec",
+                spec.dir
+            );
+            if spec.pkg_name == "liminika-platform-crypto" {
+                assert_eq!(spec.allowed_external_deps.len(), 6);
+                assert!(!spec.zero_external_deps_transitive);
+            } else {
+                assert!(
+                    spec.allowed_external_deps.is_empty(),
+                    "non-crypto platform crate {} must have an empty external allowlist",
+                    spec.dir
+                );
+                assert!(spec.zero_external_deps_transitive);
+            }
+        }
+
+        // Negative control 1: injecting a crypto-only external crate (`blake3`) into
+        // `platform/net/Cargo.toml` MUST be rejected fail-closed.
+        let net_spec = platform_specs
+            .iter()
+            .copied()
+            .find(|c| c.pkg_name == "liminika-platform-net")
+            .expect("platform/net spec");
+        let bad_net_toml = concat!(
+            "[package]\n",
+            "name = \"liminika-platform-net\"\n",
+            "[dependencies]\n",
+            "liminika-codec = { version = \"0.10.0\", path = \"../../substrate/interpretation/codec\" }\n",
+            "blake3 = \"1\"\n",
+        );
+        let disallowed_net: Vec<String> = crate::scanner::parse_manifest_deps(bad_net_toml)
+            .into_iter()
+            .filter(|(_, name, _)| {
+                !net_spec.allowed_internal_deps.contains(&name.as_str())
+                    && !net_spec.allowed_external_deps.contains(&name.as_str())
+            })
+            .map(|(_, name, _)| name)
+            .collect();
+        assert_eq!(disallowed_net, vec!["blake3".to_string()]);
+
+        // Negative control 2: injecting `liminika-kernel` or `liminika-runtime` into
+        // `[dev-dependencies]` of `platform/process/Cargo.toml` MUST also be rejected fail-closed.
+        let proc_spec = platform_specs
+            .iter()
+            .copied()
+            .find(|c| c.pkg_name == "liminika-platform-process")
+            .expect("platform/process spec");
+        let bad_proc_toml = concat!(
+            "[package]\n",
+            "name = \"liminika-platform-process\"\n",
+            "[dependencies]\n",
+            "liminika-codec = { version = \"0.10.0\", path = \"../../substrate/interpretation/codec\" }\n",
+            "[dev-dependencies]\n",
+            "liminika-kernel = { version = \"0.10.0\", path = \"../../substrate/abstraction/kernel\" }\n",
+            "liminika-runtime = { version = \"0.10.0\", path = \"../../substrate/interpretation/runtime\" }\n",
+        );
+        let disallowed_proc: Vec<String> = crate::scanner::parse_manifest_deps(bad_proc_toml)
+            .into_iter()
+            .filter(|(_, name, _)| {
+                !proc_spec.allowed_internal_deps.contains(&name.as_str())
+                    && !proc_spec.allowed_external_deps.contains(&name.as_str())
+            })
+            .map(|(_, name, _)| name)
+            .collect();
+        assert_eq!(
+            disallowed_proc,
+            vec![
+                "liminika-kernel".to_string(),
+                "liminika-runtime".to_string()
+            ]
+        );
+    }
 }

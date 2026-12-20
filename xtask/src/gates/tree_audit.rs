@@ -14,12 +14,12 @@ use crate::envelope::{
     ALLOWED_REPO_EXACT_FILENAMES, ALLOWED_REPO_EXTENSIONS, ALLOWED_REPO_LOCKFILES,
     ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_TEST_UNSAFE_FILES, BoundaryRole, CI_WORKFLOW_REL_PATH,
     COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS, EA01_ALLOWED_STD_ENV_SRC_FILES,
-    EA01_ALLOWED_STD_OS_SRC_FILES, FORBIDDEN_REPO_EXTENSIONS, HASH_HEADER_EXTRA_REL_PATHS,
-    ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_MANIFEST_PATHS, MAX_AGENTS_MD_BYTES,
-    MAX_IMMEDIATE_SUBDIRS, MAX_REPO_SINGLE_FILE_BYTES, MAX_REPO_TREE_TOTAL_BYTES,
-    PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION, REQUIRED_WORKSPACE_LICENSE,
-    REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER, SUB_MANIFESTS, SubManifestKind,
-    SubManifestSpec, WORKSPACE_CRATES, classify_circular_path,
+    EA01_ALLOWED_STD_OS_SRC_FILES, FORBIDDEN_DEFAULT_FEATURES, FORBIDDEN_REPO_EXTENSIONS,
+    HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_MANIFEST_PATHS,
+    MAX_AGENTS_MD_BYTES, MAX_IMMEDIATE_SUBDIRS, MAX_REPO_SINGLE_FILE_BYTES,
+    MAX_REPO_TREE_TOTAL_BYTES, PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION,
+    REQUIRED_WORKSPACE_LICENSE, REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER,
+    SUB_MANIFESTS, SubManifestKind, SubManifestSpec, WORKSPACE_CRATES, classify_circular_path,
 };
 use crate::gates::purity::has_crate_top_inner_attr;
 use crate::scanner::{
@@ -1311,6 +1311,23 @@ pub fn audit_internal_dep_versions(
     violations
 }
 
+/// Verifies `[features].default` in `manifest_rel` never enables any feature listed in
+/// [`FORBIDDEN_DEFAULT_FEATURES`] (either directly or via `crate/feature` forwarding).
+pub fn audit_forbidden_default_features(manifest_rel: &str, text: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let defaults = parse_toml_string_array(text, "features", "default");
+    for entry in defaults {
+        let leaf = entry.rsplit('/').next().unwrap_or(entry.as_str()).trim();
+        if FORBIDDEN_DEFAULT_FEATURES.contains(&leaf) {
+            violations.push(format!(
+                "Default-feature gate ({manifest_rel}): forbidden feature `{entry}` must never \
+                 appear in `[features].default`"
+            ));
+        }
+    }
+    violations
+}
+
 /// Checks multi-workspace `Cargo.toml` metadata parity (version, internal path-dep versions,
 /// edition, MSRV, license, resolver) and audits ALL `.github/workflows/*.{yml,yaml}` files for
 /// SHA pinning, `persist-credentials: false`, `permissions:`, and CI matrix parity.
@@ -1342,6 +1359,7 @@ pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path, tree: &RepoTree)
         let rel = format!("{}/Cargo.toml", spec.dir);
         if let Ok(text) = fs::read_to_string(repo_root.join(&rel)) {
             violations.extend(audit_internal_dep_versions(&rel, &text, &root_ver));
+            violations.extend(audit_forbidden_default_features(&rel, &text));
         }
     }
 
@@ -1368,6 +1386,7 @@ pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path, tree: &RepoTree)
             }
         }
         violations.extend(audit_internal_dep_versions(manifest_rel, &text, &root_ver));
+        violations.extend(audit_forbidden_default_features(manifest_rel, &text));
     }
 
     let mut saw_ci = false;
@@ -1862,6 +1881,46 @@ mod tests {
             bad_hits
                 .iter()
                 .any(|v| v.contains("unbalanced parentheses"))
+        );
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_forbidden_default_features() {
+        let clean = concat!("[features]\n", "default = []\n", "debug-inspector = []\n",);
+        assert!(
+            audit_forbidden_default_features("substrate/interpretation/runtime/Cargo.toml", clean)
+                .is_empty()
+        );
+
+        let direct_bad = concat!(
+            "[features]\n",
+            "default = [\"debug-inspector\"]\n",
+            "debug-inspector = []\n",
+        );
+        let direct_hits = audit_forbidden_default_features(
+            "substrate/interpretation/runtime/Cargo.toml",
+            direct_bad,
+        );
+        assert!(
+            direct_hits
+                .iter()
+                .any(|v| v.contains("Default-feature gate") && v.contains("debug-inspector")),
+            "expected direct default-feature violation, got: {direct_hits:?}"
+        );
+
+        let forwarded_bad = concat!(
+            "[features]\n",
+            "default = [\n",
+            "    \"liminika-runtime/debug-inspector\",\n",
+            "]\n",
+        );
+        let fwd_hits =
+            audit_forbidden_default_features("apps/liminika/cli/Cargo.toml", forwarded_bad);
+        assert!(
+            fwd_hits
+                .iter()
+                .any(|v| v.contains("Default-feature gate") && v.contains("debug-inspector")),
+            "expected forwarded default-feature violation, got: {fwd_hits:?}"
         );
     }
 }

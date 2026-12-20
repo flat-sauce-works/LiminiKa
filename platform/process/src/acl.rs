@@ -1046,4 +1046,44 @@ mod tests {
             .expect("verify acl after stripping BA ACE");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn validate_executable_path_rejects_relative_dir_traversal_and_unix_leaf_symlink() {
+        assert_eq!(
+            validate_executable_path(Path::new("")),
+            Err(ProcessError::InvalidPermit)
+        );
+        assert_eq!(
+            validate_executable_path(Path::new("relative_bin")),
+            Err(ProcessError::InvalidPermit)
+        );
+
+        let dir = std::env::temp_dir().join(format!("lmnk_acl_exec_val_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        assert_eq!(
+            validate_executable_path(&dir),
+            Err(ProcessError::InvalidPermit)
+        );
+        let with_parent = dir.join("sub").join("..").join("bin");
+        assert_eq!(
+            validate_executable_path(&with_parent),
+            Err(ProcessError::InvalidPermit)
+        );
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real_file");
+            std::fs::write(&target, b"#!/bin/sh\n").expect("write target");
+            let sym = dir.join("leaf_link");
+            std::os::unix::fs::symlink(&target, &sym).expect("create symlink");
+            assert_eq!(
+                validate_executable_path(&sym),
+                Err(ProcessError::InvalidPermit)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

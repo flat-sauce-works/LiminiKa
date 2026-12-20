@@ -29,6 +29,8 @@
 
 /// Generic telemetry-driven pressure gradient and single-broker contention arbiter.
 pub mod broker;
+/// Unified confinement, Biba integrity pinning, `BroadcastProfile`, and debug-only inspector.
+pub mod confinement;
 /// `R1` release lifecycle, dynamic 4-lane overflow folding, and `FrameBoundary<Src, Dst>` gluing.
 pub mod frame_boundary;
 /// Two-tier B x C hybrid space-epoch and multi-observer temporal index (`liminika-runtime` only).
@@ -66,6 +68,7 @@ pub use liminika_codec::state_io::*;
 pub use liminika_codec::state_store::*;
 
 pub use self::broker::*;
+pub use self::confinement::*;
 pub use self::frame_boundary::*;
 pub use self::observer_index::*;
 pub use self::overlay::*;

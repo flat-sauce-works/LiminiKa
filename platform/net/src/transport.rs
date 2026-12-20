@@ -279,17 +279,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connector_rejects_zero_crc_egress_permit_fail_closed() {
-        let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
-        let ep = LoopbackEndpoint::ipv4_loopback(65_500).expect("valid loopback");
-        assert_eq!(
-            conn.connect_with_permit(ep, EgressPermit::new(0, true))
-                .unwrap_err(),
-            NetError::EgressDenied
-        );
-    }
-
-    #[test]
     fn monotonic_stopwatch_rejects_u64_max_deadline_without_panicking() {
         let ok = MonotonicStopwatch::start_with_deadline_ms(1_000).expect("normal deadline");
         assert!(!ok.is_expired());

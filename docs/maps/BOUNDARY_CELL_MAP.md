@@ -4,7 +4,7 @@
 > Verified automatically for staleness, `15..=40` cell cap, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 
-Summary: **25 / 40** curated architectural boundary cells, **50** distinct machine-checked test anchors (**25** positive + **25** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **26 / 40** curated architectural boundary cells, **52** distinct machine-checked test anchors (**26** positive + **26** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. Boundary Cell Index (2-Axis Position x RuleMask)
 
@@ -32,9 +32,10 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 | [`CELL-20`](#cell-adapter-llm-confinement) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Contact` | `liminika-llm` | `Zero-touch(Public vs Confined), TraceBank egress veto` |
 | [`CELL-21`](#cell-platform-fs-contract) | `4. R1 <-> R2` | `PhysicalEnvelope` | `Realize (R2)` | `State` | `liminika-platform-fs` | `MemorySlotStore == FsSlotStore, 0 symlink escape` |
 | [`CELL-22`](#cell-platform-crypto-sealing) | `4. R1 <-> R2` | `PhysicalEnvelope` | `Realize (R2)` | `Verify` | `liminika-platform-crypto` | `BLAKE3 + Ed25519 verify_strict, OS CSPRNG` |
-| [`CELL-23`](#cell-platform-net-loopback) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-platform-net` | `127.0.0.1/[::1] only, port != 0, crc32 != 0` |
-| [`CELL-24`](#cell-platform-process-acl-launcher) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Realize (R2)` | `Verify` | `liminika-platform-process` | `System32 absolute path, strict SID, non-zero permit` |
+| [`CELL-23`](#cell-platform-net-loopback) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-platform-net` | `127.0.0.1/[::1] only, Clearance<Action> + clean JunctionMatchInfo` |
+| [`CELL-24`](#cell-platform-process-acl-launcher) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Realize (R2)` | `Verify` | `liminika-platform-process` | `System32 absolute path, strict SID, Clearance<Commit> + clean JunctionMatchInfo` |
 | [`CELL-25`](#cell-app-llama-wire-arbiter) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-llama` | `cache_prompt=false (confined), 0 canary leak` |
+| [`CELL-26`](#cell-r1-confinement-biba-broadcast) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `Biba(public_base_crc32, base_macro_epoch), monotonic BroadcastProfile, release OFF` |
 
 ## 2. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -214,21 +215,21 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Positive Witness**: [`test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources`](../../apps/liminika/cli/tests/spec_and_package.rs)
 - **Veto Witness**: [`os_nonce_and_ed25519_verify_strict_reject_weak_keys_and_zero_seeds`](../../platform/crypto/src/lib.rs)
 
-### <a id="cell-platform-net-loopback"></a>`CELL-23` — Platform Net Strict Numeric Loopback & Egress Permit Gate
+### <a id="cell-platform-net-loopback"></a>`CELL-23` — Platform Net Strict Numeric Loopback & Clearance-Gated EgressPermit
 
 - **Position**: Ring `5. R2 <-> Physical` | Branch `GateEnvelope` | Axis `Realize (R2)` | Domain `Contact` | Crate `liminika-platform-net`
-- **RuleMask**: `127.0.0.1/[::1] only, port != 0, crc32 != 0`
-- **Boundary Duality**: Admits numeric loopback connections backed by non-zero egress permits; rejects DNS, LAN/WAN, port 0, and unpermitted connects
+- **RuleMask**: `127.0.0.1/[::1] only, Clearance<Action> + clean JunctionMatchInfo`
+- **Boundary Duality**: Admits numeric loopback connections backed by Lv.1 Action-minted egress permits; rejects DNS, LAN/WAN, port 0, zero CRC, and secret/no-egress internal clearances
 - **Positive Witness**: [`accepts_strict_numeric_loopback_and_rejects_dns_lan_public_and_port_zero`](../../platform/net/src/endpoint.rs)
-- **Veto Witness**: [`connector_rejects_zero_crc_egress_permit_fail_closed`](../../platform/net/src/transport.rs)
+- **Veto Witness**: [`real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forgery`](../../apps/liminika/llama/tests/permit_egress_e2e.rs)
 
-### <a id="cell-platform-process-acl-launcher"></a>`CELL-24` — Platform Process System32 ACL Parsing & Verified Launcher
+### <a id="cell-platform-process-acl-launcher"></a>`CELL-24` — Platform Process System32 ACL & Clearance-Gated Verified Launcher
 
 - **Position**: Ring `5. R2 <-> Physical` | Branch `PhysicalEnvelope` | Axis `Realize (R2)` | Domain `Verify` | Crate `liminika-platform-process`
-- **RuleMask**: `System32 absolute path, strict SID, non-zero permit`
-- **Boundary Duality**: Admits validated owner SIDs and verified absolute executables; rejects malformed SIDs, relative paths, and zero-CRC permits
+- **RuleMask**: `System32 absolute path, strict SID, Clearance<Commit> + clean JunctionMatchInfo`
+- **Boundary Duality**: Admits validated owner SIDs and Lv.1 Commit-minted verified spawns; rejects malformed SIDs, relative/symlink paths, and tainted clearances
 - **Positive Witness**: [`whoami_csv_sid_parser_handles_cp932_commas_and_rejects_malformed_sids`](../../platform/process/src/acl.rs)
-- **Veto Witness**: [`launcher_rejects_zero_crc_or_relative_executable_fail_closed`](../../platform/process/src/launcher.rs)
+- **Veto Witness**: [`real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn`](../../apps/liminika/cli/tests/permit_enforcement_e2e.rs)
 
 ### <a id="cell-app-llama-wire-arbiter"></a>`CELL-25` — App Llama 3-Stage StreamArbiter & Zero-Leak Wire Confinement
 
@@ -237,3 +238,11 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Boundary Duality**: Admits Lv.1-arbitrated guard elevation over loopback streams; rejects secret canary leakage into wire errors, EventSink, or KV latches
 - **Positive Witness**: [`three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_facts`](../../apps/liminika/llama/tests/stream_arbiter_pipeline.rs)
 - **Veto Witness**: [`secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch`](../../apps/liminika/llama/tests/fault_injection_and_confinement.rs)
+
+### <a id="cell-r1-confinement-biba-broadcast"></a>`CELL-26` — Runtime Confinement: Biba Integrity Pinning, BroadcastProfile & Debug Inspector
+
+- **Position**: Ring `3. R0 <-> R1` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `Verify` | Crate `liminika-runtime`
+- **RuleMask**: `Biba(public_base_crc32, base_macro_epoch), monotonic BroadcastProfile, release OFF`
+- **Boundary Duality**: Admits matched-pin confined overlays and PublicOnly broadcast frames with 0-bit NI; rejects cross-runtime handles, public-epoch drift, confined ops under lockout, and release debug-inspector
+- **Positive Witness**: [`biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift`](../../substrate/interpretation/runtime/tests/confinement.rs)
+- **Veto Witness**: [`broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference`](../../substrate/interpretation/runtime/tests/confinement.rs)
