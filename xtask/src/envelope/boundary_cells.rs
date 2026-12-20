@@ -45,7 +45,7 @@ pub struct BoundaryCellSpec {
     pub veto_anchor: (&'static str, &'static str),
 }
 
-/// Curated true architectural boundary cells (`26` cells across all 5 ring segments and 4 branches).
+/// Curated true architectural boundary cells (`27` cells across all 5 ring segments and 4 branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-01",
@@ -643,6 +643,29 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         veto_anchor: (
             "substrate/interpretation/runtime/tests/confinement.rs",
             "broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference",
+        ),
+    },
+    BoundaryCellSpec {
+        id: "CELL-27",
+        anchor_id: "cell-r0-ffi-width4-shadow",
+        title: "Width-4 Zone-Typed Shadow & C-ABI lmnk_shadow_select_best",
+        segment: CircularSegment::R0R1,
+        branch: EnvelopeBranch::Law,
+        axis_role: "Abstract (R0)",
+        root_domain: "Contact",
+        owning_crate: "liminika-liminal",
+        rule_mask: "width=4, required_mask non-fallback, Public!=Confined, min_size=80/24",
+        duality: concat!(
+            "Admits deterministic 4-tier total-order convergence across Public/Confined zones; ",
+            "rejects zone leaks, VETOED|MASKED conflicts, inactive garbage, and mid-array truncation"
+        ),
+        positive_anchor: (
+            "substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs",
+            "shadow_select_best_rust_ffi_parity_and_zone_isolation",
+        ),
+        veto_anchor: (
+            "substrate/interpretation/ffi/tests/ffi_error_matrix.rs",
+            "category10_shadow_select_best_error_matrix_and_atomicity",
         ),
     },
 ];

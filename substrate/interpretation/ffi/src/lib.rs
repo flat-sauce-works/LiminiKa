@@ -5,11 +5,12 @@
 //! kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 //!
 //! Design guarantees:
-//! - **16 `extern "C"` exports** covering handshake, single-path spatial kernel + minimal public
-//!   default evaluation, 64-byte universal `LacunaRuleTable`/`RejectFilter` frame evaluation, two
-//!   in-place fixed-capacity state banks, and `LMNK` (`0x0000_0A00`) binary container I/O.
+//! - **17 `extern "C"` exports** covering handshake, single-path spatial kernel + minimal public
+//!   default evaluation, 64-byte universal `LacunaRuleTable`/`RejectFilter` frame evaluation +
+//!   strict width-4 zone-typed `Shadow` selection, two in-place fixed-capacity state banks, and
+//!   `LMNK` (`0x0000_0A00`) binary container I/O.
 //! - **Zero heap allocation**, **zero opaque handles**, **100% reentrant / thread-safe** (zero
-//!   global mutable state), and **natural alignment (`<= 8 B`) across all 33 PODs**.
+//!   global mutable state), and **natural alignment (`<= 8 B`) across all 36 PODs**.
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
 //! - **Bidirectional Prefix-Compat**: all `struct_size`-prefixed PODs safely support both smaller
 //!   and larger `caller_size` prefixes under Strict Provenance Miri (`0 UB`) and Error Atomicity.
@@ -37,6 +38,8 @@ pub(crate) mod ffi_ptr;
 pub mod kernel;
 /// Universal 64-byte `LacunaRuleTable` & `RejectFilter` FFI exports.
 pub mod lacuna_table;
+/// Strict width-4 zone-typed `Shadow` selector FFI export.
+pub mod shadow;
 /// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`).
 pub mod state_banks;
 /// Canonical `0x0000_0A00` C-ABI constants, status codes, and natural-aligned zero-padding PODs.
@@ -51,6 +54,7 @@ pub use self::kernel::{
 pub use self::lacuna_table::{
     lmnk_lacuna_table_apply_reject, lmnk_lacuna_table_eval, lmnk_lacuna_table_validate,
 };
+pub use self::shadow::lmnk_shadow_select_best;
 pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_trace_bank_step};
 pub use self::types::*;
 
@@ -120,7 +124,8 @@ const fn compiled_capability_flags() -> u64 {
         | LMNK_CAP_ZERO_ALLOC_CORE
         | LMNK_CAP_ZERO_FLOAT_KERNEL
         | LMNK_CAP_CONTAINER_CRC32
-        | LMNK_CAP_LACUNA_TABLE_64B;
+        | LMNK_CAP_LACUNA_TABLE_64B
+        | LMNK_CAP_SHADOW_SELECT;
     if cfg!(target_feature = "avx2") {
         caps |= LMNK_CAP_SIMD_AVX2;
     }
@@ -191,9 +196,21 @@ pub extern "C" fn lmnk_status_to_string(status: LmnkStatus) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: Delegates strictly to audited `ffi_ptr::OutPrefixSlot::from_raw_versioned`,
-        // which validates non-null, alignment, and Prefix-Compat `struct_size` bounds.
-        let out_slot = match unsafe { ffi_ptr::OutPrefixSlot::from_raw_versioned(info_out, &[]) } {
+        // SAFETY: Delegates strictly to audited `ffi_ptr::*` helpers verifying non-null,
+        // alignment, and Prefix-Compat `struct_size` bounds before writing `info_out`.
+        let out_slot = match unsafe {
+            (|| -> Result<_, LmnkStatus> {
+                let head_ptr = ffi_ptr::prefix_head_ptr(info_out, &[])?;
+                let head = ffi_ptr::read_slice_bounded(
+                    head_ptr,
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    LMNK_ERR_STRUCT_SIZE,
+                    &[],
+                )?;
+                ffi_ptr::OutPrefixSlot::from_raw_versioned_head(info_out, head, &[])
+            })()
+        } {
             Ok(slot) => slot,
             Err(code) => return code,
         };

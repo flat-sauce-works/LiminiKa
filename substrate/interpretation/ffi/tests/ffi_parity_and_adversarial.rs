@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 16 `0x0000_0A00` C-ABI
+//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 17 `0x0000_0A00` C-ABI
 //! exports (`NULL`, unaligned raw byte-array `+1` pointers without creating invalid references,
 //! bad `struct_size`, bidirectional Prefix-Compat, invalid discriminants, corrupt states, small
 //! buffers, and 1-bit tamper).
@@ -24,11 +24,15 @@ use liminika_kernel::{
     step_kernel,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
-    LACUNA_CODE_UNOBSERVED, Lacuna, LacunaRuleTable, POLICY_TAG_EGRESS_SINK,
+    BoundaryPulse, ConfinedShadowFrame, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
+    LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, Lacuna, LacunaRuleTable, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT,
-    PULSE_FLAG_NOMINAL_RETURN, PULSE_TRIGGER_FAULT, PolicyTag, REJECT_CODE_VETO_UNDEFINED,
-    RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, RejectFilter, ScopeFrame, TagClause,
+    PULSE_FLAG_NOMINAL_RETURN, PULSE_TRIGGER_FAULT, PolicyTag, PublicShadowFrame,
+    REJECT_CODE_VETO_UNDEFINED, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, RejectFilter,
+    SHADOW_BRANCH_FLAG_BYPASS_OK, SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED,
+    SHADOW_BRANCH_FLAG_VETOED, SHADOW_NO_SELECTION, SHADOW_STATUS_EVALUATED, SHADOW_STATUS_NOMINAL,
+    SHADOW_STATUS_SKIP, SHADOW_STATUS_UNDEFINED, SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY,
+    ScopeFrame, ShadowBranch, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -1440,5 +1444,223 @@ fn public_default_lacuna_table_and_prefix_compat_parity() {
     );
     assert_eq!(ext_info.base.struct_size, size_of::<LmnkAbiInfo>() as u32);
     assert_eq!(ext_info.extra, [0u8; 8]);
+    assert_ne!(ext_info.base.capability_flags & LMNK_CAP_SHADOW_SELECT, 0);
     assert_eq!(LACUNA_CODE_UNOBSERVED, 0);
+}
+
+#[test]
+fn shadow_select_best_rust_ffi_parity_and_zone_isolation() {
+    // 1. Skip (active_mask == 0) vs All-Masked Evaluated parity.
+    let skip_params = LmnkShadowSelectParams {
+        struct_size: size_of::<LmnkShadowSelectParams>() as u32,
+        zone_mode: SHADOW_ZONE_PUBLIC_ONLY,
+        active_mask: 0,
+        required_mask: 0,
+        flags: 0,
+        branches: [LmnkShadowBranch::default(); 4],
+        reserved: [0; 8],
+    };
+    let mut verdict = LmnkShadowVerdict {
+        struct_size: size_of::<LmnkShadowVerdict>() as u32,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers.
+        unsafe { lmnk_shadow_select_best(&skip_params, &mut verdict) },
+        LMNK_OK
+    );
+    assert_eq!(verdict.status, SHADOW_STATUS_SKIP);
+    assert_eq!(verdict.outcome_lacuna, LACUNA_CODE_UNOBSERVED);
+    assert_eq!(verdict.selected_slot, SHADOW_NO_SELECTION);
+    assert_eq!(verdict.why_rejected_mask, 0);
+
+    let mut all_masked = skip_params;
+    all_masked.active_mask = 0b0101;
+    all_masked.required_mask = 0b0001;
+    all_masked.branches[0] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_INTERIOR,
+        flags: SHADOW_BRANCH_FLAG_MASKED,
+        reserved: 0,
+        cost: 5,
+        branch_tag: 10,
+        reserved_tail: 0,
+    };
+    all_masked.branches[2] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_EXTERIOR,
+        flags: SHADOW_BRANCH_FLAG_MASKED,
+        reserved: 0,
+        cost: 8,
+        branch_tag: 20,
+        reserved_tail: 0,
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers.
+        unsafe { lmnk_shadow_select_best(&all_masked, &mut verdict) },
+        LMNK_OK
+    );
+    assert_eq!(verdict.status, SHADOW_STATUS_EVALUATED);
+    assert_eq!(verdict.outcome_lacuna, LACUNA_CODE_UNOBSERVED);
+    assert_eq!(verdict.selected_slot, SHADOW_NO_SELECTION);
+    assert_eq!(verdict.why_rejected_mask, 0b0101);
+
+    // 2. 4-tier tie-break parity against `PublicShadowFrame`.
+    let mut tie_params = skip_params;
+    tie_params.active_mask = 0x0F;
+    tie_params.required_mask = 0x01;
+    tie_params.branches[0] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_INTERIOR,
+        flags: SHADOW_BRANCH_FLAG_BYPASS_OK,
+        reserved: 0,
+        cost: 25,
+        branch_tag: 101,
+        reserved_tail: 0,
+    };
+    tie_params.branches[1] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_INTERIOR,
+        flags: 0,
+        reserved: 0,
+        cost: 25,
+        branch_tag: 202,
+        reserved_tail: 0,
+    };
+    tie_params.branches[2] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_EXTERIOR,
+        flags: 0,
+        reserved: 0,
+        cost: 1,
+        branch_tag: 303,
+        reserved_tail: 0,
+    };
+    tie_params.branches[3] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_INTERIOR,
+        flags: SHADOW_BRANCH_FLAG_VETOED,
+        reserved: 0,
+        cost: 0,
+        branch_tag: 404,
+        reserved_tail: 0,
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers.
+        unsafe { lmnk_shadow_select_best(&tie_params, &mut verdict) },
+        LMNK_OK
+    );
+    let rust_pub = PublicShadowFrame::try_new(
+        [
+            ShadowBranch::try_from_raw(LACUNA_CODE_INTERIOR, SHADOW_BRANCH_FLAG_BYPASS_OK, 25, 101)
+                .unwrap(),
+            ShadowBranch::try_from_raw(LACUNA_CODE_INTERIOR, 0, 25, 202).unwrap(),
+            ShadowBranch::try_from_raw(LACUNA_CODE_EXTERIOR, 0, 1, 303).unwrap(),
+            ShadowBranch::try_from_raw(LACUNA_CODE_INTERIOR, SHADOW_BRANCH_FLAG_VETOED, 0, 404)
+                .unwrap(),
+        ],
+        0x0F,
+        0x01,
+    )
+    .unwrap()
+    .select_best();
+    assert_eq!(verdict.status, rust_pub.status().code());
+    assert_eq!(verdict.outcome_lacuna, rust_pub.outcome_lacuna().code());
+    assert_eq!(verdict.selected_slot, 1);
+    assert_eq!(verdict.why_rejected_mask, 0x08);
+    assert_eq!(verdict.selected_cost, 25);
+    assert_eq!(verdict.selected_branch_tag, 202);
+
+    // 3. Required guard fault fails closed to Undefined even with legal Interior siblings.
+    tie_params.branches[0].lacuna = LACUNA_CODE_UNDEFINED;
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers.
+        unsafe { lmnk_shadow_select_best(&tie_params, &mut verdict) },
+        LMNK_OK
+    );
+    assert_eq!(verdict.status, SHADOW_STATUS_UNDEFINED);
+    assert_eq!(verdict.outcome_lacuna, LACUNA_CODE_UNDEFINED);
+    assert_eq!(verdict.selected_slot, SHADOW_NO_SELECTION);
+    assert_eq!(verdict.why_rejected_mask, 0x09);
+
+    // 4. Confined zone parity + Case B `v1.x` forward-extension (`+8 B` zero-tail in & out).
+    #[repr(C)]
+    struct ExtShadowParams {
+        base: LmnkShadowSelectParams,
+        extra: [u8; 8],
+    }
+    #[repr(C)]
+    struct ExtShadowVerdict {
+        base: LmnkShadowVerdict,
+        extra: [u8; 8],
+    }
+    let mut conf_params = skip_params;
+    conf_params.zone_mode = SHADOW_ZONE_CONFINED;
+    conf_params.active_mask = 0b0010;
+    conf_params.branches[1] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_INTERIOR,
+        flags: SHADOW_BRANCH_FLAG_CONFINED,
+        reserved: 0,
+        cost: 9,
+        branch_tag: 0xDEAD_BEEF,
+        reserved_tail: 0,
+    };
+    let mut ext_in = ExtShadowParams {
+        base: LmnkShadowSelectParams {
+            struct_size: size_of::<ExtShadowParams>() as u32,
+            ..conf_params
+        },
+        extra: [0; 8],
+    };
+    let mut ext_out = ExtShadowVerdict {
+        base: LmnkShadowVerdict {
+            struct_size: size_of::<ExtShadowVerdict>() as u32,
+            ..Default::default()
+        },
+        extra: [0xEE; 8],
+    };
+    assert_eq!(
+        // SAFETY: Case B forward-extension buffers with zero extra input tail.
+        unsafe {
+            lmnk_shadow_select_best(
+                ptr::from_ref(&ext_in).cast::<LmnkShadowSelectParams>(),
+                ptr::from_mut(&mut ext_out).cast::<LmnkShadowVerdict>(),
+            )
+        },
+        LMNK_OK
+    );
+    let rust_conf = ConfinedShadowFrame::try_new(
+        [
+            ShadowBranch::inactive(),
+            ShadowBranch::try_from_raw(
+                LACUNA_CODE_INTERIOR,
+                SHADOW_BRANCH_FLAG_CONFINED,
+                9,
+                0xDEAD_BEEF,
+            )
+            .unwrap(),
+            ShadowBranch::inactive(),
+            ShadowBranch::inactive(),
+        ],
+        0b0010,
+        0,
+    )
+    .unwrap()
+    .select_best();
+    assert_eq!(
+        ext_out.base.struct_size,
+        size_of::<LmnkShadowVerdict>() as u32
+    );
+    assert_eq!(ext_out.base.status, SHADOW_STATUS_NOMINAL);
+    assert_eq!(ext_out.base.status, rust_conf.status().code());
+    assert_eq!(ext_out.base.selected_slot, 1);
+    assert_eq!(ext_out.base.selected_branch_tag, 0xDEAD_BEEF);
+    assert_eq!(ext_out.extra, [0u8; 8]);
+
+    // Non-zero Case B input tail rejected fail-closed.
+    ext_in.extra[0] = 1;
+    assert_eq!(
+        // SAFETY: Testing non-zero Case B input tail rejection.
+        unsafe {
+            lmnk_shadow_select_best(
+                ptr::from_ref(&ext_in).cast::<LmnkShadowSelectParams>(),
+                ptr::from_mut(&mut ext_out).cast::<LmnkShadowVerdict>(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
 }

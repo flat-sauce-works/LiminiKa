@@ -53,6 +53,7 @@ pub const MONITORED_FLAG_PREFIXES: &[&str] = &[
     "TRACE_SLOT_FLAG_",
     "CONTAINER_FLAG_",
     "LMNK_DECISION_FLAG_",
+    "SHADOW_BRANCH_FLAG_",
 ];
 
 /// Bit-flag constants intentionally exposed for caller-defined TCAM clauses or `.lmnk` spec
@@ -550,6 +551,43 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "payload_crc32",
             "payload_ptr",
             "payload_len",
+        ],
+        reserved_fields: &[],
+    },
+    MonitoredWirePod {
+        rust_name: "LmnkShadowBranch",
+        c_typedef: Some("lmnk_shadow_branch_t"),
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
+        direction: PodDirection::Input,
+        fields: &["lacuna", "flags", "cost", "branch_tag"],
+        reserved_fields: &["reserved", "reserved_tail"],
+    },
+    MonitoredWirePod {
+        rust_name: "LmnkShadowSelectParams",
+        c_typedef: Some("lmnk_shadow_select_params_t"),
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
+        direction: PodDirection::Input,
+        fields: &[
+            "zone_mode",
+            "active_mask",
+            "required_mask",
+            "flags",
+            "branches",
+        ],
+        reserved_fields: &["reserved"],
+    },
+    MonitoredWirePod {
+        rust_name: "LmnkShadowVerdict",
+        c_typedef: Some("lmnk_shadow_verdict_t"),
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
+        direction: PodDirection::Output,
+        fields: &[
+            "status",
+            "outcome_lacuna",
+            "selected_slot",
+            "why_rejected_mask",
+            "selected_cost",
+            "selected_branch_tag",
         ],
         reserved_fields: &[],
     },

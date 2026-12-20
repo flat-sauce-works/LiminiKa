@@ -101,6 +101,68 @@ pub const REJECT_CODE_VETO_UNDEFINED: u8 = 2;
 /// Bitmask isolating all four active lane bits in a 4-lane `active_mask` (`0x0F`).
 pub const LANES4_ACTIVE_MASK_ALL: u8 = 0x0F;
 
+/// Fixed candidate branch width of a strict width-4 `Shadow` frame (`4`).
+pub const SHADOW_MAX_BRANCHES: usize = NESTING_FANOUT;
+
+/// `Shadow` zone mode `0`: public-only evaluation (`SHADOW_BRANCH_FLAG_CONFINED` forbidden).
+pub const SHADOW_ZONE_PUBLIC_ONLY: u8 = 0;
+
+/// `Shadow` zone mode `1`: confined-capable evaluation.
+pub const SHADOW_ZONE_CONFINED: u8 = 1;
+
+/// `ShadowStatus` code `0`: no active branches (`active_mask == 0`).
+pub const SHADOW_STATUS_SKIP: u8 = 0;
+
+/// `ShadowStatus` code `1`: single active branch (`active_mask.count_ones() == 1`) succeeded.
+pub const SHADOW_STATUS_NOMINAL: u8 = 1;
+
+/// `ShadowStatus` code `2`: multiple active branches converged, or all active branches were masked.
+pub const SHADOW_STATUS_EVALUATED: u8 = 2;
+
+/// `ShadowStatus` code `3`: fail-closed fault (`Undefined` or `VETOED` required guard or no legal
+/// non-masked winner).
+pub const SHADOW_STATUS_UNDEFINED: u8 = 3;
+
+/// `ShadowBranch` flag bit `0`: branch permits bypass (loses tie-break to non-bypass branches).
+pub const SHADOW_BRANCH_FLAG_BYPASS_OK: u8 = 1 << 0;
+
+/// `ShadowBranch` flag bit `1`: branch carries confined-plane semantics (rejected in public zone).
+pub const SHADOW_BRANCH_FLAG_CONFINED: u8 = 1 << 1;
+
+/// `ShadowBranch` flag bit `2`: branch was vetoed (disqualified; forces `Undefined` if required).
+pub const SHADOW_BRANCH_FLAG_VETOED: u8 = 1 << 2;
+
+/// `ShadowBranch` flag bit `3`: branch was masked to `Unobserved` (excluded; cannot combine with
+/// `SHADOW_BRANCH_FLAG_VETOED`).
+pub const SHADOW_BRANCH_FLAG_MASKED: u8 = 1 << 3;
+
+/// Bitmask of all defined `SHADOW_BRANCH_FLAG_*` bits (`0x0F`; bits `4..=7` reserved).
+pub const SHADOW_BRANCH_KNOWN_FLAGS: u8 = SHADOW_BRANCH_FLAG_BYPASS_OK
+    | SHADOW_BRANCH_FLAG_CONFINED
+    | SHADOW_BRANCH_FLAG_VETOED
+    | SHADOW_BRANCH_FLAG_MASKED;
+
+/// Sentinel slot index indicating no shadow branch was selected (`u8::MAX = 0xFF`).
+pub const SHADOW_NO_SELECTION: u8 = 0xFF;
+
+/// Number of 64-bit words backing a 256-state `StateMask256` bitset (`4`).
+pub const STATE_MASK256_WORDS: usize = NESTING_FANOUT;
+
+/// Right-shift selecting the 64-bit word index inside `StateMask256` (`6`, since `2^6 = 64`).
+pub const STATE_MASK256_WORD_SHIFT: usize = 6;
+
+/// Bitmask selecting the intra-word bit position inside `StateMask256` (`63 = 64 - 1`).
+pub const STATE_MASK256_BIT_MASK: usize = (u64::BITS as usize) - 1;
+
+/// Exact byte size of `StateMask256` (`4 x 8 = 32` bytes).
+pub const STATE_MASK256_BYTES: usize = STATE_MASK256_WORDS * U64_BYTES;
+
+/// Natural byte alignment of `StateMask256` (`8` bytes).
+pub const STATE_MASK256_ALIGN: usize = U64_BYTES;
+
+/// Strict preference rank for `Lacuna::Interior` in width-4 `Shadow` tie-breaking (`2`).
+pub const SHADOW_PREF_RANK_INTERIOR: u8 = 2;
+
 /// Bit width of one 4-state `Lacuna` or `RejectFilter` lane code (`2`).
 pub const LACUNA_LANE_BITS: u8 = 2;
 

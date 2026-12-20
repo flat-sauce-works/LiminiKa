@@ -32,8 +32,9 @@ use liminika_platform_fs::{
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
     EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError, IntegrityPolicy,
-    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PathGuardError, SigningKeyPort, SpecCompileError,
-    SpecCompileFailure, StateSealCipher, TelemetryScope, TopologyGraph, VerifyingPublicKey,
+    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PathGuardError, RuleTablePartitionSummary,
+    SigningKeyPort, SpecCompileError, SpecCompileFailure, StateSealCipher, TelemetryScope,
+    TopologyGraph, VerifyingPublicKey, canonical_lossless_rule_table_summary,
     compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
     pack_lmnk_with_loader_and_port, scrub_vec_capacity,
 };
@@ -1110,6 +1111,7 @@ fn cmd_inspect<W: Write>(
         default_runtime_residual(),
     )?;
     let graph = TopologyGraph::from_blueprint(&bp).map_err(SpecCompileError::from)?;
+    let rule_summary: RuleTablePartitionSummary = canonical_lossless_rule_table_summary();
 
     if json {
         let mut payload = String::with_capacity(512);
@@ -1127,6 +1129,16 @@ fn cmd_inspect<W: Write>(
             payload,
             "  \"map_crc32\": \"0x{:08x}\",",
             graph.map_crc32(TelemetryScope::LocalInclusive)
+        );
+        let _ = writeln!(
+            payload,
+            "  \"rule_table_partitions\": {{\"unobserved\": {}, \"interior\": {}, \
+             \"exterior\": {}, \"undefined\": {}, \"diff_from_baseline\": {}}},",
+            rule_summary.unobserved.count(),
+            rule_summary.interior.count(),
+            rule_summary.exterior.count(),
+            rule_summary.undefined.count(),
+            rule_summary.diff_from_baseline.count(),
         );
         if mermaid {
             let diagram = graph.render_mermaid(None, TelemetryScope::LocalInclusive);
@@ -1174,11 +1186,17 @@ fn cmd_inspect<W: Write>(
     write_line(
         out,
         &format!(
-            "INSPECT {} spaces={} public_base_crc32=0x{:08X} map_crc32=0x{:08X}",
+            "INSPECT {} spaces={} public_base_crc32=0x{:08X} map_crc32=0x{:08X} \
+             rule_table={}/{}/{}/{}(diff={})",
             input.display(),
             graph.len(),
             graph.public_base_crc32(),
             graph.map_crc32(TelemetryScope::LocalInclusive),
+            rule_summary.unobserved.count(),
+            rule_summary.interior.count(),
+            rule_summary.exterior.count(),
+            rule_summary.undefined.count(),
+            rule_summary.diff_from_baseline.count(),
         ),
     )?;
     for idx in 0..graph.len() {

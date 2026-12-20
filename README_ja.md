@@ -186,14 +186,14 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
           |
 [substrate/]             100% ドメイン非依存の純粋基盤（LLM / DB / ネットワーク 0 行・外部依存 0・OS I/O 0）
   abstraction/           Lv.0 liminal -> Lv.1 kernel -> Lv.2 core（#![no_std]・0 unsafe・0 float・WASM）
-  interpretation/        Lv.3 spec -> codec（WASM 純粋コーデック＆ポート）-> runtime（WASM）・ffi（16 関数 0x0000_0A00 C-ABI）
+  interpretation/        Lv.3 spec -> codec（WASM 純粋コーデック＆ポート）-> runtime（WASM）・ffi（17 関数 0x0000_0A00 C-ABI）
 ```
 
 - **安全性・移植性・検証**：16 クレート中 **15** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `substrate/interpretation/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**15/16** クレートが外部依存ゼロ（監査済み 4 暗号は `platform/crypto` に単独隔離）、**8** 純粋クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0`、ネイティブ C11/C++20 CTest が静的＋共有 `cdylib` とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ 2 層 `ExcisionGuard` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0 で自動検証します。
 - **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および `TemporalKind`（`Temporal`/`Timeless`）に基づく検証済み境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`substrate/interpretation/codec`）も明確に分けて管理しています。
 - **純粋 `R1` コーデック／ランタイムと凍結 `R2` 物理層の分離・2 ゾーン秘密隔離**：`substrate/interpretation/codec` が純粋 `R1` `.lmnkl`（`64 B` `SpaceStateMeta` ＋ `64 B` `DormantPulse` ＋ `space_binding_crc32` ダウングレード防波堤 ＋ 3 セクションパリティ）／`.lmnkp` コーデック、`audit_blueprint`、および `Copy` 能力ポートを独立保持し、`substrate/interpretation/runtime` は単一ゲートウェイ `Runtime`（唯一の可視性強制・読み取り専用観測窓口 `WholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool`）をインメモリで完結させ、`platform/{fs,crypto,net,process}` が `liminika-codec` ポートのみ（`0 runtime`）を OS・暗号プリミティブへ射影します（`Law R2 = 0`、`Law R3 = 0`）。
 - **純粋アダプタ ＆ 公式アプリ**：`adapters/projection`（依存 0・OS I/O 0・WASM）へ純粋連続数学を分離し、`adapters/llm`（外部依存 0・OS I/O 0・WASM）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、`apps/liminika/llama`（外部依存 0・`0 platform/{fs,crypto}`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
-- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する自然アライン（`align <= 8 B`）最小 **16 関数** C-ABI（`0x0000_0A00`、傘ヘッダ `liminika.h`、双方向 Prefix-Compat）を提供します。
+- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する自然アライン（`align <= 8 B`）最小 **17 関数** C-ABI（`0x0000_0A00`、傘ヘッダ `liminika.h`、双方向 Prefix-Compat）を提供します。
 
 ### ドキュメント一覧
 

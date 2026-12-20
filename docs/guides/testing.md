@@ -177,7 +177,7 @@ done
 - `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 3-section epoch parity checks.
 - `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and three-stage validation check.
 - `kernel_taint_diff`: Differential `Lv.1` kernel taint & confinement verification against an independent naive set model (`INV-08`).
-- `ffi_abi_diff`: Differential `0x0000_0A00` 16-export C-ABI parity verification against safe Rust (`INV-17`).
+- `ffi_abi_diff`: Differential `0x0000_0A00` 17-export C-ABI parity verification against safe Rust (`INV-17`).
 - `llama_wire_parser`: Untrusted HTTP/1.1 + SSE + JSON stream parsing for `apps/liminika/llama`.
 
 Run on Linux/macOS with nightly `cargo-fuzz`:

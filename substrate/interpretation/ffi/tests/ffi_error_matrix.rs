@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_error_matrix.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Exhaustive fail-closed error-path matrix covering all 16 `0x0000_0A00` C-ABI exports under
+//! Exhaustive fail-closed error-path matrix covering all 17 `0x0000_0A00` C-ABI exports under
 //! Strict Provenance Miri (`-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance`):
 //! - Individual `NULL` rejection on every required pointer + optional `decision_out == NULL` pass
 //! - Provenance-preserving `+1` / sub-aligned raw byte-buffer misalignment (`LMNK_ERR_ALIGNMENT`)
@@ -29,7 +29,8 @@ use liminika_liminal::{
     CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LacunaRuleTable,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
     PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED,
-    ScopeFrame, TagClause,
+    SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
+    SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -1998,4 +1999,148 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
         LMNK_ERR_INVALID_ARGUMENT
     );
     assert_eq!(out_code, 0xEE);
+}
+
+#[test]
+fn category10_shadow_select_best_error_matrix_and_atomicity() {
+    let mut valid = LmnkShadowSelectParams {
+        struct_size: size_of::<LmnkShadowSelectParams>() as u32,
+        zone_mode: SHADOW_ZONE_PUBLIC_ONLY,
+        active_mask: 0x01,
+        required_mask: 0x01,
+        flags: 0,
+        branches: [LmnkShadowBranch::default(); 4],
+        reserved: [0; 8],
+    };
+    valid.branches[0] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_INTERIOR,
+        flags: 0,
+        reserved: 0,
+        cost: 12,
+        branch_tag: 0x1020_3040,
+        reserved_tail: 0,
+    };
+
+    let mut out = LmnkShadowVerdict {
+        struct_size: size_of::<LmnkShadowVerdict>() as u32,
+        status: 0xAA,
+        outcome_lacuna: 0xBB,
+        selected_slot: 0xCC,
+        why_rejected_mask: 0xDD,
+        selected_cost: 0x1122_3344,
+        selected_branch_tag: 0x5566_7788,
+        reserved: [0x99; 8],
+    };
+    let out_before = out;
+
+    // 1. NULL pointers and alignment checks.
+    // SAFETY: Testing fail-closed NULL and alignment rejection.
+    unsafe {
+        assert_eq!(
+            lmnk_shadow_select_best(ptr::null(), &mut out),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_shadow_select_best(&valid, ptr::null_mut()),
+            LMNK_ERR_NULL_POINTER
+        );
+        let mut raw = Aligned64([0u8; 192]);
+        let mis_in = raw.0.as_ptr().add(1).cast::<LmnkShadowSelectParams>();
+        let mis_out = raw.0.as_mut_ptr().add(1).cast::<LmnkShadowVerdict>();
+        assert_eq!(
+            lmnk_shadow_select_best(mis_in, &mut out),
+            LMNK_ERR_ALIGNMENT
+        );
+        assert_eq!(lmnk_shadow_select_best(&valid, mis_out), LMNK_ERR_ALIGNMENT);
+    }
+
+    // 2. Mid-array truncation (`struct_size < 80` / `< 24`) and oversized (`> size + 256`).
+    let mut bad_sz = valid;
+    bad_sz.struct_size = 76;
+    assert_eq!(
+        // SAFETY: Testing mid-array truncation rejection.
+        unsafe { lmnk_shadow_select_best(&bad_sz, &mut out) },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    bad_sz.struct_size = (size_of::<LmnkShadowSelectParams>() + 257) as u32;
+    assert_eq!(
+        // SAFETY: Testing oversized params `struct_size` rejection.
+        unsafe { lmnk_shadow_select_best(&bad_sz, &mut out) },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    let mut bad_out_sz = out;
+    bad_out_sz.struct_size = 20;
+    assert_eq!(
+        // SAFETY: Testing undersized output `struct_size` rejection.
+        unsafe { lmnk_shadow_select_best(&valid, &mut bad_out_sz) },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    bad_out_sz.struct_size = (size_of::<LmnkShadowVerdict>() + 257) as u32;
+    assert_eq!(
+        // SAFETY: Testing oversized output `struct_size` rejection.
+        unsafe { lmnk_shadow_select_best(&valid, &mut bad_out_sz) },
+        LMNK_ERR_STRUCT_SIZE
+    );
+
+    // 3. Semantic, zone, flag, mask, and reserved-byte rejections.
+    let mut cases = [valid; 12];
+    cases[0].zone_mode = 2;
+    cases[1].flags = 1;
+    cases[2].reserved[7] = 1;
+    cases[3].branches[0].reserved = 1;
+    cases[4].branches[0].reserved_tail = 1;
+    cases[5].branches[3].reserved = 1;
+    cases[6].branches[3].reserved_tail = 1;
+    cases[7].active_mask = 0x11;
+    cases[8].required_mask = 0x02;
+    cases[9].branches[0].lacuna = 4;
+    cases[10].branches[0].flags = SHADOW_BRANCH_FLAG_VETOED | SHADOW_BRANCH_FLAG_MASKED;
+    cases[11].branches[0].flags = SHADOW_BRANCH_FLAG_CONFINED;
+    for bad in &cases {
+        assert_eq!(
+            // SAFETY: Valid aligned disjoint buffers; testing fail-closed argument rejection.
+            unsafe { lmnk_shadow_select_best(bad, &mut out) },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+    }
+
+    let mut bad_inactive = valid;
+    bad_inactive.branches[2].cost = 1;
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers.
+        unsafe { lmnk_shadow_select_best(&bad_inactive, &mut out) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    let mut bad_upper_flag = valid;
+    bad_upper_flag.zone_mode = SHADOW_ZONE_CONFINED;
+    bad_upper_flag.branches[0].flags = 0x10;
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers.
+        unsafe { lmnk_shadow_select_best(&bad_upper_flag, &mut out) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // Error Atomicity: `out` must remain byte-exact untouched across every error above.
+    assert_eq!(out, out_before);
+
+    // 4. Case B tail overlap rejection.
+    let mut ov_arena = Aligned64([0u8; 256]);
+    // SAFETY: `params` claims `80 + 32 = 112 B` overlapping `out_verdict` at offset `+96`.
+    unsafe {
+        let base = ov_arena.0.as_mut_ptr();
+        ptr::write(
+            base.cast::<LmnkShadowSelectParams>(),
+            LmnkShadowSelectParams {
+                struct_size: (size_of::<LmnkShadowSelectParams>() + 32) as u32,
+                ..valid
+            },
+        );
+        base.add(96)
+            .cast::<u32>()
+            .write(size_of::<LmnkShadowVerdict>() as u32);
+        assert_eq!(
+            lmnk_shadow_select_best(base.cast(), base.add(96).cast()),
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+    }
 }

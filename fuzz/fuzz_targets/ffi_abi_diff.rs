@@ -20,9 +20,12 @@ use liminika_kernel::{
     step_kernel,
 };
 use liminika_liminal::{
-    AgeEpochs, LACUNA_CODE_INTERIOR, LANES4_ACTIVE_MASK_ALL, Lacuna, LacunaRuleTable, Lanes4,
-    POLICY_TAG_KNOWN_MASK, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
-    RESTRICT_KNOWN_MASK, RESTRICT_PINNED, ScopeFrame, TagClause,
+    AgeEpochs, ConfinedShadowFrame, LACUNA_CODE_INTERIOR, LANES4_ACTIVE_MASK_ALL, Lacuna,
+    LacunaRuleTable, Lanes4, POLICY_TAG_KNOWN_MASK, POLICY_TAG_PINNED_GUARD, PolicyTag,
+    PortObservation, PublicShadowFrame, Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK, RESTRICT_PINNED,
+    SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
+    SHADOW_BRANCH_KNOWN_FLAGS, SHADOW_NO_SELECTION, SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY,
+    ScopeFrame, ShadowBranch, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -254,6 +257,76 @@ fuzz_target!(|data: &[u8]| {
         unsafe { lmnk_lacuna_table_eval(&fuzzed_tbl, cur.next_u8(), cur.next_u8(), &mut eval_out) };
     if tv_st == LMNK_OK {
         assert!(te_st == LMNK_OK || te_st == LMNK_ERR_INVALID_ARGUMENT);
+    }
+
+    // 2c. Strict width-4 Shadow selector Rust vs FFI parity.
+    let sh_zone = cur.next_u8() & 1;
+    let sh_active = cur.next_u8() & 0x0F;
+    let sh_required = cur.next_u8() & sh_active;
+    let mut ffi_branches = [LmnkShadowBranch::default(); 4];
+    let mut rust_branches = [ShadowBranch::inactive(); 4];
+    for i in 0..4usize {
+        if (sh_active & (1u8 << i)) != 0 {
+            let lac = cur.next_u8() & 3;
+            let mut fl = cur.next_u8() & SHADOW_BRANCH_KNOWN_FLAGS;
+            if sh_zone == SHADOW_ZONE_PUBLIC_ONLY {
+                fl &= !SHADOW_BRANCH_FLAG_CONFINED;
+            }
+            if (fl & SHADOW_BRANCH_FLAG_VETOED) != 0 && (fl & SHADOW_BRANCH_FLAG_MASKED) != 0 {
+                fl &= !SHADOW_BRANCH_FLAG_MASKED;
+            }
+            let cost = cur.next_u32();
+            let tag = cur.next_u32();
+            ffi_branches[i] = LmnkShadowBranch {
+                lacuna: lac,
+                flags: fl,
+                reserved: 0,
+                cost,
+                branch_tag: tag,
+                reserved_tail: 0,
+            };
+            rust_branches[i] = ShadowBranch::try_from_raw(lac, fl, cost, tag).unwrap();
+        }
+    }
+    let sh_params = LmnkShadowSelectParams {
+        struct_size: size_of::<LmnkShadowSelectParams>() as u32,
+        zone_mode: sh_zone,
+        active_mask: sh_active,
+        required_mask: sh_required,
+        flags: 0,
+        branches: ffi_branches,
+        reserved: [0; 8],
+    };
+    let mut sh_out = LmnkShadowVerdict {
+        struct_size: size_of::<LmnkShadowVerdict>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Valid aligned disjoint buffers.
+    let sh_st = unsafe { lmnk_shadow_select_best(&sh_params, &mut sh_out) };
+    assert_eq!(sh_st, LMNK_OK);
+    if sh_zone == SHADOW_ZONE_PUBLIC_ONLY {
+        let rv = PublicShadowFrame::try_new(rust_branches, sh_active, sh_required)
+            .unwrap()
+            .select_best();
+        assert_eq!(sh_out.status, rv.status().code());
+        assert_eq!(sh_out.outcome_lacuna, rv.outcome_lacuna().code());
+        assert_eq!(
+            sh_out.selected_slot,
+            rv.selected_slot().unwrap_or(SHADOW_NO_SELECTION)
+        );
+        assert_eq!(sh_out.why_rejected_mask, rv.why_rejected_mask());
+    } else {
+        assert_eq!(sh_zone, SHADOW_ZONE_CONFINED);
+        let rv = ConfinedShadowFrame::try_new(rust_branches, sh_active, sh_required)
+            .unwrap()
+            .select_best();
+        assert_eq!(sh_out.status, rv.status().code());
+        assert_eq!(sh_out.outcome_lacuna, rv.outcome_lacuna().code());
+        assert_eq!(
+            sh_out.selected_slot,
+            rv.selected_slot().unwrap_or(SHADOW_NO_SELECTION)
+        );
+        assert_eq!(sh_out.why_rejected_mask, rv.why_rejected_mask());
     }
 
     // 3. State bank exports parity (TraceBank, BoundBank).

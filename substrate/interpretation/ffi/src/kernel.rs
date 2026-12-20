@@ -22,7 +22,7 @@ use liminika_liminal::{
 use crate::types::{
     LMNK_DECISION_FLAG_BYPASS_OK, LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN,
     LMNK_DECISION_FLAG_TURN_TAINT_VETOED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE,
-    LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK, LmnkBoundaryPulse, LmnkKernelPolicy,
+    LMNK_ERR_STRUCT_SIZE, LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK, LmnkBoundaryPulse, LmnkKernelPolicy,
     LmnkKernelStepDecision, LmnkKernelStepParams, LmnkPublicEvalParams, LmnkStatus,
 };
 use crate::{ffi_guard, ffi_ptr};
@@ -199,8 +199,17 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                 let dec_slot = if decision_out.is_null() {
                     None
                 } else {
-                    Some(ffi_ptr::OutPrefixSlot::from_raw_versioned(
+                    let dec_head_ptr = ffi_ptr::prefix_head_ptr(decision_out, &[pulse_r])?;
+                    let dec_head = ffi_ptr::read_slice_bounded(
+                        dec_head_ptr,
+                        1,
+                        ffi_ptr::PREFIX_HEAD_BYTES,
+                        LMNK_ERR_STRUCT_SIZE,
+                        &[pulse_r],
+                    )?;
+                    Some(ffi_ptr::OutPrefixSlot::from_raw_versioned_head(
                         decision_out,
+                        dec_head,
                         &[pulse_r],
                     )?)
                 };

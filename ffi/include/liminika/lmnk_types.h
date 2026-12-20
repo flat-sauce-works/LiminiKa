@@ -9,7 +9,7 @@
  *
  * Portable Wire & Caller-Owned Storage Contract:
  * - Canonical byte order across the C-ABI and `LMNK` container surface is Little-Endian.
- * - All 33 state, observation, pulse, table, filter, topology, and bank structures are
+ * - All 36 state, observation, pulse, table, filter, shadow, topology, and bank structures are
  *   caller-owned, fixed-capacity PODs with zero implicit padding, zero floating-point members,
  *   zero `void*`, and natural alignment (`<= 8 B`) compatible with standard `malloc`, Python
  *   `ctypes`, C# `P/Invoke`, and Go `cgo` without over-aligned allocator requirements.
@@ -70,6 +70,7 @@ lmnk_abi_is_compatible(uint32_t runtime_hex, uint32_t caller_hex) LMNK_NOEXCEPT 
 #define LMNK_CAP_ZERO_FLOAT_KERNEL (1ULL << 5)
 #define LMNK_CAP_CONTAINER_CRC32 (1ULL << 6)
 #define LMNK_CAP_LACUNA_TABLE_64B (1ULL << 7)
+#define LMNK_CAP_SHADOW_SELECT (1ULL << 8)
 
 /* -------------------------------------------------------------------------- */
 /* Primitive scalar aliases & status codes                                    */
@@ -131,6 +132,21 @@ typedef int32_t lmnk_status_t;
 #define LMNK_REJECT_ALLOW 0U
 #define LMNK_REJECT_MASK_UNOBSERVED 1U
 #define LMNK_REJECT_VETO_UNDEFINED 2U
+
+/* Strict width-4 zone-typed Shadow selector constants */
+#define LMNK_SHADOW_MAX_BRANCHES 4U
+#define LMNK_SHADOW_ZONE_PUBLIC_ONLY 0U
+#define LMNK_SHADOW_ZONE_CONFINED 1U
+#define LMNK_SHADOW_STATUS_SKIP 0U
+#define LMNK_SHADOW_STATUS_NOMINAL 1U
+#define LMNK_SHADOW_STATUS_EVALUATED 2U
+#define LMNK_SHADOW_STATUS_UNDEFINED 3U
+#define LMNK_SHADOW_BRANCH_FLAG_BYPASS_OK (1U << 0)
+#define LMNK_SHADOW_BRANCH_FLAG_CONFINED (1U << 1)
+#define LMNK_SHADOW_BRANCH_FLAG_VETOED (1U << 2)
+#define LMNK_SHADOW_BRANCH_FLAG_MASKED (1U << 3)
+#define LMNK_SHADOW_BRANCH_KNOWN_FLAGS 0x0FU
+#define LMNK_SHADOW_NO_SELECTION 0xFFU
 
 #define LMNK_CLEARANCE_NONE 0U
 #define LMNK_CLEARANCE_OBSERVED 1U
@@ -620,8 +636,38 @@ typedef struct lmnk_container_section_view {
     size_t payload_len;
 } lmnk_container_section_view_t;
 
+typedef struct lmnk_shadow_branch {
+    uint8_t lacuna;
+    uint8_t flags;
+    uint16_t reserved;
+    uint32_t cost;
+    uint32_t branch_tag;
+    uint32_t reserved_tail;
+} lmnk_shadow_branch_t;
+
+typedef struct lmnk_shadow_select_params {
+    uint32_t struct_size;
+    uint8_t zone_mode;
+    uint8_t active_mask;
+    uint8_t required_mask;
+    uint8_t flags;
+    lmnk_shadow_branch_t branches[LMNK_SHADOW_MAX_BRANCHES];
+    uint8_t reserved[8];
+} lmnk_shadow_select_params_t;
+
+typedef struct lmnk_shadow_verdict {
+    uint32_t struct_size;
+    uint8_t status;
+    uint8_t outcome_lacuna;
+    uint8_t selected_slot;
+    uint8_t why_rejected_mask;
+    uint32_t selected_cost;
+    uint32_t selected_branch_tag;
+    uint8_t reserved[8];
+} lmnk_shadow_verdict_t;
+
 /* -------------------------------------------------------------------------- */
-/* Compile-time size & natural alignment assertions (1:1 Rust, all 33 PODs)   */
+/* Compile-time size & natural alignment assertions (1:1 Rust, all 36 PODs)   */
 /* -------------------------------------------------------------------------- */
 LMNK_STATIC_ASSERT(sizeof(lmnk_policy_clause_t) == 4U, "lmnk_policy_clause_t must be 4 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_policy_clause_t) == 2U,
@@ -736,6 +782,16 @@ LMNK_STATIC_ASSERT(sizeof(lmnk_container_section_view_t) ==
                    "lmnk_container_section_view_t must have zero implicit padding");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_section_view_t) == LMNK_ALIGNOF(const uint8_t*),
                    "lmnk_container_section_view_t must be pointer-aligned");
+LMNK_STATIC_ASSERT(sizeof(lmnk_shadow_branch_t) == 16U, "lmnk_shadow_branch_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_shadow_branch_t) == 4U,
+                   "lmnk_shadow_branch_t must be 4-byte aligned");
+LMNK_STATIC_ASSERT(sizeof(lmnk_shadow_select_params_t) == 80U,
+                   "lmnk_shadow_select_params_t must be 80 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_shadow_select_params_t) == 4U,
+                   "lmnk_shadow_select_params_t must be 4-byte aligned");
+LMNK_STATIC_ASSERT(sizeof(lmnk_shadow_verdict_t) == 24U, "lmnk_shadow_verdict_t must be 24 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_shadow_verdict_t) == 4U,
+                   "lmnk_shadow_verdict_t must be 4-byte aligned");
 
 LMNK_EXTERN_C_END
 

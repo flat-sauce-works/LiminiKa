@@ -96,7 +96,19 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
         // borrowing `bank_inout` as initialized `MutRef` (or write-only `OutPrefixSlot` on `INIT`).
         let (p_copy, target, out_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let out_slot = ffi_ptr::OutPrefixSlot::from_raw_versioned(result_out, &[bank_r])?;
+                let out_head_ptr = ffi_ptr::prefix_head_ptr(result_out, &[bank_r])?;
+                let out_head = ffi_ptr::read_slice_bounded(
+                    out_head_ptr,
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    crate::types::LMNK_ERR_STRUCT_SIZE,
+                    &[bank_r],
+                )?;
+                let out_slot = ffi_ptr::OutPrefixSlot::from_raw_versioned_head(
+                    result_out,
+                    out_head,
+                    &[bank_r],
+                )?;
                 let out_r = ffi_ptr::out_slot_range(&out_slot);
                 let p_copy = ffi_ptr::InPrefixCopy::from_raw_disjoint(params, &[bank_r, out_r])?;
                 let target = match p_copy.get().op {

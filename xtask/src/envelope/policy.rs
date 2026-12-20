@@ -556,6 +556,7 @@ pub const ALLOWED_FFI_UNSAFE_FILES: &[&str] = &[
     "substrate/interpretation/ffi/src/lib.rs",
     "substrate/interpretation/ffi/src/kernel.rs",
     "substrate/interpretation/ffi/src/lacuna_table.rs",
+    "substrate/interpretation/ffi/src/shadow.rs",
     "substrate/interpretation/ffi/src/state_banks.rs",
     "substrate/interpretation/ffi/src/container.rs",
 ];
@@ -961,6 +962,11 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
         file: "substrate/abstraction/liminal/src/frame.rs",
         enum_name: "LacunaTableError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "substrate/abstraction/liminal/src/shadow.rs",
+        enum_name: "ShadowError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {

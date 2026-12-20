@@ -4,15 +4,14 @@
 //! Sole thin-shell module in `substrate/interpretation/ffi/src/` permitted to perform raw pointer
 //! dereferencing, slice reconstruction, and bidirectional Prefix-Compat byte copies (`EA-03`).
 //!
-//! Confines ALL raw pointer operations to exactly `6` audited `unsafe` blocks using strict
+//! Confines ALL raw pointer operations to exactly `5` audited `unsafe` blocks using strict
 //! provenance (`pointer::is_aligned()`, `pointer::addr()`, zero `c_void`, zero `transmute`, zero
 //! `assume_init`, zero heap allocation):
-//! 1. [`read_slice_bounded`] (immutable slice and unversioned single-POD reads)
+//! 1. [`read_slice_bounded`] (immutable slice, unversioned POD, and versioned `struct_size` head reads)
 //! 2. [`MutRef::from_raw_disjoint`] (initialized in-out POD borrow)
 //! 3. [`InPrefixCopy::from_raw_disjoint`] (bidirectional Prefix-Compat input copy)
-//! 4. [`OutPrefixSlot::from_raw_versioned`] (leading `u32` `caller_size` peek without `&mut T`)
-//! 5. [`OutPrefixSlot::write`] (unversioned write or bidirectional Prefix-Compat copy-out + zeroing)
-//! 6. [`OutBuf::zero_and_take`] (zero-initialized mutable byte output buffer)
+//! 4. [`OutPrefixSlot::write`] (unversioned write or bidirectional Prefix-Compat copy-out + zeroing)
+//! 5. [`OutBuf::zero_and_take`] (zero-initialized mutable byte output buffer)
 
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -27,6 +26,24 @@ use crate::types::{
 /// Maximum forward-extension byte slack accepted above `size_of::<T>()` in bidirectional
 /// Prefix-Compat (`256` bytes per versioned POD).
 pub(crate) const MAX_PREFIX_TAIL_SLACK: usize = 256;
+
+/// Exact byte width of the leading `struct_size: u32` prefix header (`4` bytes).
+pub(crate) const PREFIX_HEAD_BYTES: usize = size_of::<u32>();
+
+/// Validates non-null, alignment, and `MIN_PREFIX_SIZE` disjointness for a versioned output POD
+/// and returns its leading `u32` `struct_size` pointer for audited reading via
+/// [`read_slice_bounded`].
+#[inline]
+pub(crate) fn prefix_head_ptr<T: PrefixPod>(
+    ptr: *mut T,
+    disjoint_ranges: &[(usize, usize)],
+) -> Result<*const u32, LmnkStatus> {
+    check_ptr_align(ptr)?;
+    check_disjoint((ptr.addr(), T::MIN_PREFIX_SIZE), disjoint_ranges)?;
+    debug_assert!(size_of::<T>() >= PREFIX_HEAD_BYTES);
+    debug_assert!(align_of::<T>() >= align_of::<u32>());
+    Ok(ptr.cast::<u32>())
+}
 
 /// Returns the inclusive upper byte cap accepted for versioned POD `T` (`size_of::<T>() + 256`).
 #[inline(always)]
@@ -249,27 +266,26 @@ impl<'a, T> OutPrefixSlot<'a, T> {
 }
 
 impl<'a, T: PrefixPod> OutPrefixSlot<'a, T> {
-    /// Validates non-null, alignment, leading `struct_size` (`MIN_PREFIX_SIZE..=size_of + 256`),
-    /// and disjointness at full `caller_size` width without forming `&mut T` or reading bytes
-    /// beyond offset `4`.
+    /// Validates `caller_size` from the single-element `head` slice previously read at `ptr` via
+    /// [`read_slice_bounded`] (`MIN_PREFIX_SIZE..=size_of + 256`) and disjointness at full
+    /// `caller_size` width without forming `&mut T` or reading bytes beyond offset `4`.
     ///
     /// # Safety
-    /// When `ptr` is non-null and aligned, caller must guarantee initialized leading `u32`
-    /// `struct_size` and exclusive writable storage for `caller_size` bytes valid for `'a`.
+    /// When `ptr` is non-null and aligned, caller must guarantee exclusive writable storage for
+    /// `caller_size` bytes valid for `'a`.
     #[inline]
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn from_raw_versioned(
+    pub(crate) unsafe fn from_raw_versioned_head(
         ptr: *mut T,
+        head: &[u32],
         disjoint_ranges: &[(usize, usize)],
     ) -> Result<Self, LmnkStatus> {
         check_ptr_align(ptr)?;
-        check_disjoint((ptr.addr(), T::MIN_PREFIX_SIZE), disjoint_ranges)?;
-        debug_assert!(size_of::<T>() >= size_of::<u32>());
-        debug_assert!(align_of::<T>() >= align_of::<u32>());
+        if head.len() != 1 || head.as_ptr().addr() != ptr.addr() {
+            return Err(LMNK_ERR_STRUCT_SIZE);
+        }
+        let caller_size = head[0] as usize;
         let max_size = max_prefix_size::<T>();
-        // SAFETY: Non-null, alignment, and `MIN_PREFIX_SIZE` disjointness for `T` were verified
-        // above; only the leading initialized 4-byte `struct_size` is read here.
-        let caller_size = unsafe { ptr.cast::<u32>().read() as usize };
         if caller_size < T::MIN_PREFIX_SIZE || caller_size > max_size {
             return Err(LMNK_ERR_STRUCT_SIZE);
         }
@@ -508,10 +524,11 @@ mod tests {
         }
         // SAFETY: `old_out` has 16 exclusive writable bytes with `struct_size = 16` initialized.
         let slot_a = unsafe {
-            OutPrefixSlot::<SynthV11Pod>::from_raw_versioned(
-                old_out.as_mut_ptr().cast::<SynthV11Pod>(),
-                &[],
-            )
+            let p = old_out.as_mut_ptr().cast::<SynthV11Pod>();
+            let hp = prefix_head_ptr(p, &[]).expect("head ptr");
+            let head = read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[])
+                .expect("read head");
+            OutPrefixSlot::<SynthV11Pod>::from_raw_versioned_head(p, head, &[])
         }
         .expect("Case A 16 B output slot must succeed");
         slot_a.write(SynthV11Pod {
@@ -565,10 +582,11 @@ mod tests {
         }
         // SAFETY: `new_out` has 32 writable bytes with leading `struct_size = 32`.
         let slot_b = unsafe {
-            OutPrefixSlot::<SynthV11Pod>::from_raw_versioned(
-                new_out.as_mut_ptr().cast::<SynthV11Pod>(),
-                &[],
-            )
+            let p = new_out.as_mut_ptr().cast::<SynthV11Pod>();
+            let hp = prefix_head_ptr(p, &[]).expect("head ptr");
+            let head = read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[])
+                .expect("read head");
+            OutPrefixSlot::<SynthV11Pod>::from_raw_versioned_head(p, head, &[])
         }
         .expect("Case B 32 B output slot must succeed");
         slot_b.write(SynthV11Pod {
@@ -594,8 +612,14 @@ mod tests {
         };
         assert_eq!(
             // SAFETY: Testing undersized `struct_size = 15 < 16`.
-            unsafe { OutPrefixSlot::<SynthV11Pod>::from_raw_versioned(&mut sentinel_out, &[]) }
-                .err(),
+            unsafe {
+                let p: *mut SynthV11Pod = &mut sentinel_out;
+                let hp = prefix_head_ptr(p, &[]).expect("head ptr");
+                let head = read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[])
+                    .expect("read head");
+                OutPrefixSlot::<SynthV11Pod>::from_raw_versioned_head(p, head, &[])
+            }
+            .err(),
             Some(LMNK_ERR_STRUCT_SIZE)
         );
         assert_eq!(sentinel_out.a, 0xAA);
@@ -605,8 +629,14 @@ mod tests {
         sentinel_out.struct_size = (size_of::<SynthV11Pod>() + MAX_PREFIX_TAIL_SLACK + 1) as u32;
         assert_eq!(
             // SAFETY: Testing oversized `struct_size > size_of + 256`.
-            unsafe { OutPrefixSlot::<SynthV11Pod>::from_raw_versioned(&mut sentinel_out, &[]) }
-                .err(),
+            unsafe {
+                let p: *mut SynthV11Pod = &mut sentinel_out;
+                let hp = prefix_head_ptr(p, &[]).expect("head ptr");
+                let head = read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[])
+                    .expect("read head");
+                OutPrefixSlot::<SynthV11Pod>::from_raw_versioned_head(p, head, &[])
+            }
+            .err(),
             Some(LMNK_ERR_STRUCT_SIZE)
         );
         assert_eq!(sentinel_out.a, 0xAA);

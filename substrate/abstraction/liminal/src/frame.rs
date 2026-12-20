@@ -39,7 +39,9 @@ use crate::invariants::{
     LACUNA_LANE1_SHIFT, LACUNA_LANE2_SHIFT, LACUNA_LANE3_SHIFT, LACUNA_PAIR_DIFF_MASK,
     LACUNA_TABLE_STATES, LANES4_ACTIVE_MASK_ALL, MAX_PATH_DEPTH, MAX_RULES_PER_CELL,
     REJECT_CODE_ALLOW, REJECT_CODE_MASK_UNOBSERVED, REJECT_CODE_VETO_UNDEFINED,
+    STATE_MASK256_BIT_MASK, STATE_MASK256_WORD_SHIFT, STATE_MASK256_WORDS,
 };
+use crate::shadow::StateMask256;
 
 /// Fail-closed error returned by [`LacunaRuleTable`] and [`RejectFilter`] validation/evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -385,6 +387,39 @@ impl LacunaRuleTable {
             i += 1;
         }
         diff
+    }
+
+    /// Returns the exact 256-state preimage `f^{-1}(target)` as a [`StateMask256`] bitset
+    /// (`0 alloc`, `0 float`).
+    #[must_use]
+    pub const fn explain_mask(&self, target: Lacuna) -> StateMask256 {
+        let target_code = target.code();
+        let mut words = [0u64; STATE_MASK256_WORDS];
+        let mut s = 0usize;
+        while s < LACUNA_TABLE_STATES {
+            let state = s as u8;
+            if read_packed_2bit(&self.packed, state) == target_code {
+                words[s >> STATE_MASK256_WORD_SHIFT] |= 1u64 << (s & STATE_MASK256_BIT_MASK);
+            }
+            s += 1;
+        }
+        StateMask256::from_words(words)
+    }
+
+    /// Returns the exact 256-state [`StateMask256`] of inputs whose 2-bit verdict differs between
+    /// `self` and `other` (`0 alloc`, `0 float`).
+    #[must_use]
+    pub const fn diff_mask(&self, other: &Self) -> StateMask256 {
+        let mut words = [0u64; STATE_MASK256_WORDS];
+        let mut s = 0usize;
+        while s < LACUNA_TABLE_STATES {
+            let state = s as u8;
+            if read_packed_2bit(&self.packed, state) != read_packed_2bit(&other.packed, state) {
+                words[s >> STATE_MASK256_WORD_SHIFT] |= 1u64 << (s & STATE_MASK256_BIT_MASK);
+            }
+            s += 1;
+        }
+        StateMask256::from_words(words)
     }
 }
 

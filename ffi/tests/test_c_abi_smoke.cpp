@@ -4,7 +4,7 @@
 /**
  * @file test_c_abi_smoke.cpp
  * @brief End-to-end C++20 ABI layout, parity, natural-alignment, Prefix-Compat, and adversarial
- *        verification for LiminiKa v0.10.0 (`0x00000A00`, 16 `extern "C"` exports, 33 PODs, 100%
+ *        verification for LiminiKa v0.10.0 (`0x00000A00`, 17 `extern "C"` exports, 36 PODs, 100%
  *        sizeof/alignof/offsetof coverage).
  */
 
@@ -17,7 +17,7 @@
 #include <cstring>
 
 // ---------------------------------------------------------------------------
-// Compile-time layout, alignment & offsetof parity assertions (all 33 PODs)
+// Compile-time layout, alignment & offsetof parity assertions (all 36 PODs)
 // ---------------------------------------------------------------------------
 static_assert(LMNK_ABI_VERSION_HEX == 0x00000A00U);
 static_assert(LMNK_ABI_COMPAT_MASK == 0xFFFF0000U);
@@ -392,6 +392,37 @@ static_assert(offsetof(lmnk_container_section_view_t, payload_crc32) == 12U);
 static_assert(offsetof(lmnk_container_section_view_t, payload_ptr) == 16U);
 static_assert(offsetof(lmnk_container_section_view_t, payload_len) == 16U + sizeof(const uint8_t*));
 
+// 34. lmnk_shadow_branch_t (natural align(4), 16 B)
+static_assert(sizeof(lmnk_shadow_branch_t) == 16U && alignof(lmnk_shadow_branch_t) == 4U);
+static_assert(offsetof(lmnk_shadow_branch_t, lacuna) == 0U);
+static_assert(offsetof(lmnk_shadow_branch_t, flags) == 1U);
+static_assert(offsetof(lmnk_shadow_branch_t, reserved) == 2U);
+static_assert(offsetof(lmnk_shadow_branch_t, cost) == 4U);
+static_assert(offsetof(lmnk_shadow_branch_t, branch_tag) == 8U);
+static_assert(offsetof(lmnk_shadow_branch_t, reserved_tail) == 12U);
+
+// 35. lmnk_shadow_select_params_t (natural align(4), 80 B)
+static_assert(sizeof(lmnk_shadow_select_params_t) == 80U &&
+              alignof(lmnk_shadow_select_params_t) == 4U);
+static_assert(offsetof(lmnk_shadow_select_params_t, struct_size) == 0U);
+static_assert(offsetof(lmnk_shadow_select_params_t, zone_mode) == 4U);
+static_assert(offsetof(lmnk_shadow_select_params_t, active_mask) == 5U);
+static_assert(offsetof(lmnk_shadow_select_params_t, required_mask) == 6U);
+static_assert(offsetof(lmnk_shadow_select_params_t, flags) == 7U);
+static_assert(offsetof(lmnk_shadow_select_params_t, branches) == 8U);
+static_assert(offsetof(lmnk_shadow_select_params_t, reserved) == 72U);
+
+// 36. lmnk_shadow_verdict_t (natural align(4), 24 B)
+static_assert(sizeof(lmnk_shadow_verdict_t) == 24U && alignof(lmnk_shadow_verdict_t) == 4U);
+static_assert(offsetof(lmnk_shadow_verdict_t, struct_size) == 0U);
+static_assert(offsetof(lmnk_shadow_verdict_t, status) == 4U);
+static_assert(offsetof(lmnk_shadow_verdict_t, outcome_lacuna) == 5U);
+static_assert(offsetof(lmnk_shadow_verdict_t, selected_slot) == 6U);
+static_assert(offsetof(lmnk_shadow_verdict_t, why_rejected_mask) == 7U);
+static_assert(offsetof(lmnk_shadow_verdict_t, selected_cost) == 8U);
+static_assert(offsetof(lmnk_shadow_verdict_t, selected_branch_tag) == 12U);
+static_assert(offsetof(lmnk_shadow_verdict_t, reserved) == 16U);
+
 namespace {
 
 void require(bool cond, const char* expr, int line) {
@@ -433,6 +464,7 @@ void test_handshake_and_prefix_compat() {
     LMNK_CHECK((info.capability_flags & LMNK_CAP_ZERO_FLOAT_KERNEL) != 0ULL);
     LMNK_CHECK((info.capability_flags & LMNK_CAP_CONTAINER_CRC32) != 0ULL);
     LMNK_CHECK((info.capability_flags & LMNK_CAP_LACUNA_TABLE_64B) != 0ULL);
+    LMNK_CHECK((info.capability_flags & LMNK_CAP_SHADOW_SELECT) != 0ULL);
     LMNK_CHECK(info.container_signature == LMNK_CONTAINER_SIGNATURE);
     LMNK_CHECK(info.container_version_hex == LMNK_CONTAINER_FORMAT_VERSION);
     LMNK_CHECK(info.size_port_observation == sizeof(lmnk_port_observation_t));
@@ -841,14 +873,115 @@ void test_container() {
                LMNK_ERR_LOCAL_CONTAMINATION);
 }
 
+void test_shadow_select_best() {
+    // 1. active_mask == 0 -> Skip.
+    lmnk_shadow_select_params_t params{};
+    params.struct_size = static_cast<uint32_t>(sizeof(params));
+    params.zone_mode = static_cast<uint8_t>(LMNK_SHADOW_ZONE_PUBLIC_ONLY);
+    lmnk_shadow_verdict_t verdict{};
+    verdict.struct_size = static_cast<uint32_t>(sizeof(verdict));
+    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_OK);
+    LMNK_CHECK(verdict.status == LMNK_SHADOW_STATUS_SKIP);
+    LMNK_CHECK(verdict.outcome_lacuna == LMNK_LACUNA_UNOBSERVED);
+    LMNK_CHECK(verdict.selected_slot == LMNK_SHADOW_NO_SELECTION);
+    LMNK_CHECK(verdict.why_rejected_mask == 0U);
+    for (uint8_t b : verdict.reserved) {
+        LMNK_CHECK(b == 0U);
+    }
+
+    // 2. 4-tier tie-break + why_rejected_mask excludes legal runners-up.
+    params.active_mask = 0x0FU;
+    params.required_mask = 0x01U;
+    params.branches[0] = {static_cast<uint8_t>(LMNK_LACUNA_INTERIOR),
+                          static_cast<uint8_t>(LMNK_SHADOW_BRANCH_FLAG_BYPASS_OK),
+                          0U,
+                          50U,
+                          100U,
+                          0U};
+    params.branches[1] = {static_cast<uint8_t>(LMNK_LACUNA_INTERIOR), 0U, 0U, 50U, 200U, 0U};
+    params.branches[2] = {static_cast<uint8_t>(LMNK_LACUNA_EXTERIOR), 0U, 0U, 1U, 300U, 0U};
+    params.branches[3] = {static_cast<uint8_t>(LMNK_LACUNA_INTERIOR),
+                          static_cast<uint8_t>(LMNK_SHADOW_BRANCH_FLAG_MASKED),
+                          0U,
+                          0U,
+                          400U,
+                          0U};
+    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_OK);
+    LMNK_CHECK(verdict.status == LMNK_SHADOW_STATUS_EVALUATED);
+    LMNK_CHECK(verdict.outcome_lacuna == LMNK_LACUNA_INTERIOR);
+    LMNK_CHECK(verdict.selected_slot == 1U);
+    LMNK_CHECK(verdict.why_rejected_mask == 0x08U);
+    LMNK_CHECK(verdict.selected_cost == 50U);
+    LMNK_CHECK(verdict.selected_branch_tag == 200U);
+
+    // 3. Required guard VETOED fails closed to Undefined even when slot 1 is Interior.
+    params.branches[0].flags = static_cast<uint8_t>(LMNK_SHADOW_BRANCH_FLAG_VETOED);
+    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_OK);
+    LMNK_CHECK(verdict.status == LMNK_SHADOW_STATUS_UNDEFINED);
+    LMNK_CHECK(verdict.outcome_lacuna == LMNK_LACUNA_UNDEFINED);
+    LMNK_CHECK(verdict.selected_slot == LMNK_SHADOW_NO_SELECTION);
+    LMNK_CHECK(verdict.why_rejected_mask == 0x09U);
+
+    // 4. PublicOnly rejects CONFINED; Confined accepts CONFINED (Nominal on single active slot).
+    params = {};
+    params.struct_size = static_cast<uint32_t>(sizeof(params));
+    params.zone_mode = static_cast<uint8_t>(LMNK_SHADOW_ZONE_PUBLIC_ONLY);
+    params.active_mask = 0x02U;
+    params.branches[1] = {static_cast<uint8_t>(LMNK_LACUNA_INTERIOR),
+                          static_cast<uint8_t>(LMNK_SHADOW_BRANCH_FLAG_CONFINED),
+                          0U,
+                          7U,
+                          777U,
+                          0U};
+    const lmnk_shadow_verdict_t sentinel = verdict;
+    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_ERR_INVALID_ARGUMENT);
+    LMNK_CHECK(std::memcmp(&verdict, &sentinel, sizeof(sentinel)) == 0);
+
+    params.zone_mode = static_cast<uint8_t>(LMNK_SHADOW_ZONE_CONFINED);
+    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_OK);
+    LMNK_CHECK(verdict.status == LMNK_SHADOW_STATUS_NOMINAL);
+    LMNK_CHECK(verdict.selected_slot == 1U);
+    LMNK_CHECK(verdict.selected_branch_tag == 777U);
+
+    // 5. Mid-array truncation (struct_size < 80 / < 24) fails closed; Case B v1.x extension passes.
+    params.struct_size = 76U;
+    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_ERR_STRUCT_SIZE);
+    params.struct_size = static_cast<uint32_t>(sizeof(params));
+    verdict.struct_size = 20U;
+    LMNK_CHECK(lmnk_shadow_select_best(&params, &verdict) == LMNK_ERR_STRUCT_SIZE);
+
+    struct ExtendedShadowParams {
+        lmnk_shadow_select_params_t base;
+        uint8_t tail[8];
+    };
+    struct ExtendedShadowVerdict {
+        lmnk_shadow_verdict_t base;
+        uint8_t tail[8];
+    };
+    ExtendedShadowParams ext_p{};
+    ext_p.base = params;
+    ext_p.base.struct_size = static_cast<uint32_t>(sizeof(ext_p));
+    ExtendedShadowVerdict ext_v{};
+    std::memset(ext_v.tail, 0xAA, sizeof(ext_v.tail));
+    ext_v.base.struct_size = static_cast<uint32_t>(sizeof(ext_v));
+    LMNK_CHECK(lmnk_shadow_select_best(&ext_p.base, &ext_v.base) == LMNK_OK);
+    LMNK_CHECK(ext_v.base.struct_size == sizeof(lmnk_shadow_verdict_t));
+    for (uint8_t b : ext_v.tail) {
+        LMNK_CHECK(b == 0U);
+    }
+    ext_p.tail[0] = 1U;
+    LMNK_CHECK(lmnk_shadow_select_best(&ext_p.base, &ext_v.base) == LMNK_ERR_INVALID_ARGUMENT);
+}
+
 } // namespace
 
 int main() {
     test_handshake_and_prefix_compat();
     test_spatial_kernel_and_natural_alignment();
     test_lacuna_rule_table();
+    test_shadow_select_best();
     test_state_banks();
     test_container();
-    std::printf("All LiminiKa v0.10.0 C++20 C-ABI smoke tests passed (16 exports, 33 PODs).\n");
+    std::printf("All LiminiKa v0.10.0 C++20 C-ABI smoke tests passed (17 exports, 36 PODs).\n");
     return 0;
 }

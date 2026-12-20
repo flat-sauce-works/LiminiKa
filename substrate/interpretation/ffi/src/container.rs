@@ -224,7 +224,16 @@ pub unsafe extern "C" fn lmnk_container_verify(
         // `caller_size` FIRST so `read_slice_bounded` enforces full caller_size-width disjointness.
         let (report_slot, slice) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let report_slot = ffi_ptr::OutPrefixSlot::from_raw_versioned(report_out, &[])?;
+                let rep_head_ptr = ffi_ptr::prefix_head_ptr(report_out, &[])?;
+                let rep_head = ffi_ptr::read_slice_bounded(
+                    rep_head_ptr,
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    crate::types::LMNK_ERR_STRUCT_SIZE,
+                    &[],
+                )?;
+                let report_slot =
+                    ffi_ptr::OutPrefixSlot::from_raw_versioned_head(report_out, rep_head, &[])?;
                 let report_r = ffi_ptr::out_slot_range(&report_slot);
                 let slice = ffi_ptr::read_slice_bounded(
                     bytes,
@@ -301,7 +310,16 @@ pub unsafe extern "C" fn lmnk_container_find_section(
         // `caller_size` FIRST so `read_slice_bounded` enforces full caller_size-width disjointness.
         let (view_slot, slice) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let view_slot = ffi_ptr::OutPrefixSlot::from_raw_versioned(view_out, &[])?;
+                let view_head_ptr = ffi_ptr::prefix_head_ptr(view_out, &[])?;
+                let view_head = ffi_ptr::read_slice_bounded(
+                    view_head_ptr,
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    crate::types::LMNK_ERR_STRUCT_SIZE,
+                    &[],
+                )?;
+                let view_slot =
+                    ffi_ptr::OutPrefixSlot::from_raw_versioned_head(view_out, view_head, &[])?;
                 let view_r = ffi_ptr::out_slot_range(&view_slot);
                 let slice = ffi_ptr::read_slice_bounded(
                     bytes,

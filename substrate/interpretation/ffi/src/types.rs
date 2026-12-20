@@ -19,8 +19,8 @@ use liminika_kernel::{
 use liminika_liminal::{
     ABI_COMPAT_MASK, ABI_VERSION_HEX, ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH,
     ATOMIC_FRAME_BYTES, ATOMIC_OBSERVATION_BYTES, BOUND_BANK_MAX_AXES, BoundaryPulse, LogicalEpoch,
-    MAX_PORTS, PULSE_RESERVED_LEN, PolicyClause, PortObservation, ScopeFrame, TRACE_BANK_CAPACITY,
-    TagClause,
+    MAX_PORTS, PULSE_RESERVED_LEN, PolicyClause, PortObservation, SHADOW_MAX_BRANCHES, ScopeFrame,
+    TRACE_BANK_CAPACITY, TagClause,
 };
 
 // ===================================================================
@@ -66,6 +66,10 @@ pub const LMNK_CAP_CONTAINER_CRC32: u64 = 1 << 6;
 
 /// Capability bit `7`: 64-byte flat 256-state `LacunaRuleTable` & `RejectFilter` exports available.
 pub const LMNK_CAP_LACUNA_TABLE_64B: u64 = 1 << 7;
+
+/// Capability bit `8`: strict width-4 zone-typed `Shadow` selector (`lmnk_shadow_select_best`)
+/// available.
+pub const LMNK_CAP_SHADOW_SELECT: u64 = 1 << 8;
 
 // ===================================================================
 // 2. Status Codes (`lmnk_status_t = i32`)
@@ -757,6 +761,69 @@ pub struct LmnkContainerSectionView {
     pub payload_len: usize,
 }
 
+/// Natural-alignment 16-byte (`#[repr(C)]`, `align(4)`) wire candidate branch for
+/// `lmnk_shadow_select_best` (`0` implicit padding).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LmnkShadowBranch {
+    /// Four-state `Lacuna` code (`0=Unobserved`, `1=Interior`, `2=Exterior`, `3=Undefined`, offset `0`).
+    pub lacuna: u8,
+    /// Bitwise OR of `SHADOW_BRANCH_FLAG_*` (`0x00..=0x0F`, offset `1`).
+    pub flags: u8,
+    /// Explicit zero-initialized reserved word (must be zero on all 4 slots, offset `2..4`).
+    pub reserved: u16,
+    /// Pure integer branch evaluation cost (smaller wins, offset `4..8`).
+    pub cost: u32,
+    /// `Pathless` opaque branch identifier (offset `8..12`).
+    pub branch_tag: u32,
+    /// Explicit zero-initialized reserved tail word (must be zero on all 4 slots, offset `12..16`).
+    pub reserved_tail: u32,
+}
+
+/// Versioned 80-byte (`#[repr(C)]`, natural `align(4)`, `MIN_PREFIX_SIZE = 80`) strict width-4
+/// zone-typed `Shadow` selection input packet accepted by `lmnk_shadow_select_best`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LmnkShadowSelectParams {
+    /// Caller must initialize to `sizeof(lmnk_shadow_select_params_t)` (`80`, offset `0`).
+    pub struct_size: u32,
+    /// Evaluation zone (`0 = PublicOnly`, `1 = Confined`; other values fail closed, offset `4`).
+    pub zone_mode: u8,
+    /// Four-bit active candidate mask (`0x00..=0x0F`; inactive slots must be all-zero, offset `5`).
+    pub active_mask: u8,
+    /// Four-bit required guard mask (must be subset of `active_mask`, offset `6`).
+    pub required_mask: u8,
+    /// Reserved parameter flags (must be zero, offset `7`).
+    pub flags: u8,
+    /// Fixed width-4 candidate branch array (`4 x 16 = 64 B`, offset `8..72`).
+    pub branches: [LmnkShadowBranch; SHADOW_MAX_BRANCHES],
+    /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `72..80`).
+    pub reserved: [u8; 8],
+}
+
+/// Versioned 24-byte (`#[repr(C)]`, natural `align(4)`, `MIN_PREFIX_SIZE = 24`) convergence verdict
+/// emitted by `lmnk_shadow_select_best`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LmnkShadowVerdict {
+    /// Caller must initialize to `sizeof(lmnk_shadow_verdict_t)` (`24`, offset `0`).
+    pub struct_size: u32,
+    /// Convergence status (`0=Skip`, `1=Nominal`, `2=Evaluated`, `3=Undefined`, offset `4`).
+    pub status: u8,
+    /// Resulting 4-state `Lacuna` code (`0..=3`, offset `5`).
+    pub outcome_lacuna: u8,
+    /// Winning slot index (`0..=3`, or `0xFF` = `LMNK_SHADOW_NO_SELECTION` when none, offset `6`).
+    pub selected_slot: u8,
+    /// Four-bit mask of active slots disqualified by `Undefined`, `VETOED`, or `MASKED` (offset `7`).
+    pub why_rejected_mask: u8,
+    /// Winning branch integer cost (`0` when `selected_slot == 0xFF`, offset `8..12`).
+    pub selected_cost: u32,
+    /// Winning branch `Pathless` identifier (`0` when `selected_slot == 0xFF`, offset `12..16`).
+    pub selected_branch_tag: u32,
+    /// Zero-initialized `v1.x` forward-extension reserve (offset `16..24`).
+    pub reserved: [u8; 8],
+}
+
 // ===================================================================
 // 5. Bidirectional Prefix-Compat & Output-Slot Traits (Internal)
 // ===================================================================
@@ -913,6 +980,24 @@ impl PrefixPod for LmnkContainerSectionView {
 }
 
 impl OutSlotWrite for LmnkContainerSectionView {
+    fn stamp_prefix_size(&mut self, size: u32) {
+        self.struct_size = size;
+    }
+}
+
+impl PrefixPod for LmnkShadowSelectParams {
+    fn zeroed_pod() -> Self {
+        Self::default()
+    }
+}
+
+impl PrefixPod for LmnkShadowVerdict {
+    fn zeroed_pod() -> Self {
+        Self::default()
+    }
+}
+
+impl OutSlotWrite for LmnkShadowVerdict {
     fn stamp_prefix_size(&mut self, size: u32) {
         self.struct_size = size;
     }
@@ -1167,4 +1252,35 @@ const _: () = {
     assert!(offset_of!(LmnkContainerSectionView, payload_crc32) == 12);
     assert!(offset_of!(LmnkContainerSectionView, payload_ptr) == 16);
     assert!(offset_of!(LmnkContainerSectionView, payload_len) == 16 + size_of::<*const u8>());
+
+    // Strict width-4 Shadow selector PODs (natural align(4), zero implicit padding).
+    assert!(size_of::<LmnkShadowBranch>() == 16);
+    assert!(align_of::<LmnkShadowBranch>() == 4);
+    assert!(offset_of!(LmnkShadowBranch, lacuna) == 0);
+    assert!(offset_of!(LmnkShadowBranch, flags) == 1);
+    assert!(offset_of!(LmnkShadowBranch, reserved) == 2);
+    assert!(offset_of!(LmnkShadowBranch, cost) == 4);
+    assert!(offset_of!(LmnkShadowBranch, branch_tag) == 8);
+    assert!(offset_of!(LmnkShadowBranch, reserved_tail) == 12);
+
+    assert!(size_of::<LmnkShadowSelectParams>() == 80);
+    assert!(align_of::<LmnkShadowSelectParams>() == 4);
+    assert!(offset_of!(LmnkShadowSelectParams, struct_size) == 0);
+    assert!(offset_of!(LmnkShadowSelectParams, zone_mode) == 4);
+    assert!(offset_of!(LmnkShadowSelectParams, active_mask) == 5);
+    assert!(offset_of!(LmnkShadowSelectParams, required_mask) == 6);
+    assert!(offset_of!(LmnkShadowSelectParams, flags) == 7);
+    assert!(offset_of!(LmnkShadowSelectParams, branches) == 8);
+    assert!(offset_of!(LmnkShadowSelectParams, reserved) == 72);
+
+    assert!(size_of::<LmnkShadowVerdict>() == 24);
+    assert!(align_of::<LmnkShadowVerdict>() == 4);
+    assert!(offset_of!(LmnkShadowVerdict, struct_size) == 0);
+    assert!(offset_of!(LmnkShadowVerdict, status) == 4);
+    assert!(offset_of!(LmnkShadowVerdict, outcome_lacuna) == 5);
+    assert!(offset_of!(LmnkShadowVerdict, selected_slot) == 6);
+    assert!(offset_of!(LmnkShadowVerdict, why_rejected_mask) == 7);
+    assert!(offset_of!(LmnkShadowVerdict, selected_cost) == 8);
+    assert!(offset_of!(LmnkShadowVerdict, selected_branch_tag) == 12);
+    assert!(offset_of!(LmnkShadowVerdict, reserved) == 16);
 };

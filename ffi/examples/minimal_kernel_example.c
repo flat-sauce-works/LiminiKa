@@ -48,6 +48,28 @@ int main(void) {
         return 3;
     }
 
+    /* 2b. Strict width-4 public Shadow convergence */
+    lmnk_shadow_select_params_t shadow_params;
+    memset(&shadow_params, 0, sizeof(shadow_params));
+    shadow_params.struct_size = (uint32_t)sizeof(shadow_params);
+    shadow_params.zone_mode = (uint8_t)LMNK_SHADOW_ZONE_PUBLIC_ONLY;
+    shadow_params.active_mask = 0x03U;
+    shadow_params.branches[0].lacuna = (uint8_t)LMNK_LACUNA_EXTERIOR;
+    shadow_params.branches[0].cost = 10U;
+    shadow_params.branches[0].branch_tag = 1U;
+    shadow_params.branches[1].lacuna = (uint8_t)LMNK_LACUNA_INTERIOR;
+    shadow_params.branches[1].cost = 20U;
+    shadow_params.branches[1].branch_tag = 2U;
+    lmnk_shadow_verdict_t shadow_verdict;
+    memset(&shadow_verdict, 0, sizeof(shadow_verdict));
+    shadow_verdict.struct_size = (uint32_t)sizeof(shadow_verdict);
+    st = lmnk_shadow_select_best(&shadow_params, &shadow_verdict);
+    if (LMNK_FAILED(st) || shadow_verdict.status != LMNK_SHADOW_STATUS_EVALUATED ||
+        shadow_verdict.selected_slot != 1U) {
+        fprintf(stderr, "lmnk_shadow_select_best failed: %s\n", lmnk_status_to_string(st));
+        return 3;
+    }
+
     /* 3. Build and validate a flat 2-port, 1-lane topology */
     lmnk_space_topology_t topo;
     memset(&topo, 0, sizeof(topo));

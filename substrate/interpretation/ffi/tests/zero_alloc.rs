@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/zero_alloc.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across ALL 16 C-ABI
+//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across ALL 17 C-ABI
 //! `extern "C"` exports on both happy paths and fail-closed adversarial error paths, using a
 //! `const`-initialized thread-local RAII guard (safe under parallel `libtest` execution).
 
@@ -23,8 +23,9 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    LACUNA_CODE_INTERIOR, LacunaRuleTable, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation,
-    RESTRICT_PINNED, ScopeFrame, TagClause,
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LacunaRuleTable, POLICY_TAG_PINNED_GUARD,
+    PolicyTag, PortObservation, RESTRICT_PINNED, SHADOW_BRANCH_FLAG_CONFINED,
+    SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, TagClause,
 };
 
 thread_local! {
@@ -161,6 +162,35 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     let reject_filter = LmnkRejectFilter::default();
     let mut out_table = LmnkLacunaRuleTable::default();
     let mut out_lacuna = 0u8;
+    let mut shadow_params = LmnkShadowSelectParams {
+        struct_size: size_of::<LmnkShadowSelectParams>() as u32,
+        zone_mode: SHADOW_ZONE_PUBLIC_ONLY,
+        active_mask: 0x03,
+        required_mask: 0x01,
+        flags: 0,
+        branches: [LmnkShadowBranch::default(); 4],
+        reserved: [0; 8],
+    };
+    shadow_params.branches[0] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_EXTERIOR,
+        flags: 0,
+        reserved: 0,
+        cost: 10,
+        branch_tag: 1,
+        reserved_tail: 0,
+    };
+    shadow_params.branches[1] = LmnkShadowBranch {
+        lacuna: LACUNA_CODE_INTERIOR,
+        flags: 0,
+        reserved: 0,
+        cost: 20,
+        branch_tag: 2,
+        reserved_tail: 0,
+    };
+    let mut shadow_verdict = LmnkShadowVerdict {
+        struct_size: size_of::<LmnkShadowVerdict>() as u32,
+        ..Default::default()
+    };
 
     let mut tbank = LmnkTraceBank::default();
     let mut tp = LmnkTraceBankStepParams {
@@ -254,7 +284,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         .cast::<LmnkAbiInfo>();
 
     let guard = AllocGuard::start();
-    // Happy paths across all 16 exports.
+    // Happy paths across all 17 exports.
     let v_hex = lmnk_abi_version_hex();
     let v_str = lmnk_abi_version_string();
     let s_str = lmnk_status_to_string(LMNK_OK);
@@ -285,6 +315,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     // SAFETY: Valid disjoint Lacuna rule-table reject arguments.
     let s_tr =
         unsafe { lmnk_lacuna_table_apply_reject(&rule_table, &reject_filter, &mut out_table) };
+    // SAFETY: Valid disjoint width-4 Shadow arguments.
+    let s_sh = unsafe { lmnk_shadow_select_best(&shadow_params, &mut shadow_verdict) };
     // SAFETY: Valid aligned TraceBank arguments.
     let s_t0 = unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) };
     tp.op = LMNK_TRACE_OP_DEPOSIT;
@@ -374,6 +406,9 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
             &mut out_lacuna,
         )
     };
+    shadow_params.branches[0].flags = SHADOW_BRANCH_FLAG_CONFINED;
+    // SAFETY: Testing fail-closed public zone violation on `lmnk_shadow_select_best`.
+    let e_sh = unsafe { lmnk_shadow_select_best(&shadow_params, &mut shadow_verdict) };
 
     let (calls, bytes) = guard.snapshot();
     drop(guard);
@@ -381,8 +416,8 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     assert_eq!(v_hex, LMNK_ABI_VERSION_HEX);
     assert!(!v_str.is_null() && !s_str.is_null());
     for st in [
-        s_info, s_topo, s_init, s_step, s_pub, s_tv, s_te, s_tr, s_t0, s_t1, s_t2, s_t3, s_b0,
-        s_b1, s_cw, s_cv, s_cf,
+        s_info, s_topo, s_init, s_step, s_pub, s_tv, s_te, s_tr, s_sh, s_t0, s_t1, s_t2, s_t3,
+        s_b0, s_b1, s_cw, s_cv, s_cf,
     ] {
         assert_eq!(st, LMNK_OK);
     }
@@ -395,11 +430,12 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     assert_eq!(e_loc, LMNK_ERR_LOCAL_CONTAMINATION);
     assert_eq!(e_pub, LMNK_ERR_NULL_POINTER);
     assert_eq!(e_te, LMNK_ERR_INVALID_ARGUMENT);
+    assert_eq!(e_sh, LMNK_ERR_INVALID_ARGUMENT);
     assert_eq!(
         calls, 0,
-        "expected 0 heap allocations across all 16 FFI exports"
+        "expected 0 heap allocations across all 17 FFI exports"
     );
-    assert_eq!(bytes, 0, "expected 0 heap bytes across all 16 FFI exports");
+    assert_eq!(bytes, 0, "expected 0 heap bytes across all 17 FFI exports");
 }
 
 #[cfg(not(all(miri, windows)))]

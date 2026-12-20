@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_abi_diff.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic differential verifier for `INV-17` (all 16 `0x0000_0A00` C-ABI exports vs safe
+//! Deterministic differential verifier for `INV-17` (all 17 `0x0000_0A00` C-ABI exports vs safe
 //! Rust bit-exact parity + adversarial pointer/size/alignment/overlap/uninit Miri stress).
 //!
 //! Supports `LMNK_DIFF_SEED=0x...` for single-seed counterexample replay and `LMNK_DIFF_ITERS=<n>`
@@ -26,11 +26,14 @@ use liminika_kernel::{
     SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNOBSERVED,
-    LANES4_ACTIVE_MASK_ALL, Lacuna, LacunaRuleTable, Lanes4, POLICY_TAG_EGRESS_SINK,
-    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
-    PortObservation, Q7_MAX, Q15_UNIT, REJECT_CODE_VETO_UNDEFINED, RESTRICT_LOCAL_ONLY,
-    RESTRICT_PINNED, RejectFilter, ScopeFrame, TagClause,
+    AgeEpochs, BoundaryPulse, ConfinedShadowFrame, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
+    LACUNA_CODE_UNOBSERVED, LANES4_ACTIVE_MASK_ALL, Lacuna, LacunaRuleTable, Lanes4,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    PolicyTag, PortObservation, PublicShadowFrame, Q7_MAX, Q15_UNIT, REJECT_CODE_VETO_UNDEFINED,
+    RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, RejectFilter, SHADOW_BRANCH_FLAG_CONFINED,
+    SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED, SHADOW_BRANCH_KNOWN_FLAGS,
+    SHADOW_NO_SELECTION, SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, ShadowBranch,
+    TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -457,6 +460,89 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         *rust_filter.apply_to(&rust_table).unwrap().as_bytes()
     );
     hits.lacuna_table_ok += 1;
+
+    // 2c. Strict width-4 zone-typed Shadow differential parity (PublicOnly & Confined).
+    let sh_zone = (rng.next_u32() & 1) as u8;
+    let sh_active = (rng.next_u32() & 0x0F) as u8;
+    let sh_required = (rng.next_u32() as u8) & sh_active;
+    let mut ffi_branches = [LmnkShadowBranch::default(); 4];
+    let mut rust_branches = [ShadowBranch::inactive(); 4];
+    for i in 0..4usize {
+        if (sh_active & (1u8 << i)) != 0 {
+            let lac = (rng.next_u32() & 3) as u8;
+            let mut fl = (rng.next_u32() as u8) & SHADOW_BRANCH_KNOWN_FLAGS;
+            if sh_zone == SHADOW_ZONE_PUBLIC_ONLY {
+                fl &= !SHADOW_BRANCH_FLAG_CONFINED;
+            }
+            if (fl & SHADOW_BRANCH_FLAG_VETOED) != 0 && (fl & SHADOW_BRANCH_FLAG_MASKED) != 0 {
+                fl &= !SHADOW_BRANCH_FLAG_MASKED;
+            }
+            let cost = rng.next_u32() % 512;
+            let tag = rng.next_u32();
+            ffi_branches[i] = LmnkShadowBranch {
+                lacuna: lac,
+                flags: fl,
+                reserved: 0,
+                cost,
+                branch_tag: tag,
+                reserved_tail: 0,
+            };
+            rust_branches[i] = ShadowBranch::try_from_raw(lac, fl, cost, tag).unwrap();
+        }
+    }
+    let sh_params = LmnkShadowSelectParams {
+        struct_size: size_of::<LmnkShadowSelectParams>() as u32,
+        zone_mode: sh_zone,
+        active_mask: sh_active,
+        required_mask: sh_required,
+        flags: 0,
+        branches: ffi_branches,
+        reserved: [0; 8],
+    };
+    let mut sh_verdict_uninit = MaybeUninit::<LmnkShadowVerdict>::uninit();
+    // SAFETY: Initialize only leading `struct_size` to verify Miri write-only output soundness.
+    unsafe {
+        sh_verdict_uninit
+            .as_mut_ptr()
+            .cast::<u32>()
+            .write(size_of::<LmnkShadowVerdict>() as u32);
+    }
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint buffers; output initializes all 24 B on LMNK_OK.
+        unsafe { lmnk_shadow_select_best(&sh_params, sh_verdict_uninit.as_mut_ptr()) },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_shadow_select_best` initialized all 24 B on `LMNK_OK`.
+    let sh_v = unsafe { sh_verdict_uninit.assume_init() };
+    assert_eq!(sh_v.reserved, [0; 8]);
+    if sh_zone == SHADOW_ZONE_PUBLIC_ONLY {
+        let rv = PublicShadowFrame::try_new(rust_branches, sh_active, sh_required)
+            .unwrap()
+            .select_best();
+        assert_eq!(sh_v.status, rv.status().code());
+        assert_eq!(sh_v.outcome_lacuna, rv.outcome_lacuna().code());
+        assert_eq!(
+            sh_v.selected_slot,
+            rv.selected_slot().unwrap_or(SHADOW_NO_SELECTION)
+        );
+        assert_eq!(sh_v.why_rejected_mask, rv.why_rejected_mask());
+        assert_eq!(sh_v.selected_cost, rv.selected_cost());
+        assert_eq!(sh_v.selected_branch_tag, rv.selected_branch_tag());
+    } else {
+        assert_eq!(sh_zone, SHADOW_ZONE_CONFINED);
+        let rv = ConfinedShadowFrame::try_new(rust_branches, sh_active, sh_required)
+            .unwrap()
+            .select_best();
+        assert_eq!(sh_v.status, rv.status().code());
+        assert_eq!(sh_v.outcome_lacuna, rv.outcome_lacuna().code());
+        assert_eq!(
+            sh_v.selected_slot,
+            rv.selected_slot().unwrap_or(SHADOW_NO_SELECTION)
+        );
+        assert_eq!(sh_v.why_rejected_mask, rv.why_rejected_mask());
+        assert_eq!(sh_v.selected_cost, rv.selected_cost());
+        assert_eq!(sh_v.selected_branch_tag, rv.selected_branch_tag());
+    }
 
     // 3. State bank exports (2 exports: trace_bank_step, bound_bank_observe).
     let mut tbank = LmnkTraceBank::default();

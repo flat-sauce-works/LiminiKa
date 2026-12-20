@@ -3,20 +3,20 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.10.0 (`0x00000A00`) Public Interface (16 exports).
+ * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.10.0 (`0x00000A00`) Public Interface (17 exports).
  *
  * Exposes a zero-allocation, zero-external-dependency, zero-`void*`, 100% reentrant and
  * thread-safe C11/C++20 surface over `liminika-ffi` (`substrate/interpretation/ffi`, depending
  * strictly on `liminika-liminal`, `liminika-kernel`, and `liminika-core`):
  * 1. Version handshake & diagnostics (4 functions)
  * 2. Single-path spatial kernel arbitration & minimal public evaluation (4 functions)
- * 3. Universal 64-byte `LacunaRuleTable` & `RejectFilter` frame algebra (3 functions)
+ * 3. Universal 64-byte `LacunaRuleTable`, `RejectFilter` & width-4 `Shadow` (4 functions)
  * 4. In-place fixed-capacity state banks: `TraceBank`, `BoundBank` (2 functions)
  * 5. Generic 64B-aligned `LMNK` (`0x00000A00`) binary container I/O & verification (3 functions)
  *
  * Uniform Error-Atomicity, Alignment & Reentrancy Contract:
  * - Every function is 100% reentrant and thread-safe (zero global mutable state).
- * - All 33 POD structures use natural alignment (`<= 8 B`); standard `malloc`, Python `ctypes`,
+ * - All 36 POD structures use natural alignment (`<= 8 B`); standard `malloc`, Python `ctypes`,
  *   C# `P/Invoke`, and Go `cgo` allocations require zero over-alignment.
  * - Every function validates all pointers, alignments, `caller_size`-width overlaps,
  *   Prefix-Compat `struct_size`, and arguments before mutating any output or in-out storage. On
@@ -98,7 +98,7 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_eval_public_default(
     const lmnk_public_eval_params_t* params, lmnk_boundary_pulse_t* pulse_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 3. Universal 64B LacunaRuleTable & RejectFilter Algebra (3 functions)      */
+/* 3. Universal 64B LacunaRuleTable, RejectFilter & Width-4 Shadow (4 fns)    */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -126,6 +126,16 @@ lmnk_lacuna_table_eval(const lmnk_lacuna_rule_table_t* table, uint8_t raw_lanes4
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_lacuna_table_apply_reject(
     const lmnk_lacuna_rule_table_t* base, const lmnk_reject_filter_t* filter,
     lmnk_lacuna_rule_table_t* out_table) LMNK_NOEXCEPT;
+
+/**
+ * Executes one strict width-4 zone-typed `Shadow` branch convergence step (`0 alloc`, `0 float`,
+ * `0 liminika-runtime` dependency). Enforces `min_size = 80 B` on `params` and `min_size = 24 B`
+ * on `out_verdict` with `v1.x` forward-extension support, `required_mask` non-fallback guards,
+ * `zone_mode` confinement (`0 = PublicOnly`, `1 = Confined`), and 4-tier total-order selection.
+ * On any error, `*out_verdict` is left completely unchanged.
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_shadow_select_best(
+    const lmnk_shadow_select_params_t* params, lmnk_shadow_verdict_t* out_verdict) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
 /* 4. In-Place Fixed-Capacity State Banks (2 functions)                       */

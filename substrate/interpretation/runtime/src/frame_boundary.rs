@@ -45,7 +45,7 @@ use core::marker::PhantomData;
 use liminika_core::compute_crc32_ieee;
 use liminika_liminal::{
     BoundaryPulse, Lacuna, LacunaRuleTable, LacunaTableError, Lanes4, LogicalEpoch,
-    MAX_RULES_PER_CELL, PathBound, Pathless, RejectFilter,
+    MAX_RULES_PER_CELL, PathBound, Pathless, RejectFilter, StateMask256,
 };
 
 use crate::runtime::{Runtime, RuntimeError};
@@ -375,6 +375,46 @@ pub fn evaluate_path_bound_frame(
     let verdict = fold_dynamic_lanes_with_rule_table(bound.value(), &effective);
     let path = bound.path();
     Ok(PathBound::new(path, verdict).strip_path())
+}
+
+/// Exact 256-state preimage partition and baseline diff summary of a 64-byte [`LacunaRuleTable`]
+/// (`0 alloc`, `0 float`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleTablePartitionSummary {
+    /// States mapping to [`Lacuna::Unobserved`].
+    pub unobserved: StateMask256,
+    /// States mapping to [`Lacuna::Interior`].
+    pub interior: StateMask256,
+    /// States mapping to [`Lacuna::Exterior`].
+    pub exterior: StateMask256,
+    /// States mapping to [`Lacuna::Undefined`].
+    pub undefined: StateMask256,
+    /// States whose verdict differs from `baseline`.
+    pub diff_from_baseline: StateMask256,
+}
+
+/// Computes the exact 4-partition preimages and baseline diff mask for `table` against `baseline`
+/// (`0 alloc`, `0 float`).
+#[must_use]
+pub const fn summarize_rule_table_partitions(
+    table: &LacunaRuleTable,
+    baseline: &LacunaRuleTable,
+) -> RuleTablePartitionSummary {
+    RuleTablePartitionSummary {
+        unobserved: table.explain_mask(Lacuna::Unobserved),
+        interior: table.explain_mask(Lacuna::Interior),
+        exterior: table.explain_mask(Lacuna::Exterior),
+        undefined: table.explain_mask(Lacuna::Undefined),
+        diff_from_baseline: table.diff_mask(baseline),
+    }
+}
+
+/// Returns the canonical 4-partition summary for [`LacunaRuleTable::lossless_join`] against itself
+/// (`1` `Unobserved`, `15` `Interior`, `65` `Exterior`, `175` `Undefined`, `0` diff).
+#[must_use]
+pub const fn canonical_lossless_rule_table_summary() -> RuleTablePartitionSummary {
+    let join = LacunaRuleTable::lossless_join();
+    summarize_rule_table_partitions(&join, &join)
 }
 
 #[cfg(test)]
