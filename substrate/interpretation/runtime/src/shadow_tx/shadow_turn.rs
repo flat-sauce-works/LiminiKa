@@ -5,6 +5,8 @@
 //! ([`crate::Runtime::step_shadow_public`], [`crate::Runtime::step_shadow_confined`]) and
 //! non-mutating runtime preview/probe helpers (`0 unsafe`, `0 float`, `0 std::fs`, WASM).
 
+use std::sync::Arc;
+
 use liminika_codec::{ShadowTraceRecord, TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus};
 use liminika_core::TraceBank;
 use liminika_kernel::{KernelInput, LANE_FLAG_EGRESS_PATH, SpaceTopology, StepBudget};
@@ -30,7 +32,7 @@ use crate::telemetry::AxisTelemetrySource;
 use crate::telemetry_map::{TelemetryScope, is_pulse_public_eligible, is_space_public_eligible};
 use crate::topology_graph::{SpaceId, SpaceNode};
 
-use super::arena::{ReservedTurnInit, StagedTurnDelta, TxLifecycleState};
+use super::arena::{ReservedTurnInit, TxLifecycleState};
 use super::cas::{ReadOnlyRuntimeView, StageTurnParams, input_has_confidential_observation};
 use super::{ConfinedShadowTurnOutcome, PublicShadowTurnOutcome, ShadowStepRequest};
 
@@ -76,17 +78,19 @@ impl Runtime {
                 return Err(RuntimeError::SpaceFaultIsolated(branch.focus_id));
             }
             let node = *self
+                .obs
                 .pager
                 .graph()
                 .node(branch.focus_id)
                 .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
                     branch.focus_id,
                 )))?;
-            if self.pager.cold_spec(branch.focus_id).is_none()
+            if self.obs.pager.cold_spec(branch.focus_id).is_none()
                 || self
+                    .obs
                     .pager
                     .graph()
-                    .validated_topology_owned(branch.focus_id)
+                    .validated_topology(branch.focus_id)
                     .is_none()
             {
                 return Err(RuntimeError::Pager(PagerError::UnknownSpace(
@@ -118,11 +122,11 @@ impl Runtime {
 
         let mut shadow_branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
         let mut branch_focus_ids = [SpaceId(0); SHADOW_MAX_BRANCHES];
-        let mut staged_clock = self.physical_clock;
+        let mut staged_clock = self.obs.physical_clock;
         let (physical_sec_epoch, _) = staged_clock.observe(req.now_unix_sec);
-        let turn_macro_epoch = self.macro_epoch.next();
-        let sim_pub_clk = self.pager.lru_clock(ResidencyPartition::Public);
-        let sim_conf_clk = self.pager.lru_clock(ResidencyPartition::Confined);
+        let turn_macro_epoch = self.obs.macro_epoch.next();
+        let sim_pub_clk = self.obs.pager.lru_clock(ResidencyPartition::Public);
+        let sim_conf_clk = self.obs.pager.lru_clock(ResidencyPartition::Confined);
 
         let stage_all: Result<(), RuntimeError> = (|| {
             for i in 0..SHADOW_MAX_BRANCHES {
@@ -152,11 +156,11 @@ impl Runtime {
                 };
                 let exec = {
                     let view = ReadOnlyRuntimeView {
-                        pager: &self.pager,
-                        observer_index: &self.observer_index,
-                        telemetry_index: &self.telemetry_index,
+                        pager: &self.obs.pager,
+                        observer_index: &self.obs.observer_index,
+                        telemetry_index: &self.obs.telemetry_index,
                         fault_isolated: &self.fault_isolated,
-                        macro_epoch: self.macro_epoch,
+                        macro_epoch: self.obs.macro_epoch,
                         broadcast_locked: self.public_only_lock.is_some(),
                     };
                     let slot = self.public_shadow_arena.slot_mut(i);
@@ -232,15 +236,15 @@ impl Runtime {
                 self.public_shadow_arena.slot_mut(i).clear_fast();
             }
         }
-        let mut winning_delta = StagedTurnDelta::empty_stack();
-        std::mem::swap(self.public_shadow_arena.slot_mut(w), &mut winning_delta);
+        let mut winning_delta = self.public_shadow_arena.take_slot(w);
         let commit_res = self.commit_delta(
             branch_focus_ids[w],
             &mut winning_delta,
             hook,
             req.hop_budget,
         );
-        std::mem::swap(self.public_shadow_arena.slot_mut(w), &mut winning_delta);
+        winning_delta.clear_fast();
+        self.public_shadow_arena.restore_slot(w, winning_delta);
         self.public_shadow_arena.clear_all();
 
         let outcome = commit_res?;
@@ -300,17 +304,19 @@ impl Runtime {
                 return Err(RuntimeError::SpaceFaultIsolated(branch.focus_id));
             }
             let node = *self
+                .obs
                 .pager
                 .graph()
                 .node(branch.focus_id)
                 .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
                     branch.focus_id,
                 )))?;
-            if self.pager.cold_spec(branch.focus_id).is_none()
+            if self.obs.pager.cold_spec(branch.focus_id).is_none()
                 || self
+                    .obs
                     .pager
                     .graph()
-                    .validated_topology_owned(branch.focus_id)
+                    .validated_topology(branch.focus_id)
                     .is_none()
             {
                 return Err(RuntimeError::Pager(PagerError::UnknownSpace(
@@ -337,98 +343,95 @@ impl Runtime {
 
         let mut shadow_branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
         let mut branch_focus_ids = [SpaceId(0); SHADOW_MAX_BRANCHES];
-        let mut staged_clock = self.physical_clock;
+        let mut staged_clock = self.obs.physical_clock;
         let (physical_sec_epoch, _) = staged_clock.observe(req.now_unix_sec);
-        let turn_macro_epoch = self.macro_epoch.next();
-        let sim_pub_clk = self.pager.lru_clock(ResidencyPartition::Public);
-        let sim_conf_clk = self.pager.lru_clock(ResidencyPartition::Confined);
+        let turn_macro_epoch = self.obs.macro_epoch.next();
+        let sim_pub_clk = self.obs.pager.lru_clock(ResidencyPartition::Public);
+        let sim_conf_clk = self.obs.pager.lru_clock(ResidencyPartition::Confined);
 
-        let stage_all: Result<(), RuntimeError> = (|| {
-            for i in 0..SHADOW_MAX_BRANCHES {
-                let Some(branch) = req.branches[i].as_ref() else {
-                    continue;
-                };
-                branch_focus_ids[i] = branch.focus_id;
-                let node = *self
-                    .pager
-                    .graph()
-                    .node(branch.focus_id)
-                    .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
-                        branch.focus_id,
-                    )))?;
-                let turn_conf_in = input_has_confidential_observation(branch.base_input);
-                let space_pub = is_space_public_eligible(
-                    node.is_local_only,
-                    node.transitive_tags,
-                    node.transitive_restrict,
-                );
-                let base_conf_flag = if !space_pub || turn_conf_in {
-                    SHADOW_BRANCH_FLAG_CONFINED
-                } else {
-                    0
-                };
-                if branch.masked {
+        let stage_all: Result<(), RuntimeError> =
+            (|| {
+                for i in 0..SHADOW_MAX_BRANCHES {
+                    let Some(branch) = req.branches[i].as_ref() else {
+                        continue;
+                    };
+                    branch_focus_ids[i] = branch.focus_id;
+                    let node = *self.obs.pager.graph().node(branch.focus_id).ok_or(
+                        RuntimeError::Pager(PagerError::UnknownSpace(branch.focus_id)),
+                    )?;
+                    let turn_conf_in = input_has_confidential_observation(branch.base_input);
+                    let space_pub = is_space_public_eligible(
+                        node.is_local_only,
+                        node.transitive_tags,
+                        node.transitive_restrict,
+                    );
+                    let base_conf_flag = if !space_pub || turn_conf_in {
+                        SHADOW_BRANCH_FLAG_CONFINED
+                    } else {
+                        0
+                    };
+                    if branch.masked {
+                        shadow_branches[i] = ShadowBranch {
+                            lacuna: Lacuna::Unobserved,
+                            flags: SHADOW_BRANCH_FLAG_MASKED | base_conf_flag,
+                            cost: branch.cost,
+                            branch_tag: branch.branch_tag,
+                        };
+                        continue;
+                    }
+                    let precondition = self.capture_cas_precondition(branch.focus_id);
+                    let init = ReservedTurnInit {
+                        precondition,
+                        is_confined: true,
+                        staged_clock,
+                        physical_sec_epoch,
+                        turn_macro_epoch,
+                        staged_budget: *req.hop_budget,
+                        sim_public_lru_clock: sim_pub_clk,
+                        sim_confined_lru_clock: sim_conf_clk,
+                    };
+                    let exec = {
+                        let view = ReadOnlyRuntimeView {
+                            pager: &self.obs.pager,
+                            observer_index: &self.obs.observer_index,
+                            telemetry_index: &self.obs.telemetry_index,
+                            fault_isolated: &self.fault_isolated,
+                            macro_epoch: self.obs.macro_epoch,
+                            broadcast_locked: self.public_only_lock.is_some(),
+                        };
+                        let slot = self.confined_shadow_arena.slot_mut(i);
+                        slot.begin_reserved(init);
+                        let branch_params = StageTurnParams {
+                            base_input: branch.base_input,
+                            query_sig: branch.query_sig,
+                            telemetry: req.telemetry,
+                            now_unix_sec: req.now_unix_sec,
+                            turn_input_confidential: turn_conf_in,
+                        };
+                        view.stage_space_recursive(branch.focus_id, 0, &branch_params, slot)?
+                    };
+                    let mut flags = base_conf_flag;
+                    if !is_pulse_public_eligible(&exec.decision.pulse) {
+                        flags |= SHADOW_BRANCH_FLAG_CONFINED;
+                    }
+                    if exec.decision.early_nominal_return {
+                        flags |= SHADOW_BRANCH_FLAG_BYPASS_OK;
+                    }
+                    if exec.decision.turn_taint_vetoed
+                        || (exec.decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
+                    {
+                        flags |= SHADOW_BRANCH_FLAG_VETOED;
+                    }
                     shadow_branches[i] = ShadowBranch {
-                        lacuna: Lacuna::Unobserved,
-                        flags: SHADOW_BRANCH_FLAG_MASKED | base_conf_flag,
+                        lacuna: exec.decision.pulse.lacuna(),
+                        flags,
                         cost: branch.cost,
                         branch_tag: branch.branch_tag,
                     };
-                    continue;
+                    self.confined_shadow_arena.slot_mut(i).focus_exec = Some(exec);
                 }
-                let precondition = self.capture_cas_precondition(branch.focus_id);
-                let init = ReservedTurnInit {
-                    precondition,
-                    is_confined: true,
-                    staged_clock,
-                    physical_sec_epoch,
-                    turn_macro_epoch,
-                    staged_budget: *req.hop_budget,
-                    sim_public_lru_clock: sim_pub_clk,
-                    sim_confined_lru_clock: sim_conf_clk,
-                };
-                let exec = {
-                    let view = ReadOnlyRuntimeView {
-                        pager: &self.pager,
-                        observer_index: &self.observer_index,
-                        telemetry_index: &self.telemetry_index,
-                        fault_isolated: &self.fault_isolated,
-                        macro_epoch: self.macro_epoch,
-                        broadcast_locked: self.public_only_lock.is_some(),
-                    };
-                    let slot = self.confined_shadow_arena.slot_mut(i);
-                    slot.begin_reserved(init);
-                    let branch_params = StageTurnParams {
-                        base_input: branch.base_input,
-                        query_sig: branch.query_sig,
-                        telemetry: req.telemetry,
-                        now_unix_sec: req.now_unix_sec,
-                        turn_input_confidential: turn_conf_in,
-                    };
-                    view.stage_space_recursive(branch.focus_id, 0, &branch_params, slot)?
-                };
-                let mut flags = base_conf_flag;
-                if !is_pulse_public_eligible(&exec.decision.pulse) {
-                    flags |= SHADOW_BRANCH_FLAG_CONFINED;
-                }
-                if exec.decision.early_nominal_return {
-                    flags |= SHADOW_BRANCH_FLAG_BYPASS_OK;
-                }
-                if exec.decision.turn_taint_vetoed
-                    || (exec.decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
-                {
-                    flags |= SHADOW_BRANCH_FLAG_VETOED;
-                }
-                shadow_branches[i] = ShadowBranch {
-                    lacuna: exec.decision.pulse.lacuna(),
-                    flags,
-                    cost: branch.cost,
-                    branch_tag: branch.branch_tag,
-                };
-                self.confined_shadow_arena.slot_mut(i).focus_exec = Some(exec);
-            }
-            Ok(())
-        })();
+                Ok(())
+            })();
 
         if let Err(err) = stage_all {
             self.confined_shadow_arena.scrub_turn();
@@ -467,15 +470,15 @@ impl Runtime {
                 self.confined_shadow_arena.slot_mut(i).zero_scrub(false);
             }
         }
-        let mut winning_delta = StagedTurnDelta::empty_stack();
-        std::mem::swap(self.confined_shadow_arena.slot_mut(w), &mut winning_delta);
+        let mut winning_delta = self.confined_shadow_arena.take_slot(w);
         let commit_res = self.commit_delta(
             branch_focus_ids[w],
             &mut winning_delta,
             hook,
             req.hop_budget,
         );
-        std::mem::swap(self.confined_shadow_arena.slot_mut(w), &mut winning_delta);
+        winning_delta.zero_scrub(false);
+        self.confined_shadow_arena.restore_slot(w, winning_delta);
         self.confined_shadow_arena.scrub_turn();
 
         let outcome = commit_res?;
@@ -500,10 +503,11 @@ impl Runtime {
         if matches!(trace.status, ShadowStatus::Skip | ShadowStatus::Nominal) {
             return;
         }
-        let Some(node) = self.pager.graph().node(trace.space_id).copied() else {
+        let Some(node) = self.obs.pager.graph().node(trace.space_id).copied() else {
             return;
         };
         let ep = self
+            .obs
             .observer_index
             .local_epoch(
                 trace.space_id,
@@ -554,7 +558,7 @@ impl Runtime {
         now_unix_sec: WallClockSec,
         scope: TelemetryScope,
     ) -> Option<TraceBank<RUNTIME_TRACE_CAP>> {
-        let node = self.pager.graph().node(id)?;
+        let node = self.obs.pager.graph().node(id)?;
         if scope == TelemetryScope::PublicOnly
             && !is_space_public_eligible(
                 node.is_local_only,
@@ -565,42 +569,52 @@ impl Runtime {
             return None;
         }
         let persisted_fallback;
-        let res = match self.pager.resident_state(id) {
+        let res = match self.obs.pager.resident_state(id) {
             Some(r) => r,
             None => {
-                persisted_fallback = self.pager.peek_persisted_state(id).ok().flatten()?;
+                persisted_fallback = self.obs.pager.peek_persisted_state(id).ok().flatten()?;
                 &persisted_fallback
             }
         };
         if scope == TelemetryScope::PublicOnly && res.has_confidential_markers() {
             return None;
         }
-        let cold = self.pager.cold_spec(id)?;
+        let cold = self.obs.pager.cold_spec(id)?;
         let mut trace_bank = res.trace_bank;
         if node.temporal_kind == TemporalKind::Temporal
             && res.meta.logical_epoch_id != LogicalEpoch::ZERO
         {
-            let parent_epoch = self.pager.graph().parents(id).first().copied().map(|p| {
-                let ep = self.observer_index.local_epoch(p, scope);
-                if ep != LogicalEpoch::ZERO {
-                    ep
-                } else if let Some(p_res) = self.pager.resident_state(p)
-                    && p_res.meta.logical_epoch_id != LogicalEpoch::ZERO
-                {
-                    p_res.meta.logical_epoch_id
-                } else if let Ok(Some(persisted)) = self.pager.peek_persisted_state(p) {
-                    persisted.meta.logical_epoch_id
+            let parent_epoch = self
+                .obs
+                .pager
+                .graph()
+                .parents(id)
+                .first()
+                .copied()
+                .map(|p| {
+                    let ep = self.obs.observer_index.local_epoch(p, scope);
+                    if ep != LogicalEpoch::ZERO {
+                        ep
+                    } else if let Some(p_res) = self.obs.pager.resident_state(p)
+                        && p_res.meta.logical_epoch_id != LogicalEpoch::ZERO
+                    {
+                        p_res.meta.logical_epoch_id
+                    } else if let Ok(Some(persisted)) = self.obs.pager.peek_persisted_state(p) {
+                        persisted.meta.logical_epoch_id
+                    } else {
+                        LogicalEpoch::ZERO
+                    }
+                });
+            let parent_delta =
+                if self.obs.observer_index.local_epoch(id, scope) != LogicalEpoch::ZERO {
+                    self.obs
+                        .observer_index
+                        .parent_delta_preview(id, parent_epoch)
                 } else {
-                    LogicalEpoch::ZERO
-                }
-            });
-            let parent_delta = if self.observer_index.local_epoch(id, scope) != LogicalEpoch::ZERO {
-                self.observer_index.parent_delta_preview(id, parent_epoch)
-            } else {
-                parent_epoch.map_or(0, |pe| {
-                    pe.elapsed_since(res.meta.last_seen_parent_epochs[0])
-                })
-            };
+                    parent_epoch.map_or(0, |pe| {
+                        pe.elapsed_since(res.meta.last_seen_parent_epochs[0])
+                    })
+                };
             let absence_ticks = if cold.absence_mode.is_disabled() {
                 0
             } else {
@@ -633,23 +647,21 @@ impl Runtime {
         probe: &SimulationProbe,
         telemetry: &dyn AxisTelemetrySource,
     ) -> Result<ProbeStepReport, RuntimeError> {
-        let node = *self
-            .pager
-            .graph()
-            .node(probe.focus_id)
-            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
-                probe.focus_id,
-            )))?;
-        let topo = *self
-            .pager
-            .graph()
-            .validated_topology_owned(probe.focus_id)
+        let graph = Arc::clone(self.obs.pager.graph());
+        let node =
+            *graph
+                .node(probe.focus_id)
+                .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
+                    probe.focus_id,
+                )))?;
+        let topo = graph
+            .validated_topology(probe.focus_id)
             .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
                 probe.focus_id,
             )))?
             .inner();
         let (input, eff_sig, write_mask, egress_port_mask) =
-            build_probe_kernel_input(probe, &node, &topo);
+            build_probe_kernel_input(probe, &node, topo);
 
         let mut hop_budget = StepBudget::new(probe.hop_budget.clamp(1, 16));
         let outcome = self.step_space(
@@ -667,7 +679,7 @@ impl Runtime {
         Ok(summarize_probe_outcome(
             probe.focus_id,
             &node,
-            &topo,
+            topo,
             &outcome,
             write_mask,
             egress_port_mask,

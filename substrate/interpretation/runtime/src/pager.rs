@@ -217,7 +217,7 @@ impl std::error::Error for SlotHookError {}
 ///
 /// Eviction callbacks fire strictly **before** the incoming space's activation callback so upper
 /// domain runtimes can reclaim RAM caches before loading replacement working-set artifacts.
-pub trait ExecutorSlotHook {
+pub trait ExecutorSlotHook: Send {
     /// Invoked when `space_id` bound to `slot` becomes resident or is refreshed in the LRU cache.
     ///
     /// Returning `Err(SlotHookError)` aborts activation before [`PageManager`] commits resident

@@ -3926,3 +3926,10 @@ fn runtime_error_variants_are_sanitized_and_exercised() {
     ));
     assert!(scf.to_string().contains("9"));
 }
+
+#[test]
+fn paged_llm_runtime_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<PagedLlmRuntime>();
+}

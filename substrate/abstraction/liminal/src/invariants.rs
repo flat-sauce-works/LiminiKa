@@ -299,8 +299,8 @@ pub const SECTION_KIND_BOUND_BANK: u16 = 2;
 /// Canonical `LMNK` core section ID `3`: serialized `Lv.1` `KernelState` (`20` bytes LE).
 pub const SECTION_KIND_KERNEL_STATE: u16 = 3;
 
-/// Reserved security section ID `0xFF01`: cryptographic BLAKE3 content digest (`32` bytes).
-pub const SECTION_KIND_BLAKE3_DIGEST: u16 = 0xFF01;
+/// Reserved security section ID `0xFF01`: cryptographic content hash envelope (`40` B for BLAKE3).
+pub const SECTION_KIND_CONTENT_HASH: u16 = 0xFF01;
 
 /// Reserved security section ID `0xFF02`: detached Ed25519 container signature (`64` bytes).
 pub const SECTION_KIND_SIGNATURE: u16 = 0xFF02;

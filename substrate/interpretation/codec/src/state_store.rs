@@ -424,7 +424,7 @@ impl From<PathGuardError> for StateStoreError {
 /// Decouples the pure in-memory paging engine (`liminika-runtime`) from filesystem I/O and
 /// cryptographic sealing (`platform/fs` + `platform/crypto`) so hot/warm execution stays
 /// `0`-dependency and WASM-compatible.
-pub trait SpaceStateStore {
+pub trait SpaceStateStore: Send + Sync {
     /// Returns the configured [`PersistenceMode`].
     fn mode(&self) -> PersistenceMode;
 

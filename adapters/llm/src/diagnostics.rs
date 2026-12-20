@@ -177,7 +177,7 @@ pub struct CoalescedEvent {
 }
 
 /// Pure I/O-less sink interface accepting strictly string-free [`SanitizedEvent`] records.
-pub trait EventSink {
+pub trait EventSink: Send {
     /// Records one sanitized diagnostic event.
     fn record(&mut self, event: SanitizedEvent);
 }

@@ -14,9 +14,8 @@
 //!    anchor pulse, live `TraceBank` driving, prior-epoch (`t - 1`) self-excluded
 //!    `PORT_ROLE_TOPOLOGY_VIEW`, affine `Clearance<Commit>` mutation, and 2-mode escaped Mermaid.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use liminika_core::TraceDeposit;
 use liminika_kernel::{
@@ -146,7 +145,7 @@ type StoredStateMap = BTreeMap<String, ([u8; 32], DormantSpaceState)>;
 
 #[derive(Clone, Default)]
 struct MemStateStore {
-    files: Rc<RefCell<StoredStateMap>>,
+    files: Arc<Mutex<StoredStateMap>>,
 }
 
 fn lifecycle_binding(spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
@@ -180,7 +179,7 @@ impl SpaceStateStore for MemStateStore {
         expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         validate_archive_relative_path(rel_path)?;
-        let guard = self.files.borrow();
+        let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let Some((saved_bind, st)) = guard.get(rel_path) else {
             return Ok(None);
         };
@@ -210,7 +209,8 @@ impl SpaceStateStore for MemStateStore {
     ) -> Result<(), StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         self.files
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(rel_path.to_string(), (space_binding_blake3, state.clone()));
         Ok(())
     }
@@ -362,7 +362,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
     // Flush, inject a pinned slot + unpinned slot into persisted state, and wake after 3 weeks.
     assert_eq!(rt.flush_all().expect("flush"), 1);
     {
-        let mut guard = store.files.borrow_mut();
+        let mut guard = store.files.lock().unwrap_or_else(|e| e.into_inner());
         let (_, saved) = guard.get_mut("local/root.lmnkl").unwrap();
         let _ = saved.trace_bank.deposit(TraceDeposit {
             id: 777,

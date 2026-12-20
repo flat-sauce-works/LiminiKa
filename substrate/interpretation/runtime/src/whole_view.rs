@@ -19,14 +19,14 @@ use liminika_liminal::{BoundaryPulse, Lacuna, LogicalEpoch, Q7_UNIT};
 
 use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
 use crate::clock::MonotonicWallClock;
-use crate::observer_index::{ObserverIndex, SpaceEpochHeader};
+use crate::observer_index::SpaceEpochHeader;
 use crate::overlay::{
     OverlayHandle, OverlayPool, OverlayPoolSummary, OverlaySnapshot, PromotedOverlayRecord,
 };
-use crate::pager::PageManager;
+use crate::runtime::RuntimeObservableState;
 use crate::telemetry_map::{
-    BoundaryStrain, MapFilter, MapTelemetryIndex, MapTelemetrySnapshot, TelemetryScope,
-    is_pulse_public_eligible, is_space_public_eligible, render_live_telemetry_map_mermaid_scoped,
+    BoundaryStrain, MapFilter, MapTelemetrySnapshot, TelemetryScope, is_pulse_public_eligible,
+    is_space_public_eligible, render_live_telemetry_map_mermaid_scoped,
     render_static_telemetry_map_mermaid_scoped,
 };
 use crate::topology_graph::{ExecutorSlotId, SpaceId, SpaceNode};
@@ -50,20 +50,17 @@ pub struct WarmPoolViewStats {
 ///
 /// Composes structural topology, prior/live domain telemetry, space epoch headers, residency state,
 /// and anonymous physical axis headroom without allocating or exposing unfiltered references.
-/// Custom [`fmt::Debug`] formatting emits strictly scope-safe summary members so formatting a
-/// [`TelemetryScope::PublicOnly`] view never prints private local-plane internals.
+/// Under [`TelemetryScope::PublicOnly`], `overlay_pool` is strictly `None` (zero pointer to
+/// confined overlay state, `INV-09` type-level physical separation), keeping the handle `16 B`
+/// (`<= 24 B`). Custom [`fmt::Debug`] formatting emits strictly scope-safe summary members so
+/// formatting a [`TelemetryScope::PublicOnly`] view never prints private local-plane internals.
 #[derive(Clone, Copy)]
 pub struct WholeView<'a> {
-    scope: TelemetryScope,
-    pager: &'a PageManager,
-    observer_index: &'a ObserverIndex,
-    telemetry_index: &'a MapTelemetryIndex,
-    axis_telemetry: &'a AxisTelemetrySnapshot,
-    overlay_pool: &'a OverlayPool,
-    macro_epoch: LogicalEpoch,
-    physical_clock: &'a MonotonicWallClock,
-    public_trace_store: &'a PublicTraceStore,
+    obs: &'a RuntimeObservableState,
+    overlay_pool: Option<&'a OverlayPool>,
 }
+
+const _: () = assert!(core::mem::size_of::<WholeView<'_>>() <= 24);
 
 impl fmt::Debug for WholeView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -71,7 +68,7 @@ impl fmt::Debug for WholeView<'_> {
             f,
             "WholeView {{ scope: {:?}, effective_macro_epoch: {:?}, \
              visible_space_count: {}, tightest_axis: {:?} }}",
-            self.scope,
+            self.scope(),
             self.effective_macro_epoch(),
             self.visible_space_count(),
             self.tightest_axis()
@@ -79,46 +76,31 @@ impl fmt::Debug for WholeView<'_> {
     }
 }
 
-pub(crate) struct WholeViewSources<'a> {
-    pub(crate) pager: &'a PageManager,
-    pub(crate) observer_index: &'a ObserverIndex,
-    pub(crate) telemetry_index: &'a MapTelemetryIndex,
-    pub(crate) axis_telemetry: &'a AxisTelemetrySnapshot,
-    pub(crate) overlay_pool: &'a OverlayPool,
-    pub(crate) macro_epoch: LogicalEpoch,
-    pub(crate) physical_clock: &'a MonotonicWallClock,
-    pub(crate) public_trace_store: &'a PublicTraceStore,
-}
-
 impl<'a> WholeView<'a> {
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn new(scope: TelemetryScope, src: WholeViewSources<'a>) -> Self {
-        Self {
-            scope,
-            pager: src.pager,
-            observer_index: src.observer_index,
-            telemetry_index: src.telemetry_index,
-            axis_telemetry: src.axis_telemetry,
-            overlay_pool: src.overlay_pool,
-            macro_epoch: src.macro_epoch,
-            physical_clock: src.physical_clock,
-            public_trace_store: src.public_trace_store,
-        }
+    pub(crate) const fn new(
+        obs: &'a RuntimeObservableState,
+        overlay_pool: Option<&'a OverlayPool>,
+    ) -> Self {
+        Self { obs, overlay_pool }
     }
 
     /// Borrows the public-zone [`PublicTraceStore`] (`0` confined entries; safe in both scopes).
     #[inline(always)]
     #[must_use]
     pub const fn public_trace_store(&self) -> &'a PublicTraceStore {
-        self.public_trace_store
+        &self.obs.public_trace_store
     }
 
     /// Returns the visibility partition enforced by this projection.
     #[inline(always)]
     #[must_use]
     pub const fn scope(&self) -> TelemetryScope {
-        self.scope
+        match self.overlay_pool {
+            None => TelemetryScope::PublicOnly,
+            Some(_) => TelemetryScope::LocalInclusive,
+        }
     }
 
     /// Returns the completed macro epoch visible in this scope (`public_macro_epoch` under
@@ -127,9 +109,9 @@ impl<'a> WholeView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn effective_macro_epoch(&self) -> LogicalEpoch {
-        match self.scope {
-            TelemetryScope::PublicOnly => self.telemetry_index.public_macro_epoch(),
-            TelemetryScope::LocalInclusive => self.macro_epoch,
+        match self.scope() {
+            TelemetryScope::PublicOnly => self.obs.telemetry_index.public_macro_epoch(),
+            TelemetryScope::LocalInclusive => self.obs.macro_epoch,
         }
     }
 
@@ -139,9 +121,9 @@ impl<'a> WholeView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn physical_clock(&self) -> Option<MonotonicWallClock> {
-        match self.scope {
+        match self.scope() {
             TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => Some(*self.physical_clock),
+            TelemetryScope::LocalInclusive => Some(self.obs.physical_clock),
         }
     }
 
@@ -150,15 +132,15 @@ impl<'a> WholeView<'a> {
     /// [`TelemetryScope::LocalInclusive`]).
     #[inline(always)]
     #[must_use]
-    pub const fn boundary_strain(&self) -> BoundaryStrain {
-        self.telemetry_index.live_strain(self.scope)
+    pub fn boundary_strain(&self) -> BoundaryStrain {
+        self.obs.telemetry_index.live_strain(self.scope())
     }
 
     /// Returns the prior-epoch (`t - 1`) latched [`BoundaryStrain`] for [`Self::scope`].
     #[inline(always)]
     #[must_use]
-    pub const fn prior_boundary_strain(&self) -> BoundaryStrain {
-        self.telemetry_index.prior_strain(self.scope)
+    pub fn prior_boundary_strain(&self) -> BoundaryStrain {
+        self.obs.telemetry_index.prior_strain(self.scope())
     }
 
     /// Returns the heartbeat-resistant 32-deviation-turn window of `id` when both `id` and its
@@ -171,8 +153,9 @@ impl<'a> WholeView<'a> {
             return None;
         }
         Some(
-            self.observer_index
-                .effective_deviation_window(id, self.scope),
+            self.obs
+                .observer_index
+                .effective_deviation_window(id, self.scope()),
         )
     }
 
@@ -188,7 +171,11 @@ impl<'a> WholeView<'a> {
         {
             return None;
         }
-        Some(self.observer_index.deviation_coactivity(a, b, self.scope))
+        Some(
+            self.obs
+                .observer_index
+                .deviation_coactivity(a, b, self.scope()),
+        )
     }
 
     /// Returns bounded [`OverlayPoolSummary`] strictly under [`TelemetryScope::LocalInclusive`]
@@ -196,10 +183,7 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn overlay_summary(&self) -> Option<OverlayPoolSummary> {
-        match self.scope {
-            TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => Some(self.overlay_pool.summary()),
-        }
+        self.overlay_pool.map(OverlayPool::summary)
     }
 
     /// Returns a read-only [`OverlaySnapshot`] for `handle` strictly under
@@ -208,10 +192,7 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn overlay_snapshot(&self, handle: OverlayHandle) -> Option<OverlaySnapshot> {
-        match self.scope {
-            TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => self.overlay_pool.snapshot(handle),
-        }
+        self.overlay_pool.and_then(|pool| pool.snapshot(handle))
     }
 
     /// Borrows the `local_only` promoted overlay ledger strictly under
@@ -219,10 +200,7 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn promoted_overlays(&self) -> Option<&'a [PromotedOverlayRecord]> {
-        match self.scope {
-            TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => Some(self.overlay_pool.promoted_records()),
-        }
+        self.overlay_pool.map(OverlayPool::promoted_records)
     }
 
     /// Returns whether any `local_only` ephemeral overlay slot currently retains live transient
@@ -231,32 +209,29 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn has_overlay_residue(&self) -> Option<bool> {
-        match self.scope {
-            TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => Some(self.overlay_pool.has_transient_residue()),
-        }
+        self.overlay_pool.map(OverlayPool::has_transient_residue)
     }
 
     /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`] for [`Self::scope`].
     #[inline(always)]
     #[must_use]
-    pub const fn live_telemetry(&self) -> &'a MapTelemetrySnapshot {
-        self.telemetry_index.live_snapshot(self.scope)
+    pub fn live_telemetry(&self) -> &'a MapTelemetrySnapshot {
+        self.obs.telemetry_index.live_snapshot(self.scope())
     }
 
     /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`] for
     /// [`Self::scope`].
     #[inline(always)]
     #[must_use]
-    pub const fn prior_telemetry(&self) -> &'a MapTelemetrySnapshot {
-        self.telemetry_index.prior_epoch_snapshot(self.scope)
+    pub fn prior_telemetry(&self) -> &'a MapTelemetrySnapshot {
+        self.obs.telemetry_index.prior_epoch_snapshot(self.scope())
     }
 
     /// Borrows the shared anonymous physical axis headroom snapshot (`AxisId(0..8)`).
     #[inline(always)]
     #[must_use]
     pub const fn axis_telemetry(&self) -> &'a AxisTelemetrySnapshot {
-        self.axis_telemetry
+        self.obs.broker.telemetry_snapshot()
     }
 
     /// Returns the globally tightest observed anonymous [`AxisId`] (`None` before first broker
@@ -264,7 +239,7 @@ impl<'a> WholeView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn tightest_axis(&self) -> Option<AxisId> {
-        self.axis_telemetry.tightest_axis
+        self.axis_telemetry().tightest_axis
     }
 
     /// Returns the tightest observed anonymous [`AxisId`] among the axes selected by `axis_mask`
@@ -272,24 +247,24 @@ impl<'a> WholeView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn tightest_axis_for_mask(&self, axis_mask: u8) -> Option<AxisId> {
-        self.axis_telemetry.tightest_axis_for_mask(axis_mask)
+        self.axis_telemetry().tightest_axis_for_mask(axis_mask)
     }
 
     /// Returns visibility-partitioned Tier-2 warm-pool statistics (`PublicOnly` exposes strictly
     /// the public partition, invariant under confined multi-observer churn).
     #[must_use]
     pub fn warm_pool_stats(&self) -> WarmPoolViewStats {
-        self.observer_index.warm_pool_stats(self.scope)
+        self.obs.observer_index.warm_pool_stats(self.scope())
     }
 
     /// Returns `true` when `id` exists in the graph and is authorized for [`Self::scope`].
     #[inline]
     #[must_use]
     pub fn is_space_visible(&self, id: SpaceId) -> bool {
-        let Some(node) = self.pager.graph().node(id) else {
+        let Some(node) = self.obs.pager.graph().node(id) else {
             return false;
         };
-        match self.scope {
+        match self.scope() {
             TelemetryScope::LocalInclusive => true,
             TelemetryScope::PublicOnly => is_space_public_eligible(
                 node.is_local_only,
@@ -304,33 +279,37 @@ impl<'a> WholeView<'a> {
     /// touches of `local_only` or secret-tainted spaces).
     #[must_use]
     pub fn visible_space_count(&self) -> usize {
-        match self.scope {
-            TelemetryScope::LocalInclusive => self.pager.graph().len(),
-            TelemetryScope::PublicOnly => self.pager.graph().public_spaces().len(),
+        match self.scope() {
+            TelemetryScope::LocalInclusive => self.obs.pager.graph().len(),
+            TelemetryScope::PublicOnly => self.obs.pager.graph().public_spaces().len(),
         }
     }
 
     /// Selects space identifiers matching `filter` strictly within [`Self::scope`] (`O(K)`).
     #[must_use]
     pub fn filter_spaces(&self, filter: MapFilter) -> Vec<SpaceId> {
-        self.pager.graph().filter_spaces_scoped(filter, self.scope)
+        self.obs
+            .pager
+            .graph()
+            .filter_spaces_scoped(filter, self.scope())
     }
 
     /// Selects space identifiers matching `filter` strictly within [`Self::scope`] together with
     /// the exact deterministic count of graph nodes scanned during selection.
     #[must_use]
     pub fn filter_spaces_with_scan_count(&self, filter: MapFilter) -> (Vec<SpaceId>, usize) {
-        self.pager
+        self.obs
+            .pager
             .graph()
-            .filter_spaces_scoped_counted(filter, self.scope)
+            .filter_spaces_scoped_counted(filter, self.scope())
     }
 
     /// Returns the cumulative deterministic internal scan iteration counter of [`Self::scope`]'s
     /// isolated telemetry plane (`PublicOnly` never scans `local_only` slots).
     #[inline(always)]
     #[must_use]
-    pub const fn telemetry_scan_iterations(&self) -> u64 {
-        self.telemetry_index.plane_scan_iterations(self.scope)
+    pub fn telemetry_scan_iterations(&self) -> u64 {
+        self.obs.telemetry_index.plane_scan_iterations(self.scope())
     }
 
     /// Borrows the registered name of `id` when visible in [`Self::scope`] (`None` for confined
@@ -339,7 +318,7 @@ impl<'a> WholeView<'a> {
     #[must_use]
     pub fn space_name(&self, id: SpaceId) -> Option<&'a str> {
         if self.is_space_visible(id) {
-            self.pager.graph().name(id)
+            self.obs.pager.graph().name(id)
         } else {
             None
         }
@@ -351,7 +330,7 @@ impl<'a> WholeView<'a> {
     #[must_use]
     pub fn space_node(&self, id: SpaceId) -> Option<&'a SpaceNode> {
         if self.is_space_visible(id) {
-            self.pager.graph().node(id)
+            self.obs.pager.graph().node(id)
         } else {
             None
         }
@@ -366,16 +345,16 @@ impl<'a> WholeView<'a> {
         if !self.is_space_visible(id) {
             return None;
         }
-        self.pager
-            .dynamic()
-            .pulse(id)
-            .filter(|p| self.scope == TelemetryScope::LocalInclusive || is_pulse_public_eligible(p))
+        self.obs.pager.dynamic().pulse(id).filter(|p| {
+            self.scope() == TelemetryScope::LocalInclusive || is_pulse_public_eligible(p)
+        })
     }
 
     #[inline]
     fn is_dynamic_pulse_public_redacted(&self, id: SpaceId) -> bool {
-        self.scope == TelemetryScope::PublicOnly
+        self.scope() == TelemetryScope::PublicOnly
             && self
+                .obs
                 .pager
                 .dynamic()
                 .pulse(id)
@@ -391,7 +370,7 @@ impl<'a> WholeView<'a> {
         if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
             return None;
         }
-        Some(self.pager.dynamic().space_lacuna(id))
+        Some(self.obs.pager.dynamic().space_lacuna(id))
     }
 
     /// Returns the cumulative step count of `id` when both the space and its latest pulse satisfy
@@ -403,7 +382,7 @@ impl<'a> WholeView<'a> {
         if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
             return None;
         }
-        Some(self.pager.dynamic().step_count(id))
+        Some(self.obs.pager.dynamic().step_count(id))
     }
 
     /// Returns whether `id` has unflushed dirty resident state strictly under
@@ -412,10 +391,10 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn space_is_dirty(&self, id: SpaceId) -> Option<bool> {
-        if self.scope != TelemetryScope::LocalInclusive || !self.is_space_visible(id) {
+        if self.scope() != TelemetryScope::LocalInclusive || !self.is_space_visible(id) {
             return None;
         }
-        Some(self.pager.dynamic().is_dirty(id))
+        Some(self.obs.pager.dynamic().is_dirty(id))
     }
 
     /// Returns the total count of spaces currently resident in the LRU pager strictly under
@@ -424,9 +403,9 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn resident_space_count(&self) -> Option<usize> {
-        match self.scope {
+        match self.scope() {
             TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => Some(self.pager.resident_count()),
+            TelemetryScope::LocalInclusive => Some(self.obs.pager.resident_count()),
         }
     }
 
@@ -436,7 +415,7 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn public_resident_space_count(&self) -> usize {
-        self.pager.public_resident_count()
+        self.obs.pager.public_resident_count()
     }
 
     /// Returns the count of confined spaces currently resident in the confined LRU partition
@@ -445,9 +424,9 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn confined_resident_space_count(&self) -> Option<usize> {
-        match self.scope {
+        match self.scope() {
             TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => Some(self.pager.confined_resident_count()),
+            TelemetryScope::LocalInclusive => Some(self.obs.pager.confined_resident_count()),
         }
     }
 
@@ -455,9 +434,9 @@ impl<'a> WholeView<'a> {
     /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`]).
     #[must_use]
     pub fn resident_executor_slots(&self) -> Option<Vec<ExecutorSlotId>> {
-        match self.scope {
+        match self.scope() {
             TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => Some(self.pager.resident_executor_slots()),
+            TelemetryScope::LocalInclusive => Some(self.obs.pager.resident_executor_slots()),
         }
     }
 
@@ -466,11 +445,11 @@ impl<'a> WholeView<'a> {
     /// [`TelemetryScope::PublicOnly`]).
     #[must_use]
     pub fn estimated_index_ram_bytes(&self) -> Option<usize> {
-        match self.scope {
+        match self.scope() {
             TelemetryScope::PublicOnly => None,
             TelemetryScope::LocalInclusive => Some(
-                self.pager.graph().estimated_ram_bytes()
-                    + self.pager.dynamic().estimated_ram_bytes(),
+                self.obs.pager.graph().estimated_ram_bytes()
+                    + self.obs.pager.dynamic().estimated_ram_bytes(),
             ),
         }
     }
@@ -490,7 +469,7 @@ impl<'a> WholeView<'a> {
         if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
             return None;
         }
-        self.observer_index.header(id, self.scope).copied()
+        self.obs.observer_index.header(id, self.scope()).copied()
     }
 
     /// Returns the global last-active macro epoch for `id` strictly under
@@ -499,16 +478,20 @@ impl<'a> WholeView<'a> {
     #[inline]
     #[must_use]
     pub fn space_last_active_macro_epoch(&self, id: SpaceId) -> Option<LogicalEpoch> {
-        if self.scope != TelemetryScope::LocalInclusive || !self.is_space_visible(id) {
+        if self.scope() != TelemetryScope::LocalInclusive || !self.is_space_visible(id) {
             return None;
         }
-        Some(self.observer_index.last_active_macro_epoch(id, self.scope))
+        Some(
+            self.obs
+                .observer_index
+                .last_active_macro_epoch(id, self.scope()),
+        )
     }
 
     /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` honoring [`Self::scope`].
     #[must_use]
     pub fn render_static_mermaid(&self, filter: MapFilter) -> String {
-        render_static_telemetry_map_mermaid_scoped(self.pager.graph(), filter, self.scope)
+        render_static_telemetry_map_mermaid_scoped(self.obs.pager.graph(), filter, self.scope())
     }
 
     /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` honoring
@@ -516,11 +499,11 @@ impl<'a> WholeView<'a> {
     #[must_use]
     pub fn render_live_mermaid(&self, filter: MapFilter) -> String {
         render_live_telemetry_map_mermaid_scoped(
-            self.pager.graph(),
-            self.pager.dynamic(),
-            self.observer_index,
+            self.obs.pager.graph(),
+            self.obs.pager.dynamic(),
+            &self.obs.observer_index,
             filter,
-            self.scope,
+            self.scope(),
         )
     }
 
@@ -530,15 +513,16 @@ impl<'a> WholeView<'a> {
     #[must_use]
     pub fn render_live_mermaid_with_axes(&self, filter: MapFilter) -> String {
         let mut out = self.render_live_mermaid(filter);
-        if self.axis_telemetry.observed_mask == 0 {
+        let axis_telemetry = self.axis_telemetry();
+        if axis_telemetry.observed_mask == 0 {
             return out;
         }
         out.push_str("  subgraph PhysicalAxes[\"Physical Resource Axes\"]\n");
         for idx in 0..MAX_BROKER_AXES {
-            if ((self.axis_telemetry.observed_mask >> idx) & 1) == 0 {
+            if ((axis_telemetry.observed_mask >> idx) & 1) == 0 {
                 continue;
             }
-            let entry = self.axis_telemetry.axes[idx];
+            let entry = axis_telemetry.axes[idx];
             let status = if entry.ceiling_or_fault {
                 "CEILING_OR_FAULT"
             } else if entry.under_pressure {
@@ -551,7 +535,7 @@ impl<'a> WholeView<'a> {
             } else {
                 format!("n_hold={}", entry.nominal_hold.raw())
             };
-            let tight = if self.axis_telemetry.tightest_axis.map(AxisId::index) == Some(idx) {
+            let tight = if axis_telemetry.tightest_axis.map(AxisId::index) == Some(idx) {
                 " TIGHTEST"
             } else {
                 ""

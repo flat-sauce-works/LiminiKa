@@ -821,8 +821,8 @@ void test_container() {
     lmnk_section_input_t sections[2]{};
     sections[0] = {payload_state, sizeof(payload_state),
                    static_cast<uint16_t>(LMNK_SECTION_KERNEL_STATE), 0U, 0U};
-    sections[1] = {payload_b3, sizeof(payload_b3),
-                   static_cast<uint16_t>(LMNK_SECTION_BLAKE3_DIGEST), 0U, 0U};
+    sections[1] = {payload_b3, sizeof(payload_b3), static_cast<uint16_t>(LMNK_SECTION_CONTENT_HASH),
+                   0U, 0U};
 
     lmnk_container_write_params_t wp = lmnk_container_write_params_init();
     wp.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT;
@@ -888,7 +888,7 @@ void test_container() {
 
     lmnk_container_section_view_t view = lmnk_container_section_view_init();
     LMNK_CHECK(lmnk_container_find_section(buf, written,
-                                           static_cast<uint16_t>(LMNK_SECTION_BLAKE3_DIGEST),
+                                           static_cast<uint16_t>(LMNK_SECTION_CONTENT_HASH),
                                            &view) == LMNK_OK);
     LMNK_CHECK((view.offset % 64U) == 0U);
     LMNK_CHECK(view.payload_len == sizeof(payload_b3));

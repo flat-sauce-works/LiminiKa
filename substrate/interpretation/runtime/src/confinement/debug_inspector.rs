@@ -41,12 +41,12 @@ pub struct DebugInspectorSnapshot {
 #[must_use]
 pub fn inspect_runtime_debug(rt: &crate::Runtime) -> DebugInspectorSnapshot {
     DebugInspectorSnapshot {
-        public_base_crc32: rt.pager.graph().public_base_crc32(),
-        macro_epoch: rt.macro_epoch.raw(),
-        public_macro_epoch: rt.telemetry_index.public_macro_epoch().raw(),
+        public_base_crc32: rt.obs.pager.graph().public_base_crc32(),
+        macro_epoch: rt.obs.macro_epoch.raw(),
+        public_macro_epoch: rt.obs.telemetry_index.public_macro_epoch().raw(),
         public_only_locked: rt.is_public_only_locked(),
-        space_count: rt.pager.graph().len(),
-        public_space_count: rt.pager.graph().public_spaces().len(),
+        space_count: rt.obs.pager.graph().len(),
+        public_space_count: rt.obs.pager.graph().public_spaces().len(),
         active_overlay_count: rt.overlay_pool.summary().active_count,
         fault_isolated_count: rt.fault_isolated.len(),
     }

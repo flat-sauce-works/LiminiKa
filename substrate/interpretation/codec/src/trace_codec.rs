@@ -16,7 +16,7 @@ use std::fmt;
 
 use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_TRACE, ContainerView,
-    SECTION_KIND_BLAKE3_DIGEST, SectionInput,
+    SECTION_KIND_CONTENT_HASH, SectionInput,
 };
 use liminika_liminal::{LACUNA_CODE_UNDEFINED, ShadowStatus, Unclassified};
 
@@ -767,7 +767,7 @@ pub fn decode_level1_trace_container(
             SECTION_TRACE_HEADER => hdr_slice = Some(payload),
             SECTION_TRACE_RECORDS => rec_slice = Some(payload),
             SECTION_TRACE_INGRESS_SKELETON => ing_slice = Some(payload),
-            SECTION_KIND_BLAKE3_DIGEST => {}
+            SECTION_KIND_CONTENT_HASH => {}
             _ => return Err(TraceCodecError::InvalidContainer),
         }
     }

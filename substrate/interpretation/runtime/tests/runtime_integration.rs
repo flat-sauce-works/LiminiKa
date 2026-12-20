@@ -12,9 +12,8 @@
 //! 5. 4,096-space multi-hop recursive unfolding and deterministic `StepBudget` cutoff.
 //! 6. Time-axis boundary conditions (`DISABLED`, `u64::MAX` saturation, `Strict` vs `Residual` floor).
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use liminika_core::{BoundBank, TraceBank, TraceDeposit};
@@ -135,7 +134,7 @@ type StoredStateMap = BTreeMap<String, ([u8; 32], DormantSpaceState)>;
 /// Pure in-memory `SpaceStateStore` used to test `PageManager` persistence without touching disk.
 #[derive(Clone, Default)]
 struct MemoryStateStore {
-    entries: Rc<RefCell<StoredStateMap>>,
+    entries: Arc<Mutex<StoredStateMap>>,
 }
 
 fn test_binding_bytes(spec: liminika_runtime::SpaceBindingSpec<'_>) -> [u8; 32] {
@@ -169,7 +168,13 @@ impl SpaceStateStore for MemoryStateStore {
         expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         validate_archive_relative_path(rel_path)?;
-        let Some((saved_bind, state)) = self.entries.borrow().get(rel_path).cloned() else {
+        let Some((saved_bind, state)) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(rel_path)
+            .cloned()
+        else {
             return Ok(None);
         };
         if state.meta.topology_crc32 != expect.topology_crc32 {
@@ -198,7 +203,8 @@ impl SpaceStateStore for MemoryStateStore {
     ) -> Result<(), StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         self.entries
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(rel_path.to_string(), (space_binding_blake3, state.clone()));
         Ok(())
     }
@@ -563,7 +569,14 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
         .expect("step 1");
     assert_eq!(rep.evictions, 1);
     assert_eq!(runtime.flush_all().expect("flush"), 1);
-    assert_eq!(store.entries.borrow().len(), 2);
+    assert_eq!(
+        store
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        2
+    );
 
     // Reload into a fresh Runtime backed by the same in-memory store at +300s (5 decay ticks).
     let mut runtime2 = Runtime::new(
@@ -1377,7 +1390,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
 
 #[test]
 fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() {
-    struct RecordingStore(Rc<RefCell<BTreeMap<String, DormantSpaceState>>>);
+    struct RecordingStore(Arc<Mutex<BTreeMap<String, DormantSpaceState>>>);
 
     impl SpaceStateStore for RecordingStore {
         fn mode(&self) -> PersistenceMode {
@@ -1393,7 +1406,12 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             rel_path: &str,
             _expect: StateLoadExpectation,
         ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-            Ok(self.0.borrow().get(rel_path).cloned())
+            Ok(self
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(rel_path)
+                .cloned())
         }
 
         fn save_state(
@@ -1403,7 +1421,8 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             state: &DormantSpaceState,
         ) -> Result<(), StateStoreError> {
             self.0
-                .borrow_mut()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(rel_path.to_string(), state.clone());
             Ok(())
         }
@@ -1466,10 +1485,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         ],
         cross_links: Vec::new(),
     };
-    let backing = Rc::new(RefCell::new(BTreeMap::new()));
+    let backing = Arc::new(Mutex::new(BTreeMap::new()));
     let mut runtime = Runtime::new(
         &blueprint,
-        Box::new(RecordingStore(Rc::clone(&backing))),
+        Box::new(RecordingStore(Arc::clone(&backing))),
         2,
         DecayUnitSec::DISABLED,
         WallClockSec::new(100),
@@ -1606,7 +1625,8 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
     assert_eq!(rep2.evicted_slots, vec![ExecutorSlotId(0)]);
     assert_eq!(
         backing
-            .borrow()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get("s0.lmnkl")
             .expect("dirty s0 flushed on eviction")
             .meta

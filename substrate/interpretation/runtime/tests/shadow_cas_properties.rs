@@ -11,9 +11,8 @@
 //!    non-fallback abort, masked exclusion, `BroadcastProfile` lockout, and 0-bit paired-world
 //!    non-interference (`INV-09`).
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
@@ -37,8 +36,8 @@ use liminika_runtime::{
 
 #[derive(Clone, Default)]
 struct MemStore {
-    slots: Rc<RefCell<BTreeMap<String, DormantSpaceState>>>,
-    saves: Rc<RefCell<usize>>,
+    slots: Arc<Mutex<BTreeMap<String, DormantSpaceState>>>,
+    saves: Arc<Mutex<usize>>,
 }
 
 impl SpaceStateStore for MemStore {
@@ -57,7 +56,12 @@ impl SpaceStateStore for MemStore {
         rel_path: &str,
         _expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        Ok(self.slots.borrow().get(rel_path).cloned())
+        Ok(self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(rel_path)
+            .cloned())
     }
     fn save_state(
         &self,
@@ -65,9 +69,10 @@ impl SpaceStateStore for MemStore {
         _binding: [u8; 32],
         state: &DormantSpaceState,
     ) -> Result<(), StateStoreError> {
-        *self.saves.borrow_mut() += 1;
+        *self.saves.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         self.slots
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(rel_path.to_string(), state.clone());
         Ok(())
     }
@@ -335,7 +340,11 @@ fn deferred_eviction_hook_never_fires_on_hook_sibling_or_cross_link_failure() {
         fail_b.evicted.is_empty(),
         "on_slot_evicted must fire 0 times when incoming on_slot_activated fails"
     );
-    assert_eq!(*store.saves.borrow(), 0, "0 disk writes on failed hook");
+    assert_eq!(
+        *store.saves.lock().unwrap_or_else(|e| e.into_inner()),
+        0,
+        "0 disk writes on failed hook"
+    );
     assert_eq!(
         b2.remaining(),
         4,

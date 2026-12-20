@@ -13,17 +13,17 @@ use std::fmt;
 
 use liminika_core::{
     CONTAINER_FORMAT_VERSION, CONTAINER_HEADER_CRC_SPAN, CONTAINER_RESERVED_LEN,
-    CONTAINER_SIGNATURE, ContainerError, ContainerHeader, ContainerView,
-    SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_SIGNATURE, SECTION_NS_SECURITY_MIN, SectionInput,
-    encode_container, required_container_len,
+    CONTAINER_SIGNATURE, ContainerError, ContainerHeader, ContainerView, SECTION_KIND_CONTENT_HASH,
+    SECTION_KIND_SIGNATURE, SECTION_NS_SECURITY_MIN, SectionInput, encode_container,
+    required_container_len,
 };
 use liminika_liminal::Unclassified;
 
 use crate::clock::WallClockSec;
 use crate::framing::{
     ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, CryptoEnvelopeKind, CryptoEnvelopeOutcome,
-    CryptoEnvelopePolicy, FramingReject, HASH_SCHEME_BLAKE3, SIG_SCHEME_ED25519, SigScheme,
-    classify_crypto_envelope, encode_hash_envelope, encode_signature_envelope,
+    CryptoEnvelopePolicy, FramingReject, HASH_SCHEME_BLAKE3, MAX_HASH_BYTES, SIG_SCHEME_ED25519,
+    SigScheme, classify_crypto_envelope, encode_hash_envelope, encode_signature_envelope,
 };
 use crate::path_policy::PathGuardError;
 use crate::ports::{
@@ -50,11 +50,12 @@ const CONTAINER_HASH_DOMAIN: &[u8] = b"LMNK-V1-HASH\0";
 const CONTAINER_SIG_DOMAIN: &[u8] = b"LMNK-V1-SIG\0";
 const ARCHIVE_HASH_DOMAIN: &[u8] = b"LMNK-V1-PKG-HASH\0";
 const ARCHIVE_SIG_DOMAIN: &[u8] = b"LMNK-V1-PKG-SIG\0";
-const MAX_BOUND_SIG_MESSAGE_BYTES: usize = 64;
+const MAX_BOUND_SIG_MESSAGE_BYTES: usize = 160;
 
 const _: () = {
-    assert!(CONTAINER_SIG_DOMAIN.len() + 2 + 2 + CONTENT_HASH_BYTES <= MAX_BOUND_SIG_MESSAGE_BYTES);
-    assert!(ARCHIVE_SIG_DOMAIN.len() + 2 + 2 + CONTENT_HASH_BYTES <= MAX_BOUND_SIG_MESSAGE_BYTES);
+    assert!(CONTAINER_SIG_DOMAIN.len() + 2 + 2 + 4 + MAX_HASH_BYTES <= MAX_BOUND_SIG_MESSAGE_BYTES);
+    assert!(ARCHIVE_SIG_DOMAIN.len() + 2 + 2 + 4 + MAX_HASH_BYTES <= MAX_BOUND_SIG_MESSAGE_BYTES);
+    assert!(CONTENT_HASH_BYTES <= MAX_HASH_BYTES);
 };
 
 /// Cryptographic trust level established after verifying an artifact.
@@ -309,7 +310,8 @@ impl VerifyingPublicKey {
     }
 }
 
-/// Fixed-stack domain-separated signature message buffer (`<= 64 B`, zero heap alloc).
+/// Fixed-stack domain-separated signature message buffer (`<= 160 B`, zero heap alloc, sized for
+/// up to [`MAX_HASH_BYTES`] = `128 B` future PQ digests).
 pub struct BoundSigMessage {
     buf: [u8; MAX_BOUND_SIG_MESSAGE_BYTES],
     len: usize,
@@ -324,13 +326,15 @@ impl BoundSigMessage {
     }
 }
 
-fn build_bound_sig_message(
+fn build_bound_sig_message_slice(
     domain: &[u8],
     algo: HashAlgorithm,
     sig_scheme: SigScheme,
-    digest: &[u8; CONTENT_HASH_BYTES],
+    digest: &[u8],
 ) -> BoundSigMessage {
-    let total = domain.len() + 2 + 2 + CONTENT_HASH_BYTES;
+    debug_assert!(digest.len() <= MAX_HASH_BYTES);
+    let digest_len = digest.len().min(MAX_HASH_BYTES);
+    let total = domain.len() + 2 + 2 + 4 + digest_len;
     debug_assert!(total <= MAX_BOUND_SIG_MESSAGE_BYTES);
     let mut buf = [0u8; MAX_BOUND_SIG_MESSAGE_BYTES];
     buf[..domain.len()].copy_from_slice(domain);
@@ -338,9 +342,20 @@ fn build_bound_sig_message(
     buf[algo_start..algo_start + 2].copy_from_slice(&algo.section_kind().to_le_bytes());
     let scheme_start = algo_start + 2;
     buf[scheme_start..scheme_start + 2].copy_from_slice(&sig_scheme.code_u16().to_le_bytes());
-    let digest_start = scheme_start + 2;
-    buf[digest_start..total].copy_from_slice(digest);
+    let len_start = scheme_start + 2;
+    buf[len_start..len_start + 4].copy_from_slice(&(digest_len as u32).to_le_bytes());
+    let digest_start = len_start + 4;
+    buf[digest_start..total].copy_from_slice(&digest[..digest_len]);
     BoundSigMessage { buf, len: total }
+}
+
+fn build_bound_sig_message(
+    domain: &[u8],
+    algo: HashAlgorithm,
+    sig_scheme: SigScheme,
+    digest: &[u8; CONTENT_HASH_BYTES],
+) -> BoundSigMessage {
+    build_bound_sig_message_slice(domain, algo, sig_scheme, digest)
 }
 
 /// Builds the canonical container signature transcript bound to `algo.section_kind()` and
@@ -549,7 +564,7 @@ pub fn seal_container_sections_with_port(
     let mut all_sections: Vec<SectionInput<'_>> = Vec::with_capacity(sections.len() + 2);
     all_sections.extend_from_slice(sections);
     all_sections.push(SectionInput {
-        kind: SECTION_KIND_BLAKE3_DIGEST,
+        kind: SECTION_KIND_CONTENT_HASH,
         flags: 0,
         payload: &hash_env,
     });
@@ -690,7 +705,7 @@ pub fn verify_container_integrity_with_port(
     let mut seen_security_section = false;
     for idx in 0..view.section_count() {
         let (entry, payload) = view.section_at(idx).ok_or(ContainerError::Corrupted)?;
-        if entry.kind == SECTION_KIND_BLAKE3_DIGEST {
+        if entry.kind == SECTION_KIND_CONTENT_HASH {
             if entry.flags != 0 || raw_hash.is_some() {
                 return Err(IntegrityError::MalformedPayload);
             }
@@ -1109,6 +1124,64 @@ mod tests {
                 expected: SIG_SCHEME_ED25519,
                 found: 0x81,
             }
+        );
+    }
+
+    #[test]
+    fn bound_sig_message_prefixes_digest_len_and_is_injective_across_lengths() {
+        let digest_32 = [0x5Au8; 32];
+        let c_msg =
+            build_container_sig_message(HashAlgorithm::Blake3, SigScheme::Ed25519, &digest_32);
+        let a_msg =
+            build_archive_sig_message(HashAlgorithm::Blake3, SigScheme::Ed25519, &digest_32);
+
+        // CONTAINER_SIG_DOMAIN (12) + algo (2) + scheme (2) + digest_len (4) + digest (32) = 52 B
+        assert_eq!(c_msg.as_bytes().len(), CONTAINER_SIG_DOMAIN.len() + 8 + 32);
+        // ARCHIVE_SIG_DOMAIN (16) + algo (2) + scheme (2) + digest_len (4) + digest (32) = 56 B
+        assert_eq!(a_msg.as_bytes().len(), ARCHIVE_SIG_DOMAIN.len() + 8 + 32);
+        let c_len_off = CONTAINER_SIG_DOMAIN.len() + 4;
+        assert_eq!(
+            &c_msg.as_bytes()[c_len_off..c_len_off + 4],
+            &32u32.to_le_bytes()
+        );
+        let a_len_off = ARCHIVE_SIG_DOMAIN.len() + 4;
+        assert_eq!(
+            &a_msg.as_bytes()[a_len_off..a_len_off + 4],
+            &32u32.to_le_bytes()
+        );
+
+        // Injectivity across distinct digest lengths (including prefix-extension and 128 B PQ max).
+        let short_digest = [0xABu8; 32];
+        let mut extended_digest = [0xABu8; 64];
+        extended_digest[32..].fill(0xCD);
+        let m32 = build_bound_sig_message_slice(
+            CONTAINER_SIG_DOMAIN,
+            HashAlgorithm::Blake3,
+            SigScheme::Ed25519,
+            &short_digest,
+        );
+        let m64 = build_bound_sig_message_slice(
+            CONTAINER_SIG_DOMAIN,
+            HashAlgorithm::Blake3,
+            SigScheme::Ed25519,
+            &extended_digest,
+        );
+        assert_ne!(m32.as_bytes(), &m64.as_bytes()[..m32.as_bytes().len()]);
+
+        let max_digest = [0x77u8; MAX_HASH_BYTES];
+        let m128 = build_bound_sig_message_slice(
+            ARCHIVE_SIG_DOMAIN,
+            HashAlgorithm::Blake3,
+            SigScheme::Ed25519,
+            &max_digest,
+        );
+        assert_eq!(
+            m128.as_bytes().len(),
+            ARCHIVE_SIG_DOMAIN.len() + 8 + MAX_HASH_BYTES
+        );
+        assert_eq!(
+            &m128.as_bytes()[a_len_off..a_len_off + 4],
+            &(MAX_HASH_BYTES as u32).to_le_bytes()
         );
     }
 }

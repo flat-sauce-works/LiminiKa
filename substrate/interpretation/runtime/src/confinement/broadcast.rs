@@ -105,6 +105,8 @@ pub struct PublicBroadcastView<'a> {
     public_base_crc32: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<PublicBroadcastView<'_>>() <= 32);
+
 impl<'a> PublicBroadcastView<'a> {
     #[inline(always)]
     #[must_use]
@@ -139,28 +141,28 @@ impl<'a> PublicBroadcastView<'a> {
     /// Borrows the live `PublicOnly` [`MapTelemetrySnapshot`].
     #[inline(always)]
     #[must_use]
-    pub const fn live_telemetry(&self) -> &'a MapTelemetrySnapshot {
+    pub fn live_telemetry(&self) -> &'a MapTelemetrySnapshot {
         self.inner.live_telemetry()
     }
 
     /// Borrows the committed prior-epoch (`t - 1`) `PublicOnly` [`MapTelemetrySnapshot`].
     #[inline(always)]
     #[must_use]
-    pub const fn prior_telemetry(&self) -> &'a MapTelemetrySnapshot {
+    pub fn prior_telemetry(&self) -> &'a MapTelemetrySnapshot {
         self.inner.prior_telemetry()
     }
 
     /// Returns the live `PublicOnly` [`BoundaryStrain`].
     #[inline(always)]
     #[must_use]
-    pub const fn boundary_strain(&self) -> BoundaryStrain {
+    pub fn boundary_strain(&self) -> BoundaryStrain {
         self.inner.boundary_strain()
     }
 
     /// Returns the prior-epoch (`t - 1`) `PublicOnly` [`BoundaryStrain`].
     #[inline(always)]
     #[must_use]
-    pub const fn prior_boundary_strain(&self) -> BoundaryStrain {
+    pub fn prior_boundary_strain(&self) -> BoundaryStrain {
         self.inner.prior_boundary_strain()
     }
 

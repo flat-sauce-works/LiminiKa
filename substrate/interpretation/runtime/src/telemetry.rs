@@ -7,7 +7,7 @@
 pub use liminika_codec::RUNTIME_BOUND_AXES;
 
 /// Supplies normalized Q0.15 (`0..=32768`) physical load samples and optional external fault flags.
-pub trait AxisTelemetrySource {
+pub trait AxisTelemetrySource: Send + Sync {
     /// Returns live Q0.15 load samples across [`RUNTIME_BOUND_AXES`] physical telemetry axes.
     fn sample_q15(&self) -> [u16; RUNTIME_BOUND_AXES];
 

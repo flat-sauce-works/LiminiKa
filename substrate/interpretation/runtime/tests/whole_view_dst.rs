@@ -13,9 +13,8 @@
 //! 5. `BrokerProtectionCheck`: asymmetric multi-axis contention, focused-floor protection, and
 //!    `tightest_axis_for_mask` brute-force parity.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
@@ -213,28 +212,40 @@ struct FaultyStoreInner {
 
 #[derive(Debug, Clone, Default)]
 struct FaultyMemStore {
-    inner: Rc<RefCell<FaultyStoreInner>>,
+    inner: Arc<Mutex<FaultyStoreInner>>,
 }
 
 impl FaultyMemStore {
     fn arm_fail_next_save(&self) {
-        self.inner.borrow_mut().fail_next_save = true;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_next_save = true;
     }
 
     fn arm_fail_next_load(&self) {
-        self.inner.borrow_mut().fail_next_load = true;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_next_load = true;
     }
 
     fn arm_corrupt_next_load(&self) {
-        self.inner.borrow_mut().corrupt_next_load = true;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .corrupt_next_load = true;
     }
 
     fn arm_fail_after_saves(&self, remaining_ok_saves: usize) {
-        self.inner.borrow_mut().fail_after_saves = Some(remaining_ok_saves);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_after_saves = Some(remaining_ok_saves);
     }
 
     fn clear_faults(&self) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.fail_next_save = false;
         inner.fail_next_load = false;
         inner.corrupt_next_load = false;
@@ -243,7 +254,8 @@ impl FaultyMemStore {
 
     fn snapshot_entries(&self) -> BTreeMap<String, DormantSpaceState> {
         self.inner
-            .borrow()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .entries
             .iter()
             .map(|(k, (_, v))| (k.clone(), v.clone()))
@@ -281,7 +293,7 @@ impl SpaceStateStore for FaultyMemStore {
         rel_path: &str,
         expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.fail_next_load {
             inner.fail_next_load = false;
             return Err(StateStoreError::Io(std::io::ErrorKind::Interrupted));
@@ -318,7 +330,7 @@ impl SpaceStateStore for FaultyMemStore {
         space_binding_blake3: [u8; 32],
         state: &DormantSpaceState,
     ) -> Result<(), StateStoreError> {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.fail_next_save {
             inner.fail_next_save = false;
             return Err(StateStoreError::Io(std::io::ErrorKind::StorageFull));
@@ -2260,8 +2272,13 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         }
         hits.lru_metamorphic_steps += 1;
     }
-    if stores[0].inner.borrow().saves > 0 {
-        hits.eviction += stores[0].inner.borrow().saves;
+    let saves_0 = stores[0]
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .saves;
+    if saves_0 > 0 {
+        hits.eviction += saves_0;
     }
 
     // B. Corrupt persisted load (`VerificationFailed`) + partial multi-space save fault rollback.
@@ -2865,14 +2882,16 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         part_rt.flush_all().expect("flush part_rt");
         let pub_a_state = part_store
             .inner
-            .borrow()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .entries
             .get("state/pub_a.lmnkl")
             .cloned()
             .expect("pub_a saved");
         part_store
             .inner
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .entries
             .insert("state/pub_b.lmnkl".to_string(), pub_a_state);
         let mut b_swap = StepBudget::new(4);
@@ -2900,7 +2919,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         // E6. Confidential downgrade denied (confidential origin_flags loaded into portable space).
         let (_conf_bind, conf_a_state) = part_store
             .inner
-            .borrow()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .entries
             .get("state/conf_a.lmnkl")
             .cloned()
@@ -2916,7 +2936,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         });
         part_store
             .inner
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .entries
             .insert("state/pub_b.lmnkl".to_string(), (pub_b_bind, conf_a_state));
         let mut b_down = StepBudget::new(4);

@@ -36,7 +36,7 @@ use crate::invariants::{
     HDR_OFF_PROFILE_KIND, HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32,
     HDR_OFF_TIMESTAMP, HDR_OFF_TOPOLOGY_CRC32, HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION,
     MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH,
-    SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK,
+    SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH,
     SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK,
     SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES,
 };
@@ -147,7 +147,7 @@ pub const fn is_valid_container_profile_kind(profile_kind: u16) -> bool {
 /// Returns `true` iff `kind` obeys the unified `LMNK` container section namespace contract:
 /// - `0x0000..=0x00FF`: strict canonical core section IDs (`1`, `2`, `3`)
 /// - `0x0100..=0xFEFF`: layer-local and extension section bands
-/// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01` BLAKE3, `0xFF02` Ed25519) only.
+/// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01` content hash, `0xFF02` signature) only.
 #[inline(always)]
 #[must_use]
 pub const fn is_valid_section_kind(kind: u16) -> bool {
@@ -157,7 +157,7 @@ pub const fn is_valid_section_kind(kind: u16) -> bool {
             SECTION_KIND_TRACE_BANK | SECTION_KIND_BOUND_BANK | SECTION_KIND_KERNEL_STATE
         )
     } else if kind >= SECTION_NS_SECURITY_MIN {
-        matches!(kind, SECTION_KIND_BLAKE3_DIGEST | SECTION_KIND_SIGNATURE)
+        matches!(kind, SECTION_KIND_CONTENT_HASH | SECTION_KIND_SIGNATURE)
     } else {
         true
     }
@@ -865,7 +865,7 @@ mod tests {
         assert!(!is_valid_section_kind(0x0050));
         assert!(!is_valid_section_kind(0xFF03));
         assert!(!is_valid_section_kind(0xFF99));
-        assert!(is_valid_section_kind(SECTION_KIND_BLAKE3_DIGEST));
+        assert!(is_valid_section_kind(SECTION_KIND_CONTENT_HASH));
         assert!(is_valid_section_kind(SECTION_KIND_SIGNATURE));
 
         // Profile validation: 0 and 4..=0x7FFF rejected; 1, 2, 3, and 0x8000..=0xFFFF accepted.

@@ -14,7 +14,7 @@ use core::ptr;
 
 use liminika_core::{
     Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE, ContainerView, SECTION_KIND_BLAKE3_DIGEST,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE, ContainerView, SECTION_KIND_CONTENT_HASH,
     SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceDeposit,
     encode_container, required_container_len,
 };
@@ -667,7 +667,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         LmnkSectionInput {
             payload: payload_b.as_ptr(),
             payload_len: payload_b.len(),
-            kind: SECTION_KIND_BLAKE3_DIGEST,
+            kind: SECTION_KIND_CONTENT_HASH,
             flags: 0,
             reserved: 0,
         },
@@ -679,7 +679,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
             payload: &payload_a,
         },
         SectionInput {
-            kind: SECTION_KIND_BLAKE3_DIGEST,
+            kind: SECTION_KIND_CONTENT_HASH,
             flags: 0,
             payload: &payload_b,
         },
@@ -763,7 +763,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         lmnk_container_find_section(
             ffi_buf.as_ptr(),
             ffi_written,
-            SECTION_KIND_BLAKE3_DIGEST,
+            SECTION_KIND_CONTENT_HASH,
             &mut view,
         )
     };

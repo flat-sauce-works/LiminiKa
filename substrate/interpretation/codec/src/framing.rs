@@ -26,7 +26,7 @@
 
 use std::fmt;
 
-use liminika_core::{SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_SIGNATURE};
+use liminika_core::{SECTION_KIND_CONTENT_HASH, SECTION_KIND_SIGNATURE};
 use liminika_liminal::{Clearance, Lacuna, Observed, Unclassified};
 
 /// Fixed byte size of the canonical [`CryptoEnvelopeHeader`] (`8 B`).
@@ -106,7 +106,7 @@ impl HashScheme {
     #[must_use]
     pub const fn section_kind(self) -> u16 {
         match self {
-            Self::Blake3 => SECTION_KIND_BLAKE3_DIGEST,
+            Self::Blake3 => SECTION_KIND_CONTENT_HASH,
         }
     }
 

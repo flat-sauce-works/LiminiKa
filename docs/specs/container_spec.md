@@ -47,7 +47,7 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 - **Namespace Policy (`is_valid_section_kind`)**:
   - `0x0000..=0x00FF` (Core registry): zero-gap IDs `1`, `2`, and `3` only (`0` and `4..=0x00FF` fail closed).
   - `0x0100..=0xFEFF` (Layer-local extension bands): `0x0100..` (`.lmnkl` state), `0x0300..` (`.lmnkc` calibration cache), and `0x0400..=0x0402` (`Trace` Level-1 skeleton & records).
-  - `0xFF00..=0xFFFF` (Reserved security): `0xFF01` (BLAKE3) and `0xFF02` (Ed25519) only (`0xFF03` reserved for future AEAD; all unknown `>= 0xFF00` IDs fail closed).
+  - `0xFF00..=0xFFFF` (Reserved security): `0xFF01` (content hash) and `0xFF02` (signature) only (`0xFF03` reserved for future AEAD; all unknown `>= 0xFF00` IDs fail closed).
 
 ### 2.3 Canonical Section Kind Registry
 
@@ -60,7 +60,7 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 | `0x0101` | `SECTION_DORMANT_PULSE` | `Lv.3 codec` | `.lmnkl` dormant `BoundaryPulse` snapshot (`64 B`) |
 | `0x0300..=0x0305` | `SECTION_CALIBRATION_*` | `adapters/llm` | `.lmnkc` Calibration v1 (`CONTAINER_PROFILE_CACHE`, `COMPILED_CACHE \| LOCAL`, `timestamp_epoch_sec == 0`): metadata + `tokenizer_hash`, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0305` SimHash hyperplanes |
 | `0x0400..=0x0402` | `SECTION_TRACE_*` | `Lv.3 codec` | Level-1 `Trace` (`CONTAINER_PROFILE_TRACE = 3`, `SNAPSHOT`, `timestamp_epoch_sec == 0`): `64 B` `TraceHeader`, `64 B` `ShadowTraceRecord`s, and `32 B` `IngressSkeletonEntry` array (opt-in Level-2 snapshots use independent PQ-self-framed `160 B` `LMR2` 2-tier DEK-wrap AEAD with `min_seal_scheme` over `LocalBlobStore`) |
-| `0xFF01` | `SECTION_KIND_BLAKE3_DIGEST` | `Lv.0 / Lv.3 codec` | `40 B` `CryptoEnvelopeHeader` (`8 B`, `HashScheme::Blake3 = 1`) + `32 B` BLAKE3 content digest |
+| `0xFF01` | `SECTION_KIND_CONTENT_HASH` | `Lv.0 / Lv.3 codec` | `40 B` `CryptoEnvelopeHeader` (`8 B`, `HashScheme::Blake3 = 1`) + `32 B` BLAKE3 content digest |
 | `0xFF02` | `SECTION_KIND_SIGNATURE` | `Lv.0 / Lv.3 codec` | `72 B` `CryptoEnvelopeHeader` (`8 B`, `SigScheme::Ed25519 = 1`) + `64 B` Ed25519 signature (`verify_strict`), bound to `0xFF01` and `sig_scheme_id` |
 
 ---
@@ -73,8 +73,8 @@ All cryptographic envelopes and self-framed seals (`integrity.lmnkhash`, `signat
   - Header layout: `[envelope_version: u8 = 1 (@0), scheme_id: u8 (@1), reserved: u16 = 0 (@2..4), payload_len: u32 (@4..8)]` (`payload_len` must equal the remaining slice length; `0x80..=0xFF` is the fork band).
   - All internal formats (`.lmnk` resources, `.lmnkp` packages, `.lmnkl` state, `.lmnkc` calibration containers, Level-1 `Trace`) standardize on BLAKE3 (`HashScheme::Blake3 = 1`, `0xFF01` / `integrity.lmnkhash`, `40 B` total) and Ed25519 (`SigScheme::Ed25519 = 1`, `0xFF02` / `signature.lmnksig`, `72 B` total). Key-first `VerifyingPublicKey::scheme()` matching runs before signature verification, and bounded slice ports (`MAX_SIGNATURE_BYTES = 4,691`, `MAX_PUBLIC_KEY_BYTES = 2,592`) leave headroom for future ML-DSA-65/87 schemes. `liminika hash <file>` provides a bounded built-in BLAKE3 CLI utility.
 - **Canonical 60-Byte Header & Domain-Separated Transcripts (`LMNK-V1-*`)**:
-  - Containers hash the full 60-byte canonical header (`0..60` with self-referential `total_size = 0`, `section_count = non_security_count`, `section_table_crc32 = 0`, covering `profile_kind`, `format_minor`, `header_reserved`, and `reserved_future`) concatenated with all non-security section headers and payloads under `"LMNK-V1-HASH\0"`. Signatures sign `"LMNK-V1-SIG\0" || algo.section_kind().to_le_bytes() || sig_scheme.code_u16().to_le_bytes() || digest` (`verify_strict`).
-  - Packages (`.lmnkp`) hash non-integrity entries sorted by UTF-8 name bytes under `"LMNK-V1-PKG-HASH\0"`, and sign `"LMNK-V1-PKG-SIG\0" || algo.section_kind().to_le_bytes() || sig_scheme.code_u16().to_le_bytes() || digest`.
+  - Containers hash the full 60-byte canonical header (`0..60` with self-referential `total_size = 0`, `section_count = non_security_count`, `section_table_crc32 = 0`, covering `profile_kind`, `format_minor`, `header_reserved`, and `reserved_future`) concatenated with all non-security section headers and payloads under `"LMNK-V1-HASH\0"`. Signatures sign `"LMNK-V1-SIG\0" || algo.section_kind().to_le_bytes() || sig_scheme.code_u16().to_le_bytes() || (digest.len() as u32).to_le_bytes() || digest` (`verify_strict`, stack buffer sized to `160 B` for up to `128 B` future digests).
+  - Packages (`.lmnkp`) hash non-integrity entries sorted by UTF-8 name bytes under `"LMNK-V1-PKG-HASH\0"`, and sign `"LMNK-V1-PKG-SIG\0" || algo.section_kind().to_le_bytes() || sig_scheme.code_u16().to_le_bytes() || (digest.len() as u32).to_le_bytes() || digest`.
 - **Verification Policies (`IntegrityPolicy`)**:
   - `AllowUnsigned`: Accepts unsigned artifacts, but fails closed if any present digest, signature, or unknown `>= 0xFF00` security section is malformed or tampered.
   - `RequireContentHash`: Requires a verified BLAKE3 digest (`IntegrityTrustLevel::ContentHashVerified`).

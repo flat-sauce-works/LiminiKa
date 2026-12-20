@@ -1065,7 +1065,7 @@ space join_leaf {
 #[test]
 fn audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
     use liminika_core::{
-        CONTAINER_PROFILE_STATE, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+        CONTAINER_PROFILE_STATE, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
         encode_container,
     };
 
@@ -1210,7 +1210,7 @@ space hub {
                     payload: &payload,
                 },
                 SectionInput {
-                    kind: SECTION_KIND_BLAKE3_DIGEST,
+                    kind: SECTION_KIND_CONTENT_HASH,
                     flags: 1, // non-zero flags rejected fail-closed at Lv.2
                     payload: &digest,
                 },
@@ -1228,7 +1228,7 @@ space hub {
         0,
         &[
             SectionInput {
-                kind: SECTION_KIND_BLAKE3_DIGEST,
+                kind: SECTION_KIND_CONTENT_HASH,
                 flags: 0,
                 payload: &digest,
             },

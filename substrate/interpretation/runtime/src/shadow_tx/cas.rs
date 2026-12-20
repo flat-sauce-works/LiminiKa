@@ -554,9 +554,9 @@ impl ReadOnlyRuntimeView<'_> {
         let validated_topology = self
             .pager
             .graph()
-            .validated_topology_owned(id)
+            .validated_topology(id)
             .ok_or(PagerError::UnknownSpace(id))?;
-        let topology = *validated_topology.inner();
+        let topology = validated_topology.inner();
         let cold = self
             .pager
             .cold_spec(id)
@@ -680,7 +680,7 @@ impl ReadOnlyRuntimeView<'_> {
             .state
             .kernel_state;
         let mut decision = step_kernel_validated(
-            validated_topology.as_ref(),
+            validated_topology,
             &policy,
             &mut delta
                 .space_at_mut(staged_idx)
@@ -764,12 +764,8 @@ impl ReadOnlyRuntimeView<'_> {
                         .state
                         .kernel_state;
                     *ks = saved_kernel_state;
-                    decision = step_kernel_validated(
-                        validated_topology.as_ref(),
-                        &policy,
-                        ks,
-                        &enriched_input,
-                    );
+                    decision =
+                        step_kernel_validated(validated_topology, &policy, ks, &enriched_input);
                 }
             }
         }
@@ -1122,11 +1118,11 @@ impl Runtime {
     #[inline]
     pub(crate) fn read_only_view(&self) -> ReadOnlyRuntimeView<'_> {
         ReadOnlyRuntimeView {
-            pager: &self.pager,
-            observer_index: &self.observer_index,
-            telemetry_index: &self.telemetry_index,
+            pager: &self.obs.pager,
+            observer_index: &self.obs.observer_index,
+            telemetry_index: &self.obs.telemetry_index,
             fault_isolated: &self.fault_isolated,
-            macro_epoch: self.macro_epoch,
+            macro_epoch: self.obs.macro_epoch,
             broadcast_locked: self.is_public_only_locked(),
         }
     }
@@ -1145,9 +1141,8 @@ impl Runtime {
     }
 
     /// Unified Tree-Borrows CAS execution path for [`Runtime::step_space`]:
-    /// - Nominal single-space turns stage on the stack (`0 B` heap allocation).
-    /// - Multi-space unfolds stage inside the turn's zone-isolated arena (`PublicShadowArena` vs
-    ///   `ConfinedShadowArena`).
+    /// stages inside slot 0 of the turn's pre-allocated zone-isolated arena (`PublicShadowArena`
+    /// vs `ConfinedShadowArena`) moved by 8-byte pointer (`0 B` heap alloc, `0` struct `memcpy`).
     pub(crate) fn step_space_cas(
         &mut self,
         req: StepRequest<'_>,
@@ -1162,15 +1157,17 @@ impl Runtime {
             return Err(err);
         }
         let focus_node = *self
+            .obs
             .pager
             .graph()
             .node(focus_id)
             .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(focus_id)))?;
-        if self.pager.cold_spec(focus_id).is_none()
+        if self.obs.pager.cold_spec(focus_id).is_none()
             || self
+                .obs
                 .pager
                 .graph()
-                .validated_topology_owned(focus_id)
+                .validated_topology(focus_id)
                 .is_none()
         {
             return Err(RuntimeError::Pager(PagerError::UnknownSpace(focus_id)));
@@ -1190,12 +1187,11 @@ impl Runtime {
         }
 
         let is_confined_turn = !focus_public || turn_input_confidential;
-        let has_children = !self.pager.graph().children(focus_id).is_empty();
 
         let precondition = self.capture_cas_precondition(focus_id);
-        let mut staged_clock = self.physical_clock;
+        let mut staged_clock = self.obs.physical_clock;
         let (physical_sec_epoch, _delta_phys) = staged_clock.observe(req.now_unix_sec);
-        let turn_macro_epoch = self.macro_epoch.next();
+        let turn_macro_epoch = self.obs.macro_epoch.next();
         let init = ReservedTurnInit {
             precondition,
             is_confined: is_confined_turn,
@@ -1203,8 +1199,8 @@ impl Runtime {
             physical_sec_epoch,
             turn_macro_epoch,
             staged_budget: *req.hop_budget,
-            sim_public_lru_clock: self.pager.lru_clock(ResidencyPartition::Public),
-            sim_confined_lru_clock: self.pager.lru_clock(ResidencyPartition::Confined),
+            sim_public_lru_clock: self.obs.pager.lru_clock(ResidencyPartition::Public),
+            sim_confined_lru_clock: self.obs.pager.lru_clock(ResidencyPartition::Confined),
         };
 
         let stage_params = StageTurnParams {
@@ -1215,96 +1211,39 @@ impl Runtime {
             turn_input_confidential,
         };
 
-        // Single-space leaf path (no children -> guaranteed <= 1 space): stack `InlineDelta` (`0 B`
-        // heap allocation across the entire turn and `StepOutcome` drop).
-        let final_res = if !has_children {
-            let mut inline_delta = StagedTurnDelta::empty_stack();
-            inline_delta.begin_reserved(init);
-            let exec = {
-                let view = self.read_only_view();
-                view.stage_space_recursive(focus_id, 0, &stage_params, &mut inline_delta)
-            };
-            match exec {
-                Ok(focus_exec) => {
-                    inline_delta.focus_exec = Some(focus_exec);
-                    let res = self.commit_delta(focus_id, &mut inline_delta, hook, req.hop_budget);
-                    if res.is_err() {
-                        inline_delta.lifecycle.mark_disabled();
-                    }
-                    res
-                }
-                Err(err) => {
-                    inline_delta.lifecycle.mark_disabled();
-                    if is_confined_turn {
-                        inline_delta.zero_scrub(true);
-                    }
-                    Err(err)
-                }
-            }
-        } else if is_confined_turn {
-            // Multi-space confined turn: strictly isolated inside `ConfinedShadowArena` (`EA-04`).
-            let stage_res = {
-                let view = ReadOnlyRuntimeView {
-                    pager: &self.pager,
-                    observer_index: &self.observer_index,
-                    telemetry_index: &self.telemetry_index,
-                    fault_isolated: &self.fault_isolated,
-                    macro_epoch: self.macro_epoch,
-                    broadcast_locked: self.public_only_lock.is_some(),
-                };
-                let slot = self.confined_shadow_arena.slot_mut(0);
-                slot.begin_reserved(init);
-                view.stage_space_recursive(focus_id, 0, &stage_params, slot)
-            };
-            let result = match stage_res {
-                Ok(focus_exec) => {
-                    let mut stolen = StagedTurnDelta::empty_stack();
-                    std::mem::swap(self.confined_shadow_arena.slot_mut(0), &mut stolen);
-                    stolen.focus_exec = Some(focus_exec);
-                    let res = self.commit_delta(focus_id, &mut stolen, hook, req.hop_budget);
-                    if res.is_err() {
-                        stolen.lifecycle.mark_disabled();
-                    }
-                    std::mem::swap(self.confined_shadow_arena.slot_mut(0), &mut stolen);
-                    res
-                }
-                Err(err) => Err(err),
-            };
-            self.confined_shadow_arena.scrub_turn();
-            result
+        // Move pre-allocated boxed slot 0 by 8-byte pointer (`0 B` alloc, `0` struct `memcpy`,
+        // strictly isolated between `PublicShadowArena` and `ConfinedShadowArena`).
+        let mut slot = if is_confined_turn {
+            self.confined_shadow_arena.take_slot(0)
         } else {
-            // Multi-space public turn: strictly isolated inside `PublicShadowArena` (never touches
-            // `ConfinedShadowArena`).
-            let stage_res = {
-                let view = ReadOnlyRuntimeView {
-                    pager: &self.pager,
-                    observer_index: &self.observer_index,
-                    telemetry_index: &self.telemetry_index,
-                    fault_isolated: &self.fault_isolated,
-                    macro_epoch: self.macro_epoch,
-                    broadcast_locked: self.public_only_lock.is_some(),
-                };
-                let slot = self.public_shadow_arena.slot_mut(0);
-                slot.begin_reserved(init);
-                view.stage_space_recursive(focus_id, 0, &stage_params, slot)
-            };
-            let result = match stage_res {
-                Ok(focus_exec) => {
-                    let mut stolen = StagedTurnDelta::empty_stack();
-                    std::mem::swap(self.public_shadow_arena.slot_mut(0), &mut stolen);
-                    stolen.focus_exec = Some(focus_exec);
-                    let res = self.commit_delta(focus_id, &mut stolen, hook, req.hop_budget);
-                    if res.is_err() {
-                        stolen.lifecycle.mark_disabled();
-                    }
-                    std::mem::swap(self.public_shadow_arena.slot_mut(0), &mut stolen);
-                    res
-                }
-                Err(err) => Err(err),
-            };
-            self.public_shadow_arena.clear_all();
-            result
+            self.public_shadow_arena.take_slot(0)
         };
+        slot.begin_reserved(init);
+        let stage_res = {
+            let view = self.read_only_view();
+            view.stage_space_recursive(focus_id, 0, &stage_params, &mut slot)
+        };
+        let final_res = match stage_res {
+            Ok(focus_exec) => {
+                slot.focus_exec = Some(focus_exec);
+                let res = self.commit_delta(focus_id, &mut slot, hook, req.hop_budget);
+                if res.is_err() {
+                    slot.lifecycle.mark_disabled();
+                }
+                res
+            }
+            Err(err) => {
+                slot.lifecycle.mark_disabled();
+                Err(err)
+            }
+        };
+        if is_confined_turn {
+            slot.zero_scrub(false);
+            self.confined_shadow_arena.restore_slot(0, slot);
+        } else {
+            slot.clear_fast();
+            self.public_shadow_arena.restore_slot(0, slot);
+        }
 
         match &final_res {
             Ok(outcome) => self.record_step_outcome_trace(focus_id, is_confined_turn, outcome),
@@ -1341,7 +1280,7 @@ impl Runtime {
             // Quiet Nominal hop: strictly 0 emissions, 0 writes, 0 heap allocations.
             return;
         }
-        let Some(node) = self.pager.graph().node(focus_id).copied() else {
+        let Some(node) = self.obs.pager.graph().node(focus_id).copied() else {
             return;
         };
         let mut rec = ShadowTraceRecord::empty();
@@ -1378,7 +1317,7 @@ impl Runtime {
         is_confined_turn: bool,
         err: &RuntimeError,
     ) {
-        let Some(node) = self.pager.graph().node(focus_id).copied() else {
+        let Some(node) = self.obs.pager.graph().node(focus_id).copied() else {
             return;
         };
         let is_public_space = is_space_public_eligible(
@@ -1394,6 +1333,7 @@ impl Runtime {
                     | RuntimeError::BroadcastLockoutActive(_)
             );
         let ep = self
+            .obs
             .observer_index
             .local_epoch(
                 focus_id,
@@ -1424,6 +1364,7 @@ impl Runtime {
                 rec.provenance_status = TraceProvenanceStatus::ProtectedViolation.code();
                 rec.trace_flags = TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE;
                 if let Some(slot_idx) = self
+                    .obs
                     .pager
                     .graph()
                     .parents(space_id)
@@ -1491,13 +1432,13 @@ impl Runtime {
         // Phase 2a-2: Fallible persistent-store flushes for evicted victims.
         // Prior-turn committed victims flush first (strictly already-committed state); any
         // uncommitted mid-turn victim flushes only if it is not resident in the final working set.
-        if self.pager.store().mode() == PersistenceMode::Persistent {
+        if self.obs.pager.store().mode() == PersistenceMode::Persistent {
             for idx in 0..delta.eviction_count_entries() {
                 if let Some(ev) = delta.eviction_at(idx)
                     && ev.flush_prior_committed
-                    && let Some(live_prior) = self.pager.resident_state(ev.victim_id)
+                    && let Some(live_prior) = self.obs.pager.resident_state(ev.victim_id)
                 {
-                    self.pager.save_space_state(ev.victim_id, live_prior)?;
+                    self.obs.pager.save_space_state(ev.victim_id, live_prior)?;
                 }
             }
             for idx in 0..delta.eviction_count_entries() {
@@ -1505,7 +1446,7 @@ impl Runtime {
                     && let Some(ref st) = ev.uncommitted_state
                     && delta.find_active_staged_space(ev.victim_id).is_none()
                 {
-                    self.pager.save_space_state(ev.victim_id, st)?;
+                    self.obs.pager.save_space_state(ev.victim_id, st)?;
                 }
             }
         }
@@ -1529,7 +1470,7 @@ impl Runtime {
         }
 
         // 1. Commit LRU residency and `DynamicSpaceTable` pulses atomically.
-        self.pager.apply_cas_residency_commit(delta);
+        self.obs.pager.apply_cas_residency_commit(delta);
 
         // 1b. Keep zone-separated disposable recall indices synchronized with residency changes
         //     (`0` work and `0 B` heap on nominal resident turns where nothing paged in or out).
@@ -1540,7 +1481,7 @@ impl Runtime {
         if delta.eviction_count > 0 {
             for idx in 0..delta.eviction_count_entries() {
                 if let Some(ev) = delta.eviction_at(idx)
-                    && self.pager.resident_state(ev.victim_id).is_none()
+                    && self.obs.pager.resident_state(ev.victim_id).is_none()
                 {
                     self.index_dormant_space_for_recall(ev.victim_id);
                 }
@@ -1549,7 +1490,7 @@ impl Runtime {
 
         // 2. Commit `ObserverIndex` epoch headers and macro activity.
         for upd in delta.staged_headers.as_slice() {
-            self.observer_index.restore_exact(
+            self.obs.observer_index.restore_exact(
                 upd.space_id,
                 upd.header,
                 upd.last_active_macro_epoch,
@@ -1565,14 +1506,14 @@ impl Runtime {
         for upd in delta.pending_telemetry.as_slice() {
             if is_deviation_pulse(&upd.pulse) {
                 if upd.visibility == PulseVisibility::Public
-                    && !self.observer_index.is_confined_space(upd.space_id)
+                    && !self.obs.observer_index.is_confined_space(upd.space_id)
                 {
                     public_deviating.push(upd.space_id);
                 } else {
                     confined_deviating.push(upd.space_id);
                 }
             }
-            self.telemetry_index.record_pulse(TelemetryPulseUpdate {
+            self.obs.telemetry_index.record_pulse(TelemetryPulseUpdate {
                 space_id: upd.space_id,
                 subtree_root: upd.subtree_root,
                 temporal_kind: upd.temporal_kind,
@@ -1583,13 +1524,14 @@ impl Runtime {
                 restrict_mask: upd.restrict_mask,
             });
         }
-        self.observer_index
+        self.obs
+            .observer_index
             .record_deviation_turn(public_deviating.as_slice(), confined_deviating.as_slice());
-        self.macro_epoch = delta.turn_macro_epoch;
-        self.telemetry_index.commit_epoch(self.macro_epoch);
+        self.obs.macro_epoch = delta.turn_macro_epoch;
+        self.obs.telemetry_index.commit_epoch(self.obs.macro_epoch);
 
         // 4. Commit depth-0 physical clock and caller hop budget.
-        self.physical_clock = delta.staged_clock;
+        self.obs.physical_clock = delta.staged_clock;
         *caller_hop_budget = delta.staged_budget;
 
         // 5. Notify external slot hook of committed evictions (strictly after `Active` commit, and
@@ -1598,7 +1540,7 @@ impl Runtime {
             for idx in 0..delta.eviction_count_entries() {
                 if let Some(ev) = delta.eviction_at(idx)
                     && let Some(victim_slot) = ev.exec_slot
-                    && self.pager.resident_state(ev.victim_id).is_none()
+                    && self.obs.pager.resident_state(ev.victim_id).is_none()
                 {
                     h.on_slot_evicted(ev.victim_id, victim_slot);
                 }

@@ -13,9 +13,8 @@
 //! 4. Paged (`lru=1`) vs Unpaged (`lru=16`) `0.000000` deterministic parity across
 //!    `effective_deviation_window`, `BoundaryStrain`, and `EphemeralOverlay`.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
@@ -40,8 +39,8 @@ use liminika_runtime::{
 
 #[derive(Debug, Default, Clone)]
 struct MemStore {
-    entries: Rc<RefCell<BTreeMap<String, DormantSpaceState>>>,
-    saves: Rc<RefCell<usize>>,
+    entries: Arc<Mutex<BTreeMap<String, DormantSpaceState>>>,
+    saves: Arc<Mutex<usize>>,
 }
 
 impl SpaceStateStore for MemStore {
@@ -58,7 +57,12 @@ impl SpaceStateStore for MemStore {
         rel_path: &str,
         _expect: liminika_runtime::StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        Ok(self.entries.borrow().get(rel_path).cloned())
+        Ok(self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(rel_path)
+            .cloned())
     }
 
     fn save_state(
@@ -67,9 +71,10 @@ impl SpaceStateStore for MemStore {
         _space_binding_blake3: [u8; 32],
         state: &DormantSpaceState,
     ) -> Result<(), StateStoreError> {
-        *self.saves.borrow_mut() += 1;
+        *self.saves.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         self.entries
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(rel_path.to_string(), state.clone());
         Ok(())
     }
@@ -729,7 +734,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
             )
             .expect("confined strain buildup");
     }
-    let saves_before_overlays = *store_b.saves.borrow();
+    let saves_before_overlays = *store_b.saves.lock().unwrap_or_else(|e| e.into_inner());
 
     // 3. Exhaust bounded pool capacity (`MAX_EPHEMERAL_OVERLAYS = 16`), prove 17th fails closed.
     let mut handles = Vec::new();
@@ -861,7 +866,10 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     );
 
     // Zero disk writes occurred during the entire overlay lifecycle!
-    assert_eq!(*store_b.saves.borrow(), saves_before_overlays);
+    assert_eq!(
+        *store_b.saves.lock().unwrap_or_else(|e| e.into_inner()),
+        saves_before_overlays
+    );
 
     // 6. Positive control (`LocalInclusive`) vs Twin-World 0-bit Non-Interference (`PublicOnly`).
     let local_view_b = rt_b.whole_view(TelemetryScope::LocalInclusive);

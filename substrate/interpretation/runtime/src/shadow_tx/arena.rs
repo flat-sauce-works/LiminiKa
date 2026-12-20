@@ -506,34 +506,63 @@ impl Drop for StagedTurnDelta {
     }
 }
 
+/// Heap-allocates a single empty [`StagedTurnDelta`] in a non-inlined frame so arena construction
+/// never stages `4 x StagedTurnDelta` (`~15 KiB`) on debug or WASM stacks.
+#[inline(never)]
+#[must_use]
+fn alloc_boxed_delta() -> Box<StagedTurnDelta> {
+    Box::new(StagedTurnDelta::empty_stack())
+}
+
 /// Reusable 4-slot public-zone speculative arena owned by [`crate::Runtime`].
 ///
 /// Strictly isolated from [`ConfinedShadowArena`]: public turns and `step_shadow_public` touch
-/// only this arena and never allocate inside or read from the confined arena.
+/// only this arena and never allocate inside or read from the confined arena. All four boxed slots
+/// are pre-allocated once at construction and moved in/out by 8-byte pointer (`0 B` heap alloc and
+/// `0` struct `memcpy` per turn).
 pub(crate) struct PublicShadowArena {
-    slots: [StagedTurnDelta; SHADOW_MAX_BRANCHES],
+    slots: [Option<Box<StagedTurnDelta>>; SHADOW_MAX_BRANCHES],
 }
+
+const _: () = assert!(
+    core::mem::size_of::<PublicShadowArena>()
+        <= SHADOW_MAX_BRANCHES * core::mem::size_of::<usize>()
+);
 
 impl PublicShadowArena {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
             slots: [
-                StagedTurnDelta::empty_stack(),
-                StagedTurnDelta::empty_stack(),
-                StagedTurnDelta::empty_stack(),
-                StagedTurnDelta::empty_stack(),
+                Some(alloc_boxed_delta()),
+                Some(alloc_boxed_delta()),
+                Some(alloc_boxed_delta()),
+                Some(alloc_boxed_delta()),
             ],
         }
     }
 
     #[inline(always)]
     pub(crate) fn slot_mut(&mut self, index: usize) -> &mut StagedTurnDelta {
-        &mut self.slots[index]
+        self.slots[index]
+            .get_or_insert_with(alloc_boxed_delta)
+            .as_mut()
+    }
+
+    /// Moves the pre-allocated slot pointer out without allocating or copying (`8 B` pointer move).
+    #[inline(always)]
+    pub(crate) fn take_slot(&mut self, index: usize) -> Box<StagedTurnDelta> {
+        self.slots[index].take().unwrap_or_else(alloc_boxed_delta)
+    }
+
+    /// Restores a previously taken slot pointer back into `index` (`0` alloc, `0` copy).
+    #[inline(always)]
+    pub(crate) fn restore_slot(&mut self, index: usize, slot: Box<StagedTurnDelta>) {
+        self.slots[index] = Some(slot);
     }
 
     pub(crate) fn clear_all(&mut self) {
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut().flatten() {
             slot.clear_fast();
         }
     }
@@ -544,32 +573,53 @@ impl PublicShadowArena {
 ///
 /// Scrubs all active elements and spare capacities after every confined turn (`Active` or
 /// `Disabled`), upon irreversible [`crate::Runtime::lock_broadcast_profile`], and on [`Drop`].
+/// Pre-allocates all four boxed slots once at construction (`0 B` alloc / `0` struct `memcpy` per
+/// turn).
 pub(crate) struct ConfinedShadowArena {
-    slots: [StagedTurnDelta; SHADOW_MAX_BRANCHES],
+    slots: [Option<Box<StagedTurnDelta>>; SHADOW_MAX_BRANCHES],
 }
+
+const _: () = assert!(
+    core::mem::size_of::<ConfinedShadowArena>()
+        <= SHADOW_MAX_BRANCHES * core::mem::size_of::<usize>()
+);
 
 impl ConfinedShadowArena {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
             slots: [
-                StagedTurnDelta::empty_stack(),
-                StagedTurnDelta::empty_stack(),
-                StagedTurnDelta::empty_stack(),
-                StagedTurnDelta::empty_stack(),
+                Some(alloc_boxed_delta()),
+                Some(alloc_boxed_delta()),
+                Some(alloc_boxed_delta()),
+                Some(alloc_boxed_delta()),
             ],
         }
     }
 
     #[inline(always)]
     pub(crate) fn slot_mut(&mut self, index: usize) -> &mut StagedTurnDelta {
-        &mut self.slots[index]
+        self.slots[index]
+            .get_or_insert_with(alloc_boxed_delta)
+            .as_mut()
+    }
+
+    /// Moves the pre-allocated confined slot pointer out without allocating or copying (`8 B`).
+    #[inline(always)]
+    pub(crate) fn take_slot(&mut self, index: usize) -> Box<StagedTurnDelta> {
+        self.slots[index].take().unwrap_or_else(alloc_boxed_delta)
+    }
+
+    /// Restores a previously taken confined slot pointer back into `index` (`0` alloc, `0` copy).
+    #[inline(always)]
+    pub(crate) fn restore_slot(&mut self, index: usize, slot: Box<StagedTurnDelta>) {
+        self.slots[index] = Some(slot);
     }
 
     /// Zero-scrubs all four speculative branch slots after a confined turn completes (`Active` or
-    /// `Disabled`), overwriting both active entries and spare heap capacities.
+    /// `Disabled`), overwriting both active entries and spare heap capacities in place (`0` alloc).
     pub(crate) fn scrub_turn(&mut self) {
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut().flatten() {
             slot.zero_scrub(false);
         }
     }
@@ -577,7 +627,7 @@ impl ConfinedShadowArena {
     /// Zero-scrubs all four speculative branch slots and releases all backing heap capacities to
     /// `0` (invoked on [`crate::Runtime::lock_broadcast_profile`] and [`Drop`]).
     pub(crate) fn zero_scrub(&mut self) {
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut().flatten() {
             slot.zero_scrub(true);
         }
     }
@@ -588,6 +638,7 @@ impl ConfinedShadowArena {
     pub(crate) fn retained_heap_capacity(&self) -> usize {
         self.slots
             .iter()
+            .flatten()
             .map(|s| s.extra_spaces.capacity() + s.extra_evictions.capacity())
             .sum()
     }

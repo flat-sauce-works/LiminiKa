@@ -58,9 +58,9 @@ fn scrub_trace_record(slot: &mut ShadowTraceRecord) {
 }
 
 fn collect_ordered_records(
-    critical: &[ShadowTraceRecord; TRACE_CRITICAL_CAPACITY],
+    critical: &[ShadowTraceRecord],
     critical_len: usize,
-    routine: &[ShadowTraceRecord; TRACE_ROUTINE_CAPACITY],
+    routine: &[ShadowTraceRecord],
     routine_len: usize,
     routine_head: usize,
 ) -> Vec<ShadowTraceRecord> {
@@ -85,8 +85,8 @@ fn collect_ordered_records(
 /// confined activity).
 #[derive(Debug, Clone)]
 pub struct PublicTraceStore {
-    critical: Box<[ShadowTraceRecord; TRACE_CRITICAL_CAPACITY]>,
-    routine: Box<[ShadowTraceRecord; TRACE_ROUTINE_CAPACITY]>,
+    critical: Box<[ShadowTraceRecord]>,
+    routine: Box<[ShadowTraceRecord]>,
     critical_len: usize,
     routine_len: usize,
     routine_head: usize,
@@ -102,12 +102,13 @@ impl Default for PublicTraceStore {
 }
 
 impl PublicTraceStore {
-    /// Allocates fixed-capacity public trace channels once (`~6 KiB`; `0` heap growth thereafter).
+    /// Allocates fixed-capacity public trace channels directly on the heap once (`~6 KiB`;
+    /// zero stack array staging and `0` heap growth thereafter).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            critical: Box::new([ShadowTraceRecord::empty(); TRACE_CRITICAL_CAPACITY]),
-            routine: Box::new([ShadowTraceRecord::empty(); TRACE_ROUTINE_CAPACITY]),
+            critical: vec![ShadowTraceRecord::empty(); TRACE_CRITICAL_CAPACITY].into_boxed_slice(),
+            routine: vec![ShadowTraceRecord::empty(); TRACE_ROUTINE_CAPACITY].into_boxed_slice(),
             critical_len: 0,
             routine_len: 0,
             routine_head: 0,
@@ -324,8 +325,8 @@ impl Drop for ConfinedTraceBatch {
 /// }
 /// ```
 pub struct ConfinedTraceStore {
-    critical: Box<[ShadowTraceRecord; TRACE_CRITICAL_CAPACITY]>,
-    routine: Box<[ShadowTraceRecord; TRACE_ROUTINE_CAPACITY]>,
+    critical: Box<[ShadowTraceRecord]>,
+    routine: Box<[ShadowTraceRecord]>,
     critical_len: usize,
     routine_len: usize,
     routine_head: usize,
@@ -341,12 +342,13 @@ impl Default for ConfinedTraceStore {
 }
 
 impl ConfinedTraceStore {
-    /// Allocates fixed-capacity confined trace channels once (`~6 KiB`; `0` heap growth thereafter).
+    /// Allocates fixed-capacity confined trace channels directly on the heap once (`~6 KiB`;
+    /// zero stack array staging and `0` heap growth thereafter).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            critical: Box::new([ShadowTraceRecord::empty(); TRACE_CRITICAL_CAPACITY]),
-            routine: Box::new([ShadowTraceRecord::empty(); TRACE_ROUTINE_CAPACITY]),
+            critical: vec![ShadowTraceRecord::empty(); TRACE_CRITICAL_CAPACITY].into_boxed_slice(),
+            routine: vec![ShadowTraceRecord::empty(); TRACE_ROUTINE_CAPACITY].into_boxed_slice(),
             critical_len: 0,
             routine_len: 0,
             routine_head: 0,

@@ -291,7 +291,7 @@ typedef int32_t lmnk_status_t;
 #define LMNK_SECTION_TRACE_BANK 1U
 #define LMNK_SECTION_BOUND_BANK 2U
 #define LMNK_SECTION_KERNEL_STATE 3U
-#define LMNK_SECTION_BLAKE3_DIGEST 0xFF01U
+#define LMNK_SECTION_CONTENT_HASH 0xFF01U
 #define LMNK_SECTION_SIGNATURE 0xFF02U
 
 /* -------------------------------------------------------------------------- */

@@ -15,7 +15,7 @@ use liminika_core::{
     CONTAINER_PROFILE_TRACE, CONTAINER_RESERVED_LEN, ContainerError, ContainerView,
     HDR_OFF_FORMAT_MINOR, HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_RESERVED, HDR_OFF_PROFILE_KIND,
     HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS,
-    SEC_OFF_FLAGS, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+    SEC_OFF_FLAGS, SECTION_ENTRY_BYTES, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
     SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compute_crc32_ieee, encode_container,
     encode_container_with_len, required_container_len, scale_authorized, scale_vector_64_q7,
 };
@@ -102,7 +102,7 @@ fn build_sample_lmnkc() -> Vec<u8> {
             payload: &sec0,
         },
         SectionInput {
-            kind: SECTION_KIND_BLAKE3_DIGEST,
+            kind: SECTION_KIND_CONTENT_HASH,
             flags: 0,
             payload: &sec1,
         },
@@ -134,7 +134,7 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
     let parsed = ContainerView::parse(&valid).expect("valid sample container");
     for (kind, expected_len) in [
         (SECTION_KIND_KERNEL_STATE, 20usize),
-        (SECTION_KIND_BLAKE3_DIGEST, 32usize),
+        (SECTION_KIND_CONTENT_HASH, 32usize),
         (SECTION_KIND_TRACE_BANK, 48usize),
     ] {
         let (entry, payload) = parsed.find_section(kind).expect("section present");

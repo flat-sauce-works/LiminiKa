@@ -472,8 +472,9 @@ struct TelemetryPlane {
 }
 
 impl TelemetryPlane {
-    fn new(space_count: usize) -> Self {
-        Self {
+    #[inline(never)]
+    fn new_boxed(space_count: usize) -> Box<Self> {
+        Box::new(Self {
             live: MapTelemetrySnapshot::empty(),
             prior_epoch_latch: MapTelemetrySnapshot::empty(),
             live_strain: BoundaryStrain::zeroed(),
@@ -488,7 +489,7 @@ impl TelemetryPlane {
             recorded_ids: Vec::new(),
             total_active_tensions: 0,
             scan_iterations: 0,
-        }
+        })
     }
 
     fn commit_epoch(&mut self, completed_epoch: LogicalEpoch) {
@@ -945,8 +946,8 @@ impl TelemetryPlane {
 /// `local_plane` so confidential or `local_only` activity never perturbs portable observers.
 #[derive(Debug, Clone)]
 pub struct MapTelemetryIndex {
-    public_plane: TelemetryPlane,
-    local_plane: TelemetryPlane,
+    public_plane: Box<TelemetryPlane>,
+    local_plane: Box<TelemetryPlane>,
     public_macro_epoch: LogicalEpoch,
     public_dirty_since_commit: bool,
 }
@@ -957,8 +958,8 @@ impl MapTelemetryIndex {
     #[must_use]
     pub fn new(space_count: usize) -> Self {
         Self {
-            public_plane: TelemetryPlane::new(space_count),
-            local_plane: TelemetryPlane::new(space_count),
+            public_plane: TelemetryPlane::new_boxed(space_count),
+            local_plane: TelemetryPlane::new_boxed(space_count),
             public_macro_epoch: LogicalEpoch::ZERO,
             public_dirty_since_commit: false,
         }
@@ -975,7 +976,7 @@ impl MapTelemetryIndex {
     /// Borrows the live (in-progress turn `t`) telemetry snapshot for `scope`.
     #[inline(always)]
     #[must_use]
-    pub const fn live_snapshot(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
+    pub fn live_snapshot(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
         match scope {
             TelemetryScope::PublicOnly => &self.public_plane.live,
             TelemetryScope::LocalInclusive => &self.local_plane.live,
@@ -985,7 +986,7 @@ impl MapTelemetryIndex {
     /// Borrows the committed prior-epoch (`t - 1`) latched telemetry snapshot for `scope`.
     #[inline(always)]
     #[must_use]
-    pub const fn prior_epoch_snapshot(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
+    pub fn prior_epoch_snapshot(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
         match scope {
             TelemetryScope::PublicOnly => &self.public_plane.prior_epoch_latch,
             TelemetryScope::LocalInclusive => &self.local_plane.prior_epoch_latch,
@@ -997,7 +998,7 @@ impl MapTelemetryIndex {
     /// [`TelemetryScope::LocalInclusive`]).
     #[inline(always)]
     #[must_use]
-    pub const fn live_strain(&self, scope: TelemetryScope) -> BoundaryStrain {
+    pub fn live_strain(&self, scope: TelemetryScope) -> BoundaryStrain {
         match scope {
             TelemetryScope::PublicOnly => self.public_plane.live_strain,
             TelemetryScope::LocalInclusive => self.local_plane.live_strain,
@@ -1007,7 +1008,7 @@ impl MapTelemetryIndex {
     /// Returns the prior-epoch (`t - 1`) latched [`BoundaryStrain`] for `scope`.
     #[inline(always)]
     #[must_use]
-    pub const fn prior_strain(&self, scope: TelemetryScope) -> BoundaryStrain {
+    pub fn prior_strain(&self, scope: TelemetryScope) -> BoundaryStrain {
         match scope {
             TelemetryScope::PublicOnly => self.public_plane.prior_strain,
             TelemetryScope::LocalInclusive => self.local_plane.prior_strain,
@@ -1018,7 +1019,7 @@ impl MapTelemetryIndex {
     /// isolated telemetry plane (`public_plane` never scans unrecorded `local_only` slots).
     #[inline(always)]
     #[must_use]
-    pub const fn plane_scan_iterations(&self, scope: TelemetryScope) -> u64 {
+    pub fn plane_scan_iterations(&self, scope: TelemetryScope) -> u64 {
         match scope {
             TelemetryScope::PublicOnly => self.public_plane.scan_iterations,
             TelemetryScope::LocalInclusive => self.local_plane.scan_iterations,

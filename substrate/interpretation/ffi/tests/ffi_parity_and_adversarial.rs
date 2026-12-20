@@ -13,7 +13,7 @@ use core::ptr;
 use liminika_core::{
     BoundBank, BoundSummary, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
     CONTAINER_FLAG_SNAPSHOT, CONTAINER_FORMAT_VERSION, CONTAINER_PROFILE_STATE,
-    CONTAINER_SIGNATURE, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+    CONTAINER_SIGNATURE, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
     SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, TraceBank, TraceDeposit,
 };
 use liminika_ffi::*;
@@ -552,7 +552,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         LmnkSectionInput {
             payload: sec_b3.as_ptr(),
             payload_len: sec_b3.len(),
-            kind: SECTION_KIND_BLAKE3_DIGEST,
+            kind: SECTION_KIND_CONTENT_HASH,
             flags: 0,
             reserved: 0,
         },
@@ -664,12 +664,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     assert_eq!(
         // SAFETY: Valid container and view output.
         unsafe {
-            lmnk_container_find_section(
-                buf.as_ptr(),
-                written,
-                SECTION_KIND_BLAKE3_DIGEST,
-                &mut view,
-            )
+            lmnk_container_find_section(buf.as_ptr(), written, SECTION_KIND_CONTENT_HASH, &mut view)
         },
         LMNK_OK
     );

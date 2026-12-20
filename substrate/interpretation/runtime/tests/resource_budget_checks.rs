@@ -9,6 +9,7 @@
 
 use core::mem::{align_of, size_of};
 
+use liminika_codec::SealedExportLease;
 use liminika_core::{BoundBank, TraceBank};
 use liminika_kernel::{
     KernelDecision, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
@@ -21,9 +22,10 @@ use liminika_liminal::{
 };
 use liminika_runtime::{
     AbsenceClockMode, AxisTelemetryEntry, AxisTelemetrySnapshot, AxisTelemetrySource,
-    BrokerActionReason, BrokerRecencyView, DecayUnitSec, GraphBlueprint, NoopStateStore,
-    ObserverIndex, PageLocator, Runtime, SpaceBlueprint, SpaceEpochHeader, SpaceId, StepRequest,
-    TelemetryScope, TopologyGraph, WallClockSec, WholeView,
+    BroadcastProfile, BrokerActionReason, BrokerRecencyView, DecayUnitSec, GraphBlueprint,
+    NoopStateStore, ObserverIndex, OverlayHandle, PageLocator, PublicBroadcastView, Runtime,
+    SpaceBlueprint, SpaceEpochHeader, SpaceId, StepRequest, TelemetryScope, TopologyGraph,
+    WallClockSec, WholeView,
 };
 
 struct ZeroLoadTelemetry;
@@ -92,11 +94,21 @@ fn pod_wire_and_telemetry_size_budgets() {
         size_of::<AxisTelemetrySnapshot>()
     );
 
-    // Zero-copy host observation handles stay pointer-sized bundles.
+    // Compact Runtime stack footprint (<= 2 KiB) & pointer-sized observation handles.
     assert!(
-        size_of::<WholeView<'_>>() <= 64,
-        "WholeView exceeded 64 B handle budget (got {} B)",
+        size_of::<Runtime>() <= 2_048,
+        "Runtime exceeded 2,048 B stack budget (got {} B)",
+        size_of::<Runtime>()
+    );
+    assert!(
+        size_of::<WholeView<'_>>() <= 24,
+        "WholeView exceeded 24 B handle budget (got {} B)",
         size_of::<WholeView<'_>>()
+    );
+    assert!(
+        size_of::<PublicBroadcastView<'_>>() <= 32,
+        "PublicBroadcastView exceeded 32 B handle budget (got {} B)",
+        size_of::<PublicBroadcastView<'_>>()
     );
     assert!(
         size_of::<BrokerRecencyView<'_>>() <= 24,
@@ -106,8 +118,8 @@ fn pod_wire_and_telemetry_size_budgets() {
     println!(
         "POD budgets: PortObservation={}B, BoundaryPulse={}B, KernelState={}B, SpaceTopology={}B, \
          SpaceEpochHeader={}B, TraceBank<16>={}B, BoundBank<2>={}B, \
-         AxisTelemetryEntry={}B, AxisTelemetrySnapshot={}B, WholeView={}B, \
-         BrokerRecencyView={}B",
+         AxisTelemetryEntry={}B, AxisTelemetrySnapshot={}B, Runtime={}B, WholeView={}B, \
+         PublicBroadcastView={}B, BrokerRecencyView={}B",
         size_of::<PortObservation>(),
         size_of::<BoundaryPulse>(),
         size_of::<KernelState>(),
@@ -117,9 +129,21 @@ fn pod_wire_and_telemetry_size_budgets() {
         size_of::<BoundBank<2>>(),
         size_of::<AxisTelemetryEntry>(),
         size_of::<AxisTelemetrySnapshot>(),
+        size_of::<Runtime>(),
         size_of::<WholeView<'_>>(),
+        size_of::<PublicBroadcastView<'_>>(),
         size_of::<BrokerRecencyView<'_>>(),
     );
+}
+
+#[test]
+fn runtime_core_handles_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<Runtime>();
+    assert_send_sync::<BroadcastProfile>();
+    assert_send_sync::<OverlayHandle>();
+    assert_send_sync::<SealedExportLease>();
 }
 
 #[test]

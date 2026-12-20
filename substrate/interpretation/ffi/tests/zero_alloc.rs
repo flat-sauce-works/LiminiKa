@@ -13,7 +13,7 @@ use std::ptr;
 
 use liminika_core::{
     BoundSummary, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT,
-    CONTAINER_PROFILE_STATE, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+    CONTAINER_PROFILE_STATE, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
     SECTION_KIND_TRACE_BANK,
 };
 use liminika_ffi::*;
@@ -251,7 +251,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         LmnkSectionInput {
             payload: p_b3.as_ptr(),
             payload_len: p_b3.len(),
-            kind: SECTION_KIND_BLAKE3_DIGEST,
+            kind: SECTION_KIND_CONTENT_HASH,
             flags: 0,
             reserved: 0,
         },
@@ -365,7 +365,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         lmnk_container_find_section(
             cbuf.as_ptr(),
             written,
-            SECTION_KIND_BLAKE3_DIGEST,
+            SECTION_KIND_CONTENT_HASH,
             &mut sview,
         )
     };

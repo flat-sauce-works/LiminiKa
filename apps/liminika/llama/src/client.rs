@@ -76,7 +76,7 @@ pub struct SsePostParams<'a> {
 
 /// Abstract stream transport separating pure client logic (`0 std::net`) from physical loopback
 /// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
-pub trait StreamTransport {
+pub trait StreamTransport: Send {
     /// Sends a `POST` request with `body` to `endpoint` + `path` and streams decoded [`TokenEvent`]
     /// chunks to `on_event`.
     fn execute_sse_post(
