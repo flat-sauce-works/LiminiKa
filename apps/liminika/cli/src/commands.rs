@@ -1034,8 +1034,8 @@ fn cmd_verify<W: Write>(
     }
 
     let verified = verify_lmnkp(bytes, &policy)?;
-    let (_bp, graph) =
-        verified.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
+    let (_bp, audited) =
+        verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
     let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
 
     if json {
@@ -1048,9 +1048,9 @@ fn cmd_verify<W: Write>(
             verified.integrity.trust_level,
             verified.integrity.algorithm,
             digest_hex,
-            graph.len(),
+            audited.len(),
             verified.document.resources.len(),
-            graph.public_base_crc32(),
+            audited.public_base_crc32(),
         );
         return write_line(out, &payload);
     }
@@ -1064,9 +1064,9 @@ fn cmd_verify<W: Write>(
             verified.integrity.trust_level,
             verified.integrity.algorithm,
             digest_hex,
-            graph.len(),
+            audited.len(),
             verified.document.resources.len(),
-            graph.public_base_crc32(),
+            audited.public_base_crc32(),
         ),
     )
 }

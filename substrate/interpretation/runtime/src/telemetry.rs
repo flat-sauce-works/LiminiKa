@@ -4,9 +4,7 @@
 //! Domain-agnostic physical telemetry source trait ([`AxisTelemetrySource`]) feeding
 //! `Lv.2` [`liminika_core::BoundBank`] axes without coupling to any specific hardware backend.
 
-/// Number of default turn-cadence physical bound axes tracked by `liminika-runtime` (`2`, e.g.,
-/// memory/capacity utilization and latency/compute utilization).
-pub const RUNTIME_BOUND_AXES: usize = 2;
+pub use liminika_codec::RUNTIME_BOUND_AXES;
 
 /// Supplies normalized Q0.15 (`0..=32768`) physical load samples and optional external fault flags.
 pub trait AxisTelemetrySource {

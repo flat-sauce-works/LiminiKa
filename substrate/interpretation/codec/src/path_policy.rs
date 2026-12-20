@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/src/path_policy.rs
+// name: substrate/interpretation/codec/src/path_policy.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! OS-independent pure-string path policy for untrusted archive entry names and relative storage

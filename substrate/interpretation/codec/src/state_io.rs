@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/src/state_io.rs
+// name: substrate/interpretation/codec/src/state_io.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure `R1` `.lmnkl` dormant state codec (`CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`) and
@@ -23,6 +23,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{AgeEpochs, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag};
 
+use crate::RUNTIME_BOUND_AXES;
 use crate::clock::{DecayUnitSec, WallClockSec};
 use crate::integrity_codec::{
     IntegrityError, IntegrityPolicy, seal_container_sections_with_port,
@@ -39,7 +40,6 @@ use crate::state_store::{
     SpaceStateMeta, SpaceStateStore, StateLoadExpectation, StateStoreError,
     StateVerificationFailure, scrub_vec_capacity,
 };
-use crate::telemetry::RUNTIME_BOUND_AXES;
 
 const SPACE_STATE_META_BYTES: usize = 112;
 const KERNEL_STATE_BYTES: usize = POD_SIZE_KERNEL_STATE;
@@ -857,9 +857,9 @@ fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<RUNTIME_BOUND_AXES>, StateIoE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blueprint::compute_space_binding_crc32;
     use crate::ports::{CryptoError, MemorySlotStore};
     use crate::state_store::STATE_META_FLAG_LOCAL_ONLY;
-    use crate::topology_graph::compute_space_binding_crc32;
     use liminika_core::compute_crc32_ieee;
     use liminika_liminal::{
         POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_CROSS_KIND_TENSION,

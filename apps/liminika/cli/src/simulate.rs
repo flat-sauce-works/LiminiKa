@@ -1002,8 +1002,9 @@ pub fn simulate_lmnkp_bytes(
 ) -> Result<(VerifiedPackage, SimulationReport), LmnkPackageError> {
     let verified = verify_lmnkp_bytes(bytes, policy)?;
     let seal = verify_lmnkp_public_seal(&verified);
-    let (bp, graph) =
-        verified.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
+    let (bp, audited) =
+        verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
+    let graph = TopologyGraph::from_audited_blueprint(audited);
     let schedule = build_default_schedule(&graph, max_steps);
     let mut report = simulate_blueprint_events(&bp, &schedule)?;
     if !seal.passed && report.violation.is_none() {

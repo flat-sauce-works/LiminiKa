@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/src/integrity_codec.rs
+// name: substrate/interpretation/codec/src/integrity_codec.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure `R1` canonical cryptographic integrity transcript framing and verification over

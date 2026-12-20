@@ -1,12 +1,12 @@
 // name: platform/process/src/launcher.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Verified non-shell child-process launcher consuming [`liminika_runtime::VerifiedLaunchPermit`].
+//! Verified non-shell child-process launcher consuming [`liminika_codec::VerifiedLaunchPermit`].
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use liminika_runtime::{ProcessError, VerifiedLaunchPermit};
+use liminika_codec::{ProcessError, VerifiedLaunchPermit};
 
 use crate::acl::validate_executable_path;
 

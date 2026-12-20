@@ -4,13 +4,13 @@
 //! Frozen physical local filesystem capability layer (`liminika-platform-fs`, `Rank 2`).
 //!
 //! Confines local filesystem syscalls, symlink/NTFS reparse guards, `PathOpenGuard`, and atomic
-//! temporary-file replacement into one zero-dependency crate strictly over `R1 liminika-runtime`:
+//! temporary-file replacement into one zero-dependency crate strictly over `R1 liminika-codec`:
 //! - `0` external dependencies (no `getrandom`, no `zeroize`).
 //! - `0` `std::net`, `0` `std::process`, `0` `std::env`.
 //! - `0` `Rank 0` imports (`Law R2 = 0`).
-//! - Delegates Windows owner-only ACL enforcement to an injected [`liminika_runtime::FileAclEnforcer`]
+//! - Delegates Windows owner-only ACL enforcement to an injected [`liminika_codec::FileAclEnforcer`]
 //!   (mandatory non-`Option` argument on `#[cfg(windows)]`) and delegates temp-file nonces to an
-//!   injected [`liminika_runtime::TempNonceSource`].
+//!   injected [`liminika_codec::TempNonceSource`].
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

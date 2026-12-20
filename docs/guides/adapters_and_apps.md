@@ -51,7 +51,7 @@ If your application manages its own persistence, topology, or runtime and needs 
 liminika-llm = { path = "../LiminiKa/adapters/llm", default-features = false }
 ```
 
-This builds `liminika-llm` strictly over `Lv.0..=Lv.2` (`liminika-liminal`, `liminika-kernel`, `liminika-core`) with zero dependency on `liminika-runtime`, `platform/*`, or `liminika-spec`.
+This builds `liminika-llm` strictly over `Lv.0..=Lv.2` (`liminika-liminal`, `liminika-kernel`, `liminika-core`) with zero dependency on `liminika-codec`, `liminika-runtime`, `platform/*`, or `liminika-spec`.
 
 ---
 

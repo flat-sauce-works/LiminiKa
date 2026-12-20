@@ -119,7 +119,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-04",
         anchor_id: "cell-envelope-unsafe-declassify",
-        title: "Unsafe Air-Gap (14/15 forbid) & Declassify Constitution",
+        title: "Unsafe Air-Gap (15/16 forbid) & Declassify Constitution",
         segment: CircularSegment::EnvelopeSystem,
         branch: EnvelopeBranch::Static,
         axis_role: "Envelope",
@@ -365,7 +365,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade",
         ),
         veto_anchor: (
-            "substrate/interpretation/runtime/src/state_store.rs",
+            "substrate/interpretation/codec/src/state_store.rs",
             "dormant_space_state_zero_scrub_clears_all_confidential_fields",
         ),
     },
@@ -423,18 +423,18 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         branch: EnvelopeBranch::Gate,
         axis_role: "Interpret (R1)",
         root_domain: "State",
-        owning_crate: "liminika-runtime",
+        owning_crate: "liminika-codec",
         rule_mask: "3-section .lmnkl parity, 3-stage .lmnkp ZIP reject",
         duality: concat!(
             "Admits sealed portable archives and authenticated slot bytes over abstract ports; ",
             "rejects downgrade, smuggling, and surplus entries"
         ),
         positive_anchor: (
-            "substrate/interpretation/runtime/src/state_io.rs",
+            "substrate/interpretation/codec/src/state_io.rs",
             "lmnkl_v3_roundtrips_and_enforces_downgrade_and_binding_over_memory_slot_store",
         ),
         veto_anchor: (
-            "substrate/interpretation/runtime/src/package.rs",
+            "substrate/interpretation/codec/src/package.rs",
             "canonical_zip_manifest_and_surplus_entry_hardening_fail_closed",
         ),
     },

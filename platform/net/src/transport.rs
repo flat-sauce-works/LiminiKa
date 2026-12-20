@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use liminika_runtime::{EgressPermit, NetError};
+use liminika_codec::{EgressPermit, NetError};
 
 use crate::endpoint::{LoopbackEndpoint, LoopbackHost};
 

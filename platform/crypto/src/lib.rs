@@ -7,8 +7,8 @@
 //! `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`):
 //! - `0` `std::fs`, `0` `std::net`, `0` `std::process`, `0` `std::env`.
 //! - `0` `Rank 0` imports (`Law R2 = 0`).
-//! - Implements [`liminika_runtime::TempNonceSource`], [`liminika_runtime::StateSealCipher`],
-//!   [`liminika_runtime::SignatureVerifier`], and [`liminika_runtime::KeyProvider`].
+//! - Implements [`liminika_codec::TempNonceSource`], [`liminika_codec::StateSealCipher`],
+//!   [`liminika_codec::SignatureVerifier`], and [`liminika_codec::KeyProvider`].
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -16,7 +16,7 @@
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use liminika_runtime::{
+use liminika_codec::{
     CONTENT_HASH_BYTES, CryptoError, DormantSpaceState, HashAlgorithm, IntegrityError,
     IntegrityPolicy, IntegrityReport, KeyProvider, LmnkPackageError, PUBLIC_KEY_BYTES,
     SECRET_KEY_SEED_BYTES, SIGNATURE_BYTES, SignatureVerifier, StateIoError, StateLoadExpectation,
@@ -414,7 +414,7 @@ pub fn verify_lmnkp_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liminika_runtime::{
+    use liminika_codec::{
         ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, IntegrityTrustLevel,
         digest_to_hex, parse_hex_digest,
     };

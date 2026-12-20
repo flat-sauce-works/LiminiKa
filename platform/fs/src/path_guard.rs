@@ -5,13 +5,13 @@
 //!
 //! Pure-string Track A validation ([`validate_archive_relative_path`], [`PathGuardError`],
 //! [`is_windows_reserved_device_name`], [`validate_path_segment`]) is defined in
-//! `liminika_runtime::path_policy` (zero `std::fs`, WASM-compatible) and re-exported here alongside
+//! `liminika_codec::path_policy` (zero `std::fs`, WASM-compatible) and re-exported here alongside
 //! local filesystem Track B checks.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-pub use liminika_runtime::path_policy::{
+pub use liminika_codec::path_policy::{
     MAX_ARCHIVE_PATH_BYTES, PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
     is_windows_reserved_device_name, validate_archive_relative_path, validate_path_segment,
 };

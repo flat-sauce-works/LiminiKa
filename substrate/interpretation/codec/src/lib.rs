@@ -1,0 +1,73 @@
+// name: substrate/interpretation/codec/src/lib.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Pure `R1` domain-agnostic codec, capability-port, and static blueprint auditing substrate
+//! (`liminika-codec`, `Lv.3`, `#![forbid(unsafe_code)]`, `0` external deps, `0 float`, `0 std::fs`,
+//! WASM-compatible).
+//!
+//! Built strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, `Lv.2 liminika-core`, and
+//! sibling `R1 liminika-spec`, providing the single unidirectional `spec -> codec -> runtime`
+//! boundary and allowing all `platform/*` realization shells to stay strictly `0 runtime`:
+//! - [`clock`]: Two-axis wall-clock (`WallClockSec`, `DecayUnitSec`, `AbsenceClockMode`,
+//!   `MonotonicWallClock`) and broker hysteresis (`HoldTicks`) primitives.
+//! - [`path_policy`]: OS-independent pure-string POSIX archive/relative path sanitizer.
+//! - [`ports`]: Pure `R1` abstract capability ports, affine enforcement permits, and `Copy`
+//!   zero-`String` security errors under the Non-Definition of Realization principle.
+//! - [`state_store`]: Pure in-memory persistence boundary ([`DormantSpaceState`],
+//!   [`SpaceStateStore`], [`NoopStateStore`]) and zero-`unsafe` capacity scrubbers.
+//! - [`integrity_codec`]: Pure `R1` canonical cryptographic integrity transcript framing over
+//!   [`StateSealCipher`], [`SignatureVerifier`], and [`KeyProvider`].
+//! - [`state_io`]: Pure `R1` `.lmnkl` v3 codec and generic port-backed [`SealedStateStore`].
+//! - [`blueprint`]: Static graph blueprint types, deterministic CRC32 digests, public-eligibility
+//!   predicate, and fail-closed [`audit_blueprint`] SSOT producing [`AuditedBlueprint`].
+//! - [`spec_compiler`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
+//!   [`AuditedBlueprint`].
+//! - [`package`]: Pure `R1` PKZIP Store-only `.lmnkp` package builder and verifier.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+/// Static graph blueprint types, CRC32 digests, and fail-closed `audit_blueprint` SSOT.
+pub mod blueprint;
+/// Runtime wall-clock, two-axis absence clock, and broker duration primitives.
+pub mod clock;
+/// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.
+pub mod integrity_codec;
+/// Pure `R1` PKZIP Store-only `.lmnkp` package builder and three-stage verifier.
+pub mod package;
+/// OS-independent pure-string POSIX relative path sanitizer (zero `std::fs`).
+pub mod path_policy;
+/// Pure `R1` abstract capability ports, affine permits, and `Copy` zero-`String` error types.
+pub mod ports;
+/// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `AuditedBlueprint`.
+pub mod spec_compiler;
+/// Pure `R1` `.lmnkl` v3 codec and generic port-backed `SealedStateStore`.
+pub mod state_io;
+/// Pure in-memory persistence boundary (`DormantSpaceState`, `SpaceStateStore`, `NoopStateStore`).
+pub mod state_store;
+mod zip_codec;
+
+/// Number of default turn-cadence physical bound axes tracked by `liminika-runtime` (`2`, e.g.,
+/// memory/capacity utilization and latency/compute utilization).
+pub const RUNTIME_BOUND_AXES: usize = 2;
+
+/// Universal 4-extension model: portable UTF-8 boundary blueprint extension (`"lmnk"`).
+pub const EXT_BLUEPRINT: &str = "lmnk";
+/// Universal 4-extension model: local-only dormant state extension (`"lmnkl"`).
+pub const EXT_LOCAL_STATE: &str = "lmnkl";
+/// Universal 4-extension model: local disposable executor cache extension (`"lmnkc"`).
+pub const EXT_CACHE: &str = "lmnkc";
+/// Universal 4-extension model: portable boundary-validated package extension (`"lmnkp"`).
+pub const EXT_PACKAGE: &str = "lmnkp";
+
+pub use liminika_spec::SpecDocument;
+
+pub use self::blueprint::*;
+pub use self::clock::*;
+pub use self::integrity_codec::*;
+pub use self::package::*;
+pub use self::path_policy::*;
+pub use self::ports::*;
+pub use self::spec_compiler::*;
+pub use self::state_io::*;
+pub use self::state_store::*;

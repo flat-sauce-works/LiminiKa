@@ -237,7 +237,7 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         type_name: "DormantSpaceState",
         forbid_derives: false,
         move_only: false,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/state_store.rs"),
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/state_store.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "OverlayTransientState",
@@ -351,6 +351,7 @@ pub const EA04_SCRUB_CALLEE_NAMES: &[&str] = &[
 /// Source directory prefixes scanned by Axiom EA-04-4 for `PublicOnly` match-arm and `public_*`
 /// function body isolation.
 pub const EA04_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
+    "substrate/interpretation/codec/src/",
     "substrate/interpretation/runtime/src/",
     "adapters/llm/src/",
     "apps/liminika/llama/src/",

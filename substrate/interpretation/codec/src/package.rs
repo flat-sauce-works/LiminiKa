@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/src/package.rs
+// name: substrate/interpretation/codec/src/package.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure `R1` PKZIP Store-only (Method 0) `.lmnkp` distribution package layer (`0` external deps,
@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
 
 use liminika_core::{
     CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
@@ -18,6 +17,8 @@ use liminika_core::{
 use liminika_kernel::{PhysicalBoundSpec, ResidualPolicy};
 use liminika_spec::{SpecDocument, SpecHash, parse_and_validate_lmnk};
 
+use crate::RUNTIME_BOUND_AXES;
+use crate::blueprint::{AuditedBlueprint, GraphBlueprint, audit_blueprint};
 use crate::clock::WallClockSec;
 use crate::integrity_codec::{
     ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, IntegrityError,
@@ -33,8 +34,6 @@ use crate::ports::{HashAlgorithm, KeyProvider, SignatureVerifier, StateSealCiphe
 use crate::spec_compiler::{
     SpecCompileError, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
 };
-use crate::telemetry::RUNTIME_BOUND_AXES;
-use crate::topology_graph::{GraphBlueprint, TopologyGraph};
 use crate::zip_codec::{
     PKZIP_CD_FIXED_BYTES, PKZIP_EOCD_FIXED_BYTES, PKZIP_LFH_FIXED_BYTES, StagedZipEntry,
     build_zip_from_slices, parse_and_validate_zip_bytes,
@@ -589,24 +588,24 @@ pub struct VerifiedPackage {
 }
 
 impl VerifiedPackage {
-    /// Rebuilds the [`GraphBlueprint`] and immutable [`TopologyGraph`] directly from the verified
-    /// portable `source.lmnk` inside this `.lmnkp` package.
+    /// Rebuilds the [`GraphBlueprint`] and proof-carrying [`AuditedBlueprint`] directly from the
+    /// verified portable `source.lmnk` inside this `.lmnkp` package.
     ///
     /// # Errors
-    /// Returns [`SpecCompileError`] if compilation or `TopologyGraph` verification fails.
-    pub fn rebuild_graph(
+    /// Returns [`SpecCompileError`] if compilation or static blueprint auditing fails.
+    pub fn rebuild_audited_blueprint(
         &self,
         default_bounds: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
         default_residual: ResidualPolicy,
-    ) -> Result<(GraphBlueprint, Arc<TopologyGraph>), SpecCompileError> {
+    ) -> Result<(GraphBlueprint, AuditedBlueprint), SpecCompileError> {
         let blueprint = compile_spec_to_blueprint(
             &self.document,
             LMNKP_ENTRY_SOURCE,
             default_bounds,
             default_residual,
         )?;
-        let graph = TopologyGraph::from_blueprint(&blueprint)?;
-        Ok((blueprint, graph))
+        let audited = audit_blueprint(&blueprint)?;
+        Ok((blueprint, audited))
     }
 
     /// Extracts and verifies the raw payload bytes of a sealed immutable resource container
@@ -919,12 +918,12 @@ where
         default_runtime_bounds(),
         default_runtime_residual(),
     )?;
-    let graph = TopologyGraph::from_blueprint(&bp).map_err(SpecCompileError::from)?;
+    let audited = audit_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     let canonical_lmnk = portable_doc.render_canonical();
     let manifest = format_manifest_json(
-        graph.public_base_crc32(),
-        graph.len(),
+        audited.public_base_crc32(),
+        audited.len(),
         portable_doc.resources.len(),
         hash_algo,
         LMNKP_ENTRY_SOURCE,
@@ -960,7 +959,7 @@ where
         let container_bytes = seal_container_sections_with_port(
             hash_algo,
             CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
-            graph.public_base_crc32(),
+            audited.public_base_crc32(),
             WallClockSec::ZERO,
             &[sec],
             cipher,
@@ -1066,13 +1065,13 @@ pub fn verify_lmnkp_with_port(
         document,
     };
 
-    let (_bp, graph) =
-        verified.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
+    let (_bp, audited) =
+        verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
 
     verify_manifest_json(
         &manifest_str,
-        graph.public_base_crc32(),
-        graph.len(),
+        audited.public_base_crc32(),
+        audited.len(),
         verified.document.resources.len(),
         verified.integrity.algorithm,
     )?;
@@ -1101,12 +1100,12 @@ pub fn verify_lmnkp_with_port(
         let payload =
             verified.extract_immutable_resource_with_port(&res.name, policy, cipher, sig_port)?;
         let res_topo_crc = verified.resource_container_topology_crc32(&res.name)?;
-        if res_topo_crc != graph.public_base_crc32() {
+        if res_topo_crc != audited.public_base_crc32() {
             return Err(LmnkPackageError::MalformedArchive(format!(
                 "resource container '{}' topology_crc32 0x{res_topo_crc:08X} does not match \
                  graph public_base_crc32 0x{:08X}",
                 res.name,
-                graph.public_base_crc32()
+                audited.public_base_crc32()
             )));
         }
         let (res_algo, expected_hex) = match &res.digest {
@@ -1145,7 +1144,7 @@ pub fn verify_lmnkp_bytes_with_port(
 mod tests {
     use super::*;
     use crate::ports::CryptoError;
-    use crate::spec_compiler::compile_lmnk_source_to_graph;
+    use crate::spec_compiler::compile_lmnk_source_to_audited_blueprint;
     use liminika_core::compute_crc32_ieee;
 
     #[derive(Clone, Copy)]
@@ -1293,7 +1292,7 @@ mod tests {
         assert_eq!(&valid[cd_pos + 38..cd_pos + 42], &0u32.to_le_bytes());
 
         // 2. Tampered manifest.json (mismatched space_count) must fail closed even when resealed.
-        let (_, _, graph) = compile_lmnk_source_to_graph(
+        let (_, _, audited) = compile_lmnk_source_to_audited_blueprint(
             src,
             LMNKP_ENTRY_SOURCE,
             default_runtime_bounds(),
@@ -1305,7 +1304,7 @@ mod tests {
              \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 99,\n  \
              \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
              \"source_entry\": \"source.lmnk\"\n}}\n",
-            graph.public_base_crc32()
+            audited.public_base_crc32()
         );
         let mut b = LmnkPackageBuilder::new();
         b.add_entry(LMNKP_ENTRY_MANIFEST, bad_manifest.into_bytes(), false)
@@ -1331,7 +1330,7 @@ mod tests {
              \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 1,\n  \
              \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
              \"source_entry\": \"source.lmnk\"\n}}\n",
-            graph.public_base_crc32()
+            audited.public_base_crc32()
         );
         let mut b2 = LmnkPackageBuilder::new();
         b2.add_entry(LMNKP_ENTRY_MANIFEST, good_manifest.into_bytes(), false)

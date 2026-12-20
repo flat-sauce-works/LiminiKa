@@ -52,7 +52,7 @@ cargo xtask --sync-maps
 
 ---
 
-## 3. Core Targets (`#![no_std]` & 7-Crate `wasm32`), Clippy & Rustdoc
+## 3. Core Targets (`#![no_std]` & 8-Crate `wasm32`), Clippy & Rustdoc
 
 Unset `RUSTFLAGS` before `wasm32-unknown-unknown` builds so x86-64 target features do not leak:
 
@@ -62,11 +62,12 @@ cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-typ
 cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# 7-crate WebAssembly portability (liminal, kernel, core, spec, runtime, projection, llm)
+# 8-crate WebAssembly portability (liminal, kernel, core, spec, codec, runtime, projection, llm)
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
+cargo rustc --locked --target wasm32-unknown-unknown -p liminika-codec --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-runtime --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
@@ -186,6 +187,6 @@ cd fuzz && cargo +nightly fuzz run lmnkc_container
 ### Three-Layer GitHub Actions CI (`.github/workflows/`)
 
 - **Layer 1 (`ci.yml` — `license-ip-gate` + decoupled `eval-supply-chain-gate`)**: `license-ip-gate` is mandatory on every PR (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `archive/fixtures/` / `archive/eval/benchmarks.md`, fail-closed `cargo deny --locked` across root `deny.toml`, and `cargo run --locked -p xtask -- --check-copyleft`). `eval-supply-chain-gate` audits `archive/eval/candle_eval/deny.toml` on eval-path changes and scheduled runs without blocking unrelated core PRs.
-- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`, `persist-credentials: false`)**: `hygiene-and-arch-check` (`xtask --fix --check`, dynamic workspace + `archive/eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`, and `cargo test --locked -p xtask`), `cpp-build-matrix` (Linux/Windows with `-DLMNK_TEST_SHARED=ON`, Windows `-G "NMake Makefiles"`, and Linux ASan/UBSan), `rust-check-matrix` (Linux/Windows + 7-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + Linux `fuzz/` compile check), `macos-unified-check` (consolidated macOS Rust + C11/C++20 static & shared CTest), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-llm --no-default-features`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`).
+- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`, `persist-credentials: false`)**: `hygiene-and-arch-check` (`xtask --fix --check`, dynamic workspace + `archive/eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`, and `cargo test --locked -p xtask`), `cpp-build-matrix` (Linux/Windows with `-DLMNK_TEST_SHARED=ON`, Windows `-G "NMake Makefiles"`, and Linux ASan/UBSan), `rust-check-matrix` (Linux/Windows + 8-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + Linux `fuzz/` compile check), `macos-unified-check` (consolidated macOS Rust + C11/C++20 static & shared CTest), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-llm --no-default-features`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`).
 - **Layer 3 (`autofix.yml` — standalone workflow)**: On-demand `cargo xtask --fix` + `--sync-maps` refresh committing directly for same-repo branches (with `persist-credentials: false` across all workflows and scoped push header) or uploading an `autofix.patch` artifact for external forks.
 - **Supply-Chain Pinning**: Every third-party GitHub Action across `.github/workflows/` is pinned to an immutable 40-character commit SHA (with version tag comments); when upgrading an action, update it to a verified full commit SHA rather than a mutable tag.

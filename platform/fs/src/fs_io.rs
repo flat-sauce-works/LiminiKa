@@ -4,10 +4,10 @@
 //! Thin physical filesystem I/O shell (`liminika-platform-fs`, `Rank 2`, `0` external deps,
 //! `0 std::net`, `0 std::process`, `0 std::env`, `0 Rank 0` imports).
 //!
-//! Realizes [`liminika_runtime::RawSlotStore`] via [`FsSlotStore`] and provides hardened atomic
+//! Realizes [`liminika_codec::RawSlotStore`] via [`FsSlotStore`] and provides hardened atomic
 //! file primitives with `PathOpenGuard`, ancestor symlink/reparse checks, caller-injected 128-bit
-//! temp-file nonces ([`liminika_runtime::TempNonceSource`]), and mandatory Windows ACL delegation
-//! ([`liminika_runtime::FileAclEnforcer`]).
+//! temp-file nonces ([`liminika_codec::TempNonceSource`]), and mandatory Windows ACL delegation
+//! ([`liminika_codec::FileAclEnforcer`]).
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
-use liminika_runtime::FileAclEnforcer;
-use liminika_runtime::{
+use liminika_codec::FileAclEnforcer;
+use liminika_codec::{
     AclEnforceError, CryptoError, IntegrityFailureKind, PathGuardError, RawSlotStore, StorageError,
     TempNonceSource, scrub_vec_capacity,
 };
@@ -510,7 +510,7 @@ pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LocalFi
 /// Validates `path` via Track B path guard + `PathOpenGuard` (enforcing Windows owner-only ACL
 /// verification via `acl_enforcer`) and reads up to `max_bytes` directly into caller-owned `out`.
 ///
-/// On error, scrubs `out` across its full allocated capacity via `liminika_runtime::scrub_vec_capacity`.
+/// On error, scrubs `out` across its full allocated capacity via `liminika_codec::scrub_vec_capacity`.
 ///
 /// # Errors
 /// Returns [`LocalFileIoError`] on path guard rejection, overly permissive ACL, ceiling overflow,
@@ -541,7 +541,7 @@ pub fn read_secret_seed_into(
 /// Validates `path` via Track B path guard + `PathOpenGuard` (enforcing Unix `0o600` owner-only
 /// permissions for secret key files) and reads up to `max_bytes` directly into caller-owned `out`.
 ///
-/// On error, scrubs `out` across its full allocated capacity via `liminika_runtime::scrub_vec_capacity`.
+/// On error, scrubs `out` across its full allocated capacity via `liminika_codec::scrub_vec_capacity`.
 ///
 /// # Errors
 /// Returns [`LocalFileIoError`] on path guard rejection, overly permissive mode, ceiling overflow,
@@ -826,7 +826,7 @@ pub fn quarantine_corrupt_confined(root_dir: &Path, rel_path: &str) {
 /// refusing to overwrite any existing file when `overwrite == false` and always rejecting
 /// symlinks/reparse points.
 ///
-/// On Windows, `acl_enforcer` is a mandatory non-`Option` [`liminika_runtime::FileAclEnforcer`]
+/// On Windows, `acl_enforcer` is a mandatory non-`Option` [`liminika_codec::FileAclEnforcer`]
 /// applied to the newly created empty sibling temp file BEFORE opening it with `share_mode(0)` and
 /// writing `seed`.
 ///
@@ -991,9 +991,9 @@ fn write_secret_seed_windows(
     Ok(())
 }
 
-/// Physical local filesystem realization of [`liminika_runtime::RawSlotStore`].
+/// Physical local filesystem realization of [`liminika_codec::RawSlotStore`].
 ///
-/// On Windows, construction requires a non-`Option` [`liminika_runtime::FileAclEnforcer`] so
+/// On Windows, construction requires a non-`Option` [`liminika_codec::FileAclEnforcer`] so
 /// owner-only ACL enforcement can never be silently omitted (`Fail-Closed`):
 ///
 /// ```compile_fail,E0061
@@ -1001,7 +1001,7 @@ fn write_secret_seed_windows(
 /// fn missing_acl_enforcer_must_not_compile() {
 ///     use std::path::PathBuf;
 ///     use liminika_platform_fs::FsSlotStore;
-///     use liminika_runtime::CounterNonceSource;
+///     use liminika_codec::CounterNonceSource;
 ///
 ///     let _ = FsSlotStore::new(PathBuf::from("state"), Box::new(CounterNonceSource::new(1)));
 /// }
@@ -1133,7 +1133,7 @@ impl RawSlotStore for FsSlotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liminika_runtime::{CounterNonceSource, MemorySlotStore};
+    use liminika_codec::{CounterNonceSource, MemorySlotStore};
     #[cfg(windows)]
     use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
 

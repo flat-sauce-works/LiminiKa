@@ -199,19 +199,7 @@ pub enum PulseVisibility {
     LocalOnly,
 }
 
-/// Returns `true` when a space's static graph attributes permit its telemetry to enter the
-/// public visibility partition.
-#[inline(always)]
-#[must_use]
-pub const fn is_space_public_eligible(
-    is_local_only: bool,
-    transitive_tags: PolicyTag,
-    transitive_restrict: u8,
-) -> bool {
-    !is_local_only
-        && !transitive_tags.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
-        && !restrict_blocks_egress(transitive_restrict)
-}
+pub use liminika_codec::is_space_public_eligible;
 
 /// Returns `true` when a runtime [`BoundaryPulse`] carries zero secret, local-only, or
 /// egress-blocking taint bits.
@@ -1268,7 +1256,7 @@ fn append_live_node_line(
                 .unwrap_or_default();
             if hdr.is_unstepped() {
                 String::from("COLD")
-            } else if let Some(parent_id) = node.parent {
+            } else if let Some(&parent_id) = node.parent_slice().first() {
                 let pe = observer_index.local_epoch(parent_id, scope);
                 let dt_p = pe.elapsed_since(hdr.last_seen_parent_epoch);
                 let eff_w = observer_index.effective_phase_window(id, pe, scope);
@@ -1319,7 +1307,7 @@ fn append_domain_edges(
         let Some(node) = graph.node(id) else {
             continue;
         };
-        if let Some(parent) = node.parent
+        if let Some(&parent) = node.parent_slice().first()
             && selected_set.contains(&parent)
         {
             out.push_str(&format!(

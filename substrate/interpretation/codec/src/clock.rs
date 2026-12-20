@@ -1,12 +1,12 @@
-// name: substrate/interpretation/runtime/src/clock.rs
+// name: substrate/interpretation/codec/src/clock.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Runtime-layer zero-overhead (`#[repr(transparent)]`) wall-clock and broker duration
 //! primitives.
 //!
 //! Wall-clock time ([`WallClockSec`], [`DecayUnitSec`]) and broker hysteresis duration
-//! ([`HoldTicks`]) are strictly confined to `liminika-runtime` (`Lv.3`) and cannot be confused at
-//! compile time with clockless `Lv.0` [`liminika_liminal::LogicalEpoch`] or
+//! ([`HoldTicks`]) are strictly confined to `Lv.3` (`liminika-codec` / `liminika-runtime`) and
+//! cannot be confused at compile time with clockless `Lv.0` [`liminika_liminal::LogicalEpoch`] or
 //! [`liminika_liminal::AgeEpochs`].
 //!
 //! # Compile-Time Cross-Layer Unit Isolation
@@ -15,7 +15,7 @@
 //! is required (`E0308`):
 //!
 //! ```compile_fail,E0308
-//! use liminika_runtime::WallClockSec;
+//! use liminika_codec::WallClockSec;
 //! use liminika_liminal::LogicalEpoch;
 //!
 //! fn require_logical(_: LogicalEpoch) {}
@@ -30,7 +30,7 @@ use std::mem::{align_of, size_of};
 
 /// Runtime wall-clock timestamp in UNIX seconds (`#[repr(transparent)]`, `8` bytes).
 ///
-/// Confined strictly to `Lv.3 liminika-runtime`. Never truncated silently to `u32`.
+/// Confined strictly to `Lv.3` (`liminika-codec` / `liminika-runtime`). Never truncated silently to `u32`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct WallClockSec(u64);

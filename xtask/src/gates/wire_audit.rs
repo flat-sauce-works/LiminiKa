@@ -907,13 +907,15 @@ pub fn check_wire_and_c_abi_contracts(repo_root: &Path, tree: &RepoTree) -> Vec<
                 if rel.starts_with("substrate/abstraction/liminal/src/")
                     || rel.starts_with("substrate/abstraction/kernel/src/")
                     || rel.starts_with("substrate/abstraction/core/src/")
+                    || rel.starts_with("substrate/interpretation/codec/src/")
                     || rel.starts_with("substrate/interpretation/runtime/src/")
                     || rel.starts_with("substrate/interpretation/ffi/src/")
                 {
                     core_prod_code.push_str(prod);
                     core_prod_code.push('\n');
                 }
-                if rel.starts_with("substrate/interpretation/runtime/src/")
+                if rel.starts_with("substrate/interpretation/codec/src/")
+                    || rel.starts_with("substrate/interpretation/runtime/src/")
                     || rel.starts_with("substrate/interpretation/ffi/src/")
                     || rel.starts_with("platform/")
                     || rel.starts_with("apps/")

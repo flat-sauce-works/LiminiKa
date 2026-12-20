@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/src/ports.rs
+// name: substrate/interpretation/codec/src/ports.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure `R1` abstract capability ports, affine enforcement permits, and `Copy` zero-`String`
@@ -305,7 +305,7 @@ impl std::error::Error for NetError {}
 /// Affine (non-`Copy`, non-`Clone`) witness authorizing one verified local process launch.
 ///
 /// ```compile_fail,E0382
-/// use liminika_runtime::VerifiedLaunchPermit;
+/// use liminika_codec::VerifiedLaunchPermit;
 ///
 /// fn consume(_: VerifiedLaunchPermit) {}
 /// fn cannot_reuse(permit: VerifiedLaunchPermit) {
@@ -347,7 +347,7 @@ impl VerifiedLaunchPermit {
 /// Affine (non-`Copy`, non-`Clone`) witness authorizing one loopback network egress operation.
 ///
 /// ```compile_fail,E0382
-/// use liminika_runtime::EgressPermit;
+/// use liminika_codec::EgressPermit;
 ///
 /// fn consume(_: EgressPermit) {}
 /// fn cannot_reuse(p: EgressPermit) {
@@ -383,36 +383,6 @@ impl EgressPermit {
     #[must_use]
     pub const fn is_public_only(&self) -> bool {
         self.public_only
-    }
-}
-
-/// Affine (non-`Copy`, non-`Clone`) lock witness proving `ScopeFrame::PublicOnly` confinement.
-///
-/// ```compile_fail,E0277
-/// use liminika_runtime::PublicOnlyLockWitness;
-///
-/// fn require_clone<T: Clone>(_: T) {}
-/// fn cannot_clone(w: PublicOnlyLockWitness) {
-///     require_clone(w);
-/// }
-/// ```
-#[derive(Debug, PartialEq, Eq)]
-pub struct PublicOnlyLockWitness {
-    base_macro_epoch: u32,
-}
-
-impl PublicOnlyLockWitness {
-    /// Mints an affine public-only lock witness stamped with `base_macro_epoch`.
-    #[must_use]
-    pub const fn new(base_macro_epoch: u32) -> Self {
-        Self { base_macro_epoch }
-    }
-
-    /// Returns the macro epoch at which public-only lock was acquired.
-    #[inline(always)]
-    #[must_use]
-    pub const fn base_macro_epoch(&self) -> u32 {
-        self.base_macro_epoch
     }
 }
 
@@ -838,8 +808,6 @@ mod tests {
         let permit = EgressPermit::new(0x5678, true);
         assert_eq!(permit.topology_crc32(), 0x5678);
         assert!(permit.is_public_only());
-        let lock = PublicOnlyLockWitness::new(9);
-        assert_eq!(lock.base_macro_epoch(), 9);
 
         let storage_errs = [
             StorageError::TransientIo(std::io::ErrorKind::NotFound),

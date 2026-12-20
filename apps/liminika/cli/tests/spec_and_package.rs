@@ -149,9 +149,10 @@ space hub_root {{
         ));
 
         // Rebuilt portable Graph must match original full Graph `public_base_crc32()` bit-for-bit.
-        let (_bp_portable, graph_portable) = verified
-            .rebuild_graph(default_runtime_bounds(), default_runtime_residual())
-            .expect("rebuild portable graph");
+        let (_bp_portable, audited_portable) = verified
+            .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
+            .expect("rebuild portable blueprint");
+        let graph_portable = TopologyGraph::from_audited_blueprint(audited_portable);
         assert_eq!(graph_portable.len(), 2);
         assert_eq!(
             graph_portable.public_base_crc32(),
@@ -421,9 +422,10 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
                 .unwrap_or_else(|e| panic!("failed to pack {} ({algo}): {e}", path.display()));
             let verified = verify_lmnkp(pkg, &policy)
                 .unwrap_or_else(|e| panic!("failed to verify {} ({algo}): {e}", path.display()));
-            let (_bp_p, graph_p) = verified
-                .rebuild_graph(default_runtime_bounds(), default_runtime_residual())
-                .expect("rebuild example graph");
+            let (_bp_p, audited_p) = verified
+                .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
+                .expect("rebuild example blueprint");
+            let graph_p = TopologyGraph::from_audited_blueprint(audited_p);
             assert_eq!(
                 graph_p.public_base_crc32(),
                 graph_full.public_base_crc32(),

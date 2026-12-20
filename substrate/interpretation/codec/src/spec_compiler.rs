@@ -1,20 +1,18 @@
-// name: substrate/interpretation/runtime/src/spec_compiler.rs
+// name: substrate/interpretation/codec/src/spec_compiler.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Zero-duplication compiler lowering a validated structure-only [`liminika_spec::SpecDocument`]
-//! into an [`crate::GraphBlueprint`] and immutable [`crate::TopologyGraph`].
+//! into a [`crate::GraphBlueprint`] and proof-carrying [`crate::AuditedBlueprint`].
 //!
 //! All structural acyclicity, port-slot uniqueness, transitive taint propagation, and static
-//! indirect egress hazard auditing remain owned solely by
-//! [`crate::TopologyGraph::from_blueprint`].
+//! indirect egress hazard auditing remain owned solely by [`crate::audit_blueprint`].
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 
 use crate::{
-    AbsenceClockMode, CrossBoundaryLinkBlueprint, DecayUnitSec, GraphBlueprint, GraphError,
-    PageLocator, RUNTIME_BOUND_AXES, RootDomain, SpaceBlueprint, TopologyGraph,
+    AbsenceClockMode, AuditedBlueprint, CrossBoundaryLinkBlueprint, DecayUnitSec, GraphBlueprint,
+    GraphError, PageLocator, RUNTIME_BOUND_AXES, RootDomain, SpaceBlueprint, audit_blueprint,
 };
 use liminika_kernel::{
     KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
@@ -32,13 +30,13 @@ use liminika_spec::{
 /// Default lane capacity budget when compiling declarative `.lmnk` lanes without tuning parameters.
 const DEFAULT_LANE_COST_BUDGET: u8 = 64;
 
-/// Structured fail-closed error produced when compiling `.lmnk` into an [`GraphBlueprint`] or
-/// [`TopologyGraph`].
+/// Structured fail-closed error produced when compiling `.lmnk` into a [`GraphBlueprint`] or
+/// [`AuditedBlueprint`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecCompileError {
     /// Lexical, syntactic, or structural .lmnk specification validation error.
     Spec(SpecError),
-    /// Downstream [`TopologyGraph::from_blueprint`] DAG or static taint audit error.
+    /// Downstream [`audit_blueprint`] DAG or static taint audit error.
     Graph(GraphError),
     /// Space referenced an invalid or unresolvable parent port binding.
     InvalidParentPortBinding {
@@ -100,10 +98,10 @@ pub const fn default_runtime_residual() -> ResidualPolicy {
     ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
-/// Compiles a validated structure-only [`SpecDocument`] into an [`GraphBlueprint`].
+/// Compiles a validated structure-only [`SpecDocument`] into a [`GraphBlueprint`].
 ///
 /// Each space's compiled [`SpaceTopology`] depends strictly on that space's own declaration
-/// (never on attached child nodes), guaranteeing bit-for-bit [`TopologyGraph::public_base_crc32`]
+/// (never on attached child nodes), guaranteeing bit-for-bit [`AuditedBlueprint::public_base_crc32`]
 /// invariance when [`SpecDocument::detach_local`] strips `local_only` subtrees.
 ///
 /// # Errors
@@ -420,22 +418,22 @@ pub fn compile_spec_to_blueprint(
 }
 
 /// Parses, validates, compiles, and statically audits a raw `.lmnk` source string into a
-/// [`SpecDocument`], [`GraphBlueprint`], and immutable [`TopologyGraph`].
+/// [`SpecDocument`], [`GraphBlueprint`], and proof-carrying [`AuditedBlueprint`].
 ///
 /// # Errors
-/// Returns [`SpecCompileError`] if parsing, .lmnk specification validation, compilation, or static `TopologyGraph`
-/// taint/DAG auditing fails.
-pub fn compile_lmnk_source_to_graph(
+/// Returns [`SpecCompileError`] if parsing, `.lmnk` specification validation, compilation, or
+/// static [`audit_blueprint`] taint/DAG auditing fails.
+pub fn compile_lmnk_source_to_audited_blueprint(
     src: &str,
     blueprint_rel: &str,
     default_bounds: [PhysicalBoundSpec; RUNTIME_BOUND_AXES],
     default_residual: ResidualPolicy,
-) -> Result<(SpecDocument, GraphBlueprint, Arc<TopologyGraph>), SpecCompileError> {
+) -> Result<(SpecDocument, GraphBlueprint, AuditedBlueprint), SpecCompileError> {
     let doc = parse_and_validate_lmnk(src)?;
     let blueprint =
         compile_spec_to_blueprint(&doc, blueprint_rel, default_bounds, default_residual)?;
-    let graph = TopologyGraph::from_blueprint(&blueprint)?;
-    Ok((doc, blueprint, graph))
+    let audited = audit_blueprint(&blueprint)?;
+    Ok((doc, blueprint, audited))
 }
 
 fn compile_space_topology(
@@ -716,14 +714,15 @@ space hub {
     }
 }
 "#;
-        let (_doc, bp, graph) = compile_lmnk_source_to_graph(
+        let (_doc, bp, audited) = compile_lmnk_source_to_audited_blueprint(
             src,
             "test.lmnk",
             default_runtime_bounds(),
             default_runtime_residual(),
         )
         .expect("compile must avoid collisions with explicit sibling bindings");
-        assert_eq!(graph.len(), 5);
+        assert!(!audited.is_empty());
+        assert_eq!(audited.len(), 5);
         assert_eq!(bp.spaces[1].name, "auto_child_a");
         assert_eq!(bp.spaces[1].parent_port, 3);
         assert_eq!(bp.spaces[2].name, "explicit_slot_1");

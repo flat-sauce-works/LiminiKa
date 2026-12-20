@@ -40,7 +40,7 @@ pub struct CiLocalOptions {
 pub struct DiffImpact {
     /// Touched low-level `Lv.0..Lv.2`, `substrate/interpretation/ffi`, or `ffi/` C/C++ surface.
     pub core_low: bool,
-    /// Touched `substrate/interpretation/{spec,runtime}`, `platform/`, `apps/`, or `examples/`.
+    /// Touched `substrate/interpretation/{spec,codec,runtime}`, `platform/`, `apps/`, or `examples/`.
     pub runtime_platform_apps: bool,
     /// Touched `adapters/{projection,llm}`.
     pub adapters: bool,
@@ -581,7 +581,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         println!("[ci-local] [SKIP] cargo deny (--skip-deny)");
     }
 
-    run_step(&mut results, "#![no_std] (3) + wasm32 (7) builds", || {
+    run_step(&mut results, "#![no_std] (3) + wasm32 (8) builds", || {
         run_no_std_and_wasm_checks(root)
     });
 
@@ -1017,7 +1017,7 @@ pub fn run_verify_diff(
     });
 
     if impact.core_low || impact.runtime_platform_apps || impact.adapters {
-        run_step(&mut results, "#![no_std] (3) + wasm32 (7) builds", || {
+        run_step(&mut results, "#![no_std] (3) + wasm32 (8) builds", || {
             run_no_std_and_wasm_checks(root)
         });
         run_step(

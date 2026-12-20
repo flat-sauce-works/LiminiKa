@@ -1,7 +1,7 @@
 // name: platform/process/src/acl.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Windows System32 owner-only ACL realization of [`liminika_runtime::FileAclEnforcer`].
+//! Windows System32 owner-only ACL realization of [`liminika_codec::FileAclEnforcer`].
 //!
 //! Resolves `whoami.exe` and `icacls.exe` exclusively beneath a verified non-reparse
 //! `%SystemRoot%\System32` directory, removes broad inherited ACEs (`Everyone`,
@@ -14,9 +14,9 @@ use std::sync::OnceLock;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use liminika_runtime::{AclEnforceError, FileAclEnforcer, ProcessError};
+use liminika_codec::{AclEnforceError, FileAclEnforcer, ProcessError};
 #[cfg(windows)]
-use liminika_runtime::{PathGuardError, PathSyntaxReason};
+use liminika_codec::{PathGuardError, PathSyntaxReason};
 
 #[cfg(windows)]
 static CACHED_OWNER_SID: OnceLock<String> = OnceLock::new();

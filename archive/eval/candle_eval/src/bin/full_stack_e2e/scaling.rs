@@ -615,10 +615,10 @@ pub(crate) fn run_proof4_cross_space_isolation(
         &crypto,
         &crypto,
     )?;
-    let (_, detached_graph) =
-        verified.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
+    let (_, detached_audited) =
+        verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
     let public_base_crc32_match =
-        detached_graph.public_base_crc32() == full_atlas.public_base_crc32();
+        detached_audited.public_base_crc32() == full_atlas.public_base_crc32();
 
     let report = Proof4IsolationReport {
         secret_deposited_in_confined,
@@ -649,7 +649,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         report.detach_reject_ok,
         report.detach_local_trace_bytes,
         report.public_base_crc32_match,
-        detached_graph.public_base_crc32()
+        detached_audited.public_base_crc32()
     );
     Ok(report)
 }

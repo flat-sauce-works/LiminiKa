@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/src/state_store.rs
+// name: substrate/interpretation/codec/src/state_store.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure in-memory persistence boundary (`0` external deps, `0` `std::fs`, WASM-compatible).
@@ -20,9 +20,9 @@ use liminika_liminal::{
     scrub_bytes_in_place,
 };
 
+use crate::RUNTIME_BOUND_AXES;
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
-use crate::telemetry::RUNTIME_BOUND_AXES;
 
 /// Runtime custom section ID `0x0100`: `.lmnkl` space state metadata and dormant `64 B`
 /// [`BoundaryPulse`].
@@ -62,7 +62,7 @@ pub fn scrub_bytes(buf: &mut [u8]) {
 /// [`liminika_liminal::scrub_bytes_in_place`] (`0 unsafe`) and clears its length.
 ///
 /// ```
-/// use liminika_runtime::scrub_vec_capacity;
+/// use liminika_codec::scrub_vec_capacity;
 ///
 /// let mut buf = Vec::with_capacity(32);
 /// buf.extend_from_slice(b"ephemeral-secret");
@@ -82,7 +82,7 @@ pub fn scrub_vec_capacity(buf: &mut Vec<u8>) {
 /// `unsafe` (`core::mem::take` into owned bytes).
 ///
 /// ```
-/// use liminika_runtime::scrub_string_capacity;
+/// use liminika_codec::scrub_string_capacity;
 ///
 /// let mut secret = String::with_capacity(64);
 /// secret.push_str("local-confined-buffer");
@@ -385,7 +385,7 @@ impl From<PathGuardError> for StateStoreError {
     }
 }
 
-/// Abstract cold-storage boundary consumed by [`crate::pager::PageManager`].
+/// Abstract cold-storage boundary consumed by `liminika_runtime::PageManager`.
 ///
 /// Decouples the pure in-memory paging engine (`liminika-runtime`) from filesystem I/O and
 /// cryptographic sealing (`platform/fs` + `platform/crypto`) so hot/warm execution stays

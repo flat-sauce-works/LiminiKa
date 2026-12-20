@@ -51,7 +51,7 @@ Time is split cleanly into two zero-overhead `#[repr(transparent)]` layers so `L
 - **Layer 1 (`substrate/abstraction/liminal/src/epoch.rs`, clockless)**:
   - `LogicalEpoch(u32)` (`4 B`, saturating `.next()`): monotonic turn counter.
   - `AgeEpochs(u8)` (`1 B`): saturating logical age.
-- **Layer 2 (`substrate/interpretation/runtime/src/clock.rs`, runtime wall-clock & broker duration)**:
+- **Layer 2 (`substrate/interpretation/codec/src/clock.rs`, runtime wall-clock & broker duration)**:
   - `WallClockSec(u64)` (`8 B`): UNIX wall-clock seconds with `.high_water()` protection against NTP backward jumps and `.decay_ticks_since()` for absence decay.
   - `DecayUnitSec(u32)` (`4 B`, `DISABLED = 0`): per-space discrete decay granularity.
   - `HoldTicks(u32)` (`4 B`): contention broker hysteresis window.
@@ -64,14 +64,15 @@ Time is split cleanly into two zero-overhead `#[repr(transparent)]` layers so `L
 
 ### 2.4 Pure `R1` Runtime vs. Frozen `R2` Platform Layers
 
-To keep `substrate/interpretation/runtime` and `adapters/llm` at `0` external dependencies, `0 std::fs`, and `wasm32-unknown-unknown` portable:
+To keep `substrate/interpretation/{codec,runtime}` and `adapters/llm` at `0` external dependencies, `0 std::fs`, and `wasm32-unknown-unknown` portable:
 
-- **`substrate/interpretation/runtime` (Pure `R1` Interpretation Substrate)**:
+- **`substrate/interpretation/codec` (Pure `R1` Codecs, Capability Ports & Blueprint Audit SSOT)**:
+  - **Pure `R1` Codecs & `Copy` 0-`String` Ports (`blueprint.rs`, `clock.rs`, `path_policy.rs`, `ports.rs`, `zip_codec.rs`, `integrity_codec.rs`, `state_store.rs`, `state_io.rs`, `package.rs`, `spec_compiler.rs`)**: All `.lmnkl` v3, `.lmnkp` Store-ZIP, integrity transcript framing, `audit_blueprint` static DAG/taint verification, and `.lmnk -> AuditedBlueprint` compilation live in pure `R1` (`0 float`, `0 ext`, WASM) over `RawSlotStore`, `StateSealCipher`, `SignatureVerifier`, `KeyProvider`, `TempNonceSource`, `FileAclEnforcer`, and `LocalBlobStore`.
+- **`substrate/interpretation/runtime` (Pure `R1` Interpretation Substrate, `spec -> codec -> runtime`)**:
   - **`Runtime` & `WholeView<'a>`**: Single execution and observation gateway integrating `PageManager`, visibility-partitioned `ObserverIndex`, `ResourceBroker`, depth-0 `MonotonicWallClock`, and visibility-partitioned `MapTelemetryIndex` (`public_plane` + `public_macro_epoch` vs `local_plane`). All external observation routes strictly through `whole_view(scope)` / `public_whole_view()`.
-  - **`Arc<TopologyGraph>` & `DynamicSpaceTable`**: Immutable structural topology compiled via Kahn DAG ordering with CSR `CrossBoundaryLink` edges, fixed-point indirect egress taint audit, `parents()`/`layer_depth()` structural accessors, `O(K)` `MapFilter`, and sibling-order-invariant `public_base_crc32`. Template interning deduplicates identical `216 B` topologies across `4,096` spaces (`884,736 B -> 8,624 B`, `102.6x`). Mutable runtime state lives separately in `DynamicSpaceTable`, gated by `Clearance<Commit>`.
+  - **`Arc<TopologyGraph>` & `DynamicSpaceTable`**: Immutable structural CSR topology built from `AuditedBlueprint` with CSR `CrossBoundaryLink` edges, `parents()`/`layer_depth()` structural accessors, `O(K)` `MapFilter`, and sibling-order-invariant `public_base_crc32`. Template interning deduplicates identical `216 B` topologies across `4,096` spaces (`884,736 B -> 8,624 B`, `102.6x`). Mutable runtime state lives separately in `DynamicSpaceTable`, gated by `Clearance<Commit>`.
   - **`PageManager`, `ObserverIndex`, `OverlayPool` & `ResourceBroker`**: Disjoint `public_resident` and `confined_resident` LRU pools (`lru_capacity.max(1)` each), `DormantSpaceState` with deterministic `Drop` memory scrubbing, `ObserverIndex` warm partitioning (`<= 128 KiB` at `4,096` spaces), `OverlayPool` bounded `local_only` scratchpads, and anonymous `AxisId(0..8)` `ResourceBroker`.
-  - **Pure `R1` Codecs & `Copy` 0-`String` Ports (`ports.rs`, `zip_codec.rs`, `state_io.rs`, `package.rs`, `spec_compiler.rs`)**: All `.lmnkl` v3, `.lmnkp` Store-ZIP, integrity transcript framing, and `.lmnk -> TopologyGraph` compilation live in pure `R1` over `RawSlotStore`, `StateSealCipher`, `SignatureVerifier`, `KeyProvider`, `TempNonceSource`, `FileAclEnforcer`, and `LocalBlobStore`.
-- **`platform/{fs,crypto,net,process}` (Four Permanently Frozen Physical Layers)**:
+- **`platform/{fs,crypto,net,process}` (Four Permanently Frozen Physical Layers, `0 runtime` — strictly over `liminika-codec`)**:
   - `platform/fs` (`liminika-platform-fs`): `FsSlotStore`, atomic direct-rename I/O, and symlink/reparse `path_guard` (`0` ext deps, `0 std::net/process/env`, mandatory Windows `FileAclEnforcer`).
   - `platform/crypto` (`liminika-platform-crypto`): sole host of the 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`) implementing `StateSealCipher` / `SignatureVerifier` / `KeyProvider` / `TempNonceSource` (`0 std::fs/net/process`).
   - `platform/net` (`liminika-platform-net`): numeric loopback `127.x.y.z` / `[::1]` TCP transport and monotonic stopwatch (`0` ext deps, `0 std::fs/process`).
@@ -79,9 +80,9 @@ To keep `substrate/interpretation/runtime` and `adapters/llm` at `0` external de
 
 ### 2.5 Pure LLM Adapter (`adapters/llm`) & Official Apps (`apps/liminika/{cli,llama}`)
 
-- **`adapters/llm` (`0` ext deps, `0 std::fs/net/time/process`, WASM)**: Separates `.lmnkc`-free `LlmContourProjector`, `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink` from clearance-gated `DeepRopeSteerer` and two-zone `PagedLlmRuntime` (`LlmSlotCache` backed by `Box<dyn RawSlotStore>`). Building with `--no-default-features` compiles the pure core with zero `runtime`/`spec` dependencies.
+- **`adapters/llm` (`0` ext deps, `0 std::fs/net/time/process`, WASM)**: Separates `.lmnkc`-free `LlmContourProjector`, `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink` from clearance-gated `DeepRopeSteerer` and two-zone `PagedLlmRuntime` (`LlmSlotCache` backed by `Box<dyn RawSlotStore>`). Building with `--no-default-features` compiles the pure core with zero `codec`/`runtime`/`spec` dependencies.
 - **`apps/liminika/llama` (`liminika-llama`)**: Official loopback HTTP/1.1 + SSE + JSON sidecar client wired over `adapters/llm` + `platform/{net,process}` (`0 platform/fs`, `0 platform/crypto`, `0` external deps), with Move-only drop-scrubbed `ConfinedAuthToken`, 3-stage `StreamArbiter`, and fail-closed KV taint latch.
-- **`apps/liminika/cli` (`liminika-cli`)**: Official `liminika` CLI (`check`, `pack`, `verify [--simulate]`, `inspect`, `keygen [--force]`, `init`) wiring `substrate/interpretation/{spec,runtime}` + `platform/{fs,crypto,process}`.
+- **`apps/liminika/cli` (`liminika-cli`)**: Official `liminika` CLI (`check`, `pack`, `verify [--simulate]`, `inspect`, `keygen [--force]`, `init`) wiring `substrate/interpretation/{spec,codec,runtime}` + `platform/{fs,crypto,process}`.
 
 ---
 
@@ -98,7 +99,7 @@ LiminiKa organizes boundary control across three explicit structural granulariti
 | **Micro (`Junction`)**<br>`substrate/abstraction/{liminal,kernel,core}` (`step_kernel` / `step_kernel_validated`, `ContactLens`, `ChannelFace`, `JunctionMatchInfo`, `TraceBank`/`BoundBank`, `scale_authorized`) | `LogicalEpoch`, `KernelState` (`20 B`), consumptive `EnergyTrace`, decaying `TraceBank<16>` | Single-path `step_kernel()`, `ContactLens` projection into `ChannelFaceRaw::channel_id`, verified junction resolution (`left_channel`/`right_channel`), strict `required_mask` single-lane selection (`k <= 1`) | `TOPOLOGY_FLAG_TIMELESS` / `PORT_ROLE_TIMELESS` invariant anchors, `SpaceTopology` (`216 B`) / `ValidatedTopology`, `PolicyTag` / `RESTRICT_*` monotonic rules | `BoundaryPulse` (`64 B`) + non-`Copy` `KernelDecision` owning affine `Clearance<Action\|Commit>`; `scale_authorized` strictly requires `&Clearance<Action, JunctionMatchInfo>` |
 
 > [!NOTE]
-> **`substrate/interpretation/ffi` (`liminika-ffi`) is an independent C11/C++20 language window strictly over Micro granularity (`Lv.0..=Lv.2`)**, statically prevented from depending on `liminika-runtime`. It carries zero opaque handles, zero `void*`, zero floats, and zero heap allocations, exposing 16 caller-owned natural-aligned (`align <= 8 B`) POD functions (`0x0000_0A00`, umbrella `liminika.h`, bidirectional Prefix-Compat) directly to C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts.
+> **`substrate/interpretation/ffi` (`liminika-ffi`) is an independent C11/C++20 language window strictly over Micro granularity (`Lv.0..=Lv.2`)**, statically prevented from depending on `liminika-codec` or `liminika-runtime`. It carries zero opaque handles, zero `void*`, zero floats, and zero heap allocations, exposing 16 caller-owned natural-aligned (`align <= 8 B`) POD functions (`0x0000_0A00`, umbrella `liminika.h`, bidirectional Prefix-Compat) directly to C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts.
 
 ### 3.2 Terminology & Mental Model Glossary
 

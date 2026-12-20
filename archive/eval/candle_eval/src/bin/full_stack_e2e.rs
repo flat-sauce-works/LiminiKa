@@ -758,8 +758,9 @@ fn run_proof1_paired_accuracy(
         verified_pkg.integrity.trust_level,
         verified_pkg.integrity.algorithm
     );
-    let (portable_bp, portable_graph) =
-        verified_pkg.rebuild_graph(default_runtime_bounds(), default_runtime_residual())?;
+    let (portable_bp, portable_audited) = verified_pkg
+        .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
+    let portable_graph = TopologyGraph::from_audited_blueprint(portable_audited);
     if portable_graph.public_base_crc32() != full_atlas.public_base_crc32() {
         return Err(format!(
             "public_base_crc32 mismatch: full=0x{:08X} pkg=0x{:08X}",

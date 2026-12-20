@@ -1,4 +1,4 @@
-// name: substrate/interpretation/runtime/src/zip_codec.rs
+// name: substrate/interpretation/codec/src/zip_codec.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure in-memory PKZIP 2.0 Store-only (Method 0) codec with exact 64-byte payload alignment

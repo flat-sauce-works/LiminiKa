@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use liminika_runtime::NetError;
+use liminika_codec::NetError;
 
 /// Validated numeric loopback IP address (`0 std::net` value representation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

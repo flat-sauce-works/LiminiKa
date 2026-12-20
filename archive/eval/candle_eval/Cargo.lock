@@ -929,6 +929,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "liminika-codec"
+version = "0.10.0"
+dependencies = [
+ "liminika-core",
+ "liminika-kernel",
+ "liminika-liminal",
+ "liminika-spec",
+]
+
+[[package]]
 name = "liminika-core"
 version = "0.10.0"
 dependencies = [
@@ -966,7 +976,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "getrandom 0.4.3",
- "liminika-runtime",
+ "liminika-codec",
  "sha2 0.11.3",
  "zeroize",
 ]
@@ -975,14 +985,14 @@ dependencies = [
 name = "liminika-platform-fs"
 version = "0.10.0"
 dependencies = [
- "liminika-runtime",
+ "liminika-codec",
 ]
 
 [[package]]
 name = "liminika-platform-process"
 version = "0.10.0"
 dependencies = [
- "liminika-runtime",
+ "liminika-codec",
 ]
 
 [[package]]
@@ -993,10 +1003,10 @@ version = "0.10.0"
 name = "liminika-runtime"
 version = "0.10.0"
 dependencies = [
+ "liminika-codec",
  "liminika-core",
  "liminika-kernel",
  "liminika-liminal",
- "liminika-spec",
 ]
 
 [[package]]

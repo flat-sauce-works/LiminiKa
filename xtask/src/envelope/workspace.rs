@@ -230,7 +230,7 @@ impl CrateRole {
 pub enum EnvelopeProfile {
     /// `#![no_std]`, zero-float, zero-ext, zero-unsafe, WASM core micro crate (`Lv.0..=Lv.2`).
     CoreNoStd,
-    /// `std`, zero-fs, zero-ext, zero-unsafe, WASM core substrate (`spec`, `runtime`).
+    /// `std`, zero-fs, zero-ext, zero-unsafe, WASM core substrate (`spec`, `codec`, `runtime`).
     CoreStdPure,
     /// `std`, zero-float, zero-ext, audited C-ABI FFI boundary (`ffi`).
     CoreFfiAudited,
@@ -450,9 +450,15 @@ pub const ALLOWED_CRYPTO_EXTERNAL_DEPS: &[&str] =
 pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolation {
     feature_name: "runtime",
     adapter_subdir: "runtime_adapter",
-    lib_guarded_idents: &["runtime_adapter", "liminika_runtime", "liminika_spec"],
+    lib_guarded_idents: &[
+        "runtime_adapter",
+        "liminika_codec",
+        "liminika_runtime",
+        "liminika_spec",
+    ],
     non_adapter_forbidden_idents: &[
         "liminika_spec",
+        "liminika_codec",
         "liminika_runtime",
         "liminika_platform_fs",
         "liminika_platform_crypto",
@@ -466,7 +472,7 @@ pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolati
 /// Retired Law R3 rank-inversion ratchet (`0` exceptions across the entire workspace).
 pub const LEGACY_R3_RANK_INVERSION_EXCEPTIONS: &[(&str, &str)] = &[];
 
-/// Single-source-of-truth table of all active root workspace crates (`15` members).
+/// Single-source-of-truth table of all active root workspace crates (`16` members).
 pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     CrateSpec {
         dir: "substrate/abstraction/liminal",
@@ -593,6 +599,42 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         runtime_feature_isolation: None,
     },
     CrateSpec {
+        dir: "substrate/interpretation/codec",
+        pkg_name: "liminika-codec",
+        ident_name: "liminika_codec",
+        tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreStdPure,
+        boundary_role: BoundaryRole::Interpretation,
+        abstraction_family: None,
+        is_root_member: true,
+        node_id: "Codec",
+        level: "Lv.3 Codec",
+        allowed_internal_deps: &[
+            "liminika-liminal",
+            "liminika-kernel",
+            "liminika-core",
+            "liminika-spec",
+        ],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: true,
+        zero_fs: true,
+        thin_shell_src_files: &[],
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
+        wasm_compatible: true,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
         dir: "substrate/interpretation/runtime",
         pkg_name: "liminika-runtime",
         ident_name: "liminika_runtime",
@@ -608,7 +650,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
             "liminika-liminal",
             "liminika-kernel",
             "liminika-core",
-            "liminika-spec",
+            "liminika-codec",
         ],
         allowed_external_deps: &[],
         zero_external_deps_transitive: true,
@@ -740,7 +782,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         is_root_member: true,
         node_id: "PlatformFs",
         level: "Platform FS",
-        allowed_internal_deps: &["liminika-runtime"],
+        allowed_internal_deps: &["liminika-codec"],
         allowed_external_deps: &[],
         zero_external_deps_transitive: true,
         no_std: false,
@@ -771,7 +813,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         is_root_member: true,
         node_id: "PlatformCrypto",
         level: "Platform Crypto",
-        allowed_internal_deps: &["liminika-runtime"],
+        allowed_internal_deps: &["liminika-codec"],
         allowed_external_deps: ALLOWED_CRYPTO_EXTERNAL_DEPS,
         zero_external_deps_transitive: false,
         no_std: false,
@@ -802,7 +844,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         is_root_member: true,
         node_id: "PlatformNet",
         level: "Platform Net",
-        allowed_internal_deps: &["liminika-runtime"],
+        allowed_internal_deps: &["liminika-codec"],
         allowed_external_deps: &[],
         zero_external_deps_transitive: true,
         no_std: false,
@@ -833,7 +875,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         is_root_member: true,
         node_id: "PlatformProcess",
         level: "Platform Process",
-        allowed_internal_deps: &["liminika-runtime"],
+        allowed_internal_deps: &["liminika-codec"],
         allowed_external_deps: &[],
         zero_external_deps_transitive: true,
         no_std: false,

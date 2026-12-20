@@ -18,7 +18,8 @@ use liminika_platform_crypto::{SigningKeyPair, verify_lmnkp};
 use liminika_runtime::{
     DecayUnitSec, HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_SOURCE, NoopStateStore,
     OverlaySpawnRequest, Runtime, SpaceId, StaticTelemetrySource, StepRequest, TelemetryScope,
-    WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
+    TopologyGraph, WallClockSec, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -164,12 +165,14 @@ space hub_root {
     let loaded_a = verify_lmnkp(bytes_a.clone(), &policy).expect("verify world A .lmnkp");
     let loaded_b = verify_lmnkp(bytes_b.clone(), &policy).expect("verify world B .lmnkp");
 
-    let (_bp_a, graph_a) = loaded_a
-        .rebuild_graph(default_runtime_bounds(), default_runtime_residual())
-        .expect("rebuild graph A");
-    let (_bp_b, graph_b) = loaded_b
-        .rebuild_graph(default_runtime_bounds(), default_runtime_residual())
-        .expect("rebuild graph B");
+    let (_bp_a, audited_a) = loaded_a
+        .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
+        .expect("rebuild blueprint A");
+    let (_bp_b, audited_b) = loaded_b
+        .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
+        .expect("rebuild blueprint B");
+    let graph_a = TopologyGraph::from_audited_blueprint(audited_a);
+    let graph_b = TopologyGraph::from_audited_blueprint(audited_b);
 
     // Portable `.lmnkp` archive bytes & compiled portable graphs match bit-for-bit, and neither
     // package contains `local_confined` or the overlay canary signature string.

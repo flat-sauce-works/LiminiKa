@@ -20,7 +20,7 @@ crate-type = ["rlib"]
 blake3.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
-liminika-runtime = { version = "0.10.0", path = "../../substrate/interpretation/runtime" }
+liminika-codec = { version = "0.10.0", path = "../../substrate/interpretation/codec" }
 sha2.workspace = true
 zeroize.workspace = true
 

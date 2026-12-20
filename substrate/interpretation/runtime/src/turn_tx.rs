@@ -317,7 +317,7 @@ impl Runtime {
         if node.temporal_kind == TemporalKind::Temporal
             && res.meta.logical_epoch_id != LogicalEpoch::ZERO
         {
-            let parent_epoch = node.parent.map(|p| {
+            let parent_epoch = node.parent_slice().first().copied().map(|p| {
                 let ep = self.observer_index.local_epoch(p, scope);
                 if ep != LogicalEpoch::ZERO {
                     ep

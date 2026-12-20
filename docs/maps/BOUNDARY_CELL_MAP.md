@@ -26,7 +26,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 | [`CELL-14`](#cell-r1-frame-boundary-release) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Src != Dst, A::Undefined == B::Unobserved, HumanWitness` |
 | [`CELL-15`](#cell-r1-public-non-interference) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `PublicOnly cap Confined == empty (0-bit delta)` |
 | [`CELL-16`](#cell-r1-ephemeral-overlay-commit) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `Unpromoted => 0 B in .lmnkp, Promote requires Commit` |
-| [`CELL-17`](#cell-r1-r2-port-codecs) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `3-section .lmnkl parity, 3-stage .lmnkp ZIP reject` |
+| [`CELL-17`](#cell-r1-r2-port-codecs) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-codec` | `3-section .lmnkl parity, 3-stage .lmnkp ZIP reject` |
 | [`CELL-18`](#cell-ffi-prefix-compat-atomicity) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `align <= 8, Case A/B Miri 0 UB, 0 B error delta` |
 | [`CELL-19`](#cell-ffi-public-eval-table) | `3. R0 <-> R1` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `0 alloc, 0 runtime dep, O(1) ALLOWED[max_in]` |
 | [`CELL-20`](#cell-adapter-llm-confinement) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Contact` | `liminika-llm` | `Zero-touch(Public vs Confined), TraceBank egress veto` |
@@ -62,7 +62,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Positive Witness**: [`clause4_positive_control_checks_fire_for_every_permanent_excision_record`](../../xtask/src/gates/excisions.rs)
 - **Veto Witness**: [`clause2_and_clause3_controls_for_overdue_migrations_permanent_cap_and_ghost_paths`](../../xtask/src/gates/excisions.rs)
 
-### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (14/15 forbid) & Declassify Constitution
+### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (15/16 forbid) & Declassify Constitution
 
 - **Position**: Ring `2. Envelope <-> System` | Branch `StaticEnvelope` | Axis `Envelope` | Domain `Envelope` | Crate `xtask`
 - **RuleMask**: `forbid(unsafe_code), declassify <= 1, NoStringError`
@@ -148,7 +148,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **RuleMask**: `Src != Dst, A::Undefined == B::Unobserved, HumanWitness`
 - **Boundary Duality**: Admits cross-frame fault handoff with Suspended(FaultIsolated) latch and RAM scrub; rejects same-frame relaxation or unwitnessed disk wipe
 - **Positive Witness**: [`residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade`](../../substrate/interpretation/runtime/tests/runtime_error_matrix.rs)
-- **Veto Witness**: [`dormant_space_state_zero_scrub_clears_all_confidential_fields`](../../substrate/interpretation/runtime/src/state_store.rs)
+- **Veto Witness**: [`dormant_space_state_zero_scrub_clears_all_confidential_fields`](../../substrate/interpretation/codec/src/state_store.rs)
 
 ### <a id="cell-r1-public-non-interference"></a>`CELL-15` — PublicOnly WholeView 0-Bit Non-Interference & Zero-Touch
 
@@ -168,11 +168,11 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 
 ### <a id="cell-r1-r2-port-codecs"></a>`CELL-17` — R1 Pure .lmnkl/.lmnkp Codecs Over Copy 0-String Capability Ports
 
-- **Position**: Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-runtime`
+- **Position**: Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-codec`
 - **RuleMask**: `3-section .lmnkl parity, 3-stage .lmnkp ZIP reject`
 - **Boundary Duality**: Admits sealed portable archives and authenticated slot bytes over abstract ports; rejects downgrade, smuggling, and surplus entries
-- **Positive Witness**: [`lmnkl_v3_roundtrips_and_enforces_downgrade_and_binding_over_memory_slot_store`](../../substrate/interpretation/runtime/src/state_io.rs)
-- **Veto Witness**: [`canonical_zip_manifest_and_surplus_entry_hardening_fail_closed`](../../substrate/interpretation/runtime/src/package.rs)
+- **Positive Witness**: [`lmnkl_v3_roundtrips_and_enforces_downgrade_and_binding_over_memory_slot_store`](../../substrate/interpretation/codec/src/state_io.rs)
+- **Veto Witness**: [`canonical_zip_manifest_and_surplus_entry_hardening_fail_closed`](../../substrate/interpretation/codec/src/package.rs)
 
 ### <a id="cell-ffi-prefix-compat-atomicity"></a>`CELL-18` — C-ABI 0x0000_0A00 Bidirectional Prefix-Compat & Error Atomicity
 

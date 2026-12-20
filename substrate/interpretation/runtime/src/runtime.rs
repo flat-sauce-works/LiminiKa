@@ -59,7 +59,6 @@ use crate::pager::{
     DEFAULT_LRU_CAPACITY, ExecutorSlotHook, MIN_SIG_BAND_MATCHES, PageManager, PagerError,
     ResidencyTrace, UnfoldedChildOutcome, count_matching_bands,
 };
-use crate::ports::PublicOnlyLockWitness;
 use crate::state_store::{
     MAX_ABSENCE_TICKS, NoopStateStore, STATE_META_FLAG_EVER_CONFIDENTIAL,
     STATE_META_FLAG_LOCAL_ONLY, SpaceStateStore,
@@ -76,6 +75,36 @@ use crate::turn_tx::{
     seed_all_timeless_anchors,
 };
 use crate::whole_view::{WholeView, WholeViewSources};
+
+/// Affine (non-`Copy`, non-`Clone`) lock witness proving `ScopeFrame::PublicOnly` confinement.
+///
+/// ```compile_fail,E0277
+/// use liminika_runtime::PublicOnlyLockWitness;
+///
+/// fn require_clone<T: Clone>(_: T) {}
+/// fn cannot_clone(w: PublicOnlyLockWitness) {
+///     require_clone(w);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct PublicOnlyLockWitness {
+    base_macro_epoch: u32,
+}
+
+impl PublicOnlyLockWitness {
+    /// Mints an affine public-only lock witness stamped with `base_macro_epoch`.
+    #[must_use]
+    pub const fn new(base_macro_epoch: u32) -> Self {
+        Self { base_macro_epoch }
+    }
+
+    /// Returns the macro epoch at which public-only lock was acquired.
+    #[inline(always)]
+    #[must_use]
+    pub const fn base_macro_epoch(&self) -> u32 {
+        self.base_macro_epoch
+    }
+}
 
 /// Compact, topology-aware probe parameters for bounded in-memory verification of a
 /// [`Runtime`] without exposing `Lv.0`/`Lv.1` wire structs to thin outer shells.
@@ -1150,7 +1179,7 @@ impl Runtime {
             .cold_spec(id)
             .ok_or(PagerError::UnknownSpace(id))?;
 
-        let (parent_epoch, parent_in_flight) = match node.parent {
+        let (parent_epoch, parent_in_flight) = match node.parent_slice().first().copied() {
             Some(p) => {
                 if let Some(&(_, target_ep)) = ctx
                     .pending_parent_epochs
@@ -1539,5 +1568,16 @@ impl Runtime {
             timeless_links_consulted,
             trace_deposited,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_only_lock_witness_records_base_macro_epoch() {
+        let lock = PublicOnlyLockWitness::new(9);
+        assert_eq!(lock.base_macro_epoch(), 9);
     }
 }
