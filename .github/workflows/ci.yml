@@ -106,6 +106,7 @@ jobs:
               - 'substrate/interpretation/runtime/**'
               - 'platform/**'
               - 'apps/liminika/cli/**'
+              - 'apps/liminika/kit/**'
               - 'examples/spec/**'
               - '**/*.lmnk'
               - '.github/workflows/ci.yml'
@@ -878,9 +879,9 @@ jobs:
         with:
           key: spec-validation-linux
 
-      - name: Test Spec, Codec, Runtime, Platform & CLI crates, Validate Example .lmnk Files & Run .lmnkp E2E
+      - name: Test Spec, Codec, Runtime, Platform, Kit & CLI crates, Validate Example .lmnk Files & Run .lmnkp E2E
         run: |
-          cargo test --locked -p liminika-spec -p liminika-codec -p liminika-runtime -p liminika-platform-fs -p liminika-platform-crypto -p liminika-platform-process -p liminika-cli
+          cargo test --locked -p liminika-spec -p liminika-codec -p liminika-runtime -p liminika-platform-fs -p liminika-platform-crypto -p liminika-platform-process -p liminika-kit -p liminika-cli
           mapfile -t SPEC_FILES < <(git ls-files '*.lmnk')
           if [ "${#SPEC_FILES[@]}" -eq 0 ]; then
             echo "Error: No .lmnk spec files found to validate."

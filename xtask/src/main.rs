@@ -12,6 +12,7 @@ mod cpp_check;
 mod envelope;
 mod fix;
 mod gates;
+mod perf_radar;
 mod render;
 mod scanner;
 
@@ -36,6 +37,9 @@ struct CliArgs {
     check_cpp: Option<CppCheckMode>,
     check_unix: bool,
     ci_local: bool,
+    perf_radar: bool,
+    avx2: bool,
+    allow_approved_delta: bool,
     fast: bool,
     sync_maps: bool,
     verify_diff: bool,
@@ -83,6 +87,10 @@ fn print_help() {
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy & rustdoc for `x86_64-unknown-linux-gnu`.\n\
            --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
+           --perf-radar         Run local 3-sample Release latency radar (`--avx2`, `--allow-approved-delta`).\n\
+           --avx2               Use `-C target-feature=+avx2` in `target/perf-radar-avx2` with `--perf-radar`.\n\
+           --allow-approved-delta\n\
+                                Allow `+15%` / `+15 ns` delta in `--perf-radar` while staying `< 100.0 ns`.\n\
            --fast               Run `< 10 s` Fast Inner Loop (envelope + fmt + workspace check).\n\
            --sync-maps          Regenerate all 4 auto-generated maps under `docs/maps/`.\n\
            --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
@@ -136,6 +144,9 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             }
             "--check-unix" => args.check_unix = true,
             "--ci-local" => args.ci_local = true,
+            "--perf-radar" => args.perf_radar = true,
+            "--avx2" => args.avx2 = true,
+            "--allow-approved-delta" => args.allow_approved_delta = true,
             "--fast" => args.fast = true,
             "--sync-maps" => args.sync_maps = true,
             "--verify-diff" => {
@@ -204,6 +215,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.check_cpp.is_some()
             || args.check_unix
             || args.ci_local
+            || args.perf_radar
             || args.fast
             || args.sync_maps
             || args.verify_diff
@@ -591,6 +603,21 @@ fn main() -> ExitCode {
             println!();
         }
         if let Err(err) = cpp_check::run_cpp_checks(&root, cpp_mode) {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.perf_radar {
+        if printed_any {
+            println!();
+        }
+        let radar_opts = perf_radar::PerfRadarOptions {
+            avx2: args.avx2,
+            allow_approved_delta: args.allow_approved_delta,
+        };
+        if let Err(err) = perf_radar::run_perf_radar(&root, radar_opts) {
             eprintln!("Error: {err}");
             exit_code = ExitCode::FAILURE;
         }

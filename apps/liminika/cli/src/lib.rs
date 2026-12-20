@@ -2,17 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Thin domain-agnostic CLI dispatcher (`liminika-cli`, `#![forbid(unsafe_code)]`,
-//! `0` domain-adapter dependencies, `0` direct external dependencies).
+//! `0` direct external dependencies, `0 std::fs` / `0 std::env` in `commands.rs`).
 //!
-//! Dispatches strictly over the core runtime and platform crates (`liminika-spec`,
-//! `liminika-runtime`, `liminika-platform-{fs,crypto,process}`):
+//! Dispatches `R2` workflows strictly through [`liminika_kit`] over [`liminika_runtime`]:
 //! - [`blueprint`]: Pure in-memory starter `.lmnk` blueprint generator (`init`).
 //! - [`commands`]: Zero-external-dependency argument parser and thin subcommand dispatcher
 //!   (`check`, `pack`, `verify`, `inspect`, `keygen`, `init`, `hash`).
 //!
 //! Pure in-memory simulation, `.lmnkp` public-seal auditing, and bounded `ddmin --map` shrinking
-//! live strictly in [`liminika_runtime::verify`] and are re-exported here alongside thin
-//! `platform/crypto`-wired `.lmnkp` byte convenience wrappers.
+//! live strictly in [`liminika_runtime::verify`] and are re-exported here alongside the
+//! `liminika-kit` `.lmnkp` public-seal byte convenience wrapper.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

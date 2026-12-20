@@ -12,7 +12,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
@@ -485,6 +485,108 @@ pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
         let _ = (a, b);
         false
     }
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => {
+                normalized.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    normalized.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => {
+                normalized.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    normalized
+}
+
+fn resolve_output_path_identity(path: &Path) -> Result<PathBuf, LocalFileIoError> {
+    let abs = std::path::absolute(path).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return Ok(canon_parent.join(file_name));
+    }
+    let lex = lexical_normalize_path(&abs);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = lex.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor) {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Ok(lex);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Ok(lex);
+        };
+        if parent.as_os_str().is_empty() || parent == cursor {
+            return Ok(lex);
+        }
+        cursor = parent;
+    }
+}
+
+#[cfg(windows)]
+fn normalize_output_identity_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    stripped.to_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_output_identity_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn normalize_output_identity_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Returns `Ok(true)` when `a` and `b` resolve to strictly distinct filesystem output targets
+/// across symlinks, relative segments, and OS case-folding rules, or `Ok(false)` when aliased.
+///
+/// # Errors
+/// Returns [`LocalFileIoError::Io`] if path absolutization fails.
+pub fn are_distinct_output_paths(a: &Path, b: &Path) -> Result<bool, LocalFileIoError> {
+    if a == b || same_existing_file_identity(a, b) {
+        return Ok(false);
+    }
+    let id_a = normalize_output_identity_key(&resolve_output_path_identity(a)?);
+    let id_b = normalize_output_identity_key(&resolve_output_path_identity(b)?);
+    Ok(id_a != id_b)
 }
 
 /// Validates `path` via Track B path guard + `PathOpenGuard` and reads up to `max_bytes` into a

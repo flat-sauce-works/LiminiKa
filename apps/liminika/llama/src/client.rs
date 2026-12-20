@@ -19,19 +19,20 @@ use liminika_llm::diagnostics::{
     DiagnosticEventCode, EventSink, LatencyPressureConfig, LatencyPressureFilter,
     LatencyPressureSample, SanitizedEvent,
 };
+use liminika_llm::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
+use liminika_llm::json_stream::TokenEvent;
 use liminika_llm::packer::{PackCandidate, ScopedPackOutcome};
+use liminika_llm::stream_arbiter::{ArbiterAction, StreamArbiter};
+use liminika_llm::wire::{
+    ConfinedAuthToken, ConfinedWireBody, LoopbackConfinedRequest, PublicCompletionRequest,
+};
+use liminika_llm::wire_error::WireDialect;
+use liminika_platform_net::LoopbackEndpoint;
 use liminika_runtime::{AxisId, AxisReading};
 
 use crate::error::{HttpError, LlamaClientError};
-use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
-use crate::json_stream::TokenEvent;
+use crate::loopback_target_to_endpoint;
 use crate::runtime_telemetry::latency_sample_to_axis_reading;
-use crate::stream_arbiter::{ArbiterAction, StreamArbiter};
-use crate::wire::{
-    ConfinedAuthToken, ConfinedWireBody, InferenceDialect, LoopbackConfinedRequest,
-    PublicCompletionRequest,
-};
-use liminika_platform_net::LoopbackEndpoint;
 
 /// Hard ceiling on transient HTTP `429` / `503` retries per turn.
 pub const MAX_TRANSIENT_RETRIES: u8 = 2;
@@ -68,7 +69,7 @@ pub struct SsePostParams<'a> {
     /// Optional validated Move-only bearer authentication token.
     pub auth: Option<&'a ConfinedAuthToken>,
     /// Target inference streaming dialect.
-    pub dialect: InferenceDialect,
+    pub dialect: WireDialect,
     /// Hard cumulative response byte ceiling.
     pub max_response_bytes: usize,
 }
@@ -83,7 +84,7 @@ pub trait StreamTransport {
         endpoint: LoopbackEndpoint,
         path: &str,
         body: &[u8],
-        dialect: InferenceDialect,
+        dialect: WireDialect,
         max_response_bytes: usize,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError>;
@@ -363,11 +364,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         request: &PublicCompletionRequest,
         sink: &mut S,
     ) -> Result<PublicTurnResult, LlamaClientError> {
+        let endpoint = loopback_target_to_endpoint(request.target)?;
         let force_no_cache = self.kv_tainted_by_confined;
         let (text, attempts, timing) = if self.auth_token.is_some() {
             let wire_body = request.encode_confined_wire_body(force_no_cache)?;
             let outcome = self.execute_with_bounded_retry(
-                request.endpoint,
+                endpoint,
                 request.dialect.endpoint_path(),
                 OutboundPayload::Confined(&wire_body),
                 request.dialect,
@@ -379,7 +381,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         } else {
             let body = request.encode_json_body(force_no_cache)?;
             self.execute_with_bounded_retry(
-                request.endpoint,
+                endpoint,
                 request.dialect.endpoint_path(),
                 OutboundPayload::Plain(&body),
                 request.dialect,
@@ -420,15 +422,16 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         request: &LoopbackConfinedRequest,
         sink: &mut S,
     ) -> Result<ConfinedTurnResult, LlamaClientError> {
-        if request.dialect == InferenceDialect::OpenAiChatCompletions
+        if request.dialect == WireDialect::OpenAiChatCompletions
             && !request.allow_unverified_openai_dialect
         {
             return Err(LlamaClientError::ConfinedDialectUnsupported);
         }
+        let endpoint = loopback_target_to_endpoint(request.target)?;
         let body = request.encode_confined_body()?;
 
         self.kv_tainted_by_confined = true;
-        if request.dialect == InferenceDialect::OpenAiChatCompletions {
+        if request.dialect == WireDialect::OpenAiChatCompletions {
             self.kv_taint_permanent = true;
         }
         let latch_epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
@@ -442,7 +445,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         ));
 
         let outcome = self.execute_with_bounded_retry(
-            request.endpoint,
+            endpoint,
             request.dialect.endpoint_path(),
             OutboundPayload::Confined(&body),
             request.dialect,
@@ -464,22 +467,22 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 Ok((_, _, timing)) if timing.stream.id_slot_consistent
             );
         let allow_clear = !self.kv_taint_permanent
-            && request.dialect == InferenceDialect::LlamaCompletion
+            && request.dialect == WireDialect::NativeCompletion
             && slot_verified;
 
         if let Some(slot_id) = request.dedicated_slot_id {
-            self.try_erase_kv_slot(request.endpoint, slot_id, allow_clear, sink);
+            self.try_erase_kv_slot(endpoint, slot_id, allow_clear, sink);
             if let Some(actual_slot) = observed_slot
                 && actual_slot != slot_id
             {
                 // Best-effort cleanup of the unexpected slot the server actually used, while
                 // preserving the fail-closed KV taint latch (`allow_clear = false`).
-                self.try_erase_kv_slot(request.endpoint, actual_slot, false, sink);
+                self.try_erase_kv_slot(endpoint, actual_slot, false, sink);
             }
         } else if let Some(actual_slot) = observed_slot {
             // Even when no dedicated slot was pre-assigned, best-effort erase the server-assigned
             // KV slot while preserving the fail-closed KV taint latch (`allow_clear = false`).
-            self.try_erase_kv_slot(request.endpoint, actual_slot, false, sink);
+            self.try_erase_kv_slot(endpoint, actual_slot, false, sink);
         }
 
         let (text, attempts, timing) = outcome?;
@@ -523,6 +526,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             return Err(LlamaClientError::InvalidRequest);
         }
         arbiter.reset_for_new_turn();
+        let endpoint = loopback_target_to_endpoint(base_request.target)?;
         let mut active_req = base_request.clone();
         let mut total_attempts = 0u8;
         let mut rewinds_performed = 0u8;
@@ -553,7 +557,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 let mut fail_closed = false;
 
                 let res = self.send_sse_attempt(
-                    active_req.endpoint,
+                    endpoint,
                     active_req.dialect.endpoint_path(),
                     payload,
                     active_req.dialect,
@@ -625,7 +629,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 };
                 active_req.packed_context = Some(context);
                 if self.config.resume_mode == CompletionResumeMode::AppendPartialPrefix
-                    && active_req.dialect == InferenceDialect::LlamaCompletion
+                    && active_req.dialect == WireDialect::NativeCompletion
                     && !partial_prefix.is_empty()
                 {
                     let combined =
@@ -651,7 +655,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         endpoint: LoopbackEndpoint,
         path: &str,
         payload: OutboundPayload<'_>,
-        dialect: InferenceDialect,
+        dialect: WireDialect,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
         let bytes = match payload {
@@ -689,7 +693,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         endpoint: LoopbackEndpoint,
         path: &str,
         payload: OutboundPayload<'_>,
-        dialect: InferenceDialect,
+        dialect: WireDialect,
         scope: PackScope,
         sink: &mut S,
     ) -> Result<(String, u8, TransportTurnTiming), LlamaClientError> {

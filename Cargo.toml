@@ -17,6 +17,7 @@ members = [
   "platform/net",
   "platform/process",
   "apps/liminika/cli",
+  "apps/liminika/kit",
   "apps/liminika/llama",
   "xtask",
 ]
@@ -35,6 +36,7 @@ default-members = [
   "platform/net",
   "platform/process",
   "apps/liminika/cli",
+  "apps/liminika/kit",
   "apps/liminika/llama",
 ]
 exclude = [

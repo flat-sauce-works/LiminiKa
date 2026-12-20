@@ -1,8 +1,8 @@
-// name: apps/liminika/llama/src/json_stream.rs
+// name: adapters/llm/src/json_stream.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-DOM RFC 8259 streaming JSON extractor for `llama-server` `/completion` and OpenAI
-//! `/v1/chat/completions` SSE chunks (`0 std::net`, `0 unsafe`, `0` external deps).
+//! Zero-DOM RFC 8259 streaming JSON extractor for native `/completion` and OpenAI
+//! `/v1/chat/completions` SSE chunks (`0 std::net`, `0 unsafe`, `0` external deps, WASM).
 //!
 //! Extracts [`TokenEvent`] directly in a single recursive-descent pass without constructing an
 //! intermediate JSON DOM tree, while enforcing:
@@ -10,10 +10,8 @@
 //! - Strict RFC 8259 number lexing plus `is_finite()` validation (rejects `NaN` / `Infinity`),
 //! - Full `\uXXXX` UTF-16 surrogate-pair decoding and fail-closed rejection of lone surrogates.
 
-use liminika_llm::confinement::scrub_string_capacity;
-
-use crate::error::JsonError;
-use crate::wire::InferenceDialect;
+use crate::confinement::scrub_string_capacity;
+use crate::wire_error::{JsonError, WireDialect};
 
 /// Hard JSON object/array nesting ceiling enforced on every streaming chunk.
 pub const MAX_JSON_DEPTH: usize = 32;
@@ -36,7 +34,7 @@ pub enum FinishReason {
     Other,
 }
 
-/// Finite server-reported timing metrics decoded from a `llama-server` `"timings"` object.
+/// Finite server-reported timing metrics decoded from a native completion `"timings"` object.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ServerTimings {
     /// Prompt evaluation wall time in milliseconds.
@@ -112,10 +110,7 @@ impl Drop for ScrubEventGuard {
 }
 
 /// Parses one SSE JSON data payload directly into a normalized [`TokenEvent`] for `dialect`.
-pub fn parse_sse_json_event(
-    dialect: InferenceDialect,
-    payload: &[u8],
-) -> Result<TokenEvent, JsonError> {
+pub fn parse_sse_json_event(dialect: WireDialect, payload: &[u8]) -> Result<TokenEvent, JsonError> {
     let text = core::str::from_utf8(payload).map_err(|e| JsonError::InvalidUtf8 {
         offset: e.valid_up_to(),
     })?;
@@ -123,10 +118,10 @@ pub fn parse_sse_json_event(
     let mut guard = ScrubEventGuard::new();
     cursor.skip_ws();
     match dialect {
-        InferenceDialect::OpenAiChatCompletions => {
-            cursor.parse_openai_root(0, guard.event_mut())?
+        WireDialect::OpenAiChatCompletions => cursor.parse_openai_root(0, guard.event_mut())?,
+        WireDialect::NativeCompletion => {
+            cursor.parse_native_completion_root(0, guard.event_mut())?
         }
-        InferenceDialect::LlamaCompletion => cursor.parse_llama_root(0, guard.event_mut())?,
     }
     cursor.skip_ws();
     if !cursor.is_eof() {
@@ -567,7 +562,11 @@ impl<'a> JsonCursor<'a> {
         Ok(())
     }
 
-    fn parse_llama_root(&mut self, depth: usize, ev: &mut TokenEvent) -> Result<(), JsonError> {
+    fn parse_native_completion_root(
+        &mut self,
+        depth: usize,
+        ev: &mut TokenEvent,
+    ) -> Result<(), JsonError> {
         self.check_depth(depth + 1)?;
         self.expect_byte(b'{')?;
         let mut stop_flag = false;
@@ -627,7 +626,7 @@ impl<'a> JsonCursor<'a> {
                     ev.timings = self.parse_optional_timings(depth + 1)?;
                 }
                 "completion_probabilities" | "probabilities" if self.peek() == Some(b'[') => {
-                    self.parse_llama_probs_array(depth + 1, ev)?;
+                    self.parse_native_probs_array(depth + 1, ev)?;
                 }
                 _ => self.skip_value(depth + 1)?,
             }
@@ -709,7 +708,7 @@ impl<'a> JsonCursor<'a> {
         Ok(val)
     }
 
-    fn parse_llama_probs_array(
+    fn parse_native_probs_array(
         &mut self,
         depth: usize,
         ev: &mut TokenEvent,
@@ -725,7 +724,7 @@ impl<'a> JsonCursor<'a> {
         loop {
             self.skip_ws();
             if idx == 0 && self.peek() == Some(b'{') {
-                self.parse_llama_prob_holder(depth + 1, ev)?;
+                self.parse_native_prob_holder(depth + 1, ev)?;
             } else {
                 self.skip_value(depth + 1)?;
             }
@@ -744,7 +743,7 @@ impl<'a> JsonCursor<'a> {
         Ok(())
     }
 
-    fn parse_llama_prob_holder(
+    fn parse_native_prob_holder(
         &mut self,
         depth: usize,
         ev: &mut TokenEvent,
@@ -1073,49 +1072,42 @@ mod tests {
             r#"{"logprob":-2.5}]}]}}]}"#,
         )
         .as_bytes();
-        let ev = parse_sse_json_event(InferenceDialect::OpenAiChatCompletions, openai)
-            .expect("openai parse");
+        let ev =
+            parse_sse_json_event(WireDialect::OpenAiChatCompletions, openai).expect("openai parse");
         assert_eq!(ev.text, "Hi \u{1F600}");
         assert_eq!(ev.finish_reason, None);
         assert_eq!(ev.logprob, Some(-0.12));
         assert_eq!(ev.top_logprobs, vec![-0.12, -2.5]);
 
-        let llama = concat!(
+        let native = concat!(
             r#"{"content":"ok","stop":true,"stopped_limit":true,"#,
             r#""completion_probabilities":[{"probs":[{"logprob":-0.3},{"logprob":-1.8}]}]}"#,
         )
         .as_bytes();
         let ev2 =
-            parse_sse_json_event(InferenceDialect::LlamaCompletion, llama).expect("llama parse");
+            parse_sse_json_event(WireDialect::NativeCompletion, native).expect("native parse");
         assert_eq!(ev2.text, "ok");
         assert_eq!(ev2.finish_reason, Some(FinishReason::Length));
         assert_eq!(ev2.top_logprobs, vec![-0.3, -1.8]);
 
-        // Lone surrogates, NaN/Infinity, depth overflow, and invalid UTF-8 fail closed.
         assert!(matches!(
-            parse_sse_json_event(
-                InferenceDialect::LlamaCompletion,
-                br#"{"content":"\uD83D"}"#
-            ),
+            parse_sse_json_event(WireDialect::NativeCompletion, br#"{"content":"\uD83D"}"#),
             Err(JsonError::InvalidEscape { .. })
         ));
         assert!(matches!(
-            parse_sse_json_event(
-                InferenceDialect::LlamaCompletion,
-                br#"{"content":"\uDE00"}"#
-            ),
+            parse_sse_json_event(WireDialect::NativeCompletion, br#"{"content":"\uDE00"}"#),
             Err(JsonError::InvalidEscape { .. })
         ));
         assert!(matches!(
-            parse_sse_json_event(InferenceDialect::LlamaCompletion, br#"{"x":NaN}"#),
+            parse_sse_json_event(WireDialect::NativeCompletion, br#"{"x":NaN}"#),
             Err(JsonError::InvalidNumber { .. })
         ));
         assert!(matches!(
-            parse_sse_json_event(InferenceDialect::LlamaCompletion, br#"{"x":Infinity}"#),
+            parse_sse_json_event(WireDialect::NativeCompletion, br#"{"x":Infinity}"#),
             Err(JsonError::InvalidNumber { .. })
         ));
         assert!(matches!(
-            parse_sse_json_event(InferenceDialect::LlamaCompletion, &[0x7B, 0xFF, 0x7D]),
+            parse_sse_json_event(WireDialect::NativeCompletion, &[0x7B, 0xFF, 0x7D]),
             Err(JsonError::InvalidUtf8 { .. })
         ));
 
@@ -1128,7 +1120,7 @@ mod tests {
             deep.push('}');
         }
         assert!(matches!(
-            parse_sse_json_event(InferenceDialect::LlamaCompletion, deep.as_bytes()),
+            parse_sse_json_event(WireDialect::NativeCompletion, deep.as_bytes()),
             Err(JsonError::DepthExceeded { .. })
         ));
     }

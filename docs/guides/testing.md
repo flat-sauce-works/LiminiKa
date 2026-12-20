@@ -28,24 +28,25 @@ cargo xtask --check-copyleft
 
 ## 2. Static Verification Envelope (`cargo xtask`)
 
-Zero-dependency `xtask` (`xtask/src/{envelope,gates,render,scanner}`) enforces structural, purity, and verification-envelope invariants across all 16 unified root workspace crates:
+Zero-dependency `xtask` (`xtask/src/{envelope,gates,render,scanner}`) enforces structural, purity, and verification-envelope invariants across all 17 unified root workspace crates:
 
 ```bash
 cargo xtask --fast
 cargo xtask --ci-local --skip-deny
+cargo xtask --perf-radar [--avx2] [--allow-approved-delta]
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
 cargo xtask --audit-dead --with-rustc
-cargo xtask --check-crate liminika-llama
+cargo xtask --check-crate liminika-kit
 cargo test --locked -p xtask
 cargo xtask --sync-maps
 ```
 
 `--check` enforces hard errors for:
 
-- **16-crate unidirectional 5-tier DAG (`substrate/` -> `adapters/` -> `platform/` -> `apps/liminika/`, governed by `xtask/` `Envelope`)**: `substrate/*` and `adapters/*` keep `0` external deps and `0` OS I/O (`Law R2 = 0`, `Law R3 = 0`); `substrate/interpretation/ffi` is restricted strictly to `substrate/abstraction/{liminal,kernel,core}` (`0` codec/runtime dep); all four `platform/{fs,crypto,net,process}` crates enforce explicit per-crate external dependency allowlists (`fs`, `net`, `process` = `0` external deps; `platform/crypto` is the sole crate permitted the 6 audited crypto crates: `blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`) and depend strictly on `liminika-codec` (`0 runtime`, `0` cross-platform, `0` adapter deps); `adapters/llm --no-default-features` stays isolated from `codec`/`runtime`/`spec`; `apps/liminika/llama` keeps `0` external crates and `0 platform/{fs,crypto}`; no manifest `[features].default` may enable `debug-inspector`.
-- **Default-Deny capability & air-gap purity**: `std::net` confined to `platform/net`; `std::fs` confined to `platform/fs` (`fs_io.rs`/`path_guard.rs`) and `apps/liminika/cli` (`substrate/*`, `adapters/*`, `platform/{crypto,net,process}`, and `apps/liminika/llama` contain zero `std::fs`); `declassify_constitution`, `NoRawStringInSecurityError` (including `Copy` `LmnkPackageError`), and `<= 4` immediate subdirectories per non-exempt directory are enforced across the repository.
-- **Unsafe & FFI boundary**: All 15 non-FFI crates enforce `#![forbid(unsafe_code)]`; `substrate/interpretation/ffi` consolidates audited `unsafe` inside `ffi_ptr.rs` (capped at `19` blocks under `EA-03`) and enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, root `ffi_guard`/`catch_unwind`, `0 c_void`, and `0 float`.
+- **17-crate unidirectional 5-tier DAG (`substrate/` -> `adapters/` -> `platform/` -> `apps/liminika/`, governed by `xtask/` `Envelope`)**: `substrate/*` and `adapters/*` keep `0` external deps and `0` OS I/O (`Law R2 = 0`, `Law R3 = 0`); `substrate/interpretation/ffi` is restricted strictly to `substrate/abstraction/{liminal,kernel,core}` (`0` codec/runtime dep); all four `platform/{fs,crypto,net,process}` crates enforce explicit per-crate external dependency allowlists (`fs`, `net`, `process` = `0` external deps; `platform/crypto` is the sole crate permitted the 6 audited crypto crates: `blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`) and depend strictly on `liminika-codec` (`0 runtime`, `0` cross-platform, `0` adapter deps); `adapters/llm --no-default-features` stays isolated from `codec`/`runtime`/`spec`; `apps/liminika/llama` keeps `0` external crates and `0 platform/{fs,crypto}`; `apps/liminika/kit` keeps `0` direct OS I/O in `src/`, `0` direct `R0` deps (`Law R2 = 0`), and `Copy` `KitError`; no manifest `[features].default` may enable `debug-inspector`.
+- **Default-Deny capability & air-gap purity**: `std::net` confined to `platform/net`; `std::fs` confined to `platform/fs` (`fs_io.rs`/`path_guard.rs`) and `platform/process/src/acl.rs` (`substrate/*`, `adapters/*`, `platform/{crypto,net}`, `apps/liminika/kit`, `apps/liminika/llama`, and `apps/liminika/cli/src/commands.rs` contain zero `std::fs`); `declassify_constitution`, `NoRawStringInSecurityError` (including `Copy` `LmnkPackageError`, `WireProtocolError`, and `KitError`), and `<= 4` immediate subdirectories per non-exempt directory are enforced across the repository.
+- **Unsafe & FFI boundary**: All 16 non-FFI crates enforce `#![forbid(unsafe_code)]`; `substrate/interpretation/ffi` consolidates audited `unsafe` inside `ffi_ptr.rs` (capped at `19` blocks under `EA-03`) and enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, root `ffi_guard`/`catch_unwind`, `0 c_void`, and `0 float`.
 - **Single-ledger constants & multi-domain purity**: `invariants.rs` raw numeric literal bans, zero floats in `Lv.0..=Lv.2` / `spec` / `ffi`, pure LUT `fn`-ban in `crc32_lut.rs`, `Clearance::mint_verified` confinement, and external-domain vocabulary purity across `substrate/*`.
 - **Verification Envelope integrity**: All **5/5 `ACTIVE` `Envelope Axioms`** (`EA-01..EA-05`) over cached `RustIr` in `RepoTree`, circular 4-layer path membership audit, all 23 top-level `INVARIANT_OBLIGATIONS` (`INV-01..23 [slug]`) mapped across 4 deterministic Envelope branches and 5 circular ring segments, curated `BoundaryCell` ledger (`15..=40` cells with paired positive+veto test JOIN), two-tier Tombstone Gate (`Permanent <= 8` + SemVer-expiring `Migration` with No-Ghost-Path Guard and positive-control canaries), workspace-wide unauthorized `#[ignore]` prohibition against `GLOBAL_IGNORE_ALLOWLIST`, complementary CI external-tool contracts (`EXTERNAL_TOOL_CONTRACTS`), case-insensitive copyleft prohibition, and self-tests in `cargo test --locked -p xtask`.
 - **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/maps/ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md), [`docs/maps/VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md), [`docs/maps/EXCISION_MAP.md`](../maps/EXCISION_MAP.md), and [`docs/maps/BOUNDARY_CELL_MAP.md`](../maps/BOUNDARY_CELL_MAP.md).
@@ -109,6 +110,11 @@ cargo test --locked -p liminika-runtime --test trace_verify_replay
 # Dynamic Verification Envelope: whole-view deterministic simulation + 18-category Hit-Count Guard + ddmin shrinker
 # (override seed/count with LMNK_DST_SEED / LMNK_DST_SEEDS; runs < 1 s in CI)
 cargo test --locked -p liminika-runtime --test whole_view_dst
+
+# Local / Release Performance Anomaly Radar (decoupled from --ci-local; 3-run Release median + best,
+# OR rule: median >= 100.0 ns || > +15.0% || > +15.0 ns vs 65.23 ns default / 64.68 ns --avx2)
+cargo xtask --perf-radar
+cargo xtask --perf-radar --avx2
 
 # AVX2 + FMA SIMD auto-vectorization check (x86_64; unset RUSTFLAGS immediately after)
 RUSTFLAGS="-C target-feature=+avx2,+fma" \

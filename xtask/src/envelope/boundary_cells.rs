@@ -783,4 +783,30 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with_public_ni",
         ),
     },
+    BoundaryCellSpec {
+        id: "CELL-33",
+        anchor_id: "cell-app-kit-facades-and-llm-wire-split",
+        title: "App Kit Five-Facade R2 Wiring, Zero-Forgery Clearance & Pure LLM Wire Split",
+        segment: CircularSegment::R2Physical,
+        branch: EnvelopeBranch::Gate,
+        axis_role: "Realize (R2)",
+        root_domain: "Contact",
+        owning_crate: "liminika-kit",
+        rule_mask: concat!(
+            "0 OS-I/O in kit/src, Law R2=0, Copy KitError, ",
+            "0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint"
+        ),
+        duality: concat!(
+            "Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; ",
+            "rejects internal-memory clearance forgery, Slot Seal chimeras, and endpoint parser drift"
+        ),
+        positive_anchor: (
+            "apps/liminika/kit/tests/kit_five_facades_e2e.rs",
+            "facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e",
+        ),
+        veto_anchor: (
+            "apps/liminika/llama/tests/wire_replay.rs",
+            "loopback_endpoint_and_target_have_zero_differential_interpretation",
+        ),
+    },
 ];

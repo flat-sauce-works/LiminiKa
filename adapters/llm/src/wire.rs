@@ -1,11 +1,12 @@
-// name: apps/liminika/llama/src/wire.rs
+// name: adapters/llm/src/wire.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Type-safe request boundaries and RFC 8259 JSON request encoder (`0 std::net`, `0 unsafe`).
+//! Type-safe request boundaries and RFC 8259 JSON request encoder (`0 std::net`, `0 std::fs`,
+//! `0 unsafe`, `0` external deps, WASM-compatible).
 //!
 //! Enforces compile-time secret confinement right up to the wire serialization boundary:
-//! - [`PublicCompletionRequest`] accepts strictly `PublicText` and `PublicPackedContext`.
-//! - [`LoopbackConfinedRequest`] requires a validated [`LoopbackEndpoint`], wraps `ConfinedText`
+//! - [`PublicCompletionRequest`] accepts strictly [`PublicText`] and [`PublicPackedContext`].
+//! - [`LoopbackConfinedRequest`] requires a validated [`LoopbackTarget`], wraps [`ConfinedText`]
 //!   and `LocalInclusive` context, forces `"cache_prompt": false` at the type level, and seals the
 //!   encoded JSON inside [`ConfinedWireBody`].
 //! - [`ConfinedWireBody`] omits `Deref`, `AsRef<str>`, and `AsRef<[u8]>`, emits constant
@@ -15,59 +16,36 @@
 use core::fmt;
 use std::io::Write;
 
-use liminika_llm::confinement::{
+use crate::confinement::{
     ConfinedText, PublicText, REDACTED_LABEL, scrub_string_capacity, scrub_vec_capacity,
 };
-use liminika_llm::packer::PublicPackedContext;
-
-use crate::error::{HttpError, JsonError, LlamaClientError};
-use liminika_platform_net::LoopbackEndpoint;
-
-/// Target inference HTTP dialect supported by `liminika-llama`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InferenceDialect {
-    /// Native `llama-server` `/completion` streaming endpoint.
-    LlamaCompletion,
-    /// OpenAI-compatible `/v1/chat/completions` streaming endpoint.
-    OpenAiChatCompletions,
-}
-
-impl InferenceDialect {
-    /// Canonical HTTP request target path for this dialect.
-    #[inline]
-    #[must_use]
-    pub const fn endpoint_path(self) -> &'static str {
-        match self {
-            Self::LlamaCompletion => "/completion",
-            Self::OpenAiChatCompletions => "/v1/chat/completions",
-        }
-    }
-}
+use crate::packer::PublicPackedContext;
+use crate::wire_error::{HttpError, JsonError, LoopbackTarget, WireDialect, WireProtocolError};
 
 /// Strictly public completion request accepting only [`PublicText`] and [`PublicPackedContext`].
 ///
 /// A [`ConfinedText`] value cannot be supplied to [`PublicCompletionRequest::new`] at compile time:
 ///
 /// ```compile_fail,E0308
-/// use liminika_llama::endpoint::LoopbackEndpoint;
-/// use liminika_llama::wire::{InferenceDialect, PublicCompletionRequest};
 /// use liminika_llm::confinement::{ConfinedText, PublicText};
+/// use liminika_llm::wire::PublicCompletionRequest;
+/// use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
 ///
-/// let ep = LoopbackEndpoint::ipv4_loopback(8080).unwrap();
+/// let target = LoopbackTarget::ipv4_loopback(8080).unwrap();
 /// let secret = ConfinedText::new("top-secret-password");
 /// let _req = PublicCompletionRequest::new(
-///     ep,
-///     InferenceDialect::OpenAiChatCompletions,
+///     target,
+///     WireDialect::OpenAiChatCompletions,
 ///     PublicText::new("local-model"),
 ///     secret,
 /// );
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublicCompletionRequest {
-    /// Validated numeric loopback endpoint.
-    pub endpoint: LoopbackEndpoint,
+    /// Validated numeric loopback target.
+    pub target: LoopbackTarget,
     /// Wire dialect (`/completion` or `/v1/chat/completions`).
-    pub dialect: InferenceDialect,
+    pub dialect: WireDialect,
     /// Public model identifier passed to the inference server.
     pub model: PublicText,
     /// Optional public system instruction.
@@ -89,16 +67,16 @@ pub struct PublicCompletionRequest {
 }
 
 impl PublicCompletionRequest {
-    /// Constructs a public streaming completion request with conservative arbiter defaults.
+    /// Constructs a public streaming completion request with conservative defaults.
     #[must_use]
     pub fn new(
-        endpoint: LoopbackEndpoint,
-        dialect: InferenceDialect,
+        target: LoopbackTarget,
+        dialect: WireDialect,
         model: PublicText,
         user_prompt: PublicText,
     ) -> Self {
         Self {
-            endpoint,
+            target,
             dialect,
             model,
             system_prompt: None,
@@ -114,9 +92,12 @@ impl PublicCompletionRequest {
 
     /// Encodes the public JSON request body, clamping `cache_prompt` to `false` when
     /// `force_disable_cache` is set (for example, while the KV taint latch is held).
-    pub fn encode_json_body(&self, force_disable_cache: bool) -> Result<Vec<u8>, LlamaClientError> {
+    pub fn encode_json_body(
+        &self,
+        force_disable_cache: bool,
+    ) -> Result<Vec<u8>, WireProtocolError> {
         if self.max_tokens == 0 {
-            return Err(LlamaClientError::InvalidRequest);
+            return Err(WireProtocolError::InvalidRequest);
         }
         let cache_prompt = self.cache_prompt && !force_disable_cache;
         let system_text = self.system_prompt.as_ref().map(PublicText::as_str);
@@ -140,14 +121,14 @@ impl PublicCompletionRequest {
     pub fn encode_confined_wire_body(
         &self,
         force_disable_cache: bool,
-    ) -> Result<ConfinedWireBody, LlamaClientError> {
+    ) -> Result<ConfinedWireBody, WireProtocolError> {
         let bytes = self.encode_json_body(force_disable_cache)?;
         Ok(ConfinedWireBody::from_vec(bytes, true))
     }
 }
 
-/// Move-only, redacted, drop-scrubbed bearer authentication token for loopback `llama-server`
-/// instances configured with `--api-key`.
+/// Move-only, redacted, drop-scrubbed bearer authentication token for loopback inference servers
+/// configured with API-key authentication.
 ///
 /// Security contract (`EA-04`):
 /// - Rejects empty strings and any byte outside visible ASCII (`0x21..=0x7E`), closing HTTP header
@@ -158,7 +139,7 @@ impl PublicCompletionRequest {
 /// - [`Drop`] overwrites full heap capacity with zeroes via safe Rust (`scrub_string_capacity`).
 ///
 /// ```compile_fail,E0277
-/// use liminika_llama::wire::ConfinedAuthToken;
+/// use liminika_llm::wire::ConfinedAuthToken;
 ///
 /// fn assert_clone<T: Clone>() {}
 /// fn reject_clone() {
@@ -167,7 +148,7 @@ impl PublicCompletionRequest {
 /// ```
 ///
 /// ```compile_fail,E0308
-/// use liminika_llama::wire::ConfinedAuthToken;
+/// use liminika_llm::wire::ConfinedAuthToken;
 ///
 /// fn log_token(_s: &str) {}
 /// fn reject_borrow(tok: ConfinedAuthToken) {
@@ -182,14 +163,14 @@ impl ConfinedAuthToken {
     /// Validates and seals a bearer authentication token.
     ///
     /// # Errors
-    /// Returns [`LlamaClientError::Http`] with [`HttpError::HeaderInjection`] if the token is empty or
-    /// contains any byte outside visible ASCII `0x21..=0x7E` (rejecting `\r`, `\n`, `\0`, spaces,
-    /// control characters, and non-ASCII bytes).
-    pub fn new(raw: impl Into<String>) -> Result<Self, LlamaClientError> {
+    /// Returns [`WireProtocolError::Http`] with [`HttpError::HeaderInjection`] if the token is
+    /// empty or contains any byte outside visible ASCII `0x21..=0x7E` (rejecting `\r`, `\n`, `\0`,
+    /// spaces, control characters, and non-ASCII bytes).
+    pub fn new(raw: impl Into<String>) -> Result<Self, WireProtocolError> {
         let mut token = raw.into();
         if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
             scrub_string_capacity(&mut token);
-            return Err(LlamaClientError::Http(HttpError::HeaderInjection));
+            return Err(WireProtocolError::Http(HttpError::HeaderInjection));
         }
         Ok(Self { token })
     }
@@ -217,27 +198,24 @@ impl fmt::Display for ConfinedAuthToken {
 ///
 /// Security contract:
 /// - Intentionally omits `Deref`, `AsRef<str>`, and `AsRef<[u8]>` so callers cannot borrow or log
-///   confined request bytes outside crate-internal loopback transport.
+///   confined request bytes outside audited loopback transport boundaries.
 /// - [`core::fmt::Debug`] and [`core::fmt::Display`] always emit constant `"[REDACTED]"` with
 ///   zero length or digest disclosure.
 /// - [`Drop`] overwrites every byte with `0` via safe Rust (`core::hint::black_box`, `0 unsafe`).
-///   Note on compiler optimization limits: safe Rust without volatile assembly provides
-///   best-effort scrubbing of the owned `Vec<u8>` buffer; OS kernel socket buffers and downstream
-///   inference server memory are outside this crate's process memory boundary.
 ///
 /// A [`ConfinedWireBody`] cannot implicitly coerce or borrow as `&str`:
 ///
 /// ```compile_fail,E0308
-/// use liminika_llama::endpoint::LoopbackEndpoint;
-/// use liminika_llama::wire::{InferenceDialect, LoopbackConfinedRequest};
 /// use liminika_llm::confinement::{ConfinedText, PublicText};
+/// use liminika_llm::wire::LoopbackConfinedRequest;
+/// use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
 ///
 /// fn log_str(_s: &str) {}
 ///
-/// let ep = LoopbackEndpoint::ipv4_loopback(8080).unwrap();
+/// let target = LoopbackTarget::ipv4_loopback(8080).unwrap();
 /// let req = LoopbackConfinedRequest::new(
-///     ep,
-///     InferenceDialect::LlamaCompletion,
+///     target,
+///     WireDialect::NativeCompletion,
 ///     PublicText::new("local-model"),
 ///     ConfinedText::new("secret-note"),
 /// );
@@ -258,8 +236,11 @@ impl ConfinedWireBody {
         }
     }
 
+    /// Audited declassification gateway exposing the encoded loopback wire bytes strictly for
+    /// allowlisted loopback transport callers (enforced statically by `declassify_constitution`).
     #[inline]
-    pub(crate) fn as_wire_bytes(&self) -> &[u8] {
+    #[must_use]
+    pub fn as_wire_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
@@ -299,26 +280,27 @@ impl fmt::Display for ConfinedWireBody {
 /// Strictly loopback-bound Move-only request wrapper for [`ConfinedText`] payloads.
 ///
 /// Forces `"cache_prompt": false` unconditionally at the type level (no setter can enable prompt
-/// caching for confined turns) and requires a pre-validated [`LoopbackEndpoint`].
+/// caching for confined turns) and requires a pre-validated [`LoopbackTarget`].
 ///
 /// Unvalidated endpoint strings cannot be passed to [`LoopbackConfinedRequest::new`]:
 ///
 /// ```compile_fail,E0308
-/// use liminika_llama::wire::{InferenceDialect, LoopbackConfinedRequest};
 /// use liminika_llm::confinement::{ConfinedText, PublicText};
+/// use liminika_llm::wire::LoopbackConfinedRequest;
+/// use liminika_llm::wire_error::WireDialect;
 ///
 /// let _req = LoopbackConfinedRequest::new(
 ///     "https://api.example.com:443",
-///     InferenceDialect::OpenAiChatCompletions,
+///     WireDialect::OpenAiChatCompletions,
 ///     PublicText::new("local-model"),
 ///     ConfinedText::new("secret-note"),
 /// );
 /// ```
 pub struct LoopbackConfinedRequest {
-    /// Verified numeric loopback endpoint (DNS / LAN / public hosts rejected at construction).
-    pub endpoint: LoopbackEndpoint,
+    /// Verified numeric loopback target (DNS / LAN / public hosts rejected at construction).
+    pub target: LoopbackTarget,
     /// Wire dialect (`/completion` or `/v1/chat/completions`).
-    pub dialect: InferenceDialect,
+    pub dialect: WireDialect,
     /// Public model identifier.
     pub model: PublicText,
     /// Optional public system instruction.
@@ -337,7 +319,7 @@ pub struct LoopbackConfinedRequest {
     pub dedicated_slot_id: Option<u32>,
     /// Explicit opt-in permitting OpenAI `/v1/chat/completions` dialect for confined turns at the
     /// cost of latching permanent KV taint on the client (defaults to `false`, rejecting OpenAI
-    /// dialect fail-closed with [`LlamaClientError::ConfinedDialectUnsupported`]).
+    /// dialect fail-closed with [`WireProtocolError::ConfinedDialectUnsupported`]).
     pub allow_unverified_openai_dialect: bool,
 }
 
@@ -347,13 +329,13 @@ impl LoopbackConfinedRequest {
     /// default).
     #[must_use]
     pub fn new(
-        endpoint: LoopbackEndpoint,
-        dialect: InferenceDialect,
+        target: LoopbackTarget,
+        dialect: WireDialect,
         model: PublicText,
         confined_prompt: ConfinedText,
     ) -> Self {
         Self {
-            endpoint,
+            target,
             dialect,
             model,
             system_prompt: None,
@@ -368,17 +350,17 @@ impl LoopbackConfinedRequest {
     }
 
     /// Explicitly opts into OpenAI `/v1/chat/completions` for a confined turn; executing this
-    /// request permanently latches `kv_tainted_by_confined = true` on [`crate::LlamaSidecarClient`]
-    /// because OpenAI-compatible backends may ignore `"cache_prompt": false` and `"id_slot"`.
+    /// request permanently latches KV taint on the sidecar client because OpenAI-compatible
+    /// backends may ignore `"cache_prompt": false` and `"id_slot"`.
     #[must_use]
     pub fn new_openai_permanent_taint(
-        endpoint: LoopbackEndpoint,
+        target: LoopbackTarget,
         model: PublicText,
         confined_prompt: ConfinedText,
     ) -> Self {
         let mut req = Self::new(
-            endpoint,
-            InferenceDialect::OpenAiChatCompletions,
+            target,
+            WireDialect::OpenAiChatCompletions,
             model,
             confined_prompt,
         );
@@ -389,14 +371,14 @@ impl LoopbackConfinedRequest {
     /// Encodes the confined JSON wire body with `"cache_prompt": false` unconditionally enforced
     /// and exact pre-sized capacity (strictly zero heap reallocations or unzeroed intermediate
     /// prompt copies).
-    pub fn encode_confined_body(&self) -> Result<ConfinedWireBody, LlamaClientError> {
+    pub fn encode_confined_body(&self) -> Result<ConfinedWireBody, WireProtocolError> {
         if self.max_tokens == 0 {
-            return Err(LlamaClientError::InvalidRequest);
+            return Err(WireProtocolError::InvalidRequest);
         }
-        if self.dialect == InferenceDialect::OpenAiChatCompletions
+        if self.dialect == WireDialect::OpenAiChatCompletions
             && !self.allow_unverified_openai_dialect
         {
-            return Err(LlamaClientError::ConfinedDialectUnsupported);
+            return Err(WireProtocolError::ConfinedDialectUnsupported);
         }
         let system_text = self.system_prompt.as_ref().map(PublicText::as_str);
         // CONFINEMENT: Encoded directly into pre-sized zero-realloc `ConfinedWireBody` for
@@ -428,8 +410,8 @@ impl fmt::Debug for LoopbackConfinedRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "LoopbackConfinedRequest(endpoint={}, dialect={:?}, payload={})",
-            self.endpoint, self.dialect, REDACTED_LABEL
+            "LoopbackConfinedRequest(target={}, dialect={:?}, payload={})",
+            self.target, self.dialect, REDACTED_LABEL
         )
     }
 }
@@ -441,7 +423,7 @@ impl fmt::Display for LoopbackConfinedRequest {
 }
 
 struct EncodeRequestParams<'a> {
-    dialect: InferenceDialect,
+    dialect: WireDialect,
     model: &'a str,
     system_text: Option<&'a str>,
     context_text: Option<&'a str>,
@@ -461,16 +443,16 @@ impl Drop for ScrubEncodeString {
     }
 }
 
-fn encode_request_json(p: EncodeRequestParams<'_>) -> Result<Vec<u8>, LlamaClientError> {
+fn encode_request_json(p: EncodeRequestParams<'_>) -> Result<Vec<u8>, WireProtocolError> {
     let (bytes, _) = encode_request_json_exact(p)?;
     Ok(bytes)
 }
 
 fn encode_request_json_exact(
     p: EncodeRequestParams<'_>,
-) -> Result<(Vec<u8>, bool), LlamaClientError> {
+) -> Result<(Vec<u8>, bool), WireProtocolError> {
     if !p.temperature.is_finite() || p.temperature < 0.0 {
-        return Err(LlamaClientError::Json(JsonError::NonFiniteFloat));
+        return Err(WireProtocolError::Json(JsonError::NonFiniteFloat));
     }
     let normalized_temp = if p.temperature == 0.0 {
         0.0
@@ -497,7 +479,7 @@ fn encode_request_json_exact(
     let out = &mut guard.0;
     out.push('{');
     match p.dialect {
-        InferenceDialect::LlamaCompletion => {
+        WireDialect::NativeCompletion => {
             out.push_str("\"prompt\":\"");
             if let Some(sys) = p.system_text
                 && !sys.is_empty()
@@ -529,7 +511,7 @@ fn encode_request_json_exact(
                 out.push_str(slot);
             }
         }
-        InferenceDialect::OpenAiChatCompletions => {
+        WireDialect::OpenAiChatCompletions => {
             out.push_str("\"model\":");
             push_json_escaped_str(out, p.model);
             out.push_str(",\"messages\":[");
@@ -604,7 +586,7 @@ fn compute_exact_json_len(
 ) -> usize {
     let mut len = 2usize; // `{` and `}`
     match p.dialect {
-        InferenceDialect::LlamaCompletion => {
+        WireDialect::NativeCompletion => {
             len += "\"prompt\":\"".len() + 1;
             if let Some(sys) = p.system_text
                 && !sys.is_empty()
@@ -628,7 +610,7 @@ fn compute_exact_json_len(
                 len += ",\"id_slot\":".len() + slot.len();
             }
         }
-        InferenceDialect::OpenAiChatCompletions => {
+        WireDialect::OpenAiChatCompletions => {
             len += "\"model\":".len() + 2 + json_escaped_inner_len(p.model);
             len += ",\"messages\":[".len();
             let mut need_comma = false;
@@ -711,22 +693,22 @@ fn has_wire_header_injection(s: &str) -> bool {
 /// `Authorization: Bearer <token>`) directly into a zero-realloc, drop-scrubbed
 /// [`ConfinedWireBody`] without exposing raw token getters outside `wire.rs`.
 pub(crate) fn encode_http_post_frame(
-    endpoint: LoopbackEndpoint,
+    target: LoopbackTarget,
     path: &str,
     content_type: &str,
     auth: Option<&ConfinedAuthToken>,
     body: &[u8],
-) -> Result<ConfinedWireBody, LlamaClientError> {
+) -> Result<ConfinedWireBody, WireProtocolError> {
     if path.is_empty()
         || !path.starts_with('/')
         || path.bytes().any(|b| b <= 0x20 || b >= 0x7F)
         || has_wire_header_injection(content_type)
     {
-        return Err(LlamaClientError::Http(HttpError::HeaderInjection));
+        return Err(WireProtocolError::Http(HttpError::HeaderInjection));
     }
-    let host = endpoint.host_header_value();
+    let host = target.host_header_value();
     if has_wire_header_injection(&host) {
-        return Err(LlamaClientError::Http(HttpError::HeaderInjection));
+        return Err(WireProtocolError::Http(HttpError::HeaderInjection));
     }
     let len_str = body.len().to_string();
     let auth_bytes = auth.map(|tok| tok.token.as_bytes());
@@ -774,11 +756,11 @@ mod tests {
 
     #[test]
     fn confined_wire_body_redacts_debug_display_and_forces_cache_prompt_false() {
-        let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+        let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
         let canary = "LMNK_ADAPTER_CANARY_9C1E77";
         let req = LoopbackConfinedRequest::new(
-            ep,
-            InferenceDialect::LlamaCompletion,
+            target,
+            WireDialect::NativeCompletion,
             PublicText::new("local"),
             ConfinedText::new(format!("secret={canary}\x00\x07\n\"\\")),
         );
@@ -795,21 +777,19 @@ mod tests {
         assert!(text.contains("\\u0007"));
         assert!(text.contains("\\n\\\"\\\\"));
 
-        // Default OpenAI dialect is rejected fail-closed for confined requests.
         let openai_default = LoopbackConfinedRequest::new(
-            ep,
-            InferenceDialect::OpenAiChatCompletions,
+            target,
+            WireDialect::OpenAiChatCompletions,
             PublicText::new("local"),
             ConfinedText::new(format!("secret={canary}")),
         );
         assert_eq!(
             openai_default.encode_confined_body().err(),
-            Some(LlamaClientError::ConfinedDialectUnsupported)
+            Some(WireProtocolError::ConfinedDialectUnsupported)
         );
 
-        // Explicit permanent-taint opt-in encodes cleanly with zero reallocations.
         let mut openai_opt = LoopbackConfinedRequest::new_openai_permanent_taint(
-            ep,
+            target,
             PublicText::new("local"),
             ConfinedText::new(format!("{}\x00\x01\"\\", canary.repeat(128))),
         );
@@ -823,28 +803,28 @@ mod tests {
 
     #[test]
     fn public_request_rejects_non_finite_float_and_zero_max_tokens() {
-        let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+        let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
         let mut req = PublicCompletionRequest::new(
-            ep,
-            InferenceDialect::LlamaCompletion,
+            target,
+            WireDialect::NativeCompletion,
             PublicText::new("m"),
             PublicText::new("hello"),
         );
         req.temperature = f64::NAN;
         assert_eq!(
             req.encode_json_body(false),
-            Err(LlamaClientError::Json(JsonError::NonFiniteFloat))
+            Err(WireProtocolError::Json(JsonError::NonFiniteFloat))
         );
         req.temperature = f64::INFINITY;
         assert_eq!(
             req.encode_json_body(false),
-            Err(LlamaClientError::Json(JsonError::NonFiniteFloat))
+            Err(WireProtocolError::Json(JsonError::NonFiniteFloat))
         );
         req.temperature = 0.0;
         req.max_tokens = 0;
         assert_eq!(
             req.encode_json_body(false),
-            Err(LlamaClientError::InvalidRequest)
+            Err(WireProtocolError::InvalidRequest)
         );
         req.max_tokens = 32;
         let forced_no_cache = req.encode_json_body(true).expect("ok");

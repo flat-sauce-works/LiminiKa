@@ -15,9 +15,9 @@ use std::thread;
 use std::time::Duration;
 
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, HttpError, InferenceDialect, LlamaClientError,
-    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTransportConfig,
-    PublicCompletionRequest, SidecarClientConfig, StreamArbiter, TcpLoopbackTransport,
+    ArbiterConfig, ArbiterSession, HttpError, LlamaClientError, LlamaSidecarClient,
+    LoopbackConfinedRequest, LoopbackTarget, LoopbackTransportConfig, PublicCompletionRequest,
+    SidecarClientConfig, StreamArbiter, TcpLoopbackTransport, WireDialect,
     default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
 use liminika_llm::confinement::{ConfinedText, PackScope, PublicText};
@@ -62,7 +62,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> String {
 fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0 loopback socket");
     let port = listener.local_addr().expect("local addr").port();
-    let ep = LoopbackEndpoint::ipv4_loopback(port).expect("loopback endpoint");
+    let ep = LoopbackTarget::ipv4_loopback(port).expect("loopback target");
 
     let (tx, rx) = mpsc::channel::<String>();
     let server = thread::spawn(move || {
@@ -182,7 +182,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
     // 1. Real loopback UTF-8 chunked streaming + Connection: close header verification.
     let pub_req = PublicCompletionRequest::new(
         ep,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         PublicText::new("local"),
         PublicText::new("hello"),
     );
@@ -204,7 +204,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
     // 3. Confined turn + 404 erase holds latch.
     let mut confined = LoopbackConfinedRequest::new(
         ep,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         PublicText::new("local"),
         ConfinedText::new("private-loopback-payload"),
     );

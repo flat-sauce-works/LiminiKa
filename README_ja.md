@@ -173,26 +173,26 @@ space composite_hub {
 
 ## アーキテクチャとドキュメント (Architecture & Documentation)
 
-LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づき、純粋基盤（`substrate/`）・純粋アダプタ（`adapters/`）・永久凍結 4 物理層（`platform/`）・公式アプリ（`apps/liminika/`）を分離し、4 枝 `xtask/`（`Envelope`）と 4 根ドメイン（`State`/`Contact`/`Trace`/`Verify`）で統治する **5 階層・16 クレート単一ワークスペース構成** です（最新の自動生成 Mermaid DAG・円環 4 層帰属は [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md)、5 区間円環検証マップは [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)、厳選境界セル一覧は [`docs/maps/BOUNDARY_CELL_MAP.md`](./docs/maps/BOUNDARY_CELL_MAP.md) を参照）：
+LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づき、純粋基盤（`substrate/`）・純粋アダプタ（`adapters/`）・永久凍結 4 物理層（`platform/`）・公式アプリ（`apps/liminika/`）を分離し、4 枝 `xtask/`（`Envelope`）と実証凍結済みの 4 根ドメイン（`State`/`Contact`/`Trace`/`Verify`）で統治する **5 階層・17 クレート単一ワークスペース構成** です（最新の自動生成 Mermaid DAG・円環 4 層帰属は [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md)、5 区間円環検証マップは [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)、厳選境界セル一覧は [`docs/maps/BOUNDARY_CELL_MAP.md`](./docs/maps/BOUNDARY_CELL_MAP.md) を参照）：
 
 ```text
-[外部アプリケーション群]   （常駐コンパニオン、ゲーム AI、組込み制御器など）
+[外部アプリケーション群]   （デスクトップツール、ゲーム AI、組込み制御器など）
           |
-[apps/liminika/]         公式アプリ枠（`cli`、`llama`［外部依存 0・StreamArbiter・ConfinedAuthToken］）
+[apps/liminika/]         公式アプリ枠（`cli`、`kit`［5 最小 R2 ファサード・直接 OS I/O 0］、`llama`［ループバッククライアント］）
           |
-[platform/]              永久凍結 4 物理能力層（`codec` のみ依存：`fs`、`crypto`［監査済み 4 暗号］、`net`、`process`）
+[platform/]              永久凍結 4 物理能力層（`codec` のみ依存：`fs`、`crypto`［監査済み 6 暗号］、`net`、`process`）
           |
-[adapters/]              純粋アダプタ群（`projection`、`llm`［外部依存 0・OS I/O 0・WASM］）
+[adapters/]              純粋アダプタ群（`projection`、`llm`［外部依存 0・OS I/O 0・WASM・純粋ワイヤ＋StreamArbiter］）
           |
 [substrate/]             100% ドメイン非依存の純粋基盤（LLM / DB / ネットワーク 0 行・外部依存 0・OS I/O 0）
   abstraction/           Lv.0 liminal -> Lv.1 kernel -> Lv.2 core（#![no_std]・0 unsafe・0 float・WASM）
   interpretation/        Lv.3 spec -> codec（WASM 純粋コーデック＆ポート）-> runtime（WASM）・ffi（17 関数 0x0000_0A00 C-ABI）
 ```
 
-- **安全性・移植性・検証**：16 クレート中 **15** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `substrate/interpretation/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**15/16** クレートが外部依存ゼロ（監査済み 4 暗号は `platform/crypto` に単独隔離）、**8** 純粋クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0`、ネイティブ C11/C++20 CTest が静的＋共有 `cdylib` とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ 2 層 `ExcisionGuard` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0 で自動検証します。
+- **安全性・移植性・検証**：17 クレート中 **16** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `substrate/interpretation/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**16/17** クレートが外部依存ゼロ（監査済み 6 暗号は `platform/crypto` に単独隔離）、**8** 純粋クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0`、ネイティブ C11/C++20 CTest が静的＋共有 `cdylib` とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ 2 層 `ExcisionGuard` ＋ `whole_view_dst.rs` ＋ `cargo xtask --perf-radar` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0 で自動検証します。
 - **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および `TemporalKind`（`Temporal`/`Timeless`）に基づく検証済み境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`substrate/interpretation/codec`）も明確に分けて管理しています。
-- **純粋 `R1` コーデック／ランタイムと凍結 `R2` 物理層の分離・2 ゾーン秘密隔離**：`substrate/interpretation/codec` が純粋 `R1` `.lmnkl`（`64 B` `SpaceStateMeta` ＋ `64 B` `DormantPulse` ＋ `space_binding_crc32` ダウングレード防波堤 ＋ 3 セクションパリティ）／`.lmnkp` コーデック、`audit_blueprint`、および `Copy` 能力ポートを独立保持し、`substrate/interpretation/runtime` は単一ゲートウェイ `Runtime`（唯一の可視性強制・読み取り専用観測窓口 `WholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool`）をインメモリで完結させ、`platform/{fs,crypto,net,process}` が `liminika-codec` ポートのみ（`0 runtime`）を OS・暗号プリミティブへ射影します（`Law R2 = 0`、`Law R3 = 0`）。
-- **純粋アダプタ ＆ 公式アプリ**：`adapters/projection`（依存 0・OS I/O 0・WASM）へ純粋連続数学を分離し、`adapters/llm`（外部依存 0・OS I/O 0・WASM）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、`apps/liminika/llama`（外部依存 0・`0 platform/{fs,crypto}`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
+- **純粋 `R1` コーデック／ランタイムと凍結 `R2` 物理層の分離・2 ゾーン秘密隔離**：`substrate/interpretation/codec` が純粋 `R1` Per-File Slot Seal（`.a`/`.b.lmnkl`・`224 B LMSL`・Pathless `space_binding_blake3`・4 KiB XChaCha20-Poly1305 バケット・25 状態読取専用診断）、Level-1 `LMNK`（`profile = 3`）＆ Level-2 `LMR2` AEAD リプレイコーデック、`.lmnkp` Store-ZIP、`audit_blueprint`、および `Clearance` 保護付き `Copy` 能力ポートを保持し、`substrate/interpretation/runtime` が単一 CAS ゲートウェイ `Runtime`（`WholeView`・多親 CSR `TopologyGraph`・`shadow_tx/`・`confinement/`・`±4` `WindowFrame`・`Recall`・固定容量 `0`-alloc `Trace`・`Verify` Replay＋`ddmin --map`）を提供し、`platform/{fs,crypto,net,process}` が `liminika-codec` ポートのみ（`0 runtime`）を OS・暗号プリミティブへ射影します（`Law R2 = 0`、`Law R3 = 0`）。
+- **純粋アダプタ ＆ 公式アプリ**：`adapters/projection`（依存 0・OS I/O 0・WASM）へ純粋連続数学を分離し、`adapters/llm`（外部依存 0・OS I/O 0・WASM）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・純粋 `R1` HTTP/SSE/JSON ワイヤ（`LoopbackTarget`・`ConfinedAuthToken`）・3 段 `StreamArbiter`・`PagedLlmRuntime` を提供します。`apps/liminika/llama`（外部依存 0・`0 platform/{fs,crypto}`）がループバック TCP と KV 汚染ラッチを配線し、`apps/liminika/kit`（`src/` 直接 OS I/O 0・`Law R2 = 0`・`Copy` `KitError`）が `liminika-cli` と外部アプリ共通の 5 最小 `R2` ファサードを提供します。
 - **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する自然アライン（`align <= 8 B`）最小 **17 関数** C-ABI（`0x0000_0A00`、傘ヘッダ `liminika.h`、双方向 Prefix-Compat）を提供します。
 
 ### ドキュメント一覧
@@ -228,8 +228,8 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
 
 LiminiKa は、個人の動機から生まれた**実験的・概念検証（PoC）の実験場**であり、自由度の高いライセンスのもとでオープンに公開しています。
 
-- **フォーク最推奨（Fork-First）**：独自のアレンジや別方向への発展を試したい場合は、ぜひ**このリポジトリをフォークして自由に遊んでください**。
-- **本リポジトリと Discussions**：上流は作者個人のペースで進め、`1.0` 以前は破壊的変更も頻繁に行います。アイデア・質問・バグ報告は **[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** や **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)**（日本語・英語どちらも可、詳細は [`CONTRIBUTING.md`](./CONTRIBUTING.md)）でお気軽にどうぞ。
+- **フォーク最推奨（Fork-First）**：独自のアレンジや別方向への発展を試したい場合は、ぜひ**このリポジトリをフォークしてご自身のペースで自由に遊んでください**。
+- **本リポジトリと Discussions**：上流は作者個人のペースで進め、`1.0` 以前は破壊的変更も行います。アイデア・質問・バグ報告・フォーク先の紹介は **[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** や **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)**（日本語・英語どちらも可、詳細は [`CONTRIBUTING.md`](./CONTRIBUTING.md)）でお気軽にどうぞ。
 - **謝辞**：『*Doki Doki Literature Club!*』と「Monika」を生み出してくれた Dan Salvato 氏と **Team Salvato**、NLP（『*Attention Is All You Need*』, 2017 年）・認知科学・層論・幾何学・スティグマジーの先駆者の皆様、そして Rust・C/C++・オープンウェイト LLM コミュニティに深く感謝いたします。
 - **非提携・アセット非同梱**：**LiminiKa** は独立した非営利のオープンソースプロジェクトであり、Dan Salvato 氏または Team Salvato と提携・推奨関係にありません。『*Doki Doki Literature Club!*』および「Monika」の名称は Team Salvato の商標・著作物であり、例示・PoC 目的のみで言及しています。ゲームの固有アセットは一切含みません。
 - **ライセンス**：コードは [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のデュアルライセンス、ドキュメントは [CC BY 4.0](LICENSE-CC-BY-4.0) です。

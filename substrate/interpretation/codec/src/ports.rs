@@ -14,11 +14,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use liminika_kernel::JunctionMatchInfo;
+pub use liminika_kernel::JunctionMatchInfo;
+pub use liminika_liminal::{Action, Clearance, Commit};
 use liminika_liminal::{
-    Action, Clearance, Commit, MIN_OVERLAP_BITS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
-    POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    restrict_blocks_egress,
+    MIN_OVERLAP_BITS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, restrict_blocks_egress,
 };
 
 use crate::path_policy::{

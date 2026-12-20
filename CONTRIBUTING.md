@@ -6,12 +6,12 @@ For a concise summary of crate boundaries, hard invariants, and verification com
 
 ## Fork-First Approach
 
-Because this repository evolves at the author's personal pace—including frequent, large breaking changes and occasional ground-up redesigns—**forking is the recommended path** for independent experiments, new features, or alternative directions. Working in your own fork gives you complete freedom without waiting on upstream alignment.
+LiminiKa is built openly under permissive licenses so you can explore, remix, or take its boundary control ideas in whatever direction sparks your curiosity. Because upstream moves at the author's personal pace—including breaking pre-1.0 refinements and occasional ground-up redesigns—**forking is the warmest and fastest path** for independent experiments, custom adapters, or new features, giving you full creative freedom without waiting on upstream alignment.
 
-Upstream contributions are kept intentionally light and low-pressure:
+Upstream contributions are kept intentionally light, welcoming, and low-pressure:
 
-- **What fits upstream well**: Bug reports, focused bug fixes, typos, documentation improvements, and ideas or questions shared in **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** or **[GitHub Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** (English or Japanese are both welcome).
-- **No merge guarantee**: To keep upstream nimble and faithful to ongoing personal experiments, uncoordinated feature PRs or PRs that pull the design in a different direction may be left unmerged or closed—even when the code is solid. You are always welcome to keep and grow the change in your own fork.
+- **What fits upstream well**: Bug reports, focused bug fixes, typos, documentation improvements, and ideas, questions, or links to your fork shared in **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** or **[GitHub Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** (English or Japanese are both welcome).
+- **No merge guarantee**: To keep upstream focused and nimble during ongoing experiments, uncoordinated feature PRs or PRs that pull the design in a different direction may be left unmerged or closed—even when the implementation is solid. You are always warmly encouraged to keep growing the idea in your own fork and share it in Discussions.
 - **No obligation**: Aside from keeping licensing and intellectual property clean, there are no deadlines, review SLAs, or maintenance obligations for either contributors or the author.
 
 ---
@@ -34,12 +34,13 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 
 - **Target branch**: Open Pull Requests against the **`develop`** branch (`main` holds release snapshots).
 - **Toolchain baseline**: Rust **Edition 2024**, MSRV **`1.100.0`**, **`resolver = "3"`**.
-- **5-tier, 15-crate unified workspace** (governed by `xtask/` `Envelope` with `<= 4` immediate subdirectories per non-exempt directory):
-  - `substrate/` (`abstraction/{liminal,kernel,core}` + `interpretation/{spec,runtime,ffi}`) stays 100% domain-agnostic with zero LLM code and zero external dependencies (`Law R2 = 0`, `Law R3 = 0`).
-  - `substrate/abstraction/*`, `substrate/interpretation/{spec,runtime}`, and `adapters/{projection,llm}` remain zero external dependencies and zero OS I/O (`7` WASM-compatible crates).
-  - `platform/crypto` is the sole crate permitted external cryptographic dependencies (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`); never add custom crypto. `platform/{fs,crypto,net,process}` remain permanently frozen single-capability layers with `0` cross-platform or adapter dependencies.
-  - `substrate/interpretation/ffi` depends strictly on `substrate/abstraction/{liminal,kernel,core}` (`0` external deps, `0` runtime dep, `0` alloc, `0` float, `0 void*`).
-- **Unsafe code policy**: All 14 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `19` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
+- **5-tier, 17-crate unified workspace** (governed by `xtask/` `Envelope` with `<= 4` immediate subdirectories per non-exempt directory):
+  - `substrate/` (`abstraction/{liminal,kernel,core}` + `interpretation/{spec,codec,runtime,ffi}`) stays 100% domain-agnostic with zero LLM code and zero external dependencies (`Law R2 = 0`, `Law R3 = 0`).
+  - `substrate/abstraction/*`, `substrate/interpretation/{spec,codec,runtime}`, and `adapters/{projection,llm}` remain zero external dependencies and zero OS I/O (`8` WASM-compatible crates).
+  - `platform/crypto` is the sole crate permitted external cryptographic dependencies (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`); never add custom crypto. `platform/{fs,crypto,net,process}` remain permanently frozen single-capability layers strictly over `liminika-codec` (`0 runtime`, `0` cross-platform or adapter dependencies).
+  - `substrate/interpretation/ffi` depends strictly on `substrate/abstraction/{liminal,kernel,core}` (`0` external deps, `0` codec/runtime dep, `0` alloc, `0` float, `0 void*`).
+  - `apps/liminika/{cli,kit,llama}` wire official `R2` workflows over `substrate/` + `adapters/` + `platform/` (`liminika-kit` keeps `0` direct OS I/O in `src/`, `Law R2 = 0`, `Copy` `KitError`, and zero synthetic `Clearance` forging).
+- **Unsafe code policy**: All 16 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `19` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
 - **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in `substrate/abstraction/liminal/src/invariants.rs` and each crate's `invariants.rs`.
 - **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, or `adapters/llm/src/pooling/startup_prior_probes.txt`.
 - **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `< 2,000` prod LOC/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
@@ -66,6 +67,7 @@ cargo fmt --all -- --check
 cargo deny --locked check advisories bans licenses sources
 cargo deny --locked --manifest-path archive/eval/candle_eval/Cargo.toml --config archive/eval/candle_eval/deny.toml check advisories bans licenses sources
 cargo xtask --ci-local --skip-deny
+cargo xtask --perf-radar
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
 cargo xtask --check-cpp
@@ -77,7 +79,7 @@ cargo test --locked --workspace --doc --all-features
 
 ### Native C11 / C++20 C-ABI Checks (`ffi/`)
 
-Build `liminika-ffi` in release mode first so CMake can link all 12 exported symbols (on Windows, run inside a Visual Studio x64 Developer Command Prompt / `vcvars64.bat`):
+Build `liminika-ffi` in release mode first so CMake can link all 17 exported symbols (on Windows, run inside a Visual Studio x64 Developer Command Prompt / `vcvars64.bat`):
 
 ```bash
 cargo build --locked --release -p liminika-ffi

@@ -4,7 +4,7 @@
 > Verified automatically for staleness, `15..=40` cell cap, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 
-Summary: **32 / 40** curated architectural boundary cells, **64** distinct machine-checked test anchors (**32** positive + **32** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **33 / 40** curated architectural boundary cells, **66** distinct machine-checked test anchors (**33** positive + **33** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. Boundary Cell Index (2-Axis Position x RuleMask)
 
@@ -42,6 +42,7 @@ Summary: **32 / 40** curated architectural boundary cells, **64** distinct machi
 | [`CELL-30`](#cell-r1-window-frame-zone-recall) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `rel_depth in -4..=4, Undefined precedes release, PublicRecall != ConfinedRecall` |
 | [`CELL-31`](#cell-r1-trace-zone-zero-alloc) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `64 B record, Skip/Nominal 0-emit, Critical pinned, 0 B abort, Public!=Confined` |
 | [`CELL-32`](#cell-r1-verify-replay-ddmin-map) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `L1 LMNK profile=3, L2 LMR2!=LMSL, parent-slot coords, bounded ddmin --map` |
+| [`CELL-33`](#cell-app-kit-facades-and-llm-wire-split) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-kit` | `0 OS-I/O in kit/src, Law R2=0, Copy KitError, 0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint` |
 
 ## 2. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -300,3 +301,11 @@ Summary: **32 / 40** curated architectural boundary cells, **64** distinct machi
 - **Boundary Duality**: Admits deterministic L1/L2 replay, parent-divergence pinpointing, and 0-bit NI ddmin maps; rejects same-KEK LMSL<->LMR2 transplants, tampered snapshots, and unbounded shrinking
 - **Positive Witness**: [`verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
 - **Veto Witness**: [`verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with_public_ni`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
+
+### <a id="cell-app-kit-facades-and-llm-wire-split"></a>`CELL-33` — App Kit Five-Facade R2 Wiring, Zero-Forgery Clearance & Pure LLM Wire Split
+
+- **Position**: Ring `5. R2 <-> Physical` | Branch `GateEnvelope` | Axis `Realize (R2)` | Domain `Contact` | Crate `liminika-kit`
+- **RuleMask**: `0 OS-I/O in kit/src, Law R2=0, Copy KitError, 0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint`
+- **Boundary Duality**: Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; rejects internal-memory clearance forgery, Slot Seal chimeras, and endpoint parser drift
+- **Positive Witness**: [`facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e`](../../apps/liminika/kit/tests/kit_five_facades_e2e.rs)
+- **Veto Witness**: [`loopback_endpoint_and_target_have_zero_differential_interpretation`](../../apps/liminika/llama/tests/wire_replay.rs)

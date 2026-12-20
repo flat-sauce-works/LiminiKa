@@ -121,6 +121,23 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
    - `spec_compiler.rs` allocates portable implicit `parent_port` and `observes` slots strictly before any `confined` slot (portable-first pass ordering). Consequently, regardless of whether `confined` children appear before, between, or after `public` children, (a) `public_base_crc32()` is bit-identical before and after `detach_local()`, and (b) every `public` child's resolved `parent_port` and portable port definitions are invariant between local execution and detached portable packages.
    - `render_canonical()` emits deterministic `.lmnk 1.0` text (`cadence` normalized to `<u32>s`, comments stripped) that satisfies `parse(render(doc)) == doc` idempotently.
 
+### 4.1 Four-Root-Domain Selection & Multi-Parent Upward `LOCAL_ONLY` Propagation
+
+Use the four empirically frozen root domains as follows:
+- **`state` vs. `contact` (Active)**: Choose `state` (default) for internal memory, decaying traces, or `timeless` reference anchors; choose `contact` for spaces that interface with external sidecars, egress sinks, or process boundaries gated by `Clearance<Action|Commit>`.
+- **`trace` vs. `verify` (Passive)**: Choose `trace` for passive runtime observation (`ShadowTraceRecord` / Level-1 skeletons); choose `verify` for passive offline Replay, `FirstDivergenceCell` auditing, and bounded `ddmin --map` shrinking. Active spaces can never cite Passive spaces (`Active-only-cites-Active`).
+
+When a `zone = confined` child attaches beneath one or more `zone = public` parents in a multi-parent DAG, `LOCAL_ONLY` / `NO_EGRESS` taint propagates strictly **upward** along parent edges while sibling `public` branches stay eligible for `PublicOnly` observation:
+
+```text
+  [parent_a (public)]   [parent_b (public)]   <-- both absorb upward LOCAL_ONLY taint
+         |     \          /     |                 from confined_merge (cannot leak into
+         v      \        /      v                 PublicOnly broadcast views)
+  [pub_sib_a]    v      v   [pub_sib_b]       <-- remain PublicOnly-eligible (0-bit NI)
+            [confined_merge]                  <-- zone = confined; detached cleanly by
+         (parents = parent_a | parent_b)          `detach_local()` with invariant public_base_crc32
+```
+
 ---
 
 ## 5. Canonical Examples & CLI Commands

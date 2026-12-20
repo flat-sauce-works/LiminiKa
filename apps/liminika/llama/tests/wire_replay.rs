@@ -9,10 +9,11 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 
 use liminika_llama::{
-    ConfinedAuthToken, FinishReason, HttpError, InferenceDialect, JsonError, LlamaClientError,
-    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, PublicCompletionRequest,
+    ConfinedAuthToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
+    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, PublicCompletionRequest,
     SidecarClientConfig, SsePostParams, StreamControl, StreamTransport, TokenEvent,
-    TransportTurnTiming, parse_sse_json_event, read_http_control_status, stream_http_sse,
+    TransportTurnTiming, WireDialect, WireProtocolError, loopback_endpoint_to_target,
+    loopback_target_to_endpoint, parse_sse_json_event, read_http_control_status, stream_http_sse,
     write_http_post_empty_with_auth, write_http_post_request_with_auth,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
@@ -41,7 +42,7 @@ impl StreamTransport for ReplayTransport {
         endpoint: LoopbackEndpoint,
         path: &str,
         body: &[u8],
-        dialect: InferenceDialect,
+        dialect: WireDialect,
         max_response_bytes: usize,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
@@ -63,10 +64,11 @@ impl StreamTransport for ReplayTransport {
         params: SsePostParams<'_>,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
+        let target = loopback_endpoint_to_target(params.endpoint)?;
         let mut wire = Vec::new();
         write_http_post_request_with_auth(
             &mut wire,
-            params.endpoint,
+            target,
             params.path,
             "application/json",
             params.auth,
@@ -105,16 +107,17 @@ impl StreamTransport for ReplayTransport {
         slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
     ) -> Result<u16, LlamaClientError> {
+        let target = loopback_endpoint_to_target(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");
         let mut wire = Vec::new();
-        write_http_post_empty_with_auth(&mut wire, endpoint, &path, auth)?;
+        write_http_post_empty_with_auth(&mut wire, target, &path, auth)?;
         self.captured_raw_frames.push(wire);
         let raw = self
             .erase_responses
             .pop_front()
             .ok_or(LlamaClientError::ReadTimeout)?;
         let mut cursor = Cursor::new(raw);
-        read_http_control_status(&mut cursor)
+        read_http_control_status(&mut cursor).map_err(LlamaClientError::from)
     }
 }
 
@@ -137,9 +140,9 @@ fn replay_six_real_llama_server_dialects_and_fail_closed_anomalies() {
     let mut text1 = String::new();
     let mut saw_timings = None;
     let mut saw_finish = None;
-    let sum1 = stream_http_sse(
+    let sum1 = stream_http_sse::<_, WireProtocolError, _>(
         &mut r1,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         64 * 1024,
         |ev| {
             text1.push_str(&ev.text);
@@ -180,9 +183,9 @@ fn replay_six_real_llama_server_dialects_and_fail_closed_anomalies() {
     let mut r2 = Cursor::new(chunked_chat.as_bytes());
     let mut text2 = String::new();
     let mut saw_done = false;
-    let sum2 = stream_http_sse(
+    let sum2 = stream_http_sse::<_, WireProtocolError, _>(
         &mut r2,
-        InferenceDialect::OpenAiChatCompletions,
+        WireDialect::OpenAiChatCompletions,
         64 * 1024,
         |ev| {
             text2.push_str(&ev.text);
@@ -224,42 +227,42 @@ fn replay_six_real_llama_server_dialects_and_fail_closed_anomalies() {
     let erase_redirect = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/\r\n\r\n";
     assert_eq!(
         read_http_control_status(&mut Cursor::new(&erase_redirect[..])),
-        Err(LlamaClientError::Http(HttpError::RedirectRejected {
+        Err(WireProtocolError::Http(HttpError::RedirectRejected {
             status: 302
         }))
     );
     let erase_trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"id_slot\":0}";
     assert_eq!(
         read_http_control_status(&mut Cursor::new(&erase_trunc[..])),
-        Err(LlamaClientError::Http(HttpError::IncompleteStream))
+        Err(WireProtocolError::Http(HttpError::IncompleteStream))
     );
 
     // 4. Anomaly rejection: duplicate `id_slot`/`slot_id`, negative `slot_id: -1` fails latch clear,
     //    `NaN` / `Infinity` / negative `timings`, and truncated SSE fail closed.
     assert!(matches!(
         parse_sse_json_event(
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             br#"{"content":"x","id_slot":0,"slot_id":1,"stop":true}"#
         ),
         Err(JsonError::UnexpectedByte { .. })
     ));
     assert!(matches!(
         parse_sse_json_event(
-            InferenceDialect::OpenAiChatCompletions,
+            WireDialect::OpenAiChatCompletions,
             br#"{"choices":[],"id_slot":0,"slot_id":0}"#
         ),
         Err(JsonError::UnexpectedByte { .. })
     ));
     assert!(matches!(
         parse_sse_json_event(
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             br#"{"content":"x","stop":true,"timings":{"prompt_ms":NaN}}"#
         ),
         Err(JsonError::InvalidNumber { .. })
     ));
     assert!(matches!(
         parse_sse_json_event(
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             br#"{"content":"x","stop":true,"timings":{"predicted_ms":-1.0}}"#
         ),
         Err(JsonError::InvalidNumber { .. })
@@ -268,9 +271,9 @@ fn replay_six_real_llama_server_dialects_and_fail_closed_anomalies() {
         "HTTP/1.1 200 OK\r\n\r\n",
         "data: {\"content\":\"ok\",\"stop\":true,\"slot_id\":-1}\n\n",
     );
-    let neg_sum = stream_http_sse(
+    let neg_sum = stream_http_sse::<_, WireProtocolError, _>(
         &mut Cursor::new(neg_slot_wire.as_bytes()),
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         64 * 1024,
         |_| Ok(StreamControl::Continue),
     )
@@ -295,7 +298,7 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
         "tok-\u{00E9}",
     ] {
         let err = ConfinedAuthToken::new(bad).expect_err("invalid auth token must fail closed");
-        assert_eq!(err, LlamaClientError::Http(HttpError::HeaderInjection));
+        assert_eq!(err, WireProtocolError::Http(HttpError::HeaderInjection));
         assert!(!format!("{err:?}").contains(bad) || bad.is_empty());
     }
 
@@ -307,7 +310,7 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
     assert_eq!(format!("{token}"), REDACTED_LABEL);
     assert!(!format!("{token:?}").contains(token_canary));
 
-    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("loopback");
+    let target = LoopbackTarget::ipv4_loopback(8080).expect("loopback");
     let mut transport = ReplayTransport::new();
     transport.sse_responses.push_back(
         concat!(
@@ -337,8 +340,8 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
 
     let mut sink = CoalescingEventRing::<32>::new();
     let pub_req = PublicCompletionRequest::new(
-        ep,
-        InferenceDialect::LlamaCompletion,
+        target,
+        WireDialect::NativeCompletion,
         PublicText::new("local"),
         PublicText::new("hello"),
     );
@@ -349,8 +352,8 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
     assert!(!format!("{pub_res:?}").contains(token_canary));
 
     let mut conf_req = LoopbackConfinedRequest::new(
-        ep,
-        InferenceDialect::LlamaCompletion,
+        target,
+        WireDialect::NativeCompletion,
         PublicText::new("local"),
         ConfinedText::new("private-note"),
     );
@@ -380,4 +383,63 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
     let local_events_dbg = format!("{:?}", sink.local_events());
     assert!(!pub_events_dbg.contains(token_canary));
     assert!(!local_events_dbg.contains(token_canary));
+}
+
+#[test]
+fn loopback_endpoint_and_target_have_zero_differential_interpretation() {
+    let valid_cases = [
+        "127.0.0.1:1",
+        "127.0.0.1:8080",
+        "127.0.1.5:11434",
+        "127.255.255.254:65535",
+        "[::1]:8080",
+        "[0:0:0:0:0:0:0:1]:8080",
+        "[0000:0000:0000:0000:0000:0000:0000:0001]:65535",
+    ];
+    for raw in valid_cases {
+        let ep = LoopbackEndpoint::parse_numeric_loopback(raw).expect("valid R2 endpoint");
+        let target = LoopbackTarget::parse_numeric_loopback(raw).expect("valid R1 target");
+        assert_eq!(loopback_endpoint_to_target(ep), Ok(target));
+        assert_eq!(loopback_target_to_endpoint(target), Ok(ep));
+        assert_eq!(target.host_header_value(), ep.host_header_value());
+        assert_eq!(target.port(), ep.port());
+    }
+
+    let invalid_cases = [
+        "",
+        "localhost:8080",
+        "LOCALHOST:8080",
+        "http://127.0.0.1:8080",
+        "127.0.0.1:0",
+        "[::1]:0",
+        "0.0.0.0:8080",
+        "126.255.255.255:8080",
+        "128.0.0.1:8080",
+        "192.168.1.10:8080",
+        "10.0.0.1:8080",
+        "8.8.8.8:8080",
+        "[::]:8080",
+        "[fe80::1]:8080",
+        "[2001:db8::1]:8080",
+        "127.0.0.1:8080\r\nX-Inject: 1",
+        "127.0.0.1:8080 ",
+        " 127.0.0.1:8080",
+        "127.0.0.1:08080",
+        "127.0.0.1",
+        "127.0.0.1:99999",
+        "127.0.0.01:8080",
+        "127.0.0.1:8080/path",
+        "user@127.0.0.1:8080",
+        "::1:8080",
+    ];
+    for raw in invalid_cases {
+        assert!(
+            LoopbackEndpoint::parse_numeric_loopback(raw).is_err(),
+            "R2 endpoint must reject `{raw}`"
+        );
+        assert!(
+            LoopbackTarget::parse_numeric_loopback(raw).is_err(),
+            "R1 target must reject `{raw}`"
+        );
+    }
 }

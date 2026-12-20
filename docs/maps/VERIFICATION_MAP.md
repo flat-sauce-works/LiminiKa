@@ -74,7 +74,7 @@ invariants and paired positive+veto boundary cells in [BOUNDARY_CELL_MAP.md](./B
 | `2` | `Envelope <-> System` | Workspace DAG, Law R2/R3 = 0, EA-01..05, unsafe/declassify guards | `INV-01, INV-04, INV-05, INV-20` | `2` |
 | `3` | `R0 <-> R1` | Lacuna/kernel/container laws, 4 root domains, non-interference, C-ABI, adapters | `INV-06, INV-07, INV-08, INV-09, INV-12, INV-13, INV-18, INV-23` | `17` |
 | `4` | `R1 <-> R2` | Abstract capability ports (RawSlotStore/Cipher/ACL/Blob), release, paged parity | `INV-10, INV-11, INV-16` | `5` |
-| `5` | `R2 <-> Physical` | Atomic FS, OS crypto, numeric loopback, System32 ACL, CTest, hardware budgets | `INV-15, INV-17, INV-19, INV-21, INV-22` | `4` |
+| `5` | `R2 <-> Physical` | Atomic FS, OS crypto, numeric loopback, System32 ACL, CTest, hardware budgets | `INV-15, INV-17, INV-19, INV-21, INV-22` | `5` |
 
 ## 4-Branch Deterministic Envelope (`Static` / `Law` / `Physical` / `Gate`)
 
@@ -83,7 +83,7 @@ invariants and paired positive+veto boundary cells in [BOUNDARY_CELL_MAP.md](./B
 | `StaticEnvelope` | Static repository constitution, DAG, axioms, and generated maps | `INV-01, INV-02, INV-03, INV-04, INV-18, INV-20` | `4` |
 | `LawEnvelope` | Algebraic semilattice, taint differential, DST, and fuzzing laws | `INV-07, INV-08, INV-09, INV-10, INV-12` | `10` |
 | `PhysicalEnvelope` | Miri provenance, zero-alloc, C-ABI/CTest, OS I/O, and memory budgets | `INV-05, INV-06, INV-15, INV-17, INV-19` | `6` |
-| `GateEnvelope` | Fail-closed spec, topology, package, overlay, and transport gates | `INV-11, INV-13, INV-14, INV-16, INV-21, INV-22, INV-23` | `12` |
+| `GateEnvelope` | Fail-closed spec, topology, package, overlay, and transport gates | `INV-11, INV-13, INV-14, INV-16, INV-21, INV-22, INV-23` | `13` |
 
 ## Failure-Symptom Reverse-Lookup & Verified Anchors
 

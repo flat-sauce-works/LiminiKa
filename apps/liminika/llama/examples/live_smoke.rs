@@ -17,8 +17,9 @@ use std::env;
 use std::process::ExitCode;
 
 use liminika_llama::{
-    ConfinedAuthToken, InferenceDialect, LlamaSidecarClient, LoopbackEndpoint,
-    LoopbackTransportConfig, PublicCompletionRequest, SidecarClientConfig, TcpLoopbackTransport,
+    ConfinedAuthToken, LlamaSidecarClient, LoopbackEndpoint, LoopbackTransportConfig,
+    PublicCompletionRequest, SidecarClientConfig, TcpLoopbackTransport, WireDialect,
+    loopback_endpoint_to_target,
 };
 use liminika_llm::confinement::PublicText;
 use liminika_llm::diagnostics::CoalescingEventRing;
@@ -54,9 +55,17 @@ fn main() -> ExitCode {
         }
     }
 
+    let target = match loopback_endpoint_to_target(endpoint) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("invalid loopback target: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
     let mut req = PublicCompletionRequest::new(
-        endpoint,
-        InferenceDialect::LlamaCompletion,
+        target,
+        WireDialect::NativeCompletion,
         PublicText::new("local"),
         PublicText::new("Reply with one short word: ok"),
     );

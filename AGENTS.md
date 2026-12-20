@@ -27,10 +27,10 @@ Crate contracts, allowlists, and `Envelope Axioms` live in [`xtask/src/envelope/
 
 ### Adapters, Platform Layers, Apps, Archive & Envelope
 
-- `adapters/{projection,llm}` (`0 unsafe/ext/fs/net`, WASM): `projection` (PCA, `NullCalibrationEnvelope`, SimHash, Procrustes); `llm` (`default = ["runtime"]`, `PagedLlmRuntime`, `EventSink`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, `LlmSlotCache`).
-- `platform/{fs,crypto,net,process}` (4 frozen `R2` layers over `liminika-codec` only, per-crate ext allowlists, `0 runtime`/cross-layer deps, `Law R2 = 0`): `fs` (`FsSlotStore`, `path_guard`, atomic I/O, Win ACL), `crypto` (sole audited crypto deps), `net` (loopback `127.0.0.1`/`[::1]`, sole `std::net`/`Instant`), `process` (System32 ACL, `VerifiedProcessLauncher`).
-- `apps/liminika/{cli,llama}`: `cli` (`check`/`pack`/`verify [--simulate] [--map]`/`inspect`/`hash`/`keygen`/`init`), `llama` (loopback HTTP/SSE/JSON, `ConfinedAuthToken`, `StreamArbiter`, `0 platform/{fs,crypto}`). Models stay gitignored in `apps/liminika/models/`.
-- `xtask/` (`Envelope`, `0 unsafe/ext/ws deps`): [`envelope/`](./xtask/src/envelope/mod.rs) (`EA-01..EA-05`), 1-pass [`RustIr`](./xtask/src/scanner/rust_ir.rs), `gates/`, `render/`.
+- `adapters/{projection,llm}` (`0 unsafe/ext/fs/net`, WASM): `projection` (PCA, `NullCalibrationEnvelope`, SimHash, Procrustes); `llm` (`default = ["runtime"]`, `PagedLlmRuntime`, `EventSink`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, `LlmSlotCache`, pure `R1` wire `LoopbackTarget`/`ConfinedAuthToken`/`json_stream`/`http`, 3-stage `StreamArbiter`).
+- `platform/{fs,crypto,net,process}` (4 frozen `R2` layers over `liminika-codec` only, per-crate ext allowlists, `0 runtime`/cross-layer deps, `Law R2 = 0`): `fs` (`FsSlotStore`, `path_guard`, atomic I/O, Win ACL), `crypto` (sole audited crypto deps), `net` (loopback `127.0.0.1`/`[::1]`, sole `std::net`/`Instant`), `process` (System32 ACL, `VerifiedProcessLauncher`, `VerifiedChild`).
+- `apps/liminika/{cli,kit,llama}`: `cli` (`check`/`pack`/`verify [--simulate] [--map]`/`inspect`/`hash`/`keygen`/`init`, `0 std::fs/env` in `commands.rs`), `kit` (5 minimal `R2` facades, `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, `0` synthetic `Clearance`), `llama` (thin loopback HTTP/SSE client, `0 platform/{fs,crypto}`). Models stay gitignored in `apps/liminika/models/`.
+- `xtask/` (`Envelope`, `0 unsafe/ext/ws deps`): [`envelope/`](./xtask/src/envelope/mod.rs) (`EA-01..EA-05`), 1-pass [`RustIr`](./xtask/src/scanner/rust_ir.rs), `gates/`, `render/`, `perf_radar.rs`.
 - `archive/`: frozen fixtures/benchmarks & GPU lab (`archive/eval/candle_eval/`). `ffi/`: C11/C++20 + CTest. `examples/spec/`: `.lmnk`. `fuzz/`: libFuzzer (never track `fuzz/Cargo.lock`).
 
 ## 2. Permanent Principles & Hard Invariants (`xtask` & CI)
@@ -53,4 +53,4 @@ MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance" cargo +nigh
 cargo build --locked --release -p liminika-ffi && cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release -DLMNK_TEST_SHARED=ON && cmake --build build --config Release && ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-Maps: `--sync-maps`, `--mermaid-workspace`, `--verification-map`, `--boundary-cell-map`, `--excision-map`, `--check-crate`, `--why-locus`. Guide: [`testing.md`](./docs/guides/testing.md).
+Maps & radar: `--sync-maps`, `--perf-radar`, `--mermaid-workspace`, `--verification-map`, `--boundary-cell-map`, `--excision-map`, `--check-crate`, `--why-locus`. Guide: [`testing.md`](./docs/guides/testing.md).

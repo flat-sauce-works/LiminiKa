@@ -1,7 +1,8 @@
-// name: apps/liminika/llama/src/stream_arbiter.rs
+// name: adapters/llm/src/stream_arbiter.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Model-agnostic 3-stage closed-loop stream arbiter (`0 std::net`, `0 unsafe`, `0` ext deps).
+//! Model-agnostic 3-stage closed-loop stream arbiter (`0 std::net`, `0 std::fs`, `0 unsafe`,
+//! `0` external deps, WASM-compatible).
 //!
 //! Single-stream closed-loop arbiter deciding continuation, early abort, and guard-priority
 //! repacking for one active generation stream (not a multi-request hardware bus arbiter).
@@ -34,16 +35,14 @@ use liminika_liminal::{
     POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_FAULT, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT,
     Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, TagClause,
 };
-use liminika_llm::confinement::{PackScope, REDACTED_LABEL, scrub_string_capacity};
-use liminika_llm::contour::{LlmContourDirective, LlmContourProjector};
-use liminika_llm::diagnostics::{DiagnosticEventCode, EventSink, SanitizedEvent};
-use liminika_llm::packer::{
-    BudgetHint, PackCandidate, PackPriority, ScopedPackOutcome, pack_for_scope,
-};
-use liminika_llm::sketcher::{StreamSketcher, TextSketch};
 
-use crate::error::LlamaClientError;
+use crate::confinement::{PackScope, REDACTED_LABEL, scrub_string_capacity};
+use crate::contour::{LlmContourDirective, LlmContourProjector};
+use crate::diagnostics::{DiagnosticEventCode, EventSink, SanitizedEvent};
 use crate::json_stream::TokenEvent;
+use crate::packer::{BudgetHint, PackCandidate, PackPriority, ScopedPackOutcome, pack_for_scope};
+use crate::sketcher::{StreamSketcher, TextSketch};
+use crate::wire_error::WireProtocolError;
 
 /// Hard upper bound on bounded stream-arbiter rewinds per user turn (`<= 2`).
 pub const MAX_ARBITER_REWINDS: u8 = 2;
@@ -101,8 +100,9 @@ impl ArbiterConfig {
     /// Validates that all continuous thresholds are finite and within safe operational bounds.
     ///
     /// # Errors
-    /// Returns [`LlamaClientError::InvalidTopology`] if any threshold is non-finite or out of range.
-    pub fn validate(&self) -> Result<(), LlamaClientError> {
+    /// Returns [`WireProtocolError::InvalidTopology`] if any threshold is non-finite or out of
+    /// range.
+    pub fn validate(&self) -> Result<(), WireProtocolError> {
         if !self.entropy_alert_nats.is_finite()
             || self.entropy_alert_nats <= 0.0
             || !self.min_margin_nats.is_finite()
@@ -110,7 +110,7 @@ impl ArbiterConfig {
             || self.repeat_token_limit < 2
             || self.trigger_hold_tokens == 0
         {
-            return Err(LlamaClientError::InvalidTopology);
+            return Err(WireProtocolError::InvalidTopology);
         }
         Ok(())
     }
@@ -127,7 +127,7 @@ impl ArbiterConfig {
 
 /// Builds the default validated 4-port, 2-lane `Lv.1` stream-arbiter topology enforcing 3-Way
 /// Turn-Taint egress confinement (`TAINTED_EGRESS_TRIAD`) and single-lane (`k <= 1`) routing.
-pub fn default_stream_arbiter_topology() -> Result<ValidatedTopology, LlamaClientError> {
+pub fn default_stream_arbiter_topology() -> Result<ValidatedTopology, WireProtocolError> {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 4;
     topo.lane_count = 2;
@@ -164,7 +164,7 @@ pub fn default_stream_arbiter_topology() -> Result<ValidatedTopology, LlamaClien
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
     topo.recompute_masks();
 
-    ValidatedTopology::try_new(topo).map_err(|_| LlamaClientError::InvalidTopology)
+    ValidatedTopology::try_new(topo).map_err(|_| WireProtocolError::InvalidTopology)
 }
 
 /// Builds the default `Lv.1` [`KernelPolicy`] paired with [`default_stream_arbiter_topology`].

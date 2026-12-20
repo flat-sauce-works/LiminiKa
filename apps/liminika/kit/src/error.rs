@@ -1,0 +1,215 @@
+// name: apps/liminika/kit/src/error.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Strict `Copy`, zero-`String` security-boundary error type for `liminika-kit` (governed by
+//! Axiom `EA-04-1`).
+
+use std::fmt;
+
+use liminika_llama::LlamaClientError;
+use liminika_platform_fs::LocalFileIoError;
+use liminika_runtime::{
+    BroadcastError, IntegrityError, LmnkPackageError, NetError, PathGuardError, ProcessError,
+    RuntimeError, SlotSealError, SpecCompileError, SpecCompileFailure, StorageError,
+    TraceCodecError, VerifyError,
+};
+
+/// Sanitized, strictly `Copy`, zero-`String` error returned across all five `liminika-kit`
+/// workflow facades (`EA-04` monitored; zero host paths, secrets, or raw text payloads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KitError {
+    /// Filesystem path guard rejected an input, output, or confined relative path.
+    PathGuard(PathGuardError),
+    /// Sanitized OS I/O error kind.
+    Io(std::io::ErrorKind),
+    /// Input file exceeded the hard byte ceiling for its artifact class.
+    FileLimitExceeded,
+    /// Blueprint source file was not valid UTF-8.
+    InvalidUtf8,
+    /// Refused to overwrite an existing target file without explicit overwrite permission.
+    AlreadyExists,
+    /// Two output paths (e.g., signing seed and public key) resolved to the same identity.
+    DistinctPathsRequired,
+    /// Target path did not carry the required `.lmnk` blueprint extension.
+    InvalidBlueprintExtension,
+    /// `.lmnk 1.0` specification parsing, compilation, or static graph audit failed.
+    Compile(SpecCompileFailure),
+    /// `.lmnkp` package packing, framing, or verification failed.
+    Package(LmnkPackageError),
+    /// Cryptographic key, digest, or signature verification failed.
+    Integrity(IntegrityError),
+    /// Confined physical slot store operation failed.
+    Storage(StorageError),
+    /// Per-File Slot Seal (`LMSL`) read, write, heal, rotation, export, or import failed.
+    SlotSeal(SlotSealError),
+    /// Runtime session execution or residency control failed.
+    Runtime(RuntimeError),
+    /// Irreversible `PublicOnly` broadcast lockout or graph-binding check failed.
+    Broadcast(BroadcastError),
+    /// Level-1 `LMNK` or Level-2 `LMR2` trace/replay codec operation failed.
+    TraceCodec(TraceCodecError),
+    /// Offline deterministic Replay or `Verify` engine operation failed.
+    Verify(VerifyError),
+    /// Loopback egress permit validation or socket transport failed.
+    Net(NetError),
+    /// Verified child-process launch permit validation or spawn failed.
+    Process(ProcessError),
+    /// Local loopback inference client operation failed.
+    Llama(LlamaClientError),
+}
+
+impl KitError {
+    /// Maps a [`LocalFileIoError`] from `platform/fs` into a sanitized [`KitError`].
+    #[must_use]
+    pub const fn from_local_file_io(err: LocalFileIoError) -> Self {
+        match err {
+            LocalFileIoError::PathGuard(pg) => Self::PathGuard(pg),
+            LocalFileIoError::LimitExceeded => Self::FileLimitExceeded,
+            LocalFileIoError::AlreadyExists => Self::AlreadyExists,
+            LocalFileIoError::NonceFailed => Self::Integrity(IntegrityError::RngFailed),
+            LocalFileIoError::Acl(_) => Self::Io(std::io::ErrorKind::PermissionDenied),
+            LocalFileIoError::Io { kind } => Self::Io(kind),
+            _ => Self::Io(std::io::ErrorKind::Other),
+        }
+    }
+
+    /// Maps a [`LocalFileIoError`] during key-file I/O into [`IntegrityError`].
+    #[must_use]
+    pub const fn map_local_file_io_for_key(err: LocalFileIoError) -> IntegrityError {
+        match err {
+            LocalFileIoError::PathGuard(pg) => IntegrityError::PathGuard(pg),
+            LocalFileIoError::LimitExceeded => IntegrityError::InvalidKey,
+            LocalFileIoError::NonceFailed => IntegrityError::RngFailed,
+            LocalFileIoError::AlreadyExists => {
+                IntegrityError::Io(std::io::ErrorKind::AlreadyExists)
+            }
+            LocalFileIoError::Acl(_) => IntegrityError::Io(std::io::ErrorKind::PermissionDenied),
+            LocalFileIoError::Io { kind } => IntegrityError::Io(kind),
+            _ => IntegrityError::Io(std::io::ErrorKind::Other),
+        }
+    }
+}
+
+impl fmt::Display for KitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PathGuard(e) => write!(f, "path guard rejected path: {e}"),
+            Self::Io(kind) => write!(f, "I/O error ({kind:?})"),
+            Self::FileLimitExceeded => f.write_str("input file exceeded maximum byte ceiling"),
+            Self::InvalidUtf8 => f.write_str("blueprint source file is not valid UTF-8"),
+            Self::AlreadyExists => {
+                f.write_str("refusing to overwrite existing target file without overwrite flag")
+            }
+            Self::DistinctPathsRequired => {
+                f.write_str("secret and public output paths must refer to distinct files")
+            }
+            Self::InvalidBlueprintExtension => {
+                f.write_str("blueprint output path must use `.lmnk` extension")
+            }
+            Self::Compile(e) => write!(f, "{e}"),
+            Self::Package(e) => write!(f, "{e}"),
+            Self::Integrity(e) => write!(f, "{e}"),
+            Self::Storage(e) => write!(f, "{e}"),
+            Self::SlotSeal(e) => write!(f, "{e}"),
+            Self::Runtime(e) => write!(f, "{e}"),
+            Self::Broadcast(e) => write!(f, "{e}"),
+            Self::TraceCodec(e) => write!(f, "{e}"),
+            Self::Verify(e) => write!(f, "{e}"),
+            Self::Net(e) => write!(f, "{e}"),
+            Self::Process(e) => write!(f, "{e}"),
+            Self::Llama(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for KitError {}
+
+impl From<PathGuardError> for KitError {
+    fn from(e: PathGuardError) -> Self {
+        Self::PathGuard(e)
+    }
+}
+
+impl From<LocalFileIoError> for KitError {
+    fn from(e: LocalFileIoError) -> Self {
+        Self::from_local_file_io(e)
+    }
+}
+
+impl From<SpecCompileFailure> for KitError {
+    fn from(e: SpecCompileFailure) -> Self {
+        Self::Compile(e)
+    }
+}
+
+impl From<SpecCompileError> for KitError {
+    fn from(e: SpecCompileError) -> Self {
+        Self::Compile(SpecCompileFailure::from(e))
+    }
+}
+
+impl From<LmnkPackageError> for KitError {
+    fn from(e: LmnkPackageError) -> Self {
+        Self::Package(e)
+    }
+}
+
+impl From<IntegrityError> for KitError {
+    fn from(e: IntegrityError) -> Self {
+        Self::Integrity(e)
+    }
+}
+
+impl From<StorageError> for KitError {
+    fn from(e: StorageError) -> Self {
+        Self::Storage(e)
+    }
+}
+
+impl From<SlotSealError> for KitError {
+    fn from(e: SlotSealError) -> Self {
+        Self::SlotSeal(e)
+    }
+}
+
+impl From<RuntimeError> for KitError {
+    fn from(e: RuntimeError) -> Self {
+        Self::Runtime(e)
+    }
+}
+
+impl From<BroadcastError> for KitError {
+    fn from(e: BroadcastError) -> Self {
+        Self::Broadcast(e)
+    }
+}
+
+impl From<TraceCodecError> for KitError {
+    fn from(e: TraceCodecError) -> Self {
+        Self::TraceCodec(e)
+    }
+}
+
+impl From<VerifyError> for KitError {
+    fn from(e: VerifyError) -> Self {
+        Self::Verify(e)
+    }
+}
+
+impl From<NetError> for KitError {
+    fn from(e: NetError) -> Self {
+        Self::Net(e)
+    }
+}
+
+impl From<ProcessError> for KitError {
+    fn from(e: ProcessError) -> Self {
+        Self::Process(e)
+    }
+}
+
+impl From<LlamaClientError> for KitError {
+    fn from(e: LlamaClientError) -> Self {
+        Self::Llama(e)
+    }
+}

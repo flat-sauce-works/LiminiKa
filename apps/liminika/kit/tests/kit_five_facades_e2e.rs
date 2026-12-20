@@ -1,0 +1,781 @@
+// name: apps/liminika/kit/tests/kit_five_facades_e2e.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Real OS NTFS + real XChaCha20-Poly1305 + real loopback TCP E2E tests covering all five
+//! `liminika-kit` facades with `0` direct `Rank 0` crate dependencies and `0` synthetic
+//! `Clearance` forging.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::thread;
+
+use liminika_kit::{
+    KitError, PackBlueprintOptions, attach_locked_broadcast_profile, check_blueprint_file,
+    emit_broadcast_frame, enter_broadcast_mode, execute_confined_loopback_turn,
+    execute_public_loopback_turn, export_sealed_slot, generate_signing_keypair_files,
+    hash_bounded_file_blake3, heal_degraded_slot, import_sealed_slot, inspect_slot_health,
+    mint_verified_egress_permit, mint_verified_launch_permit, open_fs_slot_store,
+    open_loopback_llama_client, open_persistent_runtime_session, open_sealed_pipeline,
+    pack_blueprint_file, persistent_release_slot, probe_verified_loopback_target,
+    quarantine_corrupt_slot, render_ddmin_map_json, render_ddmin_map_mermaid,
+    replay_level1_container, replay_level2_snapshot, rotate_slot_kek,
+    seal_level1_trace_from_runtime, simulate_blueprint_file, simulate_package_file,
+    spawn_verified_local_process, store_level2_snapshot, verify_package_file,
+    verify_package_public_seal_bytes, write_starter_blueprint_file,
+};
+use liminika_llama::SidecarClientConfig;
+use liminika_llm::confinement::{ConfinedText, PublicText};
+use liminika_llm::diagnostics::{EventSink, SanitizedEvent};
+use liminika_llm::wire::{LoopbackConfinedRequest, PublicCompletionRequest};
+use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
+use liminika_platform_crypto::AuditedCryptoProvider;
+use liminika_platform_net::LoopbackTransportConfig;
+use liminika_runtime::{
+    Action, AgeEpochs, AxisId, Clearance, Commit, DecayUnitSec, HashAlgorithm, HumanExportWitness,
+    IngressSkeletonEntry, IntegrityPolicy, JunctionMatchInfo, KernelInput, LACUNA_CODE_EXTERIOR,
+    Level2ReplayPayload, LogicalEpoch, MapFilter, NetError, PersistenceMode, PortObservation,
+    Q7_MAX, RootDomain, Runtime, ScopeFrame, SlotHealth, SlotId, SlotKek, SlotKeyRing, SpaceId,
+    StateLoadExpectation, StateSealCipher, StaticTelemetrySource, StepBudget, StepRequest,
+    TelemetryScope, WallClockSec, compute_space_binding_blake3,
+};
+
+const KIT_TEST_BLUEPRINT: &str = r#"// name: kit_e2e.lmnk
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+lmnk 1.0
+
+space kit_root {
+    cadence = 1h
+
+    port anchor_port {
+        slot = 0
+        role = anchor
+        tags = pinned_guard
+        restrict = pinned
+    }
+
+    port pub_port {
+        slot = 1
+        role = subspace
+        restrict = pinned
+    }
+
+    port egress_port {
+        slot = 2
+        role = subspace
+        tags = egress_sink
+    }
+
+    port local_port {
+        slot = 3
+        role = subspace
+    }
+
+    lane public_egress_lane {
+        ports = anchor_port | pub_port | egress_port
+        required = anchor_port | egress_port
+        bypass_ok = true
+        egress_path = true
+    }
+
+    lane local_lane {
+        ports = anchor_port | pub_port | local_port
+        required = anchor_port
+        bypass_ok = true
+    }
+
+    space public_branch {
+        parent_port = pub_port
+        restrict = pinned
+        cadence = 1d
+    }
+
+    space confined_vault {
+        parent_port = local_port
+        zone = confined
+        tags = secret
+        state = "spaces/confined_vault.lmnkl"
+        cadence = 10m
+    }
+}
+"#;
+
+struct TestEventSink {
+    count: usize,
+}
+
+impl TestEventSink {
+    const fn new() -> Self {
+        Self { count: 0 }
+    }
+}
+
+impl EventSink for TestEventSink {
+    fn record(&mut self, _event: SanitizedEvent) {
+        self.count += 1;
+    }
+}
+
+fn unique_test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("liminika_kit_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+struct SteppedClearances {
+    action: Option<Clearance<Action, JunctionMatchInfo>>,
+    commit: Option<Clearance<Commit, JunctionMatchInfo>>,
+    epoch: u32,
+}
+
+fn step_runtime_for_clearances(
+    rt: &mut Runtime,
+    focus_id: SpaceId,
+    request_write_mask: u16,
+    now_sec: u64,
+) -> SteppedClearances {
+    let node = *rt.graph().node(focus_id).expect("space node");
+    let sig = node.locality_sig_hint;
+    let mut input = KernelInput::empty();
+    let read_mask: u16 = if request_write_mask != 0 {
+        0b0111
+    } else {
+        0b0001
+    };
+    input.scope = ScopeFrame::new(read_mask, request_write_mask, 0);
+    for obs in input.observations.iter_mut().take(3) {
+        *obs = PortObservation {
+            locality_sig: sig,
+            pressure_q15: 0,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            policy_tag: 0,
+            restrict_mask: 0,
+            conflict_q7: 64,
+            deficit_q7: 0,
+            confidence_q7: Q7_MAX,
+            obs_flags: 0,
+            age_epochs: AgeEpochs::ZERO,
+            reserved: 0,
+        };
+    }
+    let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
+    let mut budget = StepBudget::new(8);
+    let mut outcome = rt
+        .step_space(
+            StepRequest {
+                focus_id,
+                base_input: &input,
+                query_sig: sig,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(now_sec),
+            },
+            None,
+        )
+        .expect("step_space must succeed");
+    let epoch = outcome.pulse.epoch_id.raw();
+    let action = outcome.decision.junctions.primary_action_clearance.take();
+    let commit = outcome.decision.take_commit_clearance();
+    SteppedClearances {
+        action,
+        commit,
+        epoch,
+    }
+}
+
+#[cfg(windows)]
+fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
+    let sysroot = std::env::var_os("SystemRoot").expect("SystemRoot must exist on Windows");
+    let path = PathBuf::from(sysroot).join("System32").join("where.exe");
+    assert!(path.is_file(), "expected where.exe at {}", path.display());
+    (path, &["/?"] as &[&str])
+}
+
+#[cfg(not(windows))]
+fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
+    const CANDIDATES: &[(&str, &[&str])] = &[
+        ("/usr/bin/true", &[]),
+        ("/bin/true", &[]),
+        ("/usr/bin/env", &[]),
+        ("/usr/bin/bash", &["--version"]),
+        ("/bin/bash", &["--version"]),
+    ];
+    for &(raw, args) in CANDIDATES {
+        let p = Path::new(raw);
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            return (p.to_path_buf(), args);
+        }
+    }
+    panic!("no non-symlink POSIX test binary found");
+}
+
+#[test]
+fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
+    let dir = unique_test_dir("facades_1_3_4");
+    let lmnk_path = dir.join("kit_e2e.lmnk");
+    let init_summary = write_starter_blueprint_file(&lmnk_path, KIT_TEST_BLUEPRINT, false)
+        .expect("write starter blueprint");
+    assert_eq!(init_summary.spaces_count, 3);
+    assert_eq!(
+        write_starter_blueprint_file(&lmnk_path, KIT_TEST_BLUEPRINT, false).unwrap_err(),
+        KitError::AlreadyExists
+    );
+    assert_eq!(
+        write_starter_blueprint_file(&dir.join("bad.txt"), KIT_TEST_BLUEPRINT, false).unwrap_err(),
+        KitError::InvalidBlueprintExtension
+    );
+
+    let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
+    assert_eq!(checked.portable_count, 2);
+    assert_eq!(checked.local_count, 1);
+
+    // Keygen + distinct-path guard + signed pack + verify + public-seal audit + BLAKE3 hash.
+    let secret_path = dir.join("author.key");
+    let pub_path = dir.join("author.pub");
+    assert_eq!(
+        generate_signing_keypair_files(&secret_path, &secret_path, false).unwrap_err(),
+        KitError::DistinctPathsRequired
+    );
+    let keygen = generate_signing_keypair_files(&secret_path, &pub_path, false).expect("keygen");
+    assert_eq!(keygen.pubkey_hex.len(), 64);
+
+    let pkg_path = dir.join("kit_e2e.lmnkp");
+    let pack = pack_blueprint_file(&PackBlueprintOptions {
+        input: &lmnk_path,
+        output: &pkg_path,
+        detach_local: true,
+        hash: HashAlgorithm::Blake3,
+        sign_key_path: Some(&secret_path),
+        asset_root_override: None,
+    })
+    .expect("pack signed detached package");
+    assert!(pack.signed);
+    assert!(pack.detach_local);
+
+    let verified = verify_package_file(&pkg_path, Some(&pub_path)).expect("verify signed package");
+    assert_eq!(verified.spaces_count, 2);
+    assert_eq!(
+        verified.public_base_crc32,
+        checked.graph.public_base_crc32()
+    );
+
+    let raw_pkg = fs::read(&pkg_path).expect("read packed bytes");
+    let seal_rep = verify_package_public_seal_bytes(&raw_pkg, &IntegrityPolicy::RequireContentHash)
+        .expect("verify public seal bytes");
+    assert!(seal_rep.passed);
+
+    let file_hash = hash_bounded_file_blake3(&pkg_path).expect("hash package");
+    assert_eq!(file_hash.len(), 32);
+
+    // Persistent Runtime session bootstrap (Facade 1).
+    let state_root = dir.join("state_store");
+    let kek_ring = SlotKeyRing::new(
+        SlotKek::from_bytes([0x41; 32]).expect("primary kek"),
+        Some(SlotKek::from_bytes([0x42; 32]).expect("recovery kek")),
+    )
+    .expect("valid key ring");
+    let (session_checked, mut rt) = open_persistent_runtime_session(
+        &lmnk_path,
+        &state_root,
+        kek_ring,
+        16,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(1_000),
+    )
+    .expect("open persistent runtime session");
+
+    // Step public root once and exercise Facade 4 (Simulation + ddmin --map + Level-1 & Level-2 Replay).
+    let sim_bp = simulate_blueprint_file(&lmnk_path, 8).expect("simulate blueprint");
+    assert!(sim_bp.report.passed);
+    let ddmin_json = render_ddmin_map_json(
+        &sim_bp.target_label,
+        &sim_bp.graph,
+        &sim_bp.report,
+        TelemetryScope::LocalInclusive,
+    );
+    assert!(ddmin_json.contains("\"public_base_crc32\""));
+    let ddmin_mmd = render_ddmin_map_mermaid(
+        &sim_bp.graph,
+        &sim_bp.report,
+        TelemetryScope::LocalInclusive,
+    );
+    assert!(ddmin_mmd.contains("flowchart TD"));
+
+    let sim_pkg = simulate_package_file(&pkg_path, Some(&pub_path), 8).expect("simulate package");
+    assert!(sim_pkg.report.passed);
+
+    let ingress = vec![IngressSkeletonEntry {
+        step_index: 0,
+        now_unix_sec: 1_010,
+        space_id: 0,
+        query_sig: 0,
+        event_kind: 0,
+        conflict_q7: 0,
+        hop_budget: 4,
+        flags: 0,
+        reserved_u32: 0,
+    }];
+    let l1_bytes = seal_level1_trace_from_runtime(&rt, ingress).expect("seal L1 trace");
+    let l1_rep = replay_level1_container(&session_checked.blueprint, &l1_bytes)
+        .expect("replay L1 container");
+    assert_eq!(l1_rep.steps_replayed, 1);
+
+    let blob_store = open_fs_slot_store(&dir.join("replay_blobs")).expect("open blob store");
+    let l2_kek = SlotKek::from_bytes([0x77; 32]).expect("l2 kek");
+    let l2_payload = Level2ReplayPayload {
+        public_base_crc32: l1_rep.public_base_crc32,
+        level1_blake3: l1_rep.level1_blake3,
+        confined_records: &[],
+        opaque_payload: b"kit-e2e-confined-replay-payload",
+    };
+    let written = store_level2_snapshot(&blob_store, "replay/snap.lmr2", &l2_payload, &l2_kek)
+        .expect("store L2 snapshot");
+    assert!(written > 160);
+    let (l2_l1, l2_snap) = replay_level2_snapshot(
+        &session_checked.blueprint,
+        &l1_bytes,
+        &blob_store,
+        "replay/snap.lmr2",
+        &l2_kek,
+    )
+    .expect("replay L2 snapshot");
+    let expected_opaque_digest = AuditedCryptoProvider
+        .digest_chunks(HashAlgorithm::Blake3, &[b"kit-e2e-confined-replay-payload"]);
+    assert_eq!(l2_l1.level1_blake3, l1_rep.level1_blake3);
+    assert_eq!(
+        l2_snap.opaque_payload_len(),
+        b"kit-e2e-confined-replay-payload".len()
+    );
+    assert!(l2_snap.verify_opaque_payload_digest(&AuditedCryptoProvider, &expected_opaque_digest));
+
+    // Wrong KEK fails closed with KitError::Verify.
+    let wrong_kek = SlotKek::from_bytes([0x88; 32]).expect("wrong kek");
+    assert!(matches!(
+        replay_level2_snapshot(
+            &session_checked.blueprint,
+            &l1_bytes,
+            &blob_store,
+            "replay/snap.lmr2",
+            &wrong_kek,
+        ),
+        Err(KitError::Verify(_))
+    ));
+
+    // Facade 3: Broadcast confinement (rejects unlocked runtime, then locks irreversibly).
+    assert!(matches!(
+        attach_locked_broadcast_profile(&rt),
+        Err(KitError::Broadcast(_))
+    ));
+    let profile = enter_broadcast_mode(&mut rt);
+    let attached = attach_locked_broadcast_profile(&rt).expect("attach locked broadcast");
+    assert_eq!(attached.public_base_crc32(), profile.public_base_crc32());
+    let frame = emit_broadcast_frame(&profile, &rt, MapFilter::All).expect("emit broadcast frame");
+    // `kit_root` inherits upward `LOCAL_ONLY` taint from `confined_vault`, so only
+    // `public_branch` (`1` space) is visible under strict `PublicOnly` broadcast projection.
+    assert_eq!(frame.visible_space_count, 1);
+    assert!(frame.mermaid_map.contains("public_branch"));
+    assert!(
+        !frame.mermaid_map.contains("confined_vault"),
+        "broadcast Mermaid frame must exclude confined_vault"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
+    let dir = unique_test_dir("facade_2_slot_seal");
+    let state_root = dir.join("slots");
+    let lmnk_path = dir.join("kit_e2e.lmnk");
+    fs::write(&lmnk_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
+    let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
+    let confined_node = checked.graph.node(SpaceId(2)).expect("confined node");
+    let confined_topo_crc = confined_node.topology_crc32;
+    let rel = "spaces/confined_vault.lmnkl";
+    let binding = compute_space_binding_blake3(
+        &AuditedCryptoProvider,
+        "kit_e2e.lmnk",
+        "confined_vault",
+        RootDomain::State,
+        true,
+    );
+    let expect = StateLoadExpectation {
+        topology_crc32: confined_topo_crc,
+        space_binding_blake3: binding,
+        is_local_only: true,
+    };
+
+    // Mint an authentic DormantSpaceState via a live Runtime turn (0 R0 crates required).
+    let rt_ring = SlotKeyRing::new(
+        SlotKek::from_bytes([0x19; 32]).expect("rt p"),
+        Some(SlotKek::from_bytes([0x29; 32]).expect("rt r")),
+    )
+    .expect("rt ring");
+    let (_, mut seed_rt) = open_persistent_runtime_session(
+        &lmnk_path,
+        &dir.join("seed_state"),
+        rt_ring,
+        16,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(1_000),
+    )
+    .expect("open seed runtime");
+    let _ = step_runtime_for_clearances(&mut seed_rt, SpaceId(2), 0b0001, 1_010);
+    let mut state = seed_rt
+        .resident_state(SpaceId(2), TelemetryScope::LocalInclusive)
+        .expect("confined_vault resident state")
+        .clone();
+
+    let ring_v1 = SlotKeyRing::new(
+        SlotKek::from_bytes([0x11; 32]).expect("p1"),
+        Some(SlotKek::from_bytes([0x22; 32]).expect("r1")),
+    )
+    .expect("ring v1");
+    let pipe = open_sealed_pipeline(
+        &state_root,
+        ring_v1,
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    )
+    .expect("open sealed pipeline");
+
+    state.meta.logical_epoch_id = LogicalEpoch::new(5);
+    state.kernel_state.epoch_id = LogicalEpoch::new(5);
+    let r1 = pipe.save(rel, binding, &state).expect("save slot A");
+    assert_eq!(r1.slot, SlotId::SlotA);
+    assert_eq!(r1.save_seq, 1);
+
+    state.meta.logical_epoch_id = LogicalEpoch::new(6);
+    state.kernel_state.epoch_id = LogicalEpoch::new(6);
+    let r2 = pipe.save(rel, binding, &state).expect("save slot B");
+    assert_eq!(r2.slot, SlotId::SlotB);
+    assert_eq!(r2.save_seq, 2);
+
+    // Corrupt Slot A on disk; read-only inspect_slot_health must report DegradedCorruptPeer
+    // without touching disk, then explicit heal_degraded_slot re-seals Slot A at seq 3.
+    let slot_a_disk = state_root.join("spaces").join("confined_vault.a.lmnkl");
+    let mut corrupt_bytes = fs::read(&slot_a_disk).expect("read slot A");
+    corrupt_bytes[240] ^= 0xFF;
+    fs::write(&slot_a_disk, &corrupt_bytes).expect("corrupt slot A");
+
+    let (_, health) = inspect_slot_health(&pipe, rel, expect)
+        .expect("read-only health")
+        .expect("slot present");
+    assert!(matches!(
+        health,
+        SlotHealth::DegradedCorruptPeer {
+            active_slot: SlotId::SlotB,
+            corrupt_slot: SlotId::SlotA,
+            save_seq: 2,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(&slot_a_disk).expect("disk unchanged after read-only inspect"),
+        corrupt_bytes
+    );
+
+    let healed = heal_degraded_slot(&pipe, rel, expect).expect("heal slot A");
+    assert_eq!(healed.slot, SlotId::SlotA);
+    assert_eq!(healed.save_seq, 3);
+
+    // KEK rotation v1 -> v2.
+    let old_keys = SlotKeyRing::new(
+        SlotKek::from_bytes([0x11; 32]).expect("p1"),
+        Some(SlotKek::from_bytes([0x22; 32]).expect("r1")),
+    )
+    .expect("old ring");
+    let new_keys = SlotKeyRing::new(
+        SlotKek::from_bytes([0x33; 32]).expect("p2"),
+        Some(SlotKek::from_bytes([0x22; 32]).expect("r1")),
+    )
+    .expect("new ring");
+    let rotated =
+        rotate_slot_kek(&pipe, rel, expect, &old_keys, &new_keys).expect("rotate slot KEK");
+    assert_eq!(rotated.save_seq, 5);
+
+    // Re-open pipeline under v2 keys, export Recovery-only lease, import into a fresh dir,
+    // verify chimera rejection, quarantine + 4-file persistent release.
+    let pipe_v2 = open_sealed_pipeline(
+        &state_root,
+        new_keys,
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    )
+    .expect("open v2 pipeline");
+    let lease = export_sealed_slot(
+        &pipe_v2,
+        HumanExportWitness::for_human_export(),
+        rel,
+        expect,
+    )
+    .expect("export sealed capsule");
+
+    let import_root = dir.join("imported_slots");
+    let pipe_import = open_sealed_pipeline(
+        &import_root,
+        SlotKeyRing::new(
+            SlotKek::from_bytes([0x55; 32]).expect("p3"),
+            Some(SlotKek::from_bytes([0x22; 32]).expect("r1")),
+        )
+        .expect("import ring"),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    )
+    .expect("open import pipeline");
+    let imported =
+        import_sealed_slot(&pipe_import, rel, lease.as_bytes(), expect).expect("import slot");
+    assert_eq!(imported.slot, SlotId::SlotA);
+    // Chimera prevention: second import into non-empty slot dir fails closed.
+    assert!(matches!(
+        import_sealed_slot(&pipe_import, rel, lease.as_bytes(), expect),
+        Err(KitError::SlotSeal(_))
+    ));
+
+    quarantine_corrupt_slot(&pipe_import, rel, SlotId::SlotA).expect("quarantine slot A");
+    persistent_release_slot(&pipe_import, rel).expect("persistent release 4 files");
+    assert!(
+        inspect_slot_health(&pipe_import, rel, expect)
+            .expect("post-release inspect")
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e() {
+    let dir = unique_test_dir("facade_5_llama");
+    let lmnk_path = dir.join("kit_e2e.lmnk");
+    fs::write(&lmnk_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
+    let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
+    let crc = checked.graph.public_base_crc32();
+
+    let state_root = dir.join("rt_state");
+    let ring = SlotKeyRing::new(
+        SlotKek::from_bytes([0x61; 32]).expect("p"),
+        Some(SlotKek::from_bytes([0x62; 32]).expect("r")),
+    )
+    .expect("ring");
+    let (_, mut rt) = open_persistent_runtime_session(
+        &lmnk_path,
+        &state_root,
+        ring,
+        16,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(2_000),
+    )
+    .expect("open session");
+
+    // 1. Negative control: internal-memory confined_vault (SpaceId(2)) Action clearance MUST be
+    //    rejected fail-closed for egress (zero synthetic Clearance forging).
+    let confined_step = step_runtime_for_clearances(&mut rt, SpaceId(2), 0b0001, 2_010);
+    let confined_action = confined_step
+        .action
+        .expect("confined space mints internal Action clearance");
+    assert_eq!(
+        mint_verified_egress_permit(confined_action, crc, true).unwrap_err(),
+        KitError::Net(NetError::EgressDenied)
+    );
+
+    // 2. Positive control: public root (SpaceId(0)) mints genuine Action & Commit clearances.
+    let pub_action_probe = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_020).action;
+    let pub_action_pub_turn =
+        step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_030).action;
+    let conf_step = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_040);
+    let pub_action_conf_turn = conf_step.action;
+    let pub_commit = conf_step.commit;
+    let commit_epoch = conf_step.epoch;
+
+    // Spawn a real loopback HTTP/1.1 + SSE server handling 3 connections (probe, public turn,
+    // confined turn + slot erase).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let server = thread::spawn(move || {
+        // Conn 1: probe_verified_loopback_target (connect + immediate clean shutdown).
+        let (_probe_sock, _) = listener.accept().expect("accept probe");
+
+        // Conn 2: public /completion SSE turn.
+        let (mut pub_sock, _) = listener.accept().expect("accept public turn");
+        let mut req_buf = [0u8; 4096];
+        let _ = pub_sock.read(&mut req_buf);
+        let pub_sse = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"content\":\"kit-public-ok\",\"stop\":true,\"id_slot\":0}\n\n"
+        );
+        pub_sock
+            .write_all(pub_sse.as_bytes())
+            .expect("write public sse");
+        drop(pub_sock);
+
+        // Conn 3: confined /completion SSE turn.
+        let (mut conf_sock, _) = listener.accept().expect("accept confined turn");
+        let _ = conf_sock.read(&mut req_buf);
+        let conf_sse = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"content\":\"kit-confined-ok\",\"stop\":true,\"id_slot\":1}\n\n"
+        );
+        conf_sock
+            .write_all(conf_sse.as_bytes())
+            .expect("write confined sse");
+        drop(conf_sock);
+
+        // Conn 4: post-confined KV slot erase call.
+        let (mut erase_sock, _) = listener.accept().expect("accept slot erase");
+        let _ = erase_sock.read(&mut req_buf);
+        erase_sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .expect("write erase ok");
+    });
+
+    let target = LoopbackTarget::ipv4_loopback(port).expect("loopback target");
+    probe_verified_loopback_target(
+        target,
+        pub_action_probe.expect("public action for probe"),
+        crc,
+        true,
+        LoopbackTransportConfig::conservative(),
+    )
+    .expect("verified loopback probe must succeed");
+
+    let mut client = open_loopback_llama_client(
+        LoopbackTransportConfig::conservative(),
+        SidecarClientConfig::new(AxisId::new(0).expect("axis 0")),
+        None,
+    );
+    let pub_req = PublicCompletionRequest::new(
+        target,
+        WireDialect::NativeCompletion,
+        PublicText::new("local-model"),
+        PublicText::new("hello"),
+    );
+    let mut pub_sink = TestEventSink::new();
+    let pub_res = execute_public_loopback_turn(
+        &mut client,
+        &pub_req,
+        pub_action_pub_turn.expect("public action for turn"),
+        crc,
+        &mut pub_sink,
+    )
+    .expect("verified public turn");
+    assert_eq!(pub_res.text, "kit-public-ok");
+
+    let mut conf_req = LoopbackConfinedRequest::new(
+        target,
+        WireDialect::NativeCompletion,
+        PublicText::new("local-model"),
+        ConfinedText::new("private-note"),
+    );
+    conf_req.dedicated_slot_id = Some(1);
+    let mut conf_sink = TestEventSink::new();
+    let conf_res = execute_confined_loopback_turn(
+        &mut client,
+        &conf_req,
+        pub_action_conf_turn.expect("action for confined loopback turn"),
+        crc,
+        &mut conf_sink,
+    )
+    .expect("verified confined turn");
+    assert_eq!(conf_res.attempts, 1);
+    assert!(conf_sink.count > 0);
+    assert!(
+        !client.is_kv_tainted(),
+        "verified slot erase clears KV taint"
+    );
+    server.join().expect("server thread");
+
+    // 3. Verified non-shell process launch via authentic Commit clearance (`0 std::process` in kit).
+    let (bin_path, bin_args) = resolve_verified_os_binary();
+    let mut child = spawn_verified_local_process(
+        pub_commit.expect("public commit clearance"),
+        crc,
+        commit_epoch,
+        &bin_path,
+        bin_args,
+    )
+    .expect("verified process launch");
+    assert!(child.id() > 0);
+    let _ = child.try_wait_code();
+    let exit_code = child.wait_code().expect("wait verified child");
+    assert_eq!(exit_code, 0);
+
+    // 4. Reject zero topology_crc32 on mint_verified_launch_permit.
+    let zero_step = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_050);
+    assert!(matches!(
+        mint_verified_launch_permit(zero_step.commit.expect("commit"), 0, zero_step.epoch),
+        Err(KitError::Process(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
+    fn assert_copy<T: Copy + std::error::Error>() {}
+    assert_copy::<KitError>();
+
+    let dir = unique_test_dir("error_coverage");
+    // PathGuard
+    assert!(matches!(
+        check_blueprint_file(Path::new(""), false),
+        Err(KitError::PathGuard(_))
+    ));
+    // Io (missing file)
+    assert!(matches!(
+        check_blueprint_file(&dir.join("missing.lmnk"), false),
+        Err(KitError::Io(_))
+    ));
+    // InvalidUtf8
+    let bad_utf8 = dir.join("bad_utf8.lmnk");
+    fs::write(&bad_utf8, [0xFF, 0xFE, 0xFD]).expect("write invalid utf8");
+    assert_eq!(
+        check_blueprint_file(&bad_utf8, false).unwrap_err(),
+        KitError::InvalidUtf8
+    );
+    // Compile
+    let bad_spec = dir.join("bad_spec.lmnk");
+    fs::write(&bad_spec, "lmnk 1.0\nspace broken {").expect("write bad spec");
+    assert!(matches!(
+        check_blueprint_file(&bad_spec, false),
+        Err(KitError::Compile(_))
+    ));
+    // Package
+    let bad_pkg = dir.join("bad.lmnkp");
+    fs::write(&bad_pkg, b"NOT_A_ZIP").expect("write bad pkg");
+    assert!(matches!(
+        verify_package_file(&bad_pkg, None),
+        Err(KitError::Package(_))
+    ));
+    // Integrity
+    let bad_pub = dir.join("bad.pub");
+    fs::write(&bad_pub, b"short").expect("write bad pub");
+    assert!(matches!(
+        liminika_kit::load_verifying_key_file(&bad_pub),
+        Err(KitError::Integrity(_))
+    ));
+
+    // Verify remaining sanitized variants (`FileLimitExceeded`, `Storage`, `Runtime`, `TraceCodec`, `Llama`)
+    // display cleanly without raw strings or host paths.
+    let extra_variants = [
+        KitError::FileLimitExceeded,
+        KitError::Storage(liminika_runtime::StorageError::LimitExceeded),
+        KitError::Runtime(liminika_runtime::RuntimeError::CasPreconditionFailed),
+        KitError::TraceCodec(liminika_runtime::TraceCodecError::MissingBlob),
+        KitError::Llama(liminika_llama::LlamaClientError::DisallowedEndpoint),
+    ];
+    for err in extra_variants {
+        assert!(!err.to_string().is_empty());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

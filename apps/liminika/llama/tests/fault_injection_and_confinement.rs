@@ -9,11 +9,12 @@ use std::collections::VecDeque;
 use std::io::{self, Cursor, Read};
 
 use liminika_llama::{
-    FinishReason, HttpError, InferenceDialect, JsonError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedRequest, LoopbackEndpoint, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES,
-    PublicCompletionRequest, SidecarClientConfig, StreamControl, StreamTransport, TokenEvent,
-    TransportTurnTiming, parse_sse_json_event, read_http_control_status, stream_http_sse,
-    write_http_post_empty, write_http_post_request,
+    FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
+    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, MAX_HTTP_HEADER_BYTES,
+    MAX_SSE_LINE_BYTES, PublicCompletionRequest, SidecarClientConfig, StreamControl,
+    StreamTransport, TokenEvent, TransportTurnTiming, WireDialect, WireProtocolError,
+    parse_sse_json_event, read_http_control_status, stream_http_sse, write_http_post_empty,
+    write_http_post_request,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
 use liminika_llm::diagnostics::{CoalescingEventRing, DiagnosticEventCode};
@@ -98,7 +99,7 @@ impl StreamTransport for MockScriptTransport {
         _endpoint: LoopbackEndpoint,
         path: &str,
         body: &[u8],
-        dialect: InferenceDialect,
+        dialect: WireDialect,
         max_response_bytes: usize,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
@@ -163,9 +164,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     );
     let mut r_eof = Cursor::new(truncated.as_bytes());
     let mut seen_tokens = Vec::new();
-    let eof_res = stream_http_sse(
+    let eof_res = stream_http_sse::<_, LlamaClientError, _>(
         &mut r_eof,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         64 * 1024,
         |ev| {
             seen_tokens.push(ev.text);
@@ -183,9 +184,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
         truncated.as_bytes().to_vec(),
         io::ErrorKind::ConnectionReset,
     );
-    let rst_res = stream_http_sse(
+    let rst_res = stream_http_sse::<_, LlamaClientError, _>(
         &mut r_rst,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         64 * 1024,
         |_| Ok(StreamControl::Continue),
     );
@@ -219,9 +220,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     let mut r_ja = ChunkedFaultReader::one_byte_at_a_time(wire_ja);
     let mut reconstructed = String::new();
     let mut saw_stop = false;
-    let ja_summary = stream_http_sse(
+    let ja_summary = stream_http_sse::<_, LlamaClientError, _>(
         &mut r_ja,
-        InferenceDialect::OpenAiChatCompletions,
+        WireDialect::OpenAiChatCompletions,
         64 * 1024,
         |ev| {
             reconstructed.push_str(&ev.text);
@@ -244,9 +245,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     .concat();
     let mut r_bad_utf8 = Cursor::new(bad_utf8_wire);
     assert_eq!(
-        stream_http_sse(
+        stream_http_sse::<_, LlamaClientError, _>(
             &mut r_bad_utf8,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
@@ -271,9 +272,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     ));
     let mut r_multi = Cursor::new(wire_multi);
     let mut joined = String::new();
-    stream_http_sse(
+    stream_http_sse::<_, LlamaClientError, _>(
         &mut r_multi,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         64 * 1024,
         |ev| {
             joined.push_str(&ev.text);
@@ -286,9 +287,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     let bad_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n";
     let mut r_bad_chunk = Cursor::new(&bad_chunk[..]);
     assert!(matches!(
-        stream_http_sse(
+        stream_http_sse::<_, LlamaClientError, _>(
             &mut r_bad_chunk,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
@@ -303,9 +304,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     // -------------------------------------------------------------------------
     let cl_te = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\n\r\n";
     assert_eq!(
-        stream_http_sse(
+        stream_http_sse::<_, LlamaClientError, _>(
             &mut Cursor::new(&cl_te[..]),
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
@@ -313,15 +314,15 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     );
     let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n";
     assert_eq!(
-        stream_http_sse(
+        stream_http_sse::<_, LlamaClientError, _>(
             &mut Cursor::new(&dup_cl[..]),
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
         Err(LlamaClientError::Http(HttpError::SmugglingRejected))
     );
-    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+    let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
     let mut out = Vec::new();
     assert_eq!(
         write_http_post_request(
@@ -331,16 +332,16 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
             "application/json",
             b"{}"
         ),
-        Err(LlamaClientError::Http(HttpError::HeaderInjection))
+        Err(WireProtocolError::Http(HttpError::HeaderInjection))
     );
     assert_eq!(
         write_http_post_empty(&mut out, ep, "/slots/0\0evil"),
-        Err(LlamaClientError::Http(HttpError::HeaderInjection))
+        Err(WireProtocolError::Http(HttpError::HeaderInjection))
     );
     let bad_head = b"NOT_HTTP 200 OK\r\n\r\n";
     assert!(matches!(
         read_http_control_status(&mut Cursor::new(&bad_head[..])),
-        Err(LlamaClientError::Http(HttpError::MalformedHeader { .. }))
+        Err(WireProtocolError::Http(HttpError::MalformedHeader { .. }))
     ));
     fault_hits += 1;
 
@@ -351,9 +352,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
         let redir =
             format!("HTTP/1.1 {status} Redirect\r\nLocation: http://evil.example/steal\r\n\r\n");
         assert_eq!(
-            stream_http_sse(
+            stream_http_sse::<_, LlamaClientError, _>(
                 &mut Cursor::new(redir.as_bytes()),
-                InferenceDialect::OpenAiChatCompletions,
+                WireDialect::OpenAiChatCompletions,
                 64 * 1024,
                 |_| Ok(StreamControl::Continue),
             ),
@@ -363,7 +364,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
         );
         assert_eq!(
             read_http_control_status(&mut Cursor::new(redir.as_bytes())),
-            Err(LlamaClientError::Http(HttpError::RedirectRejected {
+            Err(WireProtocolError::Http(HttpError::RedirectRejected {
                 status
             }))
         );
@@ -377,9 +378,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     huge_header.extend(std::iter::repeat_n(b'a', MAX_HTTP_HEADER_BYTES + 64));
     huge_header.extend_from_slice(b"\r\n\r\n");
     assert!(matches!(
-        stream_http_sse(
+        stream_http_sse::<_, LlamaClientError, _>(
             &mut Cursor::new(huge_header),
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             64 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
@@ -390,9 +391,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     huge_sse.extend(std::iter::repeat_n(b'x', MAX_SSE_LINE_BYTES + 64));
     huge_sse.extend_from_slice(b"\",\"stop\":true}\n\n");
     assert!(matches!(
-        stream_http_sse(
+        stream_http_sse::<_, LlamaClientError, _>(
             &mut Cursor::new(huge_sse),
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             1024 * 1024,
             |_| Ok(StreamControl::Continue),
         ),
@@ -404,9 +405,9 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
         "a".repeat(100)
     );
     assert!(matches!(
-        stream_http_sse(
+        stream_http_sse::<_, LlamaClientError, _>(
             &mut Cursor::new(big_body.as_bytes()),
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             32,
             |_| Ok(StreamControl::Continue),
         ),
@@ -418,26 +419,23 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     // Scenario 7: Corrupt JSON, depth > 32, surrogates, NaN/Infinity.
     // -------------------------------------------------------------------------
     assert!(matches!(
-        parse_sse_json_event(InferenceDialect::LlamaCompletion, b"{\"content\":"),
+        parse_sse_json_event(WireDialect::NativeCompletion, b"{\"content\":"),
         Err(JsonError::UnexpectedEof { .. })
     ));
     assert!(matches!(
-        parse_sse_json_event(InferenceDialect::LlamaCompletion, b"{123}"),
+        parse_sse_json_event(WireDialect::NativeCompletion, b"{123}"),
         Err(JsonError::UnexpectedByte { .. })
     ));
     assert!(matches!(
-        parse_sse_json_event(
-            InferenceDialect::LlamaCompletion,
-            br#"{"content":"\uD800"}"#
-        ),
+        parse_sse_json_event(WireDialect::NativeCompletion, br#"{"content":"\uD800"}"#),
         Err(JsonError::InvalidEscape { .. })
     ));
     assert!(matches!(
-        parse_sse_json_event(InferenceDialect::LlamaCompletion, br#"{"n":NaN}"#),
+        parse_sse_json_event(WireDialect::NativeCompletion, br#"{"n":NaN}"#),
         Err(JsonError::InvalidNumber { .. })
     ));
     assert!(matches!(
-        parse_sse_json_event(InferenceDialect::LlamaCompletion, &[b'{', 0xFF, b'}']),
+        parse_sse_json_event(WireDialect::NativeCompletion, &[b'{', 0xFF, b'}']),
         Err(JsonError::InvalidUtf8 { .. })
     ));
     let mut deep = String::new();
@@ -449,11 +447,11 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
         deep.push('}');
     }
     assert!(matches!(
-        parse_sse_json_event(InferenceDialect::LlamaCompletion, deep.as_bytes()),
+        parse_sse_json_event(WireDialect::NativeCompletion, deep.as_bytes()),
         Err(JsonError::DepthExceeded { .. })
     ));
     let surrogate_ok = parse_sse_json_event(
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         br#"{"content":"\uD83D\uDE00","stop":true}"#,
     )
     .expect("valid surrogate pair");
@@ -478,7 +476,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     let mut sink = CoalescingEventRing::<32>::new();
     let req = PublicCompletionRequest::new(
         ep,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         PublicText::new("model"),
         PublicText::new("hello"),
     );
@@ -533,7 +531,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
 
 #[test]
 fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
-    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+    let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
     let axis = AxisId::new(0).expect("axis");
 
     // Positive control: explicitly public prompt DOES contain canary on the outgoing wire so our
@@ -546,7 +544,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
     let mut pos_sink = CoalescingEventRing::<16>::new();
     let pos_req = PublicCompletionRequest::new(
         ep,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         PublicText::new("model"),
         PublicText::new(format!("public-control {SECRET_CANARY}")),
     );
@@ -606,7 +604,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
 
     let mut confined_req = LoopbackConfinedRequest::new(
         ep,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         PublicText::new("local-model"),
         ConfinedText::new(format!("confined={SECRET_CANARY}")),
     );
@@ -638,7 +636,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
 
     let pub_req = PublicCompletionRequest::new(
         ep,
-        InferenceDialect::OpenAiChatCompletions,
+        WireDialect::OpenAiChatCompletions,
         PublicText::new("local-model"),
         PublicText::new("weather today"),
     );
@@ -712,7 +710,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
 
 #[test]
 fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() {
-    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+    let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
     let axis = AxisId::new(2).expect("axis");
     let mut hit_guard = 0usize;
 
@@ -763,7 +761,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         let mut s = CoalescingEventRing::<16>::new();
         let mut req = LoopbackConfinedRequest::new(
             ep,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             PublicText::new("local"),
             ConfinedText::new(format!("secret={SECRET_CANARY}")),
         );
@@ -788,7 +786,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         let mut s = CoalescingEventRing::<16>::new();
         let mut req = LoopbackConfinedRequest::new(
             ep,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             PublicText::new("local"),
             ConfinedText::new("confined"),
         );
@@ -825,7 +823,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
 
         let default_openai = LoopbackConfinedRequest::new(
             ep,
-            InferenceDialect::OpenAiChatCompletions,
+            WireDialect::OpenAiChatCompletions,
             PublicText::new("local"),
             ConfinedText::new(format!("openai-secret={SECRET_CANARY}")),
         );
@@ -853,7 +851,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         // unlock a permanently tainted client.
         let mut native = LoopbackConfinedRequest::new(
             ep,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             PublicText::new("local"),
             ConfinedText::new("follow-up"),
         );
@@ -881,7 +879,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         .concat(),
     ];
     for payload in &malformed_payloads {
-        let err = parse_sse_json_event(InferenceDialect::LlamaCompletion, payload)
+        let err = parse_sse_json_event(WireDialect::NativeCompletion, payload)
             .expect_err("malformed payload must fail");
         let disp = format!("{err}");
         let dbg = format!("{err:?}");
@@ -902,7 +900,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         }
         let mut req = LoopbackConfinedRequest::new(
             ep,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             PublicText::new("local-model"),
             ConfinedText::new(big_secret.clone()),
         );
@@ -962,7 +960,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
 
         let mut conf = LoopbackConfinedRequest::new(
             ep,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             PublicText::new("local"),
             ConfinedText::new(format!("secret={SECRET_CANARY}")),
         );
@@ -979,7 +977,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         // Now run identical public turns on both worlds.
         let pub_req = PublicCompletionRequest::new(
             ep,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             PublicText::new("local"),
             PublicText::new("hello"),
         );
@@ -1025,31 +1023,37 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
         ArbiterConfig, UpwardInterpreter, compute_entropy_and_margin,
     };
 
-    let ep = LoopbackEndpoint::parse_numeric_loopback("127.0.0.1:8080").unwrap();
+    let ep = LoopbackTarget::parse_numeric_loopback("127.0.0.1:8080").unwrap();
 
     // 1. 16 KiB chunk-extension DoS must fail closed immediately.
     let ext = "a".repeat(16 * 1024);
     let dos_http =
         format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;{ext}\r\nx\r\n0\r\n\r\n");
     let mut cur = std::io::Cursor::new(dos_http.as_bytes());
-    let err = stream_http_sse(&mut cur, InferenceDialect::LlamaCompletion, 4096, |_| {
-        Ok(StreamControl::Continue)
-    })
+    let err = stream_http_sse::<_, WireProtocolError, _>(
+        &mut cur,
+        WireDialect::NativeCompletion,
+        4096,
+        |_| Ok(StreamControl::Continue),
+    )
     .expect_err("16 KiB chunk extension DoS must fail closed");
     assert!(matches!(
         err,
-        LlamaClientError::Http(HttpError::ResponseTooLarge { .. })
-            | LlamaClientError::Http(HttpError::InvalidChunkedEncoding { .. })
+        WireProtocolError::Http(HttpError::ResponseTooLarge { .. })
+            | WireProtocolError::Http(HttpError::InvalidChunkedEncoding { .. })
     ));
 
     // 2. Header-name whitespace before ':' (`Content-Length : 5`) must be rejected.
     let smuggle_ws = b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello";
     let mut cur_ws = std::io::Cursor::new(smuggle_ws.as_slice());
     assert!(matches!(
-        stream_http_sse(&mut cur_ws, InferenceDialect::LlamaCompletion, 4096, |_| {
-            Ok(StreamControl::Continue)
-        }),
-        Err(LlamaClientError::Http(HttpError::MalformedHeader { .. }))
+        stream_http_sse::<_, WireProtocolError, _>(
+            &mut cur_ws,
+            WireDialect::NativeCompletion,
+            4096,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(WireProtocolError::Http(HttpError::MalformedHeader { .. }))
     ));
 
     // 3. Duplicate Transfer-Encoding / non-chunked TE must fail closed.
@@ -1057,10 +1061,13 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     let mut cur_te = std::io::Cursor::new(dup_te.as_slice());
     assert!(matches!(
-        stream_http_sse(&mut cur_te, InferenceDialect::LlamaCompletion, 4096, |_| {
-            Ok(StreamControl::Continue)
-        }),
-        Err(LlamaClientError::Http(HttpError::SmugglingRejected))
+        stream_http_sse::<_, WireProtocolError, _>(
+            &mut cur_te,
+            WireDialect::NativeCompletion,
+            4096,
+            |_| Ok(StreamControl::Continue),
+        ),
+        Err(WireProtocolError::Http(HttpError::SmugglingRejected))
     ));
 
     // 4. Multi-line SSE data_buf > MAX_SSE_LINE_BYTES (64 KiB) must fail closed.
@@ -1074,26 +1081,26 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     big_sse.push('\n');
     let mut cur_sse = std::io::Cursor::new(big_sse.as_bytes());
     assert!(matches!(
-        stream_http_sse(
+        stream_http_sse::<_, WireProtocolError, _>(
             &mut cur_sse,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             256 * 1024,
-            |_| { Ok(StreamControl::Continue) }
+            |_| Ok(StreamControl::Continue),
         ),
-        Err(LlamaClientError::Http(HttpError::SseLineTooLarge { .. }))
+        Err(WireProtocolError::Http(HttpError::SseLineTooLarge { .. }))
     ));
 
     // 5. Duplicate JSON "id_slot" must fail closed on both dialects.
     assert!(
         parse_sse_json_event(
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             br#"{"content":"a","id_slot":0,"id_slot":1,"stop":true}"#
         )
         .is_err()
     );
     assert!(
         parse_sse_json_event(
-            InferenceDialect::OpenAiChatCompletions,
+            WireDialect::OpenAiChatCompletions,
             br#"{"id_slot":0,"id_slot":2,"choices":[]}"#
         )
         .is_err()
@@ -1109,7 +1116,7 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
             "application/json",
             b"{}"
         ),
-        Err(LlamaClientError::Http(HttpError::HeaderInjection))
+        Err(WireProtocolError::Http(HttpError::HeaderInjection))
     ));
 
     // 7. ArbiterConfig::validate() & non-finite top_logprobs fail closed.
@@ -1151,7 +1158,7 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     let mut auto_sink = CoalescingEventRing::<16>::new();
     let auto_req = LoopbackConfinedRequest::new(
         ep,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         PublicText::new("model"),
         ConfinedText::new("secret-auto-slot-prompt"),
     );
@@ -1201,9 +1208,9 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
         interrupt_toggle: false,
     };
     let mut got = String::new();
-    let eintr_summary = stream_http_sse(
+    let eintr_summary = stream_http_sse::<_, WireProtocolError, _>(
         &mut eintr_reader,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         4096,
         |mut ev| {
             got.push_str(&ev.text);

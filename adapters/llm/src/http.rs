@@ -1,8 +1,8 @@
-// name: apps/liminika/llama/src/http.rs
+// name: adapters/llm/src/http.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Zero-external-dependency HTTP/1.1 (`Connection: close`) + Chunked + SSE framing engine over
-//! generic `std::io::Read` / `std::io::Write` (`0 std::net`, `0 unsafe`).
+//! generic `std::io::Read` / `std::io::Write` (`0 std::net`, `0 std::fs`, `0 unsafe`, WASM).
 //!
 //! Enforces strict fail-closed wire hygiene:
 //! - Always sends `Connection: close` (zero Keep-Alive socket reuse),
@@ -16,19 +16,16 @@
 //!   [`HttpError::IncompleteStream`]),
 //! - Overwrites temporary response-reading byte/text buffers with zeroes on [`Drop`] via safe Rust
 //!   (`fill(0)` + `core::hint::black_box`, `0 unsafe`) on both normal completion and early `?` error
-//!   returns. Note on compiler optimization limits: safe Rust without volatile assembly provides
-//!   best-effort process-memory scrubbing; OS kernel socket buffers and downstream server memory
-//!   remain outside this crate's process memory boundary.
+//!   returns.
 
 use std::io::{Read, Write};
 
 use liminika_liminal::scrub_bytes_in_place;
-use liminika_llm::confinement::{scrub_string_capacity, scrub_vec_capacity};
 
-use crate::error::{HttpError, LlamaClientError};
+use crate::confinement::{scrub_string_capacity, scrub_vec_capacity};
 use crate::json_stream::{TokenEvent, parse_sse_json_event};
-use crate::wire::{ConfinedAuthToken, InferenceDialect, encode_http_post_frame};
-use liminika_platform_net::LoopbackEndpoint;
+use crate::wire::{ConfinedAuthToken, encode_http_post_frame};
+use crate::wire_error::{HttpError, LoopbackTarget, WireDialect, WireProtocolError};
 
 /// Hard ceiling for incoming HTTP response header blocks (`16 KiB`).
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -221,13 +218,13 @@ fn observe_stream_id_slot(summary: &mut StreamCompletionSummary, raw_slot: Optio
 /// checks, and optional drop-scrubbed `Authorization: Bearer <token>` framing.
 pub fn write_http_post_request_with_auth<W: Write>(
     writer: &mut W,
-    endpoint: LoopbackEndpoint,
+    target: LoopbackTarget,
     path: &str,
     content_type: &str,
     auth: Option<&ConfinedAuthToken>,
     body: &[u8],
-) -> Result<(), LlamaClientError> {
-    let frame = encode_http_post_frame(endpoint, path, content_type, auth, body)?;
+) -> Result<(), WireProtocolError> {
+    let frame = encode_http_post_frame(target, path, content_type, auth, body)?;
     let res = frame.write_all_to(writer);
     drop(frame);
     res?;
@@ -238,42 +235,42 @@ pub fn write_http_post_request_with_auth<W: Write>(
 /// injection checks.
 pub fn write_http_post_request<W: Write>(
     writer: &mut W,
-    endpoint: LoopbackEndpoint,
+    target: LoopbackTarget,
     path: &str,
     content_type: &str,
     body: &[u8],
-) -> Result<(), LlamaClientError> {
-    write_http_post_request_with_auth(writer, endpoint, path, content_type, None, body)
+) -> Result<(), WireProtocolError> {
+    write_http_post_request_with_auth(writer, target, path, content_type, None, body)
 }
 
 /// Writes an HTTP/1.1 `POST` control request with empty body and optional bearer authentication
 /// (e.g., `/slots/{id}?action=erase`).
 pub fn write_http_post_empty_with_auth<W: Write>(
     writer: &mut W,
-    endpoint: LoopbackEndpoint,
+    target: LoopbackTarget,
     path: &str,
     auth: Option<&ConfinedAuthToken>,
-) -> Result<(), LlamaClientError> {
-    write_http_post_request_with_auth(writer, endpoint, path, "application/json", auth, &[])
+) -> Result<(), WireProtocolError> {
+    write_http_post_request_with_auth(writer, target, path, "application/json", auth, &[])
 }
 
 /// Writes an HTTP/1.1 `POST` control request with empty body (e.g., `/slots/{id}?action=erase`).
 pub fn write_http_post_empty<W: Write>(
     writer: &mut W,
-    endpoint: LoopbackEndpoint,
+    target: LoopbackTarget,
     path: &str,
-) -> Result<(), LlamaClientError> {
-    write_http_post_empty_with_auth(writer, endpoint, path, None)
+) -> Result<(), WireProtocolError> {
+    write_http_post_empty_with_auth(writer, target, path, None)
 }
 
 /// Reads and validates the HTTP response status, headers, and bounded control body (empty or JSON,
 /// `Content-Length` or `Transfer-Encoding: chunked`) for control requests such as
 /// `/slots/{id}?action=erase`, rejecting framing smuggling, header DoS, truncated/corrupt framing,
 /// and `3xx` redirects fail-closed.
-pub fn read_http_control_status<R: Read>(reader: &mut R) -> Result<u16, LlamaClientError> {
+pub fn read_http_control_status<R: Read>(reader: &mut R) -> Result<u16, WireProtocolError> {
     let (head, remainder) = read_response_head(reader)?;
     if (300..=399).contains(&head.status) {
-        return Err(LlamaClientError::Http(HttpError::RedirectRejected {
+        return Err(WireProtocolError::Http(HttpError::RedirectRejected {
             status: head.status,
         }));
     }
@@ -290,7 +287,7 @@ pub fn read_http_control_status<R: Read>(reader: &mut R) -> Result<u16, LlamaCli
             collected.0.extend_from_slice(&chunk.0[..n]);
         }
         if !collected.0.is_empty() && core::str::from_utf8(&collected.0).is_err() {
-            return Err(LlamaClientError::Http(HttpError::InvalidUtf8));
+            return Err(WireProtocolError::Http(HttpError::InvalidUtf8));
         }
     }
     Ok(head.status)
@@ -298,25 +295,28 @@ pub fn read_http_control_status<R: Read>(reader: &mut R) -> Result<u16, LlamaCli
 
 /// Streams and decodes an HTTP/1.1 + optional `Transfer-Encoding: chunked` + SSE + zero-DOM JSON
 /// response over any [`Read`] source.
-pub fn stream_http_sse<R: Read, F>(
+pub fn stream_http_sse<R: Read, E, F>(
     reader: &mut R,
-    dialect: InferenceDialect,
+    dialect: WireDialect,
     max_response_bytes: usize,
     mut on_event: F,
-) -> Result<StreamCompletionSummary, LlamaClientError>
+) -> Result<StreamCompletionSummary, E>
 where
-    F: FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    E: From<WireProtocolError>,
+    F: FnMut(TokenEvent) -> Result<StreamControl, E>,
 {
-    let (head, initial_body) = read_response_head(reader)?;
+    let (head, initial_body) = read_response_head(reader).map_err(E::from)?;
     if (300..=399).contains(&head.status) {
-        return Err(LlamaClientError::Http(HttpError::RedirectRejected {
-            status: head.status,
-        }));
+        return Err(E::from(WireProtocolError::Http(
+            HttpError::RedirectRejected {
+                status: head.status,
+            },
+        )));
     }
     if !(200..=299).contains(&head.status) {
-        return Err(LlamaClientError::Http(HttpError::HttpStatus {
+        return Err(E::from(WireProtocolError::Http(HttpError::HttpStatus {
             status: head.status,
-        }));
+        })));
     }
 
     let mut body_reader =
@@ -336,7 +336,9 @@ where
     let mut stop_close_delimited = false;
     let mut raw_buf = ScrubStack::<1024>::zeroed();
     loop {
-        let n = body_reader.read_decoded_chunk(&mut raw_buf.0)?;
+        let n = body_reader
+            .read_decoded_chunk(&mut raw_buf.0)
+            .map_err(E::from)?;
         if n == 0 {
             break;
         }
@@ -348,7 +350,7 @@ where
                 summary.saw_terminal_marker = true;
             }
             if close_delimited
-                && (is_done || (dialect == InferenceDialect::LlamaCompletion && has_finish))
+                && (is_done || (dialect == WireDialect::NativeCompletion && has_finish))
             {
                 stop_close_delimited = true;
             }
@@ -379,7 +381,9 @@ where
     }
 
     if !summary.saw_terminal_marker {
-        return Err(LlamaClientError::Http(HttpError::IncompleteStream));
+        return Err(E::from(WireProtocolError::Http(
+            HttpError::IncompleteStream,
+        )));
     }
     Ok(summary)
 }
@@ -399,7 +403,7 @@ struct ParsedHead {
 
 fn read_response_head<R: Read>(
     reader: &mut R,
-) -> Result<(ParsedHead, ScrubBytes), LlamaClientError> {
+) -> Result<(ParsedHead, ScrubBytes), WireProtocolError> {
     let mut buf = ScrubBytes::with_capacity(512);
     let mut chunk = ScrubStack::<512>::zeroed();
     let header_end = loop {
@@ -407,26 +411,26 @@ fn read_response_head<R: Read>(
             break pos;
         }
         if buf.0.len() > MAX_HTTP_HEADER_BYTES {
-            return Err(LlamaClientError::Http(HttpError::HeaderTooLarge {
+            return Err(WireProtocolError::Http(HttpError::HeaderTooLarge {
                 bytes: buf.0.len(),
             }));
         }
         let n = read_retry_eintr(reader, &mut chunk.0)?;
         if n == 0 {
-            return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+            return Err(WireProtocolError::Http(HttpError::MalformedHeader {
                 offset: buf.0.len(),
             }));
         }
         buf.extend_scrubbing(&chunk.0[..n]);
         if buf.0.len() > MAX_HTTP_HEADER_BYTES && find_header_end(&buf.0).is_none() {
-            return Err(LlamaClientError::Http(HttpError::HeaderTooLarge {
+            return Err(WireProtocolError::Http(HttpError::HeaderTooLarge {
                 bytes: buf.0.len(),
             }));
         }
     };
 
     if header_end > MAX_HTTP_HEADER_BYTES {
-        return Err(LlamaClientError::Http(HttpError::HeaderTooLarge {
+        return Err(WireProtocolError::Http(HttpError::HeaderTooLarge {
             bytes: header_end,
         }));
     }
@@ -434,14 +438,14 @@ fn read_response_head<R: Read>(
     let head_bytes = &buf.0[..header_end];
     let remainder = ScrubBytes::from_vec(buf.0[header_end + 4..].to_vec());
     if head_bytes.contains(&0) {
-        return Err(LlamaClientError::Http(HttpError::HeaderInjection));
+        return Err(WireProtocolError::Http(HttpError::HeaderInjection));
     }
     let head_str = core::str::from_utf8(head_bytes)
-        .map_err(|_| LlamaClientError::Http(HttpError::InvalidUtf8))?;
+        .map_err(|_| WireProtocolError::Http(HttpError::InvalidUtf8))?;
 
     let mut lines = head_str.split("\r\n");
     let Some(status_line) = lines.next() else {
-        return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+        return Err(WireProtocolError::Http(HttpError::MalformedHeader {
             offset: 0,
         }));
     };
@@ -457,17 +461,15 @@ fn read_response_head<R: Read>(
             continue;
         }
         if line.contains('\r') || line.contains('\n') {
-            return Err(LlamaClientError::Http(HttpError::HeaderInjection));
+            return Err(WireProtocolError::Http(HttpError::HeaderInjection));
         }
         let Some((raw_name, raw_val)) = line.split_once(':') else {
-            return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+            return Err(WireProtocolError::Http(HttpError::MalformedHeader {
                 offset,
             }));
         };
-        // RFC 9112 §5.1: reject any leading/trailing whitespace or control bytes in header names
-        // BEFORE trimming to prevent smuggling via `Content-Length : 5`.
         if raw_name.is_empty() || raw_name.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
-            return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+            return Err(WireProtocolError::Http(HttpError::MalformedHeader {
                 offset,
             }));
         }
@@ -475,27 +477,25 @@ fn read_response_head<R: Read>(
         let val = raw_val.trim();
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
-                return Err(LlamaClientError::Http(HttpError::SmugglingRejected));
+                return Err(WireProtocolError::Http(HttpError::SmugglingRejected));
             }
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+                return Err(WireProtocolError::Http(HttpError::MalformedHeader {
                     offset,
                 }));
             }
             let parsed = val
                 .parse::<usize>()
-                .map_err(|_| LlamaClientError::Http(HttpError::MalformedHeader { offset }))?;
+                .map_err(|_| WireProtocolError::Http(HttpError::MalformedHeader { offset }))?;
             content_length = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            // Strict RFC 9112 framing: only a single unambiguous `chunked` transfer coding is
-            // accepted (rejects duplicate TE headers, `chunked, identity`, `gzip, chunked`, etc.).
             if has_chunked {
-                return Err(LlamaClientError::Http(HttpError::SmugglingRejected));
+                return Err(WireProtocolError::Http(HttpError::SmugglingRejected));
             }
             if val.eq_ignore_ascii_case("chunked") {
                 has_chunked = true;
             } else {
-                return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+                return Err(WireProtocolError::Http(HttpError::MalformedHeader {
                     offset,
                 }));
             }
@@ -504,7 +504,7 @@ fn read_response_head<R: Read>(
     }
 
     if has_chunked && content_length.is_some() {
-        return Err(LlamaClientError::Http(HttpError::SmugglingRejected));
+        return Err(WireProtocolError::Http(HttpError::SmugglingRejected));
     }
 
     let framing = if has_chunked {
@@ -522,32 +522,32 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn parse_status_line(line: &str) -> Result<u16, LlamaClientError> {
+fn parse_status_line(line: &str) -> Result<u16, WireProtocolError> {
     let rest = line
         .strip_prefix("HTTP/1.1 ")
         .or_else(|| line.strip_prefix("HTTP/1.0 "))
-        .ok_or(LlamaClientError::Http(HttpError::MalformedHeader {
+        .ok_or(WireProtocolError::Http(HttpError::MalformedHeader {
             offset: 0,
         }))?;
     if rest.len() < 3 {
-        return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+        return Err(WireProtocolError::Http(HttpError::MalformedHeader {
             offset: 9,
         }));
     }
     let code_str = &rest[..3];
     if !code_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+        return Err(WireProtocolError::Http(HttpError::MalformedHeader {
             offset: 9,
         }));
     }
     if rest.len() > 3 && !rest.as_bytes()[3].is_ascii_whitespace() {
-        return Err(LlamaClientError::Http(HttpError::MalformedHeader {
+        return Err(WireProtocolError::Http(HttpError::MalformedHeader {
             offset: 12,
         }));
     }
     code_str
         .parse::<u16>()
-        .map_err(|_| LlamaClientError::Http(HttpError::MalformedHeader { offset: 9 }))
+        .map_err(|_| WireProtocolError::Http(HttpError::MalformedHeader { offset: 9 }))
 }
 
 struct PrefixedReader<'a, R: Read> {
@@ -571,7 +571,7 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
         }
     }
 
-    fn read_raw(&mut self, out: &mut [u8]) -> Result<usize, LlamaClientError> {
+    fn read_raw(&mut self, out: &mut [u8]) -> Result<usize, WireProtocolError> {
         if self.prefix_pos < self.prefix.0.len() {
             let avail = self.prefix.0.len() - self.prefix_pos;
             let n = avail.min(out.len());
@@ -600,7 +600,7 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
         Ok(take)
     }
 
-    fn read_byte(&mut self) -> Result<Option<u8>, LlamaClientError> {
+    fn read_byte(&mut self) -> Result<Option<u8>, WireProtocolError> {
         if self.prefix_pos < self.prefix.0.len() {
             let b = self.prefix.0[self.prefix_pos];
             self.prefix_pos += 1;
@@ -668,17 +668,17 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
         self.total_body_bytes
     }
 
-    fn account_body_bytes(&mut self, n: usize) -> Result<(), LlamaClientError> {
+    fn account_body_bytes(&mut self, n: usize) -> Result<(), WireProtocolError> {
         self.total_body_bytes = self.total_body_bytes.saturating_add(n);
         if self.total_body_bytes > self.max_response_bytes {
-            return Err(LlamaClientError::Http(HttpError::ResponseTooLarge {
+            return Err(WireProtocolError::Http(HttpError::ResponseTooLarge {
                 bytes: self.total_body_bytes,
             }));
         }
         Ok(())
     }
 
-    fn account_framing_bytes(&mut self, n: usize) -> Result<(), LlamaClientError> {
+    fn account_framing_bytes(&mut self, n: usize) -> Result<(), WireProtocolError> {
         self.total_framing_bytes = self.total_framing_bytes.saturating_add(n);
         let framing_cap = MAX_HTTP_HEADER_BYTES.max(self.max_response_bytes / 2);
         let wire_cap = self.max_response_bytes.saturating_add(framing_cap);
@@ -686,14 +686,14 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             .total_body_bytes
             .saturating_add(self.total_framing_bytes);
         if total_wire > wire_cap || self.total_framing_bytes > framing_cap {
-            return Err(LlamaClientError::Http(HttpError::ResponseTooLarge {
+            return Err(WireProtocolError::Http(HttpError::ResponseTooLarge {
                 bytes: total_wire,
             }));
         }
         Ok(())
     }
 
-    fn read_decoded_chunk(&mut self, out: &mut [u8]) -> Result<usize, LlamaClientError> {
+    fn read_decoded_chunk(&mut self, out: &mut [u8]) -> Result<usize, WireProtocolError> {
         match self.framing {
             BodyFraming::CloseDelimited => {
                 let n = self.raw.read_raw(out)?;
@@ -708,7 +708,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
                 let cap = out.len().min(self.remaining_cl);
                 let n = self.raw.read_raw(&mut out[..cap])?;
                 if n == 0 {
-                    return Err(LlamaClientError::Http(HttpError::IncompleteStream));
+                    return Err(WireProtocolError::Http(HttpError::IncompleteStream));
                 }
                 self.remaining_cl -= n;
                 self.raw_offset = self.raw_offset.saturating_add(n);
@@ -719,7 +719,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
         }
     }
 
-    fn read_chunked(&mut self, out: &mut [u8]) -> Result<usize, LlamaClientError> {
+    fn read_chunked(&mut self, out: &mut [u8]) -> Result<usize, WireProtocolError> {
         loop {
             match self.chunk_phase {
                 ChunkPhase::Done => return Ok(0),
@@ -730,17 +730,16 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
                         || size_part.len() > 16
                         || !size_part.bytes().all(|b| b.is_ascii_hexdigit())
                     {
-                        return Err(LlamaClientError::Http(HttpError::InvalidChunkedEncoding {
+                        return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
                             offset: self.raw_offset,
                         }));
                     }
                     let size = usize::from_str_radix(size_part, 16).map_err(|_| {
-                        LlamaClientError::Http(HttpError::InvalidChunkedEncoding {
+                        WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
                             offset: self.raw_offset,
                         })
                     })?;
                     if size == 0 {
-                        // Consume optional trailer lines until empty line.
                         let mut trailer_bytes = 0usize;
                         loop {
                             let tr = self.read_crlf_line(MAX_HTTP_HEADER_BYTES)?;
@@ -749,7 +748,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
                             }
                             trailer_bytes = trailer_bytes.saturating_add(tr.0.len() + 2);
                             if trailer_bytes > MAX_HTTP_HEADER_BYTES {
-                                return Err(LlamaClientError::Http(HttpError::HeaderTooLarge {
+                                return Err(WireProtocolError::Http(HttpError::HeaderTooLarge {
                                     bytes: trailer_bytes,
                                 }));
                             }
@@ -763,7 +762,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
                     let cap = out.len().min(rem);
                     let n = self.raw.read_raw(&mut out[..cap])?;
                     if n == 0 {
-                        return Err(LlamaClientError::Http(HttpError::IncompleteStream));
+                        return Err(WireProtocolError::Http(HttpError::IncompleteStream));
                     }
                     self.raw_offset = self.raw_offset.saturating_add(n);
                     self.account_body_bytes(n)?;
@@ -779,7 +778,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
                     let b1 = self.raw.read_byte()?;
                     let b2 = self.raw.read_byte()?;
                     if b1 != Some(b'\r') || b2 != Some(b'\n') {
-                        return Err(LlamaClientError::Http(HttpError::InvalidChunkedEncoding {
+                        return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
                             offset: self.raw_offset,
                         }));
                     }
@@ -791,11 +790,11 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
         }
     }
 
-    fn read_crlf_line(&mut self, max_len: usize) -> Result<ScrubText, LlamaClientError> {
+    fn read_crlf_line(&mut self, max_len: usize) -> Result<ScrubText, WireProtocolError> {
         let mut line = ScrubBytes::with_capacity(32);
         loop {
             let Some(b) = self.raw.read_byte()? else {
-                return Err(LlamaClientError::Http(HttpError::InvalidChunkedEncoding {
+                return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
                     offset: self.raw_offset,
                 }));
             };
@@ -803,7 +802,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             self.account_framing_bytes(1)?;
             if b == b'\n' {
                 if line.0.last() != Some(&b'\r') {
-                    return Err(LlamaClientError::Http(HttpError::InvalidChunkedEncoding {
+                    return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
                         offset: self.raw_offset,
                     }));
                 }
@@ -812,7 +811,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             }
             line.push_byte_scrubbing(b);
             if line.0.len() > max_len {
-                return Err(LlamaClientError::Http(HttpError::InvalidChunkedEncoding {
+                return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
                     offset: self.raw_offset,
                 }));
             }
@@ -822,14 +821,14 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             Ok(s) => Ok(ScrubText::from_string(s)),
             Err(err) => {
                 let _scrub = ScrubBytes::from_vec(err.into_bytes());
-                Err(LlamaClientError::Http(HttpError::InvalidUtf8))
+                Err(WireProtocolError::Http(HttpError::InvalidUtf8))
             }
         }
     }
 }
 
 struct SseDecoder {
-    dialect: InferenceDialect,
+    dialect: WireDialect,
     line_buf: ScrubBytes,
     data_buf: ScrubText,
     has_data: bool,
@@ -838,7 +837,7 @@ struct SseDecoder {
 }
 
 impl SseDecoder {
-    fn new(dialect: InferenceDialect) -> Self {
+    fn new(dialect: WireDialect) -> Self {
         Self {
             dialect,
             line_buf: ScrubBytes::with_capacity(256),
@@ -849,13 +848,10 @@ impl SseDecoder {
         }
     }
 
-    fn push_bytes<F>(
-        &mut self,
-        bytes: &[u8],
-        on_event: &mut F,
-    ) -> Result<StreamControl, LlamaClientError>
+    fn push_bytes<E, F>(&mut self, bytes: &[u8], on_event: &mut F) -> Result<StreamControl, E>
     where
-        F: FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+        E: From<WireProtocolError>,
+        F: FnMut(TokenEvent) -> Result<StreamControl, E>,
     {
         for &b in bytes {
             if self.pending_cr {
@@ -879,9 +875,11 @@ impl SseDecoder {
                 }
             } else {
                 if self.line_buf.0.len() >= MAX_SSE_LINE_BYTES {
-                    return Err(LlamaClientError::Http(HttpError::SseLineTooLarge {
-                        bytes: self.line_buf.0.len() + 1,
-                    }));
+                    return Err(E::from(WireProtocolError::Http(
+                        HttpError::SseLineTooLarge {
+                            bytes: self.line_buf.0.len() + 1,
+                        },
+                    )));
                 }
                 self.line_buf.push_byte_scrubbing(b);
             }
@@ -889,9 +887,10 @@ impl SseDecoder {
         Ok(StreamControl::Continue)
     }
 
-    fn finish<F>(&mut self, on_event: &mut F) -> Result<StreamControl, LlamaClientError>
+    fn finish<E, F>(&mut self, on_event: &mut F) -> Result<StreamControl, E>
     where
-        F: FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+        E: From<WireProtocolError>,
+        F: FnMut(TokenEvent) -> Result<StreamControl, E>,
     {
         self.pending_cr = false;
         if !self.line_buf.0.is_empty() {
@@ -904,12 +903,10 @@ impl SseDecoder {
         self.flush_event(on_event)
     }
 
-    fn process_complete_line<F>(
-        &mut self,
-        on_event: &mut F,
-    ) -> Result<StreamControl, LlamaClientError>
+    fn process_complete_line<E, F>(&mut self, on_event: &mut F) -> Result<StreamControl, E>
     where
-        F: FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+        E: From<WireProtocolError>,
+        F: FnMut(TokenEvent) -> Result<StreamControl, E>,
     {
         if self.line_buf.0.is_empty() {
             self.at_stream_start = false;
@@ -917,7 +914,7 @@ impl SseDecoder {
         }
         let line_bytes = ScrubBytes::from_vec(core::mem::take(&mut self.line_buf.0));
         let raw_line_str = core::str::from_utf8(&line_bytes.0)
-            .map_err(|_| LlamaClientError::Http(HttpError::InvalidUtf8))?;
+            .map_err(|_| E::from(WireProtocolError::Http(HttpError::InvalidUtf8)))?;
         let line_str = if self.at_stream_start {
             self.at_stream_start = false;
             raw_line_str
@@ -934,9 +931,9 @@ impl SseDecoder {
             let added = payload.len().saturating_add(usize::from(self.has_data));
             let next_len = self.data_buf.0.len().saturating_add(added);
             if next_len > MAX_SSE_LINE_BYTES {
-                return Err(LlamaClientError::Http(HttpError::SseLineTooLarge {
-                    bytes: next_len,
-                }));
+                return Err(E::from(WireProtocolError::Http(
+                    HttpError::SseLineTooLarge { bytes: next_len },
+                )));
             }
             if self.has_data {
                 self.data_buf.push_str_scrubbing("\n");
@@ -947,9 +944,10 @@ impl SseDecoder {
         Ok(StreamControl::Continue)
     }
 
-    fn flush_event<F>(&mut self, on_event: &mut F) -> Result<StreamControl, LlamaClientError>
+    fn flush_event<E, F>(&mut self, on_event: &mut F) -> Result<StreamControl, E>
     where
-        F: FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+        E: From<WireProtocolError>,
+        F: FnMut(TokenEvent) -> Result<StreamControl, E>,
     {
         if !self.has_data {
             return Ok(StreamControl::Continue);
@@ -964,7 +962,8 @@ impl SseDecoder {
             };
             return on_event(done_ev);
         }
-        let ev = parse_sse_json_event(self.dialect, trimmed.as_bytes())?;
+        let ev = parse_sse_json_event(self.dialect, trimmed.as_bytes())
+            .map_err(|e| E::from(WireProtocolError::from(e)))?;
         on_event(ev)
     }
 }

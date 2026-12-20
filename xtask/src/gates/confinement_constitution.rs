@@ -232,7 +232,7 @@ mod tests {
         // 2. Authorized file missing `// CONFINEMENT:` MUST FAIL; with rationale PASSES.
         let missing_comment = "pub fn f(c: &ConfinedText) -> &str { c.expose_confined_str() }\n";
         let (mc_hits, mc_count) =
-            scan_declassify_constitution_source(missing_comment, "apps/liminika/llama/src/wire.rs");
+            scan_declassify_constitution_source(missing_comment, "adapters/llm/src/wire.rs");
         assert_eq!(mc_count, 1);
         assert!(
             mc_hits.iter().any(|v| v.contains("// CONFINEMENT:")),
@@ -246,7 +246,7 @@ mod tests {
             "}\n",
         );
         let (ok_hits, ok_count) =
-            scan_declassify_constitution_source(good_call, "apps/liminika/llama/src/wire.rs");
+            scan_declassify_constitution_source(good_call, "adapters/llm/src/wire.rs");
         assert_eq!(ok_count, 1);
         assert!(ok_hits.is_empty(), "unexpected hits: {ok_hits:?}");
 

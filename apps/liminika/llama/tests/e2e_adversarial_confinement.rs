@@ -32,9 +32,9 @@ use liminika_liminal::{
     ScopeFrame, TagClause, TemporalKind,
 };
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, HttpError, InferenceDialect, JsonError, LlamaClientError,
-    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTransportConfig,
-    PublicCompletionRequest, SidecarClientConfig, StreamArbiter, TcpLoopbackTransport,
+    ArbiterConfig, ArbiterSession, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
+    LoopbackConfinedRequest, LoopbackTarget, LoopbackTransportConfig, PublicCompletionRequest,
+    SidecarClientConfig, StreamArbiter, TcpLoopbackTransport, WireDialect,
     default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
     telemetry_scope_to_pack_scope, tighten_budget_with_axis_telemetry,
 };
@@ -336,13 +336,13 @@ struct PublicWorldArtifacts {
 fn spawn_scripted_tcp_server(
     responses: Vec<Vec<u8>>,
 ) -> (
-    LoopbackEndpoint,
+    LoopbackTarget,
     mpsc::Receiver<String>,
     thread::JoinHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("local addr").port();
-    let ep = LoopbackEndpoint::ipv4_loopback(port).expect("loopback ep");
+    let ep = LoopbackTarget::ipv4_loopback(port).expect("loopback target");
     let (tx, rx) = mpsc::channel::<String>();
     let handle = thread::spawn(move || {
         for resp in responses {
@@ -511,7 +511,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             // (c) OpenAI confined request rejected fail-closed before socket write.
             let bad_openai = LoopbackConfinedRequest::new(
                 ep,
-                InferenceDialect::OpenAiChatCompletions,
+                WireDialect::OpenAiChatCompletions,
                 PublicText::new("local"),
                 ConfinedText::new(format!("confined={SECRET_CANARY}")),
             );
@@ -526,7 +526,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             // (d) Confined request with malformed JSON error containing SECRET_CANARY bytes.
             let mut conf_req = LoopbackConfinedRequest::new(
                 ep,
-                InferenceDialect::LlamaCompletion,
+                WireDialect::NativeCompletion,
                 PublicText::new("local"),
                 ConfinedText::new(format!("confined={SECRET_CANARY}")),
             );
@@ -581,7 +581,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             );
             let dummy_pub = PublicCompletionRequest::new(
                 ep,
-                InferenceDialect::LlamaCompletion,
+                WireDialect::NativeCompletion,
                 PublicText::new("local"),
                 PublicText::new("ping"),
             );
@@ -665,7 +665,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
 
         let mut pub_req = PublicCompletionRequest::new(
             ep,
-            InferenceDialect::LlamaCompletion,
+            WireDialect::NativeCompletion,
             PublicText::new("local"),
             PublicText::new("Explain Q7 beta scale and guard rule"),
         );

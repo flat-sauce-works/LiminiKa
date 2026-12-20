@@ -12,16 +12,42 @@ LiminiKa is a deterministic **Interpretation Architecture** organized under **No
 - **Circular 4-Layer Epistemology vs. Acyclic Code `Lacuna`**: `Human` and `Physical` meet as undefined outer realities on a circular ring (`Human <-> Envelope <-> System(R0/R1/R2) <-> Physical`), and every tracked path in the repository belongs deterministically to one circular layer (`xtask` `tree_audit.rs`). Inside the formal code boundary, however, `Lacuna` (`Unobserved < Interior < Exterior < Undefined`) is strictly **acyclic** within any single frame (fail-closed). Cross-frame fault handoff (`A::Undefined == B::Unobserved`) is permitted strictly across distinct frames via `R1` `FrameBoundary<Src, Dst>` (`Src != Dst`) with immediate `Residency Release` and an anti-DoS `Suspended(FaultIsolated)` latch; `Confined` spaces execute on an orthogonal opaque overlay track (`0-bit` visibility from `Public`).
 - **`liminal` x `Lacuna` & Dual Action of Interpretation (`PathBound -> Pathless`)**: Intentional pathless margins (`Lacuna`) allow controlled interpretation (pass-through, contact, release, or fault isolation). Every interpretation simultaneously adds provenance path depth in macro `R1` (`PathBound<T>`) and cuts off the exterior as `Unobserved`; before crossing into physical `R2` or C-ABI boundaries, `strip_path() -> Pathless<T>` removes internal path provenance so execution stays `O(1)` and leaks zero internal hierarchy.
 - **Universal Width-4 Frame x 4 Closed Superpositions**: `Lanes4` (`active_mask`-guarded 256-state width-4 frame), the `64 B` `LacunaRuleTable` (with `StateMask256` preimage/diff masks), monotone `RejectFilter`, and strict width-4 zone-typed `Shadow` (`PublicShadowFrame` / `ConfinedShadowFrame`, exposed via `lmnk_shadow_select_best`) form a single invariant width-4 frame closed under four operations: (1) in-scope monotone narrowing (`Base o RejectFilter`), (2) 4-to-1 hierarchical fold, (3) cross-frame boundary handoff (`FrameBoundary<Src, Dst>`), and (4) orthogonal 2-layer `Public` + `Confined` composition.
-- **Four Colorless Root Domains & 4-Branch `Envelope`**: `liminika-spec` and `TopologyGraph` classify spaces into four root domains—`State` (Active·Internal, root default), `Contact` (Active·External), `Trace` (Passive·Observation), and `Verify` (Passive·Introspection)—enforcing **Active-only-cites-Active** fail-closed so passive observation never perturbs active execution. Security is never a sibling domain; all four root domains are wrapped externally by the 4-branch `Envelope` (`StaticEnvelope`, `LawEnvelope`, `PhysicalEnvelope`, `GateEnvelope`).
+- **Four Colorless Root Domains & 4-Branch `Envelope`**: `liminika-spec` and `TopologyGraph` classify spaces into four empirically frozen root domains—`State` (Active·Internal, root default), `Contact` (Active·External), `Trace` (Passive·Observation), and `Verify` (Passive·Introspection)—enforcing **Active-only-cites-Active** fail-closed so passive observation never perturbs active execution. Security is never a sibling domain; all four root domains are wrapped externally by the 4-branch `Envelope` (`StaticEnvelope`, `LawEnvelope`, `PhysicalEnvelope`, `GateEnvelope`).
+
+### 1.1 Four-Root-Domain Empirical Review & Upward `LOCAL_ONLY` Propagation
+
+After full Phase 1–3 implementation across `.lmnk 1.0`, multi-parent DAGs, `Shadow`, `WindowFrame`, `Recall`, `Trace`, `Verify`, and five `liminika-kit` `R2` facades, the **4-root-domain partition is empirically frozen** (zero 5th root domain required):
+
+| Root Domain | Polarity | Practical Selection Rule | Representative Runtime / Kit Responsibility |
+| :--- | :--- | :--- | :--- |
+| **`State`** (`state`, default) | Active · Internal | Owns internal working state, decaying traces (`Temporal`), or invariant reference anchors (`Timeless`) with no direct external I/O boundary. | `PageManager`, `TraceBank`, `OverlayPool`, Per-File Slot Seal (`.lmnkl`), `Recall` |
+| **`Contact`** (`contact`) | Active · External | Owns an active boundary crossing into an external process, loopback sidecar, or egress-capable surface requiring `Clearance<Action\|Commit>`. | `LlmKernelAdapter`, `StreamArbiter`, `EgressPermit`, `VerifiedLaunchPermit`, `liminika-kit` loopback facade |
+| **`Trace`** (`trace`) | Passive · Observation | Observes active execution read-only without mutating active state or injecting decisions back into `State`/`Contact`. | `PublicTraceStore`, `ConfinedTraceStore`, `64 B ShadowTraceRecord`, Level-1 `LMNK` (`profile = 3`) |
+| **`Verify`** (`verify`) | Passive · Introspection | Replays, audits, shrinks, or proves structural/integrity invariants offline over recorded skeletons or packages without perturbing live execution. | `replay_level1_skeleton`, `LMR2` Level-2 replay, `FirstDivergenceCell`, bounded `ddmin --map`, `.lmnkp` verification |
+
+In a multi-parent DAG (`parents = a | b`, `MAX_LAYER_PARENTS = 4`), confinement markers propagate strictly **upward** to every ancestor while sibling portable branches stay isolated and `detach_local()` preserves `public_base_crc32`:
 
 ```text
-[External App Repos]          Companion apps, game AI, embedded controllers
+                [root_hub (public)]  <--- inherits upward LOCAL_ONLY taint via confined_vault
+                   /            \          (excluded from PublicBroadcastView; public_base_crc32
+                  /              \          stays bit-identical after `detach_local()`)
+                 v                v
+  [public_branch (public)]   [shared_parent (public)]  <--- inherits upward LOCAL_ONLY taint
+     (PublicOnly-eligible;         /            \
+      0-bit NI preserved)         v              v
+                  [public_leaf (public)]   [confined_vault (zone = confined)]
+                   (PublicOnly-eligible)    (LOCAL_ONLY | NO_EGRESS; stripped by
+                                             `detach_local()`; never enters `.lmnkp`)
+```
+
+```text
+[External App Repos]          Desktop tools, game AI, embedded controllers
           |
-[LiminiKa / apps/liminika/]   Official app shells (`cli`, `llama`)
+[LiminiKa / apps/liminika/]   Official app shells (`cli`, `kit` [5 R2 facades], `llama` [loopback client])
           |
 [LiminiKa / platform/]        Four permanently frozen single-capability layers (`fs`, `crypto`, `net`, `process`)
           |
-[LiminiKa / adapters/]        Pure domain-translation adapters (`projection`, `llm`; 0 ext deps, 0 OS I/O, WASM)
+[LiminiKa / adapters/]        Pure domain-translation adapters (`projection`, `llm` [wire + arbiter + packer; 0 ext, 0 OS I/O, WASM])
           |
 [LiminiKa / substrate/]       Pure domain-agnostic substrate (`abstraction/*`, `interpretation/*`; 0 ext deps, 0 OS I/O)
 ```
@@ -78,11 +104,12 @@ To keep `substrate/interpretation/{codec,runtime}` and `adapters/llm` at `0` ext
   - `platform/net` (`liminika-platform-net`): numeric loopback `127.x.y.z` / `[::1]` TCP transport and monotonic stopwatch (`0` ext deps, `0 std::fs/process`).
   - `platform/process` (`liminika-platform-process`): `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` consuming affine `VerifiedLaunchPermit` (`0` ext deps, `0 std::net`).
 
-### 2.5 Pure LLM Adapter (`adapters/llm`) & Official Apps (`apps/liminika/{cli,llama}`)
+### 2.5 Pure LLM Adapter (`adapters/llm`) & Official Apps (`apps/liminika/{cli,kit,llama}`)
 
-- **`adapters/llm` (`0` ext deps, `0 std::fs/net/time/process`, WASM)**: Separates `.lmnkc`-free `LlmContourProjector`, `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink` from clearance-gated `DeepRopeSteerer` and two-zone `PagedLlmRuntime` (`LlmSlotCache` backed by `Box<dyn RawSlotStore>`). Building with `--no-default-features` compiles the pure core with zero `codec`/`runtime`/`spec` dependencies.
-- **`apps/liminika/llama` (`liminika-llama`)**: Official loopback HTTP/1.1 + SSE + JSON sidecar client wired over `adapters/llm` + `platform/{net,process}` (`0 platform/fs`, `0 platform/crypto`, `0` external deps), with Move-only drop-scrubbed `ConfinedAuthToken`, 3-stage `StreamArbiter`, and fail-closed KV taint latch.
-- **`apps/liminika/cli` (`liminika-cli`)**: Official `liminika` CLI (`check`, `pack`, `verify [--simulate] [--map]`, `inspect`, `hash`, `keygen [--force]`, `init`) wiring `substrate/interpretation/{spec,codec,runtime}` + `platform/{fs,crypto,process}`.
+- **`adapters/llm` (`0` ext deps, `0 std::fs/net/time/process`, WASM)**: Separates `.lmnkc`-free `LlmContourProjector`, `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, `EventSink`, pure `R1` external wire framing (`wire_error::LoopbackTarget`, `json_stream`, `wire`, `http`), and the 3-stage `StreamArbiter` from clearance-gated `DeepRopeSteerer` and two-zone `PagedLlmRuntime` (`LlmSlotCache` backed by `Box<dyn RawSlotStore>`). Building with `--no-default-features` compiles the pure core and pure wire/arbiter modules with zero `codec`/`runtime`/`spec` dependencies.
+- **`apps/liminika/llama` (`liminika-llama`)**: Thin loopback HTTP/1.1 + SSE transport and client shell wired over `adapters/llm` + `platform/{net,process}` (`0 platform/fs`, `0 platform/crypto`, `0` external deps) with fail-closed KV taint latching and exact `LoopbackTarget == LoopbackEndpoint` parity.
+- **`apps/liminika/kit` (`liminika-kit`)**: Official `R2` workflow facade crate (`0` direct OS I/O in `src/`, `Law R2 = 0` with `0` direct `R0` deps, strictly `Copy` 0-`String` `KitError`, zero synthetic `Clearance` forging) exposing five minimal facades—Session/Blueprint, Per-File Slot Seal, Broadcast Confinement, Level-1/Level-2 Replay + `ddmin --map`, and authentic-`Clearance`-gated Local Loopback Inference & Verified Process Launch.
+- **`apps/liminika/cli` (`liminika-cli`)**: Thin `liminika` CLI dispatcher (`check`, `pack`, `verify [--simulate] [--map]`, `inspect`, `hash`, `keygen [--force]`, `init`) delegating `R2` workflows through `liminika-kit` (`0 std::fs` / `0 std::env` in `commands.rs`).
 
 ---
 

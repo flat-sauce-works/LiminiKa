@@ -16,11 +16,11 @@ use liminika_kernel::{PhysicalBoundSpec, ValidatedTopology};
 use liminika_liminal::{POLICY_TAG_SECRET, PolicyTag, RESTRICT_NO_EGRESS};
 use liminika_llama::{
     ArbiterAction, ArbiterConfig, ArbiterSession, CompletionResumeMode, FinishReason,
-    InferenceDialect, LlamaClientError, LlamaSidecarClient, LoopbackEndpoint, MAX_ARBITER_REWINDS,
+    LlamaClientError, LlamaSidecarClient, LoopbackEndpoint, LoopbackTarget, MAX_ARBITER_REWINDS,
     PORT_GROUNDED_ANCHOR, PublicCompletionRequest, SidecarClientConfig, StreamArbiter,
-    StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, compute_entropy_and_margin,
-    default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
-    stream_http_sse,
+    StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, WireDialect,
+    compute_entropy_and_margin, default_stream_arbiter_policy, default_stream_arbiter_topology,
+    latency_sample_to_axis_reading, stream_http_sse,
 };
 use liminika_llm::confinement::{BoundaryTextItem, PackScope, PublicText};
 use liminika_llm::diagnostics::{
@@ -274,7 +274,7 @@ impl StreamTransport for ArbiterMockTransport {
         _endpoint: LoopbackEndpoint,
         _path: &str,
         body: &[u8],
-        dialect: InferenceDialect,
+        dialect: WireDialect,
         max_response_bytes: usize,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
@@ -304,7 +304,7 @@ impl StreamTransport for ArbiterMockTransport {
 
 #[test]
 fn sidecar_client_executes_bounded_early_abort_and_guard_repack_end_to_end() {
-    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+    let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
     // Attempt 1 streams high-entropy repetition -> triggers early abort on token 2.
     let attempt1 = concat!(
         "HTTP/1.1 200 OK\r\n\r\n",
@@ -339,7 +339,7 @@ fn sidecar_client_executes_bounded_early_abort_and_guard_repack_end_to_end() {
 
     let req = PublicCompletionRequest::new(
         ep,
-        InferenceDialect::LlamaCompletion,
+        WireDialect::NativeCompletion,
         PublicText::new("local"),
         PublicText::new("Verify guard policy"),
     );

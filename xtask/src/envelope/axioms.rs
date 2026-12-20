@@ -135,7 +135,6 @@ pub const EA01_ALLOWED_STD_OS_SRC_FILES: &[&str] = &[
 pub const EA01_ALLOWED_STD_ENV_SRC_FILES: &[&str] = &[
     "platform/process/src/acl.rs",
     "apps/liminika/cli/src/main.rs",
-    "apps/liminika/cli/src/commands.rs",
 ];
 
 /// Approved panic-boundary wrapper function identifiers required at the root of every
@@ -365,19 +364,19 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         type_name: "ConfinedAuthToken",
         forbid_derives: true,
         move_only: true,
-        scrub: SecretScrubDuty::DropScrub("apps/liminika/llama/src/wire.rs"),
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/wire.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "ConfinedWireBody",
         forbid_derives: true,
         move_only: true,
-        scrub: SecretScrubDuty::DropScrub("apps/liminika/llama/src/wire.rs"),
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/wire.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "LoopbackConfinedRequest",
         forbid_derives: true,
         move_only: true,
-        scrub: SecretScrubDuty::VerifiedWrapper("apps/liminika/llama/src/wire.rs"),
+        scrub: SecretScrubDuty::VerifiedWrapper("adapters/llm/src/wire.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "ConfinedTurnResult",
@@ -389,13 +388,13 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         type_name: "UpwardInterpreter",
         forbid_derives: true,
         move_only: true,
-        scrub: SecretScrubDuty::DropScrub("apps/liminika/llama/src/stream_arbiter.rs"),
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/stream_arbiter.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "StreamArbiter",
         forbid_derives: true,
         move_only: true,
-        scrub: SecretScrubDuty::VerifiedWrapper("apps/liminika/llama/src/stream_arbiter.rs"),
+        scrub: SecretScrubDuty::VerifiedWrapper("adapters/llm/src/stream_arbiter.rs"),
     },
 ];
 
@@ -416,6 +415,7 @@ pub const EA04_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
     "substrate/interpretation/codec/src/",
     "substrate/interpretation/runtime/src/",
     "adapters/llm/src/",
+    "apps/liminika/kit/src/",
     "apps/liminika/llama/src/",
 ];
 

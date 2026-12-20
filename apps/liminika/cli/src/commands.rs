@@ -1,8 +1,8 @@
 // name: apps/liminika/cli/src/commands.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-external-dependency CLI argument parser and thin subcommand dispatcher over
-//! `liminika-spec`, `liminika-runtime`, and `liminika-platform-{fs,crypto,process}`.
+//! Zero-external-dependency CLI argument parser and thin subcommand dispatcher delegating
+//! `R2` workflows to [`liminika_kit`] (`0 std::fs`, `0 std::env`, `0 unsafe`).
 //!
 //! Supported subcommands:
 //! - `check <file.lmnk> [--detach-local] [--json]`
@@ -16,36 +16,26 @@
 
 use std::fmt::{self, Write as _};
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use liminika_platform_crypto::{
-    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, validate_verifying_key_slice,
-    verify_lmnkp, verify_lmnkp_bytes,
+use liminika_kit::{
+    KitError, PackBlueprintOptions, blueprint_rel_label, check_blueprint_file,
+    generate_signing_keypair_files, hash_bounded_file_blake3, pack_blueprint_file,
+    render_ddmin_map_json, render_ddmin_map_mermaid, simulate_blueprint_file,
+    simulate_package_file, verify_package_file, verify_package_public_seal_bytes,
+    write_starter_blueprint_file,
 };
-use liminika_platform_fs::{
-    LocalFileIoError, ensure_local_output_creatable, read_bounded_file, read_confined_bounded_file,
-    read_secret_seed_into, same_existing_file_identity, validate_local_output_path,
-    write_atomic_key_public_checked, write_atomic_local_file, write_atomic_package_file,
-    write_atomic_secret_seed_checked,
-};
-#[cfg(windows)]
-use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError,
-    IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, MAX_SIMULATION_STEPS,
-    PathGuardError, PublicSealReport, RuleTablePartitionSummary, SigningKeyPort, SpecCompileError,
-    SpecCompileFailure, StateSealCipher, TelemetryScope, TopologyGraph, VerifyingPublicKey,
-    canonical_lossless_rule_table_summary, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual, digest_to_hex, escape_json, find_host_path_fragment,
-    format_ddmin_map_json, format_ddmin_map_mermaid, format_simulation_report_json,
-    format_simulation_report_text, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
-    simulate_lmnk_source_with_graph, simulate_verified_package, verify_lmnkp_public_seal,
+    IntegrityPolicy, LmnkPackageError, MAX_SIMULATION_STEPS, PathGuardError, PublicSealReport,
+    RuleTablePartitionSummary, SpecCompileFailure, TelemetryScope,
+    canonical_lossless_rule_table_summary, digest_to_hex, escape_json,
+    format_simulation_report_json, format_simulation_report_text,
 };
-use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
 
-/// Verifies a `.lmnkp` package's cryptographic integrity via `platform/crypto` and audits its
+/// Verifies a `.lmnkp` package's cryptographic integrity via `liminika-kit` and audits its
 /// public distribution seal strictly through [`liminika_runtime::verify_lmnkp_public_seal`].
 ///
 /// # Errors
@@ -54,12 +44,13 @@ pub fn verify_lmnkp_public_seal_bytes(
     bytes: &[u8],
     policy: &IntegrityPolicy,
 ) -> Result<PublicSealReport, LmnkPackageError> {
-    let verified = verify_lmnkp_bytes(bytes, policy)?;
-    Ok(verify_lmnkp_public_seal(&verified))
+    verify_package_public_seal_bytes(bytes, policy).map_err(|err| match err {
+        KitError::Package(e) => e,
+        KitError::Integrity(e) => LmnkPackageError::Integrity(e),
+        KitError::PathGuard(e) => LmnkPackageError::from(e),
+        _ => LmnkPackageError::Io,
+    })
 }
-
-/// Upper byte bound enforced when reading a `.lmnk` source file from disk (`1 MiB`).
-const MAX_LMNK_READ_BYTES: u64 = LMNK_SPEC_MAX_INPUT_BYTES as u64;
 
 /// Parsed top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +152,7 @@ pub enum CliError {
     /// Path guard rejection on an input or output filesystem path.
     PathGuard(PathGuardError),
     /// `.lmnk` specification parsing, compilation, or `TopologyGraph` static audit failure.
-    Compile(SpecCompileError),
+    Compile(SpecCompileFailure),
     /// `.lmnkp` packing or verification failure.
     Package(LmnkPackageError),
     /// Cryptographic key or integrity error.
@@ -183,7 +174,7 @@ impl CliError {
             Self::Usage(_) => 2,
             Self::Io(_) => 1,
             Self::PathGuard(_) | Self::SimulationFailed(_) => 3,
-            Self::Compile(SpecCompileError::Spec(_)) => 1,
+            Self::Compile(SpecCompileFailure::Spec { .. }) => 1,
             Self::Compile(_) => 3,
             Self::Integrity(IntegrityError::Io(_) | IntegrityError::RngFailed) => 1,
             Self::Integrity(_) => 3,
@@ -202,7 +193,7 @@ impl CliError {
         match self {
             Self::Usage(_) => "usage_error",
             Self::PathGuard(_) => "path_guard_rejected",
-            Self::Compile(SpecCompileError::Spec(_)) => "spec_parse_error",
+            Self::Compile(SpecCompileFailure::Spec { .. }) => "spec_parse_error",
             Self::Compile(_) => "policy_compile_rejected",
             Self::Package(LmnkPackageError::LocalContamination) => "package_local_contamination",
             Self::Package(LmnkPackageError::EphemeralPersistenceDenied) => {
@@ -252,9 +243,31 @@ impl From<PathGuardError> for CliError {
     }
 }
 
-impl From<SpecCompileError> for CliError {
-    fn from(e: SpecCompileError) -> Self {
+impl From<SpecCompileFailure> for CliError {
+    fn from(e: SpecCompileFailure) -> Self {
         Self::Compile(e)
+    }
+}
+
+impl From<KitError> for CliError {
+    fn from(err: KitError) -> Self {
+        match err {
+            KitError::PathGuard(e) => Self::PathGuard(e),
+            KitError::Compile(e) => Self::Compile(e),
+            KitError::Package(e) => Self::Package(e),
+            KitError::Integrity(e) => Self::Integrity(e),
+            KitError::DistinctPathsRequired => {
+                Self::Usage("`--secret` and `--public` must refer to distinct paths".to_string())
+            }
+            KitError::InvalidBlueprintExtension => Self::Usage(format!(
+                "`init` output path must use `.{EXT_BLUEPRINT}` extension"
+            )),
+            KitError::AlreadyExists => Self::Io(
+                "refusing to overwrite existing target file (pass `--force` to replace)"
+                    .to_string(),
+            ),
+            other => Self::Io(other.to_string()),
+        }
     }
 }
 
@@ -773,90 +786,25 @@ fn write_line<W: Write>(out: &mut W, text: &str) -> Result<(), CliError> {
     writeln!(out, "{text}").map_err(|e| CliError::Io(e.to_string()))
 }
 
-fn read_lmnk_bounded(path: &Path) -> Result<String, CliError> {
-    let buf = read_bounded_file(path, MAX_LMNK_READ_BYTES).map_err(|err| match err {
-        LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
-        LocalFileIoError::LimitExceeded => CliError::Io(format!(
-            "'{}' exceeds maximum source ceiling ({MAX_LMNK_READ_BYTES} B)",
-            path.display()
-        )),
-        other => CliError::Io(format!("cannot read '{}': {other}", path.display())),
-    })?;
-    String::from_utf8(buf)
-        .map_err(|_| CliError::Io(format!("'{}' is not valid UTF-8", path.display())))
-}
-
-fn read_lmnkp_bounded(path: &Path) -> Result<Vec<u8>, CliError> {
-    read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
-        LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
-        LocalFileIoError::LimitExceeded => CliError::Package(LmnkPackageError::LimitExceeded),
-        other => CliError::Io(format!("cannot read '{}': {other}", path.display())),
-    })
-}
-
-fn sanitized_logical_name(path: &Path, fallback: &str) -> String {
-    let candidate = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| {
-            !s.is_empty()
-                && *s != "."
-                && *s != ".."
-                && !s.contains('/')
-                && !s.contains('\\')
-                && !s.contains(':')
-                && !s.chars().any(char::is_control)
-                && find_host_path_fragment(s).is_none()
-        })
-        .unwrap_or(fallback);
-    candidate.to_string()
-}
-
-fn blueprint_rel_label(path: &Path) -> String {
-    sanitized_logical_name(path, "source.lmnk")
-}
-
 fn cmd_check<W: Write>(
     input: &Path,
     detach_local: bool,
     json: bool,
     out: &mut W,
 ) -> Result<(), CliError> {
-    let raw = read_lmnk_bounded(input)?;
-    let parsed = parse_and_validate_lmnk(&raw).map_err(SpecCompileError::from)?;
-    let doc = if detach_local {
-        parsed.detach_local()
-    } else {
-        parsed
-    };
-    let rel = blueprint_rel_label(input);
-    let bp = compile_spec_to_blueprint(
-        &doc,
-        &rel,
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )?;
-    let graph = TopologyGraph::from_blueprint(&bp).map_err(SpecCompileError::from)?;
-
-    let local_count = (0..graph.len())
-        .filter(|&i| {
-            graph
-                .node(liminika_runtime::SpaceId(i as u32))
-                .is_some_and(|n| n.is_local_only)
-        })
-        .count();
-    let portable_count = graph.len().saturating_sub(local_count);
+    let checked = check_blueprint_file(input, detach_local)?;
+    let graph = &checked.graph;
 
     if json {
         let payload = format!(
             "{{\n  \"ok\": true,\n  \"command\": \"check\",\n  \"target\": \"{}\",\n  \
              \"spaces\": {},\n  \"portable\": {},\n  \"local\": {},\n  \"resources\": {},\n  \
              \"public_base_crc32\": \"0x{:08x}\",\n  \"map_crc32\": \"0x{:08x}\"\n}}",
-            escape_json(&rel),
+            escape_json(&checked.rel_label),
             graph.len(),
-            portable_count,
-            local_count,
-            doc.resources.len(),
+            checked.portable_count,
+            checked.local_count,
+            checked.resource_count,
             graph.public_base_crc32(),
             graph.map_crc32(TelemetryScope::LocalInclusive),
         );
@@ -870,9 +818,9 @@ fn cmd_check<W: Write>(
              public_base_crc32=0x{:08X} map_crc32=0x{:08X}",
             input.display(),
             graph.len(),
-            portable_count,
-            local_count,
-            doc.resources.len(),
+            checked.portable_count,
+            checked.local_count,
+            checked.resource_count,
             graph.public_base_crc32(),
             graph.map_crc32(TelemetryScope::LocalInclusive),
         ),
@@ -889,111 +837,27 @@ struct PackArgs<'a> {
     json: bool,
 }
 
-fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, IntegrityError> {
-    const MAX_KEY_FILE_BYTES: u64 = 1024;
-    let mut raw = Vec::new();
-    #[cfg(windows)]
-    let res = {
-        let acl_enforcer = WindowsSystem32AclEnforcer::new();
-        read_secret_seed_into(path, MAX_KEY_FILE_BYTES, &mut raw, &acl_enforcer)
-    };
-    #[cfg(not(windows))]
-    let res = read_secret_seed_into(path, MAX_KEY_FILE_BYTES, &mut raw);
-    let key = match res {
-        Ok(()) => SigningKeyPair::from_seed_slice(&raw),
-        Err(LocalFileIoError::PathGuard(pg)) => Err(IntegrityError::PathGuard(pg)),
-        Err(LocalFileIoError::LimitExceeded) => Err(IntegrityError::InvalidKey),
-        Err(LocalFileIoError::NonceFailed) => Err(IntegrityError::RngFailed),
-        Err(LocalFileIoError::Acl(_) | LocalFileIoError::AlreadyExists) => {
-            Err(IntegrityError::Io(std::io::ErrorKind::PermissionDenied))
-        }
-        Err(LocalFileIoError::Io { kind }) => Err(IntegrityError::Io(kind)),
-        Err(_) => Err(IntegrityError::Io(std::io::ErrorKind::Other)),
-    };
-    scrub_vec_capacity(&mut raw);
-    key
-}
-
-fn load_verifying_key_file(path: &Path) -> Result<VerifyingPublicKey, IntegrityError> {
-    const MAX_KEY_FILE_BYTES: u64 = 1024;
-    let buf = read_bounded_file(path, MAX_KEY_FILE_BYTES).map_err(|e| match e {
-        LocalFileIoError::PathGuard(pg) => IntegrityError::PathGuard(pg),
-        LocalFileIoError::LimitExceeded => IntegrityError::InvalidKey,
-        LocalFileIoError::NonceFailed => IntegrityError::RngFailed,
-        LocalFileIoError::Acl(_) | LocalFileIoError::AlreadyExists => {
-            IntegrityError::Io(std::io::ErrorKind::PermissionDenied)
-        }
-        LocalFileIoError::Io { kind } => IntegrityError::Io(kind),
-        _ => IntegrityError::Io(std::io::ErrorKind::Other),
-    })?;
-    validate_verifying_key_slice(&buf)
-}
-
-fn map_fs_err_for_key(err: LocalFileIoError) -> IntegrityError {
-    match err {
-        LocalFileIoError::PathGuard(pg) => IntegrityError::PathGuard(pg),
-        LocalFileIoError::LimitExceeded => IntegrityError::InvalidKey,
-        LocalFileIoError::NonceFailed => IntegrityError::RngFailed,
-        LocalFileIoError::AlreadyExists => IntegrityError::Io(std::io::ErrorKind::AlreadyExists),
-        LocalFileIoError::Acl(_) => IntegrityError::Io(std::io::ErrorKind::PermissionDenied),
-        LocalFileIoError::Io { kind } => IntegrityError::Io(kind),
-        _ => IntegrityError::Io(std::io::ErrorKind::Other),
-    }
-}
-
 fn cmd_pack<W: Write>(args: &PackArgs<'_>, out: &mut W) -> Result<(), CliError> {
-    let raw = read_lmnk_bounded(args.input)?;
-    validate_local_output_path(args.output)?;
-
-    let signing_key = match args.sign_key_path {
-        Some(kp_path) => Some(load_signing_key_file(kp_path)?),
-        None => None,
-    };
-
-    let inferred_root: Option<&Path> = match args.asset_root_override {
-        Some(dir) => Some(dir),
-        None => args
-            .input
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .or(Some(Path::new("."))),
-    };
-
-    let key_ref: Option<&dyn SigningKeyPort> =
-        signing_key.as_ref().map(|k| k as &dyn SigningKeyPort);
-    let pkg_bytes = pack_lmnk_with_loader_and_port(
-        &raw,
-        args.detach_local,
-        args.hash,
-        &AuditedCryptoProvider,
-        key_ref,
-        |_res_name, res_path, remaining_budget| {
-            let root = inferred_root.ok_or(LmnkPackageError::Io)?;
-            match read_confined_bounded_file(root, res_path, remaining_budget as u64) {
-                Ok(Some((_, raw_bytes))) => Ok(raw_bytes),
-                Ok(None) => Err(LmnkPackageError::Io),
-                Err(LocalFileIoError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
-                Err(LocalFileIoError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded),
-                Err(_) => Err(LmnkPackageError::Io),
-            }
-        },
-    )?;
-    write_atomic_package_file(args.output, &pkg_bytes, &OsNonceSource)
-        .map_err(|e| map_local_file_io_err(args.output, e))?;
+    let summary = pack_blueprint_file(&PackBlueprintOptions {
+        input: args.input,
+        output: args.output,
+        detach_local: args.detach_local,
+        hash: args.hash,
+        sign_key_path: args.sign_key_path,
+        asset_root_override: args.asset_root_override,
+    })?;
 
     if args.json {
-        let in_name = blueprint_rel_label(args.input);
-        let out_name = sanitized_logical_name(args.output, "package.lmnkp");
         let payload = format!(
             "{{\n  \"ok\": true,\n  \"command\": \"pack\",\n  \"input\": \"{}\",\n  \
              \"output\": \"{}\",\n  \"bytes\": {},\n  \"hash\": \"{}\",\n  \
              \"signed\": {},\n  \"detach_local\": {}\n}}",
-            escape_json(&in_name),
-            escape_json(&out_name),
-            pkg_bytes.len(),
-            args.hash,
-            signing_key.is_some(),
-            args.detach_local,
+            escape_json(&summary.input_label),
+            escape_json(&summary.output_label),
+            summary.bytes_written,
+            summary.hash,
+            summary.signed,
+            summary.detach_local,
         );
         return write_line(out, &payload);
     }
@@ -1004,10 +868,10 @@ fn cmd_pack<W: Write>(args: &PackArgs<'_>, out: &mut W) -> Result<(), CliError> 
             "PACKED {} -> {} bytes={} hash={} signed={} detach_local={}",
             args.input.display(),
             args.output.display(),
-            pkg_bytes.len(),
-            args.hash,
-            signing_key.is_some(),
-            args.detach_local,
+            summary.bytes_written,
+            summary.hash,
+            summary.signed,
+            summary.detach_local,
         ),
     )
 }
@@ -1040,24 +904,31 @@ fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliErr
                 "`--pubkey` is valid only for `.lmnkp` package verification".to_string(),
             ));
         }
-        let raw = read_lmnk_bounded(input)?;
-        let rel = blueprint_rel_label(input);
-        let (graph, report) = simulate_lmnk_source_with_graph(&raw, &rel, steps)?;
+        let outcome = simulate_blueprint_file(input, steps)?;
         let rendered = if map {
             if json {
-                format_ddmin_map_json(&rel, &graph, &report, TelemetryScope::LocalInclusive)
+                render_ddmin_map_json(
+                    &outcome.target_label,
+                    &outcome.graph,
+                    &outcome.report,
+                    TelemetryScope::LocalInclusive,
+                )
             } else {
-                format_ddmin_map_mermaid(&graph, &report, TelemetryScope::LocalInclusive)
+                render_ddmin_map_mermaid(
+                    &outcome.graph,
+                    &outcome.report,
+                    TelemetryScope::LocalInclusive,
+                )
             }
         } else if json {
-            format_simulation_report_json(&rel, &report)
+            format_simulation_report_json(&outcome.target_label, &outcome.report)
         } else {
             let target_label = input.display().to_string();
-            format_simulation_report_text(&target_label, &report)
+            format_simulation_report_text(&target_label, &outcome.report)
         };
         write_line(out, &rendered)?;
-        if !report.passed {
-            let reason = report.violation.as_ref().map_or_else(
+        if !outcome.report.passed {
+            let reason = outcome.report.violation.as_ref().map_or_else(
                 || "bounded simulation failed".to_string(),
                 |v| v.detail.clone(),
             );
@@ -1066,47 +937,53 @@ fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliErr
         return Ok(());
     }
 
-    let bytes = read_lmnkp_bounded(input)?;
-    let policy = match pubkey_path {
-        Some(pk_path) => IntegrityPolicy::RequireSignature(load_verifying_key_file(pk_path)?),
-        None => IntegrityPolicy::RequireContentHash,
-    };
-
     if simulate {
-        let verified = verify_lmnkp_bytes(&bytes, &policy)?;
-        let (graph, report) = simulate_verified_package(&verified, steps)?;
+        let outcome = simulate_package_file(input, pubkey_path, steps)?;
         if map {
-            let safe_target = sanitized_logical_name(input, "package.lmnkp");
             let rendered = if json {
-                format_ddmin_map_json(&safe_target, &graph, &report, TelemetryScope::PublicOnly)
+                render_ddmin_map_json(
+                    &outcome.target_label,
+                    &outcome.graph,
+                    &outcome.report,
+                    TelemetryScope::PublicOnly,
+                )
             } else {
-                format_ddmin_map_mermaid(&graph, &report, TelemetryScope::PublicOnly)
+                render_ddmin_map_mermaid(
+                    &outcome.graph,
+                    &outcome.report,
+                    TelemetryScope::PublicOnly,
+                )
             };
             write_line(out, &rendered)?;
         } else if json {
-            let safe_target = sanitized_logical_name(input, "package.lmnkp");
-            write_line(out, &format_simulation_report_json(&safe_target, &report))?;
+            write_line(
+                out,
+                &format_simulation_report_json(&outcome.target_label, &outcome.report),
+            )?;
         } else {
             let target_label = input.display().to_string();
-            let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
+            let digest_hex = digest_to_hex(&outcome.verified.integrity.computed_hash);
             write_line(
                 out,
                 &format!(
                     "VERIFIED {} trust={} hash={} digest={} spaces={} resources={} \
                      public_base_crc32=0x{:08X}",
                     input.display(),
-                    verified.integrity.trust_level,
-                    verified.integrity.algorithm,
+                    outcome.verified.integrity.trust_level,
+                    outcome.verified.integrity.algorithm,
                     digest_hex,
-                    report.spaces_total,
-                    verified.document.resources.len(),
-                    report.public_base_crc32,
+                    outcome.report.spaces_total,
+                    outcome.verified.document.resources.len(),
+                    outcome.report.public_base_crc32,
                 ),
             )?;
-            write_line(out, &format_simulation_report_text(&target_label, &report))?;
+            write_line(
+                out,
+                &format_simulation_report_text(&target_label, &outcome.report),
+            )?;
         }
-        if !report.passed {
-            let reason = report.violation.as_ref().map_or_else(
+        if !outcome.report.passed {
+            let reason = outcome.report.violation.as_ref().map_or_else(
                 || "bounded simulation failed".to_string(),
                 |v| v.detail.clone(),
             );
@@ -1115,24 +992,20 @@ fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliErr
         return Ok(());
     }
 
-    let verified = verify_lmnkp(bytes, &policy)?;
-    let (_bp, audited) =
-        verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
-    let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
+    let summary = verify_package_file(input, pubkey_path)?;
 
     if json {
-        let safe_target = sanitized_logical_name(input, "package.lmnkp");
         let payload = format!(
             "{{\n  \"ok\": true,\n  \"command\": \"verify\",\n  \"target\": \"{}\",\n  \
              \"trust\": \"{}\",\n  \"hash\": \"{}\",\n  \"digest\": \"{}\",\n  \
              \"spaces\": {},\n  \"resources\": {},\n  \"public_base_crc32\": \"0x{:08x}\"\n}}",
-            escape_json(&safe_target),
-            verified.integrity.trust_level,
-            verified.integrity.algorithm,
-            digest_hex,
-            audited.len(),
-            verified.document.resources.len(),
-            audited.public_base_crc32(),
+            escape_json(&summary.target_label),
+            summary.verified.integrity.trust_level,
+            summary.verified.integrity.algorithm,
+            summary.digest_hex,
+            summary.spaces_count,
+            summary.verified.document.resources.len(),
+            summary.public_base_crc32,
         );
         return write_line(out, &payload);
     }
@@ -1143,12 +1016,12 @@ fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliErr
             "VERIFIED {} trust={} hash={} digest={} spaces={} resources={} \
              public_base_crc32=0x{:08X}",
             input.display(),
-            verified.integrity.trust_level,
-            verified.integrity.algorithm,
-            digest_hex,
-            audited.len(),
-            verified.document.resources.len(),
-            audited.public_base_crc32(),
+            summary.verified.integrity.trust_level,
+            summary.verified.integrity.algorithm,
+            summary.digest_hex,
+            summary.spaces_count,
+            summary.verified.document.resources.len(),
+            summary.public_base_crc32,
         ),
     )
 }
@@ -1160,21 +1033,9 @@ fn cmd_inspect<W: Write>(
     json: bool,
     out: &mut W,
 ) -> Result<(), CliError> {
-    let raw = read_lmnk_bounded(input)?;
-    let parsed = parse_and_validate_lmnk(&raw).map_err(SpecCompileError::from)?;
-    let doc = if detach_local {
-        parsed.detach_local()
-    } else {
-        parsed
-    };
-    let rel = blueprint_rel_label(input);
-    let bp = compile_spec_to_blueprint(
-        &doc,
-        &rel,
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )?;
-    let graph = TopologyGraph::from_blueprint(&bp).map_err(SpecCompileError::from)?;
+    let checked = check_blueprint_file(input, detach_local)?;
+    let graph = &checked.graph;
+    let rel = &checked.rel_label;
     let rule_summary: RuleTablePartitionSummary = canonical_lossless_rule_table_summary();
 
     if json {
@@ -1182,7 +1043,7 @@ fn cmd_inspect<W: Write>(
         let _ = writeln!(payload, "{{");
         let _ = writeln!(payload, "  \"ok\": true,");
         let _ = writeln!(payload, "  \"command\": \"inspect\",");
-        let _ = writeln!(payload, "  \"target\": \"{}\",", escape_json(&rel));
+        let _ = writeln!(payload, "  \"target\": \"{}\",", escape_json(rel));
         let _ = writeln!(payload, "  \"spaces_count\": {},", graph.len());
         let _ = writeln!(
             payload,
@@ -1312,137 +1173,6 @@ fn cmd_inspect<W: Write>(
     Ok(())
 }
 
-fn lexical_normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    let mut has_root = false;
-    let mut normal_depth = 0usize;
-
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(prefix) => {
-                normalized.push(prefix.as_os_str());
-            }
-            Component::RootDir => {
-                normalized.push(comp.as_os_str());
-                has_root = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if normal_depth > 0 {
-                    normalized.pop();
-                    normal_depth -= 1;
-                } else if !has_root {
-                    normalized.push(comp.as_os_str());
-                }
-            }
-            Component::Normal(seg) => {
-                normalized.push(seg);
-                normal_depth += 1;
-            }
-        }
-    }
-    normalized
-}
-
-fn resolve_path_identity(path: &Path) -> Result<PathBuf, CliError> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| CliError::Io(format!("failed to resolve current directory: {e}")))?
-            .join(path)
-    };
-
-    // Stage 1: Exact canonical path when target already exists (resolving symlinks).
-    if let Ok(canon) = std::fs::canonicalize(&abs) {
-        return Ok(canon);
-    }
-
-    // Stage 2: Canonicalize existing parent + file name when target does not yet exist.
-    if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name())
-        && !parent.as_os_str().is_empty()
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
-    {
-        return Ok(canon_parent.join(file_name));
-    }
-
-    // Stage 3: Lexically normalize `.` / `..`, canonicalize the deepest existing ancestor, and
-    // re-attach the remaining non-existent components.
-    let lex = lexical_normalize_path(&abs);
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = lex.as_path();
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(cursor) {
-            let mut resolved = canon;
-            for seg in tail.into_iter().rev() {
-                resolved.push(seg);
-            }
-            return Ok(resolved);
-        }
-        let Some(name) = cursor.file_name() else {
-            return Ok(lex);
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            return Ok(lex);
-        };
-        if parent.as_os_str().is_empty() || parent == cursor {
-            return Ok(lex);
-        }
-        cursor = parent;
-    }
-}
-
-#[cfg(windows)]
-fn normalize_identity_key(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('/', "\\");
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw
-    };
-    stripped.to_lowercase()
-}
-
-#[cfg(target_os = "macos")]
-fn normalize_identity_key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn normalize_identity_key(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-fn ensure_distinct_output_paths(secret_out: &Path, public_out: &Path) -> Result<(), CliError> {
-    if secret_out == public_out || same_existing_file_identity(secret_out, public_out) {
-        return Err(CliError::Usage(
-            "`--secret` and `--public` must refer to distinct paths".to_string(),
-        ));
-    }
-    let secret_id = normalize_identity_key(&resolve_path_identity(secret_out)?);
-    let public_id = normalize_identity_key(&resolve_path_identity(public_out)?);
-    if secret_id == public_id {
-        return Err(CliError::Usage(
-            "`--secret` and `--public` must refer to distinct paths".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn map_local_file_io_err(path: &Path, err: LocalFileIoError) -> CliError {
-    match err {
-        LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
-        LocalFileIoError::AlreadyExists => CliError::Io(format!(
-            "refusing to overwrite existing '{}' (pass `--force` to replace)",
-            path.display()
-        )),
-        _ => CliError::Io(format!("cannot write '{}': {err}", path.display())),
-    }
-}
-
 fn cmd_keygen<W: Write>(
     secret_out: &Path,
     public_out: &Path,
@@ -1450,44 +1180,15 @@ fn cmd_keygen<W: Write>(
     json: bool,
     out: &mut W,
 ) -> Result<(), CliError> {
-    validate_local_output_path(secret_out)?;
-    validate_local_output_path(public_out)?;
-    ensure_distinct_output_paths(secret_out, public_out)?;
-    ensure_local_output_creatable(secret_out, force)
-        .map_err(|e| map_local_file_io_err(secret_out, e))?;
-    ensure_local_output_creatable(public_out, force)
-        .map_err(|e| map_local_file_io_err(public_out, e))?;
-
-    let kp = SigningKeyPair::generate()?;
-    let nonce_src = OsNonceSource::new();
-    #[cfg(windows)]
-    let acl_enforcer = WindowsSystem32AclEnforcer::new();
-    kp.save_via(|seed| {
-        #[cfg(windows)]
-        {
-            write_atomic_secret_seed_checked(secret_out, seed, force, &nonce_src, &acl_enforcer)
-                .map_err(map_fs_err_for_key)
-        }
-        #[cfg(not(windows))]
-        {
-            write_atomic_secret_seed_checked(secret_out, seed, force, &nonce_src)
-                .map_err(map_fs_err_for_key)
-        }
-    })?;
-    let pk = kp.verifying_key();
-    write_atomic_key_public_checked(public_out, pk.as_bytes(), force, &nonce_src)
-        .map_err(map_fs_err_for_key)?;
-    let pub_hex = digest_to_hex(pk.as_bytes());
+    let summary = generate_signing_keypair_files(secret_out, public_out, force)?;
     if json {
-        let sec_name = sanitized_logical_name(secret_out, "secret.key");
-        let pub_name = sanitized_logical_name(public_out, "public.pub");
         let payload = format!(
             "{{\n  \"ok\": true,\n  \"command\": \"keygen\",\n  \"secret_name\": \"{}\",\n  \
              \"public_name\": \"{}\",\n  \"pubkey_hex\": \"{}\",\n  \"overwritten\": {}\n}}",
-            escape_json(&sec_name),
-            escape_json(&pub_name),
-            pub_hex,
-            force,
+            escape_json(&summary.secret_label),
+            escape_json(&summary.public_label),
+            summary.pubkey_hex,
+            summary.overwritten,
         );
         return write_line(out, &payload);
     }
@@ -1497,41 +1198,28 @@ fn cmd_keygen<W: Write>(
             "KEYGEN secret={} public={} pubkey_hex={}",
             secret_out.display(),
             public_out.display(),
-            pub_hex,
+            summary.pubkey_hex,
         ),
     )
 }
 
 fn cmd_init<W: Write>(output: &Path, force: bool, json: bool, out: &mut W) -> Result<(), CliError> {
-    validate_local_output_path(output)?;
-    let has_lmnk_ext = output
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case(EXT_BLUEPRINT));
-    if !has_lmnk_ext {
-        return Err(CliError::Usage(format!(
-            "`init` output path must use `.{EXT_BLUEPRINT}` extension"
-        )));
-    }
     let label = blueprint_rel_label(output);
     let stem = output
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(DEFAULT_STARTER_ROOT_NAME);
     let content = render_starter_blueprint(&label, stem);
-    let parsed = parse_and_validate_lmnk(&content).map_err(SpecCompileError::from)?;
-
-    write_atomic_local_file(output, content.as_bytes(), force, &OsNonceSource)
-        .map_err(|e| map_local_file_io_err(output, e))?;
+    let summary = write_starter_blueprint_file(output, &content, force)?;
 
     if json {
         let payload = format!(
             "{{\n  \"ok\": true,\n  \"command\": \"init\",\n  \"target\": \"{}\",\n  \
              \"bytes\": {},\n  \"spaces\": {},\n  \"overwritten\": {}\n}}",
-            escape_json(&label),
-            content.len(),
-            parsed.spaces.len(),
-            force,
+            escape_json(&summary.target_label),
+            summary.bytes_written,
+            summary.spaces_count,
+            summary.overwritten,
         );
         return write_line(out, &payload);
     }
@@ -1541,23 +1229,14 @@ fn cmd_init<W: Write>(output: &Path, force: bool, json: bool, out: &mut W) -> Re
         &format!(
             "INITIALIZED {} bytes={} spaces={}",
             output.display(),
-            content.len(),
-            parsed.spaces.len(),
+            summary.bytes_written,
+            summary.spaces_count,
         ),
     )
 }
 
 fn cmd_hash<W: Write>(input: &Path, out: &mut W) -> Result<(), CliError> {
-    let bytes =
-        read_bounded_file(input, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
-            LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
-            LocalFileIoError::LimitExceeded => CliError::Io(format!(
-                "'{}' exceeds maximum hash file ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)",
-                input.display()
-            )),
-            other => CliError::Io(format!("cannot read '{}': {other}", input.display())),
-        })?;
-    let digest = AuditedCryptoProvider.digest(HashAlgorithm::Blake3, &bytes);
+    let digest = hash_bounded_file_blake3(input)?;
     let hex = digest_to_hex(&digest);
     out.write_all(format!("{hex}\n").as_bytes())
         .map_err(|e| CliError::Io(e.to_string()))
@@ -1834,14 +1513,14 @@ mod tests {
         assert!(matches!(sim_err, CliError::SimulationFailed(_)));
         assert!(sim_err.to_string().contains("simulation"));
 
-        // `read_lmnk_bounded` / `read_lmnkp_bounded` must route through `platform/fs`
-        // `read_bounded_file` and reject non-regular directory targets fail-closed.
+        // `read_lmnk_file` / `read_lmnkp_file` via `liminika-kit` must route through
+        // `platform/fs::read_bounded_file` and reject non-regular directory targets fail-closed.
         assert!(matches!(
-            read_lmnk_bounded(&tmp),
+            liminika_kit::read_lmnk_file(&tmp).map_err(CliError::from),
             Err(CliError::Io(_)) | Err(CliError::PathGuard(_))
         ));
         assert!(matches!(
-            read_lmnkp_bounded(&tmp),
+            liminika_kit::read_lmnkp_file(&tmp).map_err(CliError::from),
             Err(CliError::Io(_)) | Err(CliError::PathGuard(_))
         ));
 

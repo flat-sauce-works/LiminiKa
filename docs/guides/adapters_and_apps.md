@@ -5,12 +5,13 @@ LiminiKa separates its domain-agnostic pure substrate (`substrate/`), pure offic
 ```text
 [Your External App Repo]
         |
-        +--> apps/liminika/llama (`liminika-llama`)        # 0-ext loopback HTTP/SSE/JSON + StreamArbiter + ConfinedAuthToken
-        +--> adapters/llm (`liminika-llm`)                 # Pure 0-ext, 0-OS-I/O, WASM LLM adapter (ConfinedText, StreamSketcher, BoundaryBudgetPacker, EventSink)
+        +--> apps/liminika/kit (`liminika-kit`)            # 5 minimal R2 workflow facades (Session, Slot Seal, Broadcast, Replay/ddmin, Clearance-gated Loopback; 0 direct OS I/O, Law R2 = 0)
+        +--> apps/liminika/llama (`liminika-llama`)        # 0-ext loopback HTTP/SSE client wired over adapters/llm + platform/{net,process}
+        +--> adapters/llm (`liminika-llm`)                 # Pure 0-ext, 0-OS-I/O, WASM LLM adapter (ConfinedText, StreamSketcher, BoundaryBudgetPacker, EventSink, pure wire + StreamArbiter)
         +--> adapters/projection (`liminika-projection`)   # 0-dep WASM continuous geometry, PCA, null calibration, SimHash, Procrustes, Gram alignment
         +--> substrate/{abstraction,interpretation}/*      # Domain-agnostic pure substrate (0 LLM, 0 ext deps, 0 OS I/O, WASM-ready)
         +--> platform/{fs,crypto,net,process}              # 4 frozen single-capability layers over `codec` only (FsSlotStore, 6 audited crypto crates, loopback net, verified process)
-        +--> substrate/interpretation/ffi (`liminika-ffi`) # Native C11 / C++20 16-fn 0x0000_0A00 C-ABI
+        +--> substrate/interpretation/ffi (`liminika-ffi`) # Native C11 / C++20 17-fn / 36-POD 0x0000_0A00 C-ABI
 ```
 
 ---
@@ -27,7 +28,7 @@ liminika-llm = { path = "../LiminiKa/adapters/llm" }
 ```
 
 **Two-layer hybrid inference boundary & two-zone confinement**:
-- **Surface contour & pure sidecar micro-components (`--no-default-features` compatible, `0 std::fs`)**: `LlmContourProjector` (`contour.rs`, `.lmnkc`-free), type-level `ConfinedText` (`confinement.rs`), calibrated `StreamSketcher` (`sketcher.rs`), deterministic 0-bit non-interfering `BoundaryBudgetPacker` (`packer.rs`), and string-free `EventSink` (`diagnostics.rs`) project `BoundaryPulse`, `CrossKindTension`, `KernelDecision`, or `StepOutcome` without requiring `.lmnkc` calibration caches or model weight hooks. Isolated `apps/liminika/llama` pairs these primitives with loopback HTTP/1.1 + SSE + JSON streaming, `ConfinedAuthToken`, 3-stage `StreamArbiter`, `PublicTurnResult`/`ConfinedTurnResult`, and a fail-closed KV taint latch.
+- **Surface contour & pure sidecar micro-components (`--no-default-features` compatible, `0 std::fs`)**: `LlmContourProjector` (`contour.rs`, `.lmnkc`-free), type-level `ConfinedText` (`confinement.rs`), calibrated `StreamSketcher` (`sketcher.rs`), deterministic 0-bit non-interfering `BoundaryBudgetPacker` (`packer.rs`), string-free `EventSink` (`diagnostics.rs`), pure `R1` wire framing (`wire_error::LoopbackTarget`, `json_stream`, `wire`, `http`), and the 3-stage `StreamArbiter` project `BoundaryPulse`, `CrossKindTension`, `KernelDecision`, or `StepOutcome` without requiring `.lmnkc` calibration caches or OS network sockets. Thin `apps/liminika/llama` pairs these primitives with `platform/net` loopback TCP and a fail-closed KV taint latch, while `apps/liminika/kit` bundles five minimal `R2` facades (Session/Blueprint, Per-File Slot Seal, Broadcast Confinement, Level-1/Level-2 Replay + `ddmin --map`, and authentic-`Clearance`-gated Loopback Inference & Verified Process Launch) for out-of-tree apps.
 - **Deep RoPE steering layer (`steerer.rs`, `Clearance<Action>`-gated)**: `DeepRopeSteerer` strictly requires a borrowed `Lv.1`-minted `&Clearance<Action, JunctionMatchInfo>` witness into `liminika_core::scale_authorized(...)` before computing norm-preserving per-head RoPE phase deltas over a verified `.lmnkc` `CalibrationProfile`.
 
 **Single-space adapter flow (`--no-default-features` compatible)**:
@@ -85,8 +86,8 @@ If a future app or adapter requires heavy third-party runtimes (e.g., ML inferen
 
 For C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include the umbrella header [`ffi/include/liminika/liminika.h`](../../ffi/include/liminika/liminika.h):
 
-- **16 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `lmnk_eval_public_default`, `64 B` `LacunaRuleTable` validate/eval/apply-reject, in-place fixed-capacity state banks `TraceBank` / `BoundBank`, and unified `LMNK` Container `0x0000_0A00` write/verify/find).
-- **33 natural-aligned (`align <= 8 B`) POD structs** with bidirectional Miri-verified Prefix-Compat, zero opaque handles, zero `void*`, zero heap allocations, zero floats, strict `reserved == 0` enforcement, byte-exact error atomicity, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0A00`).
+- **17 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `lmnk_eval_public_default`, `64 B` `LacunaRuleTable` validate/eval/apply-reject, width-4 `lmnk_shadow_select_best`, in-place fixed-capacity state banks `TraceBank` / `BoundBank`, and unified `LMNK` Container `0x0000_0A00` write/verify/find).
+- **36 natural-aligned (`align <= 8 B`) POD structs** with bidirectional Miri-verified Prefix-Compat, zero opaque handles, zero `void*`, zero heap allocations, zero floats, strict `reserved == 0` enforcement, byte-exact error atomicity, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0A00`).
 - All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 
 ---

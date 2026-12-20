@@ -4,6 +4,13 @@
 //! Loopback HTTP/SSE [`StreamTransport`] adapter wired over `liminika-platform-net` (`0 std::net`,
 //! `0 std::time`, `0 std::fs`, `0 unsafe`).
 
+use liminika_llm::http::{
+    StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty_with_auth,
+    write_http_post_request_with_auth,
+};
+use liminika_llm::json_stream::TokenEvent;
+use liminika_llm::wire::ConfinedAuthToken;
+use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::{
     LoopbackDeadlineReader, LoopbackEndpoint, LoopbackTransportConfig, MonotonicStopwatch,
     TcpLoopbackConnector,
@@ -11,12 +18,7 @@ use liminika_platform_net::{
 
 use crate::client::{SsePostParams, StreamTransport, TransportTurnTiming};
 use crate::error::LlamaClientError;
-use crate::http::{
-    StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty_with_auth,
-    write_http_post_request_with_auth,
-};
-use crate::json_stream::TokenEvent;
-use crate::wire::{ConfinedAuthToken, InferenceDialect};
+use crate::loopback_endpoint_to_target;
 
 /// Physical loopback TCP realization implementing [`StreamTransport`] via `liminika-platform-net`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +43,7 @@ impl StreamTransport for TcpLoopbackTransport {
         endpoint: LoopbackEndpoint,
         path: &str,
         body: &[u8],
-        dialect: InferenceDialect,
+        dialect: WireDialect,
         max_response_bytes: usize,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
@@ -64,11 +66,12 @@ impl StreamTransport for TcpLoopbackTransport {
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
         let cfg = self.connector.config();
+        let target = loopback_endpoint_to_target(params.endpoint)?;
         let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
         let mut stream = self.connector.connect(params.endpoint)?;
         write_http_post_request_with_auth(
             &mut stream,
-            params.endpoint,
+            target,
             params.path,
             "application/json",
             params.auth,
@@ -141,10 +144,11 @@ impl StreamTransport for TcpLoopbackTransport {
         slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
     ) -> Result<u16, LlamaClientError> {
+        let target = loopback_endpoint_to_target(endpoint)?;
         let mut stream = self.connector.connect(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");
-        write_http_post_empty_with_auth(&mut stream, endpoint, &path, auth)?;
-        let status = read_http_control_status(&mut stream);
+        write_http_post_empty_with_auth(&mut stream, target, &path, auth)?;
+        let status = read_http_control_status(&mut stream).map_err(LlamaClientError::from);
         stream.shutdown_both();
         status
     }

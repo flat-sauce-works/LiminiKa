@@ -869,7 +869,7 @@ pub const ALLOWED_REPO_LOCKFILES: &[&str] = &["Cargo.lock", "archive/eval/candle
 pub const ALLOWED_DECLASSIFY_DEFINITIONS: &[(&str, &str)] = &[
     ("adapters/llm/src/confinement.rs", "expose_confined_str"),
     ("adapters/llm/src/confinement.rs", "expose_for_local_scope"),
-    ("apps/liminika/llama/src/wire.rs", "as_wire_bytes"),
+    ("adapters/llm/src/wire.rs", "as_wire_bytes"),
 ];
 
 /// Audited production `src/` files permitted to invoke declassification methods listed in
@@ -877,7 +877,7 @@ pub const ALLOWED_DECLASSIFY_DEFINITIONS: &[(&str, &str)] = &[
 pub const ALLOWED_DECLASSIFY_CALL_FILES: &[&str] = &[
     "adapters/llm/src/confinement.rs",
     "adapters/llm/src/packer.rs",
-    "apps/liminika/llama/src/wire.rs",
+    "adapters/llm/src/wire.rs",
     "apps/liminika/llama/src/client.rs",
 ];
 
@@ -1071,18 +1071,28 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "apps/liminika/llama/src/error.rs",
-        enum_name: "LlamaClientError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "apps/liminika/llama/src/error.rs",
+        file: "adapters/llm/src/wire_error.rs",
         enum_name: "HttpError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "apps/liminika/llama/src/error.rs",
+        file: "adapters/llm/src/wire_error.rs",
         enum_name: "JsonError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "adapters/llm/src/wire_error.rs",
+        enum_name: "WireProtocolError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "apps/liminika/kit/src/error.rs",
+        enum_name: "KitError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "apps/liminika/llama/src/error.rs",
+        enum_name: "LlamaClientError",
         forbid_raw_string: true,
     },
 ];

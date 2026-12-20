@@ -34,6 +34,10 @@ pub mod corpus;
 /// Pure I/O-less string-free diagnostic events (`EventSink`, `CoalescingEventRing`) and latency
 /// pressure hysteresis filtering (`LatencyPressureFilter`).
 pub mod diagnostics;
+/// Zero-external-dependency HTTP/1.1 (`Connection: close`) + Chunked + SSE framing engine.
+pub mod http;
+/// Zero-DOM RFC 8259 streaming JSON extractor for `/completion` and `/v1/chat/completions`.
+pub mod json_stream;
 /// End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> adapter` standalone LLM kernel adapter and lightweight
 /// text memory.
 pub mod kernel_adapter;
@@ -55,6 +59,14 @@ pub mod simhash;
 pub mod sketcher;
 /// Clearance-gated deep RoPE phase steering (`DeepRopeSteerer`, `SteeredPhaseOutcome`).
 pub mod steerer;
+/// Model-agnostic 3-stage stream arbiter (`UpwardInterpreter -> step_kernel_validated ->
+/// DownwardInterpreter`) with bounded guard-priority repacking.
+pub mod stream_arbiter;
+/// Type-safe request boundaries (`PublicCompletionRequest`, `LoopbackConfinedRequest`,
+/// `ConfinedWireBody`, `ConfinedAuthToken`) and RFC 8259 JSON request encoder.
+pub mod wire;
+/// Pure `R1` zero-secret protocol errors, wire dialects, and numeric loopback target validation.
+pub mod wire_error;
 
 pub use liminika_projection as projection;
 #[cfg(feature = "runtime")]
@@ -67,6 +79,8 @@ pub use self::confinement::*;
 pub use self::contour::*;
 pub use self::corpus::*;
 pub use self::diagnostics::*;
+pub use self::http::*;
+pub use self::json_stream::*;
 pub use self::kernel_adapter::*;
 pub use self::math::*;
 pub use self::model_adapter::*;
@@ -82,6 +96,9 @@ pub use self::runtime_adapter::{
 pub use self::simhash::*;
 pub use self::sketcher::*;
 pub use self::steerer::*;
+pub use self::stream_arbiter::*;
+pub use self::wire::*;
+pub use self::wire_error::*;
 
 /// Ergonomic single-import facade for external LLM applications built over LiminiKa.
 ///

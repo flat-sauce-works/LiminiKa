@@ -1,0 +1,470 @@
+// name: apps/liminika/kit/src/session.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Facade 1: Blueprint compilation, `.lmnkp` package workflows, Ed25519 keygen, bounded BLAKE3
+//! hashing, and persistent [`liminika_runtime::Runtime`] session bootstrap (`0 std::fs`,
+//! `0 std::env`, `0 unsafe`).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use liminika_platform_crypto::{
+    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, validate_verifying_key_slice,
+    verify_lmnkp, verify_lmnkp_bytes,
+};
+use liminika_platform_fs::{
+    LocalFileIoError, are_distinct_output_paths, ensure_local_output_creatable, read_bounded_file,
+    read_confined_bounded_file, read_secret_seed_into, validate_local_output_path,
+    write_atomic_key_public_checked, write_atomic_local_file, write_atomic_package_file,
+    write_atomic_secret_seed_checked,
+};
+#[cfg(windows)]
+use liminika_platform_process::WindowsSystem32AclEnforcer;
+use liminika_runtime::{
+    DecayUnitSec, EXT_BLUEPRINT, GraphBlueprint, HashAlgorithm, IntegrityPolicy,
+    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PersistenceMode, PublicSealReport, Runtime,
+    SigningKeyPort, SlotKeyRing, SpaceId, SpecCompileError, StateSealCipher, TopologyGraph,
+    VerifiedPackage, VerifyingPublicKey, WallClockSec, compile_spec_to_blueprint,
+    default_runtime_bounds, default_runtime_residual, digest_to_hex, find_host_path_fragment,
+    pack_lmnk_with_loader_and_port, scrub_vec_capacity, verify_lmnkp_public_seal,
+};
+use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
+
+use crate::error::KitError;
+use crate::slot_seal::open_sealed_pipeline;
+
+/// Upper byte bound enforced when reading a `.lmnk` source file (`1 MiB`).
+const MAX_LMNK_READ_BYTES: u64 = LMNK_SPEC_MAX_INPUT_BYTES as u64;
+
+/// Upper byte bound enforced when reading raw 32-byte key files (`1 KiB`).
+const MAX_KEY_FILE_BYTES: u64 = 1024;
+
+/// Result of checking and auditing a `.lmnk 1.0` blueprint file.
+#[derive(Debug)]
+pub struct CheckedBlueprint {
+    /// Sanitized host-path-free logical file label.
+    pub rel_label: String,
+    /// Number of declared immutable resources in the blueprint.
+    pub resource_count: usize,
+    /// Compiled [`GraphBlueprint`] SSOT.
+    pub blueprint: GraphBlueprint,
+    /// Audited CSR [`TopologyGraph`].
+    pub graph: Arc<TopologyGraph>,
+    /// Number of portable spaces (`!is_local_only`).
+    pub portable_count: usize,
+    /// Number of local/confined spaces (`is_local_only`).
+    pub local_count: usize,
+}
+
+/// Parameters for packing a `.lmnk 1.0` blueprint into a 64B-aligned Store-ZIP `.lmnkp` package.
+pub struct PackBlueprintOptions<'a> {
+    /// Input `.lmnk` blueprint path.
+    pub input: &'a Path,
+    /// Output `.lmnkp` package path.
+    pub output: &'a Path,
+    /// Strip `local_only` subtrees and `.lmnkl` bindings before packing.
+    pub detach_local: bool,
+    /// Cryptographic digest algorithm (`HashAlgorithm::Blake3`).
+    pub hash: HashAlgorithm,
+    /// Optional raw 32-byte Ed25519 signing seed path.
+    pub sign_key_path: Option<&'a Path>,
+    /// Optional resource resolution root directory (defaults to input parent directory).
+    pub asset_root_override: Option<&'a Path>,
+}
+
+/// Sanitized summary emitted after packing a `.lmnkp` package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackSummary {
+    /// Sanitized host-path-free input blueprint label.
+    pub input_label: String,
+    /// Sanitized host-path-free output package label.
+    pub output_label: String,
+    /// Number of bytes written to the output `.lmnkp` file.
+    pub bytes_written: usize,
+    /// Digest algorithm recorded in `integrity.blake3`.
+    pub hash: HashAlgorithm,
+    /// Whether an Ed25519 signature was attached.
+    pub signed: bool,
+    /// Whether local/confined subtrees were detached.
+    pub detach_local: bool,
+}
+
+/// Sanitized summary emitted after verifying a `.lmnkp` package on disk.
+#[derive(Debug)]
+pub struct VerifiedPackageSummary {
+    /// Sanitized host-path-free package label.
+    pub target_label: String,
+    /// Authenticated [`VerifiedPackage`].
+    pub verified: VerifiedPackage,
+    /// Number of audited spaces in the package blueprint.
+    pub spaces_count: usize,
+    /// Structural `public_base_crc32` of the audited blueprint.
+    pub public_base_crc32: u32,
+    /// Lowercase 64-character hex BLAKE3 digest.
+    pub digest_hex: String,
+}
+
+/// Sanitized summary emitted after generating an Ed25519 keypair on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeygenSummary {
+    /// Sanitized host-path-free secret key filename label.
+    pub secret_label: String,
+    /// Sanitized host-path-free public key filename label.
+    pub public_label: String,
+    /// Lowercase 64-character hex verifying public key.
+    pub pubkey_hex: String,
+    /// Whether overwrite mode was enabled.
+    pub overwritten: bool,
+}
+
+/// Sanitized summary emitted after writing a starter `.lmnk 1.0` blueprint on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitBlueprintSummary {
+    /// Sanitized host-path-free target blueprint label.
+    pub target_label: String,
+    /// Number of UTF-8 bytes written.
+    pub bytes_written: usize,
+    /// Number of declared spaces in the validated starter blueprint.
+    pub spaces_count: usize,
+    /// Whether overwrite mode was enabled.
+    pub overwritten: bool,
+}
+
+/// Extracts a host-path-free basename label from `path`, falling back to `fallback`.
+#[must_use]
+pub fn sanitized_logical_name(path: &Path, fallback: &str) -> String {
+    let candidate = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && !s.contains('/')
+                && !s.contains('\\')
+                && !s.contains(':')
+                && !s.chars().any(char::is_control)
+                && find_host_path_fragment(s).is_none()
+        })
+        .unwrap_or(fallback);
+    candidate.to_string()
+}
+
+/// Extracts a sanitized `.lmnk` logical file label for `path`.
+#[must_use]
+pub fn blueprint_rel_label(path: &Path) -> String {
+    sanitized_logical_name(path, "source.lmnk")
+}
+
+/// Reads a bounded `.lmnk` source file from disk via `platform/fs` (rejecting symlinks and
+/// files exceeding `1 MiB`).
+///
+/// # Errors
+/// Returns [`KitError::PathGuard`], [`KitError::FileLimitExceeded`], [`KitError::InvalidUtf8`],
+/// or [`KitError::Io`].
+pub fn read_lmnk_file(path: &Path) -> Result<String, KitError> {
+    let buf = read_bounded_file(path, MAX_LMNK_READ_BYTES)?;
+    String::from_utf8(buf).map_err(|_| KitError::InvalidUtf8)
+}
+
+/// Reads a bounded `.lmnkp` package file from disk via `platform/fs`.
+///
+/// # Errors
+/// Returns [`KitError::PathGuard`], [`KitError::Package`], or [`KitError::Io`].
+pub fn read_lmnkp_file(path: &Path) -> Result<Vec<u8>, KitError> {
+    read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
+        LocalFileIoError::PathGuard(pg) => KitError::PathGuard(pg),
+        LocalFileIoError::LimitExceeded => KitError::Package(LmnkPackageError::LimitExceeded),
+        other => KitError::from_local_file_io(other),
+    })
+}
+
+/// Loads an Ed25519 [`SigningKeyPair`] from disk with owner-only ACL verification on Windows
+/// and deterministic temporary-buffer zeroization.
+///
+/// # Errors
+/// Returns [`KitError::Integrity`] on path guard, ACL, key-length, or weak-seed failure.
+pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, KitError> {
+    let mut raw = Vec::new();
+    #[cfg(windows)]
+    let res = {
+        let acl_enforcer = WindowsSystem32AclEnforcer::new();
+        read_secret_seed_into(path, MAX_KEY_FILE_BYTES, &mut raw, &acl_enforcer)
+    };
+    #[cfg(not(windows))]
+    let res = read_secret_seed_into(path, MAX_KEY_FILE_BYTES, &mut raw);
+    let key = match res {
+        Ok(()) => SigningKeyPair::from_seed_slice(&raw),
+        Err(err) => Err(KitError::map_local_file_io_for_key(err)),
+    };
+    scrub_vec_capacity(&mut raw);
+    key.map_err(KitError::Integrity)
+}
+
+/// Loads and validates a 32-byte Ed25519 [`VerifyingPublicKey`] from disk.
+///
+/// # Errors
+/// Returns [`KitError::Integrity`] on path guard, limit, or invalid public-key bytes.
+pub fn load_verifying_key_file(path: &Path) -> Result<VerifyingPublicKey, KitError> {
+    let buf =
+        read_bounded_file(path, MAX_KEY_FILE_BYTES).map_err(KitError::map_local_file_io_for_key)?;
+    validate_verifying_key_slice(&buf).map_err(KitError::Integrity)
+}
+
+/// Reads, parses, compiles, and statically audits a `.lmnk 1.0` blueprint file.
+///
+/// # Errors
+/// Returns [`KitError`] on file I/O, UTF-8, `.lmnk` parsing, or `TopologyGraph` audit failure.
+pub fn check_blueprint_file(
+    input: &Path,
+    detach_local: bool,
+) -> Result<CheckedBlueprint, KitError> {
+    let raw = read_lmnk_file(input)?;
+    let parsed = parse_and_validate_lmnk(&raw).map_err(SpecCompileError::from)?;
+    let doc = if detach_local {
+        parsed.detach_local()
+    } else {
+        parsed
+    };
+    let rel_label = blueprint_rel_label(input);
+    let blueprint = compile_spec_to_blueprint(
+        &doc,
+        &rel_label,
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )?;
+    let graph = TopologyGraph::from_blueprint(&blueprint).map_err(SpecCompileError::from)?;
+
+    let local_count = (0..graph.len())
+        .filter(|&i| {
+            graph
+                .node(SpaceId(i as u32))
+                .is_some_and(|n| n.is_local_only)
+        })
+        .count();
+    let portable_count = graph.len().saturating_sub(local_count);
+
+    Ok(CheckedBlueprint {
+        rel_label,
+        resource_count: doc.resources.len(),
+        blueprint,
+        graph,
+        portable_count,
+        local_count,
+    })
+}
+
+/// Packs a `.lmnk 1.0` blueprint file and optional confined resources into an atomic 64B-aligned
+/// Store-ZIP `.lmnkp` package on disk.
+///
+/// # Errors
+/// Returns [`KitError`] on path guard, blueprint compilation, resource confinement, signing key,
+/// or atomic write failure.
+pub fn pack_blueprint_file(opts: &PackBlueprintOptions<'_>) -> Result<PackSummary, KitError> {
+    let raw = read_lmnk_file(opts.input)?;
+    validate_local_output_path(opts.output)?;
+
+    let signing_key = match opts.sign_key_path {
+        Some(kp_path) => Some(load_signing_key_file(kp_path)?),
+        None => None,
+    };
+
+    let inferred_root: Option<&Path> = match opts.asset_root_override {
+        Some(dir) => Some(dir),
+        None => opts
+            .input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .or(Some(Path::new("."))),
+    };
+
+    let key_ref: Option<&dyn SigningKeyPort> =
+        signing_key.as_ref().map(|k| k as &dyn SigningKeyPort);
+    let pkg_bytes = pack_lmnk_with_loader_and_port(
+        &raw,
+        opts.detach_local,
+        opts.hash,
+        &AuditedCryptoProvider,
+        key_ref,
+        |_res_name, res_path, remaining_budget| {
+            let root = inferred_root.ok_or(LmnkPackageError::Io)?;
+            match read_confined_bounded_file(root, res_path, remaining_budget as u64) {
+                Ok(Some((_, raw_bytes))) => Ok(raw_bytes),
+                Ok(None) => Err(LmnkPackageError::Io),
+                Err(LocalFileIoError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
+                Err(LocalFileIoError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded),
+                Err(_) => Err(LmnkPackageError::Io),
+            }
+        },
+    )?;
+
+    write_atomic_package_file(opts.output, &pkg_bytes, &OsNonceSource)?;
+
+    Ok(PackSummary {
+        input_label: blueprint_rel_label(opts.input),
+        output_label: sanitized_logical_name(opts.output, "package.lmnkp"),
+        bytes_written: pkg_bytes.len(),
+        hash: opts.hash,
+        signed: signing_key.is_some(),
+        detach_local: opts.detach_local,
+    })
+}
+
+/// Verifies a `.lmnkp` package file fail-closed (64B Store-ZIP framing, BLAKE3 digest, optional
+/// Ed25519 signature, resources, and `AuditedBlueprint`).
+///
+/// # Errors
+/// Returns [`KitError`] on path guard, key loading, cryptographic integrity, or blueprint audit
+/// failure.
+pub fn verify_package_file(
+    input: &Path,
+    pubkey_path: Option<&Path>,
+) -> Result<VerifiedPackageSummary, KitError> {
+    let bytes = read_lmnkp_file(input)?;
+    let policy = match pubkey_path {
+        Some(pk_path) => IntegrityPolicy::RequireSignature(load_verifying_key_file(pk_path)?),
+        None => IntegrityPolicy::RequireContentHash,
+    };
+    let verified = verify_lmnkp(bytes, &policy)?;
+    let (_bp, audited) =
+        verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
+    let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
+
+    Ok(VerifiedPackageSummary {
+        target_label: sanitized_logical_name(input, "package.lmnkp"),
+        verified,
+        spaces_count: audited.len(),
+        public_base_crc32: audited.public_base_crc32(),
+        digest_hex,
+    })
+}
+
+/// Verifies raw `.lmnkp` package bytes via `platform/crypto` and audits the public distribution
+/// seal strictly through [`liminika_runtime::verify_lmnkp_public_seal`].
+///
+/// # Errors
+/// Returns [`KitError::Package`] on framing, digest/signature, or spec validation failure.
+pub fn verify_package_public_seal_bytes(
+    bytes: &[u8],
+    policy: &IntegrityPolicy,
+) -> Result<PublicSealReport, KitError> {
+    let verified = verify_lmnkp_bytes(bytes, policy)?;
+    Ok(verify_lmnkp_public_seal(&verified))
+}
+
+/// Generates a CSPRNG Ed25519 signing seed and verifying public key pair atomically on disk,
+/// enforcing distinct output identities and owner-only permissions on the secret seed.
+///
+/// # Errors
+/// Returns [`KitError`] on aliased paths, path guard violations, existing files without `force`,
+/// RNG failure, ACL enforcement failure, or atomic write error.
+pub fn generate_signing_keypair_files(
+    secret_out: &Path,
+    public_out: &Path,
+    force: bool,
+) -> Result<KeygenSummary, KitError> {
+    validate_local_output_path(secret_out)?;
+    validate_local_output_path(public_out)?;
+    if !are_distinct_output_paths(secret_out, public_out)? {
+        return Err(KitError::DistinctPathsRequired);
+    }
+    ensure_local_output_creatable(secret_out, force)?;
+    ensure_local_output_creatable(public_out, force)?;
+
+    let kp = SigningKeyPair::generate()?;
+    let nonce_src = OsNonceSource::new();
+    #[cfg(windows)]
+    let acl_enforcer = WindowsSystem32AclEnforcer::new();
+    kp.save_via(|seed| {
+        #[cfg(windows)]
+        {
+            write_atomic_secret_seed_checked(secret_out, seed, force, &nonce_src, &acl_enforcer)
+                .map_err(KitError::map_local_file_io_for_key)
+        }
+        #[cfg(not(windows))]
+        {
+            write_atomic_secret_seed_checked(secret_out, seed, force, &nonce_src)
+                .map_err(KitError::map_local_file_io_for_key)
+        }
+    })?;
+
+    let pk = kp.verifying_key();
+    write_atomic_key_public_checked(public_out, pk.as_bytes(), force, &nonce_src)
+        .map_err(KitError::map_local_file_io_for_key)?;
+
+    Ok(KeygenSummary {
+        secret_label: sanitized_logical_name(secret_out, "secret.key"),
+        public_label: sanitized_logical_name(public_out, "public.pub"),
+        pubkey_hex: digest_to_hex(pk.as_bytes()),
+        overwritten: force,
+    })
+}
+
+/// Validates and atomically writes a starter `.lmnk 1.0` blueprint file to `output`.
+///
+/// # Errors
+/// Returns [`KitError`] on invalid extension, path guard rejection, spec validation error,
+/// existing file without `force`, or atomic write failure.
+pub fn write_starter_blueprint_file(
+    output: &Path,
+    content: &str,
+    force: bool,
+) -> Result<InitBlueprintSummary, KitError> {
+    validate_local_output_path(output)?;
+    let has_lmnk_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXT_BLUEPRINT));
+    if !has_lmnk_ext {
+        return Err(KitError::InvalidBlueprintExtension);
+    }
+    let parsed = parse_and_validate_lmnk(content).map_err(SpecCompileError::from)?;
+    write_atomic_local_file(output, content.as_bytes(), force, &OsNonceSource)?;
+
+    Ok(InitBlueprintSummary {
+        target_label: blueprint_rel_label(output),
+        bytes_written: content.len(),
+        spaces_count: parsed.spaces.len(),
+        overwritten: force,
+    })
+}
+
+/// Computes the canonical 32-byte BLAKE3 digest of a bounded regular file (`<= LMNKP_MAX_PACKAGE_BYTES`),
+/// rejecting symlinks, reparse points, and directories fail-closed.
+///
+/// # Errors
+/// Returns [`KitError::PathGuard`], [`KitError::FileLimitExceeded`], or [`KitError::Io`].
+pub fn hash_bounded_file_blake3(input: &Path) -> Result<[u8; 32], KitError> {
+    let bytes = read_bounded_file(input, LMNKP_MAX_PACKAGE_BYTES as u64)?;
+    Ok(AuditedCryptoProvider.digest(HashAlgorithm::Blake3, &bytes))
+}
+
+/// Compiles a `.lmnk 1.0` blueprint file and opens a persistent Per-File Slot Seal [`Runtime`]
+/// session backed by `state_root` (`FsSlotStore` + `AuditedCryptoProvider` + `OsNonceSource`).
+///
+/// # Errors
+/// Returns [`KitError`] on blueprint compilation, path guard, or runtime construction failure.
+pub fn open_persistent_runtime_session(
+    blueprint_path: &Path,
+    state_root: &Path,
+    key_ring: SlotKeyRing,
+    lru_capacity: usize,
+    default_decay_unit: DecayUnitSec,
+    start_unix_sec: WallClockSec,
+) -> Result<(CheckedBlueprint, Runtime), KitError> {
+    let checked = check_blueprint_file(blueprint_path, false)?;
+    let pipeline = open_sealed_pipeline(
+        state_root,
+        key_ring,
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    )?;
+    let runtime = Runtime::new(
+        &checked.blueprint,
+        Box::new(pipeline),
+        lru_capacity,
+        default_decay_unit,
+        start_unix_sec,
+    )?;
+    Ok((checked, runtime))
+}

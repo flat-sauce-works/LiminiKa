@@ -17,14 +17,14 @@ name = "liminika_llama"
 crate-type = ["rlib"]
 
 [dependencies]
-liminika-core = { version = "0.10.0", path = "../../../substrate/abstraction/core" }
-liminika-kernel = { version = "0.10.0", path = "../../../substrate/abstraction/kernel" }
 liminika-liminal = { version = "0.10.0", path = "../../../substrate/abstraction/liminal" }
 liminika-llm = { version = "0.10.0", path = "../../../adapters/llm", default-features = false }
 liminika-platform-net = { version = "0.10.0", path = "../../../platform/net" }
 liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
-liminika-projection = { version = "0.10.0", path = "../../../adapters/projection" }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
+
+[dev-dependencies]
+liminika-kernel = { version = "0.10.0", path = "../../../substrate/abstraction/kernel" }
 
 [package.metadata.liminika]
 role = "app_shell"
