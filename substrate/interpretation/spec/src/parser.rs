@@ -1,16 +1,17 @@
 // name: substrate/interpretation/spec/src/parser.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency deterministic recursive-descent lexer and parser for universal structure-only
-//! `.lmnk` boundary blueprints (`#![forbid(unsafe_code)]`, hard DoS caps, line/col spans).
+//! Zero-dependency deterministic recursive-descent lexer and parser for `.lmnk 1.0` structure-only
+//! boundary blueprints (`#![forbid(unsafe_code)]`, hard DoS caps, line/col spans).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::ast::{
-    LaneDecl, ParentPortRef, PortDecl, ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash,
-    SpecPolicyTag, SpecPortRole, SpecRestrict, SpecRootDomain, SpecTemporalKind,
+    LMNK_SPEC_VERSION_MAJOR, LMNK_SPEC_VERSION_MINOR, LaneDecl, ParentPortRef, PortDecl,
+    ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash, SpecKernelMode, SpecPolicyTag,
+    SpecPortRole, SpecRestrict, SpecRootDomain, SpecTemporalKind, SpecZone,
 };
 
 /// Hard upper bound on `.lmnk` input UTF-8 byte size (`1 MiB`).
@@ -30,11 +31,13 @@ pub const LMNK_SPEC_MAX_PORTS_PER_SPACE: usize = 16;
 /// Hard upper bound on lanes per space (`8`).
 pub const LMNK_SPEC_MAX_LANES_PER_SPACE: usize = 8;
 
-/// Structured fail-closed error emitted by `.lmnk` lexing, parsing, and semantic validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Structured fail-closed error category emitted by `.lmnk 1.0` lexing, parsing, and validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecErrorKind {
     /// Input exceeded a DoS cap (bytes, lexemes, identifier length, spaces, resources, depth).
     LimitExceeded,
+    /// Missing or unsupported `lmnk <major>.<minor>` header (only `lmnk 1.0` is accepted).
+    UnsupportedVersion,
     /// Lexical error (control character, unterminated string, invalid integer, floating-point literal).
     LexError,
     /// Grammar or unexpected lexeme error.
@@ -43,11 +46,11 @@ pub enum SpecErrorKind {
     DuplicateName,
     /// Reference to an unknown parent space, parent port, lane port, or resource.
     UnknownReference,
-    /// Malformed SHA-256 or BLAKE3 hex digest or duplicate digest property.
+    /// Malformed BLAKE3 hex digest or duplicate digest property.
     InvalidDigest,
-    /// Portable space placed beneath a `local_only` ancestor (breaks `--detach-local` integrity).
+    /// Portable space placed beneath a confined ancestor (breaks `--detach-local` integrity).
     PortableUnderLocalParent,
-    /// Document contains zero spaces or violates structural slot bounds.
+    /// Document contains zero spaces or violates structural/cadence/slot invariants.
     InvalidStructure,
 }
 
@@ -87,6 +90,8 @@ enum LexemeKind<'a> {
     Ident(&'a str),
     Str(Cow<'a, str>),
     Int(u32),
+    Quantity(u32, &'a str),
+    Version(u16, u16),
     LBrace,
     RBrace,
     Eq,
@@ -145,6 +150,56 @@ fn reject_disallowed_scalars(src: &str) -> Result<(), SpecError> {
     Ok(())
 }
 
+fn parse_decimal_u32(raw: &str, span: Span) -> Result<u32, SpecError> {
+    let parse_err = || {
+        SpecError::new(
+            SpecErrorKind::LexError,
+            span,
+            format!("invalid unsigned 32-bit integer literal `{raw}`"),
+        )
+    };
+    if raw.is_empty()
+        || raw.starts_with('_')
+        || raw.ends_with('_')
+        || raw.contains("__")
+        || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    {
+        return Err(parse_err());
+    }
+    let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
+    cleaned.parse::<u32>().map_err(|_| parse_err())
+}
+
+fn parse_header_version(raw: &str, span: Span) -> Result<(u16, u16), SpecError> {
+    let ver_err = || {
+        SpecError::new(
+            SpecErrorKind::UnsupportedVersion,
+            span,
+            format!(
+                "unsupported .lmnk version `{raw}`, expected `{LMNK_SPEC_VERSION_MAJOR}.{LMNK_SPEC_VERSION_MINOR}`"
+            ),
+        )
+    };
+    let mut parts = raw.split('.');
+    let Some(maj_str) = parts.next() else {
+        return Err(ver_err());
+    };
+    let Some(min_str) = parts.next() else {
+        return Err(ver_err());
+    };
+    if parts.next().is_some()
+        || maj_str.is_empty()
+        || min_str.is_empty()
+        || !maj_str.bytes().all(|b| b.is_ascii_digit())
+        || !min_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ver_err());
+    }
+    let major = maj_str.parse::<u16>().map_err(|_| ver_err())?;
+    let minor = min_str.parse::<u16>().map_err(|_| ver_err())?;
+    Ok((major, minor))
+}
+
 fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
     if src.len() > LMNK_SPEC_MAX_INPUT_BYTES {
         return Err(SpecError::new(
@@ -177,8 +232,8 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
             col += 1;
             continue;
         }
-        // Skip `#` and `//` line comments.
-        if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+        // `.lmnk 1.0` supports `//` line comments exclusively.
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
                 col += 1;
@@ -330,7 +385,19 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                     col += 1;
                 }
                 let raw = &src[start..i];
+                let is_header_ver_pos = out.len() == 1 && out[0].kind == LexemeKind::Ident("lmnk");
                 if raw.contains('.') {
+                    if is_header_ver_pos {
+                        let (major, minor) = parse_header_version(raw, span)?;
+                        push_lexeme(
+                            &mut out,
+                            Lexeme {
+                                kind: LexemeKind::Version(major, minor),
+                                span,
+                            },
+                        )?;
+                        continue;
+                    }
                     return Err(SpecError::new(
                         SpecErrorKind::LexError,
                         span,
@@ -346,9 +413,7 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                         format!("invalid unsigned 32-bit integer literal `{raw}`"),
                     )
                 };
-                let val = if let Some(hex_raw) =
-                    raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
-                {
+                if let Some(hex_raw) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
                     if hex_raw.is_empty()
                         || hex_raw.starts_with('_')
                         || hex_raw.ends_with('_')
@@ -358,25 +423,39 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                         return Err(parse_err());
                     }
                     let cleaned: String = hex_raw.chars().filter(|&ch| ch != '_').collect();
-                    u32::from_str_radix(&cleaned, 16).map_err(|_| parse_err())?
-                } else {
-                    if raw.starts_with('_')
-                        || raw.ends_with('_')
-                        || raw.contains("__")
-                        || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
-                    {
+                    let val = u32::from_str_radix(&cleaned, 16).map_err(|_| parse_err())?;
+                    push_lexeme(
+                        &mut out,
+                        Lexeme {
+                            kind: LexemeKind::Int(val),
+                            span,
+                        },
+                    )?;
+                } else if let Some(alpha_pos) = raw.bytes().position(|ch| ch.is_ascii_alphabetic())
+                {
+                    let num_part = &raw[..alpha_pos];
+                    let unit_part = &raw[alpha_pos..];
+                    if !unit_part.bytes().all(|ch| ch.is_ascii_alphabetic()) {
                         return Err(parse_err());
                     }
-                    let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
-                    cleaned.parse::<u32>().map_err(|_| parse_err())?
-                };
-                push_lexeme(
-                    &mut out,
-                    Lexeme {
-                        kind: LexemeKind::Int(val),
-                        span,
-                    },
-                )?;
+                    let val = parse_decimal_u32(num_part, span)?;
+                    push_lexeme(
+                        &mut out,
+                        Lexeme {
+                            kind: LexemeKind::Quantity(val, unit_part),
+                            span,
+                        },
+                    )?;
+                } else {
+                    let val = parse_decimal_u32(raw, span)?;
+                    push_lexeme(
+                        &mut out,
+                        Lexeme {
+                            kind: LexemeKind::Int(val),
+                            span,
+                        },
+                    )?;
+                }
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
@@ -482,6 +561,46 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_cadence_seconds(&mut self) -> Result<u32, SpecError> {
+        let lex = self.next()?;
+        match lex.kind {
+            LexemeKind::Quantity(val, unit) => {
+                let mult = match unit {
+                    "s" => 1u32,
+                    "m" => 60u32,
+                    "h" => 3_600u32,
+                    "d" => 86_400u32,
+                    other => {
+                        return Err(SpecError::new(
+                            SpecErrorKind::SyntaxError,
+                            lex.span,
+                            format!(
+                                "unknown cadence unit `{other}`, expected `s`, `m`, `h`, or `d`"
+                            ),
+                        ));
+                    }
+                };
+                val.checked_mul(mult).ok_or_else(|| {
+                    SpecError::new(
+                        SpecErrorKind::InvalidStructure,
+                        lex.span,
+                        format!("cadence `{val}{unit}` overflows u32 seconds"),
+                    )
+                })
+            }
+            LexemeKind::Int(_) => Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                lex.span,
+                "cadence requires an explicit unit suffix (`s`, `m`, `h`, or `d`)",
+            )),
+            _ => Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                lex.span,
+                "expected cadence duration (`<u32><s|m|h|d>`)",
+            )),
+        }
+    }
+
     fn expect_bool(&mut self) -> Result<bool, SpecError> {
         let (ident, span) = self.expect_ident()?;
         match ident {
@@ -530,7 +649,64 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    fn parse_version_header(&mut self) -> Result<(), SpecError> {
+        let Some(first) = self.peek().cloned() else {
+            return Err(SpecError::new(
+                SpecErrorKind::UnsupportedVersion,
+                Span { line: 1, col: 1 },
+                format!(
+                    "missing required header `lmnk {LMNK_SPEC_VERSION_MAJOR}.{LMNK_SPEC_VERSION_MINOR}`"
+                ),
+            ));
+        };
+        if first.kind != LexemeKind::Ident("lmnk") {
+            return Err(SpecError::new(
+                SpecErrorKind::UnsupportedVersion,
+                first.span,
+                format!(
+                    "missing required header `lmnk {LMNK_SPEC_VERSION_MAJOR}.{LMNK_SPEC_VERSION_MINOR}`"
+                ),
+            ));
+        }
+        let _ = self.next()?;
+        let Some(ver_lex) = self.peek().cloned() else {
+            return Err(SpecError::new(
+                SpecErrorKind::UnsupportedVersion,
+                first.span,
+                format!(
+                    "incomplete header: expected `lmnk {LMNK_SPEC_VERSION_MAJOR}.{LMNK_SPEC_VERSION_MINOR}`"
+                ),
+            ));
+        };
+        let _ = self.next()?;
+        match ver_lex.kind {
+            LexemeKind::Version(major, minor)
+                if major == LMNK_SPEC_VERSION_MAJOR && minor == LMNK_SPEC_VERSION_MINOR =>
+            {
+                Ok(())
+            }
+            LexemeKind::Version(major, minor) => Err(SpecError::new(
+                SpecErrorKind::UnsupportedVersion,
+                ver_lex.span,
+                format!(
+                    "unsupported .lmnk version `{major}.{minor}`, expected `{}.{}`",
+                    LMNK_SPEC_VERSION_MAJOR, LMNK_SPEC_VERSION_MINOR
+                ),
+            )),
+            _ => Err(SpecError::new(
+                SpecErrorKind::UnsupportedVersion,
+                ver_lex.span,
+                format!(
+                    "malformed .lmnk version header, expected `lmnk {}.{}`",
+                    LMNK_SPEC_VERSION_MAJOR, LMNK_SPEC_VERSION_MINOR
+                ),
+            )),
+        }
+    }
+
     fn parse_document(&mut self) -> Result<SpecDocument, SpecError> {
+        self.parse_version_header()?;
+
         let mut resources = Vec::new();
         let mut spaces = Vec::new();
 
@@ -669,18 +845,18 @@ impl<'a> Parser<'a> {
             name: name.to_string(),
             parent: enclosing_parent.map(str::to_string),
             parent_port: None,
-            kind: SpecTemporalKind::Temporal,
             domain: None,
+            zone: SpecZone::Public,
+            mode: SpecKernelMode::Strict,
+            bypass: true,
+            temporal: SpecTemporalKind::Temporal,
+            cadence_sec: None,
+            parent_decay_epochs: None,
             roles: Vec::new(),
             tags: Vec::new(),
             restricts: Vec::new(),
-            local_only: false,
-            allow_bypass: false,
-            allow_unfold: false,
             state_path: None,
-            sig_hint: 0,
-            decay_unit_sec: None,
-            parent_decay_epochs: None,
+            sig_hint: None,
             observes: Vec::new(),
             uses: Vec::new(),
             ports: Vec::new(),
@@ -757,15 +933,15 @@ impl<'a> Parser<'a> {
         const SCALAR_KEYS: &[&str] = &[
             "parent",
             "parent_port",
-            "kind",
             "domain",
-            "local_only",
-            "allow_bypass",
-            "allow_unfold",
+            "zone",
+            "mode",
+            "bypass",
+            "temporal",
+            "cadence",
+            "parent_decay_epochs",
             "state",
             "sig_hint",
-            "decay_unit_sec",
-            "parent_decay_epochs",
         ];
         if SCALAR_KEYS.contains(&key) && !seen_scalar_keys.insert(key) {
             return Err(SpecError::new(
@@ -811,13 +987,31 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            "kind" => {
-                let (tok, span) = self.expect_ident()?;
-                sp.kind = parse_temporal_kind(tok, span)?;
-            }
             "domain" => {
                 let (tok, span) = self.expect_ident()?;
                 sp.domain = Some(parse_root_domain(tok, span)?);
+            }
+            "zone" => {
+                let (tok, span) = self.expect_ident()?;
+                sp.zone = parse_zone(tok, span)?;
+            }
+            "mode" => {
+                let (tok, span) = self.expect_ident()?;
+                sp.mode = parse_kernel_mode(tok, span)?;
+            }
+            "bypass" => {
+                sp.bypass = self.expect_bool()?;
+            }
+            "temporal" => {
+                let (tok, span) = self.expect_ident()?;
+                sp.temporal = parse_temporal_kind(tok, span)?;
+            }
+            "cadence" => {
+                sp.cadence_sec = Some(self.expect_cadence_seconds()?);
+            }
+            "parent_decay_epochs" => {
+                let (v, _) = self.expect_int()?;
+                sp.parent_decay_epochs = Some(v);
             }
             "role" => {
                 for (tok, span) in self.parse_pipe_idents()? {
@@ -834,30 +1028,13 @@ impl<'a> Parser<'a> {
                     sp.restricts.push(parse_restrict(tok, span)?);
                 }
             }
-            "local_only" => {
-                sp.local_only = self.expect_bool()?;
-            }
-            "allow_bypass" => {
-                sp.allow_bypass = self.expect_bool()?;
-            }
-            "allow_unfold" => {
-                sp.allow_unfold = self.expect_bool()?;
-            }
             "state" => {
                 let (s, _) = self.expect_str()?;
                 sp.state_path = Some(s.to_string());
             }
             "sig_hint" => {
                 let (v, _) = self.expect_int()?;
-                sp.sig_hint = v;
-            }
-            "decay_unit_sec" => {
-                let (v, _) = self.expect_int()?;
-                sp.decay_unit_sec = Some(v);
-            }
-            "parent_decay_epochs" => {
-                let (v, _) = self.expect_int()?;
-                sp.parent_decay_epochs = Some(v);
+                sp.sig_hint = Some(v);
             }
             "observes" => {
                 for (target, _) in self.parse_pipe_idents()? {
@@ -874,7 +1051,7 @@ impl<'a> Parser<'a> {
                     SpecErrorKind::SyntaxError,
                     kspan,
                     format!(
-                        "unknown or disallowed property `{other}` in structure-only .lmnk space"
+                        "unknown or disallowed property `{other}` in structure-only .lmnk 1.0 space"
                     ),
                 ));
             }
@@ -1016,6 +1193,30 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn parse_zone(ident: &str, span: Span) -> Result<SpecZone, SpecError> {
+    match ident {
+        "public" => Ok(SpecZone::Public),
+        "confined" => Ok(SpecZone::Confined),
+        other => Err(SpecError::new(
+            SpecErrorKind::SyntaxError,
+            span,
+            format!("unknown zone `{other}`, expected `public` or `confined`"),
+        )),
+    }
+}
+
+fn parse_kernel_mode(ident: &str, span: Span) -> Result<SpecKernelMode, SpecError> {
+    match ident {
+        "strict" => Ok(SpecKernelMode::Strict),
+        "residual" => Ok(SpecKernelMode::Residual),
+        other => Err(SpecError::new(
+            SpecErrorKind::SyntaxError,
+            span,
+            format!("unknown mode `{other}`, expected `strict` or `residual`"),
+        )),
+    }
+}
+
 fn parse_temporal_kind(ident: &str, span: Span) -> Result<SpecTemporalKind, SpecError> {
     match ident {
         "temporal" => Ok(SpecTemporalKind::Temporal),
@@ -1067,7 +1268,6 @@ fn parse_tag(ident: &str, span: Span) -> Result<SpecPolicyTag, SpecError> {
         "egress_sink" => Ok(SpecPolicyTag::EgressSink),
         "destructive" => Ok(SpecPolicyTag::Destructive),
         "pinned_guard" => Ok(SpecPolicyTag::PinnedGuard),
-        "local_only" => Ok(SpecPolicyTag::LocalOnly),
         other => Err(SpecError::new(
             SpecErrorKind::SyntaxError,
             span,
@@ -1078,7 +1278,6 @@ fn parse_tag(ident: &str, span: Span) -> Result<SpecPolicyTag, SpecError> {
 
 fn parse_restrict(ident: &str, span: Span) -> Result<SpecRestrict, SpecError> {
     match ident {
-        "local_only" => Ok(SpecRestrict::LocalOnly),
         "no_egress" => Ok(SpecRestrict::NoEgress),
         "ephemeral" => Ok(SpecRestrict::Ephemeral),
         "pinned" => Ok(SpecRestrict::Pinned),
@@ -1090,10 +1289,10 @@ fn parse_restrict(ident: &str, span: Span) -> Result<SpecRestrict, SpecError> {
     }
 }
 
-/// Parses raw `.lmnk` source text into an unvalidated [`SpecDocument`].
+/// Parses raw `.lmnk 1.0` source text into an unvalidated [`SpecDocument`].
 ///
 /// # Errors
-/// Returns [`SpecError`] on lexical, syntax, or DoS limit violations.
+/// Returns [`SpecError`] on version header, lexical, syntax, or DoS limit violations.
 pub fn parse_lmnk_raw(src: &str) -> Result<SpecDocument, SpecError> {
     let lexemes = lex(src)?;
     let mut parser = Parser::new(lexemes);

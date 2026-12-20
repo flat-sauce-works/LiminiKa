@@ -280,7 +280,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-11",
         anchor_id: "cell-r0-container-vector-scale",
-        title: "Lv.2 LMNK v3 Container Framing & Authorized Vector Scaling",
+        title: "Lv.2 LMNK Container Framing & Authorized Vector Scaling",
         segment: CircularSegment::R0R1,
         branch: EnvelopeBranch::Physical,
         axis_role: "Abstract (R0)",
@@ -332,18 +332,18 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         axis_role: "Interpret (R1)",
         root_domain: "State",
         owning_crate: "liminika-spec",
-        rule_mask: "detach_local(doc) strips local_only, 0 float",
+        rule_mask: "detach_local(doc) strips zone = confined, 0 float",
         duality: concat!(
             "Admits deterministic portable blueprints preserving public_base_crc32; ",
-            "rejects portable child under local_only"
+            "rejects portable child under confined parent"
         ),
         positive_anchor: (
             "substrate/interpretation/spec/src/lib.rs",
-            "parses_structure_only_hierarchy_resources_and_detaches_local_cleanly",
+            "parses_six_orthogonal_axes_resources_and_detaches_confined_cleanly",
         ),
         veto_anchor: (
             "substrate/interpretation/spec/src/lib.rs",
-            "rejects_portable_child_under_local_only_parent_and_float_literals",
+            "rejects_portable_child_under_confined_parent_and_float_literals",
         ),
     },
     BoundaryCellSpec {
@@ -435,7 +435,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         veto_anchor: (
             "substrate/interpretation/codec/src/package.rs",
-            "canonical_zip_manifest_and_surplus_entry_hardening_fail_closed",
+            "canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts",
         ),
     },
     BoundaryCellSpec {

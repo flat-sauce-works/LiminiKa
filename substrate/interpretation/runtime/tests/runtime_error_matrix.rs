@@ -601,6 +601,7 @@ fn four_root_domains_inherit_and_gate_active_only_cites_active() {
     // 1. Positive control: all 4 domains, child inheritance, Passive observing Active, and
     //    Active observing Active compile cleanly through both .lmnk and GraphBlueprint.
     let src = r#"
+lmnk 1.0
 space state_root {
     port p_anchor { slot = 0 role = anchor }
     port p_sub { slot = 1 role = subspace }

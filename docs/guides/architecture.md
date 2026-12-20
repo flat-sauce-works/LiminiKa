@@ -82,7 +82,7 @@ To keep `substrate/interpretation/{codec,runtime}` and `adapters/llm` at `0` ext
 
 - **`adapters/llm` (`0` ext deps, `0 std::fs/net/time/process`, WASM)**: Separates `.lmnkc`-free `LlmContourProjector`, `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink` from clearance-gated `DeepRopeSteerer` and two-zone `PagedLlmRuntime` (`LlmSlotCache` backed by `Box<dyn RawSlotStore>`). Building with `--no-default-features` compiles the pure core with zero `codec`/`runtime`/`spec` dependencies.
 - **`apps/liminika/llama` (`liminika-llama`)**: Official loopback HTTP/1.1 + SSE + JSON sidecar client wired over `adapters/llm` + `platform/{net,process}` (`0 platform/fs`, `0 platform/crypto`, `0` external deps), with Move-only drop-scrubbed `ConfinedAuthToken`, 3-stage `StreamArbiter`, and fail-closed KV taint latch.
-- **`apps/liminika/cli` (`liminika-cli`)**: Official `liminika` CLI (`check`, `pack`, `verify [--simulate]`, `inspect`, `keygen [--force]`, `init`) wiring `substrate/interpretation/{spec,codec,runtime}` + `platform/{fs,crypto,process}`.
+- **`apps/liminika/cli` (`liminika-cli`)**: Official `liminika` CLI (`check`, `pack`, `verify [--simulate]`, `inspect`, `hash`, `keygen [--force]`, `init`) wiring `substrate/interpretation/{spec,codec,runtime}` + `platform/{fs,crypto,process}`.
 
 ---
 
@@ -115,7 +115,7 @@ LiminiKa organizes boundary control across three explicit structural granulariti
 | **`ChannelFace` / `junction`** | `Lv.1 kernel` | Validated channel descriptor (`ChannelFace`) and pairwise overlap-resolution contract (`VerifiedLink`, `match_verified`) governing clearance minting. |
 | **`TraceBank` / `BoundBank`** | `Lv.2 core` | Two fixed-capacity, `#![no_std]`, zero-alloc state banks for decaying memory traces and multi-axis physical load bounds. |
 | **`Calibration` (`.lmnkc`)** | `adapters/llm` | Disposable compiled model calibration cache storing base-prior PCA, OOD null envelopes, neutral references, and SimHash hyperplanes keyed by model fingerprint. |
-| **`decay_unit_sec`** | `.lmnk` / `runtime` | Per-space discrete wall-clock interval (in seconds; `0` disables) converting dormant absence time into integer decay ticks for `TraceBank`. |
+| **`cadence` / `DecayUnitSec`** | `.lmnk 1.0` / `codec` | Per-space discrete wall-clock interval (`<u32><s\|m\|h\|d>`, normalized to `<u32>s`; `0s` disables) converting dormant absence time into integer decay ticks for `TraceBank`. |
 
 ---
 

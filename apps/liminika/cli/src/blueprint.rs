@@ -1,14 +1,14 @@
 // name: apps/liminika/cli/src/blueprint.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure in-memory starter `.lmnk` blueprint generator for `liminika init` (`0 std::fs`,
+//! Pure in-memory starter `.lmnk 1.0` blueprint generator for `liminika init` (`0 std::fs`,
 //! `0 std::net`, `0 std::time`, `0 std::process`, `0` direct `Rank 0` imports).
 
 /// Default root space identifier emitted when no custom identifier is supplied.
 pub const DEFAULT_STARTER_ROOT_NAME: &str = "starter_hub";
 
-/// Renders a self-contained starter `.lmnk` blueprint containing both portable public spaces
-/// (`starter_hub`, `public_workspace`) and a statically confined `local_only` isolation space
+/// Renders a self-contained `.lmnk 1.0` starter blueprint containing both portable public spaces
+/// (`starter_hub`, `public_workspace`) and a statically confined isolation space
 /// (`local_confined`).
 ///
 /// The emitted specification passes `liminika check`, `liminika verify --simulate`, and
@@ -21,12 +21,10 @@ pub fn render_starter_blueprint(file_label: &str, root_name: &str) -> String {
         "// name: {safe_label}\n\
 // SPDX-License-Identifier: MIT OR Apache-2.0\n\
 \n\
+lmnk 1.0\n\
+\n\
 space {safe_root} {{\n\
-    role = anchor\n\
-    allow_bypass = true\n\
-    allow_unfold = true\n\
-    sig_hint = 0x10203040\n\
-    decay_unit_sec = 3600\n\
+    cadence = 1h\n\
 \n\
     port core_anchor {{\n\
         slot = 0\n\
@@ -54,7 +52,7 @@ space {safe_root} {{\n\
 \n\
     lane portable_egress_lane {{\n\
         ports = core_anchor | workspace_port | egress_port\n\
-        required = core_anchor\n\
+        required = core_anchor | egress_port\n\
         bypass_ok = true\n\
         egress_path = true\n\
     }}\n\
@@ -67,23 +65,16 @@ space {safe_root} {{\n\
 \n\
     space public_workspace {{\n\
         parent_port = workspace_port\n\
-        role = subspace | temporal\n\
         restrict = pinned\n\
-        allow_bypass = true\n\
-        sig_hint = 0x20304050\n\
-        decay_unit_sec = 86400\n\
+        cadence = 1d\n\
     }}\n\
 \n\
     space local_confined {{\n\
         parent_port = confined_port\n\
-        role = subspace | temporal\n\
-        local_only = true\n\
-        tags = secret | local_only\n\
-        restrict = local_only | no_egress\n\
+        zone = confined\n\
+        tags = secret\n\
         state = \"state/local_confined.lmnkl\"\n\
-        allow_bypass = true\n\
-        sig_hint = 0x40506070\n\
-        decay_unit_sec = 600\n\
+        cadence = 10m\n\
     }}\n\
 }}\n"
     )

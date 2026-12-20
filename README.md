@@ -136,12 +136,12 @@ let _ = (outcome.input_lacuna, outcome.egress_blocked, outcome.steering_vector);
 <summary><strong>Declarative <code>.lmnk</code> Boundary Blueprint (excerpt from <code>examples/spec/composite_demo.lmnk</code>)</strong></summary>
 
 ```text
+lmnk 1.0
+
 space composite_hub {
     role = anchor
-    allow_bypass = true
-    allow_unfold = true
     sig_hint = 0x10203040
-    decay_unit_sec = 3600
+    cadence = 1h
 
     port core_anchor   { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
     port fact_port     { slot = 1 role = subspace restrict = pinned }
@@ -157,13 +157,10 @@ space composite_hub {
 
     space history_local {
         parent_port = local_port
+        zone = confined
         role = subspace | temporal
-        local_only = true
-        tags = local_only
-        restrict = local_only | no_egress
         state = "state/history_local.lmnkl"
-        allow_bypass = true
-        decay_unit_sec = 600
+        cadence = 10m
     }
 }
 ```
@@ -183,7 +180,7 @@ LiminiKa uses a **5-tier, 16-crate unified workspace** under **Non-Definition of
           |
 [apps/liminika/]         Official app shells (`cli`, `llama` [0 ext deps, StreamArbiter, ConfinedAuthToken])
           |
-[platform/]              Four frozen single-capability layers over `codec` only (`fs`, `crypto` [5 audited crates], `net`, `process`)
+[platform/]              Four frozen single-capability layers over `codec` only (`fs`, `crypto` [4 audited crates], `net`, `process`)
           |
 [adapters/]              Pure adapters (`projection`, `llm` [0 ext deps, 0 OS I/O, WASM])
           |

@@ -31,7 +31,7 @@ Non-exempt directories enforce `<= 4` immediate subdirectories.
 
 - `adapters/{projection,llm}` (`0 unsafe`/`ext`/`fs`/`net`, WASM): `projection` (PCA, `NullCalibrationEnvelope`, SimHash, Procrustes); `llm` (`default = ["runtime"]`, `PagedLlmRuntime`, `EventSink`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, `LlmSlotCache`).
 - `platform/{fs,crypto,net,process}` (4 frozen single-capability layers over `liminika-codec` only, `0 runtime`/cross-platform/adapter deps, `Law R2 = 0`): `fs` (`FsSlotStore`, `path_guard`, atomic I/O, Win `FileAclEnforcer`), `crypto` (sole audited crypto deps), `net` (loopback `127.0.0.1`/`[::1]`, sole `std::net`/`Instant`), `process` (`WindowsSystem32AclEnforcer`, `VerifiedProcessLauncher`).
-- `apps/liminika/{cli,llama}`: `cli` (`check`/`pack`/`verify [--simulate]`/`inspect`/`keygen`/`init`), `llama` (HTTP/1.1+SSE+JSON, `ConfinedAuthToken`, `StreamArbiter`, `0 platform/{fs,crypto}`). Models stay gitignored in `apps/liminika/models/`.
+- `apps/liminika/{cli,llama}`: `cli` (`check`/`pack`/`verify [--simulate]`/`inspect`/`hash`/`keygen`/`init`), `llama` (HTTP/1.1+SSE+JSON, `ConfinedAuthToken`, `StreamArbiter`, `0 platform/{fs,crypto}`). Models stay gitignored in `apps/liminika/models/`.
 - `xtask/` (`Envelope`): `0 unsafe`/`ext`/`0` ws deps — 4-branch [`envelope/`](./xtask/src/envelope/mod.rs) (`EA-01..EA-05`), 1-pass [`RustIr`](./xtask/src/scanner/rust_ir.rs), `gates/`, `render/`.
 - `archive/`: frozen fixtures/benchmarks & decoupled GPU lab (`archive/eval/candle_eval/`). `ffi/`: C11/C++20 + CTest. `examples/spec/`: `.lmnk`. `fuzz/`: libFuzzer (never track `fuzz/Cargo.lock`).
 

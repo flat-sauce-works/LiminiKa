@@ -6,15 +6,10 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use liminika_core::{
-    CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_PROFILE_PACKAGE_ASSET,
-    SectionInput,
-};
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, compute_digest_bytes};
 use liminika_runtime::{
-    HashAlgorithm, IntegrityPolicy, LmnkPackageBuilder, SECTION_KIND_IMMUTABLE_ASSET,
-    VerifyingPublicKey, WallClockSec, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port,
-    seal_container_sections_with_port, validate_archive_relative_path, verify_lmnkp_with_port,
+    HashAlgorithm, IntegrityPolicy, LmnkPackageBuilder, VerifyingPublicKey, digest_to_hex,
+    pack_lmnk_bytes_to_lmnkp_with_port, validate_archive_relative_path, verify_lmnkp_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
@@ -23,7 +18,7 @@ static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
     LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
 
 const MINIMAL_PORTABLE_SPEC: &str =
-    "space root {\n    port p0 {\n        role = anchor\n    }\n}\n";
+    "lmnk 1.0\nspace root {\n    port p0 {\n        role = anchor\n    }\n}\n";
 
 fuzz_target!(|data: &[u8]| {
     let crypto = AuditedCryptoProvider::new();
@@ -49,7 +44,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(path) = core::str::from_utf8(data) {
         let _ = validate_archive_relative_path(path);
 
-        // 2. End-to-end .lmnk -> .lmnkp pack & verify round-trip for valid UTF-8 inputs.
+        // 2. End-to-end .lmnk 1.0 -> .lmnkp Option A-1 pack & verify round-trip.
         let detach_local = data.first().is_some_and(|b| (b & 0x02) != 0);
         if let Ok(pkg) = pack_lmnk_bytes_to_lmnkp_with_port(
             path,
@@ -68,8 +63,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 3. Structure-aware Store-only PKZIP + BLAKE3 + Ed25519 re-sealing path (bypasses
-    //    ZIP framing/CRC32 rejection to exercise manifest, resource alignment, and tamper paths).
+    // 3. Structure-aware Store-only PKZIP Option A-1 + BLAKE3 + Ed25519 re-sealing path.
     let Some((&mode, body)) = data.split_first() else {
         return;
     };
@@ -85,21 +79,10 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let mut builder = LmnkPackageBuilder::new();
-    let manifest_bytes = if (mode & 0x04) != 0 {
-        body.to_vec()
-    } else {
-        b"{\"format\":\"lmnkp\",\"version\":1}".to_vec()
-    };
-    if builder
-        .add_entry("manifest.json", manifest_bytes, false)
-        .is_err()
-    {
-        return;
-    }
     let source_spec = if (mode & 0x08) != 0 {
         let digest_hex = digest_to_hex(&compute_digest_bytes(algo, body));
         format!(
-            "resource fuzz_res {{\n    path = \"assets/fuzz_res.bin\"\n    blake3 = \
+            "lmnk 1.0\nresource fuzz_res {{\n    path = \"assets/fuzz_res.bin\"\n    blake3 = \
              \"{digest_hex}\"\n}}\n\nspace root {{\n    uses = fuzz_res\n    port p0 {{\n        \
              role = anchor\n    }}\n}}\n"
         )
@@ -110,22 +93,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     if (mode & 0x08) != 0 {
-        let sec = SectionInput {
-            kind: SECTION_KIND_IMMUTABLE_ASSET,
-            flags: 0,
-            payload: body,
-        };
-        if let Ok(res_container) = seal_container_sections_with_port(
-            CONTAINER_PROFILE_PACKAGE_ASSET,
-            CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
-            0,
-            WallClockSec::ZERO,
-            &[sec],
-            &crypto,
-            signer,
-        ) {
-            let _ = builder.add_immutable_resource_container("fuzz_res", res_container);
-        }
+        let _ = builder.add_resource_bytes("fuzz_res", body.to_vec());
+    }
+    if (mode & 0x04) != 0 {
+        let _ = builder.add_entry("surplus/extra.bin", body.to_vec(), false);
     }
 
     if let Ok(sealed) = builder.build_sealed_with_port(algo, &crypto, signer) {

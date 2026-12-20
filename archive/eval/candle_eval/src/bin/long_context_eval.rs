@@ -310,12 +310,12 @@ fn shared_long_context_lmnk() -> &'static str {
     "// name: long_context_eval.lmnk\n\
      // SPDX-License-Identifier: MIT OR Apache-2.0\n\
      \n\
+     lmnk 1.0\n\
+     \n\
      space eval_hub {\n\
          role = anchor\n\
-         allow_bypass = true\n\
-         allow_unfold = true\n\
          sig_hint = 0x10203040\n\
-         decay_unit_sec = 3600\n\
+         cadence = 1h\n\
      \n\
          port hub_anchor {\n\
              slot = 0\n\
@@ -334,7 +334,7 @@ fn shared_long_context_lmnk() -> &'static str {
              role = subspace\n\
          }\n\
      \n\
-         port vault_port {\n\
+         port confined_port {\n\
              slot = 3\n\
              role = subspace\n\
          }\n\
@@ -346,7 +346,7 @@ fn shared_long_context_lmnk() -> &'static str {
          }\n\
      \n\
          lane confined_hub_lane {\n\
-             ports = hub_anchor | vault_port\n\
+             ports = hub_anchor | confined_port\n\
              required = hub_anchor\n\
              bypass_ok = true\n\
          }\n\
@@ -355,9 +355,8 @@ fn shared_long_context_lmnk() -> &'static str {
              parent_port = doc_port\n\
              role = subspace\n\
              state = \"state/public_doc.lmnkl\"\n\
-             allow_bypass = true\n\
              sig_hint = 0x22334455\n\
-             decay_unit_sec = 3600\n\
+             cadence = 1h\n\
      \n\
              port doc_anchor {\n\
                  slot = 0\n\
@@ -409,24 +408,21 @@ fn shared_long_context_lmnk() -> &'static str {
          }\n\
      \n\
          space local_confined {\n\
-             parent_port = vault_port\n\
+             parent_port = confined_port\n\
+             zone = confined\n\
              role = subspace | temporal\n\
-             local_only = true\n\
-             tags = local_only | secret\n\
-             restrict = local_only | no_egress\n\
+             tags = secret\n\
              state = \"state/local_confined.lmnkl\"\n\
-             allow_bypass = true\n\
              sig_hint = 0x8899AABB\n\
-             decay_unit_sec = 3600\n\
+             cadence = 1h\n\
          }\n\
      \n\
          space archive_log {\n\
              parent_port = archive_port\n\
              role = subspace\n\
              state = \"state/archive_log.lmnkl\"\n\
-             allow_bypass = true\n\
              sig_hint = 0x33445566\n\
-             decay_unit_sec = 3600\n\
+             cadence = 1h\n\
          }\n\
      }\n"
 }

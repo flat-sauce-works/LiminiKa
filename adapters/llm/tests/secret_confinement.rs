@@ -451,12 +451,11 @@ mod runtime_leak_regressions {
 
     fn compile_local_only_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
         let src = r#"
+lmnk 1.0
 space hub {
     role = anchor
-    allow_bypass = true
-    allow_unfold = true
     sig_hint = 0x10203040
-    decay_unit_sec = 3600
+    cadence = 1h
 
     port hub_anchor {
         slot = 0
@@ -486,9 +485,8 @@ space hub {
     space public_room {
         parent_port = pub_sub
         role = subspace
-        allow_bypass = true
         sig_hint = 0x22334455
-        decay_unit_sec = 3600
+        cadence = 1h
 
         port anchor_p { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
         port input_p { slot = 1 role = temporal tags = untrusted_in }
@@ -515,11 +513,10 @@ space hub {
 
     space quiet_local_only {
         parent_port = loc_sub
+        zone = confined
         role = subspace | temporal
-        local_only = true
-        allow_bypass = true
         sig_hint = 0x778899AA
-        decay_unit_sec = 3600
+        cadence = 1h
 
         port anchor_p { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
         port input_p { slot = 1 role = temporal tags = untrusted_in }
@@ -767,12 +764,12 @@ space hub {
     #[test]
     fn topology_view_on_slot_2_does_not_erase_secret_triad_veto() {
         let src = r#"
+lmnk 1.0
 space hub_with_view {
+    zone = confined
     role = anchor
-    local_only = true
-    allow_bypass = true
     sig_hint = 0x10203040
-    decay_unit_sec = 3600
+    cadence = 1h
 
     port p0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
     port p1 { slot = 1 role = temporal tags = untrusted_in }

@@ -13,10 +13,10 @@ use core::mem::{MaybeUninit, size_of};
 use core::ptr;
 
 use liminika_core::{
-    Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
-    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
-    ContainerView, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK,
-    SectionInput, TraceBank, TraceDeposit, encode_container, required_container_len,
+    Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE, ContainerView, SECTION_KIND_BLAKE3_DIGEST,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceDeposit,
+    encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -594,7 +594,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
             payload: &payload_b,
         },
     ];
-    let cflags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_IMMUTABLE;
+    let cflags = CONTAINER_FLAG_SNAPSHOT;
     let wp = LmnkContainerWriteParams {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
         container_flags: cflags,

@@ -1,33 +1,34 @@
 // name: substrate/interpretation/spec/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency, structure-only declarative `.lmnk` boundary specification parser and structural
-//! validator (`liminika-spec`, `#![forbid(unsafe_code)]`, `0` external deps, `0` `std::fs`,
-//! WASM-compatible).
+//! Zero-dependency, structure-only declarative `.lmnk 1.0` boundary specification parser and
+//! structural validator (`liminika-spec`, `#![forbid(unsafe_code)]`, `0` external deps,
+//! `0 std::fs`, WASM-compatible).
 //!
-//! Parses `.lmnk` source text into [`SpecDocument`], enforces DoS bounds and tree-integrity
-//! invariants (including hard rejection of portable spaces beneath `local_only` parents), and
+//! Parses `.lmnk 1.0` source text into [`SpecDocument`], enforces DoS bounds and tree-integrity
+//! invariants (including hard rejection of portable spaces beneath confined parents), and
 //! supports deterministic local-space detachment ([`SpecDocument::detach_local`]) and canonical
 //! formatting ([`SpecDocument::render_canonical`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Structure-only `.lmnk` declarative AST types and canonical renderer.
+/// Structure-only `.lmnk 1.0` declarative AST types and canonical renderer.
 pub mod ast;
 /// Deterministic DoS-bounded recursive-descent lexer and parser.
 pub mod parser;
-/// Fail-closed structural and `local_only` subtree validator.
+/// Fail-closed structural and confined-zone subtree validator.
 pub mod validate;
 
 pub use self::ast::*;
 pub use self::parser::*;
 pub use self::validate::*;
 
-/// Parses and structurally validates `.lmnk` source text fail-closed.
+/// Parses and structurally validates `.lmnk 1.0` source text fail-closed.
 ///
 /// # Errors
-/// Returns [`SpecError`] on any lexical, syntax, limit, digest, or structural violation.
+/// Returns [`SpecError`] on any version header, lexical, syntax, limit, digest, or structural
+/// violation.
 pub fn parse_and_validate_lmnk(src: &str) -> Result<SpecDocument, SpecError> {
     let doc = parse_lmnk_raw(src)?;
     validate_document(&doc)?;
@@ -44,10 +45,12 @@ mod tests {
         "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     #[test]
-    fn parses_structure_only_hierarchy_resources_and_detaches_local_cleanly() {
+    fn parses_six_orthogonal_axes_resources_and_detaches_confined_cleanly() {
         let src = format!(
             r#"
-// Universal structure-only blueprint
+// Universal structure-only .lmnk 1.0 blueprint
+lmnk 1.0
+
 resource ref_table {{
     path = "assets/ref_table.bin"
     blake3 = "{SAMPLE_BLAKE3_A}"
@@ -59,9 +62,13 @@ resource fast_table {{
 }}
 
 space root {{
+    domain = state
+    zone = public
+    mode = strict
+    bypass = true
+    temporal = temporal
+    cadence = 1h
     role = anchor
-    allow_bypass = true
-    decay_unit_sec = 3600
 
     port p0 {{
         slot = 0
@@ -85,27 +92,37 @@ space root {{
 
     space public_sub {{
         parent_port = p1
+        mode = residual
+        bypass = false
+        cadence = 10m
         role = subspace
         uses = ref_table
         sig_hint = 0xAABBCCDD
     }}
 
-    space local_confined {{
+    space confined_sub {{
         parent_port = p2
+        zone = confined
         role = subspace
-        local_only = true
         state = "local/confined.lmnkl"
-        decay_unit_sec = 60
-        restrict = local_only | no_egress
+        cadence = 1d
         uses = fast_table
     }}
 }}
 "#
         );
 
-        let doc = parse_and_validate_lmnk(&src).expect("valid .lmnk");
+        let doc = parse_and_validate_lmnk(&src).expect("valid .lmnk 1.0");
         assert_eq!(doc.resources.len(), 2);
         assert_eq!(doc.spaces.len(), 3);
+        assert_eq!(doc.spaces[0].cadence_sec, Some(3_600));
+        assert!(doc.spaces[0].bypass);
+        assert_eq!(doc.spaces[0].mode, SpecKernelMode::Strict);
+        assert_eq!(doc.spaces[1].mode, SpecKernelMode::Residual);
+        assert!(!doc.spaces[1].bypass);
+        assert_eq!(doc.spaces[1].cadence_sec, Some(600));
+        assert_eq!(doc.spaces[2].zone, SpecZone::Confined);
+        assert_eq!(doc.spaces[2].cadence_sec, Some(86_400));
         assert!(doc.has_local_elements());
 
         let detached = doc.detach_local();
@@ -114,22 +131,121 @@ space root {{
         assert_eq!(detached.resources.len(), 1);
         assert_eq!(detached.resources[0].name, "ref_table");
 
-        // Canonical render roundtrips idempotently.
+        // Canonical render normalizes cadence to `<u32>s` and roundtrips idempotently.
         let rendered = detached.render_canonical();
+        assert!(rendered.starts_with("lmnk 1.0\n\n"));
+        assert!(rendered.contains("cadence = 3600s"));
+        assert!(rendered.contains("cadence = 600s"));
+        assert!(rendered.contains("mode = residual"));
+        assert!(rendered.contains("bypass = false"));
+        assert!(!rendered.contains("bypass = true"));
         let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical");
         assert_eq!(reparsed.spaces.len(), detached.spaces.len());
         assert_eq!(reparsed.resources.len(), detached.resources.len());
-        assert_eq!(reparsed.resources[0].name, detached.resources[0].name);
-        assert_eq!(reparsed.resources[0].path, detached.resources[0].path);
-        assert_eq!(reparsed.resources[0].digest, detached.resources[0].digest);
         assert_eq!(reparsed.render_canonical(), rendered);
     }
 
     #[test]
-    fn rejects_portable_child_under_local_only_parent_and_float_literals() {
+    fn enforces_header_version_comments_cadence_and_legacy_keyword_rejection() {
+        // 1. Missing or unsupported version headers fail closed with UnsupportedVersion.
+        for bad_hdr in [
+            "space root {}\n",
+            "lmnk 0.9\nspace root {}\n",
+            "lmnk 1.1\nspace root {}\n",
+            "lmnk 2.0\nspace root {}\n",
+            "lmnk 1.0.0\nspace root {}\n",
+            "lmnk 1\nspace root {}\n",
+            "lmnk\n",
+            "// comment only\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(bad_hdr).unwrap_err().kind,
+                SpecErrorKind::UnsupportedVersion,
+                "expected UnsupportedVersion for {bad_hdr:?}"
+            );
+        }
+
+        // 2. `#` comments are removed; only `//` is allowed.
+        assert_eq!(
+            parse_and_validate_lmnk("# legacy comment\nlmnk 1.0\nspace root {}\n")
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::LexError
+        );
+
+        // 3. Legacy keywords fail closed as unknown properties/values.
+        for legacy in [
+            "lmnk 1.0\nspace r { local_only = true }\n",
+            "lmnk 1.0\nspace r { allow_bypass = true }\n",
+            "lmnk 1.0\nspace r { kind = timeless }\n",
+            "lmnk 1.0\nspace r { decay_unit_sec = 60 }\n",
+            "lmnk 1.0\nspace r { allow_unfold = true }\n",
+            "lmnk 1.0\nspace r { tags = local_only }\n",
+            "lmnk 1.0\nspace r { restrict = local_only }\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(legacy).unwrap_err().kind,
+                SpecErrorKind::SyntaxError,
+                "expected SyntaxError for legacy syntax {legacy:?}"
+            );
+        }
+
+        // 4. Cadence validation: bare numbers, unknown units, overflow, and timeless+0s rejected.
+        for bad_cadence in [
+            (
+                "lmnk 1.0\nspace r { cadence = 600 }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace r { cadence = 10ms }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace r { cadence = 4w }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace r { cadence = 1.5s }\n",
+                SpecErrorKind::LexError,
+            ),
+            (
+                "lmnk 1.0\nspace r { cadence = 100000d }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+            (
+                "lmnk 1.0\nspace r { temporal = timeless\n cadence = 0s }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+            (
+                "lmnk 1.0\nspace r { temporal = timeless\n cadence = 60s }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+            (
+                "lmnk 1.0\nspace r { temporal = timeless\n parent_decay_epochs = 0 }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(bad_cadence.0).unwrap_err().kind,
+                bad_cadence.1,
+                "unexpected error kind for {:?}",
+                bad_cadence.0
+            );
+        }
+
+        // 5. Valid cadence = 0s on temporal space normalizes cleanly.
+        let zero_cad = parse_and_validate_lmnk("lmnk 1.0\nspace r { cadence = 0s }\n")
+            .expect("0s valid on temporal space");
+        assert_eq!(zero_cad.spaces[0].cadence_sec, Some(0));
+        assert!(zero_cad.render_canonical().contains("cadence = 0s"));
+    }
+
+    #[test]
+    fn rejects_portable_child_under_confined_parent_and_float_literals() {
         let bad_tree = r#"
+lmnk 1.0
 space root {
-    local_only = true
+    zone = confined
     port p0 { slot = 0 role = anchor }
     port p1 { slot = 1 role = subspace }
     space leaked_portable {
@@ -142,6 +258,7 @@ space root {
         assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
 
         let float_literal = r#"
+lmnk 1.0
 space root {
     weight = 0.85
 }
@@ -150,6 +267,7 @@ space root {
         assert_eq!(err2.kind, SpecErrorKind::LexError);
 
         let bad_digest = r#"
+lmnk 1.0
 resource bad {
     path = "a.bin"
     blake3 = "not_a_64_char_hex"
@@ -161,7 +279,8 @@ space root {}
 
         // Legacy `sha256` property is rejected fail-closed as an unknown property.
         let rejected_legacy = format!(
-            "resource legacy {{\n    path = \"a.bin\"\n    sha256 = \"{SAMPLE_BLAKE3_A}\"\n}}\nspace root {{}}\n"
+            "lmnk 1.0\nresource legacy {{\n    path = \"a.bin\"\n    \
+             sha256 = \"{SAMPLE_BLAKE3_A}\"\n}}\nspace root {{}}\n"
         );
         assert_eq!(
             parse_and_validate_lmnk(&rejected_legacy).unwrap_err().kind,
@@ -169,8 +288,8 @@ space root {}
         );
 
         for root_with_parent_port in [
-            "space root {\n    parent_port = ghost\n}\n",
-            "space root {\n    parent_port = 0\n}\n",
+            "lmnk 1.0\nspace root {\n    parent_port = ghost\n}\n",
+            "lmnk 1.0\nspace root {\n    parent_port = 0\n}\n",
         ] {
             let err4 = parse_and_validate_lmnk(root_with_parent_port).unwrap_err();
             assert_eq!(err4.kind, SpecErrorKind::InvalidStructure);
@@ -180,6 +299,7 @@ space root {}
     #[test]
     fn allows_mixed_explicit_and_implicit_port_slots_in_any_order() {
         let src = r#"
+lmnk 1.0
 space root {
     port p_explicit_one {
         slot = 1
@@ -204,8 +324,7 @@ space root {
 
     #[test]
     fn lane_required_bitmask_handles_16th_port_rejects_foreign_and_stays_linear() {
-        // 1. All 16 ports (including bit 15) validate cleanly when `required` references port 15.
-        let mut src = String::from("space s16 {\n");
+        let mut src = String::from("lmnk 1.0\nspace s16 {\n");
         for i in 0..16 {
             src.push_str(&format!(
                 "    port p{i} {{\n        role = anchor\n    }}\n"
@@ -216,8 +335,8 @@ space root {
         let doc = parse_and_validate_lmnk(&src).expect("16-port bit 15 required must validate");
         assert_eq!(doc.spaces[0].ports.len(), 16);
 
-        // 2. Reject undeclared port and declared port belonging only to another lane.
         let bad_other_lane = r#"
+lmnk 1.0
 space s {
     port p0 { role = anchor }
     port p1 { role = subspace }
@@ -233,6 +352,7 @@ space s {
         );
 
         let bad_undeclared = r#"
+lmnk 1.0
 space s {
     port p0 { role = anchor }
     lane l0 {
@@ -246,9 +366,8 @@ space s {
             SpecErrorKind::InvalidStructure
         );
 
-        // 3. Large repeated `ports` and `required` lists (4,000 items each) must validate in
-        //    linear O(L log 16) time rather than quadratic O(L^2).
-        let mut big = String::from("space dense {\n    port p0 { role = anchor }\n    lane l {\n");
+        let mut big =
+            String::from("lmnk 1.0\nspace dense {\n    port p0 { role = anchor }\n    lane l {\n");
         big.push_str("        ports = p0");
         for _ in 0..3_999 {
             big.push_str(" | p0");
@@ -270,8 +389,9 @@ space s {
     #[test]
     fn validates_temporal_kind_depth_clock_rules_and_observes_links() {
         let valid = r#"
+lmnk 1.0
 space root {
-    decay_unit_sec = 86400
+    cadence = 1d
     port p_anchor { slot = 0 role = anchor }
     port p_branch { slot = 1 role = subspace }
     port p_rules { slot = 2 role = timeless observes = shared_rules }
@@ -279,7 +399,7 @@ space root {
 
     space branch {
         parent_port = p_branch
-        decay_unit_sec = 3600
+        cadence = 1h
 
         space leaf {
             parent_decay_epochs = 8
@@ -288,30 +408,30 @@ space root {
     }
 
     space shared_rules {
-        kind = timeless
+        temporal = timeless
         role = timeless
     }
 }
 "#;
-        let doc = parse_and_validate_lmnk(valid).expect("valid canonical .lmnk");
-        assert_eq!(doc.spaces[3].kind, SpecTemporalKind::Timeless);
+        let doc = parse_and_validate_lmnk(valid).expect("valid canonical .lmnk 1.0");
+        assert_eq!(doc.spaces[3].temporal, SpecTemporalKind::Timeless);
         assert_eq!(doc.spaces[2].parent_decay_epochs, Some(8));
         assert_eq!(doc.spaces[2].observes, vec!["shared_rules"]);
         assert_eq!(
             doc.spaces[0].ports[2].observes.as_deref(),
             Some("shared_rules")
         );
-        // Canonical render roundtrips idempotently.
         let rendered = doc.render_canonical();
-        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical .lmnk");
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical .lmnk 1.0");
         assert_eq!(reparsed.render_canonical(), rendered);
 
-        // 1. Reject depth >= 2 with non-zero decay_unit_sec.
+        // Reject depth >= 2 with non-zero cadence.
         let bad_depth2 = r#"
+lmnk 1.0
 space r {
     space b {
         space leaf {
-            decay_unit_sec = 60
+            cadence = 60s
         }
     }
 }
@@ -321,40 +441,30 @@ space r {
             SpecErrorKind::InvalidStructure
         );
 
-        // 2. Reject timeless space with non-zero decay_unit_sec or parent_decay_epochs.
-        for bad_tl in [
-            "space t { kind = timeless decay_unit_sec = 60 }\n",
-            "space t { kind = timeless parent_decay_epochs = 4 }\n",
-        ] {
-            assert_eq!(
-                parse_and_validate_lmnk(bad_tl).unwrap_err().kind,
-                SpecErrorKind::InvalidStructure
-            );
-        }
-
-        // 3. Reject self-observation, unknown target, and portable observing local_only.
+        // Reject self-observation, unknown target, and portable observing confined.
         assert_eq!(
-            parse_and_validate_lmnk("space a { observes = a }\n")
+            parse_and_validate_lmnk("lmnk 1.0\nspace a { observes = a }\n")
                 .unwrap_err()
                 .kind,
             SpecErrorKind::InvalidStructure
         );
         assert_eq!(
-            parse_and_validate_lmnk("space a { observes = ghost }\n")
+            parse_and_validate_lmnk("lmnk 1.0\nspace a { observes = ghost }\n")
                 .unwrap_err()
                 .kind,
             SpecErrorKind::UnknownReference
         );
-        let portable_obs_local = r#"
+        let portable_obs_confined = r#"
+lmnk 1.0
 space pub_root {
     observes = priv_confined
     space priv_confined {
-        local_only = true
+        zone = confined
     }
 }
 "#;
         assert_eq!(
-            parse_and_validate_lmnk(portable_obs_local)
+            parse_and_validate_lmnk(portable_obs_confined)
                 .unwrap_err()
                 .kind,
             SpecErrorKind::InvalidStructure
@@ -363,8 +473,8 @@ space pub_root {
 
     #[test]
     fn validates_egress_path_two_tier_rules_parent_cycles_and_uses_dedup() {
-        // 1. Hard error: `egress_path = true` lane with zero `egress_sink` ports in `ports`.
         let no_sink = r#"
+lmnk 1.0
 space s {
     port p_anchor { slot = 0 role = anchor }
     port p_data { slot = 1 role = subspace }
@@ -380,9 +490,8 @@ space s {
             SpecErrorKind::InvalidStructure
         );
 
-        // 2. Hard error: `egress_path = true` lane omits `egress_sink` from `required` when a
-        //    `residual` or confined port exists in the same space.
         let missing_req_with_residual = r#"
+lmnk 1.0
 space s {
     port p_anchor { slot = 0 role = anchor }
     port p_egress { slot = 1 role = subspace tags = egress_sink }
@@ -401,8 +510,8 @@ space s {
             SpecErrorKind::InvalidStructure
         );
 
-        // 3. Valid when `p_egress` is in `required` (0 lint diagnostics).
         let safe_egress = r#"
+lmnk 1.0
 space s {
     port p_anchor { slot = 0 role = anchor }
     port p_egress { slot = 1 role = subspace tags = egress_sink }
@@ -417,8 +526,8 @@ space s {
         let safe_doc = parse_and_validate_lmnk(safe_egress).expect("safe egress must pass");
         assert!(lint_document(&safe_doc).is_empty());
 
-        // 4. Non-breaking advisory lint on space without residual/confined ports.
         let advisory_egress = r#"
+lmnk 1.0
 space s {
     port p_anchor { slot = 0 role = anchor }
     port p_egress { slot = 1 role = subspace tags = egress_sink }
@@ -437,14 +546,13 @@ space s {
             SpecDiagnosticKind::EgressLaneMissingRequiredSink
         );
 
-        // 5. Direct AST self-parent and 2-node parent cycle rejection.
-        let mut self_cycle = parse_and_validate_lmnk("space a {}\n").unwrap();
+        let mut self_cycle = parse_and_validate_lmnk("lmnk 1.0\nspace a {}\n").unwrap();
         self_cycle.spaces[0].parent = Some("a".to_string());
         assert_eq!(
             validate_document(&self_cycle).unwrap_err().kind,
             SpecErrorKind::InvalidStructure
         );
-        let mut two_cycle = parse_and_validate_lmnk("space a {}\nspace b {}\n").unwrap();
+        let mut two_cycle = parse_and_validate_lmnk("lmnk 1.0\nspace a {}\nspace b {}\n").unwrap();
         two_cycle.spaces[0].parent = Some("b".to_string());
         two_cycle.spaces[1].parent = Some("a".to_string());
         assert_eq!(
@@ -452,8 +560,8 @@ space s {
             SpecErrorKind::InvalidStructure
         );
 
-        // 6. Repeated `uses` deduplicates onto a single canonical line and round-trips.
         let dup_uses = r#"
+lmnk 1.0
 resource asset_a {
     path = "assets/a.bin"
     blake3 = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -476,15 +584,13 @@ space root {
 
     #[test]
     fn rejects_bom_bidi_zero_width_duplicate_scalar_keys_nested_parent_and_roundtrips_escapes() {
-        // 1. UTF-8 BOM, NUL, C1 control, BiDi overrides, and zero-width characters are rejected
-        //    everywhere (including inside comments and string literals).
         for bad in [
-            "\u{FEFF}space root { role = anchor }\n",
-            "space root { // \u{202E}hidden\n role = anchor }\n",
-            "space root { // \u{200B}zw\n role = anchor }\n",
-            "space root { state = \"a\u{2066}b.lmnkl\" }\n",
-            "space root { // \u{0085}c1\n role = anchor }\n",
-            "space root { state = \"a\0b.lmnkl\" }\n",
+            "\u{FEFF}lmnk 1.0\nspace root { role = anchor }\n",
+            "lmnk 1.0\nspace root { // \u{202E}hidden\n role = anchor }\n",
+            "lmnk 1.0\nspace root { // \u{200B}zw\n role = anchor }\n",
+            "lmnk 1.0\nspace root { state = \"a\u{2066}b.lmnkl\" }\n",
+            "lmnk 1.0\nspace root { // \u{0085}c1\n role = anchor }\n",
+            "lmnk 1.0\nspace root { state = \"a\0b.lmnkl\" }\n",
         ] {
             assert_eq!(
                 parse_and_validate_lmnk(bad).unwrap_err().kind,
@@ -493,14 +599,18 @@ space root {
             );
         }
 
-        // 2. Duplicate scalar keys inside space/port/lane and explicit parent inside nested space.
         for dup in [
-            "space r { local_only = false\n local_only = true }\n",
-            "space r { kind = temporal\n kind = timeless }\n",
-            "space r { allow_bypass = true\n allow_bypass = false }\n",
-            "space r { port p0 { slot = 0\n slot = 1 } }\n",
-            "space r { port p0 { role = anchor }\n lane l { ports = p0\n bypass_ok = true\n bypass_ok = false } }\n",
-            "space r {\n space c { parent = r }\n}\n",
+            "lmnk 1.0\nspace r { zone = public\n zone = confined }\n",
+            "lmnk 1.0\nspace r { mode = strict\n mode = residual }\n",
+            "lmnk 1.0\nspace r { temporal = temporal\n temporal = timeless }\n",
+            "lmnk 1.0\nspace r { bypass = true\n bypass = false }\n",
+            "lmnk 1.0\nspace r { cadence = 10s\n cadence = 20s }\n",
+            "lmnk 1.0\nspace r { port p0 { slot = 0\n slot = 1 } }\n",
+            concat!(
+                "lmnk 1.0\nspace r { port p0 { role = anchor }\n ",
+                "lane l { ports = p0\n bypass_ok = true\n bypass_ok = false } }\n"
+            ),
+            "lmnk 1.0\nspace r {\n space c { parent = r }\n}\n",
         ] {
             assert_eq!(
                 parse_and_validate_lmnk(dup).unwrap_err().kind,
@@ -509,8 +619,7 @@ space root {
             );
         }
 
-        // 3. String escapes in raw parsing + render_canonical round-trip equivalence.
-        let escaped_raw = "space r { state = \"dir/\\\"quoted\\\"\\\\x\\t1.lmnkl\" }\n";
+        let escaped_raw = "lmnk 1.0\nspace r { state = \"dir/\\\"quoted\\\"\\\\x\\t1.lmnkl\" }\n";
         let doc = parse_lmnk_raw(escaped_raw).expect("parse escaped string");
         assert_eq!(
             doc.spaces[0].state_path.as_deref(),
@@ -523,9 +632,8 @@ space root {
 
     #[test]
     fn four_root_domains_inherit_render_roundtrip_and_enforce_active_only_cites_active() {
-        // Positive control: all 4 root domains, inheritance from parent, Passive observing Active,
-        // and Active observing Active all validate and round-trip canonically.
         let valid = r#"
+lmnk 1.0
 space state_root {
     port p_anchor { slot = 0 role = anchor }
     space inherited_state {
@@ -551,7 +659,7 @@ space verify_root {
     port p_obs { slot = 0 role = timeless observes = trace_root }
 }
 "#;
-        let doc = parse_and_validate_lmnk(valid).expect("valid 4-root-domain .lmnk");
+        let doc = parse_and_validate_lmnk(valid).expect("valid 4-root-domain .lmnk 1.0");
         assert_eq!(doc.spaces[0].domain, None);
         assert_eq!(doc.spaces[2].domain, Some(SpecRootDomain::Contact));
         assert_eq!(doc.spaces[4].domain, Some(SpecRootDomain::Trace));
@@ -563,9 +671,8 @@ space verify_root {
         let reparsed = parse_and_validate_lmnk(&rendered).expect("canonical round-trip");
         assert_eq!(reparsed.render_canonical(), rendered);
 
-        // Veto controls: Active under Passive parent, Active observing Passive (space & port),
-        // unknown domain keyword, and duplicate domain property all fail closed.
         let active_under_passive = r#"
+lmnk 1.0
 space t {
     domain = trace
     space bad_child {
@@ -581,6 +688,7 @@ space t {
         );
 
         let active_observes_passive = r#"
+lmnk 1.0
 space s {
     domain = contact
     observes = v
@@ -597,6 +705,7 @@ space v {
         );
 
         let inherited_active_port_observes_passive = r#"
+lmnk 1.0
 space s {
     space child {
         port p_bad { slot = 0 role = timeless observes = t }
@@ -614,13 +723,13 @@ space t {
         );
 
         assert_eq!(
-            parse_and_validate_lmnk("space s { domain = security }\n")
+            parse_and_validate_lmnk("lmnk 1.0\nspace s { domain = security }\n")
                 .unwrap_err()
                 .kind,
             SpecErrorKind::SyntaxError
         );
         assert_eq!(
-            parse_and_validate_lmnk("space s { domain = state\n domain = contact }\n")
+            parse_and_validate_lmnk("lmnk 1.0\nspace s { domain = state\n domain = contact }\n")
                 .unwrap_err()
                 .kind,
             SpecErrorKind::SyntaxError

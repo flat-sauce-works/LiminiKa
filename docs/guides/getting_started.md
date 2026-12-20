@@ -16,18 +16,18 @@ This guide covers building LiminiKa locally, running `liminika-cli`, `cargo xtas
 
 ## 2. Workspace Layout & First Build
 
-The repository contains **15 unified root workspace crates** organized under **Non-Definition of Realization** plus the external Verification Envelope (`xtask/`, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md)):
+The repository contains **16 unified root workspace crates** organized under **Non-Definition of Realization** plus the external Verification Envelope (`xtask/`, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md)):
 
 - **Pure Substrate (`substrate/`, 100% domain-agnostic, `0` external deps, `0` OS I/O, zero LLM code)**:
   - `substrate/abstraction/{liminal,kernel,core}` (`Lv.0..=Lv.2`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
-  - `substrate/interpretation/{spec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (pure `.lmnk`/`.lmnkl`/`.lmnkp` codecs, `Runtime`, `TopologyGraph`, and `Copy` capability ports).
-  - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 16-function `0x0000_0A00` C-ABI (`cdylib` + `staticlib` + `rlib`, `33` natural-aligned `<= 8 B` PODs, umbrella `liminika.h`, `0 ext`, `0` runtime dep, `0 alloc`, `0 float`, `0 void*`).
+  - `substrate/interpretation/{spec,codec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (`spec -> codec -> runtime`: `.lmnk 1.0` parser, pure `.lmnkl`/`.lmnkp` codecs, `audit_blueprint` SSOT, `Copy` capability ports, `Runtime`, and `TopologyGraph`).
+  - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 16-function `0x0000_0A00` C-ABI (`cdylib` + `staticlib` + `rlib`, `33` natural-aligned `<= 8 B` PODs, umbrella `liminika.h`, `0 ext`, `0` codec/runtime dep, `0 alloc`, `0 float`, `0 void*`).
 - **Official Pure Adapters (`adapters/`, `0` ext deps, `0` OS I/O, WASM)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure `Lv.0..=Lv.2` core; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
-- **Frozen Physical Capability Layers (`platform/{fs,crypto,net,process}`, `0` cross-platform or adapter deps, `Law R2 = 0`)**:
+- **Frozen Physical Capability Layers (`platform/{fs,crypto,net,process}`, `0 runtime`, `0` cross-platform or adapter deps, `Law R2 = 0`)**:
   - `platform/fs`: `FsSlotStore`, atomic I/O, symlink/reparse `path_guard` (`0` ext deps, mandatory Windows `FileAclEnforcer`).
-  - `platform/crypto`: sole crate permitted the 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`).
+  - `platform/crypto`: sole crate permitted the 4 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `zeroize`).
   - `platform/net`: strict loopback (`127.x.y.z` / `[::1]`) TCP transport (`0` ext deps).
   - `platform/process`: `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` (`0` ext deps).
 - **Official Applications (`apps/liminika/{cli,llama}`)**:
@@ -46,7 +46,7 @@ cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-typ
 cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# Verify 15-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
+# Verify 16-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
 cargo xtask --fast
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
@@ -59,19 +59,20 @@ cargo xtask --fix
 
 ## 3. Using `liminika-cli`
 
-The `liminika` binary (`apps/liminika/cli`) scaffolds starter blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyGraph` (`inspect`), packs `.lmnkp` archives (`pack`, BLAKE3), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate`). Every subcommand supports host-path-free `--json` output and deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation):
+The `liminika` binary (`apps/liminika/cli`) scaffolds starter `.lmnk 1.0` blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyGraph` (`inspect`), computes bounded BLAKE3 digests (`hash`), packs `.lmnkp` archives (`pack`, BLAKE3), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate`). Every subcommand supports deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation), and all subcommands except raw `hash` support host-path-free `--json` output:
 
 ```bash
-# Scaffold a starter public + local_only blueprint and validate it with deterministic simulation
+# Scaffold a starter public + confined blueprint and validate it with deterministic simulation
 cargo run --locked -p liminika-cli -- init my_domain.lmnk
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
 cargo run --locked -p liminika-cli -- verify examples/spec/composite_demo.lmnk --simulate --steps 16
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
+cargo run --locked -p liminika-cli -- hash examples/spec/composite_demo.lmnk
 
 # Generate a local Ed25519 keypair (never commit private keys)
 cargo run --locked -p liminika-cli -- keygen --secret dev.key --public dev.pub
 
-# Pack composite_demo.lmnk into a signed BLAKE3 .lmnkp (detaching local_only subtrees) and verify
+# Pack composite_demo.lmnk into a signed BLAKE3 .lmnkp (detaching confined subtrees) and verify
 cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk \
   --out composite_demo.lmnkp --detach-local --sign-key dev.key
 cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub
@@ -83,7 +84,7 @@ cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmn
 cargo run --locked -p liminika-cli -- verify hierarchy.lmnkp
 ```
 
-Run `cargo run --locked -p liminika-cli -- --help` for full option details (`init`, `check`, `pack`, `verify`, `inspect`, `keygen`).
+Run `cargo run --locked -p liminika-cli -- --help` for full option details (`init`, `check`, `pack`, `verify`, `inspect`, `hash`, `keygen`).
 
 ---
 

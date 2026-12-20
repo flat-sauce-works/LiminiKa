@@ -22,7 +22,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 | [`CELL-10`](#cell-r0-taint-triad-kernel) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-kernel` | `SECRET & UNTRUSTED_IN & EGRESS_SINK => Veto` |
 | [`CELL-11`](#cell-r0-container-vector-scale) | `3. R0 <-> R1` | `PhysicalEnvelope` | `Abstract (R0)` | `State` | `liminika-core` | `CRC32 exact, padding == 0, authorized(Clearance)` |
 | [`CELL-12`](#cell-r1-four-root-domains) | `1. Human <-> Envelope` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-spec` | `root=state, child=inherit, Active -/-> Passive` |
-| [`CELL-13`](#cell-r1-spec-detach-local) | `1. Human <-> Envelope` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-spec` | `detach_local(doc) strips local_only, 0 float` |
+| [`CELL-13`](#cell-r1-spec-detach-local) | `1. Human <-> Envelope` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-spec` | `detach_local(doc) strips zone = confined, 0 float` |
 | [`CELL-14`](#cell-r1-frame-boundary-release) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Src != Dst, A::Undefined == B::Unobserved, HumanWitness` |
 | [`CELL-15`](#cell-r1-public-non-interference) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `PublicOnly cap Confined == empty (0-bit delta)` |
 | [`CELL-16`](#cell-r1-ephemeral-overlay-commit) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `Unpromoted => 0 B in .lmnkp, Promote requires Commit` |
@@ -118,7 +118,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **Positive Witness**: [`inv08_kernel_taint_independent_reference_differential_sweep`](../../substrate/abstraction/kernel/tests/kernel_taint_diff.rs)
 - **Veto Witness**: [`blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse`](../../substrate/abstraction/kernel/src/step.rs)
 
-### <a id="cell-r0-container-vector-scale"></a>`CELL-11` — Lv.2 LMNK v3 Container Framing & Authorized Vector Scaling
+### <a id="cell-r0-container-vector-scale"></a>`CELL-11` — Lv.2 LMNK Container Framing & Authorized Vector Scaling
 
 - **Position**: Ring `3. R0 <-> R1` | Branch `PhysicalEnvelope` | Axis `Abstract (R0)` | Domain `State` | Crate `liminika-core`
 - **RuleMask**: `CRC32 exact, padding == 0, authorized(Clearance)`
@@ -137,10 +137,10 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 ### <a id="cell-r1-spec-detach-local"></a>`CELL-13` — .lmnk Canonical Detach-Local & Portable/Local Partitioning
 
 - **Position**: Ring `1. Human <-> Envelope` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-spec`
-- **RuleMask**: `detach_local(doc) strips local_only, 0 float`
-- **Boundary Duality**: Admits deterministic portable blueprints preserving public_base_crc32; rejects portable child under local_only
-- **Positive Witness**: [`parses_structure_only_hierarchy_resources_and_detaches_local_cleanly`](../../substrate/interpretation/spec/src/lib.rs)
-- **Veto Witness**: [`rejects_portable_child_under_local_only_parent_and_float_literals`](../../substrate/interpretation/spec/src/lib.rs)
+- **RuleMask**: `detach_local(doc) strips zone = confined, 0 float`
+- **Boundary Duality**: Admits deterministic portable blueprints preserving public_base_crc32; rejects portable child under confined parent
+- **Positive Witness**: [`parses_six_orthogonal_axes_resources_and_detaches_confined_cleanly`](../../substrate/interpretation/spec/src/lib.rs)
+- **Veto Witness**: [`rejects_portable_child_under_confined_parent_and_float_literals`](../../substrate/interpretation/spec/src/lib.rs)
 
 ### <a id="cell-r1-frame-boundary-release"></a>`CELL-14` — FrameBoundary<Src, Dst> & Residency vs Persistent Release
 
@@ -172,7 +172,7 @@ Summary: **25 / 40** curated architectural boundary cells, **50** distinct machi
 - **RuleMask**: `3-section .lmnkl parity, 3-stage .lmnkp ZIP reject`
 - **Boundary Duality**: Admits sealed portable archives and authenticated slot bytes over abstract ports; rejects downgrade, smuggling, and surplus entries
 - **Positive Witness**: [`lmnkl_v3_roundtrips_and_enforces_downgrade_and_binding_over_memory_slot_store`](../../substrate/interpretation/codec/src/state_io.rs)
-- **Veto Witness**: [`canonical_zip_manifest_and_surplus_entry_hardening_fail_closed`](../../substrate/interpretation/codec/src/package.rs)
+- **Veto Witness**: [`canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts`](../../substrate/interpretation/codec/src/package.rs)
 
 ### <a id="cell-ffi-prefix-compat-atomicity"></a>`CELL-18` — C-ABI 0x0000_0A00 Bidirectional Prefix-Compat & Error Atomicity
 

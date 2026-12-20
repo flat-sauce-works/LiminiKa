@@ -917,6 +917,7 @@ jobs:
           TMP_PACK_HIER="$TMP_DIR/hierarchy_timescale_default_blake3.lmnkp"
           cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk --out "$TMP_PACK_HIER"
           cargo run --locked -p liminika-cli -- verify "$TMP_PACK_HIER" | grep -q 'hash=blake3'
+          cargo run --locked -p liminika-cli -- hash examples/spec/hierarchy_timescale.lmnk | grep -Eq '^[0-9a-f]{64}$'
 
   # =========================================================================
   # 6. PYTHON SCRIPT SYNTAX & CLI VERIFICATION

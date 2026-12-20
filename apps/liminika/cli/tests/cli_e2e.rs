@@ -245,13 +245,13 @@ fn cli_packs_and_verifies_immutable_blake3_resource_and_rejects_mismatch() {
     let spec_src = format!(
         "// name: with_resource.lmnk\n\
          // SPDX-License-Identifier: MIT OR Apache-2.0\n\n\
+         lmnk 1.0\n\n\
          resource ref_blob {{\n\
              path = \"assets/ref.bin\"\n\
              blake3 = \"{b3_hex}\"\n\
          }}\n\n\
          space root_hub {{\n\
              role = anchor\n\
-             allow_bypass = true\n\
              uses = ref_blob\n\
          }}\n"
     );
@@ -618,6 +618,52 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
         assert_eq!(sym_res.status.code(), Some(3));
         assert_no_host_path("keygen symlink --force --json", &sym_res);
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_hash_computes_exact_blake3_and_rejects_missing_dir_and_symlink() {
+    let tmp = fresh_temp_dir("hash_cmd");
+    let asset = tmp.join("payload.bin");
+    let bytes = b"liminika-blake3-hash-subcommand-payload";
+    fs::write(&asset, bytes).expect("write payload");
+    let expected = format!("{}\n", digest_to_hex(&compute_blake3_bytes(bytes)));
+
+    // 1. Happy path: exact 64 lowercase hex chars + LF only.
+    let ok = run_bin(&["hash", asset.to_str().unwrap()]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "hash failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stdout = String::from_utf8(ok.stdout).expect("utf8 stdout");
+    assert_eq!(stdout, expected);
+    assert_eq!(stdout.len(), 65);
+    assert!(stdout.ends_with('\n'));
+    assert!(!stdout.ends_with("\r\n"));
+
+    // 2. Missing file -> non-zero exit code 1.
+    let missing = run_bin(&["hash", tmp.join("does_not_exist.bin").to_str().unwrap()]);
+    assert_eq!(missing.status.code(), Some(1));
+
+    // 3. Non-regular directory target -> rejected fail-closed.
+    let dir_res = run_bin(&["hash", tmp.to_str().unwrap()]);
+    assert!(!dir_res.status.success());
+
+    // 4. Empty path -> PathGuard exit code 3.
+    let empty_res = run_bin(&["hash", ""]);
+    assert_eq!(empty_res.status.code(), Some(3));
+
+    // 5. Unix symlink -> rejected fail-closed by read_bounded_file O_NOFOLLOW.
+    #[cfg(unix)]
+    {
+        let sym = tmp.join("link.bin");
+        std::os::unix::fs::symlink(&asset, &sym).expect("create symlink");
+        let sym_res = run_bin(&["hash", sym.to_str().unwrap()]);
+        assert!(!sym_res.status.success());
     }
 
     let _ = fs::remove_dir_all(&tmp);

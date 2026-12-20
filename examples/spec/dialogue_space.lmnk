@@ -1,38 +1,23 @@
 // name: examples/spec/dialogue_space.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+lmnk 1.0
+
 space dialogue_root {
-    role = anchor
-    allow_bypass = true
-    allow_unfold = true
-    sig_hint = 0x01020304
-    decay_unit_sec = 3600
+    cadence = 1h
 
     space active_dialogue {
-        parent_port = 1
-        role = subspace
-        allow_bypass = true
-        sig_hint = 0x11121314
-        decay_unit_sec = 300
+        cadence = 5m
     }
 
     space shared_reference {
-        parent_port = 2
-        role = subspace
         restrict = pinned
-        allow_bypass = true
-        sig_hint = 0x21222324
-        decay_unit_sec = 86400
+        cadence = 1d
     }
 
     space confined_notes {
-        parent_port = 3
-        role = subspace | temporal
-        local_only = true
-        restrict = local_only | no_egress
+        zone = confined
         state = "state/confined_notes.lmnkl"
-        allow_bypass = true
-        sig_hint = 0x31323334
-        decay_unit_sec = 7200
+        cadence = 2h
     }
 }

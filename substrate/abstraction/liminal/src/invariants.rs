@@ -201,17 +201,13 @@ pub const CONTAINER_FLAG_COMPILED_CACHE: u32 = 1 << 1;
 /// Container flag bit `2`: portable package container (`0x04`).
 pub const CONTAINER_FLAG_PORTABLE_PACKAGE: u32 = 1 << 2;
 
-/// Container flag bit `3`: immutable base data container (`0x08`).
-pub const CONTAINER_FLAG_IMMUTABLE: u32 = 1 << 3;
-
-/// Container flag bit `4`: strictly local/private differential container (`0x10`).
+/// Container flag bit `4`: strictly local/private differential container (`0x10`; bit `3` reserved).
 pub const CONTAINER_FLAG_LOCAL: u32 = 1 << 4;
 
-/// Bitmask of all defined `CONTAINER_FLAG_*` bits (`0x1F`).
+/// Bitmask of all defined `CONTAINER_FLAG_*` bits (`0x17`; bit `3` reserved).
 pub const CONTAINER_KNOWN_FLAGS: u32 = CONTAINER_FLAG_SNAPSHOT
     | CONTAINER_FLAG_COMPILED_CACHE
     | CONTAINER_FLAG_PORTABLE_PACKAGE
-    | CONTAINER_FLAG_IMMUTABLE
     | CONTAINER_FLAG_LOCAL;
 
 /// Container profile ID `1`: local space state capsule (`.lmnkl`).
@@ -219,12 +215,6 @@ pub const CONTAINER_PROFILE_STATE: u16 = 1;
 
 /// Container profile ID `2`: disposable compiled calibration cache (`.lmnkc`).
 pub const CONTAINER_PROFILE_CACHE: u16 = 2;
-
-/// Container profile ID `3`: immutable portable package asset (`.lmnkp`).
-pub const CONTAINER_PROFILE_PACKAGE_ASSET: u16 = 3;
-
-/// Container profile ID `4`: structured execution or replay trace container.
-pub const CONTAINER_PROFILE_TRACE: u16 = 4;
 
 /// Lower bound of the open fork-extension container profile range (`0x8000..=0xFFFF`).
 pub const CONTAINER_PROFILE_FORK_MIN: u16 = 0x8000;

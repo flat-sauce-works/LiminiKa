@@ -685,8 +685,8 @@ pub struct LmnkContainerWriteParams {
     pub container_flags: u32,
     /// Bound topology integrity CRC32 (`0` if unbound).
     pub topology_crc32: u32,
-    /// Container profile discriminator (`1=State`, `2=Cache`, `3=PackageAsset`, `4=Trace`, or
-    /// `0x8000..=0xFFFF`; `0` rejected fail-closed, offset `12`).
+    /// Container profile discriminator (`1=State`, `2=Cache`, or `0x8000..=0xFFFF`; `0` and
+    /// `3..=0x7FFF` rejected fail-closed, offset `12`).
     pub profile_kind: u16,
     /// Container minor format revision (currently `0`; non-zero rejected fail-closed, offset `14`).
     pub format_minor: u16,
@@ -709,7 +709,8 @@ pub struct LmnkContainerVerifyReport {
     pub topology_crc32: u32,
     /// Validated `CONTAINER_FLAG_*` bitmask.
     pub container_flags: u32,
-    /// Validated container profile discriminator (`1..=4` or `0x8000..=0xFFFF`, offset `20`).
+    /// Validated container profile discriminator (`1=State`, `2=Cache`, or `0x8000..=0xFFFF`,
+    /// offset `20`).
     pub profile_kind: u16,
     /// Validated container minor format revision (`0`, offset `22`).
     pub format_minor: u16,

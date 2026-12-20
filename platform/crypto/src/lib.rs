@@ -458,12 +458,12 @@ mod tests {
         let fake_sig = [0xBBu8; SIGNATURE_BYTES];
         for dup_entries in [
             vec![
-                ("manifest.json", b"{}" as &[u8]),
+                ("source.lmnk", b"lmnk 1.0\nspace r {}\n" as &[u8]),
                 (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
                 (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
             ],
             vec![
-                ("manifest.json", b"{}" as &[u8]),
+                ("source.lmnk", b"lmnk 1.0\nspace r {}\n" as &[u8]),
                 (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
                 (ARCHIVE_ENTRY_SIGNATURE, &fake_sig[..]),
                 (ARCHIVE_ENTRY_SIGNATURE, &fake_sig[..]),
@@ -480,7 +480,7 @@ mod tests {
         }
 
         // Signed .lmnkp roundtrip with BLAKE3.
-        let src = "space root { role = anchor }\n";
+        let src = "lmnk 1.0\nspace root { role = anchor }\n";
         let pkg = pack_lmnk_bytes_to_lmnkp(src, &[], false, HashAlgorithm::Blake3, Some(&kp))
             .expect("pack");
         let verified = verify_lmnkp(pkg, &IntegrityPolicy::RequireSignature(kp.verifying_key()))

@@ -2,36 +2,42 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure `R1` PKZIP Store-only (Method 0) `.lmnkp` distribution package layer (`0` external deps,
-//! `0 std::fs`, `0 unsafe`, WASM-compatible) with exact 64-byte payload alignment, three-stage
-//! validation against local/ephemeral contamination, content-addressed immutable resource sealing,
-//! and port-backed SHA-256 / BLAKE3 + Ed25519 integrity verification.
+//! `0 std::fs`, `0 unsafe`, WASM-compatible) with exact 64-byte resource alignment, three-stage
+//! validation against local/ephemeral contamination, raw content-addressed resources, and
+//! port-backed BLAKE3 + Ed25519 integrity verification.
+//!
+//! Option A-1 canonical archive entry set:
+//! - `source.lmnk`: detached canonical `.lmnk 1.0` portable blueprint SSOT
+//! - `resources/<name>.bin`: 64B-aligned raw immutable binaries matching `source.lmnk` `blake3`
+//! - `integrity.blake3`: `LMNK-V1-PKG-HASH\0` length-prefixed transcript digest over `source.lmnk`
+//!   and all `resources/*.bin`
+//! - `signature.ed25519` (optional): `LMNK-V1-PKG-SIG\0` Ed25519 signature over `integrity.blake3`
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use liminika_core::{
-    CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_PROFILE_PACKAGE_ASSET, CONTAINER_SIGNATURE_BYTES, ContainerError, ContainerHeader,
-    ContainerView, MAX_CONTAINER_BYTES, SectionInput,
+    CONTAINER_FLAG_LOCAL, CONTAINER_SIGNATURE_BYTES, ContainerError, ContainerHeader,
+    ContainerView, MAX_CONTAINER_BYTES,
 };
 use liminika_kernel::{PhysicalBoundSpec, ResidualPolicy};
 use liminika_spec::{SpecDocument, SpecHash, parse_and_validate_lmnk};
 
 use crate::RUNTIME_BOUND_AXES;
 use crate::blueprint::{AuditedBlueprint, GraphBlueprint, audit_blueprint};
-use crate::clock::WallClockSec;
 use crate::integrity_codec::{
     ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, IntegrityError, IntegrityPolicy,
     IntegrityReport, build_archive_sig_message, compute_archive_entries_digest_with_port,
-    digest_to_hex, parse_hex_digest, seal_container_sections_with_port,
-    verify_archive_entries_integrity_with_port, verify_container_integrity_with_port,
+    parse_hex_digest, verify_archive_entries_integrity_with_port,
 };
 use crate::path_policy::{
-    PathGuardError, check_relative_path_pair_collision, validate_archive_relative_path,
+    PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
+    validate_archive_relative_path,
 };
 use crate::ports::{HashAlgorithm, KeyProvider, SignatureVerifier, StateSealCipher};
 use crate::spec_compiler::{
-    SpecCompileError, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
+    SpecCompileError, SpecCompileFailure, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual,
 };
 use crate::zip_codec::{
     PKZIP_CD_FIXED_BYTES, PKZIP_EOCD_FIXED_BYTES, PKZIP_LFH_FIXED_BYTES, StagedZipEntry,
@@ -48,103 +54,79 @@ pub const LMNKP_MAX_ENTRIES: usize = 64;
 /// Maximum UTF-8 byte length for any `.lmnkp` entry name (`256`).
 pub const LMNKP_MAX_NAME_BYTES: usize = 256;
 
-/// Canonical PKZIP extra-header ID (`"LM"` LE) used to pad payloads to 64-byte boundaries.
+/// Canonical PKZIP extra-header ID (`"LM"` LE) used to pad resource payloads to 64-byte boundaries.
 pub const LMNKP_ALIGN_EXTRA_HEADER_ID: u16 = 0x4C4D;
 
-/// Canonical `.lmnkp` JSON metadata manifest entry name.
-pub const LMNKP_ENTRY_MANIFEST: &str = "manifest.json";
-
-/// Canonical `.lmnkp` portable structure-only `.lmnk` specification source entry name.
+/// Canonical `.lmnkp` portable structure-only `.lmnk 1.0` specification source entry name.
 pub const LMNKP_ENTRY_SOURCE: &str = "source.lmnk";
 
-/// `.lmnkp` band section kind (`0x0200`) wrapping an immutable resource payload inside an
-/// `LMNK` container (`CONTAINER_PROFILE_PACKAGE_ASSET`, `CONTAINER_FLAG_PORTABLE_PACKAGE |
-/// CONTAINER_FLAG_IMMUTABLE`).
-pub const SECTION_KIND_IMMUTABLE_ASSET: u16 = 0x0200;
-
-/// Relative directory prefix for sealed immutable resource containers inside `.lmnkp`.
+/// Relative directory prefix for raw immutable resource payloads inside `.lmnkp`.
 pub(crate) const LMNKP_RESOURCE_PREFIX: &str = "resources/";
 
-/// Structured fail-closed errors returned when building, loading, or verifying `.lmnkp` packages.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Structured fail-closed `Copy`, zero-`String` errors returned when building, loading, or
+/// verifying `.lmnkp` packages (`NoRawStringInSecurityError` / `Envelope Axiom EA-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LmnkPackageError {
-    /// Archive exceeds [`LMNKP_MAX_PACKAGE_BYTES`], [`LMNKP_MAX_ENTRIES`], or [`LMNKP_MAX_NAME_BYTES`].
-    LimitExceeded(String),
-    /// Entry name failed UTF-8, path-traversal, Win32 device, or uniqueness checks.
-    InvalidEntryName(String),
-    /// Archive framing, signatures, EOCD layout, or extra-header TLV records are malformed.
-    MalformedArchive(String),
-    /// Unsupported ZIP feature (non-Store method, encryption, data descriptor, multi-disk, ZIP64).
-    UnsupportedFeature(String),
+    /// Archive exceeds [`LMNKP_MAX_PACKAGE_BYTES`], [`LMNKP_MAX_ENTRIES`], or
+    /// [`LMNKP_MAX_NAME_BYTES`].
+    LimitExceeded,
+    /// Entry name failed UTF-8, path-traversal, Win32 device, or cross-OS collision checks.
+    InvalidEntryName(PathGuardError),
+    /// Archive framing, signatures, EOCD layout, entry order, extra TLV, or entry set is
+    /// malformed.
+    MalformedArchive,
+    /// Unsupported ZIP feature (non-Store method, encryption, non-canonical DOS timestamp,
+    /// non-zero attributes, data descriptor, multi-disk, or ZIP64).
+    UnsupportedFeature,
     /// Local File Header and Central Directory Header disagree on entry metadata.
-    HeaderMismatch(String),
+    HeaderMismatch,
     /// Entry payload spans overlap, leave interstitial gaps, or fall out of bounds.
-    SpanViolation(String),
+    SpanViolation,
     /// IEEE 802.3 CRC32 verification failed for an entry payload.
     ChecksumMismatch {
-        /// Name of the entry whose CRC32 mismatched.
-        name: String,
         /// Expected CRC32 stored in the ZIP headers.
         expected: u32,
         /// Computed CRC32 of the stored payload bytes.
         actual: u32,
     },
     /// Required 64-byte payload alignment was violated.
-    AlignmentViolation(String),
-    /// Local-only artifact (`.lmnkl`, `CONTAINER_FLAG_LOCAL`, or `.lmnk` `local_only`) was rejected.
-    LocalContamination(String),
+    AlignmentViolation,
+    /// Local-only artifact (`.lmnkl`, `CONTAINER_FLAG_LOCAL`, or confined `.lmnk`) was rejected.
+    LocalContamination,
     /// Ephemeral artifact (`RESTRICT_EPHEMERAL`) cannot be persisted into `.lmnkp`.
-    EphemeralPersistenceDenied(String),
-    /// Immutable external resource hash disagreed with the `.lmnk` declaration.
-    ResourceDigestMismatch {
-        /// Declared resource identifier.
-        name: String,
-        /// Expected lowercase hex digest.
-        expected: String,
-        /// Computed lowercase hex digest.
-        actual: String,
-    },
-    /// Cryptographic integrity (SHA-256 / BLAKE3 / Ed25519) check failed.
+    EphemeralPersistenceDenied,
+    /// Immutable external resource BLAKE3 digest disagreed with the `.lmnk` declaration.
+    ResourceDigestMismatch,
+    /// Cryptographic integrity (BLAKE3 / Ed25519) check failed.
     Integrity(IntegrityError),
-    /// `.lmnk` specification compilation or `TopologyGraph` verification failed.
-    Compile(SpecCompileError),
+    /// `.lmnk 1.0` specification compilation or static blueprint audit failed.
+    Compile(SpecCompileFailure),
     /// Resource loading or backing-store I/O error.
-    Io(String),
+    Io,
 }
 
 impl fmt::Display for LmnkPackageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LimitExceeded(msg) => write!(f, "package limit exceeded: {msg}"),
-            Self::InvalidEntryName(msg) => write!(f, "invalid package entry name: {msg}"),
-            Self::MalformedArchive(msg) => write!(f, "malformed .lmnkp archive: {msg}"),
-            Self::UnsupportedFeature(msg) => write!(f, "unsupported ZIP feature: {msg}"),
-            Self::HeaderMismatch(msg) => write!(f, "LFH/CD header mismatch: {msg}"),
-            Self::SpanViolation(msg) => write!(f, "package span violation: {msg}"),
-            Self::ChecksumMismatch {
-                name,
-                expected,
-                actual,
-            } => write!(
+            Self::LimitExceeded => f.write_str("package size, entry count, or name limit exceeded"),
+            Self::InvalidEntryName(e) => write!(f, "invalid package entry name: {e}"),
+            Self::MalformedArchive => f.write_str("malformed .lmnkp archive"),
+            Self::UnsupportedFeature => f.write_str("unsupported or non-canonical ZIP feature"),
+            Self::HeaderMismatch => f.write_str("LFH/CD header mismatch"),
+            Self::SpanViolation => f.write_str("package span violation"),
+            Self::ChecksumMismatch { expected, actual } => write!(
                 f,
-                "CRC32 mismatch for '{name}': expected 0x{expected:08x}, computed 0x{actual:08x}"
+                "CRC32 mismatch: expected 0x{expected:08x}, computed 0x{actual:08x}"
             ),
-            Self::AlignmentViolation(msg) => write!(f, "64B alignment violation: {msg}"),
-            Self::LocalContamination(msg) => write!(f, "local contamination denied: {msg}"),
-            Self::EphemeralPersistenceDenied(msg) => {
-                write!(f, "ephemeral persistence denied: {msg}")
+            Self::AlignmentViolation => f.write_str("64-byte alignment violation"),
+            Self::LocalContamination => f.write_str("local contamination denied"),
+            Self::EphemeralPersistenceDenied => f.write_str("ephemeral persistence denied"),
+            Self::ResourceDigestMismatch => {
+                f.write_str("immutable resource BLAKE3 digest mismatch")
             }
-            Self::ResourceDigestMismatch {
-                name,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "immutable resource '{name}' digest mismatch: expected {expected}, computed {actual}"
-            ),
             Self::Integrity(e) => write!(f, "integrity error: {e}"),
             Self::Compile(e) => write!(f, "compile error: {e}"),
-            Self::Io(msg) => write!(f, "package I/O error: {msg}"),
+            Self::Io => f.write_str("package I/O error"),
         }
     }
 }
@@ -157,41 +139,41 @@ impl From<IntegrityError> for LmnkPackageError {
     }
 }
 
+impl From<SpecCompileFailure> for LmnkPackageError {
+    fn from(e: SpecCompileFailure) -> Self {
+        Self::Compile(e)
+    }
+}
+
 impl From<SpecCompileError> for LmnkPackageError {
     fn from(e: SpecCompileError) -> Self {
-        Self::Compile(e)
+        Self::Compile(SpecCompileFailure::from(&e))
     }
 }
 
 impl From<PathGuardError> for LmnkPackageError {
     fn from(e: PathGuardError) -> Self {
-        Self::InvalidEntryName(e.to_string())
+        match e {
+            PathGuardError::LengthExceeded { .. } => Self::LimitExceeded,
+            other => Self::InvalidEntryName(other),
+        }
     }
 }
 
 /// Validates a `.lmnkp` entry name using the shared OS-independent `path_policy`.
 pub(crate) fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
     if name.len() > LMNKP_MAX_NAME_BYTES {
-        return Err(LmnkPackageError::LimitExceeded(format!(
-            "entry name length {} exceeds {}",
-            name.len(),
-            LMNKP_MAX_NAME_BYTES
-        )));
+        return Err(LmnkPackageError::LimitExceeded);
     }
-    validate_archive_relative_path(name).map_err(|err| match err {
-        PathGuardError::LengthExceeded { len, max } => {
-            LmnkPackageError::LimitExceeded(format!("entry name length {len} exceeds {max}"))
-        }
-        other => LmnkPackageError::InvalidEntryName(format!("entry '{name}': {other}")),
-    })
+    validate_archive_relative_path(name).map_err(LmnkPackageError::from)
 }
 
 /// Enforces the **three-stage validation check** on every `.lmnkp` entry (both on pack and load):
 /// 1. Extension check: rejects any `.lmnkl` entry name (case-insensitive).
 /// 2. Binary flag check: inspects every entry bearing `"LMNK"` format signature regardless of
 ///    filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
-/// 3. Source-spec check: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
-///    `local_only` / `.lmnkl` state bindings, and `RESTRICT_EPHEMERAL`.
+/// 3. Source-spec check: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax
+///    errors, confined/local state bindings, and `RESTRICT_EPHEMERAL`.
 pub(crate) fn validate_portable_package_entry(
     name: &str,
     payload: &[u8],
@@ -199,9 +181,7 @@ pub(crate) fn validate_portable_package_entry(
     let lower = name.to_ascii_lowercase();
     let forbidden_local_ext = format!(".{EXT_LOCAL_STATE}");
     if lower.ends_with(&forbidden_local_ext) {
-        return Err(LmnkPackageError::LocalContamination(format!(
-            "entry '{name}' uses forbidden local-only .{EXT_LOCAL_STATE} extension"
-        )));
+        return Err(LmnkPackageError::LocalContamination);
     }
 
     if payload.len() >= CONTAINER_SIGNATURE_BYTES.len()
@@ -211,104 +191,36 @@ pub(crate) fn validate_portable_package_entry(
         if let Ok(hdr) = ContainerHeader::from_le_bytes(payload)
             && (hdr.container_flags & CONTAINER_FLAG_LOCAL) != 0
         {
-            return Err(LmnkPackageError::LocalContamination(format!(
-                "entry '{name}' carries forbidden CONTAINER_FLAG_LOCAL"
-            )));
+            return Err(LmnkPackageError::LocalContamination);
         }
         match ContainerView::parse(payload) {
             Ok(view) => {
                 if (view.header().container_flags & CONTAINER_FLAG_LOCAL) != 0 {
-                    return Err(LmnkPackageError::LocalContamination(format!(
-                        "entry '{name}' carries forbidden CONTAINER_FLAG_LOCAL"
-                    )));
+                    return Err(LmnkPackageError::LocalContamination);
                 }
             }
             Err(ContainerError::LocalContamination) => {
-                return Err(LmnkPackageError::LocalContamination(format!(
-                    "entry '{name}' rejected by core container local contamination gate"
-                )));
+                return Err(LmnkPackageError::LocalContamination);
             }
-            Err(err) => {
-                return Err(LmnkPackageError::MalformedArchive(format!(
-                    "entry '{name}' has LMNK format signature but failed container verification: {err:?}"
-                )));
+            Err(_) => {
+                return Err(LmnkPackageError::MalformedArchive);
             }
         }
     }
 
     let blueprint_ext = format!(".{EXT_BLUEPRINT}");
     if lower.ends_with(&blueprint_ext) {
-        let src = std::str::from_utf8(payload).map_err(|_| {
-            LmnkPackageError::MalformedArchive(format!("entry '{name}' is not valid UTF-8"))
-        })?;
-        let doc = parse_and_validate_lmnk(src).map_err(|e| {
-            LmnkPackageError::MalformedArchive(format!(
-                "entry '{name}' failed .{EXT_BLUEPRINT} spec validation: {e}"
-            ))
-        })?;
+        let src = std::str::from_utf8(payload).map_err(|_| LmnkPackageError::MalformedArchive)?;
+        let doc = parse_and_validate_lmnk(src).map_err(|_| LmnkPackageError::MalformedArchive)?;
         if doc.has_ephemeral_elements() {
-            return Err(LmnkPackageError::EphemeralPersistenceDenied(format!(
-                "entry '{name}' contains ephemeral restriction"
-            )));
+            return Err(LmnkPackageError::EphemeralPersistenceDenied);
         }
         if doc.has_local_elements() {
-            return Err(LmnkPackageError::LocalContamination(format!(
-                "entry '{name}' contains local_only space(s) or .lmnkl state path; detach local elements before packing"
-            )));
+            return Err(LmnkPackageError::LocalContamination);
         }
     }
 
     Ok(())
-}
-
-/// Formats a canonical deterministic JSON `manifest.json` without external serialization crates.
-#[must_use]
-pub fn format_manifest_json(
-    public_base_crc32: u32,
-    space_count: usize,
-    resource_count: usize,
-    hash_algorithm: HashAlgorithm,
-    source_entry: &str,
-) -> String {
-    let escaped_source = escape_json_str(source_entry);
-    format!(
-        concat!(
-            "{{\n",
-            "  \"format\": \"lmnkp\",\n",
-            "  \"format_version\": 2,\n",
-            "  \"schema\": \"v0.7.0\",\n",
-            "  \"public_base_crc32\": \"0x{pcrc:08x}\",\n",
-            "  \"space_count\": {spaces},\n",
-            "  \"resource_count\": {resources},\n",
-            "  \"hash_algorithm\": \"{algo}\",\n",
-            "  \"source_entry\": \"{source}\"\n",
-            "}}\n"
-        ),
-        pcrc = public_base_crc32,
-        spaces = space_count,
-        resources = resource_count,
-        algo = hash_algorithm,
-        source = escaped_source,
-    )
-}
-
-fn escape_json_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Deterministic PKZIP-2.0 Store-only (Method 0) `.lmnkp` package builder with 64B alignment and
@@ -332,7 +244,7 @@ impl LmnkPackageBuilder {
     ///
     /// # Errors
     /// Returns [`LmnkPackageError`] on invalid/duplicate names, capacity overflow, or validation-gate
-    /// rejection (`.lmnkl`, `CONTAINER_FLAG_LOCAL`, or `.lmnk` `local_only`/`ephemeral`).
+    /// rejection (`.lmnkl`, `CONTAINER_FLAG_LOCAL`, or confined/ephemeral `.lmnk`).
     pub fn add_entry(
         &mut self,
         name: impl Into<String>,
@@ -343,15 +255,10 @@ impl LmnkPackageBuilder {
         validate_package_entry_name(&name)?;
         validate_portable_package_entry(&name, &payload)?;
         if self.entries.len() >= LMNKP_MAX_ENTRIES {
-            return Err(LmnkPackageError::LimitExceeded(format!(
-                "entry count exceeds maximum {LMNKP_MAX_ENTRIES}"
-            )));
+            return Err(LmnkPackageError::LimitExceeded);
         }
         if payload.len() > LMNKP_MAX_PACKAGE_BYTES {
-            return Err(LmnkPackageError::LimitExceeded(format!(
-                "entry '{name}' payload ({} B) exceeds maximum {LMNKP_MAX_PACKAGE_BYTES}",
-                payload.len()
-            )));
+            return Err(LmnkPackageError::LimitExceeded);
         }
         let max_align_extra = if align_64 { 67 } else { 0 };
         let entry_wire_bytes = PKZIP_LFH_FIXED_BYTES
@@ -360,26 +267,20 @@ impl LmnkPackageBuilder {
             .and_then(|v| v.checked_add(name.len()))
             .and_then(|v| v.checked_add(max_align_extra))
             .and_then(|v| v.checked_add(payload.len()))
-            .ok_or_else(|| {
-                LmnkPackageError::LimitExceeded("archive wire size overflow".to_string())
-            })?;
+            .ok_or(LmnkPackageError::LimitExceeded)?;
         let projected_total = self
             .accumulated_bytes
             .checked_add(entry_wire_bytes)
             .and_then(|v| v.checked_add(PKZIP_EOCD_FIXED_BYTES))
-            .ok_or_else(|| {
-                LmnkPackageError::LimitExceeded("archive wire size overflow".to_string())
-            })?;
+            .ok_or(LmnkPackageError::LimitExceeded)?;
         if projected_total > LMNKP_MAX_PACKAGE_BYTES {
-            return Err(LmnkPackageError::LimitExceeded(format!(
-                "cumulative package size ({projected_total} B) exceeds maximum {LMNKP_MAX_PACKAGE_BYTES}"
-            )));
+            return Err(LmnkPackageError::LimitExceeded);
         }
         let canonical = name.to_ascii_lowercase();
         if self.seen_names.contains(&canonical) {
-            return Err(LmnkPackageError::InvalidEntryName(format!(
-                "duplicate entry '{name}' (case-insensitive collision)"
-            )));
+            return Err(LmnkPackageError::InvalidEntryName(
+                PathGuardError::DisallowedPathSyntax(PathSyntaxReason::CaseFoldingCollision),
+            ));
         }
         for existing in &self.entries {
             check_relative_path_pair_collision(&existing.name, &name)?;
@@ -394,21 +295,6 @@ impl LmnkPackageBuilder {
         Ok(self)
     }
 
-    /// Adds the canonical `manifest.json` entry (`align_64 = false`).
-    ///
-    /// # Errors
-    /// Propagates validation or capacity errors from [`Self::add_entry`].
-    pub fn add_manifest_json(
-        &mut self,
-        manifest_json: impl Into<String>,
-    ) -> Result<&mut Self, LmnkPackageError> {
-        self.add_entry(
-            LMNKP_ENTRY_MANIFEST,
-            manifest_json.into().into_bytes(),
-            false,
-        )
-    }
-
     /// Adds the canonical portable `source.lmnk` entry (`align_64 = false`).
     ///
     /// # Errors
@@ -420,17 +306,17 @@ impl LmnkPackageBuilder {
         self.add_entry(LMNKP_ENTRY_SOURCE, source_bytes, false)
     }
 
-    /// Adds a 64B-aligned sealed immutable resource container (`resources/<name>.bin`).
+    /// Adds a 64B-aligned raw immutable resource payload (`resources/<name>.bin`).
     ///
     /// # Errors
     /// Propagates validation or capacity errors from [`Self::add_entry`].
-    pub fn add_immutable_resource_container(
+    pub fn add_resource_bytes(
         &mut self,
         resource_name: &str,
-        container_bytes: Vec<u8>,
+        raw_bytes: Vec<u8>,
     ) -> Result<&mut Self, LmnkPackageError> {
         let entry_name = format!("{LMNKP_RESOURCE_PREFIX}{resource_name}.bin");
-        self.add_entry(entry_name, container_bytes, true)
+        self.add_entry(entry_name, raw_bytes, true)
     }
 
     /// Returns the remaining raw byte budget available before hitting `LMNKP_MAX_PACKAGE_BYTES`.
@@ -461,16 +347,12 @@ impl LmnkPackageBuilder {
     ) -> Result<Vec<u8>, LmnkPackageError> {
         for forbidden in [ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE] {
             if self.seen_names.contains(forbidden) {
-                return Err(LmnkPackageError::InvalidEntryName(format!(
-                    "integrity entry '{forbidden}' must be generated by build_sealed"
-                )));
+                return Err(LmnkPackageError::MalformedArchive);
             }
         }
         let extra_entries = 1usize + usize::from(signing_key.is_some());
         if self.entries.len() + extra_entries > LMNKP_MAX_ENTRIES {
-            return Err(LmnkPackageError::LimitExceeded(format!(
-                "entry count with integrity metadata exceeds {LMNKP_MAX_ENTRIES}"
-            )));
+            return Err(LmnkPackageError::LimitExceeded);
         }
 
         let refs: Vec<(&str, &[u8])> = self
@@ -543,8 +425,8 @@ impl LmnkPackageOwned {
             .get(entry.data_offset..entry.data_offset + entry.data_len)
     }
 
-    /// Verifies cryptographic archive integrity (`integrity.sha256` or `integrity.blake3` +
-    /// optional `signature.ed25519`) under `policy` via `cipher` and `sig_port`.
+    /// Verifies cryptographic archive integrity (`integrity.blake3` + optional `signature.ed25519`)
+    /// under `policy` via `cipher` and `sig_port`.
     ///
     /// # Errors
     /// Returns [`LmnkPackageError::Integrity`] if digest or signature verification fails.
@@ -559,9 +441,7 @@ impl LmnkPackageOwned {
             let payload = self
                 .bytes
                 .get(entry.data_offset..entry.data_offset + entry.data_len)
-                .ok_or_else(|| {
-                    LmnkPackageError::SpanViolation(format!("entry '{}' out of bounds", entry.name))
-                })?;
+                .ok_or(LmnkPackageError::SpanViolation)?;
             pairs.push((entry.name.as_str(), payload));
         }
         Ok(verify_archive_entries_integrity_with_port(
@@ -578,7 +458,7 @@ pub struct VerifiedPackage {
     pub archive: LmnkPackageOwned,
     /// Cryptographic digest and Ed25519 verification report.
     pub integrity: IntegrityReport,
-    /// Parsed and validated portable structure-only `.lmnk` document from `source.lmnk`.
+    /// Parsed and validated portable structure-only `.lmnk 1.0` document from `source.lmnk`.
     pub document: SpecDocument,
 }
 
@@ -603,286 +483,39 @@ impl VerifiedPackage {
         Ok((blueprint, audited))
     }
 
-    /// Extracts and verifies the raw payload bytes of a sealed immutable resource container
-    /// (`resources/<resource_name>.bin`) using `policy`, `cipher`, and `sig_port`.
+    /// Borrows the verified 64B-aligned raw payload bytes of an immutable resource
+    /// (`resources/<resource_name>.bin`) directly from the verified `.lmnkp` archive.
     ///
     /// # Errors
-    /// Returns [`LmnkPackageError`] if the resource container is missing, misaligned, fails
-    /// cryptographic verification, or lacks `CONTAINER_FLAG_IMMUTABLE`.
-    pub fn extract_immutable_resource_with_port(
-        &self,
-        resource_name: &str,
-        policy: &IntegrityPolicy,
-        cipher: &dyn StateSealCipher,
-        sig_port: &dyn SignatureVerifier,
-    ) -> Result<&[u8], LmnkPackageError> {
+    /// Returns [`LmnkPackageError::MalformedArchive`] if the entry is missing,
+    /// [`LmnkPackageError::AlignmentViolation`] if its offset is not 64B-aligned, or
+    /// [`LmnkPackageError::SpanViolation`] if its span is out of bounds.
+    pub fn extract_resource(&self, resource_name: &str) -> Result<&[u8], LmnkPackageError> {
         let entry_name = format!("{LMNKP_RESOURCE_PREFIX}{resource_name}.bin");
         let entry = self
             .archive
             .entries()
             .iter()
             .find(|e| e.name == entry_name)
-            .ok_or_else(|| {
-                LmnkPackageError::MalformedArchive(format!(
-                    "missing sealed immutable resource entry '{entry_name}'"
-                ))
-            })?;
+            .ok_or(LmnkPackageError::MalformedArchive)?;
         if (entry.data_offset & 63) != 0 {
-            return Err(LmnkPackageError::AlignmentViolation(format!(
-                "immutable resource '{entry_name}' offset {} is not 64B-aligned",
-                entry.data_offset
-            )));
+            return Err(LmnkPackageError::AlignmentViolation);
         }
-        let container_bytes = self
-            .archive
+        self.archive
             .entry_bytes(&entry_name)
-            .ok_or_else(|| LmnkPackageError::SpanViolation(entry_name.clone()))?;
-        let _rep = verify_container_integrity_with_port(container_bytes, policy, cipher, sig_port)?;
-        let view = ContainerView::parse(container_bytes).map_err(|e| {
-            LmnkPackageError::MalformedArchive(format!(
-                "resource container '{entry_name}' parse error: {e:?}"
-            ))
-        })?;
-        let hdr = view.header();
-        if hdr.profile_kind != CONTAINER_PROFILE_PACKAGE_ASSET {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "resource container '{entry_name}' unexpected profile_kind {}",
-                hdr.profile_kind
-            )));
-        }
-        if hdr.timestamp_epoch_sec != 0 {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "resource container '{entry_name}' must carry zero timestamp_epoch_sec"
-            )));
-        }
-        let flags = hdr.container_flags;
-        if (flags & CONTAINER_FLAG_LOCAL) != 0 {
-            return Err(LmnkPackageError::LocalContamination(format!(
-                "resource container '{entry_name}' unexpectedly carries CONTAINER_FLAG_LOCAL"
-            )));
-        }
-        if (flags & CONTAINER_FLAG_PORTABLE_PACKAGE) == 0 {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "resource container '{entry_name}' missing CONTAINER_FLAG_PORTABLE_PACKAGE"
-            )));
-        }
-        if (flags & CONTAINER_FLAG_IMMUTABLE) == 0 {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "resource container '{entry_name}' missing CONTAINER_FLAG_IMMUTABLE"
-            )));
-        }
-        view.find_section(SECTION_KIND_IMMUTABLE_ASSET)
-            .map(|(_, payload)| payload)
-            .ok_or_else(|| {
-                LmnkPackageError::MalformedArchive(format!(
-                    "resource container '{entry_name}' missing SECTION_KIND_IMMUTABLE_ASSET"
-                ))
-            })
-    }
-
-    fn resource_container_topology_crc32(
-        &self,
-        resource_name: &str,
-    ) -> Result<u32, LmnkPackageError> {
-        let entry_name = format!("{LMNKP_RESOURCE_PREFIX}{resource_name}.bin");
-        let container_bytes = self
-            .archive
-            .entry_bytes(&entry_name)
-            .ok_or_else(|| LmnkPackageError::SpanViolation(entry_name.clone()))?;
-        let view = ContainerView::parse(container_bytes).map_err(|e| {
-            LmnkPackageError::MalformedArchive(format!(
-                "resource container '{entry_name}' parse error: {e:?}"
-            ))
-        })?;
-        Ok(view.header().topology_crc32)
+            .ok_or(LmnkPackageError::SpanViolation)
     }
 }
 
-/// Strictly parses flat JSON key/value members of `manifest.json` (zero external deps, rejects
-/// duplicate keys, unknown keys, trailing garbage, and mismatched members).
-fn verify_manifest_json(
-    manifest_str: &str,
-    expected_public_base_crc32: u32,
-    expected_space_count: usize,
-    expected_resource_count: usize,
-    expected_algo: HashAlgorithm,
-) -> Result<(), LmnkPackageError> {
-    let trimmed = manifest_str.trim();
-    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return Err(LmnkPackageError::MalformedArchive(format!(
-            "'{LMNKP_ENTRY_MANIFEST}' is not a valid JSON object"
-        )));
-    };
-    let mut entries: BTreeMap<String, String> = BTreeMap::new();
-    let bytes = inner.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    let skip_ws = |idx: &mut usize| {
-        while *idx < n && bytes[*idx].is_ascii_whitespace() {
-            *idx += 1;
-        }
-    };
-    let parse_json_str = |idx: &mut usize| -> Result<String, LmnkPackageError> {
-        if *idx >= n || bytes[*idx] != b'"' {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "'{LMNKP_ENTRY_MANIFEST}' expected quoted JSON string"
-            )));
-        }
-        *idx += 1;
-        let mut out = String::new();
-        while *idx < n {
-            let b = bytes[*idx];
-            if b == b'"' {
-                *idx += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                *idx += 1;
-                if *idx >= n {
-                    return Err(LmnkPackageError::MalformedArchive(format!(
-                        "'{LMNKP_ENTRY_MANIFEST}' unterminated string escape"
-                    )));
-                }
-                match bytes[*idx] {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    _ => {
-                        return Err(LmnkPackageError::MalformedArchive(format!(
-                            "'{LMNKP_ENTRY_MANIFEST}' unsupported JSON escape"
-                        )));
-                    }
-                }
-                *idx += 1;
-                continue;
-            }
-            if b < 0x20 {
-                return Err(LmnkPackageError::MalformedArchive(format!(
-                    "'{LMNKP_ENTRY_MANIFEST}' raw control byte in JSON string"
-                )));
-            }
-            let ch = inner[*idx..]
-                .chars()
-                .next()
-                .ok_or_else(|| LmnkPackageError::MalformedArchive("invalid UTF-8".into()))?;
-            out.push(ch);
-            *idx += ch.len_utf8();
-        }
-        Err(LmnkPackageError::MalformedArchive(format!(
-            "'{LMNKP_ENTRY_MANIFEST}' unterminated JSON string"
-        )))
-    };
-
-    skip_ws(&mut i);
-    while i < n {
-        let key = parse_json_str(&mut i)?;
-        skip_ws(&mut i);
-        if i >= n || bytes[i] != b':' {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "'{LMNKP_ENTRY_MANIFEST}' expected ':' after key '{key}'"
-            )));
-        }
-        i += 1;
-        skip_ws(&mut i);
-        let val = if i < n && bytes[i] == b'"' {
-            format!("\"{}\"", parse_json_str(&mut i)?)
-        } else {
-            let start = i;
-            while i < n && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i == start {
-                return Err(LmnkPackageError::MalformedArchive(format!(
-                    "'{LMNKP_ENTRY_MANIFEST}' invalid JSON value for key '{key}'"
-                )));
-            }
-            inner[start..i].to_string()
-        };
-        if entries.insert(key.clone(), val).is_some() {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "'{LMNKP_ENTRY_MANIFEST}' contains duplicate JSON key '{key}'"
-            )));
-        }
-        skip_ws(&mut i);
-        if i < n {
-            if bytes[i] == b',' {
-                i += 1;
-                skip_ws(&mut i);
-                if i >= n {
-                    return Err(LmnkPackageError::MalformedArchive(format!(
-                        "'{LMNKP_ENTRY_MANIFEST}' trailing comma in JSON object"
-                    )));
-                }
-            } else {
-                return Err(LmnkPackageError::MalformedArchive(format!(
-                    "'{LMNKP_ENTRY_MANIFEST}' unexpected trailing lexeme in JSON object"
-                )));
-            }
-        }
-    }
-
-    let expected_crc_str = format!("\"0x{expected_public_base_crc32:08x}\"");
-    let expected_algo_str = format!("\"{expected_algo}\"");
-    let expected_source_str = format!("\"{LMNKP_ENTRY_SOURCE}\"");
-    let checks: &[(&str, &str)] = &[
-        ("format", "\"lmnkp\""),
-        ("format_version", "2"),
-        ("public_base_crc32", expected_crc_str.as_str()),
-        ("space_count", &expected_space_count.to_string()),
-        ("resource_count", &expected_resource_count.to_string()),
-        ("hash_algorithm", expected_algo_str.as_str()),
-        ("source_entry", expected_source_str.as_str()),
-    ];
-    for &(k, want) in checks {
-        let got = entries.get(k).map(String::as_str);
-        let ok = if k == "public_base_crc32" {
-            got.is_some_and(|g| g.eq_ignore_ascii_case(want))
-        } else {
-            got == Some(want)
-        };
-        if !ok {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "'{LMNKP_ENTRY_MANIFEST}' member '{k}' mismatch: expected {want}, got {got:?}"
-            )));
-        }
-    }
-    if let Some(schema) = entries.get("schema")
-        && (!schema.starts_with('"') || !schema.ends_with('"') || schema.len() < 3)
-    {
-        return Err(LmnkPackageError::MalformedArchive(format!(
-            "'{LMNKP_ENTRY_MANIFEST}' invalid schema member"
-        )));
-    }
-    for key in entries.keys() {
-        let known = matches!(
-            key.as_str(),
-            "format"
-                | "format_version"
-                | "schema"
-                | "public_base_crc32"
-                | "space_count"
-                | "resource_count"
-                | "hash_algorithm"
-                | "source_entry"
-        );
-        if !known {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "'{LMNKP_ENTRY_MANIFEST}' contains unexpected key '{key}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Pure `R1` `.lmnkp` packer taking a caller-supplied resource loader closure and cryptographic
-/// ports (`cipher`, `signing_key`).
+/// Pure `R1` `.lmnkp` Option A-1 packer taking a caller-supplied resource loader closure and
+/// cryptographic ports (`cipher`, `signing_key`).
+///
+/// Emits `source.lmnk`, 64B-aligned raw `resources/<name>.bin`, `integrity.blake3`, and optional
+/// `signature.ed25519` with zero JSON metadata and zero nested container wrapping.
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] on `.lmnk` spec/graph error, local/ephemeral contamination,
-/// missing or mismatched resource digest, or size/alignment error.
+/// Returns [`LmnkPackageError`] on `.lmnk 1.0` spec/graph error, local/ephemeral contamination,
+/// missing or mismatched resource BLAKE3 digest, or size/alignment error.
 pub fn pack_lmnk_with_loader_and_port<F>(
     spec_src: &str,
     detach_local: bool,
@@ -894,18 +527,12 @@ pub fn pack_lmnk_with_loader_and_port<F>(
 where
     F: FnMut(&str, &str, usize) -> Result<Vec<u8>, LmnkPackageError>,
 {
-    let raw_doc = parse_and_validate_lmnk(spec_src).map_err(SpecCompileError::from)?;
+    let raw_doc = parse_and_validate_lmnk(spec_src).map_err(SpecCompileFailure::from)?;
     if raw_doc.has_ephemeral_elements() {
-        return Err(LmnkPackageError::EphemeralPersistenceDenied(
-            "source .lmnk contains ephemeral restriction".to_string(),
-        ));
+        return Err(LmnkPackageError::EphemeralPersistenceDenied);
     }
     if !detach_local && raw_doc.has_local_elements() {
-        return Err(LmnkPackageError::LocalContamination(
-            "source .lmnk contains local_only space(s) or .lmnkl state path; \
-             pass detach_local = true to strip local subtrees"
-                .to_string(),
-        ));
+        return Err(LmnkPackageError::LocalContamination);
     }
 
     let portable_doc = if detach_local {
@@ -914,9 +541,7 @@ where
         raw_doc
     };
     if portable_doc.spaces.is_empty() {
-        return Err(LmnkPackageError::LocalContamination(
-            "no portable spaces remain after detaching local_only subtrees".to_string(),
-        ));
+        return Err(LmnkPackageError::LocalContamination);
     }
 
     let bp = compile_spec_to_blueprint(
@@ -925,19 +550,10 @@ where
         default_runtime_bounds(),
         default_runtime_residual(),
     )?;
-    let audited = audit_blueprint(&bp).map_err(SpecCompileError::from)?;
+    let _audited = audit_blueprint(&bp).map_err(SpecCompileFailure::from)?;
 
     let canonical_lmnk = portable_doc.render_canonical();
-    let manifest = format_manifest_json(
-        audited.public_base_crc32(),
-        audited.len(),
-        portable_doc.resources.len(),
-        hash_algo,
-        LMNKP_ENTRY_SOURCE,
-    );
-
     let mut builder = LmnkPackageBuilder::new();
-    builder.add_manifest_json(manifest)?;
     builder.add_source_lmnk(canonical_lmnk.into_bytes())?;
 
     for res in &portable_doc.resources {
@@ -950,39 +566,21 @@ where
         let expected_bytes = parse_hex_digest(expected_hex)?;
         let actual_bytes = cipher.digest(res_algo, &raw_bytes);
         if actual_bytes != expected_bytes {
-            return Err(LmnkPackageError::ResourceDigestMismatch {
-                name: res.name.clone(),
-                expected: expected_hex.to_string(),
-                actual: digest_to_hex(&actual_bytes),
-            });
+            return Err(LmnkPackageError::ResourceDigestMismatch);
         }
 
-        let sec = SectionInput {
-            kind: SECTION_KIND_IMMUTABLE_ASSET,
-            flags: 0,
-            payload: &raw_bytes,
-        };
-        let container_bytes = seal_container_sections_with_port(
-            CONTAINER_PROFILE_PACKAGE_ASSET,
-            CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
-            audited.public_base_crc32(),
-            WallClockSec::ZERO,
-            &[sec],
-            cipher,
-            signing_key,
-        )?;
-        builder.add_immutable_resource_container(&res.name, container_bytes)?;
+        builder.add_resource_bytes(&res.name, raw_bytes)?;
     }
 
     builder.build_sealed_with_port(hash_algo, cipher, signing_key)
 }
 
-/// Pure in-memory `.lmnkp` packer turning a `.lmnk` blueprint + in-memory resource slices
+/// Pure in-memory `.lmnkp` packer turning a `.lmnk 1.0` blueprint + in-memory resource slices
 /// `(resource_path, bytes)` into a sealed, 64B-aligned `.lmnkp` package with zero filesystem I/O.
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] on `.lmnk` spec or graph error, local/ephemeral contamination,
-/// missing or mismatched resource digest, or size/alignment error.
+/// Returns [`LmnkPackageError`] on `.lmnk 1.0` spec or graph error, local/ephemeral contamination,
+/// missing or mismatched resource BLAKE3 digest, or size/alignment error.
 pub fn pack_lmnk_bytes_to_lmnkp_with_port(
     spec_src: &str,
     resources: &[(&str, &[u8])],
@@ -1002,28 +600,26 @@ pub fn pack_lmnk_bytes_to_lmnkp_with_port(
                 .iter()
                 .find(|&&(p, _)| p == res_path || p == res_name)
             else {
-                return Err(LmnkPackageError::Io(format!(
-                    "in-memory resource '{res_name}' ('{res_path}') not supplied"
-                )));
+                return Err(LmnkPackageError::Io);
             };
             if raw.len() > remaining_budget {
-                return Err(LmnkPackageError::LimitExceeded(format!(
-                    "resource '{res_name}' exceeds remaining package byte cap ({remaining_budget} B)"
-                )));
+                return Err(LmnkPackageError::LimitExceeded);
             }
             Ok(raw.to_vec())
         },
     )
 }
 
-/// Verifies an untrusted `.lmnkp` byte buffer fail-closed via `cipher` and `sig_port`:
+/// Verifies an untrusted `.lmnkp` Option A-1 byte buffer fail-closed via `cipher` and `sig_port`:
 /// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, and three-stage validation.
-/// 2. Verifies archive-wide SHA-256 or BLAKE3 digest + Ed25519 signature under `policy`.
-/// 3. Parses `source.lmnk`, compiles `TopologyGraph`, verifies `manifest.json`, rejects undeclared
-///    surplus entries, and verifies every immutable resource container.
+/// 2. Verifies archive-wide BLAKE3 transcript (`integrity.blake3`) + optional/required Ed25519
+///    signature (`signature.ed25519`) under `policy`.
+/// 3. Parses `source.lmnk`, compiles and audits its blueprint, enforces exact entry-set equality
+///    (zero surplus/missing entries), checks 64B alignment on every `resources/<name>.bin`, and
+///    verifies each raw resource BLAKE3 digest against `source.lmnk`.
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] on any framing, validation-gate, integrity, resource, or `.lmnk`
+/// Returns [`LmnkPackageError`] on any framing, validation-gate, integrity, resource, or `.lmnk 1.0`
 /// spec failure.
 pub fn verify_lmnkp_with_port(
     bytes: Vec<u8>,
@@ -1034,35 +630,16 @@ pub fn verify_lmnkp_with_port(
     let archive = LmnkPackageOwned::from_bytes(bytes)?;
     let integrity = archive.verify_integrity_with_port(policy, cipher, sig_port)?;
 
-    let manifest_bytes = archive.entry_bytes(LMNKP_ENTRY_MANIFEST).ok_or_else(|| {
-        LmnkPackageError::MalformedArchive(format!(
-            "missing required entry '{LMNKP_ENTRY_MANIFEST}'"
-        ))
-    })?;
-    let manifest_str = std::str::from_utf8(manifest_bytes)
-        .map_err(|_| {
-            LmnkPackageError::MalformedArchive(format!(
-                "'{LMNKP_ENTRY_MANIFEST}' is not valid UTF-8"
-            ))
-        })?
-        .to_string();
-
-    let src_bytes = archive.entry_bytes(LMNKP_ENTRY_SOURCE).ok_or_else(|| {
-        LmnkPackageError::MalformedArchive(format!("missing required entry '{LMNKP_ENTRY_SOURCE}'"))
-    })?;
-    let src_str = std::str::from_utf8(src_bytes).map_err(|_| {
-        LmnkPackageError::MalformedArchive(format!("'{LMNKP_ENTRY_SOURCE}' is not valid UTF-8"))
-    })?;
-    let document = parse_and_validate_lmnk(src_str).map_err(SpecCompileError::from)?;
+    let src_bytes = archive
+        .entry_bytes(LMNKP_ENTRY_SOURCE)
+        .ok_or(LmnkPackageError::MalformedArchive)?;
+    let src_str = std::str::from_utf8(src_bytes).map_err(|_| LmnkPackageError::MalformedArchive)?;
+    let document = parse_and_validate_lmnk(src_str).map_err(SpecCompileFailure::from)?;
     if document.has_local_elements() {
-        return Err(LmnkPackageError::LocalContamination(
-            "verified package source.lmnk still contains local elements".to_string(),
-        ));
+        return Err(LmnkPackageError::LocalContamination);
     }
     if document.has_ephemeral_elements() {
-        return Err(LmnkPackageError::EphemeralPersistenceDenied(
-            "verified package source.lmnk contains ephemeral restriction".to_string(),
-        ));
+        return Err(LmnkPackageError::EphemeralPersistenceDenied);
     }
 
     let verified = VerifiedPackage {
@@ -1071,59 +648,39 @@ pub fn verify_lmnkp_with_port(
         document,
     };
 
-    let (_bp, audited) =
+    let (_bp, _audited) =
         verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
 
-    verify_manifest_json(
-        &manifest_str,
-        audited.public_base_crc32(),
-        audited.len(),
-        verified.document.resources.len(),
-        verified.integrity.algorithm,
-    )?;
-
     let mut allowed_entries: BTreeSet<String> = BTreeSet::new();
-    allowed_entries.insert(LMNKP_ENTRY_MANIFEST.to_string());
     allowed_entries.insert(LMNKP_ENTRY_SOURCE.to_string());
     allowed_entries.insert(match verified.integrity.algorithm {
         HashAlgorithm::Blake3 => ARCHIVE_ENTRY_BLAKE3.to_string(),
     });
-    allowed_entries.insert(ARCHIVE_ENTRY_SIGNATURE.to_string());
+    if verified
+        .archive
+        .entry_bytes(ARCHIVE_ENTRY_SIGNATURE)
+        .is_some()
+    {
+        allowed_entries.insert(ARCHIVE_ENTRY_SIGNATURE.to_string());
+    }
     for res in &verified.document.resources {
         allowed_entries.insert(format!("{LMNKP_RESOURCE_PREFIX}{}.bin", res.name));
     }
     for entry in verified.archive.entries() {
         if !allowed_entries.contains(&entry.name) {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "undeclared surplus entry '{}' in verified package",
-                entry.name
-            )));
+            return Err(LmnkPackageError::MalformedArchive);
         }
     }
 
     for res in &verified.document.resources {
-        let payload =
-            verified.extract_immutable_resource_with_port(&res.name, policy, cipher, sig_port)?;
-        let res_topo_crc = verified.resource_container_topology_crc32(&res.name)?;
-        if res_topo_crc != audited.public_base_crc32() {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "resource container '{}' topology_crc32 0x{res_topo_crc:08X} does not match \
-                 graph public_base_crc32 0x{:08X}",
-                res.name,
-                audited.public_base_crc32()
-            )));
-        }
+        let payload = verified.extract_resource(&res.name)?;
         let (res_algo, expected_hex) = match &res.digest {
             SpecHash::Blake3(h) => (HashAlgorithm::Blake3, h.as_str()),
         };
         let expected_bytes = parse_hex_digest(expected_hex)?;
         let actual_bytes = cipher.digest(res_algo, payload);
         if actual_bytes != expected_bytes {
-            return Err(LmnkPackageError::ResourceDigestMismatch {
-                name: res.name.clone(),
-                expected: expected_hex.to_string(),
-                actual: digest_to_hex(&actual_bytes),
-            });
+            return Err(LmnkPackageError::ResourceDigestMismatch);
         }
     }
 
@@ -1133,7 +690,7 @@ pub fn verify_lmnkp_with_port(
 /// Pure in-memory slice variant of [`verify_lmnkp_with_port`] performing zero filesystem I/O.
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] on any framing, validation-gate, integrity, resource, or `.lmnk`
+/// Returns [`LmnkPackageError`] on any framing, validation-gate, integrity, resource, or `.lmnk 1.0`
 /// spec failure.
 pub fn verify_lmnkp_bytes_with_port(
     bytes: &[u8],
@@ -1147,8 +704,8 @@ pub fn verify_lmnkp_bytes_with_port(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrity_codec::digest_to_hex;
     use crate::ports::CryptoError;
-    use crate::spec_compiler::compile_lmnk_source_to_audited_blueprint;
     use liminika_core::compute_crc32_ieee;
 
     #[derive(Clone, Copy)]
@@ -1195,13 +752,14 @@ mod tests {
     }
 
     #[test]
-    fn pack_and_verify_lmnkp_bytes_in_memory_roundtrip() {
+    fn pack_and_verify_lmnkp_option_a1_bytes_in_memory_roundtrip() {
         let crypto = StubCrypto;
-        let payload = b"pure-in-memory-immutable-asset-bytes";
+        let payload = b"pure-in-memory-raw-immutable-asset-bytes";
         let blake_hex = digest_to_hex(&crypto.digest(HashAlgorithm::Blake3, payload));
         let src = format!(
-            "resource r_mem {{\n    path = \"assets/mem.bin\"\n    blake3 = \"{blake_hex}\"\n}}\n\
-             space root {{\n    role = anchor\n    uses = r_mem\n}}\n"
+            "lmnk 1.0\n\
+             resource r_mem {{\n    path = \"assets/mem.bin\"\n    blake3 = \"{blake_hex}\"\n}}\n\
+             space root {{\n    uses = r_mem\n}}\n"
         );
         let bytes = pack_lmnk_bytes_to_lmnkp_with_port(
             &src,
@@ -1219,21 +777,28 @@ mod tests {
             &crypto,
         )
         .expect("pure in-memory verify");
+        let names: Vec<&str> = verified
+            .archive
+            .entries()
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["integrity.blake3", "resources/r_mem.bin", "source.lmnk"]
+        );
         let extracted = verified
-            .extract_immutable_resource_with_port(
-                "r_mem",
-                &IntegrityPolicy::RequireContentHash,
-                &crypto,
-                &crypto,
-            )
-            .expect("extract resource");
+            .extract_resource("r_mem")
+            .expect("extract raw resource");
         assert_eq!(extracted, payload);
+        // Confirm raw payload is stored directly (no nested LMNK container wrapper).
+        assert!(!extracted.starts_with(b"LMNK"));
     }
 
     #[test]
-    fn canonical_zip_manifest_and_surplus_entry_hardening_fail_closed() {
+    fn canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts() {
         let crypto = StubCrypto;
-        let src = "space root { role = anchor }\n";
+        let src = "lmnk 1.0\nspace root {}\n";
         let valid = pack_lmnk_bytes_to_lmnkp_with_port(
             src,
             &[],
@@ -1253,15 +818,16 @@ mod tests {
         {
             bad_time[cd_pos + 12] = 1;
         }
-        assert!(matches!(
+        assert_eq!(
             verify_lmnkp_with_port(
                 bad_time,
                 &IntegrityPolicy::RequireContentHash,
                 &crypto,
                 &crypto
-            ),
-            Err(LmnkPackageError::UnsupportedFeature(_))
-        ));
+            )
+            .unwrap_err(),
+            LmnkPackageError::UnsupportedFeature
+        );
 
         // 1b. Legacy zero DOS mod_date (0x0000 instead of 1980-01-01 0x0021) must fail closed.
         let mut zero_date = valid.clone();
@@ -1272,15 +838,16 @@ mod tests {
         {
             zero_date[cd_pos + 14..cd_pos + 16].copy_from_slice(&0x0000u16.to_le_bytes());
         }
-        assert!(matches!(
+        assert_eq!(
             verify_lmnkp_with_port(
                 zero_date,
                 &IntegrityPolicy::RequireContentHash,
                 &crypto,
                 &crypto
-            ),
-            Err(LmnkPackageError::UnsupportedFeature(_))
-        ));
+            )
+            .unwrap_err(),
+            LmnkPackageError::UnsupportedFeature
+        );
 
         // 1c. Verify fixed canonical 1980-01-01 00:00:00 DOS timestamp and OS-neutral metadata.
         assert_eq!(&valid[10..12], &0x0000u16.to_le_bytes());
@@ -1295,50 +862,8 @@ mod tests {
         assert_eq!(&valid[cd_pos + 36..cd_pos + 38], &0u16.to_le_bytes());
         assert_eq!(&valid[cd_pos + 38..cd_pos + 42], &0u32.to_le_bytes());
 
-        // 2. Tampered manifest.json (mismatched space_count) must fail closed even when resealed.
-        let (_, _, audited) = compile_lmnk_source_to_audited_blueprint(
-            src,
-            LMNKP_ENTRY_SOURCE,
-            default_runtime_bounds(),
-            default_runtime_residual(),
-        )
-        .expect("compile");
-        let bad_manifest = format!(
-            "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
-             \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 99,\n  \
-             \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
-             \"source_entry\": \"source.lmnk\"\n}}\n",
-            audited.public_base_crc32()
-        );
-        let mut b = LmnkPackageBuilder::new();
-        b.add_entry(LMNKP_ENTRY_MANIFEST, bad_manifest.into_bytes(), false)
-            .unwrap();
-        b.add_entry(LMNKP_ENTRY_SOURCE, src.as_bytes().to_vec(), false)
-            .unwrap();
-        let bad_manifest_zip = b
-            .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
-            .unwrap();
-        assert!(matches!(
-            verify_lmnkp_with_port(
-                bad_manifest_zip,
-                &IntegrityPolicy::RequireContentHash,
-                &crypto,
-                &crypto
-            ),
-            Err(LmnkPackageError::MalformedArchive(_))
-        ));
-
-        // 3. Undeclared surplus entry in a resealed archive must be rejected fail-closed.
-        let good_manifest = format!(
-            "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
-             \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 1,\n  \
-             \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
-             \"source_entry\": \"source.lmnk\"\n}}\n",
-            audited.public_base_crc32()
-        );
+        // 2. Undeclared surplus entry in a resealed archive must fail closed.
         let mut b2 = LmnkPackageBuilder::new();
-        b2.add_entry(LMNKP_ENTRY_MANIFEST, good_manifest.into_bytes(), false)
-            .unwrap();
         b2.add_entry(LMNKP_ENTRY_SOURCE, src.as_bytes().to_vec(), false)
             .unwrap();
         b2.add_entry("surplus/hidden.txt", b"extra".to_vec(), false)
@@ -1346,15 +871,43 @@ mod tests {
         let surplus_zip = b2
             .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             verify_lmnkp_with_port(
                 surplus_zip,
                 &IntegrityPolicy::RequireContentHash,
                 &crypto,
                 &crypto
-            ),
-            Err(LmnkPackageError::MalformedArchive(_))
-        ));
+            )
+            .unwrap_err(),
+            LmnkPackageError::MalformedArchive
+        );
+
+        // 3. Unaligned resource entry (`align_64 = false`) fails with AlignmentViolation.
+        let raw_payload = b"unaligned-resource-bytes";
+        let hex = digest_to_hex(&crypto.digest(HashAlgorithm::Blake3, raw_payload));
+        let res_src = format!(
+            "lmnk 1.0\nresource r0 {{\n    path = \"r0.bin\"\n    blake3 = \"{hex}\"\n}}\nspace root {{ uses = r0 }}\n"
+        );
+        let mut b_unaligned = LmnkPackageBuilder::new();
+        b_unaligned
+            .add_entry(LMNKP_ENTRY_SOURCE, res_src.into_bytes(), false)
+            .unwrap();
+        b_unaligned
+            .add_entry("resources/r0.bin", raw_payload.to_vec(), false)
+            .unwrap();
+        let unaligned_zip = b_unaligned
+            .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
+            .unwrap();
+        assert_eq!(
+            verify_lmnkp_with_port(
+                unaligned_zip,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto
+            )
+            .unwrap_err(),
+            LmnkPackageError::AlignmentViolation
+        );
     }
 
     #[test]
@@ -1362,14 +915,14 @@ mod tests {
         let crypto = StubCrypto;
         let entries_a = [
             ("resources/zeta.bin", b"zeta-payload".to_vec(), true),
-            ("manifest.json", b"{}".to_vec(), false),
+            ("source.lmnk", b"lmnk 1.0\nspace r {}\n".to_vec(), false),
             ("resources/alpha.bin", b"alpha-payload".to_vec(), true),
             ("notes/readme.txt", b"hello".to_vec(), false),
         ];
         let entries_b = [
             ("notes/readme.txt", b"hello".to_vec(), false),
             ("resources/alpha.bin", b"alpha-payload".to_vec(), true),
-            ("manifest.json", b"{}".to_vec(), false),
+            ("source.lmnk", b"lmnk 1.0\nspace r {}\n".to_vec(), false),
             ("resources/zeta.bin", b"zeta-payload".to_vec(), true),
         ];
 
@@ -1403,10 +956,10 @@ mod tests {
             names,
             vec![
                 "integrity.blake3",
-                "manifest.json",
                 "notes/readme.txt",
                 "resources/alpha.bin",
                 "resources/zeta.bin",
+                "source.lmnk",
             ]
         );
 
@@ -1450,7 +1003,6 @@ mod tests {
             .add_entry("b.bin", b"2".to_vec(), false)
             .expect("b");
         let mut forged = sorted_b.build().expect("build sorted");
-        // Swap every occurrence of `a.bin` <-> `b.bin` so LFH+CD stay consistent except order.
         for idx in 0..forged.len().saturating_sub(5) {
             if &forged[idx..idx + 5] == b"a.bin" {
                 forged[idx] = b'b';
@@ -1458,13 +1010,12 @@ mod tests {
                 forged[idx] = b'a';
             }
         }
-        assert!(matches!(
-            LmnkPackageOwned::from_bytes(forged),
-            Err(LmnkPackageError::MalformedArchive(_))
-        ));
+        assert_eq!(
+            LmnkPackageOwned::from_bytes(forged).unwrap_err(),
+            LmnkPackageError::MalformedArchive
+        );
 
-        // Forged decode-side directory case-folding collision ("Resources/a.bin" + "resources/b.bin")
-        // must also fail closed inside `parse_and_validate_zip_bytes` even if built externally.
+        // Forged decode-side directory case-folding collision must also fail closed.
         let mut forged_case_b = LmnkPackageBuilder::new();
         forged_case_b
             .add_entry("Xesources/a.bin", b"1".to_vec(), false)

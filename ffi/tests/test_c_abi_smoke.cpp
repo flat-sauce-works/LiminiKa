@@ -758,18 +758,21 @@ void test_container() {
 
     lmnk_container_write_params_t wp{};
     wp.struct_size = static_cast<uint32_t>(sizeof(wp));
-    wp.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT | LMNK_CONTAINER_FLAG_IMMUTABLE;
+    wp.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT;
     wp.topology_crc32 = 0x12345678U;
     wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_STATE);
     wp.format_minor = 0U;
     wp.timestamp_epoch_sec = 1700000000ULL;
 
-    // profile_kind == 0 and non-zero format_minor fail closed.
+    // profile_kind == 0, undefined upstream 3..=0x7FFF, and non-zero format_minor fail closed.
     lmnk_container_write_params_t bad_wp = wp;
-    bad_wp.profile_kind = 0U;
     size_t required = 0U;
-    LMNK_CHECK(lmnk_container_write(&bad_wp, sections, 2U, nullptr, 0U, &required) ==
-               LMNK_ERR_INVALID_ARGUMENT);
+    const uint16_t bad_profiles[4] = {0U, 3U, 4U, 0x7FFFU};
+    for (size_t i = 0U; i < 4U; ++i) {
+        bad_wp.profile_kind = bad_profiles[i];
+        LMNK_CHECK(lmnk_container_write(&bad_wp, sections, 2U, nullptr, 0U, &required) ==
+                   LMNK_ERR_INVALID_ARGUMENT);
+    }
     bad_wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_STATE);
     bad_wp.format_minor = 1U;
     LMNK_CHECK(lmnk_container_write(&bad_wp, sections, 2U, nullptr, 0U, &required) ==

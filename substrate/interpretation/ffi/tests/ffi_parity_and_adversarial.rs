@@ -11,11 +11,10 @@ use core::mem::{MaybeUninit, align_of, size_of};
 use core::ptr;
 
 use liminika_core::{
-    BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
-    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_FORMAT_VERSION,
-    CONTAINER_PROFILE_STATE, CONTAINER_SIGNATURE, SECTION_KIND_BLAKE3_DIGEST,
-    SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, TraceBank,
-    TraceDeposit,
+    BoundBank, BoundSummary, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_FORMAT_VERSION, CONTAINER_PROFILE_STATE,
+    CONTAINER_SIGNATURE, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+    SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, TraceBank, TraceDeposit,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -561,7 +560,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         LmnkSectionInput {
             payload: sec_custom.as_ptr(),
             payload_len: sec_custom.len(),
-            kind: 0x0200,
+            kind: 0x0400,
             flags: 0,
             reserved: 0,
         },
@@ -569,7 +568,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
 
     let mut wp = LmnkContainerWriteParams {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
-        container_flags: CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_IMMUTABLE,
+        container_flags: CONTAINER_FLAG_SNAPSHOT,
         topology_crc32: 0xCAFE_BABE,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,

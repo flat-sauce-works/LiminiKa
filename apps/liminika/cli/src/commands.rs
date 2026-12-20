@@ -12,6 +12,7 @@
 //! - `inspect <file.lmnk> [--mermaid] [--detach-local] [--json]`
 //! - `keygen --secret <secret.key> --public <public.pub> [--force] [--json]`
 //! - `init <out.lmnk> [--force] [--json]`
+//! - `hash <file>`
 
 use std::fmt::{self, Write as _};
 use std::io::Write;
@@ -31,9 +32,10 @@ use liminika_platform_fs::{
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
     EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError, IntegrityPolicy, KeyProvider,
-    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PathGuardError, SpecCompileError, TelemetryScope,
-    TopologyGraph, VerifyingPublicKey, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual, digest_to_hex, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
+    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PathGuardError, SpecCompileError,
+    SpecCompileFailure, StateSealCipher, TelemetryScope, TopologyGraph, VerifyingPublicKey,
+    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
+    pack_lmnk_with_loader_and_port, scrub_vec_capacity,
 };
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 
@@ -129,6 +131,11 @@ pub enum CliCommand {
         /// Emit canonical machine-readable JSON output with zero host paths.
         json: bool,
     },
+    /// Compute the canonical lowercase 64-hex BLAKE3 digest of a bounded regular file.
+    Hash {
+        /// Path to the regular file to hash (`<= LMNKP_MAX_PACKAGE_BYTES`).
+        input: PathBuf,
+    },
 }
 
 /// Structured fail-closed error returned by `liminika-cli`.
@@ -165,8 +172,8 @@ impl CliError {
             Self::Compile(_) => 3,
             Self::Integrity(IntegrityError::Io(_) | IntegrityError::RngFailed) => 1,
             Self::Integrity(_) => 3,
-            Self::Package(LmnkPackageError::Io(_)) => 1,
-            Self::Package(LmnkPackageError::Compile(SpecCompileError::Spec(_))) => 1,
+            Self::Package(LmnkPackageError::Io) => 1,
+            Self::Package(LmnkPackageError::Compile(SpecCompileFailure::Spec { .. })) => 1,
             Self::Package(LmnkPackageError::Integrity(
                 IntegrityError::Io(_) | IntegrityError::RngFailed,
             )) => 1,
@@ -182,11 +189,11 @@ impl CliError {
             Self::PathGuard(_) => "path_guard_rejected",
             Self::Compile(SpecCompileError::Spec(_)) => "spec_parse_error",
             Self::Compile(_) => "policy_compile_rejected",
-            Self::Package(LmnkPackageError::LocalContamination(_)) => "package_local_contamination",
-            Self::Package(LmnkPackageError::EphemeralPersistenceDenied(_)) => {
+            Self::Package(LmnkPackageError::LocalContamination) => "package_local_contamination",
+            Self::Package(LmnkPackageError::EphemeralPersistenceDenied) => {
                 "package_ephemeral_denied"
             }
-            Self::Package(LmnkPackageError::Io(_)) => "package_io_error",
+            Self::Package(LmnkPackageError::Io) => "package_io_error",
             Self::Package(_) => "package_verification_failed",
             Self::Integrity(IntegrityError::Io(_) | IntegrityError::RngFailed) => {
                 "integrity_io_error"
@@ -271,6 +278,7 @@ where
         "inspect" => parse_inspect_args(&mut it),
         "keygen" => parse_keygen_args(&mut it),
         "init" => parse_init_args(&mut it),
+        "hash" => parse_hash_args(&mut it),
         other => Err(CliError::Usage(format!(
             "unknown subcommand '{other}' (run `liminika --help`)"
         ))),
@@ -489,6 +497,30 @@ fn parse_init_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     })
 }
 
+fn parse_hash_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut input: Option<PathBuf> = None;
+    for arg in it.by_ref() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            s if s.starts_with('-') => {
+                return Err(CliError::Usage(format!("unknown flag '{s}' for `hash`")));
+            }
+            path => {
+                if input.is_some() {
+                    return Err(CliError::Usage(
+                        "`hash` accepts exactly one <file> argument".to_string(),
+                    ));
+                }
+                input = Some(PathBuf::from(path));
+            }
+        }
+    }
+    let Some(input) = input else {
+        return Err(CliError::Usage("liminika hash <file>".to_string()));
+    };
+    Ok(CliCommand::Hash { input })
+}
+
 fn parse_inspect_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut input: Option<PathBuf> = None;
     let mut mermaid = false;
@@ -670,6 +702,7 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             force,
             json,
         } => cmd_init(output, *force, *json, out),
+        CliCommand::Hash { input } => cmd_hash(input, out),
     }
 }
 
@@ -688,6 +721,7 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
                liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local] [--json]\n\
                liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]\n\
                liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]\n\
+               liminika hash <file>\n\
                liminika --version | --help",
             env!("CARGO_PKG_VERSION")
         ),
@@ -714,12 +748,7 @@ fn read_lmnk_bounded(path: &Path) -> Result<String, CliError> {
 fn read_lmnkp_bounded(path: &Path) -> Result<Vec<u8>, CliError> {
     read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
         LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
-        LocalFileIoError::LimitExceeded => {
-            CliError::Package(LmnkPackageError::LimitExceeded(format!(
-                "'{}' exceeds maximum package ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)",
-                path.display()
-            )))
-        }
+        LocalFileIoError::LimitExceeded => CliError::Package(LmnkPackageError::LimitExceeded),
         other => CliError::Io(format!("cannot read '{}': {other}", path.display())),
     })
 }
@@ -896,26 +925,14 @@ fn cmd_pack<W: Write>(args: &PackArgs<'_>, out: &mut W) -> Result<(), CliError> 
         args.hash,
         &AuditedCryptoProvider,
         key_ref,
-        |res_name, res_path, remaining_budget| {
-            let root = inferred_root.ok_or_else(|| {
-                LmnkPackageError::Io(format!(
-                    "resource '{res_name}' requires asset_root directory to read '{res_path}'"
-                ))
-            })?;
+        |_res_name, res_path, remaining_budget| {
+            let root = inferred_root.ok_or(LmnkPackageError::Io)?;
             match read_confined_bounded_file(root, res_path, remaining_budget as u64) {
                 Ok(Some((_, raw_bytes))) => Ok(raw_bytes),
-                Ok(None) => Err(LmnkPackageError::Io(format!(
-                    "cannot open resource '{res_name}' at '{res_path}': not found"
-                ))),
+                Ok(None) => Err(LmnkPackageError::Io),
                 Err(LocalFileIoError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
-                Err(LocalFileIoError::LimitExceeded) => {
-                    Err(LmnkPackageError::LimitExceeded(format!(
-                        "resource '{res_name}' exceeds remaining package byte cap ({remaining_budget} B)"
-                    )))
-                }
-                Err(err) => Err(LmnkPackageError::Io(format!(
-                    "cannot read resource '{res_name}' at '{res_path}': {err}"
-                ))),
+                Err(LocalFileIoError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded),
+                Err(_) => Err(LmnkPackageError::Io),
             }
         },
     )?;
@@ -1428,6 +1445,22 @@ fn cmd_init<W: Write>(output: &Path, force: bool, json: bool, out: &mut W) -> Re
     )
 }
 
+fn cmd_hash<W: Write>(input: &Path, out: &mut W) -> Result<(), CliError> {
+    let bytes =
+        read_bounded_file(input, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
+            LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
+            LocalFileIoError::LimitExceeded => CliError::Io(format!(
+                "'{}' exceeds maximum hash file ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)",
+                input.display()
+            )),
+            other => CliError::Io(format!("cannot read '{}': {other}", input.display())),
+        })?;
+    let digest = AuditedCryptoProvider.digest(HashAlgorithm::Blake3, &bytes);
+    let hex = digest_to_hex(&digest);
+    out.write_all(format!("{hex}\n").as_bytes())
+        .map_err(|e| CliError::Io(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1543,6 +1576,16 @@ mod tests {
             }
         );
 
+        assert_eq!(
+            parse_cli_args(["hash", "assets/table.bin"]).unwrap(),
+            CliCommand::Hash {
+                input: PathBuf::from("assets/table.bin"),
+            }
+        );
+        assert!(parse_cli_args(["hash"]).is_err());
+        assert!(parse_cli_args(["hash", "a.bin", "b.bin"]).is_err());
+        assert!(parse_cli_args(["hash", "--unknown", "a.bin"]).is_err());
+
         assert!(parse_cli_args(["pack", "a.lmnk", "--out", "b.lmnkp", "--hash", "md5"]).is_err());
         assert!(
             parse_cli_args(["keygen", "--secret", "same.key", "--public", "same.key"]).is_err()
@@ -1590,7 +1633,7 @@ mod tests {
         ));
 
         let bad_lmnk = tmp.join("bad_syntax.lmnk");
-        fs::write(&bad_lmnk, "space broken {").expect("write bad lmnk");
+        fs::write(&bad_lmnk, "lmnk 1.0\nspace broken {").expect("write bad lmnk");
         assert!(matches!(
             execute_command(
                 &CliCommand::Check {
@@ -1623,7 +1666,7 @@ mod tests {
         fs::write(&bad_pub, b"short_key").expect("write bad pubkey");
         let valid_lmnk = tmp.join("ok.lmnk");
         let valid_pkg = tmp.join("ok.lmnkp");
-        fs::write(&valid_lmnk, "space root { role = anchor }\n").expect("write ok lmnk");
+        fs::write(&valid_lmnk, "lmnk 1.0\nspace root { role = anchor }\n").expect("write ok lmnk");
         execute_command(
             &CliCommand::Pack {
                 input: valid_lmnk,
@@ -1654,7 +1697,7 @@ mod tests {
         // Genuine CliError::SimulationFailed via execute_command on a valid `.lmnk` exceeding
         // MAX_SIMULATION_SPACES (256).
         let oversize_lmnk = tmp.join("oversize_sim.lmnk");
-        let mut oversize_src = String::new();
+        let mut oversize_src = String::from("lmnk 1.0\n");
         for i in 0..=crate::simulate::MAX_SIMULATION_SPACES {
             oversize_src.push_str(&format!("space s{i} {{ role = anchor }}\n"));
         }

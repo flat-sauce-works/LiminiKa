@@ -599,7 +599,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         &crypto,
         Some(&sk2),
     );
-    let detach_reject_ok = matches!(reject_err, Err(LmnkPackageError::LocalContamination(_)));
+    let detach_reject_ok = matches!(reject_err, Err(LmnkPackageError::LocalContamination));
 
     let detached_pkg = pack_lmnk_bytes_to_lmnkp_with_port(
         &raw_lmnk,

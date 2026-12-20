@@ -713,8 +713,7 @@ fn run_proof1_paired_accuracy(
         &crypto,
         Some(&kp),
     );
-    let reject_without_detach_ok =
-        matches!(reject_res, Err(LmnkPackageError::LocalContamination(_)));
+    let reject_without_detach_ok = matches!(reject_res, Err(LmnkPackageError::LocalContamination));
     if !reject_without_detach_ok {
         return Err("pack without detach_local unexpectedly succeeded".into());
     }

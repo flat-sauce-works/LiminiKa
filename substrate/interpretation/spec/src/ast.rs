@@ -1,22 +1,31 @@
 // name: substrate/interpretation/spec/src/ast.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Structure-only declarative AST for universal `.lmnk` boundary blueprints (`0` dependencies,
+//! Structure-only declarative AST for `.lmnk 1.0` boundary blueprints (`0` dependencies,
 //! `#![forbid(unsafe_code)]`).
 //!
-//! Declares strictly structural elements:
-//! - Content-addressed immutable [`ResourceDecl`] references (BLAKE3 only, zero weak or legacy
-//!   hashes).
-//! - Hierarchical [`SpaceDecl`] nodes (`parent`, `parent_port`, `kind`, `role`, `tags`,
-//!   `restrict`, `local_only`, optional `state`, optional `sig_hint`, optional discrete
-//!   `decay_unit_sec` / `parent_decay_epochs`, optional non-unfolding `observes`).
-//! - Explicit [`PortDecl`] and [`LaneDecl`] structural wiring.
+//! Declares strictly structural elements along six orthogonal axes:
+//! - `domain = state | contact | trace | verify`
+//! - `zone = public | confined`
+//! - `mode = strict | residual`
+//! - `bypass = true | false`
+//! - `temporal = temporal | timeless`
+//! - `cadence = <u32><s|m|h|d>` (plus depth >= 2 `parent_decay_epochs`)
+//!
+//! Plus content-addressed immutable [`ResourceDecl`] references (BLAKE3 only) and optional
+//! explicit [`PortDecl`] and [`LaneDecl`] structural wiring.
 //!
 //! Zero floating-point weights, zero empirical tuning parameters, and zero domain-specific jargon
 //! appear anywhere in this AST.
 
 use std::collections::BTreeSet;
 use std::fmt;
+
+/// Supported `.lmnk` specification major version (`1`).
+pub const LMNK_SPEC_VERSION_MAJOR: u16 = 1;
+
+/// Supported `.lmnk` specification minor version (`0`).
+pub const LMNK_SPEC_VERSION_MINOR: u16 = 0;
 
 /// Source location (`1`-based line and column) attached to every declaration and error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,7 +67,7 @@ impl SpecHash {
     }
 }
 
-/// Content-addressed immutable external resource declared at top level in `.lmnk`.
+/// Content-addressed immutable external resource declared at top level in `.lmnk 1.0`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceDecl {
     /// Unique identifier referenced by `uses = <name>` inside spaces.
@@ -71,18 +80,61 @@ pub struct ResourceDecl {
     pub span: Span,
 }
 
+/// Confinement zone of a space (`zone = public | confined`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SpecZone {
+    /// Portable public space (`zone = public`, default).
+    #[default]
+    Public,
+    /// Strictly local confined space (`zone = confined`, expands to `local_only | no_egress`
+    /// without auto-stamping `POLICY_TAG_SECRET`; stripped by `--detach-local`).
+    Confined,
+}
+
+impl SpecZone {
+    /// Returns the canonical `.lmnk 1.0` keyword (`"public"` or `"confined"`).
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Confined => "confined",
+        }
+    }
+}
+
+/// Kernel arbitration mode of a space (`mode = strict | residual`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SpecKernelMode {
+    /// Strict arbitration mode (`mode = strict`, default).
+    #[default]
+    Strict,
+    /// Residual emission arbitration mode (`mode = residual`).
+    Residual,
+}
+
+impl SpecKernelMode {
+    /// Returns the canonical `.lmnk 1.0` keyword (`"strict"` or `"residual"`).
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Residual => "residual",
+        }
+    }
+}
+
 /// Structural temporal ontology of a space mirroring `Lv.0 TemporalKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SpecTemporalKind {
-    /// Concrete time-owning space (`kind = temporal`, default).
+    /// Concrete time-owning space (`temporal = temporal`, default).
     #[default]
     Temporal,
-    /// Passive timeless abstract space (`kind = timeless`, frozen clock and residual).
+    /// Passive timeless abstract space (`temporal = timeless`, frozen clock and residual).
     Timeless,
 }
 
 impl SpecTemporalKind {
-    /// Returns the canonical `.lmnk` keyword (`"temporal"` or `"timeless"`).
+    /// Returns the canonical `.lmnk 1.0` keyword (`"temporal"` or `"timeless"`).
     #[must_use]
     pub const fn keyword(self) -> &'static str {
         match self {
@@ -112,7 +164,7 @@ pub enum SpecRootDomain {
 }
 
 impl SpecRootDomain {
-    /// Returns the canonical `.lmnk` keyword (`"state"`, `"contact"`, `"trace"`, or `"verify"`).
+    /// Returns the canonical `.lmnk 1.0` keyword (`"state"`, `"contact"`, `"trace"`, or `"verify"`).
     #[must_use]
     pub const fn keyword(self) -> &'static str {
         match self {
@@ -154,7 +206,7 @@ pub enum SpecPortRole {
 }
 
 impl SpecPortRole {
-    /// Returns the canonical `.lmnk` keyword.
+    /// Returns the canonical `.lmnk 1.0` keyword.
     #[must_use]
     pub const fn keyword(self) -> &'static str {
         match self {
@@ -181,7 +233,8 @@ impl SpecPortRole {
     }
 }
 
-/// Policy tag bits mirroring `Lv.0 POLICY_TAG_*`.
+/// Policy tag bits mirroring `Lv.0 POLICY_TAG_*` (local confinement is expressed solely via
+/// `zone = confined`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecPolicyTag {
     /// Sensitive/confidential data (`POLICY_TAG_SECRET`, bit 0).
@@ -194,12 +247,10 @@ pub enum SpecPolicyTag {
     Destructive,
     /// Host-pinned guard anchor (`POLICY_TAG_PINNED_GUARD`, bit 6).
     PinnedGuard,
-    /// Local-only execution confinement (`POLICY_TAG_LOCAL_ONLY`, bit 7).
-    LocalOnly,
 }
 
 impl SpecPolicyTag {
-    /// Returns the canonical `.lmnk` keyword.
+    /// Returns the canonical `.lmnk 1.0` keyword.
     #[must_use]
     pub const fn keyword(self) -> &'static str {
         match self {
@@ -208,7 +259,6 @@ impl SpecPolicyTag {
             Self::EgressSink => "egress_sink",
             Self::Destructive => "destructive",
             Self::PinnedGuard => "pinned_guard",
-            Self::LocalOnly => "local_only",
         }
     }
 
@@ -221,16 +271,14 @@ impl SpecPolicyTag {
             Self::EgressSink => 1 << 2,
             Self::Destructive => 1 << 3,
             Self::PinnedGuard => 1 << 6,
-            Self::LocalOnly => 1 << 7,
         }
     }
 }
 
-/// Static confinement restrictions mirroring `Lv.0 RESTRICT_*`.
+/// Static confinement restrictions mirroring `Lv.0 RESTRICT_*` (local confinement is expressed
+/// solely via `zone = confined`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecRestrict {
-    /// Local-only (`RESTRICT_LOCAL_ONLY`, bit 0).
-    LocalOnly,
     /// Never emit to egress (`RESTRICT_NO_EGRESS`, bit 1).
     NoEgress,
     /// Ephemeral non-committing state (`RESTRICT_EPHEMERAL`, bit 2).
@@ -240,11 +288,10 @@ pub enum SpecRestrict {
 }
 
 impl SpecRestrict {
-    /// Returns the canonical `.lmnk` keyword.
+    /// Returns the canonical `.lmnk 1.0` keyword.
     #[must_use]
     pub const fn keyword(self) -> &'static str {
         match self {
-            Self::LocalOnly => "local_only",
             Self::NoEgress => "no_egress",
             Self::Ephemeral => "ephemeral",
             Self::Pinned => "pinned",
@@ -255,7 +302,6 @@ impl SpecRestrict {
     #[must_use]
     pub const fn bit(self) -> u8 {
         match self {
-            Self::LocalOnly => 1 << 0,
             Self::NoEgress => 1 << 1,
             Self::Ephemeral => 1 << 2,
             Self::Pinned => 1 << 4,
@@ -308,7 +354,7 @@ pub enum ParentPortRef {
     Slot(u8),
 }
 
-/// Declarative structure-only space node inside a `.lmnk` document.
+/// Declarative structure-only space node inside a `.lmnk 1.0` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceDecl {
     /// Globally unique space identifier within the `.lmnk` document.
@@ -317,48 +363,48 @@ pub struct SpaceDecl {
     pub parent: Option<String>,
     /// Port slot on the parent space where this child folds.
     pub parent_port: Option<ParentPortRef>,
-    /// Temporal ontology of this space (`temporal` or `timeless`).
-    pub kind: SpecTemporalKind,
-    /// Optional explicit root domain (`state` / `contact` / `trace` / `verify`).
+    /// Axis 1: optional explicit root domain (`state` / `contact` / `trace` / `verify`).
     /// When omitted, root spaces default to [`SpecRootDomain::State`] and child spaces inherit
     /// their parent's resolved root domain.
     pub domain: Option<SpecRootDomain>,
+    /// Axis 2: confinement zone (`public` default, or `confined` stripped by `--detach-local`).
+    pub zone: SpecZone,
+    /// Axis 3: kernel arbitration mode (`strict` default, or `residual`).
+    pub mode: SpecKernelMode,
+    /// Axis 4: enables nominal stationary early return (`bypass = true` default).
+    pub bypass: bool,
+    /// Axis 5: temporal ontology of this space (`temporal` default, or `timeless`).
+    pub temporal: SpecTemporalKind,
+    /// Axis 6: optional discrete wall-clock cadence in seconds (`cadence = <u32><s|m|h|d>`,
+    /// permitted strictly at `depth <= 1` and forbidden on `temporal = timeless`).
+    pub cadence_sec: Option<u32>,
+    /// Optional discrete parent step-turn interval for absence decay (required for absence decay
+    /// at `depth >= 2`; forbidden on `temporal = timeless`).
+    pub parent_decay_epochs: Option<u32>,
     /// Structural role flags (`PORT_ROLE_*`).
     pub roles: Vec<SpecPortRole>,
     /// Space-level policy tags (`POLICY_TAG_*`).
     pub tags: Vec<SpecPolicyTag>,
     /// Space-level confinement restrictions (`RESTRICT_*`).
     pub restricts: Vec<SpecRestrict>,
-    /// `true` when confined strictly to local execution (hard-rejected in `.lmnkp` unless detached).
-    pub local_only: bool,
-    /// Enables nominal stationary early return (`TOPOLOGY_FLAG_ALLOW_BYPASS`).
-    pub allow_bypass: bool,
-    /// Enables lazy fractal subspace unfolding (synthesizes a 16-port canonical hub when ports are
-    /// omitted).
-    pub allow_unfold: bool,
     /// Optional local-only `.lmnkl` dormant state relative path.
     pub state_path: Option<String>,
-    /// Optional static 32-bit `locality_sig` hint for zero-unfold dormant locality matching.
-    pub sig_hint: u32,
-    /// Optional discrete space-local time granularity in seconds (`0` disables absence decay;
-    /// permitted strictly at `depth <= 1`).
-    pub decay_unit_sec: Option<u32>,
-    /// Optional discrete parent step-turn interval for absence decay (`0` disables; required
-    /// for absence decay at `depth >= 2`).
-    pub parent_decay_epochs: Option<u32>,
+    /// Optional explicit 32-bit `locality_sig` hint; derived deterministically when omitted.
+    pub sig_hint: Option<u32>,
     /// Declared space-level non-unfolding cross-boundary observation targets.
     pub observes: Vec<String>,
     /// Declared top-level resource names referenced by this space.
     pub uses: Vec<String>,
-    /// Explicit port declarations (`<= 16`).
+    /// Explicit port declarations (`<= 16`; Default-Deny minimal topology synthesized if empty).
     pub ports: Vec<PortDecl>,
-    /// Explicit lane declarations (`<= 8`).
+    /// Explicit lane declarations (`<= 8`; Default-Deny non-egress lane synthesized if empty).
     pub lanes: Vec<LaneDecl>,
     /// Source span of the `space` keyword.
     pub span: Span,
 }
 
-/// Validated structure-only `.lmnk` blueprint document (flattened pre-order space list + resources).
+/// Validated structure-only `.lmnk 1.0` blueprint document (flattened pre-order space list +
+/// resources).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecDocument {
     /// Top-level immutable resource references.
@@ -368,13 +414,13 @@ pub struct SpecDocument {
 }
 
 impl SpecDocument {
-    /// Returns `true` when any declared space carries `local_only = true`, `POLICY_TAG_LOCAL_ONLY`,
-    /// `RESTRICT_LOCAL_ONLY`, or a `.lmnkl` `state` path.
+    /// Returns `true` when any declared space is confined (`zone = confined`, `tags = secret`,
+    /// `restrict = no_egress`) or carries a `.lmnkl` `state` path.
     #[must_use]
     pub fn has_local_elements(&self) -> bool {
         self.spaces
             .iter()
-            .any(|s| s.is_local_only_effective() || s.state_path.is_some())
+            .any(|s| s.is_confined_effective() || s.state_path.is_some())
     }
 
     /// Returns `true` when any space or port declares `RESTRICT_EPHEMERAL`.
@@ -388,21 +434,21 @@ impl SpecDocument {
         })
     }
 
-    /// Produces a portable `.lmnk` document with all `local_only` subtrees and local `.lmnkl`
+    /// Produces a portable `.lmnk 1.0` document with all confined subtrees and local `.lmnkl`
     /// state paths detached, while preserving every portable space's exact `parent_port` and
-    /// topology ordering so `TopologyGraph::public_base_crc32()` stays bit-for-bit identical.
+    /// topology ordering so `AuditedBlueprint::public_base_crc32()` stays bit-for-bit identical.
     #[must_use]
     pub fn detach_local(&self) -> Self {
         let kept_names: BTreeSet<&str> = self
             .spaces
             .iter()
-            .filter(|s| !s.is_local_only_effective())
+            .filter(|s| !s.is_confined_effective())
             .map(|s| s.name.as_str())
             .collect();
         let kept_spaces: Vec<SpaceDecl> = self
             .spaces
             .iter()
-            .filter(|s| !s.is_local_only_effective())
+            .filter(|s| !s.is_confined_effective())
             .cloned()
             .map(|mut s| {
                 s.state_path = None;
@@ -433,10 +479,11 @@ impl SpecDocument {
         }
     }
 
-    /// Renders this document into canonical deterministic `.lmnk` UTF-8 source text (pure LF).
+    /// Renders this document into canonical deterministic `.lmnk 1.0` UTF-8 source text (pure LF,
+    /// `cadence` normalized to `<u32>s`).
     #[must_use]
     pub fn render_canonical(&self) -> String {
-        let mut out = String::new();
+        let mut out = format!("lmnk {LMNK_SPEC_VERSION_MAJOR}.{LMNK_SPEC_VERSION_MINOR}\n\n");
         for res in &self.resources {
             out.push_str(&format!("resource {} {{\n", res.name));
             out.push_str(&format!("    path = \"{}\"\n", escape_lmnk_str(&res.path)));
@@ -458,11 +505,26 @@ impl SpecDocument {
                     ParentPortRef::Slot(i) => out.push_str(&format!("    parent_port = {i}\n")),
                 }
             }
-            if sp.kind != SpecTemporalKind::Temporal {
-                out.push_str(&format!("    kind = {}\n", sp.kind.keyword()));
-            }
             if let Some(dom) = sp.domain {
                 out.push_str(&format!("    domain = {}\n", dom.keyword()));
+            }
+            if sp.zone != SpecZone::Public {
+                out.push_str(&format!("    zone = {}\n", sp.zone.keyword()));
+            }
+            if sp.mode != SpecKernelMode::Strict {
+                out.push_str(&format!("    mode = {}\n", sp.mode.keyword()));
+            }
+            if !sp.bypass {
+                out.push_str("    bypass = false\n");
+            }
+            if sp.temporal != SpecTemporalKind::Temporal {
+                out.push_str(&format!("    temporal = {}\n", sp.temporal.keyword()));
+            }
+            if let Some(unit) = sp.cadence_sec {
+                out.push_str(&format!("    cadence = {unit}s\n"));
+            }
+            if let Some(epochs) = sp.parent_decay_epochs {
+                out.push_str(&format!("    parent_decay_epochs = {epochs}\n"));
             }
             if !sp.roles.is_empty() {
                 let joined: Vec<&str> = sp.roles.iter().map(|r| r.keyword()).collect();
@@ -476,26 +538,11 @@ impl SpecDocument {
                 let joined: Vec<&str> = sp.restricts.iter().map(|r| r.keyword()).collect();
                 out.push_str(&format!("    restrict = {}\n", joined.join(" | ")));
             }
-            if sp.local_only {
-                out.push_str("    local_only = true\n");
-            }
-            if sp.allow_bypass {
-                out.push_str("    allow_bypass = true\n");
-            }
-            if sp.allow_unfold {
-                out.push_str("    allow_unfold = true\n");
-            }
             if let Some(ref st) = sp.state_path {
                 out.push_str(&format!("    state = \"{}\"\n", escape_lmnk_str(st)));
             }
-            if sp.sig_hint != 0 {
-                out.push_str(&format!("    sig_hint = 0x{:08X}\n", sp.sig_hint));
-            }
-            if let Some(unit) = sp.decay_unit_sec {
-                out.push_str(&format!("    decay_unit_sec = {unit}\n"));
-            }
-            if let Some(epochs) = sp.parent_decay_epochs {
-                out.push_str(&format!("    parent_decay_epochs = {epochs}\n"));
+            if let Some(sig) = sp.sig_hint {
+                out.push_str(&format!("    sig_hint = 0x{sig:08X}\n"));
             }
             if !sp.observes.is_empty() {
                 out.push_str(&format!("    observes = {}\n", sp.observes.join(" | ")));
@@ -570,20 +617,15 @@ fn escape_lmnk_str(raw: &str) -> String {
 }
 
 impl SpaceDecl {
-    /// Returns `true` when this space is structurally local-only (via `local_only = true`,
-    /// `tags = local_only | secret`, or `restrict = local_only | no_egress` on the space or any
-    /// of its ports).
+    /// Returns `true` when this space is structurally confined (`zone = confined`, `tags = secret`,
+    /// or `restrict = no_egress` on the space or any of its ports).
     #[must_use]
-    pub fn is_local_only_effective(&self) -> bool {
-        self.local_only
-            || self.tags.contains(&SpecPolicyTag::LocalOnly)
+    pub fn is_confined_effective(&self) -> bool {
+        self.zone == SpecZone::Confined
             || self.tags.contains(&SpecPolicyTag::Secret)
-            || self.restricts.contains(&SpecRestrict::LocalOnly)
             || self.restricts.contains(&SpecRestrict::NoEgress)
             || self.ports.iter().any(|p| {
-                p.tags.contains(&SpecPolicyTag::LocalOnly)
-                    || p.tags.contains(&SpecPolicyTag::Secret)
-                    || p.restricts.contains(&SpecRestrict::LocalOnly)
+                p.tags.contains(&SpecPolicyTag::Secret)
                     || p.restricts.contains(&SpecRestrict::NoEgress)
             })
     }

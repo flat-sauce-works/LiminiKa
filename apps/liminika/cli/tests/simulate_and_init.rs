@@ -16,9 +16,8 @@ use liminika_cli::{
 };
 use liminika_platform_crypto::{AuditedCryptoProvider, pack_lmnk_bytes_to_lmnkp};
 use liminika_runtime::{
-    HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder,
-    compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual,
+    HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder,
+    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -171,17 +170,17 @@ fn cli_verify_simulate_ddmin_shrinks_real_unfold_fault_to_minimal_counterexample
     let tmp = fresh_temp_dir("ddmin_fault");
     let fault_lmnk = tmp.join("unfold_fault.lmnk");
 
-    // Parent has 4 ports (egress_sink at slot 2) and allow_unfold = true.
-    // Resonant child shares sig_hint = 0x10203040 with parent, but has only 2 ports.
+    // Parent has 4 ports (egress_sink at slot 2).
+    // Resonant child shares sig_hint = 0x10203040 with parent, but explicitly declares only 2 ports.
     // When parent executes a PublicEgress or SecretEgressProbe (write_mask = 0b0100), unfolding
     // forwards bit 2 to the 2-port child, which fails closed with PULSE_FLAG_FAULT.
     let faulty_spec = "// name: unfold_fault.lmnk\n\
 // SPDX-License-Identifier: MIT OR Apache-2.0\n\
 \n\
+lmnk 1.0\n\
+\n\
 space parent_hub {\n\
     role = anchor\n\
-    allow_bypass = true\n\
-    allow_unfold = true\n\
     sig_hint = 0x10203040\n\
 \n\
     port p0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
@@ -191,7 +190,7 @@ space parent_hub {\n\
 \n\
     lane egress_lane {\n\
         ports = p0 | p1 | p2\n\
-        required = p0\n\
+        required = p0 | p2\n\
         bypass_ok = true\n\
         egress_path = true\n\
     }\n\
@@ -199,8 +198,9 @@ space parent_hub {\n\
     space narrow_child {\n\
         parent_port = p1\n\
         role = subspace | temporal\n\
-        allow_bypass = true\n\
         sig_hint = 0x10203040\n\
+        port c0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
+        port c1 { slot = 1 role = temporal }\n\
     }\n\
 }\n";
     fs::write(&fault_lmnk, faulty_spec).expect("write faulty lmnk");
@@ -290,9 +290,10 @@ space parent_hub {\n\
 fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     let tmp = fresh_temp_dir("public_seal");
     let clean_spec = "// name: clean.lmnk\n// SPDX-License-Identifier: MIT OR Apache-2.0\n\
-                      space pub_root { role = anchor allow_bypass = true }\n";
+                      lmnk 1.0\nspace pub_root { role = anchor }\n";
 
-    // Positive control: clean in-memory packed .lmnkp passes public seal cleanly.
+    // Positive control: clean in-memory packed .lmnkp (Option A-1: source.lmnk + integrity.blake3)
+    // passes public seal cleanly.
     let clean_bytes = pack_lmnk_bytes_to_lmnkp(clean_spec, &[], false, HashAlgorithm::Blake3, None)
         .expect("pack clean bytes");
     let clean_seal =
@@ -300,33 +301,16 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
             .expect("verify clean bytes");
     assert!(clean_seal.passed);
     assert!(clean_seal.violation.is_none());
-    assert!(clean_seal.checked_entries >= 3);
+    assert_eq!(clean_seal.checked_entries, 2);
 
     // Negative control: contaminated .lmnkp carrying a host absolute path inside raw source.lmnk
-    // comments passes raw ZIP/manifest/hash integrity but MUST be rejected by public-seal
-    // verification & CLI.
+    // comments passes raw ZIP/hash integrity but MUST be rejected by public-seal verification & CLI.
     let tainted_spec = "// name: clean.lmnk\n\
                         // SPDX-License-Identifier: MIT OR Apache-2.0\n\
                         // leaked host hint: C:\\Users\\alice\\confined_private\n\
-                        space pub_root { role = anchor allow_bypass = true }\n";
-    let (_, _, clean_graph) = compile_lmnk_source_to_graph(
-        tainted_spec,
-        LMNKP_ENTRY_SOURCE,
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compile tainted spec");
-    let canonical_manifest = format!(
-        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
-         \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 1,\n  \
-         \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
-         \"source_entry\": \"source.lmnk\"\n}}\n",
-        clean_graph.public_base_crc32(),
-    );
+                        lmnk 1.0\n\
+                        space pub_root { role = anchor }\n";
     let mut builder = LmnkPackageBuilder::new();
-    builder
-        .add_entry(LMNKP_ENTRY_MANIFEST, canonical_manifest.into_bytes(), false)
-        .expect("add manifest");
     builder
         .add_entry(LMNKP_ENTRY_SOURCE, tainted_spec.as_bytes().to_vec(), false)
         .expect("add source");
@@ -363,28 +347,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     assert!(cli_json.contains("\"kind\": \"public_seal_contamination\""));
 
     // 3. Entry-name whitelist rejects arbitrary unpermitted entries in a public .lmnkp.
-    let (_, _, pub_graph) = compile_lmnk_source_to_graph(
-        clean_spec,
-        LMNKP_ENTRY_SOURCE,
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compile clean spec");
-    let clean_manifest = format!(
-        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
-         \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 1,\n  \
-         \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
-         \"source_entry\": \"source.lmnk\"\n}}\n",
-        pub_graph.public_base_crc32(),
-    );
     let mut extra_builder = LmnkPackageBuilder::new();
-    extra_builder
-        .add_entry(
-            LMNKP_ENTRY_MANIFEST,
-            clean_manifest.as_bytes().to_vec(),
-            false,
-        )
-        .expect("manifest");
     extra_builder
         .add_entry(LMNKP_ENTRY_SOURCE, clean_spec.as_bytes().to_vec(), false)
         .expect("source");
@@ -410,15 +373,9 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     ] {
         let spec = format!(
             "// name: clean.lmnk\n// SPDX-License-Identifier: MIT OR Apache-2.0\n\
-             // hint: {frag}\nspace pub_root {{ role = anchor allow_bypass = true }}\n"
+             // hint: {frag}\nlmnk 1.0\nspace pub_root {{ role = anchor }}\n"
         );
         let mut b = LmnkPackageBuilder::new();
-        b.add_entry(
-            LMNKP_ENTRY_MANIFEST,
-            clean_manifest.as_bytes().to_vec(),
-            false,
-        )
-        .expect("manifest");
         b.add_entry(LMNKP_ENTRY_SOURCE, spec.into_bytes(), false)
             .expect("source");
         let pkg = b
@@ -432,28 +389,20 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         );
     }
 
-    // 5. Manifest carrying confidential marker (`"secret"` / `"no_egress"`) is rejected.
-    let secret_manifest = format!(
-        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
-         \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 1,\n  \
-         \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
-         \"source_entry\": \"source.lmnk\",\n  \"tag\": \"secret\"\n}}\n",
-        pub_graph.public_base_crc32(),
-    );
-    let mut m_builder = LmnkPackageBuilder::new();
-    m_builder
-        .add_entry(LMNKP_ENTRY_MANIFEST, secret_manifest.into_bytes(), false)
-        .expect("manifest");
-    m_builder
+    // 5. Legacy JSON sidecar metadata entry is rejected fail-closed as undeclared surplus entry.
+    let mut legacy_builder = LmnkPackageBuilder::new();
+    legacy_builder
+        .add_entry("metadata.json", b"{\"format\":\"legacy\"}".to_vec(), false)
+        .expect("legacy json");
+    legacy_builder
         .add_entry(LMNKP_ENTRY_SOURCE, clean_spec.as_bytes().to_vec(), false)
         .expect("source");
-    let m_pkg = m_builder
+    let legacy_pkg = legacy_builder
         .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
         .expect("build");
-    let m_res = verify_lmnkp_public_seal_bytes(&m_pkg, &IntegrityPolicy::RequireContentHash);
     assert!(
-        m_res.is_err() || !m_res.as_ref().unwrap().passed,
-        "manifest carrying confidential marker must fail verification"
+        verify_lmnkp_public_seal_bytes(&legacy_pkg, &IntegrityPolicy::RequireContentHash).is_err(),
+        "undeclared legacy JSON entry must fail verification"
     );
 
     let _ = fs::remove_dir_all(&tmp);

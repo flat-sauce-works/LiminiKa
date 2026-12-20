@@ -11,11 +11,11 @@
 use liminika_core::{
     CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
     CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN,
-    CONTAINER_PROFILE_CACHE, CONTAINER_PROFILE_FORK_MIN, CONTAINER_PROFILE_PACKAGE_ASSET,
-    CONTAINER_PROFILE_STATE, CONTAINER_RESERVED_LEN, ContainerError, ContainerView,
-    HDR_OFF_FORMAT_MINOR, HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_RESERVED, HDR_OFF_PROFILE_KIND,
-    HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS,
-    SEC_OFF_FLAGS, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+    CONTAINER_PROFILE_CACHE, CONTAINER_PROFILE_FORK_MIN, CONTAINER_PROFILE_STATE,
+    CONTAINER_RESERVED_LEN, ContainerError, ContainerView, HDR_OFF_FORMAT_MINOR,
+    HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_RESERVED, HDR_OFF_PROFILE_KIND, HDR_OFF_RESERVED,
+    HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS, SEC_OFF_FLAGS,
+    SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
     SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compute_crc32_ieee, encode_container,
     encode_container_with_len, required_container_len, scale_authorized, scale_vector_64_q7,
 };
@@ -193,7 +193,7 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
     );
     assert_eq!(
         encode_container(
-            CONTAINER_PROFILE_PACKAGE_ASSET,
+            CONTAINER_PROFILE_STATE,
             CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE,
             0,
             0,
@@ -474,7 +474,7 @@ fn container_section_boundaries_profile_minor_reserved_and_encode_with_len_atomi
 
     let mut secs33 = secs32.clone();
     secs33.push(SectionInput {
-        kind: 0x0200,
+        kind: 0x0400,
         flags: 0,
         payload: &payloads[32],
     });

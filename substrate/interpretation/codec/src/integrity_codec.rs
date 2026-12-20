@@ -759,8 +759,8 @@ mod tests {
     #[test]
     fn canonical_60b_header_digest_catches_profile_kind_tamper_with_recomputed_crc32() {
         use liminika_core::{
-            CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, CONTAINER_PROFILE_STATE,
-            CONTAINER_PROFILE_TRACE, HDR_OFF_HEADER_CRC32, HDR_OFF_PROFILE_KIND,
+            CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, CONTAINER_PROFILE_CACHE,
+            CONTAINER_PROFILE_STATE, HDR_OFF_HEADER_CRC32, HDR_OFF_PROFILE_KIND,
             SECTION_KIND_KERNEL_STATE, compute_crc32_ieee,
         };
 
@@ -791,11 +791,11 @@ mod tests {
             .is_ok()
         );
 
-        // Mutate profile_kind from State (1) to Trace (4) and recompute header_crc32:
+        // Mutate profile_kind from State (1) to Cache (2) and recompute header_crc32:
         // ContainerView::parse accepts it, but canonical 60 B BLAKE3 digest MUST fail closed.
         let mut tampered = sealed;
         tampered[HDR_OFF_PROFILE_KIND..HDR_OFF_PROFILE_KIND + 2]
-            .copy_from_slice(&CONTAINER_PROFILE_TRACE.to_le_bytes());
+            .copy_from_slice(&CONTAINER_PROFILE_CACHE.to_le_bytes());
         let new_crc = compute_crc32_ieee(&tampered[..CONTAINER_HEADER_CRC_SPAN]);
         tampered[HDR_OFF_HEADER_CRC32..CONTAINER_HEADER_BYTES]
             .copy_from_slice(&new_crc.to_le_bytes());

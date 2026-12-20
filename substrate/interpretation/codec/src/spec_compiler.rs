@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Zero-duplication compiler lowering a validated structure-only [`liminika_spec::SpecDocument`]
-//! into a [`crate::GraphBlueprint`] and proof-carrying [`crate::AuditedBlueprint`].
+//! (`.lmnk 1.0`) into a [`crate::GraphBlueprint`] and proof-carrying [`crate::AuditedBlueprint`].
 //!
 //! All structural acyclicity, port-slot uniqueness, transitive taint propagation, and static
 //! indirect egress hazard auditing remain owned solely by [`crate::audit_blueprint`].
@@ -14,27 +14,30 @@ use crate::{
     AbsenceClockMode, AuditedBlueprint, CrossBoundaryLinkBlueprint, DecayUnitSec, GraphBlueprint,
     GraphError, PageLocator, RUNTIME_BOUND_AXES, RootDomain, SpaceBlueprint, audit_blueprint,
 };
+use liminika_core::compute_crc32_ieee;
 use liminika_kernel::{
     KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
-    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
-    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
+    PORT_ROLE_SUBSPACE, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec, ResidualPolicy,
+    SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
-    MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause, TemporalKind,
+    MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause, TemporalKind,
 };
 use liminika_spec::{
-    ParentPortRef, SpaceDecl, SpecDocument, SpecError, SpecTemporalKind, parse_and_validate_lmnk,
+    ParentPortRef, SpaceDecl, Span, SpecDocument, SpecError, SpecErrorKind, SpecKernelMode,
+    SpecTemporalKind, parse_and_validate_lmnk,
 };
 
-/// Default lane capacity budget when compiling declarative `.lmnk` lanes without tuning parameters.
+/// Default lane capacity budget when compiling declarative `.lmnk 1.0` lanes without tuning
+/// parameters.
 const DEFAULT_LANE_COST_BUDGET: u8 = 64;
 
-/// Structured fail-closed error produced when compiling `.lmnk` into a [`GraphBlueprint`] or
-/// [`AuditedBlueprint`].
+/// Structured fail-closed error produced when compiling `.lmnk 1.0` into a [`GraphBlueprint`] or
+/// [`AuditedBlueprint`] (carries rich human diagnostics for CLI `check`/`inspect`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecCompileError {
-    /// Lexical, syntactic, or structural .lmnk specification validation error.
+    /// Lexical, syntactic, version, or structural `.lmnk 1.0` specification validation error.
     Spec(SpecError),
     /// Downstream [`audit_blueprint`] DAG or static taint audit error.
     Graph(GraphError),
@@ -45,13 +48,81 @@ pub enum SpecCompileError {
         /// Human-readable diagnostic message.
         detail: String,
     },
-    /// Space port/lane mapping exceeded `Lv.1` fixed limits (`MAX_PORTS` / `MAX_LANES`).
+    /// Space port/lane mapping exceeded `Lv.1` fixed limits (`MAX_PORTS` / `MAX_LANES`) or lacked
+    /// any non-egress port for Default-Deny lane synthesis.
     TopologyLimit {
         /// Offending space name.
         space: String,
         /// Human-readable diagnostic message.
         detail: String,
     },
+}
+
+/// Compact `Copy`, zero-`String` compilation failure summary embedded inside security-boundary
+/// errors such as [`crate::LmnkPackageError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecCompileFailure {
+    /// `.lmnk 1.0` lexical, syntactic, version, or structural validation failure.
+    Spec {
+        /// Structured specification error category.
+        kind: SpecErrorKind,
+        /// One-based source line and column span.
+        span: Span,
+    },
+    /// Downstream [`audit_blueprint`] DAG, domain, or static taint audit error.
+    Graph(GraphError),
+    /// Space referenced an invalid or colliding `parent_port` or `observes` binding.
+    InvalidParentPortBinding,
+    /// Space port/lane mapping exceeded `Lv.1` fixed limits or lacked a non-egress lane.
+    TopologyLimit,
+}
+
+impl fmt::Display for SpecCompileFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spec { kind, span } => write!(f, "spec error at {span}: {kind:?}"),
+            Self::Graph(e) => write!(f, "graph error: {e}"),
+            Self::InvalidParentPortBinding => write!(f, "invalid parent_port or observes binding"),
+            Self::TopologyLimit => write!(f, "space topology limit exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for SpecCompileFailure {}
+
+impl From<SpecError> for SpecCompileFailure {
+    fn from(e: SpecError) -> Self {
+        Self::Spec {
+            kind: e.kind,
+            span: e.span,
+        }
+    }
+}
+
+impl From<GraphError> for SpecCompileFailure {
+    fn from(e: GraphError) -> Self {
+        Self::Graph(e)
+    }
+}
+
+impl From<&SpecCompileError> for SpecCompileFailure {
+    fn from(e: &SpecCompileError) -> Self {
+        match e {
+            SpecCompileError::Spec(se) => Self::Spec {
+                kind: se.kind,
+                span: se.span,
+            },
+            SpecCompileError::Graph(ge) => Self::Graph(*ge),
+            SpecCompileError::InvalidParentPortBinding { .. } => Self::InvalidParentPortBinding,
+            SpecCompileError::TopologyLimit { .. } => Self::TopologyLimit,
+        }
+    }
+}
+
+impl From<SpecCompileError> for SpecCompileFailure {
+    fn from(e: SpecCompileError) -> Self {
+        Self::from(&e)
+    }
 }
 
 impl fmt::Display for SpecCompileError {
@@ -98,11 +169,28 @@ pub const fn default_runtime_residual() -> ResidualPolicy {
     ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
+/// Derives a deterministic 32-bit `locality_sig_hint` purely from a space's own name and explicit
+/// port names (independent of siblings, children, or confined subtrees).
+fn derive_deterministic_sig_hint(sp: &SpaceDecl) -> u32 {
+    let mut buf = Vec::with_capacity(32 + sp.name.len());
+    buf.extend_from_slice(b"LMNK-V1-SIG-HINT\0");
+    buf.extend_from_slice(&(sp.name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(sp.name.as_bytes());
+    buf.extend_from_slice(&(sp.ports.len() as u32).to_le_bytes());
+    for p in &sp.ports {
+        buf.extend_from_slice(&(p.name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(p.name.as_bytes());
+    }
+    compute_crc32_ieee(&buf)
+}
+
 /// Compiles a validated structure-only [`SpecDocument`] into a [`GraphBlueprint`].
 ///
-/// Each space's compiled [`SpaceTopology`] depends strictly on that space's own declaration
-/// (never on attached child nodes), guaranteeing bit-for-bit [`AuditedBlueprint::public_base_crc32`]
-/// invariance when [`SpecDocument::detach_local`] strips `local_only` subtrees.
+/// Each space's compiled [`SpaceTopology`] and derived `locality_sig_hint` depend strictly on that
+/// space's own declaration (never on attached child nodes or siblings), and all portable child
+/// `parent_port` and portable `observes` slots are allocated strictly before confined ones,
+/// guaranteeing bit-for-bit [`AuditedBlueprint::public_base_crc32`] invariance when
+/// [`SpecDocument::detach_local`] strips confined subtrees in any declaration order.
 ///
 /// # Errors
 /// Returns [`SpecCompileError`] if parent references, port slots, or lane bindings cannot be
@@ -127,17 +215,14 @@ pub fn compile_spec_to_blueprint(
         port_name_maps.push(port_map);
     }
 
-    // Second pass: pre-mark explicitly bound parent_port slots and explicit port `observes` slots
-    // per space so auto-assigned siblings and space-level `observes` never collide.
-    // Second pass: reserve all explicitly bound ports on parents and cross-boundary observers.
+    // Second pass: reserve all explicitly bound ports on parents and explicit port `observes`.
     // Track portable-only reservations separately from all reservations so `detach_local()`
-    // preserves every portable space's `parent_port` and space-level `observes` slot bit-for-bit
-    // (`public_base_crc32()` invariance).
+    // preserves every portable space's `parent_port` and `observes` slot bit-for-bit.
     let mut used_public_slots: Vec<[bool; MAX_PORTS]> = vec![[false; MAX_PORTS]; doc.spaces.len()];
     let mut used_all_slots: Vec<[bool; MAX_PORTS]> = vec![[false; MAX_PORTS]; doc.spaces.len()];
     let mut cross_links: Vec<CrossBoundaryLinkBlueprint> = Vec::new();
     for (idx, sp) in doc.spaces.iter().enumerate() {
-        let observer_portable = !sp.is_local_only_effective();
+        let observer_portable = !sp.is_confined_effective();
         for p in &sp.ports {
             if let Some(ref target_name) = p.observes {
                 let &t_idx = name_to_idx.get(target_name.as_str()).ok_or_else(|| {
@@ -154,7 +239,7 @@ pub fn compile_spec_to_blueprint(
                 })?;
                 if (slot as usize) < MAX_PORTS {
                     used_all_slots[idx][slot as usize] = true;
-                    if observer_portable && !doc.spaces[t_idx].is_local_only_effective() {
+                    if observer_portable && !doc.spaces[t_idx].is_confined_effective() {
                         used_public_slots[idx][slot as usize] = true;
                     }
                 }
@@ -193,24 +278,24 @@ pub fn compile_spec_to_blueprint(
                 && (slot as usize) < MAX_PORTS
             {
                 used_all_slots[p_idx][slot as usize] = true;
-                if !sp.is_local_only_effective() {
+                if !sp.is_confined_effective() {
                     used_public_slots[p_idx][slot as usize] = true;
                 }
             }
         }
     }
 
-    // Third pass: resolve parent indices and deterministic `parent_port` slot bindings.
-    // Assign portable spaces first using strictly `used_public_slots` so `detach_local()` can
-    // never shift any portable child's `parent_port` (rejecting explicit `local_only` slots that
-    // collide with a lower portable auto-assigned slot).
+    // Third & fourth passes (portable-first across BOTH `parent_port` and space-level `observes`
+    // before any confined allocation) guarantee that confined siblings in any declaration order
+    // never shift or collide with portable auto-assigned slots (`public_base_crc32()` invariance).
     let mut resolved_parents: Vec<(Option<usize>, u8)> = vec![(None, 0u8); doc.spaces.len()];
     let mut next_public_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
     let mut next_local_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
 
     for pass_portable in [true, false] {
+        // Assign child `parent_port` slots for this zone pass.
         for (idx, sp) in doc.spaces.iter().enumerate() {
-            let is_portable = !sp.is_local_only_effective();
+            let is_portable = !sp.is_confined_effective();
             if is_portable != pass_portable {
                 continue;
             }
@@ -252,9 +337,9 @@ pub fn compile_spec_to_blueprint(
                         return Err(SpecCompileError::InvalidParentPortBinding {
                             space: sp.name.clone(),
                             detail: format!(
-                                "auto parent_port slot {s} on '{parent_name}' collides with a \
-                                 local_only sibling (assign explicit parent_port to preserve \
-                                 detach_local invariance)"
+                                "auto parent_port slot {s} on '{parent_name}' collides with an \
+                                 explicitly pinned confined sibling (assign explicit parent_port \
+                                 to preserve detach_local invariance)"
                             ),
                         });
                     }
@@ -283,69 +368,10 @@ pub fn compile_spec_to_blueprint(
             };
             resolved_parents[idx] = (Some(p_idx), slot);
         }
-    }
 
-    let mut spaces: Vec<SpaceBlueprint> = Vec::with_capacity(doc.spaces.len());
-    for (idx, sp) in doc.spaces.iter().enumerate() {
-        let (parent_idx, parent_port) = resolved_parents[idx];
-
-        let mut role_flags = 0u8;
-        for role in &sp.roles {
-            role_flags |= role.bit();
-        }
-        if role_flags == 0 {
-            role_flags = if sp.kind == SpecTemporalKind::Timeless {
-                PORT_ROLE_TIMELESS
-            } else if parent_idx.is_none() {
-                PORT_ROLE_ANCHOR
-            } else if sp.allow_unfold {
-                PORT_ROLE_SUBSPACE
-            } else {
-                PORT_ROLE_TEMPORAL
-            };
-        }
-
-        let temporal_kind = match sp.kind {
-            SpecTemporalKind::Temporal => TemporalKind::Temporal,
-            SpecTemporalKind::Timeless => TemporalKind::Timeless,
-        };
-        let absence_mode = if temporal_kind == TemporalKind::Timeless {
-            None
-        } else if let Some(epochs) = sp.parent_decay_epochs {
-            Some(AbsenceClockMode::ParentTurns(epochs))
-        } else {
-            sp.decay_unit_sec
-                .map(|sec| AbsenceClockMode::WallClockSec(DecayUnitSec::new(sec)))
-        };
-
-        spaces.push(SpaceBlueprint {
-            name: sp.name.clone(),
-            parent: parent_idx,
-            parent_port,
-            role_flags,
-            temporal_kind,
-            is_local_only: sp.is_local_only_effective(),
-            locality_sig_hint: sp.sig_hint,
-            space_tag: 0,
-            topology: compiled_topos[idx],
-            bound_specs: default_bounds,
-            residual: default_residual,
-            page_locator: PageLocator {
-                blueprint_rel: blueprint_rel.to_string(),
-                state_rel: sp.state_path.clone(),
-            },
-            executor_slot: None,
-            absence_mode,
-            root_domain: sp.domain.map(RootDomain::from),
-        });
-    }
-
-    // Fourth pass: bind space-level `observes` links preferentially to free PORT_ROLE_TIMELESS
-    // ports, falling back to the next free port slot. Allocate portable observers first against
-    // `used_public_slots` so `detach_local()` never shifts portable link `local_port`s.
-    for pass_portable in [true, false] {
+        // Assign space-level `observes` links for this zone pass.
         for (idx, sp) in doc.spaces.iter().enumerate() {
-            let observer_portable = !sp.is_local_only_effective();
+            let observer_portable = !sp.is_confined_effective();
             if observer_portable != pass_portable {
                 continue;
             }
@@ -378,7 +404,7 @@ pub fn compile_spec_to_blueprint(
                             space: sp.name.clone(),
                             detail: format!(
                                 "auto `observes = {target_name}` slot {c} on '{}' collides with a \
-                                 local_only child slot (bind `observes` to an explicit port)",
+                                 confined child slot (bind `observes` to an explicit port)",
                                 sp.name
                             ),
                         });
@@ -411,17 +437,84 @@ pub fn compile_spec_to_blueprint(
         }
     }
 
+    let mut spaces: Vec<SpaceBlueprint> = Vec::with_capacity(doc.spaces.len());
+    for (idx, sp) in doc.spaces.iter().enumerate() {
+        let (parent_idx, parent_port) = resolved_parents[idx];
+
+        let mut role_flags = 0u8;
+        for role in &sp.roles {
+            role_flags |= role.bit();
+        }
+        if role_flags == 0 {
+            role_flags = if sp.temporal == SpecTemporalKind::Timeless {
+                PORT_ROLE_TIMELESS
+            } else if parent_idx.is_none() {
+                PORT_ROLE_ANCHOR
+            } else {
+                PORT_ROLE_SUBSPACE
+            };
+        }
+
+        let temporal_kind = match sp.temporal {
+            SpecTemporalKind::Temporal => TemporalKind::Temporal,
+            SpecTemporalKind::Timeless => TemporalKind::Timeless,
+        };
+        let absence_mode = if temporal_kind == TemporalKind::Timeless {
+            None
+        } else if let Some(epochs) = sp.parent_decay_epochs {
+            Some(AbsenceClockMode::ParentTurns(epochs))
+        } else {
+            sp.cadence_sec
+                .map(|sec| AbsenceClockMode::WallClockSec(DecayUnitSec::new(sec)))
+        };
+
+        let kernel_mode = match sp.mode {
+            SpecKernelMode::Strict => KernelMode::Strict,
+            SpecKernelMode::Residual => KernelMode::Residual,
+        };
+        let residual = ResidualPolicy::new(
+            kernel_mode,
+            default_residual.decay_shift,
+            default_residual.emit_cost_q7,
+            default_residual.floor_q7,
+        );
+        let locality_sig_hint = sp
+            .sig_hint
+            .unwrap_or_else(|| derive_deterministic_sig_hint(sp));
+
+        spaces.push(SpaceBlueprint {
+            name: sp.name.clone(),
+            parent: parent_idx,
+            parent_port,
+            role_flags,
+            temporal_kind,
+            is_local_only: sp.is_confined_effective(),
+            locality_sig_hint,
+            space_tag: 0,
+            topology: compiled_topos[idx],
+            bound_specs: default_bounds,
+            residual,
+            page_locator: PageLocator {
+                blueprint_rel: blueprint_rel.to_string(),
+                state_rel: sp.state_path.clone(),
+            },
+            executor_slot: None,
+            absence_mode,
+            root_domain: sp.domain.map(RootDomain::from),
+        });
+    }
+
     Ok(GraphBlueprint {
         spaces,
         cross_links,
     })
 }
 
-/// Parses, validates, compiles, and statically audits a raw `.lmnk` source string into a
+/// Parses, validates, compiles, and statically audits a raw `.lmnk 1.0` source string into a
 /// [`SpecDocument`], [`GraphBlueprint`], and proof-carrying [`AuditedBlueprint`].
 ///
 /// # Errors
-/// Returns [`SpecCompileError`] if parsing, `.lmnk` specification validation, compilation, or
+/// Returns [`SpecCompileError`] if parsing, `.lmnk 1.0` specification validation, compilation, or
 /// static [`audit_blueprint`] taint/DAG auditing fails.
 pub fn compile_lmnk_source_to_audited_blueprint(
     src: &str,
@@ -440,10 +533,10 @@ fn compile_space_topology(
     sp: &SpaceDecl,
 ) -> Result<(SpaceTopology, BTreeMap<String, u8>), SpecCompileError> {
     let mut topo = SpaceTopology::empty();
-    if sp.allow_bypass {
+    if sp.bypass {
         topo.flags |= TOPOLOGY_FLAG_ALLOW_BYPASS;
     }
-    if sp.kind == SpecTemporalKind::Timeless {
+    if sp.temporal == SpecTemporalKind::Timeless {
         topo.flags |= TOPOLOGY_FLAG_TIMELESS;
     }
 
@@ -455,7 +548,9 @@ fn compile_space_topology(
     for r in &sp.restricts {
         space_restrict |= r.bit();
     }
-    if sp.is_local_only_effective() {
+    // `zone = confined` expands strictly to `POLICY_TAG_LOCAL_ONLY` +
+    // `RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS` without auto-stamping `POLICY_TAG_SECRET`.
+    if sp.is_confined_effective() {
         space_tags |= POLICY_TAG_LOCAL_ONLY;
         space_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
     }
@@ -463,50 +558,24 @@ fn compile_space_topology(
     let mut port_name_map: BTreeMap<String, u8> = BTreeMap::new();
 
     if sp.ports.is_empty() {
-        // Pure self-contained topology synthesis (independent of attached children):
-        // - `allow_unfold = true` -> 16-port canonical hub (slot 0 anchor, slots 1..16 subspace)
-        // - `allow_unfold = false` -> 2 + `observes.len()` leaf (slot 0 anchor, slot 1 temporal,
-        //   slots 2..`2 + observes.len()` timeless observation ports)
-        let obs_slots = sp.observes.len();
-        let count: u8 = if sp.allow_unfold {
-            MAX_PORTS as u8
-        } else {
-            let need = 2usize.saturating_add(obs_slots);
-            if need > MAX_PORTS {
-                return Err(SpecCompileError::TopologyLimit {
-                    space: sp.name.clone(),
-                    detail: format!("synthesized ports ({need}) exceed MAX_PORTS ({MAX_PORTS})"),
-                });
-            }
-            need as u8
-        };
-        topo.port_count = count;
+        // Pure self-contained Default-Deny topology synthesis (independent of attached children so
+        // `detach_local()` never alters parent `SpaceTopology` or `public_base_crc32()`):
+        // - Slot 0 is strictly an internal anchor (strips `POLICY_TAG_EGRESS_SINK` so omitted-lane
+        //   Default-Deny always has a non-egress internal anchor).
+        // - Slots 1..MAX_PORTS are clean subspace slots carrying the space's tags/restrictions.
+        topo.port_count = MAX_PORTS as u8;
+        let anchor_tags = POLICY_TAG_PINNED_GUARD | (space_tags & !POLICY_TAG_EGRESS_SINK);
         topo.ports[0] = PortSpec::new(
-            PolicyTag::new(POLICY_TAG_PINNED_GUARD | space_tags),
+            PolicyTag::new(anchor_tags),
             RESTRICT_PINNED | space_restrict,
             PORT_ROLE_ANCHOR,
         );
-        if sp.allow_unfold {
-            for port in topo.ports.iter_mut().take(count as usize).skip(1) {
-                *port = PortSpec::new(
-                    PolicyTag::new(space_tags),
-                    space_restrict,
-                    PORT_ROLE_SUBSPACE,
-                );
-            }
-        } else {
-            topo.ports[1] = PortSpec::new(
+        for port in topo.ports.iter_mut().take(MAX_PORTS).skip(1) {
+            *port = PortSpec::new(
                 PolicyTag::new(space_tags),
                 space_restrict,
-                PORT_ROLE_TEMPORAL,
+                PORT_ROLE_SUBSPACE,
             );
-            for port in topo.ports.iter_mut().take(count as usize).skip(2) {
-                *port = PortSpec::new(
-                    PolicyTag::new(space_tags),
-                    space_restrict,
-                    PORT_ROLE_TIMELESS,
-                );
-            }
         }
     } else {
         if sp.ports.len() > MAX_PORTS {
@@ -556,8 +625,6 @@ fn compile_space_topology(
         }
 
         topo.port_count = max_slot + 1;
-        // Fill any untouched intermediate slots with clean inactive subspace slots so
-        // `0..port_count` stays valid and deterministic.
         for slot in 0..topo.port_count {
             if !occupied[slot as usize] {
                 topo.ports[slot as usize] = PortSpec::new(
@@ -595,15 +662,27 @@ fn compile_space_topology(
     topo.recompute_masks();
 
     if sp.lanes.is_empty() {
+        // Strict Default-Deny lane synthesis: exclude every `egress_sink` port and never set
+        // `LANE_FLAG_EGRESS_PATH`. External egress requires an explicit `lane` opt-in.
+        let mut safe_port_mask = 0u16;
+        for (slot, port) in topo.ports.iter().enumerate().take(topo.port_count as usize) {
+            if !port.policy_tag.has_any(POLICY_TAG_EGRESS_SINK) {
+                safe_port_mask |= 1u16 << slot;
+            }
+        }
+        if safe_port_mask == 0 {
+            return Err(SpecCompileError::TopologyLimit {
+                space: sp.name.clone(),
+                detail: "all declared ports carry `egress_sink`; declare an explicit egress lane"
+                    .to_string(),
+            });
+        }
+        let req_mask = 1u16 << safe_port_mask.trailing_zeros();
+        let lane_flags = if sp.bypass { LANE_FLAG_BYPASS_OK } else { 0 };
         topo.lane_count = 1;
-        let lane_flags = if sp.allow_bypass {
-            LANE_FLAG_BYPASS_OK
-        } else {
-            0
-        };
         topo.lanes[0] = LaneSpec::new(
-            topo.valid_port_mask,
-            1u16,
+            safe_port_mask,
+            req_mask,
             DEFAULT_LANE_COST_BUDGET,
             lane_flags,
         );
@@ -667,13 +746,14 @@ fn compile_space_topology(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use liminika_liminal::POLICY_TAG_SECRET;
 
     #[test]
     fn auto_parent_port_skips_explicit_slot_and_named_sibling_bindings() {
         let src = r#"
+lmnk 1.0
 space hub {
     role = anchor
-    allow_unfold = true
     port p_anchor {
         slot = 0
         role = anchor
@@ -731,5 +811,212 @@ space hub {
         assert_eq!(bp.spaces[3].parent_port, 2);
         assert_eq!(bp.spaces[4].name, "auto_child_b");
         assert_eq!(bp.spaces[4].parent_port, 4);
+    }
+
+    #[test]
+    fn confined_before_public_omitted_ports_preserves_detach_local_crc32_and_parent_ports() {
+        let confined_first = r#"
+lmnk 1.0
+space shared_rules {
+    temporal = timeless
+}
+space hub {
+    observes = shared_rules
+    space confined_alpha {
+        zone = confined
+        state = "state/alpha.lmnkl"
+    }
+    space public_work {
+        mode = residual
+        bypass = false
+        cadence = 10m
+    }
+    space confined_beta {
+        zone = confined
+        state = "state/beta.lmnkl"
+    }
+    space public_peer {}
+}
+"#;
+        let public_only_reordered = r#"
+lmnk 1.0
+space shared_rules {
+    temporal = timeless
+}
+space hub {
+    observes = shared_rules
+    space public_work {
+        mode = residual
+        bypass = false
+        cadence = 10m
+    }
+    space public_peer {}
+}
+"#;
+        let (full_doc, full_bp, full_audited) = compile_lmnk_source_to_audited_blueprint(
+            confined_first,
+            "source.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("confined-first omitted-port spec must compile cleanly");
+
+        let detached_doc = full_doc.detach_local();
+        let detached_bp = compile_spec_to_blueprint(
+            &detached_doc,
+            "source.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("detached blueprint");
+        let detached_audited = audit_blueprint(&detached_bp).expect("detached audit");
+
+        let (_po_doc, po_bp, po_audited) = compile_lmnk_source_to_audited_blueprint(
+            public_only_reordered,
+            "source.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("public-only blueprint");
+
+        // Stage 1: `public_base_crc32()` is bit-for-bit identical across full, detached, and
+        // clean public-only declarations regardless of confined child presence or position.
+        assert_eq!(
+            full_audited.public_base_crc32(),
+            detached_audited.public_base_crc32()
+        );
+        assert_eq!(
+            detached_audited.public_base_crc32(),
+            po_audited.public_base_crc32()
+        );
+
+        // Stage 2: public children keep identical `parent_port`, `topology`, and `sig_hint`
+        // during local execution (with confined siblings) and after `detach_local()`.
+        let full_work = full_bp
+            .spaces
+            .iter()
+            .find(|s| s.name == "public_work")
+            .unwrap();
+        let det_work = detached_bp
+            .spaces
+            .iter()
+            .find(|s| s.name == "public_work")
+            .unwrap();
+        assert_eq!(full_work.parent_port, det_work.parent_port);
+        assert_eq!(full_work.parent_port, 1);
+        assert_eq!(full_work.topology, det_work.topology);
+        assert_eq!(full_work.locality_sig_hint, det_work.locality_sig_hint);
+        assert_eq!(full_work.residual.mode, KernelMode::Residual);
+        assert_eq!(full_work.topology.flags & TOPOLOGY_FLAG_ALLOW_BYPASS, 0);
+
+        let full_peer = full_bp
+            .spaces
+            .iter()
+            .find(|s| s.name == "public_peer")
+            .unwrap();
+        let det_peer = detached_bp
+            .spaces
+            .iter()
+            .find(|s| s.name == "public_peer")
+            .unwrap();
+        assert_eq!(full_peer.parent_port, det_peer.parent_port);
+        assert_eq!(full_peer.parent_port, 2);
+        assert_eq!(po_bp.spaces[2].parent_port, 1);
+        assert_eq!(po_bp.spaces[3].parent_port, 2);
+
+        // Confined space expands strictly to `local_only | no_egress`, NEVER auto-stamping SECRET.
+        let alpha = full_bp
+            .spaces
+            .iter()
+            .find(|s| s.name == "confined_alpha")
+            .unwrap();
+        assert!(alpha.is_local_only);
+        assert!(
+            alpha.topology.ports[0]
+                .policy_tag
+                .has_any(POLICY_TAG_LOCAL_ONLY)
+        );
+        assert!(
+            !alpha.topology.ports[0]
+                .policy_tag
+                .has_any(POLICY_TAG_SECRET)
+        );
+        assert_eq!(
+            alpha.topology.ports[0].restrict_mask & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS),
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS
+        );
+    }
+
+    #[test]
+    fn omitted_lane_excludes_egress_sink_and_blocks_indirect_egress_hazard() {
+        // Parent declares an explicit `egress_sink` port and a confined child, omitting `lane`.
+        // Default-Deny auto-lane MUST exclude `egress_sink`, so audit passes without
+        // `IndirectEgressHazard` and external egress remains unreachable.
+        let src_explicit_ports = r#"
+lmnk 1.0
+space hub {
+    port p_anchor { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
+    port p_egress { slot = 1 role = subspace tags = egress_sink }
+    port p_sub { slot = 2 role = subspace }
+
+    space confined_child {
+        parent_port = p_sub
+        zone = confined
+    }
+}
+"#;
+        let (_doc, bp, audited) = compile_lmnk_source_to_audited_blueprint(
+            src_explicit_ports,
+            "egress_default_deny.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("omitted lane must exclude egress_sink and pass without IndirectEgressHazard");
+        assert_eq!(audited.len(), 2);
+        let hub_topo = &bp.spaces[0].topology;
+        assert_eq!(hub_topo.lane_count, 1);
+        assert_eq!(hub_topo.lanes[0].lane_flags & LANE_FLAG_EGRESS_PATH, 0);
+        assert_eq!(hub_topo.lanes[0].port_mask & (1u16 << 1), 0);
+        assert_ne!(hub_topo.lanes[0].port_mask & (1u16 << 0), 0);
+        assert_ne!(hub_topo.lanes[0].port_mask & (1u16 << 2), 0);
+
+        // Space-level `tags = egress_sink` with omitted ports + omitted lanes also keeps internal
+        // anchor slot 0 egress-free and blocks egress on the auto-lane.
+        let src_space_egress = r#"
+lmnk 1.0
+space gateway_parent {
+    tags = egress_sink
+    space confined_child {
+        zone = confined
+    }
+}
+"#;
+        let (_doc2, bp2, _aud2) = compile_lmnk_source_to_audited_blueprint(
+            src_space_egress,
+            "space_egress.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("space-level egress_sink with omitted ports/lanes must stay Default-Deny");
+        let gw_topo = &bp2.spaces[0].topology;
+        assert_eq!(gw_topo.lanes[0].port_mask, 1u16);
+        assert_eq!(gw_topo.lanes[0].lane_flags & LANE_FLAG_EGRESS_PATH, 0);
+
+        // If every explicit port carries `egress_sink` and `lane` is omitted, fail closed.
+        let all_egress_explicit = r#"
+lmnk 1.0
+space all_egress {
+    port p0 { slot = 0 role = anchor tags = egress_sink }
+}
+"#;
+        assert!(matches!(
+            compile_lmnk_source_to_audited_blueprint(
+                all_egress_explicit,
+                "all_egress.lmnk",
+                default_runtime_bounds(),
+                default_runtime_residual(),
+            ),
+            Err(SpecCompileError::TopologyLimit { .. })
+        ));
     }
 }

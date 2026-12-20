@@ -28,7 +28,7 @@ cargo xtask --check-copyleft
 
 ## 2. Static Verification Envelope (`cargo xtask`)
 
-Zero-dependency `xtask` (`xtask/src/{envelope,gates,render,scanner}`) enforces structural, purity, and verification-envelope invariants across all 15 unified root workspace crates:
+Zero-dependency `xtask` (`xtask/src/{envelope,gates,render,scanner}`) enforces structural, purity, and verification-envelope invariants across all 16 unified root workspace crates:
 
 ```bash
 cargo xtask --fast
@@ -43,9 +43,9 @@ cargo xtask --sync-maps
 
 `--check` enforces hard errors for:
 
-- **15-crate unidirectional 5-tier DAG (`substrate/` -> `adapters/` -> `platform/` -> `apps/liminika/`, governed by `xtask/` `Envelope`)**: `substrate/*` and `adapters/*` keep `0` external deps and `0` OS I/O (`Law R2 = 0`, `Law R3 = 0`); `substrate/interpretation/ffi` is restricted strictly to `substrate/abstraction/{liminal,kernel,core}` (`0` runtime dep); `platform/crypto` is the sole crate permitted external cryptographic crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`); `platform/{fs,crypto,net,process}` have `0` cross-platform and `0` adapter deps; `adapters/llm --no-default-features` stays isolated from `runtime`/`spec`; `apps/liminika/llama` keeps `0` external crates and `0 platform/{fs,crypto}`.
-- **Default-Deny capability & air-gap purity**: `std::net` confined to `platform/net`; `std::fs` confined to `platform/fs` (`fs_io.rs`/`path_guard.rs`) and `apps/liminika/cli` (`substrate/*`, `adapters/*`, `platform/{crypto,net,process}`, and `apps/liminika/llama` contain zero `std::fs`); `declassify_constitution`, `NoRawStringInSecurityError`, and `<= 4` immediate subdirectories per non-exempt directory are enforced across the repository.
-- **Unsafe & FFI boundary**: All 14 non-FFI crates enforce `#![forbid(unsafe_code)]`; `substrate/interpretation/ffi` consolidates audited `unsafe` inside `ffi_ptr.rs` (capped at `19` blocks under `EA-03`) and enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, root `ffi_guard`/`catch_unwind`, `0 c_void`, and `0 float`.
+- **16-crate unidirectional 5-tier DAG (`substrate/` -> `adapters/` -> `platform/` -> `apps/liminika/`, governed by `xtask/` `Envelope`)**: `substrate/*` and `adapters/*` keep `0` external deps and `0` OS I/O (`Law R2 = 0`, `Law R3 = 0`); `substrate/interpretation/ffi` is restricted strictly to `substrate/abstraction/{liminal,kernel,core}` (`0` codec/runtime dep); `platform/crypto` is the sole crate permitted external cryptographic crates (`blake3`, `ed25519-dalek`, `getrandom`, `zeroize`); `platform/{fs,crypto,net,process}` depend strictly on `liminika-codec` (`0 runtime`, `0` cross-platform, `0` adapter deps); `adapters/llm --no-default-features` stays isolated from `codec`/`runtime`/`spec`; `apps/liminika/llama` keeps `0` external crates and `0 platform/{fs,crypto}`.
+- **Default-Deny capability & air-gap purity**: `std::net` confined to `platform/net`; `std::fs` confined to `platform/fs` (`fs_io.rs`/`path_guard.rs`) and `apps/liminika/cli` (`substrate/*`, `adapters/*`, `platform/{crypto,net,process}`, and `apps/liminika/llama` contain zero `std::fs`); `declassify_constitution`, `NoRawStringInSecurityError` (including `Copy` `LmnkPackageError`), and `<= 4` immediate subdirectories per non-exempt directory are enforced across the repository.
+- **Unsafe & FFI boundary**: All 15 non-FFI crates enforce `#![forbid(unsafe_code)]`; `substrate/interpretation/ffi` consolidates audited `unsafe` inside `ffi_ptr.rs` (capped at `19` blocks under `EA-03`) and enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, root `ffi_guard`/`catch_unwind`, `0 c_void`, and `0 float`.
 - **Single-ledger constants & multi-domain purity**: `invariants.rs` raw numeric literal bans, zero floats in `Lv.0..=Lv.2` / `spec` / `ffi`, pure LUT `fn`-ban in `crc32_lut.rs`, `Clearance::mint_verified` confinement, and external-domain vocabulary purity across `substrate/*`.
 - **Verification Envelope integrity**: All **5/5 `ACTIVE` `Envelope Axioms`** (`EA-01..EA-05`) over cached `RustIr` in `RepoTree`, circular 4-layer path membership audit, all 23 top-level `INVARIANT_OBLIGATIONS` (`INV-01..23 [slug]`) mapped across 4 deterministic Envelope branches and 5 circular ring segments, curated `BoundaryCell` ledger (`15..=40` cells with paired positive+veto test JOIN), two-tier Tombstone Gate (`Permanent <= 8` + SemVer-expiring `Migration` with No-Ghost-Path Guard and positive-control canaries), workspace-wide unauthorized `#[ignore]` prohibition against `GLOBAL_IGNORE_ALLOWLIST`, complementary CI external-tool contracts (`EXTERNAL_TOOL_CONTRACTS`), case-insensitive copyleft prohibition, and self-tests in `cargo test --locked -p xtask`.
 - **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/maps/ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md), [`docs/maps/VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md), [`docs/maps/EXCISION_MAP.md`](../maps/EXCISION_MAP.md), and [`docs/maps/BOUNDARY_CELL_MAP.md`](../maps/BOUNDARY_CELL_MAP.md).
@@ -163,6 +163,7 @@ Mirrors the `spec-validation` CI job across all tracked `.lmnk` files:
 for f in examples/spec/*.lmnk; do
   cargo run --locked -p liminika-cli -- check "$f"
   cargo run --locked -p liminika-cli -- inspect "$f" --mermaid | grep -q '^flowchart TD$'
+  cargo run --locked -p liminika-cli -- hash "$f"
 done
 ```
 
@@ -171,7 +172,7 @@ done
 `fuzz/` is an isolated Cargo workspace defining seven `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
 
 - `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyGraph::from_blueprint()`.
-- `lmnkc_container`: Untrusted `LMNK` Container v3 (`0x0000_0A00`) binary container parsing (`ContainerView::parse`).
+- `lmnkc_container`: Untrusted unified `LMNK` Container (`0x0000_0A00`) binary container parsing (`ContainerView::parse`) and `.lmnkc` calibration decoding.
 - `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 3-section epoch parity checks.
 - `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and three-stage validation check.
 - `kernel_taint_diff`: Differential `Lv.1` kernel taint & confinement verification against an independent naive set model (`INV-08`).

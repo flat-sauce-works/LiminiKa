@@ -18,8 +18,19 @@ fn spec_parser_and_validator_fire_every_spec_error_kind_variant() {
     let err = parse_and_validate_lmnk(&oversized).expect_err("oversized input must fail");
     assert_eq!(err.kind, SpecErrorKind::LimitExceeded);
 
-    // 2. LexError (floating-point literal and malformed underscore/hex literals forbidden in .lmnk).
+    // 2. UnsupportedVersion (missing or mismatched `lmnk 1.0` header).
+    for bad_ver in [
+        "space root { role = anchor }\n",
+        "lmnk 2.0\nspace root { role = anchor }\n",
+        "lmnk 1.1\nspace root { role = anchor }\n",
+    ] {
+        let ver_err = parse_and_validate_lmnk(bad_ver).expect_err("bad version must fail");
+        assert_eq!(ver_err.kind, SpecErrorKind::UnsupportedVersion);
+    }
+
+    // 3. LexError (floating-point literal and malformed underscore/hex literals forbidden in .lmnk).
     let float_src = r#"
+lmnk 1.0
 space root {
     role = anchor
     sig_hint = 1.5
@@ -30,7 +41,7 @@ space root {
 
     for bad_int in ["0_x10", "0_XFF", "0x_10", "0x10_", "0x1__0", "10_", "1__0"] {
         let bad_int_src =
-            format!("space root {{\n    role = anchor\n    sig_hint = {bad_int}\n}}\n");
+            format!("lmnk 1.0\nspace root {{\n    role = anchor\n    sig_hint = {bad_int}\n}}\n");
         let int_err =
             parse_and_validate_lmnk(&bad_int_src).expect_err("malformed integer literal must fail");
         assert_eq!(
@@ -40,6 +51,7 @@ space root {
         );
     }
     let valid_underscore_src = r#"
+lmnk 1.0
 space root {
     role = anchor
     sig_hint = 0x10_20_30_40
@@ -47,21 +59,23 @@ space root {
 "#;
     assert!(parse_and_validate_lmnk(valid_underscore_src).is_ok());
 
-    // 3. SyntaxError (missing closing brace).
-    let bad_syntax = "space root {\n    role = anchor\n";
+    // 4. SyntaxError (missing closing brace).
+    let bad_syntax = "lmnk 1.0\nspace root {\n    role = anchor\n";
     let err = parse_and_validate_lmnk(bad_syntax).expect_err("unclosed brace must fail");
     assert_eq!(err.kind, SpecErrorKind::SyntaxError);
 
-    // 4. DuplicateName (duplicate space identifier).
+    // 5. DuplicateName (duplicate space identifier).
     let dup_src = r#"
+lmnk 1.0
 space root { role = anchor }
 space root { role = anchor }
 "#;
     let err = parse_and_validate_lmnk(dup_src).expect_err("duplicate space name must fail");
     assert_eq!(err.kind, SpecErrorKind::DuplicateName);
 
-    // 5. UnknownReference (lane references undeclared port).
+    // 6. UnknownReference (lane references undeclared port).
     let unk_src = r#"
+lmnk 1.0
 space root {
     role = anchor
     port a { slot = 0 role = anchor }
@@ -71,8 +85,9 @@ space root {
     let err = parse_and_validate_lmnk(unk_src).expect_err("unknown port ref must fail");
     assert_eq!(err.kind, SpecErrorKind::UnknownReference);
 
-    // 6. InvalidDigest (malformed BLAKE3 hex digest).
+    // 7. InvalidDigest (malformed BLAKE3 hex digest).
     let digest_src = r#"
+lmnk 1.0
 resource cfg {
     path = "cfg.bin"
     blake3 = "not_a_valid_64_hex_digest"
@@ -82,26 +97,29 @@ space root { role = anchor }
     let err = parse_and_validate_lmnk(digest_src).expect_err("invalid digest must fail");
     assert_eq!(err.kind, SpecErrorKind::InvalidDigest);
 
-    // 7. PortableUnderLocalParent.
+    // 8. PortableUnderLocalParent.
     let hier_src = r#"
+lmnk 1.0
 space confined_space {
+    zone = confined
     role = anchor
-    local_only = true
     space child {
         parent_port = 1
         role = subspace
     }
 }
 "#;
-    let err = parse_and_validate_lmnk(hier_src).expect_err("portable under local must fail");
+    let err = parse_and_validate_lmnk(hier_src).expect_err("portable under confined must fail");
     assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
 
-    // 8. InvalidStructure (empty document with zero spaces).
-    let err = parse_and_validate_lmnk("// empty document\n").expect_err("zero spaces must fail");
+    // 9. InvalidStructure (document with valid header and zero spaces).
+    let err = parse_and_validate_lmnk("lmnk 1.0\n// empty document\n")
+        .expect_err("zero spaces must fail");
     assert_eq!(err.kind, SpecErrorKind::InvalidStructure);
 
-    // 9. Advisory lint SpecDiagnosticKind::EgressLaneMissingRequiredSink.
+    // 10. Advisory lint SpecDiagnosticKind::EgressLaneMissingRequiredSink.
     let warn_src = r#"
+lmnk 1.0
 space root {
     role = anchor
     port a { slot = 0 role = anchor tags = pinned_guard restrict = pinned }

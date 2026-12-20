@@ -7,8 +7,8 @@
 //!
 //! Preserves canonical `LMNK` container security and framing invariants:
 //! - Format signature `"LMNK"`, version `0x0000_0A00` (unified with C-ABI; older versions fail
-//!   closed with [`ContainerError::VersionMismatch`]), `profile_kind` (`1..=4` upstream or
-//!   `0x8000..=0xFFFF` fork band; `0` and unknown upstream IDs fail closed), `format_minor == 0`,
+//!   closed with [`ContainerError::VersionMismatch`]), `profile_kind` (`1=State`, `2=Cache`, or
+//!   `0x8000..=0xFFFF` fork band; `0` and `3..=0x7FFF` fail closed), `format_minor == 0`,
 //!   `header_reserved == 0`, 64-byte header and section payload alignment
 //! - Checked integer arithmetic and bounds validation on every span
 //! - Duplicate section `kind` and non-zero `SectionEntry::flags` hard-reject
@@ -31,15 +31,14 @@ use crate::invariants::{
     CONTAINER_ERR_VERSION_MISMATCH, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
     CONTAINER_FORMAT_VERSION, CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN,
     CONTAINER_KNOWN_FLAGS, CONTAINER_PROFILE_CACHE, CONTAINER_PROFILE_FORK_MIN,
-    CONTAINER_PROFILE_PACKAGE_ASSET, CONTAINER_PROFILE_STATE, CONTAINER_PROFILE_TRACE,
-    CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, HDR_OFF_FLAGS, HDR_OFF_FORMAT_MINOR,
-    HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_RESERVED, HDR_OFF_PROFILE_KIND, HDR_OFF_RESERVED,
-    HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, HDR_OFF_TIMESTAMP, HDR_OFF_TOPOLOGY_CRC32,
-    HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS,
-    SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH, SEC_OFF_OFFSET, SECTION_ENTRY_BYTES,
-    SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, SECTION_NS_SECURITY_MIN,
-    SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES,
+    CONTAINER_PROFILE_STATE, CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, HDR_OFF_FLAGS,
+    HDR_OFF_FORMAT_MINOR, HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_RESERVED, HDR_OFF_PROFILE_KIND,
+    HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, HDR_OFF_TIMESTAMP,
+    HDR_OFF_TOPOLOGY_CRC32, HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION, MAX_CONTAINER_BYTES,
+    MAX_CONTAINER_SECTIONS, SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH, SEC_OFF_OFFSET,
+    SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK,
+    SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES,
 };
 
 /// Fail-closed error codes returned by container encoding and parsing.
@@ -74,8 +73,8 @@ pub struct ContainerHeader {
     pub total_size: u64,
     /// Logical or wall-clock epoch timestamp (offset `24`).
     pub timestamp_epoch_sec: u64,
-    /// Container profile discriminator (`1=State`, `2=Cache`, `3=PackageAsset`, `4=Trace`,
-    /// `0x8000..=0xFFFF` fork band; `0` rejected fail-closed, offset `32`).
+    /// Container profile discriminator (`1=State`, `2=Cache`, `0x8000..=0xFFFF` fork band; `0` and
+    /// `3..=0x7FFF` rejected fail-closed, offset `32`).
     pub profile_kind: u16,
     /// Container minor format revision (currently `0`; non-zero fails closed, offset `34`).
     pub format_minor: u16,
@@ -133,17 +132,14 @@ const fn align_up_64(value: usize) -> Option<usize> {
     }
 }
 
-/// Returns `true` iff `profile_kind` is a defined upstream profile (`1..=4`) or lies in the open
-/// fork-extension range (`0x8000..=0xFFFF`). Zero and unknown upstream IDs fail closed.
+/// Returns `true` iff `profile_kind` is a defined upstream profile (`1=State`, `2=Cache`) or lies
+/// in the open fork-extension range (`0x8000..=0xFFFF`). Zero and `3..=0x7FFF` fail closed.
 #[inline(always)]
 #[must_use]
 pub const fn is_valid_container_profile_kind(profile_kind: u16) -> bool {
     matches!(
         profile_kind,
-        CONTAINER_PROFILE_STATE
-            | CONTAINER_PROFILE_CACHE
-            | CONTAINER_PROFILE_PACKAGE_ASSET
-            | CONTAINER_PROFILE_TRACE
+        CONTAINER_PROFILE_STATE | CONTAINER_PROFILE_CACHE
     ) || profile_kind >= CONTAINER_PROFILE_FORK_MIN
 }
 
@@ -697,7 +693,7 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::invariants::CONTAINER_FLAG_IMMUTABLE;
+    use crate::invariants::CONTAINER_FLAG_SNAPSHOT;
 
     #[test]
     fn container_roundtrip_crc_tamper_duplicate_and_local_portable_reject() {
@@ -707,7 +703,7 @@ mod tests {
             payload: b"trace-bank-snapshot",
         };
         let sec_custom = SectionInput {
-            kind: 0x0200,
+            kind: 0x0400,
             flags: 0,
             payload: b"host-custom-section",
         };
@@ -718,7 +714,7 @@ mod tests {
         let mut buf = [0u8; 512];
         let written = encode_container(
             CONTAINER_PROFILE_STATE,
-            CONTAINER_FLAG_IMMUTABLE,
+            CONTAINER_FLAG_SNAPSHOT,
             0x1234_5678,
             1_700_000_000,
             &sections,
@@ -734,7 +730,7 @@ mod tests {
         assert_eq!(view.header().header_reserved, 0);
         let (_, payload_a) = view.find_section(SECTION_KIND_TRACE_BANK).unwrap();
         assert_eq!(payload_a, b"trace-bank-snapshot");
-        let (_, payload_c) = view.find_section(0x0200).unwrap();
+        let (_, payload_c) = view.find_section(0x0400).unwrap();
         assert_eq!(payload_c, b"host-custom-section");
 
         // Bit-flip tamper inside payload must fail CRC32 validation.
@@ -752,7 +748,7 @@ mod tests {
         );
         assert_eq!(
             required_container_len(&[SectionInput {
-                kind: 0x0200,
+                kind: 0x0400,
                 flags: 1,
                 payload: b"bad-flags",
             }]),
@@ -767,26 +763,36 @@ mod tests {
         assert!(is_valid_section_kind(SECTION_KIND_BLAKE3_DIGEST));
         assert!(is_valid_section_kind(SECTION_KIND_SIGNATURE));
 
-        // Profile validation: 0 and unknown upstream rejected, 1..=4 and 0x8000..=0xFFFF accepted.
+        // Profile validation: 0 and 3..=0x7FFF rejected; 1, 2, and 0x8000..=0xFFFF accepted.
         assert!(!is_valid_container_profile_kind(0));
-        assert!(!is_valid_container_profile_kind(5));
+        assert!(!is_valid_container_profile_kind(3));
+        assert!(!is_valid_container_profile_kind(4));
         assert!(!is_valid_container_profile_kind(0x7FFF));
         assert!(is_valid_container_profile_kind(CONTAINER_PROFILE_STATE));
         assert!(is_valid_container_profile_kind(CONTAINER_PROFILE_CACHE));
-        assert!(is_valid_container_profile_kind(
-            CONTAINER_PROFILE_PACKAGE_ASSET
-        ));
-        assert!(is_valid_container_profile_kind(CONTAINER_PROFILE_TRACE));
         assert!(is_valid_container_profile_kind(CONTAINER_PROFILE_FORK_MIN));
         assert_eq!(
-            encode_container(0, CONTAINER_FLAG_IMMUTABLE, 0, 0, &sections, &mut buf),
+            encode_container(0, CONTAINER_FLAG_SNAPSHOT, 0, 0, &sections, &mut buf),
+            Err(ContainerError::InvalidArgument)
+        );
+        assert_eq!(
+            encode_container(3, CONTAINER_FLAG_SNAPSHOT, 0, 0, &sections, &mut buf),
+            Err(ContainerError::InvalidArgument)
+        );
+        assert_eq!(
+            encode_container(4, CONTAINER_FLAG_SNAPSHOT, 0, 0, &sections, &mut buf),
+            Err(ContainerError::InvalidArgument)
+        );
+        // Reserved container flag bit 3 (0x08) must fail closed.
+        assert_eq!(
+            encode_container(CONTAINER_PROFILE_STATE, 1 << 3, 0, 0, &sections, &mut buf),
             Err(ContainerError::InvalidArgument)
         );
 
         // LOCAL + PORTABLE_PACKAGE double hard-reject.
         assert_eq!(
             encode_container(
-                CONTAINER_PROFILE_PACKAGE_ASSET,
+                CONTAINER_PROFILE_STATE,
                 CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE,
                 0,
                 0,
@@ -807,7 +813,7 @@ mod tests {
         let mut buf = [0u8; 320];
         let written = encode_container(
             CONTAINER_PROFILE_STATE,
-            CONTAINER_FLAG_IMMUTABLE,
+            CONTAINER_FLAG_SNAPSHOT,
             0xCAFE,
             42,
             &[sec],
@@ -910,7 +916,9 @@ mod tests {
         //    recomputed header CRC32.
         for (off, val, expected_err) in [
             (HDR_OFF_PROFILE_KIND, 0u16, ContainerError::Corrupted),
-            (HDR_OFF_PROFILE_KIND, 5u16, ContainerError::Corrupted),
+            (HDR_OFF_PROFILE_KIND, 3u16, ContainerError::Corrupted),
+            (HDR_OFF_PROFILE_KIND, 4u16, ContainerError::Corrupted),
+            (HDR_OFF_PROFILE_KIND, 0x7FFFu16, ContainerError::Corrupted),
             (HDR_OFF_FORMAT_MINOR, 1u16, ContainerError::VersionMismatch),
             (HDR_OFF_HEADER_RESERVED, 1u16, ContainerError::Corrupted),
         ] {

@@ -1002,7 +1002,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
         file: "substrate/interpretation/codec/src/package.rs",
         enum_name: "LmnkPackageError",
-        forbid_raw_string: false,
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "substrate/interpretation/codec/src/spec_compiler.rs",

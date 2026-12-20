@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use liminika_platform_crypto::verify_lmnkp_bytes;
 use liminika_runtime::{
     ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SIGNATURE, AxisTelemetrySource, DecayUnitSec, EXT_CACHE,
-    EXT_LOCAL_STATE, GraphBlueprint, IntegrityPolicy, LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE,
-    LmnkPackageError, MapFilter, NoopStateStore, Runtime, RuntimeError, SimulationProbe, SpaceId,
-    SpecCompileError, TopologyGraph, VerifiedPackage, WallClockSec, compile_spec_to_blueprint,
+    EXT_LOCAL_STATE, GraphBlueprint, IntegrityPolicy, LMNKP_ENTRY_SOURCE, LmnkPackageError,
+    MapFilter, NoopStateStore, Runtime, RuntimeError, SimulationProbe, SpaceId, SpecCompileError,
+    TopologyGraph, VerifiedPackage, WallClockSec, compile_spec_to_blueprint,
     default_runtime_bounds, default_runtime_residual,
 };
 use liminika_spec::parse_and_validate_lmnk;
@@ -287,9 +287,9 @@ where
 /// Inspects a verified `.lmnkp` package to assert its public distribution seal:
 /// - `0` `local_only` spaces and `0` `secret` / `local_only` policy tags in `source.lmnk` and graph,
 /// - `0` `.lmnkl` / `.lmnkc` / overlay residue entry names,
-/// - `0` host absolute path fragments in entry names, `manifest.json`, `source.lmnk`, or UTF-8
-///   metadata entries (raw binary digest/signature/resource payloads are excluded to avoid false
-///   positives on random bytes).
+/// - `0` host absolute path fragments in entry names, `source.lmnk`, or UTF-8 metadata entries
+///   (raw binary digest/signature/resource payloads are excluded to avoid false positives on random
+///   bytes).
 #[must_use]
 pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport {
     let entries = verified.archive.entries();
@@ -335,10 +335,7 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
         }
         let is_whitelisted_entry = matches!(
             entry.name.as_str(),
-            LMNKP_ENTRY_MANIFEST
-                | LMNKP_ENTRY_SOURCE
-                | ARCHIVE_ENTRY_BLAKE3
-                | ARCHIVE_ENTRY_SIGNATURE
+            LMNKP_ENTRY_SOURCE | ARCHIVE_ENTRY_BLAKE3 | ARCHIVE_ENTRY_SIGNATURE
         ) || allowed_resources.contains(&entry.name);
         if !is_whitelisted_entry {
             return PublicSealReport {
@@ -361,42 +358,22 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
             };
         }
 
-        let is_text_metadata = entry.name == LMNKP_ENTRY_MANIFEST
-            || entry.name == LMNKP_ENTRY_SOURCE
-            || lower_name.ends_with(".json")
+        let is_text_metadata = entry.name == LMNKP_ENTRY_SOURCE
             || lower_name.ends_with(".lmnk")
             || lower_name.ends_with(".txt");
         if is_text_metadata
             && let Some(raw) = verified.archive.entry_bytes(&entry.name)
             && let Ok(text) = std::str::from_utf8(raw)
+            && let Some(frag) = find_host_path_fragment(text)
         {
-            if let Some(frag) = find_host_path_fragment(text) {
-                return PublicSealReport {
-                    passed: false,
-                    checked_entries,
-                    violation: Some(format!(
-                        "metadata entry '{}' contains host path fragment '{frag}'",
-                        entry.name
-                    )),
-                };
-            }
-            if entry.name == LMNKP_ENTRY_MANIFEST {
-                let lower_text = text.to_ascii_lowercase();
-                if lower_text.contains("local_only")
-                    || lower_text.contains(".lmnkl")
-                    || lower_text.contains("secret")
-                    || lower_text.contains("no_egress")
-                {
-                    return PublicSealReport {
-                        passed: false,
-                        checked_entries,
-                        violation: Some(
-                            "manifest.json contains disallowed local_only/.lmnkl/secret marker"
-                                .into(),
-                        ),
-                    };
-                }
-            }
+            return PublicSealReport {
+                passed: false,
+                checked_entries,
+                violation: Some(format!(
+                    "metadata entry '{}' contains host path fragment '{frag}'",
+                    entry.name
+                )),
+            };
         }
     }
 

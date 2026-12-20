@@ -8,9 +8,9 @@ use core::ptr;
 
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
-    Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_SNAPSHOT,
-    CONTAINER_PROFILE_STATE, ContainerView, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank,
-    TraceDeposit, encode_container, required_container_len,
+    Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
+    ContainerView, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, TraceDeposit,
+    encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -342,7 +342,7 @@ fuzz_target!(|data: &[u8]| {
     let req_len = required_container_len(&rust_sec).unwrap();
     let wp = LmnkContainerWriteParams {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
-        container_flags: CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_IMMUTABLE,
+        container_flags: CONTAINER_FLAG_SNAPSHOT,
         topology_crc32: sig,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,

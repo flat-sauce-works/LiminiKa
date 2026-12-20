@@ -5,14 +5,13 @@
 //!
 //! Enforces:
 //! - Non-empty space list, unique resource/space/port/lane names, valid hex digest format (`64`
-//!   ASCII hex chars for SHA-256 or BLAKE3), valid port slot bounds (`0..16`), and valid lane
-//!   port references.
-//! - **Critical tree integrity invariant**: a portable (`!local_only`) space can NEVER be nested
-//!   under a `local_only` parent (`SpecErrorKind::PortableUnderLocalParent`), ensuring
+//!   ASCII hex chars for BLAKE3), valid port slot bounds (`0..16`), and valid lane port references.
+//! - **Critical tree integrity invariant**: a portable (`zone = public`) space can NEVER be nested
+//!   under a confined parent (`SpecErrorKind::PortableUnderLocalParent`), ensuring
 //!   `--detach-local` never orphans portable subtrees or alters `public_base_crc32`.
 //!
 //! Full DAG acyclicity and transitive egress taint auditing are delegated without duplication to
-//! `liminika_runtime::TopologyGraph::from_blueprint`.
+//! `liminika_codec::audit_blueprint`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -87,7 +86,7 @@ pub fn lint_document(doc: &SpecDocument) -> Vec<SpecDiagnostic> {
     diagnostics
 }
 
-/// Validates structural, naming, digest, and `local_only` hierarchy invariants of `doc`.
+/// Validates structural, naming, digest, cadence, and confined-zone hierarchy invariants of `doc`.
 ///
 /// # Errors
 /// Returns [`SpecError`] fail-closed on any structural or semantic violation.
@@ -245,8 +244,6 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         let space_has_residual_or_confined_port = sp.ports.iter().any(|p| {
             p.roles.contains(&SpecPortRole::Residual)
                 || p.tags.contains(&SpecPolicyTag::Secret)
-                || p.tags.contains(&SpecPolicyTag::LocalOnly)
-                || p.restricts.contains(&SpecRestrict::LocalOnly)
                 || p.restricts.contains(&SpecRestrict::NoEgress)
         });
         for lane in &sp.lanes {
@@ -347,12 +344,12 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
             };
             parent_indices[idx] = Some(p_idx);
             let parent_sp = &doc.spaces[p_idx];
-            if parent_sp.is_local_only_effective() && !sp.is_local_only_effective() {
+            if parent_sp.is_confined_effective() && !sp.is_confined_effective() {
                 return Err(SpecError::new(
                     SpecErrorKind::PortableUnderLocalParent,
                     sp.span,
                     format!(
-                        "portable space `{}` cannot reside under local_only parent `{parent_name}`",
+                        "portable space `{}` cannot reside under confined parent `{parent_name}`",
                         sp.name
                     ),
                 ));
@@ -450,15 +447,17 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         }
 
         let depth = depths[idx];
-        let has_phys_decay = sp.decay_unit_sec.is_some_and(|v| v > 0);
+        let has_phys_decay = sp.cadence_sec.is_some_and(|v| v > 0);
         let has_parent_decay = sp.parent_decay_epochs.is_some_and(|v| v > 0);
 
-        if sp.kind == SpecTemporalKind::Timeless && (has_phys_decay || has_parent_decay) {
+        if sp.temporal == SpecTemporalKind::Timeless
+            && (sp.cadence_sec.is_some() || sp.parent_decay_epochs.is_some())
+        {
             return Err(SpecError::new(
                 SpecErrorKind::InvalidStructure,
                 sp.span,
                 format!(
-                    "timeless space `{}` cannot declare non-zero absence decay",
+                    "timeless space `{}` cannot declare `cadence` or `parent_decay_epochs`",
                     sp.name
                 ),
             ));
@@ -468,7 +467,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 SpecErrorKind::InvalidStructure,
                 sp.span,
                 format!(
-                    "space `{}` cannot declare both non-zero `decay_unit_sec` and `parent_decay_epochs`",
+                    "space `{}` cannot declare both non-zero `cadence` and `parent_decay_epochs`",
                     sp.name
                 ),
             ));
@@ -478,7 +477,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 SpecErrorKind::InvalidStructure,
                 sp.span,
                 format!(
-                    "space `{}` at depth >= 2 cannot declare non-zero `decay_unit_sec`; use `parent_decay_epochs`",
+                    "space `{}` at depth >= 2 cannot declare non-zero `cadence`; use `parent_decay_epochs`",
                     sp.name
                 ),
             ));
@@ -551,12 +550,12 @@ fn validate_observe_target(
         ));
     };
     let target = &doc.spaces[t_idx];
-    if !observer.is_local_only_effective() && target.is_local_only_effective() {
+    if !observer.is_confined_effective() && target.is_confined_effective() {
         return Err(SpecError::new(
             SpecErrorKind::InvalidStructure,
             span,
             format!(
-                "portable space `{}` cannot observe local_only space `{target_name}`",
+                "portable space `{}` cannot observe confined space `{target_name}`",
                 observer.name
             ),
         ));

@@ -450,7 +450,7 @@ mod tests {
             "bidi\u{202E}file.lmnkl",
             "bidi\u{2066}file.lmnkl",
             "zw\u{200B}file.lmnkl",
-            "\u{FEFF}manifest.json",
+            "\u{FEFF}source.lmnk",
         ] {
             assert!(
                 validate_archive_relative_path(bad).is_err(),
@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn archive_paths_accept_canonical_entries() {
         for good in [
-            "manifest.json",
+            "source.lmnk",
             "source.lmnk",
             "compiled.lmnkc",
             "state/space_0001.lmnkl",

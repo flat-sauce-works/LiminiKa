@@ -136,12 +136,12 @@ let _ = (outcome.input_lacuna, outcome.egress_blocked, outcome.steering_vector);
 <summary><strong>宣言的 <code>.lmnk</code> 境界ブループリント例（<code>examples/spec/composite_demo.lmnk</code> より抜粋）</strong></summary>
 
 ```text
+lmnk 1.0
+
 space composite_hub {
     role = anchor
-    allow_bypass = true
-    allow_unfold = true
     sig_hint = 0x10203040
-    decay_unit_sec = 3600
+    cadence = 1h
 
     port core_anchor   { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
     port fact_port     { slot = 1 role = subspace restrict = pinned }
@@ -157,13 +157,10 @@ space composite_hub {
 
     space history_local {
         parent_port = local_port
+        zone = confined
         role = subspace | temporal
-        local_only = true
-        tags = local_only
-        restrict = local_only | no_egress
         state = "state/history_local.lmnkl"
-        allow_bypass = true
-        decay_unit_sec = 600
+        cadence = 10m
     }
 }
 ```
@@ -183,7 +180,7 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
           |
 [apps/liminika/]         公式アプリ枠（`cli`、`llama`［外部依存 0・StreamArbiter・ConfinedAuthToken］）
           |
-[platform/]              永久凍結 4 物理能力層（`codec` のみ依存：`fs`、`crypto`［監査済み 5 暗号］、`net`、`process`）
+[platform/]              永久凍結 4 物理能力層（`codec` のみ依存：`fs`、`crypto`［監査済み 4 暗号］、`net`、`process`）
           |
 [adapters/]              純粋アダプタ群（`projection`、`llm`［外部依存 0・OS I/O 0・WASM］）
           |

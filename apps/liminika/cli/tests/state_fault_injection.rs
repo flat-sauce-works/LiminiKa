@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_core::{
-    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_PACKAGE_ASSET,
+    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_CACHE,
     CONTAINER_PROFILE_STATE, ContainerError, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank,
     encode_container, required_container_len,
 };
@@ -248,7 +248,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         Err(StateIoError::Container(ContainerError::Corrupted))
     );
     let bad_prof_lmnkl = seal_container_sections(
-        CONTAINER_PROFILE_PACKAGE_ASSET,
+        CONTAINER_PROFILE_CACHE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
         topo_crc,
         WallClockSec::ZERO,
@@ -290,8 +290,9 @@ fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
     let res_hex = digest_to_hex(&compute_blake3_bytes(res_payload));
 
     let spec_src = format!(
-        "resource calib {{\n    path = \"calib.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
-         space root {{\n    role = anchor\n    allow_bypass = true\n    sig_hint = 0x10203040\n}}\n"
+        "lmnk 1.0\n\
+         resource calib {{\n    path = \"calib.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
+         space root {{\n    role = anchor\n    sig_hint = 0x10203040\n    uses = calib\n}}\n"
     );
     let kp = SigningKeyPair::from_seed([0x55u8; 32]).expect("non-zero seed");
     let vk = kp.verifying_key();
@@ -499,7 +500,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
 
     // 4. SpecCompileError::{Spec, Graph, InvalidParentPortBinding, TopologyLimit}
     let bad_spec_err = compile_lmnk_source_to_graph(
-        "space bad { role = anchor",
+        "lmnk 1.0\nspace bad { role = anchor",
         "bad.lmnk",
         default_runtime_bounds(),
         default_runtime_residual(),
@@ -507,10 +508,10 @@ fn store_error_boundary_matrix_covers_all_variants() {
     .expect_err("syntax error maps to SpecCompileError::Spec");
     assert!(matches!(bad_spec_err, SpecCompileError::Spec(_)));
 
-    let valid_doc = parse_and_validate_lmnk("space root { role = anchor }\n").unwrap();
+    let valid_doc = parse_and_validate_lmnk("lmnk 1.0\nspace root { role = anchor }\n").unwrap();
     let bad_res = ResidualPolicy::new(KernelMode::Strict, 0, 8, 0);
     let graph_err = compile_lmnk_source_to_graph(
-        "space root { role = anchor }\n",
+        "lmnk 1.0\nspace root { role = anchor }\n",
         "bad_pol.lmnk",
         default_runtime_bounds(),
         bad_res,
@@ -519,7 +520,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     assert!(matches!(graph_err, SpecCompileError::Graph(_)));
 
     let mut bad_parent_doc = parse_and_validate_lmnk(
-        "space root {\n    role = anchor\n    port p0 { slot = 0 role = anchor }\n\
+        "lmnk 1.0\nspace root {\n    role = anchor\n    port p0 { slot = 0 role = anchor }\n\
          space child { parent_port = p0 role = subspace }\n}\n",
     )
     .unwrap();
@@ -537,7 +538,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     ));
 
     // Trigger SpecCompileError::TopologyLimit when compiled space exceeds `MAX_PORTS` (16).
-    let mut full_ports_src = String::from("space root {\n    role = anchor\n");
+    let mut full_ports_src = String::from("lmnk 1.0\nspace root {\n    role = anchor\n");
     for i in 0..16 {
         full_ports_src.push_str(&format!("    port p{i} {{ slot = {i} role = temporal }}\n"));
     }
@@ -580,7 +581,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     bad_span[cd_pos + 42..cd_pos + 46].copy_from_slice(&4u32.to_le_bytes());
     assert!(matches!(
         LmnkPackageOwned::from_bytes(bad_span),
-        Err(LmnkPackageError::SpanViolation(_)) | Err(LmnkPackageError::MalformedArchive(_))
+        Err(LmnkPackageError::SpanViolation | LmnkPackageError::MalformedArchive)
     ));
     let mut b2 = LmnkPackageBuilder::new();
     b2.add_entry("a.bin", vec![1u8; 8], false).unwrap();
@@ -593,74 +594,52 @@ fn store_error_boundary_matrix_covers_all_variants() {
     two_zip[second_cd + 42..second_cd + 46].copy_from_slice(&0u32.to_le_bytes());
     assert!(matches!(
         LmnkPackageOwned::from_bytes(two_zip),
-        Err(LmnkPackageError::SpanViolation(_)) | Err(LmnkPackageError::HeaderMismatch(_))
+        Err(LmnkPackageError::SpanViolation | LmnkPackageError::HeaderMismatch)
     ));
 
     // AlignmentViolation: sealed archive whose declared immutable resource is NOT 64B-aligned.
     let res_bytes = b"align-check-payload";
     let res_hex = digest_to_hex(&compute_blake3_bytes(res_bytes));
     let res_spec = format!(
-        "resource bad_align {{\n    path = \"bad_align.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
-         space root {{ role = anchor }}\n"
+        "lmnk 1.0\n\
+         resource bad_align {{\n    path = \"bad_align.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
+         space root {{ role = anchor uses = bad_align }}\n"
     );
-    let (_, _, res_graph) = compile_lmnk_source_to_graph(
-        &res_spec,
-        "source.lmnk",
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compile res_spec");
-    let pub_crc = res_graph.public_base_crc32();
-    let canonical_manifest = format!(
-        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
-         \"public_base_crc32\": \"0x{pub_crc:08x}\",\n  \"space_count\": 1,\n  \
-         \"resource_count\": 1,\n  \"hash_algorithm\": \"blake3\",\n  \
-         \"source_entry\": \"source.lmnk\"\n}}\n"
-    );
-    let res_container = seal_container_sections(
-        CONTAINER_PROFILE_PACKAGE_ASSET,
-        liminika_core::CONTAINER_FLAG_PORTABLE_PACKAGE | liminika_core::CONTAINER_FLAG_IMMUTABLE,
-        pub_crc,
-        WallClockSec::ZERO,
-        &[SectionInput {
-            kind: liminika_core::SECTION_KIND_TRACE_BANK,
-            flags: 0,
-            payload: res_bytes,
-        }],
-        None,
-    )
-    .expect("seal valid immutable resource container");
     let mut unaligned_b = LmnkPackageBuilder::new();
-    unaligned_b
-        .add_entry("manifest.json", canonical_manifest.into_bytes(), false)
-        .unwrap();
     unaligned_b
         .add_entry("source.lmnk", res_spec.into_bytes(), false)
         .unwrap();
     unaligned_b
-        .add_entry("resources/bad_align.bin", res_container, false)
+        .add_entry("resources/bad_align.bin", res_bytes.to_vec(), false)
         .unwrap();
     let unaligned_zip = unaligned_b
         .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
         .unwrap();
     let align_err = verify_lmnkp(unaligned_zip, &IntegrityPolicy::RequireContentHash)
         .expect_err("unaligned immutable resource must fail");
-    assert!(
-        matches!(align_err, LmnkPackageError::AlignmentViolation(_)),
+    assert_eq!(
+        align_err,
+        LmnkPackageError::AlignmentViolation,
         "expected AlignmentViolation, got {align_err:?}"
     );
 
-    // Compile: invalid `.lmnk` passed to `pack_lmnk_to_lmnkp`.
+    // Compile: invalid `.lmnk 1.0` passed to `pack_lmnk_to_lmnkp`.
     assert!(matches!(
-        pack_lmnk_to_lmnkp("space broken {", None, true, HashAlgorithm::Blake3, None),
+        pack_lmnk_to_lmnkp(
+            "lmnk 1.0\nspace broken {",
+            None,
+            true,
+            HashAlgorithm::Blake3,
+            None
+        ),
         Err(LmnkPackageError::Compile(_))
     ));
 
     // Io: loading a non-existent `.lmnkp` path.
-    assert!(matches!(
-        load_lmnkp_from_path(Path::new(&dir.join("missing.lmnkp"))),
-        Err(LmnkPackageError::Io(_))
-    ));
+    assert_eq!(
+        load_lmnkp_from_path(Path::new(&dir.join("missing.lmnkp"))).unwrap_err(),
+        LmnkPackageError::Io
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

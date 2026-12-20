@@ -12,9 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
-    CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_PACKAGE_ASSET, CONTAINER_PROFILE_STATE,
-    SECTION_KIND_TRACE_BANK, SectionInput,
+    CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT,
+    CONTAINER_PROFILE_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
 };
 use liminika_kernel::{
     LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
@@ -67,6 +66,8 @@ fn test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resou
     // would break `public_base_crc32` if public digests depended on raw mixed SpaceId numbers.
     let src = format!(
         r#"
+lmnk 1.0
+
 resource anchor_tbl {{
     path = "assets/anchor_tbl.bin"
     blake3 = "{anchor_hex}"
@@ -79,17 +80,14 @@ resource proj_tbl {{
 
 space hub_root {{
     role = anchor
-    allow_bypass = true
-    allow_unfold = true
     state = "state/hub_root.lmnkl"
-    decay_unit_sec = 3600
+    cadence = 1h
     uses = anchor_tbl
 
     space private_before_portable {{
         parent_port = 1
+        zone = confined
         role = subspace | temporal
-        local_only = true
-        restrict = local_only | no_egress
         state = "state/private.lmnkl"
         sig_hint = 0xDEADBEEF
     }}
@@ -97,9 +95,8 @@ space hub_root {{
     space portable_branch {{
         parent_port = 2
         role = subspace
-        allow_bypass = true
         sig_hint = 0x11223344
-        decay_unit_sec = 600
+        cadence = 10m
         uses = proj_tbl
     }}
 }}
@@ -119,10 +116,10 @@ space hub_root {{
     let wrong_kp = SigningKeyPair::generate().expect("wrong keygen");
 
     // 1. Packing with `detach_local = false` must hard-reject local contamination.
-    assert!(matches!(
+    assert_eq!(
         pack_lmnk_to_lmnkp(&src, Some(&dir), false, HashAlgorithm::Blake3, Some(&kp)),
-        Err(LmnkPackageError::LocalContamination(_))
-    ));
+        Err(LmnkPackageError::LocalContamination)
+    );
 
     // 2. Packing with `detach_local = true` succeeds for BLAKE3 + Ed25519.
     let algo = HashAlgorithm::Blake3;
@@ -164,22 +161,12 @@ space hub_root {{
             "full map_crc32 must reflect detached local overlay"
         );
 
-        // Sealed immutable resource payloads match byte-for-byte and are 64B-aligned.
+        // Raw 64B-aligned immutable resource payloads match byte-for-byte (no nested LMNK wrap).
         let got_anchor = verified
-            .extract_immutable_resource_with_port(
-                "anchor_tbl",
-                &policy,
-                &AuditedCryptoProvider,
-                &AuditedCryptoProvider,
-            )
+            .extract_resource("anchor_tbl")
             .expect("extract anchor_tbl");
         let got_blake = verified
-            .extract_immutable_resource_with_port(
-                "proj_tbl",
-                &policy,
-                &AuditedCryptoProvider,
-                &AuditedCryptoProvider,
-            )
+            .extract_resource("proj_tbl")
             .expect("extract proj_tbl");
         assert_eq!(got_anchor, anchor_payload);
         assert_eq!(got_blake, blake_payload);
@@ -195,27 +182,27 @@ space hub_root {{
         polyglot.extend_from_slice(b"POLYGLOT");
         assert!(matches!(
             verify_lmnkp(polyglot, &policy),
-            Err(LmnkPackageError::MalformedArchive(_))
+            Err(LmnkPackageError::MalformedArchive)
         ));
     }
 
     // 3. Mismatched immutable resource digest fails closed during pack.
     fs::write(assets_dir.join("anchor_tbl.bin"), b"corrupted-asset-bytes").expect("corrupt asset");
-    assert!(matches!(
+    assert_eq!(
         pack_lmnk_to_lmnkp(&src, Some(&dir), true, HashAlgorithm::Blake3, Some(&kp)),
-        Err(LmnkPackageError::ResourceDigestMismatch { .. })
-    ));
+        Err(LmnkPackageError::ResourceDigestMismatch)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn test_portable_under_local_parent_rejected_at_spec_and_graph_layers() {
-    // 1. Spec layer rejects portable child declared under a local_only parent.
+    // 1. Spec layer rejects portable child declared under a confined parent.
     let bad_spec = r#"
+lmnk 1.0
 space local_parent {
-    local_only = true
-    allow_unfold = true
+    zone = confined
 
     space portable_child {
         parent_port = 1
@@ -301,7 +288,7 @@ fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
     // Stage 1: `.lmnkl` extension hard-rejected (case-insensitive).
     assert!(matches!(
         builder.add_entry("state/private.LMNKL", b"anything".to_vec(), false),
-        Err(LmnkPackageError::LocalContamination(_))
+        Err(LmnkPackageError::LocalContamination)
     ));
 
     // Stage 2: `LMNK` container carrying `CONTAINER_FLAG_LOCAL` disguised as `.bin` hard-rejected.
@@ -321,21 +308,21 @@ fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
     .expect("seal local container");
     assert!(matches!(
         builder.add_entry("assets/disguised.bin", local_container, true),
-        Err(LmnkPackageError::LocalContamination(_))
+        Err(LmnkPackageError::LocalContamination)
     ));
 
-    // Stage 3a: `.lmnk` entry carrying `local_only = true` hard-rejected.
-    let local_spec = b"space s { local_only = true }".to_vec();
+    // Stage 3a: `.lmnk 1.0` entry carrying `zone = confined` hard-rejected.
+    let local_spec = b"lmnk 1.0\nspace s { zone = confined }\n".to_vec();
     assert!(matches!(
         builder.add_entry("source.lmnk", local_spec, false),
-        Err(LmnkPackageError::LocalContamination(_))
+        Err(LmnkPackageError::LocalContamination)
     ));
 
-    // Stage 3b: `.lmnk` entry carrying `restrict = ephemeral` hard-rejected.
-    let ephemeral_spec = b"space s { restrict = ephemeral }".to_vec();
+    // Stage 3b: `.lmnk 1.0` entry carrying `restrict = ephemeral` hard-rejected.
+    let ephemeral_spec = b"lmnk 1.0\nspace s { restrict = ephemeral }\n".to_vec();
     assert!(matches!(
         builder.add_entry("source.lmnk", ephemeral_spec, false),
-        Err(LmnkPackageError::EphemeralPersistenceDenied(_))
+        Err(LmnkPackageError::EphemeralPersistenceDenied)
     ));
 
     // Path traversal & Win32 reserved device names hard-rejected.
@@ -356,7 +343,7 @@ fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
     let dir = unique_temp_dir("load_path");
     let pkg_path = dir.join("valid.lmnkp");
     let kp = SigningKeyPair::generate().expect("keygen");
-    let clean_spec = "space root { role = anchor allow_bypass = true }";
+    let clean_spec = "lmnk 1.0\nspace root { role = anchor }\n";
     let pkg_bytes = pack_lmnk_to_lmnkp(clean_spec, None, false, HashAlgorithm::Blake3, Some(&kp))
         .expect("pack clean");
     fs::write(&pkg_path, &pkg_bytes).expect("write pkg");
@@ -436,8 +423,8 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
 #[test]
 fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
     let portable_container = seal_container_sections(
-        CONTAINER_PROFILE_PACKAGE_ASSET,
-        CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
+        CONTAINER_PROFILE_STATE,
+        CONTAINER_FLAG_PORTABLE_PACKAGE,
         0x1122_3344,
         WallClockSec::ZERO,
         &[SectionInput {
@@ -467,16 +454,14 @@ fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
 
     let mut builder = LmnkPackageBuilder::new();
     builder
-        .add_manifest_json(r#"{"version":"0.7.0"}"#.to_string())
-        .unwrap();
-    builder
-        .add_source_lmnk(b"space root {}\n".to_vec())
+        .add_source_lmnk(b"lmnk 1.0\nspace root {}\n".to_vec())
         .unwrap();
     let err = builder
         .add_entry("resources/smuggled.bin", smuggled, true)
         .unwrap_err();
-    assert!(
-        matches!(err, LmnkPackageError::MalformedArchive(_)),
+    assert_eq!(
+        err,
+        LmnkPackageError::MalformedArchive,
         "expected Stage 2 to reject smuggled trailing bytes, got {err:?}"
     );
 }
@@ -493,8 +478,9 @@ fn lmnkp_builder_enforces_cumulative_byte_limit_without_polluting_builder_state(
     let err = builder
         .add_entry("b.bin", vec![0x22u8; 30 * 1024 * 1024], false)
         .unwrap_err();
-    assert!(
-        matches!(err, LmnkPackageError::LimitExceeded(_)),
+    assert_eq!(
+        err,
+        LmnkPackageError::LimitExceeded,
         "expected cumulative LimitExceeded, got {err:?}"
     );
 
@@ -533,8 +519,9 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
         mutated[6..8].copy_from_slice(&flags.to_le_bytes());
         mutated[cd_pos + 8..cd_pos + 10].copy_from_slice(&flags.to_le_bytes());
         let err = LmnkPackageOwned::from_bytes(mutated).unwrap_err();
-        assert!(
-            matches!(err, LmnkPackageError::UnsupportedFeature(_)),
+        assert_eq!(
+            err,
+            LmnkPackageError::UnsupportedFeature,
             "expected UnsupportedFeature for flag bit 0x{bad_bit:04x}, got {err:?}"
         );
     }
@@ -543,8 +530,9 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
     let mut mismatch = baseline.clone();
     mismatch[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
     let err = LmnkPackageOwned::from_bytes(mismatch).unwrap_err();
-    assert!(
-        matches!(err, LmnkPackageError::HeaderMismatch(_)),
+    assert_eq!(
+        err,
+        LmnkPackageError::HeaderMismatch,
         "expected HeaderMismatch on LFH/CD flag disagreement, got {err:?}"
     );
 
@@ -553,8 +541,9 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
     cleared[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
     cleared[cd_pos + 8..cd_pos + 10].copy_from_slice(&0x0000u16.to_le_bytes());
     let err = LmnkPackageOwned::from_bytes(cleared).unwrap_err();
-    assert!(
-        matches!(err, LmnkPackageError::UnsupportedFeature(_)),
+    assert_eq!(
+        err,
+        LmnkPackageError::UnsupportedFeature,
         "expected UnsupportedFeature when canonical UTF-8 flag is cleared, got {err:?}"
     );
 
@@ -574,9 +563,9 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
     use liminika_runtime::StateSealCipher;
 
     let spec = concat!(
+        "lmnk 1.0\n",
         "space root {\n",
         "    role = anchor\n",
-        "    allow_bypass = true\n",
         "}\n",
         "space leaf {\n",
         "    parent = root\n",
@@ -594,14 +583,11 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
             .expect("second blake3 pack")
     );
 
-    // Verify canonical sorted order, 1980-01-01 DOS date (0x0021), 00:00:00 time (0x0000),
-    // OS-independent version_made_by (20), and zero file attributes/comments across every entry.
+    // Verify Option A-1 canonical sorted order, 1980-01-01 DOS date (0x0021), 00:00:00 time
+    // (0x0000), OS-independent version_made_by (20), and zero file attributes/comments.
     let owned_b3 = LmnkPackageOwned::from_bytes(pkg_blake3.clone()).expect("parse b3");
     let names_b3: Vec<&str> = owned_b3.entries().iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(
-        names_b3,
-        vec!["integrity.blake3", "manifest.json", "source.lmnk"]
-    );
+    assert_eq!(names_b3, vec!["integrity.blake3", "source.lmnk"]);
     // First LFH at offset 0: DOS time 00:00:00 (0x0000), DOS date 1980-01-01 (0x0021).
     assert_eq!(&pkg_blake3[10..12], &0x0000u16.to_le_bytes());
     assert_eq!(&pkg_blake3[12..14], &0x0021u16.to_le_bytes());
@@ -615,8 +601,8 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
     assert_eq!(
         (pkg_blake3.len(), b3_hex.as_str()),
         (
-            686,
-            "4abfeb684de53d8ed8f1d5b289ea7df4018280e76eb7378b7ddbb479734a0929"
+            358,
+            "4a427c584cd24b3923f28818130ea9a7ef2a03a45a62386a953d1a904937605e",
         ),
         "3-OS deterministic reference blake3 .lmnkp length & BLAKE3 diverged"
     );
@@ -779,29 +765,25 @@ fn real_disk_lmnkl_v3_epoch_reload_matches_ram_lru_hit_bit_exact() {
     };
 
     let src = r#"
+lmnk 1.0
 space root {
+    zone = confined
     role = anchor
-    allow_bypass = true
-    allow_unfold = true
-    decay_unit_sec = 60
-    local_only = true
+    cadence = 60s
     state = "local/root.lmnkl"
 
     space branch {
         parent_port = 1
+        zone = confined
         role = subspace
-        allow_bypass = true
-        allow_unfold = true
-        decay_unit_sec = 60
-        local_only = true
+        cadence = 60s
         state = "local/branch.lmnkl"
 
         space leaf {
             parent_port = 1
+            zone = confined
             role = temporal
-            allow_bypass = true
             parent_decay_epochs = 2
-            local_only = true
             state = "local/leaf.lmnkl"
         }
     }
@@ -952,18 +934,18 @@ fn audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
     // 1a. Non-zero `cd_external_attr` (offset +38..+42 in CD header).
     let mut bad_attr = valid_zip.clone();
     bad_attr[cd_pos + 38..cd_pos + 42].copy_from_slice(&0x0000_0001u32.to_le_bytes());
-    assert!(matches!(
-        LmnkPackageOwned::from_bytes(bad_attr),
-        Err(LmnkPackageError::UnsupportedFeature(_))
-    ));
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_attr).unwrap_err(),
+        LmnkPackageError::UnsupportedFeature
+    );
 
     // 1b. LFH/CD `mod_time` mismatch (offset +10..+12 in LFH).
     let mut bad_time = valid_zip.clone();
     bad_time[10..12].copy_from_slice(&0x1234u16.to_le_bytes());
-    assert!(matches!(
-        LmnkPackageOwned::from_bytes(bad_time),
-        Err(LmnkPackageError::HeaderMismatch(_))
-    ));
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_time).unwrap_err(),
+        LmnkPackageError::HeaderMismatch
+    );
 
     // 1c. Non-empty CD extra field (inject 4 bytes after CD name and update EOCD cd_size).
     let mut bad_cd_extra = valid_zip.clone();
@@ -980,10 +962,10 @@ fn audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
     );
     bad_cd_extra[eocd_pos + 12..eocd_pos + 16].copy_from_slice(&(old_cd_size + 4).to_le_bytes());
     bad_cd_extra.splice(eocd_pos..eocd_pos, [0xAA, 0xBB, 0xCC, 0xDD]);
-    assert!(matches!(
-        LmnkPackageOwned::from_bytes(bad_cd_extra),
-        Err(LmnkPackageError::UnsupportedFeature(_))
-    ));
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_cd_extra).unwrap_err(),
+        LmnkPackageError::UnsupportedFeature
+    );
 
     // 1d. Non-`0x4C4D` LFH extra TLV (aligned entry has a 0x4C4D extra record; mutate its tag).
     let mut aligned_b = LmnkPackageBuilder::new();
@@ -999,22 +981,23 @@ fn audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
     );
     let mut bad_tlv_id = aligned_zip.clone();
     bad_tlv_id[30 + lfh_name_len..30 + lfh_name_len + 2].copy_from_slice(&0x5555u16.to_le_bytes());
-    assert!(matches!(
-        LmnkPackageOwned::from_bytes(bad_tlv_id),
-        Err(LmnkPackageError::UnsupportedFeature(_))
-    ));
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_tlv_id).unwrap_err(),
+        LmnkPackageError::UnsupportedFeature
+    );
     if lfh_extra_len > 4 {
         let mut bad_tlv_pad = aligned_zip.clone();
         bad_tlv_pad[30 + lfh_name_len + 4] = 0xFF;
-        assert!(matches!(
-            LmnkPackageOwned::from_bytes(bad_tlv_pad),
-            Err(LmnkPackageError::MalformedArchive(_))
-        ));
+        assert_eq!(
+            LmnkPackageOwned::from_bytes(bad_tlv_pad).unwrap_err(),
+            LmnkPackageError::MalformedArchive
+        );
     }
 
-    // 2. P1-2: `detach_local()` preserves bit-exact `public_base_crc32()` even when a `local_only`
+    // 2. P1-2: `detach_local()` preserves bit-exact `public_base_crc32()` even when a confined
     //    child precedes a portable child and when `observes` is declared on a portable space.
     let spec_local_first = r#"
+lmnk 1.0
 space hub {
     role = anchor
     port p_anchor { slot = 0 role = anchor }
@@ -1023,9 +1006,8 @@ space hub {
     port p_slot3 { slot = 3 role = subspace }
 
     space priv_confined {
-        local_only = true
-        tags = local_only | secret
-        restrict = local_only | no_egress
+        zone = confined
+        tags = secret
     }
 
     space pub_worker {
@@ -1033,7 +1015,7 @@ space hub {
     }
 
     space pub_rules {
-        kind = timeless
+        temporal = timeless
         role = timeless
     }
 }
@@ -1122,24 +1104,24 @@ space hub {
         Err(IntegrityError::MalformedPayload)
     ));
 
-    // 4. P1-7: `verify_lmnkp` rejects missing/corrupt `manifest.json` even with valid hash/sig.
+    // 4. Option A-1: `verify_lmnkp` rejects undeclared surplus entries even with valid hash/sig.
     let kp = SigningKeyPair::generate().expect("keygen");
     let vk = kp.verifying_key();
-    let minimal_spec = "space root { role = anchor }\n";
+    let minimal_spec = "lmnk 1.0\nspace root { role = anchor }\n";
     let mut bad_pkg = LmnkPackageBuilder::new();
     bad_pkg
         .add_entry(LMNKP_ENTRY_SOURCE, minimal_spec.as_bytes().to_vec(), false)
         .unwrap();
     bad_pkg
-        .add_entry("manifest.json", b"not-json".to_vec(), false)
+        .add_entry("surplus.json", b"not-allowed".to_vec(), false)
         .unwrap();
     let bad_pkg_bytes = bad_pkg
         .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, Some(&kp))
         .unwrap();
-    assert!(matches!(
-        verify_lmnkp(bad_pkg_bytes, &IntegrityPolicy::RequireSignature(vk)),
-        Err(LmnkPackageError::MalformedArchive(_))
-    ));
+    assert_eq!(
+        verify_lmnkp(bad_pkg_bytes, &IntegrityPolicy::RequireSignature(vk)).unwrap_err(),
+        LmnkPackageError::MalformedArchive
+    );
 }
 
 #[test]
@@ -1160,7 +1142,7 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
 
     let mut rng = SplitMix(0x14_CAFE_BABE_0001);
     for seed_idx in 0..48usize {
-        let local_count = ((rng.next_u32() % 3) + 2) as usize; // 2..=4 local_only children
+        let local_count = ((rng.next_u32() % 3) + 2) as usize; // 2..=4 confined children
         let mut local_blocks: Vec<String> = Vec::with_capacity(local_count);
         for i in 0..local_count {
             let slot = 3 + i;
@@ -1168,12 +1150,9 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
             local_blocks.push(format!(
                 "    space local_child_{i} {{\n\
                  \x20       parent_port = {slot}\n\
+                 \x20       zone = confined\n\
                  \x20       role = subspace | temporal\n\
-                 \x20       local_only = true\n\
-                 \x20       tags = local_only\n\
-                 \x20       restrict = local_only | no_egress\n\
                  \x20       state = \"state/local_{seed_idx}_{i}.lmnkl\"\n\
-                 \x20       allow_bypass = true\n\
                  \x20       sig_hint = 0x{sig:08X}\n\
                  \x20   }}\n"
             ));
@@ -1181,10 +1160,9 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
 
         let build_doc = |blocks: &[String]| -> String {
             let mut s = format!(
-                "space root_{seed_idx} {{\n\
+                "lmnk 1.0\n\
+                 space root_{seed_idx} {{\n\
                  \x20   role = anchor\n\
-                 \x20   allow_bypass = true\n\
-                 \x20   allow_unfold = true\n\
                  \x20   sig_hint = 0x10203040\n\
                  \x20   port p_anchor {{ slot = 0 role = anchor tags = pinned_guard restrict = pinned }}\n\
                  \x20   port p_pub {{ slot = 1 role = subspace }}\n\
@@ -1201,7 +1179,6 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
                  \x20   space portable_child {\n\
                  \x20       parent_port = p_pub\n\
                  \x20       role = subspace\n\
-                 \x20       allow_bypass = true\n\
                  \x20       sig_hint = 0x20304050\n\
                  \x20   }\n",
             );

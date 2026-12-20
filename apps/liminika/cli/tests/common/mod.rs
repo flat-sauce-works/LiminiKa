@@ -114,26 +114,14 @@ pub fn pack_lmnk_to_lmnkp(
         hash_algo,
         &AuditedCryptoProvider,
         kp,
-        |res_name, res_path, remaining_budget| {
-            let root = asset_root.ok_or_else(|| {
-                LmnkPackageError::Io(format!(
-                    "resource '{res_name}' requires asset_root directory to read '{res_path}'"
-                ))
-            })?;
+        |_res_name, res_path, remaining_budget| {
+            let root = asset_root.ok_or(LmnkPackageError::Io)?;
             match read_confined_bounded_file(root, res_path, remaining_budget as u64) {
                 Ok(Some((_, raw_bytes))) => Ok(raw_bytes),
-                Ok(None) => Err(LmnkPackageError::Io(format!(
-                    "cannot open resource '{res_name}' at '{res_path}': not found"
-                ))),
+                Ok(None) => Err(LmnkPackageError::Io),
                 Err(LocalFileIoError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
-                Err(LocalFileIoError::LimitExceeded) => {
-                    Err(LmnkPackageError::LimitExceeded(format!(
-                        "resource '{res_name}' exceeds remaining package byte cap ({remaining_budget} B)"
-                    )))
-                }
-                Err(err) => Err(LmnkPackageError::Io(format!(
-                    "cannot read resource '{res_name}' at '{res_path}': {err}"
-                ))),
+                Err(LocalFileIoError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded),
+                Err(_) => Err(LmnkPackageError::Io),
             }
         },
     )
@@ -142,11 +130,8 @@ pub fn pack_lmnk_to_lmnkp(
 pub fn load_lmnkp_from_path(path: &Path) -> Result<LmnkPackageOwned, LmnkPackageError> {
     let buf = read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
         LocalFileIoError::PathGuard(pg) => LmnkPackageError::from(pg),
-        LocalFileIoError::LimitExceeded => LmnkPackageError::LimitExceeded(format!(
-            "file '{}' exceeds ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)",
-            path.display()
-        )),
-        other => LmnkPackageError::Io(other.to_string()),
+        LocalFileIoError::LimitExceeded => LmnkPackageError::LimitExceeded,
+        _ => LmnkPackageError::Io,
     })?;
     LmnkPackageOwned::from_bytes(buf)
 }

@@ -12,9 +12,9 @@ use std::mem::size_of;
 use std::ptr;
 
 use liminika_core::{
-    BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE, SECTION_KIND_BLAKE3_DIGEST,
-    SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK,
+    BoundSummary, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT,
+    CONTAINER_PROFILE_STATE, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
+    SECTION_KIND_TRACE_BANK,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -225,7 +225,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     ];
     let mut wp = LmnkContainerWriteParams {
         struct_size: size_of::<LmnkContainerWriteParams>() as u32,
-        container_flags: CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_IMMUTABLE,
+        container_flags: CONTAINER_FLAG_SNAPSHOT,
         topology_crc32: 0x1234_5678,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,

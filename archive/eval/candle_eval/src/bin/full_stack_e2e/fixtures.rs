@@ -238,12 +238,12 @@ pub fn generate_full_stack_lmnk() -> String {
     "// name: full_stack_e2e.lmnk\n\
      // SPDX-License-Identifier: MIT OR Apache-2.0\n\
      \n\
+     lmnk 1.0\n\
+     \n\
      space eval_hub {\n\
          role = anchor\n\
-         allow_bypass = true\n\
-         allow_unfold = true\n\
          sig_hint = 0x10203040\n\
-         decay_unit_sec = 3600\n\
+         cadence = 1h\n\
      \n\
          port core_anchor {\n\
              slot = 0\n\
@@ -296,7 +296,7 @@ pub fn generate_full_stack_lmnk() -> String {
          lane portable_egress_lane {\n\
              ports = core_anchor | en_port | ja_port | aux_a_port \
              | aux_b_port | aux_c_port | aux_d_port | egress_port\n\
-             required = core_anchor\n\
+             required = core_anchor | egress_port\n\
              bypass_ok = true\n\
              egress_path = true\n\
          }\n\
@@ -310,70 +310,61 @@ pub fn generate_full_stack_lmnk() -> String {
          space domain_en_primary {\n\
              parent_port = en_port\n\
              role = subspace\n\
-             allow_bypass = true\n\
              sig_hint = 0x11223344\n\
-             decay_unit_sec = 60\n\
+             cadence = 60s\n\
          }\n\
      \n\
          space domain_ja_primary {\n\
              parent_port = ja_port\n\
              role = subspace\n\
-             allow_bypass = true\n\
              sig_hint = 0x22334455\n\
-             decay_unit_sec = 60\n\
+             cadence = 60s\n\
          }\n\
      \n\
          space aux_space_a {\n\
              parent_port = aux_a_port\n\
              role = subspace\n\
-             allow_bypass = true\n\
              sig_hint = 0x33445566\n\
-             decay_unit_sec = 60\n\
+             cadence = 60s\n\
          }\n\
      \n\
          space aux_space_b {\n\
              parent_port = aux_b_port\n\
              role = subspace\n\
-             allow_bypass = true\n\
              sig_hint = 0x44556677\n\
-             decay_unit_sec = 60\n\
+             cadence = 60s\n\
          }\n\
      \n\
          space aux_space_c {\n\
              parent_port = aux_c_port\n\
              role = subspace\n\
-             allow_bypass = true\n\
              sig_hint = 0x55667788\n\
-             decay_unit_sec = 60\n\
+             cadence = 60s\n\
          }\n\
      \n\
          space aux_space_d {\n\
              parent_port = aux_d_port\n\
              role = subspace\n\
-             allow_bypass = true\n\
              sig_hint = 0x66778899\n\
-             decay_unit_sec = 60\n\
+             cadence = 60s\n\
          }\n\
      \n\
          space egress_gateway {\n\
              parent_port = egress_port\n\
              role = subspace\n\
              tags = egress_sink\n\
-             allow_bypass = true\n\
              sig_hint = 0x778899AA\n\
-             decay_unit_sec = 600\n\
+             cadence = 10m\n\
          }\n\
      \n\
          space secret_confined {\n\
              parent_port = secret_port\n\
+             zone = confined\n\
              role = subspace | temporal\n\
-             local_only = true\n\
-             tags = local_only | secret\n\
-             restrict = local_only | no_egress\n\
+             tags = secret\n\
              state = \"state/secret_confined.lmnkl\"\n\
-             allow_bypass = true\n\
              sig_hint = 0x8899AABB\n\
-             decay_unit_sec = 600\n\
+             cadence = 10m\n\
          }\n\
      }\n"
     .to_string()

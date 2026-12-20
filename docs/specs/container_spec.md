@@ -6,8 +6,8 @@ LiminiKa organizes blueprints, portable packages, disposable executor caches, an
 
 | | **Truth (Durable / Authoritative)** | **Transport / Disposable (Derived)** |
 | :--- | :--- | :--- |
-| **Portable (Shareable)** | **`.lmnk`** — UTF-8 declarative structure-only boundary blueprint ([`.lmnk` Spec](./lmnk_spec.md)) | **`.lmnkp`** — 64 B-aligned Store-ZIP package (`PORTABLE_PACKAGE`, three-stage validation, BLAKE3 + Ed25519) |
-| **Local-Only (Never Exported)** | **`.lmnkl`** — Local dormant space state (`SNAPSHOT \| LOCAL`, 3-section epoch parity, `.corrupt` quarantine) | **`.lmnkc`** — Local disposable executor/calibration cache (`COMPILED_CACHE \| LOCAL`, fingerprint-guarded) |
+| **Portable (Shareable)** | **`.lmnk`** — UTF-8 declarative structure-only boundary blueprint ([`.lmnk 1.0` Spec](./lmnk_spec.md)) | **`.lmnkp`** — 64 B-aligned Store-ZIP package (`source.lmnk` SSOT, raw `resources/*.bin`, three-stage validation, BLAKE3 + Ed25519) |
+| **Local-Only (Never Exported)** | **`.lmnkl`** — Local dormant space state (`State` profile, `SNAPSHOT \| LOCAL`, 3-section epoch parity, `.corrupt` quarantine) | **`.lmnkc`** — Local disposable executor/calibration cache (`Cache` profile, `COMPILED_CACHE \| LOCAL`, fingerprint-guarded) |
 
 Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`) and custom section IDs (`0x0100..=0xFEFF`) regardless of filename, allowing upper-layer applications to inherit the format with custom extensions while retaining identical confinement guarantees.
 
@@ -24,10 +24,10 @@ Implemented in `substrate/abstraction/core/src/container.rs` (`#![no_std]`, `0 a
 | `0..4` | `u32` | `signature` | `0x4B4E_4D4C` (`"LMNK"` Little-Endian, `CONTAINER_SIGNATURE`) |
 | `4..8` | `u32` | `version` | `0x0000_0A00` (`CONTAINER_FORMAT_VERSION`) |
 | `8..12` | `u32` | `topology_crc32` | Bound topology or fingerprint CRC32 (`0` when unbound) |
-| `12..16` | `u32` | `container_flags` | Known mask `0x1F`: `SNAPSHOT (1<<0)`, `COMPILED_CACHE (1<<1)`, `PORTABLE_PACKAGE (1<<2)`, `IMMUTABLE (1<<3)`, `LOCAL (1<<4)` |
+| `12..16` | `u32` | `container_flags` | Known mask `0x17` (bit `3` reserved): `SNAPSHOT (1<<0)`, `COMPILED_CACHE (1<<1)`, `PORTABLE_PACKAGE (1<<2)`, `LOCAL (1<<4)` |
 | `16..24` | `u64` | `total_size` | Exact container byte length (`<= 64 MiB`, `MAX_CONTAINER_BYTES`) |
-| `24..32` | `u64` | `timestamp_epoch_sec` | Logical timestamp (`0` strictly enforced on `State`, `Cache`, and `PackageAsset` profiles) |
-| `32..34` | `u16` | `profile_kind` | Profile discriminator: `1=State`, `2=Cache`, `3=PackageAsset`, `4=Trace`, `0x8000..=0xFFFF` fork band (`0` and `5..=0x7FFF` fail closed) |
+| `24..32` | `u64` | `timestamp_epoch_sec` | Logical timestamp (`0` strictly enforced on `State` and `Cache` profiles) |
+| `32..34` | `u16` | `profile_kind` | Active upstream profiles: `1=State`, `2=Cache`; open fork band `0x8000..=0xFFFF` (`0` and `3..=0x7FFF` fail closed) |
 | `34..36` | `u16` | `format_minor` | Minor profile version (must be `0`; non-zero fails closed with `VersionMismatch`) |
 | `36..38` | `u16` | `section_count` | `0..=32` (`MAX_CONTAINER_SECTIONS`) |
 | `38..40` | `u16` | `header_reserved` | Must be `0` (`ReservedBitsNonZero` otherwise) |
@@ -35,7 +35,7 @@ Implemented in `substrate/abstraction/core/src/container.rs` (`#![no_std]`, `0 a
 | `44..60` | `[u8; 16]` | `reserved_future` | Must be all-zero (`CONTAINER_RESERVED_LEN = 16`) |
 | `60..64` | `u32` | `header_crc32` | IEEE 802.3 CRC32 over canonical bytes `0..60` |
 
-**Fail-closed header checks**: Any invalid `profile_kind`, non-zero `format_minor`, unknown flag bit (`container_flags & !0x1F != 0`), non-zero `header_reserved` or `reserved_future` bytes, header or section-table CRC32 mismatch (100% 1-bit flip coverage across header, section directory `kind`/`flags`/`offset`/`length`/`payload_crc32`, alignment padding, and payloads), or simultaneous `PORTABLE_PACKAGE | LOCAL` (`ContainerError::LocalContamination`) is rejected immediately.
+**Fail-closed header checks**: Any invalid `profile_kind`, non-zero `format_minor`, unknown flag bit (`container_flags & !0x17 != 0`), non-zero `header_reserved` or `reserved_future` bytes, header or section-table CRC32 mismatch (100% 1-bit flip coverage across header, section directory `kind`/`flags`/`offset`/`length`/`payload_crc32`, alignment padding, and payloads), or simultaneous `PORTABLE_PACKAGE | LOCAL` (`ContainerError::LocalContamination`) is rejected immediately.
 
 ### 2.2 Section Directory (`SectionEntry`, 16 B) & Namespace Policy
 
@@ -46,7 +46,7 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 - Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`. Duplicate `kind` IDs are unconditionally rejected.
 - **Namespace Policy (`is_valid_section_kind`)**:
   - `0x0000..=0x00FF` (Core registry): zero-gap IDs `1`, `2`, and `3` only (`0` and `4..=0x00FF` fail closed).
-  - `0x0100..=0xFEFF` (Layer-local extension bands): `0x0100..` (`.lmnkl` state), `0x0200..` (`.lmnkp` package assets), `0x0300..` (`.lmnkc` calibration cache).
+  - `0x0100..=0xFEFF` (Layer-local extension bands): `0x0100..` (`.lmnkl` state) and `0x0300..` (`.lmnkc` calibration cache).
   - `0xFF00..=0xFFFF` (Reserved security): `0xFF01` (BLAKE3) and `0xFF02` (Ed25519) only (`0xFF03` reserved for future AEAD; all unknown `>= 0xFF00` IDs fail closed).
 
 ### 2.3 Canonical Section Kind Registry
@@ -58,7 +58,6 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 | `3` | `SECTION_KIND_KERNEL_STATE` | `Lv.2 core` | Serialized `KernelState` (`20 B`) |
 | `0x0100` | `SECTION_SPACE_STATE_META` | `Lv.3 codec` | `.lmnkl` `SpaceStateMeta` (`64 B`, schema v4, sole `last_active_unix_sec` SSOT + `24 B` zero-enforced reserved) |
 | `0x0101` | `SECTION_DORMANT_PULSE` | `Lv.3 codec` | `.lmnkl` dormant `BoundaryPulse` snapshot (`64 B`) |
-| `0x0200` | `SECTION_KIND_IMMUTABLE_ASSET` | `Lv.3 codec` | Sealed immutable resource payload (`CONTAINER_PROFILE_PACKAGE_ASSET`, `PORTABLE_PACKAGE \| IMMUTABLE`, `timestamp_epoch_sec == 0`) |
 | `0x0300..=0x0305` | `SECTION_CALIBRATION_*` | `adapters/llm` | `.lmnkc` Calibration v3 (`CONTAINER_PROFILE_CACHE`, `COMPILED_CACHE \| LOCAL`, `timestamp_epoch_sec == 0`): metadata + `tokenizer_hash`, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0305` SimHash hyperplanes |
 | `0xFF01` | `SECTION_KIND_BLAKE3_DIGEST` | `Lv.0 / Lv.3 codec` | `32 B` BLAKE3 content digest |
 | `0xFF02` | `SECTION_KIND_SIGNATURE` | `Lv.0 / Lv.3 codec` | `64 B` Ed25519 signature (`verify_strict`), bound to `SECTION_KIND_BLAKE3_DIGEST` |
@@ -70,7 +69,7 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 Pure `R1` integrity transcripts and verification logic live in `substrate/interpretation/codec/src/integrity_codec.rs`, while all physical cryptographic operations are isolated inside `platform/crypto` (`liminika-platform-crypto`) using 4 audited Ed2024 crates (`blake3`, `ed25519-dalek`, `getrandom`, `zeroize`). Weak algorithms (MD5, SHA-1) and internal SHA-256 fallback paths do not exist at the type level.
 
 - **Single Canonical Algorithm (`HashAlgorithm::Blake3`)**:
-  - All internal formats (`.lmnk` resources, `.lmnkp` packages, `.lmnkl` state, `.lmnkc` calibration containers) standardize on BLAKE3 (`0xFF01` / `integrity.blake3`) with zero hash-downgrade surface.
+  - All internal formats (`.lmnk` resources, `.lmnkp` packages, `.lmnkl` state, `.lmnkc` calibration containers) standardize on BLAKE3 (`0xFF01` / `integrity.blake3`) with zero hash-downgrade surface. `liminika hash <file>` provides a bounded built-in BLAKE3 CLI utility.
 - **Canonical 60-Byte Header & Domain-Separated Transcripts (`LMNK-V1-*`)**:
   - Containers hash the full 60-byte canonical header (`0..60` with self-referential `total_size = 0`, `section_count = non_security_count`, `section_table_crc32 = 0`, covering `profile_kind`, `format_minor`, `header_reserved`, and `reserved_future`) concatenated with all non-security section headers and payloads under `"LMNK-V1-HASH\0"`. Ed25519 signs `"LMNK-V1-SIG\0" || algo.section_kind().to_le_bytes() || digest` (`verify_strict`).
   - Packages (`.lmnkp`) hash non-integrity entries sorted by UTF-8 name bytes under `"LMNK-V1-PKG-HASH\0"`, and sign `"LMNK-V1-PKG-SIG\0" || algo.section_kind().to_le_bytes() || digest`.
@@ -84,16 +83,21 @@ Pure `R1` integrity transcripts and verification logic live in `substrate/interp
 
 ## 4. Portable `.lmnkp` Store-ZIP Package & Three-Stage Validation
 
-Implemented in pure `R1` (`substrate/interpretation/codec/src/{zip_codec,package}.rs`) using pure Rust `std` (zero third-party archive dependencies) with physical disk I/O delegated to `platform/fs`:
+Implemented in pure `R1` (`substrate/interpretation/codec/src/{zip_codec,package}.rs`) using pure Rust `std` (zero third-party archive dependencies, strictly `Copy` 0-`String` `LmnkPackageError` sealed under `EA-04`) with physical disk I/O delegated to `platform/fs`:
 
 - **Archive Rules**: Method 0 (**Store-only**, uncompressed), `LMNKP_MAX_PACKAGE_BYTES = 64 MiB`, `LMNKP_MAX_ENTRIES = 64`, `LMNKP_MAX_NAME_BYTES = 256`, 3-OS deterministic fixed DOS epoch `1980-01-01 00:00:00`, OS-independent `version_made_by = 20`, zero attributes/comments. Rejects compression, encryption, data descriptors, multi-disk archives, ZIP64 sentinels, trailing bytes, duplicate or case-colliding names, span overlaps/gaps, LFH-vs-CD mismatches, and CRC32 mismatches.
-- **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `LMNK` resource container inside `resources/` to a 64-byte archive offset.
-- **Canonical Entries**: `manifest.json`, `source.lmnk`, `resources/<name>.bin` (64 B-aligned `CONTAINER_PROFILE_PACKAGE_ASSET`, `PORTABLE_PACKAGE | IMMUTABLE`, `timestamp_epoch_sec == 0` containers), `integrity.blake3`, and optional `signature.ed25519`.
+- **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `resources/<name>.bin` entry payload directly to a 64-byte archive offset without nested container wrapping.
+- **Canonical Entry Set (Single-SSOT, Zero JSON)**:
+  1. `source.lmnk`: Canonical `detach_local()` + `render_canonical()` `.lmnk 1.0` blueprint (single SSOT; zero comments, zero local paths, zero `zone = confined` subtrees).
+  2. `resources/<name>.bin`: Raw 64 B-aligned resource bytes in exact 1:1 correspondence with `source.lmnk` `resource` declarations; every payload's BLAKE3 must match its `source.lmnk` digest.
+  3. `integrity.blake3`: 32-byte binary BLAKE3 transcript (`LMNK-V1-PKG-HASH\0`) authenticating `source.lmnk` and every `resources/*.bin`.
+  4. `signature.ed25519` (optional): 64-byte strict Ed25519 signature (`LMNK-V1-PKG-SIG\0`) over `integrity.blake3`.
+  Any missing, duplicate, or undeclared surplus entry fails closed immediately.
 - **Three-Stage Validation Check** (enforced on both packing and loading):
   1. **Extension check**: Rejects any `.lmnkl` entry name (case-insensitive).
   2. **Binary flag check**: Inspects every entry beginning with the `"LMNK"` format signature regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
-  3. **Source-spec check**: Parses every `.lmnk` entry fail-closed via `liminika-spec`, rejecting `local_only` spaces, `.lmnkl` state bindings, and `ephemeral` restrictions.
-- **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `local_only` subtrees and `.lmnkl` paths via `SpecDocument::detach_local()` before packing, preserving `TopologyGraph::public_base_crc32()` bit-for-bit between the full local graph and the portable package.
+  3. **Source-spec check**: Parses every `.lmnk` entry fail-closed via `liminika-spec`, rejecting `zone = confined` spaces, `.lmnkl` state bindings, and `ephemeral` restrictions.
+- **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `zone = confined` subtrees and `.lmnkl` paths via `SpecDocument::detach_local()` before packing, preserving `TopologyGraph::public_base_crc32()` and every public child's `parent_port` bit-for-bit between the full local graph and the portable package.
 
 ---
 

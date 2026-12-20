@@ -392,7 +392,7 @@ mod tests {
         // Legitimate OS/core/stdlib terms must never trigger false positives.
         let clean = concat!(
             "// Pure domain-agnostic host port channel table index store frame window.\n",
-            "// Handles manifest.json, Mermaid/HTML escaping, category, liminal, heartbeat, ",
+            "// Handles source.lmnk, Mermaid/HTML escaping, category, liminal, heartbeat, ",
             "synchronize, chr, and BTreeSet stream reaction with unity gain.\n",
             "pub fn compose_slots(sig: u32) -> u32 { sig }\n",
         );

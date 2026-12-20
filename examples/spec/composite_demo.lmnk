@@ -1,12 +1,10 @@
 // name: examples/spec/composite_demo.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+lmnk 1.0
+
 space composite_hub {
-    role = anchor
-    allow_bypass = true
-    allow_unfold = true
-    sig_hint = 0x10203040
-    decay_unit_sec = 3600
+    cadence = 1h
 
     port core_anchor {
         slot = 0
@@ -34,7 +32,7 @@ space composite_hub {
 
     lane portable_egress_lane {
         ports = core_anchor | fact_port | egress_port
-        required = core_anchor
+        required = core_anchor | egress_port
         bypass_ok = true
         egress_path = true
     }
@@ -47,30 +45,19 @@ space composite_hub {
 
     space fact_archive {
         parent_port = fact_port
-        role = subspace
         restrict = pinned
-        allow_bypass = true
-        sig_hint = 0x20304050
-        decay_unit_sec = 86400
+        cadence = 1d
     }
 
     space egress_gateway {
         parent_port = egress_port
-        role = subspace
         tags = egress_sink
-        allow_bypass = true
-        sig_hint = 0x30405060
     }
 
     space history_local {
         parent_port = local_port
-        role = subspace | temporal
-        local_only = true
-        tags = local_only
-        restrict = local_only | no_egress
+        zone = confined
         state = "state/history_local.lmnkl"
-        allow_bypass = true
-        sig_hint = 0x40506070
-        decay_unit_sec = 600
+        cadence = 10m
     }
 }

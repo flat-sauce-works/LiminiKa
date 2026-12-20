@@ -30,17 +30,15 @@ const OVERLAY_SECRET_CANARY_SIG: u32 = 0x5EC0_4A99;
 #[test]
 fn unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package() {
     let src = r#"
+lmnk 1.0
 space hub_root {
     role = anchor
-    allow_bypass = true
-    allow_unfold = true
     sig_hint = 0x11223300
 
     space local_confined {
         parent_port = 1
+        zone = confined
         role = subspace | temporal
-        local_only = true
-        restrict = local_only | no_egress
         state = "state/local_confined.lmnkl"
         sig_hint = 0x5EC04A99
     }
@@ -48,7 +46,6 @@ space hub_root {
     space portable_branch {
         parent_port = 2
         role = subspace
-        allow_bypass = true
         sig_hint = 0x22334455
     }
 }
