@@ -21,6 +21,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+/// Hard upper bound on direct parent spaces declared per space (`4`, matching `MAX_LAYER_PARENTS`).
+pub const LMNK_SPEC_MAX_PARENTS_PER_SPACE: usize = 4;
+
 /// Supported `.lmnk` specification major version (`1`).
 pub const LMNK_SPEC_VERSION_MAJOR: u16 = 1;
 
@@ -359,9 +362,13 @@ pub enum ParentPortRef {
 pub struct SpaceDecl {
     /// Globally unique space identifier within the `.lmnk` document.
     pub name: String,
-    /// Parent space name (`None` for root spaces; auto-populated for nested `space` blocks).
-    pub parent: Option<String>,
-    /// Port slot on the parent space where this child folds.
+    /// Ordered direct parent space names (`0..=4`; empty for root spaces; auto-populated for
+    /// nested `space` blocks; declaration order is preserved for `Lanes4` and
+    /// `required_parent_mask`).
+    pub parents: Vec<String>,
+    /// Subset of [`Self::parents`] designated as required guard parents (`required_parents = ...`).
+    pub required_parents: Vec<String>,
+    /// Optional explicit port slot on the primary parent (`parents[0]`) where this child folds.
     pub parent_port: Option<ParentPortRef>,
     /// Axis 1: optional explicit root domain (`state` / `contact` / `trace` / `verify`).
     /// When omitted, root spaces default to [`SpecRootDomain::State`] and child spaces inherit
@@ -452,6 +459,9 @@ impl SpecDocument {
             .cloned()
             .map(|mut s| {
                 s.state_path = None;
+                s.parents.retain(|p| kept_names.contains(p.as_str()));
+                s.required_parents
+                    .retain(|p| kept_names.contains(p.as_str()));
                 s.observes.retain(|t| kept_names.contains(t.as_str()));
                 for p in &mut s.ports {
                     if let Some(ref target) = p.observes
@@ -496,8 +506,28 @@ impl SpecDocument {
         }
         for sp in &self.spaces {
             out.push_str(&format!("space {} {{\n", sp.name));
-            if let Some(ref parent) = sp.parent {
-                out.push_str(&format!("    parent = {parent}\n"));
+            match sp.parents.as_slice() {
+                [] => {}
+                [single] => {
+                    out.push_str(&format!("    parent = {single}\n"));
+                }
+                many => {
+                    out.push_str(&format!("    parents = {}\n", many.join(" | ")));
+                }
+            }
+            if !sp.required_parents.is_empty() {
+                let ordered_req: Vec<&str> = sp
+                    .parents
+                    .iter()
+                    .filter(|p| sp.required_parents.iter().any(|rp| rp == *p))
+                    .map(String::as_str)
+                    .collect();
+                if !ordered_req.is_empty() {
+                    out.push_str(&format!(
+                        "    required_parents = {}\n",
+                        ordered_req.join(" | ")
+                    ));
+                }
             }
             if let Some(ref pp) = sp.parent_port {
                 match pp {

@@ -986,6 +986,11 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
+        file: "substrate/interpretation/runtime/src/window_frame.rs",
+        enum_name: "WindowFocusError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
         file: "substrate/interpretation/codec/src/ports.rs",
         enum_name: "StorageError",
         forbid_raw_string: true,

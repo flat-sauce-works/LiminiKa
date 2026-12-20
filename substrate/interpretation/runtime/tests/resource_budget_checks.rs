@@ -142,8 +142,8 @@ fn scale_4096_spaces_graph_and_observer_index_ram_budgets() {
         let is_confined = i >= SPACE_COUNT - CONFINED_COUNT;
         spaces.push(SpaceBlueprint {
             name: format!("sp_{i}"),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: if i == 0 {
                 PORT_ROLE_ANCHOR
             } else {

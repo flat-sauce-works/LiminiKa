@@ -895,8 +895,8 @@ space hub_with_view {
         let (mut bp, pub_id, _loc_id) = compile_local_only_blueprint();
         let mut pub2 = bp.spaces[pub_id.0 as usize].clone();
         pub2.name = "public_evictor".to_string();
-        pub2.parent = None;
-        pub2.parent_port = 0;
+        pub2.parents.clear();
+        pub2.required_parent_mask = 0;
         pub2.executor_slot = Some(ExecutorSlotId(bp.spaces.len() as u32));
         bp.spaces.push(pub2);
         let pub2_id = SpaceId((bp.spaces.len() - 1) as u32);
@@ -1304,8 +1304,8 @@ space hub_with_view {
         let (mut bp, pub_id, loc_id) = compile_local_only_blueprint();
         let mut loc2_sp = bp.spaces[loc_id.0 as usize].clone();
         loc2_sp.name = "quiet_local_evictor".to_string();
-        loc2_sp.parent = None;
-        loc2_sp.parent_port = 0;
+        loc2_sp.parents.clear();
+        loc2_sp.required_parent_mask = 0;
         loc2_sp.executor_slot = Some(ExecutorSlotId(bp.spaces.len() as u32));
         bp.spaces.push(loc2_sp);
         let loc2_id = SpaceId((bp.spaces.len() - 1) as u32);

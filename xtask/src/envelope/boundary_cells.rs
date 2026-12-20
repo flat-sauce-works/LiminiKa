@@ -45,7 +45,7 @@ pub struct BoundaryCellSpec {
     pub veto_anchor: (&'static str, &'static str),
 }
 
-/// Curated true architectural boundary cells (`27` cells across all 5 ring segments and 4 branches).
+/// Curated true architectural boundary cells (`30` cells across all 5 ring segments and 4 branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-01",
@@ -689,6 +689,52 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         veto_anchor: (
             "substrate/interpretation/runtime/tests/shadow_cas_properties.rs",
             "deferred_eviction_hook_never_fires_on_hook_sibling_or_cross_link_failure",
+        ),
+    },
+    BoundaryCellSpec {
+        id: "CELL-29",
+        anchor_id: "cell-r1-multiparent-dag-provenance-pin4",
+        title: "Multi-Parent One-Way DAG, Diamond Single-Visit & Tree-Borrows ProvenancePin4",
+        segment: CircularSegment::R0R1,
+        branch: EnvelopeBranch::Gate,
+        axis_role: "Interpret (R1)",
+        root_domain: "State",
+        owning_crate: "liminika-runtime",
+        rule_mask: "parents <= 4, required_parent_mask non-fallback, Protected vs Frozen pin",
+        duality: concat!(
+            "Admits diamond-safe single-visit CSR traversal/unfold and matched-epoch provenance pins; ",
+            "rejects required-parent fallback, heterogeneous domain omission, and parent drift"
+        ),
+        positive_anchor: (
+            "substrate/interpretation/runtime/tests/multi_parent_window_recall.rs",
+            "multi_parent_diamond_dag_single_visit_and_provenance_pin4_lifecycle",
+        ),
+        veto_anchor: (
+            "substrate/interpretation/runtime/tests/multi_parent_window_recall.rs",
+            "required_parent_mask_blocks_child_and_shadow_without_fallback",
+        ),
+    },
+    BoundaryCellSpec {
+        id: "CELL-30",
+        anchor_id: "cell-r1-window-frame-zone-recall",
+        title: "Active/Staging +-4 WindowFrame & Zone-Separated Disposable Recall (EA-04)",
+        segment: CircularSegment::R0R1,
+        branch: EnvelopeBranch::Law,
+        axis_role: "Interpret (R1)",
+        root_domain: "Trace",
+        owning_crate: "liminika-runtime",
+        rule_mask: "rel_depth in -4..=4, Undefined precedes release, PublicRecall != ConfinedRecall",
+        duality: concat!(
+            "Admits double-buffered +-4 window focus and 0-bit NI public recall; ",
+            "rejects Undefined focus release, confined recall under lockout, and cross-zone leaks"
+        ),
+        positive_anchor: (
+            "substrate/interpretation/runtime/tests/multi_parent_window_recall.rs",
+            "window_frame_double_buffer_short_circuit_and_zero_bit_non_interference",
+        ),
+        veto_anchor: (
+            "substrate/interpretation/runtime/tests/multi_parent_window_recall.rs",
+            "zone_separated_recall_ea04_scrub_and_zero_bit_non_interference",
         ),
     },
 ];

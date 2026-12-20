@@ -68,8 +68,8 @@ fn build_blueprint(root_name: &str, include_confined: bool) -> GraphBlueprint {
     let residual = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
     let mut spaces = vec![SpaceBlueprint {
         name: root_name.to_string(),
-        parent: None,
-        parent_port: 0,
+        parents: Vec::new(),
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_ANCHOR,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
@@ -89,8 +89,8 @@ fn build_blueprint(root_name: &str, include_confined: bool) -> GraphBlueprint {
     if include_confined {
         spaces.push(SpaceBlueprint {
             name: "confined_mem".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_ANCHOR,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: true,
@@ -109,8 +109,8 @@ fn build_blueprint(root_name: &str, include_confined: bool) -> GraphBlueprint {
         });
         spaces.push(SpaceBlueprint {
             name: "confined_timeless".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_ANCHOR,
             temporal_kind: TemporalKind::Timeless,
             is_local_only: true,

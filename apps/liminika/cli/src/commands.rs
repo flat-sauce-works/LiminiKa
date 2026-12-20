@@ -1156,13 +1156,23 @@ fn cmd_inspect<W: Write>(
                     } else {
                         "Portable"
                     };
+                    let parents_json: Vec<String> = graph
+                        .parents(id)
+                        .iter()
+                        .zip(graph.parent_ports(id))
+                        .map(|(p, port)| format!("{{\"id\": {}, \"port\": {port}}}", p.0))
+                        .collect();
+                    let req_mask = graph.required_parent_mask(id);
                     let comma = if idx + 1 < graph.len() { "," } else { "" };
                     let _ = writeln!(
                         payload,
                         "    {{\"id\": {}, \"name\": \"{}\", \"scope\": \"{scope}\", \
+                         \"parents\": [{}], \"required_parent_mask\": \"0x{:02x}\", \
                          \"tags\": \"0x{:02x}\", \"topology_crc32\": \"0x{:08x}\"}}{comma}",
                         id.0,
                         escape_json(name),
+                        parents_json.join(", "),
+                        req_mask,
                         node.transitive_tags.raw(),
                         node.topology_crc32,
                     );
@@ -1208,18 +1218,27 @@ fn cmd_inspect<W: Write>(
             } else {
                 "Portable"
             };
-            let parent_str = match graph.parents(id).first().copied() {
-                Some(p) => format!("S{}@p{}", p.0, node.parent_port),
-                None => "root".to_string(),
+            let parent_entries: Vec<String> = graph
+                .parents(id)
+                .iter()
+                .zip(graph.parent_ports(id))
+                .map(|(p, port)| format!("S{}@p{port}", p.0))
+                .collect();
+            let parent_str = if parent_entries.is_empty() {
+                "root".to_string()
+            } else {
+                parent_entries.join("|")
             };
+            let req_mask = graph.required_parent_mask(id);
             write_line(
                 out,
                 &format!(
-                    "  S{} {} [{}] parent={} tags=0x{:02X} topology_crc32=0x{:08X}",
+                    "  S{} {} [{}] parent={} req=0x{:02X} tags=0x{:02X} topology_crc32=0x{:08X}",
                     id.0,
                     name,
                     scope,
                     parent_str,
+                    req_mask,
                     node.transitive_tags.raw(),
                     node.topology_crc32,
                 ),

@@ -140,8 +140,8 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
         spaces: vec![
             SpaceBlueprint {
                 name: "hub".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -160,8 +160,8 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
             },
             SpaceBlueprint {
                 name: "public_room".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -180,8 +180,8 @@ fn build_twin_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
             },
             SpaceBlueprint {
                 name: "local_confined".to_string(),
-                parent: Some(0),
-                parent_port: 2,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 2 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,

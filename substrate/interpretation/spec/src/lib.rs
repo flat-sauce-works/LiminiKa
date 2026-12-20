@@ -547,14 +547,14 @@ space s {
         );
 
         let mut self_cycle = parse_and_validate_lmnk("lmnk 1.0\nspace a {}\n").unwrap();
-        self_cycle.spaces[0].parent = Some("a".to_string());
+        self_cycle.spaces[0].parents = vec!["a".to_string()];
         assert_eq!(
             validate_document(&self_cycle).unwrap_err().kind,
             SpecErrorKind::InvalidStructure
         );
         let mut two_cycle = parse_and_validate_lmnk("lmnk 1.0\nspace a {}\nspace b {}\n").unwrap();
-        two_cycle.spaces[0].parent = Some("b".to_string());
-        two_cycle.spaces[1].parent = Some("a".to_string());
+        two_cycle.spaces[0].parents = vec!["b".to_string()];
+        two_cycle.spaces[1].parents = vec!["a".to_string()];
         assert_eq!(
             validate_document(&two_cycle).unwrap_err().kind,
             SpecErrorKind::InvalidStructure
@@ -734,5 +734,141 @@ space t {
                 .kind,
             SpecErrorKind::SyntaxError
         );
+    }
+
+    #[test]
+    fn multi_parent_dag_syntax_order_preservation_required_parents_and_fail_closed_rejections() {
+        // 1. Valid diamond DAG preserving exact non-alphabetical parent order and canonical round-trip.
+        let diamond = r#"
+lmnk 1.0
+space root_a {
+    domain = state
+    cadence = 60s
+}
+space branch_z {
+    parent = root_a
+}
+space branch_a {
+    parent = root_a
+}
+space join_node {
+    parents = branch_z | branch_a
+    required_parents = branch_z
+    parent_decay_epochs = 4
+}
+space contact_root {
+    domain = contact
+}
+space explicit_merge {
+    parents = branch_z | contact_root
+    required_parents = contact_root | branch_z
+    domain = contact
+    parent_decay_epochs = 2
+}
+space confined_parent {
+    zone = confined
+}
+space confined_join {
+    parents = branch_z | confined_parent
+    required_parents = confined_parent
+    zone = confined
+    parent_decay_epochs = 2
+}
+"#;
+        let doc = parse_and_validate_lmnk(diamond).expect("valid multi-parent diamond DAG");
+        assert_eq!(doc.spaces[3].parents, vec!["branch_z", "branch_a"]);
+        assert_eq!(doc.spaces[3].required_parents, vec!["branch_z"]);
+        let rendered = doc.render_canonical();
+        assert!(rendered.contains("parents = branch_z | branch_a"));
+        assert!(rendered.contains("required_parents = branch_z\n"));
+        // `explicit_merge` canonicalizes `required_parents` in declared parent order (`branch_z | contact_root`).
+        assert!(rendered.contains("required_parents = branch_z | contact_root\n"));
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical multi-parent");
+        assert_eq!(reparsed.render_canonical(), rendered);
+        assert_eq!(reparsed.spaces[3].parents, vec!["branch_z", "branch_a"]);
+
+        // Detached doc preserves portable multi-parent nodes bit-for-bit.
+        let detached = doc.detach_local();
+        assert!(!detached.has_local_elements());
+        assert_eq!(detached.spaces.len(), 6);
+        assert_eq!(detached.spaces[3].parents, vec!["branch_z", "branch_a"]);
+        assert_eq!(detached.spaces[3].required_parents, vec!["branch_z"]);
+
+        // 2. Fail-closed rejections: > 4 parents, parent+parents conflict, duplicate/self parent,
+        //    trailing/double pipe, invalid required_parents, heterogeneous domain omission,
+        //    Public->Confined in non-first slot, Active->Passive in non-first slot, depth>=2 cadence,
+        //    and multi-parent cycle.
+        let cases: &[(&str, SpecErrorKind)] = &[
+            (
+                "lmnk 1.0\nspace p0{}\nspace p1{}\nspace p2{}\nspace p3{}\nspace p4{}\n\
+                 space c { parents = p0 | p1 | p2 | p3 | p4 }\n",
+                SpecErrorKind::LimitExceeded,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace b{}\nspace c { parent = a\n parents = a | b }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace c { parents = a | }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace b{}\nspace c { parents = a || b }\n",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace c { parents = a | a }\n",
+                SpecErrorKind::DuplicateName,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace c { parents = a | c }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace b{}\nspace c { parents = a\n required_parents = b }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace c { parents = a\n required_parents = ghost }\n",
+                SpecErrorKind::UnknownReference,
+            ),
+            (
+                "lmnk 1.0\nspace a{}\nspace b{}\n\
+                 space c { parents = a | b\n required_parents = a | a }\n",
+                SpecErrorKind::DuplicateName,
+            ),
+            (
+                "lmnk 1.0\nspace a { domain = state }\nspace b { domain = contact }\n\
+                 space c { parents = a | b }\n",
+                SpecErrorKind::AmbiguousInheritedDomain,
+            ),
+            (
+                "lmnk 1.0\nspace pub_a {}\nspace conf_b { zone = confined }\n\
+                 space bad_pub { parents = pub_a | conf_b }\n",
+                SpecErrorKind::PortableUnderLocalParent,
+            ),
+            (
+                "lmnk 1.0\nspace a { domain = state }\nspace t { domain = trace }\n\
+                 space bad_act { domain = state\n parents = a | t }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+            (
+                // Asymmetric diamond: depth(root)=0, depth(mid)=1 => depth(join)=max(0,1)+1=2 => cadence forbidden.
+                "lmnk 1.0\nspace root {}\nspace mid { parent = root }\n\
+                 space join { parents = root | mid\n cadence = 60s }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+            (
+                // Multi-parent 3-cycle: a -> b -> c -> a.
+                "lmnk 1.0\nspace r {}\nspace a { parents = r | c }\n\
+                 space b { parent = a }\nspace c { parent = b }\n",
+                SpecErrorKind::InvalidStructure,
+            ),
+        ];
+        for (src, expected) in cases {
+            let err = parse_and_validate_lmnk(src)
+                .expect_err(&format!("expected {expected:?} for:\n{src}"));
+            assert_eq!(err.kind, *expected, "unexpected error for:\n{src}");
+        }
     }
 }

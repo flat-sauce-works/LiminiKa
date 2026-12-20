@@ -142,8 +142,8 @@ fn build_test_blueprint() -> GraphBlueprint {
         spaces: vec![
             SpaceBlueprint {
                 name: "pub_hub".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -162,8 +162,8 @@ fn build_test_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "pub_leaf_a".to_string(),
-                parent: Some(0),
-                parent_port: 3,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 3 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -182,8 +182,8 @@ fn build_test_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "pub_leaf_b".to_string(),
-                parent: Some(0),
-                parent_port: 4,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 4 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -202,8 +202,8 @@ fn build_test_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "local_confined".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,

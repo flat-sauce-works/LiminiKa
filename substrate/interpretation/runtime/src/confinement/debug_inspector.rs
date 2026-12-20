@@ -89,8 +89,8 @@ mod tests {
         let bp = GraphBlueprint {
             spaces: vec![SpaceBlueprint {
                 name: "pub_root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,

@@ -36,6 +36,7 @@
 | `LMNK_SPEC_MAX_RESOURCES` | `256` resources | Upper bound on top-level `resource` blocks |
 | `LMNK_SPEC_MAX_PORTS_PER_SPACE` | `16` ports | Matches `Lv.0 MAX_PORTS` |
 | `LMNK_SPEC_MAX_LANES_PER_SPACE` | `8` lanes | Matches `Lv.1 MAX_LANES` |
+| `LMNK_SPEC_MAX_PARENTS_PER_SPACE` | `4` parents | Matches `MAX_LAYER_PARENTS` (`Lanes4` / `Shadow` width) |
 
 ---
 
@@ -52,6 +53,8 @@ resource_item := "path" "=" STRING
 
 space_decl    := "space" IDENT "{" space_item* "}" ;
 space_item    := "parent" "=" IDENT
+               | "parents" "=" IDENT ( "|" IDENT )*
+               | "required_parents" "=" IDENT ( "|" IDENT )*
                | "parent_port" "=" ( IDENT | UINT )
                | "domain" "=" ( "state" | "contact" | "trace" | "verify" )
                | "zone" "=" ( "public" | "confined" )
@@ -107,12 +110,12 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 `validate_document` and `compile_spec_to_blueprint` enforce fail-closed structural invariants:
 
 1. **Non-empty & unique identifiers**: At least one `space` must exist; space names, top-level `resource` names, and per-space `port` / `lane` names must be unique (`SpecErrorKind::DuplicateName`).
-2. **Valid references**: Every `parent`, `parent_port`, lane `ports`/`required` entry, and `uses` resource reference must resolve (`SpecErrorKind::UnknownReference`). Explicit port `slot` indices must lie in `0..16` with no collisions.
+2. **Valid references & multi-parent DAG (`parents` / `required_parents`)**: Every `parent`, `parents` (`1..=4`, mutually exclusive with `parent`, exact declaration order preserved for `Lanes4` and `required_parent_mask`, no duplicates or self-parent), `required_parents` (strict subset of declared direct parents, no duplicates), `parent_port` (primary parent `parents[0]`), lane `ports`/`required` entry, and `uses` resource reference must resolve (`SpecErrorKind::UnknownReference` / `DuplicateName` / `LimitExceeded`). Explicit port `slot` indices must lie in `0..16` with no collisions.
 3. **Content-addressed BLAKE3 digests & paths**: Every `resource` must specify a non-empty `path` (POSIX relative confinement is enforced downstream by `liminika-codec::path_policy` and `liminika-platform-fs`) and one valid 64-character ASCII hexadecimal `blake3` digest, normalized to lowercase (`SpecErrorKind::InvalidDigest`).
-4. **No `public` child beneath a `confined` ancestor**: A `zone = public` child space placed under a `zone = confined` parent is unconditionally rejected (`SpecErrorKind::PortableUnderLocalParent`). Likewise, a `public` space cannot `observes` a `confined` target (`SpecErrorKind::InvalidStructure`).
-5. **Two-axis depth-bounded absence clocks & `Timeless` freeze**: Physical wall-clock absence decay (`cadence`) is permitted strictly at `depth <= 1` (non-zero `cadence` at `depth >= 2` is rejected). Spaces at `depth >= 2` use discrete parent step-turn decay (`parent_decay_epochs`). `temporal = timeless` spaces reject any `cadence` (including `0s`) and any `parent_decay_epochs` (including `0`), and non-zero `cadence` cannot be combined with non-zero `parent_decay_epochs` on the same space.
+4. **No `public` child beneath any `confined` ancestor**: A `zone = public` child space placed under any `zone = confined` parent is unconditionally rejected (`SpecErrorKind::PortableUnderLocalParent`). Likewise, a `public` space cannot `observes` a `confined` target (`SpecErrorKind::InvalidStructure`).
+5. **Two-axis depth-bounded absence clocks (`LayerDepth = max(parent_depths) + 1`) & `Timeless` freeze**: Physical wall-clock absence decay (`cadence`) is permitted strictly at `depth <= 1` (non-zero `cadence` at `depth >= 2` is rejected). Spaces at `depth >= 2` use discrete parent step-turn decay (`parent_decay_epochs`). `temporal = timeless` spaces reject any `cadence` (including `0s`) and any `parent_decay_epochs` (including `0`), and non-zero `cadence` cannot be combined with non-zero `parent_decay_epochs` on the same space.
 6. **Non-unfolding `observes` links**: Space-level (`observes = a | b`) and port-level (`port p { observes = a }`) cross-boundary links must reference existing distinct spaces (self-observation is rejected) without exceeding `16` ports per space.
-7. **Four root domains & Active-only-cites-Active**: Active spaces (`state` / `contact`) cannot have a Passive (`trace` / `verify`) parent or `observes` a Passive target, while Passive spaces may observe Active or Passive targets without perturbing them.
+7. **Four root domains, heterogeneous multi-parent domain lock & Active-only-cites-Active**: When a multi-parent space omits `domain`, all direct parents must resolve to the same root domain; heterogeneous multi-parent merges without explicit `domain = ...` fail closed with `SpecErrorKind::AmbiguousInheritedDomain`. Active spaces (`state` / `contact`) cannot have any Passive (`trace` / `verify`) parent or `observes` a Passive target, while Passive spaces may observe Active or Passive targets without perturbing them.
 8. **Two-Stage `detach_local()` Invariance & Canonical Idempotence**:
    - Calling `SpecDocument::detach_local()` removes every `zone = confined` subtree, `.lmnkl` `state` binding, and unreferenced resource while preserving resolved root domains.
    - `spec_compiler.rs` allocates portable implicit `parent_port` and `observes` slots strictly before any `confined` slot (portable-first pass ordering). Consequently, regardless of whether `confined` children appear before, between, or after `public` children, (a) `public_base_crc32()` is bit-identical before and after `detach_local()`, and (b) every `public` child's resolved `parent_port` and portable port definitions are invariant between local execution and detached portable packages.
@@ -122,11 +125,12 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 
 ## 5. Canonical Examples & CLI Commands
 
-Three canonical `.lmnk 1.0` specifications live in [`examples/spec/`](../../examples/spec/):
+Four canonical `.lmnk 1.0` specifications live in [`examples/spec/`](../../examples/spec/):
 
 - [`examples/spec/composite_demo.lmnk`](../../examples/spec/composite_demo.lmnk): Multi-port, multi-lane hub with `fact_archive` (`pinned`), `egress_gateway` (`egress_sink`), and `history_local` (`zone = confined`, `.lmnkl` state).
 - [`examples/spec/dialogue_space.lmnk`](../../examples/spec/dialogue_space.lmnk): Concise `.lmnk 1.0` dialogue blueprint using Default-Deny omitted `port`/`lane` synthesis across `active_dialogue`, `shared_reference`, and `confined_notes` (`zone = confined`).
 - [`examples/spec/hierarchy_timescale.lmnk`](../../examples/spec/hierarchy_timescale.lmnk): Multi-timescale nested hierarchy combining depth `<= 1` `cadence` (`1d -> 1h`), depth `2` `parent_decay_epochs = 4`, a `temporal = timeless` baseline, and a non-unfolding `observes` cross-boundary link (100% portable).
+- [`examples/spec/multi_parent_dag.lmnk`](../../examples/spec/multi_parent_dag.lmnk): Multi-parent one-way DAG demonstrating `parents = a | b`, `required_parents`, diamond convergence, explicit cross-domain merge, and two-zone `detach_local()` invariance.
 
 ### CLI Workflow (`liminika-cli`)
 

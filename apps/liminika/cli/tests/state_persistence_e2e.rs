@@ -397,8 +397,8 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "root".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_ANCHOR,
             temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: true,

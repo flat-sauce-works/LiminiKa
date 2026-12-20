@@ -112,12 +112,23 @@ space confined_space {
     let err = parse_and_validate_lmnk(hier_src).expect_err("portable under confined must fail");
     assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
 
-    // 9. InvalidStructure (document with valid header and zero spaces).
+    // 9. AmbiguousInheritedDomain (multi-parent merging heterogeneous domains without explicit `domain`).
+    let ambig_src = r#"
+lmnk 1.0
+space s_parent { domain = state }
+space c_parent { domain = contact }
+space merged { parents = s_parent | c_parent }
+"#;
+    let err = parse_and_validate_lmnk(ambig_src)
+        .expect_err("heterogeneous multi-parent without explicit domain must fail");
+    assert_eq!(err.kind, SpecErrorKind::AmbiguousInheritedDomain);
+
+    // 10. InvalidStructure (document with valid header and zero spaces).
     let err = parse_and_validate_lmnk("lmnk 1.0\n// empty document\n")
         .expect_err("zero spaces must fail");
     assert_eq!(err.kind, SpecErrorKind::InvalidStructure);
 
-    // 10. Advisory lint SpecDiagnosticKind::EgressLaneMissingRequiredSink.
+    // 11. Advisory lint SpecDiagnosticKind::EgressLaneMissingRequiredSink.
     let warn_src = r#"
 lmnk 1.0
 space root {

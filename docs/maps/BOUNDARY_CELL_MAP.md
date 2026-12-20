@@ -4,7 +4,7 @@
 > Verified automatically for staleness, `15..=40` cell cap, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 
-Summary: **28 / 40** curated architectural boundary cells, **56** distinct machine-checked test anchors (**28** positive + **28** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **30 / 40** curated architectural boundary cells, **60** distinct machine-checked test anchors (**30** positive + **30** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. Boundary Cell Index (2-Axis Position x RuleMask)
 
@@ -38,6 +38,8 @@ Summary: **28 / 40** curated architectural boundary cells, **56** distinct machi
 | [`CELL-26`](#cell-r1-confinement-biba-broadcast) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `Biba(public_base_crc32, base_macro_epoch), monotonic BroadcastProfile, release OFF` |
 | [`CELL-27`](#cell-r0-ffi-width4-shadow) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-liminal` | `width=4, required_mask non-fallback, Public!=Confined, min_size=80/24` |
 | [`CELL-28`](#cell-r1-shadow-cas-zero-alloc) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Reserved->Active|Disabled, 4-tuple CAS, 0 B nominal, 0 premature evict` |
+| [`CELL-29`](#cell-r1-multiparent-dag-provenance-pin4) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `parents <= 4, required_parent_mask non-fallback, Protected vs Frozen pin` |
+| [`CELL-30`](#cell-r1-window-frame-zone-recall) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `rel_depth in -4..=4, Undefined precedes release, PublicRecall != ConfinedRecall` |
 
 ## 2. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -264,3 +266,19 @@ Summary: **28 / 40** curated architectural boundary cells, **56** distinct machi
 - **Boundary Duality**: Admits 0-alloc nominal single-space turns and single-winner width-4 Shadow commits; rejects cross-zone arena sharing, required_mask fallback, and premature on_slot_evicted
 - **Positive Witness**: [`nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes`](../../substrate/interpretation/runtime/tests/zero_alloc.rs)
 - **Veto Witness**: [`deferred_eviction_hook_never_fires_on_hook_sibling_or_cross_link_failure`](../../substrate/interpretation/runtime/tests/shadow_cas_properties.rs)
+
+### <a id="cell-r1-multiparent-dag-provenance-pin4"></a>`CELL-29` — Multi-Parent One-Way DAG, Diamond Single-Visit & Tree-Borrows ProvenancePin4
+
+- **Position**: Ring `3. R0 <-> R1` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-runtime`
+- **RuleMask**: `parents <= 4, required_parent_mask non-fallback, Protected vs Frozen pin`
+- **Boundary Duality**: Admits diamond-safe single-visit CSR traversal/unfold and matched-epoch provenance pins; rejects required-parent fallback, heterogeneous domain omission, and parent drift
+- **Positive Witness**: [`multi_parent_diamond_dag_single_visit_and_provenance_pin4_lifecycle`](../../substrate/interpretation/runtime/tests/multi_parent_window_recall.rs)
+- **Veto Witness**: [`required_parent_mask_blocks_child_and_shadow_without_fallback`](../../substrate/interpretation/runtime/tests/multi_parent_window_recall.rs)
+
+### <a id="cell-r1-window-frame-zone-recall"></a>`CELL-30` — Active/Staging +-4 WindowFrame & Zone-Separated Disposable Recall (EA-04)
+
+- **Position**: Ring `3. R0 <-> R1` | Branch `LawEnvelope` | Axis `Interpret (R1)` | Domain `Trace` | Crate `liminika-runtime`
+- **RuleMask**: `rel_depth in -4..=4, Undefined precedes release, PublicRecall != ConfinedRecall`
+- **Boundary Duality**: Admits double-buffered +-4 window focus and 0-bit NI public recall; rejects Undefined focus release, confined recall under lockout, and cross-zone leaks
+- **Positive Witness**: [`window_frame_double_buffer_short_circuit_and_zero_bit_non_interference`](../../substrate/interpretation/runtime/tests/multi_parent_window_recall.rs)
+- **Veto Witness**: [`zone_separated_recall_ea04_scrub_and_zero_bit_non_interference`](../../substrate/interpretation/runtime/tests/multi_parent_window_recall.rs)

@@ -120,8 +120,8 @@ fn build_zero_alloc_blueprint() -> GraphBlueprint {
         spaces: vec![
             SpaceBlueprint {
                 name: "hub".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -140,8 +140,8 @@ fn build_zero_alloc_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "child_leaf".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -160,8 +160,8 @@ fn build_zero_alloc_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "confined_leaf".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
@@ -383,6 +383,138 @@ fn nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes() {
         bytes, 0,
         "expected 0 heap bytes across resident nominal turns and Disabled aborts"
     );
+}
+
+#[test]
+fn multi_parent_diamond_dag_resident_nominal_turn_allocates_zero_bytes() {
+    let bounds = [
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+    ];
+    let res = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
+    let mk = |name: &str,
+              parents: Vec<liminika_runtime::ParentBinding>,
+              req_mask: u8,
+              sig: u32,
+              ports: u8| SpaceBlueprint {
+        name: name.to_string(),
+        parents,
+        required_parent_mask: req_mask,
+        role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: TemporalKind::Temporal,
+        is_local_only: false,
+        locality_sig_hint: sig,
+        space_tag: 1,
+        topology: make_topology(ports, false),
+        bound_specs: bounds,
+        residual: res,
+        page_locator: PageLocator {
+            blueprint_rel: format!("{name}.lmnk"),
+            state_rel: None,
+        },
+        executor_slot: None,
+        absence_mode: None,
+        root_domain: None,
+    };
+    // Diamond DAG: A(0) -> B(1), A(0) -> C(2), B(1) | C(2) -> D(3) with B required (mask = 0b01).
+    let bp = GraphBlueprint {
+        spaces: vec![
+            mk("root_a", Vec::new(), 0, 0x10_10_10_10, 4),
+            mk(
+                "branch_b",
+                vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                0,
+                0x20_20_20_20,
+                3,
+            ),
+            mk(
+                "branch_c",
+                vec![liminika_runtime::ParentBinding { parent: 0, port: 2 }],
+                0,
+                0x30_30_30_30,
+                3,
+            ),
+            mk(
+                "diamond_join_d",
+                vec![
+                    liminika_runtime::ParentBinding { parent: 1, port: 1 },
+                    liminika_runtime::ParentBinding { parent: 2, port: 1 },
+                ],
+                0b01,
+                0x40_40_40_40,
+                2,
+            ),
+        ],
+        cross_links: Vec::new(),
+    };
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("diamond runtime");
+    assert_eq!(rt.graph().parents(SpaceId(3)), &[SpaceId(1), SpaceId(2)]);
+    assert_eq!(rt.graph().required_parent_mask(SpaceId(3)), 0b01);
+    let tel = StaticTelemetrySource::new([4_000, 4_000]);
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+
+    // Warm up B, C, and D so D's parents and D itself are resident and recorded.
+    for (sid, sig) in [
+        (SpaceId(1), 0x20_20_20_20),
+        (SpaceId(2), 0x30_30_30_30),
+        (SpaceId(3), 0x40_40_40_40),
+    ] {
+        inp.observations[0].locality_sig = sig;
+        let mut b = StepBudget::new(4);
+        let _ = rt
+            .step_space(
+                StepRequest {
+                    focus_id: sid,
+                    base_input: &inp,
+                    query_sig: sig,
+                    telemetry: &tel,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("warmup");
+    }
+
+    inp.observations[0].locality_sig = 0x40_40_40_40;
+    let guard = AllocGuard::start();
+    for tick in 1..=16u64 {
+        let mut b = StepBudget::new(4);
+        let out = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(3),
+                    base_input: &inp,
+                    query_sig: 0x40_40_40_40,
+                    telemetry: &tel,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(tick),
+                },
+                None,
+            )
+            .expect("diamond join nominal");
+        let _ep = out.pulse.epoch_id;
+        drop(out);
+        let (calls, bytes) = guard.snapshot();
+        assert_eq!(
+            (calls, bytes),
+            (0, 0),
+            "diamond join nominal tick={tick} must allocate strictly 0 B"
+        );
+    }
+    drop(guard);
 }
 
 #[cfg(not(all(miri, windows)))]

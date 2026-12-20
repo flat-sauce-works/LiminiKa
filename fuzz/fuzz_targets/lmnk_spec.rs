@@ -86,12 +86,30 @@ fuzz_target!(|data: &[u8]| {
                     det.public_base_crc32(),
                     "detach_local() must preserve public_base_crc32 bit-for-bit"
                 );
-                // Active-only-cites-Active invariant must hold on every compiled graph.
+                // Active-only-cites-Active and multi-parent DAG bounds must hold on every compiled graph.
+                let all_local = full.filter_spaces_scoped(
+                    liminika_runtime::MapFilter::All,
+                    liminika_runtime::TelemetryScope::LocalInclusive,
+                );
+                assert_eq!(
+                    all_local.len(),
+                    full.len(),
+                    "diamond-safe DFS must visit every DAG space strictly once"
+                );
                 for idx in 0..full.len() {
                     let id = liminika_runtime::SpaceId(idx as u32);
+                    let parents = full.parents(id);
+                    assert!(parents.len() <= liminika_runtime::MAX_LAYER_PARENTS);
+                    assert_eq!(parents.len(), full.parent_ports(id).len());
+                    let valid_mask = if parents.is_empty() {
+                        0u8
+                    } else {
+                        (1u8 << parents.len()) - 1
+                    };
+                    assert_eq!(full.required_parent_mask(id) & !valid_mask, 0);
                     let dom = full.root_domain(id).expect("valid space id");
                     if dom.is_active() {
-                        for &parent_id in full.parents(id) {
+                        for &parent_id in parents {
                             assert!(
                                 full.root_domain(parent_id).is_some_and(|d| d.is_active()),
                                 "active space must never have a passive parent"

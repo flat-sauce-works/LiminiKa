@@ -40,7 +40,7 @@ use liminika_liminal::{
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, scrub_bytes_in_place,
 };
 
-use crate::confinement::BibaIntegrityPin;
+use crate::confinement::{BibaIntegrityPin, ProvenanceMismatch, ProvenancePin4, ProvenanceStatus};
 use crate::state_store::RUNTIME_TRACE_CAP;
 use crate::telemetry::{AxisTelemetrySource, RUNTIME_BOUND_AXES};
 use crate::telemetry_map::{BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain};
@@ -179,6 +179,12 @@ pub enum OverlayError {
         /// Current runtime `(public_base_crc32, base_macro_epoch)`.
         observed: BibaIntegrityPin,
     },
+    /// A `Frozen` or `Reserved` direct parent of the overlay anchor advanced externally or faulted,
+    /// disabling the overlay fail-closed.
+    ProvenanceDisabled(ProvenanceMismatch),
+    /// A `Protected` (required-guard) direct parent of the overlay anchor advanced externally or
+    /// entered `Suspended(FaultIsolated)`.
+    ProtectedParentViolation(ProvenanceMismatch),
     /// Irreversible `PublicOnly` broadcast lockout is active; all confined overlay operations are
     /// denied fail-closed.
     BroadcastLockoutActive,
@@ -230,6 +236,16 @@ impl fmt::Display for OverlayError {
                 expected.base_macro_epoch,
                 observed.public_base_crc32,
                 observed.base_macro_epoch,
+            ),
+            Self::ProvenanceDisabled(m) => write!(
+                f,
+                "overlay disabled by parent {} (slot {}) drift (pinned={}, observed={})",
+                m.parent_id.0, m.parent_slot, m.pinned_epoch, m.observed_epoch
+            ),
+            Self::ProtectedParentViolation(m) => write!(
+                f,
+                "overlay protected parent {} (slot {}) violation (pinned={}, observed={})",
+                m.parent_id.0, m.parent_slot, m.pinned_epoch, m.observed_epoch
             ),
             Self::BroadcastLockoutActive => f.write_str(
                 "public-only broadcast lockout is active; confined overlay operation denied",
@@ -517,6 +533,36 @@ impl Drop for OverlayPool {
     }
 }
 
+fn verify_overlay_pin(
+    pin: ProvenancePin4,
+    current_base: ProvenancePin4,
+    observe_parent: &mut impl FnMut(SpaceId) -> (u32, bool),
+) -> Result<(), OverlayError> {
+    match pin.verify(
+        current_base.public_base_crc32,
+        current_base.base_macro_epoch,
+        observe_parent,
+    ) {
+        ProvenanceStatus::Valid => Ok(()),
+        ProvenanceStatus::Disabled(mismatch) => Err(OverlayError::ProvenanceDisabled(mismatch)),
+        ProvenanceStatus::ProtectedViolation(mismatch) => {
+            Err(OverlayError::ProtectedParentViolation(mismatch))
+        }
+        ProvenanceStatus::BaseDrift { .. } => Err(OverlayError::IntegrityPinMismatch {
+            expected: pin,
+            observed: current_base,
+        }),
+    }
+}
+
+pub(crate) struct OverlayPromoteParams {
+    pub(crate) handle: OverlayHandle,
+    pub(crate) current_base: ProvenancePin4,
+    pub(crate) clearance: Clearance<Commit, JunctionMatchInfo>,
+    pub(crate) expected_epoch: LogicalEpoch,
+    pub(crate) current_macro_epoch: LogicalEpoch,
+}
+
 impl OverlayPool {
     /// Allocates a clean bounded [`OverlayPool`] with `capacity` clamped to
     /// `1..=MAX_EPHEMERAL_OVERLAYS`.
@@ -634,14 +680,10 @@ impl OverlayPool {
     pub(crate) fn anchor_of(
         &self,
         handle: OverlayHandle,
-        current_pin: BibaIntegrityPin,
+        current_base: ProvenancePin4,
+        mut observe_parent: impl FnMut(SpaceId) -> (u32, bool),
     ) -> Result<SpaceId, OverlayError> {
-        if !handle.biba_pin.matches_runtime(current_pin) {
-            return Err(OverlayError::IntegrityPinMismatch {
-                expected: handle.biba_pin,
-                observed: current_pin,
-            });
-        }
+        verify_overlay_pin(handle.biba_pin, current_base, &mut observe_parent)?;
         let slot = self
             .slots
             .get(usize::from(handle.slot))
@@ -653,27 +695,18 @@ impl OverlayPool {
             .state
             .as_ref()
             .ok_or(OverlayError::StaleHandle(handle))?;
-        if !st.biba_pin.matches_runtime(current_pin) {
-            return Err(OverlayError::IntegrityPinMismatch {
-                expected: st.biba_pin,
-                observed: current_pin,
-            });
-        }
+        verify_overlay_pin(st.biba_pin, current_base, &mut observe_parent)?;
         Ok(st.anchor_space)
     }
 
     pub(crate) fn step_overlay(
         &mut self,
         handle: OverlayHandle,
-        current_pin: BibaIntegrityPin,
+        current_base: ProvenancePin4,
+        mut observe_parent: impl FnMut(SpaceId) -> (u32, bool),
         params: OverlayStepParams<'_>,
     ) -> Result<OverlayStepOutcome, OverlayError> {
-        if !handle.biba_pin.matches_runtime(current_pin) {
-            return Err(OverlayError::IntegrityPinMismatch {
-                expected: handle.biba_pin,
-                observed: current_pin,
-            });
-        }
+        verify_overlay_pin(handle.biba_pin, current_base, &mut observe_parent)?;
         let slot = self
             .slots
             .get_mut(usize::from(handle.slot))
@@ -685,12 +718,7 @@ impl OverlayPool {
             .state
             .as_mut()
             .ok_or(OverlayError::StaleHandle(handle))?;
-        if !st.biba_pin.matches_runtime(current_pin) {
-            return Err(OverlayError::IntegrityPinMismatch {
-                expected: st.biba_pin,
-                observed: current_pin,
-            });
-        }
+        verify_overlay_pin(st.biba_pin, current_base, &mut observe_parent)?;
 
         let loads = params.telemetry.sample_q15();
         let faults = params.telemetry.faults();
@@ -842,18 +870,17 @@ impl OverlayPool {
     pub(crate) fn promote(
         &mut self,
         graph: &TopologyGraph,
-        handle: OverlayHandle,
-        current_pin: BibaIntegrityPin,
-        clearance: Clearance<Commit, JunctionMatchInfo>,
-        expected_epoch: LogicalEpoch,
-        current_macro_epoch: LogicalEpoch,
+        params: OverlayPromoteParams,
+        mut observe_parent: impl FnMut(SpaceId) -> (u32, bool),
     ) -> Result<PromotedOverlayRecord, OverlayError> {
-        if !handle.biba_pin.matches_runtime(current_pin) {
-            return Err(OverlayError::IntegrityPinMismatch {
-                expected: handle.biba_pin,
-                observed: current_pin,
-            });
-        }
+        let OverlayPromoteParams {
+            handle,
+            current_base,
+            clearance,
+            expected_epoch,
+            current_macro_epoch,
+        } = params;
+        verify_overlay_pin(handle.biba_pin, current_base, &mut observe_parent)?;
         let slot_idx = usize::from(handle.slot);
         let slot = self
             .slots
@@ -866,12 +893,7 @@ impl OverlayPool {
             .state
             .as_ref()
             .ok_or(OverlayError::StaleHandle(handle))?;
-        if !st.biba_pin.matches_runtime(current_pin) {
-            return Err(OverlayError::IntegrityPinMismatch {
-                expected: st.biba_pin,
-                observed: current_pin,
-            });
-        }
+        verify_overlay_pin(st.biba_pin, current_base, &mut observe_parent)?;
         if st.energy.level_q7 == 0 {
             return Err(OverlayError::OverlayDecayed(handle));
         }
@@ -961,8 +983,8 @@ mod tests {
         let bp = GraphBlueprint {
             spaces: vec![SpaceBlueprint {
                 name: "local_confined".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
@@ -1023,11 +1045,14 @@ mod tests {
         let err = pool
             .promote(
                 &graph,
-                handle,
-                pin,
-                commit,
-                LogicalEpoch::new(1),
-                LogicalEpoch::new(1),
+                OverlayPromoteParams {
+                    handle,
+                    current_base: pin,
+                    clearance: commit,
+                    expected_epoch: LogicalEpoch::new(1),
+                    current_macro_epoch: LogicalEpoch::new(1),
+                },
+                |_| (0, false),
             )
             .expect_err("zero-energy overlay must reject promotion");
         assert_eq!(err, OverlayError::OverlayDecayed(handle));
@@ -1070,7 +1095,17 @@ mod tests {
             let link = match_verified(&a, &b, &policy).unwrap();
             let commit = link.mint_commit_clearance_at(&policy, epoch).unwrap();
             let _ = pool
-                .promote(&graph, h, pin, commit, epoch, epoch)
+                .promote(
+                    &graph,
+                    OverlayPromoteParams {
+                        handle: h,
+                        current_base: pin,
+                        clearance: commit,
+                        expected_epoch: epoch,
+                        current_macro_epoch: epoch,
+                    },
+                    |_| (0, false),
+                )
                 .expect("promote overlay");
         }
         assert_eq!(pool.promoted_records().len(), MAX_PROMOTED_OVERLAY_RECORDS);

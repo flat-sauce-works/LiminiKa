@@ -180,8 +180,8 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
 
     spaces.push(SpaceBlueprint {
         name: "r".to_string(),
-        parent: None,
-        parent_port: 0,
+        parents: Vec::new(),
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_ANCHOR,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
@@ -209,8 +209,11 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
         };
         spaces.push(SpaceBlueprint {
             name: format!("h1_{i}"),
-            parent: Some(0),
-            parent_port: (i + 1) as u8,
+            parents: vec![liminika_runtime::ParentBinding {
+                parent: 0,
+                port: (i + 1) as u8,
+            }],
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_SUBSPACE,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
@@ -236,8 +239,11 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             let idx = spaces.len();
             spaces.push(SpaceBlueprint {
                 name: format!("h2_{idx}"),
-                parent: Some(l1_start + p),
-                parent_port: (c + 1) as u8,
+                parents: vec![liminika_runtime::ParentBinding {
+                    parent: l1_start + p,
+                    port: (c + 1) as u8,
+                }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -264,8 +270,11 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             let topo = if p < 32 { hub_topo } else { leaf_topo };
             spaces.push(SpaceBlueprint {
                 name: format!("h3_{idx}"),
-                parent: Some(l2_start + p),
-                parent_port: (c + 1) as u8,
+                parents: vec![liminika_runtime::ParentBinding {
+                    parent: l2_start + p,
+                    port: (c + 1) as u8,
+                }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -290,8 +299,11 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             let idx = spaces.len();
             spaces.push(SpaceBlueprint {
                 name: format!("l4_{idx}"),
-                parent: Some(l3_start + p),
-                parent_port: (c + 1) as u8,
+                parents: vec![liminika_runtime::ParentBinding {
+                    parent: l3_start + p,
+                    port: (c + 1) as u8,
+                }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -442,8 +454,8 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
         spaces: vec![
             SpaceBlueprint {
                 name: "root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -462,8 +474,8 @@ fn test2_in_memory_store_eviction_reload_and_absence_decay() {
             },
             SpaceBlueprint {
                 name: "sub_a".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -562,8 +574,8 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         spaces: vec![
             SpaceBlueprint {
                 name: "root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -582,8 +594,8 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
             },
             SpaceBlueprint {
                 name: "public_sub".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -608,8 +620,8 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
     let mut with_local_bp = base_bp.clone();
     with_local_bp.spaces.push(SpaceBlueprint {
         name: "local_confined".to_string(),
-        parent: Some(0),
-        parent_port: 2,
+        parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 2 }],
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_SUBSPACE,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: true,
@@ -667,8 +679,8 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         spaces: vec![
             SpaceBlueprint {
                 name: "leaky_root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -687,8 +699,8 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
             },
             SpaceBlueprint {
                 name: "secret_sub".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
@@ -752,8 +764,8 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
     let bp1 = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "root".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_ANCHOR,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
@@ -775,8 +787,8 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
     let mut bp2 = bp1.clone();
     bp2.spaces.push(SpaceBlueprint {
         name: "child_v2".to_string(),
-        parent: Some(0),
-        parent_port: 1,
+        parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_SUBSPACE,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
@@ -826,8 +838,8 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
         spaces: vec![
             SpaceBlueprint {
                 name: "a".to_string(),
-                parent: Some(1),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 1, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -846,8 +858,8 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
             },
             SpaceBlueprint {
                 name: "b".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -885,8 +897,8 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
 
     spaces.push(SpaceBlueprint {
         name: "r".to_string(),
-        parent: None,
-        parent_port: 0,
+        parents: Vec::new(),
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_ANCHOR,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
@@ -912,8 +924,11 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         };
         spaces.push(SpaceBlueprint {
             name: format!("h1_{i}"),
-            parent: Some(0),
-            parent_port: (i + 1) as u8,
+            parents: vec![liminika_runtime::ParentBinding {
+                parent: 0,
+                port: (i + 1) as u8,
+            }],
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_SUBSPACE,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
@@ -944,8 +959,11 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             };
             spaces.push(SpaceBlueprint {
                 name: format!("h2_{idx}"),
-                parent: Some(l1_start + p),
-                parent_port: (c + 1) as u8,
+                parents: vec![liminika_runtime::ParentBinding {
+                    parent: l1_start + p,
+                    port: (c + 1) as u8,
+                }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -977,8 +995,11 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             let topo = if p < 32 { hub_topo } else { leaf_topo };
             spaces.push(SpaceBlueprint {
                 name: format!("h3_{idx}"),
-                parent: Some(l2_start + p),
-                parent_port: (c + 1) as u8,
+                parents: vec![liminika_runtime::ParentBinding {
+                    parent: l2_start + p,
+                    port: (c + 1) as u8,
+                }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1003,8 +1024,11 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             let idx = spaces.len();
             spaces.push(SpaceBlueprint {
                 name: format!("l4_{idx}"),
-                parent: Some(l3_start + p),
-                parent_port: (c + 1) as u8,
+                parents: vec![liminika_runtime::ParentBinding {
+                    parent: l3_start + p,
+                    port: (c + 1) as u8,
+                }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1223,8 +1247,8 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         spaces: vec![
             SpaceBlueprint {
                 name: "s0".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1243,8 +1267,8 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
             },
             SpaceBlueprint {
                 name: "s1".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1388,8 +1412,8 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
     let residual = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
     let make_space = |name: &str, sig: u32, slot: u32| SpaceBlueprint {
         name: name.to_string(),
-        parent: None,
-        parent_port: 0,
+        parents: Vec::new(),
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_ANCHOR,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
@@ -1594,8 +1618,8 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
         spaces: vec![
             SpaceBlueprint {
                 name: "root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1614,8 +1638,8 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
             },
             SpaceBlueprint {
                 name: "child".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1694,8 +1718,8 @@ fn graph_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
         spaces: vec![
             SpaceBlueprint {
                 name: "local_confined".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
@@ -1714,8 +1738,8 @@ fn graph_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
             },
             SpaceBlueprint {
                 name: "evil\"];\nclick S1 \"<script>%%`{a}[b](c)#10;&\"".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
@@ -1792,8 +1816,8 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         spaces: vec![
             SpaceBlueprint {
                 name: "root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1812,8 +1836,8 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             },
             SpaceBlueprint {
                 name: "child".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1908,8 +1932,8 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     let bp2 = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "root_v2".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_ANCHOR,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
@@ -2013,8 +2037,8 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         spaces: vec![
             SpaceBlueprint {
                 name: "root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -2033,8 +2057,8 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
             },
             SpaceBlueprint {
                 name: "corrupt_child".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,

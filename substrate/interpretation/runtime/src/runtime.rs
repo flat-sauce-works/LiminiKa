@@ -39,18 +39,24 @@ use liminika_liminal::{
 
 use crate::broker::{AxisReading, BrokerClient, BrokerDecision, BrokerPolicy, ResourceBroker};
 use crate::clock::{DecayUnitSec, HoldTicks, MonotonicWallClock, WallClockSec};
-use crate::confinement::{BibaIntegrityPin, BroadcastProfile, PublicOnlyLockWitness};
+use crate::confinement::{
+    BibaIntegrityPin, BroadcastProfile, ParentPinSlot, ProvenanceAccessMode, ProvenancePin4,
+    PublicOnlyLockWitness,
+};
 use crate::frame_boundary::{
     FaultIsolatedGap, FaultIsolationRecord, HumanPersistentReleaseWitness, ResidencyReleaseReport,
     SpaceOperationalStatus,
 };
 use crate::observer_index::{DEFAULT_WARM_POOL_CAPACITY, ObserverIndex};
 use crate::overlay::{
-    MAX_EPHEMERAL_OVERLAYS, OverlayError, OverlayHandle, OverlayPool, OverlaySpawnRequest,
-    OverlayStepOutcome, OverlayStepParams, PromotedOverlayRecord,
+    MAX_EPHEMERAL_OVERLAYS, OverlayError, OverlayHandle, OverlayPool, OverlayPromoteParams,
+    OverlaySpawnRequest, OverlayStepOutcome, OverlayStepParams, PromotedOverlayRecord,
 };
 use crate::pager::{
     DEFAULT_LRU_CAPACITY, ExecutorSlotHook, PageManager, PagerError, UnfoldedChildOutcome,
+};
+use crate::recall::{
+    ConfinedRecallBatch, ConfinedRecallIndex, PublicRecallIndex, RecallEntry, RecallQuery,
 };
 use crate::shadow_tx::arena::{ConfinedShadowArena, PublicShadowArena};
 use crate::shadow_tx::shadow_turn::seed_all_timeless_anchors;
@@ -62,6 +68,9 @@ use crate::telemetry_map::{
 };
 use crate::topology_graph::{ExecutorSlotId, GraphBlueprint, GraphError, SpaceId, TopologyGraph};
 use crate::whole_view::{WholeView, WholeViewSources};
+use crate::window_frame::{
+    WINDOW_DEFAULT_MAX_ENTRIES, WindowEntry, WindowFocusError, WindowFrame, WindowTransition,
+};
 
 /// Compact, topology-aware probe parameters for bounded in-memory verification of a
 /// [`Runtime`] without exposing `Lv.0`/`Lv.1` wire structs to thin outer shells.
@@ -193,6 +202,14 @@ pub enum RuntimeError {
     /// 4-tuple CAS precondition mismatch detected immediately prior to commit; staged deltas were
     /// discarded in `Disabled` with zero live state mutation.
     CasPreconditionFailed,
+    /// A direct parent marked in `required_parent_mask` is `Suspended(FaultIsolated)` or
+    /// `Lacuna::Undefined`; execution failed closed without falling back.
+    RequiredParentUnavailable {
+        /// Child space whose required guard parent failed.
+        space_id: SpaceId,
+        /// Fault-isolated or `Undefined` required parent space.
+        parent_id: SpaceId,
+    },
 }
 
 impl fmt::Display for RuntimeError {
@@ -225,6 +242,14 @@ impl fmt::Display for RuntimeError {
             Self::CasPreconditionFailed => {
                 f.write_str("4-tuple CAS precondition mismatch; transaction aborted fail-closed")
             }
+            Self::RequiredParentUnavailable {
+                space_id,
+                parent_id,
+            } => write!(
+                f,
+                "space {} blocked fail-closed: required guard parent {} is fault-isolated or Undefined",
+                space_id.0, parent_id.0
+            ),
         }
     }
 }
@@ -262,6 +287,10 @@ pub struct Runtime {
     critical_fault_log: Vec<FaultIsolatedGap>,
     pub(crate) public_shadow_arena: PublicShadowArena,
     pub(crate) confined_shadow_arena: ConfinedShadowArena,
+    public_window: WindowFrame,
+    local_window: WindowFrame,
+    pub(crate) public_recall_index: PublicRecallIndex,
+    pub(crate) confined_recall_index: ConfinedRecallIndex,
 }
 
 impl Runtime {
@@ -294,6 +323,7 @@ impl Runtime {
         }
         let pub_crc = rt.pager.graph().public_base_crc32();
         rt.public_only_lock = Some(PublicOnlyLockWitness::new(rt.macro_epoch.raw(), pub_crc));
+        rt.confined_recall_index.zero_scrub();
         Ok(rt)
     }
 
@@ -348,7 +378,7 @@ impl Runtime {
 
         seed_all_timeless_anchors(&mut pager);
 
-        Ok(Self {
+        let mut rt = Self {
             pager,
             observer_index,
             broker,
@@ -363,7 +393,13 @@ impl Runtime {
             critical_fault_log: Vec::new(),
             public_shadow_arena: PublicShadowArena::new(),
             confined_shadow_arena: ConfinedShadowArena::new(),
-        })
+            public_window: WindowFrame::new(WINDOW_DEFAULT_MAX_ENTRIES),
+            local_window: WindowFrame::new(WINDOW_DEFAULT_MAX_ENTRIES),
+            public_recall_index: PublicRecallIndex::new(),
+            confined_recall_index: ConfinedRecallIndex::new(),
+        };
+        rt.rebuild_recall_indices();
+        Ok(rt)
     }
 
     /// Returns `true` when this runtime has irreversibly latched the strict `PublicOnly` lock
@@ -389,6 +425,63 @@ impl Runtime {
         )
     }
 
+    /// Captures a Tree-Borrows width-4 [`ProvenancePin4`] for `space_id` under `scope`, stamping
+    /// `(public_base_crc32, public_macro_epoch)` and up to `4` direct parent epochs (`Protected`
+    /// for `required_parent_mask` bits, `Frozen` for non-required parents).
+    ///
+    /// Under [`TelemetryScope::PublicOnly`] (or irreversible broadcast lockout), non-public spaces
+    /// return `None` so confined parent epochs never enter public provenance pins.
+    #[must_use]
+    pub fn capture_provenance_pin(
+        &self,
+        space_id: SpaceId,
+        scope: TelemetryScope,
+    ) -> Option<ProvenancePin4> {
+        let effective_scope = if self.is_public_only_locked() {
+            TelemetryScope::PublicOnly
+        } else {
+            scope
+        };
+        let graph = self.pager.graph();
+        let node = graph.node(space_id)?;
+        if effective_scope == TelemetryScope::PublicOnly
+            && !is_space_public_eligible(
+                node.is_local_only,
+                node.transitive_tags,
+                node.transitive_restrict,
+            )
+        {
+            return None;
+        }
+        let parents = graph.parents(space_id);
+        let req_mask = graph.required_parent_mask(space_id);
+        let mut active_mask = 0u8;
+        let mut slots = [ParentPinSlot::inactive(); crate::topology_graph::MAX_LAYER_PARENTS];
+        for (i, &parent_id) in parents.iter().enumerate() {
+            active_mask |= 1u8 << i;
+            let mode = if ((req_mask >> i) & 1) != 0 {
+                ProvenanceAccessMode::Protected
+            } else {
+                ProvenanceAccessMode::Frozen
+            };
+            let pinned_epoch = self
+                .observer_index
+                .local_epoch(parent_id, effective_scope)
+                .raw();
+            slots[i] = ParentPinSlot {
+                space_id: parent_id,
+                pinned_epoch,
+                mode,
+            };
+        }
+        ProvenancePin4::try_new(
+            graph.public_base_crc32(),
+            self.telemetry_index.public_macro_epoch().raw(),
+            active_mask,
+            slots,
+        )
+    }
+
     /// Irreversibly latches `PublicOnly` broadcast confinement for the remainder of this
     /// [`Runtime`]'s lifetime, zero-scrubbing all active ephemeral overlays and releasing RAM
     /// residency of every non-public space (disk slots remain intact).
@@ -403,6 +496,8 @@ impl Runtime {
         }
         self.overlay_pool.clear_all();
         self.confined_shadow_arena.zero_scrub();
+        self.local_window.clear();
+        self.confined_recall_index.zero_scrub();
         let space_count = self.pager.graph().len();
         for idx in 0..space_count {
             let sid = SpaceId(idx as u32);
@@ -479,6 +574,7 @@ impl Runtime {
         if self.pager.has_children(space_id) {
             self.base_local_epoch = self.base_local_epoch.saturating_add(1);
         }
+        self.index_dormant_space_for_recall(space_id);
         Ok(ResidencyReleaseReport {
             space_id,
             was_resident,
@@ -503,6 +599,8 @@ impl Runtime {
         let was_resident = self.pager.release_residency(space_id)?;
         self.pager.delete_persisted_state(space_id)?;
         self.fault_isolated.remove(&space_id);
+        self.public_recall_index.remove(space_id);
+        self.confined_recall_index.remove(space_id);
         self.session_lease_epoch = self.session_lease_epoch.saturating_add(1);
         if self.pager.has_children(space_id) {
             self.base_local_epoch = self.base_local_epoch.saturating_add(1);
@@ -675,8 +773,163 @@ impl Runtime {
             ObserverIndex::for_graph(self.pager.graph(), DEFAULT_WARM_POOL_CAPACITY);
         self.telemetry_index = MapTelemetryIndex::new(space_count);
         self.overlay_pool.clear_all();
+        self.public_window.clear();
+        self.local_window.clear();
         seed_all_timeless_anchors(&mut self.pager);
+        self.rebuild_recall_indices();
         Ok(())
+    }
+
+    pub(crate) fn index_dormant_space_for_recall(&mut self, space_id: SpaceId) {
+        let Some(node) = self.pager.graph().node(space_id).copied() else {
+            return;
+        };
+        let pulse_sig = self
+            .pager
+            .dynamic()
+            .pulse(space_id)
+            .map_or(0, |p| p.locality_sig);
+        let eff_sig = if pulse_sig != 0 {
+            pulse_sig
+        } else {
+            node.locality_sig_hint
+        };
+        if is_space_public_eligible(
+            node.is_local_only,
+            node.transitive_tags,
+            node.transitive_restrict,
+        ) {
+            let ep = self
+                .observer_index
+                .local_epoch(space_id, TelemetryScope::PublicOnly)
+                .raw();
+            self.public_recall_index
+                .upsert(space_id, eff_sig, node.space_tag, ep);
+        } else if !self.is_public_only_locked() {
+            let ep = self
+                .observer_index
+                .local_epoch(space_id, TelemetryScope::LocalInclusive)
+                .raw();
+            self.confined_recall_index
+                .upsert(space_id, eff_sig, node.space_tag, ep);
+        }
+    }
+
+    /// Switches the Active/Staging double-buffered `+-4` [`WindowFrame`] to `focus_id` with hop
+    /// radius `radius.min(4)` under `scope`, short-circuiting `FaultIsolated` / `Undefined` before
+    /// any swap or release, and executing RAM-only `Residency Release` (disk `.lmnkl` preserved) on
+    /// every space that exited the prior active window.
+    ///
+    /// # Errors
+    /// Returns [`WindowFocusError`] while leaving both the active window and RAM residency
+    /// untouched.
+    pub fn focus_window_and_release(
+        &mut self,
+        focus_id: SpaceId,
+        radius: u8,
+        scope: TelemetryScope,
+    ) -> Result<WindowTransition, WindowFocusError> {
+        let effective_scope = if self.is_public_only_locked() {
+            TelemetryScope::PublicOnly
+        } else {
+            scope
+        };
+        let graph = self.pager.graph();
+        let dynamic = self.pager.dynamic();
+        let faulted = &self.fault_isolated;
+        let window = match effective_scope {
+            TelemetryScope::PublicOnly => &mut self.public_window,
+            TelemetryScope::LocalInclusive => &mut self.local_window,
+        };
+        let exited_spaces = window.stage_and_swap(
+            graph,
+            dynamic,
+            |sid| faulted.contains_key(&sid),
+            focus_id,
+            radius,
+            effective_scope,
+        )?;
+        let active_count = window.active_entries().len();
+        let mut released_reports = Vec::with_capacity(exited_spaces.len());
+        for &sid in &exited_spaces {
+            if let Ok(report) = self.release_residency(sid) {
+                released_reports.push(report);
+            }
+        }
+        Ok(WindowTransition {
+            focus_id,
+            scope: effective_scope,
+            active_count,
+            exited_spaces,
+            released_reports,
+        })
+    }
+
+    /// Borrows the currently active `+-4` [`WindowEntry`] slice for `scope` (`PublicOnly` is
+    /// strictly isolated from `LocalInclusive` and enforced under broadcast lockout).
+    #[inline(always)]
+    #[must_use]
+    pub fn active_window(&self, scope: TelemetryScope) -> &[WindowEntry] {
+        let effective_scope = if self.is_public_only_locked() {
+            TelemetryScope::PublicOnly
+        } else {
+            scope
+        };
+        match effective_scope {
+            TelemetryScope::PublicOnly => self.public_window.active_entries(),
+            TelemetryScope::LocalInclusive => self.local_window.active_entries(),
+        }
+    }
+
+    /// Queries the disposable [`PublicRecallIndex`] for public-eligible dormant spaces (`0`
+    /// touches of confined spaces or [`ConfinedRecallIndex`]).
+    #[must_use]
+    pub fn recall_public_dormant(&self, query: RecallQuery) -> Vec<RecallEntry> {
+        self.public_recall_index.query(query)
+    }
+
+    /// Returns the count of dormant spaces currently indexed in [`PublicRecallIndex`] (`0`-bit
+    /// invariant under confined activity).
+    #[inline(always)]
+    #[must_use]
+    pub fn public_recall_count(&self) -> usize {
+        self.public_recall_index.len()
+    }
+
+    /// Queries the `EA-04`-sealed [`ConfinedRecallIndex`] for confined dormant spaces.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::BroadcastLockoutActive`] when irreversible `PublicOnly` broadcast
+    /// lockout is latched.
+    pub fn recall_confined_dormant(
+        &self,
+        query: RecallQuery,
+    ) -> Result<ConfinedRecallBatch, RuntimeError> {
+        if self.is_public_only_locked() {
+            return Err(RuntimeError::BroadcastLockoutActive(SpaceId(0)));
+        }
+        Ok(self.confined_recall_index.query(query))
+    }
+
+    /// Discards and deterministically rebuilds the disposable zone-separated recall indices from
+    /// live graph dormancy without touching persisted `.lmnkl` files or resident RAM states.
+    pub fn rebuild_recall_indices(&mut self) {
+        let pager = &self.pager;
+        let graph = pager.graph();
+        let dynamic = pager.dynamic();
+        let observer = &self.observer_index;
+        self.public_recall_index
+            .rebuild_from_dormant(graph, dynamic, observer, |sid| {
+                pager.resident_state(sid).is_some()
+            });
+        if self.is_public_only_locked() {
+            self.confined_recall_index.zero_scrub();
+        } else {
+            self.confined_recall_index
+                .rebuild_from_dormant(graph, dynamic, observer, |sid| {
+                    pager.resident_state(sid).is_some()
+                });
+        }
     }
 
     /// Spawns a bounded `local_only` ephemeral overlay anchored to an existing `local_only` space
@@ -710,7 +963,9 @@ impl Runtime {
             .telemetry_index
             .prior_epoch_snapshot(TelemetryScope::LocalInclusive)
             .completed_epoch;
-        let biba_pin = self.current_biba_pin();
+        let biba_pin = self
+            .capture_provenance_pin(req.anchor_space, TelemetryScope::LocalInclusive)
+            .ok_or(OverlayError::UnknownAnchorSpace(req.anchor_space))?;
         self.overlay_pool.spawn(
             self.pager.graph(),
             local_strain,
@@ -729,8 +984,8 @@ impl Runtime {
     /// decays to `0` on this step.
     ///
     /// # Errors
-    /// Returns [`OverlayError`] if broadcast lockout is active, `handle`'s [`BibaIntegrityPin`]
-    /// disagrees with `(public_base_crc32, public_macro_epoch)`, the anchor is fault-isolated, or
+    /// Returns [`OverlayError`] if broadcast lockout is active, `handle`'s [`ProvenancePin4`]
+    /// reports `BaseDrift`, `Disabled`, or `ProtectedViolation`, the anchor is fault-isolated, or
     /// `handle` is stale.
     pub fn step_ephemeral_overlay(
         &mut self,
@@ -742,7 +997,16 @@ impl Runtime {
             return Err(OverlayError::BroadcastLockoutActive);
         }
         let current_pin = self.current_biba_pin();
-        let anchor_space = self.overlay_pool.anchor_of(handle, current_pin)?;
+        let observer = &self.observer_index;
+        let faulted = &self.fault_isolated;
+        let anchor_space = self.overlay_pool.anchor_of(handle, current_pin, |pid| {
+            (
+                observer
+                    .local_epoch(pid, TelemetryScope::LocalInclusive)
+                    .raw(),
+                faulted.contains_key(&pid),
+            )
+        })?;
         if self.fault_isolated.contains_key(&anchor_space) {
             return Err(OverlayError::AnchorFaultIsolated(anchor_space));
         }
@@ -768,9 +1032,19 @@ impl Runtime {
             .prior_epoch_snapshot(TelemetryScope::LocalInclusive)
             .completed_epoch;
 
+        let observer = &self.observer_index;
+        let faulted = &self.fault_isolated;
         self.overlay_pool.step_overlay(
             handle,
             current_pin,
+            |pid| {
+                (
+                    observer
+                        .local_epoch(pid, TelemetryScope::LocalInclusive)
+                        .raw(),
+                    faulted.contains_key(&pid),
+                )
+            },
             OverlayStepParams {
                 topology: validated_topology.as_ref(),
                 bound_specs: cold.bound_specs,
@@ -830,17 +1104,38 @@ impl Runtime {
             return Err(OverlayError::BroadcastLockoutActive);
         }
         let current_pin = self.current_biba_pin();
-        let anchor_space = self.overlay_pool.anchor_of(handle, current_pin)?;
+        let observer = &self.observer_index;
+        let faulted = &self.fault_isolated;
+        let anchor_space = self.overlay_pool.anchor_of(handle, current_pin, |pid| {
+            (
+                observer
+                    .local_epoch(pid, TelemetryScope::LocalInclusive)
+                    .raw(),
+                faulted.contains_key(&pid),
+            )
+        })?;
         if self.fault_isolated.contains_key(&anchor_space) {
             return Err(OverlayError::AnchorFaultIsolated(anchor_space));
         }
+        let observer = &self.observer_index;
+        let faulted = &self.fault_isolated;
         self.overlay_pool.promote(
             self.pager.graph(),
-            handle,
-            current_pin,
-            clearance,
-            expected_epoch,
-            self.macro_epoch,
+            OverlayPromoteParams {
+                handle,
+                current_base: current_pin,
+                clearance,
+                expected_epoch,
+                current_macro_epoch: self.macro_epoch,
+            },
+            |pid| {
+                (
+                    observer
+                        .local_epoch(pid, TelemetryScope::LocalInclusive)
+                        .raw(),
+                    faulted.contains_key(&pid),
+                )
+            },
         )
     }
 

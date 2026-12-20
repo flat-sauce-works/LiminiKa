@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::ast::{
-    ParentPortRef, Span, SpecDocument, SpecPolicyTag, SpecPortRole, SpecRestrict, SpecRootDomain,
-    SpecTemporalKind,
+    LMNK_SPEC_MAX_PARENTS_PER_SPACE, ParentPortRef, Span, SpecDocument, SpecPolicyTag,
+    SpecPortRole, SpecRestrict, SpecRootDomain, SpecTemporalKind,
 };
 use crate::parser::{
     LMNK_SPEC_MAX_LANES_PER_SPACE, LMNK_SPEC_MAX_PORTS_PER_SPACE, LMNK_SPEC_MAX_SPACES, SpecError,
@@ -328,10 +328,40 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         port_names_by_space.push(p_names);
     }
 
-    // 3. Validate parent references, parent_port bindings, and forbid portable under local_only.
-    let mut parent_indices: Vec<Option<usize>> = vec![None; doc.spaces.len()];
+    // 3. Validate multi-parent DAG references (`0..=4`), required_parents subsets, parent_port
+    //    bindings on the primary parent, and forbid portable spaces under any confined parent.
+    let mut parent_indices: Vec<Vec<usize>> = vec![Vec::new(); doc.spaces.len()];
     for (idx, sp) in doc.spaces.iter().enumerate() {
-        if let Some(ref parent_name) = sp.parent {
+        if sp.parents.len() > LMNK_SPEC_MAX_PARENTS_PER_SPACE {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
+                sp.span,
+                format!(
+                    "space `{}` declares {} parents (max {LMNK_SPEC_MAX_PARENTS_PER_SPACE})",
+                    sp.name,
+                    sp.parents.len()
+                ),
+            ));
+        }
+        let mut seen_parents: BTreeSet<&str> = BTreeSet::new();
+        for parent_name in &sp.parents {
+            if parent_name == &sp.name {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    sp.span,
+                    format!("space `{}` cannot declare itself as parent", sp.name),
+                ));
+            }
+            if !seen_parents.insert(parent_name.as_str()) {
+                return Err(SpecError::new(
+                    SpecErrorKind::DuplicateName,
+                    sp.span,
+                    format!(
+                        "space `{}` declares duplicate parent `{parent_name}`",
+                        sp.name
+                    ),
+                ));
+            }
             let Some(&p_idx) = space_index.get(parent_name.as_str()) else {
                 return Err(SpecError::new(
                     SpecErrorKind::UnknownReference,
@@ -342,7 +372,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     ),
                 ));
             };
-            parent_indices[idx] = Some(p_idx);
+            parent_indices[idx].push(p_idx);
             let parent_sp = &doc.spaces[p_idx];
             if parent_sp.is_confined_effective() && !sp.is_confined_effective() {
                 return Err(SpecError::new(
@@ -354,15 +384,19 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     ),
                 ));
             }
+        }
+
+        if let Some(&primary_p_idx) = parent_indices[idx].first() {
+            let primary_parent_name = &sp.parents[0];
             if let Some(ref pp) = sp.parent_port {
                 match pp {
                     ParentPortRef::Named(pname) => {
-                        if !port_names_by_space[p_idx].contains_key(pname.as_str()) {
+                        if !port_names_by_space[primary_p_idx].contains_key(pname.as_str()) {
                             return Err(SpecError::new(
                                 SpecErrorKind::UnknownReference,
                                 sp.span,
                                 format!(
-                                    "space `{}` references unknown parent port `{pname}` on `{parent_name}`",
+                                    "space `{}` references unknown parent port `{pname}` on `{primary_parent_name}`",
                                     sp.name
                                 ),
                             ));
@@ -389,61 +423,151 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 ),
             ));
         }
+
+        let mut seen_req: BTreeSet<&str> = BTreeSet::new();
+        for req_name in &sp.required_parents {
+            if !seen_req.insert(req_name.as_str()) {
+                return Err(SpecError::new(
+                    SpecErrorKind::DuplicateName,
+                    sp.span,
+                    format!(
+                        "space `{}` declares duplicate required_parent `{req_name}`",
+                        sp.name
+                    ),
+                ));
+            }
+            if !space_index.contains_key(req_name.as_str()) {
+                return Err(SpecError::new(
+                    SpecErrorKind::UnknownReference,
+                    sp.span,
+                    format!(
+                        "space `{}` required_parents references undeclared space `{req_name}`",
+                        sp.name
+                    ),
+                ));
+            }
+            if !seen_parents.contains(req_name.as_str()) {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    sp.span,
+                    format!(
+                        "space `{}` required_parent `{req_name}` is not a declared direct parent",
+                        sp.name
+                    ),
+                ));
+            }
+        }
     }
 
-    // 4. Validate acyclic parent chains, resolve 4-root-domain inheritance (`state` root default,
-    //    children inherit parent), enforce Active-only-cites-Active, depth-bounded absence clocks,
-    //    and non-unfolding `observes` links.
+    // 4. Validate strict DAG acyclicity via 3-color DFS (0=unvisited, 1=visiting, 2=done),
+    //    compute LayerDepth = max(parent_depths) + 1, resolve 4-root-domain inheritance
+    //    (rejecting heterogeneous multi-parent inheritance when `domain` is omitted), and
+    //    enforce Active-only-cites-Active, depth-bounded absence clocks, and `observes` links.
     let space_count = doc.spaces.len();
+    let mut color: Vec<u8> = vec![0; space_count];
+    let mut topo_parents_first: Vec<usize> = Vec::with_capacity(space_count);
+    for start in 0..space_count {
+        if color[start] != 0 {
+            continue;
+        }
+        let mut stack: Vec<(usize, bool)> = vec![(start, false)];
+        while let Some((u, exiting)) = stack.pop() {
+            if exiting {
+                color[u] = 2;
+                topo_parents_first.push(u);
+                continue;
+            }
+            if color[u] == 2 {
+                continue;
+            }
+            if color[u] == 1 {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    doc.spaces[u].span,
+                    format!(
+                        "cyclic parent chain detected involving space `{}`",
+                        doc.spaces[u].name
+                    ),
+                ));
+            }
+            color[u] = 1;
+            stack.push((u, true));
+            for &p_idx in parent_indices[u].iter().rev() {
+                if color[p_idx] == 1 {
+                    return Err(SpecError::new(
+                        SpecErrorKind::InvalidStructure,
+                        doc.spaces[u].span,
+                        format!(
+                            "cyclic parent chain detected involving space `{}`",
+                            doc.spaces[u].name
+                        ),
+                    ));
+                }
+                if color[p_idx] == 0 {
+                    stack.push((p_idx, false));
+                }
+            }
+        }
+    }
+
     let mut depths: Vec<usize> = vec![0; space_count];
     let mut resolved_domains: Vec<SpecRootDomain> = vec![SpecRootDomain::State; space_count];
-
-    for (idx, sp) in doc.spaces.iter().enumerate() {
-        let mut cur = idx;
-        let mut steps = 0usize;
-        let mut explicit_domain = sp.domain;
-        while let Some(p_idx) = parent_indices[cur] {
-            if p_idx == cur {
-                return Err(SpecError::new(
-                    SpecErrorKind::InvalidStructure,
-                    sp.span,
-                    format!("space `{}` cannot declare itself as parent", sp.name),
-                ));
+    for &idx in &topo_parents_first {
+        let sp = &doc.spaces[idx];
+        let parents = &parent_indices[idx];
+        if parents.is_empty() {
+            depths[idx] = 0;
+            resolved_domains[idx] = sp.domain.unwrap_or(SpecRootDomain::State);
+        } else {
+            let mut max_p_depth = 0usize;
+            for &p_idx in parents {
+                max_p_depth = max_p_depth.max(depths[p_idx]);
             }
-            steps += 1;
-            if steps > space_count {
-                return Err(SpecError::new(
-                    SpecErrorKind::InvalidStructure,
-                    sp.span,
-                    format!("cyclic parent chain detected involving space `{}`", sp.name),
-                ));
+            depths[idx] = max_p_depth + 1;
+            if let Some(explicit) = sp.domain {
+                resolved_domains[idx] = explicit;
+            } else {
+                let first_dom = resolved_domains[parents[0]];
+                if let Some(&mismatch_p) = parents
+                    .iter()
+                    .skip(1)
+                    .find(|&&p_idx| resolved_domains[p_idx] != first_dom)
+                {
+                    return Err(SpecError::new(
+                        SpecErrorKind::AmbiguousInheritedDomain,
+                        sp.span,
+                        format!(
+                            "multi-parent space `{}` merges heterogeneous parent domains \
+                             (`{}` from `{}` and `{}` from `{}`); declare an explicit `domain = ...`",
+                            sp.name,
+                            first_dom.keyword(),
+                            doc.spaces[parents[0]].name,
+                            resolved_domains[mismatch_p].keyword(),
+                            doc.spaces[mismatch_p].name,
+                        ),
+                    ));
+                }
+                resolved_domains[idx] = first_dom;
             }
-            if explicit_domain.is_none() {
-                explicit_domain = doc.spaces[p_idx].domain;
-            }
-            cur = p_idx;
         }
-        depths[idx] = steps;
-        resolved_domains[idx] = explicit_domain.unwrap_or(SpecRootDomain::State);
     }
 
     for (idx, sp) in doc.spaces.iter().enumerate() {
-        if let Some(p_idx) = parent_indices[idx]
-            && resolved_domains[idx].is_active()
-            && resolved_domains[p_idx].is_passive()
-        {
-            return Err(SpecError::new(
-                SpecErrorKind::InvalidStructure,
-                sp.span,
-                format!(
-                    "active space `{}` (domain `{}`) cannot reside under passive parent `{}` \
-                     (domain `{}`)",
-                    sp.name,
-                    resolved_domains[idx].keyword(),
-                    doc.spaces[p_idx].name,
-                    resolved_domains[p_idx].keyword()
-                ),
-            ));
+        for &p_idx in &parent_indices[idx] {
+            if resolved_domains[idx].is_active() && resolved_domains[p_idx].is_passive() {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    sp.span,
+                    format!(
+                        "active space `{}` (domain `{}`) cannot reside under passive parent `{}` \
+                         (domain `{}`)",
+                        sp.name,
+                        resolved_domains[idx].keyword(),
+                        doc.spaces[p_idx].name,
+                        resolved_domains[p_idx].keyword()
+                    ),
+                ));
+            }
         }
 
         let depth = depths[idx];

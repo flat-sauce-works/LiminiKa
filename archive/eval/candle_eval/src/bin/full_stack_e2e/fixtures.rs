@@ -463,8 +463,15 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> GraphBlueprint {
         };
         spaces.push(SpaceBlueprint {
             name: format!("space_{idx:04}"),
-            parent,
-            parent_port,
+            parents: parent
+                .map(|p| {
+                    vec![liminika_runtime::ParentBinding {
+                        parent: p,
+                        port: parent_port,
+                    }]
+                })
+                .unwrap_or_default(),
+            required_parent_mask: 0,
             role_flags: if idx == 0 {
                 PORT_ROLE_ANCHOR
             } else if is_hub {

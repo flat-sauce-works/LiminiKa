@@ -102,8 +102,8 @@ fn make_space(
 ) -> SpaceBlueprint {
     SpaceBlueprint {
         name: name.to_string(),
-        parent: None,
-        parent_port: 0,
+        parents: Vec::new(),
+        required_parent_mask: 0,
         role_flags: 0,
         temporal_kind: TemporalKind::Temporal,
         is_local_only,
@@ -1116,8 +1116,10 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
                 0x1000_0000u32.wrapping_add(i as u32),
             );
             if i > 0 {
-                sp.parent = Some(0);
-                sp.parent_port = (i - 1) as u8;
+                sp.parents = vec![liminika_runtime::ParentBinding {
+                    parent: 0,
+                    port: (i - 1) as u8,
+                }];
             }
             spaces.push(sp);
         }

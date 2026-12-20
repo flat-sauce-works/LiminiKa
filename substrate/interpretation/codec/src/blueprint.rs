@@ -148,15 +148,30 @@ pub struct CrossBoundaryLink {
     pub target: SpaceId,
 }
 
+/// Maximum number of direct parents permitted per space in the one-way DAG (`4`, matching
+/// `Lv.0` width-4 `Lanes4` and `Shadow`).
+pub const MAX_LAYER_PARENTS: usize = 4;
+
+/// Direct parent-to-child port binding inside a [`SpaceBlueprint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParentBinding {
+    /// Parent space index inside [`GraphBlueprint::spaces`].
+    pub parent: usize,
+    /// Port slot index on `parent` where this child folds (`0..MAX_PORTS`).
+    pub port: u8,
+}
+
 /// Declarative blueprint describing one space node before static auditing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceBlueprint {
     /// Human-readable space label (used in diagnostics and Mermaid projection).
     pub name: String,
-    /// Parent index inside [`GraphBlueprint::spaces`] (`None` for root spaces).
-    pub parent: Option<usize>,
-    /// Port index on the parent space where this child folds (`0..MAX_PORTS`).
-    pub parent_port: u8,
+    /// Ordered direct parent bindings (`0..=MAX_LAYER_PARENTS`, order preserved for `Lanes4` and
+    /// `required_parent_mask` bits `0..3`; empty for root spaces).
+    pub parents: Vec<ParentBinding>,
+    /// Bitmask (`0..=0x0F`) selecting which entries in [`Self::parents`] are required guard
+    /// parents (`bit i => parents[i]` is required; bits outside `0..parents.len()` fail closed).
+    pub required_parent_mask: u8,
     /// Structural `PORT_ROLE_*` role bits assigned to this node.
     pub role_flags: u8,
     /// Temporal ontology of this space (`Temporal` vs `Timeless`).
@@ -201,15 +216,14 @@ pub struct GraphBlueprint {
 pub struct SpaceNode {
     /// Dense space identifier.
     pub id: SpaceId,
-    /// Internal single-parent link hidden behind [`Self::parent_slice`] for multi-parent DAG
-    /// readiness.
-    parent: Option<SpaceId>,
     /// Depth-1 subtree root ancestor (roots carry their own [`SpaceId`]).
     pub subtree_root: SpaceId,
-    /// Tree depth from root (`0` = root, `1` = direct child, `>= 2` = deeper descendant).
+    /// DAG layer depth (`0` = root, `max(parent_depths) + 1` for non-roots).
     pub depth: u8,
-    /// Port index on parent (`0..MAX_PORTS`).
-    pub parent_port: u8,
+    /// Number of direct parents (`0..=MAX_LAYER_PARENTS`).
+    pub parent_count: u8,
+    /// Bitmask (`0..=0x0F`) of required guard parents aligned with `TopologyGraph::parents(id)`.
+    pub required_parent_mask: u8,
     /// Structural `PORT_ROLE_*` bits.
     pub role_flags: u8,
     /// Temporal ontology of this space (`Temporal` vs `Timeless`).
@@ -232,15 +246,6 @@ pub struct SpaceNode {
     pub topology_crc32: u32,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
-}
-
-impl SpaceNode {
-    /// Returns the slice of direct parent [`SpaceId`] entries for this node (`&[]` for roots).
-    #[inline(always)]
-    #[must_use]
-    pub const fn parent_slice(&self) -> &[SpaceId] {
-        self.parent.as_slice()
-    }
 }
 
 /// Structured fail-closed error returned while auditing a [`GraphBlueprint`] or mutating a
@@ -340,6 +345,19 @@ pub enum GraphError {
         /// Cited Passive parent or target space index.
         target_index: usize,
     },
+    /// Space declared `required_parent_mask` bits outside its active direct parent count (`0..parents.len()`).
+    InvalidRequiredParentMask {
+        /// Offending space index.
+        space_index: usize,
+        /// Invalid `required_parent_mask` value.
+        mask: u8,
+    },
+    /// Multi-parent space omitted explicit `root_domain` while its parents resolve to distinct
+    /// root domains.
+    AmbiguousInheritedDomain {
+        /// Offending multi-parent space index.
+        space_index: usize,
+    },
 }
 
 impl fmt::Display for GraphError {
@@ -420,6 +438,14 @@ impl fmt::Display for GraphError {
                 f,
                 "active space {space_index} cannot cite passive space {target_index}"
             ),
+            Self::InvalidRequiredParentMask { space_index, mask } => write!(
+                f,
+                "space {space_index} declared invalid required_parent_mask 0x{mask:02X}"
+            ),
+            Self::AmbiguousInheritedDomain { space_index } => write!(
+                f,
+                "multi-parent space {space_index} merges heterogeneous parent domains without explicit root_domain"
+            ),
         }
     }
 }
@@ -492,8 +518,10 @@ pub struct AuditedBlueprintParts {
     pub topology_templates: Box<[ValidatedTopology]>,
     /// Per-space index into `topology_templates`.
     pub topology_indices: Box<[u16]>,
-    /// Direct child adjacency lists in blueprint declaration order.
-    pub child_adj: Vec<Vec<usize>>,
+    /// Per-space ordered direct parent `(parent_id, parent_port)` bindings (`0..=MAX_LAYER_PARENTS`).
+    pub parent_bindings: Vec<Vec<(SpaceId, u8)>>,
+    /// Direct child `(child_index, parent_port)` adjacency lists in blueprint declaration order.
+    pub child_adj: Vec<Vec<(usize, u8)>>,
     /// Sorted cross-boundary links grouped per observer space index.
     pub links_per_observer: Vec<Vec<CrossBoundaryLink>>,
 }
@@ -559,7 +587,8 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
     let mut validated_topos = Vec::with_capacity(n);
     let mut bound_ports: BTreeSet<(usize, u8)> = BTreeSet::new();
     let mut seen_state_rels: Vec<&str> = Vec::new();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
+    let mut parent_bindings: Vec<Vec<(SpaceId, u8)>> = vec![Vec::new(); n];
     let mut indegree: Vec<usize> = vec![0; n];
 
     for (idx, sp) in blueprint.spaces.iter().enumerate() {
@@ -633,8 +662,27 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
             }
             seen_state_rels.push(state_rel.as_str());
         }
-        if let Some(p_idx) = sp.parent {
-            if p_idx >= n || p_idx == idx {
+        if sp.parents.len() > MAX_LAYER_PARENTS {
+            return Err(GraphError::InvalidParent {
+                space_index: idx,
+                parent_index: sp.parents[MAX_LAYER_PARENTS].parent,
+            });
+        }
+        let valid_req_mask = if sp.parents.is_empty() {
+            0u8
+        } else {
+            (1u8 << sp.parents.len()) - 1
+        };
+        if (sp.required_parent_mask & !valid_req_mask) != 0 {
+            return Err(GraphError::InvalidRequiredParentMask {
+                space_index: idx,
+                mask: sp.required_parent_mask,
+            });
+        }
+        let mut seen_parents_for_node: BTreeSet<usize> = BTreeSet::new();
+        for binding in &sp.parents {
+            let p_idx = binding.parent;
+            if p_idx >= n || p_idx == idx || !seen_parents_for_node.insert(p_idx) {
                 return Err(GraphError::InvalidParent {
                     space_index: idx,
                     parent_index: p_idx,
@@ -647,23 +695,24 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
                 });
             }
             let p_count = blueprint.spaces[p_idx].topology.port_count;
-            if sp.parent_port as usize >= MAX_PORTS
-                || sp.parent_port >= p_count
-                || !bound_ports.insert((p_idx, sp.parent_port))
+            if binding.port as usize >= MAX_PORTS
+                || binding.port >= p_count
+                || !bound_ports.insert((p_idx, binding.port))
             {
                 return Err(GraphError::InvalidParentPort {
                     space_index: idx,
                     parent_index: p_idx,
-                    port: sp.parent_port,
+                    port: binding.port,
                 });
             }
-            adj[p_idx].push(idx);
+            adj[p_idx].push((idx, binding.port));
+            parent_bindings[idx].push((SpaceId(p_idx as u32), binding.port));
             indegree[idx] += 1;
         }
         topo_crcs.push(compute_topology_crc32(&sp.topology));
     }
 
-    // Kahn topological ordering to prove strict acyclicity (roots first, leaves last).
+    // Kahn topological ordering to prove strict DAG acyclicity (roots first, leaves last).
     let mut topo_order = Vec::with_capacity(n);
     let mut queue: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
     let mut head = 0usize;
@@ -671,7 +720,7 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
         let u = queue[head];
         head += 1;
         topo_order.push(u);
-        for &v in &adj[u] {
+        for &(v, _) in &adj[u] {
             indegree[v] -= 1;
             if indegree[v] == 0 {
                 queue.push(v);
@@ -682,28 +731,48 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
         return Err(GraphError::CycleDetected);
     }
 
-    // Compute tree depths, depth-1 subtree roots, resolved 4 root domains (enforcing
-    // Active-only-cites-Active on parent edges), and depth/temporal absence clocks.
+    // Compute DAG layer depths (`max(parent_depths) + 1`), depth-1 subtree roots, resolved 4 root
+    // domains (rejecting heterogeneous multi-parent omission and Active->Passive edges), and
+    // depth/temporal absence clocks.
     let mut depths = vec![0u8; n];
     let mut subtree_roots = vec![SpaceId(0); n];
     let mut resolved_domains = vec![RootDomain::State; n];
     let mut resolved_absence = vec![AbsenceClockMode::DISABLED; n];
     for &u in &topo_order {
         let sp = &blueprint.spaces[u];
-        if let Some(p_idx) = sp.parent {
-            depths[u] = depths[p_idx].saturating_add(1);
-            subtree_roots[u] = if depths[p_idx] == 0 {
+        if let Some(first_binding) = sp.parents.first() {
+            let mut max_p_depth = 0u8;
+            for b in &sp.parents {
+                max_p_depth = max_p_depth.max(depths[b.parent]);
+            }
+            depths[u] = max_p_depth.saturating_add(1);
+            let p0 = first_binding.parent;
+            subtree_roots[u] = if depths[p0] == 0 {
                 SpaceId(u as u32)
             } else {
-                subtree_roots[p_idx]
+                subtree_roots[p0]
             };
-            let parent_dom = resolved_domains[p_idx];
-            let dom = sp.root_domain.unwrap_or(parent_dom);
-            if dom.is_active() && parent_dom.is_passive() {
-                return Err(GraphError::ActiveCitesPassiveDomain {
-                    space_index: u,
-                    target_index: p_idx,
-                });
+            let dom = if let Some(explicit) = sp.root_domain {
+                explicit
+            } else {
+                let first_dom = resolved_domains[p0];
+                if sp
+                    .parents
+                    .iter()
+                    .skip(1)
+                    .any(|b| resolved_domains[b.parent] != first_dom)
+                {
+                    return Err(GraphError::AmbiguousInheritedDomain { space_index: u });
+                }
+                first_dom
+            };
+            for b in &sp.parents {
+                if dom.is_active() && resolved_domains[b.parent].is_passive() {
+                    return Err(GraphError::ActiveCitesPassiveDomain {
+                        space_index: u,
+                        target_index: b.parent,
+                    });
+                }
             }
             resolved_domains[u] = dom;
         } else {
@@ -806,7 +875,7 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
         for &u in topo_order.iter().rev() {
             let mut u_tags = trans_tags[u];
             let mut u_res = trans_restrict[u];
-            for &child_idx in &adj[u] {
+            for &(child_idx, _) in &adj[u] {
                 let prop_tags =
                     PolicyTag::new(trans_tags[child_idx].raw() & CROSS_SPACE_PROPAGATED_TAG_MASK);
                 u_tags = u_tags.union(prop_tags);
@@ -840,8 +909,8 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
             eff_port_res[p] = sp.topology.ports[p].restrict_mask;
         }
         let mut audited_ports = 0u16;
-        for &child_idx in &adj[u] {
-            let p = blueprint.spaces[child_idx].parent_port as usize;
+        for &(child_idx, port) in &adj[u] {
+            let p = port as usize;
             let prop_tags =
                 PolicyTag::new(trans_tags[child_idx].raw() & CROSS_SPACE_PROPAGATED_TAG_MASK);
             eff_port_tags[p] = eff_port_tags[p].union(prop_tags);
@@ -917,13 +986,17 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
         };
         topology_indices.push(tmpl_idx);
 
-        let parent_name = sp.parent.map(|p| blueprint.spaces[p].name.as_str());
+        let parent_named_ports: Vec<(&str, u8)> = sp
+            .parents
+            .iter()
+            .map(|b| (blueprint.spaces[b.parent].name.as_str(), b.port))
+            .collect();
         let node = SpaceNode {
             id: SpaceId(idx as u32),
-            parent: sp.parent.map(|p| SpaceId(p as u32)),
             subtree_root: subtree_roots[idx],
             depth: depths[idx],
-            parent_port: sp.parent_port,
+            parent_count: sp.parents.len() as u8,
+            required_parent_mask: sp.required_parent_mask,
             role_flags: sp.role_flags,
             temporal_kind: sp.temporal_kind,
             root_domain: resolved_domains[idx],
@@ -936,9 +1009,15 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
             topology_crc32: topo_crc,
             executor_slot: sp.executor_slot,
         };
-        append_active_node_digest(&mut act_hash_buf, &node, &sp.name, parent_name);
+        append_active_node_digest(
+            &mut act_hash_buf,
+            &node,
+            &sp.name,
+            &parent_bindings[idx],
+            &parent_named_ports,
+        );
         if !sp.is_local_only {
-            append_public_node_digest(&mut pub_hash_buf, &node, &sp.name, parent_name);
+            append_public_node_digest(&mut pub_hash_buf, &node, &sp.name, &parent_named_ports);
         }
         for link in &links_per_observer[idx] {
             let target_name = blueprint.spaces[link.target.index()].name.as_str();
@@ -964,6 +1043,7 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
             locators: locators.into_boxed_slice(),
             topology_templates: topology_templates.into_boxed_slice(),
             topology_indices: topology_indices.into_boxed_slice(),
+            parent_bindings,
             child_adj: adj,
             links_per_observer,
         },
@@ -996,17 +1076,15 @@ fn append_public_node_digest(
     buf: &mut Vec<u8>,
     node: &SpaceNode,
     name: &str,
-    parent_name: Option<&str>,
+    parents: &[(&str, u8)],
 ) {
-    match parent_name {
-        Some(pn) => {
-            buf.push(1);
-            buf.extend_from_slice(&(pn.len() as u32).to_le_bytes());
-            buf.extend_from_slice(pn.as_bytes());
-        }
-        None => buf.push(0),
+    buf.push(parents.len() as u8);
+    for &(pn, port) in parents {
+        buf.extend_from_slice(&(pn.len() as u32).to_le_bytes());
+        buf.extend_from_slice(pn.as_bytes());
+        buf.push(port);
     }
-    buf.push(node.parent_port);
+    buf.push(node.required_parent_mask);
     buf.push(node.role_flags);
     buf.push(node.temporal_kind.code());
     buf.push(node.root_domain.code());
@@ -1022,11 +1100,16 @@ fn append_active_node_digest(
     buf: &mut Vec<u8>,
     node: &SpaceNode,
     name: &str,
-    parent_name: Option<&str>,
+    parent_bindings: &[(SpaceId, u8)],
+    parent_named_ports: &[(&str, u8)],
 ) {
     buf.extend_from_slice(&node.id.0.to_le_bytes());
-    buf.extend_from_slice(&node.parent.map_or(u32::MAX, |p| p.0).to_le_bytes());
-    append_public_node_digest(buf, node, name, parent_name);
+    buf.push(parent_bindings.len() as u8);
+    for &(pid, port) in parent_bindings {
+        buf.extend_from_slice(&pid.0.to_le_bytes());
+        buf.push(port);
+    }
+    append_public_node_digest(buf, node, name, parent_named_ports);
     buf.push(u8::from(node.is_local_only));
     buf.push(node.transitive_tags.raw());
     buf.push(node.transitive_restrict);

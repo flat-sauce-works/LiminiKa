@@ -265,8 +265,8 @@ fn build_32_space_blueprint() -> GraphBlueprint {
 
     spaces.push(SpaceBlueprint {
         name: "root_hub".to_string(),
-        parent: None,
-        parent_port: 0,
+        parents: Vec::new(),
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_ANCHOR,
         temporal_kind: liminika_liminal::TemporalKind::Temporal,
         is_local_only: false,
@@ -291,8 +291,11 @@ fn build_32_space_blueprint() -> GraphBlueprint {
         let idx = 1 + branch;
         spaces.push(SpaceBlueprint {
             name: format!("branch_{branch}"),
-            parent: Some(0),
-            parent_port: (branch + 1) as u8,
+            parents: vec![liminika_runtime::ParentBinding {
+                parent: 0,
+                port: (branch + 1) as u8,
+            }],
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_SUBSPACE,
             temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: false,
@@ -321,8 +324,11 @@ fn build_32_space_blueprint() -> GraphBlueprint {
         for slot in 1..=leaves_in_branch {
             spaces.push(SpaceBlueprint {
                 name: format!("leaf_{next_idx}"),
-                parent: Some(parent_idx),
-                parent_port: slot as u8,
+                parents: vec![liminika_runtime::ParentBinding {
+                    parent: parent_idx,
+                    port: slot as u8,
+                }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_TEMPORAL,
                 temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: false,
@@ -1517,8 +1523,8 @@ fn single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_st
         spaces: vec![
             SpaceBlueprint {
                 name: "deep_llm_root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1537,8 +1543,8 @@ fn single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_st
             },
             SpaceBlueprint {
                 name: "sidecar_contour_only".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1557,8 +1563,8 @@ fn single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_st
             },
             SpaceBlueprint {
                 name: "timeless_ethics".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_TIMELESS,
                 temporal_kind: TemporalKind::Timeless,
                 is_local_only: false,
@@ -1812,8 +1818,8 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
     let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "dialogue_root".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_ANCHOR,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
@@ -2068,8 +2074,8 @@ fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantin
     let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "root".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_ANCHOR,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
@@ -2287,8 +2293,8 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
         spaces: vec![
             SpaceBlueprint {
                 name: "root".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -2307,8 +2313,8 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
             },
             SpaceBlueprint {
                 name: "child".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: 0,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -2477,8 +2483,8 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
     let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "secret_recall_root".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: 0,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: true,
@@ -2589,8 +2595,8 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
     let compact_bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "compact_secret_leaf".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: 0,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: true,
@@ -2980,8 +2986,15 @@ fn paged_llm_runtime_arbitrates_llm_broker_client_via_recency_view_without_borro
     let make_sp =
         |name: &str, parent: Option<usize>, parent_port: u8, slot: u32, sig: u32| SpaceBlueprint {
             name: name.to_string(),
-            parent,
-            parent_port,
+            parents: parent
+                .map(|p| {
+                    vec![liminika_runtime::ParentBinding {
+                        parent: p,
+                        port: parent_port,
+                    }]
+                })
+                .unwrap_or_default(),
+            required_parent_mask: 0,
             role_flags: if parent.is_none() {
                 PORT_ROLE_ANCHOR
             } else {
@@ -3153,8 +3166,8 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
     let art = calibrate_from_probes(&per_layer, &probe_refs, fp, geom, cfg).expect("calibrate");
     let make_sp = |name: &str, state_rel: &str, slot: u32| SpaceBlueprint {
         name: name.to_string(),
-        parent: None,
-        parent_port: 0,
+        parents: Vec::new(),
+        required_parent_mask: 0,
         role_flags: 0,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: true,
@@ -3347,8 +3360,8 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
                     } else {
                         format!("sidecar_space_{i}")
                     },
-                    parent: None,
-                    parent_port: 0,
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
                     role_flags: if i == 0 {
                         PORT_ROLE_ANCHOR
                     } else {
@@ -3829,8 +3842,8 @@ fn runtime_error_variants_are_sanitized_and_exercised() {
     let bp = GraphBlueprint {
         spaces: vec![SpaceBlueprint {
             name: "root".to_string(),
-            parent: None,
-            parent_port: 0,
+            parents: Vec::new(),
+            required_parent_mask: 0,
             role_flags: PORT_ROLE_ANCHOR,
             temporal_kind: TemporalKind::Temporal,
             is_local_only: false,

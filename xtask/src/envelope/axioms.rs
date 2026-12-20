@@ -284,6 +284,18 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         scrub: SecretScrubDuty::None,
     },
     ConfinedSecretTypeSpec {
+        type_name: "ConfinedRecallIndex",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/recall.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedRecallBatch",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/recall.rs"),
+    },
+    ConfinedSecretTypeSpec {
         type_name: "ConfinedText",
         forbid_derives: true,
         move_only: true,
@@ -405,4 +417,5 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = &[
     "expose_for_local_scope",
     "confined_latency_filter",
     "confined_shadow_arena",
+    "confined_recall_index",
 ];

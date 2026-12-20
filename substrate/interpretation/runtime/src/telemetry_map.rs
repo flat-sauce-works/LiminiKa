@@ -1256,7 +1256,7 @@ fn append_live_node_line(
                 .unwrap_or_default();
             if hdr.is_unstepped() {
                 String::from("COLD")
-            } else if let Some(&parent_id) = node.parent_slice().first() {
+            } else if let Some(&parent_id) = graph.parents(id).first() {
                 let pe = observer_index.local_epoch(parent_id, scope);
                 let dt_p = pe.elapsed_since(hdr.last_seen_parent_epoch);
                 let eff_w = observer_index.effective_phase_window(id, pe, scope);
@@ -1307,16 +1307,16 @@ fn append_domain_edges(
         let Some(node) = graph.node(id) else {
             continue;
         };
-        if let Some(&parent) = node.parent_slice().first()
-            && selected_set.contains(&parent)
-        {
-            out.push_str(&format!(
-                "  S{} -->|\"p{} tags=0x{:02X}\"| S{}\n",
-                parent.0,
-                node.parent_port,
-                node.transitive_tags.raw(),
-                id.0
-            ));
+        for (&parent, &port) in graph.parents(id).iter().zip(graph.parent_ports(id)) {
+            if selected_set.contains(&parent) {
+                out.push_str(&format!(
+                    "  S{} -->|\"p{} tags=0x{:02X}\"| S{}\n",
+                    parent.0,
+                    port,
+                    node.transitive_tags.raw(),
+                    id.0
+                ));
+            }
         }
     }
     for &id in selected {

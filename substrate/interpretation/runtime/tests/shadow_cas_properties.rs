@@ -166,8 +166,15 @@ fn build_test_blueprint() -> GraphBlueprint {
               slot: u32,
               ports: u8| SpaceBlueprint {
         name: name.to_string(),
-        parent,
-        parent_port: pport,
+        parents: parent
+            .map(|p| {
+                vec![liminika_runtime::ParentBinding {
+                    parent: p,
+                    port: pport,
+                }]
+            })
+            .unwrap_or_default(),
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_ANCHOR,
         temporal_kind: if tl {
             TemporalKind::Timeless

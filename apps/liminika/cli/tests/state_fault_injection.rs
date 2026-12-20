@@ -599,7 +599,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
          space child { parent_port = p0 role = subspace }\n}\n",
     )
     .unwrap();
-    bad_parent_doc.spaces[1].parent = Some("ghost_parent".to_string());
+    bad_parent_doc.spaces[1].parents = vec!["ghost_parent".to_string()];
     let pp_err = compile_spec_to_blueprint(
         &bad_parent_doc,
         "pp.lmnk",

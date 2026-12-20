@@ -12,7 +12,8 @@ use std::fmt;
 
 use crate::{
     AbsenceClockMode, AuditedBlueprint, CrossBoundaryLinkBlueprint, DecayUnitSec, GraphBlueprint,
-    GraphError, PageLocator, RUNTIME_BOUND_AXES, RootDomain, SpaceBlueprint, audit_blueprint,
+    GraphError, PageLocator, ParentBinding, RUNTIME_BOUND_AXES, RootDomain, SpaceBlueprint,
+    audit_blueprint,
 };
 use liminika_core::compute_crc32_ieee;
 use liminika_kernel::{
@@ -252,13 +253,13 @@ pub fn compile_spec_to_blueprint(
         }
     }
     for sp in &doc.spaces {
-        if let Some(ref parent_name) = sp.parent {
-            let &p_idx = name_to_idx.get(parent_name.as_str()).ok_or_else(|| {
-                SpecCompileError::InvalidParentPortBinding {
+        if let Some(primary_parent_name) = sp.parents.first() {
+            let &p_idx = name_to_idx
+                .get(primary_parent_name.as_str())
+                .ok_or_else(|| SpecCompileError::InvalidParentPortBinding {
                     space: sp.name.clone(),
-                    detail: format!("unknown parent space '{parent_name}'"),
-                }
-            })?;
+                    detail: format!("unknown parent space '{primary_parent_name}'"),
+                })?;
             let explicit_slot = match &sp.parent_port {
                 Some(ParentPortRef::Slot(s)) => Some(*s),
                 Some(ParentPortRef::Named(port_name)) => Some(
@@ -268,7 +269,7 @@ pub fn compile_spec_to_blueprint(
                         .ok_or_else(|| SpecCompileError::InvalidParentPortBinding {
                             space: sp.name.clone(),
                             detail: format!(
-                                "parent space '{parent_name}' has no port named '{port_name}'"
+                                "parent space '{primary_parent_name}' has no port named '{port_name}'"
                             ),
                         })?,
                 ),
@@ -285,88 +286,95 @@ pub fn compile_spec_to_blueprint(
         }
     }
 
-    // Third & fourth passes (portable-first across BOTH `parent_port` and space-level `observes`
-    // before any confined allocation) guarantee that confined siblings in any declaration order
-    // never shift or collide with portable auto-assigned slots (`public_base_crc32()` invariance).
-    let mut resolved_parents: Vec<(Option<usize>, u8)> = vec![(None, 0u8); doc.spaces.len()];
+    // Third & fourth passes (portable-first across BOTH multi-parent `parent_port` bindings and
+    // space-level `observes` before any confined allocation) guarantee that confined siblings in
+    // any declaration order never shift or collide with portable auto-assigned slots
+    // (`public_base_crc32()` invariance).
+    let mut resolved_parents: Vec<Vec<ParentBinding>> = vec![Vec::new(); doc.spaces.len()];
     let mut next_public_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
     let mut next_local_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
 
     for pass_portable in [true, false] {
-        // Assign child `parent_port` slots for this zone pass.
+        // Assign child `parent_port` slots across every declared parent (`0..=4`) for this zone pass.
         for (idx, sp) in doc.spaces.iter().enumerate() {
             let is_portable = !sp.is_confined_effective();
             if is_portable != pass_portable {
                 continue;
             }
-            let Some(ref parent_name) = sp.parent else {
-                resolved_parents[idx] = (None, 0u8);
-                continue;
-            };
-            let &p_idx = name_to_idx.get(parent_name.as_str()).ok_or_else(|| {
-                SpecCompileError::InvalidParentPortBinding {
-                    space: sp.name.clone(),
-                    detail: format!("unknown parent space '{parent_name}'"),
-                }
-            })?;
-            let slot = match &sp.parent_port {
-                Some(ParentPortRef::Slot(s)) => *s,
-                Some(ParentPortRef::Named(port_name)) => port_name_maps[p_idx]
-                    .get(port_name)
-                    .copied()
-                    .ok_or_else(|| SpecCompileError::InvalidParentPortBinding {
+            for (parent_pos, parent_name) in sp.parents.iter().enumerate() {
+                let &p_idx = name_to_idx.get(parent_name.as_str()).ok_or_else(|| {
+                    SpecCompileError::InvalidParentPortBinding {
                         space: sp.name.clone(),
-                        detail: format!(
-                            "parent space '{parent_name}' has no port named '{port_name}'"
-                        ),
-                    })?,
-                None if is_portable => {
-                    let mut s = next_public_auto_slot[p_idx];
-                    while (s as usize) < MAX_PORTS && used_public_slots[p_idx][s as usize] {
-                        s += 1;
+                        detail: format!("unknown parent space '{parent_name}'"),
                     }
-                    if (s as usize) >= MAX_PORTS {
-                        return Err(SpecCompileError::TopologyLimit {
+                })?;
+                let explicit_ref = if parent_pos == 0 {
+                    sp.parent_port.as_ref()
+                } else {
+                    None
+                };
+                let slot = match explicit_ref {
+                    Some(ParentPortRef::Slot(s)) => *s,
+                    Some(ParentPortRef::Named(port_name)) => port_name_maps[p_idx]
+                        .get(port_name)
+                        .copied()
+                        .ok_or_else(|| SpecCompileError::InvalidParentPortBinding {
                             space: sp.name.clone(),
                             detail: format!(
-                                "parent space '{parent_name}' has no free parent_port slot (max {MAX_PORTS})"
+                                "parent space '{parent_name}' has no port named '{port_name}'"
                             ),
-                        });
+                        })?,
+                    None if is_portable => {
+                        let mut s = next_public_auto_slot[p_idx];
+                        while (s as usize) < MAX_PORTS && used_public_slots[p_idx][s as usize] {
+                            s += 1;
+                        }
+                        if (s as usize) >= MAX_PORTS {
+                            return Err(SpecCompileError::TopologyLimit {
+                                space: sp.name.clone(),
+                                detail: format!(
+                                    "parent space '{parent_name}' has no free parent_port slot (max {MAX_PORTS})"
+                                ),
+                            });
+                        }
+                        if used_all_slots[p_idx][s as usize] {
+                            return Err(SpecCompileError::InvalidParentPortBinding {
+                                space: sp.name.clone(),
+                                detail: format!(
+                                    "auto parent_port slot {s} on '{parent_name}' collides with an \
+                                     explicitly pinned confined sibling (assign explicit parent_port \
+                                     to preserve detach_local invariance)"
+                                ),
+                            });
+                        }
+                        used_public_slots[p_idx][s as usize] = true;
+                        used_all_slots[p_idx][s as usize] = true;
+                        next_public_auto_slot[p_idx] = s.saturating_add(1);
+                        s
                     }
-                    if used_all_slots[p_idx][s as usize] {
-                        return Err(SpecCompileError::InvalidParentPortBinding {
-                            space: sp.name.clone(),
-                            detail: format!(
-                                "auto parent_port slot {s} on '{parent_name}' collides with an \
-                                 explicitly pinned confined sibling (assign explicit parent_port \
-                                 to preserve detach_local invariance)"
-                            ),
-                        });
+                    None => {
+                        let mut s = next_local_auto_slot[p_idx];
+                        while (s as usize) < MAX_PORTS && used_all_slots[p_idx][s as usize] {
+                            s += 1;
+                        }
+                        if (s as usize) >= MAX_PORTS {
+                            return Err(SpecCompileError::TopologyLimit {
+                                space: sp.name.clone(),
+                                detail: format!(
+                                    "parent space '{parent_name}' has no free parent_port slot (max {MAX_PORTS})"
+                                ),
+                            });
+                        }
+                        used_all_slots[p_idx][s as usize] = true;
+                        next_local_auto_slot[p_idx] = s.saturating_add(1);
+                        s
                     }
-                    used_public_slots[p_idx][s as usize] = true;
-                    used_all_slots[p_idx][s as usize] = true;
-                    next_public_auto_slot[p_idx] = s.saturating_add(1);
-                    s
-                }
-                None => {
-                    let mut s = next_local_auto_slot[p_idx];
-                    while (s as usize) < MAX_PORTS && used_all_slots[p_idx][s as usize] {
-                        s += 1;
-                    }
-                    if (s as usize) >= MAX_PORTS {
-                        return Err(SpecCompileError::TopologyLimit {
-                            space: sp.name.clone(),
-                            detail: format!(
-                                "parent space '{parent_name}' has no free parent_port slot (max {MAX_PORTS})"
-                            ),
-                        });
-                    }
-                    used_all_slots[p_idx][s as usize] = true;
-                    next_local_auto_slot[p_idx] = s.saturating_add(1);
-                    s
-                }
-            };
-            resolved_parents[idx] = (Some(p_idx), slot);
+                };
+                resolved_parents[idx].push(ParentBinding {
+                    parent: p_idx,
+                    port: slot,
+                });
+            }
         }
 
         // Assign space-level `observes` links for this zone pass.
@@ -439,7 +447,15 @@ pub fn compile_spec_to_blueprint(
 
     let mut spaces: Vec<SpaceBlueprint> = Vec::with_capacity(doc.spaces.len());
     for (idx, sp) in doc.spaces.iter().enumerate() {
-        let (parent_idx, parent_port) = resolved_parents[idx];
+        let parents = std::mem::take(&mut resolved_parents[idx]);
+        let mut required_parent_mask = 0u8;
+        for (bit_idx, p_name) in sp.parents.iter().enumerate() {
+            if bit_idx < crate::MAX_LAYER_PARENTS
+                && sp.required_parents.iter().any(|rp| rp == p_name)
+            {
+                required_parent_mask |= 1u8 << bit_idx;
+            }
+        }
 
         let mut role_flags = 0u8;
         for role in &sp.roles {
@@ -448,7 +464,7 @@ pub fn compile_spec_to_blueprint(
         if role_flags == 0 {
             role_flags = if sp.temporal == SpecTemporalKind::Timeless {
                 PORT_ROLE_TIMELESS
-            } else if parent_idx.is_none() {
+            } else if parents.is_empty() {
                 PORT_ROLE_ANCHOR
             } else {
                 PORT_ROLE_SUBSPACE
@@ -484,8 +500,8 @@ pub fn compile_spec_to_blueprint(
 
         spaces.push(SpaceBlueprint {
             name: sp.name.clone(),
-            parent: parent_idx,
-            parent_port,
+            parents,
+            required_parent_mask,
             role_flags,
             temporal_kind,
             is_local_only: sp.is_confined_effective(),
@@ -804,13 +820,13 @@ space hub {
         assert!(!audited.is_empty());
         assert_eq!(audited.len(), 5);
         assert_eq!(bp.spaces[1].name, "auto_child_a");
-        assert_eq!(bp.spaces[1].parent_port, 3);
+        assert_eq!(bp.spaces[1].parents[0].port, 3);
         assert_eq!(bp.spaces[2].name, "explicit_slot_1");
-        assert_eq!(bp.spaces[2].parent_port, 1);
+        assert_eq!(bp.spaces[2].parents[0].port, 1);
         assert_eq!(bp.spaces[3].name, "explicit_named_2");
-        assert_eq!(bp.spaces[3].parent_port, 2);
+        assert_eq!(bp.spaces[3].parents[0].port, 2);
         assert_eq!(bp.spaces[4].name, "auto_child_b");
-        assert_eq!(bp.spaces[4].parent_port, 4);
+        assert_eq!(bp.spaces[4].parents[0].port, 4);
     }
 
     #[test]
@@ -902,8 +918,8 @@ space hub {
             .iter()
             .find(|s| s.name == "public_work")
             .unwrap();
-        assert_eq!(full_work.parent_port, det_work.parent_port);
-        assert_eq!(full_work.parent_port, 1);
+        assert_eq!(full_work.parents, det_work.parents);
+        assert_eq!(full_work.parents[0].port, 1);
         assert_eq!(full_work.topology, det_work.topology);
         assert_eq!(full_work.locality_sig_hint, det_work.locality_sig_hint);
         assert_eq!(full_work.residual.mode, KernelMode::Residual);
@@ -919,10 +935,10 @@ space hub {
             .iter()
             .find(|s| s.name == "public_peer")
             .unwrap();
-        assert_eq!(full_peer.parent_port, det_peer.parent_port);
-        assert_eq!(full_peer.parent_port, 2);
-        assert_eq!(po_bp.spaces[2].parent_port, 1);
-        assert_eq!(po_bp.spaces[3].parent_port, 2);
+        assert_eq!(full_peer.parents, det_peer.parents);
+        assert_eq!(full_peer.parents[0].port, 2);
+        assert_eq!(po_bp.spaces[2].parents[0].port, 1);
+        assert_eq!(po_bp.spaces[3].parents[0].port, 2);
 
         // Confined space expands strictly to `local_only | no_egress`, NEVER auto-stamping SECRET.
         let alpha = full_bp
@@ -1017,6 +1033,104 @@ space all_egress {
                 default_runtime_residual(),
             ),
             Err(SpecCompileError::TopologyLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn multi_parent_diamond_with_mixed_zone_confined_preserves_detach_local_crc32() {
+        let mixed_diamond = r#"
+lmnk 1.0
+space root_state {
+    domain = state
+    cadence = 10m
+}
+space confined_local_parent {
+    zone = confined
+    state = "local/conf_parent.lmnkl"
+}
+space branch_left {
+    parent = root_state
+}
+space branch_right {
+    parent = root_state
+}
+space confined_early_merge {
+    parents = branch_left | confined_local_parent
+    required_parents = confined_local_parent
+    zone = confined
+    state = "local/early_merge.lmnkl"
+    parent_decay_epochs = 4
+}
+space public_diamond_join {
+    parents = branch_right | branch_left
+    required_parents = branch_right
+    parent_decay_epochs = 4
+}
+"#;
+        let (full_doc, full_bp, full_audited) = compile_lmnk_source_to_audited_blueprint(
+            mixed_diamond,
+            "diamond.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("mixed-zone multi-parent diamond must compile and audit");
+
+        let join_sp = full_bp
+            .spaces
+            .iter()
+            .find(|s| s.name == "public_diamond_join")
+            .unwrap();
+        assert_eq!(join_sp.parents.len(), 2);
+        // Preserves exact `branch_right | branch_left` ordering and bit 0 required mask.
+        assert_eq!(
+            full_bp.spaces[join_sp.parents[0].parent].name,
+            "branch_right"
+        );
+        assert_eq!(
+            full_bp.spaces[join_sp.parents[1].parent].name,
+            "branch_left"
+        );
+        assert_eq!(join_sp.required_parent_mask, 0b01);
+
+        // Two-stage detach_local(): `public_base_crc32()` and portable bindings stay bit-exact.
+        let detached = full_doc.detach_local();
+        let det_bp = compile_spec_to_blueprint(
+            &detached,
+            "diamond.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("detached diamond blueprint");
+        let det_audited = audit_blueprint(&det_bp).expect("detached diamond audit");
+        assert_eq!(
+            full_audited.public_base_crc32(),
+            det_audited.public_base_crc32()
+        );
+        let det_join = det_bp
+            .spaces
+            .iter()
+            .find(|s| s.name == "public_diamond_join")
+            .unwrap();
+        assert_eq!(det_join.parents.len(), 2);
+        assert_eq!(det_join.parents[0].port, join_sp.parents[0].port);
+        assert_eq!(det_join.parents[1].port, join_sp.parents[1].port);
+        assert_eq!(det_join.required_parent_mask, 0b01);
+
+        // `audit_blueprint` rejects invalid required_parent_mask and heterogeneous domain omission.
+        let mut bad_mask_bp = det_bp.clone();
+        bad_mask_bp.spaces[3].required_parent_mask = 0b0100; // bit 2 out of range for 2 parents
+        assert!(matches!(
+            audit_blueprint(&bad_mask_bp),
+            Err(GraphError::InvalidRequiredParentMask { .. })
+        ));
+
+        let mut ambig_bp = det_bp.clone();
+        ambig_bp.spaces[1].root_domain = Some(RootDomain::State);
+        ambig_bp.spaces[2].root_domain = Some(RootDomain::Contact);
+        ambig_bp.spaces[3].root_domain = None;
+        assert!(matches!(
+            audit_blueprint(&ambig_bp),
+            Err(GraphError::AmbiguousInheritedDomain { .. })
         ));
     }
 }

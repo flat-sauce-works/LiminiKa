@@ -80,6 +80,38 @@ impl ReadOnlyRuntimeView<'_> {
     }
 
     #[inline]
+    pub(super) fn check_required_parents(
+        &self,
+        space_id: SpaceId,
+        delta: &StagedTurnDelta,
+    ) -> Result<(), RuntimeError> {
+        let req_mask = self.pager.graph().required_parent_mask(space_id);
+        if req_mask == 0 {
+            return Ok(());
+        }
+        let parents = self.pager.graph().parents(space_id);
+        for (i, &parent_id) in parents.iter().enumerate() {
+            if ((req_mask >> i) & 1) == 0 {
+                continue;
+            }
+            if self.fault_isolated.contains_key(&parent_id) {
+                return Err(RuntimeError::RequiredParentUnavailable {
+                    space_id,
+                    parent_id,
+                });
+            }
+            let pulse = self.lookup_pulse(delta, parent_id);
+            if pulse.is_fault() || matches!(pulse.lacuna(), liminika_liminal::Lacuna::Undefined) {
+                return Err(RuntimeError::RequiredParentUnavailable {
+                    space_id,
+                    parent_id,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn lookup_pulse(&self, delta: &StagedTurnDelta, id: SpaceId) -> BoundaryPulse {
         if let Some(p) = delta.lookup_staged_pulse(id) {
             return p;
@@ -332,6 +364,7 @@ impl ReadOnlyRuntimeView<'_> {
         if self.fault_isolated.contains_key(&space_id) {
             return Err(RuntimeError::SpaceFaultIsolated(space_id));
         }
+        self.check_required_parents(space_id, delta)?;
         let (self_is_temporal, self_is_local_only) = self
             .pager
             .graph()
@@ -340,11 +373,11 @@ impl ReadOnlyRuntimeView<'_> {
                 (n.temporal_kind == TemporalKind::Temporal, n.is_local_only)
             });
 
-        // Zero-copy CSR child slice (0 heap allocs on nominal single-space turns).
-        let children = self.pager.graph().children(space_id);
+        // Zero-copy CSR `(child_ids, parent_ports)` slices (0 heap allocs on nominal turns).
+        let (children, child_ports) = self.pager.graph().children_with_ports(space_id);
         let mut resonant: InlineList<(SpaceId, u8, u8), STEP_OUTCOME_INLINE_CAP> =
             InlineList::with_fill((SpaceId(0), 0, 0));
-        for &child_id in children {
+        for (&child_id, &parent_port) in children.iter().zip(child_ports.iter()) {
             let Some(child_node) = self.pager.graph().node(child_id) else {
                 continue;
             };
@@ -365,7 +398,7 @@ impl ReadOnlyRuntimeView<'_> {
             };
             let best_bands = bands_hint.max(bands_pulse);
             if best_bands >= MIN_SIG_BAND_MATCHES {
-                resonant.push((child_id, child_node.parent_port, best_bands));
+                resonant.push((child_id, parent_port, best_bands));
             } else {
                 delta.dormant_skipped += 1;
             }
@@ -403,6 +436,33 @@ impl ReadOnlyRuntimeView<'_> {
 
         let unfold_res: Result<(), RuntimeError> = (|| {
             for &(child_id, parent_port, _bands) in resonant.as_slice() {
+                // Diamond DAG deduplication: if a shared multi-parent child already executed
+                // during this turn under a sibling parent, reuse its staged pulse without
+                // re-stepping or double-advancing its epoch.
+                let already_stepped = delta
+                    .find_active_staged_space(child_id)
+                    .and_then(|idx| delta.space_at(idx))
+                    .is_some_and(|e| e.executed_in_turn);
+                if already_stepped {
+                    let child_pulse = self.lookup_pulse(delta, child_id);
+                    let emitted_tags = self
+                        .pager
+                        .graph()
+                        .node(child_id)
+                        .map_or(PolicyTag::NONE, |n| n.transitive_tags)
+                        .union(PolicyTag::new(child_pulse.active_tag_mask));
+                    let folded_obs = PortObservation::from_cross_space_pulse(
+                        &child_pulse,
+                        emitted_tags,
+                        AgeEpochs::ZERO,
+                    );
+                    let port_idx = parent_port as usize;
+                    if port_idx < MAX_PORTS {
+                        parent_input.observations[port_idx] = folded_obs;
+                        parent_input.scope.read_mask |= 1u16 << port_idx;
+                    }
+                    continue;
+                }
                 if unfolded_count >= max_unfolds || !delta.staged_budget.try_consume() {
                     delta.dormant_skipped += 1;
                     continue;
@@ -497,7 +557,8 @@ impl ReadOnlyRuntimeView<'_> {
             .cold_spec(id)
             .ok_or(PagerError::UnknownSpace(id))?;
 
-        let (parent_epoch, parent_in_flight) = match node.parent_slice().first().copied() {
+        let (parent_epoch, parent_in_flight) = match self.pager.graph().parents(id).first().copied()
+        {
             Some(p) => {
                 if let Some(&(_, target_ep)) = delta
                     .pending_parent_epochs
@@ -1264,8 +1325,37 @@ impl Runtime {
             return Err(RuntimeError::CasPreconditionFailed);
         }
 
+        // 0. Capture newly resident space IDs on the stack before `apply_cas_residency_commit`
+        //    drains `delta` (`0 B` heap on nominal resident single-space turns).
+        let mut newly_resident: InlineList<SpaceId, STEP_OUTCOME_INLINE_CAP> =
+            InlineList::with_fill(SpaceId(0));
+        for idx in 0..delta.space_count() {
+            if let Some(entry) = delta.space_at(idx)
+                && !entry.was_resident_before_turn
+                && !entry.evicted_mid_turn
+            {
+                newly_resident.push(entry.space_id);
+            }
+        }
+
         // 1. Commit LRU residency and `DynamicSpaceTable` pulses atomically.
         self.pager.apply_cas_residency_commit(delta);
+
+        // 1b. Keep zone-separated disposable recall indices synchronized with residency changes
+        //     (`0` work and `0 B` heap on nominal resident turns where nothing paged in or out).
+        for &sid in newly_resident.as_slice() {
+            self.public_recall_index.remove(sid);
+            self.confined_recall_index.remove(sid);
+        }
+        if delta.eviction_count > 0 {
+            for idx in 0..delta.eviction_count_entries() {
+                if let Some(ev) = delta.eviction_at(idx)
+                    && self.pager.resident_state(ev.victim_id).is_none()
+                {
+                    self.index_dormant_space_for_recall(ev.victim_id);
+                }
+            }
+        }
 
         // 2. Commit `ObserverIndex` epoch headers and macro activity.
         for upd in delta.staged_headers.as_slice() {
@@ -1414,8 +1504,8 @@ mod tests {
         let bp = GraphBlueprint {
             spaces: vec![SpaceBlueprint {
                 name: "s0".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,

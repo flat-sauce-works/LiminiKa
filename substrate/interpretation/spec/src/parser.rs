@@ -9,9 +9,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::ast::{
-    LMNK_SPEC_VERSION_MAJOR, LMNK_SPEC_VERSION_MINOR, LaneDecl, ParentPortRef, PortDecl,
-    ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash, SpecKernelMode, SpecPolicyTag,
-    SpecPortRole, SpecRestrict, SpecRootDomain, SpecTemporalKind, SpecZone,
+    LMNK_SPEC_MAX_PARENTS_PER_SPACE, LMNK_SPEC_VERSION_MAJOR, LMNK_SPEC_VERSION_MINOR, LaneDecl,
+    ParentPortRef, PortDecl, ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash, SpecKernelMode,
+    SpecPolicyTag, SpecPortRole, SpecRestrict, SpecRootDomain, SpecTemporalKind, SpecZone,
 };
 
 /// Hard upper bound on `.lmnk` input UTF-8 byte size (`1 MiB`).
@@ -50,6 +50,8 @@ pub enum SpecErrorKind {
     InvalidDigest,
     /// Portable space placed beneath a confined ancestor (breaks `--detach-local` integrity).
     PortableUnderLocalParent,
+    /// Multi-parent space omitted `domain` while its parents resolve to distinct root domains.
+    AmbiguousInheritedDomain,
     /// Document contains zero spaces or violates structural/cadence/slot invariants.
     InvalidStructure,
 }
@@ -843,7 +845,10 @@ impl<'a> Parser<'a> {
         let mut seen_scalar_keys: BTreeSet<&'a str> = BTreeSet::new();
         out_spaces.push(SpaceDecl {
             name: name.to_string(),
-            parent: enclosing_parent.map(str::to_string),
+            parents: enclosing_parent
+                .map(|p| vec![p.to_string()])
+                .unwrap_or_default(),
+            required_parents: Vec::new(),
             parent_port: None,
             domain: None,
             zone: SpecZone::Public,
@@ -932,6 +937,8 @@ impl<'a> Parser<'a> {
     ) -> Result<(), SpecError> {
         const SCALAR_KEYS: &[&str] = &[
             "parent",
+            "parents",
+            "required_parents",
             "parent_port",
             "domain",
             "zone",
@@ -959,8 +966,63 @@ impl<'a> Parser<'a> {
                         "explicit `parent` property is forbidden inside nested space block",
                     ));
                 }
+                if seen_scalar_keys.contains("parents") {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        kspan,
+                        "space cannot declare both `parent` and `parents`",
+                    ));
+                }
                 let (p, _) = self.expect_ident()?;
-                sp.parent = Some(p.to_string());
+                sp.parents.push(p.to_string());
+            }
+            "parents" => {
+                if has_enclosing_parent {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        kspan,
+                        "explicit `parents` property is forbidden inside nested space block",
+                    ));
+                }
+                if seen_scalar_keys.contains("parent") {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        kspan,
+                        "space cannot declare both `parent` and `parents`",
+                    ));
+                }
+                let items = self.parse_pipe_idents()?;
+                if items.len() > LMNK_SPEC_MAX_PARENTS_PER_SPACE {
+                    return Err(SpecError::new(
+                        SpecErrorKind::LimitExceeded,
+                        kspan,
+                        format!(
+                            "space `{}` declares {} parents (max {LMNK_SPEC_MAX_PARENTS_PER_SPACE})",
+                            sp.name,
+                            items.len()
+                        ),
+                    ));
+                }
+                for (p, _) in items {
+                    sp.parents.push(p.to_string());
+                }
+            }
+            "required_parents" => {
+                let items = self.parse_pipe_idents()?;
+                if items.len() > LMNK_SPEC_MAX_PARENTS_PER_SPACE {
+                    return Err(SpecError::new(
+                        SpecErrorKind::LimitExceeded,
+                        kspan,
+                        format!(
+                            "space `{}` declares {} required_parents (max {LMNK_SPEC_MAX_PARENTS_PER_SPACE})",
+                            sp.name,
+                            items.len()
+                        ),
+                    ));
+                }
+                for (p, _) in items {
+                    sp.required_parents.push(p.to_string());
+                }
             }
             "parent_port" => {
                 let lex = self.next()?;

@@ -63,6 +63,7 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         ("examples/spec/composite_demo.lmnk", true),
         ("examples/spec/dialogue_space.lmnk", true),
         ("examples/spec/hierarchy_timescale.lmnk", false),
+        ("examples/spec/multi_parent_dag.lmnk", true),
     ];
 
     let secret_key = tmp.join("release.key");

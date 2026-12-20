@@ -32,8 +32,8 @@ use liminika_liminal::{
 
 pub use liminika_codec::blueprint::{
     AuditedBlueprint, CrossBoundaryLink, CrossBoundaryLinkBlueprint, ExecutorSlotId,
-    GraphBlueprint, GraphError, PageLocator, RootDomain, SpaceBlueprint, SpaceId, SpaceNode,
-    audit_blueprint, compute_topology_crc32,
+    GraphBlueprint, GraphError, MAX_LAYER_PARENTS, PageLocator, ParentBinding, RootDomain,
+    SpaceBlueprint, SpaceId, SpaceNode, audit_blueprint, compute_topology_crc32,
 };
 
 use crate::telemetry_map::{
@@ -71,11 +71,17 @@ pub fn compile_lmnk_source_to_graph(
 pub struct TopologyGraph {
     public_base_crc32: u32,
     full_map_crc32: u32,
+    has_multi_parent: bool,
     nodes: Box<[SpaceNode]>,
-    /// `(offset, total_len, public_len)` into `child_ids` (`8 B`, reusing former tuple padding).
+    /// Compact CSR direct-parent index `(offset, len)` into `parent_ids` and `parent_ports`.
+    parent_ranges: Box<[(u32, u8)]>,
+    parent_ids: Box<[SpaceId]>,
+    parent_ports: Box<[u8]>,
+    /// `(offset, total_len, public_len)` into `child_ids` and `child_ports` (`8 B`).
     /// Public-eligible children occupy `[offset .. offset + public_len]`.
     child_ranges: Box<[(u32, u16, u16)]>,
     child_ids: Box<[SpaceId]>,
+    child_ports: Box<[u8]>,
     cross_link_ranges: Box<[(u32, u16)]>,
     cross_links: Box<[CrossBoundaryLink]>,
     subtree_ranges: Box<[(u32, u32)]>,
@@ -92,8 +98,8 @@ pub struct TopologyGraph {
 }
 
 impl TopologyGraph {
-    /// Builds runtime CSR child, cross-link, and Euler subtree indices directly from a
-    /// proof-carrying [`AuditedBlueprint`] produced by [`audit_blueprint`].
+    /// Builds runtime multi-parent CSR, child, cross-link, and diamond-safe DFS indices directly
+    /// from a proof-carrying [`AuditedBlueprint`] produced by [`audit_blueprint`].
     #[must_use]
     pub fn from_audited_blueprint(audited: AuditedBlueprint) -> Arc<Self> {
         let AuditedBlueprintParts {
@@ -104,10 +110,26 @@ impl TopologyGraph {
             locators,
             topology_templates,
             topology_indices,
+            parent_bindings,
             mut child_adj,
             links_per_observer,
         } = audited.into_parts();
         let n = nodes.len();
+
+        let has_multi_parent = parent_bindings.iter().any(|pb| pb.len() > 1);
+        let total_parent_edges: usize = parent_bindings.iter().map(Vec::len).sum();
+        let mut parent_ranges = Vec::with_capacity(n);
+        let mut parent_ids = Vec::with_capacity(total_parent_edges);
+        let mut parent_ports = Vec::with_capacity(total_parent_edges);
+        for bindings in &parent_bindings {
+            let offset = parent_ids.len() as u32;
+            let len = bindings.len() as u8;
+            parent_ranges.push((offset, len));
+            for &(pid, port) in bindings {
+                parent_ids.push(pid);
+                parent_ports.push(port);
+            }
+        }
 
         // Pre-classify public eligibility so CSR child slices pack public-eligible children first
         // (`[offset .. offset + public_len]`) with zero duplicate child storage.
@@ -122,15 +144,16 @@ impl TopologyGraph {
             })
             .collect();
         let mut child_ranges = Vec::with_capacity(n);
-        let mut child_ids = Vec::with_capacity(n);
+        let mut child_ids = Vec::with_capacity(total_parent_edges);
+        let mut child_ports = Vec::with_capacity(total_parent_edges);
         for children in &mut child_adj {
             let mut pub_first = Vec::with_capacity(children.len());
             let mut conf_rest = Vec::new();
-            for &c in children.iter() {
+            for &(c, port) in children.iter() {
                 if is_public_flags[c] {
-                    pub_first.push(c);
+                    pub_first.push((c, port));
                 } else {
-                    conf_rest.push(c);
+                    conf_rest.push((c, port));
                 }
             }
             let pub_len = pub_first.len() as u16;
@@ -139,8 +162,9 @@ impl TopologyGraph {
             let offset = child_ids.len() as u32;
             let total_len = children.len() as u16;
             child_ranges.push((offset, total_len, pub_len));
-            for &c in children.iter() {
+            for &(c, port) in children.iter() {
                 child_ids.push(SpaceId(c as u32));
+                child_ports.push(port);
             }
         }
 
@@ -187,9 +211,14 @@ impl TopologyGraph {
         Arc::new(Self {
             public_base_crc32,
             full_map_crc32,
+            has_multi_parent,
             nodes,
+            parent_ranges: parent_ranges.into_boxed_slice(),
+            parent_ids: parent_ids.into_boxed_slice(),
+            parent_ports: parent_ports.into_boxed_slice(),
             child_ranges: child_ranges.into_boxed_slice(),
             child_ids: child_ids.into_boxed_slice(),
+            child_ports: child_ports.into_boxed_slice(),
             cross_link_ranges: cross_link_ranges.into_boxed_slice(),
             cross_links: cross_links.into_boxed_slice(),
             subtree_ranges: subtree_ranges.into_boxed_slice(),
@@ -278,18 +307,42 @@ impl TopologyGraph {
         self.nodes.get(id.index())
     }
 
-    /// Returns the slice of direct parent [`SpaceId`] entries for `id` (`&[]` for root spaces).
-    ///
-    /// Hides single-parent vs multi-parent DAG storage details behind a uniform slice accessor.
+    /// Returns the zero-copy CSR slice of direct parent [`SpaceId`] entries for `id` (`0..=4`,
+    /// `&[]` for root spaces, declaration order preserved).
     #[inline(always)]
     #[must_use]
     pub fn parents(&self, id: SpaceId) -> &[SpaceId] {
-        self.nodes
-            .get(id.index())
-            .map_or(&[], SpaceNode::parent_slice)
+        let Some(&(offset, len)) = self.parent_ranges.get(id.index()) else {
+            return &[];
+        };
+        let start = offset as usize;
+        let end = start + usize::from(len);
+        &self.parent_ids[start..end]
     }
 
-    /// Returns the structural layer depth of `id` (`0` for root spaces; `0` when `id` is absent).
+    /// Returns the zero-copy CSR slice of parent port indices aligned 1:1 with [`Self::parents`].
+    #[inline(always)]
+    #[must_use]
+    pub fn parent_ports(&self, id: SpaceId) -> &[u8] {
+        let Some(&(offset, len)) = self.parent_ranges.get(id.index()) else {
+            return &[];
+        };
+        let start = offset as usize;
+        let end = start + usize::from(len);
+        &self.parent_ports[start..end]
+    }
+
+    /// Returns the required guard parent bitmask (`0..=0x0F`, aligned with [`Self::parents`]).
+    #[inline(always)]
+    #[must_use]
+    pub fn required_parent_mask(&self, id: SpaceId) -> u8 {
+        self.nodes
+            .get(id.index())
+            .map_or(0, |node| node.required_parent_mask)
+    }
+
+    /// Returns the structural DAG layer depth of `id` (`0` for root spaces; `max(parent_depths) + 1`
+    /// for non-roots; `0` when `id` is absent).
     #[inline(always)]
     #[must_use]
     pub fn layer_depth(&self, id: SpaceId) -> u8 {
@@ -320,7 +373,7 @@ impl TopologyGraph {
     /// Returns the slice of direct child [`SpaceId`] entries folded into `id`.
     #[inline(always)]
     #[must_use]
-    pub(crate) fn children(&self, id: SpaceId) -> &[SpaceId] {
+    pub fn children(&self, id: SpaceId) -> &[SpaceId] {
         let Some(&(offset, total_len, _)) = self.child_ranges.get(id.index()) else {
             return &[];
         };
@@ -329,9 +382,21 @@ impl TopologyGraph {
         &self.child_ids[start..end]
     }
 
+    /// Returns paired zero-copy slices `(child_ids, parent_ports)` for all direct children of `id`.
     #[inline(always)]
     #[must_use]
-    fn public_children(&self, id: SpaceId) -> &[SpaceId] {
+    pub(crate) fn children_with_ports(&self, id: SpaceId) -> (&[SpaceId], &[u8]) {
+        let Some(&(offset, total_len, _)) = self.child_ranges.get(id.index()) else {
+            return (&[], &[]);
+        };
+        let start = offset as usize;
+        let end = start + (total_len as usize);
+        (&self.child_ids[start..end], &self.child_ports[start..end])
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn public_children(&self, id: SpaceId) -> &[SpaceId] {
         let Some(&(offset, _, public_len)) = self.child_ranges.get(id.index()) else {
             return &[];
         };
@@ -415,36 +480,26 @@ impl TopologyGraph {
                     (out, visited)
                 }
                 MapFilter::Subtree(root) => {
-                    let out = self.public_subtree_members(root).to_vec();
-                    let visited = out.len();
-                    (out, visited)
+                    if !self.has_multi_parent {
+                        let out = self.public_subtree_members(root).to_vec();
+                        let visited = out.len();
+                        (out, visited)
+                    } else {
+                        self.dfs_subgraph_unique(root, None, true)
+                    }
                 }
                 MapFilter::BoundedSubtree { root, max_depth } => {
                     let Some(root_node) = self.node(root) else {
                         return (Vec::new(), 0);
                     };
-                    let max_abs_depth = root_node.depth.saturating_add(max_depth);
                     if is_space_public_eligible(
                         root_node.is_local_only,
                         root_node.transitive_tags,
                         root_node.transitive_restrict,
                     ) {
-                        let mut out = Vec::new();
-                        let mut stack = vec![root];
-                        while let Some(u) = stack.pop() {
-                            let Some(u_node) = self.node(u) else {
-                                continue;
-                            };
-                            out.push(u);
-                            if u_node.depth < max_abs_depth {
-                                for &c in self.public_children(u).iter().rev() {
-                                    stack.push(c);
-                                }
-                            }
-                        }
-                        let visited = out.len();
-                        (out, visited)
-                    } else {
+                        self.dfs_subgraph_unique(root, Some(max_depth), true)
+                    } else if !self.has_multi_parent {
+                        let max_abs_depth = root_node.depth.saturating_add(max_depth);
                         let pub_sub = self.public_subtree_members(root);
                         if pub_sub.is_empty() {
                             return (Vec::new(), 0);
@@ -458,38 +513,99 @@ impl TopologyGraph {
                             }
                         }
                         (out, visited)
+                    } else {
+                        // By `PortableUnderLocalParent`, a non-public space has zero public descendants.
+                        (Vec::new(), 0)
                     }
                 }
             },
-            TelemetryScope::LocalInclusive => {
-                let out = match filter {
-                    MapFilter::All => self.dfs_order.to_vec(),
-                    MapFilter::Subtree(root) => self.subtree_members(root).to_vec(),
-                    MapFilter::BoundedSubtree { root, max_depth } => {
-                        let Some(root_node) = self.node(root) else {
-                            return (Vec::new(), 0);
-                        };
-                        let max_abs_depth = root_node.depth.saturating_add(max_depth);
-                        let mut out = Vec::new();
-                        let mut stack = vec![root];
-                        while let Some(u) = stack.pop() {
-                            let Some(u_node) = self.node(u) else {
-                                continue;
-                            };
-                            out.push(u);
-                            if u_node.depth < max_abs_depth {
-                                for &c in self.children(u).iter().rev() {
-                                    stack.push(c);
-                                }
-                            }
-                        }
-                        out
+            TelemetryScope::LocalInclusive => match filter {
+                MapFilter::All => {
+                    let out = self.dfs_order.to_vec();
+                    let visited = out.len();
+                    (out, visited)
+                }
+                MapFilter::Subtree(root) => {
+                    if !self.has_multi_parent {
+                        let out = self.subtree_members(root).to_vec();
+                        let visited = out.len();
+                        (out, visited)
+                    } else {
+                        self.dfs_subgraph_unique(root, None, false)
                     }
+                }
+                MapFilter::BoundedSubtree { root, max_depth } => {
+                    self.dfs_subgraph_unique(root, Some(max_depth), false)
+                }
+            },
+        }
+    }
+
+    fn dfs_subgraph_unique(
+        &self,
+        root: SpaceId,
+        max_hops: Option<u8>,
+        public_only: bool,
+    ) -> (Vec<SpaceId>, usize) {
+        let Some(root_node) = self.node(root) else {
+            return (Vec::new(), 0);
+        };
+        if public_only
+            && !is_space_public_eligible(
+                root_node.is_local_only,
+                root_node.transitive_tags,
+                root_node.transitive_restrict,
+            )
+        {
+            return (Vec::new(), 0);
+        }
+        let mut out = Vec::new();
+        let mut visited: BTreeSet<SpaceId> = BTreeSet::new();
+        if let Some(limit) = max_hops {
+            // Bounded hop BFS guarantees shortest-path inclusion and strictly single visitation
+            // on diamond DAGs without ever touching non-public children under `PublicOnly`.
+            let mut queue: Vec<(SpaceId, u8)> = vec![(root, 0)];
+            visited.insert(root);
+            let mut head = 0usize;
+            while head < queue.len() {
+                let (u, hops) = queue[head];
+                head += 1;
+                out.push(u);
+                if hops < limit {
+                    let kids = if public_only {
+                        self.public_children(u)
+                    } else {
+                        self.children(u)
+                    };
+                    for &c in kids {
+                        if visited.insert(c) {
+                            queue.push((c, hops.saturating_add(1)));
+                        }
+                    }
+                }
+            }
+        } else {
+            // Unbounded deterministic DFS with `visited` deduplication (single visit per DAG node).
+            let mut stack: Vec<SpaceId> = vec![root];
+            while let Some(u) = stack.pop() {
+                if !visited.insert(u) {
+                    continue;
+                }
+                out.push(u);
+                let kids = if public_only {
+                    self.public_children(u)
+                } else {
+                    self.children(u)
                 };
-                let visited = out.len();
-                (out, visited)
+                for &c in kids.iter().rev() {
+                    if !visited.contains(&c) {
+                        stack.push(c);
+                    }
+                }
             }
         }
+        let count = out.len();
+        (out, count)
     }
 
     /// Renders a Mode-1 static domain blueprint Mermaid `flowchart TD` diagram over `filter` and
@@ -551,8 +667,12 @@ impl TopologyGraph {
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
         let base = std::mem::size_of_val(self.nodes.as_ref())
+            + std::mem::size_of_val(self.parent_ranges.as_ref())
+            + std::mem::size_of_val(self.parent_ids.as_ref())
+            + std::mem::size_of_val(self.parent_ports.as_ref())
             + std::mem::size_of_val(self.child_ranges.as_ref())
             + std::mem::size_of_val(self.child_ids.as_ref())
+            + std::mem::size_of_val(self.child_ports.as_ref())
             + std::mem::size_of_val(self.cross_link_ranges.as_ref())
             + std::mem::size_of_val(self.cross_links.as_ref())
             + std::mem::size_of_val(self.subtree_ranges.as_ref())
@@ -623,12 +743,12 @@ impl TopologyGraph {
             let Some(node) = self.node(id) else {
                 continue;
             };
-            for &parent in self.parents(id) {
+            for (&parent, &port) in self.parents(id).iter().zip(self.parent_ports(id)) {
                 if visible_set.contains(&parent) {
                     out.push_str(&format!(
                         "  S{} -->|\"p{} tags=0x{:02X}\"| S{}\n",
                         parent.0,
-                        node.parent_port,
+                        port,
                         node.transitive_tags.raw(),
                         node.id.0
                     ));
@@ -670,14 +790,16 @@ pub(crate) fn escape_mermaid_label(raw: &str) -> String {
 fn build_euler_subtree_csr(
     n: usize,
     nodes: &[SpaceNode],
-    adj: &[Vec<usize>],
+    adj: &[Vec<(usize, u8)>],
 ) -> (Vec<(u32, u32)>, Vec<SpaceId>) {
     let mut subtree_ranges = vec![(0u32, 0u32); n];
     let mut dfs_order = Vec::with_capacity(n);
-    // Iterative DFS stack: `(node_index, is_exit_marker)`.
+    let mut visited = vec![false; n];
+    // Iterative diamond-safe DFS stack: `(node_index, is_exit_marker)`.
+    // Each node is visited strictly once so `dfs_order.len() == n` even on multi-parent DAGs.
     let mut stack: Vec<(usize, bool)> = Vec::with_capacity(n * 2);
     for (idx, node) in nodes.iter().enumerate().rev() {
-        if node.parent_slice().is_empty() {
+        if node.parent_count == 0 {
             stack.push((idx, false));
         }
     }
@@ -687,12 +809,18 @@ fn build_euler_subtree_csr(
             let len = (dfs_order.len() as u32).saturating_sub(start);
             subtree_ranges[u] = (start, len);
         } else {
+            if visited[u] {
+                continue;
+            }
+            visited[u] = true;
             let start = dfs_order.len() as u32;
             subtree_ranges[u] = (start, 0);
             dfs_order.push(SpaceId(u as u32));
             stack.push((u, true));
-            for &c in adj[u].iter().rev() {
-                stack.push((c, false));
+            for &(c, _) in adj[u].iter().rev() {
+                if !visited[c] {
+                    stack.push((c, false));
+                }
             }
         }
     }

@@ -231,8 +231,8 @@ space local_parent {
         spaces: vec![
             SpaceBlueprint {
                 name: "local_p".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: true,
@@ -251,8 +251,8 @@ space local_parent {
             },
             SpaceBlueprint {
                 name: "portable_c".to_string(),
-                parent: Some(0),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: false,

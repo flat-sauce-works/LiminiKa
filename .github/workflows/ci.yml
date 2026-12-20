@@ -919,6 +919,14 @@ jobs:
           cargo run --locked -p liminika-cli -- verify "$TMP_PACK_HIER" | grep -q 'hash=blake3'
           cargo run --locked -p liminika-cli -- hash examples/spec/hierarchy_timescale.lmnk | grep -Eq '^[0-9a-f]{64}$'
 
+          TMP_PACK_DAG="$TMP_DIR/multi_parent_dag_blake3.lmnkp"
+          if cargo run --locked -p liminika-cli -- pack examples/spec/multi_parent_dag.lmnk --out "$TMP_PACK_DAG" 2>/dev/null; then
+            echo "Error: pack without --detach-local unexpectedly accepted multi_parent_dag.lmnk."
+            exit 1
+          fi
+          cargo run --locked -p liminika-cli -- pack examples/spec/multi_parent_dag.lmnk --out "$TMP_PACK_DAG" --detach-local --hash blake3
+          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_DAG" --simulate | grep -q 'hash=blake3'
+
   # =========================================================================
   # 6. PYTHON SCRIPT SYNTAX & CLI VERIFICATION
   # =========================================================================

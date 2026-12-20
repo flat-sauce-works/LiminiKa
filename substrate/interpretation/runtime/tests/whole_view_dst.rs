@@ -458,8 +458,8 @@ fn build_mixed_blueprint() -> GraphBlueprint {
         spaces: vec![
             SpaceBlueprint {
                 name: "portable_hub".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -478,8 +478,8 @@ fn build_mixed_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "portable_leaf_a".to_string(),
-                parent: Some(0),
-                parent_port: 4,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 4 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -498,8 +498,8 @@ fn build_mixed_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "portable_leaf_b".to_string(),
-                parent: Some(0),
-                parent_port: 5,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 5 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -518,8 +518,8 @@ fn build_mixed_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "portable_leaf_c".to_string(),
-                parent: Some(0),
-                parent_port: 6,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 6 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -538,8 +538,8 @@ fn build_mixed_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: SECRET_CANARY_NAME.to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
@@ -1911,8 +1911,8 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
         spaces: vec![
             SpaceBlueprint {
                 name: "root_hub".to_string(),
-                parent: None,
-                parent_port: 0,
+                parents: Vec::new(),
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_ANCHOR,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1931,8 +1931,8 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "branch_mid".to_string(),
-                parent: Some(0),
-                parent_port: 4,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 4 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1951,8 +1951,8 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "fast_leaf".to_string(),
-                parent: Some(1),
-                parent_port: 1,
+                parents: vec![liminika_runtime::ParentBinding { parent: 1, port: 1 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
@@ -1971,8 +1971,8 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
             },
             SpaceBlueprint {
                 name: "timeless_rules".to_string(),
-                parent: Some(0),
-                parent_port: 5,
+                parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 5 }],
+                required_parent_mask: 0,
                 role_flags: PORT_ROLE_TIMELESS,
                 temporal_kind: TemporalKind::Timeless,
                 is_local_only: false,
@@ -2435,8 +2435,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     let confined_id = SpaceId(xlink_bp.spaces.len() as u32);
     xlink_bp.spaces.push(SpaceBlueprint {
         name: SECRET_CANARY_NAME.to_string(),
-        parent: None,
-        parent_port: 0,
+        parents: Vec::new(),
+        required_parent_mask: 0,
         role_flags: PORT_ROLE_ANCHOR,
         temporal_kind: TemporalKind::Temporal,
         is_local_only: true,
@@ -2616,8 +2616,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             spaces: vec![
                 SpaceBlueprint {
                     name: "pub_parent".to_string(),
-                    parent: None,
-                    parent_port: 0,
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
                     role_flags: PORT_ROLE_ANCHOR,
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: false,
@@ -2636,8 +2636,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                 },
                 SpaceBlueprint {
                     name: "confined_child".to_string(),
-                    parent: Some(0),
-                    parent_port: 4,
+                    parents: vec![liminika_runtime::ParentBinding { parent: 0, port: 4 }],
+                    required_parent_mask: 0,
                     role_flags: PORT_ROLE_SUBSPACE,
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: true,
@@ -2695,8 +2695,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             spaces: vec![
                 SpaceBlueprint {
                     name: "pub_a".to_string(),
-                    parent: None,
-                    parent_port: 0,
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
                     role_flags: PORT_ROLE_ANCHOR,
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: false,
@@ -2715,8 +2715,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                 },
                 SpaceBlueprint {
                     name: "pub_b".to_string(),
-                    parent: None,
-                    parent_port: 0,
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
                     role_flags: PORT_ROLE_ANCHOR,
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: false,
@@ -2735,8 +2735,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                 },
                 SpaceBlueprint {
                     name: "conf_a".to_string(),
-                    parent: None,
-                    parent_port: 0,
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
                     role_flags: PORT_ROLE_ANCHOR,
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: true,
@@ -2755,8 +2755,8 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                 },
                 SpaceBlueprint {
                     name: "conf_b".to_string(),
-                    parent: None,
-                    parent_port: 0,
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
                     role_flags: PORT_ROLE_ANCHOR,
                     temporal_kind: TemporalKind::Temporal,
                     is_local_only: true,

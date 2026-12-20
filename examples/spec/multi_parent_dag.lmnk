@@ -1,0 +1,68 @@
+// name: examples/spec/multi_parent_dag.lmnk
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Multi-parent one-way DAG blueprint demonstrating `parents = a | b`, `required_parents`,
+// diamond convergence, explicit cross-domain merge, and two-zone `detach_local()` invariance.
+lmnk 1.0
+
+space core_state {
+    domain = state
+    zone = public
+    cadence = 10m
+    role = anchor
+}
+
+space contact_gateway {
+    domain = contact
+    zone = public
+    cadence = 10m
+    role = anchor
+}
+
+space branch_alpha {
+    parent = core_state
+    role = subspace
+    sig_hint = 0x10_20_30_40
+}
+
+space branch_beta {
+    parent = core_state
+    role = subspace
+    sig_hint = 0x10_20_50_60
+}
+
+space diamond_converge {
+    parents = branch_alpha | branch_beta
+    required_parents = branch_alpha
+    parent_decay_epochs = 4
+    role = subspace
+    sig_hint = 0x10_20_70_80
+}
+
+space cross_domain_join {
+    domain = contact
+    parents = branch_alpha | contact_gateway
+    required_parents = branch_alpha | contact_gateway
+    parent_decay_epochs = 4
+    role = subspace
+    sig_hint = 0x20_30_40_50
+}
+
+space confined_anchor {
+    domain = state
+    zone = confined
+    state = "local/confined_anchor.lmnkl"
+    role = anchor
+    sig_hint = 0x90_A0_B0_C0
+}
+
+space confined_synthesis {
+    domain = state
+    parents = branch_alpha | confined_anchor
+    required_parents = confined_anchor
+    zone = confined
+    state = "local/confined_synthesis.lmnkl"
+    parent_decay_epochs = 4
+    role = subspace
+    sig_hint = 0x90_A0_D0_E0
+}

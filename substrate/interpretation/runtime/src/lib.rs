@@ -39,6 +39,8 @@ pub mod observer_index;
 pub mod overlay;
 /// Virtual-memory on-demand hierarchical space pager (`16 -> 256 -> 4,096`).
 pub mod pager;
+/// Zone-separated disposable dormant-space recall indices (`PublicRecallIndex`, `ConfinedRecallIndex`).
+pub mod recall;
 /// Single unified runtime execution gateway (`Runtime`).
 pub mod runtime;
 /// Monotonic Tree-Borrows CAS transaction engine, zero-alloc `InlineList`, and width-4 `Shadow`.
@@ -51,6 +53,8 @@ pub mod telemetry_map;
 pub mod topology_graph;
 /// Visibility-scoped, zero-copy read-only whole-view projection (`WholeView`).
 pub mod whole_view;
+/// Active/Staging double-buffered `+-4` hop window over multi-parent DAG topologies.
+pub mod window_frame;
 
 pub use liminika_codec::{
     EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE, EXT_PACKAGE, RUNTIME_BOUND_AXES, blueprint, clock,
@@ -74,9 +78,11 @@ pub use self::frame_boundary::*;
 pub use self::observer_index::*;
 pub use self::overlay::*;
 pub use self::pager::*;
+pub use self::recall::*;
 pub use self::runtime::*;
 pub use self::shadow_tx::*;
 pub use self::telemetry::*;
 pub use self::telemetry_map::*;
 pub use self::topology_graph::*;
 pub use self::whole_view::*;
+pub use self::window_frame::*;
