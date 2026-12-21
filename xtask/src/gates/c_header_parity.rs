@@ -27,47 +27,11 @@ const RUST_WIRE_CONST_FILES: &[&str] = &[
 pub use crate::envelope::C_TYPES_HEADER_REL_PATH;
 
 /// Explicit 1:1 mapping from C `#define` macro names in `lmnk_types.h` to Rust `pub const` names
-/// whenever the C macro differs from `LMNK_<RUST_NAME>`.
+/// strictly when the Rust name is neither identical to the C macro nor equal to stripping `LMNK_`.
 const EXPLICIT_C_TO_RUST_MAP: &[(&str, &str)] = &[
-    ("LMNK_ABI_VERSION_MAJOR", "LMNK_ABI_VERSION_MAJOR"),
-    ("LMNK_ABI_VERSION_MINOR", "LMNK_ABI_VERSION_MINOR"),
-    ("LMNK_ABI_VERSION_PATCH", "LMNK_ABI_VERSION_PATCH"),
-    ("LMNK_ABI_VERSION_HEX", "LMNK_ABI_VERSION_HEX"),
-    ("LMNK_ABI_COMPAT_MASK", "LMNK_ABI_COMPAT_MASK"),
-    ("LMNK_CAP_SWAR_BASELINE", "LMNK_CAP_SWAR_BASELINE"),
-    ("LMNK_CAP_SIMD_AVX2", "LMNK_CAP_SIMD_AVX2"),
-    ("LMNK_CAP_SIMD_NEON", "LMNK_CAP_SIMD_NEON"),
-    ("LMNK_CAP_SIMD_WASM128", "LMNK_CAP_SIMD_WASM128"),
-    ("LMNK_CAP_ZERO_ALLOC_CORE", "LMNK_CAP_ZERO_ALLOC_CORE"),
-    ("LMNK_CAP_ZERO_FLOAT_KERNEL", "LMNK_CAP_ZERO_FLOAT_KERNEL"),
-    ("LMNK_CAP_CONTAINER_CRC32", "LMNK_CAP_CONTAINER_CRC32"),
-    ("LMNK_CAP_LACUNA_TABLE_64B", "LMNK_CAP_LACUNA_TABLE_64B"),
-    ("LMNK_CAP_SHADOW_SELECT", "LMNK_CAP_SHADOW_SELECT"),
     ("LMNK_REJECT_ALLOW", "REJECT_CODE_ALLOW"),
     ("LMNK_REJECT_MASK_UNOBSERVED", "REJECT_CODE_MASK_UNOBSERVED"),
     ("LMNK_REJECT_VETO_UNDEFINED", "REJECT_CODE_VETO_UNDEFINED"),
-    ("LMNK_OK", "LMNK_OK"),
-    ("LMNK_ERR_INVALID_ARGUMENT", "LMNK_ERR_INVALID_ARGUMENT"),
-    ("LMNK_ERR_BUFFER_TOO_SMALL", "LMNK_ERR_BUFFER_TOO_SMALL"),
-    ("LMNK_ERR_PANIC_CAUGHT", "LMNK_ERR_PANIC_CAUGHT"),
-    ("LMNK_ERR_NULL_POINTER", "LMNK_ERR_NULL_POINTER"),
-    ("LMNK_ERR_INVALID_STATE", "LMNK_ERR_INVALID_STATE"),
-    ("LMNK_ERR_VERSION_MISMATCH", "LMNK_ERR_VERSION_MISMATCH"),
-    ("LMNK_ERR_ALIGNMENT", "LMNK_ERR_ALIGNMENT"),
-    ("LMNK_ERR_CAPACITY_EXHAUSTED", "LMNK_ERR_CAPACITY_EXHAUSTED"),
-    ("LMNK_ERR_NOT_FOUND", "LMNK_ERR_NOT_FOUND"),
-    (
-        "LMNK_ERR_CONTAINER_CORRUPTED",
-        "LMNK_ERR_CONTAINER_CORRUPTED",
-    ),
-    ("LMNK_ERR_TOPOLOGY_INVALID", "LMNK_ERR_TOPOLOGY_INVALID"),
-    (
-        "LMNK_ERR_LOCAL_CONTAMINATION",
-        "LMNK_ERR_LOCAL_CONTAMINATION",
-    ),
-    ("LMNK_ERR_STRUCT_SIZE", "LMNK_ERR_STRUCT_SIZE"),
-    ("LMNK_TRACE_BANK_CAPACITY", "TRACE_BANK_CAPACITY"),
-    ("LMNK_BOUND_BANK_MAX_AXES", "BOUND_BANK_MAX_AXES"),
     ("LMNK_LACUNA_UNOBSERVED", "LACUNA_CODE_UNOBSERVED"),
     ("LMNK_LACUNA_INTERIOR", "LACUNA_CODE_INTERIOR"),
     ("LMNK_LACUNA_EXTERIOR", "LACUNA_CODE_EXTERIOR"),
@@ -80,26 +44,6 @@ const EXPLICIT_C_TO_RUST_MAP: &[(&str, &str)] = &[
         "LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD",
         "POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK",
     ),
-    (
-        "LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN",
-        "LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN",
-    ),
-    (
-        "LMNK_DECISION_FLAG_TURN_TAINT_VETOED",
-        "LMNK_DECISION_FLAG_TURN_TAINT_VETOED",
-    ),
-    (
-        "LMNK_DECISION_FLAG_BYPASS_OK",
-        "LMNK_DECISION_FLAG_BYPASS_OK",
-    ),
-    ("LMNK_TRACE_OP_INIT", "LMNK_TRACE_OP_INIT"),
-    ("LMNK_TRACE_OP_DEPOSIT", "LMNK_TRACE_OP_DEPOSIT"),
-    ("LMNK_TRACE_OP_RECALL", "LMNK_TRACE_OP_RECALL"),
-    ("LMNK_TRACE_OP_DECAY", "LMNK_TRACE_OP_DECAY"),
-    ("LMNK_BOUND_OP_INIT", "LMNK_BOUND_OP_INIT"),
-    ("LMNK_BOUND_OP_OBSERVE", "LMNK_BOUND_OP_OBSERVE"),
-    ("LMNK_CONTAINER_SIGNATURE", "CONTAINER_SIGNATURE"),
-    ("LMNK_CONTAINER_FORMAT_VERSION", "CONTAINER_FORMAT_VERSION"),
     ("LMNK_SECTION_TRACE_BANK", "SECTION_KIND_TRACE_BANK"),
     ("LMNK_SECTION_BOUND_BANK", "SECTION_KIND_BOUND_BANK"),
     ("LMNK_SECTION_KERNEL_STATE", "SECTION_KIND_KERNEL_STATE"),
@@ -515,7 +459,13 @@ pub fn audit_c_header_against_rust_consts(
         let rust_name = explicit_map
             .get(c_name.as_str())
             .copied()
-            .unwrap_or_else(|| c_name.strip_prefix("LMNK_").unwrap_or(c_name.as_str()));
+            .unwrap_or_else(|| {
+                if rust_consts.contains_key(c_name.as_str()) {
+                    c_name.as_str()
+                } else {
+                    c_name.strip_prefix("LMNK_").unwrap_or(c_name.as_str())
+                }
+            });
 
         let Some(&rust_val) = rust_consts.get(rust_name) else {
             violations.push(format!(

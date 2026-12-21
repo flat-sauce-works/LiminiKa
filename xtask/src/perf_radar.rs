@@ -4,9 +4,10 @@
 //! Local / Release Performance Anomaly Radar (`cargo xtask --perf-radar [--avx2]
 //! [--allow-approved-delta]`), strictly decoupled from `--ci-local`.
 //!
-//! Runs the `liminika-kernel` `release_single_path_latency_probe` three times in Release mode,
-//! computes median and best latencies over `validated_nominal` (`step_kernel_validated` nominal
-//! early-return), and evaluates the SSOT `OR` anomaly rule:
+//! Runs the `liminika-kernel` `release_single_path_latency_probe` in Release mode with a
+//! discarded warmup run followed by five measured samples, computes median, best, and IQR
+//! latencies over `validated_nominal` (`step_kernel_validated` nominal early-return), and
+//! evaluates the SSOT `OR` anomaly rule:
 //! - Hard ceiling: `median_ns >= 100.0 ns` (fails closed unconditionally, even with
 //!   `--allow-approved-delta`),
 //! - Relative tolerance: `delta_pct > +15.0%` vs baseline,
@@ -19,7 +20,7 @@ use std::process::Command;
 /// Default Release baseline for `validated_nominal` (`step_kernel_validated` nominal early-return).
 pub const PERF_RADAR_DEFAULT_BASELINE_NS: f64 = 65.23;
 
-/// `--avx2` (`RUSTFLAGS="-C target-feature=+avx2"`) Release baseline for `validated_nominal`.
+/// `--avx2` (`RUSTFLAGS="-C target-feature=+avx2,+fma"`) Release baseline for `validated_nominal`.
 pub const PERF_RADAR_AVX2_BASELINE_NS: f64 = 64.68;
 
 /// Constitutional hard ceiling (`ns/step`); any median `>= 100.0 ns` fails closed unconditionally.
@@ -31,8 +32,11 @@ pub const PERF_RADAR_REL_TOLERANCE_PCT: f64 = 15.0;
 /// Absolute positive regression tolerance (`+15.0 ns`) above the active baseline.
 pub const PERF_RADAR_ABS_TOLERANCE_NS: f64 = 15.0;
 
-/// Number of consecutive Release probe executions aggregated for median and best reporting.
-pub const PERF_RADAR_RUNS: usize = 3;
+/// Number of discarded warmup probe executions before measured sampling to stabilize boost clocks.
+pub const PERF_RADAR_WARMUP_RUNS: usize = 1;
+
+/// Number of consecutive measured Release probe executions aggregated for median, best, and IQR.
+pub const PERF_RADAR_RUNS: usize = 5;
 
 /// Isolated Cargo target directory used strictly when `--avx2` is requested so default `target/`
 /// artifacts remain untouched.
@@ -41,7 +45,7 @@ pub const PERF_RADAR_AVX2_TARGET_DIR: &str = "target/perf-radar-avx2";
 /// CLI options controlling `cargo xtask --perf-radar`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PerfRadarOptions {
-    /// Enable `RUSTFLAGS="-C target-feature=+avx2"` in isolated `target/perf-radar-avx2`.
+    /// Enable `RUSTFLAGS="-C target-feature=+avx2,+fma"` in isolated `target/perf-radar-avx2`.
     pub avx2: bool,
     /// Permit soft delta regressions (`> +15.0%` or `> +15.0 ns`) strictly while `median_ns < 100.0`.
     pub allow_approved_delta: bool,
@@ -62,7 +66,7 @@ impl PerfRadarOptions {
     #[must_use]
     pub const fn profile_label(self) -> &'static str {
         if self.avx2 {
-            "release+avx2"
+            "release+avx2+fma"
         } else {
             "release-default"
         }
@@ -126,14 +130,20 @@ impl PerfRadarVerdict {
 pub struct PerfRadarReport {
     /// Active baseline (`ns/step`).
     pub baseline_ns: f64,
+    /// Number of measured samples aggregated (excluding warmup runs).
+    pub sample_count: usize,
     /// Median `validated_nominal` latency across runs (`ns/step`).
     pub median_validated_nominal_ns: f64,
     /// Best (minimum) `validated_nominal` latency across runs (`ns/step`).
     pub best_validated_nominal_ns: f64,
+    /// Interquartile range (`Q3 - Q1`) of `validated_nominal` latency (`ns/step`).
+    pub iqr_validated_nominal_ns: f64,
     /// Median `validated_dynamic` latency across runs (`ns/step`).
     pub median_validated_dynamic_ns: f64,
     /// Best (minimum) `validated_dynamic` latency across runs (`ns/step`).
     pub best_validated_dynamic_ns: f64,
+    /// Interquartile range (`Q3 - Q1`) of `validated_dynamic` latency (`ns/step`).
+    pub iqr_validated_dynamic_ns: f64,
     /// Signed absolute delta (`median_validated_nominal_ns - baseline_ns`).
     pub delta_ns: f64,
     /// Signed relative delta (`(delta_ns / baseline_ns) * 100.0`).
@@ -214,20 +224,34 @@ fn extract_iters(line: &str) -> Result<usize, String> {
         .map_err(|_| format!("invalid integer `{raw_num}` for `iters`"))
 }
 
-fn sorted_median_and_best(values: &[f64]) -> Option<(f64, f64)> {
+fn slice_median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5
+    }
+}
+
+/// Computes `(median, best, iqr)` from non-empty, finite, non-negative samples using exclusive
+/// Tukey quartiles (`Q1 = median(lower_half)`, `Q3 = median(upper_half)`, `IQR = Q3 - Q1`).
+fn sorted_median_best_iqr(values: &[f64]) -> Option<(f64, f64, f64)> {
     if values.is_empty() || values.iter().any(|v| !v.is_finite() || *v < 0.0) {
         return None;
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let best = sorted[0];
+    let median = slice_median(&sorted);
     let n = sorted.len();
-    let median = if n % 2 == 1 {
-        sorted[n / 2]
+    let iqr = if n < 2 {
+        0.0
     } else {
-        (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5
+        let q1 = slice_median(&sorted[..n / 2]);
+        let q3 = slice_median(&sorted[n.div_ceil(2)..]);
+        (q3 - q1).max(0.0)
     };
-    Some((median, best))
+    Some((median, best, iqr))
 }
 
 /// Evaluates `samples` against the SSOT `OR` anomaly rule (`median >= 100.0 ns || > +15.0% || >
@@ -240,10 +264,13 @@ pub fn evaluate_perf_radar(
     let baseline_ns = opts.baseline_ns();
     let invalid = PerfRadarReport {
         baseline_ns,
+        sample_count: samples.len(),
         median_validated_nominal_ns: f64::NAN,
         best_validated_nominal_ns: f64::NAN,
+        iqr_validated_nominal_ns: f64::NAN,
         median_validated_dynamic_ns: f64::NAN,
         best_validated_dynamic_ns: f64::NAN,
+        iqr_validated_dynamic_ns: f64::NAN,
         delta_ns: f64::NAN,
         delta_pct: f64::NAN,
         exceeded_hard_ceiling: false,
@@ -258,10 +285,10 @@ pub fn evaluate_perf_radar(
 
     let nominal_vals: Vec<f64> = samples.iter().map(|s| s.validated_nominal_ns).collect();
     let dynamic_vals: Vec<f64> = samples.iter().map(|s| s.validated_dynamic_ns).collect();
-    let Some((med_nom, best_nom)) = sorted_median_and_best(&nominal_vals) else {
+    let Some((med_nom, best_nom, iqr_nom)) = sorted_median_best_iqr(&nominal_vals) else {
         return invalid;
     };
-    let Some((med_dyn, best_dyn)) = sorted_median_and_best(&dynamic_vals) else {
+    let Some((med_dyn, best_dyn, iqr_dyn)) = sorted_median_best_iqr(&dynamic_vals) else {
         return invalid;
     };
 
@@ -285,10 +312,13 @@ pub fn evaluate_perf_radar(
 
     PerfRadarReport {
         baseline_ns,
+        sample_count: samples.len(),
         median_validated_nominal_ns: med_nom,
         best_validated_nominal_ns: best_nom,
+        iqr_validated_nominal_ns: iqr_nom,
         median_validated_dynamic_ns: med_dyn,
         best_validated_dynamic_ns: best_dyn,
+        iqr_validated_dynamic_ns: iqr_dyn,
         delta_ns,
         delta_pct,
         exceeded_hard_ceiling,
@@ -298,57 +328,86 @@ pub fn evaluate_perf_radar(
     }
 }
 
-/// Runs the three-sample Release latency probe and prints the structured radar summary.
+fn invoke_release_latency_probe(
+    cargo: &std::ffi::OsStr,
+    root: &Path,
+    opts: PerfRadarOptions,
+    phase_label: &str,
+) -> Result<LatencyProbeSample, String> {
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(root);
+    if opts.avx2 {
+        cmd.env("RUSTFLAGS", "-C target-feature=+avx2,+fma");
+        cmd.args([
+            "test",
+            "--locked",
+            "--release",
+            "--target-dir",
+            PERF_RADAR_AVX2_TARGET_DIR,
+        ]);
+    } else {
+        cmd.env_remove("RUSTFLAGS");
+        cmd.args(["test", "--locked", "--release"]);
+    }
+    cmd.args([
+        "-p",
+        "liminika-kernel",
+        "--test",
+        "zero_alloc",
+        "release_single_path_latency_probe",
+        "--",
+        "--ignored",
+        "--nocapture",
+    ]);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run release latency probe ({phase_label}): {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "release latency probe failed on {phase_label} (exit {:?}):\n{stderr}",
+            out.status.code()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_release_latency_probe_output(&stdout)
+}
+
+/// Runs warmup + five measured Release latency probes and prints median, best, and IQR summary.
 pub fn run_perf_radar(root: &Path, opts: PerfRadarOptions) -> Result<PerfRadarReport, String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut samples = Vec::with_capacity(PERF_RADAR_RUNS);
 
     println!(
-        "=== LiminiKa Performance Anomaly Radar ({}, runs={}, baseline={:.2} ns) ===",
+        "=== LiminiKa Performance Anomaly Radar ({}, warmup={}, runs={}, baseline={:.2} ns) ===",
         opts.profile_label(),
+        PERF_RADAR_WARMUP_RUNS,
         PERF_RADAR_RUNS,
         opts.baseline_ns(),
     );
 
-    for run_idx in 1..=PERF_RADAR_RUNS {
-        let mut cmd = Command::new(&cargo);
-        cmd.current_dir(root);
-        if opts.avx2 {
-            cmd.env("RUSTFLAGS", "-C target-feature=+avx2");
-            cmd.args([
-                "test",
-                "--locked",
-                "--release",
-                "--target-dir",
-                PERF_RADAR_AVX2_TARGET_DIR,
-            ]);
-        } else {
-            cmd.env_remove("RUSTFLAGS");
-            cmd.args(["test", "--locked", "--release"]);
-        }
-        cmd.args([
-            "-p",
-            "liminika-kernel",
-            "--test",
-            "zero_alloc",
-            "release_single_path_latency_probe",
-            "--",
-            "--ignored",
-            "--nocapture",
-        ]);
+    for warmup_idx in 1..=PERF_RADAR_WARMUP_RUNS {
+        let sample = invoke_release_latency_probe(
+            &cargo,
+            root,
+            opts,
+            &format!("warmup {warmup_idx}/{PERF_RADAR_WARMUP_RUNS}"),
+        )?;
+        println!(
+            "  warmup {warmup_idx}/{PERF_RADAR_WARMUP_RUNS} [discarded]: \
+             validated_nominal={:.2} ns/step, validated_dynamic={:.2} ns/step (iters={})",
+            sample.validated_nominal_ns, sample.validated_dynamic_ns, sample.iters
+        );
+    }
 
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to run release latency probe (run {run_idx}): {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "release latency probe failed on run {run_idx} (exit {:?}):\n{stderr}",
-                out.status.code()
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let sample = parse_release_latency_probe_output(&stdout)?;
+    for run_idx in 1..=PERF_RADAR_RUNS {
+        let sample = invoke_release_latency_probe(
+            &cargo,
+            root,
+            opts,
+            &format!("run {run_idx}/{PERF_RADAR_RUNS}"),
+        )?;
         println!(
             "  run {run_idx}/{PERF_RADAR_RUNS}: validated_nominal={:.2} ns/step, \
              validated_dynamic={:.2} ns/step (iters={})",
@@ -359,17 +418,20 @@ pub fn run_perf_radar(root: &Path, opts: PerfRadarOptions) -> Result<PerfRadarRe
 
     let report = evaluate_perf_radar(&samples, opts);
     println!(
-        "  summary: verdict={} median={:.2} ns/step best={:.2} ns/step \
+        "  summary: verdict={} n={} median={:.2} ns/step best={:.2} ns/step iqr={:.2} ns \
          baseline={:.2} ns/step delta={:+.2} ns ({:+.2}%) \
-         validated_dynamic_median={:.2} ns/step (best={:.2} ns/step)",
+         validated_dynamic_median={:.2} ns/step (best={:.2}, iqr={:.2})",
         report.verdict.label(),
+        report.sample_count,
         report.median_validated_nominal_ns,
         report.best_validated_nominal_ns,
+        report.iqr_validated_nominal_ns,
         report.baseline_ns,
         report.delta_ns,
         report.delta_pct,
         report.median_validated_dynamic_ns,
         report.best_validated_dynamic_ns,
+        report.iqr_validated_dynamic_ns,
     );
     println!(
         "  rule (OR): hard_ceiling>={:.1}ns={} | rel>+{:.1}%={} | abs>+{:.1}ns={}",
@@ -385,10 +447,12 @@ pub fn run_perf_radar(root: &Path, opts: PerfRadarOptions) -> Result<PerfRadarRe
         Ok(report)
     } else {
         Err(format!(
-            "performance radar triggered {} (median={:.2} ns vs baseline={:.2} ns, \
-             delta={:+.2} ns / {:+.2}%; hard ceiling={:.1} ns)",
+            "performance radar triggered {} (median={:.2} ns, best={:.2} ns, iqr={:.2} ns vs \
+             baseline={:.2} ns, delta={:+.2} ns / {:+.2}%; hard ceiling={:.1} ns)",
             report.verdict.label(),
             report.median_validated_nominal_ns,
+            report.best_validated_nominal_ns,
+            report.iqr_validated_nominal_ns,
             report.baseline_ns,
             report.delta_ns,
             report.delta_pct,
@@ -453,22 +517,29 @@ test release_single_path_latency_probe ... ok\n";
             allow_approved_delta: false,
         };
 
-        // 1. Pass (default baseline 65.23 ns, median 68.0 ns, best 64.0 ns).
+        // 1. Pass (default baseline 65.23 ns, 5 samples: sorted [64, 66, 68, 70, 72] ->
+        //    median=68.0, best=64.0, Q1=65.0, Q3=71.0, IQR=6.0).
         let pass = evaluate_perf_radar(
             &[
-                sample(71.0, 260.0),
+                sample(72.0, 260.0),
                 sample(64.0, 248.0),
                 sample(68.0, 252.0),
+                sample(70.0, 256.0),
+                sample(66.0, 250.0),
             ],
             default_opts,
         );
         assert_eq!(pass.verdict, PerfRadarVerdict::Pass);
         assert!(pass.verdict.is_success());
+        assert_eq!(pass.sample_count, 5);
         assert!((pass.median_validated_nominal_ns - 68.0).abs() < 1e-9);
         assert!((pass.best_validated_nominal_ns - 64.0).abs() < 1e-9);
+        assert!((pass.iqr_validated_nominal_ns - 6.0).abs() < 1e-9);
+        assert!((pass.iqr_validated_dynamic_ns - 9.0).abs() < 1e-9);
         assert!(!pass.exceeded_hard_ceiling);
         assert!(!pass.exceeded_rel_tolerance);
         assert!(!pass.exceeded_abs_tolerance);
+        assert_eq!(avx2_opts.profile_label(), "release+avx2+fma");
 
         // 2. DeltaAnomaly via relative > +15.0% OR rule even when abs <= +15.0 ns
         //    (65.23 * 1.16 = 75.67 ns -> +10.44 ns <= +15.0 ns, +16.0% > +15.0%).

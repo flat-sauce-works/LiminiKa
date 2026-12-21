@@ -136,10 +136,13 @@ fuzz_target!(|data: &[u8]| {
     let bound_buf = fill_fixed::<BOUND_BANK_BYTES>(body, &mut cursor);
 
     if (mode & 0x01) != 0 {
-        // Stamp valid schema version v1, topology_crc32, bound_axis_count, and 15-byte zero tail.
+        // Stamp valid schema version v1, topology_crc32, parent epochs, bound_axis_count, and tail.
         meta_buf[0..4].copy_from_slice(&LMNKL_SCHEMA_VERSION.to_le_bytes());
         meta_buf[20..24].copy_from_slice(&expected_crc.to_le_bytes());
-        meta_buf[32..48].fill(0);
+        let parent_cnt = usize::from((mode >> 4) & 0x03);
+        if parent_cnt < 4 {
+            meta_buf[32 + parent_cnt * 4..48].fill(0);
+        }
         meta_buf[48] = 2;
         meta_buf[49..64].fill(0);
         if (mode & 0x02) != 0 {
@@ -227,6 +230,55 @@ fuzz_target!(|data: &[u8]| {
                 &policy,
                 &crypto,
                 &crypto,
+            );
+            // Cross-slot transplant (SlotA -> SlotB / Export) and min_seal_scheme downgrade MUST fail.
+            assert!(
+                unseal_slot_bytes(
+                    &env,
+                    SlotId::SlotB,
+                    expected_bind,
+                    1,
+                    &*TEST_KEY_RING,
+                    &crypto
+                )
+                .is_err()
+            );
+            assert!(
+                unseal_slot_bytes(
+                    &env,
+                    SlotId::Export,
+                    expected_bind,
+                    1,
+                    &*TEST_KEY_RING,
+                    &crypto
+                )
+                .is_err()
+            );
+            assert!(
+                unseal_slot_bytes(
+                    &env,
+                    SlotId::SlotA,
+                    expected_bind,
+                    2,
+                    &*TEST_KEY_RING,
+                    &crypto
+                )
+                .is_err()
+            );
+            // PQ self-framing LMSL header_bytes@10..12 mutation must fail closed.
+            let mut bad_hdr = env.clone();
+            bad_hdr[10] ^= 0x08;
+            let _ = LmslHeader::decode(&bad_hdr);
+            assert!(
+                unseal_slot_bytes(
+                    &bad_hdr,
+                    SlotId::SlotA,
+                    expected_bind,
+                    1,
+                    &*TEST_KEY_RING,
+                    &crypto
+                )
+                .is_err()
             );
         }
     }

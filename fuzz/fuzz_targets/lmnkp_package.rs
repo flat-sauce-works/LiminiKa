@@ -8,8 +8,10 @@ use std::sync::LazyLock;
 use libfuzzer_sys::fuzz_target;
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, compute_digest_bytes};
 use liminika_runtime::{
-    HashAlgorithm, IntegrityPolicy, LmnkPackageBuilder, VerifyingPublicKey, digest_to_hex,
-    pack_lmnk_bytes_to_lmnkp_with_port, validate_archive_relative_path, verify_lmnkp_with_port,
+    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, HashAlgorithm, IntegrityPolicy,
+    LMNKP_ENTRY_SOURCE, LmnkPackageBuilder, VerifyingPublicKey, digest_to_hex,
+    pack_lmnk_bytes_to_lmnkp_with_port, validate_archive_relative_path,
+    verify_archive_entries_integrity_with_port, verify_lmnkp_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
@@ -129,5 +131,68 @@ fuzz_target!(|data: &[u8]| {
             let _ =
                 verify_lmnkp_with_port(mutated, &IntegrityPolicy::AllowUnsigned, &crypto, &crypto);
         }
+    }
+
+    // 4. Structure-aware `integrity.lmnkhash` / `signature.lmnksig` 8 B CryptoEnvelopeHeader v1
+    //    framing-boundary & legacy-name rejection + multi-parent `parents = a:p0 | b:1` pack.
+    let hash_slice = &body[..body.len().min(64)];
+    let sig_slice = &body[body.len() / 2..body.len().min(body.len() / 2 + 96)];
+    let framed_entries: [(&str, &[u8]); 3] = [
+        (LMNKP_ENTRY_SOURCE, MINIMAL_PORTABLE_SPEC.as_bytes()),
+        (ARCHIVE_ENTRY_HASH, hash_slice),
+        (ARCHIVE_ENTRY_SIGNATURE, sig_slice),
+    ];
+    let _ = verify_archive_entries_integrity_with_port(
+        &framed_entries,
+        &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        &crypto,
+        &crypto,
+    );
+    let legacy_entries: [(&str, &[u8]); 2] = [
+        (LMNKP_ENTRY_SOURCE, MINIMAL_PORTABLE_SPEC.as_bytes()),
+        (
+            if (mode & 0x10) != 0 {
+                "integrity.blake3"
+            } else {
+                "signature.ed25519"
+            },
+            hash_slice,
+        ),
+    ];
+    assert!(
+        verify_archive_entries_integrity_with_port(
+            &legacy_entries,
+            &IntegrityPolicy::RequireContentHash,
+            &crypto,
+            &crypto,
+        )
+        .is_err(),
+        "legacy pre-v1 archive integrity names must fail closed"
+    );
+    if (mode & 0x20) != 0 {
+        let dag_spec = concat!(
+            "lmnk 1.0\n",
+            "space a { port p0 { role = anchor } }\n",
+            "space b { port p1 { role = temporal } }\n",
+            "space c { parents = a:p0 | b:1\n required_parents = a\n zone = public }\n",
+            "space secret_leaf { parents = c\n zone = confined\n state = \"s/leaf.lmnkl\" }\n",
+        );
+        let packed = pack_lmnk_bytes_to_lmnkp_with_port(
+            dag_spec,
+            &[],
+            true,
+            HashAlgorithm::Blake3,
+            &crypto,
+            Some(&*TEST_SIGNING_KEY),
+        )
+        .expect("multi-parent detached .lmnk 1.0 must pack");
+        let verified = verify_lmnkp_with_port(
+            packed,
+            &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+            &crypto,
+            &crypto,
+        )
+        .expect("packed multi-parent .lmnkp must verify");
+        assert!(!verified.document.has_local_elements());
     }
 });

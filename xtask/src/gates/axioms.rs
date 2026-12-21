@@ -53,56 +53,33 @@ fn check_ea01_std_sub_capability(
     spec: &CrateSpec,
     violations: &mut Vec<String>,
 ) {
-    let allow_fs = spec.allowed_std_fs_src_files.contains(&rel_path);
-    let allow_net = spec.allowed_std_net_src_files.contains(&rel_path);
-    let allow_time = spec.allowed_std_time_src_files.contains(&rel_path);
-    let allow_process = spec.allowed_std_process_src_files.contains(&rel_path);
-    let allow_os = EA01_ALLOWED_STD_OS_SRC_FILES.contains(&rel_path);
-    let allow_env = EA01_ALLOWED_STD_ENV_SRC_FILES.contains(&rel_path);
-
-    let msg = match sub {
-        "fs" if !allow_fs => Some(format!(
-            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
-             `std::fs` reference in `{}`",
-            spec.dir
-        )),
-        "net" if !allow_net => Some(format!(
-            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
-             `std::net` reference in `{}`",
-            spec.dir
-        )),
-        "process" if !allow_process => Some(format!(
-            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
-             `std::process` reference in `{}`",
-            spec.dir
-        )),
-        "os" if !allow_os => Some(format!(
-            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
-             `std::os` reference in `{}` (confined to EA01_ALLOWED_STD_OS_SRC_FILES)",
-            spec.dir
-        )),
-        "env" if !allow_env => Some(format!(
-            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
-             `std::env` reference in `{}` (confined to EA01_ALLOWED_STD_ENV_SRC_FILES)",
-            spec.dir
-        )),
-        "time" if !allow_time => {
-            let allowed_duration = !is_wildcard && leaf == Some("Duration");
-            (!allowed_duration).then(|| {
-                format!(
-                    "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: \
-                     disallowed `std::time` reference in `{}` (only `std::time::Duration` is \
-                     permitted)",
-                    spec.dir
-                )
-            })
+    let disallowed_note = match sub {
+        "fs" if !spec.allowed_std_fs_src_files.contains(&rel_path) => Some(""),
+        "net" if !spec.allowed_std_net_src_files.contains(&rel_path) => Some(""),
+        "process" if !spec.allowed_std_process_src_files.contains(&rel_path) => Some(""),
+        "os" if !EA01_ALLOWED_STD_OS_SRC_FILES.contains(&rel_path) => {
+            Some(" (confined to EA01_ALLOWED_STD_OS_SRC_FILES)")
+        }
+        "env" if !EA01_ALLOWED_STD_ENV_SRC_FILES.contains(&rel_path) => {
+            Some(" (confined to EA01_ALLOWED_STD_ENV_SRC_FILES)")
+        }
+        "time"
+            if !spec.allowed_std_time_src_files.contains(&rel_path)
+                && (is_wildcard || leaf != Some("Duration")) =>
+        {
+            Some(" (only `std::time::Duration` is permitted)")
         }
         _ => None,
     };
-    if let Some(m) = msg
-        && !violations.contains(&m)
-    {
-        violations.push(m);
+    if let Some(note) = disallowed_note {
+        let m = format!(
+            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
+             `std::{sub}` reference in `{}`{note}",
+            spec.dir
+        );
+        if !violations.contains(&m) {
+            violations.push(m);
+        }
     }
 }
 
@@ -495,6 +472,13 @@ const TYPE_POSITION_SKIP_KEYWORDS: &[&str] = &[
     "pub", "crate", "super", "self", "mut", "const", "dyn", "impl", "fn", "for", "where", "unsafe",
 ];
 
+fn skip_ir_outer_attr(ir: &RustIr, pos: usize) -> Option<usize> {
+    (ir.tokens[pos].kind == TokKind::Punct(b'#')
+        && ir.tokens.get(pos + 1).map(|t| t.kind) == Some(TokKind::OpenBracket))
+    .then(|| ir.tokens[pos + 1].pair.map(|c| c + 1))
+    .flatten()
+}
+
 fn collect_type_idents_in_range(
     ir: &RustIr,
     source: &str,
@@ -503,14 +487,11 @@ fn collect_type_idents_in_range(
     out: &mut Vec<(usize, String)>,
 ) {
     while pos < end {
-        let tok = ir.tokens[pos];
-        if tok.kind == TokKind::Punct(b'#')
-            && ir.tokens.get(pos + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
-            && let Some(close) = ir.tokens[pos + 1].pair
-        {
-            pos = close + 1;
+        if let Some(next) = skip_ir_outer_attr(ir, pos) {
+            pos = next;
             continue;
         }
+        let tok = ir.tokens[pos];
         // Skip lifetime `'a` tokens (`'` followed by ident).
         if tok.kind == TokKind::Punct(b'\'')
             && pos + 1 < end
@@ -552,16 +533,12 @@ fn collect_named_fields_type_idents(
     let mut i = open_brace + 1;
     let mut in_type = false;
     while i < close_brace {
-        let tok = ir.tokens[i];
-        if tok.kind == TokKind::Punct(b'#')
-            && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
-            && let Some(close) = ir.tokens[i + 1].pair
-        {
-            i = close + 1;
+        if let Some(next) = skip_ir_outer_attr(ir, i) {
+            i = next;
             continue;
         }
         if !in_type {
-            if tok.kind == TokKind::Punct(b':') {
+            if ir.tokens[i].kind == TokKind::Punct(b':') {
                 in_type = true;
             }
             i += 1;
@@ -609,15 +586,11 @@ fn extract_field_type_refs(ir: &RustIr, source: &str, def: &TypeDefSpan) -> Vec<
     // Enum: walk top-level variants inside `{ ... }`.
     let mut i = bo + 1;
     while i < bc {
-        let tok = ir.tokens[i];
-        if tok.kind == TokKind::Punct(b'#')
-            && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
-            && let Some(close) = ir.tokens[i + 1].pair
-        {
-            i = close + 1;
+        if let Some(next) = skip_ir_outer_attr(ir, i) {
+            i = next;
             continue;
         }
-        if tok.kind == TokKind::Ident {
+        if ir.tokens[i].kind == TokKind::Ident {
             i += 1;
             if i < bc
                 && ir.tokens[i].kind == TokKind::OpenParen
@@ -1096,6 +1069,29 @@ pub fn audit_axiom_ea04_3_drop_scrub(
     violations
 }
 
+fn scan_public_only_forbidden_idents(
+    ir: &RustIr,
+    source: &str,
+    range: std::ops::Range<usize>,
+    rel_path: &str,
+    scope_label: &str,
+    subject: &str,
+    violations: &mut Vec<String>,
+) {
+    for t in &ir.tokens[range.start..range.end.min(ir.tokens.len())] {
+        if t.kind == TokKind::Ident {
+            let ident = ir.ident_text(*t, source);
+            if EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
+                violations.push(format!(
+                    "Envelope Axiom EA-04-4 ({scope_label}): {rel_path}:{}: {subject} must not \
+                     reference confined/local identifier `{ident}`",
+                    t.line
+                ));
+            }
+        }
+    }
+}
+
 /// Checks Axiom EA-04-4 (`PublicOnly` match-arm RHS and `public_*` / `pack_public_*` /
 /// `run_public_*` function body isolation) on one production source file.
 pub fn audit_axiom_ea04_4_public_isolation(
@@ -1120,7 +1116,6 @@ pub fn audit_axiom_ea04_4_public_isolation(
             && ir.tokens[i + 2].kind == TokKind::Ident
             && ir.ident_text(ir.tokens[i + 2], source) == "PublicOnly"
         {
-            // Look ahead on the same pattern for `=>` (without crossing `{`, `}`, `;`, or `,`).
             let mut k = i + 3;
             let mut arrow_rhs = None;
             while k + 1 < n {
@@ -1155,19 +1150,15 @@ pub fn audit_axiom_ea04_4_public_isolation(
                     }
                     r
                 };
-                for t in &ir.tokens[rhs_start..rhs_end.min(n)] {
-                    if t.kind == TokKind::Ident {
-                        let ident = ir.ident_text(*t, source);
-                        if EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
-                            violations.push(format!(
-                                "Envelope Axiom EA-04-4 (PublicOnly arm isolation): \
-                                 {rel_path}:{}: `PublicOnly` match arm must not reference \
-                                 confined/local identifier `{ident}`",
-                                t.line
-                            ));
-                        }
-                    }
-                }
+                scan_public_only_forbidden_idents(
+                    ir,
+                    source,
+                    rhs_start..rhs_end,
+                    rel_path,
+                    "PublicOnly arm isolation",
+                    "`PublicOnly` match arm",
+                    &mut violations,
+                );
             }
         }
         i += 1;
@@ -1205,19 +1196,15 @@ pub fn audit_axiom_ea04_4_public_isolation(
                     && ir.tokens[k].kind == TokKind::OpenBrace
                     && let Some(close) = ir.tokens[k].pair
                 {
-                    for t in &ir.tokens[k + 1..close] {
-                        if t.kind == TokKind::Ident {
-                            let ident = ir.ident_text(*t, source);
-                            if EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
-                                violations.push(format!(
-                                    "Envelope Axiom EA-04-4 (public fn isolation): {rel_path}:{}: \
-                                     `fn {fn_name}` must not reference confined/local identifier \
-                                     `{ident}`",
-                                    t.line
-                                ));
-                            }
-                        }
-                    }
+                    scan_public_only_forbidden_idents(
+                        ir,
+                        source,
+                        (k + 1)..close,
+                        rel_path,
+                        "public fn isolation",
+                        &format!("`fn {fn_name}`"),
+                        &mut violations,
+                    );
                 }
             }
         }

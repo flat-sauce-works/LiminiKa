@@ -31,8 +31,8 @@ use crate::gates::c_header_parity::{C_TYPES_HEADER_REL_PATH, parse_c_header_defi
 #[cfg(test)]
 use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, is_ident_cont, is_ident_start, iter_idents, read_ident, skip_ws,
-    strip_comments_preserve_lines, strip_literals_preserve_lines,
+    RepoTree, contains_exact_ident, is_ident_cont, iter_idents, read_ident, skip_balanced_delim,
+    skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 
 /// Parsed C `typedef struct` descriptor extracted from `lmnk_types.h`.
@@ -89,39 +89,42 @@ fn strip_use_statements(code: &str) -> String {
     out
 }
 
-/// Strips `struct <Name> { ... }` definitions from Rust code so field declarations inside the
-/// struct body do not count as reads or writes.
-fn strip_struct_definitions(code: &str) -> String {
+/// Skips a brace-delimited body `{ ... }` starting at `bytes[start] == b'{'`, emitting one `\n`
+/// per newline inside the skipped span so line numbers stay aligned.
+fn skip_braced_preserve_lines(bytes: &[u8], start: usize, out: &mut String) -> usize {
+    let end = skip_balanced_delim(bytes, start, b'{', b'}');
+    for &b in &bytes[start..end] {
+        if b == b'\n' {
+            out.push('\n');
+        }
+    }
+    end
+}
+
+/// Strips brace-delimited definitions matching `keyword` (and optional exact `target_name`).
+fn strip_keyword_braced_blocks(
+    code: &str,
+    keyword: &str,
+    target_name: Option<&str>,
+    stop_bytes: &[u8],
+) -> String {
     let bytes = code.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n);
     let mut i = 0usize;
     while i < n {
         if let Some((ident, next)) = read_ident(code, i) {
-            if ident == "struct" {
+            if ident == keyword {
                 let name_pos = skip_ws(bytes, next);
-                if let Some((_, after_name)) = read_ident(code, name_pos) {
+                if let Some((name, after_name)) = read_ident(code, name_pos)
+                    && target_name.is_none_or(|t| t == name)
+                {
                     let mut j = after_name;
-                    while j < n && !matches!(bytes[j], b'{' | b';' | b'(') {
+                    while j < n && !stop_bytes.contains(&bytes[j]) {
                         j += 1;
                     }
                     if j < n && bytes[j] == b'{' {
-                        let mut depth = 0usize;
-                        while j < n {
-                            if bytes[j] == b'{' {
-                                depth += 1;
-                            } else if bytes[j] == b'}' {
-                                depth = depth.saturating_sub(1);
-                                if depth == 0 {
-                                    j += 1;
-                                    break;
-                                }
-                            } else if bytes[j] == b'\n' {
-                                out.push('\n');
-                            }
-                            j += 1;
-                        }
-                        i = j;
+                        i = skip_braced_preserve_lines(bytes, j, &mut out);
                         continue;
                     }
                 }
@@ -137,53 +140,15 @@ fn strip_struct_definitions(code: &str) -> String {
     out
 }
 
+/// Strips `struct <Name> { ... }` definitions from Rust code so field declarations inside the
+/// struct body do not count as reads or writes.
+fn strip_struct_definitions(code: &str) -> String {
+    strip_keyword_braced_blocks(code, "struct", None, b"{;(")
+}
+
 /// Strips the body of a named Rust function `fn <target>(...) { ... }` from stripped Rust code.
 fn strip_named_fn_body(code: &str, target_fn: &str) -> String {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(n);
-    let mut i = 0usize;
-    while i < n {
-        if let Some((ident, next)) = read_ident(code, i) {
-            if ident == "fn" {
-                let name_pos = skip_ws(bytes, next);
-                if let Some((name, after_name)) = read_ident(code, name_pos)
-                    && name == target_fn
-                {
-                    let mut j = after_name;
-                    while j < n && bytes[j] != b'{' && bytes[j] != b';' {
-                        j += 1;
-                    }
-                    if j < n && bytes[j] == b'{' {
-                        let mut depth = 0usize;
-                        while j < n {
-                            if bytes[j] == b'{' {
-                                depth += 1;
-                            } else if bytes[j] == b'}' {
-                                depth = depth.saturating_sub(1);
-                                if depth == 0 {
-                                    j += 1;
-                                    break;
-                                }
-                            } else if bytes[j] == b'\n' {
-                                out.push('\n');
-                            }
-                            j += 1;
-                        }
-                        i = j;
-                        continue;
-                    }
-                }
-            }
-            out.push_str(ident);
-            i = next;
-        } else {
-            let ch = code[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
+    strip_keyword_braced_blocks(code, "fn", Some(target_fn), b"{;")
 }
 
 /// Extracts all monitored bit-flag `pub const <NAME>:` symbols from ledger sources (excluding
@@ -266,20 +231,7 @@ pub fn has_field_read(code: &str, field: &str) -> bool {
                 }
                 // Check for indexed element assignment `.field[...] = expr`.
                 if p < n && bytes[p] == b'[' {
-                    let mut depth = 0usize;
-                    while p < n {
-                        if bytes[p] == b'[' {
-                            depth += 1;
-                        } else if bytes[p] == b']' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                p += 1;
-                                break;
-                            }
-                        }
-                        p += 1;
-                    }
-                    p = skip_ws(bytes, p);
+                    p = skip_ws(bytes, skip_balanced_delim(bytes, p, b'[', b']'));
                     if p < n && bytes[p] == b'=' && bytes.get(p + 1) != Some(&b'=') {
                         i = p + 1;
                         continue;
@@ -349,20 +301,7 @@ pub fn has_field_write(code_without_structs: &str, field: &str) -> bool {
             {
                 let mut p = skip_ws(bytes, after);
                 if p < n && bytes[p] == b'[' {
-                    let mut depth = 0usize;
-                    while p < n {
-                        if bytes[p] == b'[' {
-                            depth += 1;
-                        } else if bytes[p] == b']' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                p += 1;
-                                break;
-                            }
-                        }
-                        p += 1;
-                    }
-                    p = skip_ws(bytes, p);
+                    p = skip_ws(bytes, skip_balanced_delim(bytes, p, b'[', b']'));
                 }
                 if p < n && bytes[p] == b'=' && bytes.get(p + 1) != Some(&b'=') {
                     return true;
@@ -819,27 +758,6 @@ pub fn audit_reserved_rejection_test_coverage(
         }
     }
     violations
-}
-
-fn contains_exact_ident(code: &str, needle: &str) -> bool {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let m = needle.len();
-    if m == 0 || m > n || !is_ident_start(needle.as_bytes()[0]) {
-        return false;
-    }
-    let mut start = 0usize;
-    while let Some(rel) = code[start..].find(needle) {
-        let idx = start + rel;
-        let prev_ok = idx == 0 || !is_ident_cont(bytes[idx - 1]);
-        let after = idx + m;
-        let next_ok = after == n || !is_ident_cont(bytes[after]);
-        if prev_ok && next_ok {
-            return true;
-        }
-        start = after;
-    }
-    false
 }
 
 /// Runs Static Wire Contract 1 and Static Layout Contract 2 across the live repository using `tree`.

@@ -4,7 +4,6 @@
 //! Write-only Markdown and Mermaid renderer for `docs/maps/VERIFICATION_MAP.md`
 //! derived strictly from [`crate::envelope`] declarative specifications.
 
-use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
@@ -241,30 +240,11 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
 /// Verifies that `docs/maps/VERIFICATION_MAP.md` exists and matches live envelope state
 /// exactly, failing closed if missing or stale.
 pub fn check_verification_map_freshness(repo_root: &Path) -> Vec<String> {
-    let map_path = repo_root.join(VERIFICATION_MAP_REL_PATH);
-    if !map_path.is_file() {
-        return vec![format!(
-            "Verification map gate: missing {VERIFICATION_MAP_REL_PATH}; generate with \
-             `cargo xtask --verification-map --output {VERIFICATION_MAP_REL_PATH}`"
-        )];
-    }
-    let expected = render_verification_map_md(repo_root);
-    let Ok(actual) = fs::read_to_string(&map_path) else {
-        return vec![format!(
-            "Verification map gate: failed to read {VERIFICATION_MAP_REL_PATH}"
-        )];
-    };
-    if actual.contains('\r') {
-        return vec![format!(
-            "Verification map gate: {VERIFICATION_MAP_REL_PATH} contains CR (`\\r`); regenerate \
-             with `cargo xtask --verification-map --output {VERIFICATION_MAP_REL_PATH}`"
-        )];
-    }
-    if actual != expected {
-        return vec![format!(
-            "Verification map gate: {VERIFICATION_MAP_REL_PATH} is stale; regenerate with \
-             `cargo xtask --verification-map --output {VERIFICATION_MAP_REL_PATH}`"
-        )];
-    }
-    Vec::new()
+    super::check_rendered_file_freshness(
+        repo_root,
+        VERIFICATION_MAP_REL_PATH,
+        "Verification map gate",
+        "--verification-map",
+        || render_verification_map_md(repo_root),
+    )
 }

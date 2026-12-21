@@ -25,7 +25,8 @@ use crate::envelope::{
 #[cfg(test)]
 use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, line_number_at, parse_ci_job_blocks, read_ident, skip_ws, strip_hash_comments,
+    RepoTree, iter_all_attributes_with_spans, line_number_at, parse_ci_job_blocks, read_ident,
+    skip_balanced_delim, skip_ws, strip_hash_comments,
 };
 
 /// Pure scanner detecting copyleft or non-permissive license keywords in text (case-insensitive).
@@ -92,49 +93,17 @@ pub fn check_copyleft_keywords(repo_root: &Path) -> Vec<String> {
     }
 }
 
-/// Extracts all outer attribute blocks `(start_byte, end_byte, compact_text)` from
-/// comment/literal-stripped Rust source while preserving `#[cfg(test)]` modules.
-/// Handles optional ASCII whitespace between `#` and `[` (e.g. `# [ignore]`).
+/// Extracts outer attribute blocks `(start_byte, end_byte, compact_bracket_text)` via the shared
+/// scanner primitive (preserving `#[cfg(test)]` modules).
 fn iter_outer_attributes(code: &str) -> Vec<(usize, usize, String)> {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        if bytes[i] == b'#' {
-            let start = i;
-            let bracket_pos = skip_ws(bytes, i + 1);
-            if bracket_pos < n && bytes[bracket_pos] == b'[' {
-                let mut depth = 0usize;
-                let mut j = bracket_pos;
-                while j < n {
-                    if bytes[j] == b'[' {
-                        depth += 1;
-                    } else if bytes[j] == b']' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            j += 1;
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                let compact: String = code[start..j]
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
-                out.push((start, j, compact));
-                i = j;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
+    iter_all_attributes_with_spans(code)
+        .into_iter()
+        .filter_map(|(start, end, is_inner, compact)| (!is_inner).then_some((start, end, compact)))
+        .collect()
 }
 
 fn attr_is_test_marker(compact: &str) -> bool {
-    let Some(inner) = compact.strip_prefix("#[").and_then(|s| s.strip_suffix(']')) else {
+    let Some(inner) = compact.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
         return false;
     };
     inner == "test" || inner.ends_with("::test")
@@ -193,7 +162,7 @@ fn meta_contains_ignore(meta: &str) -> bool {
 }
 
 fn attr_is_ignore_marker(compact: &str) -> bool {
-    let Some(inner) = compact.strip_prefix("#[").and_then(|s| s.strip_suffix(']')) else {
+    let Some(inner) = compact.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
         return false;
     };
     meta_contains_ignore(inner)
@@ -207,29 +176,13 @@ fn find_attached_fn_name(code: &str, attr_end: usize) -> Option<String> {
     let mut pos = attr_end;
     while pos < n {
         pos = skip_ws(bytes, pos);
-        if pos >= n {
-            break;
-        }
-        if bytes[pos] == b';' || bytes[pos] == b'{' || bytes[pos] == b'}' {
+        if pos >= n || matches!(bytes[pos], b';' | b'{' | b'}') {
             break;
         }
         if bytes[pos] == b'#' {
             let bracket_pos = skip_ws(bytes, pos + 1);
             if bracket_pos < n && bytes[bracket_pos] == b'[' {
-                let mut depth = 0usize;
-                pos = bracket_pos;
-                while pos < n {
-                    if bytes[pos] == b'[' {
-                        depth += 1;
-                    } else if bytes[pos] == b']' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            pos += 1;
-                            break;
-                        }
-                    }
-                    pos += 1;
-                }
+                pos = skip_balanced_delim(bytes, bracket_pos, b'[', b']');
                 continue;
             }
         }
@@ -252,21 +205,7 @@ fn find_attached_fn_name(code: &str, attr_end: usize) -> Option<String> {
             if ident == "pub" {
                 let p = skip_ws(bytes, pos);
                 if p < n && bytes[p] == b'(' {
-                    let mut depth = 0usize;
-                    let mut j = p;
-                    while j < n {
-                        if bytes[j] == b'(' {
-                            depth += 1;
-                        } else if bytes[j] == b')' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                j += 1;
-                                break;
-                            }
-                        }
-                        j += 1;
-                    }
-                    pos = j;
+                    pos = skip_balanced_delim(bytes, p, b'(', b')');
                 }
             }
             continue;
@@ -512,6 +451,33 @@ fn is_valid_slug(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn check_ring_and_branch_coverage<T>(
+    items: &[T],
+    gate_label: &str,
+    noun: &str,
+    segment_of: impl Fn(&T) -> CircularSegment,
+    branch_of: impl Fn(&T) -> EnvelopeBranch,
+    violations: &mut Vec<String>,
+) {
+    for seg in CircularSegment::ALL {
+        if !items.iter().any(|it| segment_of(it) == seg) {
+            violations.push(format!(
+                "{gate_label}: circular ring segment `{}. {}` has zero {noun}",
+                seg.ordinal(),
+                seg.label()
+            ));
+        }
+    }
+    for br in EnvelopeBranch::ALL {
+        if !items.iter().any(|it| branch_of(it) == br) {
+            violations.push(format!(
+                "{gate_label}: Envelope branch `{}` has zero {noun}",
+                br.label()
+            ));
+        }
+    }
+}
+
 /// Verifies every obligation and typed anchor in [`INVARIANT_OBLIGATIONS`] using [`RepoTree`].
 pub fn check_invariant_obligations(
     repo_root: &Path,
@@ -667,23 +633,14 @@ pub fn check_invariant_obligations(
         }
     }
 
-    for seg in CircularSegment::ALL {
-        if !obligations.iter().any(|ob| ob.segment == seg) {
-            violations.push(format!(
-                "Verification envelope: circular ring segment `{}. {}` has zero invariant coverage",
-                seg.ordinal(),
-                seg.label()
-            ));
-        }
-    }
-    for br in EnvelopeBranch::ALL {
-        if !obligations.iter().any(|ob| ob.branch == br) {
-            violations.push(format!(
-                "Verification envelope: Envelope branch `{}` has zero invariant coverage",
-                br.label()
-            ));
-        }
-    }
+    check_ring_and_branch_coverage(
+        obligations,
+        "Verification envelope",
+        "invariant coverage",
+        |ob| ob.segment,
+        |ob| ob.branch,
+        &mut violations,
+    );
 
     violations
 }
@@ -750,23 +707,14 @@ pub fn check_boundary_cells(
             ));
         }
     }
-    for seg in CircularSegment::ALL {
-        if !cells.iter().any(|c| c.segment == seg) {
-            violations.push(format!(
-                "Boundary cell gate: circular ring segment `{}. {}` has zero boundary cells",
-                seg.ordinal(),
-                seg.label()
-            ));
-        }
-    }
-    for br in EnvelopeBranch::ALL {
-        if !cells.iter().any(|c| c.branch == br) {
-            violations.push(format!(
-                "Boundary cell gate: Envelope branch `{}` has zero boundary cells",
-                br.label()
-            ));
-        }
-    }
+    check_ring_and_branch_coverage(
+        cells,
+        "Boundary cell gate",
+        "boundary cells",
+        |c| c.segment,
+        |c| c.branch,
+        &mut violations,
+    );
     violations
 }
 

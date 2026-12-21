@@ -624,6 +624,10 @@ fn normalize_output_identity_key(path: &Path) -> String {
     stripped.to_lowercase()
 }
 
+/// Intentionally fail-closed across both default case-insensitive APFS and case-sensitive APFS
+/// volumes: normalizing to lowercase may conservatively reject case-distinct sibling output paths
+/// as aliased on case-sensitive macOS mounts, but never permits colliding outputs to overwrite
+/// each other across OS mounts.
 #[cfg(target_os = "macos")]
 fn normalize_output_identity_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()

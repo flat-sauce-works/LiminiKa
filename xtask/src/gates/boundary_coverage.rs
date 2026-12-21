@@ -24,8 +24,8 @@ use crate::gates::verification::verify_rust_test_anchor_in_code;
 #[cfg(test)]
 use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, is_ident_cont, parse_rust_enum_variants_from_code, read_ident, skip_ws,
-    strip_comments_preserve_lines, strip_literals_preserve_lines,
+    RepoTree, contains_exact_ident, is_ident_cont, parse_rust_enum_variants_from_code, read_ident,
+    skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 
 fn has_call_site(code: &str, fn_name: &str) -> bool {
@@ -192,17 +192,8 @@ pub fn has_c_err_assertion_in_test_code(ffi_test_code: &str, macro_name: &str) -
         {
             continue;
         }
-        let bytes = raw_line.as_bytes();
-        let mut start = 0usize;
-        while let Some(rel) = raw_line[start..].find(macro_name) {
-            let idx = start + rel;
-            let prev_ok = idx == 0 || !is_ident_cont(bytes[idx - 1]);
-            let after = idx + macro_name.len();
-            let next_ok = after == bytes.len() || !is_ident_cont(bytes[after]);
-            if prev_ok && next_ok {
-                return true;
-            }
-            start = after;
+        if contains_exact_ident(raw_line, macro_name) {
+            return true;
         }
     }
     false

@@ -13,7 +13,8 @@ use crate::envelope::{
     RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::scanner::{
-    ParsedRustFile, RepoTree, iter_idents, line_number_at, parse_manifest_deps, read_ident, skip_ws,
+    ParsedRustFile, RepoTree, iter_idents, line_number_at, parse_manifest_deps, read_ident,
+    skip_balanced_delim, skip_ws,
 };
 
 struct LockPackage {
@@ -102,17 +103,27 @@ fn validate_lock_pkg_deps(
     }
 }
 
+fn load_root_lock_and_zero_ext(
+    repo_root: &Path,
+) -> Result<(Vec<LockPackage>, BTreeSet<&'static str>), String> {
+    let text = fs::read_to_string(repo_root.join("Cargo.lock"))
+        .map_err(|_| "Lockfile gate: missing Cargo.lock".to_string())?;
+    let zero_ext_pkgs = WORKSPACE_CRATES
+        .iter()
+        .filter(|s| s.is_root_member && s.zero_external_deps_transitive)
+        .map(|s| s.pkg_name)
+        .collect();
+    Ok((parse_cargo_lock(&text), zero_ext_pkgs))
+}
+
 /// Verifies per-crate external dependency policy across root `Cargo.lock` directly from
 /// [`WORKSPACE_CRATES`].
 pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
-    let mut violations = Vec::new();
-    let lock_path = repo_root.join("Cargo.lock");
-    let Ok(text) = fs::read_to_string(&lock_path) else {
-        violations.push("Lockfile gate: missing Cargo.lock".to_string());
-        return violations;
+    let (pkgs, zero_ext_pkgs) = match load_root_lock_and_zero_ext(repo_root) {
+        Ok(v) => v,
+        Err(msg) => return vec![msg],
     };
-
-    let pkgs = parse_cargo_lock(&text);
+    let mut violations = Vec::new();
     let root_specs: Vec<&CrateSpec> = WORKSPACE_CRATES
         .iter()
         .filter(|spec| spec.is_root_member)
@@ -121,12 +132,6 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
         .iter()
         .copied()
         .map(|spec| (spec.pkg_name, spec))
-        .collect();
-    let zero_ext_pkgs: BTreeSet<&str> = root_specs
-        .iter()
-        .copied()
-        .filter(|spec| spec.zero_external_deps_transitive)
-        .map(|spec| spec.pkg_name)
         .collect();
     let mut seen_local = BTreeSet::new();
 
@@ -171,18 +176,11 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
 
 /// Checks lockfile external-dependency policy for a single workspace crate.
 pub fn check_single_crate_lockfile_policy(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
-    let mut violations = Vec::new();
-    let lock_path = repo_root.join("Cargo.lock");
-    let Ok(text) = fs::read_to_string(&lock_path) else {
-        violations.push("Lockfile gate: missing Cargo.lock".to_string());
-        return violations;
+    let (pkgs, zero_ext_pkgs) = match load_root_lock_and_zero_ext(repo_root) {
+        Ok(v) => v,
+        Err(msg) => return vec![msg],
     };
-    let pkgs = parse_cargo_lock(&text);
-    let zero_ext_pkgs: BTreeSet<&str> = WORKSPACE_CRATES
-        .iter()
-        .filter(|s| s.is_root_member && s.zero_external_deps_transitive)
-        .map(|s| s.pkg_name)
-        .collect();
+    let mut violations = Vec::new();
     let Some(pkg) = pkgs
         .iter()
         .find(|p| p.source.is_none() && p.name == spec.pkg_name)
@@ -452,25 +450,10 @@ fn scan_disallowed_std_module_in_code(
                 ));
             }
         } else if bytes[pos] == b'{' {
-            let mut depth = 0usize;
-            let group_start = pos;
-            let mut end = pos;
-            while end < n {
-                if bytes[end] == b'{' {
-                    depth += 1;
-                } else if bytes[end] == b'}' {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        end += 1;
-                        break;
-                    }
-                }
-                end += 1;
-            }
-            let group_slice = &code[group_start..end];
-            for (rel_off, group_ident) in iter_idents(group_slice) {
+            let end = skip_balanced_delim(bytes, pos, b'{', b'}');
+            for (rel_off, group_ident) in iter_idents(&code[pos..end]) {
                 if group_ident == module_name {
-                    let lineno = line_number_at(code, group_start + rel_off);
+                    let lineno = line_number_at(code, pos + rel_off);
                     violations.push(format!(
                         "{gate_label}: {rel_path}:{lineno}: braced `std::{{...{module_name}...}}` \
                          import is forbidden in `{crate_dir}`"

@@ -88,8 +88,8 @@ fn print_help() {
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy & rustdoc for `x86_64-unknown-linux-gnu`.\n\
            --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
-           --perf-radar         Run local 3-sample Release latency radar (`--avx2`, `--allow-approved-delta`).\n\
-           --avx2               Use `-C target-feature=+avx2` in `target/perf-radar-avx2` with `--perf-radar`.\n\
+           --perf-radar         Run 1-warmup + 5-sample Release latency radar (`--avx2`, `--allow-approved-delta`).\n\
+           --avx2               Use `-C target-feature=+avx2,+fma` in `target/perf-radar-avx2`.\n\
            --allow-approved-delta\n\
                                 Allow `+15%` / `+15 ns` delta in `--perf-radar` while staying `< 100.0 ns`.\n\
            --fast               Run `< 10 s` Fast Inner Loop (envelope + fmt + workspace check).\n\
@@ -262,109 +262,89 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
     }
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-
-    let clippy_ws_status = Command::new(&cargo)
-        .env_remove("RUSTFLAGS")
-        .args([
-            "clippy",
-            "--locked",
-            "--target",
-            UNIX_CHECK_TARGET,
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--",
-            "-D",
-            "warnings",
-        ])
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("failed to execute cargo clippy for `{UNIX_CHECK_TARGET}`: {e}"))?;
-    if !clippy_ws_status.success() {
-        return Err(format!(
-            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`, workspace) failed (exit {:?})",
-            clippy_ws_status.code()
-        ));
-    }
-
-    let clippy_llm_status = Command::new(&cargo)
-        .env_remove("RUSTFLAGS")
-        .args([
-            "clippy",
-            "--locked",
-            "--target",
-            UNIX_CHECK_TARGET,
-            "-p",
-            "liminika-llm",
-            "--no-default-features",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ])
-        .current_dir(root)
-        .status()
-        .map_err(|e| {
-            format!("failed to execute cargo clippy (liminika-llm minimal) for `{UNIX_CHECK_TARGET}`: {e}")
+    let steps: &[(&str, bool, &[&str])] = &[
+        (
+            "clippy (workspace)",
+            false,
+            &[
+                "clippy",
+                "--locked",
+                "--target",
+                UNIX_CHECK_TARGET,
+                "--workspace",
+                "--all-targets",
+                "--all-features",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        (
+            "clippy (liminika-llm minimal)",
+            false,
+            &[
+                "clippy",
+                "--locked",
+                "--target",
+                UNIX_CHECK_TARGET,
+                "-p",
+                "liminika-llm",
+                "--no-default-features",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        (
+            "rustdoc (workspace)",
+            true,
+            &[
+                "doc",
+                "--locked",
+                "--target",
+                UNIX_CHECK_TARGET,
+                "--no-deps",
+                "--workspace",
+                "--all-features",
+                "-j",
+                "1",
+            ],
+        ),
+        (
+            "rustdoc (liminika-llm minimal)",
+            true,
+            &[
+                "doc",
+                "--locked",
+                "--target",
+                UNIX_CHECK_TARGET,
+                "--no-deps",
+                "-p",
+                "liminika-llm",
+                "--no-default-features",
+                "-j",
+                "1",
+            ],
+        ),
+    ];
+    for &(label, set_rustdocflags, step_args) in steps {
+        let mut cmd = Command::new(&cargo);
+        cmd.env_remove("RUSTFLAGS")
+            .args(step_args)
+            .current_dir(root);
+        if set_rustdocflags {
+            cmd.env("RUSTDOCFLAGS", "-D warnings");
+        }
+        let status = cmd.status().map_err(|e| {
+            format!("failed to execute cargo {label} for `{UNIX_CHECK_TARGET}`: {e}")
         })?;
-    if !clippy_llm_status.success() {
-        return Err(format!(
-            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`, liminika-llm minimal) failed (exit {:?})",
-            clippy_llm_status.code()
-        ));
-    }
-
-    let doc_ws_status = Command::new(&cargo)
-        .env_remove("RUSTFLAGS")
-        .env("RUSTDOCFLAGS", "-D warnings")
-        .args([
-            "doc",
-            "--locked",
-            "--target",
-            UNIX_CHECK_TARGET,
-            "--no-deps",
-            "--workspace",
-            "--all-features",
-            "-j",
-            "1",
-        ])
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("failed to execute cargo doc for `{UNIX_CHECK_TARGET}`: {e}"))?;
-    if !doc_ws_status.success() {
-        return Err(format!(
-            "Linux cross-target rustdoc (`{UNIX_CHECK_TARGET}`, workspace) failed (exit {:?})",
-            doc_ws_status.code()
-        ));
-    }
-
-    let doc_llm_status = Command::new(&cargo)
-        .env_remove("RUSTFLAGS")
-        .env("RUSTDOCFLAGS", "-D warnings")
-        .args([
-            "doc",
-            "--locked",
-            "--target",
-            UNIX_CHECK_TARGET,
-            "--no-deps",
-            "-p",
-            "liminika-llm",
-            "--no-default-features",
-            "-j",
-            "1",
-        ])
-        .current_dir(root)
-        .status()
-        .map_err(|e| {
-            format!(
-                "failed to execute cargo doc (liminika-llm minimal) for `{UNIX_CHECK_TARGET}`: {e}"
-            )
-        })?;
-    if !doc_llm_status.success() {
-        return Err(format!(
-            "Linux cross-target rustdoc (`{UNIX_CHECK_TARGET}`, liminika-llm minimal) failed (exit {:?})",
-            doc_llm_status.code()
-        ));
+        if !status.success() {
+            return Err(format!(
+                "Linux cross-target {label} (`{UNIX_CHECK_TARGET}`) failed (exit {:?})",
+                status.code()
+            ));
+        }
     }
 
     println!(
@@ -733,66 +713,46 @@ fn main() -> ExitCode {
         printed_any = true;
     }
 
-    if args.verification_map {
-        let rendered = render::render_verification_map_md(&root);
-        if let Err(e) = emit_diagram(
-            &rendered,
-            args.output.as_deref(),
+    for (enabled, label, rendered) in [
+        (
+            args.verification_map,
             "verification envelope map",
-            printed_any,
-        ) {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
-        printed_any = true;
-    }
-
-    if args.excision_map {
-        let rendered = render::render_excision_map_md(&root);
-        if let Err(e) = emit_diagram(
-            &rendered,
-            args.output.as_deref(),
+            args.verification_map
+                .then(|| Ok(render::render_verification_map_md(&root))),
+        ),
+        (
+            args.excision_map,
             "topological excision map",
-            printed_any,
-        ) {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
-        printed_any = true;
-    }
-
-    if args.boundary_cell_map {
-        let rendered = render::render_boundary_cell_map_md(&root);
-        if let Err(e) = emit_diagram(
-            &rendered,
-            args.output.as_deref(),
+            args.excision_map
+                .then(|| Ok(render::render_excision_map_md(&root))),
+        ),
+        (
+            args.boundary_cell_map,
             "boundary cell map",
-            printed_any,
-        ) {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
-        printed_any = true;
-    }
-
-    if args.abi_manifest {
-        let rendered = match render::render_abi_manifest_json(&root) {
-            Ok(s) => s,
-            Err(e) => {
+            args.boundary_cell_map
+                .then(|| Ok(render::render_boundary_cell_map_md(&root))),
+        ),
+        (
+            args.abi_manifest,
+            "C-ABI contract IR manifest",
+            args.abi_manifest
+                .then(|| render::render_abi_manifest_json(&root)),
+        ),
+    ] {
+        if enabled && let Some(res) = rendered {
+            let content = match res {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = emit_diagram(&content, args.output.as_deref(), label, printed_any) {
                 eprintln!("Error: {e}");
                 return ExitCode::FAILURE;
             }
-        };
-        if let Err(e) = emit_diagram(
-            &rendered,
-            args.output.as_deref(),
-            "C-ABI contract IR manifest",
-            printed_any,
-        ) {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
+            printed_any = true;
         }
-        printed_any = true;
     }
 
     if let Some(ref query) = args.why_locus {

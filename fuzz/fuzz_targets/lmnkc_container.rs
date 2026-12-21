@@ -15,16 +15,19 @@ use liminika_llm::{
     SECTION_CALIBRATION_ENVELOPE, SECTION_CALIBRATION_META, SECTION_CALIBRATION_PRIOR,
     SECTION_CALIBRATION_REFS, SECTION_CALIBRATION_SIMHASH, SECTION_CALIBRATION_STEER,
 };
-use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, verify_container_integrity};
+use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_projection::{
     DEFAULT_SIMHASH_SEED, PairLayout, RademacherSimHash, RobustScalarSummary,
     build_orthonormal_basis, compute_2d_procrustes_phase_deltas_rad, cosine_similarity,
     extract_principal_components, linear_gram_alignment, normalize_in_place,
 };
 use liminika_runtime::{
-    IntegrityPolicy, SigningKeyPort, SlotKek, VerifyingPublicKey, WallClockSec,
-    decode_level1_trace_container, seal_container_sections_with_port,
-    unseal_level2_replay_snapshot,
+    CounterNonceSource, IngressEventKind, IngressSkeletonEntry, IntegrityPolicy,
+    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1TraceBundle, Level2ReplayPayload, ShadowTraceRecord,
+    SigningKeyPort, SlotId, SlotKek, SlotKeyRing, TraceChannel, VerifyingPublicKey, WallClockSec,
+    decode_level1_trace_container, encode_level1_trace_container,
+    seal_container_sections_with_port, seal_level2_replay_snapshot, seal_slot_bytes,
+    unseal_level2_replay_snapshot, unseal_slot_bytes, verify_container_integrity_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
@@ -81,12 +84,25 @@ fn take_slice<'a>(src: &'a [u8], cursor: &mut usize, max_len: usize) -> &'a [u8]
 
 fuzz_target!(|data: &[u8]| {
     // 1. Raw byte path (tests signature, version, alignment, span, and CRC32 rejection).
+    let crypto = AuditedCryptoProvider::new();
     let _ = ContainerView::parse(data);
-    let _ = verify_container_integrity(data, &IntegrityPolicy::AllowUnsigned);
-    let _ = verify_container_integrity(data, &IntegrityPolicy::RequireContentHash);
-    let _ = verify_container_integrity(
+    let _ = verify_container_integrity_with_port(
+        data,
+        &IntegrityPolicy::AllowUnsigned,
+        &crypto,
+        &crypto,
+    );
+    let _ = verify_container_integrity_with_port(
+        data,
+        &IntegrityPolicy::RequireContentHash,
+        &crypto,
+        &crypto,
+    );
+    let _ = verify_container_integrity_with_port(
         data,
         &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        &crypto,
+        &crypto,
     );
 
     let geom = RopeGeometry {
@@ -99,7 +115,6 @@ fuzz_target!(|data: &[u8]| {
     };
     let fp = CalibrationFingerprint::new(0x4C4D_4E4B_4655_5A5A, [0x5Au8; 32], &["probe"], geom);
     let _ = CalibrationProfile::decode(data, &fp);
-    let crypto = AuditedCryptoProvider::new();
     let _ = decode_level1_trace_container(data, &crypto);
     let mut fuzz_kek_raw = [0x3Cu8; 32];
     if let Ok(fuzz_kek) = SlotKek::from_bytes_zeroizing(&mut fuzz_kek_raw) {
@@ -203,13 +218,142 @@ fuzz_target!(|data: &[u8]| {
         signer,
     ) {
         let _ = ContainerView::parse(&sealed);
-        let _ = verify_container_integrity(&sealed, &IntegrityPolicy::AllowUnsigned);
-        let _ = verify_container_integrity(&sealed, &IntegrityPolicy::RequireContentHash);
-        let _ = verify_container_integrity(
+        let _ = verify_container_integrity_with_port(
+            &sealed,
+            &IntegrityPolicy::AllowUnsigned,
+            &crypto,
+            &crypto,
+        );
+        let _ = verify_container_integrity_with_port(
+            &sealed,
+            &IntegrityPolicy::RequireContentHash,
+            &crypto,
+            &crypto,
+        );
+        let _ = verify_container_integrity_with_port(
             &sealed,
             &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+            &crypto,
+            &crypto,
         );
         let _ = CalibrationProfile::decode(&sealed, &fp);
+    }
+
+    // 2b. Structure-aware Level-1 LMNK (profile=3) & Level-2 LMR2 self-framing / cross-format
+    //     transplant fuzzing (`LMSL` <-> `LMR2` rejection under identical SlotKek).
+    if (mode & 0x08) != 0 {
+        let mut rec = ShadowTraceRecord::empty();
+        rec.step_index = u64::from(mode);
+        rec.space_id = u32::from(body[0] & 0x0F);
+        rec.space_epoch = u32::from(body[1]);
+        rec.selected_cost = u32::from(body[2]);
+        rec.selected_branch_tag = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        rec.channel = TraceChannel::Routine.code();
+        rec.shadow_status = 2;
+        rec.outcome_lacuna = 1;
+        rec.selected_slot = 0;
+
+        let mut ing = IngressSkeletonEntry::empty();
+        ing.step_index = u64::from(mode);
+        ing.now_unix_sec = u64::from(body[1]) * 60;
+        ing.space_id = u32::from(body[0] & 0x0F);
+        ing.query_sig = rec.selected_branch_tag;
+        ing.event_kind = IngressEventKind::PublicNominal;
+        ing.conflict_q7 = body[2] & 0x7F;
+        ing.hop_budget = 4;
+
+        let bundle = Level1TraceBundle {
+            public_base_crc32: fp.crc32(),
+            critical_overflow_count: 0,
+            routine_coalesced_count: 0,
+            records: vec![rec],
+            ingress: vec![ing],
+        };
+        let mut l1_digest = [0xAAu8; 32];
+        if let Ok(lvl1) = encode_level1_trace_container(&bundle, &crypto) {
+            let (decoded, digest) = decode_level1_trace_container(&lvl1, &crypto)
+                .expect("freshly encoded Level-1 trace container must decode");
+            assert_eq!(decoded.records.len(), 1);
+            assert_eq!(decoded.ingress.len(), 1);
+            l1_digest = digest;
+            let mut mutated_l1 = lvl1;
+            let flip_at = usize::from(body[2]) % mutated_l1.len();
+            mutated_l1[flip_at] ^= 0x01;
+            let _ = decode_level1_trace_container(&mutated_l1, &crypto);
+        }
+        let mut lmr2_kek_raw = [0x5Du8; 32];
+        if let Ok(lmr2_kek) = SlotKek::from_bytes_zeroizing(&mut lmr2_kek_raw) {
+            let nonce_src = CounterNonceSource::new(u64::from(mode) + 7);
+            let payload = Level2ReplayPayload {
+                public_base_crc32: fp.crc32(),
+                level1_blake3: l1_digest,
+                confined_records: &[rec],
+                opaque_payload: &body[..body.len().min(64)],
+            };
+            if let Ok(sealed_l2) =
+                seal_level2_replay_snapshot(&payload, &lmr2_kek, &crypto, &nonce_src)
+            {
+                assert!(
+                    unseal_level2_replay_snapshot(
+                        &sealed_l2,
+                        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                        &lmr2_kek,
+                        &crypto,
+                    )
+                    .is_ok()
+                );
+                // PQ self-framing LMR2 header_bytes@8..10 mutation & min_seal_scheme downgrade.
+                let mut bad_l2 = sealed_l2.clone();
+                bad_l2[8] ^= 0x08;
+                assert!(
+                    unseal_level2_replay_snapshot(
+                        &bad_l2,
+                        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                        &lmr2_kek,
+                        &crypto,
+                    )
+                    .is_err()
+                );
+                assert!(
+                    unseal_level2_replay_snapshot(
+                        &sealed_l2,
+                        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305 + 1,
+                        &lmr2_kek,
+                        &crypto,
+                    )
+                    .is_err()
+                );
+                // Cross-format LMR2 -> LMSL transplant under identical SlotKek MUST fail closed.
+                let mut same_kek_raw = [0x5Du8; 32];
+                if let Ok(same_kek) = SlotKek::from_bytes_zeroizing(&mut same_kek_raw)
+                    && let Ok(ring) = SlotKeyRing::new(same_kek, None)
+                {
+                    assert!(
+                        unseal_slot_bytes(&sealed_l2, SlotId::SlotA, [0x11; 32], 1, &ring, &crypto)
+                            .is_err()
+                    );
+                    if let Ok(lmsl) = seal_slot_bytes(
+                        b"LMNK",
+                        SlotId::SlotA,
+                        1,
+                        [0x11; 32],
+                        &ring,
+                        &crypto,
+                        &nonce_src,
+                    ) {
+                        assert!(
+                            unseal_level2_replay_snapshot(
+                                &lmsl,
+                                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                &lmr2_kek,
+                                &crypto,
+                            )
+                            .is_err()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // 3. Projection finite-float guard fuzzing over raw f32 bit patterns (NaN / Inf / f32::MAX).

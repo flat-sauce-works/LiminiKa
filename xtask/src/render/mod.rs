@@ -26,3 +26,41 @@ pub use self::benchmarks::{BenchmarkRenderStatus, check_benchmarks_file, render_
 pub use self::boundary_cell_map::{check_boundary_cell_map_freshness, render_boundary_cell_map_md};
 pub use self::excision_map::{check_excision_map_freshness, render_excision_map_md};
 pub use self::verification_map::{check_verification_map_freshness, render_verification_map_md};
+
+use std::fs;
+use std::path::Path;
+
+/// Verifies that a rendered LF-only generated file at `rel_path` exists and matches `expected`
+/// verbatim, failing closed on missing file, read error, CR bytes, or stale contents.
+pub(crate) fn check_rendered_file_freshness(
+    repo_root: &Path,
+    rel_path: &str,
+    gate_label: &str,
+    regen_flag: &str,
+    render_expected: impl FnOnce() -> String,
+) -> Vec<String> {
+    let map_path = repo_root.join(rel_path);
+    if !map_path.is_file() {
+        return vec![format!(
+            "{gate_label}: missing {rel_path}; generate with \
+             `cargo xtask {regen_flag} --output {rel_path}`"
+        )];
+    }
+    let expected = render_expected();
+    let Ok(actual) = fs::read_to_string(&map_path) else {
+        return vec![format!("{gate_label}: failed to read {rel_path}")];
+    };
+    if actual.contains('\r') {
+        return vec![format!(
+            "{gate_label}: {rel_path} contains CR (`\\r`); regenerate with \
+             `cargo xtask {regen_flag} --output {rel_path}`"
+        )];
+    }
+    if actual != expected {
+        return vec![format!(
+            "{gate_label}: {rel_path} is stale; regenerate with \
+             `cargo xtask {regen_flag} --output {rel_path}`"
+        )];
+    }
+    Vec::new()
+}

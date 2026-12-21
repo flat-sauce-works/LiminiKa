@@ -30,8 +30,7 @@ use liminika_liminal::{
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause,
 };
 use liminika_platform_crypto::{
-    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, compute_blake3_bytes,
-    decode_lmnkl_for_space, encode_lmnkl, verify_container_integrity, verify_lmnkp,
+    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, compute_blake3_bytes, verify_lmnkp,
 };
 use liminika_platform_fs::validate_local_output_path;
 use liminika_runtime::{
@@ -41,8 +40,9 @@ use liminika_runtime::{
     SealedSlotPipeline, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceStateMeta,
     SpaceStateStore, SpecCompileError, StateIoError, StateLoadExpectation, StateStoreError,
     WallClockSec, compile_lmnk_source_to_graph, compile_spec_to_blueprint,
-    compute_space_binding_blake3, compute_topology_crc32, default_runtime_bounds,
-    default_runtime_residual, digest_to_hex, unseal_slot_bytes,
+    compute_space_binding_blake3, compute_topology_crc32, decode_lmnkl_for_space_with_port,
+    default_runtime_bounds, default_runtime_residual, digest_to_hex, encode_lmnkl_with_port,
+    unseal_slot_bytes, verify_container_integrity_with_port,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -225,7 +225,16 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     )
     .expect("unseal valid LMSL envelope");
     let valid_inner = unsealed.inner_lmnk.clone();
-    assert!(decode_lmnkl_for_space(&valid_inner, expect, &policy).is_ok());
+    assert!(
+        decode_lmnkl_for_space_with_port(
+            &valid_inner,
+            expect,
+            &policy,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        )
+        .is_ok()
+    );
 
     // 2. 0-byte truncation (both outer LMSL and inner LMNK).
     assert_eq!(
@@ -242,7 +251,13 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         SlotSealError::MalformedEnvelope
     );
     assert!(matches!(
-        decode_lmnkl_for_space(&[], expect, &policy),
+        decode_lmnkl_for_space_with_port(
+            &[],
+            expect,
+            &policy,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        ),
         Err(StateIoError::Integrity(IntegrityError::Container(
             ContainerError::BufferTooSmall
         )))
@@ -299,7 +314,14 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         let mut flipped = valid_inner.clone();
         flipped[off] ^= 1u8 << ((off % 8) as u8);
         assert!(
-            decode_lmnkl_for_space(&flipped, expect, &policy).is_err(),
+            decode_lmnkl_for_space_with_port(
+                &flipped,
+                expect,
+                &policy,
+                &AuditedCryptoProvider,
+                &AuditedCryptoProvider,
+            )
+            .is_err(),
             "1-bit bitrot at inner LMNK offset {off}/{} must be rejected",
             valid_inner.len()
         );
@@ -317,7 +339,13 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     )
     .expect("seal non-zero timestamp .lmnkl");
     assert_eq!(
-        decode_lmnkl_for_space(&bad_ts_lmnkl, expect, &IntegrityPolicy::RequireContentHash),
+        decode_lmnkl_for_space_with_port(
+            &bad_ts_lmnkl,
+            expect,
+            &IntegrityPolicy::RequireContentHash,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        ),
         Err(StateIoError::Container(ContainerError::Corrupted))
     );
     let bad_prof_lmnkl = seal_container_sections(
@@ -330,10 +358,12 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     )
     .expect("seal wrong-profile .lmnkl");
     assert_eq!(
-        decode_lmnkl_for_space(
+        decode_lmnkl_for_space_with_port(
             &bad_prof_lmnkl,
             expect,
-            &IntegrityPolicy::RequireContentHash
+            &IntegrityPolicy::RequireContentHash,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
         ),
         Err(StateIoError::Container(ContainerError::Corrupted))
     );
@@ -466,7 +496,12 @@ fn store_error_boundary_matrix_covers_all_variants() {
     )
     .expect("seal hash-only container");
     assert!(matches!(
-        verify_container_integrity(&unsigned_hash, &IntegrityPolicy::RequireSignature(vk)),
+        verify_container_integrity_with_port(
+            &unsigned_hash,
+            &IntegrityPolicy::RequireSignature(vk),
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        ),
         Err(IntegrityError::PolicyRequirementUnmet)
     ));
 
@@ -484,7 +519,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     .unwrap();
     missing_flags_buf.truncate(n);
     assert_eq!(
-        decode_lmnkl_for_space(
+        decode_lmnkl_for_space_with_port(
             &missing_flags_buf,
             StateLoadExpectation {
                 topology_crc32: 0,
@@ -492,7 +527,9 @@ fn store_error_boundary_matrix_covers_all_variants() {
                 is_local_only: true,
                 parent_count: 0,
             },
-            &IntegrityPolicy::AllowUnsigned
+            &IntegrityPolicy::AllowUnsigned,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
         ),
         Err(StateIoError::MissingLocalSnapshotFlags)
     );
@@ -505,12 +542,15 @@ fn store_error_boundary_matrix_covers_all_variants() {
         is_local_only: true,
         parent_count: 1,
     };
-    let unsigned_lmnkl = encode_lmnkl(&state, None).expect("encode unsigned lmnkl");
+    let unsigned_lmnkl = encode_lmnkl_with_port(&state, &AuditedCryptoProvider, None)
+        .expect("encode unsigned lmnkl");
     assert!(matches!(
-        decode_lmnkl_for_space(
+        decode_lmnkl_for_space_with_port(
             &unsigned_lmnkl,
             expect_local,
-            &IntegrityPolicy::RequireSignature(vk)
+            &IntegrityPolicy::RequireSignature(vk),
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
         ),
         Err(StateIoError::Integrity(
             IntegrityError::PolicyRequirementUnmet

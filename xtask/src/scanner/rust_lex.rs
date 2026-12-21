@@ -263,9 +263,50 @@ pub fn read_ident(text: &str, idx: usize) -> Option<(&str, usize)> {
     Some((&text[idx..end], end))
 }
 
+/// Skips a balanced delimiter group starting at `bytes[start] == open` (`[`/`]`/`(`/`)`/`{`/`}`),
+/// returning the index immediately after the matching `close` (or `bytes.len()` if unclosed).
+pub fn skip_balanced_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+    let mut depth = 0usize;
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == open {
+            depth += 1;
+        } else if bytes[j] == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return j + 1;
+            }
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Returns `true` when `code` contains `needle` as a standalone ASCII identifier token.
+pub fn contains_exact_ident(code: &str, needle: &str) -> bool {
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let m = needle.len();
+    if m == 0 || m > n || !is_ident_start(needle.as_bytes()[0]) {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = code[start..].find(needle) {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || !is_ident_cont(bytes[idx - 1]);
+        let after = idx + m;
+        let next_ok = after == n || !is_ident_cont(bytes[after]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
 /// Extracts all inner (`#![...]`) and outer (`#[...]`) attribute blocks from stripped Rust code,
-/// returning `(byte_offset, is_inner, whitespace_free_bracket_text)`.
-pub fn iter_all_attributes(code: &str) -> Vec<(usize, bool, String)> {
+/// returning `(start_byte, end_byte, is_inner, whitespace_free_bracket_text)`.
+pub fn iter_all_attributes_with_spans(code: &str) -> Vec<(usize, usize, bool, String)> {
     let bytes = code.as_bytes();
     let n = bytes.len();
     let mut out = Vec::new();
@@ -280,25 +321,12 @@ pub fn iter_all_attributes(code: &str) -> Vec<(usize, bool, String)> {
             }
             j = skip_ws(bytes, j);
             if j < n && bytes[j] == b'[' {
-                let mut depth = 0usize;
-                let mut k = j;
-                while k < n {
-                    if bytes[k] == b'[' {
-                        depth += 1;
-                    } else if bytes[k] == b']' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            k += 1;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
+                let k = skip_balanced_delim(bytes, j, b'[', b']');
                 let compact: String = code[j..k]
                     .chars()
                     .filter(|c| !c.is_ascii_whitespace())
                     .collect();
-                out.push((i, is_inner, compact));
+                out.push((i, k, is_inner, compact));
                 i = k;
                 continue;
             }
@@ -306,6 +334,15 @@ pub fn iter_all_attributes(code: &str) -> Vec<(usize, bool, String)> {
         i += 1;
     }
     out
+}
+
+/// Extracts all inner (`#![...]`) and outer (`#[...]`) attribute blocks from stripped Rust code,
+/// returning `(byte_offset, is_inner, whitespace_free_bracket_text)`.
+pub fn iter_all_attributes(code: &str) -> Vec<(usize, bool, String)> {
+    iter_all_attributes_with_spans(code)
+        .into_iter()
+        .map(|(start, _, is_inner, compact)| (start, is_inner, compact))
+        .collect()
 }
 
 /// Extracts all top-level variant names of `pub enum <enum_name> { ... }` from attribute-free

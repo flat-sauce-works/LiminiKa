@@ -19,14 +19,12 @@ use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use liminika_codec::{
-    CONTENT_HASH_BYTES, CryptoError, DormantSpaceState, HashAlgorithm, IntegrityError,
-    IntegrityPolicy, IntegrityReport, LmnkPackageError, MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES,
-    PUBLIC_KEY_BYTES, SECRET_KEY_SEED_BYTES, SIGNATURE_BYTES, SigScheme, SignatureVerifier,
-    SigningKeyPort, SlotKek, StateIoError, StateLoadExpectation, StateSealCipher, TempNonceSource,
-    VerifiedPackage, VerifyingPublicKey, build_archive_sig_message, build_container_sig_message,
-    decode_lmnkl_for_space_with_port, encode_lmnkl_with_port, pack_lmnk_bytes_to_lmnkp_with_port,
-    verify_archive_entries_integrity_with_port, verify_container_integrity_with_port,
-    verify_lmnkp_bytes_with_port, verify_lmnkp_with_port,
+    CONTENT_HASH_BYTES, CryptoError, HashAlgorithm, IntegrityError, IntegrityPolicy,
+    LmnkPackageError, MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES, PUBLIC_KEY_BYTES,
+    SECRET_KEY_SEED_BYTES, SIGNATURE_BYTES, SigScheme, SignatureVerifier, SigningKeyPort, SlotKek,
+    StateSealCipher, TempNonceSource, VerifiedPackage, VerifyingPublicKey,
+    build_archive_sig_message, build_container_sig_message, verify_lmnkp_bytes_with_port,
+    verify_lmnkp_with_port,
 };
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -379,90 +377,6 @@ pub fn validate_verifying_key_slice(bytes: &[u8]) -> Result<VerifyingPublicKey, 
     VerifyingPublicKey::from_slice_with_port(bytes, &AuditedCryptoProvider)
 }
 
-/// Verifies a unified `LMNK` (`0x0000_0A00`) binary container via [`AuditedCryptoProvider`].
-///
-/// # Errors
-/// Returns [`IntegrityError`] on corruption, tampering, or unmet [`IntegrityPolicy`].
-pub fn verify_container_integrity(
-    bytes: &[u8],
-    policy: &IntegrityPolicy,
-) -> Result<IntegrityReport, IntegrityError> {
-    verify_container_integrity_with_port(
-        bytes,
-        policy,
-        &AuditedCryptoProvider,
-        &AuditedCryptoProvider,
-    )
-}
-
-/// Verifies `.lmnkp` archive integrity entries via [`AuditedCryptoProvider`].
-///
-/// # Errors
-/// Returns [`IntegrityError`] on corruption, tampering, or unmet [`IntegrityPolicy`].
-pub fn verify_archive_entries_integrity(
-    entries: &[(&str, &[u8])],
-    policy: &IntegrityPolicy,
-) -> Result<IntegrityReport, IntegrityError> {
-    verify_archive_entries_integrity_with_port(
-        entries,
-        policy,
-        &AuditedCryptoProvider,
-        &AuditedCryptoProvider,
-    )
-}
-
-/// Encodes [`DormantSpaceState`] into inner `.lmnkl` v1 bytes sealed via [`AuditedCryptoProvider`].
-///
-/// # Errors
-/// Returns [`StateIoError`] on reserved bits or framing errors.
-pub fn encode_lmnkl(
-    state: &DormantSpaceState,
-    signing_key: Option<&SigningKeyPair>,
-) -> Result<Vec<u8>, StateIoError> {
-    let kp: Option<&dyn SigningKeyPort> = signing_key.map(|k| k as &dyn SigningKeyPort);
-    encode_lmnkl_with_port(state, &AuditedCryptoProvider, kp)
-}
-
-/// Decodes and verifies an inner `.lmnkl` v1 buffer via [`AuditedCryptoProvider`].
-///
-/// # Errors
-/// Returns [`StateIoError`] on integrity, schema, topology, downgrade, or binding failure.
-pub fn decode_lmnkl_for_space(
-    bytes: &[u8],
-    expect: StateLoadExpectation,
-    policy: &IntegrityPolicy,
-) -> Result<DormantSpaceState, StateIoError> {
-    decode_lmnkl_for_space_with_port(
-        bytes,
-        expect,
-        policy,
-        &AuditedCryptoProvider,
-        &AuditedCryptoProvider,
-    )
-}
-
-/// Pure in-memory `.lmnkp` packer sealed via [`AuditedCryptoProvider`].
-///
-/// # Errors
-/// Returns [`LmnkPackageError`] on spec, contamination, resource digest, or size failure.
-pub fn pack_lmnk_bytes_to_lmnkp(
-    spec_src: &str,
-    resources: &[(&str, &[u8])],
-    detach_local: bool,
-    hash_algo: HashAlgorithm,
-    signing_key: Option<&SigningKeyPair>,
-) -> Result<Vec<u8>, LmnkPackageError> {
-    let kp: Option<&dyn SigningKeyPort> = signing_key.map(|k| k as &dyn SigningKeyPort);
-    pack_lmnk_bytes_to_lmnkp_with_port(
-        spec_src,
-        resources,
-        detach_local,
-        hash_algo,
-        &AuditedCryptoProvider,
-        kp,
-    )
-}
-
 /// Verifies an owned `.lmnkp` byte buffer via [`AuditedCryptoProvider`].
 ///
 /// # Errors
@@ -620,9 +534,11 @@ mod tests {
             ],
         ] {
             assert_eq!(
-                verify_archive_entries_integrity(
+                liminika_codec::verify_archive_entries_integrity_with_port(
                     &dup_entries,
-                    &IntegrityPolicy::RequireContentHash
+                    &IntegrityPolicy::RequireContentHash,
+                    &provider,
+                    &provider,
                 )
                 .unwrap_err(),
                 IntegrityError::MalformedPayload
@@ -631,8 +547,15 @@ mod tests {
 
         // Signed .lmnkp roundtrip with BLAKE3.
         let src = "lmnk 1.0\nspace root { role = anchor }\n";
-        let pkg = pack_lmnk_bytes_to_lmnkp(src, &[], false, HashAlgorithm::Blake3, Some(&kp))
-            .expect("pack");
+        let pkg = liminika_codec::pack_lmnk_bytes_to_lmnkp_with_port(
+            src,
+            &[],
+            false,
+            HashAlgorithm::Blake3,
+            &provider,
+            Some(&kp),
+        )
+        .expect("pack");
         let verified = verify_lmnkp(pkg, &IntegrityPolicy::RequireSignature(kp.verifying_key()))
             .expect("verify");
         assert_eq!(

@@ -80,28 +80,25 @@ fn check_profile_contract_against_spec(
     spec: &CrateSpec,
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    if passport.role != spec.role {
-        violations.push(format!(
-            "Passport gate ({rel_manifest}): role `{}` disagrees with WORKSPACE_CRATES `{}`",
-            passport.role.as_str(),
-            spec.role.as_str()
-        ));
-    }
-    if passport.envelope_profile != spec.envelope_profile {
-        violations.push(format!(
-            "Passport gate ({rel_manifest}): envelope_profile `{}` disagrees with WORKSPACE_CRATES \
-             `{}`",
+    for (key, got, want) in [
+        ("role", passport.role.as_str(), spec.role.as_str()),
+        (
+            "envelope_profile",
             passport.envelope_profile.as_str(),
-            spec.envelope_profile.as_str()
-        ));
-    }
-    if passport.unsafe_policy != spec.unsafe_policy {
-        violations.push(format!(
-            "Passport gate ({rel_manifest}): unsafe_policy `{}` disagrees with WORKSPACE_CRATES \
-             `{}`",
+            spec.envelope_profile.as_str(),
+        ),
+        (
+            "unsafe_policy",
             passport.unsafe_policy.as_str(),
-            spec.unsafe_policy.as_str()
-        ));
+            spec.unsafe_policy.as_str(),
+        ),
+    ] {
+        if got != want {
+            violations.push(format!(
+                "Passport gate ({rel_manifest}): {key} `{got}` disagrees with WORKSPACE_CRATES \
+                 `{want}`"
+            ));
+        }
     }
     if passport.role.tier() != spec.tier {
         violations.push(format!(
@@ -206,6 +203,30 @@ fn check_profile_contract_against_spec(
     violations
 }
 
+fn parse_passport_field<T>(
+    table: &BTreeMap<String, TomlValue>,
+    rel_manifest: &str,
+    key: &str,
+    hint: Option<&str>,
+    parser: fn(&str) -> Option<T>,
+    violations: &mut Vec<String>,
+) -> Option<T> {
+    let Some(raw) = table.get(key).and_then(TomlValue::as_str) else {
+        violations.push(format!(
+            "Passport gate ({rel_manifest}): missing string key `{key}`"
+        ));
+        return None;
+    };
+    let parsed = parser(raw);
+    if parsed.is_none() {
+        let suffix = hint.map_or(String::new(), |h| format!(" ({h})"));
+        violations.push(format!(
+            "Passport gate ({rel_manifest}): unknown {key} `{raw}`{suffix}"
+        ));
+    }
+    parsed
+}
+
 /// Parses and validates `[package.metadata.liminika]` inside a single `Cargo.toml` text,
 /// enforcing fail-closed key/value validation, bidirectional directory <-> role alignment, and
 /// optional 1:1 parity against a [`CrateSpec`].
@@ -246,60 +267,30 @@ pub fn validate_crate_passport_manifest(
         }
     }
 
-    let role = match table.get("role").and_then(TomlValue::as_str) {
-        Some(raw) => match CrateRole::parse(raw) {
-            Some(parsed) => Some(parsed),
-            None => {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): unknown role `{raw}`"
-                ));
-                None
-            }
-        },
-        None => {
-            violations.push(format!(
-                "Passport gate ({rel_manifest}): missing string key `role`"
-            ));
-            None
-        }
-    };
-
-    let envelope_profile = match table.get("envelope_profile").and_then(TomlValue::as_str) {
-        Some(raw) => match EnvelopeProfile::parse(raw) {
-            Some(parsed) => Some(parsed),
-            None => {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): unknown envelope_profile `{raw}`"
-                ));
-                None
-            }
-        },
-        None => {
-            violations.push(format!(
-                "Passport gate ({rel_manifest}): missing string key `envelope_profile`"
-            ));
-            None
-        }
-    };
-
-    let unsafe_policy = match table.get("unsafe_policy").and_then(TomlValue::as_str) {
-        Some(raw) => match UnsafePolicy::parse(raw) {
-            Some(parsed) => Some(parsed),
-            None => {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): unknown unsafe_policy `{raw}` \
-                     (expected `forbid` or `audited_ffi`)"
-                ));
-                None
-            }
-        },
-        None => {
-            violations.push(format!(
-                "Passport gate ({rel_manifest}): missing string key `unsafe_policy`"
-            ));
-            None
-        }
-    };
+    let role = parse_passport_field(
+        &table,
+        &rel_manifest,
+        "role",
+        None,
+        CrateRole::parse,
+        &mut violations,
+    );
+    let envelope_profile = parse_passport_field(
+        &table,
+        &rel_manifest,
+        "envelope_profile",
+        None,
+        EnvelopeProfile::parse,
+        &mut violations,
+    );
+    let unsafe_policy = parse_passport_field(
+        &table,
+        &rel_manifest,
+        "unsafe_policy",
+        Some("expected `forbid` or `audited_ffi`"),
+        UnsafePolicy::parse,
+        &mut violations,
+    );
 
     let (Some(role), Some(envelope_profile), Some(unsafe_policy)) =
         (role, envelope_profile, unsafe_policy)

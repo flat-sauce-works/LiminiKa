@@ -4,7 +4,6 @@
 //! Write-only Markdown renderer and freshness verifier for `docs/maps/BOUNDARY_CELL_MAP.md`
 //! derived strictly from [`crate::envelope::BOUNDARY_CELLS`].
 
-use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
@@ -92,32 +91,13 @@ pub fn render_boundary_cell_map_md(repo_root: &Path) -> String {
 /// Verifies that `docs/maps/BOUNDARY_CELL_MAP.md` exists and matches [`BOUNDARY_CELLS`] verbatim,
 /// failing closed if missing, containing CR, or stale.
 pub fn check_boundary_cell_map_freshness(repo_root: &Path) -> Vec<String> {
-    let map_path = repo_root.join(BOUNDARY_CELL_MAP_REL_PATH);
-    if !map_path.is_file() {
-        return vec![format!(
-            "Boundary cell map gate: missing {BOUNDARY_CELL_MAP_REL_PATH}; generate with \
-             `cargo xtask --boundary-cell-map --output {BOUNDARY_CELL_MAP_REL_PATH}`"
-        )];
-    }
-    let expected = render_boundary_cell_map_md(repo_root);
-    let Ok(actual) = fs::read_to_string(&map_path) else {
-        return vec![format!(
-            "Boundary cell map gate: failed to read {BOUNDARY_CELL_MAP_REL_PATH}"
-        )];
-    };
-    if actual.contains('\r') {
-        return vec![format!(
-            "Boundary cell map gate: {BOUNDARY_CELL_MAP_REL_PATH} contains CR (`\\r`); regenerate \
-             with `cargo xtask --boundary-cell-map --output {BOUNDARY_CELL_MAP_REL_PATH}`"
-        )];
-    }
-    if actual != expected {
-        return vec![format!(
-            "Boundary cell map gate: {BOUNDARY_CELL_MAP_REL_PATH} is stale; regenerate with \
-             `cargo xtask --boundary-cell-map --output {BOUNDARY_CELL_MAP_REL_PATH}`"
-        )];
-    }
-    Vec::new()
+    super::check_rendered_file_freshness(
+        repo_root,
+        BOUNDARY_CELL_MAP_REL_PATH,
+        "Boundary cell map gate",
+        "--boundary-cell-map",
+        || render_boundary_cell_map_md(repo_root),
+    )
 }
 
 #[cfg(test)]

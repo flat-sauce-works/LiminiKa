@@ -4,7 +4,6 @@
 //! Write-only two-table Markdown renderer and freshness verifier for `docs/maps/EXCISION_MAP.md`
 //! derived strictly from [`crate::envelope::EXCISIONS`].
 
-use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
@@ -126,32 +125,13 @@ pub fn render_excision_map_md(repo_root: &Path) -> String {
 /// Verifies that `docs/maps/EXCISION_MAP.md` exists and matches [`EXCISIONS`] verbatim,
 /// failing closed if missing, containing CR, or stale.
 pub fn check_excision_map_freshness(repo_root: &Path) -> Vec<String> {
-    let map_path = repo_root.join(EXCISION_MAP_REL_PATH);
-    if !map_path.is_file() {
-        return vec![format!(
-            "Excision map gate: missing {EXCISION_MAP_REL_PATH}; generate with \
-             `cargo xtask --excision-map --output {EXCISION_MAP_REL_PATH}`"
-        )];
-    }
-    let expected = render_excision_map_md(repo_root);
-    let Ok(actual) = fs::read_to_string(&map_path) else {
-        return vec![format!(
-            "Excision map gate: failed to read {EXCISION_MAP_REL_PATH}"
-        )];
-    };
-    if actual.contains('\r') {
-        return vec![format!(
-            "Excision map gate: {EXCISION_MAP_REL_PATH} contains CR (`\\r`); regenerate with \
-             `cargo xtask --excision-map --output {EXCISION_MAP_REL_PATH}`"
-        )];
-    }
-    if actual != expected {
-        return vec![format!(
-            "Excision map gate: {EXCISION_MAP_REL_PATH} is stale; regenerate with \
-             `cargo xtask --excision-map --output {EXCISION_MAP_REL_PATH}`"
-        )];
-    }
-    Vec::new()
+    super::check_rendered_file_freshness(
+        repo_root,
+        EXCISION_MAP_REL_PATH,
+        "Excision map gate",
+        "--excision-map",
+        || render_excision_map_md(repo_root),
+    )
 }
 
 #[cfg(test)]

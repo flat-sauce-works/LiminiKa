@@ -2139,6 +2139,10 @@ struct DstHitCounts {
     overlay_lifecycle: usize,
     space_binding_crc_mismatch: usize,
     confidential_downgrade_denied: usize,
+    runtime_id_cross_isolation: usize,
+    broadcast_lockout_and_ni: usize,
+    public_ingress_ring_ni: usize,
+    multi_parent_dag_provenance_window_recall: usize,
 }
 
 impl DstHitCounts {
@@ -2176,6 +2180,16 @@ impl DstHitCounts {
             (
                 "confidential_downgrade_denied",
                 self.confidential_downgrade_denied,
+            ),
+            (
+                "runtime_id_cross_isolation",
+                self.runtime_id_cross_isolation,
+            ),
+            ("broadcast_lockout_and_ni", self.broadcast_lockout_and_ni),
+            ("public_ingress_ring_ni", self.public_ingress_ring_ni),
+            (
+                "multi_parent_dag_provenance_window_recall",
+                self.multi_parent_dag_provenance_window_recall,
             ),
         ] {
             if count == 0 {
@@ -2963,7 +2977,327 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         hits.confidential_downgrade_denied += 1;
     }
 
-    // Self-assert all 18 DST transition categories were hit >= 1 time, plus positive control!
+    // F. Phase 3.5 R2/R3 Security & Privacy Boundaries (RuntimeId isolation, BroadcastProfile
+    //    lockout + 0-bit NI, 2-zone PublicIngressRing 0-bit NI + INV-11 rollback exclusion, and
+    //    multi-parent diamond DAG + ProvenancePin4 + +-4 WindowFrame + Recall isolation).
+    {
+        use liminika_runtime::{
+            BroadcastError, OverlayError, ParentBinding, RecallQuery, RootDomain,
+        };
+
+        // F1. Cross-runtime RuntimeId isolation on OverlayHandle & BroadcastProfile witness.
+        let mut rt_x = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("rt_x");
+        let mut rt_y = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("rt_y");
+        let mut ov_req = OverlaySpawnRequest::for_local_space(SpaceId(4), 0xA100_0001);
+        ov_req.min_strain_threshold = 0;
+        let foreign_ov = rt_x
+            .spawn_ephemeral_overlay(ov_req)
+            .expect("spawn rt_x overlay");
+        assert!(matches!(
+            rt_y.step_ephemeral_overlay(
+                foreign_ov,
+                &make_public_input(0xA100_0001, true, 16),
+                &telemetry
+            ),
+            Err(OverlayError::IntegrityPinMismatch { .. })
+        ));
+        let prof_x = rt_x.lock_broadcast_profile();
+        let _prof_y = rt_y.lock_broadcast_profile();
+        assert_eq!(
+            prof_x.view(&rt_y).unwrap_err(),
+            BroadcastError::RuntimeMismatch
+        );
+        hits.runtime_id_cross_isolation += 1;
+
+        // F2 & F3. Paired-world BroadcastProfile lockout + 0-bit NI + PublicIngressRing 0-bit NI.
+        let mut pub_world = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("pub_world");
+        let mut conf_world = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("conf_world");
+
+        let pub_in = make_public_input(0xB100_0001, true, 24);
+        let conf_in = make_confined_secret_input(0xB200_0001, 40);
+        for rt in [&mut pub_world, &mut conf_world] {
+            let mut b = StepBudget::new(6);
+            let _ = rt
+                .step_space(
+                    StepRequest {
+                        focus_id: SpaceId(0),
+                        base_input: &pub_in,
+                        query_sig: 0xB100_0001,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b,
+                        now_unix_sec: origin,
+                    },
+                    None,
+                )
+                .expect("paired public step");
+        }
+        // Step confined space only on `conf_world`, plus trigger an INV-11 rejected turn.
+        {
+            let mut b = StepBudget::new(6);
+            let _ = conf_world
+                .step_space(
+                    StepRequest {
+                        focus_id: SpaceId(4),
+                        base_input: &conf_in,
+                        query_sig: 0xB200_0001,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b,
+                        now_unix_sec: origin.saturating_add_sec(5),
+                    },
+                    None,
+                )
+                .expect("confined step");
+            let mut b_rej = StepBudget::new(4);
+            assert_eq!(
+                conf_world
+                    .step_space(
+                        StepRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &conf_in,
+                            query_sig: 0xB200_0002,
+                            telemetry: &telemetry,
+                            hop_budget: &mut b_rej,
+                            now_unix_sec: origin.saturating_add_sec(6),
+                        },
+                        None,
+                    )
+                    .unwrap_err(),
+                RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+            );
+        }
+        assert_eq!(
+            pub_world.public_ingress_ring().snapshot_entries(),
+            conf_world.public_ingress_ring().snapshot_entries(),
+            "PublicIngressRing must be 0-bit NI across confined activity & rejected turns"
+        );
+        assert_eq!(pub_world.public_ingress_ring().len(), 1);
+        assert_eq!(
+            conf_world
+                .confined_ingress_snapshot()
+                .expect("pre-lock confined ingress snapshot")
+                .len(),
+            1
+        );
+        hits.public_ingress_ring_ni += 1;
+
+        let prof_pub = pub_world.lock_broadcast_profile();
+        let prof_conf = conf_world.lock_broadcast_profile();
+        assert!(
+            conf_world.confined_ingress_snapshot().is_none(),
+            "BroadcastProfile lockout must zero-scrub and hide confined ingress snapshot"
+        );
+        assert_eq!(
+            prof_pub
+                .view(&pub_world)
+                .expect("view pub")
+                .effective_macro_epoch(),
+            prof_conf
+                .view(&conf_world)
+                .expect("view conf")
+                .effective_macro_epoch(),
+            "BroadcastProfile macro epoch must be 0-bit NI"
+        );
+        assert_eq!(
+            prof_pub
+                .view(&pub_world)
+                .expect("view pub")
+                .render_live_mermaid(MapFilter::All),
+            prof_conf
+                .view(&conf_world)
+                .expect("view conf")
+                .render_live_mermaid(MapFilter::All),
+            "BroadcastProfile Mermaid must be 0-bit NI"
+        );
+        let mut b_lock = StepBudget::new(4);
+        assert_eq!(
+            pub_world
+                .step_space(
+                    StepRequest {
+                        focus_id: SpaceId(4),
+                        base_input: &conf_in,
+                        query_sig: 0xB200_0003,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b_lock,
+                        now_unix_sec: origin.saturating_add_sec(10),
+                    },
+                    None,
+                )
+                .unwrap_err(),
+            RuntimeError::BroadcastLockoutActive(SpaceId(4))
+        );
+        hits.broadcast_lockout_and_ni += 1;
+
+        // F4. Multi-parent diamond DAG (required_parent_mask) + +-4 WindowFrame + Recall isolation.
+        let mut dag_hub = make_hub_topo();
+        dag_hub.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+        dag_hub.recompute_masks();
+        let dag_bp = GraphBlueprint {
+            spaces: vec![
+                SpaceBlueprint {
+                    name: "dag_a".to_string(),
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0xC100_0001,
+                    space_tag: 1,
+                    topology: dag_hub,
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "dag.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: Some(RootDomain::State),
+                },
+                SpaceBlueprint {
+                    name: "dag_b".to_string(),
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0xC100_0002,
+                    space_tag: 2,
+                    topology: dag_hub,
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "dag.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: Some(RootDomain::State),
+                },
+                SpaceBlueprint {
+                    name: "dag_join".to_string(),
+                    parents: vec![
+                        ParentBinding { parent: 0, port: 4 },
+                        ParentBinding { parent: 1, port: 4 },
+                    ],
+                    required_parent_mask: 0b01,
+                    role_flags: PORT_ROLE_SUBSPACE,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0xC100_0003,
+                    space_tag: 3,
+                    topology: dag_hub,
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "dag.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: Some(RootDomain::State),
+                },
+                SpaceBlueprint {
+                    name: "dag_conf".to_string(),
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: true,
+                    locality_sig_hint: 0xC100_0004,
+                    space_tag: 4,
+                    topology: make_confined_secret_topo(),
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "dag.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: Some(RootDomain::State),
+                },
+            ],
+            cross_links: Vec::new(),
+        };
+        let mut dag_rt = Runtime::new(
+            &dag_bp,
+            Box::new(NoopStateStore::new()),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("dag_rt");
+        assert!(
+            dag_rt
+                .focus_window_and_release(SpaceId(3), 4, TelemetryScope::PublicOnly)
+                .is_err(),
+            "Public WindowFrame focus on confined space must fail closed"
+        );
+        let _ = dag_rt
+            .focus_window_and_release(SpaceId(2), 4, TelemetryScope::PublicOnly)
+            .expect("public window focus");
+        let win = dag_rt.active_window(TelemetryScope::PublicOnly);
+        assert!(
+            win.iter().any(|e| e.space_id == SpaceId(0))
+                && win.iter().any(|e| e.space_id == SpaceId(1))
+                && win.iter().any(|e| e.space_id == SpaceId(2))
+        );
+        assert!(
+            win.iter().all(|e| e.space_id != SpaceId(3)),
+            "Public WindowFrame must never include confined child"
+        );
+        let mut b_dag = StepBudget::new(6);
+        let _ = dag_rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(2),
+                    base_input: &make_public_input(0xC100_0003, true, 16),
+                    query_sig: 0xC100_0003,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b_dag,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("step multi-parent join");
+        let pub_recall =
+            dag_rt.recall_public_dormant(RecallQuery::by_locality_sig(0xC100_0004, 0, 4));
+        assert!(
+            pub_recall.iter().all(|c| c.space_id != SpaceId(3)),
+            "PublicRecallIndex must never surface confined space"
+        );
+        hits.multi_parent_dag_provenance_window_recall += 1;
+    }
+
+    // Self-assert all 22 DST transition categories were hit >= 1 time, plus positive control!
     hits.assert_all_hit().expect("DST Hit-Count Guard");
     assert!(
         DstHitCounts::default().assert_all_hit().is_err(),

@@ -365,16 +365,25 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 gate_id: "frozen_archive_integrity",
                 file: "xtask/src/gates/integrity_audit.rs",
             },
+            VerificationAnchor::XtaskGate {
+                gate_id: "citation_cff_schema",
+                file: "xtask/src/gates/integrity_audit.rs",
+            },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/integrity_audit.rs",
                 fn_name: "positive_and_negative_controls_for_frozen_sha256_vectors",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/integrity_audit.rs",
+                fn_name: "positive_and_negative_controls_for_citation_cff_schema",
                 allow_ignored: false,
             },
             VerificationAnchor::CiJob {
                 job_id: "license-ip-gate",
             },
             VerificationAnchor::CiJob {
-                job_id: "meta-citation-check",
+                job_id: "hygiene-and-arch-check",
             },
         ],
     },

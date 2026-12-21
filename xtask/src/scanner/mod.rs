@@ -32,8 +32,9 @@ pub use self::repo_tree::{
 pub use self::repo_tree::{RepoFile, is_test_path};
 pub use self::rust_ir::{RustIr, TokKind};
 pub use self::rust_lex::{
-    is_ident_cont, is_ident_start, iter_all_attributes, iter_idents, line_number_at,
-    parse_rust_enum_variants_from_code, read_ident, skip_ws, split_ident_tokens,
-    strip_comments_preserve_lines, strip_literals_preserve_lines,
+    contains_exact_ident, is_ident_cont, is_ident_start, iter_all_attributes,
+    iter_all_attributes_with_spans, iter_idents, line_number_at,
+    parse_rust_enum_variants_from_code, read_ident, skip_balanced_delim, skip_ws,
+    split_ident_tokens, strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 pub use self::text_match::{contains_ascii_word_or_token, scan_two_stage_forbidden_line};

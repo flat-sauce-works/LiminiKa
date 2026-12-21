@@ -28,9 +28,7 @@ use liminika_liminal::{
     AgeEpochs, BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
     PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
-use liminika_platform_crypto::{
-    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, decode_lmnkl_for_space, encode_lmnkl,
-};
+use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource, SigningKeyPair};
 use liminika_platform_fs::{read_bounded_file, write_atomic_local_file};
 use liminika_runtime::{
     DecayUnitSec, DormantSpaceState, GraphBlueprint, HumanExportWitness, IntegrityPolicy,
@@ -39,7 +37,7 @@ use liminika_runtime::{
     STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SlotHealth, SlotId,
     SlotSealError, SpaceBlueprint, SpaceId, SpaceStateMeta, StateIoError, StateLoadExpectation,
     StaticTelemetrySource, StepRequest, WallClockSec, compute_space_binding_blake3,
-    compute_topology_crc32,
+    compute_topology_crc32, decode_lmnkl_for_space_with_port, encode_lmnkl_with_port,
 };
 
 use common::TestSealedStore;
@@ -381,9 +379,10 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
 
     // 2. 3-section epoch mismatch (SpaceStateMeta vs KernelState) fails closed on inner `.lmnkl`.
     state.kernel_state.epoch_id = LogicalEpoch::new(10);
-    let encoded = encode_lmnkl(&state, None).expect("encode mismatched fixture");
+    let encoded = encode_lmnkl_with_port(&state, &AuditedCryptoProvider, None)
+        .expect("encode mismatched fixture");
     assert!(matches!(
-        decode_lmnkl_for_space(
+        decode_lmnkl_for_space_with_port(
             &encoded,
             StateLoadExpectation {
                 topology_crc32: topo_crc,
@@ -391,7 +390,9 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
                 is_local_only: true,
                 parent_count: 0,
             },
-            &IntegrityPolicy::RequireContentHash
+            &IntegrityPolicy::RequireContentHash,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
         ),
         Err(StateIoError::InvalidSectionPayload(_))
     ));
@@ -753,14 +754,27 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         parent_count: 0,
     };
 
-    let raw = encode_lmnkl(&state, None).expect("encode inner confidential state");
+    let raw = encode_lmnkl_with_port(&state, &AuditedCryptoProvider, None)
+        .expect("encode inner confidential state");
     assert_eq!(
-        decode_lmnkl_for_space(&raw, expect_public, &IntegrityPolicy::RequireContentHash)
-            .unwrap_err(),
+        decode_lmnkl_for_space_with_port(
+            &raw,
+            expect_public,
+            &IntegrityPolicy::RequireContentHash,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        )
+        .unwrap_err(),
         StateIoError::ConfidentialDowngradeDenied
     );
-    let ok = decode_lmnkl_for_space(&raw, expect_local, &IntegrityPolicy::RequireContentHash)
-        .expect("local_only space accepts confidential state");
+    let ok = decode_lmnkl_for_space_with_port(
+        &raw,
+        expect_local,
+        &IntegrityPolicy::RequireContentHash,
+        &AuditedCryptoProvider,
+        &AuditedCryptoProvider,
+    )
+    .expect("local_only space accepts confidential state");
     assert!(ok.has_confidential_markers());
 
     let store = TestSealedStore::new(

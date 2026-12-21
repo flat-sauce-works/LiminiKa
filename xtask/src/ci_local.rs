@@ -553,10 +553,172 @@ pub fn run_fast_inner_loop(root: &Path) -> Result<(), String> {
     print_summary(&results, t_start.elapsed().as_secs_f64())
 }
 
+fn run_cargo_cmd(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(), String> {
+    let cargo = cargo_bin();
+    run_cmd_checked(&cargo, args, root, envs, false)
+}
+
+fn run_workspace_clippy_core(root: &Path, include_kit_and_xtask: bool) -> Result<(), String> {
+    run_cargo_cmd(
+        root,
+        &[
+            "clippy",
+            "--locked",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &[],
+    )?;
+    run_cargo_cmd(
+        root,
+        &[
+            "clippy",
+            "--locked",
+            "-p",
+            "liminika-llm",
+            "--no-default-features",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &[],
+    )?;
+    if include_kit_and_xtask {
+        run_cargo_cmd(
+            root,
+            &[
+                "clippy",
+                "--locked",
+                "-p",
+                "liminika-kit",
+                "--no-default-features",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            &[],
+        )?;
+        run_cargo_cmd(
+            root,
+            &[
+                "clippy",
+                "--locked",
+                "-p",
+                "xtask",
+                "--all-targets",
+                "--target-dir",
+                "target/xtask-self",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+fn run_workspace_tests_core(root: &Path, include_doc_kit_xtask: bool) -> Result<(), String> {
+    run_cargo_cmd(
+        root,
+        &[
+            "test",
+            "--locked",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--all-targets",
+            "--all-features",
+        ],
+        &[],
+    )?;
+    if include_doc_kit_xtask {
+        run_cargo_cmd(
+            root,
+            &[
+                "test",
+                "--locked",
+                "--workspace",
+                "--exclude",
+                "xtask",
+                "--doc",
+                "--all-features",
+            ],
+            &[],
+        )?;
+    }
+    run_cargo_cmd(
+        root,
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "liminika-llm",
+            "--no-default-features",
+        ],
+        &[],
+    )?;
+    if include_doc_kit_xtask {
+        run_cargo_cmd(
+            root,
+            &[
+                "test",
+                "--locked",
+                "-p",
+                "liminika-kit",
+                "--no-default-features",
+            ],
+            &[],
+        )?;
+        run_cargo_cmd(
+            root,
+            &[
+                "test",
+                "--locked",
+                "-p",
+                "xtask",
+                "--target-dir",
+                "target/xtask-self",
+            ],
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+fn collect_git_lines(root: &Path, args: &[&str], set: &mut BTreeSet<String>) -> Result<(), String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
 /// Executes the Windows-native local CI suite (`--ci-local` / `--ci-local --full`).
 pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
     let t_start = Instant::now();
-    let cargo = cargo_bin();
     let include_eval = opts.eval || opts.cuda;
     let mut results = Vec::new();
 
@@ -590,84 +752,15 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         &mut results,
         "clippy workspace (excl. xtask), llm minimal, xtask-self",
         || {
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "clippy",
-                    "--locked",
-                    "--workspace",
-                    "--exclude",
-                    "xtask",
-                    "--all-targets",
-                    "--all-features",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                root,
-                &[],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "clippy",
-                    "--locked",
-                    "-p",
-                    "liminika-llm",
-                    "--no-default-features",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                root,
-                &[],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "clippy",
-                    "--locked",
-                    "-p",
-                    "liminika-kit",
-                    "--no-default-features",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                root,
-                &[],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "clippy",
-                    "--locked",
-                    "-p",
-                    "xtask",
-                    "--all-targets",
-                    "--target-dir",
-                    "target/xtask-self",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                root,
-                &[],
-                false,
-            )?;
+            run_workspace_clippy_core(root, true)?;
             for sub in SUB_MANIFESTS {
                 if sub.kind != SubManifestKind::IsolatedWorkspace
                     || (sub.decoupled_eval && !include_eval)
                 {
                     continue;
                 }
-                run_cmd_checked(
-                    &cargo,
+                run_cargo_cmd(
+                    root,
                     &[
                         "clippy",
                         "--locked",
@@ -678,13 +771,11 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                         "-D",
                         "warnings",
                     ],
-                    root,
                     &[],
-                    false,
                 )?;
                 if opts.cuda && sub.dir == "archive/eval/candle_eval" {
-                    run_cmd_checked(
-                        &cargo,
+                    run_cargo_cmd(
+                        root,
                         &[
                             "clippy",
                             "--locked",
@@ -697,9 +788,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                             "-D",
                             "warnings",
                         ],
-                        root,
                         &[],
-                        false,
                     )?;
                 }
             }
@@ -711,62 +800,24 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         &mut results,
         "rustdoc -D warnings (workspace + llm minimal)",
         || {
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "doc",
-                    "--locked",
-                    "--no-deps",
-                    "--workspace",
-                    "--exclude",
-                    "xtask",
-                    "--all-features",
-                    "-j",
-                    "1",
-                ],
-                root,
-                &[("RUSTDOCFLAGS", "-D warnings")],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "doc",
-                    "--locked",
-                    "--no-deps",
-                    "-p",
-                    "liminika-llm",
-                    "--no-default-features",
-                    "-j",
-                    "1",
-                ],
-                root,
-                &[("RUSTDOCFLAGS", "-D warnings")],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "doc",
-                    "--locked",
-                    "--no-deps",
-                    "-p",
-                    "liminika-kit",
-                    "--no-default-features",
-                    "-j",
-                    "1",
-                ],
-                root,
-                &[("RUSTDOCFLAGS", "-D warnings")],
-                false,
-            )?;
+            let doc_env = &[("RUSTDOCFLAGS", "-D warnings")];
+            for extra in [
+                &["--workspace", "--exclude", "xtask", "--all-features"][..],
+                &["-p", "liminika-llm", "--no-default-features"][..],
+                &["-p", "liminika-kit", "--no-default-features"][..],
+            ] {
+                let mut args = vec!["doc", "--locked", "--no-deps"];
+                args.extend_from_slice(extra);
+                args.extend(["-j", "1"]);
+                run_cargo_cmd(root, &args, doc_env)?;
+            }
             for sub in SUB_MANIFESTS {
                 if sub.kind == SubManifestKind::IsolatedWorkspace
                     && sub.run_rustdoc
                     && (!sub.decoupled_eval || include_eval)
                 {
-                    run_cmd_checked(
-                        &cargo,
+                    run_cargo_cmd(
+                        root,
                         &[
                             "doc",
                             "--locked",
@@ -776,9 +827,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                             "-j",
                             "1",
                         ],
-                        root,
-                        &[("RUSTDOCFLAGS", "-D warnings")],
-                        false,
+                        doc_env,
                     )?;
                 }
             }
@@ -790,76 +839,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         &mut results,
         "cargo test workspace (excl. xtask), doc, llm minimal, xtask-self",
         || {
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "test",
-                    "--locked",
-                    "--workspace",
-                    "--exclude",
-                    "xtask",
-                    "--all-targets",
-                    "--all-features",
-                ],
-                root,
-                &[],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "test",
-                    "--locked",
-                    "--workspace",
-                    "--exclude",
-                    "xtask",
-                    "--doc",
-                    "--all-features",
-                ],
-                root,
-                &[],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "test",
-                    "--locked",
-                    "-p",
-                    "liminika-llm",
-                    "--no-default-features",
-                ],
-                root,
-                &[],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "test",
-                    "--locked",
-                    "-p",
-                    "liminika-kit",
-                    "--no-default-features",
-                ],
-                root,
-                &[],
-                false,
-            )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "test",
-                    "--locked",
-                    "-p",
-                    "xtask",
-                    "--target-dir",
-                    "target/xtask-self",
-                ],
-                root,
-                &[],
-                false,
-            )?;
+            run_workspace_tests_core(root, true)?;
             for sub in SUB_MANIFESTS {
                 if sub.kind != SubManifestKind::IsolatedWorkspace
                     || (sub.decoupled_eval && !include_eval)
@@ -868,10 +848,10 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 }
                 let mut args = vec!["test", "--locked", "--manifest-path", sub.manifest_rel];
                 args.extend_from_slice(sub.test_args);
-                run_cmd_checked(&cargo, &args, root, &[], false)?;
+                run_cargo_cmd(root, &args, &[])?;
                 if sub.run_doctests {
-                    run_cmd_checked(
-                        &cargo,
+                    run_cargo_cmd(
+                        root,
                         &[
                             "test",
                             "--locked",
@@ -879,9 +859,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                             sub.manifest_rel,
                             "--doc",
                         ],
-                        root,
                         &[],
-                        false,
                     )?;
                 }
             }
@@ -903,81 +881,20 @@ fn collect_git_changed_paths(
     let mut set = BTreeSet::new();
     let label = if let Some(base) = base_ref {
         let range = format!("{base}...HEAD");
-        let out = Command::new("git")
-            .args(["diff", "--name-only", &range])
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("failed to run git diff {range}: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git diff {range} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if !line.trim().is_empty() {
-                set.insert(line.trim().replace('\\', "/"));
-            }
-        }
-        // Also include uncommitted working-tree changes relative to HEAD.
-        if let Ok(wt) = Command::new("git")
-            .args(["diff", "--name-only", "HEAD"])
-            .current_dir(root)
-            .output()
-            && wt.status.success()
-        {
-            for line in String::from_utf8_lossy(&wt.stdout).lines() {
-                if !line.trim().is_empty() {
-                    set.insert(line.trim().replace('\\', "/"));
-                }
-            }
-        }
+        collect_git_lines(root, &["diff", "--name-only", &range], &mut set)?;
+        let _ = collect_git_lines(root, &["diff", "--name-only", "HEAD"], &mut set);
         format!("{range} + working tree")
     } else {
-        // Default: working-tree diff + untracked non-ignored files; if clean, fall back to HEAD~1..HEAD.
-        if let Ok(wt) = Command::new("git")
-            .args(["diff", "--name-only", "HEAD"])
-            .current_dir(root)
-            .output()
-            && wt.status.success()
-        {
-            for line in String::from_utf8_lossy(&wt.stdout).lines() {
-                if !line.trim().is_empty() {
-                    set.insert(line.trim().replace('\\', "/"));
-                }
-            }
-        }
-        if let Ok(untracked) = Command::new("git")
-            .args(["ls-files", "--others", "--exclude-standard"])
-            .current_dir(root)
-            .output()
-            && untracked.status.success()
-        {
-            for line in String::from_utf8_lossy(&untracked.stdout).lines() {
-                if !line.trim().is_empty() {
-                    set.insert(line.trim().replace('\\', "/"));
-                }
-            }
-        }
+        let _ = collect_git_lines(root, &["diff", "--name-only", "HEAD"], &mut set);
+        let _ = collect_git_lines(
+            root,
+            &["ls-files", "--others", "--exclude-standard"],
+            &mut set,
+        );
         if !set.is_empty() {
             "working tree vs HEAD".to_string()
         } else {
-            let out = Command::new("git")
-                .args(["diff", "--name-only", "HEAD~1..HEAD"])
-                .current_dir(root)
-                .output()
-                .map_err(|e| format!("failed to run git diff HEAD~1..HEAD: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "git diff HEAD~1..HEAD failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if !line.trim().is_empty() {
-                    set.insert(line.trim().replace('\\', "/"));
-                }
-            }
+            collect_git_lines(root, &["diff", "--name-only", "HEAD~1..HEAD"], &mut set)?;
             "HEAD~1..HEAD (working tree clean)".to_string()
         }
     };
@@ -996,13 +913,13 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
     }
     plan.push("cargo fmt --check");
     if impact.core_low {
-        plan.push("no_std (3) + wasm32 (7)");
+        plan.push("no_std (3) + wasm32 (8)");
         plan.push("clippy workspace (excl. xtask)");
         plan.push("test workspace (excl. xtask)");
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
     } else {
         if impact.runtime_platform_apps || impact.adapters {
-            plan.push("wasm32 (7)");
+            plan.push("wasm32 (8)");
             plan.push("clippy workspace (excl. xtask) + llm minimal");
             plan.push("test workspace (excl. xtask) + llm minimal");
         }
@@ -1051,7 +968,6 @@ pub fn run_verify_diff(
     }
 
     let t_start = Instant::now();
-    let cargo = cargo_bin();
     let mut results = Vec::new();
     run_inprocess_envelope(root, &mut results);
 
@@ -1070,77 +986,12 @@ pub fn run_verify_diff(
         run_step(
             &mut results,
             "clippy workspace (excl. xtask) + llm minimal",
-            || {
-                run_cmd_checked(
-                    &cargo,
-                    &[
-                        "clippy",
-                        "--locked",
-                        "--workspace",
-                        "--exclude",
-                        "xtask",
-                        "--all-targets",
-                        "--all-features",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                    root,
-                    &[],
-                    false,
-                )?;
-                run_cmd_checked(
-                    &cargo,
-                    &[
-                        "clippy",
-                        "--locked",
-                        "-p",
-                        "liminika-llm",
-                        "--no-default-features",
-                        "--all-targets",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                    root,
-                    &[],
-                    false,
-                )
-            },
+            || run_workspace_clippy_core(root, false),
         );
         run_step(
             &mut results,
             "test workspace (excl. xtask) + llm minimal",
-            || {
-                run_cmd_checked(
-                    &cargo,
-                    &[
-                        "test",
-                        "--locked",
-                        "--workspace",
-                        "--exclude",
-                        "xtask",
-                        "--all-targets",
-                        "--all-features",
-                    ],
-                    root,
-                    &[],
-                    false,
-                )?;
-                run_cmd_checked(
-                    &cargo,
-                    &[
-                        "test",
-                        "--locked",
-                        "-p",
-                        "liminika-llm",
-                        "--no-default-features",
-                    ],
-                    root,
-                    &[],
-                    false,
-                )
-            },
+            || run_workspace_tests_core(root, false),
         );
     }
 
@@ -1149,8 +1000,8 @@ pub fn run_verify_diff(
             &mut results,
             "archive/eval/candle_eval clippy + offline tests",
             || {
-                run_cmd_checked(
-                    &cargo,
+                run_cargo_cmd(
+                    root,
                     &[
                         "clippy",
                         "--locked",
@@ -1161,12 +1012,10 @@ pub fn run_verify_diff(
                         "-D",
                         "warnings",
                     ],
-                    root,
                     &[],
-                    false,
                 )?;
-                run_cmd_checked(
-                    &cargo,
+                run_cargo_cmd(
+                    root,
                     &[
                         "test",
                         "--locked",
@@ -1175,9 +1024,7 @@ pub fn run_verify_diff(
                         "--lib",
                         "--bins",
                     ],
-                    root,
                     &[],
-                    false,
                 )
             },
         );

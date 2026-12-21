@@ -437,32 +437,13 @@ pub fn check_architecture_map_freshness_with_tree(
     repo_root: &Path,
     tree: &RepoTree,
 ) -> Vec<String> {
-    let map_path = repo_root.join(ARCHITECTURE_MAP_REL_PATH);
-    if !map_path.is_file() {
-        return vec![format!(
-            "Architecture map gate: missing {ARCHITECTURE_MAP_REL_PATH}; generate with \
-             `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
-        )];
-    }
-    let expected = render_architecture_map_md(repo_root, tree);
-    let Ok(actual) = fs::read_to_string(&map_path) else {
-        return vec![format!(
-            "Architecture map gate: failed to read {ARCHITECTURE_MAP_REL_PATH}"
-        )];
-    };
-    if actual.contains('\r') {
-        return vec![format!(
-            "Architecture map gate: {ARCHITECTURE_MAP_REL_PATH} contains CR (`\\r`); regenerate \
-             with `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
-        )];
-    }
-    if actual != expected {
-        return vec![format!(
-            "Architecture map gate: {ARCHITECTURE_MAP_REL_PATH} is stale; regenerate with \
-             `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
-        )];
-    }
-    Vec::new()
+    super::check_rendered_file_freshness(
+        repo_root,
+        ARCHITECTURE_MAP_REL_PATH,
+        "Architecture map gate",
+        "--mermaid-workspace",
+        || render_architecture_map_md(repo_root, tree),
+    )
 }
 
 /// Convenience wrapper scanning a fresh [`RepoTree`] for tests.

@@ -9,12 +9,14 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, CANONICAL_SPDX_TOKEN, CrateSpec,
-    FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST, ISOLATED_HYGIENE_DIRS, LIB_STDOUT_MACROS,
-    MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NONDETERMINISTIC_API_IDENTS, PROD_PANIC_MACROS,
-    PROD_PANIC_METHODS, WORKSPACE_CRATES, WorkspaceTier,
+    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, CANONICAL_SPDX_TOKEN,
+    COPYLEFT_FORBIDDEN_TOKENS, CrateSpec, FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST,
+    ISOLATED_HYGIENE_DIRS, LIB_STDOUT_MACROS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE,
+    NONDETERMINISTIC_API_IDENTS, PROD_PANIC_MACROS, PROD_PANIC_METHODS, WORKSPACE_CRATES,
+    WorkspaceTier,
 };
 use crate::gates::purity::scan_raw_cjk_in_source;
+use crate::gates::tree_audit::audit_yaml_syntax_traps;
 use crate::gates::unsafe_constitution::scan_disallowed_allow_or_expect_code;
 use crate::scanner::{
     ParsedRustFile, RepoTree, collect_all_files, contains_ascii_word_or_token, iter_idents,
@@ -77,6 +79,201 @@ pub fn check_frozen_archive_integrity(repo_root: &Path) -> Vec<String> {
         }
     }
     violations
+}
+
+fn unquote_cff_scalar(raw: &str) -> &str {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn is_valid_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        s[0..4].parse::<u16>(),
+        s[5..7].parse::<u8>(),
+        s[8..10].parse::<u8>(),
+    ) else {
+        return false;
+    };
+    (1900..=2999).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
+}
+
+/// Offline zero-dependency CFF v1.2.0 schema and YAML syntax validator for `CITATION.cff`
+/// (replaces external `pip install cffconvert==2.0.0` CI dependency while keeping `CITATION.cff`
+/// strictly untouched).
+pub fn audit_citation_cff_schema(yaml: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    if yaml.contains('\r') {
+        violations
+            .push("Citation CFF gate: CITATION.cff must use pure LF line endings".to_string());
+    }
+    violations.extend(audit_yaml_syntax_traps("CITATION.cff", yaml));
+
+    let mut top_values: BTreeMap<String, String> = BTreeMap::new();
+    let mut current_top: Option<String> = None;
+    let mut author_entries = 0usize;
+    let mut license_entries: Vec<String> = Vec::new();
+    let mut pref_keys: BTreeMap<String, String> = BTreeMap::new();
+    let mut pref_authors = 0usize;
+    let mut in_pref_authors = false;
+
+    for (idx, raw_line) in yaml.lines().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+        if indent == 0 {
+            in_pref_authors = false;
+            let Some((key, val)) = trimmed.split_once(':') else {
+                violations.push(format!(
+                    "Citation CFF gate: CITATION.cff:{lineno}: expected top-level `key: value`"
+                ));
+                continue;
+            };
+            let k = key.trim().to_string();
+            let v = unquote_cff_scalar(val).to_string();
+            if top_values.insert(k.clone(), v.clone()).is_some() {
+                violations.push(format!(
+                    "Citation CFF gate: CITATION.cff:{lineno}: duplicate top-level key `{k}`"
+                ));
+            }
+            if k == "license" && !v.is_empty() {
+                license_entries.push(v);
+            }
+            current_top = Some(k);
+            continue;
+        }
+        match current_top.as_deref() {
+            Some("authors") => {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let body = item.trim();
+                    if body.starts_with("name:")
+                        || body.starts_with("family-names:")
+                        || body.starts_with("given-names:")
+                        || body.starts_with("entity-name:")
+                    {
+                        author_entries += 1;
+                    }
+                }
+            }
+            Some("license") => {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let val = unquote_cff_scalar(item);
+                    if !val.is_empty() {
+                        license_entries.push(val.to_string());
+                    }
+                }
+            }
+            Some("preferred-citation") => {
+                if indent == 2 {
+                    in_pref_authors = false;
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let key = k.trim().to_string();
+                        if key == "authors" {
+                            in_pref_authors = true;
+                        }
+                        pref_keys.insert(key, unquote_cff_scalar(v).to_string());
+                    }
+                } else if in_pref_authors && trimmed.starts_with("- ") {
+                    pref_authors += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match top_values.get("cff-version").map(String::as_str) {
+        Some("1.2.0") => {}
+        other => violations.push(format!(
+            "Citation CFF gate: `cff-version` must be `1.2.0`, got `{other:?}`"
+        )),
+    }
+    for req in ["message", "title"] {
+        if top_values.get(req).is_none_or(|v| v.is_empty()) {
+            violations.push(format!(
+                "Citation CFF gate: missing non-empty required CFF v1.2.0 key `{req}`"
+            ));
+        }
+    }
+    if !top_values.contains_key("authors") || author_entries == 0 {
+        violations.push(
+            "Citation CFF gate: required `authors` list must contain at least one author entry"
+                .to_string(),
+        );
+    }
+    if let Some(date) = top_values.get("date-released")
+        && !is_valid_iso_date(date)
+    {
+        violations.push(format!(
+            "Citation CFF gate: `date-released` must be ISO YYYY-MM-DD, got `{date}`"
+        ));
+    }
+    for url_key in ["url", "repository-code"] {
+        if let Some(u) = top_values.get(url_key)
+            && !(u.starts_with("https://") || u.starts_with("http://"))
+        {
+            violations.push(format!(
+                "Citation CFF gate: `{url_key}` must start with https:// or http://, got `{u}`"
+            ));
+        }
+    }
+    if top_values.contains_key("license") && license_entries.is_empty() {
+        violations.push("Citation CFF gate: `license` declared with zero entries".to_string());
+    }
+    for lic in &license_entries {
+        let lower = lic.to_ascii_lowercase();
+        for &bad in COPYLEFT_FORBIDDEN_TOKENS {
+            if lower.contains(&bad.to_ascii_lowercase()) {
+                violations.push(format!(
+                    "Citation CFF gate: disallowed copyleft license `{lic}`"
+                ));
+            }
+        }
+    }
+    if top_values.contains_key("preferred-citation") {
+        for req in ["type", "title"] {
+            if pref_keys.get(req).is_none_or(|v| v.is_empty()) {
+                violations.push(format!(
+                    "Citation CFF gate: `preferred-citation` missing required `{req}`"
+                ));
+            }
+        }
+        if pref_authors == 0 {
+            violations.push(
+                "Citation CFF gate: `preferred-citation.authors` must have >= 1 entry".to_string(),
+            );
+        }
+        if let Some(yr) = pref_keys.get("year")
+            && !yr.parse::<u16>().is_ok_and(|y| (1900..=2999).contains(&y))
+        {
+            violations.push(format!(
+                "Citation CFF gate: invalid `preferred-citation.year` `{yr}`"
+            ));
+        }
+    }
+    violations
+}
+
+/// Offline `INV-03` schema check reading `CITATION.cff` from `repo_root`.
+pub fn check_citation_cff_schema(repo_root: &Path) -> Vec<String> {
+    let path = repo_root.join("CITATION.cff");
+    match fs::read_to_string(&path) {
+        Ok(yaml) => audit_citation_cff_schema(&yaml),
+        Err(e) => vec![format!(
+            "Citation CFF gate: failed to read `CITATION.cff`: {e}"
+        )],
+    }
 }
 
 fn scan_nondeterministic_hash_collections_code(code: &str, rel_path: &str) -> Vec<String> {
@@ -456,5 +653,43 @@ mod tests {
                 .iter()
                 .any(|&(rel, _)| rel == "adapters/llm/src/pooling/startup_prior_probes.txt")
         );
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_citation_cff_schema() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let live_hits = check_citation_cff_schema(root);
+        assert!(
+            live_hits.is_empty(),
+            "live CITATION.cff failed offline CFF v1.2.0 gate: {live_hits:?}"
+        );
+
+        let bad_cff = concat!(
+            "cff-version: 1.1.0\n",
+            "title: \"\"\n",
+            "title: \"Duplicate\"\n",
+            "date-released: \"2026-13-99\"\n",
+            "url: \"ftp://invalid.example\"\n",
+            "preferred-citation:\n",
+            "  year: notayear\n",
+        );
+        let bad_hits = audit_citation_cff_schema(bad_cff);
+        assert!(bad_hits.iter().any(|m| m.contains("cff-version")));
+        assert!(
+            bad_hits
+                .iter()
+                .any(|m| m.contains("duplicate top-level key"))
+        );
+        assert!(
+            bad_hits
+                .iter()
+                .any(|m| m.contains("required CFF v1.2.0 key `message`"))
+        );
+        assert!(bad_hits.iter().any(|m| m.contains("authors")));
+        assert!(bad_hits.iter().any(|m| m.contains("date-released")));
+        assert!(bad_hits.iter().any(|m| m.contains("https://")));
+        assert!(bad_hits.iter().any(|m| m.contains("preferred-citation")));
     }
 }

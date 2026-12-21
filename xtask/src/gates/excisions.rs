@@ -227,15 +227,13 @@ pub fn scan_ident_tombstones_in_code(
     violations
 }
 
-/// Extracts Rust `///`/`//!` doc comments, `//` line comments (excluding standard 2-line path and
-/// SPDX headers), `/* ... */` block comments, and `fn <name>` test function identifiers from raw
-/// Rust source, returning `(1-based lineno, line_text)` pairs for Layer C scanning.
-fn extract_rust_doc_and_test_fn_lines(raw_rs: &str, code_stripped: &str) -> Vec<(usize, String)> {
+/// Extracts `//` and `/* ... */` comment lines with 1-based line numbers. When `skip_rust_headers`
+/// is true, skips standard 2-line `// name:` / `// SPDX-` headers and checks line-start `//`.
+fn extract_slash_comment_lines(raw: &str, skip_rust_headers: bool) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut in_block = false;
-    for (idx, raw_line) in raw_rs.lines().enumerate() {
+    for (idx, raw_line) in raw.lines().enumerate() {
         let lineno = idx + 1;
-        let trimmed = raw_line.trim_start();
         if in_block {
             if let Some(end) = raw_line.find("*/") {
                 out.push((lineno, raw_line[..end].to_string()));
@@ -245,11 +243,14 @@ fn extract_rust_doc_and_test_fn_lines(raw_rs: &str, code_stripped: &str) -> Vec<
             }
             continue;
         }
-        if trimmed.starts_with("//") {
+        let trimmed = raw_line.trim_start();
+        if skip_rust_headers && trimmed.starts_with("//") {
             if idx < 2 && (trimmed.starts_with("// name:") || trimmed.starts_with("// SPDX-")) {
                 continue;
             }
             out.push((lineno, trimmed.to_string()));
+        } else if !skip_rust_headers && let Some(sl) = raw_line.find("//") {
+            out.push((lineno, raw_line[sl + 2..].to_string()));
         } else if let Some(bs) = raw_line.find("/*") {
             let rest = &raw_line[bs + 2..];
             if let Some(end) = rest.find("*/") {
@@ -260,6 +261,14 @@ fn extract_rust_doc_and_test_fn_lines(raw_rs: &str, code_stripped: &str) -> Vec<
             }
         }
     }
+    out
+}
+
+/// Extracts Rust `///`/`//!` doc comments, `//` line comments (excluding standard 2-line path and
+/// SPDX headers), `/* ... */` block comments, and `fn <name>` test function identifiers from raw
+/// Rust source, returning `(1-based lineno, line_text)` pairs for Layer C scanning.
+fn extract_rust_doc_and_test_fn_lines(raw_rs: &str, code_stripped: &str) -> Vec<(usize, String)> {
+    let mut out = extract_slash_comment_lines(raw_rs, true);
     let bytes = code_stripped.as_bytes();
     let n = bytes.len();
     let mut pos = 0usize;
@@ -287,32 +296,7 @@ fn extract_rust_doc_and_test_fn_lines(raw_rs: &str, code_stripped: &str) -> Vec<
 /// Extracts C/C++ comment lines (`//` and `/* ... */`) with 1-based line numbers for Layer C
 /// scanning.
 fn extract_c_comment_lines(raw_c: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut in_block = false;
-    for (idx, line) in raw_c.lines().enumerate() {
-        let lineno = idx + 1;
-        if in_block {
-            if let Some(end) = line.find("*/") {
-                out.push((lineno, line[..end].to_string()));
-                in_block = false;
-            } else {
-                out.push((lineno, line.to_string()));
-            }
-            continue;
-        }
-        if let Some(sl) = line.find("//") {
-            out.push((lineno, line[sl + 2..].to_string()));
-        } else if let Some(bs) = line.find("/*") {
-            let rest = &line[bs + 2..];
-            if let Some(end) = rest.find("*/") {
-                out.push((lineno, rest[..end].to_string()));
-            } else {
-                out.push((lineno, rest.to_string()));
-                in_block = true;
-            }
-        }
-    }
-    out
+    extract_slash_comment_lines(raw_c, false)
 }
 
 fn is_ident_byte(b: u8) -> bool {

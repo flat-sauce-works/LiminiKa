@@ -516,6 +516,35 @@ fn eval_integer_literal(raw_tok: &str) -> Option<u128> {
     u128::from_str_radix(&cleaned, radix).ok()
 }
 
+/// Yields `(const_offset, name, colon_pos)` for every `const <name>:` item declaration in
+/// `code_no_attrs` (excluding const generic parameters `<const N: usize>` and `const fn`/`_`).
+fn iter_const_decls(code_no_attrs: &str) -> Vec<(usize, &str, usize)> {
+    let bytes = code_no_attrs.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    for (offset, ident) in iter_idents(code_no_attrs) {
+        if ident != "const" {
+            continue;
+        }
+        let before_trimmed = code_no_attrs[..offset].trim_end();
+        if before_trimmed.ends_with('<') || before_trimmed.ends_with(',') {
+            continue;
+        }
+        let ws1 = skip_ws(bytes, offset + ident.len());
+        let Some((name, after_name)) = read_ident(code_no_attrs, ws1) else {
+            continue;
+        };
+        if matches!(name, "fn" | "unsafe" | "_") {
+            continue;
+        }
+        let ws2 = skip_ws(bytes, after_name);
+        if ws2 < n && bytes[ws2] == b':' {
+            out.push((offset, name, ws2));
+        }
+    }
+    out
+}
+
 /// Scans stripped attribute-free production code outside `invariants.rs` for:
 /// 1. Numeric `const` definitions (except const generic parameters `<const N: usize>`), and
 /// 2. Raw numeric literals `>= 2` (allowing mathematical identity elements `0` and `1`).
@@ -531,25 +560,7 @@ fn scan_magic_numbers_code(code_no_attrs: &str, rel_path: &str) -> Vec<String> {
     let bytes = code_no_attrs.as_bytes();
     let n = bytes.len();
 
-    for (offset, ident) in iter_idents(code_no_attrs) {
-        if ident != "const" {
-            continue;
-        }
-        let before_trimmed = code_no_attrs[..offset].trim_end();
-        if before_trimmed.ends_with('<') || before_trimmed.ends_with(',') {
-            continue;
-        }
-        let ws1 = skip_ws(bytes, offset + ident.len());
-        let Some((next_word, after_name)) = read_ident(code_no_attrs, ws1) else {
-            continue;
-        };
-        if matches!(next_word, "fn" | "unsafe" | "_") {
-            continue;
-        }
-        let ws2 = skip_ws(bytes, after_name);
-        if ws2 >= n || bytes[ws2] != b':' {
-            continue;
-        }
+    for (offset, next_word, ws2) in iter_const_decls(code_no_attrs) {
         let type_start = skip_ws(bytes, ws2 + 1);
         let mut type_end = type_start;
         while type_end < n && !matches!(bytes[type_end], b'=' | b';' | b'>' | b',') {
@@ -609,31 +620,9 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
 fn scan_invariants_ledger_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
     let code_no_attrs = parsed.prod_code_no_attrs();
     let mut violations = scan_float_usage_in_source(code_no_attrs, rel_path);
-
     let all_lines: Vec<&str> = parsed.source.lines().collect();
-    let bytes = code_no_attrs.as_bytes();
-    let n = bytes.len();
 
-    for (offset, ident) in iter_idents(code_no_attrs) {
-        if ident != "const" {
-            continue;
-        }
-        let before_trimmed = code_no_attrs[..offset].trim_end();
-        if before_trimmed.ends_with('<') || before_trimmed.ends_with(',') {
-            continue;
-        }
-        let ws1 = skip_ws(bytes, offset + ident.len());
-        let Some((name, after_name)) = read_ident(code_no_attrs, ws1) else {
-            continue;
-        };
-        if matches!(name, "fn" | "unsafe" | "_") {
-            continue;
-        }
-        let ws2 = skip_ws(bytes, after_name);
-        if ws2 >= n || bytes[ws2] != b':' {
-            continue;
-        }
-
+    for (offset, name, _) in iter_const_decls(code_no_attrs) {
         let lineno = line_number_at(code_no_attrs, offset);
         let mut has_doc = false;
         let mut back = lineno - 1;

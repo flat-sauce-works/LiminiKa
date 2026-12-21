@@ -16,7 +16,7 @@ use liminika_cli::{
     format_simulation_report_text, simulate_blueprint_events, simulate_lmnk_source,
 };
 use liminika_kit::verify_package_public_seal_bytes;
-use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource, pack_lmnk_bytes_to_lmnkp};
+use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
 use liminika_platform_fs::FsSlotStore;
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
@@ -27,8 +27,9 @@ use liminika_runtime::{
     ShadowTraceRecord, SlotId, SlotKek, SlotKeyRing, StateSealCipher, TraceChannel,
     TraceCodecError, WallClockSec, compile_lmnk_source_to_audited_blueprint,
     compile_spec_to_blueprint, decode_level1_trace_container, default_runtime_bounds,
-    default_runtime_residual, encode_level1_trace_container, replay_level2_sealed_snapshot,
-    seal_slot_bytes, store_level2_replay_blob, unseal_level2_replay_snapshot, unseal_slot_bytes,
+    default_runtime_residual, encode_level1_trace_container, pack_lmnk_bytes_to_lmnkp_with_port,
+    replay_level2_sealed_snapshot, seal_slot_bytes, store_level2_replay_blob,
+    unseal_level2_replay_snapshot, unseal_slot_bytes,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -307,8 +308,15 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
 
     // Positive control: clean in-memory packed .lmnkp (Option A-1: source.lmnk + integrity.lmnkhash)
     // passes public seal cleanly.
-    let clean_bytes = pack_lmnk_bytes_to_lmnkp(clean_spec, &[], false, HashAlgorithm::Blake3, None)
-        .expect("pack clean bytes");
+    let clean_bytes = pack_lmnk_bytes_to_lmnkp_with_port(
+        clean_spec,
+        &[],
+        false,
+        HashAlgorithm::Blake3,
+        &AuditedCryptoProvider,
+        None,
+    )
+    .expect("pack clean bytes");
     let clean_seal =
         verify_package_public_seal_bytes(&clean_bytes, &IntegrityPolicy::RequireContentHash)
             .expect("verify clean bytes");

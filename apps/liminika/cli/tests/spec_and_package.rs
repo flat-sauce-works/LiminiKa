@@ -21,15 +21,15 @@ use liminika_kernel::{
 };
 use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_PINNED, TagClause};
 use liminika_platform_crypto::{
-    AuditedCryptoProvider, SigningKeyPair, compute_digest_bytes, verify_archive_entries_integrity,
-    verify_container_integrity, verify_lmnkp,
+    AuditedCryptoProvider, SigningKeyPair, compute_digest_bytes, verify_lmnkp,
 };
 use liminika_runtime::{
     GraphBlueprint, GraphError, HashAlgorithm, IntegrityError, IntegrityPolicy,
     IntegrityTrustLevel, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder, LmnkPackageError,
     LmnkPackageOwned, PageLocator, SpaceBlueprint, TopologyGraph, WallClockSec,
     compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual, digest_to_hex,
+    default_runtime_residual, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port,
+    verify_archive_entries_integrity_with_port, verify_container_integrity_with_port,
 };
 use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
 
@@ -559,7 +559,7 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
 
 #[test]
 fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
-    use liminika_platform_crypto::{AuditedCryptoProvider, pack_lmnk_bytes_to_lmnkp};
+    use liminika_platform_crypto::AuditedCryptoProvider;
     use liminika_runtime::StateSealCipher;
 
     let spec = concat!(
@@ -573,14 +573,28 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
         "}\n",
     );
 
-    let pkg_blake3 = pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Blake3, None)
-        .expect("deterministic blake3 pack");
+    let pkg_blake3 = pack_lmnk_bytes_to_lmnkp_with_port(
+        spec,
+        &[],
+        false,
+        HashAlgorithm::Blake3,
+        &AuditedCryptoProvider,
+        None,
+    )
+    .expect("deterministic blake3 pack");
 
     // Re-packing must be 100% byte-identical and independent of wall clock or host OS.
     assert_eq!(
         pkg_blake3,
-        pack_lmnk_bytes_to_lmnkp(spec, &[], false, HashAlgorithm::Blake3, None)
-            .expect("second blake3 pack")
+        pack_lmnk_bytes_to_lmnkp_with_port(
+            spec,
+            &[],
+            false,
+            HashAlgorithm::Blake3,
+            &AuditedCryptoProvider,
+            None,
+        )
+        .expect("second blake3 pack")
     );
 
     // Verify Option A-1 canonical sorted order, 1980-01-01 DOS date (0x0021), 00:00:00 time
@@ -1243,14 +1257,24 @@ space hub {
     .expect("write misordered container");
     bad_order.truncate(n2);
     assert!(matches!(
-        verify_container_integrity(&bad_order, &IntegrityPolicy::RequireContentHash),
+        verify_container_integrity_with_port(
+            &bad_order,
+            &IntegrityPolicy::RequireContentHash,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        ),
         Err(IntegrityError::MalformedPayload)
     ));
 
     // Non-canonical case variant of reserved integrity entry (`INTEGRITY.BLAKE3`) rejected.
     let case_entries: [(&str, &[u8]); 1] = [("INTEGRITY.BLAKE3", &[0u8; 32])];
     assert!(matches!(
-        verify_archive_entries_integrity(&case_entries, &IntegrityPolicy::RequireContentHash),
+        verify_archive_entries_integrity_with_port(
+            &case_entries,
+            &IntegrityPolicy::RequireContentHash,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        ),
         Err(IntegrityError::MalformedPayload)
     ));
 
