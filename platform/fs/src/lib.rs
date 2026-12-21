@@ -15,10 +15,13 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Physical local filesystem I/O shell and [`FsSlotStore`] realization of `RawSlotStore`.
+/// Physical local filesystem I/O shell (`std::fs` confined here and in [`path_guard`]).
 pub mod fs_io;
 /// Local filesystem path sanitizer and confined-directory symlink/reparse guard (Track B).
 pub mod path_guard;
+/// Physical [`FsSlotStore`] realization of `RawSlotStore` and `LocalBlobStore`.
+pub mod slot_store;
 
 pub use self::fs_io::*;
 pub use self::path_guard::*;
+pub use self::slot_store::*;

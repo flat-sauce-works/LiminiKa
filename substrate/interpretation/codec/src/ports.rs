@@ -23,8 +23,7 @@ use liminika_liminal::{
 
 use crate::framing::{ARCHIVE_ENTRY_HASH, HashScheme, SigScheme};
 use crate::path_policy::{
-    PathGuardError, check_relative_path_pair_collision, is_orphan_temp_for_target,
-    validate_archive_relative_path,
+    PathCollisionIndex, PathGuardError, is_orphan_temp_for_target, validate_archive_relative_path,
 };
 use crate::state_store::{scrub_bytes, scrub_vec_capacity};
 
@@ -695,11 +694,18 @@ impl<T: RawSlotStore + ?Sized> RawSlotStore for std::sync::Arc<T> {
     }
 }
 
+#[derive(Debug, Default)]
+struct MemorySlotState {
+    slots: BTreeMap<String, Vec<u8>>,
+    slot_index: PathCollisionIndex,
+    quarantined: BTreeMap<String, Vec<u8>>,
+    quarantined_index: PathCollisionIndex,
+}
+
 /// Pure in-memory [`RawSlotStore`] (`0 std::fs`, WASM-compatible, zero-scrubs dropped slots).
 #[derive(Debug, Default)]
 pub struct MemorySlotStore {
-    slots: Mutex<BTreeMap<String, Vec<u8>>>,
-    quarantined: Mutex<BTreeMap<String, Vec<u8>>>,
+    state: Mutex<MemorySlotState>,
 }
 
 impl MemorySlotStore {
@@ -712,13 +718,13 @@ impl MemorySlotStore {
     /// Returns the number of live stored slots.
     #[must_use]
     pub fn slot_count(&self) -> usize {
-        self.slots.lock().map_or(0, |m| m.len())
+        self.state.lock().map_or(0, |s| s.slots.len())
     }
 
     /// Returns the number of quarantined corrupt slots.
     #[must_use]
     pub fn quarantined_count(&self) -> usize {
-        self.quarantined.lock().map_or(0, |m| m.len())
+        self.state.lock().map_or(0, |s| s.quarantined.len())
     }
 }
 
@@ -730,13 +736,11 @@ impl RawSlotStore for MemorySlotStore {
     ) -> Result<Option<Vec<u8>>, StorageError> {
         validate_archive_relative_path(rel_path)?;
         let guard = self
-            .slots
+            .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
-        for existing in guard.keys() {
-            check_relative_path_pair_collision(existing, rel_path)?;
-        }
-        let Some(buf) = guard.get(rel_path) else {
+        guard.slot_index.check_allows_upsert(rel_path)?;
+        let Some(buf) = guard.slots.get(rel_path) else {
             return Ok(None);
         };
         if (buf.len() as u64) > max_bytes {
@@ -753,13 +757,11 @@ impl RawSlotStore for MemorySlotStore {
     ) -> Result<(), StorageError> {
         validate_archive_relative_path(rel_path)?;
         let mut guard = self
-            .slots
+            .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
-        for existing in guard.keys() {
-            check_relative_path_pair_collision(existing, rel_path)?;
-        }
-        if let Some(mut prev) = guard.insert(rel_path.to_string(), bytes.to_vec()) {
+        guard.slot_index.upsert(rel_path)?;
+        if let Some(mut prev) = guard.slots.insert(rel_path.to_string(), bytes.to_vec()) {
             scrub_vec_capacity(&mut prev);
         }
         Ok(())
@@ -773,16 +775,15 @@ impl RawSlotStore for MemorySlotStore {
     ) -> Result<(), StorageError> {
         validate_archive_relative_path(rel_path)?;
         let mut guard = self
-            .slots
+            .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
-        for existing in guard.keys() {
-            check_relative_path_pair_collision(existing, rel_path)?;
-        }
-        if guard.contains_key(rel_path) {
+        guard.slot_index.check_allows_upsert(rel_path)?;
+        if guard.slots.contains_key(rel_path) {
             return Err(StorageError::AlreadyExists);
         }
-        guard.insert(rel_path.to_string(), bytes.to_vec());
+        guard.slot_index.upsert(rel_path)?;
+        guard.slots.insert(rel_path.to_string(), bytes.to_vec());
         Ok(())
     }
 
@@ -790,23 +791,21 @@ impl RawSlotStore for MemorySlotStore {
         if validate_archive_relative_path(rel_path).is_err() {
             return;
         }
-        if let Ok(mut slots) = self.slots.lock()
-            && let Ok(mut q) = self.quarantined.lock()
-        {
-            for existing in slots.keys() {
-                if check_relative_path_pair_collision(existing, rel_path).is_err() {
-                    return;
-                }
-            }
-            for existing in q.keys() {
-                if check_relative_path_pair_collision(existing, rel_path).is_err() {
-                    return;
-                }
-            }
-            if let Some(raw) = slots.remove(rel_path)
-                && let Some(mut prev_q) = q.insert(rel_path.to_string(), raw)
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.slot_index.check_allows_upsert(rel_path).is_err()
+                || guard
+                    .quarantined_index
+                    .check_allows_upsert(rel_path)
+                    .is_err()
             {
-                scrub_vec_capacity(&mut prev_q);
+                return;
+            }
+            if let Some(raw) = guard.slots.remove(rel_path) {
+                let _ = guard.slot_index.remove(rel_path);
+                let _ = guard.quarantined_index.upsert(rel_path);
+                if let Some(mut prev_q) = guard.quarantined.insert(rel_path.to_string(), raw) {
+                    scrub_vec_capacity(&mut prev_q);
+                }
             }
         }
     }
@@ -814,24 +813,18 @@ impl RawSlotStore for MemorySlotStore {
     fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
         validate_archive_relative_path(rel_path)?;
         let mut guard = self
-            .slots
+            .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
-        let mut quarantined = self
-            .quarantined
-            .lock()
-            .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
-        for existing in guard.keys() {
-            check_relative_path_pair_collision(existing, rel_path)?;
-        }
-        for existing in quarantined.keys() {
-            check_relative_path_pair_collision(existing, rel_path)?;
-        }
-        if let Some(mut old) = guard.remove(rel_path) {
+        guard.slot_index.check_allows_upsert(rel_path)?;
+        guard.quarantined_index.check_allows_upsert(rel_path)?;
+        if let Some(mut old) = guard.slots.remove(rel_path) {
             scrub_vec_capacity(&mut old);
+            let _ = guard.slot_index.remove(rel_path);
         }
-        if let Some(mut old_q) = quarantined.remove(rel_path) {
+        if let Some(mut old_q) = guard.quarantined.remove(rel_path) {
             scrub_vec_capacity(&mut old_q);
+            let _ = guard.quarantined_index.remove(rel_path);
         }
         Ok(())
     }
@@ -843,10 +836,11 @@ impl RawSlotStore for MemorySlotStore {
             None => ("", rel_path),
         };
         let mut guard = self
-            .slots
+            .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
         let matching: Vec<String> = guard
+            .slots
             .keys()
             .filter(|key| {
                 let (key_dir, key_name) = match key.rsplit_once('/') {
@@ -859,9 +853,10 @@ impl RawSlotStore for MemorySlotStore {
             .collect();
         let removed = matching.len();
         for key in matching {
-            if let Some(mut old) = guard.remove(&key) {
+            if let Some(mut old) = guard.slots.remove(&key) {
                 scrub_vec_capacity(&mut old);
             }
+            let _ = guard.slot_index.remove(&key);
         }
         Ok(removed)
     }
@@ -869,17 +864,15 @@ impl RawSlotStore for MemorySlotStore {
 
 impl Drop for MemorySlotStore {
     fn drop(&mut self) {
-        if let Ok(slots) = self.slots.get_mut() {
-            for buf in slots.values_mut() {
+        if let Ok(state) = self.state.get_mut() {
+            for buf in state.slots.values_mut() {
                 scrub_vec_capacity(buf);
             }
-            slots.clear();
-        }
-        if let Ok(q) = self.quarantined.get_mut() {
-            for buf in q.values_mut() {
+            state.slots.clear();
+            for buf in state.quarantined.values_mut() {
                 scrub_vec_capacity(buf);
             }
-            q.clear();
+            state.quarantined.clear();
         }
     }
 }

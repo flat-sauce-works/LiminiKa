@@ -214,7 +214,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 - **Position**: Ring `4. R1 <-> R2` | Branch `PhysicalEnvelope` | Axis `Realize (R2)` | Domain `State` | Crate `liminika-platform-fs`
 - **RuleMask**: `MemorySlotStore == FsSlotStore, 0 symlink escape`
 - **Boundary Duality**: Admits atomic canonical slot persistence matching in-memory semantics; rejects symlinks, junctions, ADS, and path traversal
-- **Positive Witness**: [`memory_and_fs_slot_stores_satisfy_identical_raw_slot_store_contract`](../../platform/fs/src/fs_io.rs)
+- **Positive Witness**: [`memory_and_fs_slot_stores_satisfy_identical_raw_slot_store_contract`](../../platform/fs/src/slot_store.rs)
 - **Veto Witness**: [`confined_path_rejects_symlink_or_junction_root_itself`](../../platform/fs/src/path_guard.rs)
 
 ### <a id="cell-platform-crypto-sealing"></a>`CELL-22` — Platform Crypto Isolated Sealing & Strict Key/Nonce Validation

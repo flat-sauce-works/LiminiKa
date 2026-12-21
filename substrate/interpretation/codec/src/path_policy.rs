@@ -11,6 +11,7 @@
 //!
 //! Local filesystem Track B validation and symlink confinement live in `liminika-platform-fs::path_guard`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Hard maximum UTF-8 byte length for archive and confined relative paths (`256`).
@@ -292,6 +293,180 @@ fn validate_archive_segment_at(segment: &str, segment_index: usize) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Deterministic `O(D log N)` cross-OS relative-path collision index (`0 unsafe`, `0 std::fs`,
+/// `0` external deps, WASM-compatible).
+///
+/// Tracks exact original paths by ASCII-lowercased key (`files`) alongside reference-counted
+/// intermediate directory prefixes with their canonical exact casing (`dirs`), rejecting exact
+/// duplicates (in [`Self::insert_unique`]), ASCII case-folding collisions on leaf or intermediate
+/// directory segments, and bidirectional file-vs-directory prefix collisions independent of
+/// insertion order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PathCollisionIndex {
+    /// Maps ASCII-lowercased full relative path -> exact original relative path.
+    files: BTreeMap<String, String>,
+    /// Maps ASCII-lowercased ancestor directory prefix -> `(exact_dir_prefix, ref_count)`.
+    dirs: BTreeMap<String, (String, usize)>,
+}
+
+impl PathCollisionIndex {
+    /// Creates an empty [`PathCollisionIndex`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+        }
+    }
+
+    fn check_with_folded(
+        &self,
+        path: &str,
+        folded: &str,
+        allow_exact_duplicate: bool,
+    ) -> Result<bool, PathGuardError> {
+        for (slash_idx, _) in path.match_indices('/') {
+            let anc_exact = &path[..slash_idx];
+            let anc_folded = &folded[..slash_idx];
+            if let Some(existing_file) = self.files.get(anc_folded) {
+                if existing_file.as_str() != anc_exact {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::CaseFoldingCollision,
+                    ));
+                }
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::FileDirectoryCollision,
+                ));
+            }
+            if let Some((existing_dir, _)) = self.dirs.get(anc_folded)
+                && existing_dir.as_str() != anc_exact
+            {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::CaseFoldingCollision,
+                ));
+            }
+        }
+
+        if let Some((existing_dir, _)) = self.dirs.get(folded) {
+            if existing_dir.as_str() != path {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::CaseFoldingCollision,
+                ));
+            }
+            return Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::FileDirectoryCollision,
+            ));
+        }
+
+        if let Some(existing_file) = self.files.get(folded) {
+            if existing_file.as_str() != path {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::CaseFoldingCollision,
+                ));
+            }
+            if !allow_exact_duplicate {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::CaseFoldingCollision,
+                ));
+            }
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    fn record_new_entry(&mut self, path: &str, folded: String) {
+        for (slash_idx, _) in path.match_indices('/') {
+            let anc_exact = &path[..slash_idx];
+            let anc_folded = &folded[..slash_idx];
+            if let Some((_, count)) = self.dirs.get_mut(anc_folded) {
+                *count = count.saturating_add(1);
+            } else {
+                self.dirs
+                    .insert(anc_folded.to_string(), (anc_exact.to_string(), 1));
+            }
+        }
+        self.files.insert(folded, path.to_string());
+    }
+
+    /// Returns `true` if any live entry in this index matches `path` under ASCII case-folding.
+    #[must_use]
+    pub fn contains_folded(&self, path: &str) -> bool {
+        self.files.contains_key(&path.to_ascii_lowercase())
+    }
+
+    /// Checks whether `path` can be read, overwritten, or deleted without colliding against any
+    /// live entry in this index (exact-case match is allowed; different-case or file/dir prefix
+    /// overlap fails closed).
+    ///
+    /// # Errors
+    /// Returns [`PathGuardError::DisallowedPathSyntax`] with
+    /// [`PathSyntaxReason::CaseFoldingCollision`] or [`PathSyntaxReason::FileDirectoryCollision`].
+    pub fn check_allows_upsert(&self, path: &str) -> Result<(), PathGuardError> {
+        let folded = path.to_ascii_lowercase();
+        let _ = self.check_with_folded(path, &folded, true)?;
+        Ok(())
+    }
+
+    /// Inserts `path` into a static unique path set (such as `.lmnkp` archives or blueprint
+    /// `state_rel` maps), failing closed on exact duplicates, ASCII case-folding collisions, or
+    /// file-vs-directory prefix overlaps.
+    ///
+    /// # Errors
+    /// Returns [`PathGuardError::DisallowedPathSyntax`] with
+    /// [`PathSyntaxReason::CaseFoldingCollision`] or [`PathSyntaxReason::FileDirectoryCollision`].
+    pub fn insert_unique(&mut self, path: &str) -> Result<(), PathGuardError> {
+        let folded = path.to_ascii_lowercase();
+        let _ = self.check_with_folded(path, &folded, false)?;
+        self.record_new_entry(path, folded);
+        Ok(())
+    }
+
+    /// Inserts or idempotently refreshes an exact-case `path` in a dynamic store (such as
+    /// [`crate::ports::MemorySlotStore`]) without double-counting intermediate directory
+    /// references, failing closed on any case-folding or file-vs-directory collision.
+    ///
+    /// # Errors
+    /// Returns [`PathGuardError::DisallowedPathSyntax`] with
+    /// [`PathSyntaxReason::CaseFoldingCollision`] or [`PathSyntaxReason::FileDirectoryCollision`].
+    pub fn upsert(&mut self, path: &str) -> Result<(), PathGuardError> {
+        let folded = path.to_ascii_lowercase();
+        let already_exact = self.check_with_folded(path, &folded, true)?;
+        if !already_exact {
+            self.record_new_entry(path, folded);
+        }
+        Ok(())
+    }
+
+    /// Removes an exact-case `path` from the index and decrements its ancestor directory reference
+    /// counts, freeing ancestor prefixes whose reference count reaches zero.
+    ///
+    /// Returns `true` if the exact path was present and removed.
+    pub fn remove(&mut self, path: &str) -> bool {
+        let folded = path.to_ascii_lowercase();
+        let Some(existing) = self.files.get(&folded) else {
+            return false;
+        };
+        if existing.as_str() != path {
+            return false;
+        }
+        self.files.remove(&folded);
+        for (slash_idx, _) in path.match_indices('/') {
+            let anc_folded = &folded[..slash_idx];
+            let should_remove = if let Some((_, count)) = self.dirs.get_mut(anc_folded) {
+                *count = count.saturating_sub(1);
+                *count == 0
+            } else {
+                false
+            };
+            if should_remove {
+                self.dirs.remove(anc_folded);
+            }
+        }
+        true
+    }
 }
 
 /// Checks whether two validated Track A relative paths collide across OSes via ASCII case-folding
@@ -719,6 +894,132 @@ mod tests {
                 len: 257,
                 max: MAX_ARCHIVE_PATH_BYTES,
             })
+        );
+    }
+
+    #[test]
+    fn path_collision_index_matches_pairwise_oracle_in_all_orders_and_dynamic_mutations() {
+        let corpus = [
+            "a/b",
+            "a/b/c",
+            "a/B",
+            "A/b",
+            "a/B/c",
+            "A/b/c",
+            "Spaces/Alpha.lmnkl",
+            "spaces/Alpha.lmnkl",
+            "spaces/alpha.lmnkl",
+            "Spaces/Beta.lmnkl",
+            "spaces/Beta.lmnkl",
+            "Spaces",
+            "spaces",
+            "deep/Mid/Leaf.bin",
+            "deep/mid/Other.bin",
+            "deep/Mid",
+            "deep/Mid/Leaf.bin/extra",
+            "disjoint/ok_1.lmnkl",
+            "disjoint/ok_2.lmnkl",
+        ];
+
+        // 1. Exhaustive pairwise parity across every ordered (existing, candidate) pair for both
+        //    static `insert_unique` and dynamic `check_allows_upsert` / `upsert`.
+        for &existing in &corpus {
+            for &candidate in &corpus {
+                let oracle_upsert = check_relative_path_pair_collision(existing, candidate);
+                let oracle_unique = if existing == candidate {
+                    Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::CaseFoldingCollision,
+                    ))
+                } else {
+                    oracle_upsert
+                };
+
+                let mut static_idx = PathCollisionIndex::new();
+                static_idx.insert_unique(existing).unwrap();
+                assert_eq!(
+                    static_idx.insert_unique(candidate),
+                    oracle_unique,
+                    "insert_unique mismatch for existing={existing:?}, candidate={candidate:?}"
+                );
+
+                let mut dyn_idx = PathCollisionIndex::new();
+                dyn_idx.upsert(existing).unwrap();
+                assert_eq!(
+                    dyn_idx.check_allows_upsert(candidate),
+                    oracle_upsert,
+                    "check_allows_upsert mismatch for existing={existing:?}, candidate={candidate:?}"
+                );
+                assert_eq!(
+                    dyn_idx.upsert(candidate),
+                    oracle_upsert,
+                    "upsert mismatch for existing={existing:?}, candidate={candidate:?}"
+                );
+            }
+        }
+
+        // 2. Dynamic exact overwrite must not double-count `dirs`, and `remove` must release
+        //    ancestor prefixes strictly when their reference count reaches zero.
+        let mut idx = PathCollisionIndex::new();
+        idx.upsert("Zones/Sub/Alpha.lmnkl").unwrap();
+        idx.upsert("Zones/Sub/Alpha.lmnkl").unwrap(); // exact overwrite
+        idx.upsert("Zones/Sub/Beta.lmnkl").unwrap();
+        assert_eq!(
+            idx.upsert("zones/Sub/Gamma.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::CaseFoldingCollision
+            ))
+        );
+        // Removing a non-exact-case path is a no-op.
+        assert!(!idx.remove("zones/Sub/Alpha.lmnkl"));
+        assert!(idx.remove("Zones/Sub/Alpha.lmnkl"));
+        // `Beta` still holds `Zones/Sub`, so `zones/...` must still collide.
+        assert_eq!(
+            idx.upsert("zones/Sub/Gamma.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::CaseFoldingCollision
+            ))
+        );
+        // Removing `Beta` releases `Zones/Sub` and `Zones`, allowing re-insertion with new casing
+        // or as a file.
+        assert!(idx.remove("Zones/Sub/Beta.lmnkl"));
+        assert!(!idx.remove("Zones/Sub/Beta.lmnkl"));
+        idx.upsert("zones/sub/gamma.lmnkl").unwrap();
+        assert!(idx.remove("zones/sub/gamma.lmnkl"));
+        idx.upsert("zones").unwrap();
+    }
+
+    #[test]
+    fn path_collision_index_scales_cleanly_to_4096_nested_paths() {
+        let mut idx = PathCollisionIndex::new();
+        for i in 0..4_096usize {
+            let group = i / 64;
+            let p = format!("spaces/g{group:02}/slot_{i:04}.a.lmnkl");
+            idx.insert_unique(&p).expect("unique path must succeed");
+        }
+        // Collisions against the 4,096-entry index still fail closed in O(D log N).
+        assert_eq!(
+            idx.insert_unique("spaces/g00/SLOT_0000.a.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::CaseFoldingCollision
+            ))
+        );
+        assert_eq!(
+            idx.insert_unique("spaces/G63/new_slot.a.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::CaseFoldingCollision
+            ))
+        );
+        assert_eq!(
+            idx.insert_unique("spaces/g32"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::FileDirectoryCollision
+            ))
+        );
+        assert_eq!(
+            idx.insert_unique("spaces/g63/slot_4095.a.lmnkl/child"),
+            Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::FileDirectoryCollision
+            ))
         );
     }
 }

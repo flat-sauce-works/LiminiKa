@@ -4,27 +4,28 @@
 //! Thin physical filesystem I/O shell (`liminika-platform-fs`, `Rank 2`, `0` external deps,
 //! `0 std::net`, `0 std::process`, `0 std::env`, `0 Rank 0` imports).
 //!
-//! Realizes [`liminika_codec::RawSlotStore`] via [`FsSlotStore`] and provides hardened atomic
-//! file primitives with `PathOpenGuard`, ancestor symlink/reparse checks, caller-injected 128-bit
-//! temp-file nonces ([`liminika_codec::TempNonceSource`]), and mandatory Windows ACL delegation
-//! ([`liminika_codec::FileAclEnforcer`]).
+//! Provides hardened atomic file primitives with `PathOpenGuard`, ancestor symlink/reparse
+//! checks, caller-injected 128-bit temp-file nonces ([`liminika_codec::TempNonceSource`]), and
+//! mandatory Windows ACL delegation ([`liminika_codec::FileAclEnforcer`]). The `RawSlotStore` and
+//! `LocalBlobStore` realization [`crate::FsSlotStore`] lives in [`crate::slot_store`] and
+//! delegates all `std::fs` operations here so `std::fs` stays confined to two files.
 
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
 use liminika_codec::FileAclEnforcer;
 use liminika_codec::{
-    IntegrityFailureKind, LocalBlobStore, PathGuardError, RawSlotStore, StorageError,
-    TempNonceSource, is_orphan_temp_for_target, scrub_vec_capacity, slot_temp_file_prefix,
+    IntegrityFailureKind, PathGuardError, StorageError, TempNonceSource, is_orphan_temp_for_target,
+    scrub_vec_capacity, slot_temp_file_prefix,
 };
 
 use crate::path_guard::{
     is_symlink_or_reparse_point, reject_deepest_existing_ancestor_reparse,
-    reject_symlink_or_reparse_at, validate_confined_relative_path, validate_local_output_path,
+    reject_symlink_or_reparse_at, validate_confined_relative_path_checked,
+    validate_local_output_path,
 };
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -176,46 +177,68 @@ fn sync_parent_dir(_dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Bounded retry for transient Windows sharing/lock contention (`ERROR_SHARING_VIOLATION` /
+/// `ERROR_LOCK_VIOLATION` / optional `PermissionDenied` during antivirus or post-`icacls` handle
+/// drain).
+#[cfg(windows)]
+fn retry_windows_sharing_io<T, F>(retry_permission_denied: bool, mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    const MAX_ATTEMPTS: usize = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    let mut last_err = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(e)
+                if ((retry_permission_denied
+                    && e.kind() == std::io::ErrorKind::PermissionDenied)
+                    || matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ))
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "windows sharing retry exhausted",
+        )
+    }))
+}
+
 fn hard_link_create_new(from: &Path, to: &Path) -> Result<(), StorageError> {
     #[cfg(windows)]
-    {
-        const MAX_ATTEMPTS: usize = 5;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        let mut last_err = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            match fs::hard_link(from, to) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(StorageError::AlreadyExists);
-                }
-                Err(e)
-                    if (e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(
-                            e.raw_os_error(),
-                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                        ))
-                        && attempt + 1 < MAX_ATTEMPTS =>
-                {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
-                }
-                Err(e) => return Err(StorageError::TransientIo(e.kind())),
-            }
+    let res = retry_windows_sharing_io(true, || fs::hard_link(from, to));
+    #[cfg(not(windows))]
+    let res = fs::hard_link(from, to);
+
+    res.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            StorageError::AlreadyExists
+        } else {
+            StorageError::TransientIo(e.kind())
         }
-        Err(StorageError::TransientIo(
-            last_err.map_or(std::io::ErrorKind::PermissionDenied, |e| e.kind()),
-        ))
+    })
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_windows_sharing_io(true, || fs::rename(from, to))
     }
     #[cfg(not(windows))]
     {
-        fs::hard_link(from, to).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                StorageError::AlreadyExists
-            } else {
-                StorageError::TransientIo(e.kind())
-            }
-        })
+        fs::rename(from, to)
     }
 }
 
@@ -353,162 +376,25 @@ fn open_regular_file_nofollow(
     Ok(file)
 }
 
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        const MAX_ATTEMPTS: usize = 5;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        let mut last_err = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            match fs::rename(from, to) {
-                Ok(()) => return Ok(()),
-                Err(e)
-                    if (e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(
-                            e.raw_os_error(),
-                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                        ))
-                        && attempt + 1 < MAX_ATTEMPTS =>
-                {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
-                }
-                Err(e) => return Err(e),
-            }
+fn read_bounded_into(
+    file: File,
+    max_bytes: u64,
+    out: &mut Vec<u8>,
+    scrub_on_err: bool,
+) -> Result<(), StorageError> {
+    if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(out) {
+        if scrub_on_err {
+            scrub_vec_capacity(out);
         }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "rename retry exhausted",
-            )
-        }))
+        return Err(StorageError::TransientIo(e.kind()));
     }
-    #[cfg(not(windows))]
-    {
-        fs::rename(from, to)
-    }
-}
-
-/// Returns `true` when `a` and `b` refer to the same existing filesystem object (Unix `(dev, ino)`
-/// identity check; `false` on platforms without inode identity or when either path does not exist).
-#[must_use]
-pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        match (fs::metadata(a), fs::metadata(b)) {
-            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
-            _ => false,
+    if (out.len() as u64) > max_bytes {
+        if scrub_on_err {
+            scrub_vec_capacity(out);
         }
+        return Err(StorageError::LimitExceeded);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (a, b);
-        false
-    }
-}
-
-fn lexical_normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    let mut has_root = false;
-    let mut normal_depth = 0usize;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => {
-                normalized.push(comp.as_os_str());
-                has_root = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if normal_depth > 0 {
-                    normalized.pop();
-                    normal_depth -= 1;
-                } else if !has_root {
-                    normalized.push(comp.as_os_str());
-                }
-            }
-            Component::Normal(seg) => {
-                normalized.push(seg);
-                normal_depth += 1;
-            }
-        }
-    }
-    normalized
-}
-
-fn resolve_output_path_identity(path: &Path) -> Result<PathBuf, StorageError> {
-    let abs = std::path::absolute(path).map_err(|e| StorageError::TransientIo(e.kind()))?;
-    if let Ok(canon) = fs::canonicalize(&abs) {
-        return Ok(canon);
-    }
-    if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name())
-        && !parent.as_os_str().is_empty()
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-    {
-        return Ok(canon_parent.join(file_name));
-    }
-    let lex = lexical_normalize_path(&abs);
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = lex.as_path();
-    loop {
-        if let Ok(canon) = fs::canonicalize(cursor) {
-            let mut resolved = canon;
-            for seg in tail.into_iter().rev() {
-                resolved.push(seg);
-            }
-            return Ok(resolved);
-        }
-        let Some(name) = cursor.file_name() else {
-            return Ok(lex);
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            return Ok(lex);
-        };
-        if parent.as_os_str().is_empty() || parent == cursor {
-            return Ok(lex);
-        }
-        cursor = parent;
-    }
-}
-
-#[cfg(windows)]
-fn normalize_output_identity_key(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('/', "\\");
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw
-    };
-    stripped.to_lowercase()
-}
-
-#[cfg(target_os = "macos")]
-fn normalize_output_identity_key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn normalize_output_identity_key(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-/// Returns `Ok(true)` when `a` and `b` resolve to strictly distinct filesystem output targets
-/// across symlinks, relative segments, and OS case-folding rules, or `Ok(false)` when aliased.
-///
-/// # Errors
-/// Returns [`StorageError::TransientIo`] if path absolutization fails.
-pub fn are_distinct_output_paths(a: &Path, b: &Path) -> Result<bool, StorageError> {
-    if a == b || same_existing_file_identity(a, b) {
-        return Ok(false);
-    }
-    let id_a = normalize_output_identity_key(&resolve_output_path_identity(a)?);
-    let id_b = normalize_output_identity_key(&resolve_output_path_identity(b)?);
-    Ok(id_a != id_b)
+    Ok(())
 }
 
 /// Validates `path` via Track B path guard + `PathOpenGuard` and reads up to `max_bytes` into a
@@ -522,12 +408,7 @@ pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Storage
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
     let file = open_regular_file_nofollow(path, false)?;
     let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| StorageError::TransientIo(e.kind()))?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(StorageError::LimitExceeded);
-    }
+    read_bounded_into(file, max_bytes, &mut buf, false)?;
     Ok(buf)
 }
 
@@ -551,15 +432,7 @@ pub fn read_secret_seed_into(
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
     acl_enforcer.verify_owner_only(path)?;
     let file = open_regular_file_nofollow(path, true)?;
-    if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(out) {
-        scrub_vec_capacity(out);
-        return Err(StorageError::TransientIo(e.kind()));
-    }
-    if (out.len() as u64) > max_bytes {
-        scrub_vec_capacity(out);
-        return Err(StorageError::LimitExceeded);
-    }
-    Ok(())
+    read_bounded_into(file, max_bytes, out, true)
 }
 
 /// Validates `path` via Track B path guard + `PathOpenGuard` (enforcing Unix `0o600` owner-only
@@ -580,15 +453,7 @@ pub fn read_secret_seed_into(
     validate_local_output_path(path)?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
     let file = open_regular_file_nofollow(path, true)?;
-    if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(out) {
-        scrub_vec_capacity(out);
-        return Err(StorageError::TransientIo(e.kind()));
-    }
-    if (out.len() as u64) > max_bytes {
-        scrub_vec_capacity(out);
-        return Err(StorageError::LimitExceeded);
-    }
-    Ok(())
+    read_bounded_into(file, max_bytes, out, true)
 }
 
 /// Validates a confined relative path under `root` and reads up to `max_bytes` via `PathOpenGuard`,
@@ -602,20 +467,18 @@ pub fn read_confined_bounded_file(
     rel_path: &str,
     max_bytes: u64,
 ) -> Result<Option<(PathBuf, Vec<u8>)>, StorageError> {
-    let target = validate_confined_relative_path(root, rel_path)?;
-    let file = match open_regular_file_nofollow(&target, false) {
+    let checked = validate_confined_relative_path_checked(root, rel_path)?;
+    if !checked.target_exists {
+        return Ok(None);
+    }
+    let file = match open_regular_file_nofollow(&checked.path, false) {
         Ok(f) => f,
         Err(StorageError::TransientIo(std::io::ErrorKind::NotFound)) => return Ok(None),
         Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| StorageError::TransientIo(e.kind()))?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(StorageError::LimitExceeded);
-    }
-    Ok(Some((target, bytes)))
+    read_bounded_into(file, max_bytes, &mut bytes, false)?;
+    Ok(Some((checked.path, bytes)))
 }
 
 /// Validates a confined relative path beneath `root` and reads up to `max_bytes` from a regular
@@ -629,15 +492,13 @@ pub fn read_confined_regular_file(
     rel_path: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, StorageError> {
-    let target = validate_confined_relative_path(root, rel_path)?;
-    let file = open_regular_file_nofollow(&target, false)?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| StorageError::TransientIo(e.kind()))?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(StorageError::LimitExceeded);
+    let checked = validate_confined_relative_path_checked(root, rel_path)?;
+    if !checked.target_exists {
+        return Err(StorageError::TransientIo(std::io::ErrorKind::NotFound));
     }
+    let file = open_regular_file_nofollow(&checked.path, false)?;
+    let mut bytes = Vec::new();
+    read_bounded_into(file, max_bytes, &mut bytes, false)?;
     Ok(bytes)
 }
 
@@ -676,16 +537,14 @@ fn create_nonce_temp_file(
     Err(StorageError::AlreadyExists)
 }
 
-fn write_atomic_nonce_file(
+fn write_temp_and_publish(
+    parent_dir: &Path,
     path: &Path,
     bytes: &[u8],
     owner_only_unix: bool,
+    overwrite: bool,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<(), StorageError> {
-    reject_symlink_or_reparse_at(path, 0)?;
-    let parent_dir = parent_dir_for_save(path);
-    ensure_safe_dir_all(parent_dir)?;
-
     let (tmp_path, file) = create_nonce_temp_file(parent_dir, path, owner_only_unix, nonce_source)?;
     let mut guard = TempFileGuard::armed(tmp_path.clone());
     {
@@ -697,7 +556,12 @@ fn write_atomic_nonce_file(
     }
 
     reject_symlink_or_reparse_at(path, 0)?;
-    rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
+    if !overwrite {
+        hard_link_create_new(&tmp_path, path)?;
+        let _ = fs::remove_file(&tmp_path);
+    } else {
+        rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
+    }
     guard.disarm();
     sync_parent_dir(parent_dir)?;
     Ok(())
@@ -719,26 +583,7 @@ pub fn write_atomic_local_file(
     reject_symlink_or_reparse_at(path, 0)?;
     let parent_dir = parent_dir_for_save(path);
     ensure_safe_dir_all(parent_dir)?;
-
-    if !overwrite {
-        let (tmp_path, file) = create_nonce_temp_file(parent_dir, path, false, nonce_source)?;
-        let mut guard = TempFileGuard::armed(tmp_path.clone());
-        {
-            let mut file = file;
-            file.write_all(bytes)
-                .map_err(|e| StorageError::TransientIo(e.kind()))?;
-            file.sync_all()
-                .map_err(|e| StorageError::TransientIo(e.kind()))?;
-        }
-        reject_symlink_or_reparse_at(path, 0)?;
-        hard_link_create_new(&tmp_path, path)?;
-        let _ = fs::remove_file(&tmp_path);
-        guard.disarm();
-        sync_parent_dir(parent_dir)?;
-        return Ok(());
-    }
-
-    write_atomic_nonce_file(path, bytes, false, nonce_source)
+    write_temp_and_publish(parent_dir, path, bytes, false, overwrite, nonce_source)
 }
 
 /// Validates `rel_path` beneath `root`, ensures `root` and relative parent directories exist
@@ -752,13 +597,13 @@ pub fn write_atomic_confined_file(
     bytes: &[u8],
     nonce_source: &dyn TempNonceSource,
 ) -> Result<PathBuf, StorageError> {
-    if root.as_os_str().is_empty() {
-        return Err(StorageError::PathGuard(PathGuardError::EmptyPath));
+    let checked = validate_confined_relative_path_checked(root, rel_path)?;
+    let parent_dir = parent_dir_for_save(&checked.path);
+    if !checked.parent_exists {
+        ensure_safe_dir_all(parent_dir)?;
     }
-    ensure_safe_dir_all(root)?;
-    let target = validate_confined_relative_path(root, rel_path)?;
-    write_atomic_nonce_file(&target, bytes, false, nonce_source)?;
-    Ok(target)
+    write_temp_and_publish(parent_dir, &checked.path, bytes, false, true, nonce_source)?;
+    Ok(checked.path)
 }
 
 /// Validates `path` via Track B path guard and verifies it is safe to write (rejecting any
@@ -769,7 +614,6 @@ pub fn write_atomic_confined_file(
 /// `!overwrite`, or filesystem I/O error.
 pub fn ensure_local_output_creatable(path: &Path, overwrite: bool) -> Result<(), StorageError> {
     validate_local_output_path(path)?;
-    reject_symlink_or_reparse_at(path, 0)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {
@@ -813,22 +657,22 @@ pub fn write_atomic_package_file(
     bytes: &[u8],
     nonce_source: &dyn TempNonceSource,
 ) -> Result<(), StorageError> {
-    validate_local_output_path(output)?;
-    write_atomic_nonce_file(output, bytes, false, nonce_source)
+    write_atomic_local_file(output, bytes, true, nonce_source)
 }
 
 /// Quarantines a corrupted or tampered file to `<target>.corrupt`, refusing symlink, reparse-point,
 /// or directory destinations.
 pub fn quarantine_corrupt_file(target: &Path) {
     let corrupt_path = append_suffix(target, ".corrupt");
-    if reject_symlink_or_reparse_at(&corrupt_path, 0).is_err() {
-        return;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&corrupt_path) {
-        if meta.is_dir() {
-            return;
+    match fs::symlink_metadata(&corrupt_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) || meta.is_dir() {
+                return;
+            }
+            let _ = fs::remove_file(&corrupt_path);
         }
-        let _ = fs::remove_file(&corrupt_path);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
     }
     if rename_with_retry(target, &corrupt_path).is_ok() {
         let _ = sync_parent_dir(parent_dir_for_save(target));
@@ -837,9 +681,32 @@ pub fn quarantine_corrupt_file(target: &Path) {
 
 /// Quarantines a confined relative file path under `root_dir` to `.corrupt` if it resolves safely.
 pub fn quarantine_corrupt_confined(root_dir: &Path, rel_path: &str) {
-    if let Ok(target) = validate_confined_relative_path(root_dir, rel_path) {
-        quarantine_corrupt_file(&target);
+    if let Ok(checked) = validate_confined_relative_path_checked(root_dir, rel_path)
+        && checked.target_exists
+    {
+        quarantine_corrupt_file(&checked.path);
     }
+}
+
+fn prepare_secret_seed_target(path: &Path, overwrite: bool) -> Result<&Path, StorageError> {
+    validate_local_output_path(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                    depth: 0,
+                }));
+            }
+            if !overwrite {
+                return Err(StorageError::AlreadyExists);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StorageError::TransientIo(e.kind())),
+    }
+    let parent_dir = parent_dir_for_save(path);
+    ensure_safe_dir_all(parent_dir)?;
+    Ok(parent_dir)
 }
 
 /// Atomically writes a secret signing seed with platform owner-only ACL / permission hardening,
@@ -861,17 +728,7 @@ pub fn write_atomic_secret_seed_checked(
     nonce_source: &dyn TempNonceSource,
     acl_enforcer: &dyn FileAclEnforcer,
 ) -> Result<(), StorageError> {
-    validate_local_output_path(path)?;
-    reject_symlink_or_reparse_at(path, 0)?;
-    if !overwrite {
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Err(StorageError::AlreadyExists),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StorageError::TransientIo(e.kind())),
-        }
-    }
-    let parent_dir = parent_dir_for_save(path);
-    ensure_safe_dir_all(parent_dir)?;
+    let parent_dir = prepare_secret_seed_target(path, overwrite)?;
     write_secret_seed_windows(
         parent_dir,
         path,
@@ -894,61 +751,8 @@ pub fn write_atomic_secret_seed_checked(
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<(), StorageError> {
-    validate_local_output_path(path)?;
-    reject_symlink_or_reparse_at(path, 0)?;
-    if !overwrite {
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Err(StorageError::AlreadyExists),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StorageError::TransientIo(e.kind())),
-        }
-    }
-    let parent_dir = parent_dir_for_save(path);
-    ensure_safe_dir_all(parent_dir)?;
-    write_secret_seed_non_windows(parent_dir, path, seed, overwrite, nonce_source)
-}
-
-#[cfg(unix)]
-fn write_secret_seed_non_windows(
-    parent_dir: &Path,
-    path: &Path,
-    seed: &[u8],
-    overwrite: bool,
-    nonce_source: &dyn TempNonceSource,
-) -> Result<(), StorageError> {
-    let (tmp_path, file) = create_nonce_temp_file(parent_dir, path, true, nonce_source)?;
-    let mut guard = TempFileGuard::armed(tmp_path.clone());
-    {
-        let mut file = file;
-        file.write_all(seed)
-            .map_err(|e| StorageError::TransientIo(e.kind()))?;
-        file.sync_all()
-            .map_err(|e| StorageError::TransientIo(e.kind()))?;
-    }
-    reject_symlink_or_reparse_at(path, 0)?;
-    if !overwrite {
-        hard_link_create_new(&tmp_path, path)?;
-        let _ = fs::remove_file(&tmp_path);
-    } else {
-        fs::rename(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
-    }
-    guard.disarm();
-    sync_parent_dir(parent_dir)?;
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn write_secret_seed_non_windows(
-    _parent_dir: &Path,
-    path: &Path,
-    seed: &[u8],
-    overwrite: bool,
-    nonce_source: &dyn TempNonceSource,
-) -> Result<(), StorageError> {
-    if !overwrite && fs::symlink_metadata(path).is_ok() {
-        return Err(StorageError::AlreadyExists);
-    }
-    write_atomic_nonce_file(path, seed, true, nonce_source)
+    let parent_dir = prepare_secret_seed_target(path, overwrite)?;
+    write_temp_and_publish(parent_dir, path, seed, true, overwrite, nonce_source)
 }
 
 #[cfg(windows)]
@@ -960,10 +764,9 @@ fn write_secret_seed_windows(
     nonce_source: &dyn TempNonceSource,
     acl_enforcer: &dyn FileAclEnforcer,
 ) -> Result<(), StorageError> {
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::fs::OpenOptionsExt as _;
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
     let (tmp_path, empty_file) = create_nonce_temp_file(parent_dir, path, true, nonce_source)?;
     drop(empty_file);
@@ -974,54 +777,18 @@ fn write_secret_seed_windows(
     reject_symlink_or_reparse_at(&tmp_path, 0)?;
 
     {
-        const MAX_OPEN_ATTEMPTS: usize = 5;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-
-        let mut file = {
-            let mut opened = None;
-            let mut last_err = None;
-            for attempt in 0..MAX_OPEN_ATTEMPTS {
-                match OpenOptions::new()
-                    .write(true)
-                    .share_mode(0)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&tmp_path)
-                {
-                    Ok(f) => {
-                        opened = Some(f);
-                        break;
-                    }
-                    Err(e)
-                        if matches!(
-                            e.raw_os_error(),
-                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                        ) && attempt + 1 < MAX_OPEN_ATTEMPTS =>
-                    {
-                        last_err = Some(e);
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            (attempt as u64 + 1) * 5,
-                        ));
-                    }
-                    Err(e) => return Err(StorageError::TransientIo(e.kind())),
-                }
-            }
-            match opened {
-                Some(f) => f,
-                None => {
-                    return Err(StorageError::TransientIo(
-                        last_err.map_or(std::io::ErrorKind::PermissionDenied, |e| e.kind()),
-                    ));
-                }
-            }
-        };
+        let mut file = retry_windows_sharing_io(false, || {
+            OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&tmp_path)
+        })
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
         let meta = file
             .metadata()
             .map_err(|e| StorageError::TransientIo(e.kind()))?;
-        if meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || !meta.file_type().is_file()
-        {
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
             return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
                 depth: 0,
             }));
@@ -1038,219 +805,58 @@ fn write_secret_seed_windows(
     if !overwrite {
         hard_link_create_new(&tmp_path, path)?;
         let _ = fs::remove_file(&tmp_path);
-        guard.disarm();
-        return Ok(());
+    } else {
+        rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     }
-    rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     guard.disarm();
     Ok(())
 }
 
-/// Physical local filesystem realization of [`liminika_codec::RawSlotStore`].
-///
-/// On Windows, construction requires a non-`Option` [`liminika_codec::FileAclEnforcer`] so
-/// owner-only ACL enforcement can never be silently omitted (`Fail-Closed`):
-///
-/// ```compile_fail,E0061
-/// #[cfg(windows)]
-/// fn missing_acl_enforcer_must_not_compile() {
-///     use std::path::PathBuf;
-///     use liminika_platform_fs::FsSlotStore;
-///     use liminika_codec::CounterNonceSource;
-///
-///     let _ = FsSlotStore::new(PathBuf::from("state"), Box::new(CounterNonceSource::new(1)));
-/// }
-/// #[cfg(not(windows))]
-/// compile_error!("windows-only arity check");
-/// ```
-pub struct FsSlotStore {
-    root_dir: PathBuf,
-    nonce_source: Box<dyn TempNonceSource>,
+// ---------------------------------------------------------------------------
+// Internal helpers consumed by `crate::slot_store::FsSlotStore` so `std::fs`
+// and `std::os` remain strictly confined to `fs_io.rs` and `path_guard.rs`.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn read_confined_slot_file(
+    root_dir: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+    #[cfg(windows)] acl_enforcer: &dyn FileAclEnforcer,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
+    if !checked.target_exists {
+        return Ok(None);
+    }
     #[cfg(windows)]
-    acl_enforcer: Box<dyn FileAclEnforcer>,
+    acl_enforcer.verify_owner_only(&checked.path)?;
+    let file = match open_regular_file_nofollow(&checked.path, true) {
+        Ok(f) => f,
+        Err(StorageError::TransientIo(std::io::ErrorKind::NotFound)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    read_bounded_into(file, max_bytes, &mut bytes, true)?;
+    Ok(Some(bytes))
 }
 
-impl fmt::Debug for FsSlotStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FsSlotStore {{ root_dir: {:?} }}", self.root_dir)
+pub(crate) fn write_confined_slot_file(
+    root_dir: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+    owner_only: bool,
+    overwrite: bool,
+    nonce_source: &dyn TempNonceSource,
+    #[cfg(windows)] acl_enforcer: &dyn FileAclEnforcer,
+) -> Result<(), StorageError> {
+    let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
+    if !overwrite && checked.target_exists {
+        return Err(StorageError::AlreadyExists);
     }
-}
+    let target = &checked.path;
 
-impl FsSlotStore {
-    /// Creates a physical [`FsSlotStore`] rooted at `root_dir` with injected `nonce_source` and
-    /// mandatory Windows `acl_enforcer`.
-    #[cfg(windows)]
-    #[must_use]
-    pub fn new(
-        root_dir: PathBuf,
-        nonce_source: Box<dyn TempNonceSource>,
-        acl_enforcer: Box<dyn FileAclEnforcer>,
-    ) -> Self {
-        Self {
-            root_dir,
-            nonce_source,
-            acl_enforcer,
-        }
-    }
-
-    /// Creates a physical [`FsSlotStore`] rooted at `root_dir` with injected `nonce_source`.
-    #[cfg(not(windows))]
-    #[must_use]
-    pub fn new(root_dir: PathBuf, nonce_source: Box<dyn TempNonceSource>) -> Self {
-        Self {
-            root_dir,
-            nonce_source,
-        }
-    }
-
-    /// Borrows the confined root directory.
-    #[inline(always)]
-    #[must_use]
-    pub fn root_dir(&self) -> &Path {
-        &self.root_dir
-    }
-}
-
-impl RawSlotStore for FsSlotStore {
-    fn read_confined_slot(
-        &self,
-        rel_path: &str,
-        max_bytes: u64,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
-        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-                        depth: 0,
-                    }));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(StorageError::TransientIo(e.kind())),
-        }
-        #[cfg(windows)]
-        self.acl_enforcer.verify_owner_only(&target)?;
-        let file = match open_regular_file_nofollow(&target, true) {
-            Ok(f) => f,
-            Err(StorageError::TransientIo(std::io::ErrorKind::NotFound)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let mut bytes = Vec::new();
-        if let Err(e) = file
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-        {
-            scrub_vec_capacity(&mut bytes);
-            return Err(StorageError::TransientIo(e.kind()));
-        }
-        if (bytes.len() as u64) > max_bytes {
-            scrub_vec_capacity(&mut bytes);
-            return Err(StorageError::LimitExceeded);
-        }
-        Ok(Some(bytes))
-    }
-
-    fn write_confined_slot_atomic(
-        &self,
-        rel_path: &str,
-        bytes: &[u8],
-        owner_only: bool,
-    ) -> Result<(), StorageError> {
-        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        reject_symlink_or_reparse_at(&target, 0)?;
-
-        let legacy_tmp = append_suffix(&target, ".tmp");
-        reject_symlink_or_reparse_at(&legacy_tmp, 0)?;
-        if let Ok(meta) = fs::symlink_metadata(&legacy_tmp) {
-            if meta.is_dir() {
-                return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
-            }
-            fs::remove_file(&legacy_tmp).map_err(|e| StorageError::TransientIo(e.kind()))?;
-        }
-
-        #[cfg(windows)]
-        if owner_only {
-            let parent_dir = parent_dir_for_save(&target);
-            ensure_safe_dir_all(parent_dir)?;
-            write_secret_seed_windows(
-                parent_dir,
-                &target,
-                bytes,
-                true,
-                self.nonce_source.as_ref(),
-                self.acl_enforcer.as_ref(),
-            )?;
-            return Ok(());
-        }
-
-        write_atomic_nonce_file(&target, bytes, owner_only, self.nonce_source.as_ref())?;
-        Ok(())
-    }
-
-    fn write_confined_slot_create_new(
-        &self,
-        rel_path: &str,
-        bytes: &[u8],
-        owner_only: bool,
-    ) -> Result<(), StorageError> {
-        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        reject_symlink_or_reparse_at(&target, 0)?;
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-                        depth: 0,
-                    }));
-                }
-                return Err(StorageError::AlreadyExists);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StorageError::TransientIo(e.kind())),
-        }
-
-        let parent_dir = parent_dir_for_save(&target);
-        ensure_safe_dir_all(parent_dir)?;
-
-        #[cfg(windows)]
-        if owner_only {
-            write_secret_seed_windows(
-                parent_dir,
-                &target,
-                bytes,
-                false,
-                self.nonce_source.as_ref(),
-                self.acl_enforcer.as_ref(),
-            )?;
-            return Ok(());
-        }
-
-        let (tmp_path, file) =
-            create_nonce_temp_file(parent_dir, &target, owner_only, self.nonce_source.as_ref())?;
-        let mut guard = TempFileGuard::armed(tmp_path.clone());
-        {
-            let mut file = file;
-            file.write_all(bytes)
-                .map_err(|e| StorageError::TransientIo(e.kind()))?;
-            file.sync_all()
-                .map_err(|e| StorageError::TransientIo(e.kind()))?;
-        }
-        reject_symlink_or_reparse_at(&target, 0)?;
-        hard_link_create_new(&tmp_path, &target)?;
-        let _ = fs::remove_file(&tmp_path);
-        guard.disarm();
-        sync_parent_dir(parent_dir)?;
-        Ok(())
-    }
-
-    fn quarantine_corrupt(&self, rel_path: &str) {
-        quarantine_corrupt_confined(&self.root_dir, rel_path);
-    }
-
-    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        reject_symlink_or_reparse_at(&target, 0)?;
-        match fs::symlink_metadata(&target) {
+    if overwrite {
+        let legacy_tmp = append_suffix(target, ".tmp");
+        match fs::symlink_metadata(&legacy_tmp) {
             Ok(meta) => {
                 if is_symlink_or_reparse_point(&meta) {
                     return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
@@ -1260,86 +866,106 @@ impl RawSlotStore for FsSlotStore {
                 if meta.is_dir() {
                     return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
                 }
-                fs::remove_file(&target).map_err(|e| StorageError::TransientIo(e.kind()))?;
-                sync_parent_dir(parent_dir_for_save(&target))?;
-                Ok(())
+                fs::remove_file(&legacy_tmp).map_err(|e| StorageError::TransientIo(e.kind()))?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StorageError::TransientIo(e.kind())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
         }
     }
 
-    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        let Some(target_name) = target.file_name().and_then(|n| n.to_str()) else {
-            return Err(StorageError::PathGuard(PathGuardError::MissingFileName));
-        };
-        let parent_dir = parent_dir_for_save(&target);
-        match fs::symlink_metadata(parent_dir) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-                        depth: 0,
-                    }));
-                }
-                if !meta.is_dir() {
-                    return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(StorageError::TransientIo(e.kind())),
-        }
+    let parent_dir = parent_dir_for_save(target);
+    if !checked.parent_exists {
+        ensure_safe_dir_all(parent_dir)?;
+    }
 
-        let mut removed = 0usize;
-        let rd = fs::read_dir(parent_dir).map_err(|e| StorageError::TransientIo(e.kind()))?;
-        for entry_res in rd {
-            let entry = entry_res.map_err(|e| StorageError::TransientIo(e.kind()))?;
-            let os_name = entry.file_name();
-            let Some(name_str) = os_name.to_str() else {
-                continue;
-            };
-            if !is_orphan_temp_for_target(name_str, target_name) {
-                continue;
-            }
-            let candidate = parent_dir.join(&os_name);
-            let meta = match fs::symlink_metadata(&candidate) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(StorageError::TransientIo(e.kind())),
-            };
-            if is_symlink_or_reparse_point(&meta) {
-                return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-                    depth: 0,
-                }));
-            }
-            if meta.is_dir() {
-                return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
-            }
-            match fs::remove_file(&candidate) {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StorageError::TransientIo(e.kind())),
-            }
+    #[cfg(windows)]
+    if owner_only {
+        return write_secret_seed_windows(
+            parent_dir,
+            target,
+            bytes,
+            overwrite,
+            nonce_source,
+            acl_enforcer,
+        );
+    }
+
+    write_temp_and_publish(
+        parent_dir,
+        target,
+        bytes,
+        owner_only,
+        overwrite,
+        nonce_source,
+    )
+}
+
+pub(crate) fn delete_confined_slot_file(
+    root_dir: &Path,
+    rel_path: &str,
+) -> Result<(), StorageError> {
+    let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
+    if !checked.target_exists {
+        return Ok(());
+    }
+    match fs::remove_file(&checked.path) {
+        Ok(()) => {
+            sync_parent_dir(parent_dir_for_save(&checked.path))?;
+            Ok(())
         }
-        if removed > 0 {
-            sync_parent_dir(parent_dir)?;
-        }
-        Ok(removed)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StorageError::TransientIo(e.kind())),
     }
 }
 
-impl LocalBlobStore for FsSlotStore {
-    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.write_confined_slot_atomic(key, bytes, true)
+pub(crate) fn sweep_orphan_temps_in_confined_dir(
+    root_dir: &Path,
+    rel_path: &str,
+) -> Result<usize, StorageError> {
+    let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
+    let Some(target_name) = checked.path.file_name().and_then(|n| n.to_str()) else {
+        return Err(StorageError::PathGuard(PathGuardError::MissingFileName));
+    };
+    if !checked.parent_exists {
+        return Ok(0);
     }
+    let parent_dir = parent_dir_for_save(&checked.path);
 
-    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError> {
-        self.read_confined_slot(key, max_bytes)
+    let mut removed = 0usize;
+    let rd = fs::read_dir(parent_dir).map_err(|e| StorageError::TransientIo(e.kind()))?;
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| StorageError::TransientIo(e.kind()))?;
+        let os_name = entry.file_name();
+        let Some(name_str) = os_name.to_str() else {
+            continue;
+        };
+        if !is_orphan_temp_for_target(name_str, target_name) {
+            continue;
+        }
+        let candidate = parent_dir.join(&os_name);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
+        };
+        if is_symlink_or_reparse_point(&meta) {
+            return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                depth: 0,
+            }));
+        }
+        if meta.is_dir() {
+            return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
+        }
+        match fs::remove_file(&candidate) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
+        }
     }
-
-    fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
-        self.delete_slot(key)
+    if removed > 0 {
+        sync_parent_dir(parent_dir)?;
     }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -1347,7 +973,7 @@ mod tests {
     use super::*;
     #[cfg(windows)]
     use liminika_codec::AclEnforceError;
-    use liminika_codec::{CounterNonceSource, MemorySlotStore};
+    use liminika_codec::CounterNonceSource;
     #[cfg(windows)]
     use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
 
@@ -1383,275 +1009,6 @@ mod tests {
         }
     }
 
-    fn assert_raw_slot_store_contract(store: &dyn RawSlotStore) {
-        assert!(matches!(
-            store.write_confined_slot_atomic("../escape.lmnkl", b"bad", true),
-            Err(StorageError::PathGuard(_))
-        ));
-        assert!(matches!(
-            store.write_confined_slot_create_new("../escape.lmnkl", b"bad", true),
-            Err(StorageError::PathGuard(_))
-        ));
-        store
-            .write_confined_slot_create_new("spaces/exclusive.a.lmnkl", b"first-only", true)
-            .expect("create_new first");
-        assert_eq!(
-            store.write_confined_slot_create_new("spaces/exclusive.a.lmnkl", b"clobber", true),
-            Err(StorageError::AlreadyExists)
-        );
-        assert_eq!(
-            store
-                .read_confined_slot("spaces/exclusive.a.lmnkl", 64)
-                .unwrap(),
-            Some(b"first-only".to_vec())
-        );
-        store
-            .delete_slot("spaces/exclusive.a.lmnkl")
-            .expect("cleanup exclusive");
-        assert_eq!(
-            store
-                .read_confined_slot("spaces/missing.lmnkl", 64)
-                .unwrap(),
-            None
-        );
-        store
-            .write_confined_slot_atomic("spaces/slot.lmnkl", b"payload-v1", true)
-            .expect("write v1");
-        assert_eq!(
-            store.read_confined_slot("spaces/slot.lmnkl", 64).unwrap(),
-            Some(b"payload-v1".to_vec())
-        );
-        store
-            .write_confined_slot_atomic("spaces/slot.lmnkl", b"payload-v2-longer", true)
-            .expect("overwrite v2");
-        assert_eq!(
-            store.read_confined_slot("spaces/slot.lmnkl", 64).unwrap(),
-            Some(b"payload-v2-longer".to_vec())
-        );
-        assert!(matches!(
-            store.read_confined_slot("spaces/slot.lmnkl", 4),
-            Err(StorageError::LimitExceeded)
-        ));
-        store.quarantine_corrupt("spaces/slot.lmnkl");
-        assert_eq!(
-            store.read_confined_slot("spaces/slot.lmnkl", 64).unwrap(),
-            None
-        );
-
-        // delete_slot: rejects traversal, removes existing slot, and is idempotent on missing slot.
-        assert!(matches!(
-            store.delete_slot("../escape.lmnkl"),
-            Err(StorageError::PathGuard(_))
-        ));
-        store
-            .write_confined_slot_atomic("spaces/ephemeral.lmnkl", b"erase-me", true)
-            .expect("write before delete");
-        assert_eq!(
-            store
-                .read_confined_slot("spaces/ephemeral.lmnkl", 64)
-                .unwrap(),
-            Some(b"erase-me".to_vec())
-        );
-        store
-            .delete_slot("spaces/ephemeral.lmnkl")
-            .expect("delete existing slot");
-        assert_eq!(
-            store
-                .read_confined_slot("spaces/ephemeral.lmnkl", 64)
-                .unwrap(),
-            None
-        );
-        store
-            .delete_slot("spaces/ephemeral.lmnkl")
-            .expect("idempotent delete on missing slot");
-
-        // Cross-OS case-folding, intermediate directory, file/dir, and Unicode NFD/NFC collisions
-        // fail closed identically on MemorySlotStore and FsSlotStore with zero raw path leakage.
-        store
-            .write_confined_slot_atomic("zones/ConfinedSpace.lmnkl", b"secret-slot", true)
-            .expect("write exact-case slot");
-        for bad_case in [
-            "zones/confinedspace.lmnkl",
-            "Zones/Other.lmnkl",
-            "zones",
-            "zones/ConfinedSpace.lmnkl/child.lmnkl",
-            "zones/caf\u{00E9}.lmnkl",
-            "zones/cafe\u{0301}.lmnkl",
-        ] {
-            let w_err = store
-                .write_confined_slot_atomic(bad_case, b"collide", true)
-                .expect_err("collision/unicode write must fail closed");
-            assert!(matches!(w_err, StorageError::PathGuard(_)));
-            let w_msg = format!("{w_err} | {w_err:?}");
-            assert!(!w_msg.contains("ConfinedSpace") && !w_msg.contains("zones"));
-
-            let r_err = store
-                .read_confined_slot(bad_case, 64)
-                .expect_err("collision/unicode read must fail closed");
-            assert!(matches!(r_err, StorageError::PathGuard(_)));
-
-            let d_err = store
-                .delete_slot(bad_case)
-                .expect_err("collision/unicode delete must fail closed");
-            assert!(matches!(d_err, StorageError::PathGuard(_)));
-        }
-        store
-            .delete_slot("zones/ConfinedSpace.lmnkl")
-            .expect("exact-case delete succeeds");
-
-        // sweep_orphan_temps: removes strictly matching `.tmp.*` / `.tmp` siblings while leaving
-        // sibling spaces sharing a bare prefix (`alpha_2`, `alpha_backup`) completely untouched.
-        assert!(matches!(
-            store.sweep_orphan_temps("../escape.lmnkl"),
-            Err(StorageError::PathGuard(_))
-        ));
-        store
-            .write_confined_slot_atomic("sweep/.alpha.a.lmnkl.tmp.0.00112233", b"tmp-a", true)
-            .expect("seed orphan a");
-        store
-            .write_confined_slot_atomic("sweep/alpha.a.lmnkl.tmp", b"legacy-tmp", true)
-            .expect("seed legacy orphan");
-        store
-            .write_confined_slot_atomic("sweep/.alpha_2.a.lmnkl.tmp.0.44556677", b"keep-1", true)
-            .expect("seed sibling alpha_2");
-        store
-            .write_confined_slot_atomic(
-                "sweep/.alpha_backup.a.lmnkl.tmp.0.8899aabb",
-                b"keep-2",
-                true,
-            )
-            .expect("seed sibling alpha_backup");
-        assert_eq!(store.sweep_orphan_temps("sweep/alpha.a.lmnkl").unwrap(), 2);
-        assert_eq!(
-            store
-                .read_confined_slot("sweep/.alpha.a.lmnkl.tmp.0.00112233", 64)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            store
-                .read_confined_slot("sweep/alpha.a.lmnkl.tmp", 64)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            store
-                .read_confined_slot("sweep/.alpha_2.a.lmnkl.tmp.0.44556677", 64)
-                .unwrap(),
-            Some(b"keep-1".to_vec())
-        );
-        assert_eq!(
-            store
-                .read_confined_slot("sweep/.alpha_backup.a.lmnkl.tmp.0.8899aabb", 64)
-                .unwrap(),
-            Some(b"keep-2".to_vec())
-        );
-        store
-            .delete_slot("sweep/.alpha_2.a.lmnkl.tmp.0.44556677")
-            .unwrap();
-        store
-            .delete_slot("sweep/.alpha_backup.a.lmnkl.tmp.0.8899aabb")
-            .unwrap();
-    }
-
-    #[test]
-    fn memory_and_fs_slot_stores_satisfy_identical_raw_slot_store_contract() {
-        let mem = MemorySlotStore::new();
-        assert_raw_slot_store_contract(&mem);
-
-        let dir =
-            std::env::temp_dir().join(format!("liminika_fs_slot_contract_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("mkdir");
-
-        #[cfg(windows)]
-        let acl_calls = std::sync::Arc::new(AtomicUsize::new(0));
-        #[cfg(windows)]
-        let fs_store = FsSlotStore::new(
-            dir.clone(),
-            Box::new(CounterNonceSource::new(1)),
-            Box::new(CountingAclEnforcer {
-                calls: std::sync::Arc::clone(&acl_calls),
-            }),
-        );
-        #[cfg(not(windows))]
-        let fs_store = FsSlotStore::new(dir.clone(), Box::new(CounterNonceSource::new(1)));
-
-        assert_raw_slot_store_contract(&fs_store);
-        assert!(dir.join("spaces/slot.lmnkl.corrupt").is_file());
-        #[cfg(windows)]
-        assert!(
-            acl_calls.load(AtomOrd::SeqCst) >= 15,
-            "Windows ACL enforcer must be invoked on both confined writes and reads"
-        );
-        assert_local_blob_store_contract(&liminika_codec::MemoryBlobStore::new());
-        assert_local_blob_store_contract(&fs_store);
-
-        // Positive/negative owner-only ACL enforcement on FsSlotStore::read_confined_slot (R0-D3).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs_store
-                .write_confined_slot_atomic("acl/slot.a.lmnkl", b"secret-slot", true)
-                .expect("write 0o600 slot");
-            assert_eq!(
-                fs_store
-                    .read_confined_slot("acl/slot.a.lmnkl", 64)
-                    .expect("0o600 read succeeds"),
-                Some(b"secret-slot".to_vec())
-            );
-            let slot_path = dir.join("acl/slot.a.lmnkl");
-            fs::set_permissions(&slot_path, fs::Permissions::from_mode(0o644))
-                .expect("chmod 0o644");
-            assert_eq!(
-                fs_store
-                    .read_confined_slot("acl/slot.a.lmnkl", 64)
-                    .unwrap_err(),
-                StorageError::TransientIo(std::io::ErrorKind::PermissionDenied)
-            );
-        }
-        #[cfg(windows)]
-        {
-            let rejecting_store = FsSlotStore::new(
-                dir.clone(),
-                Box::new(CounterNonceSource::new(99)),
-                Box::new(RejectingVerifyAclEnforcer),
-            );
-            rejecting_store
-                .write_confined_slot_atomic("acl/slot.a.lmnkl", b"secret-slot", true)
-                .expect("write slot");
-            assert_eq!(
-                rejecting_store
-                    .read_confined_slot("acl/slot.a.lmnkl", 64)
-                    .unwrap_err(),
-                StorageError::Acl(AclEnforceError::VerificationFailed)
-            );
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn assert_local_blob_store_contract(store: &dyn LocalBlobStore) {
-        assert!(matches!(
-            store.put_blob("../escape.blob", b"bad"),
-            Err(StorageError::PathGuard(_))
-        ));
-        assert_eq!(store.get_blob("replay/missing.lmr2", 64).unwrap(), None);
-        store
-            .put_blob("replay/snap0.lmr2", b"sealed-l2-blob")
-            .expect("put_blob");
-        assert_eq!(
-            store.get_blob("replay/snap0.lmr2", 64).unwrap(),
-            Some(b"sealed-l2-blob".to_vec())
-        );
-        assert_eq!(
-            store.get_blob("replay/snap0.lmr2", 4),
-            Err(StorageError::LimitExceeded)
-        );
-        store.delete_blob("replay/snap0.lmr2").expect("delete_blob");
-        assert_eq!(store.get_blob("replay/snap0.lmr2", 64).unwrap(), None);
-    }
-
     #[test]
     fn read_secret_seed_into_scrubs_output_buffer_on_limit_exceeded() {
         let dir = std::env::temp_dir().join(format!("liminika_seed_scrub_{}", std::process::id()));
@@ -1681,7 +1038,8 @@ mod tests {
         // Owner-only file (`0o600` on Unix via `owner_only_unix = true`) reaches the size ceiling
         // check deterministically on Linux, macOS, and Windows and scrubs `out` on LimitExceeded.
         let file_path = dir.join("oversized.key");
-        write_atomic_nonce_file(&file_path, &[0xABu8; 64], true, &nonce).expect("write owner-only");
+        write_temp_and_publish(&dir, &file_path, &[0xABu8; 64], true, true, &nonce)
+            .expect("write owner-only");
 
         #[cfg(windows)]
         {

@@ -260,7 +260,7 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         type_name: "ConfinedReplaySnapshot",
         forbid_derives: true,
         move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/trace_codec.rs"),
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/replay_codec.rs"),
     },
     ConfinedSecretTypeSpec {
         type_name: "OverlayTransientState",

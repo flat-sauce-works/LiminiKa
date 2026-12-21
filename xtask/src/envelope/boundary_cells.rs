@@ -522,7 +522,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "rejects symlinks, junctions, ADS, and path traversal"
         ),
         positive_anchor: (
-            "platform/fs/src/fs_io.rs",
+            "platform/fs/src/slot_store.rs",
             "memory_and_fs_slot_stores_satisfy_identical_raw_slot_store_contract",
         ),
         veto_anchor: (

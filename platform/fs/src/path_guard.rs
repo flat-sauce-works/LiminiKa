@@ -11,6 +11,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
 
+use liminika_codec::StorageError;
 pub use liminika_codec::path_policy::{
     MAX_ARCHIVE_PATH_BYTES, PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
     derive_physical_slot_paths, is_windows_reserved_device_name, validate_archive_relative_path,
@@ -198,6 +199,246 @@ pub fn reject_symlink_or_reparse_at(path: &Path, depth: usize) -> Result<(), Pat
     }
 }
 
+/// Outcome of [`validate_confined_relative_path_checked`] exposing the validated target path and
+/// fresh (uncached) filesystem existence state observed during the single top-down walk.
+pub(crate) struct ConfinedPathCheck {
+    pub(crate) path: PathBuf,
+    pub(crate) target_exists: bool,
+    pub(crate) parent_exists: bool,
+}
+
+/// Validates root syntax, normalizes components, and walks every existing ancestor of `root`
+/// top-down in a single pass, returning `(normalized_root, root_metadata)` without caching or
+/// following symlinks/reparse points.
+fn validate_and_probe_confined_root(
+    root: &Path,
+    extra_cap: usize,
+) -> Result<(PathBuf, Option<fs::Metadata>), PathGuardError> {
+    if root.as_os_str().is_empty() {
+        return Err(PathGuardError::EmptyPath);
+    }
+    let raw_str = root.to_str().ok_or(PathGuardError::InvalidUtf8)?;
+    if raw_str.starts_with(r"\/") || raw_str.starts_with(r"/\") {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::MixedLeadingSeparator,
+        ));
+    }
+
+    let mut saw_disk_prefix = false;
+    let mut saw_root_after_disk = false;
+    let mut normal_count = 0usize;
+    for comp in root.components() {
+        match comp {
+            Component::Prefix(prefix_comp) => match prefix_comp.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+                    saw_disk_prefix = true;
+                }
+                Prefix::DeviceNS(_)
+                | Prefix::Verbatim(_)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::UNC(_, _) => {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix,
+                    ));
+                }
+            },
+            Component::RootDir => {
+                if saw_disk_prefix {
+                    saw_root_after_disk = true;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::ParentTraversalInRoot,
+                ));
+            }
+            Component::Normal(os_seg) => {
+                let seg = os_seg.to_str().ok_or(PathGuardError::InvalidUtf8)?;
+                validate_path_segment(seg)?;
+                normal_count += 1;
+            }
+        }
+    }
+    if saw_disk_prefix && !saw_root_after_disk {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::DriveRelativePath,
+        ));
+    }
+
+    let mut cur = PathBuf::with_capacity(root.as_os_str().len().saturating_add(extra_cap));
+    let mut depth = 0usize;
+    let mut ancestor_missing = false;
+    let mut root_meta: Option<fs::Metadata> = None;
+
+    for comp in root.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::CurDir => {
+                if cur.as_os_str().is_empty() {
+                    cur.push(comp.as_os_str());
+                }
+            }
+            Component::ParentDir => {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::ParentTraversalInRoot,
+                ));
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                depth = depth.saturating_add(1);
+                if ancestor_missing {
+                    continue;
+                }
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        let is_final_root = depth == normal_count;
+                        if is_symlink_or_reparse_point(&meta)
+                            && (is_final_root || !is_known_os_system_ancestor_symlink(&cur))
+                        {
+                            return Err(PathGuardError::SymlinkComponent {
+                                depth: if is_final_root { 0 } else { depth },
+                            });
+                        }
+                        if is_final_root {
+                            root_meta = Some(meta);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        ancestor_missing = true;
+                    }
+                    Err(_) => {
+                        return Err(PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::MetadataInspectionFailed,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if normal_count == 0 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(PathGuardError::SymlinkComponent { depth: 0 });
+                }
+                root_meta = Some(meta);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::MetadataInspectionFailed,
+                ));
+            }
+        }
+    }
+
+    Ok((cur, root_meta))
+}
+
+/// Scans `dir` via `fs::read_dir` (uncached, `0 unsafe`) and fails closed on any ASCII
+/// case-folding collision against `segment` across both case-sensitive and case-insensitive
+/// filesystems.
+fn check_dir_case_folding_collision(dir: &Path, segment: &str) -> Result<(), PathGuardError> {
+    let seg_bytes = segment.as_bytes();
+    let entries = fs::read_dir(dir).map_err(|_| {
+        PathGuardError::DisallowedPathSyntax(PathSyntaxReason::MetadataInspectionFailed)
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|_| {
+            PathGuardError::DisallowedPathSyntax(PathSyntaxReason::MetadataInspectionFailed)
+        })?;
+        let os_name = entry.file_name();
+        // `segment` is validated strict printable ASCII (0x20..=0x7E). In both UTF-8 and Windows
+        // WTF-8, ASCII bytes never appear inside multi-byte sequences and ASCII case-folding
+        // preserves byte length, so byte-length pre-filtering + `as_encoded_bytes()` avoids UTF-8
+        // validation on non-matching sibling entries without relaxing collision semantics.
+        let existing_bytes = os_name.as_encoded_bytes();
+        if existing_bytes.len() == seg_bytes.len()
+            && existing_bytes.eq_ignore_ascii_case(seg_bytes)
+            && existing_bytes != seg_bytes
+        {
+            return Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::CaseFoldingCollision,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Single-pass uncached confined relative path validator returning fresh existence metadata for
+/// internal `platform/fs` callers so they avoid redundant `symlink_metadata` / ancestor re-walks.
+pub(crate) fn validate_confined_relative_path_checked(
+    root: &Path,
+    relative: &str,
+) -> Result<ConfinedPathCheck, PathGuardError> {
+    validate_archive_relative_path(relative)?;
+    let (mut cur, mut cur_meta) =
+        validate_and_probe_confined_root(root, relative.len().saturating_add(1))?;
+
+    let mut segments = relative.split('/').enumerate().peekable();
+    let mut parent_exists_for_leaf = false;
+    let mut target_exists = false;
+
+    while let Some((idx, segment)) = segments.next() {
+        let is_last = segments.peek().is_none();
+        let parent_exists = if let Some(meta) = cur_meta.take() {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(PathGuardError::SymlinkComponent { depth: idx });
+            }
+            if !meta.is_dir() {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::FileDirectoryCollision,
+                ));
+            }
+            check_dir_case_folding_collision(&cur, segment)?;
+            true
+        } else {
+            false
+        };
+
+        if is_last {
+            parent_exists_for_leaf = parent_exists;
+        }
+
+        cur.push(segment);
+        if parent_exists {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Err(PathGuardError::SymlinkComponent { depth: idx + 1 });
+                    }
+                    if is_last {
+                        if meta.is_dir() {
+                            return Err(PathGuardError::DisallowedPathSyntax(
+                                PathSyntaxReason::FileDirectoryCollision,
+                            ));
+                        }
+                        target_exists = true;
+                    } else {
+                        cur_meta = Some(meta);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::MetadataInspectionFailed,
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(ConfinedPathCheck {
+        path: cur,
+        target_exists,
+        parent_exists: parent_exists_for_leaf,
+    })
+}
+
 /// Validates and joins a strict printable-ASCII relative path `relative` under `root`, rejecting
 /// traversal, reserved names, Unicode NFD/NFC hazards in `relative` (while permitting non-ASCII
 /// host OS directory names inside `root`), cross-OS ASCII case-folding collisions on existing
@@ -213,97 +454,7 @@ pub fn validate_confined_relative_path(
     root: &Path,
     relative: &str,
 ) -> Result<PathBuf, PathGuardError> {
-    validate_archive_relative_path(relative)?;
-    if root.as_os_str().is_empty() {
-        return Err(PathGuardError::EmptyPath);
-    }
-    if root.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(PathGuardError::DisallowedPathSyntax(
-            PathSyntaxReason::ParentTraversalInRoot,
-        ));
-    }
-    let mut precheck = root.to_path_buf();
-    for segment in relative.split('/') {
-        precheck.push(segment);
-    }
-    validate_local_output_path(&precheck)?;
-
-    let normalized_root: PathBuf = root.components().collect();
-    reject_deepest_existing_ancestor_reparse(&normalized_root)?;
-    let segments: Vec<&str> = relative.split('/').collect();
-    let last_idx = segments.len().saturating_sub(1);
-    let mut cur = normalized_root;
-    let mut parent_exists = true;
-
-    for (idx, &segment) in segments.iter().enumerate() {
-        if parent_exists {
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if is_symlink_or_reparse_point(&meta) {
-                        return Err(PathGuardError::SymlinkComponent { depth: idx });
-                    }
-                    if !meta.is_dir() {
-                        return Err(PathGuardError::DisallowedPathSyntax(
-                            PathSyntaxReason::FileDirectoryCollision,
-                        ));
-                    }
-                    let entries = fs::read_dir(&cur).map_err(|_| {
-                        PathGuardError::DisallowedPathSyntax(
-                            PathSyntaxReason::MetadataInspectionFailed,
-                        )
-                    })?;
-                    for entry_res in entries {
-                        let entry = entry_res.map_err(|_| {
-                            PathGuardError::DisallowedPathSyntax(
-                                PathSyntaxReason::MetadataInspectionFailed,
-                            )
-                        })?;
-                        if let Some(existing_name) = entry.file_name().to_str()
-                            && existing_name.eq_ignore_ascii_case(segment)
-                            && existing_name != segment
-                        {
-                            return Err(PathGuardError::DisallowedPathSyntax(
-                                PathSyntaxReason::CaseFoldingCollision,
-                            ));
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    parent_exists = false;
-                }
-                Err(_) => {
-                    return Err(PathGuardError::DisallowedPathSyntax(
-                        PathSyntaxReason::MetadataInspectionFailed,
-                    ));
-                }
-            }
-        }
-
-        cur.push(segment);
-        if parent_exists {
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if is_symlink_or_reparse_point(&meta) {
-                        return Err(PathGuardError::SymlinkComponent { depth: idx + 1 });
-                    }
-                    if idx == last_idx && meta.is_dir() {
-                        return Err(PathGuardError::DisallowedPathSyntax(
-                            PathSyntaxReason::FileDirectoryCollision,
-                        ));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    parent_exists = false;
-                }
-                Err(_) => {
-                    return Err(PathGuardError::DisallowedPathSyntax(
-                        PathSyntaxReason::MetadataInspectionFailed,
-                    ));
-                }
-            }
-        }
-    }
-    Ok(cur)
+    validate_confined_relative_path_checked(root, relative).map(|checked| checked.path)
 }
 
 /// OS-independent validator for Windows-style local output path strings.
@@ -374,6 +525,127 @@ pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardErro
         return Err(PathGuardError::MissingFileName);
     }
     Ok(())
+}
+
+/// Returns `true` when `a` and `b` refer to the same existing filesystem object (Unix `(dev, ino)`
+/// identity check; `false` on platforms without inode identity or when either path does not exist).
+#[must_use]
+pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => {
+                normalized.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    normalized.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => {
+                normalized.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    normalized
+}
+
+fn resolve_output_path_identity(path: &Path) -> Result<PathBuf, StorageError> {
+    let abs = std::path::absolute(path).map_err(|e| StorageError::TransientIo(e.kind()))?;
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return Ok(canon_parent.join(file_name));
+    }
+    let lex = lexical_normalize_path(&abs);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = lex.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor) {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Ok(lex);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Ok(lex);
+        };
+        if parent.as_os_str().is_empty() || parent == cursor {
+            return Ok(lex);
+        }
+        cursor = parent;
+    }
+}
+
+#[cfg(windows)]
+fn normalize_output_identity_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    stripped.to_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_output_identity_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn normalize_output_identity_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Returns `Ok(true)` when `a` and `b` resolve to strictly distinct filesystem output targets
+/// across symlinks, relative segments, and OS case-folding rules, or `Ok(false)` when aliased.
+///
+/// # Errors
+/// Returns [`StorageError::TransientIo`] if path absolutization fails.
+pub fn are_distinct_output_paths(a: &Path, b: &Path) -> Result<bool, StorageError> {
+    if a == b || same_existing_file_identity(a, b) {
+        return Ok(false);
+    }
+    let id_a = normalize_output_identity_key(&resolve_output_path_identity(a)?);
+    let id_b = normalize_output_identity_key(&resolve_output_path_identity(b)?);
+    Ok(id_a != id_b)
 }
 
 #[cfg(test)]

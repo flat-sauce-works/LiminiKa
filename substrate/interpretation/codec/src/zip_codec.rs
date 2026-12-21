@@ -14,7 +14,7 @@ use crate::package::{
     LMNKP_ALIGN_EXTRA_HEADER_ID, LMNKP_MAX_ENTRIES, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageEntry,
     LmnkPackageError, validate_package_entry_name, validate_portable_package_entry,
 };
-use crate::path_policy::{PathGuardError, PathSyntaxReason, check_relative_path_pair_collision};
+use crate::path_policy::{PathCollisionIndex, PathGuardError};
 
 pub(crate) const PKZIP_LFH_FIXED_BYTES: usize = 30;
 pub(crate) const PKZIP_CD_FIXED_BYTES: usize = 46;
@@ -63,15 +63,9 @@ pub(crate) fn build_zip_from_slices(
     ordered.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
 
     // Fail-closed uniqueness, case-folding, and file/dir prefix collision proof across all entries.
-    for (idx, entry) in ordered.iter().enumerate() {
-        for prev in &ordered[..idx] {
-            if prev.name == entry.name {
-                return Err(LmnkPackageError::InvalidEntryName(
-                    PathGuardError::DisallowedPathSyntax(PathSyntaxReason::CaseFoldingCollision),
-                ));
-            }
-            check_relative_path_pair_collision(&prev.name, &entry.name)?;
-        }
+    let mut path_index = PathCollisionIndex::new();
+    for entry in &ordered {
+        path_index.insert_unique(&entry.name)?;
     }
 
     let mut out = Vec::new();
@@ -329,7 +323,8 @@ pub(crate) fn parse_and_validate_zip_bytes(
     }
 
     let mut pos = cd_start;
-    let mut seen_names: Vec<String> = Vec::with_capacity(entry_count);
+    let mut last_name: Option<String> = None;
+    let mut path_index = PathCollisionIndex::new();
     let mut expected_lfh_cursor = 0usize;
     let mut entries = Vec::with_capacity(entry_count);
 
@@ -397,15 +392,13 @@ pub(crate) fn parse_and_validate_zip_bytes(
             .map_err(|_| LmnkPackageError::InvalidEntryName(PathGuardError::InvalidUtf8))?
             .to_string();
         validate_package_entry_name(&name)?;
-        if let Some(prev) = seen_names.last()
+        if let Some(ref prev) = last_name
             && prev.as_bytes() >= name.as_bytes()
         {
             return Err(LmnkPackageError::MalformedArchive);
         }
-        for prev in &seen_names {
-            check_relative_path_pair_collision(prev, &name)?;
-        }
-        seen_names.push(name.clone());
+        path_index.insert_unique(&name)?;
+        last_name = Some(name.clone());
 
         if lfh_offset != expected_lfh_cursor {
             return Err(LmnkPackageError::SpanViolation);

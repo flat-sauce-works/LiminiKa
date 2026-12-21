@@ -9,9 +9,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use crate::integrity_codec::IntegrityPolicy;
-use crate::path_policy::{
-    MAX_ARCHIVE_PATH_BYTES, derive_physical_slot_paths, validate_logical_state_locator,
-};
+use crate::path_policy::{MAX_ARCHIVE_PATH_BYTES, derive_physical_slot_paths};
 use crate::ports::{
     KeyProvider, RawSlotStore, SignatureVerifier, SigningKeyPort, StateSealCipher, StorageError,
     TempNonceSource,
@@ -238,43 +236,46 @@ where
         &self.slots
     }
 
-    fn probe_single_slot(
+    fn read_raw_slot(
         &self,
         phys_path: &str,
-        expected_slot: SlotId,
-        expected_space_binding: [u8; 32],
-        keys: &dyn KeyProvider,
-    ) -> Result<SlotProbe, SlotSealError> {
-        let raw = match self
+    ) -> Result<Result<ScrubVecGuard, SlotProbe>, SlotSealError> {
+        match self
             .slots
             .read_confined_slot(phys_path, LMSL_MAX_ENVELOPE_BYTES)
         {
-            Ok(Some(bytes)) => ScrubVecGuard::new(bytes),
-            Ok(None) => return Ok(SlotProbe::Absent),
-            Err(StorageError::PathGuard(pg)) => return Err(SlotSealError::PathGuard(pg)),
+            Ok(Some(bytes)) => Ok(Ok(ScrubVecGuard::new(bytes))),
+            Ok(None) => Ok(Err(SlotProbe::Absent)),
+            Err(StorageError::PathGuard(pg)) => Err(SlotSealError::PathGuard(pg)),
             Err(StorageError::LimitExceeded) => {
-                return Ok(SlotProbe::Corrupt(SlotSealError::MalformedEnvelope));
+                Ok(Err(SlotProbe::Corrupt(SlotSealError::MalformedEnvelope)))
             }
-            Err(StorageError::TransientIo(kind)) => return Ok(SlotProbe::TransientIo(kind)),
-            Err(StorageError::Acl(_)) => {
-                return Ok(SlotProbe::TransientIo(std::io::ErrorKind::PermissionDenied));
-            }
-            Err(other) => return Ok(SlotProbe::Corrupt(SlotSealError::from(other))),
-        };
+            Err(StorageError::TransientIo(kind)) => Ok(Err(SlotProbe::TransientIo(kind))),
+            Err(StorageError::Acl(_)) => Ok(Err(SlotProbe::TransientIo(
+                std::io::ErrorKind::PermissionDenied,
+            ))),
+            Err(other) => Ok(Err(SlotProbe::Corrupt(SlotSealError::from(other)))),
+        }
+    }
 
-        let unsealed = unseal_slot_bytes(
-            &raw,
+    fn probe_single_slot_bytes(
+        &self,
+        raw: &[u8],
+        expected_slot: SlotId,
+        expected_space_binding: [u8; 32],
+        keys: &dyn KeyProvider,
+    ) -> SlotProbe {
+        let unsealed = match unseal_slot_bytes(
+            raw,
             expected_slot,
             expected_space_binding,
             self.min_seal_scheme,
             keys,
             &self.crypto,
-        );
-        drop(raw);
-        let unsealed = match unsealed {
+        ) {
             Ok(u) => u,
-            Err(SlotSealError::KeyUnwrapFailed) => return Ok(SlotProbe::KeyUnwrapFailed),
-            Err(err) => return Ok(SlotProbe::Corrupt(err)),
+            Err(SlotSealError::KeyUnwrapFailed) => return SlotProbe::KeyUnwrapFailed,
+            Err(err) => return SlotProbe::Corrupt(err),
         };
 
         match decode_lmnkl_structural_with_port(
@@ -283,13 +284,29 @@ where
             &self.crypto,
             &self.crypto,
         ) {
-            Ok(state) => Ok(SlotProbe::Valid(Box::new(LoadedSlot {
+            Ok(state) => SlotProbe::Valid(Box::new(LoadedSlot {
                 state,
                 save_seq: unsealed.header.save_seq,
                 used_recovery_only: unsealed.used_recovery_only,
-            }))),
-            Err(e) => Ok(SlotProbe::Corrupt(SlotSealError::StateIo(e))),
+            })),
+            Err(e) => SlotProbe::Corrupt(SlotSealError::StateIo(e)),
         }
+    }
+
+    fn probe_single_slot(
+        &self,
+        phys_path: &str,
+        expected_slot: SlotId,
+        expected_space_binding: [u8; 32],
+        keys: &dyn KeyProvider,
+    ) -> Result<SlotProbe, SlotSealError> {
+        let raw = match self.read_raw_slot(phys_path)? {
+            Ok(raw) => raw,
+            Err(probe) => return Ok(probe),
+        };
+        let probe = self.probe_single_slot_bytes(&raw, expected_slot, expected_space_binding, keys);
+        drop(raw);
+        Ok(probe)
     }
 
     fn probe_single_slot_dual_keys(
@@ -300,22 +317,23 @@ where
         preferred_keys: &dyn KeyProvider,
         fallback_keys: &dyn KeyProvider,
     ) -> Result<SlotProbe, SlotSealError> {
-        let first = self.probe_single_slot(
-            phys_path,
+        let raw = match self.read_raw_slot(phys_path)? {
+            Ok(raw) => raw,
+            Err(probe) => return Ok(probe),
+        };
+        let first = self.probe_single_slot_bytes(
+            &raw,
             expected_slot,
             expected_space_binding,
             preferred_keys,
-        )?;
-        if matches!(first, SlotProbe::KeyUnwrapFailed) {
-            self.probe_single_slot(
-                phys_path,
-                expected_slot,
-                expected_space_binding,
-                fallback_keys,
-            )
+        );
+        let probe = if matches!(first, SlotProbe::KeyUnwrapFailed) {
+            self.probe_single_slot_bytes(&raw, expected_slot, expected_space_binding, fallback_keys)
         } else {
-            Ok(first)
-        }
+            first
+        };
+        drop(raw);
+        Ok(probe)
     }
 
     fn enforce_high_water(&self, rel_path: &str, observed: u64) -> Result<(), SlotSealError> {
@@ -854,7 +872,6 @@ where
     pub fn persistent_release_space(&self, rel_path: &str) -> Result<(), SlotSealError> {
         let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
         if self.mode == PersistenceMode::Ephemeral {
-            validate_logical_state_locator(rel_path)?;
             return Ok(());
         }
         // 1. Sweep strictly matching orphan temp files first (never touching sibling prefixes).
@@ -2049,5 +2066,152 @@ mod tests {
                 .unwrap(),
             Some(b"sibling-keep-2".to_vec())
         );
+    }
+
+    #[test]
+    fn rotate_kek_reads_each_slot_strictly_once_under_dual_key_probe() {
+        struct CountingReadStore {
+            inner: MemorySlotStore,
+            read_calls: AtomicUsize,
+        }
+
+        impl RawSlotStore for CountingReadStore {
+            fn read_confined_slot(
+                &self,
+                rel_path: &str,
+                max_bytes: u64,
+            ) -> Result<Option<Vec<u8>>, StorageError> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.read_confined_slot(rel_path, max_bytes)
+            }
+
+            fn write_confined_slot_atomic(
+                &self,
+                rel_path: &str,
+                bytes: &[u8],
+                owner_only: bool,
+            ) -> Result<(), StorageError> {
+                self.inner
+                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
+            }
+
+            fn write_confined_slot_create_new(
+                &self,
+                rel_path: &str,
+                bytes: &[u8],
+                owner_only: bool,
+            ) -> Result<(), StorageError> {
+                self.inner
+                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
+            }
+
+            fn quarantine_corrupt(&self, rel_path: &str) {
+                self.inner.quarantine_corrupt(rel_path);
+            }
+
+            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_slot(rel_path)
+            }
+
+            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
+                self.inner.sweep_orphan_temps(rel_path)
+            }
+        }
+
+        let store = CountingReadStore {
+            inner: MemorySlotStore::new(),
+            read_calls: AtomicUsize::new(0),
+        };
+        let old_ring = make_ring(0x11, Some(0x12));
+        let new_ring = make_ring(0x21, Some(0x22));
+        let wrong_ring = make_ring(0x31, Some(0x32));
+        let pipe = SealedSlotPipeline::new(
+            store,
+            TestAuthCipher,
+            CounterNonceSource::new(777),
+            make_ring(0x11, Some(0x12)),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let bind = compute_space_binding_blake3(
+            &TestAuthCipher,
+            "dual_read.lmnk",
+            "alpha",
+            RootDomain::State,
+            true,
+        );
+        let expect = StateLoadExpectation {
+            topology_crc32: 0x4444,
+            space_binding_blake3: bind,
+            is_local_only: true,
+            parent_count: 0,
+        };
+        // Populate both SlotA (seq=1) and SlotB (seq=2) under old_ring.
+        pipe.save("spaces/dual.lmnkl", bind, &make_state(0x4444, 1, true))
+            .unwrap();
+        pipe.save("spaces/dual.lmnkl", bind, &make_state(0x4444, 2, true))
+            .unwrap();
+
+        // 1. rotate_kek falls back from new_ring -> old_ring on BOTH slots with strictly 2 reads
+        //    (1 per physical slot instead of 2 per slot).
+        pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
+        let receipt = pipe
+            .rotate_kek(
+                "spaces/dual.lmnkl",
+                expect,
+                old_ring.as_ref(),
+                new_ring.as_ref(),
+            )
+            .expect("rotate_kek must succeed");
+        assert_eq!(receipt.save_seq, 4);
+        assert_eq!(
+            pipe.raw_store().read_calls.load(Ordering::SeqCst),
+            2,
+            "rotate_kek must read each physical slot strictly once"
+        );
+
+        // 2. Dual-key probe with two mismatched rings returns KeyUnwrapFailed in strictly 1 read.
+        pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
+        let unwrap_probe = pipe
+            .probe_single_slot_dual_keys(
+                "spaces/dual.a.lmnkl",
+                SlotId::SlotA,
+                bind,
+                old_ring.as_ref(),
+                wrong_ring.as_ref(),
+            )
+            .expect("probe ok");
+        assert!(matches!(unwrap_probe, SlotProbe::KeyUnwrapFailed));
+        assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Absent and corrupt slots also perform strictly 1 read.
+        pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
+        let absent_probe = pipe
+            .probe_single_slot_dual_keys(
+                "spaces/missing.a.lmnkl",
+                SlotId::SlotA,
+                bind,
+                new_ring.as_ref(),
+                old_ring.as_ref(),
+            )
+            .expect("absent probe");
+        assert!(matches!(absent_probe, SlotProbe::Absent));
+        assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
+
+        pipe.raw_store()
+            .write_confined_slot_atomic("spaces/corrupt.a.lmnkl", b"not-lmsl", true)
+            .unwrap();
+        pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
+        let corrupt_probe = pipe
+            .probe_single_slot_dual_keys(
+                "spaces/corrupt.a.lmnkl",
+                SlotId::SlotA,
+                bind,
+                new_ring.as_ref(),
+                old_ring.as_ref(),
+            )
+            .expect("corrupt probe");
+        assert!(matches!(corrupt_probe, SlotProbe::Corrupt(_)));
+        assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
     }
 }

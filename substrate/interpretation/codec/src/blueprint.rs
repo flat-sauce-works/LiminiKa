@@ -26,8 +26,8 @@ use liminika_liminal::{
 use crate::RUNTIME_BOUND_AXES;
 use crate::clock::AbsenceClockMode;
 use crate::path_policy::{
-    PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
-    validate_archive_relative_path, validate_logical_state_locator,
+    PathCollisionIndex, PathGuardError, PathSyntaxReason, validate_archive_relative_path,
+    validate_logical_state_locator,
 };
 
 /// Four invariant colorless root domains (`LayerDepth = 1`) partitioned into Active
@@ -586,7 +586,7 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
     let mut topo_crcs = Vec::with_capacity(n);
     let mut validated_topos = Vec::with_capacity(n);
     let mut bound_ports: BTreeSet<(usize, u8)> = BTreeSet::new();
-    let mut seen_state_rels: Vec<&str> = Vec::new();
+    let mut state_rel_index = PathCollisionIndex::new();
     let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
     let mut parent_bindings: Vec<Vec<(SpaceId, u8)>> = vec![Vec::new(); n];
     let mut indegree: Vec<usize> = vec![0; n];
@@ -636,31 +636,20 @@ pub fn audit_blueprint(blueprint: &GraphBlueprint) -> Result<AuditedBlueprint, G
                     error,
                 });
             }
-            for &prev in &seen_state_rels {
-                if prev == state_rel.as_str() {
-                    return Err(GraphError::InvalidLocator {
-                        space_index: idx,
-                        error: PathGuardError::DisallowedPathSyntax(
-                            PathSyntaxReason::DuplicateStateLocator,
-                        ),
-                    });
-                }
-                if let Err(err) = check_relative_path_pair_collision(prev, state_rel) {
-                    let mapped = match err {
-                        PathGuardError::DisallowedPathSyntax(
-                            PathSyntaxReason::CaseFoldingCollision,
-                        ) => PathGuardError::DisallowedPathSyntax(
-                            PathSyntaxReason::DuplicateStateLocator,
-                        ),
-                        other => other,
-                    };
-                    return Err(GraphError::InvalidLocator {
-                        space_index: idx,
-                        error: mapped,
-                    });
-                }
+            if let Err(err) = state_rel_index.insert_unique(state_rel) {
+                let mapped = match err {
+                    PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::CaseFoldingCollision,
+                    ) => PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DuplicateStateLocator,
+                    ),
+                    other => other,
+                };
+                return Err(GraphError::InvalidLocator {
+                    space_index: idx,
+                    error: mapped,
+                });
             }
-            seen_state_rels.push(state_rel.as_str());
         }
         if sp.parents.len() > MAX_LAYER_PARENTS {
             return Err(GraphError::InvalidParent {

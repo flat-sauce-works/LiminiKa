@@ -34,10 +34,7 @@ use crate::integrity_codec::{
     compute_archive_entries_digest_with_port, parse_hex_digest,
     verify_archive_entries_integrity_with_port,
 };
-use crate::path_policy::{
-    PathGuardError, PathSyntaxReason, check_relative_path_pair_collision,
-    validate_archive_relative_path,
-};
+use crate::path_policy::{PathCollisionIndex, PathGuardError, validate_archive_relative_path};
 use crate::ports::{HashAlgorithm, SignatureVerifier, SigningKeyPort, StateSealCipher, ct_eq_32};
 use crate::spec_compiler::{
     SpecCompileError, SpecCompileFailure, compile_spec_to_blueprint, default_runtime_bounds,
@@ -232,7 +229,7 @@ pub(crate) fn validate_portable_package_entry(
 #[derive(Debug, Default, Clone)]
 pub struct LmnkPackageBuilder {
     entries: Vec<StagedZipEntry>,
-    seen_names: BTreeSet<String>,
+    path_index: PathCollisionIndex,
     accumulated_bytes: usize,
 }
 
@@ -280,16 +277,7 @@ impl LmnkPackageBuilder {
         if projected_total > LMNKP_MAX_PACKAGE_BYTES {
             return Err(LmnkPackageError::LimitExceeded);
         }
-        let canonical = name.to_ascii_lowercase();
-        if self.seen_names.contains(&canonical) {
-            return Err(LmnkPackageError::InvalidEntryName(
-                PathGuardError::DisallowedPathSyntax(PathSyntaxReason::CaseFoldingCollision),
-            ));
-        }
-        for existing in &self.entries {
-            check_relative_path_pair_collision(&existing.name, &name)?;
-        }
-        self.seen_names.insert(canonical);
+        self.path_index.insert_unique(&name)?;
         self.accumulated_bytes += entry_wire_bytes;
         self.entries.push(StagedZipEntry {
             name,
@@ -355,7 +343,7 @@ impl LmnkPackageBuilder {
             "integrity.blake3",
             "signature.ed25519",
         ] {
-            if self.seen_names.contains(forbidden) {
+            if self.path_index.contains_folded(forbidden) {
                 return Err(LmnkPackageError::MalformedArchive);
             }
         }

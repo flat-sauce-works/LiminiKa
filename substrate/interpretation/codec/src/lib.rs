@@ -28,6 +28,8 @@
 //! - [`spec_compiler`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
 //!   [`AuditedBlueprint`].
 //! - [`package`]: Pure `R1` PKZIP Store-only `.lmnkp` package builder and verifier.
+//! - [`trace_codec`]: Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`) trace codec.
+//! - [`replay_codec`]: Pure `R1` independent-magic `LMR2` AEAD Level-2 replay snapshot codec.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -46,6 +48,8 @@ pub mod package;
 pub mod path_policy;
 /// Pure `R1` abstract capability ports, affine permits, and `Copy` zero-`String` error types.
 pub mod ports;
+/// Pure `R1` independent-magic `LMR2` two-tier DEK-wrap AEAD Level-2 replay snapshot codec.
+pub mod replay_codec;
 /// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, 25-state `SealedSlotPipeline`).
 pub mod seal;
 /// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `AuditedBlueprint`.
@@ -54,7 +58,8 @@ pub mod spec_compiler;
 pub mod state_io;
 /// Pure in-memory persistence boundary (`DormantSpaceState`, `SpaceStateStore`, `NoopStateStore`).
 pub mod state_store;
-/// Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`) and Level-2 `LMR2` replay codec.
+/// Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`) trace codec (re-exports
+/// [`replay_codec`]).
 pub mod trace_codec;
 mod zip_codec;
 
