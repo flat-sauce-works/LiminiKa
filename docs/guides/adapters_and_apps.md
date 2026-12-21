@@ -11,7 +11,7 @@ LiminiKa separates its domain-agnostic pure substrate (`substrate/`), pure offic
         +--> adapters/projection (`liminika-projection`)   # 0-dep WASM continuous geometry, PCA, null calibration, SimHash, Procrustes, Gram alignment
         +--> substrate/{abstraction,interpretation}/*      # Domain-agnostic pure substrate (0 LLM, 0 ext deps, 0 OS I/O, WASM-ready)
         +--> platform/{fs,crypto,net,process}              # 4 frozen single-capability layers over `codec` only (FsSlotStore, 6 audited crypto crates, loopback net, verified process)
-        +--> substrate/interpretation/ffi (`liminika-ffi`) # Native C11 / C++20 17-fn / 36-POD 0x0000_0A00 C-ABI
+        +--> substrate/interpretation/ffi (`liminika-ffi`) # Native C11 / C++20 18-fn / 36-POD 0x0000_0A00 C-ABI + ffi/abi_manifest.json
 ```
 
 ---
@@ -86,7 +86,7 @@ If a future app or adapter requires heavy third-party runtimes (e.g., ML inferen
 
 For C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include the umbrella header [`ffi/include/liminika/liminika.h`](../../ffi/include/liminika/liminika.h):
 
-- **17 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `lmnk_eval_public_default`, `64 B` `LacunaRuleTable` validate/eval/apply-reject, width-4 `lmnk_shadow_select_best`, in-place fixed-capacity state banks `TraceBank` / `BoundBank`, and unified `LMNK` Container `0x0000_0A00` write/verify/find).
+- **18 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `lmnk_topology_finalize`, `step_kernel`, `lmnk_eval_public_default`, `64 B` `LacunaRuleTable` validate/eval/apply-reject, width-4 `lmnk_shadow_select_best`, in-place fixed-capacity state banks `TraceBank` / `BoundBank`, and unified `LMNK` Container `0x0000_0A00` write/verify/find).
 - **36 natural-aligned (`align <= 8 B`) POD structs** with bidirectional Miri-verified Prefix-Compat, zero opaque handles, zero `void*`, zero heap allocations, zero floats, strict `reserved == 0` enforcement, byte-exact error atomicity, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0A00`).
 - All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 

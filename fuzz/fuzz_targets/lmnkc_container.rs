@@ -27,8 +27,10 @@ use liminika_runtime::{
     unseal_level2_replay_snapshot,
 };
 
-static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
-    LazyLock::new(|| SigningKeyPair::from_seed([0x42u8; 32]).expect("non-zero seed"));
+static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
+    let mut seed = [0x42u8; 32];
+    SigningKeyPair::from_seed_zeroizing(&mut seed).expect("non-zero seed")
+});
 static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
     LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
 
@@ -99,7 +101,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = CalibrationProfile::decode(data, &fp);
     let crypto = AuditedCryptoProvider::new();
     let _ = decode_level1_trace_container(data, &crypto);
-    if let Ok(fuzz_kek) = SlotKek::from_bytes([0x3Cu8; 32]) {
+    let mut fuzz_kek_raw = [0x3Cu8; 32];
+    if let Ok(fuzz_kek) = SlotKek::from_bytes_zeroizing(&mut fuzz_kek_raw) {
         let _ = unseal_level2_replay_snapshot(data, 1, &fuzz_kek, &crypto);
     }
 

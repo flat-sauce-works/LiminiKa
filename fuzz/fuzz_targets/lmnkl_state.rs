@@ -18,14 +18,18 @@ use liminika_runtime::{
     seal_container_sections_with_port, seal_slot_bytes, unseal_slot_bytes,
 };
 
-static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
-    LazyLock::new(|| SigningKeyPair::from_seed([0x42u8; 32]).expect("non-zero seed"));
+static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
+    let mut seed = [0x42u8; 32];
+    SigningKeyPair::from_seed_zeroizing(&mut seed).expect("non-zero seed")
+});
 static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
     LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
 static TEST_KEY_RING: LazyLock<SlotKeyRing> = LazyLock::new(|| {
+    let mut primary = [0xA1u8; 32];
+    let mut recovery = [0xB2u8; 32];
     SlotKeyRing::new(
-        SlotKek::from_bytes([0xA1u8; 32]).expect("primary kek"),
-        Some(SlotKek::from_bytes([0xB2u8; 32]).expect("recovery kek")),
+        SlotKek::from_bytes_zeroizing(&mut primary).expect("primary kek"),
+        Some(SlotKek::from_bytes_zeroizing(&mut recovery).expect("recovery kek")),
     )
     .expect("keyring")
 });

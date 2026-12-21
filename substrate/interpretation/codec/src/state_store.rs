@@ -99,6 +99,88 @@ pub fn scrub_string_capacity(s: &mut String) {
     scrub_vec_capacity(&mut bytes);
 }
 
+/// Zero-`unsafe` RAII guard wrapping an owned `Vec<u8>` that unconditionally scrubs its full
+/// allocated capacity (`0..cap`) on drop unless explicitly moved out via [`Self::into_inner`].
+pub(crate) struct ScrubVecGuard(Vec<u8>);
+
+impl ScrubVecGuard {
+    #[inline]
+    pub(crate) fn new(buf: Vec<u8>) -> Self {
+        Self(buf)
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(src: &[u8]) -> Self {
+        Self(src.to_vec())
+    }
+
+    #[inline]
+    pub(crate) fn zeroed(len: usize) -> Self {
+        Self(vec![0u8; len])
+    }
+
+    /// Consumes the guard and transfers ownership of the inner `Vec<u8>` without scrubbing
+    /// (caller assumes responsibility for scrubbing via an owning `Drop` type).
+    #[inline]
+    pub(crate) fn into_inner(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl core::ops::Deref for ScrubVecGuard {
+    type Target = Vec<u8>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for ScrubVecGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ScrubVecGuard {
+    fn drop(&mut self) {
+        scrub_vec_capacity(&mut self.0);
+    }
+}
+
+/// Zero-`unsafe` RAII guard wrapping a fixed-size `[u8; N]` stack buffer that unconditionally
+/// zeroes every byte on drop.
+pub(crate) struct ScrubBytesGuard<const N: usize>([u8; N]);
+
+impl<const N: usize> ScrubBytesGuard<N> {
+    #[inline]
+    pub(crate) const fn new(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub(crate) const fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+
+    #[inline]
+    pub(crate) const fn as_slice(&self) -> &[u8; N] {
+        &self.0
+    }
+
+    #[inline]
+    pub(crate) const fn as_mut_array(&mut self) -> &mut [u8; N] {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> Drop for ScrubBytesGuard<N> {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.0);
+    }
+}
+
 /// Space state metadata stored in section `0x0100` (`64 B`, `schema_version = 1`) paired with
 /// `0x0101` dormant `BoundaryPulse` (`64 B`) inside a `.lmnkl` local state container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +213,10 @@ pub struct SpaceStateMeta {
 
 /// Complete persisted three-section dormant state for one space (`KernelState`, `TraceBank`,
 /// `BoundBank`) paired with `0x0100` [`SpaceStateMeta`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Implements a manually redacted [`fmt::Debug`] so formatting a dormant state snapshot never
+/// exposes confidential kernel, trace, or pulse internals.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DormantSpaceState {
     /// Space state metadata and dormant `BoundaryPulse`.
     pub meta: SpaceStateMeta,
@@ -141,6 +226,12 @@ pub struct DormantSpaceState {
     pub trace_bank: TraceBank<RUNTIME_TRACE_CAP>,
     /// `Lv.2` multi-axis physical resource bound bank.
     pub bound_bank: BoundBank<RUNTIME_BOUND_AXES>,
+}
+
+impl fmt::Debug for DormantSpaceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DormantSpaceState([REDACTED])")
+    }
 }
 
 impl DormantSpaceState {
@@ -569,6 +660,11 @@ mod tests {
             .expect("valid bound specs"),
         };
         assert!(state.has_confidential_markers());
+        let dbg_out = format!("{state:?}");
+        assert_eq!(dbg_out, "DormantSpaceState([REDACTED])");
+        assert!(!dbg_out.contains("1234"));
+        assert!(!dbg_out.contains("DEAD"));
+        assert!(!dbg_out.contains("1700000000"));
         state.zero_scrub();
         assert!(!state.has_confidential_markers());
         assert_eq!(state.meta.origin_flags, 0);

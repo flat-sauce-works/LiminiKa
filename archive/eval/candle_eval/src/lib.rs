@@ -90,8 +90,9 @@ pub fn open_eval_local_state_store(
     signer: Option<SigningKeyPair>,
 ) -> Result<EvalLocalStateStore, SlotSealError> {
     let raw_store = open_eval_fs_slot_store(root_dir).map_err(SlotSealError::from)?;
-    let eval_kek_raw = liminika_platform_crypto::compute_blake3_bytes(b"LMNK-EVAL-PRIMARY-KEK\0");
-    let primary = SlotKek::from_bytes(eval_kek_raw)?;
+    let mut eval_kek_raw =
+        liminika_platform_crypto::compute_blake3_bytes(b"LMNK-EVAL-PRIMARY-KEK\0");
+    let primary = SlotKek::from_bytes_zeroizing(&mut eval_kek_raw)?;
     let ring = SlotKeyRing::new(primary, None)?;
     let mut store = SealedSlotPipeline::new(
         raw_store,
@@ -145,8 +146,7 @@ pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, String> {
     }
     seed.copy_from_slice(&raw);
     liminika_runtime::scrub_vec_capacity(&mut raw);
-    let kp_res = SigningKeyPair::from_seed(seed);
-    liminika_runtime::scrub_bytes(&mut seed);
+    let kp_res = SigningKeyPair::from_seed_zeroizing(&mut seed);
     kp_res.map_err(|e| format!("invalid signing key: {e}"))
 }
 

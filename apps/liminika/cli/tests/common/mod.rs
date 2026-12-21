@@ -12,18 +12,18 @@ use liminika_platform_crypto::{
     AuditedCryptoProvider, OsNonceSource, SigningKeyPair, validate_verifying_key_slice,
 };
 use liminika_platform_fs::{
-    FsSlotStore, LocalFileIoError, derive_physical_slot_paths, read_bounded_file,
-    read_confined_bounded_file, validate_confined_relative_path,
+    FsSlotStore, derive_physical_slot_paths, read_bounded_file, read_confined_bounded_file,
+    validate_confined_relative_path,
 };
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    DormantSpaceState, HashAlgorithm, HumanExportWitness, IntegrityError, IntegrityPolicy,
-    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, LmnkPackageOwned, PersistenceMode, SaveReceipt,
-    SealedExportLease, SealedSlotPipeline, SigningKeyPort, SlotHealth, SlotId, SlotKek,
-    SlotKeyRing, SlotSealError, SpaceBindingSpec, SpaceStateStore, StateLoadExpectation,
-    StateStoreError, VerifyingPublicKey, WallClockSec, pack_lmnk_with_loader_and_port,
-    seal_container_sections_with_port,
+    DormantSpaceState, HashAlgorithm, HumanExportWitness, IntegrityError, IntegrityFailureKind,
+    IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, LmnkPackageOwned, PersistenceMode,
+    SaveReceipt, SealedExportLease, SealedSlotPipeline, SigningKeyPort, SlotHealth, SlotId,
+    SlotKek, SlotKeyRing, SlotSealError, SpaceBindingSpec, SpaceStateStore, StateLoadExpectation,
+    StateStoreError, StorageError, VerifyingPublicKey, WallClockSec,
+    pack_lmnk_with_loader_and_port, seal_container_sections_with_port,
 };
 
 #[derive(Debug)]
@@ -34,8 +34,10 @@ pub struct TestSealedStore {
 
 impl TestSealedStore {
     pub fn new(root_dir: PathBuf, mode: PersistenceMode, policy: IntegrityPolicy) -> Self {
-        let primary = SlotKek::from_bytes([0xA1u8; 32]).expect("test primary KEK");
-        let recovery = SlotKek::from_bytes([0xB2u8; 32]).expect("test recovery KEK");
+        let mut p_raw = [0xA1u8; 32];
+        let mut r_raw = [0xB2u8; 32];
+        let primary = SlotKek::from_bytes_zeroizing(&mut p_raw).expect("test primary KEK");
+        let recovery = SlotKek::from_bytes_zeroizing(&mut r_raw).expect("test recovery KEK");
         let ring = SlotKeyRing::new(primary, Some(recovery)).expect("test keyring");
         Self::with_keyring(root_dir, mode, policy, ring)
     }
@@ -169,13 +171,15 @@ impl SpaceStateStore for TestSealedStore {
 
 pub fn load_verifying_key_raw_file(path: &Path) -> Result<VerifyingPublicKey, IntegrityError> {
     let buf = read_bounded_file(path, 1024).map_err(|e| match e {
-        LocalFileIoError::PathGuard(pg) => IntegrityError::PathGuard(pg),
-        LocalFileIoError::LimitExceeded => IntegrityError::InvalidKey,
-        LocalFileIoError::NonceFailed => IntegrityError::RngFailed,
-        LocalFileIoError::AlreadyExists | LocalFileIoError::Acl(_) => {
+        StorageError::PathGuard(pg) => IntegrityError::PathGuard(pg),
+        StorageError::LimitExceeded => IntegrityError::InvalidKey,
+        StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed) => {
+            IntegrityError::RngFailed
+        }
+        StorageError::AlreadyExists | StorageError::Acl(_) => {
             IntegrityError::Io(std::io::ErrorKind::PermissionDenied)
         }
-        LocalFileIoError::Io { kind } => IntegrityError::Io(kind),
+        StorageError::TransientIo(kind) => IntegrityError::Io(kind),
         _ => IntegrityError::Io(std::io::ErrorKind::Other),
     })?;
     validate_verifying_key_slice(&buf)
@@ -200,8 +204,8 @@ pub fn pack_lmnk_to_lmnkp(
             match read_confined_bounded_file(root, res_path, remaining_budget as u64) {
                 Ok(Some((_, raw_bytes))) => Ok(raw_bytes),
                 Ok(None) => Err(LmnkPackageError::Io),
-                Err(LocalFileIoError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
-                Err(LocalFileIoError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded),
+                Err(StorageError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
+                Err(StorageError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded),
                 Err(_) => Err(LmnkPackageError::Io),
             }
         },
@@ -210,8 +214,8 @@ pub fn pack_lmnk_to_lmnkp(
 
 pub fn load_lmnkp_from_path(path: &Path) -> Result<LmnkPackageOwned, LmnkPackageError> {
     let buf = read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
-        LocalFileIoError::PathGuard(pg) => LmnkPackageError::from(pg),
-        LocalFileIoError::LimitExceeded => LmnkPackageError::LimitExceeded,
+        StorageError::PathGuard(pg) => LmnkPackageError::from(pg),
+        StorageError::LimitExceeded => LmnkPackageError::LimitExceeded,
         _ => LmnkPackageError::Io,
     })?;
     LmnkPackageOwned::from_bytes(buf)

@@ -8,6 +8,10 @@
 //! `Authenticated Users`, `BUILTIN\Users`), grants owner full control (`*<SID>:(F)`), and runs
 //! post-ACL verification fail-closed.
 
+#[cfg(windows)]
+use std::collections::hash_map::RandomState;
+#[cfg(windows)]
+use std::hash::BuildHasher as _;
 use std::path::{Component, Path, PathBuf};
 #[cfg(windows)]
 use std::sync::OnceLock;
@@ -165,6 +169,31 @@ fn reject_ancestor_and_leaf_reparse(path: &Path) -> Result<(), AclEnforceError> 
 }
 
 #[cfg(windows)]
+const MAX_SDDL_TMP_ATTEMPTS: usize = 64;
+
+#[cfg(windows)]
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+
+#[cfg(windows)]
+const WIN_ERROR_LOCK_VIOLATION: i32 = 33;
+
+#[cfg(windows)]
+fn next_unpredictable_sddl_dir_name(pid: u32, seq: u64) -> String {
+    let tid = std::thread::current().id();
+    let hi = RandomState::new().hash_one((pid, tid, seq, 0xA5A5_5A5A_1357_2468u64));
+    let lo = RandomState::new().hash_one((seq, pid, tid, 0x5A5A_A5A5_9BDF_ECA8u64, hi));
+    format!("lmnk_sddl_{pid}_{seq}_{hi:016x}{lo:016x}")
+}
+
+#[cfg(windows)]
+fn yield_retry_backoff(attempt: usize) {
+    let spins = (attempt + 1).saturating_mul(64);
+    for _ in 0..spins {
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(windows)]
 struct SddlTempDirGuard {
     dir: PathBuf,
     sddl_file: PathBuf,
@@ -176,11 +205,12 @@ impl SddlTempDirGuard {
         let tmp_root = std::env::temp_dir();
         reject_ancestor_and_leaf_reparse(&tmp_root)?;
         let pid = std::process::id();
-        for _ in 0..16 {
+        for _ in 0..MAX_SDDL_TMP_ATTEMPTS {
             let seq = SDDL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = tmp_root.join(format!("lmnk_sddl_{pid}_{seq}"));
+            let dir = tmp_root.join(next_unpredictable_sddl_dir_name(pid, seq));
             match std::fs::create_dir(&dir) {
                 Ok(()) => {
+                    reject_reparse_at(&dir, 0)?;
                     let sddl_file = dir.join("acl.sddl");
                     return Ok(Self { dir, sddl_file });
                 }
@@ -195,8 +225,24 @@ impl SddlTempDirGuard {
 #[cfg(windows)]
 impl Drop for SddlTempDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.sddl_file);
-        let _ = std::fs::remove_dir(&self.dir);
+        for attempt in 0..3usize {
+            let file_done = match std::fs::remove_file(&self.sddl_file) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            let dir_done = match std::fs::remove_dir(&self.dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            if file_done && dir_done {
+                break;
+            }
+            if attempt < 2 {
+                yield_retry_backoff(attempt);
+            }
+        }
     }
 }
 
@@ -714,15 +760,26 @@ fn read_icacls_save_sddl(
         .to_string();
 
     let tmp_guard = SddlTempDirGuard::create()?;
-    let save_status = std::process::Command::new(icacls_exe)
-        .arg(abs_path)
-        .arg("/save")
-        .arg(&tmp_guard.sddl_file)
-        .args(["/L", "/Q"])
-        .output()
-        .map_err(|e| AclEnforceError::Io(e.kind()))?
-        .status;
-    if !save_status.success() {
+    let mut saved_ok = false;
+    for attempt in 0..4usize {
+        let save_status = std::process::Command::new(icacls_exe)
+            .arg(abs_path)
+            .arg("/save")
+            .arg(&tmp_guard.sddl_file)
+            .args(["/L", "/Q"])
+            .output()
+            .map_err(|e| AclEnforceError::Io(e.kind()))?
+            .status;
+        if save_status.success() {
+            saved_ok = true;
+            break;
+        }
+        if attempt < 3 {
+            let _ = std::fs::remove_file(&tmp_guard.sddl_file);
+            yield_retry_backoff(attempt);
+        }
+    }
+    if !saved_ok {
         return Err(AclEnforceError::VerificationFailed);
     }
 
@@ -731,8 +788,27 @@ fn read_icacls_save_sddl(
     if is_symlink_or_reparse_point(&sddl_meta) || !sddl_meta.file_type().is_file() {
         return Err(AclEnforceError::VerificationFailed);
     }
-    let file = std::fs::File::open(&tmp_guard.sddl_file)
-        .map_err(|_| AclEnforceError::VerificationFailed)?;
+    let mut opened = None;
+    for attempt in 0..5usize {
+        match std::fs::File::open(&tmp_guard.sddl_file) {
+            Ok(f) => {
+                opened = Some(f);
+                break;
+            }
+            Err(e)
+                if (e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(
+                        e.raw_os_error(),
+                        Some(WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
+                    ))
+                    && attempt < 4 =>
+            {
+                yield_retry_backoff(attempt);
+            }
+            Err(_) => return Err(AclEnforceError::VerificationFailed),
+        }
+    }
+    let file = opened.ok_or(AclEnforceError::VerificationFailed)?;
     let mut raw = Vec::new();
     file.take(MAX_SDDL_SAVE_BYTES + 1)
         .read_to_end(&mut raw)
@@ -761,24 +837,29 @@ fn apply_icacls_owner_only(
     owner_sid: &str,
     remove_sids: &[&str],
 ) -> Result<(), AclEnforceError> {
-    let mut cmd = std::process::Command::new(icacls_exe);
-    cmd.arg(abs_path).arg("/inheritance:r");
-    for sid in remove_sids {
-        if !sid.eq_ignore_ascii_case(owner_sid) {
-            cmd.arg("/remove").arg(format!("*{sid}"));
+    for attempt in 0..4usize {
+        let mut cmd = std::process::Command::new(icacls_exe);
+        cmd.arg(abs_path).arg("/inheritance:r");
+        for sid in remove_sids {
+            if !sid.eq_ignore_ascii_case(owner_sid) {
+                cmd.arg("/remove").arg(format!("*{sid}"));
+            }
+        }
+        cmd.arg("/grant:r")
+            .arg(format!("*{owner_sid}:(F)"))
+            .args(["/L", "/Q"]);
+        let status = cmd
+            .output()
+            .map_err(|e| AclEnforceError::Io(e.kind()))?
+            .status;
+        if status.success() {
+            return Ok(());
+        }
+        if attempt < 3 {
+            yield_retry_backoff(attempt);
         }
     }
-    cmd.arg("/grant:r")
-        .arg(format!("*{owner_sid}:(F)"))
-        .args(["/L", "/Q"]);
-    let status = cmd
-        .output()
-        .map_err(|e| AclEnforceError::Io(e.kind()))?
-        .status;
-    if !status.success() {
-        return Err(AclEnforceError::CommandFailed);
-    }
-    Ok(())
+    Err(AclEnforceError::CommandFailed)
 }
 
 impl FileAclEnforcer for WindowsSystem32AclEnforcer {
@@ -1045,6 +1126,31 @@ mod tests {
             .verify_owner_only(&f)
             .expect("verify acl after stripping BA ACE");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sddl_temp_dir_guard_generates_unpredictable_unique_dirs_and_cleans_up() {
+        let mut names = std::collections::BTreeSet::new();
+        let mut paths = Vec::new();
+        for _ in 0..8 {
+            let guard = SddlTempDirGuard::create().expect("create unique sddl temp dir");
+            assert!(guard.dir.is_dir());
+            let name = guard
+                .dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("utf-8 dir name")
+                .to_string();
+            let suffix = name.rsplit('_').next().expect("entropy hex suffix");
+            assert_eq!(suffix.len(), 32, "expected 128-bit hex suffix: {name}");
+            assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(names.insert(name));
+            paths.push(guard.dir.clone());
+        }
+        for p in paths {
+            assert!(!p.exists(), "temp dir must be cleaned up on drop: {p:?}");
+        }
     }
 
     #[test]

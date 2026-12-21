@@ -3201,11 +3201,14 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
     };
 
     let origin = WallClockSec::new(1_700_000_000);
+    let mut kek_41 = [0x41u8; 32];
     let store = SealedSlotPipeline::new(
         MemorySlotStore::new(),
         TestStubCrypto,
         CounterNonceSource::new(1),
-        Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x41; 32]).unwrap(), None).unwrap()),
+        Box::new(
+            SlotKeyRing::new(SlotKek::from_bytes_zeroizing(&mut kek_41).unwrap(), None).unwrap(),
+        ),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
     );
@@ -3402,13 +3405,17 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     // (a) Paged (lru=2, forced eviction > 0) vs Unpaged (lru=16) bit-exact 0.000000 parity.
     let bp = make_blueprint(false);
     let origin = WallClockSec::new(1_700_100_000);
+    let mut kek_42a = [0x42u8; 32];
     let rt_paged = Runtime::new(
         &bp,
         Box::new(SealedSlotPipeline::new(
             MemorySlotStore::new(),
             TestStubCrypto,
             CounterNonceSource::new(10),
-            Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x42; 32]).unwrap(), None).unwrap()),
+            Box::new(
+                SlotKeyRing::new(SlotKek::from_bytes_zeroizing(&mut kek_42a).unwrap(), None)
+                    .unwrap(),
+            ),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         )),
@@ -3417,13 +3424,17 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
         origin,
     )
     .expect("paged domain runtime");
+    let mut kek_42b = [0x42u8; 32];
     let rt_unpaged = Runtime::new(
         &bp,
         Box::new(SealedSlotPipeline::new(
             MemorySlotStore::new(),
             TestStubCrypto,
             CounterNonceSource::new(10),
-            Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x42; 32]).unwrap(), None).unwrap()),
+            Box::new(
+                SlotKeyRing::new(SlotKek::from_bytes_zeroizing(&mut kek_42b).unwrap(), None)
+                    .unwrap(),
+            ),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         )),

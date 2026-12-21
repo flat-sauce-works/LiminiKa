@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use liminika_codec::FileAclEnforcer;
 use liminika_codec::{
-    AclEnforceError, CryptoError, IntegrityFailureKind, LocalBlobStore, PathGuardError,
-    RawSlotStore, StorageError, TempNonceSource, scrub_vec_capacity,
+    IntegrityFailureKind, LocalBlobStore, PathGuardError, RawSlotStore, StorageError,
+    TempNonceSource, is_orphan_temp_for_target, scrub_vec_capacity, slot_temp_file_prefix,
 };
 
 use crate::path_guard::{
@@ -78,76 +78,6 @@ const UNIX_O_NOFOLLOW: i32 = 0x0100;
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0;
 
-/// Structured fail-closed error returned by `liminika-platform-fs` operations (`Copy`, zero raw
-/// strings or host paths).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum LocalFileIoError {
-    /// Path failed Track A or Track B validation or traversed a symlink/reparse point.
-    PathGuard(PathGuardError),
-    /// Target file already exists when `overwrite == false`.
-    AlreadyExists,
-    /// Read payload exceeded the caller-supplied byte ceiling.
-    LimitExceeded,
-    /// Nonce source failed to produce a unique temporary file nonce.
-    NonceFailed,
-    /// Owner-only ACL enforcement failed.
-    Acl(AclEnforceError),
-    /// Underlying OS I/O error exposing strictly its coarse [`std::io::ErrorKind`].
-    Io {
-        /// Standard I/O error kind.
-        kind: std::io::ErrorKind,
-    },
-}
-
-impl fmt::Display for LocalFileIoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PathGuard(e) => write!(f, "path guard error: {e}"),
-            Self::AlreadyExists => f.write_str("target file already exists"),
-            Self::LimitExceeded => f.write_str("file exceeds configured byte ceiling"),
-            Self::NonceFailed => f.write_str("temp file nonce generation failed"),
-            Self::Acl(e) => write!(f, "owner-only ACL error: {e}"),
-            Self::Io { kind } => write!(f, "local file I/O error: {kind:?}"),
-        }
-    }
-}
-
-impl std::error::Error for LocalFileIoError {}
-
-impl From<PathGuardError> for LocalFileIoError {
-    fn from(err: PathGuardError) -> Self {
-        Self::PathGuard(err)
-    }
-}
-
-impl From<AclEnforceError> for LocalFileIoError {
-    fn from(err: AclEnforceError) -> Self {
-        Self::Acl(err)
-    }
-}
-
-impl From<CryptoError> for LocalFileIoError {
-    fn from(_: CryptoError) -> Self {
-        Self::NonceFailed
-    }
-}
-
-impl From<LocalFileIoError> for StorageError {
-    fn from(err: LocalFileIoError) -> Self {
-        match err {
-            LocalFileIoError::PathGuard(pg) => Self::PathGuard(pg),
-            LocalFileIoError::AlreadyExists => Self::AlreadyExists,
-            LocalFileIoError::LimitExceeded => Self::LimitExceeded,
-            LocalFileIoError::NonceFailed => {
-                Self::IntegrityUndefined(IntegrityFailureKind::RngFailed)
-            }
-            LocalFileIoError::Acl(e) => Self::Acl(e),
-            LocalFileIoError::Io { kind } => Self::TransientIo(kind),
-        }
-    }
-}
-
 struct TempFileGuard {
     path: PathBuf,
     armed: bool,
@@ -190,8 +120,10 @@ fn next_nonce_temp_path(
     parent_dir: &Path,
     target: &Path,
     nonce_source: &dyn TempNonceSource,
-) -> Result<PathBuf, LocalFileIoError> {
-    let nonce = nonce_source.next_nonce_16()?;
+) -> Result<PathBuf, StorageError> {
+    let nonce = nonce_source
+        .next_nonce_16()
+        .map_err(|_| StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed))?;
     let hi = u64::from_le_bytes([
         nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
     ]);
@@ -200,12 +132,13 @@ fn next_nonce_temp_path(
     ]);
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let stem = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let file_name = format!(".{stem}.tmp.{seq}.{hi:016x}{lo:016x}");
+    let prefix = slot_temp_file_prefix(stem);
+    let file_name = format!("{prefix}{seq}.{hi:016x}{lo:016x}");
     Ok(parent_dir.join(file_name))
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(dir: &Path) -> Result<(), LocalFileIoError> {
+fn sync_parent_dir(dir: &Path) -> Result<(), StorageError> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let target = if dir.as_os_str().is_empty() {
@@ -220,32 +153,30 @@ fn sync_parent_dir(dir: &Path) -> Result<(), LocalFileIoError> {
     }
     let dir_file = opts
         .open(target)
-        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
     let meta = dir_file
         .metadata()
-        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
     if is_symlink_or_reparse_point(&meta) {
-        return Err(LocalFileIoError::PathGuard(
-            PathGuardError::SymlinkComponent { depth: 0 },
-        ));
+        return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
     }
     if !meta.is_dir() {
-        return Err(LocalFileIoError::Io {
-            kind: std::io::ErrorKind::InvalidInput,
-        });
+        return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
     }
     dir_file
         .sync_all()
-        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })
+        .map_err(|e| StorageError::TransientIo(e.kind()))
 }
 
 #[cfg(not(unix))]
 #[inline]
-fn sync_parent_dir(_dir: &Path) -> Result<(), LocalFileIoError> {
+fn sync_parent_dir(_dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn hard_link_create_new(from: &Path, to: &Path) -> Result<(), LocalFileIoError> {
+fn hard_link_create_new(from: &Path, to: &Path) -> Result<(), StorageError> {
     #[cfg(windows)]
     {
         const MAX_ATTEMPTS: usize = 5;
@@ -256,7 +187,7 @@ fn hard_link_create_new(from: &Path, to: &Path) -> Result<(), LocalFileIoError> 
             match fs::hard_link(from, to) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(LocalFileIoError::AlreadyExists);
+                    return Err(StorageError::AlreadyExists);
                 }
                 Err(e)
                     if (e.kind() == std::io::ErrorKind::PermissionDenied
@@ -269,26 +200,26 @@ fn hard_link_create_new(from: &Path, to: &Path) -> Result<(), LocalFileIoError> 
                     last_err = Some(e);
                     std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
                 }
-                Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+                Err(e) => return Err(StorageError::TransientIo(e.kind())),
             }
         }
-        Err(LocalFileIoError::Io {
-            kind: last_err.map_or(std::io::ErrorKind::PermissionDenied, |e| e.kind()),
-        })
+        Err(StorageError::TransientIo(
+            last_err.map_or(std::io::ErrorKind::PermissionDenied, |e| e.kind()),
+        ))
     }
     #[cfg(not(windows))]
     {
         fs::hard_link(from, to).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                LocalFileIoError::AlreadyExists
+                StorageError::AlreadyExists
             } else {
-                LocalFileIoError::Io { kind: e.kind() }
+                StorageError::TransientIo(e.kind())
             }
         })
     }
 }
 
-fn ensure_safe_dir_all(dir: &Path) -> Result<(), LocalFileIoError> {
+fn ensure_safe_dir_all(dir: &Path) -> Result<(), StorageError> {
     if dir.as_os_str().is_empty() || dir == Path::new(".") {
         return Ok(());
     }
@@ -303,14 +234,12 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), LocalFileIoError> {
         match fs::symlink_metadata(base) {
             Ok(meta) => {
                 if is_symlink_or_reparse_point(&meta) {
-                    return Err(LocalFileIoError::PathGuard(
-                        PathGuardError::SymlinkComponent { depth: 0 },
-                    ));
+                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
                 }
                 if !meta.is_dir() {
-                    return Err(LocalFileIoError::Io {
-                        kind: std::io::ErrorKind::AlreadyExists,
-                    });
+                    return Err(StorageError::TransientIo(std::io::ErrorKind::AlreadyExists));
                 }
                 break;
             }
@@ -327,7 +256,7 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), LocalFileIoError> {
                 }
                 base = parent;
             }
-            Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
         }
     }
 
@@ -340,22 +269,19 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), LocalFileIoError> {
                 sync_parent_dir(&parent_of_cur)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
         }
         reject_symlink_or_reparse_at(&cur, idx + 1)?;
     }
 
-    let final_meta =
-        fs::symlink_metadata(dir).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+    let final_meta = fs::symlink_metadata(dir).map_err(|e| StorageError::TransientIo(e.kind()))?;
     if is_symlink_or_reparse_point(&final_meta) {
-        return Err(LocalFileIoError::PathGuard(
-            PathGuardError::SymlinkComponent { depth: 0 },
-        ));
+        return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
     }
     if !final_meta.is_dir() {
-        return Err(LocalFileIoError::Io {
-            kind: std::io::ErrorKind::InvalidInput,
-        });
+        return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
     }
     Ok(())
 }
@@ -363,20 +289,18 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), LocalFileIoError> {
 fn open_regular_file_nofollow(
     path: &Path,
     require_owner_only_unix: bool,
-) -> Result<File, LocalFileIoError> {
+) -> Result<File, StorageError> {
     let pre_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+        Err(e) => return Err(StorageError::TransientIo(e.kind())),
     };
     if is_symlink_or_reparse_point(&pre_meta) {
-        return Err(LocalFileIoError::PathGuard(
-            PathGuardError::SymlinkComponent { depth: 0 },
-        ));
+        return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
     }
     if !pre_meta.file_type().is_file() {
-        return Err(LocalFileIoError::Io {
-            kind: std::io::ErrorKind::InvalidInput,
-        });
+        return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
     }
 
     #[cfg(unix)]
@@ -401,28 +325,26 @@ fn open_regular_file_nofollow(
     #[cfg(not(any(unix, windows)))]
     let open_res = File::open(path);
 
-    let file = open_res.map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+    let file = open_res.map_err(|e| StorageError::TransientIo(e.kind()))?;
 
     let fd_meta = file
         .metadata()
-        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
     if is_symlink_or_reparse_point(&fd_meta) {
-        return Err(LocalFileIoError::PathGuard(
-            PathGuardError::SymlinkComponent { depth: 0 },
-        ));
+        return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
     }
     if !fd_meta.file_type().is_file() {
-        return Err(LocalFileIoError::Io {
-            kind: std::io::ErrorKind::InvalidInput,
-        });
+        return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
     }
     #[cfg(unix)]
     if require_owner_only_unix {
         use std::os::unix::fs::PermissionsExt as _;
         if (fd_meta.permissions().mode() & 0o077) != 0 {
-            return Err(LocalFileIoError::Io {
-                kind: std::io::ErrorKind::PermissionDenied,
-            });
+            return Err(StorageError::TransientIo(
+                std::io::ErrorKind::PermissionDenied,
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -516,8 +438,8 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn resolve_output_path_identity(path: &Path) -> Result<PathBuf, LocalFileIoError> {
-    let abs = std::path::absolute(path).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+fn resolve_output_path_identity(path: &Path) -> Result<PathBuf, StorageError> {
+    let abs = std::path::absolute(path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     if let Ok(canon) = fs::canonicalize(&abs) {
         return Ok(canon);
     }
@@ -579,8 +501,8 @@ fn normalize_output_identity_key(path: &Path) -> String {
 /// across symlinks, relative segments, and OS case-folding rules, or `Ok(false)` when aliased.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError::Io`] if path absolutization fails.
-pub fn are_distinct_output_paths(a: &Path, b: &Path) -> Result<bool, LocalFileIoError> {
+/// Returns [`StorageError::TransientIo`] if path absolutization fails.
+pub fn are_distinct_output_paths(a: &Path, b: &Path) -> Result<bool, StorageError> {
     if a == b || same_existing_file_identity(a, b) {
         return Ok(false);
     }
@@ -593,18 +515,18 @@ pub fn are_distinct_output_paths(a: &Path, b: &Path) -> Result<bool, LocalFileIo
 /// `Vec<u8>`.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard rejection, non-regular/symlink target, ceiling
+/// Returns [`StorageError`] on path guard rejection, non-regular/symlink target, ceiling
 /// overflow, or OS I/O error.
-pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LocalFileIoError> {
+pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, StorageError> {
     validate_local_output_path(path)?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
     let file = open_regular_file_nofollow(path, false)?;
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
     if (buf.len() as u64) > max_bytes {
-        return Err(LocalFileIoError::LimitExceeded);
+        return Err(StorageError::LimitExceeded);
     }
     Ok(buf)
 }
@@ -615,7 +537,7 @@ pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LocalFi
 /// On error, scrubs `out` across its full allocated capacity via `liminika_codec::scrub_vec_capacity`.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard rejection, overly permissive ACL, ceiling overflow,
+/// Returns [`StorageError`] on path guard rejection, overly permissive ACL, ceiling overflow,
 /// or OS I/O failure.
 #[cfg(windows)]
 pub fn read_secret_seed_into(
@@ -623,7 +545,7 @@ pub fn read_secret_seed_into(
     max_bytes: u64,
     out: &mut Vec<u8>,
     acl_enforcer: &dyn FileAclEnforcer,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     scrub_vec_capacity(out);
     validate_local_output_path(path)?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
@@ -631,11 +553,11 @@ pub fn read_secret_seed_into(
     let file = open_regular_file_nofollow(path, true)?;
     if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(out) {
         scrub_vec_capacity(out);
-        return Err(LocalFileIoError::Io { kind: e.kind() });
+        return Err(StorageError::TransientIo(e.kind()));
     }
     if (out.len() as u64) > max_bytes {
         scrub_vec_capacity(out);
-        return Err(LocalFileIoError::LimitExceeded);
+        return Err(StorageError::LimitExceeded);
     }
     Ok(())
 }
@@ -646,25 +568,25 @@ pub fn read_secret_seed_into(
 /// On error, scrubs `out` across its full allocated capacity via `liminika_codec::scrub_vec_capacity`.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard rejection, overly permissive mode, ceiling overflow,
+/// Returns [`StorageError`] on path guard rejection, overly permissive mode, ceiling overflow,
 /// or OS I/O failure.
 #[cfg(not(windows))]
 pub fn read_secret_seed_into(
     path: &Path,
     max_bytes: u64,
     out: &mut Vec<u8>,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     scrub_vec_capacity(out);
     validate_local_output_path(path)?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
     let file = open_regular_file_nofollow(path, true)?;
     if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(out) {
         scrub_vec_capacity(out);
-        return Err(LocalFileIoError::Io { kind: e.kind() });
+        return Err(StorageError::TransientIo(e.kind()));
     }
     if (out.len() as u64) > max_bytes {
         scrub_vec_capacity(out);
-        return Err(LocalFileIoError::LimitExceeded);
+        return Err(StorageError::LimitExceeded);
     }
     Ok(())
 }
@@ -673,27 +595,25 @@ pub fn read_secret_seed_into(
 /// returning `Ok(None)` when the target file does not exist (`ErrorKind::NotFound`).
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard rejection, symlink/non-regular target, ceiling
+/// Returns [`StorageError`] on path guard rejection, symlink/non-regular target, ceiling
 /// overflow, or OS I/O failure.
 pub fn read_confined_bounded_file(
     root: &Path,
     rel_path: &str,
     max_bytes: u64,
-) -> Result<Option<(PathBuf, Vec<u8>)>, LocalFileIoError> {
+) -> Result<Option<(PathBuf, Vec<u8>)>, StorageError> {
     let target = validate_confined_relative_path(root, rel_path)?;
     let file = match open_regular_file_nofollow(&target, false) {
         Ok(f) => f,
-        Err(LocalFileIoError::Io {
-            kind: std::io::ErrorKind::NotFound,
-        }) => return Ok(None),
+        Err(StorageError::TransientIo(std::io::ErrorKind::NotFound)) => return Ok(None),
         Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
     if (bytes.len() as u64) > max_bytes {
-        return Err(LocalFileIoError::LimitExceeded);
+        return Err(StorageError::LimitExceeded);
     }
     Ok(Some((target, bytes)))
 }
@@ -702,21 +622,21 @@ pub fn read_confined_bounded_file(
 /// non-symlink file via `PathOpenGuard`.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard rejection, symlink/non-regular target, size cap
+/// Returns [`StorageError`] on path guard rejection, symlink/non-regular target, size cap
 /// violation, or OS I/O failure.
 pub fn read_confined_regular_file(
     root: &Path,
     rel_path: &str,
     max_bytes: u64,
-) -> Result<Vec<u8>, LocalFileIoError> {
+) -> Result<Vec<u8>, StorageError> {
     let target = validate_confined_relative_path(root, rel_path)?;
     let file = open_regular_file_nofollow(&target, false)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
     if (bytes.len() as u64) > max_bytes {
-        return Err(LocalFileIoError::LimitExceeded);
+        return Err(StorageError::LimitExceeded);
     }
     Ok(bytes)
 }
@@ -726,7 +646,7 @@ fn create_nonce_temp_file(
     target: &Path,
     owner_only_unix: bool,
     nonce_source: &dyn TempNonceSource,
-) -> Result<(PathBuf, File), LocalFileIoError> {
+) -> Result<(PathBuf, File), StorageError> {
     for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
         let candidate = next_nonce_temp_path(parent_dir, target, nonce_source)?;
         let mut opts = OpenOptions::new();
@@ -745,15 +665,15 @@ fn create_nonce_temp_file(
                 if owner_only_unix {
                     use std::os::unix::fs::PermissionsExt as _;
                     file.set_permissions(fs::Permissions::from_mode(0o600))
-                        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+                        .map_err(|e| StorageError::TransientIo(e.kind()))?;
                 }
                 return Ok((candidate, file));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
         }
     }
-    Err(LocalFileIoError::AlreadyExists)
+    Err(StorageError::AlreadyExists)
 }
 
 fn write_atomic_nonce_file(
@@ -761,7 +681,7 @@ fn write_atomic_nonce_file(
     bytes: &[u8],
     owner_only_unix: bool,
     nonce_source: &dyn TempNonceSource,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     reject_symlink_or_reparse_at(path, 0)?;
     let parent_dir = parent_dir_for_save(path);
     ensure_safe_dir_all(parent_dir)?;
@@ -771,13 +691,13 @@ fn write_atomic_nonce_file(
     {
         let mut file = file;
         file.write_all(bytes)
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
         file.sync_all()
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
     }
 
     reject_symlink_or_reparse_at(path, 0)?;
-    rename_with_retry(&tmp_path, path).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+    rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     guard.disarm();
     sync_parent_dir(parent_dir)?;
     Ok(())
@@ -787,14 +707,14 @@ fn write_atomic_nonce_file(
 /// Windows NTFS reparse points.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard/symlink rejection, existing target when `!overwrite`,
+/// Returns [`StorageError`] on path guard/symlink rejection, existing target when `!overwrite`,
 /// nonce failure, or filesystem I/O error.
 pub fn write_atomic_local_file(
     path: &Path,
     bytes: &[u8],
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     validate_local_output_path(path)?;
     reject_symlink_or_reparse_at(path, 0)?;
     let parent_dir = parent_dir_for_save(path);
@@ -806,9 +726,9 @@ pub fn write_atomic_local_file(
         {
             let mut file = file;
             file.write_all(bytes)
-                .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+                .map_err(|e| StorageError::TransientIo(e.kind()))?;
             file.sync_all()
-                .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+                .map_err(|e| StorageError::TransientIo(e.kind()))?;
         }
         reject_symlink_or_reparse_at(path, 0)?;
         hard_link_create_new(&tmp_path, path)?;
@@ -825,15 +745,15 @@ pub fn write_atomic_local_file(
 /// without traversing symlinks/reparse points, and atomically writes `bytes`.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard/symlink rejection, nonce failure, or I/O error.
+/// Returns [`StorageError`] on path guard/symlink rejection, nonce failure, or I/O error.
 pub fn write_atomic_confined_file(
     root: &Path,
     rel_path: &str,
     bytes: &[u8],
     nonce_source: &dyn TempNonceSource,
-) -> Result<PathBuf, LocalFileIoError> {
+) -> Result<PathBuf, StorageError> {
     if root.as_os_str().is_empty() {
-        return Err(LocalFileIoError::PathGuard(PathGuardError::EmptyPath));
+        return Err(StorageError::PathGuard(PathGuardError::EmptyPath));
     }
     ensure_safe_dir_all(root)?;
     let target = validate_confined_relative_path(root, rel_path)?;
@@ -845,56 +765,54 @@ pub fn write_atomic_confined_file(
 /// symlink/reparse point, directory, or existing file when `overwrite == false`).
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard rejection, symlink/reparse point, existing file when
+/// Returns [`StorageError`] on path guard rejection, symlink/reparse point, existing file when
 /// `!overwrite`, or filesystem I/O error.
-pub fn ensure_local_output_creatable(path: &Path, overwrite: bool) -> Result<(), LocalFileIoError> {
+pub fn ensure_local_output_creatable(path: &Path, overwrite: bool) -> Result<(), StorageError> {
     validate_local_output_path(path)?;
     reject_symlink_or_reparse_at(path, 0)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {
-                return Err(LocalFileIoError::PathGuard(
-                    PathGuardError::SymlinkComponent { depth: 0 },
-                ));
+                return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                    depth: 0,
+                }));
             }
             if meta.is_dir() {
-                return Err(LocalFileIoError::Io {
-                    kind: std::io::ErrorKind::IsADirectory,
-                });
+                return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
             }
             if !overwrite {
-                return Err(LocalFileIoError::AlreadyExists);
+                return Err(StorageError::AlreadyExists);
             }
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(LocalFileIoError::Io { kind: e.kind() }),
+        Err(e) => Err(StorageError::TransientIo(e.kind())),
     }
 }
 
 /// Atomically writes public key bytes to `path`, refusing overwrite when `overwrite == false`.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard/symlink rejection, existing target when `!overwrite`,
+/// Returns [`StorageError`] on path guard/symlink rejection, existing target when `!overwrite`,
 /// nonce failure, or I/O error.
 pub fn write_atomic_key_public_checked(
     path: &Path,
     bytes: &[u8],
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     write_atomic_local_file(path, bytes, overwrite, nonce_source)
 }
 
 /// Atomically writes a serialized `.lmnkp` package buffer to `output`.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard/symlink rejection, nonce failure, or I/O error.
+/// Returns [`StorageError`] on path guard/symlink rejection, nonce failure, or I/O error.
 pub fn write_atomic_package_file(
     output: &Path,
     bytes: &[u8],
     nonce_source: &dyn TempNonceSource,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     validate_local_output_path(output)?;
     write_atomic_nonce_file(output, bytes, false, nonce_source)
 }
@@ -933,7 +851,7 @@ pub fn quarantine_corrupt_confined(root_dir: &Path, rel_path: &str) {
 /// writing `seed`.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard/symlink rejection, existing target when `!overwrite`,
+/// Returns [`StorageError`] on path guard/symlink rejection, existing target when `!overwrite`,
 /// nonce failure, ACL enforcement failure, or I/O error.
 #[cfg(windows)]
 pub fn write_atomic_secret_seed_checked(
@@ -942,14 +860,14 @@ pub fn write_atomic_secret_seed_checked(
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
     acl_enforcer: &dyn FileAclEnforcer,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     validate_local_output_path(path)?;
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
         match fs::symlink_metadata(path) {
-            Ok(_) => return Err(LocalFileIoError::AlreadyExists),
+            Ok(_) => return Err(StorageError::AlreadyExists),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
         }
     }
     let parent_dir = parent_dir_for_save(path);
@@ -967,7 +885,7 @@ pub fn write_atomic_secret_seed_checked(
 /// Atomically writes a secret signing seed with Unix `0o600` owner-only permissions.
 ///
 /// # Errors
-/// Returns [`LocalFileIoError`] on path guard/symlink rejection, existing target when `!overwrite`,
+/// Returns [`StorageError`] on path guard/symlink rejection, existing target when `!overwrite`,
 /// nonce failure, or I/O error.
 #[cfg(not(windows))]
 pub fn write_atomic_secret_seed_checked(
@@ -975,14 +893,14 @@ pub fn write_atomic_secret_seed_checked(
     seed: &[u8],
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     validate_local_output_path(path)?;
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
         match fs::symlink_metadata(path) {
-            Ok(_) => return Err(LocalFileIoError::AlreadyExists),
+            Ok(_) => return Err(StorageError::AlreadyExists),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
         }
     }
     let parent_dir = parent_dir_for_save(path);
@@ -997,22 +915,22 @@ fn write_secret_seed_non_windows(
     seed: &[u8],
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     let (tmp_path, file) = create_nonce_temp_file(parent_dir, path, true, nonce_source)?;
     let mut guard = TempFileGuard::armed(tmp_path.clone());
     {
         let mut file = file;
         file.write_all(seed)
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
         file.sync_all()
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
     }
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
         hard_link_create_new(&tmp_path, path)?;
         let _ = fs::remove_file(&tmp_path);
     } else {
-        fs::rename(&tmp_path, path).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        fs::rename(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     }
     guard.disarm();
     sync_parent_dir(parent_dir)?;
@@ -1026,9 +944,9 @@ fn write_secret_seed_non_windows(
     seed: &[u8],
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     if !overwrite && fs::symlink_metadata(path).is_ok() {
-        return Err(LocalFileIoError::AlreadyExists);
+        return Err(StorageError::AlreadyExists);
     }
     write_atomic_nonce_file(path, seed, true, nonce_source)
 }
@@ -1041,7 +959,7 @@ fn write_secret_seed_windows(
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
     acl_enforcer: &dyn FileAclEnforcer,
-) -> Result<(), LocalFileIoError> {
+) -> Result<(), StorageError> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -1085,35 +1003,35 @@ fn write_secret_seed_windows(
                             (attempt as u64 + 1) * 5,
                         ));
                     }
-                    Err(e) => return Err(LocalFileIoError::Io { kind: e.kind() }),
+                    Err(e) => return Err(StorageError::TransientIo(e.kind())),
                 }
             }
             match opened {
                 Some(f) => f,
                 None => {
-                    return Err(LocalFileIoError::Io {
-                        kind: last_err.map_or(std::io::ErrorKind::PermissionDenied, |e| e.kind()),
-                    });
+                    return Err(StorageError::TransientIo(
+                        last_err.map_or(std::io::ErrorKind::PermissionDenied, |e| e.kind()),
+                    ));
                 }
             }
         };
         let meta = file
             .metadata()
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
         if meta.file_type().is_symlink()
             || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             || !meta.file_type().is_file()
         {
-            return Err(LocalFileIoError::PathGuard(
-                PathGuardError::SymlinkComponent { depth: 0 },
-            ));
+            return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                depth: 0,
+            }));
         }
         file.set_len(0)
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
         file.write_all(seed)
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
         file.sync_all()
-            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
     }
 
     reject_symlink_or_reparse_at(path, 0)?;
@@ -1123,7 +1041,7 @@ fn write_secret_seed_windows(
         guard.disarm();
         return Ok(());
     }
-    rename_with_retry(&tmp_path, path).map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+    rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     guard.disarm();
     Ok(())
 }
@@ -1199,8 +1117,38 @@ impl RawSlotStore for FsSlotStore {
         rel_path: &str,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        let opt = read_confined_bounded_file(&self.root_dir, rel_path, max_bytes)?;
-        Ok(opt.map(|(_, bytes)| bytes))
+        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
+        }
+        #[cfg(windows)]
+        self.acl_enforcer.verify_owner_only(&target)?;
+        let file = match open_regular_file_nofollow(&target, true) {
+            Ok(f) => f,
+            Err(StorageError::TransientIo(std::io::ErrorKind::NotFound)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        if let Err(e) = file
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+        {
+            scrub_vec_capacity(&mut bytes);
+            return Err(StorageError::TransientIo(e.kind()));
+        }
+        if (bytes.len() as u64) > max_bytes {
+            scrub_vec_capacity(&mut bytes);
+            return Err(StorageError::LimitExceeded);
+        }
+        Ok(Some(bytes))
     }
 
     fn write_confined_slot_atomic(
@@ -1320,6 +1268,64 @@ impl RawSlotStore for FsSlotStore {
             Err(e) => Err(StorageError::TransientIo(e.kind())),
         }
     }
+
+    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
+        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
+        let Some(target_name) = target.file_name().and_then(|n| n.to_str()) else {
+            return Err(StorageError::PathGuard(PathGuardError::MissingFileName));
+        };
+        let parent_dir = parent_dir_for_save(&target);
+        match fs::symlink_metadata(parent_dir) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
+                }
+                if !meta.is_dir() {
+                    return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
+        }
+
+        let mut removed = 0usize;
+        let rd = fs::read_dir(parent_dir).map_err(|e| StorageError::TransientIo(e.kind()))?;
+        for entry_res in rd {
+            let entry = entry_res.map_err(|e| StorageError::TransientIo(e.kind()))?;
+            let os_name = entry.file_name();
+            let Some(name_str) = os_name.to_str() else {
+                continue;
+            };
+            if !is_orphan_temp_for_target(name_str, target_name) {
+                continue;
+            }
+            let candidate = parent_dir.join(&os_name);
+            let meta = match fs::symlink_metadata(&candidate) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StorageError::TransientIo(e.kind())),
+            };
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                    depth: 0,
+                }));
+            }
+            if meta.is_dir() {
+                return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
+            }
+            match fs::remove_file(&candidate) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::TransientIo(e.kind())),
+            }
+        }
+        if removed > 0 {
+            sync_parent_dir(parent_dir)?;
+        }
+        Ok(removed)
+    }
 }
 
 impl LocalBlobStore for FsSlotStore {
@@ -1328,40 +1334,7 @@ impl LocalBlobStore for FsSlotStore {
     }
 
     fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError> {
-        let target = validate_confined_relative_path(&self.root_dir, key)?;
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-                        depth: 0,
-                    }));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(StorageError::TransientIo(e.kind())),
-        }
-        #[cfg(windows)]
-        self.acl_enforcer.verify_owner_only(&target)?;
-        let file = match open_regular_file_nofollow(&target, true) {
-            Ok(f) => f,
-            Err(LocalFileIoError::Io {
-                kind: std::io::ErrorKind::NotFound,
-            }) => return Ok(None),
-            Err(e) => return Err(StorageError::from(e)),
-        };
-        let mut bytes = Vec::new();
-        if let Err(e) = file
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-        {
-            scrub_vec_capacity(&mut bytes);
-            return Err(StorageError::TransientIo(e.kind()));
-        }
-        if (bytes.len() as u64) > max_bytes {
-            scrub_vec_capacity(&mut bytes);
-            return Err(StorageError::LimitExceeded);
-        }
-        Ok(Some(bytes))
+        self.read_confined_slot(key, max_bytes)
     }
 
     fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
@@ -1372,6 +1345,8 @@ impl LocalBlobStore for FsSlotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use liminika_codec::AclEnforceError;
     use liminika_codec::{CounterNonceSource, MemorySlotStore};
     #[cfg(windows)]
     use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
@@ -1523,6 +1498,60 @@ mod tests {
         store
             .delete_slot("zones/ConfinedSpace.lmnkl")
             .expect("exact-case delete succeeds");
+
+        // sweep_orphan_temps: removes strictly matching `.tmp.*` / `.tmp` siblings while leaving
+        // sibling spaces sharing a bare prefix (`alpha_2`, `alpha_backup`) completely untouched.
+        assert!(matches!(
+            store.sweep_orphan_temps("../escape.lmnkl"),
+            Err(StorageError::PathGuard(_))
+        ));
+        store
+            .write_confined_slot_atomic("sweep/.alpha.a.lmnkl.tmp.0.00112233", b"tmp-a", true)
+            .expect("seed orphan a");
+        store
+            .write_confined_slot_atomic("sweep/alpha.a.lmnkl.tmp", b"legacy-tmp", true)
+            .expect("seed legacy orphan");
+        store
+            .write_confined_slot_atomic("sweep/.alpha_2.a.lmnkl.tmp.0.44556677", b"keep-1", true)
+            .expect("seed sibling alpha_2");
+        store
+            .write_confined_slot_atomic(
+                "sweep/.alpha_backup.a.lmnkl.tmp.0.8899aabb",
+                b"keep-2",
+                true,
+            )
+            .expect("seed sibling alpha_backup");
+        assert_eq!(store.sweep_orphan_temps("sweep/alpha.a.lmnkl").unwrap(), 2);
+        assert_eq!(
+            store
+                .read_confined_slot("sweep/.alpha.a.lmnkl.tmp.0.00112233", 64)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .read_confined_slot("sweep/alpha.a.lmnkl.tmp", 64)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .read_confined_slot("sweep/.alpha_2.a.lmnkl.tmp.0.44556677", 64)
+                .unwrap(),
+            Some(b"keep-1".to_vec())
+        );
+        assert_eq!(
+            store
+                .read_confined_slot("sweep/.alpha_backup.a.lmnkl.tmp.0.8899aabb", 64)
+                .unwrap(),
+            Some(b"keep-2".to_vec())
+        );
+        store
+            .delete_slot("sweep/.alpha_2.a.lmnkl.tmp.0.44556677")
+            .unwrap();
+        store
+            .delete_slot("sweep/.alpha_backup.a.lmnkl.tmp.0.8899aabb")
+            .unwrap();
     }
 
     #[test]
@@ -1551,11 +1580,53 @@ mod tests {
         assert_raw_slot_store_contract(&fs_store);
         assert!(dir.join("spaces/slot.lmnkl.corrupt").is_file());
         #[cfg(windows)]
-        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 5);
+        assert!(
+            acl_calls.load(AtomOrd::SeqCst) >= 15,
+            "Windows ACL enforcer must be invoked on both confined writes and reads"
+        );
         assert_local_blob_store_contract(&liminika_codec::MemoryBlobStore::new());
         assert_local_blob_store_contract(&fs_store);
+
+        // Positive/negative owner-only ACL enforcement on FsSlotStore::read_confined_slot (R0-D3).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs_store
+                .write_confined_slot_atomic("acl/slot.a.lmnkl", b"secret-slot", true)
+                .expect("write 0o600 slot");
+            assert_eq!(
+                fs_store
+                    .read_confined_slot("acl/slot.a.lmnkl", 64)
+                    .expect("0o600 read succeeds"),
+                Some(b"secret-slot".to_vec())
+            );
+            let slot_path = dir.join("acl/slot.a.lmnkl");
+            fs::set_permissions(&slot_path, fs::Permissions::from_mode(0o644))
+                .expect("chmod 0o644");
+            assert_eq!(
+                fs_store
+                    .read_confined_slot("acl/slot.a.lmnkl", 64)
+                    .unwrap_err(),
+                StorageError::TransientIo(std::io::ErrorKind::PermissionDenied)
+            );
+        }
         #[cfg(windows)]
-        assert_eq!(acl_calls.load(AtomOrd::SeqCst), 8);
+        {
+            let rejecting_store = FsSlotStore::new(
+                dir.clone(),
+                Box::new(CounterNonceSource::new(99)),
+                Box::new(RejectingVerifyAclEnforcer),
+            );
+            rejecting_store
+                .write_confined_slot_atomic("acl/slot.a.lmnkl", b"secret-slot", true)
+                .expect("write slot");
+            assert_eq!(
+                rejecting_store
+                    .read_confined_slot("acl/slot.a.lmnkl", 64)
+                    .unwrap_err(),
+                StorageError::Acl(AclEnforceError::VerificationFailed)
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1602,9 +1673,7 @@ mod tests {
             let perm_err = read_secret_seed_into(&permissive_path, 32, &mut perm_out).unwrap_err();
             assert_eq!(
                 perm_err,
-                LocalFileIoError::Io {
-                    kind: std::io::ErrorKind::PermissionDenied,
-                }
+                StorageError::TransientIo(std::io::ErrorKind::PermissionDenied)
             );
             assert!(perm_out.is_empty());
         }
@@ -1626,7 +1695,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 acl_err,
-                LocalFileIoError::Acl(AclEnforceError::VerificationFailed)
+                StorageError::Acl(AclEnforceError::VerificationFailed)
             );
             assert!(rejected_out.is_empty());
 
@@ -1636,7 +1705,7 @@ mod tests {
             };
             let mut out = vec![0xFFu8; 8];
             let err = read_secret_seed_into(&file_path, 32, &mut out, &ok_acl).unwrap_err();
-            assert_eq!(err, LocalFileIoError::LimitExceeded);
+            assert_eq!(err, StorageError::LimitExceeded);
             assert!(out.is_empty());
             assert_eq!(calls.load(AtomOrd::SeqCst), 1);
         }
@@ -1644,7 +1713,7 @@ mod tests {
         {
             let mut out = vec![0xFFu8; 8];
             let err = read_secret_seed_into(&file_path, 32, &mut out).unwrap_err();
-            assert_eq!(err, LocalFileIoError::LimitExceeded);
+            assert_eq!(err, StorageError::LimitExceeded);
             assert!(out.is_empty());
         }
 
@@ -1656,7 +1725,7 @@ mod tests {
         assert_eq!(
             write_atomic_local_file(&create_new_path, b"second-version", false, &nonce)
                 .unwrap_err(),
-            LocalFileIoError::AlreadyExists
+            StorageError::AlreadyExists
         );
         assert_eq!(fs::read(&create_new_path).unwrap(), b"first-version");
 
@@ -1672,7 +1741,7 @@ mod tests {
             assert_eq!(
                 write_atomic_secret_seed_checked(&seed_path, &[0x22u8; 32], false, &nonce, &ok_acl)
                     .unwrap_err(),
-                LocalFileIoError::AlreadyExists
+                StorageError::AlreadyExists
             );
             assert_eq!(fs::read(&seed_path).unwrap(), [0x11u8; 32]);
         }

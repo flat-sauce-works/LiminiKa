@@ -439,6 +439,34 @@ pub fn derive_physical_slot_paths(logical_rel: &str) -> Result<(String, String),
     Ok((slot_a, slot_b))
 }
 
+/// Returns the canonical hidden sibling temp-file prefix (`".<target_file_name>.tmp."`) shared
+/// across `platform/fs` atomic writes and `RawSlotStore::sweep_orphan_temps`.
+#[must_use]
+pub fn slot_temp_file_prefix(target_file_name: &str) -> String {
+    format!(".{target_file_name}.tmp.")
+}
+
+/// Returns `true` strictly when `candidate_name` is an orphan sibling temporary file belonging to
+/// `target_file_name` (either `".<target_file_name>.tmp.<non-empty>"` or exact legacy
+/// `"<target_file_name>.tmp"`).
+///
+/// The mandatory `.tmp.` / `.tmp` delimiter after the exact target name prevents collateral
+/// deletion of sibling spaces sharing a common prefix (e.g., `alpha` vs `alpha_2` or
+/// `alpha_backup`).
+#[must_use]
+pub fn is_orphan_temp_for_target(candidate_name: &str, target_file_name: &str) -> bool {
+    if target_file_name.is_empty() {
+        return false;
+    }
+    if candidate_name.strip_prefix(target_file_name) == Some(".tmp") {
+        return true;
+    }
+    let prefix = slot_temp_file_prefix(target_file_name);
+    candidate_name
+        .strip_prefix(&prefix)
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

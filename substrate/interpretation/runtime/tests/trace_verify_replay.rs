@@ -585,10 +585,14 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     assert!(first_divergence_from_trace(&records).is_some());
 
     // 3. Level-2 LMR2 AEAD Replay over LocalBlobStore + same-KEK LMSL <-> LMR2 mutual rejection.
-    let kek_raw = [0x6Bu8; 32];
-    let kek = SlotKek::from_bytes(kek_raw).expect("kek");
-    let ring =
-        SlotKeyRing::new(SlotKek::from_bytes(kek_raw).expect("ring kek"), None).expect("ring");
+    let mut kek_raw_1 = [0x6Bu8; 32];
+    let mut kek_raw_2 = [0x6Bu8; 32];
+    let kek = SlotKek::from_bytes_zeroizing(&mut kek_raw_1).expect("kek");
+    let ring = SlotKeyRing::new(
+        SlotKek::from_bytes_zeroizing(&mut kek_raw_2).expect("ring kek"),
+        None,
+    )
+    .expect("ring");
     let blobs = MemoryBlobStore::new();
     let conf_rec = *records.last().expect("rec");
     let secret_payload = b"confined-level2-replay-payload";

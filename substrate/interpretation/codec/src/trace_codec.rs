@@ -33,7 +33,7 @@ use crate::ports::{
     CryptoError, HashAlgorithm, LocalBlobStore, SignatureVerifier, SlotKek, StateSealCipher,
     StorageError, TempNonceSource, ct_eq_32, ct_is_zero_32,
 };
-use crate::state_store::{scrub_bytes, scrub_vec_capacity};
+use crate::state_store::{ScrubBytesGuard, ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
 
 /// Layer-local `Trace` section ID `0x0400`: `64 B` canonical LE `TraceHeader`.
 pub const SECTION_TRACE_HEADER: u16 = 0x0400;
@@ -860,13 +860,13 @@ impl Lmr2Dek {
         Ok(dek)
     }
 
-    fn from_unwrapped(mut raw: [u8; 32]) -> Result<Self, TraceCodecError> {
-        if ct_is_zero_32(&raw) {
-            scrub_bytes(&mut raw);
+    fn from_unwrapped_zeroizing(raw: &mut [u8; 32]) -> Result<Self, TraceCodecError> {
+        if ct_is_zero_32(raw) {
+            scrub_bytes(raw);
             return Err(TraceCodecError::KeyUnwrapFailed);
         }
-        let dek = Self { bytes: raw };
-        scrub_bytes(&mut raw);
+        let dek = Self { bytes: *raw };
+        scrub_bytes(raw);
         Ok(dek)
     }
 
@@ -1191,18 +1191,13 @@ pub fn seal_level2_replay_snapshot(
         public_base_crc32,
         &level1_blake3,
     );
-    let mut kw_ct = *dek.as_bytes();
-    let kw_tag = match cipher.seal_aead_in_place(kek.as_bytes(), &kw_nonce, &kw_aad, &mut kw_ct) {
-        Ok(tag) => tag,
-        Err(e) => {
-            scrub_bytes(&mut kw_ct);
-            return Err(TraceCodecError::Crypto(e));
-        }
-    };
+    let mut kw_ct = ScrubBytesGuard::new(*dek.as_bytes());
+    let kw_tag = cipher
+        .seal_aead_in_place(kek.as_bytes(), &kw_nonce, &kw_aad, kw_ct.as_mut_array())
+        .map_err(TraceCodecError::Crypto)?;
     let mut kw_ct_and_tag = [0u8; 48];
-    kw_ct_and_tag[0..32].copy_from_slice(&kw_ct);
+    kw_ct_and_tag[0..32].copy_from_slice(kw_ct.as_slice());
     kw_ct_and_tag[32..48].copy_from_slice(&kw_tag);
-    scrub_bytes(&mut kw_ct);
 
     let header = Lmr2Header {
         format_version: LMR2_FORMAT_VERSION_V1,
@@ -1219,7 +1214,7 @@ pub fn seal_level2_replay_snapshot(
     let header_raw = header.encode();
     let payload_aad = build_lmr2_payload_aad(&header_raw);
 
-    let mut bucket = vec![0u8; bucket_len];
+    let mut bucket = ScrubVecGuard::zeroed(bucket_len);
     bucket[0..4].copy_from_slice(&(inner_len as u32).to_le_bytes());
     let mut cursor = 4usize;
     bucket[cursor..cursor + 2].copy_from_slice(&LMR2_INNER_SCHEMA_V1.to_le_bytes());
@@ -1228,36 +1223,20 @@ pub fn seal_level2_replay_snapshot(
     bucket[cursor + 8..cursor + 12].copy_from_slice(&(opaque_payload.len() as u32).to_le_bytes());
     cursor += LMR2_INNER_HEADER_BYTES;
     for rec in confined_records {
-        let encoded = match rec.to_le_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                scrub_vec_capacity(&mut bucket);
-                return Err(e);
-            }
-        };
-        bucket[cursor..cursor + SHADOW_TRACE_RECORD_BYTES].copy_from_slice(&encoded);
+        let encoded = ScrubBytesGuard::new(rec.to_le_bytes()?);
+        bucket[cursor..cursor + SHADOW_TRACE_RECORD_BYTES].copy_from_slice(encoded.as_slice());
         cursor += SHADOW_TRACE_RECORD_BYTES;
     }
     bucket[cursor..cursor + opaque_payload.len()].copy_from_slice(opaque_payload);
 
-    let tag = match cipher.seal_aead_in_place(
-        dek.as_bytes(),
-        &payload_nonce,
-        &payload_aad,
-        &mut bucket,
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            scrub_vec_capacity(&mut bucket);
-            return Err(TraceCodecError::Crypto(e));
-        }
-    };
+    let tag = cipher
+        .seal_aead_in_place(dek.as_bytes(), &payload_nonce, &payload_aad, &mut bucket)
+        .map_err(TraceCodecError::Crypto)?;
 
     let mut out = Vec::with_capacity(LMR2_HEADER_BYTES + bucket_len + LMR2_TAG_BYTES);
     out.extend_from_slice(&header_raw);
     out.extend_from_slice(&bucket);
     out.extend_from_slice(&tag);
-    scrub_vec_capacity(&mut bucket);
     Ok(out)
 }
 
@@ -1316,8 +1295,10 @@ pub fn unseal_level2_replay_snapshot(
         header.public_base_crc32,
         &header.level1_blake3,
     );
-    let mut kw_buf = [0u8; 32];
-    kw_buf.copy_from_slice(&header.kw_ct_and_tag[0..32]);
+    let mut kw_buf = ScrubBytesGuard::zeroed();
+    kw_buf
+        .as_mut_array()
+        .copy_from_slice(&header.kw_ct_and_tag[0..32]);
     let mut kw_tag = [0u8; 16];
     kw_tag.copy_from_slice(&header.kw_ct_and_tag[32..48]);
     if cipher
@@ -1325,22 +1306,20 @@ pub fn unseal_level2_replay_snapshot(
             kek.as_bytes(),
             &header.kw_nonce,
             &kw_aad,
-            &mut kw_buf,
+            kw_buf.as_mut_array(),
             &kw_tag,
         )
         .is_err()
     {
-        scrub_bytes(&mut kw_buf);
         return Err(TraceCodecError::KeyUnwrapFailed);
     }
-    let dek = Lmr2Dek::from_unwrapped(kw_buf)?;
-    scrub_bytes(&mut kw_buf);
+    let dek = Lmr2Dek::from_unwrapped_zeroizing(kw_buf.as_mut_array())?;
 
     let mut header_raw = [0u8; LMR2_HEADER_BYTES];
     header_raw.copy_from_slice(frame.header);
     let payload_aad = build_lmr2_payload_aad(&header_raw);
 
-    let mut bucket = frame.bucket.to_vec();
+    let mut bucket = ScrubVecGuard::from_slice(frame.bucket);
     let mut payload_tag = [0u8; 16];
     payload_tag.copy_from_slice(frame.tag);
 
@@ -1354,60 +1333,68 @@ pub fn unseal_level2_replay_snapshot(
         )
         .is_err()
     {
-        scrub_vec_capacity(&mut bucket);
         return Err(TraceCodecError::AuthenticationFailed);
     }
 
     let inner_len = u32::from_le_bytes([bucket[0], bucket[1], bucket[2], bucket[3]]) as usize;
     let payload_end = match 4usize.checked_add(inner_len) {
         Some(end) if inner_len >= LMR2_INNER_HEADER_BYTES && end <= bucket.len() => end,
-        _ => {
-            scrub_vec_capacity(&mut bucket);
-            return Err(TraceCodecError::AuthenticationFailed);
-        }
+        _ => return Err(TraceCodecError::AuthenticationFailed),
     };
     if bucket[payload_end..].iter().any(|&b| b != 0) {
-        scrub_vec_capacity(&mut bucket);
         return Err(TraceCodecError::AuthenticationFailed);
     }
 
-    let inner = &bucket[4..payload_end];
-    let schema = u16::from_le_bytes([inner[0], inner[1]]);
-    let res = u16::from_le_bytes([inner[2], inner[3]]);
-    let rec_count = u32::from_le_bytes([inner[4], inner[5], inner[6], inner[7]]) as usize;
-    let opaque_len = u32::from_le_bytes([inner[8], inner[9], inner[10], inner[11]]) as usize;
-    let expected_inner = rec_count
-        .checked_mul(SHADOW_TRACE_RECORD_BYTES)
-        .and_then(|v| v.checked_add(LMR2_INNER_HEADER_BYTES))
-        .and_then(|v| v.checked_add(opaque_len));
-    if schema != LMR2_INNER_SCHEMA_V1
-        || res != 0
-        || rec_count > MAX_LEVEL1_TRACE_RECORDS
-        || expected_inner != Some(inner.len())
-    {
-        scrub_vec_capacity(&mut bucket);
-        return Err(TraceCodecError::MalformedRecord);
+    let (rec_count, opaque_len) = {
+        let inner = &bucket[4..payload_end];
+        let schema = u16::from_le_bytes([inner[0], inner[1]]);
+        let res = u16::from_le_bytes([inner[2], inner[3]]);
+        let rec_count = u32::from_le_bytes([inner[4], inner[5], inner[6], inner[7]]) as usize;
+        let opaque_len = u32::from_le_bytes([inner[8], inner[9], inner[10], inner[11]]) as usize;
+        let expected_inner = rec_count
+            .checked_mul(SHADOW_TRACE_RECORD_BYTES)
+            .and_then(|v| v.checked_add(LMR2_INNER_HEADER_BYTES))
+            .and_then(|v| v.checked_add(opaque_len));
+        if schema != LMR2_INNER_SCHEMA_V1
+            || res != 0
+            || rec_count > MAX_LEVEL1_TRACE_RECORDS
+            || expected_inner != Some(inner.len())
+        {
+            return Err(TraceCodecError::MalformedRecord);
+        }
+        (rec_count, opaque_len)
+    };
+
+    struct ScrubRecordsGuard(Vec<ShadowTraceRecord>);
+    impl Drop for ScrubRecordsGuard {
+        fn drop(&mut self) {
+            for rec in &mut self.0 {
+                *rec = ShadowTraceRecord::empty();
+            }
+            self.0.clear();
+        }
     }
 
-    let mut confined_records = Vec::with_capacity(rec_count);
-    let mut cursor = LMR2_INNER_HEADER_BYTES;
+    let mut confined_records = ScrubRecordsGuard(Vec::with_capacity(rec_count));
+    let mut cursor = 4 + LMR2_INNER_HEADER_BYTES;
     for _ in 0..rec_count {
-        match ShadowTraceRecord::from_le_bytes(&inner[cursor..cursor + SHADOW_TRACE_RECORD_BYTES]) {
-            Ok(rec) => confined_records.push(rec),
-            Err(e) => {
-                scrub_vec_capacity(&mut bucket);
-                return Err(e);
-            }
-        }
+        let rec =
+            ShadowTraceRecord::from_le_bytes(&bucket[cursor..cursor + SHADOW_TRACE_RECORD_BYTES])?;
+        confined_records.0.push(rec);
         cursor += SHADOW_TRACE_RECORD_BYTES;
     }
-    let opaque_payload = inner[cursor..cursor + opaque_len].to_vec();
-    scrub_vec_capacity(&mut bucket);
+
+    // In-place shift avoids a second multi-MiB copy while scrubbing trailing bytes immediately.
+    bucket.copy_within(cursor..cursor + opaque_len, 0);
+    scrub_bytes(&mut bucket[opaque_len..]);
+    bucket.truncate(opaque_len);
+    let opaque_payload = bucket.into_inner();
+    let records = core::mem::take(&mut confined_records.0);
 
     Ok(ConfinedReplaySnapshot {
         public_base_crc32: header.public_base_crc32,
         level1_blake3: header.level1_blake3,
-        confined_records,
+        confined_records: records,
         opaque_payload,
     })
 }
@@ -1445,19 +1432,13 @@ pub fn load_level2_replay_blob(
     kek: &SlotKek,
     cipher: &dyn StateSealCipher,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
-    let Some(mut raw) = store.get_blob(key, LMR2_MAX_ENVELOPE_BYTES)? else {
+    let Some(raw_bytes) = store.get_blob(key, LMR2_MAX_ENVELOPE_BYTES)? else {
         return Err(TraceCodecError::MissingBlob);
     };
+    let raw = ScrubVecGuard::new(raw_bytes);
     let snap =
-        match unseal_level2_replay_snapshot(&raw, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, kek, cipher)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                scrub_vec_capacity(&mut raw);
-                return Err(e);
-            }
-        };
-    scrub_vec_capacity(&mut raw);
+        unseal_level2_replay_snapshot(&raw, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, kek, cipher)?;
+    drop(raw);
     if snap.public_base_crc32 != expected_public_base_crc32
         || !ct_eq_32(&snap.level1_blake3, &expected_level1_blake3)
     {
@@ -1695,11 +1676,16 @@ mod tests {
     fn level2_lmr2_isolates_from_lmsl_under_same_kek_and_fires_all_error_variants() {
         let cipher = TestTraceCipher;
         let nonces = CounterNonceSource::new(100);
-        let kek_raw = [0xA5u8; 32];
-        let kek = SlotKek::from_bytes(kek_raw).expect("kek");
-        let wrong_kek = SlotKek::from_bytes([0x5Au8; 32]).expect("wrong kek");
-        let ring =
-            SlotKeyRing::new(SlotKek::from_bytes(kek_raw).expect("ring kek"), None).expect("ring");
+        let mut kek_raw_1 = [0xA5u8; 32];
+        let mut wrong_raw = [0x5Au8; 32];
+        let mut kek_raw_2 = [0xA5u8; 32];
+        let kek = SlotKek::from_bytes_zeroizing(&mut kek_raw_1).expect("kek");
+        let wrong_kek = SlotKek::from_bytes_zeroizing(&mut wrong_raw).expect("wrong kek");
+        let ring = SlotKeyRing::new(
+            SlotKek::from_bytes_zeroizing(&mut kek_raw_2).expect("ring kek"),
+            None,
+        )
+        .expect("ring");
 
         let mut rec = ShadowTraceRecord::empty();
         rec.step_index = 4;

@@ -37,7 +37,8 @@ use crate::ports::{SignatureVerifier, SigningKeyPort, StateSealCipher};
 use crate::state_store::{
     DormantSpaceState, LMNKL_SCHEMA_VERSION, RUNTIME_TRACE_CAP, SECTION_DORMANT_PULSE,
     SECTION_SPACE_STATE_META, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_KNOWN_FLAGS,
-    SpaceStateMeta, StateLoadExpectation, StateStoreError, StateVerificationFailure,
+    ScrubBytesGuard, ScrubVecGuard, SpaceStateMeta, StateLoadExpectation, StateStoreError,
+    StateVerificationFailure,
 };
 
 const SPACE_STATE_META_BYTES: usize = 64;
@@ -209,37 +210,37 @@ pub fn encode_lmnkl_with_port(
     if state.has_confidential_markers() {
         meta_to_encode.origin_flags |= STATE_META_FLAG_EVER_CONFIDENTIAL;
     }
-    let meta_bytes = encode_space_state_meta(&meta_to_encode);
-    let pulse_bytes = encode_pulse_le(&meta_to_encode.last_pulse);
-    let kstate_bytes = encode_kernel_state(&state.kernel_state);
-    let trace_bytes = encode_trace_bank(&state.trace_bank);
-    let bound_bytes = encode_bound_bank(&state.bound_bank);
+    let meta_bytes = ScrubBytesGuard::new(encode_space_state_meta(&meta_to_encode));
+    let pulse_bytes = ScrubBytesGuard::new(encode_pulse_le(&meta_to_encode.last_pulse));
+    let kstate_bytes = ScrubBytesGuard::new(encode_kernel_state(&state.kernel_state));
+    let trace_bytes = ScrubVecGuard::new(encode_trace_bank(&state.trace_bank));
+    let bound_bytes = ScrubVecGuard::new(encode_bound_bank(&state.bound_bank));
 
     let sections = [
         SectionInput {
             kind: SECTION_SPACE_STATE_META,
             flags: 0,
-            payload: &meta_bytes,
+            payload: meta_bytes.as_slice(),
         },
         SectionInput {
             kind: SECTION_DORMANT_PULSE,
             flags: 0,
-            payload: &pulse_bytes,
+            payload: pulse_bytes.as_slice(),
         },
         SectionInput {
             kind: SECTION_KIND_KERNEL_STATE,
             flags: 0,
-            payload: &kstate_bytes,
+            payload: kstate_bytes.as_slice(),
         },
         SectionInput {
             kind: SECTION_KIND_TRACE_BANK,
             flags: 0,
-            payload: &trace_bytes,
+            payload: trace_bytes.as_slice(),
         },
         SectionInput {
             kind: SECTION_KIND_BOUND_BANK,
             flags: 0,
-            payload: &bound_bytes,
+            payload: bound_bytes.as_slice(),
         },
     ];
     let flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;

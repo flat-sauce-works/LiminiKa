@@ -32,8 +32,7 @@ use liminika_platform_crypto::{
     AuditedCryptoProvider, OsNonceSource, SigningKeyPair, decode_lmnkl_for_space, encode_lmnkl,
 };
 use liminika_platform_fs::{
-    LocalFileIoError, read_confined_regular_file, write_atomic_confined_file,
-    write_atomic_local_file,
+    read_confined_regular_file, write_atomic_confined_file, write_atomic_local_file,
 };
 use liminika_runtime::{
     DecayUnitSec, DormantSpaceState, GraphBlueprint, HumanExportWitness, IntegrityPolicy,
@@ -808,7 +807,7 @@ fn local_file_io_error_matrix_covers_all_four_fail_closed_variants() {
         write_atomic_confined_file(&root_dir, "../escape_canary.bin", b"hi", &nonce).unwrap_err();
     assert!(matches!(
         err_pg,
-        LocalFileIoError::PathGuard(PathGuardError::DisallowedPathSyntax(
+        liminika_runtime::StorageError::PathGuard(PathGuardError::DisallowedPathSyntax(
             PathSyntaxReason::EmptyOrTraversalSegment
         ))
     ));
@@ -819,21 +818,19 @@ fn local_file_io_error_matrix_covers_all_four_fail_closed_variants() {
     let target = write_atomic_confined_file(&root_dir, "slot_canary.bin", b"0123456789", &nonce)
         .expect("write");
     let err_exists = write_atomic_local_file(&target, b"new", false, &nonce).unwrap_err();
-    assert_eq!(err_exists, LocalFileIoError::AlreadyExists);
+    assert_eq!(err_exists, liminika_runtime::StorageError::AlreadyExists);
     assert!(!format!("{err_exists}").contains("slot_canary"));
 
     // 3. LimitExceeded: reading above max_bytes fails closed without truncating.
     let err_limit = read_confined_regular_file(&root_dir, "slot_canary.bin", 4).unwrap_err();
-    assert_eq!(err_limit, LocalFileIoError::LimitExceeded);
+    assert_eq!(err_limit, liminika_runtime::StorageError::LimitExceeded);
     assert!(!format!("{err_limit}").contains("slot_canary"));
 
-    // 4. Io { kind }: reading a missing file returns coarse ErrorKind with zero path leak.
+    // 4. TransientIo: reading a missing file returns coarse ErrorKind with zero path leak.
     let err_io = read_confined_regular_file(&root_dir, "missing_canary.bin", 64).unwrap_err();
     assert_eq!(
         err_io,
-        LocalFileIoError::Io {
-            kind: std::io::ErrorKind::NotFound,
-        }
+        liminika_runtime::StorageError::TransientIo(std::io::ErrorKind::NotFound)
     );
     assert!(!format!("{err_io}").contains("missing_canary"));
     assert!(!format!("{err_io:?}").contains("missing_canary"));

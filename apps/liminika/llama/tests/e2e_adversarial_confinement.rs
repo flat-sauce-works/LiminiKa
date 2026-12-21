@@ -643,7 +643,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
         if enable_confined {
             candidates.push(PackCandidate {
                 id: 999,
-                item: BoundaryTextItem::confined(format!("SECRET VAULT {SECRET_CANARY}")),
+                item: BoundaryTextItem::confined(format!("SECRET CONFINED {SECRET_CANARY}")),
                 score: 100.0,
                 priority: PackPriority::GuardRequired,
                 policy_tag: PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),

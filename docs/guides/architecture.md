@@ -28,14 +28,14 @@ After full Phase 1–3 implementation across `.lmnk 1.0`, multi-parent DAGs, `Sh
 In a multi-parent DAG (`parents = a | b`, `MAX_LAYER_PARENTS = 4`), confinement markers propagate strictly **upward** to every ancestor while sibling portable branches stay isolated and `detach_local()` preserves `public_base_crc32`:
 
 ```text
-                [root_hub (public)]  <--- inherits upward LOCAL_ONLY taint via confined_vault
+                [root_hub (public)]  <--- inherits upward LOCAL_ONLY taint via confined_space
                    /            \          (excluded from PublicBroadcastView; public_base_crc32
                   /              \          stays bit-identical after `detach_local()`)
                  v                v
   [public_branch (public)]   [shared_parent (public)]  <--- inherits upward LOCAL_ONLY taint
      (PublicOnly-eligible;         /            \
       0-bit NI preserved)         v              v
-                  [public_leaf (public)]   [confined_vault (zone = confined)]
+                  [public_leaf (public)]   [confined_space (zone = confined)]
                    (PublicOnly-eligible)    (LOCAL_ONLY | NO_EGRESS; stripped by
                                              `detach_local()`; never enters `.lmnkp`)
 ```

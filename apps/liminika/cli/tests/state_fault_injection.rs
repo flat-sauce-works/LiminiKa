@@ -159,7 +159,8 @@ impl StoreFaultHits {
 #[test]
 fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     let dir = fresh_temp_dir("lmnkl");
-    let kp = SigningKeyPair::from_seed([0x31u8; 32]).expect("non-zero seed");
+    let mut seed_31 = [0x31u8; 32];
+    let kp = SigningKeyPair::from_seed_zeroizing(&mut seed_31).expect("non-zero seed");
     let vk = kp.verifying_key();
     let policy = IntegrityPolicy::RequireSignature(vk);
     let topo = sample_topology();
@@ -207,9 +208,11 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
 
     // Read raw sealed XChaCha20-Poly1305 `.a.lmnkl` bytes for exhaustive byte-level fault injection.
     let valid_envelope = fs::read(&target_file).expect("read committed .a.lmnkl");
+    let mut p_raw = [0xA1u8; 32];
+    let mut r_raw = [0xB2u8; 32];
     let ring = SlotKeyRing::new(
-        SlotKek::from_bytes([0xA1u8; 32]).unwrap(),
-        Some(SlotKek::from_bytes([0xB2u8; 32]).unwrap()),
+        SlotKek::from_bytes_zeroizing(&mut p_raw).unwrap(),
+        Some(SlotKek::from_bytes_zeroizing(&mut r_raw).unwrap()),
     )
     .unwrap();
     let unsealed = unseal_slot_bytes(
@@ -364,7 +367,8 @@ fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
          resource calib {{\n    path = \"calib.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
          space root {{\n    role = anchor\n    sig_hint = 0x10203040\n    uses = calib\n}}\n"
     );
-    let kp = SigningKeyPair::from_seed([0x55u8; 32]).expect("non-zero seed");
+    let mut seed_55 = [0x55u8; 32];
+    let kp = SigningKeyPair::from_seed_zeroizing(&mut seed_55).expect("non-zero seed");
     let vk = kp.verifying_key();
     let policy = IntegrityPolicy::RequireSignature(vk);
 
@@ -420,7 +424,8 @@ fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
 #[test]
 fn store_error_boundary_matrix_covers_all_variants() {
     let dir = fresh_temp_dir("err_matrix");
-    let kp = SigningKeyPair::from_seed([0x77u8; 32]).expect("non-zero seed");
+    let mut seed_77 = [0x77u8; 32];
+    let kp = SigningKeyPair::from_seed_zeroizing(&mut seed_77).expect("non-zero seed");
     let vk = kp.verifying_key();
 
     // 1. PathGuardError::InvalidUtf8 (portable unpaired UTF-16 surrogate on Windows / 0xFF on Unix).
@@ -565,12 +570,27 @@ fn store_error_boundary_matrix_covers_all_variants() {
                 std::io::ErrorKind::Interrupted,
             ))
         }
+        fn sweep_orphan_temps(
+            &self,
+            _rel_path: &str,
+        ) -> Result<usize, liminika_runtime::StorageError> {
+            Err(liminika_runtime::StorageError::TransientIo(
+                std::io::ErrorKind::Interrupted,
+            ))
+        }
     }
+    let mut fault_kek_raw = [0x55u8; 32];
     let fault_store = SealedSlotPipeline::new(
         FaultIoSlotStore,
         AuditedCryptoProvider,
         OsNonceSource::new(),
-        Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x55; 32]).unwrap(), None).unwrap()),
+        Box::new(
+            SlotKeyRing::new(
+                SlotKek::from_bytes_zeroizing(&mut fault_kek_raw).unwrap(),
+                None,
+            )
+            .unwrap(),
+        ),
         PersistenceMode::Persistent,
         IntegrityPolicy::AllowUnsigned,
     );

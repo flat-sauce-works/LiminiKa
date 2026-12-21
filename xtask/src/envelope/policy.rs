@@ -1056,11 +1056,6 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "platform/fs/src/fs_io.rs",
-        enum_name: "LocalFileIoError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
         file: "apps/liminika/cli/src/commands.rs",
         enum_name: "CliError",
         forbid_raw_string: false,

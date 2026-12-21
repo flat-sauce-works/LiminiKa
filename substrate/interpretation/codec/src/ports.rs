@@ -23,7 +23,8 @@ use liminika_liminal::{
 
 use crate::framing::{ARCHIVE_ENTRY_HASH, HashScheme, SigScheme};
 use crate::path_policy::{
-    PathGuardError, check_relative_path_pair_collision, validate_archive_relative_path,
+    PathGuardError, check_relative_path_pair_collision, is_orphan_temp_for_target,
+    validate_archive_relative_path,
 };
 use crate::state_store::{scrub_bytes, scrub_vec_capacity};
 
@@ -642,6 +643,16 @@ pub trait RawSlotStore: Send + Sync {
     /// # Errors
     /// Returns [`StorageError`] on path guard violation, symlink/reparse point, or OS I/O error.
     fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError>;
+
+    /// Sweeps strictly matching orphan sibling temporary files (`.<target>.tmp.*` and
+    /// `<target>.tmp`) belonging to confined relative path `rel_path`, returning the count removed.
+    ///
+    /// Must never follow symlinks or reparse points and must never touch sibling spaces sharing a
+    /// bare name prefix (e.g., `alpha` vs `alpha_2` or `alpha_backup`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard violation, symlink/reparse point, or OS I/O error.
+    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError>;
 }
 
 impl<T: RawSlotStore + ?Sized> RawSlotStore for std::sync::Arc<T> {
@@ -677,6 +688,10 @@ impl<T: RawSlotStore + ?Sized> RawSlotStore for std::sync::Arc<T> {
 
     fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
         (**self).delete_slot(rel_path)
+    }
+
+    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
+        (**self).sweep_orphan_temps(rel_path)
     }
 }
 
@@ -820,6 +835,36 @@ impl RawSlotStore for MemorySlotStore {
         }
         Ok(())
     }
+
+    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
+        validate_archive_relative_path(rel_path)?;
+        let (target_dir, target_name) = match rel_path.rsplit_once('/') {
+            Some((dir, name)) => (dir, name),
+            None => ("", rel_path),
+        };
+        let mut guard = self
+            .slots
+            .lock()
+            .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        let matching: Vec<String> = guard
+            .keys()
+            .filter(|key| {
+                let (key_dir, key_name) = match key.rsplit_once('/') {
+                    Some((dir, name)) => (dir, name),
+                    None => ("", key.as_str()),
+                };
+                key_dir == target_dir && is_orphan_temp_for_target(key_name, target_name)
+            })
+            .cloned()
+            .collect();
+        let removed = matching.len();
+        for key in matching {
+            if let Some(mut old) = guard.remove(&key) {
+                scrub_vec_capacity(&mut old);
+            }
+        }
+        Ok(removed)
+    }
 }
 
 impl Drop for MemorySlotStore {
@@ -961,17 +1006,18 @@ pub struct SlotKek {
 }
 
 impl SlotKek {
-    /// Constructs a [`SlotKek`] from raw 32-byte key material, rejecting all-zero keys fail-closed.
+    /// Constructs a [`SlotKek`] from raw 32-byte key material and unconditionally zeroes the
+    /// caller-owned `raw` buffer in place on both `Ok` and `Err` paths (preventing stack residue).
     ///
     /// # Errors
     /// Returns [`CryptoError::InvalidKey`] when all 32 bytes are zero.
-    pub fn from_bytes(mut raw: [u8; 32]) -> Result<Self, CryptoError> {
-        if ct_is_zero_32(&raw) {
-            scrub_bytes(&mut raw);
+    pub fn from_bytes_zeroizing(raw: &mut [u8; 32]) -> Result<Self, CryptoError> {
+        if ct_is_zero_32(raw) {
+            scrub_bytes(raw);
             return Err(CryptoError::InvalidKey);
         }
-        let kek = Self { bytes: raw };
-        scrub_bytes(&mut raw);
+        let kek = Self { bytes: *raw };
+        scrub_bytes(raw);
         Ok(kek)
     }
 
@@ -1176,23 +1222,34 @@ mod tests {
         assert_ne!(k32_a, [0u8; 32]);
         assert_ne!(k32_a, k32_b);
 
-        // SlotKek and SlotKeyRing reject zero keys and primary==recovery aliasing.
+        // SlotKek and SlotKeyRing reject zero keys, zeroize caller buffers, and reject aliasing.
+        let mut zero_raw = [0u8; 32];
         assert!(matches!(
-            SlotKek::from_bytes([0u8; 32]),
+            SlotKek::from_bytes_zeroizing(&mut zero_raw),
             Err(CryptoError::InvalidKey)
         ));
-        let pk1 = SlotKek::from_bytes([0x11u8; 32]).expect("pk1");
-        let pk1_dup = SlotKek::from_bytes([0x11u8; 32]).expect("pk1_dup");
+        assert_eq!(zero_raw, [0u8; 32]);
+        let mut pk1_raw = [0x11u8; 32];
+        let pk1 = SlotKek::from_bytes_zeroizing(&mut pk1_raw).expect("pk1");
+        assert_eq!(pk1_raw, [0u8; 32]);
+        let mut pk1_dup_raw = [0x11u8; 32];
+        let pk1_dup = SlotKek::from_bytes_zeroizing(&mut pk1_dup_raw).expect("pk1_dup");
+        assert_eq!(pk1_dup_raw, [0u8; 32]);
         assert!(matches!(
             SlotKeyRing::new(pk1, Some(pk1_dup)),
             Err(CryptoError::InvalidKey)
         ));
-        let pk2 = SlotKek::from_bytes([0x22u8; 32]).expect("pk2");
-        let rk2 = SlotKek::from_bytes([0x33u8; 32]).expect("rk2");
+        let mut pk2_raw = [0x22u8; 32];
+        let mut rk2_raw = [0x33u8; 32];
+        let pk2 = SlotKek::from_bytes_zeroizing(&mut pk2_raw).expect("pk2");
+        let rk2 = SlotKek::from_bytes_zeroizing(&mut rk2_raw).expect("rk2");
         let ring = SlotKeyRing::new(pk2, Some(rk2)).expect("distinct ring");
         assert!(ring.primary_kek().is_some());
         assert!(ring.recovery_kek().is_some());
-        let rec_only = SlotKeyRing::recovery_only(SlotKek::from_bytes([0x44u8; 32]).expect("rec"));
+        let mut rec_raw = [0x44u8; 32];
+        let rec_only =
+            SlotKeyRing::recovery_only(SlotKek::from_bytes_zeroizing(&mut rec_raw).expect("rec"));
+        assert_eq!(rec_raw, [0u8; 32]);
         assert!(rec_only.primary_kek().is_none());
         assert!(rec_only.recovery_kek().is_some());
 

@@ -151,8 +151,8 @@ pub fn import_sealed_slot(
     Ok(pipeline.import_sealed_export(rel_path, capsule_bytes, expect)?)
 }
 
-/// Permanently deletes all 4 physical files for `rel_path` (`.a.lmnkl`, `.b.lmnkl`, and their
-/// `.corrupt` siblings).
+/// Permanently sweeps strictly matching orphan temp files and deletes all 4 physical files for
+/// `rel_path` (`.corrupt` siblings, then older/corrupt slot before newer slot).
 ///
 /// # Errors
 /// Returns [`KitError::SlotSeal`] on path-guard or OS deletion failure.

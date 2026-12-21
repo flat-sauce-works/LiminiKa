@@ -1325,11 +1325,15 @@ space hub_with_view {
         let loc2_slot = bp.spaces[loc2_id.0 as usize].executor_slot.unwrap();
         let hub_slot = bp.spaces[0].executor_slot.unwrap();
 
+        let mut kek_51 = [0x51u8; 32];
         let store = SealedSlotPipeline::new(
             Arc::clone(&state_slots),
             TestStubCrypto,
             CounterNonceSource::new(1),
-            Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x51; 32]).unwrap(), None).unwrap()),
+            Box::new(
+                SlotKeyRing::new(SlotKek::from_bytes_zeroizing(&mut kek_51).unwrap(), None)
+                    .unwrap(),
+            ),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
@@ -1449,11 +1453,15 @@ space hub_with_view {
         assert_eq!(t2.coherence_excess_q7, 0);
         assert!(t2.recalled_memory.is_none());
 
+        let mut kek_52 = [0x52u8; 32];
         let store_pos = SealedSlotPipeline::new(
             MemorySlotStore::new(),
             TestStubCrypto,
             CounterNonceSource::new(2),
-            Box::new(SlotKeyRing::new(SlotKek::from_bytes([0x52; 32]).unwrap(), None).unwrap()),
+            Box::new(
+                SlotKeyRing::new(SlotKek::from_bytes_zeroizing(&mut kek_52).unwrap(), None)
+                    .unwrap(),
+            ),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );

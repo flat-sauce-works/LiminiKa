@@ -93,14 +93,21 @@ space public_branch {
     cadence = 1d
 }
 
-space confined_vault {
+space confined_space {
     parents = kit_root:local_port
     zone = confined
     tags = secret
-    state = "spaces/confined_vault.lmnkl"
+    state = "spaces/confined_space.lmnkl"
     cadence = 10m
 }
 "#;
+
+fn test_kek(byte: u8) -> SlotKek {
+    let mut raw = [byte; 32];
+    let kek = SlotKek::from_bytes_zeroizing(&mut raw).expect("test kek");
+    assert_eq!(raw, [0u8; 32]);
+    kek
+}
 
 struct TestEventSink {
     count: usize,
@@ -275,11 +282,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
 
     // Persistent Runtime session bootstrap (Facade 1).
     let state_root = dir.join("state_store");
-    let kek_ring = SlotKeyRing::new(
-        SlotKek::from_bytes([0x41; 32]).expect("primary kek"),
-        Some(SlotKek::from_bytes([0x42; 32]).expect("recovery kek")),
-    )
-    .expect("valid key ring");
+    let kek_ring = SlotKeyRing::new(test_kek(0x41), Some(test_kek(0x42))).expect("valid key ring");
     let (session_checked, mut rt) = open_persistent_runtime_session(
         &lmnk_path,
         &state_root,
@@ -327,7 +330,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     assert_eq!(l1_rep.steps_replayed, 1);
 
     let blob_store = open_fs_slot_store(&dir.join("replay_blobs")).expect("open blob store");
-    let l2_kek = SlotKek::from_bytes([0x77; 32]).expect("l2 kek");
+    let l2_kek = test_kek(0x77);
     let l2_payload = Level2ReplayPayload {
         public_base_crc32: l1_rep.public_base_crc32,
         level1_blake3: l1_rep.level1_blake3,
@@ -355,7 +358,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     assert!(l2_snap.verify_opaque_payload_digest(&AuditedCryptoProvider, &expected_opaque_digest));
 
     // Wrong KEK fails closed with KitError::Verify.
-    let wrong_kek = SlotKek::from_bytes([0x88; 32]).expect("wrong kek");
+    let wrong_kek = test_kek(0x88);
     assert!(matches!(
         replay_level2_snapshot(
             &session_checked.blueprint,
@@ -376,13 +379,13 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     let attached = attach_locked_broadcast_profile(&rt).expect("attach locked broadcast");
     assert_eq!(attached.public_base_crc32(), profile.public_base_crc32());
     let frame = emit_broadcast_frame(&profile, &rt, MapFilter::All).expect("emit broadcast frame");
-    // `kit_root` inherits upward `LOCAL_ONLY` taint from `confined_vault`, so only
+    // `kit_root` inherits upward `LOCAL_ONLY` taint from `confined_space`, so only
     // `public_branch` (`1` space) is visible under strict `PublicOnly` broadcast projection.
     assert_eq!(frame.visible_space_count, 1);
     assert!(frame.mermaid_map.contains("public_branch"));
     assert!(
-        !frame.mermaid_map.contains("confined_vault"),
-        "broadcast Mermaid frame must exclude confined_vault"
+        !frame.mermaid_map.contains("confined_space"),
+        "broadcast Mermaid frame must exclude confined_space"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -397,11 +400,11 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
     let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
     let confined_node = checked.graph.node(SpaceId(2)).expect("confined node");
     let confined_topo_crc = confined_node.topology_crc32;
-    let rel = "spaces/confined_vault.lmnkl";
+    let rel = "spaces/confined_space.lmnkl";
     let binding = compute_space_binding_blake3(
         &AuditedCryptoProvider,
         "kit_e2e.lmnk",
-        "confined_vault",
+        "confined_space",
         RootDomain::State,
         true,
     );
@@ -413,11 +416,7 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
     };
 
     // Mint an authentic DormantSpaceState via a live Runtime turn (0 R0 crates required).
-    let rt_ring = SlotKeyRing::new(
-        SlotKek::from_bytes([0x19; 32]).expect("rt p"),
-        Some(SlotKek::from_bytes([0x29; 32]).expect("rt r")),
-    )
-    .expect("rt ring");
+    let rt_ring = SlotKeyRing::new(test_kek(0x19), Some(test_kek(0x29))).expect("rt ring");
     let (_, mut seed_rt) = open_persistent_runtime_session(
         &lmnk_path,
         &dir.join("seed_state"),
@@ -430,14 +429,10 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
     let _ = step_runtime_for_clearances(&mut seed_rt, SpaceId(2), 0b0001, 1_010);
     let mut state = seed_rt
         .resident_state(SpaceId(2), TelemetryScope::LocalInclusive)
-        .expect("confined_vault resident state")
+        .expect("confined_space resident state")
         .clone();
 
-    let ring_v1 = SlotKeyRing::new(
-        SlotKek::from_bytes([0x11; 32]).expect("p1"),
-        Some(SlotKek::from_bytes([0x22; 32]).expect("r1")),
-    )
-    .expect("ring v1");
+    let ring_v1 = SlotKeyRing::new(test_kek(0x11), Some(test_kek(0x22))).expect("ring v1");
     let pipe = open_sealed_pipeline(
         &state_root,
         ring_v1,
@@ -460,7 +455,7 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
 
     // Corrupt Slot A on disk; read-only inspect_slot_health must report DegradedCorruptPeer
     // without touching disk, then explicit heal_degraded_slot re-seals Slot A at seq 3.
-    let slot_a_disk = state_root.join("spaces").join("confined_vault.a.lmnkl");
+    let slot_a_disk = state_root.join("spaces").join("confined_space.a.lmnkl");
     let mut corrupt_bytes = fs::read(&slot_a_disk).expect("read slot A");
     corrupt_bytes[240] ^= 0xFF;
     fs::write(&slot_a_disk, &corrupt_bytes).expect("corrupt slot A");
@@ -487,16 +482,8 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
     assert_eq!(healed.save_seq, 3);
 
     // KEK rotation v1 -> v2.
-    let old_keys = SlotKeyRing::new(
-        SlotKek::from_bytes([0x11; 32]).expect("p1"),
-        Some(SlotKek::from_bytes([0x22; 32]).expect("r1")),
-    )
-    .expect("old ring");
-    let new_keys = SlotKeyRing::new(
-        SlotKek::from_bytes([0x33; 32]).expect("p2"),
-        Some(SlotKek::from_bytes([0x22; 32]).expect("r1")),
-    )
-    .expect("new ring");
+    let old_keys = SlotKeyRing::new(test_kek(0x11), Some(test_kek(0x22))).expect("old ring");
+    let new_keys = SlotKeyRing::new(test_kek(0x33), Some(test_kek(0x22))).expect("new ring");
     let rotated =
         rotate_slot_kek(&pipe, rel, expect, &old_keys, &new_keys).expect("rotate slot KEK");
     assert_eq!(rotated.save_seq, 5);
@@ -521,11 +508,7 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
     let import_root = dir.join("imported_slots");
     let pipe_import = open_sealed_pipeline(
         &import_root,
-        SlotKeyRing::new(
-            SlotKek::from_bytes([0x55; 32]).expect("p3"),
-            Some(SlotKek::from_bytes([0x22; 32]).expect("r1")),
-        )
-        .expect("import ring"),
+        SlotKeyRing::new(test_kek(0x55), Some(test_kek(0x22))).expect("import ring"),
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
     )
@@ -539,8 +522,57 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
         Err(KitError::SlotSeal(_))
     ));
 
+    // Real-OS owner-only ACL negative control on read_confined_slot (R0-D3):
+    // stamping a non-owner ACE on Windows or `0o644` on Unix MUST reject reading the slot.
+    let imported_slot_a = import_root.join("spaces").join("confined_space.a.lmnkl");
+    #[cfg(windows)]
+    {
+        let icacls =
+            liminika_platform_process::resolve_system32_tool("icacls.exe").expect("resolve icacls");
+        let st = std::process::Command::new(&icacls)
+            .arg(&imported_slot_a)
+            .args(["/grant", "*S-1-5-32-544:(R)", "/L", "/Q"])
+            .output()
+            .expect("stamp non-owner ACE")
+            .status;
+        assert!(st.success(), "icacls grant non-owner ACE must succeed");
+        assert!(matches!(
+            inspect_slot_health(&pipe_import, rel, expect),
+            Err(KitError::SlotSeal(
+                liminika_runtime::SlotSealError::TransientIo(std::io::ErrorKind::PermissionDenied)
+            ))
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&imported_slot_a, fs::Permissions::from_mode(0o644))
+            .expect("chmod 0o644");
+        assert!(matches!(
+            inspect_slot_health(&pipe_import, rel, expect),
+            Err(KitError::SlotSeal(
+                liminika_runtime::SlotSealError::TransientIo(std::io::ErrorKind::PermissionDenied)
+            ))
+        ));
+    }
+
+    // Seed real-FS orphan temp files for target AND sibling prefix `confined_space_2` before release.
+    let orphan_target = import_root
+        .join("spaces")
+        .join(".confined_space.a.lmnkl.tmp.0.deadbeefcafebabe");
+    let orphan_sibling = import_root
+        .join("spaces")
+        .join(".confined_space_2.a.lmnkl.tmp.0.1122334455667788");
+    fs::write(&orphan_target, b"partial-tmp").expect("write orphan target tmp");
+    fs::write(&orphan_sibling, b"sibling-tmp").expect("write orphan sibling tmp");
+
     quarantine_corrupt_slot(&pipe_import, rel, SlotId::SlotA).expect("quarantine slot A");
-    persistent_release_slot(&pipe_import, rel).expect("persistent release 4 files");
+    persistent_release_slot(&pipe_import, rel).expect("persistent release 4 files + orphan temps");
+    assert!(!orphan_target.exists(), "target orphan temp must be swept");
+    assert!(
+        orphan_sibling.exists(),
+        "sibling prefix temp must NOT be deleted collaterally"
+    );
     assert!(
         inspect_slot_health(&pipe_import, rel, expect)
             .expect("post-release inspect")
@@ -559,11 +591,7 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
     let crc = checked.graph.public_base_crc32();
 
     let state_root = dir.join("rt_state");
-    let ring = SlotKeyRing::new(
-        SlotKek::from_bytes([0x61; 32]).expect("p"),
-        Some(SlotKek::from_bytes([0x62; 32]).expect("r")),
-    )
-    .expect("ring");
+    let ring = SlotKeyRing::new(test_kek(0x61), Some(test_kek(0x62))).expect("ring");
     let (_, mut rt) = open_persistent_runtime_session(
         &lmnk_path,
         &state_root,
@@ -574,7 +602,7 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
     )
     .expect("open session");
 
-    // 1. Negative control: internal-memory confined_vault (SpaceId(2)) Action clearance MUST be
+    // 1. Negative control: internal-memory confined_space (SpaceId(2)) Action clearance MUST be
     //    rejected fail-closed for egress (zero synthetic Clearance forging).
     let confined_step = step_runtime_for_clearances(&mut rt, SpaceId(2), 0b0001, 2_010);
     let confined_action = confined_step

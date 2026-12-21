@@ -693,11 +693,12 @@ impl LlmSlotCache {
             .encode()
             .map_err(|error| LlmRuntimeError::SharedCalibration { error })?;
         self.slot_store
-            .write_confined_slot_atomic(cache_rel_path, &encoded, false)
+            .write_confined_slot_atomic(cache_rel_path, &encoded, true)
             .map_err(|e| map_storage_err(e, None))
     }
 
-    /// Encodes `artifact` and writes it to the confined `.lmnkc` slot registered for `slot`.
+    /// Encodes `artifact` and writes it to the confined `.lmnkc` slot registered for `slot` with
+    /// owner-only ACL enforcement (`owner_only: true`, matching `FsSlotStore::read_confined_slot`).
     ///
     /// # Errors
     /// Returns [`LlmRuntimeError`] if `slot` is unregistered, encoding fails, or I/O fails.
@@ -717,7 +718,7 @@ impl LlmSlotCache {
             .encode()
             .map_err(|error| LlmRuntimeError::Calibration { slot, error })?;
         self.slot_store
-            .write_confined_slot_atomic(rel, &encoded, false)
+            .write_confined_slot_atomic(rel, &encoded, true)
             .map_err(|e| map_storage_err(e, Some(slot)))
     }
 
@@ -1126,5 +1127,113 @@ mod tests {
         };
         assert_eq!(confined_slot.private_ram_bytes_public(), 0);
         assert_eq!(confined_slot.cache_rel_path(), None);
+    }
+
+    #[test]
+    fn lmnkc_cache_writes_enforce_owner_only_acl_flag_for_confined_and_shared_slots() {
+        struct RecordingOwnerOnlyStore {
+            inner: MemorySlotStore,
+            owner_flags: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+        }
+
+        impl RawSlotStore for RecordingOwnerOnlyStore {
+            fn read_confined_slot(
+                &self,
+                rel_path: &str,
+                max_bytes: u64,
+            ) -> Result<Option<Vec<u8>>, StorageError> {
+                self.inner.read_confined_slot(rel_path, max_bytes)
+            }
+
+            fn write_confined_slot_atomic(
+                &self,
+                rel_path: &str,
+                bytes: &[u8],
+                owner_only: bool,
+            ) -> Result<(), StorageError> {
+                self.owner_flags
+                    .lock()
+                    .unwrap()
+                    .push((rel_path.to_string(), owner_only));
+                self.inner
+                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
+            }
+
+            fn write_confined_slot_create_new(
+                &self,
+                rel_path: &str,
+                bytes: &[u8],
+                owner_only: bool,
+            ) -> Result<(), StorageError> {
+                self.inner
+                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
+            }
+
+            fn quarantine_corrupt(&self, rel_path: &str) {
+                self.inner.quarantine_corrupt(rel_path);
+            }
+
+            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_slot(rel_path)
+            }
+
+            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
+                self.inner.sweep_orphan_temps(rel_path)
+            }
+        }
+
+        let probes: Vec<Vec<f32>> = (0..16)
+            .map(|i| {
+                let mut v = vec![0.0f32; 8];
+                v[i % 8] = 1.0 + (i as f32) * 0.05;
+                v[(i + 3) % 8] = -0.3;
+                v
+            })
+            .collect();
+        let texts: Vec<&str> = (0..16).map(|_| "neutral calibration probe").collect();
+        let geom = RopeGeometry {
+            layout: RopeLayout::HalfSplit,
+            head_dim: 8,
+            rotary_dim: 8,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            num_layers: 1,
+        };
+        let fp = CalibrationFingerprint::new(0xBB, [0u8; 32], &texts, geom);
+        let profile =
+            calibrate_from_probes(&[probes], &texts, fp, geom, CalibrationConfig::default())
+                .expect("calibrate");
+        let flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut cache = LlmSlotCache::new(
+            Box::new(RecordingOwnerOnlyStore {
+                inner: MemorySlotStore::new(),
+                owner_flags: Arc::clone(&flags),
+            }),
+            fp,
+            SlotMatchConfig::default(),
+            4,
+        );
+        cache
+            .register_confined_slot(ExecutorSlotId(1), "confined/space.lmnkc")
+            .expect("register confined");
+        cache
+            .write_slot_cache(ExecutorSlotId(1), &profile)
+            .expect("write confined lmnkc");
+        cache
+            .write_shared_cache("shared/model.lmnkc", &profile)
+            .expect("write shared lmnkc");
+
+        let recorded = flags.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("confined/space.lmnkc".to_string(), true),
+                ("shared/model.lmnkc".to_string(), true),
+            ]
+        );
+        let loaded = cache
+            .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
+            .expect("reload confined lmnkc");
+        assert!(loaded.is_confined());
     }
 }

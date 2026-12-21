@@ -7,11 +7,10 @@
 use std::fmt;
 
 use liminika_llama::LlamaClientError;
-use liminika_platform_fs::LocalFileIoError;
 use liminika_runtime::{
-    BroadcastError, IntegrityError, LmnkPackageError, NetError, PathGuardError, ProcessError,
-    RuntimeError, SlotSealError, SpecCompileError, SpecCompileFailure, StorageError,
-    TraceCodecError, VerifyError,
+    BroadcastError, IntegrityError, IntegrityFailureKind, LmnkPackageError, NetError,
+    PathGuardError, ProcessError, RuntimeError, SlotSealError, SpecCompileError,
+    SpecCompileFailure, StorageError, TraceCodecError, VerifyError,
 };
 
 /// Sanitized, strictly `Copy`, zero-`String` error returned across all five `liminika-kit`
@@ -59,32 +58,34 @@ pub enum KitError {
 }
 
 impl KitError {
-    /// Maps a [`LocalFileIoError`] from `platform/fs` into a sanitized [`KitError`].
+    /// Maps a [`StorageError`] from `platform/fs` into a sanitized [`KitError`].
     #[must_use]
-    pub const fn from_local_file_io(err: LocalFileIoError) -> Self {
+    pub const fn from_local_storage(err: StorageError) -> Self {
         match err {
-            LocalFileIoError::PathGuard(pg) => Self::PathGuard(pg),
-            LocalFileIoError::LimitExceeded => Self::FileLimitExceeded,
-            LocalFileIoError::AlreadyExists => Self::AlreadyExists,
-            LocalFileIoError::NonceFailed => Self::Integrity(IntegrityError::RngFailed),
-            LocalFileIoError::Acl(_) => Self::Io(std::io::ErrorKind::PermissionDenied),
-            LocalFileIoError::Io { kind } => Self::Io(kind),
-            _ => Self::Io(std::io::ErrorKind::Other),
+            StorageError::PathGuard(pg) => Self::PathGuard(pg),
+            StorageError::LimitExceeded => Self::FileLimitExceeded,
+            StorageError::AlreadyExists => Self::AlreadyExists,
+            StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed) => {
+                Self::Integrity(IntegrityError::RngFailed)
+            }
+            StorageError::Acl(_) => Self::Io(std::io::ErrorKind::PermissionDenied),
+            StorageError::TransientIo(kind) => Self::Io(kind),
+            other => Self::Storage(other),
         }
     }
 
-    /// Maps a [`LocalFileIoError`] during key-file I/O into [`IntegrityError`].
+    /// Maps a [`StorageError`] during key-file I/O into [`IntegrityError`].
     #[must_use]
-    pub const fn map_local_file_io_for_key(err: LocalFileIoError) -> IntegrityError {
+    pub const fn map_storage_for_key(err: StorageError) -> IntegrityError {
         match err {
-            LocalFileIoError::PathGuard(pg) => IntegrityError::PathGuard(pg),
-            LocalFileIoError::LimitExceeded => IntegrityError::InvalidKey,
-            LocalFileIoError::NonceFailed => IntegrityError::RngFailed,
-            LocalFileIoError::AlreadyExists => {
-                IntegrityError::Io(std::io::ErrorKind::AlreadyExists)
+            StorageError::PathGuard(pg) => IntegrityError::PathGuard(pg),
+            StorageError::LimitExceeded => IntegrityError::InvalidKey,
+            StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed) => {
+                IntegrityError::RngFailed
             }
-            LocalFileIoError::Acl(_) => IntegrityError::Io(std::io::ErrorKind::PermissionDenied),
-            LocalFileIoError::Io { kind } => IntegrityError::Io(kind),
+            StorageError::AlreadyExists => IntegrityError::Io(std::io::ErrorKind::AlreadyExists),
+            StorageError::Acl(_) => IntegrityError::Io(std::io::ErrorKind::PermissionDenied),
+            StorageError::TransientIo(kind) => IntegrityError::Io(kind),
             _ => IntegrityError::Io(std::io::ErrorKind::Other),
         }
     }
@@ -130,12 +131,6 @@ impl From<PathGuardError> for KitError {
     }
 }
 
-impl From<LocalFileIoError> for KitError {
-    fn from(e: LocalFileIoError) -> Self {
-        Self::from_local_file_io(e)
-    }
-}
-
 impl From<SpecCompileFailure> for KitError {
     fn from(e: SpecCompileFailure) -> Self {
         Self::Compile(e)
@@ -162,7 +157,7 @@ impl From<IntegrityError> for KitError {
 
 impl From<StorageError> for KitError {
     fn from(e: StorageError) -> Self {
-        Self::Storage(e)
+        Self::from_local_storage(e)
     }
 }
 

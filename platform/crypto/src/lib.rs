@@ -83,7 +83,7 @@ pub fn generate_slot_kek() -> Result<SlotKek, CryptoError> {
     if bool::from(raw.ct_eq(&[0u8; 32])) {
         return Err(CryptoError::RngFailed);
     }
-    SlotKek::from_bytes(*raw)
+    SlotKek::from_bytes_zeroizing(&mut raw)
 }
 
 /// Audited physical cryptographic provider implementing [`StateSealCipher`] (BLAKE3 +
@@ -263,18 +263,21 @@ impl SigningKeyPair {
         }
     }
 
-    /// Validates and constructs a [`SigningKeyPair`] deterministically from a 32-byte seed,
-    /// rejecting degenerate all-zero seeds fail-closed and scrubbing the local copy on drop via
-    /// [`Zeroizing`].
+    /// Validates and constructs a [`SigningKeyPair`] deterministically from a 32-byte seed and
+    /// unconditionally zeroes the caller-owned `seed` buffer in place on both `Ok` and `Err`
+    /// paths (preventing stack residue).
     ///
     /// # Errors
     /// Returns [`CryptoError::InvalidKey`] if all 32 bytes are zero.
-    pub fn from_seed(seed: [u8; SECRET_KEY_SEED_BYTES]) -> Result<Self, CryptoError> {
-        let seed = Zeroizing::new(seed);
-        if bool::from(seed.ct_eq(&[0u8; SECRET_KEY_SEED_BYTES])) {
+    pub fn from_seed_zeroizing(
+        seed: &mut [u8; SECRET_KEY_SEED_BYTES],
+    ) -> Result<Self, CryptoError> {
+        let owned = Zeroizing::new(*seed);
+        seed.zeroize();
+        if bool::from(owned.ct_eq(&[0u8; SECRET_KEY_SEED_BYTES])) {
             return Err(CryptoError::InvalidKey);
         }
-        Ok(Self::from_zeroizing_seed(seed))
+        Ok(Self::from_zeroizing_seed(owned))
     }
 
     /// Validates and constructs a [`SigningKeyPair`] from a raw seed byte slice, rejecting
@@ -519,12 +522,15 @@ mod tests {
         assert_ne!(n1, n2);
 
         let kp = SigningKeyPair::generate().expect("keygen");
-        let wrong_kp =
-            SigningKeyPair::from_seed([0x5Au8; SECRET_KEY_SEED_BYTES]).expect("non-zero seed");
+        let mut wrong_seed = [0x5Au8; SECRET_KEY_SEED_BYTES];
+        let wrong_kp = SigningKeyPair::from_seed_zeroizing(&mut wrong_seed).expect("non-zero seed");
+        assert_eq!(wrong_seed, [0u8; SECRET_KEY_SEED_BYTES]);
+        let mut zero_seed = [0u8; SECRET_KEY_SEED_BYTES];
         assert_eq!(
-            SigningKeyPair::from_seed([0u8; SECRET_KEY_SEED_BYTES]).unwrap_err(),
+            SigningKeyPair::from_seed_zeroizing(&mut zero_seed).unwrap_err(),
             CryptoError::InvalidKey
         );
+        assert_eq!(zero_seed, [0u8; SECRET_KEY_SEED_BYTES]);
         let dbg_str = format!("{kp:?}");
         assert!(dbg_str.contains("[REDACTED]"));
 

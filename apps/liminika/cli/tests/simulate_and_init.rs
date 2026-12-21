@@ -4,7 +4,9 @@
 //! End-to-end tests for `liminika init`, `liminika verify --simulate [--steps N] [--json]`,
 //! bounded `ddmin` counterexample shrinking, and `.lmnkp` public-seal verification.
 
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::BuildHasher as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,7 +50,9 @@ fn repo_root() -> PathBuf {
 fn fresh_temp_dir(label: &str) -> PathBuf {
     let seq = SIM_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("liminika_cli_sim_{label}_{pid}_{seq}"));
+    let salt = RandomState::new().hash_one((pid, seq, std::thread::current().id(), label));
+    let dir =
+        std::env::temp_dir().join(format!("liminika_cli_sim_{label}_{pid}_{seq}_{salt:016x}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
@@ -550,10 +554,14 @@ fn cli_level2_lmr2_real_xchacha20_ntfs_replay_and_lmsl_transplant_rejection_e2e(
 
     let crypto = AuditedCryptoProvider::new();
     let nonces = OsNonceSource::new();
-    let kek_raw = [0x4Du8; 32];
-    let kek = SlotKek::from_bytes(kek_raw).expect("kek");
-    let ring =
-        SlotKeyRing::new(SlotKek::from_bytes(kek_raw).expect("ring kek"), None).expect("ring");
+    let mut kek_raw_1 = [0x4Du8; 32];
+    let mut kek_raw_2 = [0x4Du8; 32];
+    let kek = SlotKek::from_bytes_zeroizing(&mut kek_raw_1).expect("kek");
+    let ring = SlotKeyRing::new(
+        SlotKek::from_bytes_zeroizing(&mut kek_raw_2).expect("ring kek"),
+        None,
+    )
+    .expect("ring");
 
     #[cfg(windows)]
     let fs_store = FsSlotStore::new(

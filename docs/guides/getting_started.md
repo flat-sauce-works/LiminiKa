@@ -16,24 +16,25 @@ This guide covers building LiminiKa locally, running `liminika-cli`, `cargo xtas
 
 ## 2. Workspace Layout & First Build
 
-The repository contains **16 unified root workspace crates** organized under **Non-Definition of Realization** plus the external Verification Envelope (`xtask/`, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md)):
+The repository contains **17 unified root workspace crates** organized under **Non-Definition of Realization** plus the external Verification Envelope (`xtask/`, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md)):
 
 - **Pure Substrate (`substrate/`, 100% domain-agnostic, `0` external deps, `0` OS I/O, zero LLM code)**:
   - `substrate/abstraction/{liminal,kernel,core}` (`Lv.0..=Lv.2`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
-  - `substrate/interpretation/{spec,codec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (`spec -> codec -> runtime`: `.lmnk 1.0` parser, pure `.lmnkl`/`.lmnkp` codecs, `audit_blueprint` SSOT, `Copy` capability ports, `Runtime`, and `TopologyGraph`).
-  - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 16-function `0x0000_0A00` C-ABI (`cdylib` + `staticlib` + `rlib`, `33` natural-aligned `<= 8 B` PODs, umbrella `liminika.h`, `0 ext`, `0` codec/runtime dep, `0 alloc`, `0 float`, `0 void*`).
+  - `substrate/interpretation/{spec,codec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (`spec -> codec -> runtime`: `.lmnk 1.0` parser, pure `.lmnkl`/`.lmnkp`/`LMR2` codecs, `audit_blueprint` SSOT, `Copy` capability ports, `Runtime`, and `TopologyGraph`).
+  - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 18-function `0x0000_0A00` C-ABI (`cdylib` + `staticlib` + `rlib`, `36` natural-aligned `<= 8 B` PODs, umbrella `liminika.h`, single-SSOT `ffi/abi_manifest.json`, `0 ext`, `0` codec/runtime dep, `0 alloc`, `0 float`, `0 void*`).
 - **Official Pure Adapters (`adapters/`, `0` ext deps, `0` OS I/O, WASM)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
-  - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure `Lv.0..=Lv.2` core; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
+  - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure `Lv.0..=Lv.2` core plus pure `R1` wire framing and 3-stage `StreamArbiter`; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
 - **Frozen Physical Capability Layers (`platform/{fs,crypto,net,process}`, `0 runtime`, `0` cross-platform or adapter deps, `Law R2 = 0`)**:
   - `platform/fs`: `FsSlotStore`, atomic I/O, symlink/reparse `path_guard` (`0` ext deps, mandatory Windows `FileAclEnforcer`).
   - `platform/crypto`: sole crate permitted the 6 audited Ed2024 crypto crates (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`).
   - `platform/net`: strict loopback (`127.x.y.z` / `[::1]`) TCP transport (`0` ext deps).
   - `platform/process`: `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` (`0` ext deps).
-- **Official Applications (`apps/liminika/{cli,llama}`)**:
-  - `apps/liminika/cli` (`liminika-cli`): core `liminika` CLI binary (`0` LLM).
-  - `apps/liminika/llama` (`liminika-llama`): `#![forbid(unsafe_code)]`, `0` external crates, `0 platform/{fs,crypto}`, HTTP/1.1 + SSE + JSON streaming client, Move-only drop-scrubbed `ConfinedAuthToken`, `PublicTurnResult`/`ConfinedTurnResult` separation, 3-stage `StreamArbiter`, and fail-closed KV taint latch.
-- **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, `--ci-local`, `--audit-dead`, `--why-locus`, and `--sync-maps`.
+- **Official Applications (`apps/liminika/{cli,kit,llama}`)**:
+  - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`0` LLM, `0 std::fs`/`env` in `commands.rs`).
+  - `apps/liminika/kit` (`liminika-kit`): 5 minimal `R2` workflow facades (`0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
+  - `apps/liminika/llama` (`liminika-llama`): `#![forbid(unsafe_code)]`, `0` external crates, `0 platform/{fs,crypto}`, thin loopback HTTP/1.1 + SSE client wired over `adapters/llm` + `platform/{net,process}` with fail-closed KV taint latch.
+- **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, `--ci-local`, `--perf-radar`, `--audit-dead`, `--why-locus`, and `--sync-maps`.
 
 ```bash
 # Run all unified workspace and minimal adapter unit, integration, and doc tests
@@ -46,10 +47,11 @@ cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-typ
 cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# Verify 16-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
+# Verify 17-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
 cargo xtask --fast
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
+cargo xtask --perf-radar
 
 # One-command LF / SPDX / rustfmt / clang-format normalizer (read-only: `--fix --check`)
 cargo xtask --fix
@@ -59,13 +61,14 @@ cargo xtask --fix
 
 ## 3. Using `liminika-cli`
 
-The `liminika` binary (`apps/liminika/cli`) scaffolds starter `.lmnk 1.0` blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyGraph` (`inspect`), computes bounded BLAKE3 digests (`hash`), packs `.lmnkp` archives (`pack`, BLAKE3), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate`). Every subcommand supports deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation), and all subcommands except raw `hash` support host-path-free `--json` output:
+The `liminika` binary (`apps/liminika/cli`) scaffolds starter `.lmnk 1.0` blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyGraph` (`inspect`), computes bounded BLAKE3 digests (`hash`), packs `.lmnkp` archives (`pack`, BLAKE3), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate` and single-run `ddmin` causal map output via `--simulate --map`). Every subcommand supports deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation), and all subcommands except raw `hash` support host-path-free `--json` output:
 
 ```bash
 # Scaffold a starter public + confined blueprint and validate it with deterministic simulation
 cargo run --locked -p liminika-cli -- init my_domain.lmnk
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
 cargo run --locked -p liminika-cli -- verify examples/spec/composite_demo.lmnk --simulate --steps 16
+cargo run --locked -p liminika-cli -- verify examples/spec/multi_parent_dag.lmnk --simulate --map --json
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 cargo run --locked -p liminika-cli -- hash examples/spec/composite_demo.lmnk
 
@@ -90,7 +93,7 @@ Run `cargo run --locked -p liminika-cli -- --help` for full option details (`ini
 
 ## 4. Native C11 / C++20 C-ABI Build & CTest (`ffi/`)
 
-Build `liminika-ffi` in release mode first so CMake can link the 16 exported C-ABI symbols:
+Build `liminika-ffi` in release mode first so CMake can link the 18 exported C-ABI symbols:
 
 ```bash
 cargo build --locked --release -p liminika-ffi

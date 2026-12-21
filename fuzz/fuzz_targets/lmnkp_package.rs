@@ -12,8 +12,10 @@ use liminika_runtime::{
     pack_lmnk_bytes_to_lmnkp_with_port, validate_archive_relative_path, verify_lmnkp_with_port,
 };
 
-static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
-    LazyLock::new(|| SigningKeyPair::from_seed([0x42u8; 32]).expect("non-zero seed"));
+static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
+    let mut seed = [0x42u8; 32];
+    SigningKeyPair::from_seed_zeroizing(&mut seed).expect("non-zero seed")
+});
 static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
     LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
 

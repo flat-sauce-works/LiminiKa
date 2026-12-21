@@ -14,7 +14,7 @@ use crate::seal::{
     LMSL_KEYWRAP_ENTRY_BYTES, LMSL_MAGIC, LMSL_MAX_BUCKET_BYTES, LMSL_TAG_BYTES,
     SEAL_SCHEME_XCHACHA20_POLY1305, SlotId, SlotSealError,
 };
-use crate::state_store::{scrub_bytes, scrub_vec_capacity};
+use crate::state_store::{ScrubBytesGuard, ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
 
 const KEYWRAP_AAD_BYTES: usize = 62;
 const PAYLOAD_AAD_BYTES: usize = 17 + LMSL_HEADER_BYTES;
@@ -36,13 +36,13 @@ impl DataEncryptionKey {
         Ok(dek)
     }
 
-    fn from_unwrapped(mut raw: [u8; 32]) -> Result<Self, SlotSealError> {
-        if ct_is_zero_32(&raw) {
-            scrub_bytes(&mut raw);
+    fn from_unwrapped_zeroizing(raw: &mut [u8; 32]) -> Result<Self, SlotSealError> {
+        if ct_is_zero_32(raw) {
+            scrub_bytes(raw);
             return Err(SlotSealError::KeyUnwrapFailed);
         }
-        let dek = Self { bytes: raw };
-        scrub_bytes(&mut raw);
+        let dek = Self { bytes: *raw };
+        scrub_bytes(raw);
         Ok(dek)
     }
 
@@ -291,19 +291,13 @@ fn wrap_dek(
         ctx.save_seq,
         ctx.space_binding_blake3,
     );
-    let mut wrapped = *dek.as_bytes();
-    let tag_res = cipher.seal_aead_in_place(kek_bytes, &nonce, &aad, &mut wrapped);
-    let tag = match tag_res {
-        Ok(t) => t,
-        Err(e) => {
-            scrub_bytes(&mut wrapped);
-            return Err(SlotSealError::Crypto(e));
-        }
-    };
+    let mut wrapped = ScrubBytesGuard::new(*dek.as_bytes());
+    let tag = cipher
+        .seal_aead_in_place(kek_bytes, &nonce, &aad, wrapped.as_mut_array())
+        .map_err(SlotSealError::Crypto)?;
     let mut ct_and_tag = [0u8; 48];
-    ct_and_tag[0..32].copy_from_slice(&wrapped);
+    ct_and_tag[0..32].copy_from_slice(wrapped.as_slice());
     ct_and_tag[32..48].copy_from_slice(&tag);
-    scrub_bytes(&mut wrapped);
     Ok(KeyWrapEntry { nonce, ct_and_tag })
 }
 
@@ -322,18 +316,17 @@ fn try_unwrap_dek(
         header.save_seq,
         &header.space_binding_blake3,
     );
-    let mut buf = [0u8; 32];
-    buf.copy_from_slice(&entry.ct_and_tag[0..32]);
+    let mut buf = ScrubBytesGuard::zeroed();
+    buf.as_mut_array().copy_from_slice(&entry.ct_and_tag[0..32]);
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&entry.ct_and_tag[32..48]);
     if cipher
-        .open_aead_in_place(kek_bytes, &entry.nonce, &aad, &mut buf, &tag)
+        .open_aead_in_place(kek_bytes, &entry.nonce, &aad, buf.as_mut_array(), &tag)
         .is_err()
     {
-        scrub_bytes(&mut buf);
         return Err(SlotSealError::KeyUnwrapFailed);
     }
-    DataEncryptionKey::from_unwrapped(buf)
+    DataEncryptionKey::from_unwrapped_zeroizing(buf.as_mut_array())
 }
 
 /// Seals `inner_lmnk` into a 4 KiB padded `LMSL` outer envelope authenticated under `KeyWrap[2]`
@@ -442,25 +435,18 @@ pub fn seal_slot_bytes(
     let header_raw = header.encode();
     let payload_aad = build_payload_aad(&header_raw);
 
-    let mut bucket = vec![0u8; bucket_len];
+    let mut bucket = ScrubVecGuard::zeroed(bucket_len);
     bucket[0..4].copy_from_slice(&(inner_lmnk.len() as u32).to_le_bytes());
     bucket[4..4 + inner_lmnk.len()].copy_from_slice(inner_lmnk);
 
-    let tag_res =
-        cipher.seal_aead_in_place(dek.as_bytes(), &payload_nonce, &payload_aad, &mut bucket);
-    let tag = match tag_res {
-        Ok(t) => t,
-        Err(e) => {
-            scrub_vec_capacity(&mut bucket);
-            return Err(SlotSealError::Crypto(e));
-        }
-    };
+    let tag = cipher
+        .seal_aead_in_place(dek.as_bytes(), &payload_nonce, &payload_aad, &mut bucket)
+        .map_err(SlotSealError::Crypto)?;
 
     let mut envelope = Vec::with_capacity(LMSL_HEADER_BYTES + bucket_len + LMSL_TAG_BYTES);
     envelope.extend_from_slice(&header_raw);
     envelope.extend_from_slice(&bucket);
     envelope.extend_from_slice(&tag);
-    scrub_vec_capacity(&mut bucket);
     Ok(envelope)
 }
 
@@ -552,7 +538,7 @@ pub fn unseal_slot_bytes(
     header_raw.copy_from_slice(frame.header);
     let payload_aad = build_payload_aad(&header_raw);
 
-    let mut bucket = frame.bucket.to_vec();
+    let mut bucket = ScrubVecGuard::from_slice(frame.bucket);
     let mut tag = [0u8; LMSL_TAG_BYTES];
     tag.copy_from_slice(frame.tag);
 
@@ -566,21 +552,21 @@ pub fn unseal_slot_bytes(
         )
         .is_err()
     {
-        scrub_vec_capacity(&mut bucket);
         return Err(SlotSealError::MalformedEnvelope);
     }
 
     let inner_len = u32::from_le_bytes([bucket[0], bucket[1], bucket[2], bucket[3]]) as usize;
     if inner_len == 0 || inner_len > bucket_len - 4 {
-        scrub_vec_capacity(&mut bucket);
         return Err(SlotSealError::MalformedEnvelope);
     }
     if bucket[4 + inner_len..].iter().any(|&b| b != 0) {
-        scrub_vec_capacity(&mut bucket);
         return Err(SlotSealError::MalformedEnvelope);
     }
-    let inner_lmnk = bucket[4..4 + inner_len].to_vec();
-    scrub_vec_capacity(&mut bucket);
+    // In-place shift avoids a second multi-MiB copy while scrubbing trailing bytes immediately.
+    bucket.copy_within(4..4 + inner_len, 0);
+    scrub_bytes(&mut bucket[inner_len..]);
+    bucket.truncate(inner_len);
+    let inner_lmnk = bucket.into_inner();
 
     // Sanity-check keywrap entry size constant against header layout.
     debug_assert_eq!(LMSL_KEYWRAP_ENTRY_BYTES * 2, 144);

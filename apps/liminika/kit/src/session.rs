@@ -13,7 +13,7 @@ use liminika_platform_crypto::{
     verify_lmnkp, verify_lmnkp_bytes,
 };
 use liminika_platform_fs::{
-    LocalFileIoError, are_distinct_output_paths, ensure_local_output_creatable, read_bounded_file,
+    are_distinct_output_paths, ensure_local_output_creatable, read_bounded_file,
     read_confined_bounded_file, read_secret_seed_into, validate_local_output_path,
     write_atomic_key_public_checked, write_atomic_local_file, write_atomic_package_file,
     write_atomic_secret_seed_checked,
@@ -23,8 +23,8 @@ use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
     DecayUnitSec, EXT_BLUEPRINT, GraphBlueprint, HashAlgorithm, IntegrityPolicy,
     LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PersistenceMode, PublicSealReport, Runtime,
-    SigningKeyPort, SlotKeyRing, SpaceId, SpecCompileError, StateSealCipher, TopologyGraph,
-    VerifiedPackage, VerifyingPublicKey, WallClockSec, compile_spec_to_blueprint,
+    SigningKeyPort, SlotKeyRing, SpaceId, SpecCompileError, StateSealCipher, StorageError,
+    TopologyGraph, VerifiedPackage, VerifyingPublicKey, WallClockSec, compile_spec_to_blueprint,
     default_runtime_bounds, default_runtime_residual, digest_to_hex, find_host_path_fragment,
     pack_lmnk_with_loader_and_port, scrub_vec_capacity, verify_lmnkp_public_seal,
 };
@@ -173,9 +173,9 @@ pub fn read_lmnk_file(path: &Path) -> Result<String, KitError> {
 /// Returns [`KitError::PathGuard`], [`KitError::Package`], or [`KitError::Io`].
 pub fn read_lmnkp_file(path: &Path) -> Result<Vec<u8>, KitError> {
     read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
-        LocalFileIoError::PathGuard(pg) => KitError::PathGuard(pg),
-        LocalFileIoError::LimitExceeded => KitError::Package(LmnkPackageError::LimitExceeded),
-        other => KitError::from_local_file_io(other),
+        StorageError::PathGuard(pg) => KitError::PathGuard(pg),
+        StorageError::LimitExceeded => KitError::Package(LmnkPackageError::LimitExceeded),
+        other => KitError::from_local_storage(other),
     })
 }
 
@@ -195,7 +195,7 @@ pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, KitError> {
     let res = read_secret_seed_into(path, MAX_KEY_FILE_BYTES, &mut raw);
     let key = match res {
         Ok(()) => SigningKeyPair::from_seed_slice(&raw),
-        Err(err) => Err(KitError::map_local_file_io_for_key(err)),
+        Err(err) => Err(KitError::map_storage_for_key(err)),
     };
     scrub_vec_capacity(&mut raw);
     key.map_err(KitError::Integrity)
@@ -206,8 +206,7 @@ pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, KitError> {
 /// # Errors
 /// Returns [`KitError::Integrity`] on path guard, limit, or invalid public-key bytes.
 pub fn load_verifying_key_file(path: &Path) -> Result<VerifyingPublicKey, KitError> {
-    let buf =
-        read_bounded_file(path, MAX_KEY_FILE_BYTES).map_err(KitError::map_local_file_io_for_key)?;
+    let buf = read_bounded_file(path, MAX_KEY_FILE_BYTES).map_err(KitError::map_storage_for_key)?;
     validate_verifying_key_slice(&buf).map_err(KitError::Integrity)
 }
 
@@ -291,8 +290,8 @@ pub fn pack_blueprint_file(opts: &PackBlueprintOptions<'_>) -> Result<PackSummar
             match read_confined_bounded_file(root, res_path, remaining_budget as u64) {
                 Ok(Some((_, raw_bytes))) => Ok(raw_bytes),
                 Ok(None) => Err(LmnkPackageError::Io),
-                Err(LocalFileIoError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
-                Err(LocalFileIoError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded),
+                Err(StorageError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
+                Err(StorageError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded),
                 Err(_) => Err(LmnkPackageError::Io),
             }
         },
@@ -379,18 +378,18 @@ pub fn generate_signing_keypair_files(
         #[cfg(windows)]
         {
             write_atomic_secret_seed_checked(secret_out, seed, force, &nonce_src, &acl_enforcer)
-                .map_err(KitError::map_local_file_io_for_key)
+                .map_err(KitError::map_storage_for_key)
         }
         #[cfg(not(windows))]
         {
             write_atomic_secret_seed_checked(secret_out, seed, force, &nonce_src)
-                .map_err(KitError::map_local_file_io_for_key)
+                .map_err(KitError::map_storage_for_key)
         }
     })?;
 
     let pk = kp.verifying_key();
     write_atomic_key_public_checked(public_out, pk.as_bytes(), force, &nonce_src)
-        .map_err(KitError::map_local_file_io_for_key)?;
+        .map_err(KitError::map_storage_for_key)?;
 
     Ok(KeygenSummary {
         secret_label: sanitized_logical_name(secret_out, "secret.key"),
