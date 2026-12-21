@@ -10,8 +10,7 @@
 //!   (`check`, `pack`, `verify`, `inspect`, `keygen`, `init`, `hash`).
 //!
 //! Pure in-memory simulation, `.lmnkp` public-seal auditing, and bounded `ddmin --map` shrinking
-//! live strictly in [`liminika_runtime::verify`] and are re-exported here alongside the
-//! `liminika-kit` `.lmnkp` public-seal byte convenience wrapper.
+//! live strictly in [`liminika_runtime::verify`] and are re-exported here.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -25,9 +24,7 @@ pub mod commands;
 pub use self::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
 pub use self::commands::{
     CliCommand, CliError, execute_command, format_cli_error_json, parse_cli_args, run_cli_args,
-    verify_lmnkp_public_seal_bytes,
 };
-pub use liminika_platform_process::WindowsSystem32AclEnforcer;
 pub use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, MAX_DDMIN_EVALUATIONS, MAX_DDMIN_STEPS, MAX_SIMULATION_SPACES,
     MAX_SIMULATION_STEPS, PublicSealReport, SimEvent, SimEventKind, SimulationReport,

@@ -14,6 +14,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+pub mod common;
+
+use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
     ArbiterConfig, ArbiterSession, HttpError, LlamaClientError, LlamaSidecarClient,
     LoopbackConfinedRequest, LoopbackTarget, LoopbackTransportConfig, PublicCompletionRequest,
@@ -186,7 +189,9 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
         PublicText::new("local"),
         PublicText::new("hello"),
     );
-    let r1 = client.run_public_turn(&pub_req, &mut sink).expect("turn 1");
+    let r1 = client
+        .run_public_turn(&pub_req, mint_test_public_permit(), &mut sink)
+        .expect("turn 1");
     assert_eq!(r1.text, "\u{6771}\u{4EAC}\u{1F600}");
     let req1 = rx.recv().expect("req 1");
     assert!(req1.contains("Connection: close\r\n"));
@@ -194,7 +199,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
 
     // 2. 302 redirect rejected fail-closed.
     assert_eq!(
-        client.run_public_turn(&pub_req, &mut sink),
+        client.run_public_turn(&pub_req, mint_test_public_permit(), &mut sink),
         Err(LlamaClientError::Http(HttpError::RedirectRejected {
             status: 302
         }))
@@ -210,7 +215,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
     );
     confined.dedicated_slot_id = Some(2);
     let r3 = client
-        .run_confined_turn(&confined, &mut sink)
+        .run_confined_turn(&confined, mint_test_confined_permit(), &mut sink)
         .expect("confined turn");
     assert!(r3.kv_tainted_by_confined);
     let req3 = rx.recv().expect("req 3");
@@ -220,7 +225,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
 
     // 4. Subsequent public turn over real TCP enforces cache_prompt:false.
     let r4 = client
-        .run_public_turn(&pub_req, &mut sink)
+        .run_public_turn(&pub_req, mint_test_public_permit(), &mut sink)
         .expect("public after 404");
     assert!(r4.cache_prompt_forced_off);
     let req4 = rx.recv().expect("req 4");
@@ -250,6 +255,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
             &pub_req,
             &cands,
             &mut arbiter,
+            mint_test_public_permit(),
             |s| s.split_whitespace().count(),
             &mut sink,
         )
@@ -269,7 +275,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
     let mut deadline_client =
         LlamaSidecarClient::new(fast_deadline_transport, SidecarClientConfig::new(axis));
     assert_eq!(
-        deadline_client.run_public_turn(&pub_req, &mut sink),
+        deadline_client.run_public_turn(&pub_req, mint_test_public_permit(), &mut sink),
         Err(LlamaClientError::TurnDeadlineExceeded)
     );
     let _ = rx.recv().expect("slow-drip req");

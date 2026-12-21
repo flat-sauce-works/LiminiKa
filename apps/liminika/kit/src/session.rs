@@ -15,8 +15,7 @@ use liminika_platform_crypto::{
 use liminika_platform_fs::{
     are_distinct_output_paths, ensure_local_output_creatable, read_bounded_file,
     read_confined_bounded_file, read_secret_seed_into, validate_local_output_path,
-    write_atomic_key_public_checked, write_atomic_local_file, write_atomic_package_file,
-    write_atomic_secret_seed_checked,
+    write_atomic_local_file, write_atomic_secret_seed_checked,
 };
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
@@ -297,7 +296,7 @@ pub fn pack_blueprint_file(opts: &PackBlueprintOptions<'_>) -> Result<PackSummar
         },
     )?;
 
-    write_atomic_package_file(opts.output, &pkg_bytes, &OsNonceSource)?;
+    write_atomic_local_file(opts.output, &pkg_bytes, true, &OsNonceSource)?;
 
     Ok(PackSummary {
         input_label: blueprint_rel_label(opts.input),
@@ -388,7 +387,7 @@ pub fn generate_signing_keypair_files(
     })?;
 
     let pk = kp.verifying_key();
-    write_atomic_key_public_checked(public_out, pk.as_bytes(), force, &nonce_src)
+    write_atomic_local_file(public_out, pk.as_bytes(), force, &nonce_src)
         .map_err(KitError::map_storage_for_key)?;
 
     Ok(KeygenSummary {

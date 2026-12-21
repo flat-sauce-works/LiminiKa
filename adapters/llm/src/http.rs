@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 
 use liminika_liminal::scrub_bytes_in_place;
 
-use crate::confinement::{scrub_string_capacity, scrub_vec_capacity};
+use crate::confinement::scrub_vec_capacity;
 use crate::json_stream::{TokenEvent, parse_sse_json_event};
 use crate::wire::{ConfinedAuthToken, encode_http_post_frame};
 use crate::wire_error::{HttpError, LoopbackTarget, WireDialect, WireProtocolError};
@@ -139,55 +139,12 @@ impl<const N: usize> Drop for ScrubStack<N> {
     }
 }
 
-/// Safe-Rust RAII guard scrubbing an owned UTF-8 `String` to zero on [`Drop`] (`0 unsafe`).
-struct ScrubText(String);
-
-impl ScrubText {
-    #[inline]
-    fn new() -> Self {
-        Self(String::new())
-    }
-
-    #[inline]
-    fn from_string(s: String) -> Self {
-        Self(s)
-    }
-
-    fn push_str_scrubbing(&mut self, fragment: &str) {
-        if self.0.len().saturating_add(fragment.len()) > self.0.capacity() {
-            let next_cap = self
-                .0
-                .capacity()
-                .saturating_mul(2)
-                .max(self.0.len().saturating_add(fragment.len()));
-            let mut grown = String::with_capacity(next_cap);
-            grown.push_str(&self.0);
-            grown.push_str(fragment);
-            let mut old = core::mem::replace(&mut self.0, grown);
-            scrub_string_capacity(&mut old);
-        } else {
-            self.0.push_str(fragment);
-        }
-    }
-
-    #[inline]
-    fn scrub_and_clear(&mut self) {
-        scrub_string_capacity(&mut self.0);
-    }
-}
-
 fn read_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
         match reader.read(buf) {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             other => return other,
         }
-    }
-}
-
-impl Drop for ScrubText {
-    fn drop(&mut self) {
-        self.scrub_and_clear();
     }
 }
 
@@ -231,18 +188,6 @@ pub fn write_http_post_request_with_auth<W: Write>(
     Ok(())
 }
 
-/// Writes an HTTP/1.1 `POST` request with mandatory `Connection: close` and strict header
-/// injection checks.
-pub fn write_http_post_request<W: Write>(
-    writer: &mut W,
-    target: LoopbackTarget,
-    path: &str,
-    content_type: &str,
-    body: &[u8],
-) -> Result<(), WireProtocolError> {
-    write_http_post_request_with_auth(writer, target, path, content_type, None, body)
-}
-
 /// Writes an HTTP/1.1 `POST` control request with empty body and optional bearer authentication
 /// (e.g., `/slots/{id}?action=erase`).
 pub fn write_http_post_empty_with_auth<W: Write>(
@@ -252,15 +197,6 @@ pub fn write_http_post_empty_with_auth<W: Write>(
     auth: Option<&ConfinedAuthToken>,
 ) -> Result<(), WireProtocolError> {
     write_http_post_request_with_auth(writer, target, path, "application/json", auth, &[])
-}
-
-/// Writes an HTTP/1.1 `POST` control request with empty body (e.g., `/slots/{id}?action=erase`).
-pub fn write_http_post_empty<W: Write>(
-    writer: &mut W,
-    target: LoopbackTarget,
-    path: &str,
-) -> Result<(), WireProtocolError> {
-    write_http_post_empty_with_auth(writer, target, path, None)
 }
 
 /// Reads and validates the HTTP response status, headers, and bounded control body (empty or JSON,
@@ -634,6 +570,7 @@ struct BodyStreamReader<'a, R: Read> {
     framing: BodyFraming,
     remaining_cl: usize,
     chunk_phase: ChunkPhase,
+    chunk_line_buf: ScrubBytes,
     total_body_bytes: usize,
     total_framing_bytes: usize,
     max_response_bytes: usize,
@@ -656,6 +593,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             framing,
             remaining_cl,
             chunk_phase: ChunkPhase::ReadSize,
+            chunk_line_buf: ScrubBytes::with_capacity(64),
             total_body_bytes: 0,
             total_framing_bytes: 0,
             max_response_bytes,
@@ -724,29 +662,15 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             match self.chunk_phase {
                 ChunkPhase::Done => return Ok(0),
                 ChunkPhase::ReadSize => {
-                    let line = self.read_crlf_line(MAX_CHUNK_LINE_BYTES)?;
-                    let size_part = line.0.split(';').next().unwrap_or("").trim();
-                    if size_part.is_empty()
-                        || size_part.len() > 16
-                        || !size_part.bytes().all(|b| b.is_ascii_hexdigit())
-                    {
-                        return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
-                            offset: self.raw_offset,
-                        }));
-                    }
-                    let size = usize::from_str_radix(size_part, 16).map_err(|_| {
-                        WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
-                            offset: self.raw_offset,
-                        })
-                    })?;
+                    let size = self.read_chunk_size_line()?;
                     if size == 0 {
                         let mut trailer_bytes = 0usize;
                         loop {
-                            let tr = self.read_crlf_line(MAX_HTTP_HEADER_BYTES)?;
-                            if tr.0.is_empty() {
+                            let tr_len = self.read_trailer_line_len()?;
+                            if tr_len == 0 {
                                 break;
                             }
-                            trailer_bytes = trailer_bytes.saturating_add(tr.0.len() + 2);
+                            trailer_bytes = trailer_bytes.saturating_add(tr_len + 2);
                             if trailer_bytes > MAX_HTTP_HEADER_BYTES {
                                 return Err(WireProtocolError::Http(HttpError::HeaderTooLarge {
                                     bytes: trailer_bytes,
@@ -790,8 +714,8 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
         }
     }
 
-    fn read_crlf_line(&mut self, max_len: usize) -> Result<ScrubText, WireProtocolError> {
-        let mut line = ScrubBytes::with_capacity(32);
+    fn fill_crlf_line(&mut self, max_len: usize) -> Result<(), WireProtocolError> {
+        self.chunk_line_buf.scrub_and_clear();
         loop {
             let Some(b) = self.raw.read_byte()? else {
                 return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
@@ -801,36 +725,62 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             self.raw_offset = self.raw_offset.saturating_add(1);
             self.account_framing_bytes(1)?;
             if b == b'\n' {
-                if line.0.last() != Some(&b'\r') {
+                if self.chunk_line_buf.0.last() != Some(&b'\r') {
                     return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
                         offset: self.raw_offset,
                     }));
                 }
-                line.0.pop();
+                self.chunk_line_buf.0.pop();
                 break;
             }
-            line.push_byte_scrubbing(b);
-            if line.0.len() > max_len {
+            self.chunk_line_buf.push_byte_scrubbing(b);
+            if self.chunk_line_buf.0.len() > max_len {
                 return Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
                     offset: self.raw_offset,
                 }));
             }
         }
-        let raw = core::mem::take(&mut line.0);
-        match String::from_utf8(raw) {
-            Ok(s) => Ok(ScrubText::from_string(s)),
-            Err(err) => {
-                let _scrub = ScrubBytes::from_vec(err.into_bytes());
-                Err(WireProtocolError::Http(HttpError::InvalidUtf8))
-            }
+        if core::str::from_utf8(&self.chunk_line_buf.0).is_err() {
+            return Err(WireProtocolError::Http(HttpError::InvalidUtf8));
         }
+        Ok(())
+    }
+
+    fn read_chunk_size_line(&mut self) -> Result<usize, WireProtocolError> {
+        self.fill_crlf_line(MAX_CHUNK_LINE_BYTES)?;
+        let line = core::str::from_utf8(&self.chunk_line_buf.0)
+            .map_err(|_| WireProtocolError::Http(HttpError::InvalidUtf8))?;
+        let size_part = line.split(';').next().unwrap_or("").trim();
+        let parsed = if size_part.is_empty()
+            || size_part.len() > 16
+            || !size_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            Err(WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
+                offset: self.raw_offset,
+            }))
+        } else {
+            usize::from_str_radix(size_part, 16).map_err(|_| {
+                WireProtocolError::Http(HttpError::InvalidChunkedEncoding {
+                    offset: self.raw_offset,
+                })
+            })
+        };
+        self.chunk_line_buf.scrub_and_clear();
+        parsed
+    }
+
+    fn read_trailer_line_len(&mut self) -> Result<usize, WireProtocolError> {
+        self.fill_crlf_line(MAX_HTTP_HEADER_BYTES)?;
+        let len = self.chunk_line_buf.0.len();
+        self.chunk_line_buf.scrub_and_clear();
+        Ok(len)
     }
 }
 
 struct SseDecoder {
     dialect: WireDialect,
     line_buf: ScrubBytes,
-    data_buf: ScrubText,
+    data_buf: ScrubBytes,
     has_data: bool,
     pending_cr: bool,
     at_stream_start: bool,
@@ -841,7 +791,7 @@ impl SseDecoder {
         Self {
             dialect,
             line_buf: ScrubBytes::with_capacity(256),
-            data_buf: ScrubText::new(),
+            data_buf: ScrubBytes::with_capacity(256),
             has_data: false,
             pending_cr: false,
             at_stream_start: true,
@@ -912,8 +862,7 @@ impl SseDecoder {
             self.at_stream_start = false;
             return self.flush_event(on_event);
         }
-        let line_bytes = ScrubBytes::from_vec(core::mem::take(&mut self.line_buf.0));
-        let raw_line_str = core::str::from_utf8(&line_bytes.0)
+        let raw_line_str = core::str::from_utf8(&self.line_buf.0)
             .map_err(|_| E::from(WireProtocolError::Http(HttpError::InvalidUtf8)))?;
         let line_str = if self.at_stream_start {
             self.at_stream_start = false;
@@ -936,9 +885,9 @@ impl SseDecoder {
                 )));
             }
             if self.has_data {
-                self.data_buf.push_str_scrubbing("\n");
+                self.data_buf.push_byte_scrubbing(b'\n');
             }
-            self.data_buf.push_str_scrubbing(payload);
+            self.data_buf.extend_scrubbing(payload.as_bytes());
             self.has_data = true;
         }
         Ok(StreamControl::Continue)
@@ -952,18 +901,22 @@ impl SseDecoder {
         if !self.has_data {
             return Ok(StreamControl::Continue);
         }
-        let payload = ScrubText::from_string(core::mem::take(&mut self.data_buf.0));
         self.has_data = false;
-        let trimmed = payload.0.trim();
-        if trimmed == "[DONE]" {
-            let done_ev = TokenEvent {
-                is_done_marker: true,
-                ..TokenEvent::default()
-            };
-            return on_event(done_ev);
-        }
-        let ev = parse_sse_json_event(self.dialect, trimmed.as_bytes())
-            .map_err(|e| E::from(WireProtocolError::from(e)))?;
-        on_event(ev)
+        let parsed = {
+            let payload_str = core::str::from_utf8(&self.data_buf.0)
+                .map_err(|_| E::from(WireProtocolError::Http(HttpError::InvalidUtf8)))?;
+            let trimmed = payload_str.trim();
+            if trimmed == "[DONE]" {
+                Ok(TokenEvent {
+                    is_done_marker: true,
+                    ..TokenEvent::default()
+                })
+            } else {
+                parse_sse_json_event(self.dialect, trimmed.as_bytes())
+                    .map_err(|e| E::from(WireProtocolError::from(e)))
+            }
+        };
+        self.data_buf.scrub_and_clear();
+        on_event(parsed?)
     }
 }

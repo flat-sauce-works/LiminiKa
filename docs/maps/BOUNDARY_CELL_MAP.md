@@ -32,7 +32,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 | [`CELL-20`](#cell-adapter-llm-confinement) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Contact` | `liminika-llm` | `Zero-touch(Public vs Confined), TraceBank egress veto` |
 | [`CELL-21`](#cell-platform-fs-contract) | `4. R1 <-> R2` | `PhysicalEnvelope` | `Realize (R2)` | `State` | `liminika-platform-fs` | `MemorySlotStore == FsSlotStore, 0 symlink escape` |
 | [`CELL-22`](#cell-platform-crypto-sealing) | `4. R1 <-> R2` | `PhysicalEnvelope` | `Realize (R2)` | `Verify` | `liminika-platform-crypto` | `BLAKE3 + Ed25519 verify_strict, OS CSPRNG` |
-| [`CELL-23`](#cell-platform-net-loopback) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-platform-net` | `127.0.0.1/[::1] only, Clearance<Action> + clean JunctionMatchInfo` |
+| [`CELL-23`](#cell-platform-net-loopback) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-platform-net` | `127.0.0.1/[::1] only, 0 unguarded connect(), EgressPermit != LoopbackConfinedPermit` |
 | [`CELL-24`](#cell-platform-process-acl-launcher) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Realize (R2)` | `Verify` | `liminika-platform-process` | `System32 absolute path, strict SID, Clearance<Commit> + clean JunctionMatchInfo` |
 | [`CELL-25`](#cell-app-llama-wire-arbiter) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-llama` | `cache_prompt=false (confined), 0 canary leak` |
 | [`CELL-26`](#cell-r1-confinement-biba-broadcast) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `Biba(RuntimeId, public_base_crc32, public_macro_epoch), BroadcastProfile 0-bit NI, release OFF` |
@@ -73,7 +73,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 - **Positive Witness**: [`clause4_positive_control_checks_fire_for_every_permanent_excision_record`](../../xtask/src/gates/excisions.rs)
 - **Veto Witness**: [`clause2_and_clause3_controls_for_overdue_migrations_permanent_cap_and_ghost_paths`](../../xtask/src/gates/excisions.rs)
 
-### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (15/16 forbid) & Declassify Constitution
+### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (16/17 forbid) & Declassify Constitution
 
 - **Position**: Ring `2. Envelope <-> System` | Branch `StaticEnvelope` | Axis `Envelope` | Domain `Envelope` | Crate `xtask`
 - **RuleMask**: `forbid(unsafe_code), declassify <= 1, NoStringError`
@@ -225,11 +225,11 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 - **Positive Witness**: [`test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources`](../../apps/liminika/cli/tests/spec_and_package.rs)
 - **Veto Witness**: [`os_nonce_and_ed25519_verify_strict_reject_weak_keys_and_zero_seeds`](../../platform/crypto/src/lib.rs)
 
-### <a id="cell-platform-net-loopback"></a>`CELL-23` — Platform Net Strict Numeric Loopback & Clearance-Gated EgressPermit
+### <a id="cell-platform-net-loopback"></a>`CELL-23` — Platform Net Strict Numeric Loopback & Mandatory Permit-Gated Connect
 
 - **Position**: Ring `5. R2 <-> Physical` | Branch `GateEnvelope` | Axis `Realize (R2)` | Domain `Contact` | Crate `liminika-platform-net`
-- **RuleMask**: `127.0.0.1/[::1] only, Clearance<Action> + clean JunctionMatchInfo`
-- **Boundary Duality**: Admits numeric loopback connections backed by Lv.1 Action-minted egress permits; rejects DNS, LAN/WAN, port 0, zero CRC, and secret/no-egress internal clearances
+- **RuleMask**: `127.0.0.1/[::1] only, 0 unguarded connect(), EgressPermit != LoopbackConfinedPermit`
+- **Boundary Duality**: Admits numeric loopback connections strictly via Clearance-minted EgressPermit or LoopbackConfinedPermit; rejects DNS, LAN/WAN, port 0, zero CRC, and cross-zone forgery
 - **Positive Witness**: [`accepts_strict_numeric_loopback_and_rejects_dns_lan_public_and_port_zero`](../../platform/net/src/endpoint.rs)
 - **Veto Witness**: [`real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forgery`](../../apps/liminika/llama/tests/permit_egress_e2e.rs)
 

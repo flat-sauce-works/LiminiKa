@@ -16,9 +16,13 @@
 //!    projection.
 //! 4. [`verify_replay`]: Bounded simulation, Level-1 `LMNK` (`profile = 3`) & Level-2 `LMR2` AEAD
 //!    Replay, and single-run `ddmin --map` rendering.
-//! 5. [`local_llama`]: Local loopback inference and verified non-shell process launch requiring
-//!    authentic caller-supplied `Lv.1` affine [`liminika_runtime::Clearance`] witnesses (`0`
-//!    synthetic clearance forging).
+//! 5. `local_llama` *(gated by default feature `llama`)*: Local loopback inference and verified
+//!    non-shell process launch requiring authentic caller-supplied `Lv.1` affine
+//!    [`liminika_runtime::Clearance`] witnesses (`0` synthetic clearance forging).
+//!
+//! Disable default features (`--no-default-features`) for pure domain-agnostic non-LLM workflows
+//! (`session`, `slot_seal`, `broadcast`, `verify_replay`) with zero `liminika-llm`,
+//! `liminika-llama`, or `liminika-platform-net` dependencies.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -27,7 +31,8 @@
 pub mod broadcast;
 /// Strictly `Copy`, zero-`String` security-boundary error enum (`EA-04`).
 pub mod error;
-/// Facade 5: Local loopback inference and verified non-shell process launching.
+/// Facade 5: Local loopback inference and verified non-shell process launching (`feature = "llama"`).
+#[cfg(feature = "llama")]
 pub mod local_llama;
 /// Facade 1: Blueprint/package/keygen/hash workflows and persistent runtime bootstrap.
 pub mod session;
@@ -38,6 +43,7 @@ pub mod verify_replay;
 
 pub use self::broadcast::*;
 pub use self::error::KitError;
+#[cfg(feature = "llama")]
 pub use self::local_llama::*;
 pub use self::session::*;
 pub use self::slot_seal::*;

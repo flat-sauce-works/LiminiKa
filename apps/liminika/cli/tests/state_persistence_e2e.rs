@@ -31,16 +31,15 @@ use liminika_liminal::{
 use liminika_platform_crypto::{
     AuditedCryptoProvider, OsNonceSource, SigningKeyPair, decode_lmnkl_for_space, encode_lmnkl,
 };
-use liminika_platform_fs::{
-    read_confined_regular_file, write_atomic_confined_file, write_atomic_local_file,
-};
+use liminika_platform_fs::{read_bounded_file, write_atomic_local_file};
 use liminika_runtime::{
     DecayUnitSec, DormantSpaceState, GraphBlueprint, HumanExportWitness, IntegrityPolicy,
     LMNKL_SCHEMA_VERSION, PageLocator, PathGuardError, PathSyntaxReason, PersistenceMode,
-    RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RootDomain, Runtime, STATE_META_FLAG_EVER_CONFIDENTIAL,
-    STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SlotHealth, SlotId, SlotSealError, SpaceBlueprint,
-    SpaceId, SpaceStateMeta, StateIoError, StateLoadExpectation, StaticTelemetrySource,
-    StepRequest, WallClockSec, compute_space_binding_blake3, compute_topology_crc32,
+    RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RawSlotStore, RootDomain, Runtime,
+    STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SlotHealth, SlotId,
+    SlotSealError, SpaceBlueprint, SpaceId, SpaceStateMeta, StateIoError, StateLoadExpectation,
+    StaticTelemetrySource, StepRequest, WallClockSec, compute_space_binding_blake3,
+    compute_topology_crc32,
 };
 
 use common::TestSealedStore;
@@ -797,14 +796,17 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
 }
 
 #[test]
-fn local_file_io_error_matrix_covers_all_four_fail_closed_variants() {
-    let root_dir = unique_temp_dir("local_file_io_err_matrix");
+fn storage_error_matrix_covers_all_four_fail_closed_variants() {
+    let root_dir = unique_temp_dir("storage_err_matrix");
     fs::create_dir_all(&root_dir).expect("create root dir");
 
-    // 1. PathGuard: parent-traversal relative path rejected before any I/O.
+    let store = liminika_kit::open_fs_slot_store(&root_dir).expect("open FsSlotStore");
     let nonce = OsNonceSource::new();
-    let err_pg =
-        write_atomic_confined_file(&root_dir, "../escape_canary.bin", b"hi", &nonce).unwrap_err();
+
+    // 1. PathGuard: parent-traversal relative path rejected before any I/O.
+    let err_pg = store
+        .write_confined_slot_atomic("../escape_canary.bin", b"hi", false)
+        .unwrap_err();
     assert!(matches!(
         err_pg,
         liminika_runtime::StorageError::PathGuard(PathGuardError::DisallowedPathSyntax(
@@ -815,19 +817,21 @@ fn local_file_io_error_matrix_covers_all_four_fail_closed_variants() {
     assert!(!format!("{err_pg:?}").contains("escape_canary"));
 
     // 2. AlreadyExists: overwrite == false fails closed on existing regular file.
-    let target = write_atomic_confined_file(&root_dir, "slot_canary.bin", b"0123456789", &nonce)
+    store
+        .write_confined_slot_atomic("slot_canary.bin", b"0123456789", true)
         .expect("write");
+    let target = root_dir.join("slot_canary.bin");
     let err_exists = write_atomic_local_file(&target, b"new", false, &nonce).unwrap_err();
     assert_eq!(err_exists, liminika_runtime::StorageError::AlreadyExists);
     assert!(!format!("{err_exists}").contains("slot_canary"));
 
     // 3. LimitExceeded: reading above max_bytes fails closed without truncating.
-    let err_limit = read_confined_regular_file(&root_dir, "slot_canary.bin", 4).unwrap_err();
+    let err_limit = store.read_confined_slot("slot_canary.bin", 4).unwrap_err();
     assert_eq!(err_limit, liminika_runtime::StorageError::LimitExceeded);
     assert!(!format!("{err_limit}").contains("slot_canary"));
 
-    // 4. TransientIo: reading a missing file returns coarse ErrorKind with zero path leak.
-    let err_io = read_confined_regular_file(&root_dir, "missing_canary.bin", 64).unwrap_err();
+    // 4. TransientIo: reading a missing regular file returns coarse ErrorKind with zero path leak.
+    let err_io = read_bounded_file(&root_dir.join("missing_canary.bin"), 64).unwrap_err();
     assert_eq!(
         err_io,
         liminika_runtime::StorageError::TransientIo(std::io::ErrorKind::NotFound)

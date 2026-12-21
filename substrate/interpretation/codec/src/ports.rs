@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use liminika_kernel::JunctionMatchInfo;
 pub use liminika_liminal::{Action, Clearance, Commit};
 use liminika_liminal::{
-    MIN_OVERLAP_BITS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, restrict_blocks_egress,
+    MIN_OVERLAP_BITS, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL, RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY,
+    RESTRICT_NO_EGRESS, restrict_blocks_egress,
 };
 
 use crate::framing::{ARCHIVE_ENTRY_HASH, HashScheme, SigScheme};
@@ -324,6 +325,8 @@ const fn junction_match_shape_valid(info: &JunctionMatchInfo) -> bool {
         && info.overlap_mask != 0
         && info.overlap_bits >= MIN_OVERLAP_BITS
         && info.link_energy_q7 > 0
+        && (info.combined_tags.raw() & !POLICY_TAG_KNOWN_MASK) == 0
+        && (info.combined_restrict & !RESTRICT_KNOWN_MASK) == 0
 }
 
 /// Affine (non-`Copy`, non-`Clone`) witness authorizing one verified local process launch.
@@ -498,6 +501,80 @@ impl EgressPermit {
     #[must_use]
     pub const fn is_public_only(&self) -> bool {
         self.public_only
+    }
+}
+
+/// Affine (non-`Copy`, non-`Clone`) witness authorizing strictly numeric-loopback confined
+/// inference and its paired post-turn KV slot erase (`POST /slots/{id}?action=erase`).
+///
+/// Unlike [`EgressPermit`], this permit may be minted from a local confined `Action` clearance
+/// carrying `POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or
+/// `RESTRICT_NO_EGRESS` (which block external egress while permitting local numeric-loopback
+/// sidecar execution), while failing closed on zero `topology_crc32` or malformed
+/// [`JunctionMatchInfo`]. It is a distinct Rust type and can never be substituted for
+/// [`EgressPermit`].
+///
+/// 1. Affine move-only reuse is rejected (`E0382`):
+///
+/// ```compile_fail,E0382
+/// use liminika_codec::LoopbackConfinedPermit;
+///
+/// fn consume(_: LoopbackConfinedPermit) {}
+/// fn cannot_reuse(p: LoopbackConfinedPermit) {
+///     consume(p);
+///     consume(p);
+/// }
+/// ```
+///
+/// 2. No raw constructor exists (`E0599`):
+///
+/// ```compile_fail,E0599
+/// use liminika_codec::LoopbackConfinedPermit;
+///
+/// let _forged = LoopbackConfinedPermit::new(0x5678);
+/// ```
+///
+/// 3. Cannot be coerced or passed where a public [`EgressPermit`] is required (`E0308`):
+///
+/// ```compile_fail,E0308
+/// use liminika_codec::{EgressPermit, LoopbackConfinedPermit};
+///
+/// fn require_public(_: EgressPermit) {}
+/// fn reject_confined_as_public(p: LoopbackConfinedPermit) {
+///     require_public(p);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoopbackConfinedPermit {
+    topology_crc32: u32,
+}
+
+impl LoopbackConfinedPermit {
+    /// Mints an affine loopback-confined permit by consuming an `Lv.1`
+    /// [`Clearance<Action, JunctionMatchInfo>`] and fail-closed verifying `topology_crc32 != 0`
+    /// and valid, known-mask junction geometry.
+    ///
+    /// # Errors
+    /// Returns [`NetError::EgressDenied`] whenever any invariant fails.
+    pub fn from_action_clearance(
+        clearance: Clearance<Action, JunctionMatchInfo>,
+        topology_crc32: u32,
+    ) -> Result<Self, NetError> {
+        if topology_crc32 == 0 {
+            return Err(NetError::EgressDenied);
+        }
+        let info = clearance.into_inner();
+        if !junction_match_shape_valid(&info) {
+            return Err(NetError::EgressDenied);
+        }
+        Ok(Self { topology_crc32 })
+    }
+
+    /// Returns the bound `topology_crc32`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn topology_crc32(&self) -> u32 {
+        self.topology_crc32
     }
 }
 
@@ -1375,6 +1452,28 @@ mod tests {
                 ProcessError::InvalidPermit
             );
         }
+
+        // LoopbackConfinedPermit admits real confined-zone clearances (`LOCAL_ONLY | NO_EGRESS |
+        // SECRET`) while still rejecting `topology_crc32 == 0` fail-closed.
+        let (confined_act, _) = step_clearances(
+            liminika_liminal::PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            7,
+        );
+        let confined_permit =
+            LoopbackConfinedPermit::from_action_clearance(confined_act.unwrap(), 0x5678)
+                .expect("confined action clearance mints LoopbackConfinedPermit");
+        assert_eq!(confined_permit.topology_crc32(), 0x5678);
+        let (confined_zero_crc, _) = step_clearances(
+            liminika_liminal::PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            7,
+        );
+        assert_eq!(
+            LoopbackConfinedPermit::from_action_clearance(confined_zero_crc.unwrap(), 0)
+                .unwrap_err(),
+            NetError::EgressDenied
+        );
 
         let storage_errs = [
             StorageError::TransientIo(std::io::ErrorKind::NotFound),

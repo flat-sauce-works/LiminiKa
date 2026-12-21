@@ -14,8 +14,7 @@ use std::path::{Path, PathBuf};
 
 use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource, SigningKeyPair};
 use liminika_platform_fs::{
-    FsSlotStore, read_secret_seed_into, write_atomic_key_public_checked,
-    write_atomic_secret_seed_checked,
+    FsSlotStore, read_secret_seed_into, write_atomic_local_file, write_atomic_secret_seed_checked,
 };
 use liminika_runtime::{
     IntegrityPolicy, PersistenceMode, SealedSlotPipeline, SlotKek, SlotKeyRing, SlotSealError,
@@ -152,7 +151,7 @@ pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, String> {
 
 /// Writes a 32-byte raw Ed25519 verifying public key to `path`.
 pub fn save_verifying_key_file(vk: VerifyingPublicKey, path: &Path) -> Result<(), String> {
-    write_atomic_key_public_checked(path, vk.as_bytes(), true, &OsNonceSource)
+    write_atomic_local_file(path, vk.as_bytes(), true, &OsNonceSource)
         .map_err(|e| format!("save verifying key: {e}"))
 }
 

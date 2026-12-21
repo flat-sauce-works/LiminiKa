@@ -18,10 +18,11 @@ use std::time::Instant;
 
 use candle_core::{DType, Device, Result as CResult, Tensor};
 use liminika_core::ScaledVector64;
+use liminika_llm::projection::{SigMatchPolicy, SimHashMode, active_stages_mask};
 use liminika_llm::{
-    CalibrationConfig, CalibrationFingerprint, CalibrationProfile, RopeGeometry, SigMatchPolicy,
-    SimHashMode, active_layers_mask, calibrate_from_probes_with_layer_mask,
-    default_startup_prior_probes, scaled_vector_phase_deltas_rad,
+    CalibrationConfig, CalibrationFingerprint, CalibrationProfile, RopeGeometry,
+    calibrate_from_probes_with_layer_mask, default_startup_prior_probes,
+    scaled_vector_phase_deltas_rad,
 };
 use liminika_platform_crypto::compute_blake3_bytes;
 use tokenizers::Tokenizer;
@@ -718,9 +719,9 @@ impl LiveBackend {
                 (nl, (nl * 3).div_ceil(10))
             }
         };
-        let mut cka_mask = active_layers_mask(num_layers) & !active_layers_mask(skip_low);
+        let mut cka_mask = active_stages_mask(num_layers) & !active_stages_mask(skip_low);
         if let Some(forced) = layer_mask_override {
-            cka_mask |= forced & active_layers_mask(num_layers);
+            cka_mask |= forced & active_stages_mask(num_layers);
         }
         let mut per_layer: Vec<Vec<Vec<f32>>> = (0..num_layers)
             .map(|_| Vec::with_capacity(probes.len()))

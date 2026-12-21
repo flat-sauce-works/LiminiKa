@@ -370,16 +370,6 @@ pub fn compute_blake3_bytes(data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
     compute_digest_bytes(HashAlgorithm::Blake3, data)
 }
 
-/// Validates and wraps a 32-byte Ed25519 verifying public key using [`AuditedCryptoProvider`].
-///
-/// # Errors
-/// Returns [`IntegrityError::InvalidKey`] if `bytes` is invalid or weak.
-pub fn validate_verifying_key_bytes(
-    bytes: [u8; PUBLIC_KEY_BYTES],
-) -> Result<VerifyingPublicKey, IntegrityError> {
-    VerifyingPublicKey::from_bytes_with_port(bytes, &AuditedCryptoProvider)
-}
-
 /// Parses and validates a 32-byte Ed25519 verifying public key slice using
 /// [`AuditedCryptoProvider`].
 ///
@@ -389,7 +379,7 @@ pub fn validate_verifying_key_slice(bytes: &[u8]) -> Result<VerifyingPublicKey, 
     VerifyingPublicKey::from_slice_with_port(bytes, &AuditedCryptoProvider)
 }
 
-/// Verifies a Container v3 (`0x0000_0A00`) `LMNK` binary container via [`AuditedCryptoProvider`].
+/// Verifies a unified `LMNK` (`0x0000_0A00`) binary container via [`AuditedCryptoProvider`].
 ///
 /// # Errors
 /// Returns [`IntegrityError`] on corruption, tampering, or unmet [`IntegrityPolicy`].
@@ -421,7 +411,7 @@ pub fn verify_archive_entries_integrity(
     )
 }
 
-/// Encodes [`DormantSpaceState`] into `.lmnkl` v3 bytes sealed via [`AuditedCryptoProvider`].
+/// Encodes [`DormantSpaceState`] into inner `.lmnkl` v1 bytes sealed via [`AuditedCryptoProvider`].
 ///
 /// # Errors
 /// Returns [`StateIoError`] on reserved bits or framing errors.
@@ -433,7 +423,7 @@ pub fn encode_lmnkl(
     encode_lmnkl_with_port(state, &AuditedCryptoProvider, kp)
 }
 
-/// Decodes and verifies a `.lmnkl` v3 buffer via [`AuditedCryptoProvider`].
+/// Decodes and verifies an inner `.lmnkl` v1 buffer via [`AuditedCryptoProvider`].
 ///
 /// # Errors
 /// Returns [`StateIoError`] on integrity, schema, topology, downgrade, or binding failure.
@@ -546,11 +536,11 @@ mod tests {
         let mut identity_pt = [0u8; PUBLIC_KEY_BYTES];
         identity_pt[0] = 1;
         assert_eq!(
-            validate_verifying_key_bytes(identity_pt).unwrap_err(),
+            validate_verifying_key_slice(&identity_pt).unwrap_err(),
             IntegrityError::InvalidKey
         );
         assert_eq!(
-            validate_verifying_key_bytes([0u8; PUBLIC_KEY_BYTES]).unwrap_err(),
+            validate_verifying_key_slice(&[0u8; PUBLIC_KEY_BYTES]).unwrap_err(),
             IntegrityError::InvalidKey
         );
 

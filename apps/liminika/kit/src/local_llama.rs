@@ -17,7 +17,8 @@ use liminika_llm::wire_error::LoopbackTarget;
 use liminika_platform_net::{LoopbackTransportConfig, TcpLoopbackConnector};
 use liminika_platform_process::{VerifiedChild, VerifiedProcessLauncher};
 use liminika_runtime::{
-    Action, Clearance, Commit, EgressPermit, JunctionMatchInfo, VerifiedLaunchPermit,
+    Action, Clearance, Commit, EgressPermit, JunctionMatchInfo, LoopbackConfinedPermit,
+    VerifiedLaunchPermit,
 };
 
 use crate::error::KitError;
@@ -37,6 +38,22 @@ pub fn mint_verified_egress_permit(
         clearance,
         topology_crc32,
         public_only,
+    )?)
+}
+
+/// Mints a single-use [`LoopbackConfinedPermit`] strictly by consuming an authentic caller-provided
+/// `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] (rejecting `RESTRICT_NO_EGRESS`, malformed
+/// junction info, or zero `topology_crc32` fail-closed).
+///
+/// # Errors
+/// Returns [`KitError::Net`] (`EgressDenied`) when clearance validation fails.
+pub fn mint_verified_confined_loopback_permit(
+    clearance: Clearance<Action, JunctionMatchInfo>,
+    topology_crc32: u32,
+) -> Result<LoopbackConfinedPermit, KitError> {
+    Ok(LoopbackConfinedPermit::from_action_clearance(
+        clearance,
+        topology_crc32,
     )?)
 }
 
@@ -75,7 +92,7 @@ pub fn probe_verified_loopback_target(
     let permit = mint_verified_egress_permit(clearance, topology_crc32, public_only)?;
     let endpoint = loopback_target_to_endpoint(target)?;
     let connector = TcpLoopbackConnector::new(transport_config);
-    let stream = connector.connect_with_permit(endpoint, permit)?;
+    let stream = connector.connect_with_permit(endpoint, &permit)?;
     stream.shutdown_both();
     Ok(())
 }
@@ -112,13 +129,13 @@ pub fn execute_public_loopback_turn<S: EventSink>(
     topology_crc32: u32,
     sink: &mut S,
 ) -> Result<PublicTurnResult, KitError> {
-    let _permit = mint_verified_egress_permit(clearance, topology_crc32, true)?;
-    Ok(client.run_public_turn(request, sink)?)
+    let permit = mint_verified_egress_permit(clearance, topology_crc32, true)?;
+    Ok(client.run_public_turn(request, permit, sink)?)
 }
 
 /// Executes a loopback-only confined completion turn after consuming and validating an authentic
-/// caller-provided `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] (`public_only = false`),
-/// returning the Move-only redacted [`ConfinedTurnResult`].
+/// caller-provided `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] into a
+/// [`LoopbackConfinedPermit`], returning the Move-only redacted [`ConfinedTurnResult`].
 ///
 /// # Errors
 /// Returns [`KitError::Net`] (`EgressDenied`) on invalid clearance, or [`KitError::Llama`] on
@@ -130,8 +147,8 @@ pub fn execute_confined_loopback_turn<S: EventSink>(
     topology_crc32: u32,
     sink: &mut S,
 ) -> Result<ConfinedTurnResult, KitError> {
-    let _permit = mint_verified_egress_permit(clearance, topology_crc32, false)?;
-    Ok(client.run_confined_turn(request, sink)?)
+    let permit = mint_verified_confined_loopback_permit(clearance, topology_crc32)?;
+    Ok(client.run_confined_turn(request, permit, sink)?)
 }
 
 /// Spawns a verified non-shell local executable strictly by consuming an authentic caller-provided

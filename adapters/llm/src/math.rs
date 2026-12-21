@@ -1,10 +1,14 @@
-// name: adapters/llm/src/math/rope.rs
+// name: adapters/llm/src/math.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure-Rust RoPE geometry descriptors and in-place phase steering kernels bridging
-//! `Lv.2 ScaledVector64` Q0.15 steering angles onto pre-RoPE query activations (`0` `unsafe`).
+//! Pure-Rust RoPE geometry descriptors, norm-preserving phase steering kernels, and RoPE-layout
+//! Procrustes bridge (`0` external deps, `0` `unsafe`, WASM-compatible).
+//!
+//! Domain-agnostic vector geometry, PCA, CKA alignment, and 2D Procrustes primitives live in
+//! `liminika-projection` (re-exported as [`crate::projection`]).
 
 use liminika_core::ScaledVector64;
+use liminika_projection::procrustes::{PairLayout, compute_2d_procrustes_phase_deltas_rad};
 
 /// Pairing convention for Rotary Position Embeddings (RoPE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,6 +77,27 @@ impl RopeGeometry {
     pub const fn checked_q_rot_len(&self) -> Option<usize> {
         self.num_q_heads.checked_mul(self.rotary_dim)
     }
+}
+
+/// Computes per-head optimal 2D rotational phase deltas in radians (`[-PI, PI]`) aligning
+/// `source_q_rot` toward `target_q_rot` across `geom.num_q_heads`.
+#[must_use]
+pub fn compute_procrustes_phase_deltas_rad(
+    geom: RopeGeometry,
+    source_q_rot: &[f32],
+    target_q_rot: &[f32],
+) -> Vec<f32> {
+    let layout = match geom.layout {
+        RopeLayout::HalfSplit => PairLayout::HalfSplit,
+        RopeLayout::Interleaved => PairLayout::Interleaved,
+    };
+    compute_2d_procrustes_phase_deltas_rad(
+        layout,
+        geom.num_q_heads,
+        geom.rotary_dim,
+        source_q_rot,
+        target_q_rot,
+    )
 }
 
 /// Applies per-head radian rotations `deltas_rad[0..num_q_heads]` in-place across a flattened
@@ -166,8 +191,9 @@ pub fn apply_scaled_vector_rope_steering(
 
 #[cfg(test)]
 mod tests {
+    use liminika_projection::geometry::l2_norm;
+
     use super::*;
-    use crate::math::l2_norm;
 
     #[test]
     fn rope_steering_preserves_l2_norm_for_both_layouts() {

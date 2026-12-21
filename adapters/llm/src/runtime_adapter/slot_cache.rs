@@ -15,13 +15,15 @@ use liminika_runtime::{
     StorageError, validate_archive_relative_path,
 };
 
+use liminika_projection::base_prior::BasePriorProfile;
+use liminika_projection::null_calibration::NullCalibrationEnvelope;
+use liminika_projection::simhash::{SigMatchPolicy, SimHashEncoder};
+
 use crate::calibration::{
     CALIBRATION_SCHEMA_VERSION, CalibrationError, CalibrationFingerprint, CalibrationProfile,
 };
 use crate::confinement::REDACTED_LABEL;
 use crate::kernel_adapter::{DEFAULT_MEMORY_CAPACITY, LlmAdapterConfig, ShortTextMemory};
-use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
-use crate::simhash::{SigMatchPolicy, SimHashEncoder};
 
 use super::{GPU_VRAM_DELTA_BYTES, LlmRuntimeError, MAX_FOCUS_FLOOR_SLOTS, MAX_LMNKC_BYTES};
 

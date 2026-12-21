@@ -10,6 +10,8 @@
 //! - Strict RFC 8259 number lexing plus `is_finite()` validation (rejects `NaN` / `Infinity`),
 //! - Full `\uXXXX` UTF-16 surrogate-pair decoding and fail-closed rejection of lone surrogates.
 
+use std::borrow::Cow;
+
 use crate::confinement::scrub_string_capacity;
 use crate::wire_error::{JsonError, WireDialect};
 
@@ -197,13 +199,13 @@ impl<'a> JsonCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            if key == "choices" {
+            if key.as_ref() == "choices" {
                 self.parse_openai_choices(depth + 1, ev)?;
-            } else if key == "id_slot" || key == "slot_id" {
+            } else if key.as_ref() == "id_slot" || key.as_ref() == "slot_id" {
                 if saw_id_slot {
                     return Err(JsonError::UnexpectedByte { offset: self.pos });
                 }
@@ -273,11 +275,11 @@ impl<'a> JsonCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            match key.as_str() {
+            match key.as_ref() {
                 "delta" => {
                     if self.peek() == Some(b'{') {
                         self.parse_openai_delta_obj(depth + 1, ev)?;
@@ -288,8 +290,8 @@ impl<'a> JsonCursor<'a> {
                 "finish_reason" => match self.peek() {
                     Some(b'n') => self.expect_literal(b"null")?,
                     Some(b'"') => {
-                        let reason = self.parse_string()?;
-                        ev.finish_reason = Some(decode_finish_reason(&reason));
+                        let reason = self.parse_string_cow()?;
+                        ev.finish_reason = Some(decode_finish_reason(reason.as_ref()));
                     }
                     Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
                     None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
@@ -333,16 +335,14 @@ impl<'a> JsonCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            if key == "content" {
+            if key.as_ref() == "content" {
                 match self.peek() {
                     Some(b'"') => {
-                        let mut piece = self.parse_string()?;
-                        ev.text.push_str(&piece);
-                        scrub_string_capacity(&mut piece);
+                        self.parse_string_into(&mut ev.text)?;
                     }
                     Some(b'n') => self.expect_literal(b"null")?,
                     Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
@@ -379,11 +379,11 @@ impl<'a> JsonCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            if key == "content" && self.peek() == Some(b'[') {
+            if key.as_ref() == "content" && self.peek() == Some(b'[') {
                 self.parse_openai_logprobs_content_array(depth + 1, ev)?;
             } else {
                 self.skip_value(depth + 1)?;
@@ -451,11 +451,11 @@ impl<'a> JsonCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            match key.as_str() {
+            match key.as_ref() {
                 "logprob" => {
                     ev.logprob = Some(self.parse_number()?);
                 }
@@ -527,13 +527,13 @@ impl<'a> JsonCursor<'a> {
         let mut prob: Option<f64> = None;
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            if key == "logprob" {
+            if key.as_ref() == "logprob" {
                 lp = Some(self.parse_number()?);
-            } else if key == "prob" {
+            } else if key.as_ref() == "prob" {
                 prob = Some(self.parse_number()?);
             } else {
                 self.skip_value(depth + 1)?;
@@ -580,16 +580,14 @@ impl<'a> JsonCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            match key.as_str() {
+            match key.as_ref() {
                 "content" => match self.peek() {
                     Some(b'"') => {
-                        let mut piece = self.parse_string()?;
-                        ev.text.push_str(&piece);
-                        scrub_string_capacity(&mut piece);
+                        self.parse_string_into(&mut ev.text)?;
                     }
                     Some(b'n') => self.expect_literal(b"null")?,
                     Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
@@ -604,8 +602,8 @@ impl<'a> JsonCursor<'a> {
                 "stop_type" => match self.peek() {
                     Some(b'n') => self.expect_literal(b"null")?,
                     Some(b'"') => {
-                        let kind = self.parse_string()?;
-                        stop_type_reason = match kind.as_str() {
+                        let kind = self.parse_string_cow()?;
+                        stop_type_reason = match kind.as_ref() {
                             "limit" => Some(FinishReason::Length),
                             "eos" | "word" => Some(FinishReason::Stop),
                             "none" | "" => None,
@@ -666,11 +664,11 @@ impl<'a> JsonCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            match key.as_str() {
+            match key.as_ref() {
                 "prompt_ms" => {
                     timings.prompt_ms = Some(self.parse_non_negative_finite_f64()?);
                 }
@@ -757,13 +755,15 @@ impl<'a> JsonCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.parse_string_cow()?;
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            if (key == "probs" || key == "top_logprobs") && self.peek() == Some(b'[') {
+            if (key.as_ref() == "probs" || key.as_ref() == "top_logprobs")
+                && self.peek() == Some(b'[')
+            {
                 self.parse_top_logprobs_array(depth + 1, ev)?;
-            } else if key == "logprob" {
+            } else if key.as_ref() == "logprob" {
                 ev.logprob = Some(self.parse_number()?);
             } else {
                 self.skip_value(depth + 1)?;
@@ -795,7 +795,7 @@ impl<'a> JsonCursor<'a> {
                 }
                 loop {
                     self.skip_ws();
-                    let _ = self.parse_string()?;
+                    self.skip_string()?;
                     self.skip_ws();
                     self.expect_byte(b':')?;
                     self.skip_value(depth + 1)?;
@@ -835,10 +835,7 @@ impl<'a> JsonCursor<'a> {
                 }
                 Ok(())
             }
-            Some(b'"') => {
-                let _ = self.parse_string()?;
-                Ok(())
-            }
+            Some(b'"') => self.skip_string(),
             Some(b't') => self.expect_literal(b"true"),
             Some(b'f') => self.expect_literal(b"false"),
             Some(b'n') => self.expect_literal(b"null"),
@@ -878,72 +875,142 @@ impl<'a> JsonCursor<'a> {
         Ok(())
     }
 
-    fn parse_string(&mut self) -> Result<String, JsonError> {
+    fn parse_string_cow(&mut self) -> Result<Cow<'a, str>, JsonError> {
         self.expect_byte(b'"')?;
-        let mut out = String::new();
+        let start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
+                let slice = &self.src[start..self.pos];
                 self.pos += 1;
-                return Ok(out);
+                return Ok(Cow::Borrowed(slice));
             }
             if b < 0x20 {
                 return Err(JsonError::UnexpectedByte { offset: self.pos });
             }
             if b == b'\\' {
-                let esc_start = self.pos;
-                self.pos += 1;
-                let Some(esc) = self.peek() else {
-                    return Err(JsonError::UnexpectedEof { offset: self.pos });
-                };
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0C'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4(esc_start)?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.pos + 2 > self.bytes.len()
-                                || self.bytes[self.pos] != b'\\'
-                                || self.bytes[self.pos + 1] != b'u'
-                            {
-                                return Err(JsonError::InvalidEscape { offset: esc_start });
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex4(esc_start)?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(JsonError::InvalidEscape { offset: esc_start });
-                            }
-                            let combined = 0x10000
-                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            let ch = char::from_u32(combined)
-                                .ok_or(JsonError::InvalidEscape { offset: esc_start })?;
-                            out.push(ch);
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(JsonError::InvalidEscape { offset: esc_start });
-                        } else {
-                            let ch = char::from_u32(u32::from(code))
-                                .ok_or(JsonError::InvalidEscape { offset: esc_start })?;
-                            out.push(ch);
-                        }
-                    }
-                    _ => return Err(JsonError::InvalidEscape { offset: esc_start }),
-                }
-                continue;
+                let mut out = String::with_capacity(self.pos - start + 16);
+                out.push_str(&self.src[start..self.pos]);
+                self.parse_string_tail_into(&mut out)?;
+                return Ok(Cow::Owned(out));
             }
-            let Some(ch) = self.src[self.pos..].chars().next() else {
-                return Err(JsonError::UnexpectedEof { offset: self.pos });
-            };
-            out.push(ch);
-            self.pos += ch.len_utf8();
+            self.pos += 1;
         }
         Err(JsonError::UnexpectedEof { offset: self.pos })
+    }
+
+    fn parse_string_into(&mut self, out: &mut String) -> Result<(), JsonError> {
+        self.expect_byte(b'"')?;
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                out.push_str(&self.src[start..self.pos]);
+                self.pos += 1;
+                return Ok(());
+            }
+            if b < 0x20 {
+                return Err(JsonError::UnexpectedByte { offset: self.pos });
+            }
+            if b == b'\\' {
+                out.push_str(&self.src[start..self.pos]);
+                return self.parse_string_tail_into(out);
+            }
+            self.pos += 1;
+        }
+        Err(JsonError::UnexpectedEof { offset: self.pos })
+    }
+
+    fn parse_string_tail_into(&mut self, out: &mut String) -> Result<(), JsonError> {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(());
+            }
+            if b < 0x20 {
+                return Err(JsonError::UnexpectedByte { offset: self.pos });
+            }
+            if b == b'\\' {
+                let ch = self.decode_escape_char()?;
+                out.push(ch);
+                continue;
+            }
+            let chunk_start = self.pos;
+            while self.pos < self.bytes.len() {
+                let c = self.bytes[self.pos];
+                if c == b'"' || c == b'\\' || c < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push_str(&self.src[chunk_start..self.pos]);
+        }
+        Err(JsonError::UnexpectedEof { offset: self.pos })
+    }
+
+    fn skip_string(&mut self) -> Result<(), JsonError> {
+        self.expect_byte(b'"')?;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(());
+            }
+            if b < 0x20 {
+                return Err(JsonError::UnexpectedByte { offset: self.pos });
+            }
+            if b == b'\\' {
+                let _ = self.decode_escape_char()?;
+                continue;
+            }
+            self.pos += 1;
+        }
+        Err(JsonError::UnexpectedEof { offset: self.pos })
+    }
+
+    fn decode_escape_char(&mut self) -> Result<char, JsonError> {
+        let esc_start = self.pos;
+        self.pos += 1;
+        let Some(esc) = self.peek() else {
+            return Err(JsonError::UnexpectedEof { offset: self.pos });
+        };
+        self.pos += 1;
+        match esc {
+            b'"' => Ok('"'),
+            b'\\' => Ok('\\'),
+            b'/' => Ok('/'),
+            b'b' => Ok('\x08'),
+            b'f' => Ok('\x0C'),
+            b'n' => Ok('\n'),
+            b'r' => Ok('\r'),
+            b't' => Ok('\t'),
+            b'u' => {
+                let code = self.parse_hex4(esc_start)?;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if self.pos + 2 > self.bytes.len()
+                        || self.bytes[self.pos] != b'\\'
+                        || self.bytes[self.pos + 1] != b'u'
+                    {
+                        return Err(JsonError::InvalidEscape { offset: esc_start });
+                    }
+                    self.pos += 2;
+                    let low = self.parse_hex4(esc_start)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(JsonError::InvalidEscape { offset: esc_start });
+                    }
+                    let combined =
+                        0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                    char::from_u32(combined).ok_or(JsonError::InvalidEscape { offset: esc_start })
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    Err(JsonError::InvalidEscape { offset: esc_start })
+                } else {
+                    char::from_u32(u32::from(code))
+                        .ok_or(JsonError::InvalidEscape { offset: esc_start })
+                }
+            }
+            _ => Err(JsonError::InvalidEscape { offset: esc_start }),
+        }
     }
 
     fn parse_hex4(&mut self, err_offset: usize) -> Result<u16, JsonError> {

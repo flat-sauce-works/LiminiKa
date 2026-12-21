@@ -15,11 +15,12 @@ use liminika_kernel::PORT_ROLE_ANCHOR;
 use liminika_liminal::{Lacuna, TemporalKind};
 use liminika_llm::{
     CalibrationConfig, CalibrationFingerprint, CalibrationProfile, GPU_VRAM_DELTA_BYTES,
-    LlmSlotCache, PagedLlmRuntime, RopeGeometry, RopeLayout, SidecarTurnInput, SigMatchPolicy,
-    SimHashMode, SlotMatchConfig, build_public_llm_topology, calibrate_from_probes,
+    LlmSlotCache, PagedLlmRuntime, RopeGeometry, RopeLayout, SidecarTurnInput, SlotMatchConfig,
+    build_public_llm_topology, calibrate_from_probes,
 };
 use liminika_projection::{
-    DEFAULT_SIMHASH_SEED, RademacherSimHash, SimHashEncoder, SimHashProjection,
+    DEFAULT_SIMHASH_SEED, RademacherSimHash, SigMatchPolicy, SimHashEncoder, SimHashMode,
+    SimHashProjection,
 };
 use liminika_runtime::{
     AbsenceClockMode, DecayUnitSec, ExecutorSlotId, GraphBlueprint, NoopStateStore, PageLocator,

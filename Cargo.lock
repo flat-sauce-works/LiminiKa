@@ -315,7 +315,6 @@ dependencies = [
  "liminika-liminal",
  "liminika-llm",
  "liminika-platform-net",
- "liminika-platform-process",
  "liminika-runtime",
 ]
 

@@ -21,7 +21,7 @@ use liminika_liminal::{
     PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
 };
 use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
-use liminika_runtime::{EgressPermit, NetError};
+use liminika_runtime::{EgressPermit, LoopbackConfinedPermit, NetError};
 
 fn step_for_action_clearance(
     port_tags: PolicyTag,
@@ -82,23 +82,36 @@ fn real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forge
         );
     }
 
-    // 2. Zero topology_crc32 fails closed at permit minting.
+    // 2. Zero topology_crc32 fails closed on BOTH EgressPermit and LoopbackConfinedPermit.
     let zero_crc_action =
         step_for_action_clearance(PolicyTag::NONE, 0).expect("clean action clearance");
     assert_eq!(
         EgressPermit::from_action_clearance(zero_crc_action, 0, true).unwrap_err(),
         NetError::EgressDenied
     );
+    let zero_crc_confined = step_for_action_clearance(
+        PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+    )
+    .expect("confined action clearance");
+    assert_eq!(
+        LoopbackConfinedPermit::from_action_clearance(zero_crc_confined, 0).unwrap_err(),
+        NetError::EgressDenied
+    );
 
-    // 3. Clean public Action clearance -> EgressPermit -> real loopback TCP connection succeeds.
+    // 3. Clean public Action clearance -> EgressPermit -> real loopback TCP connection succeeds,
+    //    and local confined Action clearance -> LoopbackConfinedPermit -> real loopback TCP
+    //    connection succeeds (separate permit type from EgressPermit).
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let port = listener.local_addr().expect("local addr").port();
     let server = thread::spawn(move || {
-        let (mut sock, _) = listener.accept().expect("accept loopback client");
-        let mut buf = [0u8; 4];
-        sock.read_exact(&mut buf).expect("read ping");
-        assert_eq!(&buf, b"PING");
-        sock.write_all(b"PONG").expect("write pong");
+        for expected in [b"PING", b"CONF"] {
+            let (mut sock, _) = listener.accept().expect("accept loopback client");
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).expect("read ping");
+            assert_eq!(&buf, expected);
+            sock.write_all(b"PONG").expect("write pong");
+        }
     });
 
     let action = step_for_action_clearance(PolicyTag::NONE, 0).expect("clean action clearance");
@@ -110,12 +123,29 @@ fn real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forge
     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
     let ep = LoopbackEndpoint::ipv4_loopback(port).expect("valid loopback endpoint");
     let mut stream = conn
-        .connect_with_permit(ep, permit)
+        .connect_with_permit(ep, &permit)
         .expect("loopback connect with verified EgressPermit must succeed");
     stream.write_all(b"PING").expect("write ping");
     let mut reply = [0u8; 4];
     stream.read_exact(&mut reply).expect("read pong");
     assert_eq!(&reply, b"PONG");
     stream.shutdown_both();
+
+    let confined_action = step_for_action_clearance(
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+    )
+    .expect("confined action clearance");
+    let confined_permit =
+        LoopbackConfinedPermit::from_action_clearance(confined_action, 0xCAFE_BABE)
+            .expect("confined action mints LoopbackConfinedPermit");
+    assert_eq!(confined_permit.topology_crc32(), 0xCAFE_BABE);
+    let mut conf_stream = conn
+        .connect_confined_loopback(ep, &confined_permit)
+        .expect("loopback connect with verified LoopbackConfinedPermit must succeed");
+    conf_stream.write_all(b"CONF").expect("write confined ping");
+    conf_stream.read_exact(&mut reply).expect("read pong");
+    assert_eq!(&reply, b"PONG");
+    conf_stream.shutdown_both();
     server.join().expect("server thread");
 }

@@ -381,7 +381,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-04",
         slug: "no-std-zero-float-wasm",
-        title: "`#![no_std]`, Zero-Float, Zero-std::fs, and 7-Crate WASM Portability",
+        title: "`#![no_std]`, Zero-Float, Zero-std::fs, and 8-Crate WASM Portability",
         scope: "Lv.0..=Lv.3 + Adapters",
         branch: EnvelopeBranch::Static,
         segment: CircularSegment::EnvelopeSystem,
@@ -432,7 +432,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-05",
         slug: "forbid-unsafe-ffi-miri",
-        title: "14/15 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
+        title: "16/17 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
         scope: "Workspace + FFI",
         branch: EnvelopeBranch::Physical,
         segment: CircularSegment::EnvelopeSystem,
@@ -727,7 +727,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "apps/liminika/cli/tests/spec_and_package.rs",
-                fn_name: "real_disk_lmnkl_v3_epoch_reload_matches_ram_lru_hit_bit_exact",
+                fn_name: "real_disk_lmnkl_v1_epoch_reload_matches_ram_lru_hit_bit_exact",
                 allow_ignored: false,
             },
             VerificationAnchor::LocalHardwareE2E {

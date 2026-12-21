@@ -27,8 +27,10 @@ use liminika_candle_eval::report::{json_f64, write_json_report};
 use liminika_candle_eval::ruler::{
     EvalLang, GCSO_RULER_SECTION_INDICES, extract_markdown_sections,
 };
-use liminika_llm::projection::alignment::linear_gram_alignment;
-use liminika_llm::{active_layers_mask, default_startup_prior_probes, select_layers_by_cka};
+use liminika_llm::default_startup_prior_probes;
+use liminika_llm::projection::alignment::{
+    active_stages_mask, linear_gram_alignment, select_stages_by_alignment,
+};
 use serde_json::{Value, json};
 
 const TEACHER_SYSTEM_PROMPT: &str = "You extract short verification anchors from one section of a \
@@ -484,7 +486,7 @@ fn cmd_gram_extract(opts: &HashMap<String, String>) -> DynResult<()> {
     let out = PathBuf::from(need(opts, "out")?);
     let backend = LiveBackend::load_with_config(kind, &repo_root()?, model_cfg(opts)?)?;
     let nl = backend.num_layers();
-    let mask = active_layers_mask(nl);
+    let mask = active_stages_mask(nl);
     let mut per_layer: Vec<Vec<f32>> = vec![Vec::new(); nl];
     let mut dim = 0usize;
     for (i, text) in items.texts.iter().enumerate() {
@@ -623,10 +625,10 @@ fn cmd_gram_align(opts: &HashMap<String, String>) -> DynResult<()> {
             .map(|l| l[..n_probes.min(l.len())].to_vec())
             .collect()
     };
-    let t_sel = select_layers_by_cka(&probes_of(&t_layers), 4);
-    let s_sel = select_layers_by_cka(&probes_of(&s_layers), 4);
+    let t_sel = select_stages_by_alignment(&probes_of(&t_layers), 4);
+    let s_sel = select_stages_by_alignment(&probes_of(&s_layers), 4);
     let t_list: Vec<usize> = (0..t.n_layers)
-        .filter(|l| (t_sel.layer_mask >> l) & 1 == 1)
+        .filter(|l| (t_sel.stage_mask >> l) & 1 == 1)
         .collect();
     let band_start = (s.n_layers * 35) / 100;
     let mut chosen: Vec<(usize, usize, f32)> = Vec::new();
@@ -640,7 +642,7 @@ fn cmd_gram_align(opts: &HashMap<String, String>) -> DynResult<()> {
     }
     let guided_mask = chosen.iter().fold(0u64, |m, c| m | (1u64 << c.1));
     let self_list: Vec<usize> = (0..s.n_layers)
-        .filter(|l| (s_sel.layer_mask >> l) & 1 == 1)
+        .filter(|l| (s_sel.stage_mask >> l) & 1 == 1)
         .collect();
 
     // Per-item geometric divergence over the chosen layer pairs.
@@ -695,7 +697,7 @@ fn cmd_gram_align(opts: &HashMap<String, String>) -> DynResult<()> {
         "alignment_matrix": matrix,
         "teacher_contour_layers": t_list,
         "student_self_selected_layers": self_list,
-        "student_self_mask_hex": format!("0x{:08X}", s_sel.layer_mask),
+        "student_self_mask_hex": format!("0x{:08X}", s_sel.stage_mask),
         "student_candidate_band_start": band_start,
         "guided_pairs": chosen.iter().map(|c| json!({
             "teacher_layer": c.0,

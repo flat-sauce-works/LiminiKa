@@ -469,18 +469,9 @@ impl PathCollisionIndex {
     }
 }
 
-/// Checks whether two validated Track A relative paths collide across OSes via ASCII case-folding
-/// (on either the leaf name or any intermediate directory segment) or file-vs-directory prefix
-/// overlap.
-///
-/// Identical exact-case paths return `Ok(())` so callers such as [`crate::ports::RawSlotStore`]
-/// can overwrite or read an existing slot while callers requiring uniqueness (archives, topology
-/// state locators) check exact equality separately.
-///
-/// # Errors
-/// Returns [`PathGuardError::DisallowedPathSyntax`] with [`PathSyntaxReason::CaseFoldingCollision`]
-/// or [`PathSyntaxReason::FileDirectoryCollision`] on any cross-OS collision.
-pub fn check_relative_path_pair_collision(
+/// Pairwise cross-OS path collision reference used to verify [`PathCollisionIndex`] parity.
+#[cfg(test)]
+fn check_relative_path_pair_collision(
     existing: &str,
     candidate: &str,
 ) -> Result<(), PathGuardError> {

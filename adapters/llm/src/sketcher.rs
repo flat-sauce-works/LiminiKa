@@ -226,10 +226,13 @@ fn splitmix64(mut x: u64) -> u64 {
 pub struct StreamSketcher {
     features: BTreeMap<u64, SketchFeature>,
     sig_acc: [f64; 32],
-    ascii_buf: String,
+    ascii_buf: [u8; MAX_ASCII_TOKEN_CHARS],
+    ascii_len: u8,
     non_ascii_prev: [Option<char>; 2],
     script_run_kind: NonAsciiScript,
-    script_run_buf: String,
+    script_run_buf: [u8; MAX_SCRIPT_RUN_CHARS * 4],
+    script_run_len: u8,
+    script_run_chars: u8,
     ascii_alnum_chars: u32,
     non_ascii_alnum_chars: u32,
     primary_atoms: u32,
@@ -248,10 +251,13 @@ impl StreamSketcher {
         Self {
             features: BTreeMap::new(),
             sig_acc: [0.0_f64; 32],
-            ascii_buf: String::new(),
+            ascii_buf: [0u8; MAX_ASCII_TOKEN_CHARS],
+            ascii_len: 0,
             non_ascii_prev: [None, None],
             script_run_kind: NonAsciiScript::None,
-            script_run_buf: String::new(),
+            script_run_buf: [0u8; MAX_SCRIPT_RUN_CHARS * 4],
+            script_run_len: 0,
+            script_run_chars: 0,
             ascii_alnum_chars: 0,
             non_ascii_alnum_chars: 0,
             primary_atoms: 0,
@@ -298,8 +304,12 @@ impl StreamSketcher {
                 if ch.is_ascii_alphanumeric() {
                     self.ascii_alnum_chars = self.ascii_alnum_chars.saturating_add(1);
                 }
-                self.ascii_buf.push(ch);
-                if self.ascii_buf.len() >= MAX_ASCII_TOKEN_CHARS {
+                let idx = usize::from(self.ascii_len);
+                if idx < MAX_ASCII_TOKEN_CHARS {
+                    self.ascii_buf[idx] = ch as u8;
+                    self.ascii_len += 1;
+                }
+                if usize::from(self.ascii_len) >= MAX_ASCII_TOKEN_CHARS {
                     self.flush_ascii_token();
                 }
             } else {
@@ -360,8 +370,15 @@ impl StreamSketcher {
                 self.flush_script_run();
                 self.script_run_kind = script;
             }
-            self.script_run_buf.push(ch);
-            if self.script_run_buf.chars().count() >= MAX_SCRIPT_RUN_CHARS {
+            let mut enc = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut enc).as_bytes();
+            let pos = usize::from(self.script_run_len);
+            if pos + encoded.len() <= self.script_run_buf.len() {
+                self.script_run_buf[pos..pos + encoded.len()].copy_from_slice(encoded);
+                self.script_run_len += encoded.len() as u8;
+                self.script_run_chars += 1;
+            }
+            if usize::from(self.script_run_chars) >= MAX_SCRIPT_RUN_CHARS {
                 self.flush_script_run();
             }
         } else {
@@ -375,26 +392,33 @@ impl StreamSketcher {
     }
 
     fn flush_script_run(&mut self) {
-        if self.script_run_buf.is_empty() {
-            self.script_run_kind = NonAsciiScript::None;
+        let len = usize::from(self.script_run_len);
+        let char_len = usize::from(self.script_run_chars);
+        self.script_run_len = 0;
+        self.script_run_chars = 0;
+        self.script_run_kind = NonAsciiScript::None;
+        if len == 0 || char_len < 2 {
             return;
         }
-        let run = core::mem::take(&mut self.script_run_buf);
-        self.script_run_kind = NonAsciiScript::None;
-        let char_len = run.chars().count();
-        if char_len >= 2 {
-            self.record_feature(FeatureKind::NonAsciiRun, run.as_bytes(), true);
-        }
+        let mut copy = [0u8; MAX_SCRIPT_RUN_CHARS * 4];
+        copy[..len].copy_from_slice(&self.script_run_buf[..len]);
+        self.record_feature(FeatureKind::NonAsciiRun, &copy[..len], true);
     }
 
     fn flush_ascii_token(&mut self) {
-        if self.ascii_buf.is_empty() {
+        let raw_len = usize::from(self.ascii_len);
+        if raw_len == 0 {
             return;
         }
-        let raw = core::mem::take(&mut self.ascii_buf);
+        self.ascii_len = 0;
+        let mut raw_buf = [0u8; MAX_ASCII_TOKEN_CHARS];
+        raw_buf[..raw_len].copy_from_slice(&self.ascii_buf[..raw_len]);
+        let Ok(raw) = core::str::from_utf8(&raw_buf[..raw_len]) else {
+            return;
+        };
         let leading_dot = raw.starts_with('.')
             && raw.len() >= 3
-            && raw[1..].chars().all(|c| c.is_ascii_alphanumeric());
+            && raw[1..].bytes().all(|b| b.is_ascii_alphanumeric());
         let trimmed = if leading_dot {
             raw.trim_end_matches(['.', '-', '/', '='])
         } else {
@@ -404,21 +428,33 @@ impl StreamSketcher {
             return;
         }
 
-        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        let trimmed_bytes = trimmed.as_bytes();
+        let has_digit = trimmed_bytes.iter().any(|b| b.is_ascii_digit());
         let has_struct_sep = leading_dot
-            || trimmed
-                .bytes()
+            || trimmed_bytes
+                .iter()
                 .any(|b| matches!(b, b'_' | b'/' | b'=' | b'.'));
-        let is_acronym = trimmed.len() >= 2
-            && trimmed.len() <= 8
-            && trimmed.bytes().all(|b| b.is_ascii_uppercase());
-        let lowered = trimmed.to_ascii_lowercase();
+        let is_acronym = trimmed_bytes.len() >= 2
+            && trimmed_bytes.len() <= 8
+            && trimmed_bytes.iter().all(|b| b.is_ascii_uppercase());
+
+        let mut lowered_buf = [0u8; MAX_ASCII_TOKEN_CHARS];
+        let lower_len = trimmed_bytes.len();
+        for (dst, &src) in lowered_buf[..lower_len]
+            .iter_mut()
+            .zip(trimmed_bytes.iter())
+        {
+            *dst = src.to_ascii_lowercase();
+        }
+        let Ok(lowered) = core::str::from_utf8(&lowered_buf[..lower_len]) else {
+            return;
+        };
 
         if has_digit || has_struct_sep || is_acronym {
             self.record_feature(FeatureKind::ExactSymbol, lowered.as_bytes(), true);
             // Also index sub-parts of compound identifiers (e.g. `beta_q7` -> `beta`, `q7`).
-            if trimmed
-                .bytes()
+            if trimmed_bytes
+                .iter()
                 .any(|b| matches!(b, b'_' | b'-' | b'/' | b'=' | b'.'))
             {
                 for part in lowered.split(['_', '-', '/', '=', '.']) {
@@ -436,7 +472,7 @@ impl StreamSketcher {
             return;
         }
 
-        if lowered.len() < 3 || is_ascii_stopword(&lowered) {
+        if lowered.len() < 3 || is_ascii_stopword(lowered) {
             return;
         }
 

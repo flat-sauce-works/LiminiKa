@@ -756,7 +756,7 @@ fn all_example_lmnk_specs_execute_inside_runtime_and_verify_hierarchy_timescale(
 }
 
 #[test]
-fn real_disk_lmnkl_v3_epoch_reload_matches_ram_lru_hit_bit_exact() {
+fn real_disk_lmnkl_v1_epoch_reload_matches_ram_lru_hit_bit_exact() {
     use liminika_kernel::{KernelInput, StepBudget};
     use liminika_liminal::{LACUNA_CODE_INTERIOR, LogicalEpoch, ScopeFrame};
     use liminika_runtime::{

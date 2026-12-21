@@ -8,7 +8,7 @@ use std::io::Cursor;
 
 use libfuzzer_sys::fuzz_target;
 use liminika_llama::{LoopbackEndpoint, loopback_endpoint_to_target};
-use liminika_llm::http::{StreamControl, stream_http_sse, write_http_post_request};
+use liminika_llm::http::{StreamControl, stream_http_sse, write_http_post_request_with_auth};
 use liminika_llm::json_stream::{TokenEvent, parse_sse_json_event};
 use liminika_llm::stream_arbiter::{ArbiterConfig, UpwardInterpreter, compute_entropy_and_margin};
 use liminika_llm::wire_error::{LoopbackTarget, WireDialect, WireProtocolError};
@@ -47,7 +47,14 @@ fuzz_target!(|data: &[u8]| {
         }
         if let Ok(target) = LoopbackTarget::parse_numeric_loopback("127.0.0.1:8080") {
             let mut sink = Vec::new();
-            let _ = write_http_post_request(&mut sink, target, text, "application/json", b"{}");
+            let _ = write_http_post_request_with_auth(
+                &mut sink,
+                target,
+                text,
+                "application/json",
+                None,
+                b"{}",
+            );
         }
         let logprobs: Vec<f64> = data
             .chunks_exact(8)

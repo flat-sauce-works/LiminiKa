@@ -30,11 +30,12 @@ use liminika_candle_eval::report::{json_f64, write_json_report};
 use liminika_candle_eval::telemetry::{
     compute_ministral_dir_hash as compute_dir_model_hash, compute_single_file_hash, vram_load_q15,
 };
+use liminika_llm::projection::{SigMatchPolicy, SimHashMode, active_stages_mask};
 use liminika_llm::{
     CalibrationConfig, CalibrationError, CalibrationFingerprint, CalibrationProfile,
     CorpusAnchorInput, CorpusRegime, GroundedCorpus, LlmAdapterConfig, LlmKernelAdapter,
-    LlmTurnInput, RopeGeometry, RopeLayout, SigMatchPolicy, SimHashMode, active_layers_mask,
-    calibrate_from_probes, default_startup_prior_probes, scaled_vector_phase_deltas_rad,
+    LlmTurnInput, RopeGeometry, RopeLayout, calibrate_from_probes, default_startup_prior_probes,
+    scaled_vector_phase_deltas_rad,
 };
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
@@ -659,7 +660,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         art
     } else {
         let t_cold = Instant::now();
-        let cka_mask = active_layers_mask(num_layers) & !active_layers_mask(skip_low);
+        let cka_mask = active_stages_mask(num_layers) & !active_stages_mask(skip_low);
         let mut per_layer: Vec<Vec<Vec<f32>>> = (0..num_layers)
             .map(|_| Vec::with_capacity(probes.len()))
             .collect();

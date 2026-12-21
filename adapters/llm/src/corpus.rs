@@ -4,7 +4,9 @@
 //! Clean `Lv.3` grounded corpus & Guard anti-phase steering layer (`0` external deps, `0` `unsafe`).
 //!
 //! Connects external fact/persona/guard statements to the pure `Lv.0 -> Lv.1 -> Lv.2` stack via
-//! calibrated [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`SimHashEncoder`], single-path
+//! calibrated [`liminika_projection::base_prior::BasePriorProfile`],
+//! [`liminika_projection::null_calibration::NullCalibrationEnvelope`],
+//! [`liminika_projection::simhash::SimHashEncoder`], single-path
 //! `step_kernel`, [`LlmContourProjector`], and clearance-gated [`DeepRopeSteerer`].
 
 use liminika_core::{ScaledVector64, VECTOR_LEN};
@@ -18,17 +20,20 @@ use liminika_liminal::{
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
 };
 
+use liminika_projection::geometry::cosine_similarity;
+use liminika_projection::null_calibration::{
+    MAD_TO_SIGMA, NullCalibrationEnvelope, RobustScalarSummary,
+};
+use liminika_projection::procrustes::quantize_phase_deltas_q7;
+use liminika_projection::simhash::{SigMatchPolicy, SimHashEncoder};
+
 use crate::calibration::CalibrationProfile;
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::kernel_adapter::{
     LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, PORT_ANCHOR, PORT_RESIDUAL, PORT_SECRET,
     PORT_USER_INPUT, build_confined_llm_topology,
 };
-use crate::math::{
-    RopeGeometry, compute_procrustes_phase_deltas_rad, cosine_similarity, quantize_phase_deltas_q7,
-};
-use crate::pooling::{MAD_TO_SIGMA, NullCalibrationEnvelope, RobustScalarSummary};
-use crate::simhash::{SigMatchPolicy, SimHashEncoder};
+use crate::math::{RopeGeometry, compute_procrustes_phase_deltas_rad};
 use crate::steerer::DeepRopeSteerer;
 
 /// Semantic role of one grounded corpus anchor.
@@ -784,7 +789,7 @@ mod tests {
     use super::*;
     use crate::calibration::{CalibrationConfig, CalibrationFingerprint, calibrate_from_probes};
     use crate::math::RopeLayout;
-    use crate::simhash::SimHashMode;
+    use liminika_projection::simhash::SimHashMode;
 
     fn synth(dim: usize, seed: u64) -> Vec<f32> {
         let mut s = seed;

@@ -21,8 +21,7 @@ name = "liminika"
 path = "src/main.rs"
 
 [dependencies]
-liminika-kit = { version = "0.10.0", path = "../kit" }
-liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
+liminika-kit = { version = "0.10.0", path = "../kit", default-features = false }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
 
 [dev-dependencies]
@@ -31,6 +30,7 @@ liminika-kernel = { version = "0.10.0", path = "../../../substrate/abstraction/k
 liminika-liminal = { version = "0.10.0", path = "../../../substrate/abstraction/liminal" }
 liminika-platform-crypto = { version = "0.10.0", path = "../../../platform/crypto" }
 liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs" }
+liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
 liminika-spec = { version = "0.10.0", path = "../../../substrate/interpretation/spec" }
 
 [package.metadata.liminika]

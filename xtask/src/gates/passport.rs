@@ -35,7 +35,7 @@ const ALLOWED_PASSPORT_KEYS: &[&str] = &["role", "envelope_profile", "unsafe_pol
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedPassport {
     /// Declared crate role (`core_runtime`, `portable_adapter`, `workload_adapter`,
-    /// `runtime_bridge`, or `tooling`).
+    /// `platform_layer`, `app_shell`, or `tooling`).
     pub role: CrateRole,
     /// Declared conformance profile.
     pub envelope_profile: EnvelopeProfile,
@@ -497,7 +497,7 @@ envelope_profile = "platform_layer"
 unsafe_policy = "forbid"
 "#;
         let (p_net, v_net) = validate_crate_passport_manifest(plat_net, "platform/net", None);
-        assert!(v_net.is_empty(), "valid platform bridge failed: {v_net:?}");
+        assert!(v_net.is_empty(), "valid platform layer failed: {v_net:?}");
         assert_eq!(
             p_net,
             Some(ParsedPassport {

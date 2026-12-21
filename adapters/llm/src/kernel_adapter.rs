@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> Lv.3` LLM kernel adapter ([`LlmKernelAdapter`]) combining
-//! [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`RademacherSimHash`], single-path
+//! [`liminika_projection::base_prior::BasePriorProfile`],
+//! [`liminika_projection::null_calibration::NullCalibrationEnvelope`],
+//! [`liminika_projection::simhash::RademacherSimHash`], single-path
 //! `step_kernel`, `BoundBank<2>`, `TraceBank<16>`, clearance-gated
 //! [`DeepRopeSteerer`], [`LlmContourProjector`], and lightweight [`ShortTextMemory`] with zero
 //! external dependencies and zero hardcoded keywords.
@@ -27,12 +29,16 @@ use liminika_liminal::{
     propagate_upward,
 };
 
+use liminika_projection::base_prior::BasePriorProfile;
+use liminika_projection::geometry::cosine_similarity;
+use liminika_projection::null_calibration::NullCalibrationEnvelope;
+use liminika_projection::simhash::{
+    FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy, SimHashEncoder,
+};
+
 use crate::calibration::CalibrationProfile;
 use crate::confinement::scrub_string_capacity;
 use crate::contour::{LlmContourDirective, LlmContourProjector};
-use crate::math::cosine_similarity;
-use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
-use crate::simhash::{FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy, SimHashEncoder};
 use crate::steerer::DeepRopeSteerer;
 
 /// Port index 0: host-pinned self-anchor (`POLICY_TAG_PINNED_GUARD | RESTRICT_PINNED`).
@@ -1066,15 +1072,15 @@ mod tests {
         CalibrationProfile {
             fingerprint: CalibrationFingerprint::new(1, [0u8; 32], &["probe"], geom),
             layer_mask: 0b1010,
-            simhash_seed: crate::simhash::DEFAULT_SIMHASH_SEED,
+            simhash_seed: liminika_projection::simhash::DEFAULT_SIMHASH_SEED,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,
             steer_max_rad: 0.12,
             base_prior,
             envelope,
             neutral_refs,
             lane_steering,
-            simhash_projection: crate::simhash::SimHashProjection::RandomRademacher {
-                seed: crate::simhash::DEFAULT_SIMHASH_SEED,
+            simhash_projection: liminika_projection::simhash::SimHashProjection::RandomRademacher {
+                seed: liminika_projection::simhash::DEFAULT_SIMHASH_SEED,
             },
         }
     }
@@ -1218,7 +1224,7 @@ mod tests {
             prior_rank: 2,
             steer_max_rad: 0.12,
             sig_policy: SigMatchPolicy::SUBBAND_4X4,
-            simhash_mode: crate::simhash::SimHashMode::AlignedRademacher,
+            simhash_mode: liminika_projection::simhash::SimHashMode::AlignedRademacher,
         };
         let art = calibrate_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
         let adapter = LlmKernelAdapter::from_calibration(&art, LlmAdapterConfig::default());

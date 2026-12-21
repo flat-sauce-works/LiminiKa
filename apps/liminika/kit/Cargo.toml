@@ -16,12 +16,16 @@ description = "Official R2 workflow facade kit wiring LiminiKa runtime, Slot Sea
 name = "liminika_kit"
 path = "src/lib.rs"
 
+[features]
+default = ["llama"]
+llama = ["dep:liminika-llama", "dep:liminika-llm", "dep:liminika-platform-net"]
+
 [dependencies]
-liminika-llama = { version = "0.10.0", path = "../llama" }
-liminika-llm = { version = "0.10.0", path = "../../../adapters/llm" }
+liminika-llama = { version = "0.10.0", path = "../llama", optional = true }
+liminika-llm = { version = "0.10.0", path = "../../../adapters/llm", optional = true }
 liminika-platform-crypto = { version = "0.10.0", path = "../../../platform/crypto" }
 liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs" }
-liminika-platform-net = { version = "0.10.0", path = "../../../platform/net" }
+liminika-platform-net = { version = "0.10.0", path = "../../../platform/net", optional = true }
 liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
 liminika-spec = { version = "0.10.0", path = "../../../substrate/interpretation/spec" }

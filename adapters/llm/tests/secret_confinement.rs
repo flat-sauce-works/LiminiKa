@@ -201,10 +201,10 @@ fn egress_blocked_outcome_metadata_paired_run_zero_leak() {
     use liminika_llm::calibration::{CalibrationFingerprint, CalibrationProfile};
     use liminika_llm::kernel_adapter::{LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput};
     use liminika_llm::math::{RopeGeometry, RopeLayout};
-    use liminika_llm::pooling::{
-        BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
+    use liminika_llm::pooling::{NullProbeSample, ScriptGroup, fit_null_envelope_from_probes};
+    use liminika_projection::{
+        BasePriorProfile, DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection,
     };
-    use liminika_llm::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
 
     const DIM: usize = 64;
     fn synth(seed: u64) -> Vec<f32> {
@@ -1012,10 +1012,10 @@ space hub_with_view {
     ) {
         use liminika_llm::calibration::{CalibrationFingerprint, CalibrationProfile};
         use liminika_llm::math::{RopeGeometry, RopeLayout};
-        use liminika_llm::pooling::{
-            BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
+        use liminika_llm::pooling::{NullProbeSample, ScriptGroup, fit_null_envelope_from_probes};
+        use liminika_projection::{
+            BasePriorProfile, DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection,
         };
-        use liminika_llm::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
 
         const DIM: usize = 64;
         fn synth(seed: u64) -> Vec<f32> {

@@ -25,8 +25,9 @@ pub mod transport;
 pub use liminika_llm::{http, json_stream, stream_arbiter, wire, wire_error};
 
 pub use self::client::{
-    CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, MAX_TRANSIENT_RETRIES,
-    PublicTurnResult, SidecarClientConfig, SsePostParams, StreamTransport, TransportTurnTiming,
+    CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, LoopbackPermitRef,
+    MAX_TRANSIENT_RETRIES, PublicTurnResult, SidecarClientConfig, SsePostParams, StreamTransport,
+    TransportTurnTiming,
 };
 pub use self::error::{HttpError, JsonError, LlamaClientError, WireProtocolError};
 pub use self::runtime_telemetry::{
@@ -36,8 +37,8 @@ pub use self::runtime_telemetry::{
 pub use self::transport::TcpLoopbackTransport;
 pub use liminika_llm::http::{
     DEFAULT_MAX_RESPONSE_BYTES, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES, StreamCompletionSummary,
-    StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty,
-    write_http_post_empty_with_auth, write_http_post_request, write_http_post_request_with_auth,
+    StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty_with_auth,
+    write_http_post_request_with_auth,
 };
 pub use liminika_llm::json_stream::{
     FinishReason, MAX_JSON_DEPTH, MAX_TOP_LOGPROBS, ServerTimings, TokenEvent, parse_sse_json_event,
@@ -53,7 +54,7 @@ pub use liminika_llm::wire::{
 };
 pub use liminika_llm::wire_error::{LoopbackHostAddr, LoopbackTarget, WireDialect};
 pub use liminika_platform_net::{LoopbackEndpoint, LoopbackHost, LoopbackTransportConfig};
-pub use liminika_platform_process::VerifiedProcessLauncher;
+pub use liminika_runtime::{EgressPermit, LoopbackConfinedPermit};
 
 /// Safe one-way projection from a validated physical [`LoopbackEndpoint`] to a pure `R1`
 /// [`LoopbackTarget`] with zero re-parsing and zero differential interpretation.

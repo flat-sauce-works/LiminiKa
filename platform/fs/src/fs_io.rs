@@ -481,27 +481,6 @@ pub fn read_confined_bounded_file(
     Ok(Some((checked.path, bytes)))
 }
 
-/// Validates a confined relative path beneath `root` and reads up to `max_bytes` from a regular
-/// non-symlink file via `PathOpenGuard`.
-///
-/// # Errors
-/// Returns [`StorageError`] on path guard rejection, symlink/non-regular target, size cap
-/// violation, or OS I/O failure.
-pub fn read_confined_regular_file(
-    root: &Path,
-    rel_path: &str,
-    max_bytes: u64,
-) -> Result<Vec<u8>, StorageError> {
-    let checked = validate_confined_relative_path_checked(root, rel_path)?;
-    if !checked.target_exists {
-        return Err(StorageError::TransientIo(std::io::ErrorKind::NotFound));
-    }
-    let file = open_regular_file_nofollow(&checked.path, false)?;
-    let mut bytes = Vec::new();
-    read_bounded_into(file, max_bytes, &mut bytes, false)?;
-    Ok(bytes)
-}
-
 fn create_nonce_temp_file(
     parent_dir: &Path,
     target: &Path,
@@ -586,26 +565,6 @@ pub fn write_atomic_local_file(
     write_temp_and_publish(parent_dir, path, bytes, false, overwrite, nonce_source)
 }
 
-/// Validates `rel_path` beneath `root`, ensures `root` and relative parent directories exist
-/// without traversing symlinks/reparse points, and atomically writes `bytes`.
-///
-/// # Errors
-/// Returns [`StorageError`] on path guard/symlink rejection, nonce failure, or I/O error.
-pub fn write_atomic_confined_file(
-    root: &Path,
-    rel_path: &str,
-    bytes: &[u8],
-    nonce_source: &dyn TempNonceSource,
-) -> Result<PathBuf, StorageError> {
-    let checked = validate_confined_relative_path_checked(root, rel_path)?;
-    let parent_dir = parent_dir_for_save(&checked.path);
-    if !checked.parent_exists {
-        ensure_safe_dir_all(parent_dir)?;
-    }
-    write_temp_and_publish(parent_dir, &checked.path, bytes, false, true, nonce_source)?;
-    Ok(checked.path)
-}
-
 /// Validates `path` via Track B path guard and verifies it is safe to write (rejecting any
 /// symlink/reparse point, directory, or existing file when `overwrite == false`).
 ///
@@ -632,32 +591,6 @@ pub fn ensure_local_output_creatable(path: &Path, overwrite: bool) -> Result<(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(StorageError::TransientIo(e.kind())),
     }
-}
-
-/// Atomically writes public key bytes to `path`, refusing overwrite when `overwrite == false`.
-///
-/// # Errors
-/// Returns [`StorageError`] on path guard/symlink rejection, existing target when `!overwrite`,
-/// nonce failure, or I/O error.
-pub fn write_atomic_key_public_checked(
-    path: &Path,
-    bytes: &[u8],
-    overwrite: bool,
-    nonce_source: &dyn TempNonceSource,
-) -> Result<(), StorageError> {
-    write_atomic_local_file(path, bytes, overwrite, nonce_source)
-}
-
-/// Atomically writes a serialized `.lmnkp` package buffer to `output`.
-///
-/// # Errors
-/// Returns [`StorageError`] on path guard/symlink rejection, nonce failure, or I/O error.
-pub fn write_atomic_package_file(
-    output: &Path,
-    bytes: &[u8],
-    nonce_source: &dyn TempNonceSource,
-) -> Result<(), StorageError> {
-    write_atomic_local_file(output, bytes, true, nonce_source)
 }
 
 /// Quarantines a corrupted or tampered file to `<target>.corrupt`, refusing symlink, reparse-point,

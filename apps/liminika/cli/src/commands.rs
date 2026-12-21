@@ -22,35 +22,16 @@ use liminika_kit::{
     KitError, PackBlueprintOptions, blueprint_rel_label, check_blueprint_file,
     generate_signing_keypair_files, hash_bounded_file_blake3, pack_blueprint_file,
     render_ddmin_map_json, render_ddmin_map_mermaid, simulate_blueprint_file,
-    simulate_package_file, verify_package_file, verify_package_public_seal_bytes,
-    write_starter_blueprint_file,
+    simulate_package_file, verify_package_file, write_starter_blueprint_file,
 };
 use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError,
-    IntegrityPolicy, LmnkPackageError, MAX_SIMULATION_STEPS, PathGuardError, PublicSealReport,
-    RuleTablePartitionSummary, SpecCompileFailure, TelemetryScope,
-    canonical_lossless_rule_table_summary, digest_to_hex, escape_json,
-    format_simulation_report_json, format_simulation_report_text,
+    LmnkPackageError, MAX_SIMULATION_STEPS, PathGuardError, RuleTablePartitionSummary,
+    SpecCompileFailure, TelemetryScope, canonical_lossless_rule_table_summary, digest_to_hex,
+    escape_json, format_simulation_report_json, format_simulation_report_text,
 };
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
-
-/// Verifies a `.lmnkp` package's cryptographic integrity via `liminika-kit` and audits its
-/// public distribution seal strictly through [`liminika_runtime::verify_lmnkp_public_seal`].
-///
-/// # Errors
-/// Returns [`LmnkPackageError`] when framing, hash/signature integrity, or spec parsing fails.
-pub fn verify_lmnkp_public_seal_bytes(
-    bytes: &[u8],
-    policy: &IntegrityPolicy,
-) -> Result<PublicSealReport, LmnkPackageError> {
-    verify_package_public_seal_bytes(bytes, policy).map_err(|err| match err {
-        KitError::Package(e) => e,
-        KitError::Integrity(e) => LmnkPackageError::Integrity(e),
-        KitError::PathGuard(e) => LmnkPackageError::from(e),
-        _ => LmnkPackageError::Io,
-    })
-}
 
 /// Parsed top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]

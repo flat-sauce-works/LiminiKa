@@ -141,10 +141,7 @@ mod tests {
     use crate::calibration::CalibrationFingerprint;
     use crate::kernel_adapter::{LANE_MEMORY_STEER, build_confined_llm_topology};
     use crate::math::{RopeGeometry, RopeLayout};
-    use crate::pooling::{
-        BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
-    };
-    use crate::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
+    use crate::pooling::{NullProbeSample, ScriptGroup, fit_null_envelope_from_probes};
     use liminika_kernel::{
         ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
         PhysicalBoundSpec, ResidualPolicy, step_kernel,
@@ -155,6 +152,8 @@ mod tests {
         PortObservation, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
         ScopeFrame,
     };
+    use liminika_projection::base_prior::BasePriorProfile;
+    use liminika_projection::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
 
     fn test_artifact() -> CalibrationProfile {
         let dim = 64usize;

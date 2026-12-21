@@ -12,15 +12,18 @@
 use std::collections::VecDeque;
 use std::io::Cursor;
 
+pub mod common;
+
+use common::mint_test_public_permit;
 use liminika_kernel::{PhysicalBoundSpec, ValidatedTopology};
 use liminika_liminal::{POLICY_TAG_SECRET, PolicyTag, RESTRICT_NO_EGRESS};
 use liminika_llama::{
-    ArbiterAction, ArbiterConfig, ArbiterSession, CompletionResumeMode, FinishReason,
-    LlamaClientError, LlamaSidecarClient, LoopbackEndpoint, LoopbackTarget, MAX_ARBITER_REWINDS,
-    PORT_GROUNDED_ANCHOR, PublicCompletionRequest, SidecarClientConfig, StreamArbiter,
-    StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, WireDialect,
-    compute_entropy_and_margin, default_stream_arbiter_policy, default_stream_arbiter_topology,
-    latency_sample_to_axis_reading, stream_http_sse,
+    ArbiterAction, ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedAuthToken,
+    FinishReason, LlamaClientError, LlamaSidecarClient, LoopbackConfinedPermit, LoopbackEndpoint,
+    LoopbackTarget, MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR, PublicCompletionRequest,
+    SidecarClientConfig, SsePostParams, StreamArbiter, StreamControl, StreamTransport, TokenEvent,
+    TransportTurnTiming, WireDialect, compute_entropy_and_margin, default_stream_arbiter_policy,
+    default_stream_arbiter_topology, latency_sample_to_axis_reading, stream_http_sse,
 };
 use liminika_llm::confinement::{BoundaryTextItem, PackScope, PublicText};
 use liminika_llm::diagnostics::{
@@ -271,18 +274,19 @@ struct ArbiterMockTransport {
 impl StreamTransport for ArbiterMockTransport {
     fn execute_sse_post(
         &mut self,
-        _endpoint: LoopbackEndpoint,
-        _path: &str,
-        body: &[u8],
-        dialect: WireDialect,
-        max_response_bytes: usize,
+        params: SsePostParams<'_>,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
         self.captured_bodies
-            .push(String::from_utf8_lossy(body).into_owned());
+            .push(String::from_utf8_lossy(params.body).into_owned());
         let raw = self.responses.pop_front().expect("scripted response");
         let mut cursor = Cursor::new(raw);
-        let summary = stream_http_sse(&mut cursor, dialect, max_response_bytes, on_event)?;
+        let summary = stream_http_sse(
+            &mut cursor,
+            params.dialect,
+            params.max_response_bytes,
+            on_event,
+        )?;
         if summary.aborted_early {
             self.aborted_count += 1;
         }
@@ -297,6 +301,8 @@ impl StreamTransport for ArbiterMockTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         _slot_id: u32,
+        _auth: Option<&ConfinedAuthToken>,
+        _permit: &LoopbackConfinedPermit,
     ) -> Result<u16, LlamaClientError> {
         Ok(200)
     }
@@ -367,7 +373,14 @@ fn sidecar_client_executes_bounded_early_abort_and_guard_repack_end_to_end() {
     );
     let mut sink = CoalescingEventRing::<32>::new();
     let result = client
-        .run_public_arbitrated_turn(&req, &candidates, &mut arbiter, word_tokens, &mut sink)
+        .run_public_arbitrated_turn(
+            &req,
+            &candidates,
+            &mut arbiter,
+            mint_test_public_permit(),
+            word_tokens,
+            &mut sink,
+        )
         .expect("arbitrated turn succeeds after 1 bounded rewind");
 
     assert_eq!(result.text, "Grounded safe answer.");

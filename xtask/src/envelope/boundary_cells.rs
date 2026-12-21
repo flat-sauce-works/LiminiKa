@@ -45,7 +45,7 @@ pub struct BoundaryCellSpec {
     pub veto_anchor: (&'static str, &'static str),
 }
 
-/// Curated true architectural boundary cells (`35` cells across all 5 ring segments and 4 branches).
+/// Curated true architectural boundary cells (`36` cells across all 5 ring segments and 4 branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-01",
@@ -119,7 +119,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-04",
         anchor_id: "cell-envelope-unsafe-declassify",
-        title: "Unsafe Air-Gap (15/16 forbid) & Declassify Constitution",
+        title: "Unsafe Air-Gap (16/17 forbid) & Declassify Constitution",
         segment: CircularSegment::EnvelopeSystem,
         branch: EnvelopeBranch::Static,
         axis_role: "Envelope",
@@ -556,16 +556,16 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-23",
         anchor_id: "cell-platform-net-loopback",
-        title: "Platform Net Strict Numeric Loopback & Clearance-Gated EgressPermit",
+        title: "Platform Net Strict Numeric Loopback & Mandatory Permit-Gated Connect",
         segment: CircularSegment::R2Physical,
         branch: EnvelopeBranch::Gate,
         axis_role: "Realize (R2)",
         root_domain: "Contact",
         owning_crate: "liminika-platform-net",
-        rule_mask: "127.0.0.1/[::1] only, Clearance<Action> + clean JunctionMatchInfo",
+        rule_mask: "127.0.0.1/[::1] only, 0 unguarded connect(), EgressPermit != LoopbackConfinedPermit",
         duality: concat!(
-            "Admits numeric loopback connections backed by Lv.1 Action-minted egress permits; ",
-            "rejects DNS, LAN/WAN, port 0, zero CRC, and secret/no-egress internal clearances"
+            "Admits numeric loopback connections strictly via Clearance-minted EgressPermit or ",
+            "LoopbackConfinedPermit; rejects DNS, LAN/WAN, port 0, zero CRC, and cross-zone forgery"
         ),
         positive_anchor: (
             "platform/net/src/endpoint.rs",

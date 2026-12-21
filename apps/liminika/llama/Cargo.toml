@@ -10,7 +10,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "Official LiminiKa loopback HTTP/1.1 + SSE + StreamArbiter Llama sidecar client over platform/{net,process}"
+description = "Official LiminiKa loopback HTTP/1.1 + SSE + StreamArbiter Llama sidecar client over platform/net"
 
 [lib]
 name = "liminika_llama"
@@ -20,7 +20,6 @@ crate-type = ["rlib"]
 liminika-liminal = { version = "0.10.0", path = "../../../substrate/abstraction/liminal" }
 liminika-llm = { version = "0.10.0", path = "../../../adapters/llm", default-features = false }
 liminika-platform-net = { version = "0.10.0", path = "../../../platform/net" }
-liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
 
 [dev-dependencies]

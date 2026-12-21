@@ -21,15 +21,16 @@ use liminika_runtime::{
     SlotHookErrorKind, SpaceId, TopologyGraph,
 };
 
+use liminika_projection::geometry::cosine_similarity;
+use liminika_projection::null_calibration::NullCalibrationEnvelope;
+use liminika_projection::simhash::{FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy};
+
 use crate::calibration::CalibrationError;
 use crate::confinement::TextSensitivity;
 use crate::kernel_adapter::{
     DEFAULT_MEMORY_CAPACITY, LlmTurnInput, PORT_ANCHOR, PORT_EGRESS, PORT_RESIDUAL, PORT_SECRET,
     PORT_USER_INPUT, ShortTextMemory,
 };
-use crate::math::cosine_similarity;
-use crate::pooling::NullCalibrationEnvelope;
-use crate::simhash::{FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy};
 
 use super::slot_cache::{LlmSlot, LlmSlotCache};
 use super::{LlmRuntimeError, SidecarTurnInput};

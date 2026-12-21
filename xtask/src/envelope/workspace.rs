@@ -489,7 +489,7 @@ pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolati
 /// Retired Law R3 rank-inversion ratchet (`0` exceptions across the entire workspace).
 pub const LEGACY_R3_RANK_INVERSION_EXCEPTIONS: &[(&str, &str)] = &[];
 
-/// Single-source-of-truth table of all active root workspace crates (`16` members).
+/// Single-source-of-truth table of all active root workspace crates (`17` members).
 pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     CrateSpec {
         dir: "substrate/abstraction/liminal",
@@ -1016,7 +1016,6 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
             "liminika-runtime",
             "liminika-llm",
             "liminika-platform-net",
-            "liminika-platform-process",
         ],
         allowed_external_deps: &[],
         zero_external_deps_transitive: true,

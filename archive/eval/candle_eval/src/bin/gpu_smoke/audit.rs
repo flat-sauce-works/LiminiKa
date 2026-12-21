@@ -11,11 +11,13 @@ use std::time::Instant;
 
 use candle_core::{DType, Tensor};
 use liminika_core::ScaledVector64;
-use liminika_llm::{
-    CalibrationProfile, LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, RademacherSimHash,
-    SigMatchPolicy, SimHashEncoder, SimHashProjection, apply_scaled_vector_rope_steering,
+use liminika_llm::projection::{
+    RademacherSimHash, SigMatchPolicy, SimHashEncoder, SimHashProjection,
     build_orthogonal_simhash_axes, cosine_similarity, pack_axes_to_rademacher_signs,
-    scaled_vector_phase_deltas_rad,
+};
+use liminika_llm::{
+    CalibrationProfile, LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput,
+    apply_scaled_vector_rope_steering, scaled_vector_phase_deltas_rad,
 };
 use tokenizers::Tokenizer;
 

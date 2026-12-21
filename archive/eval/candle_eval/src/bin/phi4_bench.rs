@@ -32,11 +32,11 @@ use liminika_candle_eval::models::phi4::{
 use liminika_candle_eval::models::{KvDType, ModelConfig};
 use liminika_candle_eval::report::{json_f64, write_json_report};
 use liminika_candle_eval::telemetry::{compute_single_file_hash, query_gpu_info, vram_load_q15};
+use liminika_llm::projection::{SigMatchPolicy, SimHashMode, active_stages_mask};
 use liminika_llm::{
     CalibrationConfig, CalibrationFingerprint, CalibrationProfile, CorpusAnchorInput, CorpusRegime,
-    GroundedCorpus, LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, SigMatchPolicy, SimHashMode,
-    active_layers_mask, calibrate_from_probes, default_startup_prior_probes,
-    scaled_vector_phase_deltas_rad,
+    GroundedCorpus, LlmAdapterConfig, LlmKernelAdapter, LlmTurnInput, calibrate_from_probes,
+    default_startup_prior_probes, scaled_vector_phase_deltas_rad,
 };
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
@@ -128,7 +128,7 @@ fn load_or_calibrate(
         }
     }
     let t_cold = Instant::now();
-    let cka_mask = active_layers_mask(NUM_LAYERS) & !active_layers_mask(10);
+    let cka_mask = active_stages_mask(NUM_LAYERS) & !active_stages_mask(10);
     let mut per_layer: Vec<Vec<Vec<f32>>> = (0..NUM_LAYERS)
         .map(|_| Vec::with_capacity(probes.len()))
         .collect();

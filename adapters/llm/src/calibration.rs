@@ -20,20 +20,19 @@ use liminika_core::{
     required_container_len,
 };
 use liminika_kernel::MAX_LANES;
-
-use crate::kernel_adapter::LANE_MEMORY_STEER;
-use crate::math::{
-    RopeGeometry, compute_procrustes_phase_deltas_rad, cosine_similarity, quantize_phase_deltas_q7,
-};
-use crate::model_adapter::select_layers_by_cka;
-use crate::pooling::{
-    BasePriorProfile, NullCalibrationEnvelope, NullProbeSample, classify_script_group,
-    fit_null_envelope_from_probes,
-};
-use crate::simhash::{
+use liminika_projection::alignment::select_stages_by_alignment;
+use liminika_projection::base_prior::BasePriorProfile;
+use liminika_projection::geometry::cosine_similarity;
+use liminika_projection::null_calibration::NullCalibrationEnvelope;
+use liminika_projection::procrustes::quantize_phase_deltas_q7;
+use liminika_projection::simhash::{
     DEFAULT_SIMHASH_SEED, SIMHASH_BITS, SigMatchPolicy, SimHashMode, SimHashProjection,
     build_orthogonal_simhash_axes, pack_axes_to_rademacher_signs,
 };
+
+use crate::kernel_adapter::LANE_MEMORY_STEER;
+use crate::math::{RopeGeometry, compute_procrustes_phase_deltas_rad};
+use crate::pooling::{NullProbeSample, classify_script_group, fit_null_envelope_from_probes};
 
 /// Calibration schema version (`1`: `tokenizer_hash`, `0x0300..=0x0305` band, zero-pad and
 /// semantic validation, and `CONTAINER_PROFILE_CACHE`).
@@ -796,7 +795,7 @@ pub fn calibrate_from_probes_with_layer_mask(
             }
             mask
         }
-        None => select_layers_by_cka(per_layer_probes, cfg.cka_target_layers).layer_mask,
+        None => select_stages_by_alignment(per_layer_probes, cfg.cka_target_layers).stage_mask,
     };
     let pooled: Vec<Vec<f32>> = (0..n)
         .map(|i| pool_layers(per_layer_probes, layer_mask, i, dim))

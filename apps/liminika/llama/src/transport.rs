@@ -10,13 +10,13 @@ use liminika_llm::http::{
 };
 use liminika_llm::json_stream::TokenEvent;
 use liminika_llm::wire::ConfinedAuthToken;
-use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::{
     LoopbackDeadlineReader, LoopbackEndpoint, LoopbackTransportConfig, MonotonicStopwatch,
     TcpLoopbackConnector,
 };
+use liminika_runtime::LoopbackConfinedPermit;
 
-use crate::client::{SsePostParams, StreamTransport, TransportTurnTiming};
+use crate::client::{LoopbackPermitRef, SsePostParams, StreamTransport, TransportTurnTiming};
 use crate::error::LlamaClientError;
 use crate::loopback_endpoint_to_target;
 
@@ -40,35 +40,20 @@ impl TcpLoopbackTransport {
 impl StreamTransport for TcpLoopbackTransport {
     fn execute_sse_post(
         &mut self,
-        endpoint: LoopbackEndpoint,
-        path: &str,
-        body: &[u8],
-        dialect: WireDialect,
-        max_response_bytes: usize,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
-    ) -> Result<TransportTurnTiming, LlamaClientError> {
-        self.execute_sse_post_with_auth(
-            SsePostParams {
-                endpoint,
-                path,
-                body,
-                auth: None,
-                dialect,
-                max_response_bytes,
-            },
-            on_event,
-        )
-    }
-
-    fn execute_sse_post_with_auth(
-        &mut self,
         params: SsePostParams<'_>,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
         let cfg = self.connector.config();
         let target = loopback_endpoint_to_target(params.endpoint)?;
         let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
-        let mut stream = self.connector.connect(params.endpoint)?;
+        let mut stream = match params.permit {
+            LoopbackPermitRef::Public(p) => {
+                self.connector.connect_with_permit(params.endpoint, p)?
+            }
+            LoopbackPermitRef::Confined(p) => self
+                .connector
+                .connect_confined_loopback(params.endpoint, p)?,
+        };
         write_http_post_request_with_auth(
             &mut stream,
             target,
@@ -134,18 +119,11 @@ impl StreamTransport for TcpLoopbackTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-    ) -> Result<u16, LlamaClientError> {
-        self.post_slot_erase_with_auth(endpoint, slot_id, None)
-    }
-
-    fn post_slot_erase_with_auth(
-        &mut self,
-        endpoint: LoopbackEndpoint,
-        slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
+        permit: &LoopbackConfinedPermit,
     ) -> Result<u16, LlamaClientError> {
         let target = loopback_endpoint_to_target(endpoint)?;
-        let mut stream = self.connector.connect(endpoint)?;
+        let mut stream = self.connector.connect_confined_loopback(endpoint, permit)?;
         let path = format!("/slots/{slot_id}?action=erase");
         write_http_post_empty_with_auth(&mut stream, target, &path, auth)?;
         let status = read_http_control_status(&mut stream).map_err(LlamaClientError::from);

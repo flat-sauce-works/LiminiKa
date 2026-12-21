@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+#[cfg(feature = "llama")]
 use liminika_llama::LlamaClientError;
 use liminika_runtime::{
     BroadcastError, IntegrityError, IntegrityFailureKind, LmnkPackageError, NetError,
@@ -53,7 +54,8 @@ pub enum KitError {
     Net(NetError),
     /// Verified child-process launch permit validation or spawn failed.
     Process(ProcessError),
-    /// Local loopback inference client operation failed.
+    /// Local loopback inference client operation failed (`feature = "llama"`).
+    #[cfg(feature = "llama")]
     Llama(LlamaClientError),
 }
 
@@ -118,6 +120,7 @@ impl fmt::Display for KitError {
             Self::Verify(e) => write!(f, "{e}"),
             Self::Net(e) => write!(f, "{e}"),
             Self::Process(e) => write!(f, "{e}"),
+            #[cfg(feature = "llama")]
             Self::Llama(e) => write!(f, "{e}"),
         }
     }
@@ -203,6 +206,7 @@ impl From<ProcessError> for KitError {
     }
 }
 
+#[cfg(feature = "llama")]
 impl From<LlamaClientError> for KitError {
     fn from(e: LlamaClientError) -> Self {
         Self::Llama(e)

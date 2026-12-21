@@ -16,8 +16,14 @@
 use std::env;
 use std::process::ExitCode;
 
+use liminika_kernel::{
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy,
+    SpaceTopology, ValidatedTopology, step_kernel_validated,
+};
+use liminika_liminal::{LACUNA_CODE_EXTERIOR, PolicyTag, PortObservation, Q7_MAX, ScopeFrame};
 use liminika_llama::{
-    ConfinedAuthToken, LlamaSidecarClient, LoopbackEndpoint, LoopbackTransportConfig,
+    ConfinedAuthToken, EgressPermit, LlamaSidecarClient, LoopbackEndpoint, LoopbackTransportConfig,
     PublicCompletionRequest, SidecarClientConfig, TcpLoopbackTransport, WireDialect,
     loopback_endpoint_to_target,
 };
@@ -72,8 +78,44 @@ fn main() -> ExitCode {
     req.max_tokens = 16;
     req.temperature = 0.0;
 
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 2;
+    topo.lane_count = 1;
+    topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+    topo.recompute_masks();
+    let Ok(validated) = ValidatedTopology::try_new(topo) else {
+        return ExitCode::FAILURE;
+    };
+    let policy = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        contact_lens: ContactLens::open(0x5566_7788, 0),
+        junction_policy: JunctionPolicy::with_egress_triad(),
+        step_budget_limit: 8,
+    };
+    let mut state = KernelState::new(0, 0);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.observations[0] = PortObservation {
+        locality_sig: 0x5566_7788,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        conflict_q7: 64,
+        confidence_q7: Q7_MAX,
+        ..PortObservation::unobserved()
+    };
+    input.observations[1] = input.observations[0];
+    let decision = step_kernel_validated(validated.as_ref(), &policy, &mut state, &input);
+    let Some(clearance) = decision.junctions.primary_action_clearance else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(permit) = EgressPermit::from_action_clearance(clearance, 0x5566_7788, true) else {
+        return ExitCode::FAILURE;
+    };
+
     let mut sink = CoalescingEventRing::<32>::new();
-    match client.run_public_turn(&req, &mut sink) {
+    match client.run_public_turn(&req, permit, &mut sink) {
         Ok(res) => {
             println!(
                 "LIVE_SMOKE_OK attempts={} kv_tainted={} text_len={}",

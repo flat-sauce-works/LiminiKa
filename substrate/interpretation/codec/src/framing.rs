@@ -57,7 +57,8 @@ pub const MAX_SEAL_HEADER_BYTES: usize = 8_192;
 pub const BLAKE3_ENVELOPE_BYTES: usize = CRYPTO_ENVELOPE_HEADER_BYTES + 32;
 
 /// Exact wire byte length of a `v1` Ed25519 crypto envelope (`8 B` header + `64 B` sig = `72 B`).
-pub const ED25519_ENVELOPE_BYTES: usize = CRYPTO_ENVELOPE_HEADER_BYTES + 64;
+#[cfg(test)]
+const ED25519_ENVELOPE_BYTES: usize = CRYPTO_ENVELOPE_HEADER_BYTES + 64;
 
 /// Canonical `.lmnkp` archive entry name carrying the `8 B`-enveloped content hash (`40 B` BLAKE3).
 pub const ARCHIVE_ENTRY_HASH: &str = "integrity.lmnkhash";

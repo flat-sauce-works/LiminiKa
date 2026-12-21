@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use liminika_cli::{
     SimEvent, SimEventKind, SimulationViolationKind, ddmin_minimize, format_simulation_report_json,
     format_simulation_report_text, simulate_blueprint_events, simulate_lmnk_source,
-    verify_lmnkp_public_seal_bytes,
 };
+use liminika_kit::verify_package_public_seal_bytes;
 use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource, pack_lmnk_bytes_to_lmnkp};
 use liminika_platform_fs::FsSlotStore;
 #[cfg(windows)]
@@ -310,7 +310,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     let clean_bytes = pack_lmnk_bytes_to_lmnkp(clean_spec, &[], false, HashAlgorithm::Blake3, None)
         .expect("pack clean bytes");
     let clean_seal =
-        verify_lmnkp_public_seal_bytes(&clean_bytes, &IntegrityPolicy::RequireContentHash)
+        verify_package_public_seal_bytes(&clean_bytes, &IntegrityPolicy::RequireContentHash)
             .expect("verify clean bytes");
     assert!(clean_seal.passed);
     assert!(clean_seal.violation.is_none());
@@ -332,7 +332,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         .expect("build tainted package");
 
     let tainted_seal =
-        verify_lmnkp_public_seal_bytes(&tainted_bytes, &IntegrityPolicy::RequireContentHash)
+        verify_package_public_seal_bytes(&tainted_bytes, &IntegrityPolicy::RequireContentHash)
             .expect("package integrity ok before seal");
     assert!(!tainted_seal.passed);
     assert!(
@@ -371,7 +371,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
         .expect("build extra pkg");
     let extra_res =
-        verify_lmnkp_public_seal_bytes(&extra_bytes, &IntegrityPolicy::RequireContentHash);
+        verify_package_public_seal_bytes(&extra_bytes, &IntegrityPolicy::RequireContentHash);
     assert!(
         extra_res.is_err() || !extra_res.as_ref().unwrap().passed,
         "undeclared surplus entry must fail package/public-seal verification"
@@ -394,7 +394,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         let pkg = b
             .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
             .expect("build");
-        let seal = verify_lmnkp_public_seal_bytes(&pkg, &IntegrityPolicy::RequireContentHash)
+        let seal = verify_package_public_seal_bytes(&pkg, &IntegrityPolicy::RequireContentHash)
             .expect("seal check");
         assert!(
             !seal.passed,
@@ -414,7 +414,8 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
         .expect("build");
     assert!(
-        verify_lmnkp_public_seal_bytes(&legacy_pkg, &IntegrityPolicy::RequireContentHash).is_err(),
+        verify_package_public_seal_bytes(&legacy_pkg, &IntegrityPolicy::RequireContentHash)
+            .is_err(),
         "undeclared legacy JSON entry must fail verification"
     );
 

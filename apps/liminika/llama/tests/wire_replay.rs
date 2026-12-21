@@ -8,11 +8,14 @@
 use std::collections::VecDeque;
 use std::io::Cursor;
 
+pub mod common;
+
+use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
     ConfinedAuthToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, PublicCompletionRequest,
-    SidecarClientConfig, SsePostParams, StreamControl, StreamTransport, TokenEvent,
-    TransportTurnTiming, WireDialect, WireProtocolError, loopback_endpoint_to_target,
+    LoopbackConfinedPermit, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget,
+    PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamControl, StreamTransport,
+    TokenEvent, TransportTurnTiming, WireDialect, WireProtocolError, loopback_endpoint_to_target,
     loopback_target_to_endpoint, parse_sse_json_event, read_http_control_status, stream_http_sse,
     write_http_post_empty_with_auth, write_http_post_request_with_auth,
 };
@@ -38,28 +41,6 @@ impl ReplayTransport {
 
 impl StreamTransport for ReplayTransport {
     fn execute_sse_post(
-        &mut self,
-        endpoint: LoopbackEndpoint,
-        path: &str,
-        body: &[u8],
-        dialect: WireDialect,
-        max_response_bytes: usize,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
-    ) -> Result<TransportTurnTiming, LlamaClientError> {
-        self.execute_sse_post_with_auth(
-            SsePostParams {
-                endpoint,
-                path,
-                body,
-                auth: None,
-                dialect,
-                max_response_bytes,
-            },
-            on_event,
-        )
-    }
-
-    fn execute_sse_post_with_auth(
         &mut self,
         params: SsePostParams<'_>,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
@@ -97,15 +78,8 @@ impl StreamTransport for ReplayTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-    ) -> Result<u16, LlamaClientError> {
-        self.post_slot_erase_with_auth(endpoint, slot_id, None)
-    }
-
-    fn post_slot_erase_with_auth(
-        &mut self,
-        endpoint: LoopbackEndpoint,
-        slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
+        _permit: &LoopbackConfinedPermit,
     ) -> Result<u16, LlamaClientError> {
         let target = loopback_endpoint_to_target(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");
@@ -346,7 +320,7 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
         PublicText::new("hello"),
     );
     let pub_res = client
-        .run_public_turn(&pub_req, &mut sink)
+        .run_public_turn(&pub_req, mint_test_public_permit(), &mut sink)
         .expect("authenticated public turn");
     assert_eq!(pub_res.text, "pub-ok");
     assert!(!format!("{pub_res:?}").contains(token_canary));
@@ -359,7 +333,7 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
     );
     conf_req.dedicated_slot_id = Some(3);
     let conf_res = client
-        .run_confined_turn(&conf_req, &mut sink)
+        .run_confined_turn(&conf_req, mint_test_confined_permit(), &mut sink)
         .expect("authenticated confined turn");
     assert!(
         !client.is_kv_tainted(),

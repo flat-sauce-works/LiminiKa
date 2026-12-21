@@ -41,20 +41,16 @@ pub mod json_stream;
 /// End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> adapter` standalone LLM kernel adapter and lightweight
 /// text memory.
 pub mod kernel_adapter;
-/// Pure safe `f32` geometry, Procrustes phase deltas, and norm-preserving RoPE steering.
+/// Pure safe `f32` RoPE geometry, norm-preserving RoPE steering, and RoPE Procrustes helper.
 pub mod math;
-/// Model-side deterministic CKA layer selection.
-pub mod model_adapter;
 /// Deterministic budget-bounded context packer with 0-bit secret non-interference.
 pub mod packer;
-/// Neutral base-prior centering and robust OOD null-calibration envelopes.
+/// Multilingual startup prior probes and script-family stratification over `liminika-projection`.
 pub mod pooling;
 /// Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle adapter (`LlmSlotCache`, `LlmBrokerClient`,
 /// `PagedLlmRuntime` over single-SSOT `Runtime`) at `0 B` GPU VRAM delta.
 #[cfg(feature = "runtime")]
 pub mod runtime_adapter;
-/// Deterministic 4x8-bit Rademacher SimHash encoder for `PortObservation::locality_sig`.
-pub mod simhash;
 /// Calibrated multi-scale `Text / Stream Sketcher` with stratified OOD null rejection.
 pub mod sketcher;
 /// Clearance-gated deep RoPE phase steering (`DeepRopeSteerer`, `SteeredPhaseOutcome`).
@@ -83,7 +79,6 @@ pub use self::http::*;
 pub use self::json_stream::*;
 pub use self::kernel_adapter::*;
 pub use self::math::*;
-pub use self::model_adapter::*;
 pub use self::packer::*;
 pub use self::pooling::*;
 #[cfg(feature = "runtime")]
@@ -93,7 +88,6 @@ pub use self::runtime_adapter::{
     MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmSidecarOutcome, PagedLlmStepOutcome,
     PagedLlmTurnOutcome, SidecarTurnInput, SlotMatchConfig, sidecar_text_locality_sig,
 };
-pub use self::simhash::*;
 pub use self::sketcher::*;
 pub use self::steerer::*;
 pub use self::stream_arbiter::*;
@@ -134,10 +128,7 @@ pub mod prelude {
         PublicPackedContext, ScopedPackOutcome, pack_for_scope, pack_public_context,
         slice_deterministic_chunks, truncate_to_budget,
     };
-    pub use crate::pooling::{
-        BasePriorProfile, CalibrationSample, GeometricDeviation, NullCalibrationEnvelope,
-        default_startup_prior_probes, fit_null_envelope_from_probes,
-    };
+    pub use crate::pooling::{default_startup_prior_probes, fit_null_envelope_from_probes};
     #[cfg(feature = "runtime")]
     pub use crate::runtime_adapter::{
         DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerClient,
@@ -146,7 +137,6 @@ pub mod prelude {
         PagedLlmSidecarOutcome, PagedLlmStepOutcome, PagedLlmTurnOutcome, SidecarTurnInput,
         SlotMatchConfig, sidecar_text_locality_sig,
     };
-    pub use crate::simhash::{SigMatchPolicy, SimHashEncoder, SimHashMode};
     pub use crate::sketcher::{
         CalibratedSketchIndex, STRATUM_LATIN, STRATUM_NON_ASCII, SketchAnchorRole,
         SketchCalibrationConfig, SketchMatch, SketchQueryOutcome, StreamSketcher, TextSketch,
@@ -154,6 +144,10 @@ pub mod prelude {
     pub use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
     pub use liminika_kernel::StepBudget;
     pub use liminika_liminal::LogicalEpoch;
+    pub use liminika_projection::{
+        BasePriorProfile, CalibrationSample, GeometricDeviation, NullCalibrationEnvelope,
+        SigMatchPolicy, SimHashEncoder, SimHashMode,
+    };
     #[cfg(feature = "runtime")]
     pub use liminika_runtime::{
         AbsenceClockMode, AxisId, AxisReading, AxisTelemetryEntry, AxisTelemetrySnapshot,

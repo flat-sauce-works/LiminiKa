@@ -28,7 +28,7 @@ use liminika_llm::wire::{
 };
 use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::LoopbackEndpoint;
-use liminika_runtime::{AxisId, AxisReading};
+use liminika_runtime::{AxisId, AxisReading, EgressPermit, LoopbackConfinedPermit};
 
 use crate::error::{HttpError, LlamaClientError};
 use crate::loopback_target_to_endpoint;
@@ -58,6 +58,15 @@ pub struct TransportTurnTiming {
     pub mean_itl_ms: Option<u32>,
 }
 
+/// Borrowed zone-typed permit authorizing one physical loopback connection inside a turn.
+#[derive(Debug, Clone, Copy)]
+pub enum LoopbackPermitRef<'a> {
+    /// Public-zone loopback egress authorization.
+    Public(&'a EgressPermit),
+    /// Confined numeric-loopback inference authorization.
+    Confined(&'a LoopbackConfinedPermit),
+}
+
 /// Borrowed parameters for a single loopback HTTP/SSE `POST` attempt.
 pub struct SsePostParams<'a> {
     /// Validated numeric loopback endpoint.
@@ -68,6 +77,8 @@ pub struct SsePostParams<'a> {
     pub body: &'a [u8],
     /// Optional validated Move-only bearer authentication token.
     pub auth: Option<&'a ConfinedAuthToken>,
+    /// Zone-typed Clearance-minted permit authorizing this loopback socket connection.
+    pub permit: LoopbackPermitRef<'a>,
     /// Target inference streaming dialect.
     pub dialect: WireDialect,
     /// Hard cumulative response byte ceiling.
@@ -77,53 +88,24 @@ pub struct SsePostParams<'a> {
 /// Abstract stream transport separating pure client logic (`0 std::net`) from physical loopback
 /// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
 pub trait StreamTransport: Send {
-    /// Sends a `POST` request with `body` to `endpoint` + `path` and streams decoded [`TokenEvent`]
-    /// chunks to `on_event`.
+    /// Sends a `POST` request described by `params` (carrying a Clearance-minted
+    /// [`LoopbackPermitRef`] and optional [`ConfinedAuthToken`]) and streams decoded
+    /// [`TokenEvent`] chunks to `on_event`.
     fn execute_sse_post(
-        &mut self,
-        endpoint: LoopbackEndpoint,
-        path: &str,
-        body: &[u8],
-        dialect: WireDialect,
-        max_response_bytes: usize,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
-    ) -> Result<TransportTurnTiming, LlamaClientError>;
-
-    /// Sends a `POST` request with optional [`ConfinedAuthToken`] bearer header and streams decoded
-    /// [`TokenEvent`] chunks to `on_event` (defaults to [`Self::execute_sse_post`]).
-    fn execute_sse_post_with_auth(
         &mut self,
         params: SsePostParams<'_>,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
-    ) -> Result<TransportTurnTiming, LlamaClientError> {
-        self.execute_sse_post(
-            params.endpoint,
-            params.path,
-            params.body,
-            params.dialect,
-            params.max_response_bytes,
-            on_event,
-        )
-    }
+    ) -> Result<TransportTurnTiming, LlamaClientError>;
 
-    /// Sends a `POST /slots/{slot_id}?action=erase` control call, returning the raw HTTP status.
+    /// Sends a `POST /slots/{slot_id}?action=erase` control call authorized by `permit` with
+    /// optional [`ConfinedAuthToken`] bearer header, returning the raw HTTP status.
     fn post_slot_erase(
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-    ) -> Result<u16, LlamaClientError>;
-
-    /// Sends a `POST /slots/{slot_id}?action=erase` control call with optional
-    /// [`ConfinedAuthToken`] bearer header (defaults to [`Self::post_slot_erase`]).
-    fn post_slot_erase_with_auth(
-        &mut self,
-        endpoint: LoopbackEndpoint,
-        slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
-    ) -> Result<u16, LlamaClientError> {
-        let _ = auth;
-        self.post_slot_erase(endpoint, slot_id)
-    }
+        permit: &LoopbackConfinedPermit,
+    ) -> Result<u16, LlamaClientError>;
 }
 
 /// Outcome returned by [`LlamaSidecarClient`] after completing a strictly public turn
@@ -357,21 +339,24 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         &self.transport
     }
 
-    /// Executes a strictly public streaming turn (`PublicCompletionRequest`), enforcing
-    /// `cache_prompt: false` automatically whenever `kv_tainted_by_confined` is active.
+    /// Executes a strictly public streaming turn (`PublicCompletionRequest`) after consuming an
+    /// affine [`EgressPermit`], enforcing `cache_prompt: false` automatically whenever
+    /// `kv_tainted_by_confined` is active.
     pub fn run_public_turn<S: EventSink>(
         &mut self,
         request: &PublicCompletionRequest,
+        permit: EgressPermit,
         sink: &mut S,
     ) -> Result<PublicTurnResult, LlamaClientError> {
         let endpoint = loopback_target_to_endpoint(request.target)?;
         let force_no_cache = self.kv_tainted_by_confined;
+        let permit_ref = LoopbackPermitRef::Public(&permit);
         let (text, attempts, timing) = if self.auth_token.is_some() {
             let wire_body = request.encode_confined_wire_body(force_no_cache)?;
             let outcome = self.execute_with_bounded_retry(
                 endpoint,
-                request.dialect.endpoint_path(),
                 OutboundPayload::Confined(&wire_body),
+                permit_ref,
                 request.dialect,
                 PackScope::PublicOnly,
                 sink,
@@ -382,8 +367,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let body = request.encode_json_body(force_no_cache)?;
             self.execute_with_bounded_retry(
                 endpoint,
-                request.dialect.endpoint_path(),
                 OutboundPayload::Plain(&body),
+                permit_ref,
                 request.dialect,
                 PackScope::PublicOnly,
                 sink,
@@ -420,6 +405,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     pub fn run_confined_turn<S: EventSink>(
         &mut self,
         request: &LoopbackConfinedRequest,
+        permit: LoopbackConfinedPermit,
         sink: &mut S,
     ) -> Result<ConfinedTurnResult, LlamaClientError> {
         if request.dialect == WireDialect::OpenAiChatCompletions
@@ -446,8 +432,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
 
         let outcome = self.execute_with_bounded_retry(
             endpoint,
-            request.dialect.endpoint_path(),
             OutboundPayload::Confined(&body),
+            LoopbackPermitRef::Confined(&permit),
             request.dialect,
             PackScope::LocalInclusive,
             sink,
@@ -471,18 +457,18 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             && slot_verified;
 
         if let Some(slot_id) = request.dedicated_slot_id {
-            self.try_erase_kv_slot(endpoint, slot_id, allow_clear, sink);
+            self.try_erase_kv_slot(endpoint, slot_id, allow_clear, &permit, sink);
             if let Some(actual_slot) = observed_slot
                 && actual_slot != slot_id
             {
                 // Best-effort cleanup of the unexpected slot the server actually used, while
                 // preserving the fail-closed KV taint latch (`allow_clear = false`).
-                self.try_erase_kv_slot(endpoint, actual_slot, false, sink);
+                self.try_erase_kv_slot(endpoint, actual_slot, false, &permit, sink);
             }
         } else if let Some(actual_slot) = observed_slot {
             // Even when no dedicated slot was pre-assigned, best-effort erase the server-assigned
             // KV slot while preserving the fail-closed KV taint latch (`allow_clear = false`).
-            self.try_erase_kv_slot(endpoint, actual_slot, false, sink);
+            self.try_erase_kv_slot(endpoint, actual_slot, false, &permit, sink);
         }
 
         let (text, attempts, timing) = outcome?;
@@ -513,6 +499,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         base_request: &PublicCompletionRequest,
         candidates: &[PackCandidate],
         arbiter: &mut StreamArbiter,
+        permit: EgressPermit,
         token_counter: F,
         sink: &mut S,
     ) -> Result<PublicTurnResult, LlamaClientError>
@@ -558,8 +545,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
 
                 let res = self.send_sse_attempt(
                     endpoint,
-                    active_req.dialect.endpoint_path(),
                     payload,
+                    LoopbackPermitRef::Public(&permit),
                     active_req.dialect,
                     &mut |ev| {
                         if ev.is_done_marker {
@@ -653,8 +640,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     fn send_sse_attempt(
         &mut self,
         endpoint: LoopbackEndpoint,
-        path: &str,
         payload: OutboundPayload<'_>,
+        permit: LoopbackPermitRef<'_>,
         dialect: WireDialect,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
@@ -664,35 +651,25 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             // strictly over validated numeric loopback and immediately drop-scrubbed by caller.
             OutboundPayload::Confined(body) => body.as_wire_bytes(),
         };
-        if self.auth_token.is_some() {
-            self.transport.execute_sse_post_with_auth(
-                SsePostParams {
-                    endpoint,
-                    path,
-                    body: bytes,
-                    auth: self.auth_token.as_ref(),
-                    dialect,
-                    max_response_bytes: self.config.max_response_bytes,
-                },
-                on_event,
-            )
-        } else {
-            self.transport.execute_sse_post(
+        self.transport.execute_sse_post(
+            SsePostParams {
                 endpoint,
-                path,
-                bytes,
+                path: dialect.endpoint_path(),
+                body: bytes,
+                auth: self.auth_token.as_ref(),
+                permit,
                 dialect,
-                self.config.max_response_bytes,
-                on_event,
-            )
-        }
+                max_response_bytes: self.config.max_response_bytes,
+            },
+            on_event,
+        )
     }
 
     fn execute_with_bounded_retry<S: EventSink>(
         &mut self,
         endpoint: LoopbackEndpoint,
-        path: &str,
         payload: OutboundPayload<'_>,
+        permit: LoopbackPermitRef<'_>,
         dialect: WireDialect,
         scope: PackScope,
         sink: &mut S,
@@ -703,7 +680,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         loop {
             attempt = attempt.saturating_add(1);
             let mut text = PartialTextGuard::new(scrub_on_err);
-            let res = self.send_sse_attempt(endpoint, path, payload, dialect, &mut |mut ev| {
+            let res = self.send_sse_attempt(endpoint, payload, permit, dialect, &mut |mut ev| {
                 if !ev.is_done_marker {
                     text.push_str(&ev.text);
                 }
@@ -747,15 +724,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         allow_clear: bool,
+        permit: &LoopbackConfinedPermit,
         sink: &mut S,
     ) {
         let epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
-        let erase_res = if self.auth_token.is_some() {
+        let erase_res =
             self.transport
-                .post_slot_erase_with_auth(endpoint, slot_id, self.auth_token.as_ref())
-        } else {
-            self.transport.post_slot_erase(endpoint, slot_id)
-        };
+                .post_slot_erase(endpoint, slot_id, self.auth_token.as_ref(), permit);
         match erase_res {
             Ok(status) if (200..=299).contains(&status) => {
                 if allow_clear {

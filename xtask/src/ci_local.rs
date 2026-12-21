@@ -631,6 +631,23 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                     "clippy",
                     "--locked",
                     "-p",
+                    "liminika-kit",
+                    "--no-default-features",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                root,
+                &[],
+                false,
+            )?;
+            run_cmd_checked(
+                &cargo,
+                &[
+                    "clippy",
+                    "--locked",
+                    "-p",
                     "xtask",
                     "--all-targets",
                     "--target-dir",
@@ -727,6 +744,22 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 &[("RUSTDOCFLAGS", "-D warnings")],
                 false,
             )?;
+            run_cmd_checked(
+                &cargo,
+                &[
+                    "doc",
+                    "--locked",
+                    "--no-deps",
+                    "-p",
+                    "liminika-kit",
+                    "--no-default-features",
+                    "-j",
+                    "1",
+                ],
+                root,
+                &[("RUSTDOCFLAGS", "-D warnings")],
+                false,
+            )?;
             for sub in SUB_MANIFESTS {
                 if sub.kind == SubManifestKind::IsolatedWorkspace
                     && sub.run_rustdoc
@@ -794,6 +827,19 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                     "--locked",
                     "-p",
                     "liminika-llm",
+                    "--no-default-features",
+                ],
+                root,
+                &[],
+                false,
+            )?;
+            run_cmd_checked(
+                &cargo,
+                &[
+                    "test",
+                    "--locked",
+                    "-p",
+                    "liminika-kit",
                     "--no-default-features",
                 ],
                 root,

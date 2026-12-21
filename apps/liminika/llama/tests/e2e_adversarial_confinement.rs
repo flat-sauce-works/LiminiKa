@@ -20,6 +20,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+pub mod common;
+
+use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
     PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
@@ -517,7 +520,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             );
             assert_eq!(
                 client
-                    .run_confined_turn(&bad_openai, &mut sink)
+                    .run_confined_turn(&bad_openai, mint_test_confined_permit(), &mut sink)
                     .unwrap_err(),
                 LlamaClientError::ConfinedDialectUnsupported
             );
@@ -532,7 +535,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             );
             conf_req.dedicated_slot_id = Some(3);
             let json_err = client
-                .run_confined_turn(&conf_req, &mut sink)
+                .run_confined_turn(&conf_req, mint_test_confined_permit(), &mut sink)
                 .expect_err("malformed confined JSON must fail");
             assert!(matches!(
                 json_err,
@@ -547,7 +550,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
 
             // (e) Confined mid-stream truncation (IncompleteStream) holds KV taint latch.
             let eof_err = client
-                .run_confined_turn(&conf_req, &mut sink)
+                .run_confined_turn(&conf_req, mint_test_confined_permit(), &mut sink)
                 .expect_err("truncated confined stream must fail");
             assert_eq!(eof_err, LlamaClientError::Http(HttpError::IncompleteStream));
             assert!(!contains_canary(&format!("{eof_err}")));
@@ -559,7 +562,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
 
             // (f) Confined clean turn with matching id_slot=3 + 200 erase clears latch cleanly.
             let clean_conf = client
-                .run_confined_turn(&conf_req, &mut sink)
+                .run_confined_turn(&conf_req, mint_test_confined_permit(), &mut sink)
                 .expect("clean confined turn");
             assert!(!clean_conf.kv_tainted_by_confined && !client.is_kv_tainted());
             let _ = rx.recv().expect("confined req 3");
@@ -590,8 +593,9 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
                     &dummy_pub,
                     &[],
                     &mut bad_arbiter,
+                    mint_test_public_permit(),
                     word_tokens,
-                    &mut sink
+                    &mut sink,
                 ),
                 Err(LlamaClientError::InvalidRequest)
             );
@@ -684,7 +688,14 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             },
         );
         let gb_res = client
-            .run_public_arbitrated_turn(&pub_req, &candidates, &mut arbiter, word_tokens, &mut sink)
+            .run_public_arbitrated_turn(
+                &pub_req,
+                &candidates,
+                &mut arbiter,
+                mint_test_public_permit(),
+                word_tokens,
+                &mut sink,
+            )
             .expect("public arbitrated turn");
         assert_eq!(gb_res.rewinds_performed, 1);
         arbiter_rewinds += usize::from(gb_res.rewinds_performed);
@@ -692,14 +703,21 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
         // Reuse the SAME StreamArbiter on a 2nd public turn -> reset_for_new_turn guarantees
         // zero StreamSketcher or rewind-counter carry-over.
         let second_res = client
-            .run_public_arbitrated_turn(&pub_req, &candidates, &mut arbiter, word_tokens, &mut sink)
+            .run_public_arbitrated_turn(
+                &pub_req,
+                &candidates,
+                &mut arbiter,
+                mint_test_public_permit(),
+                word_tokens,
+                &mut sink,
+            )
             .expect("second public turn on reused arbiter");
         assert_eq!(second_res.rewinds_performed, 0);
 
         // Trigger a public malformed JSON error on both worlds to prove public_turn_epoch &
         // PublicOnly EventSink match bit-exact even after confined errors in World B.
         let pub_err = client
-            .run_public_turn(&pub_req, &mut sink)
+            .run_public_turn(&pub_req, mint_test_public_permit(), &mut sink)
             .expect_err("public malformed JSON must fail");
         assert!(matches!(
             pub_err,

@@ -29,11 +29,11 @@ use liminika_liminal::{
 use liminika_llm::{
     CalibrationConfig, CalibrationError, CalibrationFingerprint, CalibrationProfile,
     GPU_VRAM_DELTA_BYTES, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, LANE_NOMINAL_PASS,
-    LlmBrokerClient, LlmRuntimeError, LlmSlotCache, LlmTurnInput, PagedLlmRuntime,
-    RademacherSimHash, RopeGeometry, RopeLayout, SidecarTurnInput, SigMatchPolicy, SimHashMode,
-    SlotMatchConfig, build_confined_llm_topology, build_public_llm_topology, calibrate_from_probes,
-    sidecar_text_locality_sig,
+    LlmBrokerClient, LlmRuntimeError, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, RopeGeometry,
+    RopeLayout, SidecarTurnInput, SlotMatchConfig, build_confined_llm_topology,
+    build_public_llm_topology, calibrate_from_probes, sidecar_text_locality_sig,
 };
+use liminika_projection::{RademacherSimHash, SigMatchPolicy, SimHashMode};
 use liminika_runtime::{
     AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySource, BrokerAction, BrokerClient,
     BrokerPolicy, ClientId, CounterNonceSource, CrossBoundaryLinkBlueprint, CryptoError,
@@ -1864,8 +1864,9 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
 
     let mut runtime = PagedLlmRuntime::new(dr, cache);
     let anchor_sig = {
-        let sim = liminika_llm::SimHashEncoder::from_projection(dim, &art.simhash_projection)
-            .expect("simhash");
+        let sim =
+            liminika_projection::SimHashEncoder::from_projection(dim, &art.simhash_projection)
+                .expect("simhash");
         sim.encode(&art.base_prior.mean)
     };
 
@@ -2285,8 +2286,9 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
         *x = if i % 16 == 5 { 12.0 } else { 0.05 };
     }
     let (novel_res, _) = art.base_prior.residualize(&novel_q);
-    let simhash = liminika_llm::SimHashEncoder::from_projection(dim, &art.simhash_projection)
-        .expect("simhash");
+    let simhash =
+        liminika_projection::SimHashEncoder::from_projection(dim, &art.simhash_projection)
+            .expect("simhash");
     let novel_sig = simhash.encode(&novel_res);
 
     let mut child_topo = SpaceTopology::empty();
@@ -3918,8 +3920,8 @@ fn runtime_error_variants_are_sanitized_and_exercised() {
     let probes_8 = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
     let mut bad_art = calibrate_space_profile(0x1111, geom, &probes_8, 1);
     let dim = bad_art.fingerprint.activation_dim as usize;
-    bad_art.simhash_projection = liminika_llm::SimHashProjection::ContinuousOrthogonal {
-        axes: vec![vec![0.0_f32; dim]; liminika_llm::SIMHASH_BITS],
+    bad_art.simhash_projection = liminika_projection::SimHashProjection::ContinuousOrthogonal {
+        axes: vec![vec![0.0_f32; dim]; liminika_projection::SIMHASH_BITS],
     };
     let mut bad_cache = LlmSlotCache::in_memory(bad_art.fingerprint, SlotMatchConfig::default(), 4);
     bad_cache

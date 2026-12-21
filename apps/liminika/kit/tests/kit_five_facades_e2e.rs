@@ -6,39 +6,53 @@
 //! `Clearance` forging.
 
 use std::fs;
+#[cfg(feature = "llama")]
 use std::io::{Read, Write};
+#[cfg(feature = "llama")]
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "llama")]
 use std::thread;
 
 use liminika_kit::{
     KitError, PackBlueprintOptions, attach_locked_broadcast_profile, check_blueprint_file,
-    emit_broadcast_frame, enter_broadcast_mode, execute_confined_loopback_turn,
-    execute_public_loopback_turn, export_sealed_slot, generate_signing_keypair_files,
+    emit_broadcast_frame, enter_broadcast_mode, export_sealed_slot, generate_signing_keypair_files,
     hash_bounded_file_blake3, heal_degraded_slot, import_sealed_slot, inspect_slot_health,
-    mint_verified_egress_permit, mint_verified_launch_permit, open_fs_slot_store,
-    open_loopback_llama_client, open_persistent_runtime_session, open_sealed_pipeline,
-    pack_blueprint_file, persistent_release_slot, probe_verified_loopback_target,
-    quarantine_corrupt_slot, render_ddmin_map_json, render_ddmin_map_mermaid,
-    replay_level1_container, replay_level2_snapshot, rotate_slot_kek,
+    open_fs_slot_store, open_persistent_runtime_session, open_sealed_pipeline, pack_blueprint_file,
+    persistent_release_slot, quarantine_corrupt_slot, render_ddmin_map_json,
+    render_ddmin_map_mermaid, replay_level1_container, replay_level2_snapshot, rotate_slot_kek,
     seal_level1_trace_from_runtime, simulate_blueprint_file, simulate_package_file,
-    spawn_verified_local_process, store_level2_snapshot, verify_package_file,
-    verify_package_public_seal_bytes, write_starter_blueprint_file,
+    store_level2_snapshot, verify_package_file, verify_package_public_seal_bytes,
+    write_starter_blueprint_file,
 };
+#[cfg(feature = "llama")]
+use liminika_kit::{
+    execute_confined_loopback_turn, execute_public_loopback_turn, mint_verified_egress_permit,
+    mint_verified_launch_permit, open_loopback_llama_client, probe_verified_loopback_target,
+    spawn_verified_local_process,
+};
+#[cfg(feature = "llama")]
 use liminika_llama::SidecarClientConfig;
+#[cfg(feature = "llama")]
 use liminika_llm::confinement::{ConfinedText, PublicText};
+#[cfg(feature = "llama")]
 use liminika_llm::diagnostics::{EventSink, SanitizedEvent};
+#[cfg(feature = "llama")]
 use liminika_llm::wire::{LoopbackConfinedRequest, PublicCompletionRequest};
+#[cfg(feature = "llama")]
 use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
 use liminika_platform_crypto::AuditedCryptoProvider;
+#[cfg(feature = "llama")]
 use liminika_platform_net::LoopbackTransportConfig;
+#[cfg(feature = "llama")]
+use liminika_runtime::{Action, AxisId, Clearance, Commit, JunctionMatchInfo, NetError};
 use liminika_runtime::{
-    Action, AgeEpochs, AxisId, Clearance, Commit, DecayUnitSec, HashAlgorithm, HumanExportWitness,
-    IngressEventKind, IngressSkeletonEntry, IntegrityPolicy, JunctionMatchInfo, KernelInput,
-    LACUNA_CODE_EXTERIOR, Level2ReplayPayload, LogicalEpoch, MapFilter, NetError, PersistenceMode,
-    PortObservation, Q7_MAX, RootDomain, Runtime, ScopeFrame, SlotHealth, SlotId, SlotKek,
-    SlotKeyRing, SpaceId, StateLoadExpectation, StateSealCipher, StaticTelemetrySource, StepBudget,
-    StepRequest, TelemetryScope, WallClockSec, compute_space_binding_blake3,
+    AgeEpochs, DecayUnitSec, HashAlgorithm, HumanExportWitness, IngressEventKind,
+    IngressSkeletonEntry, IntegrityPolicy, KernelInput, LACUNA_CODE_EXTERIOR, Level2ReplayPayload,
+    LogicalEpoch, MapFilter, PersistenceMode, PortObservation, Q7_MAX, RootDomain, Runtime,
+    ScopeFrame, SlotHealth, SlotId, SlotKek, SlotKeyRing, SpaceId, StateLoadExpectation,
+    StateSealCipher, StaticTelemetrySource, StepBudget, StepRequest, TelemetryScope, WallClockSec,
+    compute_space_binding_blake3,
 };
 
 const KIT_TEST_BLUEPRINT: &str = r#"// name: kit_e2e.lmnk
@@ -109,16 +123,19 @@ fn test_kek(byte: u8) -> SlotKek {
     kek
 }
 
+#[cfg(feature = "llama")]
 struct TestEventSink {
     count: usize,
 }
 
+#[cfg(feature = "llama")]
 impl TestEventSink {
     const fn new() -> Self {
         Self { count: 0 }
     }
 }
 
+#[cfg(feature = "llama")]
 impl EventSink for TestEventSink {
     fn record(&mut self, _event: SanitizedEvent) {
         self.count += 1;
@@ -133,8 +150,11 @@ fn unique_test_dir(tag: &str) -> PathBuf {
 }
 
 struct SteppedClearances {
+    #[cfg(feature = "llama")]
     action: Option<Clearance<Action, JunctionMatchInfo>>,
+    #[cfg(feature = "llama")]
     commit: Option<Clearance<Commit, JunctionMatchInfo>>,
+    #[cfg(feature = "llama")]
     epoch: u32,
 }
 
@@ -170,7 +190,7 @@ fn step_runtime_for_clearances(
     }
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
     let mut budget = StepBudget::new(8);
-    let mut outcome = rt
+    let outcome = rt
         .step_space(
             StepRequest {
                 focus_id,
@@ -183,17 +203,26 @@ fn step_runtime_for_clearances(
             None,
         )
         .expect("step_space must succeed");
-    let epoch = outcome.pulse.epoch_id.raw();
-    let action = outcome.decision.junctions.primary_action_clearance.take();
-    let commit = outcome.decision.take_commit_clearance();
-    SteppedClearances {
-        action,
-        commit,
-        epoch,
+    #[cfg(feature = "llama")]
+    {
+        let mut outcome = outcome;
+        let epoch = outcome.pulse.epoch_id.raw();
+        let action = outcome.decision.junctions.primary_action_clearance.take();
+        let commit = outcome.decision.take_commit_clearance();
+        SteppedClearances {
+            action,
+            commit,
+            epoch,
+        }
+    }
+    #[cfg(not(feature = "llama"))]
+    {
+        let _ = outcome;
+        SteppedClearances {}
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "llama", windows))]
 fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
     let sysroot = std::env::var_os("SystemRoot").expect("SystemRoot must exist on Windows");
     let path = PathBuf::from(sysroot).join("System32").join("where.exe");
@@ -201,7 +230,7 @@ fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
     (path, &["/?"] as &[&str])
 }
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "llama", not(windows)))]
 fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
     const CANDIDATES: &[(&str, &[&str])] = &[
         ("/usr/bin/true", &[]),
@@ -582,6 +611,7 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "llama")]
 #[test]
 fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e() {
     let dir = unique_test_dir("facade_5_llama");
@@ -603,7 +633,8 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
     .expect("open session");
 
     // 1. Negative control: internal-memory confined_space (SpaceId(2)) Action clearance MUST be
-    //    rejected fail-closed for egress (zero synthetic Clearance forging).
+    //    rejected fail-closed for public egress (zero synthetic Clearance forging), while a fresh
+    //    confined_space Action clearance cleanly authorizes confined loopback inference + erase.
     let confined_step = step_runtime_for_clearances(&mut rt, SpaceId(2), 0b0001, 2_010);
     let confined_action = confined_step
         .action
@@ -612,15 +643,17 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
         mint_verified_egress_permit(confined_action, crc, true).unwrap_err(),
         KitError::Net(NetError::EgressDenied)
     );
+    let confined_loopback_action = step_runtime_for_clearances(&mut rt, SpaceId(2), 0b0001, 2_015)
+        .action
+        .expect("confined space mints local Action clearance for LoopbackConfinedPermit");
 
     // 2. Positive control: public root (SpaceId(0)) mints genuine Action & Commit clearances.
     let pub_action_probe = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_020).action;
     let pub_action_pub_turn =
         step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_030).action;
-    let conf_step = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_040);
-    let pub_action_conf_turn = conf_step.action;
-    let pub_commit = conf_step.commit;
-    let commit_epoch = conf_step.epoch;
+    let commit_step = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_040);
+    let pub_commit = commit_step.commit;
+    let commit_epoch = commit_step.epoch;
 
     // Spawn a real loopback HTTP/1.1 + SSE server handling 3 connections (probe, public turn,
     // confined turn + slot erase).
@@ -710,7 +743,7 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
     let conf_res = execute_confined_loopback_turn(
         &mut client,
         &conf_req,
-        pub_action_conf_turn.expect("action for confined loopback turn"),
+        confined_loopback_action,
         crc,
         &mut conf_sink,
     )
@@ -793,13 +826,13 @@ fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
         Err(KitError::Integrity(_))
     ));
 
-    // Verify remaining sanitized variants (`FileLimitExceeded`, `Storage`, `Runtime`, `TraceCodec`, `Llama`)
-    // display cleanly without raw strings or host paths.
+    // Verify remaining sanitized variants display cleanly without raw strings or host paths.
     let extra_variants = [
         KitError::FileLimitExceeded,
         KitError::Storage(liminika_runtime::StorageError::LimitExceeded),
         KitError::Runtime(liminika_runtime::RuntimeError::CasPreconditionFailed),
         KitError::TraceCodec(liminika_runtime::TraceCodecError::MissingBlob),
+        #[cfg(feature = "llama")]
         KitError::Llama(liminika_llama::LlamaClientError::DisallowedEndpoint),
     ];
     for err in extra_variants {

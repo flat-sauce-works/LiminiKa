@@ -8,13 +8,16 @@
 use std::collections::VecDeque;
 use std::io::{self, Cursor, Read};
 
+pub mod common;
+
+use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, MAX_HTTP_HEADER_BYTES,
-    MAX_SSE_LINE_BYTES, PublicCompletionRequest, SidecarClientConfig, StreamControl,
-    StreamTransport, TokenEvent, TransportTurnTiming, WireDialect, WireProtocolError,
-    parse_sse_json_event, read_http_control_status, stream_http_sse, write_http_post_empty,
-    write_http_post_request,
+    ConfinedAuthToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
+    LoopbackConfinedPermit, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget,
+    MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES, PublicCompletionRequest, SidecarClientConfig,
+    SsePostParams, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, WireDialect,
+    WireProtocolError, parse_sse_json_event, read_http_control_status, stream_http_sse,
+    write_http_post_empty_with_auth, write_http_post_request_with_auth,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
 use liminika_llm::diagnostics::{CoalescingEventRing, DiagnosticEventCode};
@@ -96,16 +99,12 @@ impl MockScriptTransport {
 impl StreamTransport for MockScriptTransport {
     fn execute_sse_post(
         &mut self,
-        _endpoint: LoopbackEndpoint,
-        path: &str,
-        body: &[u8],
-        dialect: WireDialect,
-        max_response_bytes: usize,
+        params: SsePostParams<'_>,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
-        self.captured_paths.push(path.to_string());
+        self.captured_paths.push(params.path.to_string());
         self.captured_bodies
-            .push(String::from_utf8_lossy(body).into_owned());
+            .push(String::from_utf8_lossy(params.body).into_owned());
         let next = self
             .responses
             .pop_front()
@@ -114,7 +113,12 @@ impl StreamTransport for MockScriptTransport {
             ScriptedResponse::DirectError(err) => Err(err),
             ScriptedResponse::RawHttp(raw) => {
                 let mut reader = Cursor::new(raw);
-                let summary = stream_http_sse(&mut reader, dialect, max_response_bytes, on_event)?;
+                let summary = stream_http_sse(
+                    &mut reader,
+                    params.dialect,
+                    params.max_response_bytes,
+                    on_event,
+                )?;
                 Ok(TransportTurnTiming {
                     stream: summary,
                     ttft_ms: Some(120),
@@ -128,6 +132,8 @@ impl StreamTransport for MockScriptTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
+        _auth: Option<&ConfinedAuthToken>,
+        _permit: &LoopbackConfinedPermit,
     ) -> Result<u16, LlamaClientError> {
         self.erase_calls.push(slot_id);
         self.erase_statuses.pop_front().unwrap_or(Ok(404))
@@ -325,17 +331,18 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
     let mut out = Vec::new();
     assert_eq!(
-        write_http_post_request(
+        write_http_post_request_with_auth(
             &mut out,
             ep,
             "/completion\r\nX-Evil: 1",
             "application/json",
+            None,
             b"{}"
         ),
         Err(WireProtocolError::Http(HttpError::HeaderInjection))
     );
     assert_eq!(
-        write_http_post_empty(&mut out, ep, "/slots/0\0evil"),
+        write_http_post_empty_with_auth(&mut out, ep, "/slots/0\0evil", None),
         Err(WireProtocolError::Http(HttpError::HeaderInjection))
     );
     let bad_head = b"NOT_HTTP 200 OK\r\n\r\n";
@@ -481,7 +488,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
         PublicText::new("hello"),
     );
     let res = client
-        .run_public_turn(&req, &mut sink)
+        .run_public_turn(&req, mint_test_public_permit(), &mut sink)
         .expect("bounded retry succeeds on 3rd attempt");
     assert_eq!(res.text, "recovered");
     assert_eq!(res.attempts, 3);
@@ -495,7 +502,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     }
     let mut exhaust_client = LlamaSidecarClient::new(exhaust_t, SidecarClientConfig::new(axis));
     assert_eq!(
-        exhaust_client.run_public_turn(&req, &mut sink),
+        exhaust_client.run_public_turn(&req, mint_test_public_permit(), &mut sink),
         Err(LlamaClientError::RetryBudgetExhausted { last_status: 503 })
     );
     fault_hits += 1;
@@ -511,11 +518,11 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
     ));
     let mut to_client = LlamaSidecarClient::new(to_t, SidecarClientConfig::new(axis));
     assert_eq!(
-        to_client.run_public_turn(&req, &mut sink),
+        to_client.run_public_turn(&req, mint_test_public_permit(), &mut sink),
         Err(LlamaClientError::ReadTimeout)
     );
     assert_eq!(
-        to_client.run_public_turn(&req, &mut sink),
+        to_client.run_public_turn(&req, mint_test_public_permit(), &mut sink),
         Err(LlamaClientError::TurnDeadlineExceeded)
     );
     assert!(to_client.latest_latency_sample().ceiling_or_fault);
@@ -549,7 +556,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
         PublicText::new(format!("public-control {SECRET_CANARY}")),
     );
     let _ = pos_client
-        .run_public_turn(&pos_req, &mut pos_sink)
+        .run_public_turn(&pos_req, mint_test_public_permit(), &mut pos_sink)
         .expect("pos");
     assert!(
         pos_client.transport().captured_bodies[0].contains(SECRET_CANARY),
@@ -615,7 +622,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
     assert_eq!(format!("{confined_req}"), REDACTED_LABEL);
 
     let r1 = client
-        .run_confined_turn(&confined_req, &mut sink)
+        .run_confined_turn(&confined_req, mint_test_confined_permit(), &mut sink)
         .expect("confined turn succeeds even when erase returns 404");
     assert!(r1.kv_tainted_by_confined);
     assert!(client.is_kv_tainted());
@@ -641,7 +648,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
         PublicText::new("weather today"),
     );
     let r2 = client
-        .run_public_turn(&pub_req, &mut sink)
+        .run_public_turn(&pub_req, mint_test_public_permit(), &mut sink)
         .expect("public after 404");
     assert!(r2.cache_prompt_forced_off);
     assert!(r2.kv_tainted_by_confined);
@@ -649,7 +656,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
     assert!(!client.transport().captured_bodies[1].contains(SECRET_CANARY));
 
     let r3 = client
-        .run_confined_turn(&confined_req, &mut sink)
+        .run_confined_turn(&confined_req, mint_test_confined_permit(), &mut sink)
         .expect("confined turn with 200 erase");
     assert!(!r3.kv_tainted_by_confined);
     assert!(!client.is_kv_tainted());
@@ -660,7 +667,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
     );
 
     let r4 = client
-        .run_public_turn(&pub_req, &mut sink)
+        .run_public_turn(&pub_req, mint_test_public_permit(), &mut sink)
         .expect("public after clean erase");
     assert!(!r4.cache_prompt_forced_off);
     assert!(client.transport().captured_bodies[3].contains("\"cache_prompt\":true"));
@@ -766,7 +773,9 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
             ConfinedText::new(format!("secret={SECRET_CANARY}")),
         );
         req.dedicated_slot_id = req_slot;
-        let r = c.run_confined_turn(&req, &mut s).expect(label);
+        let r = c
+            .run_confined_turn(&req, mint_test_confined_permit(), &mut s)
+            .expect(label);
         assert!(
             r.kv_tainted_by_confined && c.is_kv_tainted(),
             "Vector 3 failed ({label}): latch cleared without matching server id_slot"
@@ -791,7 +800,9 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
             ConfinedText::new("confined"),
         );
         req.dedicated_slot_id = Some(4);
-        let r = c.run_confined_turn(&req, &mut s).expect("exact slot match");
+        let r = c
+            .run_confined_turn(&req, mint_test_confined_permit(), &mut s)
+            .expect("exact slot match");
         assert!(!r.kv_tainted_by_confined && !c.is_kv_tainted());
         hit_guard += 1;
     }
@@ -828,7 +839,8 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
             ConfinedText::new(format!("openai-secret={SECRET_CANARY}")),
         );
         assert_eq!(
-            c.run_confined_turn(&default_openai, &mut s).unwrap_err(),
+            c.run_confined_turn(&default_openai, mint_test_confined_permit(), &mut s)
+                .unwrap_err(),
             LlamaClientError::ConfinedDialectUnsupported
         );
         assert!(c.transport().captured_bodies.is_empty());
@@ -840,7 +852,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         );
         opt_in.dedicated_slot_id = Some(2);
         let r_opt = c
-            .run_confined_turn(&opt_in, &mut s)
+            .run_confined_turn(&opt_in, mint_test_confined_permit(), &mut s)
             .expect("explicit opt-in succeeds");
         let r_opt_dbg = format!("{r_opt:?}");
         assert!(r_opt_dbg.contains(REDACTED_LABEL) && !r_opt_dbg.contains("openai-ok"));
@@ -857,7 +869,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         );
         native.dedicated_slot_id = Some(2);
         let r_nat = c
-            .run_confined_turn(&native, &mut s)
+            .run_confined_turn(&native, mint_test_confined_permit(), &mut s)
             .expect("native follow-up");
         assert!(r_nat.kv_tainted_by_confined && c.is_kv_tainted() && c.is_kv_taint_permanent());
         hit_guard += 1;
@@ -967,12 +979,15 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         conf.dedicated_slot_id = Some(5);
         // World B confined fault (exhausted 503 retries -> latches confined latency fault)
         assert_eq!(
-            cb.run_confined_turn(&conf, &mut sb).unwrap_err(),
+            cb.run_confined_turn(&conf, mint_test_confined_permit(), &mut sb)
+                .unwrap_err(),
             LlamaClientError::RetryBudgetExhausted { last_status: 503 }
         );
         assert!(cb.confined_latency_sample().ceiling_or_fault);
         // World B confined success with exact slot erase
-        let _ = cb.run_confined_turn(&conf, &mut sb).expect("confined ok");
+        let _ = cb
+            .run_confined_turn(&conf, mint_test_confined_permit(), &mut sb)
+            .expect("confined ok");
 
         // Now run identical public turns on both worlds.
         let pub_req = PublicCompletionRequest::new(
@@ -981,8 +996,12 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
             PublicText::new("local"),
             PublicText::new("hello"),
         );
-        let ra = ca.run_public_turn(&pub_req, &mut sa).expect("pub a");
-        let rb = cb.run_public_turn(&pub_req, &mut sb).expect("pub b");
+        let ra = ca
+            .run_public_turn(&pub_req, mint_test_public_permit(), &mut sa)
+            .expect("pub a");
+        let rb = cb
+            .run_public_turn(&pub_req, mint_test_public_permit(), &mut sb)
+            .expect("pub b");
         assert_eq!(ra.text, rb.text);
         assert_eq!(ra.attempts, rb.attempts);
         assert_eq!(ra.latency_sample, rb.latency_sample);
@@ -993,11 +1012,11 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
 
         // Trigger a public fault on both worlds -> PublicOnly event epoch MUST match bit-exact!
         assert_eq!(
-            ca.run_public_turn(&pub_req, &mut sa),
+            ca.run_public_turn(&pub_req, mint_test_public_permit(), &mut sa),
             Err(LlamaClientError::ReadTimeout)
         );
         assert_eq!(
-            cb.run_public_turn(&pub_req, &mut sb),
+            cb.run_public_turn(&pub_req, mint_test_public_permit(), &mut sb),
             Err(LlamaClientError::ReadTimeout)
         );
         assert_eq!(
@@ -1017,7 +1036,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
 
 #[test]
 fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
-    use liminika_llama::http::{stream_http_sse, write_http_post_request};
+    use liminika_llama::http::{stream_http_sse, write_http_post_request_with_auth};
     use liminika_llama::json_stream::{TokenEvent, parse_sse_json_event};
     use liminika_llama::stream_arbiter::{
         ArbiterConfig, UpwardInterpreter, compute_entropy_and_margin,
@@ -1109,11 +1128,12 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     // 6. Request path whitespace/control injection must fail closed.
     let mut sink = Vec::new();
     assert!(matches!(
-        write_http_post_request(
+        write_http_post_request_with_auth(
             &mut sink,
             ep,
             "/completion HTTP/1.1",
             "application/json",
+            None,
             b"{}"
         ),
         Err(WireProtocolError::Http(HttpError::HeaderInjection))
@@ -1164,7 +1184,7 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     );
     assert_eq!(auto_req.dedicated_slot_id, None);
     let auto_res = auto_client
-        .run_confined_turn(&auto_req, &mut auto_sink)
+        .run_confined_turn(&auto_req, mint_test_confined_permit(), &mut auto_sink)
         .expect("auto-slot confined turn succeeds");
     assert_eq!(auto_res.text().expose_confined_str(), "auto-slot-secret");
     assert!(

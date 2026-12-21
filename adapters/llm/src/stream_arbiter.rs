@@ -36,7 +36,7 @@ use liminika_liminal::{
     Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, TagClause,
 };
 
-use crate::confinement::{PackScope, REDACTED_LABEL, scrub_string_capacity};
+use crate::confinement::{PackScope, REDACTED_LABEL, scrub_string_capacity, scrub_vec_capacity};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::diagnostics::{DiagnosticEventCode, EventSink, SanitizedEvent};
 use crate::json_stream::TokenEvent;
@@ -198,6 +198,8 @@ pub struct UpwardTokenMetrics {
     pub confidence_q7: u8,
 }
 
+const RECENT_TOKEN_RING_CAP: usize = 16;
+
 /// Stage 1: Upward interpreter converting raw wire [`TokenEvent`] chunks into zero-DOM
 /// [`StreamSketcher`] state and `Lv.0`/`Lv.1` [`KernelInput`].
 ///
@@ -206,7 +208,9 @@ pub struct UpwardInterpreter {
     config: ArbiterConfig,
     sketcher: StreamSketcher,
     generated_text: String,
-    recent_tokens: Vec<String>,
+    recent_tokens: [Vec<u8>; RECENT_TOKEN_RING_CAP],
+    recent_head: usize,
+    recent_len: usize,
     repeat_streak: u8,
     anchor_locality_sig: u32,
     confined_source_active: bool,
@@ -245,7 +249,9 @@ impl UpwardInterpreter {
             config,
             sketcher: StreamSketcher::new(),
             generated_text: String::new(),
-            recent_tokens: Vec::with_capacity(16),
+            recent_tokens: core::array::from_fn(|_| Vec::new()),
+            recent_head: 0,
+            recent_len: 0,
             repeat_streak: 0,
             anchor_locality_sig,
             confined_source_active,
@@ -423,12 +429,23 @@ impl UpwardInterpreter {
         if self.confined_source_active {
             scrub_string_capacity(&mut self.generated_text);
             for tok in &mut self.recent_tokens {
-                scrub_string_capacity(tok);
+                scrub_vec_capacity(tok);
+            }
+        } else {
+            self.generated_text.clear();
+            for tok in &mut self.recent_tokens {
+                tok.clear();
             }
         }
-        self.generated_text.clear();
-        self.recent_tokens.clear();
+        self.recent_head = 0;
+        self.recent_len = 0;
         self.repeat_streak = 0;
+    }
+
+    #[inline]
+    fn recent_token_at(&self, logical_idx: usize) -> &[u8] {
+        let slot = (self.recent_head + logical_idx) % RECENT_TOKEN_RING_CAP;
+        self.recent_tokens[slot].as_slice()
     }
 
     fn update_repetition(&mut self, piece: &str) {
@@ -436,31 +453,47 @@ impl UpwardInterpreter {
         if norm.is_empty() {
             return;
         }
-        if self.recent_tokens.last().is_some_and(|prev| prev == norm) {
+        let norm_bytes = norm.as_bytes();
+        if self.recent_len > 0 && self.recent_token_at(self.recent_len - 1) == norm_bytes {
             self.repeat_streak = self.repeat_streak.saturating_add(1);
         } else {
             self.repeat_streak = 1;
         }
-        if self.recent_tokens.len() >= 16 {
-            let mut evicted = self.recent_tokens.remove(0);
-            if self.confined_source_active {
-                scrub_string_capacity(&mut evicted);
-            }
+        let target_slot = if self.recent_len < RECENT_TOKEN_RING_CAP {
+            let slot = (self.recent_head + self.recent_len) % RECENT_TOKEN_RING_CAP;
+            self.recent_len += 1;
+            slot
+        } else {
+            let slot = self.recent_head;
+            self.recent_head = (self.recent_head + 1) % RECENT_TOKEN_RING_CAP;
+            slot
+        };
+        let buf = &mut self.recent_tokens[target_slot];
+        if self.confined_source_active {
+            scrub_vec_capacity(buf);
+        } else {
+            buf.clear();
         }
-        self.recent_tokens.push(norm.to_string());
+        buf.extend_from_slice(norm_bytes);
     }
 
     fn has_ngram_loop(&self) -> bool {
-        let n = self.recent_tokens.len();
+        let n = self.recent_len;
         if n >= 6
-            && self.recent_tokens[n - 2..n] == self.recent_tokens[n - 4..n - 2]
-            && self.recent_tokens[n - 4..n - 2] == self.recent_tokens[n - 6..n - 4]
+            && self.recent_token_at(n - 2) == self.recent_token_at(n - 4)
+            && self.recent_token_at(n - 1) == self.recent_token_at(n - 3)
+            && self.recent_token_at(n - 4) == self.recent_token_at(n - 6)
+            && self.recent_token_at(n - 3) == self.recent_token_at(n - 5)
         {
             return true;
         }
         if n >= 9
-            && self.recent_tokens[n - 3..n] == self.recent_tokens[n - 6..n - 3]
-            && self.recent_tokens[n - 6..n - 3] == self.recent_tokens[n - 9..n - 6]
+            && self.recent_token_at(n - 3) == self.recent_token_at(n - 6)
+            && self.recent_token_at(n - 2) == self.recent_token_at(n - 5)
+            && self.recent_token_at(n - 1) == self.recent_token_at(n - 4)
+            && self.recent_token_at(n - 6) == self.recent_token_at(n - 9)
+            && self.recent_token_at(n - 5) == self.recent_token_at(n - 8)
+            && self.recent_token_at(n - 4) == self.recent_token_at(n - 7)
         {
             return true;
         }
@@ -473,7 +506,7 @@ impl Drop for UpwardInterpreter {
         if self.confined_source_active {
             scrub_string_capacity(&mut self.generated_text);
             for tok in &mut self.recent_tokens {
-                scrub_string_capacity(tok);
+                scrub_vec_capacity(tok);
             }
         }
     }
@@ -845,36 +878,89 @@ pub fn compute_entropy_and_margin(top_logprobs: &[f64]) -> (f64, f64) {
     if top_logprobs.is_empty() {
         return (0.0, f64::INFINITY);
     }
-    if top_logprobs.iter().any(|v| !v.is_finite()) {
-        return (f64::MAX, 0.0);
+    let mut top1 = f64::NEG_INFINITY;
+    let mut top2 = f64::NEG_INFINITY;
+    for &lp in top_logprobs {
+        if !lp.is_finite() {
+            return (f64::MAX, 0.0);
+        }
+        if lp > top1 {
+            top2 = top1;
+            top1 = lp;
+        } else if lp > top2 {
+            top2 = lp;
+        }
     }
-    let mut finite: Vec<f64> = top_logprobs.to_vec();
-    finite.sort_by(|a, b| b.total_cmp(a));
-    let max_lp = finite[0];
-    let margin = if finite.len() >= 2 {
-        (finite[0] - finite[1]).max(0.0)
+    let max_lp = top1;
+    let margin = if top_logprobs.len() >= 2 {
+        (top1 - top2).max(0.0)
     } else {
         f64::INFINITY
     };
 
     let mut sum_w = 0.0f64;
-    let mut weights = Vec::with_capacity(finite.len());
-    for &lp in &finite {
+    for &lp in top_logprobs {
         let w = (lp - max_lp).exp();
         if w.is_finite() && w > 0.0 {
             sum_w += w;
-            weights.push(w);
         }
     }
     if sum_w <= 0.0 {
         return (0.0, margin);
     }
     let mut entropy = 0.0f64;
-    for w in weights {
-        let p = w / sum_w;
-        if p > 0.0 {
-            entropy -= p * p.ln();
+    for &lp in top_logprobs {
+        let w = (lp - max_lp).exp();
+        if w.is_finite() && w > 0.0 {
+            let p = w / sum_w;
+            if p > 0.0 {
+                entropy -= p * p.ln();
+            }
         }
     }
     (entropy.max(0.0), margin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upward_ring_detects_repetition_across_wraparound_and_scrubs_on_reset() {
+        let cfg = ArbiterConfig {
+            repeat_token_limit: 3,
+            ..ArbiterConfig::conservative()
+        };
+        let mut up = UpwardInterpreter::new(cfg, 0x1234, true, false);
+        // Push 18 distinct tokens to force ring wrap-around past RECENT_TOKEN_RING_CAP (16).
+        for i in 0..18u32 {
+            let ev = TokenEvent {
+                text: format!("tok{i}"),
+                ..TokenEvent::default()
+            };
+            let (m, _) = up.interpret_token(&ev, false);
+            assert!(!m.repetition_detected);
+        }
+        // Trigger a 2-gram loop (A B A B A B) strictly across the wrapped ring boundary.
+        let mut loop_hit = false;
+        for tok in ["alpha", "beta", "alpha", "beta", "alpha", "beta"] {
+            let ev = TokenEvent {
+                text: tok.to_string(),
+                ..TokenEvent::default()
+            };
+            let (m, _) = up.interpret_token(&ev, false);
+            loop_hit |= m.repetition_detected;
+        }
+        assert!(loop_hit, "wrapped 16-slot ring must detect 2-gram loop");
+
+        up.reset_attempt();
+        assert_eq!(up.recent_len, 0);
+        assert!(up.generated_text().is_empty());
+        // Verify zero-alloc entropy & margin parity on unsorted logprobs.
+        let (h, m) = compute_entropy_and_margin(&[-2.0, -0.5, -0.5, -3.0]);
+        assert!(h > 0.0 && h.is_finite());
+        assert_eq!(m, 0.0);
+        let (h_nan, m_nan) = compute_entropy_and_margin(&[-0.1, f64::NAN]);
+        assert_eq!((h_nan, m_nan), (f64::MAX, 0.0));
+    }
 }
