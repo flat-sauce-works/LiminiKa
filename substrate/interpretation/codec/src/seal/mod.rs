@@ -144,6 +144,7 @@ impl SlotId {
 }
 
 /// Health classification returned by read-only [`SealedSlotPipeline::load_with_health`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlotHealth {
     /// Active slot (and optional older peer) authenticated cleanly with zero corruption.
@@ -264,8 +265,47 @@ impl Drop for SealedExportLease {
     }
 }
 
+/// Coarse UI/CLI-actionable recovery classification derived from [`SlotSealError`] (`Copy`,
+/// zero raw strings, `#[non_exhaustive]`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotRecoveryAction {
+    /// Backing storage or OS entropy hit a transient failure; retry without mutating keys or slots.
+    RetryTransientIo,
+    /// Active key ring lacks the Primary or Recovery KEK needed to unwrap or heal the slot.
+    RecoveryKeyRequired,
+    /// Slot bytes failed authentication, anti-rollback, or structural/semantic integrity checks.
+    TamperOrCorrupt,
+    /// Slot header or inner schema requires a newer format version or cryptographic seal scheme.
+    UnsupportedFutureScheme,
+    /// Caller configuration, path locator, ephemeral mode, or precondition prevented the operation.
+    InvalidInputOrConfig,
+}
+
+impl SlotRecoveryAction {
+    /// Returns a stable snake_case machine-readable identifier for CLI/JSON diagnostics.
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RetryTransientIo => "retry_transient_io",
+            Self::RecoveryKeyRequired => "recovery_key_required",
+            Self::TamperOrCorrupt => "tamper_or_corrupt",
+            Self::UnsupportedFutureScheme => "unsupported_future_scheme",
+            Self::InvalidInputOrConfig => "invalid_input_or_config",
+        }
+    }
+}
+
+impl fmt::Display for SlotRecoveryAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Structured fail-closed error returned across the Per-File Slot Seal boundary (`Copy`, zero
 /// raw strings; satisfies `EA-04` `NoRawStringInSecurityError`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotSealError {
     /// Attempted to write or mutate storage while configured in `PersistenceMode::Ephemeral`.
@@ -329,6 +369,47 @@ pub enum SlotSealError {
     AlreadyExists,
     /// Requested logical space had no persisted state slots.
     NotFound,
+}
+
+impl SlotSealError {
+    /// Classifies this structured slot-seal failure into an actionable [`SlotRecoveryAction`]
+    /// suitable for UI dialogs, `liminika-kit`, and machine-readable CLI diagnostics.
+    #[inline]
+    #[must_use]
+    pub const fn recovery_action(&self) -> SlotRecoveryAction {
+        match self {
+            Self::TransientIo(_) | Self::Crypto(CryptoError::RngFailed) => {
+                SlotRecoveryAction::RetryTransientIo
+            }
+            Self::KeyUnwrapFailed | Self::PrimaryKekRequired | Self::RecoveryKekRequired => {
+                SlotRecoveryAction::RecoveryKeyRequired
+            }
+            Self::UnsupportedFormatVersion(_)
+            | Self::UnsupportedSealScheme(_)
+            | Self::StateIo(StateIoError::UnsupportedSchema(_)) => {
+                SlotRecoveryAction::UnsupportedFutureScheme
+            }
+            Self::MalformedEnvelope
+            | Self::SealSchemeDowngrade { .. }
+            | Self::SlotIdMismatch { .. }
+            | Self::SpaceBindingMismatch
+            | Self::IntegrityUndefined
+            | Self::RollbackDetected { .. }
+            | Self::StateIo(_)
+            | Self::Crypto(
+                CryptoError::AeadAuthFailed
+                | CryptoError::SignatureVerificationFailed
+                | CryptoError::MalformedPayload,
+            ) => SlotRecoveryAction::TamperOrCorrupt,
+            Self::EphemeralPersistDenied
+            | Self::PathGuard(_)
+            | Self::SaveSeqOverflow
+            | Self::NoDegradedSlot
+            | Self::AlreadyExists
+            | Self::NotFound
+            | Self::Crypto(_) => SlotRecoveryAction::InvalidInputOrConfig,
+        }
+    }
 }
 
 impl fmt::Display for SlotSealError {

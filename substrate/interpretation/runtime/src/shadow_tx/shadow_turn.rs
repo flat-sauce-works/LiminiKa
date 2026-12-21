@@ -33,7 +33,9 @@ use crate::telemetry_map::{TelemetryScope, is_pulse_public_eligible, is_space_pu
 use crate::topology_graph::{SpaceId, SpaceNode};
 
 use super::arena::{ReservedTurnInit, TxLifecycleState};
-use super::cas::{ReadOnlyRuntimeView, StageTurnParams, input_has_confidential_observation};
+use super::cas::{
+    ReadOnlyRuntimeView, StageTurnParams, build_staged_ingress, input_has_confidential_observation,
+};
 use super::{ConfinedShadowTurnOutcome, PublicShadowTurnOutcome, ShadowStepRequest};
 
 struct ShadowVerdictTrace {
@@ -144,6 +146,24 @@ impl Runtime {
                     continue;
                 }
                 let precondition = self.capture_cas_precondition(branch.focus_id);
+                let branch_topo = self
+                    .obs
+                    .pager
+                    .graph()
+                    .validated_topology(branch.focus_id)
+                    .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
+                        branch.focus_id,
+                    )))?
+                    .inner();
+                let staged_ingress = build_staged_ingress(
+                    branch.focus_id,
+                    branch_topo,
+                    branch.base_input,
+                    branch.query_sig,
+                    *req.hop_budget,
+                    req.now_unix_sec.raw(),
+                    false,
+                );
                 let init = ReservedTurnInit {
                     precondition,
                     is_confined: false,
@@ -153,6 +173,7 @@ impl Runtime {
                     staged_budget: *req.hop_budget,
                     sim_public_lru_clock: sim_pub_clk,
                     sim_confined_lru_clock: sim_conf_clk,
+                    staged_ingress,
                 };
                 let exec = {
                     let view = ReadOnlyRuntimeView {
@@ -380,6 +401,24 @@ impl Runtime {
                         continue;
                     }
                     let precondition = self.capture_cas_precondition(branch.focus_id);
+                    let branch_topo = self
+                        .obs
+                        .pager
+                        .graph()
+                        .validated_topology(branch.focus_id)
+                        .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
+                            branch.focus_id,
+                        )))?
+                        .inner();
+                    let staged_ingress = build_staged_ingress(
+                        branch.focus_id,
+                        branch_topo,
+                        branch.base_input,
+                        branch.query_sig,
+                        *req.hop_budget,
+                        req.now_unix_sec.raw(),
+                        true,
+                    );
                     let init = ReservedTurnInit {
                         precondition,
                         is_confined: true,
@@ -389,6 +428,7 @@ impl Runtime {
                         staged_budget: *req.hop_budget,
                         sim_public_lru_clock: sim_pub_clk,
                         sim_confined_lru_clock: sim_conf_clk,
+                        staged_ingress,
                     };
                     let exec = {
                         let view = ReadOnlyRuntimeView {

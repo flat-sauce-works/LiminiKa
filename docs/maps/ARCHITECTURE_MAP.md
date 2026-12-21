@@ -9,17 +9,17 @@
 ```mermaid
 flowchart TD
   subgraph Substrate["substrate/ (Pure Domain-Agnostic Substrate)"]
-    Lv0["Lv.0 liminika-liminal<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 3746 prod LOC)"]
-    Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 4085 prod LOC)"]
-    Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2146 prod LOC)"]
-    Spec["Lv.3 Spec liminika-spec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 2792 prod LOC)"]
-    Codec["Lv.3 Codec liminika-codec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 11684 prod LOC)"]
-    Runtime["Lv.3 Runtime liminika-runtime<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 16949 prod LOC)"]
-    Ffi["Lv.3 FFI liminika-ffi<br/>(std, audited FFI unsafe, 0 float, 0 fs/WASM, 0 ext deps, 4362 prod LOC)"]
+    Lv0["Lv.0 liminika-liminal<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 3748 prod LOC)"]
+    Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 4086 prod LOC)"]
+    Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2147 prod LOC)"]
+    Spec["Lv.3 Spec liminika-spec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 2794 prod LOC)"]
+    Codec["Lv.3 Codec liminika-codec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 11813 prod LOC)"]
+    Runtime["Lv.3 Runtime liminika-runtime<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 17538 prod LOC)"]
+    Ffi["Lv.3 FFI liminika-ffi<br/>(std, audited FFI unsafe, 0 float, 0 fs/WASM, 0 ext deps, 4364 prod LOC)"]
   end
   subgraph Adapters["adapters/ (Pure Domain-Translation Adapters)"]
     AdapterProjection["Adapter Projection liminika-projection<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1823 prod LOC)"]
-    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 13332 prod LOC)"]
+    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 13338 prod LOC)"]
   end
   subgraph Platform["platform/ (Frozen Single-Capability Realization)"]
     PlatformFs["Platform FS liminika-platform-fs<br/>(std, 0 unsafe, 0 ext deps, 1742 prod LOC)"]
@@ -28,11 +28,11 @@ flowchart TD
     PlatformProcess["Platform Process liminika-platform-process<br/>(std, 0 unsafe, 0 ext deps, 1074 prod LOC)"]
   end
   subgraph Apps["apps/liminika/ (Official Application Shells)"]
-    AppCli["App CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 1409 prod LOC)"]
-    AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 ext deps, 1303 prod LOC)"]
-    AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1308 prod LOC)"]
+    AppCli["App CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 1423 prod LOC)"]
+    AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 ext deps, 1315 prod LOC)"]
+    AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1310 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 26045 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 26058 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -85,24 +85,24 @@ flowchart TD
 
 | Tier | Role | Layer | Crate | Path | Prod LOC | Direct Ext Deps | Purity Badges |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- |
-| Pure Substrate (`substrate/`) | `Abstraction` | Lv.0 | `liminika-liminal` | `substrate/abstraction/liminal` | 3746 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Pure Substrate (`substrate/`) | `Abstraction` | Lv.1 | `liminika-kernel` | `substrate/abstraction/kernel` | 4085 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Pure Substrate (`substrate/`) | `Abstraction` | Lv.2 | `liminika-core` | `substrate/abstraction/core` | 2146 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Spec | `liminika-spec` | `substrate/interpretation/spec` | 2792 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Codec | `liminika-codec` | `substrate/interpretation/codec` | 11684 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Runtime | `liminika-runtime` | `substrate/interpretation/runtime` | 16949 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
-| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 FFI | `liminika-ffi` | `substrate/interpretation/ffi` | 4362 | 0 | `std`, `audited FFI unsafe`, `0 float`, `0 std::fs` |
+| Pure Substrate (`substrate/`) | `Abstraction` | Lv.0 | `liminika-liminal` | `substrate/abstraction/liminal` | 3748 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure Substrate (`substrate/`) | `Abstraction` | Lv.1 | `liminika-kernel` | `substrate/abstraction/kernel` | 4086 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure Substrate (`substrate/`) | `Abstraction` | Lv.2 | `liminika-core` | `substrate/abstraction/core` | 2147 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Spec | `liminika-spec` | `substrate/interpretation/spec` | 2794 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Codec | `liminika-codec` | `substrate/interpretation/codec` | 11813 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Runtime | `liminika-runtime` | `substrate/interpretation/runtime` | 17538 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 FFI | `liminika-ffi` | `substrate/interpretation/ffi` | 4364 | 0 | `std`, `audited FFI unsafe`, `0 float`, `0 std::fs` |
 | Pure Adapter (`adapters/`) | `Abstraction` | Adapter Projection | `liminika-projection` | `adapters/projection` | 1823 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
-| Pure Adapter (`adapters/`) | `Interpretation` | Adapter LLM | `liminika-llm` | `adapters/llm` | 13332 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Pure Adapter (`adapters/`) | `Interpretation` | Adapter LLM | `liminika-llm` | `adapters/llm` | 13338 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Platform Layer (`platform/`) | `Realization` | Platform FS | `liminika-platform-fs` | `platform/fs` | 1742 | 0 | `std`, `0 unsafe` |
 | Platform Layer (`platform/`) | `Realization` | Platform Crypto | `liminika-platform-crypto` | `platform/crypto` | 497 | 6 | `std`, `0 unsafe`, `0 std::fs` |
 | Platform Layer (`platform/`) | `Realization` | Platform Net | `liminika-platform-net` | `platform/net` | 518 | 0 | `std`, `0 unsafe`, `0 std::fs` |
 | Platform Layer (`platform/`) | `Realization` | Platform Process | `liminika-platform-process` | `platform/process` | 1074 | 0 | `std`, `0 unsafe` |
-| Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 1409 | 0 | `std`, `0 unsafe` |
-| Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 1303 | 0 | `std`, `0 unsafe` |
-| Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 1308 | 0 | `std`, `0 unsafe`, `0 std::fs` |
-| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 26045 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **17 crates** | — | **94815** | — | Unidirectional 3-tier DAG verified |
+| Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 1423 | 0 | `std`, `0 unsafe` |
+| Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 1315 | 0 | `std`, `0 unsafe` |
+| Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 1310 | 0 | `std`, `0 unsafe`, `0 std::fs` |
+| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 26058 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **17 crates** | — | **95588** | — | Unidirectional 3-tier DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 

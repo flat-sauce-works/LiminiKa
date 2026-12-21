@@ -132,6 +132,7 @@ impl FirstDivergenceCell {
 
 /// Structured fail-closed error returned by the `Verify` Replay engine (`Copy`, zero `String`,
 /// audited under `EA-04-1`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyError {
     /// Level-1 or Level-2 trace/replay codec error.

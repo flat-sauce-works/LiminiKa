@@ -11,6 +11,7 @@ use core::fmt;
 pub use liminika_llm::wire_error::{HttpError, JsonError, WireProtocolError};
 
 /// Top-level sanitized error returned across `liminika-llama` boundaries.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlamaClientError {
     /// Non-loopback host, hostname/DNS input, port `0`, or malformed numeric endpoint rejected.
@@ -72,6 +73,7 @@ impl From<WireProtocolError> for LlamaClientError {
                 other => Self::Io { kind: other },
             },
             WireProtocolError::InvalidTopology => Self::InvalidTopology,
+            _ => Self::InvalidRequest,
         }
     }
 }

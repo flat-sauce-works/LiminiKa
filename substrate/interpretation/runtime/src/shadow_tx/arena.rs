@@ -9,6 +9,7 @@
 use core::hint::black_box;
 use std::fmt;
 
+use liminika_codec::IngressSkeletonEntry;
 use liminika_kernel::{KernelDecision, StepBudget};
 use liminika_liminal::{BoundaryPulse, LogicalEpoch, PolicyTag, SHADOW_MAX_BRANCHES, TemporalKind};
 
@@ -254,6 +255,7 @@ pub(crate) struct StagedTurnDelta {
     pub(crate) protected_spaces: InlineList<SpaceId, STEP_OUTCOME_INLINE_CAP>,
     pub(crate) uncommitted_spaces: InlineList<SpaceId, STEP_OUTCOME_INLINE_CAP>,
     pub(crate) pending_parent_epochs: InlineList<(SpaceId, LogicalEpoch), STEP_OUTCOME_INLINE_CAP>,
+    pub(crate) staged_ingress: IngressSkeletonEntry,
     pub(crate) focus_exec: Option<SingleSpaceExec>,
 }
 
@@ -266,6 +268,7 @@ pub(crate) struct ReservedTurnInit {
     pub(crate) staged_budget: StepBudget,
     pub(crate) sim_public_lru_clock: u64,
     pub(crate) sim_confined_lru_clock: u64,
+    pub(crate) staged_ingress: IngressSkeletonEntry,
 }
 
 impl StagedTurnDelta {
@@ -304,6 +307,7 @@ impl StagedTurnDelta {
             protected_spaces: InlineList::with_fill(SpaceId(0)),
             uncommitted_spaces: InlineList::with_fill(SpaceId(0)),
             pending_parent_epochs: InlineList::with_fill((SpaceId(0), LogicalEpoch::ZERO)),
+            staged_ingress: IngressSkeletonEntry::empty(),
             focus_exec: None,
         }
     }
@@ -320,6 +324,7 @@ impl StagedTurnDelta {
         self.staged_budget = init.staged_budget;
         self.sim_public_lru_clock = init.sim_public_lru_clock;
         self.sim_confined_lru_clock = init.sim_confined_lru_clock;
+        self.staged_ingress = init.staged_ingress;
     }
 
     pub(crate) fn clear_fast(&mut self) {
@@ -341,6 +346,7 @@ impl StagedTurnDelta {
         self.protected_spaces.clear();
         self.uncommitted_spaces.clear();
         self.pending_parent_epochs.clear();
+        self.staged_ingress = IngressSkeletonEntry::empty();
         self.focus_exec = None;
     }
 
@@ -395,6 +401,7 @@ impl StagedTurnDelta {
             .zero_scrub_with(SpaceId(0), release_heap);
         self.pending_parent_epochs
             .zero_scrub_with((SpaceId(0), LogicalEpoch::ZERO), release_heap);
+        self.staged_ingress = black_box(IngressSkeletonEntry::empty());
         let _ = black_box(&mut self.physical_sec_epoch);
     }
 

@@ -422,6 +422,7 @@ pub struct StateLoadExpectation {
 }
 
 /// Structured fail-closed verification failure category reported by [`StateStoreError`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateVerificationFailure {
     /// Underlying `Lv.2` container header, section directory, or CRC32 check failed.
@@ -477,6 +478,7 @@ impl fmt::Display for StateVerificationFailure {
 /// Structured fail-closed error returned across the [`SpaceStateStore`] boundary.
 ///
 /// Strictly `Copy` and free of raw strings (`NoRawStringInSecurityError` / `Envelope Axiom EA-04`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateStoreError {
     /// Attempted to persist state while configured in [`PersistenceMode::Ephemeral`].

@@ -18,6 +18,7 @@ use std::fmt;
 pub const MAX_ARCHIVE_PATH_BYTES: usize = 256;
 
 /// Structured syntax failure reason reported inside [`PathGuardError::DisallowedPathSyntax`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathSyntaxReason {
     /// Segment is empty, `.`, or `..`.
@@ -79,6 +80,7 @@ impl fmt::Display for PathSyntaxReason {
 ///
 /// Strictly `Copy` and free of raw path/segment strings to prevent accidental host-path or secret
 /// disclosure across security boundaries (`NoRawStringInSecurityError` / `Envelope Axiom EA-04`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathGuardError {
     /// Path string or OS path is empty.

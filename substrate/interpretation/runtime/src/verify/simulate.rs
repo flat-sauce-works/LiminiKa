@@ -108,6 +108,7 @@ pub struct SimEvent {
 }
 
 /// Structured category of a simulation or public-seal violation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimulationViolationKind {
     /// Egress was unexpectedly authorized under secret or `local_only` taint.

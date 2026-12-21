@@ -321,7 +321,8 @@ pub fn format_ddmin_map_json(
     out.push_str("{\n");
     let _ = writeln!(
         out,
-        "  \"schema_version\": {DDMIN_MAP_JSON_SCHEMA_VERSION},"
+        "  \"schema_version\": {},",
+        DDMIN_MAP_JSON_SCHEMA_VERSION
     );
     let _ = writeln!(out, "  \"run_mode\": \"single\",");
     let _ = writeln!(out, "  \"target\": \"{}\",", escape_json(label));

@@ -740,16 +740,16 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     BoundaryCellSpec {
         id: "CELL-31",
         anchor_id: "cell-r1-trace-zone-zero-alloc",
-        title: "Zone-Separated Fixed-Capacity Zero-Alloc Trace Stores & Broadcast Scrub",
+        title: "Zone-Separated Zero-Alloc Trace Stores, IngressSkeleton Rings & Broadcast Scrub",
         segment: CircularSegment::R0R1,
         branch: EnvelopeBranch::Law,
         axis_role: "Interpret (R1)",
         root_domain: "Trace",
         owning_crate: "liminika-runtime",
-        rule_mask: "64 B record, Skip/Nominal 0-emit, Critical pinned, 0 B abort, Public!=Confined",
+        rule_mask: "64 B record, 2-zone IngressRing, Skip/Nominal 0-emit, 0 B abort, Public!=Confined",
         duality: concat!(
-            "Admits 0-alloc critical/routine tracing with 0-bit paired-world NI and LMNK profile=3; ",
-            "rejects SpaceId(0) slot ambiguity, silent critical drops, and confined leaks under lockout"
+            "Admits 0-alloc trace/ingress recording with 0-bit paired-world NI and LMNK profile=3; ",
+            "rejects SpaceId(0) ambiguity, INV-11 failed-turn records, and confined leaks under lockout"
         ),
         positive_anchor: (
             "substrate/interpretation/runtime/tests/trace_verify_replay.rs",

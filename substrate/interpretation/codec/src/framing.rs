@@ -294,6 +294,7 @@ pub fn encode_signature_envelope(
 
 /// Structured fail-closed rejection produced by the single `Unclassified x Lacuna` framing gate
 /// (`Copy`, zero `String`, audited under `EA-04-1`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FramingReject {
     /// Required envelope was absent (`Lacuna::Unobserved` promoted to required rejection).

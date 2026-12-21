@@ -30,8 +30,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_codec::{
-    ShadowTraceRecord, TRACE_FLAG_RESIDENCY_RELEASE, TRACE_NO_SLOT, TraceChannel,
-    TraceProvenanceStatus,
+    Level1TraceBundle, ShadowTraceRecord, TRACE_FLAG_RESIDENCY_RELEASE, TRACE_NO_SLOT,
+    TraceChannel, TraceProvenanceStatus,
 };
 use liminika_kernel::{
     CrossKindTension, JunctionMatchInfo, KernelDecision, KernelInput, StepBudget,
@@ -73,7 +73,10 @@ use crate::telemetry_map::{
     MapTelemetryIndex, TelemetryScope, is_pulse_public_eligible, is_space_public_eligible,
 };
 use crate::topology_graph::{ExecutorSlotId, GraphBlueprint, GraphError, SpaceId, TopologyGraph};
-use crate::trace::{ConfinedTraceBatch, ConfinedTraceStore, PublicTraceStore};
+use crate::trace::{
+    ConfinedIngressBatch, ConfinedIngressRing, ConfinedTraceBatch, ConfinedTraceStore,
+    PublicIngressRing, PublicTraceStore,
+};
 use crate::whole_view::WholeView;
 use crate::window_frame::{
     WINDOW_DEFAULT_MAX_ENTRIES, WindowEntry, WindowFocusError, WindowFrame, WindowTransition,
@@ -185,6 +188,7 @@ pub struct StepOutcome {
 }
 
 /// Structured fail-closed error returned by [`Runtime`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeError {
     /// Underlying [`PageManager`] / graph / state store / slot hook error.
@@ -233,7 +237,7 @@ pub enum RuntimeError {
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Pager(e) => write!(f, "domain runtime pager error: {e}"),
+            Self::Pager(e) => write!(f, "runtime pager error: {e}"),
             Self::NotTimelessSpace(id) => {
                 write!(f, "space {} is not TemporalKind::Timeless", id.0)
             }
@@ -307,8 +311,8 @@ const MAX_CRITICAL_FAULT_EVENTS: usize = 64;
 /// Read-only observable runtime state bundle referenced by [`WholeView`].
 ///
 /// Strictly enforces `INV-09` type-level physical separation: `confined_trace_store`,
-/// `confined_shadow_arena`, `confined_recall_index`, and `overlay_pool` are forbidden here and
-/// live strictly as independent sibling members on [`Runtime`].
+/// `confined_ingress_ring`, `confined_shadow_arena`, `confined_recall_index`, and `overlay_pool`
+/// are forbidden here and live strictly as independent sibling members on [`Runtime`].
 pub(crate) struct RuntimeObservableState {
     pub(crate) pager: PageManager,
     pub(crate) observer_index: ObserverIndex,
@@ -317,6 +321,7 @@ pub(crate) struct RuntimeObservableState {
     pub(crate) telemetry_index: MapTelemetryIndex,
     pub(crate) macro_epoch: LogicalEpoch,
     pub(crate) public_trace_store: PublicTraceStore,
+    pub(crate) public_ingress_ring: PublicIngressRing,
 }
 
 /// Single authoritative runtime gateway integrating paging, epoch clocks, resource arbitration,
@@ -337,6 +342,7 @@ pub struct Runtime {
     pub(crate) public_recall_index: PublicRecallIndex,
     pub(crate) confined_recall_index: ConfinedRecallIndex,
     pub(crate) confined_trace_store: ConfinedTraceStore,
+    pub(crate) confined_ingress_ring: ConfinedIngressRing,
     pub(crate) public_trace_seq: u64,
     pub(crate) confined_trace_seq: u64,
 }
@@ -379,6 +385,7 @@ impl Runtime {
         ));
         rt.confined_recall_index.zero_scrub();
         rt.confined_trace_store.zero_scrub();
+        rt.confined_ingress_ring.zero_scrub();
         rt.confined_trace_seq = 0;
         Ok(rt)
     }
@@ -444,6 +451,7 @@ impl Runtime {
                 telemetry_index,
                 macro_epoch: LogicalEpoch::ZERO,
                 public_trace_store: PublicTraceStore::new(),
+                public_ingress_ring: PublicIngressRing::new(),
             },
             overlay_pool,
             session_lease_epoch: 0,
@@ -458,6 +466,7 @@ impl Runtime {
             public_recall_index: PublicRecallIndex::new(),
             confined_recall_index: ConfinedRecallIndex::new(),
             confined_trace_store: ConfinedTraceStore::new(),
+            confined_ingress_ring: ConfinedIngressRing::new(),
             public_trace_seq: 0,
             confined_trace_seq: 0,
         };
@@ -568,6 +577,7 @@ impl Runtime {
         self.local_window.clear();
         self.confined_recall_index.zero_scrub();
         self.confined_trace_store.zero_scrub();
+        self.confined_ingress_ring.zero_scrub();
         self.confined_trace_seq = 0;
         let space_count = self.obs.pager.graph().len();
         for idx in 0..space_count {
@@ -873,7 +883,7 @@ impl Runtime {
         Ok(())
     }
 
-    /// Executes one full domain turn rooted at `req.focus_id` through the unified Tree-Borrows
+    /// Executes one full runtime turn rooted at `req.focus_id` through the unified Tree-Borrows
     /// two-phase CAS pipeline (`Reserved -> Active | Disabled`) with unified RAM/disk absence
     /// catch-up, in-step `TraceBank` execution, prior-epoch (`t - 1`) self-map injection, and
     /// problem-triggered on-demand `Timeless` cross-boundary consultation.
@@ -1387,6 +1397,36 @@ impl Runtime {
     #[must_use]
     pub const fn public_trace_store(&self) -> &PublicTraceStore {
         &self.obs.public_trace_store
+    }
+
+    /// Borrows the public-zone [`PublicIngressRing`] (`0` confined entries; strictly `0`-bit
+    /// non-interfering under confined activity).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_ingress_ring(&self) -> &PublicIngressRing {
+        &self.obs.public_ingress_ring
+    }
+
+    /// Packages the retained public trace records and automatically recorded public ingress
+    /// skeleton ring into a deterministic [`Level1TraceBundle`] ready for Level-1 `LMNK
+    /// (profile = 3)` encoding and offline skeleton replay.
+    #[must_use]
+    pub fn to_level1_trace_bundle(&self) -> Level1TraceBundle {
+        self.obs.public_trace_store.to_level1_bundle(
+            self.obs.pager.graph().public_base_crc32(),
+            self.obs.public_ingress_ring.snapshot_entries(),
+        )
+    }
+
+    /// Snapshots retained confined-zone ingress entries in oldest-to-newest chronological order
+    /// into an `EA-04` [`ConfinedIngressBatch`] (`None` when irreversible `PublicOnly` broadcast
+    /// lockout is active).
+    #[must_use]
+    pub fn confined_ingress_snapshot(&self) -> Option<ConfinedIngressBatch> {
+        if self.is_public_only_locked() {
+            return None;
+        }
+        Some(self.confined_ingress_ring.snapshot_batch())
     }
 
     /// Snapshots retained confined-zone trace records into an `EA-04` [`ConfinedTraceBatch`]

@@ -73,6 +73,7 @@ pub const TRACE_KNOWN_FLAGS: u8 = TRACE_FLAG_EGRESS_BLOCKED
 
 /// Structured fail-closed error returned by `Trace` and Level-1/Level-2 replay codecs (`Copy`,
 /// zero `String` payloads, audited under `EA-04-1`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceCodecError {
     /// A `ShadowTraceRecord` or `IngressSkeletonEntry` violated wire or discriminator invariants.
@@ -548,6 +549,24 @@ const _: () = {
 };
 
 impl IngressSkeletonEntry {
+    /// Returns a canonical zero-baseline [`IngressSkeletonEntry`] (`hop_budget = 1`, `validate()`
+    /// valid) suitable for fixed-capacity ring pre-allocation and deterministic zero-scrubbing.
+    #[inline(always)]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            step_index: 0,
+            now_unix_sec: 0,
+            space_id: 0,
+            query_sig: 0,
+            event_kind: IngressEventKind::PublicNominal,
+            conflict_q7: 0,
+            hop_budget: 1,
+            flags: 0,
+            reserved_u32: 0,
+        }
+    }
+
     /// Validates all wire invariants fail-closed.
     ///
     /// # Errors

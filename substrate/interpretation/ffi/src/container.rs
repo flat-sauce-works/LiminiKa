@@ -27,6 +27,7 @@ fn map_container_err(err: ContainerError) -> LmnkStatus {
         ContainerError::VersionMismatch => LMNK_ERR_VERSION_MISMATCH,
         ContainerError::InvalidArgument => LMNK_ERR_INVALID_ARGUMENT,
         ContainerError::LocalContamination => LMNK_ERR_LOCAL_CONTAMINATION,
+        _ => LMNK_ERR_CONTAINER_CORRUPTED,
     }
 }
 

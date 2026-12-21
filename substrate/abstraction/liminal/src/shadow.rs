@@ -115,6 +115,7 @@ impl StateMask256 {
 
 /// Fail-closed validation error returned when constructing a [`ShadowBranch`],
 /// [`PublicShadowFrame`], or [`ConfinedShadowFrame`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShadowError {
     /// `active_mask` set reserved upper bits (`(active_mask & !0x0F) != 0`).

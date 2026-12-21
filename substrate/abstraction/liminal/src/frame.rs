@@ -44,6 +44,7 @@ use crate::invariants::{
 use crate::shadow::StateMask256;
 
 /// Fail-closed error returned by [`LacunaRuleTable`] and [`RejectFilter`] validation/evaluation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LacunaTableError {
     /// Entry at `state_index` produced an output [`Lacuna`] violating the 4-partition constitution.

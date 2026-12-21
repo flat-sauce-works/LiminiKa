@@ -168,6 +168,7 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
             ContainerError::VersionMismatch => hits.err_version_mismatch += 1,
             ContainerError::InvalidArgument => hits.err_invalid_arg += 1,
             ContainerError::LocalContamination => hits.err_local_contamination += 1,
+            _ => unreachable!("unexpected future ContainerError variant"),
         }
         hits.torn_write += 1;
         cut += torn_step;

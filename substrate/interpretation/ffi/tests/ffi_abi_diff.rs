@@ -866,6 +866,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
                 Err(liminika_core::ContainerError::LocalContamination) => {
                     LMNK_ERR_LOCAL_CONTAMINATION
                 }
+                Err(_) => LMNK_ERR_CONTAINER_CORRUPTED,
             };
             assert_eq!(
                 any_st, expected_any,

@@ -143,6 +143,7 @@ impl OverlayHandle {
 
 /// Structured fail-closed error returned by [`OverlayPool`] and [`crate::Runtime`] overlay
 /// lifecycle APIs (`Copy`, zero raw strings).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayError {
     /// Target anchor space does not exist in the immutable [`TopologyGraph`].

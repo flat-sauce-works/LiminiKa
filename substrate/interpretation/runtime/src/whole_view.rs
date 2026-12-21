@@ -15,6 +15,7 @@
 
 use std::fmt;
 
+use liminika_codec::Level1TraceBundle;
 use liminika_liminal::{BoundaryPulse, Lacuna, LogicalEpoch, Q7_UNIT};
 
 use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
@@ -30,7 +31,7 @@ use crate::telemetry_map::{
     render_static_telemetry_map_mermaid_scoped,
 };
 use crate::topology_graph::{ExecutorSlotId, SpaceId, SpaceNode};
-use crate::trace::PublicTraceStore;
+use crate::trace::{PublicIngressRing, PublicTraceStore};
 
 /// Visibility-scoped Tier-2 warm-pool occupancy and eviction summary (`Copy`).
 ///
@@ -91,6 +92,23 @@ impl<'a> WholeView<'a> {
     #[must_use]
     pub const fn public_trace_store(&self) -> &'a PublicTraceStore {
         &self.obs.public_trace_store
+    }
+
+    /// Borrows the public-zone [`PublicIngressRing`] (`0` confined entries; safe in both scopes).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_ingress_ring(&self) -> &'a PublicIngressRing {
+        &self.obs.public_ingress_ring
+    }
+
+    /// Packages the public trace store and recorded public ingress skeleton into a deterministic
+    /// [`Level1TraceBundle`] (`0` confined entries in both scopes).
+    #[must_use]
+    pub fn to_level1_trace_bundle(&self) -> Level1TraceBundle {
+        self.obs.public_trace_store.to_level1_bundle(
+            self.obs.pager.graph().public_base_crc32(),
+            self.obs.public_ingress_ring.snapshot_entries(),
+        )
     }
 
     /// Returns the visibility partition enforced by this projection.

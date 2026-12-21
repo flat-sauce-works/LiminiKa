@@ -10,12 +10,16 @@ use std::fmt;
 use liminika_llama::LlamaClientError;
 use liminika_runtime::{
     BroadcastError, IntegrityError, IntegrityFailureKind, LmnkPackageError, NetError,
-    PathGuardError, ProcessError, RuntimeError, SlotSealError, SpecCompileError,
-    SpecCompileFailure, StorageError, TraceCodecError, VerifyError,
+    PathGuardError, ProcessError, RuntimeError, SlotRecoveryAction, SlotSealError,
+    SpecCompileError, SpecCompileFailure, StorageError, TraceCodecError, VerifyError,
 };
 
 /// Sanitized, strictly `Copy`, zero-`String` error returned across all five `liminika-kit`
 /// workflow facades (`EA-04` monitored; zero host paths, secrets, or raw text payloads).
+///
+/// Marked `#[non_exhaustive]` so optional feature-gated variants such as `#[cfg(feature = "llama")]`
+/// `KitError::Llama` remain strictly SemVer-additive for external callers.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KitError {
     /// Filesystem path guard rejected an input, output, or confined relative path.
@@ -60,6 +64,17 @@ pub enum KitError {
 }
 
 impl KitError {
+    /// Returns the coarse UI/CLI-actionable [`SlotRecoveryAction`] when this error originated from
+    /// Per-File Slot Seal (`Some(...)` for [`KitError::SlotSeal`], `None` otherwise).
+    #[inline]
+    #[must_use]
+    pub const fn slot_recovery_action(&self) -> Option<SlotRecoveryAction> {
+        match self {
+            Self::SlotSeal(err) => Some(err.recovery_action()),
+            _ => None,
+        }
+    }
+
     /// Maps a [`StorageError`] from `platform/fs` into a sanitized [`KitError`].
     #[must_use]
     pub const fn from_local_storage(err: StorageError) -> Self {

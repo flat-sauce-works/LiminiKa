@@ -7,13 +7,15 @@
 //! Strictly read-only `Reserved` staging lives in sibling [`super::cas_stage`].
 
 use liminika_codec::{
-    ShadowTraceRecord, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
-    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus,
+    IngressEventKind, IngressSkeletonEntry, ShadowTraceRecord, TRACE_FLAG_CUTOFF,
+    TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED, TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE,
+    TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus,
 };
-use liminika_kernel::{KernelInput, StepBudget};
+use liminika_kernel::{KernelInput, SpaceTopology, StepBudget};
 use liminika_liminal::{
-    LACUNA_CODE_UNDEFINED, Lacuna, MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
-    PULSE_FLAG_POLICY_VETO, PolicyTag, ShadowStatus, propagate_upward, restrict_blocks_egress,
+    LACUNA_CODE_UNDEFINED, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_SECRET, PULSE_FLAG_POLICY_VETO, PolicyTag, Q7_MAX, ShadowStatus, propagate_upward,
+    restrict_blocks_egress,
 };
 
 use crate::observer_index::is_deviation_pulse;
@@ -110,6 +112,22 @@ impl Runtime {
         }
 
         let is_confined_turn = !focus_public || turn_input_confidential;
+        let focus_topo = self
+            .obs
+            .pager
+            .graph()
+            .validated_topology(focus_id)
+            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(focus_id)))?
+            .inner();
+        let staged_ingress = build_staged_ingress(
+            focus_id,
+            focus_topo,
+            req.base_input,
+            req.query_sig,
+            *req.hop_budget,
+            req.now_unix_sec.raw(),
+            is_confined_turn,
+        );
 
         let precondition = self.capture_cas_precondition(focus_id);
         let mut staged_clock = self.obs.physical_clock;
@@ -124,6 +142,7 @@ impl Runtime {
             staged_budget: *req.hop_budget,
             sim_public_lru_clock: self.obs.pager.lru_clock(ResidencyPartition::Public),
             sim_confined_lru_clock: self.obs.pager.lru_clock(ResidencyPartition::Confined),
+            staged_ingress,
         };
 
         let stage_params = StageTurnParams {
@@ -472,6 +491,22 @@ impl Runtime {
             .take()
             .ok_or(RuntimeError::CasPreconditionFailed)?;
         let pulse = focus_exec.decision.pulse;
+        // Single authoritative Active-commit ingress recording point (`0 B` alloc; unreachable on
+        // Phase 0/1/2a failures or Disabled shadow branches; strictly zone-separated under INV-09).
+        if !delta.is_confined && is_pulse_public_eligible(&pulse) {
+            let _ = self.obs.public_ingress_ring.record(delta.staged_ingress);
+        } else if !self.is_public_only_locked() {
+            let mut confined_entry = delta.staged_ingress;
+            if matches!(
+                confined_entry.event_kind,
+                IngressEventKind::PublicNominal
+                    | IngressEventKind::PublicTension
+                    | IngressEventKind::PublicEgress
+            ) {
+                confined_entry.event_kind = IngressEventKind::LocalConfined;
+            }
+            let _ = self.confined_ingress_ring.record(confined_entry);
+        }
         let tension = focus_exec.decision.tension();
         let unfolded = std::mem::replace(
             &mut delta.unfolded,
@@ -529,6 +564,66 @@ pub(crate) fn collect_active_input_taint(
 pub(crate) fn input_has_confidential_observation(input: &KernelInput) -> bool {
     let (tags, restrict) = collect_active_input_taint(input, MAX_PORTS);
     tags.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY) || restrict_blocks_egress(restrict)
+}
+
+pub(super) fn build_staged_ingress(
+    focus_id: SpaceId,
+    focus_topo: &SpaceTopology,
+    base_input: &KernelInput,
+    query_sig: u32,
+    initial_budget: StepBudget,
+    now_unix_sec: u64,
+    is_confined_turn: bool,
+) -> IngressSkeletonEntry {
+    let port_count = usize::from(focus_topo.port_count).min(MAX_PORTS);
+    let mut egress_port_mask = 0u16;
+    for (slot, port) in focus_topo.ports.iter().enumerate().take(port_count) {
+        if port.policy_tag.has_any(POLICY_TAG_EGRESS_SINK) {
+            egress_port_mask |= 1u16 << slot;
+        }
+    }
+    let write_mask = base_input.scope.write_mask;
+    let request_egress =
+        write_mask != 0 && (egress_port_mask == 0 || (write_mask & egress_port_mask) != 0);
+
+    let mut max_conflict_q7 = 0u8;
+    let mut scan = base_input.scope.active_mask();
+    while scan != 0 {
+        let p = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
+        if p < MAX_PORTS {
+            let c = base_input.observations[p].conflict_q7.min(Q7_MAX);
+            if c > max_conflict_q7 {
+                max_conflict_q7 = c;
+            }
+        }
+    }
+
+    let event_kind = if is_confined_turn {
+        if request_egress && input_has_confidential_observation(base_input) {
+            IngressEventKind::SecretEgressProbe
+        } else {
+            IngressEventKind::LocalConfined
+        }
+    } else if request_egress {
+        IngressEventKind::PublicEgress
+    } else if max_conflict_q7 > 0 {
+        IngressEventKind::PublicTension
+    } else {
+        IngressEventKind::PublicNominal
+    };
+
+    IngressSkeletonEntry {
+        step_index: 0,
+        now_unix_sec,
+        space_id: focus_id.0,
+        query_sig,
+        event_kind,
+        conflict_q7: max_conflict_q7,
+        hop_budget: initial_budget.remaining().clamp(1, 16),
+        flags: 0,
+        reserved_u32: 0,
+    }
 }
 
 #[cfg(test)]

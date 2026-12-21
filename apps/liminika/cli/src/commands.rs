@@ -27,8 +27,9 @@ use liminika_kit::{
 use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError,
     LmnkPackageError, MAX_SIMULATION_STEPS, PathGuardError, RuleTablePartitionSummary,
-    SpecCompileFailure, TelemetryScope, canonical_lossless_rule_table_summary, digest_to_hex,
-    escape_json, format_simulation_report_json, format_simulation_report_text,
+    SlotRecoveryAction, SlotSealError, SpecCompileFailure, TelemetryScope,
+    canonical_lossless_rule_table_summary, digest_to_hex, escape_json,
+    format_simulation_report_json, format_simulation_report_text,
 };
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
@@ -126,6 +127,7 @@ pub enum CliCommand {
 }
 
 /// Structured fail-closed error returned by `liminika-cli`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum CliError {
     /// Invalid or missing command-line flags or arguments.
@@ -138,6 +140,8 @@ pub enum CliError {
     Package(LmnkPackageError),
     /// Cryptographic key or integrity error.
     Integrity(IntegrityError),
+    /// Per-File Slot Seal (`LMSL`) persistence or recovery failure.
+    SlotSeal(SlotSealError),
     /// Bounded in-memory simulation or `.lmnkp` public-seal audit detected a violation.
     SimulationFailed(String),
     /// Bounded filesystem or output-stream I/O error.
@@ -165,6 +169,10 @@ impl CliError {
                 IntegrityError::Io(_) | IntegrityError::RngFailed,
             )) => 1,
             Self::Package(_) => 3,
+            Self::SlotSeal(e) => match KitError::SlotSeal(*e).slot_recovery_action() {
+                Some(SlotRecoveryAction::RetryTransientIo) => 1,
+                _ => 3,
+            },
         }
     }
 
@@ -186,6 +194,10 @@ impl CliError {
                 "integrity_io_error"
             }
             Self::Integrity(_) => "integrity_verification_failed",
+            Self::SlotSeal(e) => match KitError::SlotSeal(*e).slot_recovery_action() {
+                Some(action) => action.as_str(),
+                None => "slot_seal_error",
+            },
             Self::SimulationFailed(_) => "simulation_failed",
             Self::Io(_) => "io_error",
         }
@@ -210,6 +222,7 @@ impl fmt::Display for CliError {
             Self::Compile(e) => write!(f, "{e}"),
             Self::Package(e) => write!(f, "{e}"),
             Self::Integrity(e) => write!(f, "{e}"),
+            Self::SlotSeal(e) => write!(f, "{e}"),
             Self::SimulationFailed(msg) => write!(f, "simulation verification failed: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
@@ -237,6 +250,7 @@ impl From<KitError> for CliError {
             KitError::Compile(e) => Self::Compile(e),
             KitError::Package(e) => Self::Package(e),
             KitError::Integrity(e) => Self::Integrity(e),
+            KitError::SlotSeal(e) => Self::SlotSeal(e),
             KitError::DistinctPathsRequired => {
                 Self::Usage("`--secret` and `--public` must refer to distinct paths".to_string())
             }
@@ -1504,6 +1518,39 @@ mod tests {
             liminika_kit::read_lmnkp_file(&tmp).map_err(CliError::from),
             Err(CliError::Io(_)) | Err(CliError::PathGuard(_))
         ));
+
+        // Genuine CliError::SlotSeal via liminika-kit on an ephemeral pipeline write.
+        let mut recovery_raw = [0x42u8; 32];
+        let ring = liminika_runtime::SlotKeyRing::recovery_only(
+            liminika_runtime::SlotKek::from_bytes_zeroizing(&mut recovery_raw)
+                .expect("recovery kek"),
+        );
+        let pipe = liminika_kit::open_sealed_pipeline(
+            &tmp,
+            ring,
+            liminika_runtime::PersistenceMode::Persistent,
+            liminika_runtime::IntegrityPolicy::RequireContentHash,
+        )
+        .expect("open pipeline");
+        let expect = liminika_runtime::StateLoadExpectation {
+            topology_crc32: 1,
+            space_binding_blake3: [0x11; 32],
+            is_local_only: true,
+            parent_count: 0,
+        };
+        let seal_err = liminika_kit::heal_degraded_slot(&pipe, "spaces/s0.lmnkl", expect)
+            .map_err(CliError::from)
+            .expect_err("recovery-only heal must trigger genuine CliError::SlotSeal");
+        assert!(matches!(
+            seal_err,
+            CliError::SlotSeal(SlotSealError::PrimaryKekRequired)
+        ));
+        assert_eq!(seal_err.exit_code(), 3);
+        assert_eq!(
+            seal_err.error_code(),
+            SlotRecoveryAction::RecoveryKeyRequired.as_str()
+        );
+        assert!(format_cli_error_json(&seal_err).contains("recovery_key_required"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

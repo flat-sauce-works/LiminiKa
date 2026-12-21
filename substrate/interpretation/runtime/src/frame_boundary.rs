@@ -172,6 +172,7 @@ pub struct FaultIsolatedGap {
 }
 
 /// Structured fail-closed error returned by [`FrameBoundary`] (`Copy`, zero raw strings).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameBoundaryError {
     /// Source and destination space identifiers were identical (self-relaxation is forbidden).

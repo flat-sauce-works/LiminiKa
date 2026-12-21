@@ -90,6 +90,7 @@ impl PublicOnlyLockWitness {
 }
 
 /// Structured fail-closed error returned by [`BroadcastProfile`] (`Copy`, zero raw strings).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BroadcastError {
     /// Target [`Runtime`] has not irreversibly latched `PublicOnly` broadcast lockout.

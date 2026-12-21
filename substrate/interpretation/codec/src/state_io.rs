@@ -86,6 +86,7 @@ impl fmt::Display for StateSectionFailure {
 
 /// Structured fail-closed error returned by the inner `.lmnkl` container codec (`Copy`, zero raw
 /// strings; satisfies `EA-04` `NoRawStringInSecurityError`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateIoError {
     /// Underlying `Lv.2` container error.

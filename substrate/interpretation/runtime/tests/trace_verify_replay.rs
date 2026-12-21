@@ -383,7 +383,8 @@ fn trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub() {
         let _ = rt.release_residency(SpaceId(0)).expect("public release");
     }
 
-    // 4. Bit-exact 0-bit NI on PublicTraceStore AND Level-1 LMNK (profile_kind = 3) bytes!
+    // 4. Bit-exact 0-bit NI on PublicTraceStore, PublicIngressRing, AND Level-1 LMNK (profile = 3)
+    //    bytes!
     assert_eq!(
         w0.public_trace_store().total_emitted(),
         wn.public_trace_store().total_emitted()
@@ -393,29 +394,45 @@ fn trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub() {
         wn.public_trace_store().snapshot_records()
     );
     assert_eq!(w0.public_trace_store().total_emitted(), 2);
+    assert_eq!(
+        w0.public_ingress_ring().total_recorded(),
+        wn.public_ingress_ring().total_recorded()
+    );
+    assert_eq!(
+        w0.public_ingress_ring().snapshot_entries(),
+        wn.public_ingress_ring().snapshot_entries()
+    );
+    assert_eq!(
+        w0.public_whole_view()
+            .public_ingress_ring()
+            .snapshot_entries(),
+        wn.public_whole_view()
+            .public_ingress_ring()
+            .snapshot_entries()
+    );
 
     let cipher = DeterministicTestCipher;
-    let l1_0 = encode_level1_trace_container(
-        &w0.public_trace_store()
-            .to_level1_bundle(w0.graph().public_base_crc32(), Vec::new()),
-        &cipher,
-    )
-    .expect("encode L1 w0");
-    let l1_n = encode_level1_trace_container(
-        &wn.public_trace_store()
-            .to_level1_bundle(wn.graph().public_base_crc32(), Vec::new()),
-        &cipher,
-    )
-    .expect("encode L1 wn");
-    assert_eq!(l1_0, l1_n, "Level-1 LMNK trace bytes must be 0-bit NI");
+    let l1_0 =
+        encode_level1_trace_container(&w0.to_level1_trace_bundle(), &cipher).expect("encode L1 w0");
+    let l1_n =
+        encode_level1_trace_container(&wn.to_level1_trace_bundle(), &cipher).expect("encode L1 wn");
+    assert_eq!(
+        l1_0, l1_n,
+        "Level-1 LMNK trace+ingress bytes must be 0-bit NI"
+    );
 
-    // 5. BroadcastProfile lockout scrubs ConfinedTraceStore irreversibly.
+    // 5. BroadcastProfile lockout scrubs ConfinedTraceStore AND ConfinedIngressRing irreversibly.
     let batch_before = wn
         .confined_trace_snapshot()
         .expect("confined batch before lock");
     assert!(!batch_before.is_empty());
+    let ingress_before = wn
+        .confined_ingress_snapshot()
+        .expect("confined ingress before lock");
+    assert!(!ingress_before.is_empty());
     let _profile = wn.lock_broadcast_profile();
     assert!(wn.confined_trace_snapshot().is_none());
+    assert!(wn.confined_ingress_snapshot().is_none());
     assert_eq!(wn.confined_trace_total_emitted(), 0);
 }
 
@@ -896,4 +913,139 @@ fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with
     let trunc = ddmin_minimize_bounded(&noisy_14, 256, 2, |_| true);
     assert!(trunc.truncated);
     assert_eq!(trunc.probes_executed, 2);
+}
+
+#[test]
+fn runtime_auto_ingress_ring_single_point_wraparound_ni_and_inv11_rollback() {
+    let bp = build_multi_parent_blueprint(1);
+    let origin = WallClockSec::new(1_700_000_000);
+    let tel = StaticTelemetrySource::new([1_024, 1_024]);
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt");
+
+    // 1. Single recording point: step_public_pathless and step_probe each record strictly 1 entry
+    //    (zero double recording).
+    let mut pub_nom = KernelInput::empty();
+    pub_nom.scope = ScopeFrame::new(0b01, 0, 0);
+    pub_nom.observations[0].locality_sig = 0x10_10_10_10;
+    pub_nom.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    pub_nom.observations[0].confidence_q7 = 100;
+
+    let mut b1 = StepBudget::new(4);
+    let _ = rt
+        .step_public_pathless(StepRequest {
+            focus_id: SpaceId(0),
+            base_input: &pub_nom,
+            query_sig: 0x10_10_10_10,
+            telemetry: &tel,
+            hop_budget: &mut b1,
+            now_unix_sec: origin.saturating_add_sec(10),
+        })
+        .expect("step_public_pathless");
+    assert_eq!(rt.public_ingress_ring().total_recorded(), 1);
+    assert_eq!(rt.public_ingress_ring().len(), 1);
+
+    let _ = rt
+        .step_probe(
+            &liminika_runtime::SimulationProbe {
+                focus_id: SpaceId(1),
+                query_sig: 0x20_20_20_20,
+                conflict_q7: 32,
+                inject_secret: false,
+                request_egress: false,
+                hop_budget: 4,
+                now_unix_sec: origin.saturating_add_sec(20),
+            },
+            &tel,
+        )
+        .expect("step_probe");
+    assert_eq!(rt.public_ingress_ring().total_recorded(), 2);
+
+    // 2. INV-11 failed turns and Disabled shadow turns MUST record 0 entries in either ring.
+    let mut bad_secret = pub_nom;
+    bad_secret.observations[0].policy_tag |= POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    bad_secret.observations[0].restrict_mask |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    let mut b_bad = StepBudget::new(4);
+    assert!(matches!(
+        rt.step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &bad_secret,
+                query_sig: 0x10_10_10_10,
+                telemetry: &tel,
+                hop_budget: &mut b_bad,
+                now_unix_sec: origin.saturating_add_sec(25),
+            },
+            None,
+        ),
+        Err(RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0)))
+    ));
+    let mut b_disabled = StepBudget::new(4);
+    let disabled = rt
+        .step_shadow_public(
+            ShadowStepRequest {
+                branches: [None, None, None, None],
+                required_mask: 0,
+                telemetry: &tel,
+                hop_budget: &mut b_disabled,
+                now_unix_sec: origin.saturating_add_sec(26),
+            },
+            None,
+        )
+        .expect("empty shadow skip");
+    assert!(disabled.committed_outcome.is_none());
+    assert_eq!(rt.public_ingress_ring().total_recorded(), 2);
+    assert_eq!(
+        rt.confined_ingress_snapshot()
+            .expect("conf")
+            .total_recorded(),
+        0
+    );
+
+    // 3. Auto-recorded Level-1 bundle replays bit-for-bit deterministically with zero manual Vec.
+    let cipher = DeterministicTestCipher;
+    let l1_bytes = encode_level1_trace_container(&rt.to_level1_trace_bundle(), &cipher)
+        .expect("encode auto L1 bundle");
+    let rep = replay_level1_skeleton(&bp, &l1_bytes, &cipher).expect("replay auto L1 bundle");
+    assert!(rep.deterministic_match);
+    assert_eq!(rep.steps_replayed, 2);
+
+    // 4. Wrap-around past INGRESS_RING_DEFAULT_CAPACITY (256) preserves strict oldest-to-newest
+    //    chronological ordering and exact dropped_count.
+    let cap = liminika_runtime::INGRESS_RING_DEFAULT_CAPACITY;
+    for extra in 0..(cap + 4) {
+        let mut b = StepBudget::new(4);
+        let _ = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &pub_nom,
+                    query_sig: 0x10_10_10_10,
+                    telemetry: &tel,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(100 + extra as u64),
+                },
+                None,
+            )
+            .expect("wrap step");
+    }
+    let expected_total = (2 + cap + 4) as u64;
+    assert_eq!(rt.public_ingress_ring().total_recorded(), expected_total);
+    assert_eq!(rt.public_ingress_ring().len(), cap);
+    assert_eq!(rt.public_ingress_ring().dropped_count(), 6);
+    assert!(!rt.public_ingress_ring().is_complete_from_genesis());
+    let snap = rt
+        .public_whole_view()
+        .public_ingress_ring()
+        .snapshot_entries();
+    assert_eq!(snap.len(), cap);
+    for (idx, entry) in snap.iter().enumerate() {
+        assert_eq!(entry.step_index, 6 + idx as u64);
+    }
 }

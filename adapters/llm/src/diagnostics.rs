@@ -18,6 +18,7 @@ use liminika_liminal::{Lacuna, LogicalEpoch, Q7_UNIT, Q15_UNIT, TensionKind};
 use crate::confinement::PackScope;
 
 /// Compact domain-level diagnostic event code emitted without raw text payloads.
+#[non_exhaustive]
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DiagnosticEventCode {

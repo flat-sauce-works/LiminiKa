@@ -98,6 +98,7 @@ pub unsafe extern "C" fn lmnk_lacuna_table_eval(
                 LacunaTableError::ConstitutionViolation { .. }
                 | LacunaTableError::InvalidFilterCode { .. },
             ) => LMNK_ERR_INVALID_STATE,
+            Err(_) => LMNK_ERR_INVALID_STATE,
         }
     })
 }

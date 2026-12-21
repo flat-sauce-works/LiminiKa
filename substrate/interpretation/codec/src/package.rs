@@ -66,6 +66,7 @@ pub(crate) const LMNKP_RESOURCE_PREFIX: &str = "resources/";
 
 /// Structured fail-closed `Copy`, zero-`String` errors returned when building, loading, or
 /// verifying `.lmnkp` packages (`NoRawStringInSecurityError` / `Envelope Axiom EA-04`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LmnkPackageError {
     /// Archive exceeds [`LMNKP_MAX_PACKAGE_BYTES`], [`LMNKP_MAX_ENTRIES`], or

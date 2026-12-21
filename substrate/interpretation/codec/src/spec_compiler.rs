@@ -36,6 +36,7 @@ const DEFAULT_LANE_COST_BUDGET: u8 = 64;
 
 /// Structured fail-closed error produced when compiling `.lmnk 1.0` into a [`GraphBlueprint`] or
 /// [`AuditedBlueprint`] (carries rich human diagnostics for CLI `check`/`inspect`).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecCompileError {
     /// Lexical, syntactic, version, or structural `.lmnk 1.0` specification validation error.
@@ -61,6 +62,7 @@ pub enum SpecCompileError {
 
 /// Compact `Copy`, zero-`String` compilation failure summary embedded inside security-boundary
 /// errors such as [`crate::LmnkPackageError`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecCompileFailure {
     /// `.lmnk 1.0` lexical, syntactic, version, or structural validation failure.

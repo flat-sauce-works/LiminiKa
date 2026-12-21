@@ -170,6 +170,7 @@ impl CalibrationFingerprint {
 }
 
 /// Fail-closed calibration codec errors (callers should fall back to a fresh calibrate).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalibrationError {
     /// `Lv.2` container framing, version, namespace, or CRC32 fault.

@@ -108,6 +108,7 @@ pub struct IntegrityReport {
 
 /// Structured fail-closed error returned by cryptographic integrity operations (`Copy`, zero
 /// raw strings; satisfies `EA-04` `NoRawStringInSecurityError`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrityError {
     /// Underlying `Lv.2` container framing or CRC32 error.

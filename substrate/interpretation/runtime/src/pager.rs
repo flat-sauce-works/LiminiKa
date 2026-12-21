@@ -248,6 +248,7 @@ pub trait ExecutorSlotHook: Send {
 }
 
 /// Structured error returned by [`PageManager`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PagerError {
     /// Graph compilation or mutation error.

@@ -75,6 +75,7 @@ impl ResidualPolicy {
 }
 
 /// Validation error returned by [`SpaceTopology::validate`].
+#[non_exhaustive]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TopologyError {

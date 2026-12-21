@@ -11,8 +11,8 @@ use std::sync::Mutex;
 use crate::integrity_codec::IntegrityPolicy;
 use crate::path_policy::{MAX_ARCHIVE_PATH_BYTES, derive_physical_slot_paths};
 use crate::ports::{
-    KeyProvider, RawSlotStore, SignatureVerifier, SigningKeyPort, StateSealCipher, StorageError,
-    TempNonceSource,
+    KeyProvider, RawSlotStore, SignatureVerifier, SigningKeyPort, SlotKeyRing, StateSealCipher,
+    StorageError, TempNonceSource,
 };
 use crate::seal::envelope::{LmslHeader, seal_slot_bytes, unseal_slot_bytes};
 use crate::seal::{
@@ -234,6 +234,24 @@ where
     #[must_use]
     pub const fn raw_store(&self) -> &S {
         &self.slots
+    }
+
+    /// Replaces the active [`SlotKeyRing`] in place while preserving process-local monotonic
+    /// `high_water_save_seq` anti-rollback tracking.
+    ///
+    /// - The previous key provider is dropped immediately, zero-scrubbing prior KEK bytes via
+    ///   [`Drop`].
+    /// - Cached `last_active_slot` entries are cleared so the next [`Self::save`] re-authenticates
+    ///   on-disk slots under the replacement key ring.
+    /// - Replacing with a Recovery-only key ring immediately enforces
+    ///   [`SlotSealError::PrimaryKekRequired`] on [`Self::save`] and
+    ///   [`Self::heal_degraded_slot`]; replacing with a key ring carrying a Primary KEK enables
+    ///   normal saves and degraded-slot healing on slots sealed under that Primary KEK.
+    pub fn replace_keys(&mut self, new_keys: SlotKeyRing) {
+        self.keys = Box::new(new_keys);
+        if let Ok(mut last) = self.last_active_slot.lock() {
+            last.clear();
+        }
     }
 
     fn read_raw_slot(
@@ -2213,5 +2231,173 @@ mod tests {
             .expect("corrupt probe");
         assert!(matches!(corrupt_probe, SlotProbe::Corrupt(_)));
         assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recovery_actions() {
+        use crate::seal::SlotRecoveryAction;
+
+        let store = MemorySlotStore::new();
+        let bind = compute_space_binding_blake3(
+            &TestAuthCipher,
+            "bp_replace",
+            "s0",
+            RootDomain::State,
+            true,
+        );
+        let expect = StateLoadExpectation {
+            topology_crc32: 0x5555,
+            space_binding_blake3: bind,
+            is_local_only: true,
+            parent_count: 0,
+        };
+        let rel = "spaces/replace_keys.lmnkl";
+        let old_primary = make_kek(0x11);
+        let recovery = make_kek(0x22);
+        let new_primary = make_kek(0x33);
+
+        let mut pipe = SealedSlotPipeline::new(
+            store,
+            TestAuthCipher,
+            CounterNonceSource::new(0x50),
+            Box::new(SlotKeyRing::new(old_primary, Some(make_kek(0x22))).expect("initial ring")),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let r1 = pipe
+            .save(rel, bind, &make_state(0x5555, 1, true))
+            .expect("save 1");
+        assert_eq!(r1.save_seq, 1);
+        let r2 = pipe
+            .save(rel, bind, &make_state(0x5555, 2, true))
+            .expect("save 2");
+        assert_eq!(r2.save_seq, 2);
+
+        // Save snapshot of SlotB(save_seq=2) before rotating so we can attempt a post-replace
+        // rollback attack.
+        let old_slot_b_bytes = pipe
+            .raw_store()
+            .read_confined_slot("spaces/replace_keys.b.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
+            .unwrap()
+            .expect("slot b bytes");
+
+        // 1. Replace with Recovery-only key ring: heal and save MUST fail closed with
+        //    PrimaryKekRequired -> RecoveryKeyRequired.
+        pipe.replace_keys(SlotKeyRing::recovery_only(make_kek(0x22)));
+        assert_eq!(
+            pipe.save(rel, bind, &make_state(0x5555, 3, true)),
+            Err(SlotSealError::PrimaryKekRequired)
+        );
+        assert_eq!(
+            SlotSealError::PrimaryKekRequired.recovery_action(),
+            SlotRecoveryAction::RecoveryKeyRequired
+        );
+
+        // Corrupt SlotA(1) while in Recovery-only mode: read-only load succeeds as
+        // DegradedCorruptPeer(used_recovery_only=true), and heal is refused.
+        pipe.raw_store()
+            .write_confined_slot_atomic("spaces/replace_keys.a.lmnkl", b"corrupt-a", true)
+            .unwrap();
+        let (_, health_rec) = pipe
+            .load_with_health(rel, expect)
+            .expect("recovery load")
+            .expect("some");
+        assert!(matches!(
+            health_rec,
+            SlotHealth::DegradedCorruptPeer {
+                active_slot: SlotId::SlotB,
+                corrupt_slot: SlotId::SlotA,
+                save_seq: 2,
+                used_recovery_only: true,
+            }
+        ));
+        assert_eq!(
+            pipe.heal_degraded_slot(rel, expect),
+            Err(SlotSealError::PrimaryKekRequired)
+        );
+
+        // 2. Rotate KEK from Recovery-only to new Primary + Recovery (converges to save_seq=4).
+        let old_rec_ring = SlotKeyRing::recovery_only(recovery);
+        let new_ring_ref =
+            SlotKeyRing::new(make_kek(0x33), Some(make_kek(0x22))).expect("new ring ref");
+        let rot = pipe
+            .rotate_kek(rel, expect, &old_rec_ring, &new_ring_ref)
+            .expect("rotate from recovery to new primary");
+        assert_eq!(rot.save_seq, 4);
+
+        // 3. Replace pipeline keys with new Primary + Recovery and verify high_water_save_seq (4)
+        //    was strictly preserved (anti-rollback against restoring save_seq=2).
+        pipe.replace_keys(
+            SlotKeyRing::new(new_primary, Some(make_kek(0x22))).expect("replacement ring"),
+        );
+        let slot_a_seq3 = pipe
+            .raw_store()
+            .read_confined_slot("spaces/replace_keys.a.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
+            .unwrap()
+            .expect("slot a seq3");
+        let slot_b_seq4 = pipe
+            .raw_store()
+            .read_confined_slot("spaces/replace_keys.b.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
+            .unwrap()
+            .expect("slot b seq4");
+        pipe.raw_store()
+            .delete_slot("spaces/replace_keys.a.lmnkl")
+            .unwrap();
+        pipe.raw_store()
+            .write_confined_slot_atomic("spaces/replace_keys.b.lmnkl", &old_slot_b_bytes, true)
+            .unwrap();
+        let rb_err = pipe
+            .load_with_health(rel, expect)
+            .expect_err("replace_keys must never rewind high_water_save_seq");
+        assert_eq!(
+            rb_err,
+            SlotSealError::RollbackDetected {
+                high_water: 4,
+                observed: 2,
+            }
+        );
+        assert_eq!(
+            rb_err.recovery_action(),
+            SlotRecoveryAction::TamperOrCorrupt
+        );
+
+        // 4. Restore seq4 on SlotB and corrupt SlotA: with new Primary active via replace_keys,
+        //    heal_degraded_slot succeeds cleanly with save_seq = 5.
+        pipe.raw_store()
+            .write_confined_slot_atomic("spaces/replace_keys.a.lmnkl", b"corrupt-peer", true)
+            .unwrap();
+        pipe.raw_store()
+            .write_confined_slot_atomic("spaces/replace_keys.b.lmnkl", &slot_b_seq4, true)
+            .unwrap();
+        let heal = pipe
+            .heal_degraded_slot(rel, expect)
+            .expect("heal succeeds once new primary is installed via replace_keys");
+        assert_eq!(heal.slot, SlotId::SlotA);
+        assert_eq!(heal.save_seq, 5);
+        assert!(!slot_a_seq3.is_empty());
+
+        // 5. Verify all 5 SlotRecoveryAction classes and stable Display/as_str strings.
+        assert_eq!(
+            SlotSealError::TransientIo(std::io::ErrorKind::Interrupted)
+                .recovery_action()
+                .to_string(),
+            "retry_transient_io"
+        );
+        assert_eq!(
+            SlotSealError::KeyUnwrapFailed.recovery_action(),
+            SlotRecoveryAction::RecoveryKeyRequired
+        );
+        assert_eq!(
+            SlotSealError::UnsupportedSealScheme(99).recovery_action(),
+            SlotRecoveryAction::UnsupportedFutureScheme
+        );
+        assert_eq!(
+            SlotSealError::StateIo(StateIoError::UnsupportedSchema(9)).recovery_action(),
+            SlotRecoveryAction::UnsupportedFutureScheme
+        );
+        assert_eq!(
+            SlotSealError::NotFound.recovery_action(),
+            SlotRecoveryAction::InvalidInputOrConfig
+        );
     }
 }

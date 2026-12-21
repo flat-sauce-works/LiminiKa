@@ -40,6 +40,7 @@ pub struct WindowEntry {
 }
 
 /// Fail-closed error returned when switching [`WindowFrame`] focus (`Copy`, zero raw strings).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowFocusError {
     /// Target focus space does not exist in the active [`TopologyGraph`].

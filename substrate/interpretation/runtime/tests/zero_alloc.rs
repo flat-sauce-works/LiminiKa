@@ -538,6 +538,10 @@ fn multi_parent_diamond_dag_resident_nominal_turn_allocates_zero_bytes() {
         0,
         "16 resident multi-parent diamond nominal turns must emit strictly 0 trace records"
     );
+    assert!(
+        rt.public_ingress_ring().total_recorded() >= 19,
+        "automatic PublicIngressRing must record warmup + 16 diamond nominal turns with 0 B alloc"
+    );
 }
 
 #[cfg(not(all(miri, windows)))]

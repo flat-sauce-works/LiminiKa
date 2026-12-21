@@ -31,6 +31,10 @@ pub const TRACE_CRITICAL_CAPACITY: usize = 32;
 /// Fixed bounded coalescing ring capacity of `RoutineChannel` (`64 * 64 B = 4,096 B`).
 pub const TRACE_ROUTINE_CAPACITY: usize = 64;
 
+/// Default fixed ring capacity for [`PublicIngressRing`] and [`ConfinedIngressRing`]
+/// (`256 * 32 B = 8,192 B` allocated once on the heap; `0` stack array staging).
+pub const INGRESS_RING_DEFAULT_CAPACITY: usize = 256;
+
 /// Returns `true` iff a candidate trace record should be emitted.
 ///
 /// Enforces the passive-domain rule that clean `Skip` and `Nominal` hops (`trace_flags == 0` and
@@ -55,6 +59,33 @@ fn scrub_trace_record(slot: &mut ShadowTraceRecord) {
     let _ = black_box(&zero_probe);
     *slot = black_box(ShadowTraceRecord::empty());
     let _ = black_box(&*slot);
+}
+
+#[inline(always)]
+fn scrub_ingress_entry(slot: &mut IngressSkeletonEntry) {
+    let mut zero_probe = [0u8; 8];
+    scrub_bytes_in_place(&mut zero_probe);
+    let _ = black_box(&zero_probe);
+    *slot = black_box(IngressSkeletonEntry::empty());
+    let _ = black_box(&*slot);
+}
+
+fn collect_ordered_ingress(
+    entries: &[IngressSkeletonEntry],
+    len: usize,
+    head: usize,
+) -> Vec<IngressSkeletonEntry> {
+    let cap = entries.len();
+    if cap == 0 || len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(len);
+    let start = if len == cap { head } else { 0 };
+    for i in 0..len {
+        let idx = (start + i) % cap;
+        out.push(entries[idx]);
+    }
+    out
 }
 
 fn collect_ordered_records(
@@ -459,6 +490,356 @@ impl Drop for ConfinedTraceStore {
     }
 }
 
+/// Fixed-capacity `0`-alloc public-zone [`IngressSkeletonEntry`] ring buffer (`0` confined entries;
+/// strictly `0`-bit non-interfering under confined activity).
+///
+/// Allocates its backing slice once directly on the heap via `vec![...; cap].into_boxed_slice()`
+/// (`0` stack staging, `0 B` per-turn heap growth), maintains monotonic `dropped_count`, and
+/// exports entries in strict oldest-to-newest chronological order even after wrap-around.
+#[derive(Debug, Clone)]
+pub struct PublicIngressRing {
+    entries: Box<[IngressSkeletonEntry]>,
+    head: usize,
+    len: usize,
+    total_recorded: u64,
+    dropped_count: u64,
+}
+
+impl Default for PublicIngressRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PublicIngressRing {
+    /// Allocates a fixed-capacity public ingress ring (`INGRESS_RING_DEFAULT_CAPACITY` slots).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(INGRESS_RING_DEFAULT_CAPACITY)
+    }
+
+    /// Allocates a fixed-capacity public ingress ring with `capacity.max(1)` slots directly on
+    /// the heap (`0` stack staging).
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            entries: vec![IngressSkeletonEntry::empty(); cap].into_boxed_slice(),
+            head: 0,
+            len: 0,
+            total_recorded: 0,
+            dropped_count: 0,
+        }
+    }
+
+    /// Records one committed public-zone [`IngressSkeletonEntry`] with strictly `0 B` heap
+    /// allocation, stamping its public-zone-isolated `step_index`.
+    pub fn record(&mut self, mut entry: IngressSkeletonEntry) -> bool {
+        entry.step_index = self.total_recorded;
+        if entry.validate().is_err() {
+            return false;
+        }
+        let cap = self.entries.len();
+        self.entries[self.head] = entry;
+        self.head = (self.head + 1) % cap;
+        self.total_recorded = self.total_recorded.saturating_add(1);
+        if self.len < cap {
+            self.len += 1;
+        } else {
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+        true
+    }
+
+    /// Returns the fixed slot capacity of this ring.
+    #[inline(always)]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns the number of currently retained entries (`0..=self.capacity()`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when zero public ingress entries have been recorded.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns cumulative committed public ingress entries recorded since construction.
+    #[inline(always)]
+    #[must_use]
+    pub const fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+
+    /// Returns the count of oldest entries overwritten due to ring wrap-around.
+    #[inline(always)]
+    #[must_use]
+    pub const fn dropped_count(&self) -> u64 {
+        self.dropped_count
+    }
+
+    /// Returns `true` iff no entry has ever been overwritten (`dropped_count == 0`), meaning
+    /// [`Self::snapshot_entries`] covers the complete public history from step `0`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_complete_from_genesis(&self) -> bool {
+        self.dropped_count == 0
+    }
+
+    /// Exports all retained public ingress entries in strict oldest-to-newest chronological order.
+    #[must_use]
+    pub fn snapshot_entries(&self) -> Vec<IngressSkeletonEntry> {
+        collect_ordered_ingress(&self.entries, self.len, self.head)
+    }
+}
+
+/// Move-only, redacted, zero-scrubbing confined ingress snapshot batch (`EA-04`).
+///
+/// Never returns a raw `Vec` across the `EA-04-2` boundary; callers inspect entries via
+/// [`Self::entry_at`] or copy into a caller-owned slice via [`Self::copy_into`].
+///
+/// ```compile_fail,E0599
+/// use liminika_runtime::ConfinedIngressBatch;
+///
+/// fn cannot_clone(batch: ConfinedIngressBatch) {
+///     let _ = batch.clone();
+/// }
+/// ```
+pub struct ConfinedIngressBatch {
+    entries: Vec<IngressSkeletonEntry>,
+    total_recorded: u64,
+    dropped_count: u64,
+}
+
+impl ConfinedIngressBatch {
+    /// Returns the number of confined ingress entries in this batch.
+    #[inline(always)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when this batch holds zero confined ingress entries.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the confined [`IngressSkeletonEntry`] at chronological `index`.
+    #[inline(always)]
+    #[must_use]
+    pub fn entry_at(&self, index: usize) -> Option<IngressSkeletonEntry> {
+        self.entries.get(index).copied()
+    }
+
+    /// Copies up to `dst.len()` confined ingress entries in chronological order into `dst`.
+    #[must_use]
+    pub fn copy_into(&self, dst: &mut [IngressSkeletonEntry]) -> usize {
+        let count = self.entries.len().min(dst.len());
+        dst[..count].copy_from_slice(&self.entries[..count]);
+        count
+    }
+
+    /// Returns cumulative confined entries recorded before this snapshot was taken.
+    #[inline(always)]
+    #[must_use]
+    pub const fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+
+    /// Returns cumulative confined entries overwritten by wrap-around before this snapshot.
+    #[inline(always)]
+    #[must_use]
+    pub const fn dropped_count(&self) -> u64 {
+        self.dropped_count
+    }
+
+    /// Returns `true` iff zero confined ingress entries were dropped before this snapshot.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_complete_from_genesis(&self) -> bool {
+        self.dropped_count == 0
+    }
+
+    /// Deterministically scrubs every slot across the full allocated vector capacity.
+    pub fn zero_scrub(&mut self) {
+        let cap = self.entries.capacity();
+        self.entries.resize(cap, IngressSkeletonEntry::empty());
+        for slot in &mut self.entries {
+            scrub_ingress_entry(slot);
+        }
+        self.entries.clear();
+        self.total_recorded = 0;
+        self.dropped_count = 0;
+    }
+}
+
+impl fmt::Debug for ConfinedIngressBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfinedIngressBatch([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedIngressBatch {
+    fn drop(&mut self) {
+        self.zero_scrub();
+    }
+}
+
+/// Move-only, fixed-capacity `0`-alloc confined-zone [`IngressSkeletonEntry`] ring (`EA-04`).
+///
+/// Strictly separated from [`PublicIngressRing`] and [`crate::Runtime`]'s `RuntimeObservableState`
+/// (`INV-09`). Scrubs every slot across full fixed capacity on [`Drop`] and on
+/// [`crate::Runtime::lock_broadcast_profile`].
+///
+/// ```compile_fail,E0599
+/// use liminika_runtime::ConfinedIngressRing;
+///
+/// fn cannot_clone(ring: ConfinedIngressRing) {
+///     let _ = ring.clone();
+/// }
+/// ```
+pub struct ConfinedIngressRing {
+    entries: Box<[IngressSkeletonEntry]>,
+    head: usize,
+    len: usize,
+    total_recorded: u64,
+    dropped_count: u64,
+}
+
+impl Default for ConfinedIngressRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConfinedIngressRing {
+    /// Allocates a fixed-capacity confined ingress ring (`INGRESS_RING_DEFAULT_CAPACITY` slots).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(INGRESS_RING_DEFAULT_CAPACITY)
+    }
+
+    /// Allocates a fixed-capacity confined ingress ring with `capacity.max(1)` slots directly on
+    /// the heap (`0` stack staging).
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            entries: vec![IngressSkeletonEntry::empty(); cap].into_boxed_slice(),
+            head: 0,
+            len: 0,
+            total_recorded: 0,
+            dropped_count: 0,
+        }
+    }
+
+    /// Records one committed confined-zone [`IngressSkeletonEntry`] with strictly `0 B` heap
+    /// allocation, stamping its confined-zone-isolated `step_index`.
+    pub fn record(&mut self, mut entry: IngressSkeletonEntry) -> bool {
+        entry.step_index = self.total_recorded;
+        if entry.validate().is_err() {
+            return false;
+        }
+        let cap = self.entries.len();
+        self.entries[self.head] = entry;
+        self.head = (self.head + 1) % cap;
+        self.total_recorded = self.total_recorded.saturating_add(1);
+        if self.len < cap {
+            self.len += 1;
+        } else {
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+        true
+    }
+
+    /// Returns the fixed slot capacity of this confined ring.
+    #[inline(always)]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns the number of currently retained confined entries (`0..=self.capacity()`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when zero confined ingress entries are retained.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns cumulative confined entries recorded since construction or last [`Self::zero_scrub`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+
+    /// Returns cumulative confined entries overwritten by wrap-around.
+    #[inline(always)]
+    #[must_use]
+    pub const fn dropped_count(&self) -> u64 {
+        self.dropped_count
+    }
+
+    /// Returns `true` iff zero confined entries have been dropped since construction or scrub.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_complete_from_genesis(&self) -> bool {
+        self.dropped_count == 0
+    }
+
+    /// Snapshots all retained confined ingress entries in oldest-to-newest chronological order into
+    /// an `EA-04` [`ConfinedIngressBatch`].
+    #[must_use]
+    pub fn snapshot_batch(&self) -> ConfinedIngressBatch {
+        ConfinedIngressBatch {
+            entries: collect_ordered_ingress(&self.entries, self.len, self.head),
+            total_recorded: self.total_recorded,
+            dropped_count: self.dropped_count,
+        }
+    }
+
+    /// Deterministically zeroes every slot across full fixed capacity and resets all counters
+    /// (invoked on `Drop`, `Runtime::new_public_in_memory`, and `Runtime::lock_broadcast_profile`).
+    pub fn zero_scrub(&mut self) {
+        for slot in self.entries.iter_mut() {
+            scrub_ingress_entry(slot);
+        }
+        self.head = 0;
+        self.len = 0;
+        self.total_recorded = 0;
+        self.dropped_count = 0;
+    }
+}
+
+impl fmt::Debug for ConfinedIngressRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfinedIngressRing([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedIngressRing {
+    fn drop(&mut self) {
+        self.zero_scrub();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +907,69 @@ mod tests {
         assert_eq!(conf_store.total_emitted(), 0);
         assert_eq!(conf_store.critical_len(), 0);
         assert!(conf_store.snapshot_batch().is_empty());
+    }
+
+    #[test]
+    fn ingress_rings_preserve_chronological_wraparound_dropped_count_and_ea04_scrub() {
+        let mut pub_ring = PublicIngressRing::with_capacity(4);
+        assert!(pub_ring.is_empty());
+        assert!(pub_ring.is_complete_from_genesis());
+        assert_eq!(pub_ring.capacity(), 4);
+
+        for i in 0..10u32 {
+            let mut e = IngressSkeletonEntry::empty();
+            e.now_unix_sec = 1_000 + u64::from(i);
+            e.space_id = i;
+            e.query_sig = 0xAA00 + i;
+            assert!(pub_ring.record(e));
+        }
+        assert_eq!(pub_ring.len(), 4);
+        assert_eq!(pub_ring.total_recorded(), 10);
+        assert_eq!(pub_ring.dropped_count(), 6);
+        assert!(!pub_ring.is_complete_from_genesis());
+
+        let ordered = pub_ring.snapshot_entries();
+        assert_eq!(ordered.len(), 4);
+        for (idx, entry) in ordered.iter().enumerate() {
+            let expected = 6 + idx as u64;
+            assert_eq!(entry.step_index, expected);
+            assert_eq!(entry.space_id, expected as u32);
+            assert_eq!(entry.now_unix_sec, 1_000 + expected);
+        }
+
+        let mut conf_ring = ConfinedIngressRing::with_capacity(3);
+        assert_eq!(format!("{conf_ring:?}"), "ConfinedIngressRing([REDACTED])");
+        for i in 0..5u32 {
+            let mut e = IngressSkeletonEntry::empty();
+            e.now_unix_sec = 2_000 + u64::from(i);
+            e.space_id = 10 + i;
+            e.event_kind = liminika_codec::IngressEventKind::LocalConfined;
+            assert!(conf_ring.record(e));
+        }
+        assert_eq!(conf_ring.len(), 3);
+        assert_eq!(conf_ring.total_recorded(), 5);
+        assert_eq!(conf_ring.dropped_count(), 2);
+        assert!(!conf_ring.is_complete_from_genesis());
+
+        let batch = conf_ring.snapshot_batch();
+        assert_eq!(format!("{batch:?}"), "ConfinedIngressBatch([REDACTED])");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.total_recorded(), 5);
+        assert_eq!(batch.dropped_count(), 2);
+        assert!(!batch.is_complete_from_genesis());
+        assert_eq!(batch.entry_at(0).map(|e| e.step_index), Some(2));
+        assert_eq!(batch.entry_at(2).map(|e| e.step_index), Some(4));
+        let mut dst = [IngressSkeletonEntry::empty(); 3];
+        assert_eq!(batch.copy_into(&mut dst), 3);
+        assert_eq!(dst[0].space_id, 12);
+        assert_eq!(dst[2].space_id, 14);
+        drop(batch);
+
+        conf_ring.zero_scrub();
+        assert!(conf_ring.is_empty());
+        assert_eq!(conf_ring.total_recorded(), 0);
+        assert_eq!(conf_ring.dropped_count(), 0);
+        assert!(conf_ring.is_complete_from_genesis());
+        assert!(conf_ring.snapshot_batch().is_empty());
     }
 }

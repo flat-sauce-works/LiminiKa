@@ -33,6 +33,7 @@ pub const LMNK_SPEC_MAX_PORTS_PER_SPACE: usize = 16;
 pub const LMNK_SPEC_MAX_LANES_PER_SPACE: usize = 8;
 
 /// Structured fail-closed error category emitted by `.lmnk 1.0` lexing, parsing, and validation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecErrorKind {
     /// Input exceeded a DoS cap (bytes, lexemes, identifier length, spaces, resources, depth).

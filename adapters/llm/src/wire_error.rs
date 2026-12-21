@@ -11,6 +11,7 @@
 use core::fmt;
 
 /// Sanitized RFC 8259 streaming JSON parser and encoder errors (zero payload fragments).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonError {
     /// Unexpected end of JSON input at the given byte offset.
@@ -70,6 +71,7 @@ impl fmt::Display for JsonError {
 impl std::error::Error for JsonError {}
 
 /// Sanitized HTTP/1.1 + chunked transfer + SSE wire errors (zero payload fragments).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpError {
     /// Malformed HTTP status line or invalid header syntax.
@@ -152,6 +154,7 @@ impl fmt::Display for HttpError {
 impl std::error::Error for HttpError {}
 
 /// Pure `R1` sanitized wire-protocol and stream-arbiter error (`Copy`, zero raw strings).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireProtocolError {
     /// Non-loopback host, hostname/DNS input, port `0`, or malformed numeric target rejected.

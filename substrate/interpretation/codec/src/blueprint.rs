@@ -250,6 +250,7 @@ pub struct SpaceNode {
 
 /// Structured fail-closed error returned while auditing a [`GraphBlueprint`] or mutating a
 /// runtime topology graph.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphError {
     /// Blueprint contained zero spaces or exceeded `u32::MAX` capacity.

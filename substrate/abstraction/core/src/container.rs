@@ -42,6 +42,7 @@ use crate::invariants::{
 };
 
 /// Fail-closed error codes returned by container encoding and parsing.
+#[non_exhaustive]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContainerError {

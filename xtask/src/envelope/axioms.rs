@@ -313,6 +313,18 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
         scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
     },
     ConfinedSecretTypeSpec {
+        type_name: "ConfinedIngressRing",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedIngressBatch",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
+    },
+    ConfinedSecretTypeSpec {
         type_name: "ConfinedText",
         forbid_derives: true,
         move_only: true,
@@ -437,4 +449,5 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = &[
     "confined_shadow_arena",
     "confined_recall_index",
     "confined_trace_store",
+    "confined_ingress_ring",
 ];

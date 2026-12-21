@@ -26,6 +26,7 @@ use crate::parser::{
 };
 
 /// Non-fatal advisory diagnostic category emitted by [`lint_document`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecDiagnosticKind {
     /// An `egress_path = true` lane does not require any `egress_sink` port in `required`, which
