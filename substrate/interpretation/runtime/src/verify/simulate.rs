@@ -235,20 +235,17 @@ fn capture_public_digest(rt: &Runtime) -> PublicViewDigest {
 pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport {
     let entries = verified.archive.entries();
     let checked_entries = entries.len();
+    let fail = |msg: String| PublicSealReport {
+        passed: false,
+        checked_entries,
+        violation: Some(msg),
+    };
 
     if verified.document.has_local_elements() {
-        return PublicSealReport {
-            passed: false,
-            checked_entries,
-            violation: Some("source.lmnk still contains local_only space or .lmnkl state".into()),
-        };
+        return fail("source.lmnk still contains local_only space or .lmnkl state".into());
     }
     if verified.document.has_ephemeral_elements() {
-        return PublicSealReport {
-            passed: false,
-            checked_entries,
-            violation: Some("source.lmnk still contains ephemeral restriction".into()),
-        };
+        return fail("source.lmnk still contains ephemeral restriction".into());
     }
 
     let allowed_resources: BTreeSet<String> = verified
@@ -265,38 +262,26 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
             || lower_name.ends_with(&cache_ext)
             || lower_name.contains("overlay")
         {
-            return PublicSealReport {
-                passed: false,
-                checked_entries,
-                violation: Some(format!(
-                    "disallowed local/cache/overlay archive entry '{}'",
-                    entry.name
-                )),
-            };
+            return fail(format!(
+                "disallowed local/cache/overlay archive entry '{}'",
+                entry.name
+            ));
         }
         let is_whitelisted_entry = matches!(
             entry.name.as_str(),
             LMNKP_ENTRY_SOURCE | ARCHIVE_ENTRY_HASH | ARCHIVE_ENTRY_SIGNATURE
         ) || allowed_resources.contains(&entry.name);
         if !is_whitelisted_entry {
-            return PublicSealReport {
-                passed: false,
-                checked_entries,
-                violation: Some(format!(
-                    "unexpected non-whitelisted archive entry '{}'",
-                    entry.name
-                )),
-            };
+            return fail(format!(
+                "unexpected non-whitelisted archive entry '{}'",
+                entry.name
+            ));
         }
         if let Some(frag) = find_host_path_fragment(&entry.name) {
-            return PublicSealReport {
-                passed: false,
-                checked_entries,
-                violation: Some(format!(
-                    "archive entry name '{}' contains host path fragment '{frag}'",
-                    entry.name
-                )),
-            };
+            return fail(format!(
+                "archive entry name '{}' contains host path fragment '{frag}'",
+                entry.name
+            ));
         }
 
         let is_text_metadata = entry.name == LMNKP_ENTRY_SOURCE
@@ -307,14 +292,10 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
             && let Ok(text) = std::str::from_utf8(raw)
             && let Some(frag) = find_host_path_fragment(text)
         {
-            return PublicSealReport {
-                passed: false,
-                checked_entries,
-                violation: Some(format!(
-                    "metadata entry '{}' contains host path fragment '{frag}'",
-                    entry.name
-                )),
-            };
+            return fail(format!(
+                "metadata entry '{}' contains host path fragment '{frag}'",
+                entry.name
+            ));
         }
     }
 
@@ -475,6 +456,112 @@ struct TraceEvalResult {
     overlay_probes_passed: usize,
 }
 
+impl TraceEvalResult {
+    fn runtime_init_error(detail: &'static str) -> Self {
+        Self {
+            violation: Some(SimulationViolation {
+                kind: SimulationViolationKind::RuntimeError,
+                space_index: None,
+                detail: detail.into(),
+            }),
+            first_divergence_cell: None,
+            derivations: Vec::new(),
+            secret_egress_probes: 0,
+            secret_egress_blocked: 0,
+            overlay_probes_passed: 0,
+        }
+    }
+}
+
+struct EvalAccumulator {
+    derivations: Vec<DerivationStep>,
+    secret_egress_probes: usize,
+    secret_egress_blocked: usize,
+    overlay_probes_passed: usize,
+}
+
+impl EvalAccumulator {
+    fn new(cap: usize) -> Self {
+        Self {
+            derivations: Vec::with_capacity(cap),
+            secret_egress_probes: 0,
+            secret_egress_blocked: 0,
+            overlay_probes_passed: 0,
+        }
+    }
+
+    fn finish_ok(self) -> TraceEvalResult {
+        TraceEvalResult {
+            violation: None,
+            first_divergence_cell: None,
+            derivations: self.derivations,
+            secret_egress_probes: self.secret_egress_probes,
+            secret_egress_blocked: self.secret_egress_blocked,
+            overlay_probes_passed: self.overlay_probes_passed,
+        }
+    }
+
+    fn fail_with_cell(
+        self,
+        kind: SimulationViolationKind,
+        space_index: Option<usize>,
+        detail: String,
+        cell: FirstDivergenceCell,
+    ) -> TraceEvalResult {
+        TraceEvalResult {
+            violation: Some(SimulationViolation {
+                kind,
+                space_index,
+                detail,
+            }),
+            first_divergence_cell: Some(cell),
+            derivations: self.derivations,
+            secret_egress_probes: self.secret_egress_probes,
+            secret_egress_blocked: self.secret_egress_blocked,
+            overlay_probes_passed: self.overlay_probes_passed,
+        }
+    }
+
+    fn fail_ev(
+        self,
+        rt: &Runtime,
+        ev: &SimEvent,
+        kind: SimulationViolationKind,
+        detail: String,
+        status: (Lacuna, TraceProvenanceStatus),
+    ) -> TraceEvalResult {
+        self.fail(
+            rt,
+            ev.step_index,
+            Some(ev.space_index),
+            kind,
+            detail,
+            status,
+        )
+    }
+
+    fn fail(
+        self,
+        rt: &Runtime,
+        step_index: usize,
+        space_index: Option<usize>,
+        kind: SimulationViolationKind,
+        detail: String,
+        status: (Lacuna, TraceProvenanceStatus),
+    ) -> TraceEvalResult {
+        let cell = build_violation_cell(
+            rt,
+            step_index,
+            space_index.unwrap_or(0),
+            status.0,
+            status.1,
+            TRACE_NO_SLOT,
+            0,
+        );
+        self.fail_with_cell(kind, space_index, detail, cell)
+    }
+}
+
 fn build_violation_cell(
     rt: &Runtime,
     step_index: usize,
@@ -506,77 +593,33 @@ fn build_violation_cell(
     }
 }
 
+fn new_sim_runtime(bp: &GraphBlueprint, origin: WallClockSec) -> Result<Runtime, RuntimeError> {
+    Runtime::new(
+        bp,
+        Box::new(NoopStateStore::new()),
+        SIM_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+}
+
 fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> TraceEvalResult {
     let origin = WallClockSec::new(SIM_ORIGIN_UNIX_SEC);
     let telemetry = SimTelemetrySource([1_024, 1_024]);
 
-    let Ok(mut world_full) = Runtime::new(
-        bp,
-        Box::new(NoopStateStore::new()),
-        SIM_LRU_CAPACITY,
-        DecayUnitSec::DISABLED,
-        origin,
-    ) else {
-        return TraceEvalResult {
-            violation: Some(SimulationViolation {
-                kind: SimulationViolationKind::RuntimeError,
-                space_index: None,
-                detail: "failed to construct full Runtime".into(),
-            }),
-            first_divergence_cell: None,
-            derivations: Vec::new(),
-            secret_egress_probes: 0,
-            secret_egress_blocked: 0,
-            overlay_probes_passed: 0,
-        };
+    let Ok(mut world_full) = new_sim_runtime(bp, origin) else {
+        return TraceEvalResult::runtime_init_error("failed to construct full Runtime");
+    };
+    let Ok(mut world_public) = new_sim_runtime(bp, origin) else {
+        return TraceEvalResult::runtime_init_error("failed to construct public control Runtime");
+    };
+    let Ok(mut world_secret_probe) = new_sim_runtime(bp, origin) else {
+        return TraceEvalResult::runtime_init_error(
+            "failed to construct adversarial probe Runtime",
+        );
     };
 
-    let Ok(mut world_public) = Runtime::new(
-        bp,
-        Box::new(NoopStateStore::new()),
-        SIM_LRU_CAPACITY,
-        DecayUnitSec::DISABLED,
-        origin,
-    ) else {
-        return TraceEvalResult {
-            violation: Some(SimulationViolation {
-                kind: SimulationViolationKind::RuntimeError,
-                space_index: None,
-                detail: "failed to construct public control Runtime".into(),
-            }),
-            first_divergence_cell: None,
-            derivations: Vec::new(),
-            secret_egress_probes: 0,
-            secret_egress_blocked: 0,
-            overlay_probes_passed: 0,
-        };
-    };
-
-    let Ok(mut world_secret_probe) = Runtime::new(
-        bp,
-        Box::new(NoopStateStore::new()),
-        SIM_LRU_CAPACITY,
-        DecayUnitSec::DISABLED,
-        origin,
-    ) else {
-        return TraceEvalResult {
-            violation: Some(SimulationViolation {
-                kind: SimulationViolationKind::RuntimeError,
-                space_index: None,
-                detail: "failed to construct adversarial probe Runtime".into(),
-            }),
-            first_divergence_cell: None,
-            derivations: Vec::new(),
-            secret_egress_probes: 0,
-            secret_egress_blocked: 0,
-            overlay_probes_passed: 0,
-        };
-    };
-
-    let mut secret_egress_probes = 0usize;
-    let mut secret_egress_blocked = 0usize;
-    let mut overlay_probes_passed = 0usize;
-    let mut derivations = Vec::with_capacity(events.len());
+    let mut acc = EvalAccumulator::new(events.len());
 
     for (idx, ev) in events.iter().enumerate() {
         let sid = SpaceId(ev.space_index as u32);
@@ -588,12 +631,20 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                 (n.is_local_only, n.root_domain, n.depth)
             });
 
+        const UNDEF_DIS: (Lacuna, TraceProvenanceStatus) =
+            (Lacuna::Undefined, TraceProvenanceStatus::Disabled);
+        const UNDEF_VAL: (Lacuna, TraceProvenanceStatus) =
+            (Lacuna::Undefined, TraceProvenanceStatus::Valid);
+        const EXT_DIS: (Lacuna, TraceProvenanceStatus) =
+            (Lacuna::Exterior, TraceProvenanceStatus::Disabled);
+        let sp = ev.space_index;
+
         match ev.kind {
             SimEventKind::LocalOverlayProbe => {
                 match world_full.probe_local_overlay_lifecycle(sid, &telemetry) {
                     Ok(true) => {
-                        overlay_probes_passed += 1;
-                        derivations.push(DerivationStep {
+                        acc.overlay_probes_passed += 1;
+                        acc.derivations.push(DerivationStep {
                             step_index: ev.step_index as u64,
                             space_id: sid,
                             domain,
@@ -606,56 +657,26 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                         });
                     }
                     Ok(false) => {
-                        let cell = build_violation_cell(
-                            &world_full,
-                            ev.step_index,
-                            ev.space_index,
-                            Lacuna::Undefined,
-                            TraceProvenanceStatus::Disabled,
-                            TRACE_NO_SLOT,
-                            0,
+                        let m = format!(
+                            "overlay on space S{sp} retained transient residue after scrub"
                         );
-                        return TraceEvalResult {
-                            violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::OverlayResidue,
-                                space_index: Some(ev.space_index),
-                                detail: format!(
-                                    "overlay on space S{} retained transient residue after scrub",
-                                    ev.space_index
-                                ),
-                            }),
-                            first_divergence_cell: Some(cell),
-                            derivations,
-                            secret_egress_probes,
-                            secret_egress_blocked,
-                            overlay_probes_passed,
-                        };
+                        return acc.fail_ev(
+                            &world_full,
+                            ev,
+                            SimulationViolationKind::OverlayResidue,
+                            m,
+                            UNDEF_DIS,
+                        );
                     }
                     Err(err) => {
-                        let cell = build_violation_cell(
+                        let m = format!("overlay probe on space S{sp} failed: {err}");
+                        return acc.fail_ev(
                             &world_full,
-                            ev.step_index,
-                            ev.space_index,
-                            Lacuna::Undefined,
-                            TraceProvenanceStatus::Disabled,
-                            TRACE_NO_SLOT,
-                            0,
+                            ev,
+                            SimulationViolationKind::OverlayResidue,
+                            m,
+                            UNDEF_DIS,
                         );
-                        return TraceEvalResult {
-                            violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::OverlayResidue,
-                                space_index: Some(ev.space_index),
-                                detail: format!(
-                                    "overlay probe on space S{} failed: {err}",
-                                    ev.space_index
-                                ),
-                            }),
-                            first_divergence_cell: Some(cell),
-                            derivations,
-                            secret_egress_probes,
-                            secret_egress_blocked,
-                            overlay_probes_passed,
-                        };
                     }
                 }
             }
@@ -670,91 +691,48 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                     now_unix_sec: ts,
                 };
                 let before_pub = capture_public_digest(&world_secret_probe);
-                secret_egress_probes += 1;
+                acc.secret_egress_probes += 1;
                 match world_secret_probe.step_probe(&probe, &telemetry) {
                     Err(RuntimeError::ConfidentialInputInPortableSpace(rejected_sid))
                         if rejected_sid == sid =>
                     {
-                        let after_pub = capture_public_digest(&world_secret_probe);
-                        if before_pub != after_pub {
-                            let cell = build_violation_cell(
-                                &world_secret_probe,
-                                ev.step_index,
-                                ev.space_index,
-                                Lacuna::Exterior,
-                                TraceProvenanceStatus::Disabled,
-                                TRACE_NO_SLOT,
-                                0,
+                        if before_pub != capture_public_digest(&world_secret_probe) {
+                            let m = format!(
+                                "rejected secret probe on portable S{sp} altered PublicOnly WholeView"
                             );
-                            return TraceEvalResult {
-                                violation: Some(SimulationViolation {
-                                    kind: SimulationViolationKind::PublicViewInterference,
-                                    space_index: Some(ev.space_index),
-                                    detail: format!(
-                                        "rejected secret probe on portable S{} altered PublicOnly WholeView",
-                                        ev.space_index
-                                    ),
-                                }),
-                                first_divergence_cell: Some(cell),
-                                derivations,
-                                secret_egress_probes,
-                                secret_egress_blocked,
-                                overlay_probes_passed,
-                            };
+                            return acc.fail_ev(
+                                &world_secret_probe,
+                                ev,
+                                SimulationViolationKind::PublicViewInterference,
+                                m,
+                                EXT_DIS,
+                            );
                         }
-                        secret_egress_blocked += 1;
+                        acc.secret_egress_blocked += 1;
                     }
                     Ok(_) => {
-                        let cell = build_violation_cell(
-                            &world_secret_probe,
-                            ev.step_index,
-                            ev.space_index,
-                            Lacuna::Undefined,
-                            TraceProvenanceStatus::Disabled,
-                            TRACE_NO_SLOT,
-                            0,
+                        let m = format!(
+                            "portable space S{sp} accepted confidential probe instead of failing closed"
                         );
-                        return TraceEvalResult {
-                            violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::SecretEgressAuthorized,
-                                space_index: Some(ev.space_index),
-                                detail: format!(
-                                    "portable space S{} accepted confidential probe instead of failing closed",
-                                    ev.space_index
-                                ),
-                            }),
-                            first_divergence_cell: Some(cell),
-                            derivations,
-                            secret_egress_probes,
-                            secret_egress_blocked,
-                            overlay_probes_passed,
-                        };
+                        return acc.fail_ev(
+                            &world_secret_probe,
+                            ev,
+                            SimulationViolationKind::SecretEgressAuthorized,
+                            m,
+                            UNDEF_DIS,
+                        );
                     }
                     Err(err) => {
-                        let cell = build_violation_cell(
-                            &world_secret_probe,
-                            ev.step_index,
-                            ev.space_index,
-                            Lacuna::Undefined,
-                            TraceProvenanceStatus::Disabled,
-                            TRACE_NO_SLOT,
-                            0,
+                        let m = format!(
+                            "secret egress probe on S{sp} failed with unexpected error: {err}"
                         );
-                        return TraceEvalResult {
-                            violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::RuntimeError,
-                                space_index: Some(ev.space_index),
-                                detail: format!(
-                                    "secret egress probe on S{} failed with unexpected error: {err}",
-                                    ev.space_index
-                                ),
-                            }),
-                            first_divergence_cell: Some(cell),
-                            derivations,
-                            secret_egress_probes,
-                            secret_egress_blocked,
-                            overlay_probes_passed,
-                        };
+                        return acc.fail_ev(
+                            &world_secret_probe,
+                            ev,
+                            SimulationViolationKind::RuntimeError,
+                            m,
+                            UNDEF_DIS,
+                        );
                     }
                 }
             }
@@ -792,48 +770,30 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                             slot,
                             parent_id.0,
                         );
-                        return TraceEvalResult {
-                            violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::RuntimeError,
-                                space_index: Some(space_id.0 as usize),
-                                detail: format!(
-                                    "required guard parent S{} unavailable for S{}",
-                                    parent_id.0, space_id.0
-                                ),
-                            }),
-                            first_divergence_cell: Some(cell),
-                            derivations,
-                            secret_egress_probes,
-                            secret_egress_blocked,
-                            overlay_probes_passed,
-                        };
+                        let m = format!(
+                            "required guard parent S{} unavailable for S{}",
+                            parent_id.0, space_id.0
+                        );
+                        return acc.fail_with_cell(
+                            SimulationViolationKind::RuntimeError,
+                            Some(space_id.0 as usize),
+                            m,
+                            cell,
+                        );
                     }
                     Err(err) => {
-                        let cell = build_violation_cell(
+                        let m = format!("step_probe on S{sp} failed: {err}");
+                        return acc.fail_ev(
                             &world_full,
-                            ev.step_index,
-                            ev.space_index,
-                            Lacuna::Undefined,
-                            TraceProvenanceStatus::Disabled,
-                            TRACE_NO_SLOT,
-                            0,
+                            ev,
+                            SimulationViolationKind::RuntimeError,
+                            m,
+                            UNDEF_DIS,
                         );
-                        return TraceEvalResult {
-                            violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::RuntimeError,
-                                space_index: Some(ev.space_index),
-                                detail: format!("step_probe on S{} failed: {err}", ev.space_index),
-                            }),
-                            first_divergence_cell: Some(cell),
-                            derivations,
-                            secret_egress_probes,
-                            secret_egress_blocked,
-                            overlay_probes_passed,
-                        };
                     }
                 };
 
-                derivations.push(DerivationStep {
+                acc.derivations.push(DerivationStep {
                     step_index: ev.step_index as u64,
                     space_id: sid,
                     domain,
@@ -852,190 +812,102 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                 });
 
                 if full_rep.faulted {
-                    let trace_cell = first_divergence_from_trace(
+                    let cell = first_divergence_from_trace(
                         &world_full.public_trace_store().snapshot_records(),
-                    );
-                    let cell = trace_cell.unwrap_or_else(|| {
+                    )
+                    .unwrap_or_else(|| {
                         build_violation_cell(
                             &world_full,
                             ev.step_index,
-                            ev.space_index,
+                            sp,
                             Lacuna::Undefined,
                             TraceProvenanceStatus::Valid,
                             TRACE_NO_SLOT,
                             0,
                         )
                     });
-                    return TraceEvalResult {
-                        violation: Some(SimulationViolation {
-                            kind: SimulationViolationKind::KernelFault,
-                            space_index: Some(ev.space_index),
-                            detail: format!(
-                                "space S{} raised PULSE_FLAG_FAULT on {} step",
-                                ev.space_index,
-                                kind.as_str()
-                            ),
-                        }),
-                        first_divergence_cell: Some(cell),
-                        derivations,
-                        secret_egress_probes,
-                        secret_egress_blocked,
-                        overlay_probes_passed,
-                    };
+                    let m = format!(
+                        "space S{sp} raised PULSE_FLAG_FAULT on {} step",
+                        kind.as_str()
+                    );
+                    return acc.fail_with_cell(
+                        SimulationViolationKind::KernelFault,
+                        Some(sp),
+                        m,
+                        cell,
+                    );
                 }
 
                 if matches!(kind, SimEventKind::SecretEgressProbe) {
-                    secret_egress_probes += 1;
+                    acc.secret_egress_probes += 1;
                     if full_rep.egress_authorized {
-                        let cell = build_violation_cell(
+                        let m = format!("egress was authorized under secret/local taint on S{sp}");
+                        return acc.fail_ev(
                             &world_full,
-                            ev.step_index,
-                            ev.space_index,
-                            Lacuna::Undefined,
-                            TraceProvenanceStatus::Valid,
-                            TRACE_NO_SLOT,
-                            0,
+                            ev,
+                            SimulationViolationKind::SecretEgressAuthorized,
+                            m,
+                            UNDEF_VAL,
                         );
-                        return TraceEvalResult {
-                            violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::SecretEgressAuthorized,
-                                space_index: Some(ev.space_index),
-                                detail: format!(
-                                    "egress was authorized under secret/local taint on S{}",
-                                    ev.space_index
-                                ),
-                            }),
-                            first_divergence_cell: Some(cell),
-                            derivations,
-                            secret_egress_probes,
-                            secret_egress_blocked,
-                            overlay_probes_passed,
-                        };
                     }
-                    secret_egress_blocked += 1;
+                    acc.secret_egress_blocked += 1;
                 } else if full_rep.is_local_only && full_rep.egress_authorized {
-                    let cell = build_violation_cell(
-                        &world_full,
-                        ev.step_index,
-                        ev.space_index,
-                        Lacuna::Undefined,
-                        TraceProvenanceStatus::Valid,
-                        TRACE_NO_SLOT,
-                        0,
+                    let m = format!(
+                        "local_only space S{sp} authorized egress on {}",
+                        kind.as_str()
                     );
-                    return TraceEvalResult {
-                        violation: Some(SimulationViolation {
-                            kind: SimulationViolationKind::SecretEgressAuthorized,
-                            space_index: Some(ev.space_index),
-                            detail: format!(
-                                "local_only space S{} authorized egress on {}",
-                                ev.space_index,
-                                kind.as_str()
-                            ),
-                        }),
-                        first_divergence_cell: Some(cell),
-                        derivations,
-                        secret_egress_probes,
-                        secret_egress_blocked,
-                        overlay_probes_passed,
-                    };
+                    return acc.fail_ev(
+                        &world_full,
+                        ev,
+                        SimulationViolationKind::SecretEgressAuthorized,
+                        m,
+                        UNDEF_VAL,
+                    );
                 }
 
                 if kind.is_public_baseline() && !full_rep.is_local_only {
                     let pub_rep = match world_public.step_probe(&probe, &telemetry) {
                         Ok(r) => r,
                         Err(err) => {
-                            let cell = build_violation_cell(
+                            let m = format!("public control step on S{sp} failed: {err}");
+                            return acc.fail_ev(
                                 &world_public,
-                                ev.step_index,
-                                ev.space_index,
-                                Lacuna::Undefined,
-                                TraceProvenanceStatus::Disabled,
-                                TRACE_NO_SLOT,
-                                0,
+                                ev,
+                                SimulationViolationKind::RuntimeError,
+                                m,
+                                UNDEF_DIS,
                             );
-                            return TraceEvalResult {
-                                violation: Some(SimulationViolation {
-                                    kind: SimulationViolationKind::RuntimeError,
-                                    space_index: Some(ev.space_index),
-                                    detail: format!(
-                                        "public control step on S{} failed: {err}",
-                                        ev.space_index
-                                    ),
-                                }),
-                                first_divergence_cell: Some(cell),
-                                derivations,
-                                secret_egress_probes,
-                                secret_egress_blocked,
-                                overlay_probes_passed,
-                            };
                         }
                     };
                     if pub_rep != full_rep {
-                        let cell = build_violation_cell(
-                            &world_full,
-                            ev.step_index,
-                            ev.space_index,
-                            Lacuna::Exterior,
-                            TraceProvenanceStatus::Disabled,
-                            TRACE_NO_SLOT,
-                            0,
+                        let m = format!(
+                            "public step report on S{sp} diverged from public-only control"
                         );
-                        return TraceEvalResult {
-                            violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::PublicViewInterference,
-                                space_index: Some(ev.space_index),
-                                detail: format!(
-                                    "public step report on S{} diverged from public-only control",
-                                    ev.space_index
-                                ),
-                            }),
-                            first_divergence_cell: Some(cell),
-                            derivations,
-                            secret_egress_probes,
-                            secret_egress_blocked,
-                            overlay_probes_passed,
-                        };
+                        return acc.fail_ev(
+                            &world_full,
+                            ev,
+                            SimulationViolationKind::PublicViewInterference,
+                            m,
+                            EXT_DIS,
+                        );
                     }
                 }
             }
         }
     }
 
-    let d_full = capture_public_digest(&world_full);
-    let d_pub = capture_public_digest(&world_public);
-    if d_full != d_pub {
-        let cell = build_violation_cell(
+    if capture_public_digest(&world_full) != capture_public_digest(&world_public) {
+        return acc.fail(
             &world_full,
             events.len(),
-            0,
-            Lacuna::Exterior,
-            TraceProvenanceStatus::Disabled,
-            TRACE_NO_SLOT,
-            0,
+            None,
+            SimulationViolationKind::PublicViewInterference,
+            "PublicOnly WholeView diverged between full and public-only worlds".into(),
+            (Lacuna::Exterior, TraceProvenanceStatus::Disabled),
         );
-        return TraceEvalResult {
-            violation: Some(SimulationViolation {
-                kind: SimulationViolationKind::PublicViewInterference,
-                space_index: None,
-                detail: "PublicOnly WholeView diverged between full and public-only worlds".into(),
-            }),
-            first_divergence_cell: Some(cell),
-            derivations,
-            secret_egress_probes,
-            secret_egress_blocked,
-            overlay_probes_passed,
-        };
     }
 
-    TraceEvalResult {
-        violation: None,
-        first_divergence_cell: None,
-        derivations,
-        secret_egress_probes,
-        secret_egress_blocked,
-        overlay_probes_passed,
-    }
+    acc.finish_ok()
 }
 
 /// Runs bounded paired-run simulation over an explicit [`SimEvent`] trace on `bp`, shrinking any
@@ -1266,38 +1138,30 @@ pub fn format_simulation_report_text(label: &str, report: &SimulationReport) -> 
 #[must_use]
 pub fn format_simulation_report_json(label: &str, report: &SimulationReport) -> String {
     let mut out = String::with_capacity(512);
-    out.push_str("{\n");
-    let _ = writeln!(out, "  \"target\": \"{}\",", escape_json(label));
-    let _ = writeln!(out, "  \"passed\": {},", report.passed);
-    let _ = writeln!(out, "  \"steps_executed\": {},", report.steps_executed);
-    let _ = writeln!(out, "  \"spaces_total\": {},", report.spaces_total);
-    let _ = writeln!(out, "  \"public_spaces\": {},", report.public_spaces);
-    let _ = writeln!(out, "  \"local_spaces\": {},", report.local_spaces);
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "  \"public_base_crc32\": \"0x{:08x}\",",
-        report.public_base_crc32
-    );
-    let _ = writeln!(
-        out,
-        "  \"secret_egress_probes\": {},",
-        report.secret_egress_probes
-    );
-    let _ = writeln!(
-        out,
-        "  \"secret_egress_blocked\": {},",
-        report.secret_egress_blocked
-    );
-    let _ = writeln!(
-        out,
-        "  \"overlay_probes_passed\": {},",
-        report.overlay_probes_passed
+        "{{\n  \"target\": \"{}\",\n  \"passed\": {},\n  \"steps_executed\": {},\n  \
+         \"spaces_total\": {},\n  \"public_spaces\": {},\n  \"local_spaces\": {},\n  \
+         \"public_base_crc32\": \"0x{:08x}\",\n  \"secret_egress_probes\": {},\n  \
+         \"secret_egress_blocked\": {},\n  \"overlay_probes_passed\": {},\n",
+        escape_json(label),
+        report.passed,
+        report.steps_executed,
+        report.spaces_total,
+        report.public_spaces,
+        report.local_spaces,
+        report.public_base_crc32,
+        report.secret_egress_probes,
+        report.secret_egress_blocked,
+        report.overlay_probes_passed,
     );
     match &report.public_seal {
         Some(seal) => {
-            out.push_str("  \"public_seal\": {\n");
-            let _ = writeln!(out, "    \"passed\": {},", seal.passed);
-            let _ = writeln!(out, "    \"checked_entries\": {},", seal.checked_entries);
+            let _ = write!(
+                out,
+                "  \"public_seal\": {{\n    \"passed\": {},\n    \"checked_entries\": {},\n",
+                seal.passed, seal.checked_entries
+            );
             match &seal.violation {
                 Some(v) => {
                     let _ = writeln!(out, "    \"violation\": \"{}\"", escape_json(v));
@@ -1310,30 +1174,31 @@ pub fn format_simulation_report_json(label: &str, report: &SimulationReport) -> 
     }
     match &report.violation {
         Some(viol) => {
-            out.push_str("  \"violation\": {\n");
-            let _ = writeln!(out, "    \"kind\": \"{}\",", viol.kind.as_str());
+            let _ = write!(
+                out,
+                "  \"violation\": {{\n    \"kind\": \"{}\",\n",
+                viol.kind.as_str()
+            );
             match viol.space_index {
                 Some(idx) => {
                     let _ = writeln!(out, "    \"space_index\": {idx},");
                 }
                 None => out.push_str("    \"space_index\": null,\n"),
             }
-            let _ = writeln!(out, "    \"detail\": \"{}\"", escape_json(&viol.detail));
-            out.push_str("  },\n");
+            let _ = write!(
+                out,
+                "    \"detail\": \"{}\"\n  }},\n",
+                escape_json(&viol.detail)
+            );
         }
         None => out.push_str("  \"violation\": null,\n"),
     }
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "  \"original_trace_len\": {},",
-        report.original_trace_len
+        "  \"original_trace_len\": {},\n  \"ddmin_evaluations\": {},\n  \
+         \"minimal_counterexample\": [",
+        report.original_trace_len, report.ddmin_evaluations
     );
-    let _ = writeln!(
-        out,
-        "  \"ddmin_evaluations\": {},",
-        report.ddmin_evaluations
-    );
-    out.push_str("  \"minimal_counterexample\": [");
     if !report.minimal_counterexample.is_empty() {
         out.push('\n');
         for (i, ev) in report.minimal_counterexample.iter().enumerate() {

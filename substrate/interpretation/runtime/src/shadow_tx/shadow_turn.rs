@@ -558,8 +558,13 @@ impl Runtime {
         now_unix_sec: WallClockSec,
         scope: TelemetryScope,
     ) -> Option<TraceBank<RUNTIME_TRACE_CAP>> {
+        let effective_scope = if self.is_public_only_locked() {
+            TelemetryScope::PublicOnly
+        } else {
+            scope
+        };
         let node = self.obs.pager.graph().node(id)?;
-        if scope == TelemetryScope::PublicOnly
+        if effective_scope == TelemetryScope::PublicOnly
             && !is_space_public_eligible(
                 node.is_local_only,
                 node.transitive_tags,
@@ -576,7 +581,7 @@ impl Runtime {
                 &persisted_fallback
             }
         };
-        if scope == TelemetryScope::PublicOnly && res.has_confidential_markers() {
+        if effective_scope == TelemetryScope::PublicOnly && res.has_confidential_markers() {
             return None;
         }
         let cold = self.obs.pager.cold_spec(id)?;
@@ -592,7 +597,7 @@ impl Runtime {
                 .first()
                 .copied()
                 .map(|p| {
-                    let ep = self.obs.observer_index.local_epoch(p, scope);
+                    let ep = self.obs.observer_index.local_epoch(p, effective_scope);
                     if ep != LogicalEpoch::ZERO {
                         ep
                     } else if let Some(p_res) = self.obs.pager.resident_state(p)
@@ -606,7 +611,7 @@ impl Runtime {
                     }
                 });
             let parent_delta =
-                if self.obs.observer_index.local_epoch(id, scope) != LogicalEpoch::ZERO {
+                if self.obs.observer_index.local_epoch(id, effective_scope) != LogicalEpoch::ZERO {
                     self.obs
                         .observer_index
                         .parent_delta_preview(id, parent_epoch)

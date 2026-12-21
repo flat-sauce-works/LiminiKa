@@ -14,7 +14,7 @@ flowchart TD
     Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2146 prod LOC)"]
     Spec["Lv.3 Spec liminika-spec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 2792 prod LOC)"]
     Codec["Lv.3 Codec liminika-codec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 11291 prod LOC)"]
-    Runtime["Lv.3 Runtime liminika-runtime<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 16505 prod LOC)"]
+    Runtime["Lv.3 Runtime liminika-runtime<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 16949 prod LOC)"]
     Ffi["Lv.3 FFI liminika-ffi<br/>(std, audited FFI unsafe, 0 float, 0 fs/WASM, 0 ext deps, 4362 prod LOC)"]
   end
   subgraph Adapters["adapters/ (Pure Domain-Translation Adapters)"]
@@ -91,7 +91,7 @@ flowchart TD
 | Pure Substrate (`substrate/`) | `Abstraction` | Lv.2 | `liminika-core` | `substrate/abstraction/core` | 2146 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Spec | `liminika-spec` | `substrate/interpretation/spec` | 2792 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Codec | `liminika-codec` | `substrate/interpretation/codec` | 11291 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Runtime | `liminika-runtime` | `substrate/interpretation/runtime` | 16505 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Runtime | `liminika-runtime` | `substrate/interpretation/runtime` | 16949 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 FFI | `liminika-ffi` | `substrate/interpretation/ffi` | 4362 | 0 | `std`, `audited FFI unsafe`, `0 float`, `0 std::fs` |
 | Pure Adapter (`adapters/`) | `Abstraction` | Adapter Projection | `liminika-projection` | `adapters/projection` | 1823 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Pure Adapter (`adapters/`) | `Interpretation` | Adapter LLM | `liminika-llm` | `adapters/llm` | 13344 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
@@ -103,7 +103,7 @@ flowchart TD
 | Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 1283 | 0 | `std`, `0 unsafe` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 1354 | 0 | `std`, `0 unsafe`, `0 std::fs` |
 | Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 26005 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **17 crates** | — | **93918** | — | Unidirectional 3-tier DAG verified |
+| **Total** | — | — | **17 crates** | — | **94362** | — | Unidirectional 3-tier DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
@@ -157,7 +157,7 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R1 (Interpretation)` | `r1/codec` | 17 |
 | `System R1 (Interpretation)` | `r1/ffi` | 13 |
 | `System R1 (Interpretation)` | `r1/llm` | 34 |
-| `System R1 (Interpretation)` | `r1/runtime` | 40 |
+| `System R1 (Interpretation)` | `r1/runtime` | 41 |
 | `System R1 (Interpretation)` | `r1/spec` | 6 |
 | `System R2 (Realization)` | `app/cli` | 13 |
 | `System R2 (Realization)` | `app/kit` | 9 |
@@ -167,4 +167,4 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R2 (Realization)` | `r2/fs` | 4 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 4 |
-| **Total** | **30 circular paths** | **337** |
+| **Total** | **30 circular paths** | **338** |

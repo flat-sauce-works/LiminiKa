@@ -19,6 +19,7 @@
 
 pub(crate) mod arena;
 pub(crate) mod cas;
+pub(crate) mod cas_stage;
 pub(crate) mod inline_list;
 pub(crate) mod shadow_turn;
 

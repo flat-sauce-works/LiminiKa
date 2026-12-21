@@ -289,11 +289,11 @@ fn multi_parent_diamond_dag_single_visit_and_provenance_pin4_lifecycle() {
     let pub_pin = rt
         .capture_provenance_pin(join_d, TelemetryScope::PublicOnly)
         .expect("public provenance pin");
-    assert_eq!(pub_pin.active_mask, 0b11);
-    assert_eq!(pub_pin.slots[0].space_id, branch_b);
-    assert_eq!(pub_pin.slots[0].mode, ProvenanceAccessMode::Protected);
-    assert_eq!(pub_pin.slots[1].space_id, branch_c);
-    assert_eq!(pub_pin.slots[1].mode, ProvenanceAccessMode::Frozen);
+    assert_eq!(pub_pin.active_mask(), 0b11);
+    assert_eq!(pub_pin.slots()[0].space_id(), branch_b);
+    assert_eq!(pub_pin.slots()[0].mode(), ProvenanceAccessMode::Protected);
+    assert_eq!(pub_pin.slots()[1].space_id(), branch_c);
+    assert_eq!(pub_pin.slots()[1].mode(), ProvenanceAccessMode::Frozen);
 
     // Build enough local boundary strain on `conf_merge` to authorize overlay spawn.
     for tick in 2..=6u64 {
@@ -319,13 +319,13 @@ fn multi_parent_diamond_dag_single_visit_and_provenance_pin4_lifecycle() {
     let h_frozen = rt
         .spawn_ephemeral_overlay(spawn_req)
         .expect("spawn h_frozen");
-    assert_eq!(h_frozen.biba_pin().active_mask, 0b11);
+    assert_eq!(h_frozen.biba_pin().active_mask(), 0b11);
     assert_eq!(
-        h_frozen.biba_pin().slots[0].mode,
+        h_frozen.biba_pin().slots()[0].mode(),
         ProvenanceAccessMode::Frozen
     );
     assert_eq!(
-        h_frozen.biba_pin().slots[1].mode,
+        h_frozen.biba_pin().slots()[1].mode(),
         ProvenanceAccessMode::Protected
     );
 
@@ -860,8 +860,28 @@ fn zone_separated_recall_ea04_scrub_and_zero_bit_non_interference() {
         let _ = rt64.release_residency(cid).expect("release confined");
     }
 
-    // 1. 0-bit paired-world non-interference across all PublicRecallIndex queries & counts.
+    // 1. 0-bit paired-world non-interference across all PublicRecallIndex queries, counts & RAM.
     assert_eq!(rt0.public_recall_count(), rt64.public_recall_count());
+    assert_eq!(
+        rt0.public_recall_ram_bytes(),
+        rt64.public_recall_ram_bytes(),
+        "PublicRecallIndex must allocate strictly 0 B per confined space"
+    );
+    let bp_256 = build_deep_window_world(256);
+    let rt256 = Runtime::new(
+        &bp_256,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt256");
+    assert_eq!(
+        rt0.public_recall_ram_bytes(),
+        rt256.public_recall_ram_bytes(),
+        "PublicRecallIndex RAM must remain 0-bit invariant between 0 and 256 confined spaces"
+    );
+    assert_eq!(rt0.public_recall_count(), rt256.public_recall_count());
     let q_sig = RecallQuery::by_locality_sig(0x11_22_33_05, 3, 16);
     let q_tag = RecallQuery::by_space_tag(6, 16);
     let q_id = RecallQuery::by_space_id(SpaceId(5));

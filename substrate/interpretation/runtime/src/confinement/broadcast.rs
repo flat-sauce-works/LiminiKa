@@ -9,13 +9,16 @@ use std::fmt;
 
 use liminika_liminal::LogicalEpoch;
 
+use crate::confinement::biba::RuntimeId;
 use crate::runtime::Runtime;
 use crate::telemetry_map::{BoundaryStrain, MapFilter, MapTelemetrySnapshot};
 use crate::whole_view::WholeView;
 
 /// Affine (non-`Copy`, non-`Clone`) monotonic lock witness proving irreversible
-/// `TelemetryScope::PublicOnly` confinement on a [`Runtime`].
+/// `TelemetryScope::PublicOnly` confinement on a specific [`Runtime`] instance.
 ///
+/// Records strictly the `PublicOnly` macro epoch (`0`-bit invariant under confined turns) and
+/// binds to a non-public process-local `RuntimeId`.
 /// External crates cannot clone (`E0277`) or forge (`E0599`) a witness directly:
 ///
 /// ```compile_fail,E0277
@@ -32,27 +35,50 @@ use crate::whole_view::WholeView;
 ///
 /// let _forged = PublicOnlyLockWitness::new(0, 0);
 /// ```
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct PublicOnlyLockWitness {
-    base_macro_epoch: u32,
+    runtime_id: RuntimeId,
+    locked_at_public_epoch: u32,
     public_base_crc32: u32,
+}
+
+impl fmt::Debug for PublicOnlyLockWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PublicOnlyLockWitness {{ locked_at_public_epoch: {}, public_base_crc32: {} }}",
+            self.locked_at_public_epoch, self.public_base_crc32,
+        )
+    }
 }
 
 impl PublicOnlyLockWitness {
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn new(base_macro_epoch: u32, public_base_crc32: u32) -> Self {
+    pub(crate) const fn new(
+        runtime_id: RuntimeId,
+        locked_at_public_epoch: u32,
+        public_base_crc32: u32,
+    ) -> Self {
         Self {
-            base_macro_epoch,
+            runtime_id,
+            locked_at_public_epoch,
             public_base_crc32,
         }
     }
 
-    /// Returns the macro epoch at which public-only lock was acquired.
     #[inline(always)]
     #[must_use]
-    pub const fn base_macro_epoch(&self) -> u32 {
-        self.base_macro_epoch
+    pub(crate) const fn runtime_id(&self) -> RuntimeId {
+        self.runtime_id
+    }
+
+    /// Returns the `PublicOnly` macro epoch at which public-only lock was acquired (`0`-bit
+    /// invariant under confined activity).
+    #[inline(always)]
+    #[must_use]
+    pub const fn locked_at_public_epoch(&self) -> u32 {
+        self.locked_at_public_epoch
     }
 
     /// Returns the immutable `public_base_crc32` pinned when the lock was acquired.
@@ -75,6 +101,9 @@ pub enum BroadcastError {
         /// `public_base_crc32` observed on the target runtime or view.
         observed_crc32: u32,
     },
+    /// Target [`Runtime`] or [`PublicBroadcastView`] belongs to a distinct [`Runtime`] instance
+    /// (even when built from an identical blueprint with the same `public_base_crc32`).
+    RuntimeMismatch,
 }
 
 impl fmt::Display for BroadcastError {
@@ -91,6 +120,9 @@ impl fmt::Display for BroadcastError {
                 "broadcast profile graph mismatch (expected 0x{expected_crc32:08X}, \
                  observed 0x{observed_crc32:08X})"
             ),
+            Self::RuntimeMismatch => {
+                f.write_str("broadcast profile does not belong to the target runtime instance")
+            }
         }
     }
 }
@@ -99,10 +131,22 @@ impl std::error::Error for BroadcastError {}
 
 /// Zero-copy, type-level `PublicOnly` view guaranteed to originate strictly from a
 /// broadcast-locked [`Runtime`] (`TelemetryScope::PublicOnly` only; cannot carry confined data).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct PublicBroadcastView<'a> {
     inner: WholeView<'a>,
     public_base_crc32: u32,
+    runtime_id: RuntimeId,
+}
+
+impl fmt::Debug for PublicBroadcastView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PublicBroadcastView {{ public_base_crc32: {}, effective_macro_epoch: {:?} }}",
+            self.public_base_crc32,
+            self.inner.effective_macro_epoch(),
+        )
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<PublicBroadcastView<'_>>() <= 32);
@@ -110,11 +154,22 @@ const _: () = assert!(core::mem::size_of::<PublicBroadcastView<'_>>() <= 32);
 impl<'a> PublicBroadcastView<'a> {
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn new(inner: WholeView<'a>, public_base_crc32: u32) -> Self {
+    pub(crate) const fn new(
+        inner: WholeView<'a>,
+        public_base_crc32: u32,
+        runtime_id: RuntimeId,
+    ) -> Self {
         Self {
             inner,
             public_base_crc32,
+            runtime_id,
         }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn runtime_id(&self) -> RuntimeId {
+        self.runtime_id
     }
 
     /// Returns the immutable `public_base_crc32` of the projected public graph.
@@ -234,25 +289,35 @@ pub struct BroadcastFrame {
 ///     let _ = p.emit_frame(&TelemetryScope::LocalInclusive, MapFilter::All);
 /// }
 /// ```
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct BroadcastProfile {
+    runtime_id: RuntimeId,
     public_base_crc32: u32,
     locked_at_public_epoch: u32,
-    locked_at_macro_epoch: u32,
+}
+
+impl fmt::Debug for BroadcastProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BroadcastProfile {{ public_base_crc32: {}, locked_at_public_epoch: {} }}",
+            self.public_base_crc32, self.locked_at_public_epoch,
+        )
+    }
 }
 
 impl BroadcastProfile {
     #[inline(always)]
     #[must_use]
     pub(crate) const fn new(
+        runtime_id: RuntimeId,
         public_base_crc32: u32,
         locked_at_public_epoch: u32,
-        locked_at_macro_epoch: u32,
     ) -> Self {
         Self {
+            runtime_id,
             public_base_crc32,
             locked_at_public_epoch,
-            locked_at_macro_epoch,
         }
     }
 
@@ -266,9 +331,9 @@ impl BroadcastProfile {
             return Err(BroadcastError::RuntimeNotLocked);
         };
         Ok(Self::new(
+            witness.runtime_id(),
             witness.public_base_crc32(),
-            rt.public_whole_view().effective_macro_epoch().raw(),
-            witness.base_macro_epoch(),
+            witness.locked_at_public_epoch(),
         ))
     }
 
@@ -279,26 +344,21 @@ impl BroadcastProfile {
         self.public_base_crc32
     }
 
-    /// Returns the `PublicOnly` macro epoch at which broadcast lockout was latched.
+    /// Returns the `PublicOnly` macro epoch at which broadcast lockout was latched (`0`-bit
+    /// invariant under confined activity).
     #[inline(always)]
     #[must_use]
     pub const fn locked_at_public_epoch(&self) -> u32 {
         self.locked_at_public_epoch
     }
 
-    /// Returns the global macro epoch at which the underlying [`PublicOnlyLockWitness`] was
-    /// latched.
-    #[inline(always)]
-    #[must_use]
-    pub const fn locked_at_macro_epoch(&self) -> u32 {
-        self.locked_at_macro_epoch
-    }
-
     /// Projects a zero-copy, type-level [`PublicBroadcastView`] over `rt` after verifying that
-    /// `rt` is irreversibly broadcast-locked and matches [`Self::public_base_crc32`].
+    /// `rt` is irreversibly broadcast-locked and matches both [`Self::public_base_crc32`] and the
+    /// owning runtime instance.
     ///
     /// # Errors
-    /// Returns [`BroadcastError::RuntimeNotLocked`] or [`BroadcastError::GraphMismatch`].
+    /// Returns [`BroadcastError::RuntimeNotLocked`], [`BroadcastError::GraphMismatch`], or
+    /// [`BroadcastError::RuntimeMismatch`].
     pub fn view<'a>(&self, rt: &'a Runtime) -> Result<PublicBroadcastView<'a>, BroadcastError> {
         if !rt.is_public_only_locked() {
             return Err(BroadcastError::RuntimeNotLocked);
@@ -310,14 +370,21 @@ impl BroadcastProfile {
                 observed_crc32: observed,
             });
         }
-        Ok(PublicBroadcastView::new(rt.public_whole_view(), observed))
+        if rt.runtime_id() != self.runtime_id {
+            return Err(BroadcastError::RuntimeMismatch);
+        }
+        Ok(PublicBroadcastView::new(
+            rt.public_whole_view(),
+            observed,
+            self.runtime_id,
+        ))
     }
 
     /// Emits a deterministic public-only [`BroadcastFrame`] strictly from a type-checked
-    /// [`PublicBroadcastView`] matching [`Self::public_base_crc32`].
+    /// [`PublicBroadcastView`] matching both [`Self::public_base_crc32`] and the owning runtime.
     ///
     /// # Errors
-    /// Returns [`BroadcastError::GraphMismatch`] if `view` belongs to a different graph.
+    /// Returns [`BroadcastError::GraphMismatch`] or [`BroadcastError::RuntimeMismatch`].
     pub fn emit_frame(
         &self,
         view: &PublicBroadcastView<'_>,
@@ -329,6 +396,9 @@ impl BroadcastProfile {
                 expected_crc32: self.public_base_crc32,
                 observed_crc32: observed,
             });
+        }
+        if view.runtime_id() != self.runtime_id {
+            return Err(BroadcastError::RuntimeMismatch);
         }
         Ok(BroadcastFrame {
             public_base_crc32: observed,
@@ -349,9 +419,11 @@ mod tests {
 
     #[test]
     fn public_only_lock_witness_and_broadcast_errors_format_cleanly() {
-        let lock = PublicOnlyLockWitness::new(9, 0x1234_5678);
-        assert_eq!(lock.base_macro_epoch(), 9);
+        let rid = RuntimeId::next();
+        let lock = PublicOnlyLockWitness::new(rid, 9, 0x1234_5678);
+        assert_eq!(lock.locked_at_public_epoch(), 9);
         assert_eq!(lock.public_base_crc32(), 0x1234_5678);
+        assert!(!format!("{lock:?}").contains("runtime_id"));
         assert!(!BroadcastError::RuntimeNotLocked.to_string().is_empty());
         assert!(
             !BroadcastError::GraphMismatch {
@@ -361,5 +433,6 @@ mod tests {
             .to_string()
             .is_empty()
         );
+        assert!(!BroadcastError::RuntimeMismatch.to_string().is_empty());
     }
 }

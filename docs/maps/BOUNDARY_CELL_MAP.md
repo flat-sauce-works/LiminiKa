@@ -35,7 +35,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 | [`CELL-23`](#cell-platform-net-loopback) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-platform-net` | `127.0.0.1/[::1] only, Clearance<Action> + clean JunctionMatchInfo` |
 | [`CELL-24`](#cell-platform-process-acl-launcher) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Realize (R2)` | `Verify` | `liminika-platform-process` | `System32 absolute path, strict SID, Clearance<Commit> + clean JunctionMatchInfo` |
 | [`CELL-25`](#cell-app-llama-wire-arbiter) | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-llama` | `cache_prompt=false (confined), 0 canary leak` |
-| [`CELL-26`](#cell-r1-confinement-biba-broadcast) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `Biba(public_base_crc32, base_macro_epoch), monotonic BroadcastProfile, release OFF` |
+| [`CELL-26`](#cell-r1-confinement-biba-broadcast) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `Biba(RuntimeId, public_base_crc32, public_macro_epoch), BroadcastProfile 0-bit NI, release OFF` |
 | [`CELL-27`](#cell-r0-ffi-width4-shadow) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-liminal` | `width=4, required_mask non-fallback, Public!=Confined, min_size=80/24` |
 | [`CELL-28`](#cell-r1-shadow-cas-zero-alloc) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Reserved->Active|Disabled, 4-tuple CAS, 0 B nominal, 0 premature evict` |
 | [`CELL-29`](#cell-r1-multiparent-dag-provenance-pin4) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `parents <= 4, required_parent_mask non-fallback, Protected vs Frozen pin` |
@@ -252,7 +252,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 ### <a id="cell-r1-confinement-biba-broadcast"></a>`CELL-26` — Runtime Confinement: Biba Integrity Pinning, BroadcastProfile & Debug Inspector
 
 - **Position**: Ring `3. R0 <-> R1` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `Verify` | Crate `liminika-runtime`
-- **RuleMask**: `Biba(public_base_crc32, base_macro_epoch), monotonic BroadcastProfile, release OFF`
+- **RuleMask**: `Biba(RuntimeId, public_base_crc32, public_macro_epoch), BroadcastProfile 0-bit NI, release OFF`
 - **Boundary Duality**: Admits matched-pin confined overlays and PublicOnly broadcast frames with 0-bit NI; rejects cross-runtime handles, public-epoch drift, confined ops under lockout, and release debug-inspector
 - **Positive Witness**: [`biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift`](../../substrate/interpretation/runtime/tests/confinement.rs)
 - **Veto Witness**: [`broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference`](../../substrate/interpretation/runtime/tests/confinement.rs)

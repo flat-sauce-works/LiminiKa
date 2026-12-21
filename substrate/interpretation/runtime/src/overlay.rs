@@ -171,13 +171,17 @@ pub enum OverlayError {
     /// Anchor space is currently fault-isolated (`Suspended(FaultIsolated)`) and refuses overlay
     /// spawn, stepping, or promotion fail-closed.
     AnchorFaultIsolated(SpaceId),
-    /// Handle or slot [`BibaIntegrityPin`] disagreed with the runtime's current
-    /// `(public_base_crc32, base_macro_epoch)` (cross-runtime injection or public-plane drift).
+    /// Handle or slot [`BibaIntegrityPin`] disagreed with the runtime's owning instance or
+    /// `(public_base_crc32, public_macro_epoch)` (cross-runtime injection or public-plane drift).
     IntegrityPinMismatch {
-        /// Pin recorded inside the overlay handle or slot at spawn time.
-        expected: BibaIntegrityPin,
-        /// Current runtime `(public_base_crc32, base_macro_epoch)`.
-        observed: BibaIntegrityPin,
+        /// Expected `public_base_crc32` recorded in the overlay handle or slot.
+        expected_crc32: u32,
+        /// Observed `public_base_crc32` on the target runtime.
+        observed_crc32: u32,
+        /// Expected `public_macro_epoch` recorded in the overlay handle or slot.
+        expected_macro_epoch: u32,
+        /// Observed `public_macro_epoch` on the target runtime.
+        observed_macro_epoch: u32,
     },
     /// A `Frozen` or `Reserved` direct parent of the overlay anchor advanced externally or faulted,
     /// disabling the overlay fail-closed.
@@ -228,14 +232,15 @@ impl fmt::Display for OverlayError {
                 "overlay anchor space {} is fault-isolated; overlay operation denied",
                 id.0
             ),
-            Self::IntegrityPinMismatch { expected, observed } => write!(
+            Self::IntegrityPinMismatch {
+                expected_crc32,
+                observed_crc32,
+                expected_macro_epoch,
+                observed_macro_epoch,
+            } => write!(
                 f,
-                "overlay Biba integrity pin mismatch (expected crc=0x{:08X}/ep={}, \
-                 observed crc=0x{:08X}/ep={})",
-                expected.public_base_crc32,
-                expected.base_macro_epoch,
-                observed.public_base_crc32,
-                observed.base_macro_epoch,
+                "overlay Biba integrity pin mismatch (expected crc=0x{expected_crc32:08X}/ep={expected_macro_epoch}, \
+                 observed crc=0x{observed_crc32:08X}/ep={observed_macro_epoch})",
             ),
             Self::ProvenanceDisabled(m) => write!(
                 f,
@@ -406,7 +411,7 @@ impl OverlayTransientState {
     /// leave zero RAM residue.
     fn zero_scrub(&mut self) {
         self.anchor_space = SpaceId(0);
-        self.biba_pin = BibaIntegrityPin::capture(0, 0);
+        self.biba_pin = BibaIntegrityPin::zeroed();
         self.energy = EnergyTrace::empty();
         self.decay_shift = 0;
         self.kernel_state = KernelState::new(0, 0);
@@ -538,9 +543,10 @@ fn verify_overlay_pin(
     current_base: ProvenancePin4,
     observe_parent: &mut impl FnMut(SpaceId) -> (u32, bool),
 ) -> Result<(), OverlayError> {
-    match pin.verify(
-        current_base.public_base_crc32,
-        current_base.base_macro_epoch,
+    match pin.verify_for_runtime(
+        current_base.runtime_id(),
+        current_base.public_base_crc32(),
+        current_base.public_macro_epoch(),
         observe_parent,
     ) {
         ProvenanceStatus::Valid => Ok(()),
@@ -548,9 +554,16 @@ fn verify_overlay_pin(
         ProvenanceStatus::ProtectedViolation(mismatch) => {
             Err(OverlayError::ProtectedParentViolation(mismatch))
         }
-        ProvenanceStatus::BaseDrift { .. } => Err(OverlayError::IntegrityPinMismatch {
-            expected: pin,
-            observed: current_base,
+        ProvenanceStatus::BaseDrift {
+            expected_crc32,
+            observed_crc32,
+            expected_macro_epoch,
+            observed_macro_epoch,
+        } => Err(OverlayError::IntegrityPinMismatch {
+            expected_crc32,
+            observed_crc32,
+            expected_macro_epoch,
+            observed_macro_epoch,
         }),
     }
 }
@@ -831,8 +844,10 @@ impl OverlayPool {
     ) -> Result<(), OverlayError> {
         if !handle.biba_pin.matches_graph(current_pin) {
             return Err(OverlayError::IntegrityPinMismatch {
-                expected: handle.biba_pin,
-                observed: current_pin,
+                expected_crc32: handle.biba_pin.public_base_crc32(),
+                observed_crc32: current_pin.public_base_crc32(),
+                expected_macro_epoch: handle.biba_pin.public_macro_epoch(),
+                observed_macro_epoch: current_pin.public_macro_epoch(),
             });
         }
         let slot = self
@@ -846,8 +861,10 @@ impl OverlayPool {
             && st.biba_pin != handle.biba_pin
         {
             return Err(OverlayError::IntegrityPinMismatch {
-                expected: handle.biba_pin,
-                observed: st.biba_pin,
+                expected_crc32: handle.biba_pin.public_base_crc32(),
+                observed_crc32: st.biba_pin.public_base_crc32(),
+                expected_macro_epoch: handle.biba_pin.public_macro_epoch(),
+                observed_macro_epoch: st.biba_pin.public_macro_epoch(),
             });
         }
         if slot.delete_state() {
@@ -1062,7 +1079,8 @@ mod tests {
             consecutive_nominal_turns: 0,
             total_deviation_events: 4,
         };
-        let pin = BibaIntegrityPin::capture(graph.public_base_crc32(), 1);
+        let rid = crate::confinement::biba::RuntimeId::next();
+        let pin = BibaIntegrityPin::capture(rid, graph.public_base_crc32(), 1);
         let handle = pool
             .spawn(
                 &graph,
@@ -1109,9 +1127,10 @@ mod tests {
             total_deviation_events: 4,
         };
         let total_promotions = MAX_PROMOTED_OVERLAY_RECORDS + 36;
+        let rid = crate::confinement::biba::RuntimeId::next();
         for step in 1..=(total_promotions as u32) {
             let epoch = LogicalEpoch::new(step);
-            let pin = BibaIntegrityPin::capture(graph.public_base_crc32(), step);
+            let pin = BibaIntegrityPin::capture(rid, graph.public_base_crc32(), step);
             let h = pool
                 .spawn(
                     &graph,

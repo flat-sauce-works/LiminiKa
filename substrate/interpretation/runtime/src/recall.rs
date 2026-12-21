@@ -117,6 +117,50 @@ impl RecallRecord {
     }
 }
 
+const NO_RECALL_SLOT: u32 = u32::MAX;
+
+#[inline]
+fn lookup_sorted_space_idx(sorted_ids: &[SpaceId], space_id: SpaceId) -> Option<usize> {
+    let dense_idx = space_id.index();
+    if dense_idx < sorted_ids.len() && sorted_ids[dense_idx] == space_id {
+        return Some(dense_idx);
+    }
+    sorted_ids.binary_search(&space_id).ok()
+}
+
+fn eval_single_record(rec: RecallRecord, query: RecallQuery) -> Option<RecallEntry> {
+    if query.limit == 0 {
+        return None;
+    }
+    if let Some(target_id) = query.space_id
+        && rec.space_id != target_id
+    {
+        return None;
+    }
+    if let Some(target_tag) = query.space_tag
+        && rec.space_tag != target_tag
+    {
+        return None;
+    }
+    let min_bands = query.min_matching_bands.min(4);
+    let bands = if let Some(sig) = query.locality_sig {
+        let m = count_matching_bands(sig, rec.locality_sig);
+        if m < min_bands {
+            return None;
+        }
+        m
+    } else {
+        0
+    };
+    Some(RecallEntry {
+        space_id: rec.space_id,
+        locality_sig: rec.locality_sig,
+        space_tag: rec.space_tag,
+        matching_bands: bands,
+        reserved: 0,
+    })
+}
+
 fn eval_recall_query(records: &[RecallRecord], query: RecallQuery) -> Vec<RecallEntry> {
     if query.limit == 0 {
         return Vec::new();
@@ -164,17 +208,25 @@ fn eval_recall_query(records: &[RecallRecord], query: RecallQuery) -> Vec<Recall
     ranked.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
-/// Disposable recall index strictly for public-eligible dormant spaces (`0` confined entries).
+/// Disposable recall index strictly for public-eligible dormant spaces (`0` confined entries,
+/// `0 B` RAM per confined space, `0 alloc` during steady-state turns, `O(1)` dense-prefix /
+/// `O(log P)` sparse lookup).
 #[derive(Debug, Clone, Default)]
 pub struct PublicRecallIndex {
+    /// Strictly public-eligible space identifiers sorted ascending (`0 B` per confined space).
+    public_ids: Box<[SpaceId]>,
+    /// Slot table mapping `public_ids[i]` -> index into `entries` (`NO_RECALL_SLOT` when absent).
+    pub_slots: Box<[u32]>,
     entries: Vec<RecallRecord>,
 }
 
 impl PublicRecallIndex {
     /// Allocates an empty [`PublicRecallIndex`].
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
+            public_ids: Box::new([]),
+            pub_slots: Box::new([]),
             entries: Vec::new(),
         }
     }
@@ -193,7 +245,18 @@ impl PublicRecallIndex {
         self.entries.is_empty()
     }
 
-    /// Inserts or refreshes a dormant public space entry.
+    /// Returns deterministic estimated heap bytes owned by this public recall index (`0 B` per
+    /// confined space; strictly invariant under confined churn).
+    #[inline]
+    #[must_use]
+    pub fn estimated_ram_bytes(&self) -> usize {
+        self.public_ids.len() * core::mem::size_of::<SpaceId>()
+            + self.pub_slots.len() * core::mem::size_of::<u32>()
+            + self.entries.capacity() * core::mem::size_of::<RecallRecord>()
+    }
+
+    /// Inserts or refreshes a dormant public space entry (`0 alloc` once initialized by
+    /// `rebuild_from_dormant`).
     pub(crate) fn upsert(
         &mut self,
         space_id: SpaceId,
@@ -207,28 +270,74 @@ impl PublicRecallIndex {
             space_tag,
             last_epoch,
         };
-        if let Some(slot) = self.entries.iter_mut().find(|e| e.space_id == space_id) {
-            *slot = rec;
-        } else {
-            self.entries.push(rec);
+        if let Some(pub_idx) = lookup_sorted_space_idx(&self.public_ids, space_id) {
+            let slot = self.pub_slots[pub_idx];
+            if slot != NO_RECALL_SLOT {
+                self.entries[slot as usize] = rec;
+            } else {
+                let new_slot = self.entries.len() as u32;
+                self.entries.push(rec);
+                self.pub_slots[pub_idx] = new_slot;
+            }
+            return;
+        }
+        if self.public_ids.is_empty() {
+            if let Some(slot) = self.entries.iter_mut().find(|e| e.space_id == space_id) {
+                *slot = rec;
+            } else {
+                self.entries.push(rec);
+            }
         }
     }
 
-    /// Removes `space_id` when it becomes resident or is permanently released.
+    /// Removes `space_id` when it becomes resident or is permanently released (`0 alloc`).
     pub(crate) fn remove(&mut self, space_id: SpaceId) {
-        if let Some(pos) = self.entries.iter().position(|e| e.space_id == space_id) {
+        if let Some(pub_idx) = lookup_sorted_space_idx(&self.public_ids, space_id) {
+            let slot = self.pub_slots[pub_idx];
+            if slot == NO_RECALL_SLOT {
+                return;
+            }
+            let pos = slot as usize;
+            self.entries.swap_remove(pos);
+            self.pub_slots[pub_idx] = NO_RECALL_SLOT;
+            if let Some(moved) = self.entries.get(pos)
+                && let Some(moved_idx) = lookup_sorted_space_idx(&self.public_ids, moved.space_id)
+            {
+                self.pub_slots[moved_idx] = pos as u32;
+            }
+            return;
+        }
+        if self.public_ids.is_empty()
+            && let Some(pos) = self.entries.iter().position(|e| e.space_id == space_id)
+        {
             self.entries.swap_remove(pos);
         }
     }
 
     /// Queries dormant public spaces deterministically (`matching_bands DESC, epoch DESC, id ASC`).
+    /// Direct `by_space_id` queries resolve via the indexed slot table without linear scans.
     #[must_use]
     pub fn query(&self, query: RecallQuery) -> Vec<RecallEntry> {
+        if let Some(target_id) = query.space_id
+            && !self.public_ids.is_empty()
+        {
+            let Some(pub_idx) = lookup_sorted_space_idx(&self.public_ids, target_id) else {
+                return Vec::new();
+            };
+            let slot = self.pub_slots[pub_idx];
+            if slot == NO_RECALL_SLOT {
+                return Vec::new();
+            }
+            return eval_single_record(self.entries[slot as usize], query)
+                .into_iter()
+                .collect();
+        }
         eval_recall_query(&self.entries, query)
     }
 
     /// Rebuilds this disposable index strictly from public-eligible dormant spaces (`0` touches of
-    /// confined spaces via `graph.public_spaces()`).
+    /// confined spaces via `graph.public_spaces()`), pre-allocating `entries` capacity so steady-
+    /// state turns perform `0` heap allocations.
     pub(crate) fn rebuild_from_dormant(
         &mut self,
         graph: &TopologyGraph,
@@ -236,7 +345,13 @@ impl PublicRecallIndex {
         observer: &ObserverIndex,
         is_resident: impl Fn(SpaceId) -> bool,
     ) {
-        self.entries.clear();
+        let mut pub_ids: Vec<SpaceId> = graph.public_spaces().to_vec();
+        pub_ids.sort_unstable();
+        let pub_count = pub_ids.len();
+        self.public_ids = pub_ids.into_boxed_slice();
+        self.pub_slots = vec![NO_RECALL_SLOT; pub_count].into_boxed_slice();
+        self.entries = Vec::with_capacity(pub_count);
+
         for &sid in graph.public_spaces() {
             if is_resident(sid) {
                 continue;
@@ -251,12 +366,16 @@ impl PublicRecallIndex {
                 node.locality_sig_hint
             };
             let epoch = observer.local_epoch(sid, TelemetryScope::PublicOnly).raw();
+            let slot = self.entries.len() as u32;
             self.entries.push(RecallRecord {
                 space_id: sid,
                 locality_sig: eff_sig,
                 space_tag: node.space_tag,
                 last_epoch: epoch,
             });
+            if let Some(pub_idx) = lookup_sorted_space_idx(&self.public_ids, sid) {
+                self.pub_slots[pub_idx] = slot;
+            }
         }
     }
 }
@@ -312,28 +431,32 @@ impl ConfinedRecallBatch {
             matching_bands: 0,
             reserved: 0,
         };
-        let cap = self.entries.capacity();
-        self.entries.clear();
-        if cap > 0 {
-            self.entries.resize(cap, zero);
-            for slot in &mut self.entries {
-                *slot = zero;
-                let _ = black_box(&*slot);
-            }
-            self.entries.clear();
-        }
-        self.entries.shrink_to_fit();
+        scrub_vec_full_capacity(&mut self.entries, zero);
         let mut barrier = [0u8; 8];
         scrub_bytes_in_place(&mut barrier);
     }
+}
+
+fn scrub_vec_full_capacity<T: Copy>(buf: &mut Vec<T>, zero: T) {
+    let cap = buf.capacity();
+    buf.clear();
+    if cap > 0 {
+        buf.resize(cap, zero);
+        for slot in buf.iter_mut() {
+            *slot = zero;
+            let _ = black_box(&*slot);
+        }
+        buf.clear();
+    }
+    buf.shrink_to_fit();
 }
 
 /// Move-only, `EA-04`-sealed disposable recall index strictly for confined (`local_only` /
 /// secret-tainted) dormant spaces.
 ///
 /// Enforces constant-length redacted [`fmt::Debug`], forbids `Clone`/`PartialEq`/`Eq`/`Hash`,
-/// and zero-scrubs its entire allocated capacity on [`Drop`] and on
-/// [`crate::Runtime::lock_broadcast_profile`]:
+/// zero-overwrites displaced tail slots on `swap_remove`, and zero-scrubs all allocated capacities
+/// on [`Drop`] and on [`crate::Runtime::lock_broadcast_profile`]:
 ///
 /// ```compile_fail,E0599
 /// use liminika_runtime::ConfinedRecallIndex;
@@ -343,6 +466,8 @@ impl ConfinedRecallBatch {
 /// }
 /// ```
 pub struct ConfinedRecallIndex {
+    confined_ids: Vec<SpaceId>,
+    confined_slots: Vec<u32>,
     entries: Vec<RecallRecord>,
 }
 
@@ -363,6 +488,8 @@ impl ConfinedRecallIndex {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            confined_ids: Vec::new(),
+            confined_slots: Vec::new(),
             entries: Vec::new(),
         }
     }
@@ -381,20 +508,13 @@ impl ConfinedRecallIndex {
         self.entries.is_empty()
     }
 
-    /// Deterministically overwrites every allocated slot (`0..capacity`) with zeroes through
-    /// `core::hint::black_box` and `scrub_bytes_in_place`, then releases the buffer (`0 unsafe`).
+    /// Deterministically overwrites every allocated slot (`0..capacity`) across all index buffers
+    /// with zeroes through `core::hint::black_box` and `scrub_bytes_in_place`, then releases them
+    /// (`0 unsafe`).
     pub fn zero_scrub(&mut self) {
-        let cap = self.entries.capacity();
-        self.entries.clear();
-        if cap > 0 {
-            self.entries.resize(cap, RecallRecord::zeroed());
-            for slot in &mut self.entries {
-                *slot = RecallRecord::zeroed();
-                let _ = black_box(&*slot);
-            }
-            self.entries.clear();
-        }
-        self.entries.shrink_to_fit();
+        scrub_vec_full_capacity(&mut self.entries, RecallRecord::zeroed());
+        scrub_vec_full_capacity(&mut self.confined_ids, SpaceId(0));
+        scrub_vec_full_capacity(&mut self.confined_slots, 0);
         let mut barrier = [0u8; 8];
         scrub_bytes_in_place(&mut barrier);
     }
@@ -412,20 +532,58 @@ impl ConfinedRecallIndex {
             space_tag,
             last_epoch,
         };
-        if let Some(slot) = self.entries.iter_mut().find(|e| e.space_id == space_id) {
-            *slot = rec;
-        } else {
-            self.entries.push(rec);
+        if let Some(conf_idx) = lookup_sorted_space_idx(&self.confined_ids, space_id) {
+            let slot = self.confined_slots[conf_idx];
+            if slot != NO_RECALL_SLOT {
+                self.entries[slot as usize] = rec;
+            } else {
+                let new_slot = self.entries.len() as u32;
+                self.entries.push(rec);
+                self.confined_slots[conf_idx] = new_slot;
+            }
+            return;
+        }
+        if self.confined_ids.is_empty() {
+            if let Some(slot) = self.entries.iter_mut().find(|e| e.space_id == space_id) {
+                *slot = rec;
+            } else {
+                self.entries.push(rec);
+            }
         }
     }
 
     pub(crate) fn remove(&mut self, space_id: SpaceId) {
-        if let Some(pos) = self.entries.iter().position(|e| e.space_id == space_id) {
-            let last_idx = self.entries.len() - 1;
-            self.entries.swap(pos, last_idx);
-            self.entries[last_idx] = RecallRecord::zeroed();
-            let _ = black_box(&self.entries[last_idx]);
-            let _ = self.entries.pop();
+        let (pos, conf_idx) =
+            if let Some(ci) = lookup_sorted_space_idx(&self.confined_ids, space_id) {
+                let slot = self.confined_slots[ci];
+                if slot == NO_RECALL_SLOT {
+                    return;
+                }
+                (slot as usize, Some(ci))
+            } else if self.confined_ids.is_empty() {
+                let Some(p) = self.entries.iter().position(|e| e.space_id == space_id) else {
+                    return;
+                };
+                (p, None)
+            } else {
+                return;
+            };
+
+        let last_idx = self.entries.len() - 1;
+        self.entries.swap(pos, last_idx);
+        if pos != last_idx
+            && let Some(moved_idx) =
+                lookup_sorted_space_idx(&self.confined_ids, self.entries[pos].space_id)
+        {
+            self.confined_slots[moved_idx] = pos as u32;
+        }
+        // Strictly zero-overwrite the displaced tail slot BEFORE `pop()` so zero duplicate bits
+        // remain in `len..capacity`.
+        self.entries[last_idx] = RecallRecord::zeroed();
+        let _ = black_box(&self.entries[last_idx]);
+        let _ = self.entries.pop();
+        if let Some(ci) = conf_idx {
+            self.confined_slots[ci] = NO_RECALL_SLOT;
         }
     }
 
@@ -433,6 +591,26 @@ impl ConfinedRecallIndex {
     /// inside an `EA-04`-sealed [`ConfinedRecallBatch`].
     #[must_use]
     pub fn query(&self, query: RecallQuery) -> ConfinedRecallBatch {
+        if let Some(target_id) = query.space_id
+            && !self.confined_ids.is_empty()
+        {
+            let Some(conf_idx) = lookup_sorted_space_idx(&self.confined_ids, target_id) else {
+                return ConfinedRecallBatch {
+                    entries: Vec::new(),
+                };
+            };
+            let slot = self.confined_slots[conf_idx];
+            if slot == NO_RECALL_SLOT {
+                return ConfinedRecallBatch {
+                    entries: Vec::new(),
+                };
+            }
+            return ConfinedRecallBatch {
+                entries: eval_single_record(self.entries[slot as usize], query)
+                    .into_iter()
+                    .collect(),
+            };
+        }
         ConfinedRecallBatch {
             entries: eval_recall_query(&self.entries, query),
         }
@@ -450,9 +628,6 @@ impl ConfinedRecallIndex {
         self.zero_scrub();
         for idx in 0..graph.len() {
             let sid = SpaceId(idx as u32);
-            if is_resident(sid) {
-                continue;
-            }
             let Some(node) = graph.node(sid) else {
                 continue;
             };
@@ -463,6 +638,20 @@ impl ConfinedRecallIndex {
             ) {
                 continue;
             }
+            self.confined_ids.push(sid);
+        }
+        let conf_count = self.confined_ids.len();
+        self.confined_slots = vec![NO_RECALL_SLOT; conf_count];
+        self.entries = Vec::with_capacity(conf_count);
+
+        for ci in 0..conf_count {
+            let sid = self.confined_ids[ci];
+            if is_resident(sid) {
+                continue;
+            }
+            let Some(node) = graph.node(sid) else {
+                continue;
+            };
             let pulse_sig = dynamic.pulse(sid).map_or(0, |p| p.locality_sig);
             let eff_sig = if pulse_sig != 0 {
                 pulse_sig
@@ -472,12 +661,14 @@ impl ConfinedRecallIndex {
             let epoch = observer
                 .local_epoch(sid, TelemetryScope::LocalInclusive)
                 .raw();
+            let slot = self.entries.len() as u32;
             self.entries.push(RecallRecord {
                 space_id: sid,
                 locality_sig: eff_sig,
                 space_tag: node.space_tag,
                 last_epoch: epoch,
             });
+            self.confined_slots[ci] = slot;
         }
     }
 }
@@ -485,5 +676,41 @@ impl ConfinedRecallIndex {
 impl Default for ConfinedRecallIndex {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confined_recall_remove_zeroes_displaced_tail_and_updates_slot_index() {
+        let mut idx = ConfinedRecallIndex::new();
+        idx.confined_ids = vec![SpaceId(10), SpaceId(20), SpaceId(30)];
+        idx.confined_slots = vec![NO_RECALL_SLOT; 3];
+        idx.entries = Vec::with_capacity(3);
+
+        idx.upsert(SpaceId(10), 0x1111_1111, 1, 1);
+        idx.upsert(SpaceId(20), 0x2222_2222, 2, 2);
+        idx.upsert(SpaceId(30), 0x3333_3333, 3, 3);
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.confined_slots, vec![0, 1, 2]);
+
+        // Removing middle entry (20) swaps tail (30) into slot 1, zeroes displaced tail, and
+        // preserves exact `by_space_id` resolution for moved entry (30).
+        idx.remove(SpaceId(20));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.confined_slots, vec![0, NO_RECALL_SLOT, 1]);
+        let found_30 = idx.query(RecallQuery::by_space_id(SpaceId(30)));
+        assert_eq!(found_30.len(), 1);
+        assert_eq!(found_30.entries()[0].locality_sig, 0x3333_3333);
+        assert!(idx.query(RecallQuery::by_space_id(SpaceId(20))).is_empty());
+
+        // Full-capacity scrub clears and shrinks all three internal buffers.
+        idx.zero_scrub();
+        assert!(idx.is_empty());
+        assert_eq!(idx.entries.capacity(), 0);
+        assert_eq!(idx.confined_ids.capacity(), 0);
+        assert_eq!(idx.confined_slots.capacity(), 0);
     }
 }

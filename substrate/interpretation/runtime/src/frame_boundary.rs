@@ -9,18 +9,25 @@
 //! 1. [`HumanPersistentReleaseWitness`] is affine and cannot be reused (`E0382`):
 //!
 //! ```compile_fail,E0382
-//! use liminika_liminal::LogicalEpoch;
-//! use liminika_runtime::{HumanPersistentReleaseWitness, SpaceId};
+//! use liminika_runtime::HumanPersistentReleaseWitness;
 //!
 //! fn consume(_: HumanPersistentReleaseWitness) {}
-//! fn reuse() {
-//!     let w = HumanPersistentReleaseWitness::authorize(SpaceId(0), LogicalEpoch::new(1));
+//! fn reuse(w: HumanPersistentReleaseWitness) {
 //!     consume(w);
 //!     consume(w);
 //! }
 //! ```
 //!
-//! 2. `Runtime::release_persistent` cannot omit [`HumanPersistentReleaseWitness`] (`E0061`):
+//! 2. [`HumanPersistentReleaseWitness`] cannot be forged outside [`Runtime`] (`E0599`):
+//!
+//! ```compile_fail,E0599
+//! use liminika_liminal::LogicalEpoch;
+//! use liminika_runtime::{HumanPersistentReleaseWitness, SpaceId};
+//!
+//! let _forged = HumanPersistentReleaseWitness::authorize(SpaceId(0), LogicalEpoch::new(1));
+//! ```
+//!
+//! 3. `Runtime::release_persistent` cannot omit [`HumanPersistentReleaseWitness`] (`E0061`):
 //!
 //! ```compile_fail,E0061
 //! use liminika_runtime::Runtime;
@@ -30,7 +37,7 @@
 //! }
 //! ```
 //!
-//! 3. [`FrameBoundary`] rejects identical source and destination frame roles at compile time
+//! 4. [`FrameBoundary`] rejects identical source and destination frame roles at compile time
 //!    (`E0277`):
 //!
 //! ```compile_fail,E0277
@@ -48,28 +55,52 @@ use liminika_liminal::{
     MAX_RULES_PER_CELL, PathBound, Pathless, RejectFilter, StateMask256,
 };
 
+use crate::confinement::biba::RuntimeId;
 use crate::runtime::{Runtime, RuntimeError};
 use crate::topology_graph::SpaceId;
 
-/// Affine (non-`Copy`, non-`Clone`) human authorization witness required by
-/// [`Runtime::release_persistent`] to permanently erase both RAM and persisted `.lmnkl`
-/// state for a single space.
-#[derive(Debug, PartialEq, Eq)]
+/// Affine (non-`Copy`, non-`Clone`) human authorization witness issued exclusively by
+/// [`Runtime::authorize_persistent_release`] and consumed by [`Runtime::release_persistent`] to
+/// permanently erase both RAM and persisted `.lmnkl` state for a single space on that exact
+/// [`Runtime`] instance and epoch.
+#[derive(PartialEq, Eq)]
 pub struct HumanPersistentReleaseWitness {
+    runtime_id: RuntimeId,
     space_id: SpaceId,
     issued_epoch: LogicalEpoch,
 }
 
+impl fmt::Debug for HumanPersistentReleaseWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "HumanPersistentReleaseWitness {{ space_id: {:?}, issued_epoch: {:?} }}",
+            self.space_id, self.issued_epoch,
+        )
+    }
+}
+
 impl HumanPersistentReleaseWitness {
-    /// Explicitly authorizes permanent RAM + persisted-slot erasure for `space_id` at
-    /// `issued_epoch`.
+    /// Issues a runtime-bound persistent release witness (strictly via
+    /// [`Runtime::authorize_persistent_release`]).
     #[inline(always)]
     #[must_use]
-    pub const fn authorize(space_id: SpaceId, issued_epoch: LogicalEpoch) -> Self {
+    pub(crate) const fn authorize_for_runtime(
+        runtime_id: RuntimeId,
+        space_id: SpaceId,
+        issued_epoch: LogicalEpoch,
+    ) -> Self {
         Self {
+            runtime_id,
             space_id,
             issued_epoch,
         }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn runtime_id(&self) -> RuntimeId {
+        self.runtime_id
     }
 
     /// Returns the targeted [`SpaceId`].

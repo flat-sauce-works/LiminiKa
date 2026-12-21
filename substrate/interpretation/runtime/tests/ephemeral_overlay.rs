@@ -991,7 +991,21 @@ fn ephemeral_overlay_paged_vs_unpaged_deterministic_parity() {
     let hu = rt_unpaged
         .spawn_ephemeral_overlay(spawn_req)
         .expect("unpaged spawn");
-    assert_eq!(hp, hu);
+    // Distinct Runtime instances mint distinct RuntimeId-bound handles with identical public pin
+    // coordinates (`0`-bit exposure of RuntimeId in Debug).
+    assert_ne!(hp, hu);
+    assert_eq!(hp.slot_index(), hu.slot_index());
+    assert_eq!(hp.generation(), hu.generation());
+    assert_eq!(
+        hp.biba_pin().public_base_crc32(),
+        hu.biba_pin().public_base_crc32()
+    );
+    assert_eq!(
+        hp.biba_pin().public_macro_epoch(),
+        hu.biba_pin().public_macro_epoch()
+    );
+    assert_eq!(hp.biba_pin().active_mask(), hu.biba_pin().active_mask());
+    assert_eq!(hp.biba_pin().slots(), hu.biba_pin().slots());
 
     let sp = rt_paged
         .step_ephemeral_overlay(hp, &sec_dev, &telemetry)
@@ -999,7 +1013,10 @@ fn ephemeral_overlay_paged_vs_unpaged_deterministic_parity() {
     let su = rt_unpaged
         .step_ephemeral_overlay(hu, &sec_dev, &telemetry)
         .expect("unpaged overlay step");
-    assert_eq!(sp, su);
+    assert_eq!(sp.pulse, su.pulse);
+    assert_eq!(sp.remaining_energy_q7, su.remaining_energy_q7);
+    assert_eq!(sp.observed_prior_epoch, su.observed_prior_epoch);
+    assert_eq!(sp.expired, su.expired);
 
     assert_eq!(
         rt_paged.tick_ephemeral_overlay_decay(),
@@ -1012,7 +1029,20 @@ fn ephemeral_overlay_paged_vs_unpaged_deterministic_parity() {
         assert_eq!(vp.boundary_strain(), vu.boundary_strain());
         assert_eq!(vp.prior_boundary_strain(), vu.prior_boundary_strain());
         assert_eq!(vp.overlay_summary(), vu.overlay_summary());
-        assert_eq!(vp.overlay_snapshot(hp), vu.overlay_snapshot(hu));
+        assert!(vp.overlay_snapshot(hu).is_none());
+        assert!(vu.overlay_snapshot(hp).is_none());
+        match (vp.overlay_snapshot(hp), vu.overlay_snapshot(hu)) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.anchor_space, b.anchor_space);
+                assert_eq!(a.energy_q7, b.energy_q7);
+                assert_eq!(a.step_count, b.step_count);
+                assert_eq!(a.locality_sig, b.locality_sig);
+                assert_eq!(a.observed_prior_epoch, b.observed_prior_epoch);
+                assert_eq!(a.last_pulse, b.last_pulse);
+            }
+            (None, None) => {}
+            other => panic!("overlay snapshot scope mismatch: {other:?}"),
+        }
         for id in 0..4u32 {
             assert_eq!(
                 vp.space_deviation_window(SpaceId(id)),

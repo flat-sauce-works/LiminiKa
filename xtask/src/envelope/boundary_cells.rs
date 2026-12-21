@@ -631,7 +631,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         axis_role: "Interpret (R1)",
         root_domain: "Verify",
         owning_crate: "liminika-runtime",
-        rule_mask: "Biba(public_base_crc32, base_macro_epoch), monotonic BroadcastProfile, release OFF",
+        rule_mask: "Biba(RuntimeId, public_base_crc32, public_macro_epoch), BroadcastProfile 0-bit NI, release OFF",
         duality: concat!(
             "Admits matched-pin confined overlays and PublicOnly broadcast frames with 0-bit NI; ",
             "rejects cross-runtime handles, public-epoch drift, confined ops under lockout, and release debug-inspector"

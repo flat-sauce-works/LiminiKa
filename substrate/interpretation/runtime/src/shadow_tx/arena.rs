@@ -157,7 +157,8 @@ impl StagedSpaceEntry {
     pub(crate) fn zero_scrub(&mut self) {
         self.space_id = SpaceId(0);
         self.partition = ResidencyPartition::Public;
-        self.state.zero_scrub();
+        // `self.state` (`DormantSpaceState`) performs deterministic zero-scrubbing in `Drop`
+        // when the owning `Option`/`Vec` element is cleared immediately after this call.
         self.lru_tick = 0;
         self.was_resident_before_turn = false;
         self.evicted_mid_turn = false;

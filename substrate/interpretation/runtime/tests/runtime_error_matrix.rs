@@ -22,12 +22,12 @@ use liminika_liminal::{
 };
 use liminika_runtime::{
     BrokerPolicy, ChildFrame, CrossBoundaryLinkBlueprint, DecayUnitSec, FrameBoundary,
-    FrameBoundaryError, GraphBlueprint, GraphError, HoldTicks, HumanPersistentReleaseWitness,
-    NoopStateStore, PageLocator, PageManager, PagerError, ParentFrame, PathGuardError,
-    RUNTIME_BOUND_AXES, RootDomain, Runtime, RuntimeError, SpaceBlueprint, SpaceId,
-    SpaceOperationalStatus, StateStoreError, StaticTelemetrySource, StepRequest, TopologyGraph,
-    WallClockSec, compile_lmnk_source_to_graph, default_runtime_bounds, default_runtime_residual,
-    validate_archive_relative_path, validate_path_segment,
+    FrameBoundaryError, GraphBlueprint, GraphError, HoldTicks, NoopStateStore, PageLocator,
+    PageManager, PagerError, ParentFrame, PathGuardError, RUNTIME_BOUND_AXES, RootDomain, Runtime,
+    RuntimeError, SpaceBlueprint, SpaceId, SpaceOperationalStatus, StateStoreError,
+    StaticTelemetrySource, StepRequest, TopologyGraph, WallClockSec, compile_lmnk_source_to_graph,
+    default_runtime_bounds, default_runtime_residual, validate_archive_relative_path,
+    validate_path_segment,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
@@ -596,11 +596,28 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
         SpaceOperationalStatus::Active
     );
 
-    // 4. Persistent Release requires affine HumanPersistentReleaseWitness and sets disk_preserved=false.
-    let witness = HumanPersistentReleaseWitness::authorize(SpaceId(1), LogicalEpoch::new(8));
-    let rel_persist = rt.release_persistent(witness).expect("persistent release");
+    // 4. Broadcast-locked in-memory runtime refuses Persistent Release fail-closed, while an
+    //    unlocked runtime accepts an affine runtime- and epoch-bound witness (`disk_preserved=false`).
+    assert_eq!(
+        rt.authorize_persistent_release(SpaceId(1)),
+        Err(RuntimeError::BroadcastLockoutActive(SpaceId(1)))
+    );
+    let mut rt_unlocked = Runtime::new(
+        &pub_bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(0),
+    )
+    .expect("unlocked runtime");
+    let witness = rt_unlocked
+        .authorize_persistent_release(SpaceId(1))
+        .expect("authorize persistent release");
+    let rel_persist = rt_unlocked
+        .release_persistent(witness)
+        .expect("persistent release");
     assert!(!rel_persist.disk_preserved);
-    assert_eq!(rel_persist.session_lease_epoch, 3);
+    assert_eq!(rel_persist.session_lease_epoch, 1);
 }
 
 #[test]

@@ -37,12 +37,14 @@ use liminika_kernel::{
     CrossKindTension, JunctionMatchInfo, KernelDecision, KernelInput, StepBudget,
 };
 use liminika_liminal::{
-    BoundaryPath, BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS, PULSE_FLAG_TIMELESS,
-    PathBound, Pathless, PolicyTag, ShadowError, ShadowStatus, TemporalKind, propagate_upward,
+    BoundaryPath, BoundaryPulse, Clearance, Commit, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_SECRET, PULSE_FLAG_TIMELESS, PathBound, Pathless, ShadowError, ShadowStatus,
+    TemporalKind, restrict_blocks_egress,
 };
 
 use crate::broker::{AxisReading, BrokerClient, BrokerDecision, BrokerPolicy, ResourceBroker};
 use crate::clock::{DecayUnitSec, HoldTicks, MonotonicWallClock, WallClockSec};
+use crate::confinement::biba::RuntimeId;
 use crate::confinement::{
     BibaIntegrityPin, BroadcastProfile, ParentPinSlot, ProvenanceAccessMode, ProvenancePin4,
     PublicOnlyLockWitness,
@@ -215,6 +217,17 @@ pub enum RuntimeError {
         /// Fault-isolated or `Undefined` required parent space.
         parent_id: SpaceId,
     },
+    /// [`HumanPersistentReleaseWitness`] originated from a different [`Runtime`] instance.
+    InvalidReleaseWitness(SpaceId),
+    /// [`HumanPersistentReleaseWitness`] was issued at a prior epoch and is now stale.
+    StaleReleaseWitness {
+        /// Target space identifier carried by the stale witness.
+        space_id: SpaceId,
+        /// Logical macro epoch at which the witness was issued.
+        issued_epoch: LogicalEpoch,
+        /// Current live runtime macro epoch.
+        current_epoch: LogicalEpoch,
+    },
 }
 
 impl fmt::Display for RuntimeError {
@@ -255,6 +268,22 @@ impl fmt::Display for RuntimeError {
                 "space {} blocked fail-closed: required guard parent {} is fault-isolated or Undefined",
                 space_id.0, parent_id.0
             ),
+            Self::InvalidReleaseWitness(id) => write!(
+                f,
+                "persistent release witness for space {} does not belong to this runtime",
+                id.0
+            ),
+            Self::StaleReleaseWitness {
+                space_id,
+                issued_epoch,
+                current_epoch,
+            } => write!(
+                f,
+                "persistent release witness for space {} is stale (issued epoch {}, current {})",
+                space_id.0,
+                issued_epoch.raw(),
+                current_epoch.raw()
+            ),
         }
     }
 }
@@ -293,6 +322,7 @@ pub(crate) struct RuntimeObservableState {
 /// Single authoritative runtime gateway integrating paging, epoch clocks, resource arbitration,
 /// release lifecycle, fault-isolation latching, and prior-epoch typed telemetry.
 pub struct Runtime {
+    runtime_id: RuntimeId,
     pub(crate) obs: RuntimeObservableState,
     pub(crate) overlay_pool: OverlayPool,
     session_lease_epoch: u64,
@@ -343,7 +373,8 @@ impl Runtime {
         }
         let pub_crc = rt.obs.pager.graph().public_base_crc32();
         rt.public_only_lock = Some(PublicOnlyLockWitness::new(
-            rt.obs.macro_epoch.raw(),
+            rt.runtime_id,
+            rt.obs.telemetry_index.public_macro_epoch().raw(),
             pub_crc,
         ));
         rt.confined_recall_index.zero_scrub();
@@ -404,6 +435,7 @@ impl Runtime {
         seed_all_timeless_anchors(&mut pager);
 
         let mut rt = Self {
+            runtime_id: RuntimeId::next(),
             obs: RuntimeObservableState {
                 pager,
                 observer_index,
@@ -443,6 +475,12 @@ impl Runtime {
 
     #[inline(always)]
     #[must_use]
+    pub(crate) const fn runtime_id(&self) -> RuntimeId {
+        self.runtime_id
+    }
+
+    #[inline(always)]
+    #[must_use]
     pub(crate) fn public_only_lock_witness(&self) -> Option<&PublicOnlyLockWitness> {
         self.public_only_lock.as_ref()
     }
@@ -451,6 +489,7 @@ impl Runtime {
     #[must_use]
     pub(crate) fn current_biba_pin(&self) -> BibaIntegrityPin {
         BibaIntegrityPin::capture(
+            self.runtime_id,
             self.obs.pager.graph().public_base_crc32(),
             self.obs.telemetry_index.public_macro_epoch().raw(),
         )
@@ -500,13 +539,10 @@ impl Runtime {
                 .observer_index
                 .local_epoch(parent_id, effective_scope)
                 .raw();
-            slots[i] = ParentPinSlot {
-                space_id: parent_id,
-                pinned_epoch,
-                mode,
-            };
+            slots[i] = ParentPinSlot::new(parent_id, pinned_epoch, mode);
         }
         ProvenancePin4::try_new(
+            self.runtime_id,
             graph.public_base_crc32(),
             self.obs.telemetry_index.public_macro_epoch().raw(),
             active_mask,
@@ -522,11 +558,10 @@ impl Runtime {
     #[must_use]
     pub fn lock_broadcast_profile(&mut self) -> BroadcastProfile {
         let pub_crc = self.obs.pager.graph().public_base_crc32();
+        let pub_ep = self.obs.telemetry_index.public_macro_epoch().raw();
         if self.public_only_lock.is_none() {
-            self.public_only_lock = Some(PublicOnlyLockWitness::new(
-                self.obs.macro_epoch.raw(),
-                pub_crc,
-            ));
+            self.public_only_lock =
+                Some(PublicOnlyLockWitness::new(self.runtime_id, pub_ep, pub_crc));
         }
         self.overlay_pool.clear_all();
         self.confined_shadow_arena.zero_scrub();
@@ -544,15 +579,11 @@ impl Runtime {
                 let _ = self.obs.pager.release_residency(sid);
             }
         }
-        let locked_macro = self.public_only_lock.as_ref().map_or(
-            self.obs.macro_epoch.raw(),
-            PublicOnlyLockWitness::base_macro_epoch,
-        );
-        BroadcastProfile::new(
-            pub_crc,
-            self.obs.telemetry_index.public_macro_epoch().raw(),
-            locked_macro,
-        )
+        let locked_pub_ep = self
+            .public_only_lock
+            .as_ref()
+            .map_or(pub_ep, PublicOnlyLockWitness::locked_at_public_epoch);
+        BroadcastProfile::new(self.runtime_id, pub_crc, locked_pub_ep)
     }
 
     /// Returns the monotonic `session_lease_epoch` incremented on every residency/persistent
@@ -582,8 +613,17 @@ impl Runtime {
     }
 
     /// Explicitly clears a `Suspended(FaultIsolated)` latch on `space_id`, returning `true` if
-    /// the space was previously latched.
+    /// the space was previously latched. While irreversible broadcast lockout is active, non-public
+    /// spaces cannot be mutated and return `false`.
     pub fn reset_fault_isolation(&mut self, space_id: SpaceId) -> bool {
+        if self.is_public_only_locked() {
+            let is_public = self.obs.pager.graph().node(space_id).is_some_and(|n| {
+                is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
+            });
+            if !is_public {
+                return false;
+            }
+        }
         self.fault_isolated.remove(&space_id).is_some()
     }
 
@@ -600,11 +640,27 @@ impl Runtime {
     /// safe). Advances `session_lease_epoch` (and `base_local_epoch` if `space_id` has children).
     ///
     /// # Errors
-    /// Returns [`RuntimeError`] if `space_id` is unknown.
+    /// Returns [`RuntimeError`] if `space_id` is unknown or broadcast lockout blocks releasing a
+    /// non-public space.
     pub fn release_residency(
         &mut self,
         space_id: SpaceId,
     ) -> Result<ResidencyReleaseReport, RuntimeError> {
+        let node = self
+            .obs
+            .pager
+            .graph()
+            .node(space_id)
+            .ok_or(PagerError::UnknownSpace(space_id))?;
+        if self.is_public_only_locked()
+            && !is_space_public_eligible(
+                node.is_local_only,
+                node.transitive_tags,
+                node.transitive_restrict,
+            )
+        {
+            return Err(RuntimeError::BroadcastLockoutActive(space_id));
+        }
         let was_resident = self.obs.pager.release_residency(space_id)?;
         self.session_lease_epoch = self.session_lease_epoch.saturating_add(1);
         if self.obs.pager.has_children(space_id) {
@@ -621,18 +677,53 @@ impl Runtime {
         })
     }
 
+    /// Issues an affine [`HumanPersistentReleaseWitness`] bound to this [`Runtime`] instance and
+    /// its current live macro epoch for `space_id`.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::BroadcastLockoutActive`] when irreversible broadcast lockout is
+    /// active, or [`RuntimeError::Pager`] (`UnknownSpace`) if `space_id` does not exist.
+    pub fn authorize_persistent_release(
+        &self,
+        space_id: SpaceId,
+    ) -> Result<HumanPersistentReleaseWitness, RuntimeError> {
+        if self.is_public_only_locked() {
+            return Err(RuntimeError::BroadcastLockoutActive(space_id));
+        }
+        self.ensure_space_exists(space_id)?;
+        Ok(HumanPersistentReleaseWitness::authorize_for_runtime(
+            self.runtime_id,
+            space_id,
+            self.obs.macro_epoch,
+        ))
+    }
+
     /// Permanently erases both RAM residency and persisted `.lmnkl` state for `witness.space_id()`,
-    /// consuming an affine human-authorized [`HumanPersistentReleaseWitness`] (`Persistent
+    /// consuming an affine runtime- and epoch-bound [`HumanPersistentReleaseWitness`] (`Persistent
     /// Release`). Advances `session_lease_epoch` (and `base_local_epoch` if parent).
     ///
     /// # Errors
-    /// Returns [`RuntimeError`] if `space_id` is unknown or backing-store deletion fails.
+    /// Returns [`RuntimeError`] fail-closed (with zero state mutation) if broadcast lockout is
+    /// active, `witness` belongs to a different [`Runtime`], `witness.issued_epoch()` does not
+    /// match the current live macro epoch, `space_id` is unknown, or backing-store deletion fails.
     pub fn release_persistent(
         &mut self,
         witness: HumanPersistentReleaseWitness,
     ) -> Result<ResidencyReleaseReport, RuntimeError> {
         let space_id = witness.space_id();
-        let _issued = witness.issued_epoch();
+        if self.is_public_only_locked() {
+            return Err(RuntimeError::BroadcastLockoutActive(space_id));
+        }
+        if witness.runtime_id() != self.runtime_id {
+            return Err(RuntimeError::InvalidReleaseWitness(space_id));
+        }
+        if witness.issued_epoch() != self.obs.macro_epoch {
+            return Err(RuntimeError::StaleReleaseWitness {
+                space_id,
+                issued_epoch: witness.issued_epoch(),
+                current_epoch: self.obs.macro_epoch,
+            });
+        }
         let was_resident = self.obs.pager.release_residency(space_id)?;
         self.obs.pager.delete_persisted_state(space_id)?;
         self.fault_isolated.remove(&space_id);
@@ -652,18 +743,46 @@ impl Runtime {
         })
     }
 
-    /// Executes a public-only probe turn and strips the macro [`BoundaryPath`] before returning a
-    /// path-free [`Pathless<BoundaryPulse>`] suitable for physical/external emission.
+    /// Executes a strictly public-eligible probe turn and strips the macro [`BoundaryPath`] before
+    /// returning a path-free [`Pathless<BoundaryPulse>`] suitable for physical/external emission.
+    ///
+    /// Fail-closed pre-validation rejects unknown spaces, non-public spaces (including transitively
+    /// tainted ancestors), and any confidential or egress-blocking input observation with zero
+    /// state mutation (`INV-11`).
     ///
     /// # Errors
-    /// Returns [`RuntimeError`] if `req.focus_id` is unknown, fault-isolated, or receives
-    /// confidential input in a public space.
+    /// Returns [`RuntimeError`] if `req.focus_id` is unknown, non-public, fault-isolated, or
+    /// receives confidential/egress-blocking input.
     pub fn step_public_pathless(
         &mut self,
         req: StepRequest<'_>,
     ) -> Result<Pathless<BoundaryPulse>, RuntimeError> {
         let focus = req.focus_id;
+        let focus_node = *self
+            .obs
+            .pager
+            .graph()
+            .node(focus)
+            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(focus)))?;
+        if !is_space_public_eligible(
+            focus_node.is_local_only,
+            focus_node.transitive_tags,
+            focus_node.transitive_restrict,
+        ) {
+            return Err(RuntimeError::ConfidentialInputInPortableSpace(focus));
+        }
+        let any_confidential_obs = req.base_input.observations.iter().any(|obs| {
+            obs.tags()
+                .has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+                || restrict_blocks_egress(obs.restrict_mask)
+        });
+        if any_confidential_obs {
+            return Err(RuntimeError::ConfidentialInputInPortableSpace(focus));
+        }
         let outcome = self.step_space(req, None)?;
+        if !is_pulse_public_eligible(&outcome.pulse) {
+            return Err(RuntimeError::ConfidentialInputInPortableSpace(focus));
+        }
         let path = BoundaryPath::root()
             .push(
                 focus.0 as u16,
@@ -791,18 +910,7 @@ impl Runtime {
         hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
     ) -> Result<(), RuntimeError> {
         if self.is_public_only_locked() {
-            for (idx, sp) in next_blueprint.spaces.iter().enumerate() {
-                let mut agg_tags = PolicyTag::NONE;
-                let mut agg_restrict = 0u8;
-                let p_limit = (sp.topology.port_count as usize).min(MAX_PORTS);
-                for port in sp.topology.ports.iter().take(p_limit) {
-                    agg_tags = agg_tags.union(port.policy_tag);
-                    agg_restrict = propagate_upward(agg_restrict, port.restrict_mask);
-                }
-                if !is_space_public_eligible(sp.is_local_only, agg_tags, agg_restrict) {
-                    return Err(RuntimeError::BroadcastLockoutActive(SpaceId(idx as u32)));
-                }
-            }
+            return Err(RuntimeError::BroadcastLockoutActive(SpaceId(0)));
         }
         self.obs.pager.commit_graph_mutation_impl(
             clearance,
@@ -939,6 +1047,14 @@ impl Runtime {
     #[must_use]
     pub fn public_recall_count(&self) -> usize {
         self.public_recall_index.len()
+    }
+
+    /// Returns the deterministic heap byte footprint owned by [`PublicRecallIndex`] (`0 B` per
+    /// confined space; strictly `0`-bit invariant under confined churn).
+    #[inline(always)]
+    #[must_use]
+    pub fn public_recall_ram_bytes(&self) -> usize {
+        self.public_recall_index.estimated_ram_bytes()
     }
 
     /// Queries the `EA-04`-sealed [`ConfinedRecallIndex`] for confined dormant spaces.
@@ -1113,8 +1229,11 @@ impl Runtime {
 
     /// Applies one non-stalling [`liminika_kernel::EnergyTrace`] decay tick to every active
     /// unpromoted overlay, invoking zero-residue `delete_state` on any overlay that reaches `0`
-    /// and returning the exact count expired.
+    /// and returning the exact count expired (`0` while broadcast lockout is active).
     pub fn tick_ephemeral_overlay_decay(&mut self) -> usize {
+        if self.is_public_only_locked() {
+            return 0;
+        }
         self.overlay_pool.decay_all()
     }
 
@@ -1200,18 +1319,21 @@ impl Runtime {
     }
 
     /// Arbitrates elastic capacity across competing domains through the owned [`ResourceBroker`]
-    /// using live [`ObserverIndex`] recency and the current macro epoch.
+    /// using live [`ObserverIndex`] recency and the effective macro epoch (`PublicOnly` epoch
+    /// while irreversible broadcast lockout is active).
     pub fn arbitrate_resources<D: BrokerClient>(
         &mut self,
         readings: &[AxisReading],
         domains: &mut [D],
     ) -> BrokerDecision {
-        self.obs.broker.arbitrate_tick(
-            readings,
-            domains,
-            &self.obs.observer_index,
-            self.obs.macro_epoch,
-        )
+        let effective_epoch = if self.is_public_only_locked() {
+            self.obs.telemetry_index.public_macro_epoch()
+        } else {
+            self.obs.macro_epoch
+        };
+        self.obs
+            .broker
+            .arbitrate_tick(readings, domains, &self.obs.observer_index, effective_epoch)
     }
 
     /// Flushes all dirty resident spaces to the backing [`SpaceStateStore`].

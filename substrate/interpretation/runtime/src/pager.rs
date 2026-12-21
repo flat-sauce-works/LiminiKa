@@ -522,8 +522,8 @@ impl PageManager {
                     ResidencyPartition::Confined => &mut self.confined_resident,
                 };
                 if let Some(pos) = vec.iter().position(|r| r.id == ev.victim_id) {
-                    let mut removed = vec.remove(pos);
-                    removed.state.zero_scrub();
+                    // `DormantSpaceState::drop` performs deterministic zero-scrubbing once.
+                    let _ = vec.remove(pos);
                 }
                 if ev.flush_prior_committed {
                     self.dynamic.clear_dirty(ev.victim_id);
@@ -535,7 +535,7 @@ impl PageManager {
                             public_resident: &mut Vec<ResidentSpace>,
                             confined_resident: &mut Vec<ResidentSpace>| {
             if entry.evicted_mid_turn {
-                entry.zero_scrub();
+                // Dropping `entry` runs `DormantSpaceState::drop` once.
                 return;
             }
             let vec = match entry.partition {
@@ -545,7 +545,7 @@ impl PageManager {
             if let Some(slot) = vec.iter_mut().find(|r| r.id == entry.space_id) {
                 slot.lru_tick = entry.lru_tick;
                 std::mem::swap(&mut slot.state, &mut entry.state);
-                entry.zero_scrub();
+                // Dropping `entry` scrubs the displaced prior `DormantSpaceState` once.
             } else {
                 vec.push(ResidentSpace {
                     id: entry.space_id,
@@ -797,8 +797,8 @@ impl PageManager {
             ResidencyPartition::Confined => &mut self.confined_resident,
         };
         let was_resident = if let Some(pos) = vec.iter().position(|r| r.id == id) {
-            let mut removed = vec.remove(pos);
-            removed.state.zero_scrub();
+            // `DormantSpaceState::drop` performs deterministic zero-scrubbing once.
+            let _ = vec.remove(pos);
             true
         } else {
             false

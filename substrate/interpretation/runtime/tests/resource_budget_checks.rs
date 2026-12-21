@@ -115,11 +115,16 @@ fn pod_wire_and_telemetry_size_budgets() {
         "BrokerRecencyView exceeded 24 B Copy handle budget (got {} B)",
         size_of::<BrokerRecencyView<'_>>()
     );
+    assert!(
+        size_of::<OverlayHandle>() <= 80,
+        "OverlayHandle exceeded 80 B Copy handle budget (got {} B)",
+        size_of::<OverlayHandle>()
+    );
     println!(
         "POD budgets: PortObservation={}B, BoundaryPulse={}B, KernelState={}B, SpaceTopology={}B, \
          SpaceEpochHeader={}B, TraceBank<16>={}B, BoundBank<2>={}B, \
          AxisTelemetryEntry={}B, AxisTelemetrySnapshot={}B, Runtime={}B, WholeView={}B, \
-         PublicBroadcastView={}B, BrokerRecencyView={}B",
+         PublicBroadcastView={}B, BrokerRecencyView={}B, OverlayHandle={}B",
         size_of::<PortObservation>(),
         size_of::<BoundaryPulse>(),
         size_of::<KernelState>(),
@@ -133,6 +138,7 @@ fn pod_wire_and_telemetry_size_budgets() {
         size_of::<WholeView<'_>>(),
         size_of::<PublicBroadcastView<'_>>(),
         size_of::<BrokerRecencyView<'_>>(),
+        size_of::<OverlayHandle>(),
     );
 }
 
@@ -276,9 +282,10 @@ fn scale_4096_spaces_graph_and_observer_index_ram_budgets() {
         index_ram <= 1_536 * 1024,
         "4,096-space graph+dynamic index RAM exceeded 1.5 MiB budget (got {index_ram} B)"
     );
+    let public_recall_ram = rt.public_recall_ram_bytes();
     println!(
         "4096-space budgets: graph_ram={graph_ram}B, observer_ram={observer_ram}B, \
-         index_ram={index_ram}B, resident={}",
+         index_ram={index_ram}B, public_recall_ram={public_recall_ram}B, resident={}",
         local_view.resident_space_count().unwrap()
     );
 }

@@ -21,10 +21,11 @@ use liminika_liminal::{
     PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, TemporalKind,
 };
 use liminika_runtime::{
-    AbsenceClockMode, AxisTelemetrySource, BibaIntegrityPin, BroadcastError, BroadcastProfile,
-    DecayUnitSec, GraphBlueprint, MapFilter, NoopStateStore, OverlayError, OverlaySpawnRequest,
-    PageLocator, RootDomain, Runtime, RuntimeError, SpaceBlueprint, SpaceId, StepRequest,
-    TelemetryScope, WallClockSec, compile_lmnk_source_to_audited_blueprint,
+    AbsenceClockMode, AxisTelemetrySource, BroadcastError, BroadcastProfile, DecayUnitSec,
+    GraphBlueprint, MapFilter, NoopStateStore, OverlayError, OverlaySpawnRequest, PageLocator,
+    ParentBinding, RootDomain, Runtime, RuntimeError, SimEvent, SimEventKind, SpaceBlueprint,
+    SpaceId, StepRequest, TelemetryScope, WallClockSec, compile_lmnk_source_to_audited_blueprint,
+    format_ddmin_map_json, format_ddmin_map_mermaid, simulate_blueprint_events,
 };
 
 struct StaticTelemetry([u16; 2]);
@@ -244,7 +245,7 @@ fn biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift() {
     )
     .expect("public turn");
 
-    // Spawn an overlay in rt_a and another in rt_b (both occupy slot 0, gen 1!).
+    // Spawn an overlay in rt_a and another in rt_b (both occupy slot 0, gen 1).
     let mut req = OverlaySpawnRequest::for_local_space(SpaceId(1), 0x99AA_BBCC);
     req.min_strain_threshold = 0;
     let handle_a = rt_a.spawn_ephemeral_overlay(req).expect("spawn in rt_a");
@@ -253,19 +254,22 @@ fn biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift() {
     assert_eq!(handle_b.slot_index(), 0);
     assert_eq!(handle_a.generation(), handle_b.generation());
     assert_eq!(
-        handle_a.biba_pin(),
-        BibaIntegrityPin::capture(rt_a.graph().public_base_crc32(), 1)
+        handle_a.biba_pin().public_base_crc32(),
+        rt_a.graph().public_base_crc32()
     );
+    assert_eq!(handle_a.biba_pin().public_macro_epoch(), 1);
     assert_ne!(handle_a.biba_pin(), handle_b.biba_pin());
 
-    // 1. Cross-runtime injection: passing handle_a into rt_b MUST fail closed on step, promote,
-    //    delete, and snapshot even though slot 0 / generation 1 is live in rt_b!
+    // 1. Cross-runtime injection (distinct blueprint): passing handle_a into rt_b MUST fail closed
+    //    on step, promote, delete, and snapshot even though slot 0 / generation 1 is live in rt_b.
     let conf_inp = confined_input(0x99AA_BBCC);
     assert_eq!(
         rt_b.step_ephemeral_overlay(handle_a, &conf_inp, &telemetry),
         Err(OverlayError::IntegrityPinMismatch {
-            expected: handle_a.biba_pin(),
-            observed: BibaIntegrityPin::capture(rt_b.graph().public_base_crc32(), 0),
+            expected_crc32: rt_a.graph().public_base_crc32(),
+            observed_crc32: rt_b.graph().public_base_crc32(),
+            expected_macro_epoch: 1,
+            observed_macro_epoch: 0,
         })
     );
     assert_eq!(
@@ -275,19 +279,78 @@ fn biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift() {
             LogicalEpoch::new(1)
         ),
         Err(OverlayError::IntegrityPinMismatch {
-            expected: handle_a.biba_pin(),
-            observed: BibaIntegrityPin::capture(rt_b.graph().public_base_crc32(), 0),
+            expected_crc32: rt_a.graph().public_base_crc32(),
+            observed_crc32: rt_b.graph().public_base_crc32(),
+            expected_macro_epoch: 1,
+            observed_macro_epoch: 0,
         })
     );
     assert_eq!(
         rt_b.delete_ephemeral_overlay_state(handle_a),
         Err(OverlayError::IntegrityPinMismatch {
-            expected: handle_a.biba_pin(),
-            observed: BibaIntegrityPin::capture(rt_b.graph().public_base_crc32(), 0),
+            expected_crc32: rt_a.graph().public_base_crc32(),
+            observed_crc32: rt_b.graph().public_base_crc32(),
+            expected_macro_epoch: 1,
+            observed_macro_epoch: 0,
         })
     );
     assert!(
         rt_b.whole_view(TelemetryScope::LocalInclusive)
+            .overlay_snapshot(handle_a)
+            .is_none()
+    );
+
+    // 1b. Identical-blueprint cross-runtime injection: a second Runtime built from the exact same
+    //     blueprint (`bp_a`) at the exact same `public_macro_epoch == 1` MUST reject `handle_a`
+    //     on step, promote, delete, and snapshot via non-public `RuntimeId`.
+    let mut rt_a_clone = Runtime::new(
+        &bp_a,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_a_clone");
+    let mut b_clone = StepBudget::new(4);
+    rt_a_clone
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &pub_inp,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b_clone,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .expect("public turn on rt_a_clone");
+    let _handle_a_clone = rt_a_clone
+        .spawn_ephemeral_overlay(req)
+        .expect("spawn in rt_a_clone");
+    assert_eq!(
+        rt_a.graph().public_base_crc32(),
+        rt_a_clone.graph().public_base_crc32()
+    );
+    assert!(matches!(
+        rt_a_clone.step_ephemeral_overlay(handle_a, &conf_inp, &telemetry),
+        Err(OverlayError::IntegrityPinMismatch { .. })
+    ));
+    assert!(matches!(
+        rt_a_clone.promote_ephemeral_overlay(
+            handle_a,
+            mint_commit(LogicalEpoch::new(1)),
+            LogicalEpoch::new(1)
+        ),
+        Err(OverlayError::IntegrityPinMismatch { .. })
+    ));
+    assert!(matches!(
+        rt_a_clone.delete_ephemeral_overlay_state(handle_a),
+        Err(OverlayError::IntegrityPinMismatch { .. })
+    ));
+    assert!(
+        rt_a_clone
+            .whole_view(TelemetryScope::LocalInclusive)
             .overlay_snapshot(handle_a)
             .is_none()
     );
@@ -309,15 +372,16 @@ fn biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift() {
     )
     .expect("second public turn causes public_macro_epoch drift");
 
-    let drifted_pin = BibaIntegrityPin::capture(rt_a.graph().public_base_crc32(), 2);
     let err_step = rt_a
         .step_ephemeral_overlay(handle_a, &conf_inp, &telemetry)
         .unwrap_err();
     assert_eq!(
         err_step,
         OverlayError::IntegrityPinMismatch {
-            expected: handle_a.biba_pin(),
-            observed: drifted_pin,
+            expected_crc32: rt_a.graph().public_base_crc32(),
+            observed_crc32: rt_a.graph().public_base_crc32(),
+            expected_macro_epoch: 1,
+            observed_macro_epoch: 2,
         }
     );
     assert!(!err_step.to_string().is_empty());
@@ -328,8 +392,10 @@ fn biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift() {
     assert_eq!(
         rt_a.promote_ephemeral_overlay(handle_a, mint_commit(current_ep), current_ep),
         Err(OverlayError::IntegrityPinMismatch {
-            expected: handle_a.biba_pin(),
-            observed: drifted_pin,
+            expected_crc32: rt_a.graph().public_base_crc32(),
+            observed_crc32: rt_a.graph().public_base_crc32(),
+            expected_macro_epoch: 1,
+            observed_macro_epoch: 2,
         })
     );
 
@@ -382,43 +448,54 @@ fn broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference
         Err(BroadcastError::RuntimeNotLocked)
     );
 
-    // Drive confined activity AND spawn a live ephemeral overlay in World B before locking.
+    // Drive heavy confined activity (5 turns) AND spawn a live ephemeral overlay in World B before
+    // locking; World A executes 0 confined turns.
     let conf_inp = confined_input(0x99AA_BBCC);
-    let mut b_conf = StepBudget::new(4);
-    rt_b.step_space(
-        StepRequest {
-            focus_id: SpaceId(1),
-            base_input: &conf_inp,
-            query_sig: 0x99AA_BBCC,
-            telemetry: &telemetry,
-            hop_budget: &mut b_conf,
-            now_unix_sec: origin.saturating_add_sec(1),
-        },
-        None,
-    )
-    .expect("pre-lock confined turn");
+    for tick in 1..=5u64 {
+        let mut b_conf = StepBudget::new(4);
+        rt_b.step_space(
+            StepRequest {
+                focus_id: SpaceId(1),
+                base_input: &conf_inp,
+                query_sig: 0x99AA_BBCC,
+                telemetry: &telemetry,
+                hop_budget: &mut b_conf,
+                now_unix_sec: origin.saturating_add_sec(tick),
+            },
+            None,
+        )
+        .expect("pre-lock confined turn");
+    }
     let mut ov_req = OverlaySpawnRequest::for_local_space(SpaceId(1), 0x99AA_BBCC);
     ov_req.min_strain_threshold = 0;
     let pre_lock_handle = rt_b
         .spawn_ephemeral_overlay(ov_req)
         .expect("pre-lock overlay");
 
+    // Capture a valid persistent-release witness before lockout to prove post-lockout refusal.
+    let pre_lock_release_witness = rt_b
+        .authorize_persistent_release(SpaceId(1))
+        .expect("pre-lock persistent witness");
+
     // Irreversibly lock BroadcastProfile on both paired worlds.
     let profile_a = rt_a.lock_broadcast_profile();
     let profile_b = rt_b.lock_broadcast_profile();
     assert!(rt_a.is_public_only_locked());
     assert!(rt_b.is_public_only_locked());
+    // 0-bit paired-world non-interference on all public BroadcastProfile fields and Debug output.
     assert_eq!(profile_a.public_base_crc32(), profile_b.public_base_crc32());
     assert_eq!(profile_a.locked_at_public_epoch(), 0);
     assert_eq!(profile_b.locked_at_public_epoch(), 0);
-    assert_eq!(profile_b.locked_at_macro_epoch(), 1);
+    assert_eq!(format!("{profile_a:?}"), format!("{profile_b:?}"));
+    assert!(!format!("{profile_a:?}").contains("runtime_id"));
     assert_eq!(
         BroadcastProfile::from_locked_runtime(&rt_b).expect("derive from locked"),
         profile_b
     );
 
-    // 1. Confined execution, timeless seeding, topology mutation to confined, and all overlay ops
-    //    fail closed while broadcast lockout is active.
+    // 1. Confined execution, timeless seeding, ALL topology mutations (both confined and
+    //    public-only), persistent release, confined residency release, and all overlay ops fail
+    //    closed while broadcast lockout is active.
     let mut b_denied = StepBudget::new(4);
     let err_step = rt_b
         .step_space(
@@ -428,7 +505,7 @@ fn broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference
                 query_sig: 0x99AA_BBCC,
                 telemetry: &telemetry,
                 hop_budget: &mut b_denied,
-                now_unix_sec: origin.saturating_add_sec(2),
+                now_unix_sec: origin.saturating_add_sec(6),
             },
             None,
         )
@@ -450,7 +527,38 @@ fn broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference
             DecayUnitSec::DISABLED,
             None,
         ),
+        Err(RuntimeError::BroadcastLockoutActive(SpaceId(0)))
+    );
+    assert_eq!(
+        rt_b.commit_topology_mutation(
+            mint_commit(LogicalEpoch::new(1)),
+            &bp_pub_only,
+            DecayUnitSec::DISABLED,
+            None,
+        ),
+        Err(RuntimeError::BroadcastLockoutActive(SpaceId(0)))
+    );
+    assert_eq!(
+        rt_b.authorize_persistent_release(SpaceId(0)),
+        Err(RuntimeError::BroadcastLockoutActive(SpaceId(0)))
+    );
+    assert_eq!(
+        rt_b.release_persistent(pre_lock_release_witness),
         Err(RuntimeError::BroadcastLockoutActive(SpaceId(1)))
+    );
+    assert_eq!(
+        rt_b.release_residency(SpaceId(1)),
+        Err(RuntimeError::BroadcastLockoutActive(SpaceId(1)))
+    );
+    assert!(!rt_b.reset_fault_isolation(SpaceId(1)));
+    assert_eq!(rt_b.tick_ephemeral_overlay_decay(), 0);
+    assert!(
+        rt_b.preview_surviving_banks(
+            SpaceId(1),
+            origin.saturating_add_sec(6),
+            TelemetryScope::LocalInclusive,
+        )
+        .is_none()
     );
 
     let err_ov = rt_b.spawn_ephemeral_overlay(ov_req).unwrap_err();
@@ -488,7 +596,8 @@ fn broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference
             .is_none()
     );
 
-    // 3. Cross-runtime profile/view mismatch fails closed with BroadcastError::GraphMismatch.
+    // 3. Cross-runtime profile/view mismatch fails closed with GraphMismatch (distinct CRC) AND
+    //    RuntimeMismatch (identical public_base_crc32 across distinct Runtime instances).
     assert_eq!(
         profile_b.view(&rt_other).unwrap_err(),
         BroadcastError::RuntimeNotLocked
@@ -511,6 +620,19 @@ fn broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference
             observed_crc32: profile_other.public_base_crc32(),
         }
     );
+    // Identical `public_base_crc32` between `rt_a` and `rt_b` still fails closed with RuntimeMismatch.
+    assert_eq!(
+        profile_a.view(&rt_b).unwrap_err(),
+        BroadcastError::RuntimeMismatch
+    );
+    let view_b_tmp = profile_b.view(&rt_b).expect("view b");
+    assert_eq!(
+        profile_a
+            .emit_frame(&view_b_tmp, MapFilter::All)
+            .unwrap_err(),
+        BroadcastError::RuntimeMismatch
+    );
+    assert!(!BroadcastError::RuntimeMismatch.to_string().is_empty());
 
     // 4. Paired-world 0-bit non-interference across identical public turns under BroadcastProfile.
     let pub_inp = public_input(0x1122_3344);
@@ -540,6 +662,13 @@ fn broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference
             .expect("frame B");
         assert_eq!(frame_a, frame_b);
         assert_eq!(frame_a.visible_space_count, 1);
+        // Re-deriving BroadcastProfile after subsequent public turns preserves original lock epoch.
+        assert_eq!(
+            BroadcastProfile::from_locked_runtime(&rt_b)
+                .expect("re-derive")
+                .locked_at_public_epoch(),
+            0
+        );
     }
 
     // 5. `.lmnk 1.0` strictly rejects any unknown `debug_inspector` specification attribute.
@@ -554,6 +683,371 @@ fn broadcast_profile_enforces_irreversible_lockout_and_zero_bit_non_interference
         )
         .is_err(),
         ".lmnk must reject unknown debug_inspector attribute fail-closed"
+    );
+}
+
+#[test]
+fn step_public_pathless_rejects_confined_and_secret_inputs_with_zero_mutation() {
+    let bp = build_blueprint("pathless_root", true);
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetry([2_048, 2_048]);
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt");
+
+    let snap_before = (
+        rt.public_whole_view().effective_macro_epoch(),
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .effective_macro_epoch(),
+        rt.public_whole_view().public_resident_space_count(),
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .confined_resident_space_count(),
+        rt.public_trace_store().total_emitted(),
+        rt.confined_trace_total_emitted(),
+    );
+
+    // 1. Confined space ID rejected fail-closed with zero state mutation.
+    let pub_inp = public_input(0x1122_3344);
+    let mut b1 = StepBudget::new(4);
+    assert_eq!(
+        rt.step_public_pathless(StepRequest {
+            focus_id: SpaceId(1),
+            base_input: &pub_inp,
+            query_sig: 0x1122_3344,
+            telemetry: &telemetry,
+            hop_budget: &mut b1,
+            now_unix_sec: origin.saturating_add_sec(1),
+        }),
+        Err(RuntimeError::ConfidentialInputInPortableSpace(SpaceId(1)))
+    );
+
+    // 2. Active confidential observation targeting portable space rejected with zero mutation.
+    let conf_inp = confined_input(0x1122_3344);
+    let mut b2 = StepBudget::new(4);
+    assert_eq!(
+        rt.step_public_pathless(StepRequest {
+            focus_id: SpaceId(0),
+            base_input: &conf_inp,
+            query_sig: 0x1122_3344,
+            telemetry: &telemetry,
+            hop_budget: &mut b2,
+            now_unix_sec: origin.saturating_add_sec(2),
+        }),
+        Err(RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0)))
+    );
+
+    // 3. Smuggled confidential observation on an inactive port slot also rejected with zero mutation.
+    let mut smuggled = public_input(0x1122_3344);
+    smuggled.observations[2].policy_tag = POLICY_TAG_SECRET;
+    let mut b3 = StepBudget::new(4);
+    assert_eq!(
+        rt.step_public_pathless(StepRequest {
+            focus_id: SpaceId(0),
+            base_input: &smuggled,
+            query_sig: 0x1122_3344,
+            telemetry: &telemetry,
+            hop_budget: &mut b3,
+            now_unix_sec: origin.saturating_add_sec(3),
+        }),
+        Err(RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0)))
+    );
+
+    // 4. Transitively contaminated child under a local_only parent rejected fail-closed.
+    let mut bp_trans = bp.clone();
+    bp_trans.spaces.push(SpaceBlueprint {
+        name: "tainted_child".to_string(),
+        parents: vec![ParentBinding { parent: 1, port: 1 }],
+        required_parent_mask: 0,
+        role_flags: 0,
+        temporal_kind: TemporalKind::Temporal,
+        is_local_only: true,
+        locality_sig_hint: 0x2233_4455,
+        space_tag: 9,
+        topology: make_topo(true, false),
+        bound_specs: [PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40); 2],
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        page_locator: PageLocator {
+            blueprint_rel: "confinement.lmnk".to_string(),
+            state_rel: None,
+        },
+        executor_slot: None,
+        absence_mode: Some(AbsenceClockMode::DISABLED),
+        root_domain: Some(RootDomain::State),
+    });
+    let mut rt_trans = Runtime::new(
+        &bp_trans,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_trans");
+    let mut b4 = StepBudget::new(4);
+    assert_eq!(
+        rt_trans.step_public_pathless(StepRequest {
+            focus_id: SpaceId(3),
+            base_input: &pub_inp,
+            query_sig: 0x2233_4455,
+            telemetry: &telemetry,
+            hop_budget: &mut b4,
+            now_unix_sec: origin.saturating_add_sec(4),
+        }),
+        Err(RuntimeError::ConfidentialInputInPortableSpace(SpaceId(3)))
+    );
+
+    // Verify 0-mutation INV-11 atomicity across all rejected calls on `rt`.
+    let snap_after = (
+        rt.public_whole_view().effective_macro_epoch(),
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .effective_macro_epoch(),
+        rt.public_whole_view().public_resident_space_count(),
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .confined_resident_space_count(),
+        rt.public_trace_store().total_emitted(),
+        rt.confined_trace_total_emitted(),
+    );
+    assert_eq!(snap_before, snap_after);
+    assert_eq!(b1.remaining(), 4);
+    assert_eq!(b2.remaining(), 4);
+    assert_eq!(b3.remaining(), 4);
+}
+
+#[test]
+fn release_persistent_rejects_foreign_runtime_and_stale_epoch_witnesses() {
+    let bp = build_blueprint("persist_root", true);
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetry([2_048, 2_048]);
+    let mut rt_a = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_a");
+    let mut rt_b = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_b");
+
+    // 1. Cross-runtime witness from identical blueprint fails closed with InvalidReleaseWitness.
+    let w_a = rt_a
+        .authorize_persistent_release(SpaceId(1))
+        .expect("witness from rt_a");
+    assert!(!format!("{w_a:?}").contains("runtime_id"));
+    let err_foreign = rt_b
+        .release_persistent(w_a)
+        .expect_err("foreign runtime witness must fail closed");
+    assert_eq!(err_foreign, RuntimeError::InvalidReleaseWitness(SpaceId(1)));
+    assert!(!err_foreign.to_string().is_empty());
+    assert_eq!(rt_b.session_lease_epoch(), 0);
+
+    // 2. Stale witness after epoch advance fails closed with StaleReleaseWitness.
+    let w_stale = rt_a
+        .authorize_persistent_release(SpaceId(1))
+        .expect("witness at epoch 0");
+    let pub_inp = public_input(0x1122_3344);
+    let mut b0 = StepBudget::new(4);
+    rt_a.step_space(
+        StepRequest {
+            focus_id: SpaceId(0),
+            base_input: &pub_inp,
+            query_sig: 0x1122_3344,
+            telemetry: &telemetry,
+            hop_budget: &mut b0,
+            now_unix_sec: origin.saturating_add_sec(1),
+        },
+        None,
+    )
+    .expect("advance epoch");
+    let err_stale = rt_a
+        .release_persistent(w_stale)
+        .expect_err("stale witness must fail closed");
+    assert_eq!(
+        err_stale,
+        RuntimeError::StaleReleaseWitness {
+            space_id: SpaceId(1),
+            issued_epoch: LogicalEpoch::ZERO,
+            current_epoch: LogicalEpoch::new(1),
+        }
+    );
+    assert!(!err_stale.to_string().is_empty());
+    assert_eq!(rt_a.session_lease_epoch(), 0);
+
+    // 3. Fresh matching witness succeeds cleanly.
+    let w_fresh = rt_a
+        .authorize_persistent_release(SpaceId(1))
+        .expect("fresh witness at epoch 1");
+    let rep = rt_a
+        .release_persistent(w_fresh)
+        .expect("valid persistent release");
+    assert!(!rep.disk_preserved);
+    assert_eq!(rep.session_lease_epoch, 1);
+}
+
+#[test]
+fn four_way_public_only_zero_bit_non_interference_matrix() {
+    let bp_a = build_blueprint("ni_matrix_root", false);
+    let bp_b = build_blueprint("ni_matrix_root", true);
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetry([2_048, 2_048]);
+    let pub_inp = public_input(0x1122_3344);
+    let conf_inp = confined_input(0x99AA_BBCC);
+
+    let mut rt_a = Runtime::new(
+        &bp_a,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_a");
+    let mut rt_b = Runtime::new(
+        &bp_b,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_b");
+
+    // World B runs 6 confined turns + overlay before broadcast lock; World A runs 0 confined turns.
+    for tick in 1..=6u64 {
+        let mut bc = StepBudget::new(4);
+        rt_b.step_space(
+            StepRequest {
+                focus_id: SpaceId(1),
+                base_input: &conf_inp,
+                query_sig: 0x99AA_BBCC,
+                telemetry: &telemetry,
+                hop_budget: &mut bc,
+                now_unix_sec: origin.saturating_add_sec(tick),
+            },
+            None,
+        )
+        .expect("world B confined turn");
+    }
+    let mut ov = OverlaySpawnRequest::for_local_space(SpaceId(1), 0x99AA_BBCC);
+    ov.min_strain_threshold = 0;
+    let _ = rt_b.spawn_ephemeral_overlay(ov).expect("world B overlay");
+
+    // Path 1: BroadcastProfile + BroadcastFrame.
+    let prof_a = rt_a.lock_broadcast_profile();
+    let prof_b = rt_b.lock_broadcast_profile();
+    assert_eq!(prof_a.public_base_crc32(), prof_b.public_base_crc32());
+    assert_eq!(
+        prof_a.locked_at_public_epoch(),
+        prof_b.locked_at_public_epoch()
+    );
+    assert_eq!(format!("{prof_a:?}"), format!("{prof_b:?}"));
+
+    // Path 2: step_public_pathless across identical public turns.
+    let mut b_pa = StepBudget::new(4);
+    let mut b_pb = StepBudget::new(4);
+    let pulse_a = rt_a
+        .step_public_pathless(StepRequest {
+            focus_id: SpaceId(0),
+            base_input: &pub_inp,
+            query_sig: 0x1122_3344,
+            telemetry: &telemetry,
+            hop_budget: &mut b_pa,
+            now_unix_sec: origin.saturating_add_sec(20),
+        })
+        .expect("pathless A");
+    let pulse_b = rt_b
+        .step_public_pathless(StepRequest {
+            focus_id: SpaceId(0),
+            base_input: &pub_inp,
+            query_sig: 0x1122_3344,
+            telemetry: &telemetry,
+            hop_budget: &mut b_pb,
+            now_unix_sec: origin.saturating_add_sec(20),
+        })
+        .expect("pathless B");
+    assert_eq!(pulse_a.into_inner(), pulse_b.into_inner());
+
+    // Path 1b: BroadcastFrame after public step.
+    let frame_a = prof_a
+        .emit_frame(&prof_a.view(&rt_a).expect("vA"), MapFilter::All)
+        .expect("fA");
+    let frame_b = prof_b
+        .emit_frame(&prof_b.view(&rt_b).expect("vB"), MapFilter::All)
+        .expect("fB");
+    assert_eq!(frame_a, frame_b);
+
+    // Path 3: WholeView PublicOnly parity (telemetry, strain, epoch, Mermaid, recall, trace).
+    let wv_a = rt_a.public_whole_view();
+    let wv_b = rt_b.public_whole_view();
+    assert_eq!(wv_a.effective_macro_epoch(), wv_b.effective_macro_epoch());
+    assert_eq!(wv_a.visible_space_count(), wv_b.visible_space_count());
+    assert_eq!(wv_a.live_telemetry(), wv_b.live_telemetry());
+    assert_eq!(wv_a.prior_telemetry(), wv_b.prior_telemetry());
+    assert_eq!(wv_a.boundary_strain(), wv_b.boundary_strain());
+    assert_eq!(
+        wv_a.render_live_mermaid(MapFilter::All),
+        wv_b.render_live_mermaid(MapFilter::All)
+    );
+    assert_eq!(rt_a.public_recall_count(), rt_b.public_recall_count());
+    assert_eq!(
+        wv_a.public_trace_store().total_emitted(),
+        wv_b.public_trace_store().total_emitted()
+    );
+
+    // Path 4: ddmin --map JSON v1 + Mermaid under PublicOnly.
+    let evs_a = vec![SimEvent {
+        step_index: 0,
+        space_index: 0,
+        kind: SimEventKind::PublicNominal,
+        conflict_q7: 0,
+    }];
+    let evs_b = vec![
+        SimEvent {
+            step_index: 0,
+            space_index: 0,
+            kind: SimEventKind::PublicNominal,
+            conflict_q7: 0,
+        },
+        SimEvent {
+            step_index: 1,
+            space_index: 1,
+            kind: SimEventKind::LocalConfined,
+            conflict_q7: 96,
+        },
+        SimEvent {
+            step_index: 2,
+            space_index: 1,
+            kind: SimEventKind::LocalOverlayProbe,
+            conflict_q7: 0,
+        },
+    ];
+    let rep_a = simulate_blueprint_events(&bp_a, &evs_a).expect("sim A");
+    let rep_b = simulate_blueprint_events(&bp_b, &evs_b).expect("sim B");
+    assert_eq!(
+        format_ddmin_map_json(
+            "ni_matrix.lmnk",
+            rt_a.graph(),
+            &rep_a,
+            TelemetryScope::PublicOnly
+        ),
+        format_ddmin_map_json(
+            "ni_matrix.lmnk",
+            rt_b.graph(),
+            &rep_b,
+            TelemetryScope::PublicOnly
+        )
+    );
+    assert_eq!(
+        format_ddmin_map_mermaid(rt_a.graph(), &rep_a, TelemetryScope::PublicOnly),
+        format_ddmin_map_mermaid(rt_b.graph(), &rep_b, TelemetryScope::PublicOnly)
     );
 }
 
