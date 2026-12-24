@@ -24,8 +24,9 @@ use std::process::{Command, ExitCode};
 use crate::ci_local::CiLocalOptions;
 use crate::cpp_check::CppCheckMode;
 use crate::envelope::{
-    ABI_MANIFEST_REL_PATH, ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH,
-    EXCISION_MAP_REL_PATH, UNIX_CHECK_TARGET, VERIFICATION_MAP_REL_PATH,
+    ABI_MANIFEST_REL_PATH, ALLOWLIST_MAP_REL_PATH, ARCHITECTURE_MAP_REL_PATH,
+    BOUNDARY_CELL_MAP_REL_PATH, DESIGN_RATIONALE_REL_PATH, EXCISION_MAP_REL_PATH,
+    UNIX_CHECK_TARGET, VERIFICATION_MAP_REL_PATH,
 };
 use crate::fix::FixMode;
 
@@ -55,6 +56,7 @@ struct CliArgs {
     verification_map: bool,
     excision_map: bool,
     boundary_cell_map: bool,
+    allowlist_map: bool,
     abi_manifest: bool,
     why_locus: Option<String>,
     audit_dead: bool,
@@ -93,7 +95,8 @@ fn print_help() {
            --allow-approved-delta\n\
                                 Allow `+15%` / `+15 ns` delta in `--perf-radar` while staying `< 100.0 ns`.\n\
            --fast               Run `< 10 s` Fast Inner Loop (envelope + fmt + workspace check).\n\
-           --sync-maps          Regenerate all 4 maps under `docs/maps/` and `ffi/abi_manifest.json`.\n\
+           --sync-maps          Regenerate all 5 maps under `docs/maps/`, `design_rationale.md` sentinel,\n\
+                                and `ffi/abi_manifest.json`.\n\
            --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
            --full               Include 5x `zero_alloc`, 4-crate Miri, and CMake/CTest in `--ci-local`.\n\
            --skip-deny          Skip `cargo deny` inside `--ci-local`.\n\
@@ -107,6 +110,7 @@ fn print_help() {
            --verification-map   Emit `VERIFICATION_MAP.md` from the Static Verification Envelope.\n\
            --excision-map       Emit `EXCISION_MAP.md` from the Topological Excision Ledger.\n\
            --boundary-cell-map  Emit `BOUNDARY_CELL_MAP.md` from the BoundaryCell Ledger.\n\
+           --allowlist-map      Emit `ALLOWLIST_MAP.md` from static & semantic allowlist ledgers.\n\
            --abi-manifest       Emit `ffi/abi_manifest.json` static C-ABI contract IR.\n\
            --why-locus <QUERY>  Reverse-lookup excised symbols, offsets, or files by locus/token.\n\
            --audit-dead         Run non-blocking 3-bucket zero-consumer `pub` export audit\n\
@@ -167,6 +171,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--verification-map" => args.verification_map = true,
             "--excision-map" => args.excision_map = true,
             "--boundary-cell-map" => args.boundary_cell_map = true,
+            "--allowlist-map" => args.allowlist_map = true,
             "--abi-manifest" => args.abi_manifest = true,
             "--why-locus" => {
                 let Some(q) = it.next() else {
@@ -227,6 +232,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.verification_map
             || args.excision_map
             || args.boundary_cell_map
+            || args.allowlist_map
             || args.abi_manifest
             || args.why_locus.is_some()
             || args.audit_dead
@@ -441,6 +447,11 @@ fn main() -> ExitCode {
                 "boundary cell map",
             ),
             (
+                ALLOWLIST_MAP_REL_PATH,
+                render::render_allowlist_map_md(&root),
+                "allowlist map",
+            ),
+            (
                 ABI_MANIFEST_REL_PATH,
                 abi_json,
                 "C-ABI contract IR manifest",
@@ -449,6 +460,16 @@ fn main() -> ExitCode {
         for (rel, content, label) in targets {
             let out_path = root.join(rel);
             if let Err(e) = emit_diagram(&content, Some(&out_path), label, printed_any) {
+                eprintln!("Error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        match render::sync_design_rationale_sentinel(&root) {
+            Ok(true) => {
+                println!("\nSynced allowlist summary sentinel in {DESIGN_RATIONALE_REL_PATH}")
+            }
+            Ok(false) => {}
+            Err(e) => {
                 eprintln!("Error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -572,13 +593,7 @@ fn main() -> ExitCode {
     if args.check && !args.fix {
         let tree = shared_tree.as_ref().expect("shared_tree scanned for check");
         let mut violations = gates::run_checks_with_tree(&root, tree);
-        violations.extend(render::check_architecture_map_freshness_with_tree(
-            &root, tree,
-        ));
-        violations.extend(render::check_verification_map_freshness(&root));
-        violations.extend(render::check_excision_map_freshness(&root));
-        violations.extend(render::check_boundary_cell_map_freshness(&root));
-        violations.extend(render::check_abi_manifest_freshness(&root));
+        violations.extend(render::check_all_generated_artifacts_freshness(&root, tree));
         if !violations.is_empty() {
             println!("Error: architecture, purity, verification envelope, or hygiene violation:");
             for v in violations {
@@ -733,6 +748,12 @@ fn main() -> ExitCode {
                 .then(|| Ok(render::render_boundary_cell_map_md(&root))),
         ),
         (
+            args.allowlist_map,
+            "allowlist map",
+            args.allowlist_map
+                .then(|| Ok(render::render_allowlist_map_md(&root))),
+        ),
+        (
             args.abi_manifest,
             "C-ABI contract IR manifest",
             args.abi_manifest
@@ -854,6 +875,10 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let cell_map = parse_args(vec!["--boundary-cell-map".to_string()]).unwrap();
         assert!(cell_map.boundary_cell_map);
         assert!(!cell_map.check);
+
+        let allow_map = parse_args(vec!["--allowlist-map".to_string()]).unwrap();
+        assert!(allow_map.allowlist_map);
+        assert!(!allow_map.check);
 
         let abi_man = parse_args(vec!["--abi-manifest".to_string()]).unwrap();
         assert!(abi_man.abi_manifest);

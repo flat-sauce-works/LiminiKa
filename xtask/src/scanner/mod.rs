@@ -22,8 +22,9 @@ pub use self::json::{JsonValue, parse_json};
 pub use self::manifest::parse_workspace_version;
 pub use self::manifest::{
     TomlValue, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
-    parse_manifest_deps, parse_toml_section_value, parse_toml_string_array, parse_toml_table_kv,
-    read_abi_version_hex, read_workspace_version, strip_hash_comments,
+    parse_manifest_deps, parse_manifest_deps_classified, parse_toml_section_value,
+    parse_toml_string_array, parse_toml_table_kv, read_abi_version_hex, read_workspace_version,
+    strip_hash_comments,
 };
 pub use self::repo_tree::{
     ParsedRustFile, RepoTree, collect_all_files, is_excluded_dir_name, rel_posix,

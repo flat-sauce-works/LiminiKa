@@ -77,25 +77,28 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
          > Verified automatically for staleness and anchor integrity by `cargo xtask --check`.\n\
          > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) | \
          [EXCISION_MAP.md](./EXCISION_MAP.md) | \
-         [BOUNDARY_CELL_MAP.md](./BOUNDARY_CELL_MAP.md).\n\n\
+         [BOUNDARY_CELL_MAP.md](./BOUNDARY_CELL_MAP.md) | \
+         [ALLOWLIST_MAP.md](./ALLOWLIST_MAP.md).\n\n\
          ## Verification Envelope Topology (`Human > Envelope > System`)\n\n\
          ```mermaid\n\
          flowchart TD\n\
            Human[\"Human Maintainer<br/>(Amendment Sovereignty)\"]\n\
            subgraph StaticEnvelope[\"Static Verification Envelope (xtask/src/envelope/)\"]\n\
-             EnvData[\"envelope/{{axioms,workspace,policy,invariants,boundary_cells,wire,excisions}}.rs<br/>\
+             EnvData[\"envelope/{{axioms,workspace,policy,invariants,boundary_cells,wire,excisions,allowlist}}.rs<br/>\
              ({total_obligations} invariants, {total_anchors} typed anchors)\"]\n\
              Scanner[\"scanner/{{repo_tree,rust_ir,rust_lex,manifest,text_match,crypto,json}}.rs<br/>\
              (Generic Zero-Dep Conformance Primitives)\"]\n\
-             Gates[\"gates/{{axioms,dag,passport,purity,verification,tree_audit}}.rs<br/>\
+             Gates[\"gates/{{axioms,dag,passport,purity,verification,tree_audit,allowlist}}.rs<br/>\
              gates/{{c_header_parity,boundary_coverage,wire_audit,excisions,dead_audit}}.rs<br/>\
              gates/{{unsafe_constitution,confinement_constitution,integrity_audit,doc_tone}}.rs<br/>\
              (Read-Only Checks + Positive Controls)\"]\n\
-             Render[\"render/{{architecture_map,verification_map,excision_map,boundary_cell_map,benchmarks}}.rs<br/>\
+             Render[\"render/{{architecture_map,verification_map,excision_map,boundary_cell_map,\
+             allowlist_map,abi_manifest,benchmarks}}.rs<br/>\
              (Write-Only Sinks)\"]\n\
            end\n\
            subgraph DynamicEnvelope[\"Dynamic Verification Envelope (whole_view_dst + diff + fault injection)\"]\n\
-             Dst[\"7 DST Checks + INV-08/17 Diff + Fault Injection + Hit-Count Guard<br/>(0 ext deps, < 0.5 s CI)\"]\n\
+             Dst[\"9 DST Tests (22-Cat Hit-Count Guard) + INV-08/17 Diff + Fault Injection<br/>\
+             (0 ext deps, < 0.5 s CI)\"]\n\
            end\n\
            subgraph ExternalTools[\"Complementary External Tools (CI Defense in Depth)\"]\n\
              Ext[\"cargo-deny, Miri, CMake/CTest, cargo-fuzz, lychee\"]\n\
@@ -210,7 +213,9 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
 
     out.push_str(
         "\n## Workspace-Wide Authorized `#[ignore]` Allowlist\n\n\
-         Any `#[ignore]` or `#[cfg_attr(..., ignore)]` outside this table fails closed in `cargo xtask --check`.\n\n\
+         Any `#[ignore]` or `#[cfg_attr(..., ignore)]` outside this table fails closed in \
+         `cargo xtask --check`. For the complete static capability and in-code semantic exception \
+         ledger, see [ALLOWLIST_MAP.md](./ALLOWLIST_MAP.md).\n\n\
          | File | Test Function | Rationale |\n\
          | :--- | :--- | :--- |\n",
     );

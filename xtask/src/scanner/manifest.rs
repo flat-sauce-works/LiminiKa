@@ -320,8 +320,9 @@ pub fn parse_toml_table_kv(
     }
 }
 
-/// Parses dependency entries `(1-based lineno, dep_name, raw_value)` from a `Cargo.toml` manifest.
-pub fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> {
+/// Parses dependency entries `(1-based lineno, dep_name, raw_value, is_dev_dep)` from a
+/// `Cargo.toml` manifest.
+pub fn parse_manifest_deps_classified(manifest_text: &str) -> Vec<(usize, String, String, bool)> {
     let mut deps = Vec::new();
     let mut section = String::new();
     for (idx, raw_line) in manifest_text.lines().enumerate() {
@@ -333,19 +334,31 @@ pub fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> 
             section = line[1..line.len() - 1].trim().to_string();
             continue;
         }
-        let in_deps = matches!(
-            section.as_str(),
-            "dependencies" | "dev-dependencies" | "build-dependencies"
-        ) || section.ends_with(".dependencies")
-            || section.ends_with(".dev-dependencies")
+        let is_dev = section == "dev-dependencies" || section.ends_with(".dev-dependencies");
+        let in_deps = is_dev
+            || matches!(section.as_str(), "dependencies" | "build-dependencies")
+            || section.ends_with(".dependencies")
             || section.ends_with(".build-dependencies");
         if in_deps && let Some((raw_key, val)) = line.split_once('=') {
             let key = raw_key.trim();
             let base_key = key.split('.').next().unwrap_or(key).trim();
-            deps.push((idx + 1, base_key.to_string(), val.trim().to_string()));
+            deps.push((
+                idx + 1,
+                base_key.to_string(),
+                val.trim().to_string(),
+                is_dev,
+            ));
         }
     }
     deps
+}
+
+/// Parses dependency entries `(1-based lineno, dep_name, raw_value)` from a `Cargo.toml` manifest.
+pub fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> {
+    parse_manifest_deps_classified(manifest_text)
+        .into_iter()
+        .map(|(line, dep, val, _)| (line, dep, val))
+        .collect()
 }
 
 /// Parses `[workspace.package] version = "..."` from a root `Cargo.toml` text.

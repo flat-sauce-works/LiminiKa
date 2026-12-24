@@ -14,7 +14,9 @@ use crate::envelope::{
     LEGACY_R3_RANK_INVERSION_EXCEPTIONS, UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES,
     WorkspaceTier, classify_circular_path,
 };
-use crate::scanner::{RepoTree, parse_manifest_deps, read_abi_version_hex, read_workspace_version};
+use crate::scanner::{
+    RepoTree, parse_manifest_deps_classified, read_abi_version_hex, read_workspace_version,
+};
 
 fn collect_recent_git_churn(
     repo_root: &Path,
@@ -99,6 +101,7 @@ struct CrateSummary {
     pkg_name: String,
     prod_loc: usize,
     internal_deps: Vec<String>,
+    dev_only_internal_deps: Vec<String>,
     external_dep_count: usize,
     is_no_std: bool,
     forbids_unsafe: bool,
@@ -130,16 +133,23 @@ fn collect_crate_summaries(repo_root: &Path, tree: &RepoTree) -> Vec<CrateSummar
             })
             .unwrap_or_else(|| spec.pkg_name.to_string());
 
-        let mut internal_deps = Vec::new();
+        let mut prod_internal = BTreeSet::new();
+        let mut dev_internal = BTreeSet::new();
         let mut external_dep_count = 0usize;
-        for (_, dep, _) in parse_manifest_deps(&manifest) {
+        for (_, dep, _, is_dev) in parse_manifest_deps_classified(&manifest) {
             if local_pkg_names.contains(dep.as_str()) {
-                internal_deps.push(dep);
+                if is_dev {
+                    dev_internal.insert(dep);
+                } else {
+                    prod_internal.insert(dep);
+                }
             } else {
                 external_dep_count += 1;
             }
         }
-        internal_deps.sort();
+        let internal_deps: Vec<String> = prod_internal.iter().cloned().collect();
+        let dev_only_internal_deps: Vec<String> =
+            dev_internal.difference(&prod_internal).cloned().collect();
 
         let src_prefix = format!("{}/src", spec.dir);
         let mut prod_loc = 0usize;
@@ -179,6 +189,7 @@ fn collect_crate_summaries(repo_root: &Path, tree: &RepoTree) -> Vec<CrateSummar
             pkg_name,
             prod_loc,
             internal_deps,
+            dev_only_internal_deps,
             external_dep_count,
             is_no_std,
             forbids_unsafe,
@@ -258,7 +269,9 @@ fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
         .filter(|s| s.tier == WorkspaceTier::Platform)
         .collect();
     if !platforms.is_empty() {
-        out.push_str("  subgraph Platform[\"platform/ (Frozen Single-Capability Realization)\"]\n");
+        out.push_str(
+            "  subgraph Platform[\"platform/ (Environment-Isolation Capability Realization)\"]\n",
+        );
         for s in platforms {
             out.push_str(&format!("    {}\n", format_mermaid_node(s)));
         }
@@ -287,6 +300,11 @@ fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
                 out.push_str(&format!("  {} --> {}\n", s.node_id, target_id));
             }
         }
+        for dep in &s.dev_only_internal_deps {
+            if let Some(&target_id) = id_by_pkg.get(dep.as_str()) {
+                out.push_str(&format!("  {} -.->|dev| {}\n", s.node_id, target_id));
+            }
+        }
     }
     out
 }
@@ -312,8 +330,11 @@ pub fn render_architecture_map_md(repo_root: &Path, tree: &RepoTree) -> String {
          > Verified automatically for staleness by `cargo xtask --check`.\n\
          > Companion maps: [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) | \
          [EXCISION_MAP.md](./EXCISION_MAP.md) | \
-         [BOUNDARY_CELL_MAP.md](./BOUNDARY_CELL_MAP.md).\n\n\
+         [BOUNDARY_CELL_MAP.md](./BOUNDARY_CELL_MAP.md) | \
+         [ALLOWLIST_MAP.md](./ALLOWLIST_MAP.md).\n\n\
          ## Crate Dependency DAG\n\n\
+         Solid arrows (`-->`) denote `[dependencies]`; dashed arrows (`-.->|dev|`) denote \
+         `[dev-dependencies]`-only test edges.\n\n\
          ```mermaid\n"
     );
     out.push_str(&mermaid);

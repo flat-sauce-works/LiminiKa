@@ -7,9 +7,9 @@
 use std::path::Path;
 
 use crate::envelope::{
-    ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH, BOUNDARY_CELLS, CircularSegment,
-    EXCISION_MAP_REL_PATH, EnvelopeBranch, MAX_BOUNDARY_CELLS, VERIFICATION_MAP_REL_PATH,
-    WIRE_SSOT_REL_PATH,
+    ALLOWLIST_MAP_REL_PATH, ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH, BOUNDARY_CELLS,
+    CircularSegment, EXCISION_MAP_REL_PATH, EnvelopeBranch, MAX_BOUNDARY_CELLS,
+    VERIFICATION_MAP_REL_PATH, WIRE_SSOT_REL_PATH,
 };
 use crate::scanner::{read_abi_version_hex, read_workspace_version};
 
@@ -35,7 +35,8 @@ pub fn render_boundary_cell_map_md(repo_root: &Path) -> String {
          4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.\n\
          > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`{ARCHITECTURE_MAP_REL_PATH}`) | \
          [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`{VERIFICATION_MAP_REL_PATH}`) | \
-         [EXCISION_MAP.md](./EXCISION_MAP.md) (`{EXCISION_MAP_REL_PATH}`).\n\n\
+         [EXCISION_MAP.md](./EXCISION_MAP.md) (`{EXCISION_MAP_REL_PATH}`) | \
+         [ALLOWLIST_MAP.md](./ALLOWLIST_MAP.md) (`{ALLOWLIST_MAP_REL_PATH}`).\n\n\
          Summary: **{total_cells} / {MAX_BOUNDARY_CELLS}** curated architectural boundary cells, \
          **{total_anchors}** distinct machine-checked test anchors (**{total_cells}** positive + \
          **{total_cells}** mandatory veto controls), **{covered_segments} / 5** circular ring segments \

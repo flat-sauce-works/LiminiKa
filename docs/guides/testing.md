@@ -44,12 +44,12 @@ cargo xtask --sync-maps
 
 `--check` enforces hard errors for:
 
-- **17-crate unidirectional 5-tier DAG (`substrate/` -> `adapters/` -> `platform/` -> `apps/liminika/`, governed by `xtask/` `Envelope`)**: `substrate/*` and `adapters/*` keep `0` external deps and `0` OS I/O (`Law R2 = 0`, `Law R3 = 0`); `substrate/interpretation/ffi` is restricted strictly to `substrate/abstraction/{liminal,kernel,core}` (`0` codec/runtime dep); all four `platform/{fs,crypto,net,process}` crates enforce explicit per-crate external dependency allowlists (`fs`, `net`, `process` = `0` external deps; `platform/crypto` is the sole crate permitted the 6 audited crypto crates: `blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`) and depend strictly on `liminika-codec` (`0 runtime`, `0` cross-platform, `0` adapter deps); `adapters/llm --no-default-features` stays isolated from `codec`/`runtime`/`spec`; `apps/liminika/llama` keeps `0` external crates and `0 platform/{fs,crypto}`; `apps/liminika/kit` keeps `0` direct OS I/O in `src/`, `0` direct `R0` deps (`Law R2 = 0`), and `Copy` `KitError`; no manifest `[features].default` may enable `debug-inspector`.
-- **Default-Deny capability & air-gap purity**: `std::net` confined to `platform/net`; `std::fs` confined to `platform/fs` (`fs_io.rs`/`path_guard.rs`) and `platform/process/src/acl.rs` (`substrate/*`, `adapters/*`, `platform/{crypto,net}`, `apps/liminika/kit`, `apps/liminika/llama`, and `apps/liminika/cli/src/commands.rs` contain zero `std::fs`); `declassify_constitution`, `NoRawStringInSecurityError` (including `Copy` `LmnkPackageError`, `WireProtocolError`, and `KitError`), and `<= 4` immediate subdirectories per non-exempt directory are enforced across the repository.
-- **Unsafe & FFI boundary**: All 16 non-FFI crates enforce `#![forbid(unsafe_code)]`; `substrate/interpretation/ffi` consolidates audited `unsafe` inside `ffi_ptr.rs` (capped at `18` blocks under `EA-03`) and enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, root `ffi_guard`/`catch_unwind`, `0 c_void`, and `0 float`.
-- **Single-ledger constants & multi-domain purity**: `invariants.rs` raw numeric literal bans, zero floats in `Lv.0..=Lv.2` / `spec` / `ffi`, pure LUT `fn`-ban in `crc32_lut.rs`, `Clearance::mint_verified` confinement, and external-domain vocabulary purity across `substrate/*`.
-- **Verification Envelope integrity**: All **5/5 `ACTIVE` `Envelope Axioms`** (`EA-01..EA-05`) over cached `RustIr` in `RepoTree`, circular 4-layer path membership audit, all 23 top-level `INVARIANT_OBLIGATIONS` (`INV-01..23 [slug]`) mapped across 4 deterministic Envelope branches and 5 circular ring segments, curated `BoundaryCell` ledger (`15..=40` cells with paired positive+veto test JOIN), two-tier Tombstone Gate (`Permanent <= 8` + SemVer-expiring `Migration` with No-Ghost-Path Guard and positive-control canaries), workspace-wide unauthorized `#[ignore]` prohibition against `GLOBAL_IGNORE_ALLOWLIST`, complementary CI external-tool contracts (`EXTERNAL_TOOL_CONTRACTS`), case-insensitive copyleft prohibition, and self-tests in `cargo test --locked -p xtask`.
-- **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/maps/ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md), [`docs/maps/VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md), [`docs/maps/EXCISION_MAP.md`](../maps/EXCISION_MAP.md), and [`docs/maps/BOUNDARY_CELL_MAP.md`](../maps/BOUNDARY_CELL_MAP.md).
+- **17-crate unidirectional 5-tier DAG (`substrate/` -> `adapters/` -> `platform/` -> `apps/liminika/`, governed by `xtask/` `Envelope`)**: `substrate/*` and `adapters/*` keep `0` external deps and `0` OS I/O (`Law R2 = 0`, `Law R3 = 0`); `substrate/interpretation/ffi` is restricted strictly to `substrate/abstraction/{liminal,kernel,core}` (`0` codec/runtime dep); all four environment-isolation capability layers (`platform/{fs,crypto,net,process}`) enforce explicit per-crate external dependency allowlists (`fs`, `net`, `process` = `0` external deps; `platform/crypto` is the sole crate permitted the 6 audited crypto crates: `blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`) and depend strictly on `liminika-codec` (`0 runtime`, `0` cross-platform, `0` adapter deps); `adapters/llm --no-default-features` stays isolated from `codec`/`runtime`/`spec`; `apps/liminika/llama` keeps `0` external crates and `0 platform/{fs,crypto,process}`; `apps/liminika/kit` keeps `default = ["llama"]` (`--no-default-features` non-LLM isolation), `0` direct OS I/O in `src/`, `0` direct `R0` deps (`Law R2 = 0`), and `Copy` `KitError`; no manifest `[features].default` may enable `debug-inspector`.
+- **Default-Deny capability & air-gap purity**: `std::net` confined to `platform/net`; `std::fs` confined to `platform/fs` (`fs_io.rs`/`path_guard.rs`) and `platform/process/src/acl.rs` (`substrate/*`, `adapters/*`, `platform/{crypto,net}`, `apps/liminika/kit`, `apps/liminika/llama`, and `apps/liminika/cli/src/commands.rs` contain zero `std::fs`); Static Zero-Use Ratchet fails closed whenever any allowlisted OS capability, external dependency, FFI `unsafe` file, declassification file, or `GLOBAL_IGNORE_ALLOWLIST` entry drops to zero actual uses; `declassify_constitution`, `NoRawStringInSecurityError` (including `Copy` `LmnkPackageError`, `WireProtocolError`, and `KitError`), and `<= 4` immediate subdirectories per non-exempt directory are enforced across the repository.
+- **Unsafe & FFI boundary**: All 16 non-FFI crates enforce `#![forbid(unsafe_code)]`; `substrate/interpretation/ffi` consolidates audited `unsafe` inside `ffi_ptr.rs` (capped at `18` blocks under `EA-03`) and enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, root `ffi_guard`/`catch_unwind`, `0 c_void`, `0 assume_init`, and `0 float`.
+- **Single-ledger constants & multi-domain purity**: `invariants.rs` raw numeric literal bans, zero floats in `Lv.0..=Lv.2` / `spec` / `codec` / `ffi`, pure LUT `fn`-ban in `crc32_lut.rs`, `Clearance::mint_verified` confinement, and external-domain vocabulary purity across `substrate/*`.
+- **Verification Envelope integrity**: All **5/5 `ACTIVE` `Envelope Axioms`** (`EA-01..EA-05`) over cached `RustIr` in `RepoTree`, circular 4-layer path membership audit, all 23 top-level `INVARIANT_OBLIGATIONS` (`INV-01..23 [slug]`) mapped across 4 deterministic Envelope branches and 5 circular ring segments, offline `CITATION.cff` v1.2.0 schema check (`citation_cff_schema`), curated `BoundaryCell` ledger (`15..=40` cells with paired positive+veto test JOIN), Layer 2 semantic exception FK-JOIN (`SEMANTIC_EXCEPTIONS`), `design_rationale.md` link/token/sentinel freshness, two-tier Tombstone Gate (`Permanent <= 8` + SemVer-expiring `Migration` with No-Ghost-Path Guard and positive-control canaries), workspace-wide unauthorized `#[ignore]` prohibition against `GLOBAL_IGNORE_ALLOWLIST`, complementary CI external-tool contracts (`EXTERNAL_TOOL_CONTRACTS`), case-insensitive copyleft prohibition, and self-tests in `cargo test --locked -p xtask`.
+- **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/maps/ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md), [`docs/maps/VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md), [`docs/maps/EXCISION_MAP.md`](../maps/EXCISION_MAP.md), [`docs/maps/BOUNDARY_CELL_MAP.md`](../maps/BOUNDARY_CELL_MAP.md), [`docs/maps/ALLOWLIST_MAP.md`](../maps/ALLOWLIST_MAP.md), [`docs/guides/design_rationale.md`](./design_rationale.md) sentinel summary, and [`ffi/abi_manifest.json`](../../ffi/abi_manifest.json).
 
 ---
 
@@ -78,6 +78,7 @@ cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --cra
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
 cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets --features cuda -- -D warnings
 cargo xtask --check-unix  # Linux x86_64-unknown-linux-gnu cross-target Clippy + rustdoc -D warnings
@@ -86,6 +87,7 @@ cargo xtask --check-unix  # Linux x86_64-unknown-linux-gnu cross-target Clippy +
 rm -rf target/doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-features -j 1
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-llm --no-default-features -j 1
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-default-features -j 1
 ```
 
 ---
@@ -93,10 +95,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-llm --no-def
 ## 4. Unit, Integration, Doc, Zero-Alloc & AVX2+FMA Suites
 
 ```bash
-# Full unified workspace and minimal adapter unit, integration, and doc tests
+# Full unified workspace and minimal non-LLM / adapter unit, integration, and doc tests
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
 cargo test --locked -p liminika-llm --no-default-features
+cargo test --locked -p liminika-kit --no-default-features
 
 # Zero-heap-allocation proofs (0 calls / 0 B on kernel, core, ffi, and runtime nominal turns)
 cargo test --locked -p liminika-kernel --test zero_alloc
@@ -107,11 +110,12 @@ cargo test --locked -p liminika-runtime --test shadow_cas_properties
 cargo test --locked -p liminika-runtime --test multi_parent_window_recall
 cargo test --locked -p liminika-runtime --test trace_verify_replay
 
-# Dynamic Verification Envelope: whole-view deterministic simulation + 18-category Hit-Count Guard + ddmin shrinker
+# Dynamic Verification Envelope: whole-view deterministic simulation + 22-category Hit-Count Guard + ddmin shrinker
 # (override seed/count with LMNK_DST_SEED / LMNK_DST_SEEDS; runs < 1 s in CI)
 cargo test --locked -p liminika-runtime --test whole_view_dst
 
-# Local / Release Performance Anomaly Radar (decoupled from --ci-local; 3-run Release median + best,
+# Local / Release Performance Anomaly Radar (decoupled from --ci-local; 1 discarded warmup + 5-run
+# Release median / best / Tukey IQR; --avx2 uses `-C target-feature=+avx2,+fma`;
 # OR rule: median >= 100.0 ns || > +15.0% || > +15.0 ns vs 65.23 ns default / 64.68 ns --avx2)
 cargo xtask --perf-radar
 cargo xtask --perf-radar --avx2
@@ -182,13 +186,13 @@ done
 
 `fuzz/` is an isolated Cargo workspace defining seven `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
 
-- `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyGraph::from_blueprint()`.
-- `lmnkc_container`: Untrusted unified `LMNK` Container (`0x0000_0A00`) binary container parsing (`ContainerView::parse`) and `.lmnkc` calibration decoding.
-- `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 3-section epoch parity checks.
-- `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and three-stage validation check.
+- `lmnk_spec`: Structure-aware `.lmnk 1.0` multi-parent DAG lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyGraph::from_blueprint()`.
+- `lmnkc_container`: Structure-aware untrusted unified `LMNK` Container (`0x0000_0A00`) binary container parsing (`ContainerView::parse`), `.lmnkc` v1 calibration decoding, Level-1 `LMNK` (`profile = 3`) traces, and Level-2 `LMR2` AEAD replay snapshots (including `LMSL <-> LMR2` cross-format transplant rejection).
+- `lmnkl_state`: Structure-aware untrusted `LMSL` Per-File Slot Seal and inner `.lmnkl` dormant state decoding, self-framing, downgrade, and 3-section epoch parity checks.
+- `lmnkp_package`: Structure-aware untrusted `.lmnkp` Store-ZIP parsing (`integrity.lmnkhash` / `signature.lmnksig` framing and legacy rejection) and three-stage validation check.
 - `kernel_taint_diff`: Differential `Lv.1` kernel taint & confinement verification against an independent naive set model (`INV-08`).
 - `ffi_abi_diff`: Differential `0x0000_0A00` 18-export C-ABI parity verification against safe Rust (`INV-17`).
-- `llama_wire_parser`: Untrusted HTTP/1.1 + SSE + JSON stream parsing for `apps/liminika/llama`.
+- `llama_wire_parser`: Untrusted HTTP/1.1 + SSE + JSON stream parsing for `adapters/llm` / `apps/liminika/llama`.
 
 Run on Linux/macOS with nightly `cargo-fuzz`:
 
@@ -198,7 +202,7 @@ cd fuzz && cargo +nightly fuzz run lmnkc_container
 
 ### Three-Layer GitHub Actions CI (`.github/workflows/`)
 
-- **Layer 1 (`ci.yml` — `license-ip-gate` + decoupled `eval-supply-chain-gate`)**: `license-ip-gate` is mandatory on every PR (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `archive/fixtures/` / `archive/eval/benchmarks.md`, fail-closed `cargo deny --locked` across root `deny.toml`, and `cargo run --locked -p xtask -- --check-copyleft`). `eval-supply-chain-gate` audits `archive/eval/candle_eval/deny.toml` on eval-path changes and scheduled runs without blocking unrelated core PRs.
-- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`, `persist-credentials: false`)**: `hygiene-and-arch-check` (`xtask --fix --check`, dynamic workspace + `archive/eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`, and `cargo test --locked -p xtask`), `cpp-build-matrix` (Linux/Windows with `-DLMNK_TEST_SHARED=ON`, Windows `-G "NMake Makefiles"`, and Linux ASan/UBSan), `rust-check-matrix` (Linux/Windows + 8-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + Linux `fuzz/` compile check), `macos-unified-check` (consolidated macOS Rust + C11/C++20 static & shared CTest), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-llm --no-default-features`), `spec-validation` (`examples/spec/`, BLAKE3 + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`).
+- **Layer 1 (`ci.yml` — `license-ip-gate` + decoupled `eval-supply-chain-gate`)**: `license-ip-gate` is mandatory on every PR, push, and weekly `schedule:` run (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `archive/fixtures/` / `archive/eval/benchmarks.md` / `adapters/llm/src/pooling/startup_prior_probes.txt`, offline `xtask --check` frozen SHA-256 + envelope audit on scheduled runs, fail-closed `cargo deny --locked` across root `deny.toml`, and `cargo run --locked -p xtask -- --check-copyleft`). `eval-supply-chain-gate` audits `archive/eval/candle_eval/deny.toml` on eval-path changes and scheduled runs without blocking unrelated core PRs.
+- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`, `persist-credentials: false`)**: `hygiene-and-arch-check` (`xtask --fix --check`, dynamic workspace + `archive/eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check` including offline `CITATION.cff` v1.2.0 schema validation and Static Zero-Use Ratchet, and `cargo test --locked -p xtask`), `cpp-build-matrix` (Linux/Windows with `-DLMNK_TEST_SHARED=ON`, Windows `-G "NMake Makefiles"`, and Linux ASan/UBSan), `rust-check-matrix` (Linux/Windows + 8-crate `wasm32` + `liminika-llm --no-default-features` + `liminika-kit --no-default-features` + AVX2/FMA + rustdoc + Linux `fuzz/` compile check), `macos-unified-check` (consolidated macOS Rust + C11/C++20 static & shared CTest), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-llm --no-default-features` and `liminika-kit --no-default-features`), `spec-validation` (`examples/spec/`, BLAKE3 + Ed25519), and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`).
 - **Layer 3 (`autofix.yml` — standalone workflow)**: On-demand `cargo xtask --fix` + `--sync-maps` refresh committing directly for same-repo branches (with `persist-credentials: false` across all workflows and scoped push header) or uploading an `autofix.patch` artifact for external forks.
 - **Supply-Chain Pinning**: Every third-party GitHub Action across `.github/workflows/` is pinned to an immutable 40-character commit SHA (with version tag comments); when upgrading an action, update it to a verified full commit SHA rather than a mutable tag.

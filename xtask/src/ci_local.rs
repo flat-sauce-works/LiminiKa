@@ -234,12 +234,7 @@ fn run_inprocess_envelope(root: &Path, results: &mut Vec<StepResult>) {
         || {
             let tree = RepoTree::scan(root)?;
             let mut v = gates::run_checks_with_tree(root, &tree);
-            v.extend(render::check_architecture_map_freshness_with_tree(
-                root, &tree,
-            ));
-            v.extend(render::check_verification_map_freshness(root));
-            v.extend(render::check_excision_map_freshness(root));
-            v.extend(render::check_boundary_cell_map_freshness(root));
+            v.extend(render::check_all_generated_artifacts_freshness(root, &tree));
             if v.is_empty() {
                 Ok(())
             } else {

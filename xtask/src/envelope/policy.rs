@@ -347,6 +347,8 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "declassify_constitution",
     "no_raw_string_security_error",
     "envelope_axioms",
+    "allowlist_ratchet",
+    "design_rationale_freshness",
 ];
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files

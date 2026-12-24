@@ -150,6 +150,12 @@ pub fn scan_public_doc_prose(raw_md: &str, rel_path: &str) -> Vec<String> {
         cleaned = cleaned.replace("[!IMPORTANT]", "");
         cleaned = cleaned.replace("[!WARNING]", "");
         cleaned = cleaned.replace("[!CAUTION]", "");
+        let t_clean = cleaned.trim();
+        if (t_clean.starts_with("<!-- BEGIN:AUTO_") || t_clean.starts_with("<!-- END:AUTO_"))
+            && t_clean.ends_with("-->")
+        {
+            cleaned = t_clean.replacen("<!--", "", 1);
+        }
         if cleaned.contains('!') {
             violations.push(format!(
                 "Public doc tone gate: {rel_path}:{lineno}: exclamation mark `!` is forbidden in \
@@ -212,10 +218,20 @@ mod tests {
             "(`magic` member) format signature, category, liminal, heartbeat, synchronize, chr.\n",
             "[![Core: no_std](https://img.shields.io/badge/Core-%23!%5Bno__std%5D-blue.svg)](#arch)\n",
             "Inspired by *Doki Doki Literature Club!* (*Limina* + *Monika*).\n",
+            "<!-- BEGIN:AUTO_ALLOWLIST_SUMMARY -->\n",
+            "<!-- END:AUTO_ALLOWLIST_SUMMARY -->\n",
             "```rust\n// Inside code fence: Oracle! Spine! Step 1B! magic!\n```\n",
         );
         let ok_hits = scan_public_doc_prose(clean_md, "docs/ok.md");
         assert!(ok_hits.is_empty(), "unexpected doc hits: {ok_hits:?}");
+
+        let sneaky_comment = "<!-- BEGIN:AUTO_ALLOWLIST_SUMMARY! -->\n<!-- ordinary comment! -->\n";
+        let sneaky_hits = scan_public_doc_prose(sneaky_comment, "docs/sneaky.md");
+        assert_eq!(
+            sneaky_hits.len(),
+            2,
+            "expected both sneaky `!` caught: {sneaky_hits:?}"
+        );
 
         // Paired positive controls for two-stage normalized variants & `.chr` extension.
         let variant_cases = [

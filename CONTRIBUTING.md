@@ -2,7 +2,7 @@
 
 LiminiKa is a personal, experimental playground exploring domain-agnostic boundary control runtimes and local LLM steering. Code is dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** and documentation under **[CC BY 4.0](LICENSE-CC-BY-4.0)** so that anyone can freely explore, reuse, or take the ideas in their own direction.
 
-For a concise summary of crate boundaries, hard invariants, and verification commands, see [`AGENTS.md`](./AGENTS.md), [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md), and [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md).
+For a concise summary of crate boundaries, hard invariants, design rationale, and verification commands, see [`AGENTS.md`](./AGENTS.md), [`docs/guides/design_rationale.md`](./docs/guides/design_rationale.md), [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md), [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md), and [`docs/maps/ALLOWLIST_MAP.md`](./docs/maps/ALLOWLIST_MAP.md).
 
 ## Fork-First Approach
 
@@ -11,6 +11,7 @@ LiminiKa is built openly under permissive licenses so you can explore, remix, or
 Upstream contributions are kept intentionally light, welcoming, and low-pressure:
 
 - **What fits upstream well**: Bug reports, focused bug fixes, typos, documentation improvements, and ideas, questions, or links to your fork shared in **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** or **[GitHub Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** (English or Japanese are both welcome).
+- **Fortress Core, Open Ecosystem**: Keeping licensing and intellectual property clean (`license-ip-gate`) is the sole mandatory gate. Tests, static `xtask` gates, and auto-generated maps exist as a **safety net** so humans and AI-assisted contributors can experiment boldly without silently breaking confinement or portability. Draft or red experimental PRs are welcome for discussion and learning; upstream merges remain at the maintainer's discretion, and forking is always encouraged.
 - **No merge guarantee**: To keep upstream focused and nimble during ongoing experiments, uncoordinated feature PRs or PRs that pull the design in a different direction may be left unmerged or closed—even when the implementation is solid. You are always warmly encouraged to keep growing the idea in your own fork and share it in Discussions.
 - **No obligation**: Aside from keeping licensing and intellectual property clean, there are no deadlines, review SLAs, or maintenance obligations for either contributors or the author.
 
@@ -37,10 +38,10 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 - **5-tier, 17-crate unified workspace** (governed by `xtask/` `Envelope` with `<= 4` immediate subdirectories per non-exempt directory):
   - `substrate/` (`abstraction/{liminal,kernel,core}` + `interpretation/{spec,codec,runtime,ffi}`) stays 100% domain-agnostic with zero LLM code and zero external dependencies (`Law R2 = 0`, `Law R3 = 0`).
   - `substrate/abstraction/*`, `substrate/interpretation/{spec,codec,runtime}`, and `adapters/{projection,llm}` remain zero external dependencies and zero OS I/O (`8` WASM-compatible crates).
-  - `platform/crypto` is the sole crate permitted external cryptographic dependencies (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`); never add custom crypto. `platform/{fs,crypto,net,process}` remain permanently frozen single-capability layers strictly over `liminika-codec` (`0 runtime`, `0` cross-platform or adapter dependencies).
+  - `platform/crypto` is the sole crate permitted external cryptographic dependencies (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`); never add custom crypto. `platform/{fs,crypto,net,process}` confine environment-dependent OS and cryptographic logic into four single-capability layers strictly over `liminika-codec` (`0 runtime`, `0` cross-platform or adapter dependencies).
   - `substrate/interpretation/ffi` depends strictly on `substrate/abstraction/{liminal,kernel,core}` (`0` external deps, `0` codec/runtime dep, `0` alloc, `0` float, `0 void*`).
-  - `apps/liminika/{cli,kit,llama}` wire official `R2` workflows over `substrate/` + `adapters/` + `platform/` (`liminika-kit` keeps `0` direct OS I/O in `src/`, `Law R2 = 0`, `Copy` `KitError`, and zero synthetic `Clearance` forging).
-- **Unsafe code policy**: All 16 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `19` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
+  - `apps/liminika/{cli,kit,llama}` wire official `R2` workflows over `substrate/` + `adapters/` + `platform/` (`liminika-kit` defaults to `default = ["llama"]` with `--no-default-features` non-LLM support, `0` direct OS I/O in `src/`, `Law R2 = 0`, `Copy` `KitError`, and zero synthetic `Clearance` forging; `liminika-llama` keeps `0 platform/{fs,crypto,process}`).
+- **Unsafe code policy**: All 16 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `18` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
 - **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in `substrate/abstraction/liminal/src/invariants.rs` and each crate's `invariants.rs`.
 - **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, or `adapters/llm/src/pooling/startup_prior_probes.txt`.
 - **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `< 2,000` prod LOC/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
@@ -73,13 +74,14 @@ cargo xtask --check-copyleft
 cargo xtask --check-cpp
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
 ```
 
 ### Native C11 / C++20 C-ABI Checks (`ffi/`)
 
-Build `liminika-ffi` in release mode first so CMake can link all 17 exported symbols (on Windows, run inside a Visual Studio x64 Developer Command Prompt / `vcvars64.bat`):
+Build `liminika-ffi` in release mode first so CMake can link all 18 exported symbols (on Windows, run inside a Visual Studio x64 Developer Command Prompt / `vcvars64.bat`):
 
 ```bash
 cargo build --locked --release -p liminika-ffi

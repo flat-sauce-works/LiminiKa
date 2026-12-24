@@ -7,9 +7,9 @@
 use std::path::Path;
 
 use crate::envelope::{
-    ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH, EXCISION_MAP_REL_PATH, EXCISIONS,
-    ExcisionRecord, ExcisionTier, MAX_PERMANENT_EXCISIONS, VERIFICATION_MAP_REL_PATH,
-    WIRE_SSOT_REL_PATH,
+    ALLOWLIST_MAP_REL_PATH, ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH,
+    EXCISION_MAP_REL_PATH, EXCISIONS, ExcisionRecord, ExcisionTier, MAX_PERMANENT_EXCISIONS,
+    VERIFICATION_MAP_REL_PATH, WIRE_SSOT_REL_PATH,
 };
 use crate::scanner::{read_abi_version_hex, read_workspace_version};
 
@@ -69,7 +69,8 @@ pub fn render_excision_map_md(repo_root: &Path) -> String {
          > Reverse-lookup CLI: `cargo xtask --why-locus <query>`.\n\
          > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`{ARCHITECTURE_MAP_REL_PATH}`) | \
          [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`{VERIFICATION_MAP_REL_PATH}`) | \
-         [BOUNDARY_CELL_MAP.md](./BOUNDARY_CELL_MAP.md) (`{BOUNDARY_CELL_MAP_REL_PATH}`).\n\n\
+         [BOUNDARY_CELL_MAP.md](./BOUNDARY_CELL_MAP.md) (`{BOUNDARY_CELL_MAP_REL_PATH}`) | \
+         [ALLOWLIST_MAP.md](./ALLOWLIST_MAP.md) (`{ALLOWLIST_MAP_REL_PATH}`).\n\n\
          Summary: **{total}** active excision guards (**{perm_count} / {MAX_PERMANENT_EXCISIONS}** \
          Permanent, **{mig_count}** time-bounded Migration) enforcing **{total_paths}** deleted-path \
          tombstones, **{total_idents}** exact-identifier tombstones, and **{total_docs}** doc/comment \

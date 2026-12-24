@@ -1,16 +1,16 @@
 # Adapters & External Applications
 
-LiminiKa separates its domain-agnostic pure substrate (`substrate/`), pure official domain adapters (`adapters/`), four permanently frozen physical capability layers (`platform/{fs,crypto,net,process}`), and official application shells (`apps/liminika/`). External applications—such as desktop companions, game AI controllers, robotics supervisors, or embedded runtimes—live in their own repositories and depend on an official app shell, a pure adapter, a platform layer, or the core substrate directly.
+LiminiKa separates its domain-agnostic pure substrate (`substrate/`), pure official domain adapters (`adapters/`), four capability layers confining environment-dependent OS and crypto logic (`platform/{fs,crypto,net,process}`), and official application shells (`apps/liminika/`). External applications—such as desktop companions, game AI controllers, robotics supervisors, or embedded runtimes—live in their own repositories and depend on an official app shell, a pure adapter, a platform layer, or the core substrate directly.
 
 ```text
 [Your External App Repo]
         |
-        +--> apps/liminika/kit (`liminika-kit`)            # 5 minimal R2 workflow facades (Session, Slot Seal, Broadcast, Replay/ddmin, Clearance-gated Loopback; 0 direct OS I/O, Law R2 = 0)
-        +--> apps/liminika/llama (`liminika-llama`)        # 0-ext loopback HTTP/SSE client wired over adapters/llm + platform/{net,process}
+        +--> apps/liminika/kit (`liminika-kit`)            # 5 minimal R2 workflow facades (default=["llama"]; --no-default-features non-LLM; 0 direct OS I/O, Law R2 = 0)
+        +--> apps/liminika/llama (`liminika-llama`)        # 0-ext permit-gated loopback HTTP/SSE client wired over adapters/llm + platform/net (`0 platform/{fs,crypto,process}`)
         +--> adapters/llm (`liminika-llm`)                 # Pure 0-ext, 0-OS-I/O, WASM LLM adapter (ConfinedText, StreamSketcher, BoundaryBudgetPacker, EventSink, pure wire + StreamArbiter)
         +--> adapters/projection (`liminika-projection`)   # 0-dep WASM continuous geometry, PCA, null calibration, SimHash, Procrustes, Gram alignment
         +--> substrate/{abstraction,interpretation}/*      # Domain-agnostic pure substrate (0 LLM, 0 ext deps, 0 OS I/O, WASM-ready)
-        +--> platform/{fs,crypto,net,process}              # 4 frozen single-capability layers over `codec` only (FsSlotStore, 6 audited crypto crates, loopback net, verified process)
+        +--> platform/{fs,crypto,net,process}              # 4 environment-isolation capability layers over `codec` only (FsSlotStore, 6 audited crypto crates, loopback net, verified process)
         +--> substrate/interpretation/ffi (`liminika-ffi`) # Native C11 / C++20 18-fn / 36-POD 0x0000_0A00 C-ABI + ffi/abi_manifest.json
 ```
 
@@ -28,7 +28,7 @@ liminika-llm = { path = "../LiminiKa/adapters/llm" }
 ```
 
 **Two-layer hybrid inference boundary & two-zone confinement**:
-- **Surface contour & pure sidecar micro-components (`--no-default-features` compatible, `0 std::fs`)**: `LlmContourProjector` (`contour.rs`, `.lmnkc`-free), type-level `ConfinedText` (`confinement.rs`), calibrated `StreamSketcher` (`sketcher.rs`), deterministic 0-bit non-interfering `BoundaryBudgetPacker` (`packer.rs`), string-free `EventSink` (`diagnostics.rs`), pure `R1` wire framing (`wire_error::LoopbackTarget`, `json_stream`, `wire`, `http`), and the 3-stage `StreamArbiter` project `BoundaryPulse`, `CrossKindTension`, `KernelDecision`, or `StepOutcome` without requiring `.lmnkc` calibration caches or OS network sockets. Thin `apps/liminika/llama` pairs these primitives with `platform/net` loopback TCP and a fail-closed KV taint latch, while `apps/liminika/kit` bundles five minimal `R2` facades (Session/Blueprint, Per-File Slot Seal, Broadcast Confinement, Level-1/Level-2 Replay + `ddmin --map`, and authentic-`Clearance`-gated Loopback Inference & Verified Process Launch) for out-of-tree apps.
+- **Surface contour & pure sidecar micro-components (`--no-default-features` compatible, `0 std::fs`)**: `LlmContourProjector` (`contour.rs`, `.lmnkc`-free), type-level `ConfinedText` (`confinement.rs`), calibrated `StreamSketcher` (`sketcher.rs`), deterministic 0-bit non-interfering `BoundaryBudgetPacker` (`packer.rs`), string-free `EventSink` (`diagnostics.rs`), zero-per-token-alloc pure `R1` wire framing (`wire_error::LoopbackTarget`, `json_stream`, `wire`, `http`), and the 3-stage `StreamArbiter` project `BoundaryPulse`, `CrossKindTension`, `KernelDecision`, or `StepOutcome` without requiring `.lmnkc` calibration caches or OS network sockets. Thin `apps/liminika/llama` pairs these primitives with `platform/net` permit-gated loopback TCP (`EgressPermit` / `LoopbackConfinedPermit`) and a fail-closed KV taint latch (`0 platform/{fs,crypto,process}`), while `apps/liminika/kit` (`default = ["llama"]`; `--no-default-features` for non-LLM hosts) bundles five minimal `R2` facades (Session/Blueprint, Per-File Slot Seal with `SlotRecoveryAction` & `replace_keys`, Broadcast Confinement, Level-1/Level-2 Replay over automatic 2-zone `IngressRing` + `ddmin --map`, and authentic-`Clearance`-gated Loopback Inference & Verified Process Launch) for out-of-tree apps.
 - **Deep RoPE steering layer (`steerer.rs`, `Clearance<Action>`-gated)**: `DeepRopeSteerer` strictly requires a borrowed `Lv.1`-minted `&Clearance<Action, JunctionMatchInfo>` witness into `liminika_core::scale_authorized(...)` before computing norm-preserving per-head RoPE phase deltas over a verified `.lmnkc` `CalibrationProfile`.
 
 **Single-space adapter flow (`--no-default-features` compatible)**:
@@ -94,7 +94,7 @@ For C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts that cannot call R
 
 ## 4. Related Documents
 
-- [Architecture Overview](../guides/architecture.md) | [Live Workspace Map](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](../maps/VERIFICATION_MAP.md) | [Topological Excision Map](../maps/EXCISION_MAP.md) | [Boundary Cell Map](../maps/BOUNDARY_CELL_MAP.md)
+- [Architecture Overview](./architecture.md) | [Design Rationale](./design_rationale.md) | [Live Workspace Map](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](../maps/VERIFICATION_MAP.md) | [Topological Excision Map](../maps/EXCISION_MAP.md) | [Boundary Cell Map](../maps/BOUNDARY_CELL_MAP.md) | [Allowlist & Exception Map](../maps/ALLOWLIST_MAP.md)
 - [Declarative `.lmnk` Specification](../specs/lmnk_spec.md)
 - [Container & Package Specification](../specs/container_spec.md)
 - [Getting Started](./getting_started.md) & [Testing & Verification](./testing.md)

@@ -1,0 +1,138 @@
+# LiminiKa Design Rationale & Engineering Principles
+
+This document records the durable architectural axioms, rejected design paths, cross-OS traps, and community review principles behind LiminiKa. It is written for both human contributors and automated engineering tools so design intent stays legible without duplicating live tables from the five auto-generated maps:
+[`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) |
+[`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md) |
+[`BOUNDARY_CELL_MAP.md`](../maps/BOUNDARY_CELL_MAP.md) |
+[`EXCISION_MAP.md`](../maps/EXCISION_MAP.md) |
+[`ALLOWLIST_MAP.md`](../maps/ALLOWLIST_MAP.md).
+
+---
+
+## 1. Epistemological Scope & Unified Monotonic Boundary Cut Axis
+
+### 1.1 Formal Interior (`R0`/`R1`) vs. Undefinable Reality Outside `liminal`
+
+Every formal axiom in LiminiKa holds strictly inside **Abstraction (`R0`)** and **Interpretation (`R1`)**. Concrete neural forward passes, operating systems, physical hardware, and human intent remain **undefinable realities outside `liminal`** (`False` / `Unclassified<T>`):
+
+- **External input quarantine (`Unclassified<T>`)**: Raw inputs from outside the formal boundary enter wrapped in `Unclassified<T>` and can be promoted to at most `Lacuna::Exterior` (epistemological exteriority) by an interpretation boundary. They drop to `Lacuna::Undefined` strictly when an invariant, framing rule, or safety contract is violated. Epistemological exteriority (`Exterior`) and runtime failure (`Undefined`) are never conflated.
+- **Honest scope of `O(1)` control**: Deterministic `liminal` classification, `Shadow` pruning, and 3-stage `StreamArbiter` control eliminate redundant routing, invalid side effects, and tainted egress in `O(1)` integer time. They do **not** bypass or replace continuous neural forward passes when an external LLM must process distinct prompts. Keeping this line between discrete control and continuous inference explicit prevents overstated claims and overfitting.
+
+### 1.2 Primitive Binary Cut `liminal` -> Minimal 4-Valued `Lacuna` & Plane Separation
+
+The primitive operation of the substrate is a **binary cut (`liminal`)** separating an admitted side (`True`) from its complement (`False`). Four-valued `Lacuna` (`Unobserved < Interior < Exterior < Undefined`) is a minimal fold of binary cuts, governed by two distinct composition laws that must never be mixed:
+
+1. **Orthogonal parallel product (`2 x 2`)**: Independent binary axes compose cleanly into four quadrants, generating the four colorless root domains (`Active | Passive x Internal | External` -> `State`, `Contact`, `Trace`, `Verify`) and the four file formats (`Portable | Local x Truth | Disposable` -> `.lmnk`, `.lmnkp`, `.lmnkl`, `.lmnkc`).
+2. **Priority-ordered nested guard (`max`)**: Sequential cuts (`Undefined > Unobserved > Exterior > Interior`) form an acyclic bounded join-semilattice (`fold_lossless = max`, [`INV-07`](../maps/VERIFICATION_MAP.md)). Parallel bitwise OR (`|`) is strictly forbidden for folding `Lacuna` codes because `Interior (0b01) | Exterior (0b10) = Undefined (0b11)` would turn normal external contact into a fatal fault.
+
+Binary and 4-valued folds govern strictly the **Control Plane** (admission, confinement, state transitions, and isolation). The **Data and Diagnostic Plane** preserves full resolution inside typed `Err(Reason)` payloads (`#[non_exhaustive]` boundary error enums, `SlotRecoveryAction`, 4-band C-ABI status codes, `FirstDivergenceCell`, and 64 B trace/pulse records) so operators can still diagnose and recover encrypted local state years later.
+
+**Flat Concrete-Type Aperture for Dynamic Depth**: Instead of nested generic wrappers (`Liminal<Liminal<T>>`) or blanket framework traits that bake depth into compile-time types and bloat `Lv.0`, LiminiKa fixes a flat single-step aperture (`Clearance`, `Lanes4`, `64 B LacunaRuleTable`, `StateMask256`, width-4 `Shadow`, and `const fn` closure checks) analogous to fixed-width CPU registers, and scales dynamically by iterating that aperture over flat CSR graphs (`TopologyGraph`) and paged slots (`PageManager`) at `0 B` per-space GPU VRAM growth ([`INV-19`](../maps/VERIFICATION_MAP.md)).
+
+### 1.3 Four Stages of Monotonic Boundary Cut
+
+1. **Stage 1 -- Cognitive Cut, 3-Depth `Release`, and `InExecution <-> OutOfExecution`**:
+   - Visibility narrows monotonically along `Envelope (100%) -> Runtime (graph) -> WindowFrame (+-4) -> Zone (PublicOnly) -> Shadow (active_mask)`.
+   - Closing an observed locus (`1 -> 0`) separates into three irreversible depths: (a) *Static cognitive cut* (`MaskToUnobserved` / `active_mask = 0`, zero side effects), (b) *RAM Residency Release* (scrubs resident memory, leaves disk intact, runtime-autonomous), and (c) *Disk Persistent Release* (crash-safe removal of all 4 local slot artifacts, gated strictly on a `Human` witness).
+   - Zero-cognitive scope enforces physical **Zero-Touch** (`0 B` and zero iteration over confined state under `PublicOnly`, [`INV-09`](../maps/VERIFICATION_MAP.md)) without suppressing `required_mask` or `Undefined` (`FrameBoundary<Src, Dst>` + `Suspended(FaultIsolated)` latch).
+   - Live mutable state transitions belong strictly to **`InExecution`** (single CAS path in `shadow_tx/`); initialization, read-only observation, codecs, offline `Verify`, benchmarks, and disk release belong to **`OutOfExecution`**.
+2. **Stage 2 -- Open-World `Lacuna` vs. Closed-World Exclusive Domains (Two-Stage Lock)**:
+   - Observation boundaries where `Unobserved` (OOD `KL = 0`) and `Exterior` (forward-compatible framing) carry meaning retain 4-valued `Lacuna`.
+   - Statically binary execution/isolation domains (safe vs. `unsafe`, pure vs. OS I/O, `Public` vs. `Confined`, integer vs. float) use a **Positive-Only Cut** with a two-stage lock: (1) Rust type-level sealing (opaque newtypes, sealed constructors, `compile_fail` witnesses) plus (2) static `xtask` `RustIr` enforcement blocking local escapes inside function bodies (`EA-01..EA-05`).
+3. **Stage 3 -- `Shadow` Convergence & Monotonic State Transition (`Reserved -> Active | Disabled`)**:
+   - Admitted candidates evaluate inside strict width-4 zone-typed `Shadow` frames separating `Evaluated(None)` from `Undefined`.
+   - The 4-tuple CAS commits strictly on the positive precondition (`Reserved -> Active`) and drops the entire complement to `Disabled` (zero state mutation + `EA-04` full-capacity scrub, [`INV-11`](../maps/VERIFICATION_MAP.md)).
+4. **Stage 4 -- Path Stripping, Relative Complement, and Counterfactual Mirroring (`OutOfExecution`)**:
+   - Macro `R1` paths (`PathBound<T>`) are stripped via `strip_path() -> Pathless<T>` before entering micro `R0` tables, `R2` platform layers, or C-ABI outputs so internal hierarchy never leaks.
+   - Complement operations over `StateMask256` (`M_U + M_I + M_E + M_Undef = 1_256`, pairwise disjoint) are always taken as a **relative complement** (`!M_s & U_admitted`) restricted to the admitted cognitive/zone universe, preventing inactive-lane or confined-state inference.
+   - Offline `Verify` and test suites apply **counterfactual mirror checks** along two laws: symmetry/antisymmetry between valid alternatives (asymmetry exposes a bug or missing `liminal` cut) and absorption for `Undefined`/security vetoes (any veto must remain rejected in the mirrored run, catching fail-open defects).
+
+---
+
+## 2. Core Structural Decisions & Why
+
+- **Four-axis version separation**: Crate SemVer (`Cargo.toml`), outer C-ABI / container framing (`0x0000_0A00`), internal self-contained payload schemas (`v1` for `SpaceStateMeta` / `.lmnkc` / `ddmin --map` JSON), and cryptographic scheme IDs (`header_bytes: u16` PQ self-framing + slice signing ports) evolve independently so a post-quantum signature swap or internal schema refinement never forces an unrelated ABI break.
+- **Four environment-isolation capability layers (`platform/{fs,crypto,net,process}`)**: `R0`/`R1` code, artifacts, and tests stay 100% environment-independent; OS- and crypto-dependent mechanics are confined strictly inside four single-capability parent layers over `liminika-codec` only (`0 runtime`, `0` cross-platform or adapter deps, `Law R2 = 0`, [`INV-21`](../maps/VERIFICATION_MAP.md)). Internal subdivision inside a parent layer is permitted without adding new top-level platform crates.
+- **Two-zone confinement (`Public` vs. `Confined`)**: Separate resident LRU pools, separate telemetry/recall/trace/ingress rings, move-only redacted types with `EA-04` `Drop` scrubbing, and irreversible `BroadcastProfile` locking guarantee 0-bit paired-world non-interference ([`INV-09`](../maps/VERIFICATION_MAP.md), [`CELL-26`](../maps/BOUNDARY_CELL_MAP.md)).
+- **Width-4 invariant frame**: A universal width-4 frame (`Lanes4`, `64 B LacunaRuleTable`, width-4 `Shadow`, `ProvenancePin4`, `MAX_LAYER_PARENTS = 4`, `<= 4` immediate subdirectories) fits one cache line, keeps worst-case branch/DAG bounds constant, and stays closed under narrowing, 4-to-1 fold, cross-frame handoff, and two-zone composition.
+- **Non-LLM generality**: `substrate/` (`abstraction/*` + `interpretation/*`) contains zero LLM, database, GUI, or network terms, allowing embedded, robotics, or game-control hosts to consume the same zero-alloc kernel, `liminika-kit --no-default-features`, or 18-function C-ABI (`ffi/abi_manifest.json`) without LLM coupling.
+- **Immutable `CELL-01..CELL-36` leaf IDs**: Existing [`BOUNDARY_CELL_MAP.md`](../maps/BOUNDARY_CELL_MAP.md) leaf IDs are permanent audit coordinates; future scaling beyond 40 cells uses non-breaking `MacroCell -> <=4 SubCell` grouping rather than renumbering historical cells.
+- **Dual write-only projection (anti-rot design)**: Single SSOT ledgers (`xtask/src/envelope/`, `.lmnk`, `invariants.rs`, C headers) project write-only into generated maps, `ffi/abi_manifest.json`, and this document's sentinel block. Runtime code never reads generated Markdown maps (`Human > Envelope > System`), and `xtask` never links workspace runtime crates.
+
+---
+
+## 3. Allowlist Discipline
+
+Every exception to a Default-Deny rule is treated first as a **missing `liminal` cut signal**: before adding an allowlist entry, ask whether introducing one clean type boundary eliminates the exception entirely (for example, separating `LoopbackConfinedPermit` from `EgressPermit` rather than weakening `EgressPermit`). At the same time, OS-specific implementation quirks (such as macOS `/var` root symlinks or Windows Defender sharing-violation retries) are intentionally isolated in [`ALLOWLIST_MAP.md`](../maps/ALLOWLIST_MAP.md) instead of causing artificial type explosion.
+
+To prevent allowlists from decaying into stale exemptions:
+
+- **Static Zero-Use Ratchet (`cargo xtask --check`)**: Any allowlisted OS capability (`std::{fs,net,time,process,os,env}`), FFI `unsafe` file, declassification call file, declared external dependency, or `GLOBAL_IGNORE_ALLOWLIST` entry that drops to zero actual uses fails closed immediately ([`INV-20`](../maps/VERIFICATION_MAP.md)).
+- **Counterfactual ablation in tests (`LawEnvelope`), zero production toggles**: Necessity proofs for Layer 2 semantic exceptions live strictly in `cargo test` against strict baselines. Production code must never add bypass flags or test-only allowlist disable toggles.
+
+<!-- BEGIN:AUTO_ALLOWLIST_SUMMARY -->
+> Auto-synced by `cargo xtask --sync-maps` from `xtask/src/envelope/` (verified read-only by `cargo xtask --check`). Full ledger: [ALLOWLIST_MAP.md](../maps/ALLOWLIST_MAP.md).
+
+| Allowlist Axis | Current Allocation | Enforcement |
+| :--- | :--- | :--- |
+| Audited FFI `unsafe` | `7` files / cap `<= 18` blocks | `EA-03` + Static Zero-Use Ratchet |
+| External dependencies (`platform/crypto` only) | `6` audited crates (`16/17` crates at `0`) | `dag` + `cargo deny` + Zero-Use Ratchet |
+| Default-Deny OS files (`fs`/`net`/`time`/`process`) | `3` / `1` / `1` / `3` src files | `EA-01` + Static Zero-Use Ratchet |
+| Declassification call cap | `4` files / cap `<= 5` calls | `declassify_constitution` + Zero-Use Ratchet |
+| Authorized manual `#[ignore]` probes | `2` entries | `GLOBAL_IGNORE_ALLOWLIST` bidirectional |
+| Layer 2 semantic exceptions | `6 / 8` (`3` Verified, `3` PendingR5Audit) | `allowlist_ratchet` FK-JOIN |
+<!-- END:AUTO_ALLOWLIST_SUMMARY -->
+
+---
+
+## 4. Negative Knowledge (Rejected Designs & Why)
+
+The patterns below were evaluated and intentionally rejected (specific excised identifiers and reconstruction triggers live in [`EXCISION_MAP.md`](../maps/EXCISION_MAP.md)):
+
+- **Unauthenticated section-table framing**: Leaving section kind or flags outside header digest coverage allows structural tampering without breaking payload checksums. Unified `LMNK` covers the canonical 60 B header and `section_table_crc32` fail-closed.
+- **Speculative rollback / undo mutation logs**: Mutating live runtime state mid-turn and attempting to undo on error caused subtle eviction-callback ordering and resident-leak bugs. Replaced by Tree-Borrows-style monotonic `Reserved -> Active | Disabled` staging with deferred `on_slot_evicted`.
+- **Single global epoch counter across zones**: Sharing one turn counter between `Public` and `Confined` spaces leaks confined activity into `PublicOnly` observations (`1`-bit side channel). Public and confined planes maintain disjoint epochs, rings, and warm pools.
+- **Binding topology CRC32 or host paths into Slot Seal AAD**: Coupling outer AEAD associated data to mutable relative paths or topology CRCs breaks cross-machine moves and masks structural corruption vs. schema mismatch. `LMSL` uses Pathless `space_binding_blake3` in outer AAD and verifies `topology_crc32` inside encrypted `SpaceStateMeta` v1.
+- **JSON manifest wrapping inside `.lmnkp` packages**: Double-wrapping blueprints in JSON manifests required a parser surface and raw `String` errors. `.lmnkp` uses a direct 64 B-aligned Store-ZIP with binary `integrity.lmnkhash` / `signature.lmnksig` envelopes and a `Copy` `LmnkPackageError`.
+- **Raw constructors on capability permits or synthetic test backdoors**: Any public or `cfg(test)` constructor bypassing `step_kernel_validated` turns affine `Clearance` enforcement into advisory convention. All permits consume real `Lv.1` clearances and validate `JunctionMatchInfo` fail-closed.
+- **Mutable global caches or wall-clock temp naming in OS layers**: Caching filesystem metadata invites TOCTOU symlink races, and timestamped temp dirs collide under parallel test execution. `path_guard` walks uncached top-down and `SddlTempDirGuard` derives 128-bit unpredictable names with zero `std::time` references.
+- **Hardcoded physical hardware tiers or model-specific probes in `substrate/`**: Coupling control logic to one GPU VRAM tier or model name destroys portability. Physical headroom derives dynamically via `BoundBank` and `ResourceBroker` (`AxisId(0..8)`).
+
+---
+
+## 5. Reproducible Cross-OS & Toolchain Traps
+
+- **Ubuntu `rust-coreutils` leaf symlinks**: On newer Ubuntu images, `/usr/bin/true` can be a leaf symlink. Production `validate_executable_path` keeps leaf-symlink rejection strict; Unix launcher tests resolve a verified non-symlink OS binary and run a dedicated leaf-symlink negative control.
+- **Elevated Windows Server (`runneradmin`) ACL & NTFS quirks**: Elevated accounts retain inherited/explicit `BA`/`SY`/`CO`/`CG` ACEs and emit trailing `S:` SACLs in `icacls /save` (UTF-16LE without BOM). `platform/process/src/acl.rs` strips non-owner SIDs in two passes, parses SDDL locale-independently, tolerates trailing `S:` after strict `D:P(A;;FA;;;<owner>)`, and `platform/fs/src/fs_io.rs` retries bounded `ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION` on post-`icacls` `share_mode(0)` opens.
+- **Cross-OS case folding & Unicode normalization**: macOS APFS and Windows NTFS fold ASCII case (and macOS NFD/NFC) while Linux ext4 is byte-exact. `PathCollisionIndex` and `path_guard` enforce uniform cross-OS collision rejection while preserving valid non-ASCII host root paths.
+- **Rust `1.100.0` `MaybeUninit` & `EA-03` constraints**: `MaybeUninit::write_filled` is unstable on MSRV `1.100.0` and `assume_init` is banned in `liminika-ffi`. Initialize caller-owned buffers via `write_copy_of_slice`, `.fill(MaybeUninit::new(0))`, and safe `encode_container_into_uninit`.
+- **Windows MSVC CMake PDB locking (`C1902`)**: Run native C11/C++20 CTest inside `vcvars64.bat` with `-G "NMake Makefiles"`, `-DCMAKE_POLICY_DEFAULT_CMP0141=NEW`, and `-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded`.
+- **Isolated `fuzz/` lockfile hygiene**: Never commit or leave `fuzz/Cargo.lock` in the tree (`ALLOWED_REPO_LOCKFILES` enforces strictly root `Cargo.lock` and `archive/eval/candle_eval/Cargo.lock`).
+
+---
+
+## 6. 12-Perspective Self-Review Rubric & "Fortress Core, Open Ecosystem" Ethos
+
+### 6.1 12-Perspective Review Rubric & 3-Tier Arbitration
+
+Significant design and code changes are evaluated across 12 perspectives under a strict 3-tier arbitration hierarchy:
+
+1. **Tier 1 -- Non-Negotiable (zero compromise for convenience or speed)**:
+   - **(1) Security**: non-forgeable clearances/permits/`RuntimeId`, ACL/symlink/TOCTOU safety, constant-time checks, `INV-11` error atomicity, `EA-01..EA-05` closure.
+   - **(2) Privacy**: two-zone `Public`/`Confined` separation, `INV-09` Zero-Touch 0-bit NI, `EA-04` full-capacity `Drop`/stack scrubbing, zero host-path or metadata leaks.
+   - **(9) Environment-Independence & Portability**: 4 axes -- target/arch (`#![no_std]`, `wasm32`, 32/64-bit `alignof(u64)`), host context (zero locale/TZ/umask/privilege/non-ASCII-root assumptions), concurrency/load determinism, and hardware-profile independence; all environment-dependent logic confined strictly to `platform/{fs,crypto,net,process}`.
+   - **(12) License & IP Cleanliness (one-way ratchet)**: code `MIT OR Apache-2.0`, docs `CC BY 4.0`, zero copyleft, zero vendored proprietary data, `cargo deny`, `--check-copyleft`, 2-line path + SPDX headers.
+2. **Tier 2 -- Long-Term Freeze Priority**:
+   - **(4) Future-Proofing**: 4-axis version separation, `align(8)`/`reserved_tail` Prefix-Compat, PQ self-framing, `#[non_exhaustive]` errors.
+   - **(10) Generality**: 100% domain-neutral `substrate/`, concrete Micro/Meso/Macro separation.
+   - **(11) Axiom Alignment**: derive behavior naturally from `Unclassified x Lacuna`, `PathBound -> Pathless`, Width-4, and Tree-Borrows monotonicity -- adopted only when it subtracts complexity (never gratuitous abstraction).
+3. **Tier 3 -- Reconciliation via Subtraction**:
+   - **(3) Long-Term Ops** (5-year recovery, crash consistency, weekly CI `cargo deny`), **(5) Maintainability** (kill/collapse before split, single SSOT, `< 2,000` prod LOC), **(6) Usability / DX** (fail-closed defaults, `Send + Sync`, actionable error enums), **(7) Extensibility** (`liminika-kit --no-default-features`, `liminika-llm --no-default-features`, open fork bands), and **(8) Optimization** (`0 alloc` hot paths, lean stack, `0 B` per-space VRAM growth).
+
+### 6.2 "Fortress Core, Open Ecosystem" Community Ethos
+
+LiminiKa pairs a tightly verified core with a low-pressure, fork-first community model (see [`CONTRIBUTING.md`](../../CONTRIBUTING.md)):
+
+- **License & IP cleanliness is the sole mandatory gate**: Keeping the repository permanently open under `MIT OR Apache-2.0` (code) and `CC BY 4.0` (docs) via `license-ip-gate` is the only non-negotiable requirement on contributions.
+- **Tests and `xtask` are a safety net, not a gatekeeping wall**: Static envelopes, DST harnesses, and auto-generated maps exist so humans and AI-assisted contributors can experiment boldly and catch subtle confinement or portability regressions early.
+- **Draft and experimental PRs are welcome; upstream merges stay maintainer discretion**: Red or work-in-progress exploratory PRs and Discussions threads are always welcome for learning and feedback. Because upstream keeps a narrow personal scope, forking remains the fastest path for independent extensions.

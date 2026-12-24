@@ -1229,6 +1229,29 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 gate_id: "excisions",
                 file: "xtask/src/gates/excisions.rs",
             },
+            VerificationAnchor::XtaskGate {
+                gate_id: "allowlist_ratchet",
+                file: "xtask/src/gates/allowlist.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "design_rationale_freshness",
+                file: "xtask/src/gates/allowlist.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/allowlist.rs",
+                fn_name: "static_zero_use_ratchet_detects_unused_capabilities_and_deps_and_accepts_live_uses",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/allowlist.rs",
+                fn_name: "semantic_exception_fk_join_rejects_ghost_symbol_and_cap_overflow",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/allowlist.rs",
+                fn_name: "design_rationale_fk_join_catches_broken_links_and_unknown_ids_with_zero_false_positives",
+                allow_ignored: false,
+            },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/excisions.rs",
                 fn_name: "positive_and_negative_controls_for_three_layer_tombstone_gate_and_why_locus",

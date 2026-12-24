@@ -9,6 +9,7 @@
 //! prohibition, global `#[ignore]` allowlist, external-tool CI contracts, and invariant anchor
 //! integrity. Strictly independent of [`crate::render`].
 
+mod allowlist;
 mod axioms;
 mod boundary_coverage;
 mod c_header_parity;
@@ -27,6 +28,7 @@ mod wire_audit;
 
 use std::path::Path;
 
+use self::allowlist::{check_allowlist_and_semantic_exceptions, check_design_rationale_fk_join};
 use self::axioms::check_envelope_axioms;
 use self::boundary_coverage::check_external_boundary_coverage;
 pub use self::c_header_parity::check_c_header_constant_parity;
@@ -82,6 +84,8 @@ pub fn run_checks_with_tree(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     violations.extend(check_external_boundary_coverage(repo_root, tree));
     violations.extend(check_wire_and_c_abi_contracts(repo_root, tree));
     violations.extend(check_excision_tombstones(repo_root, tree));
+    violations.extend(check_allowlist_and_semantic_exceptions(repo_root, tree));
+    violations.extend(check_design_rationale_fk_join(repo_root));
     violations
 }
 

@@ -7,6 +7,7 @@
 //! dependencies on `gates/`, `render/`, or `scanner`). Downstream gates and write-only renderers
 //! read exclusively from this single boundary gateway.
 
+pub mod allowlist;
 pub mod axioms;
 pub mod boundary_cells;
 pub mod excisions;
@@ -15,6 +16,11 @@ pub mod policy;
 pub mod wire;
 pub mod workspace;
 
+pub use self::allowlist::{
+    ALLOWLIST_MAP_REL_PATH, DESIGN_RATIONALE_REL_PATH, DESIGN_RATIONALE_SENTINEL_BEGIN,
+    DESIGN_RATIONALE_SENTINEL_END, MAX_SEMANTIC_EXCEPTIONS, NecessityProof, SEMANTIC_EXCEPTIONS,
+    SemanticExceptionSpec,
+};
 pub use self::axioms::{
     BANNED_STD_ALIAS_OR_WILDCARD_ROOTS, CONFINED_SECRET_TYPE_SPECS, EA01_ALLOWED_STD_ENV_SRC_FILES,
     EA01_ALLOWED_STD_OS_SRC_FILES, EA04_ALLOWED_SCALAR_LEAF_TYPES,

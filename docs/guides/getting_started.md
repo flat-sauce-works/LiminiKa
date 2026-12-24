@@ -25,22 +25,23 @@ The repository contains **17 unified root workspace crates** organized under **N
 - **Official Pure Adapters (`adapters/`, `0` ext deps, `0` OS I/O, WASM)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure `Lv.0..=Lv.2` core plus pure `R1` wire framing and 3-stage `StreamArbiter`; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
-- **Frozen Physical Capability Layers (`platform/{fs,crypto,net,process}`, `0 runtime`, `0` cross-platform or adapter deps, `Law R2 = 0`)**:
-  - `platform/fs`: `FsSlotStore`, atomic I/O, symlink/reparse `path_guard` (`0` ext deps, mandatory Windows `FileAclEnforcer`).
+- **Environment-Isolation Capability Layers (`platform/{fs,crypto,net,process}`, `0 runtime`, `0` cross-platform or adapter deps, `Law R2 = 0`)**:
+  - `platform/fs`: `FsSlotStore`, atomic I/O, owner-only ACL reads, symlink/reparse `path_guard` (`0` ext deps, mandatory Windows `FileAclEnforcer`).
   - `platform/crypto`: sole crate permitted the 6 audited Ed2024 crypto crates (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`).
-  - `platform/net`: strict loopback (`127.x.y.z` / `[::1]`) TCP transport (`0` ext deps).
+  - `platform/net`: permit-gated strict loopback (`127.x.y.z` / `[::1]`) TCP transport (`0` ext deps).
   - `platform/process`: `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` (`0` ext deps).
 - **Official Applications (`apps/liminika/{cli,kit,llama}`)**:
-  - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`0` LLM, `0 std::fs`/`env` in `commands.rs`).
-  - `apps/liminika/kit` (`liminika-kit`): 5 minimal `R2` workflow facades (`0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
-  - `apps/liminika/llama` (`liminika-llama`): `#![forbid(unsafe_code)]`, `0` external crates, `0 platform/{fs,crypto}`, thin loopback HTTP/1.1 + SSE client wired over `adapters/llm` + `platform/{net,process}` with fail-closed KV taint latch.
-- **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, `--ci-local`, `--perf-radar`, `--audit-dead`, `--why-locus`, and `--sync-maps`.
+  - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`kit` `default-features = false`, `0` LLM, `0 std::fs`/`env` in `commands.rs`).
+  - `apps/liminika/kit` (`liminika-kit`): 5 minimal `R2` workflow facades (`default = ["llama"]`; `--no-default-features` non-LLM mode; `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
+  - `apps/liminika/llama` (`liminika-llama`): `#![forbid(unsafe_code)]`, `0` external crates, `0 platform/{fs,crypto,process}`, thin permit-gated loopback HTTP/1.1 + SSE client wired over `adapters/llm` + `platform/net` with fail-closed KV taint latch.
+- **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, Static Zero-Use Ratchet, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, `--ci-local`, `--perf-radar`, `--audit-dead`, `--why-locus`, `--allowlist-map`, and `--sync-maps`.
 
 ```bash
-# Run all unified workspace and minimal adapter unit, integration, and doc tests
+# Run all unified workspace and minimal non-LLM / adapter unit, integration, and doc tests
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
 cargo test --locked -p liminika-llm --no-default-features
+cargo test --locked -p liminika-kit --no-default-features
 
 # Verify strict #![no_std] builds of Lv.0..=Lv.2
 cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
@@ -133,6 +134,8 @@ cargo run --locked --release --manifest-path archive/eval/candle_eval/Cargo.toml
 ```
 
 Next steps:
+- [Design Rationale](./design_rationale.md) — durable architectural principles, allowlist discipline, and cross-OS traps
 - [Adapters & External Apps](./adapters_and_apps.md) — integrating `liminika-llm` or building custom non-LLM adapters
+- [Maps](../maps/ARCHITECTURE_MAP.md) — [Verification](../maps/VERIFICATION_MAP.md), [Boundary Cells](../maps/BOUNDARY_CELL_MAP.md), [Excisions](../maps/EXCISION_MAP.md), and [Allowlists](../maps/ALLOWLIST_MAP.md)
 - [Benchmarks & Evaluation Results](../../archive/eval/benchmarks.md) — measured CPU & RTX 4070 metrics
 - [Testing & Verification](./testing.md) — complete local and CI verification matrix

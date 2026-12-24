@@ -149,7 +149,7 @@ pub enum WorkspaceTier {
     CoreRuntime,
     /// Official environment-independent adapter under `adapters/`.
     Adapter,
-    /// Permanently frozen single-capability OS/crypto realization layer under `platform/`.
+    /// Environment-isolation single-capability OS/crypto realization layer under `platform/`.
     Platform,
     /// Official application wiring under `apps/liminika/`.
     App,
@@ -442,8 +442,9 @@ impl CrateSpec {
     }
 }
 
-/// Per-crate explicit external dependency allowlists for all four frozen `platform/*` layers
-/// (never shared across platform crates; only `platform/crypto` carries audited crypto crates).
+/// Per-crate explicit external dependency allowlists for all four environment-isolation
+/// `platform/*` layers (never shared across platform crates; only `platform/crypto` carries
+/// audited crypto crates).
 pub const ALLOWED_PLATFORM_FS_EXTERNAL_DEPS: &[&str] = &[];
 
 /// Audited permissive external cryptographic crates permitted exclusively in
