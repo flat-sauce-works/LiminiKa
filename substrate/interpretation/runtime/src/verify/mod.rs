@@ -22,7 +22,7 @@ use liminika_codec::{
     RootDomain, ShadowTraceRecord, TRACE_NO_SLOT, TraceCodecError, TraceProvenanceStatus,
     root_domain_from_code, shadow_status_from_code,
 };
-use liminika_liminal::{Lacuna, ShadowStatus};
+use liminika_liminal::{BoundaryFacet, Lacuna, ShadowStatus};
 
 use crate::runtime::RuntimeError;
 use crate::topology_graph::SpaceId;
@@ -86,6 +86,10 @@ pub struct FirstDivergenceCell {
     pub shadow_status: ShadowStatus,
     /// Bitwise OR of `TRACE_FLAG_*` bits observed at the divergence point (`0..=0x1F`).
     pub trace_flags: u8,
+    /// Prefix-ordered primary [`BoundaryFacet`] classified at the divergence point.
+    pub primary_facet: BoundaryFacet,
+    /// 4-bit root-facet presence bitmask (`0..=0x0F`).
+    pub facet_mask: u8,
     /// Lower 4-bit mask of rejected/vetoed/masked `Shadow` branch slots (`0..=0x0F`).
     pub why_rejected_mask: u8,
     /// `ProvenancePin4` verification status at the divergence point.
@@ -112,6 +116,9 @@ impl FirstDivergenceCell {
         } else {
             (TRACE_NO_SLOT, 0)
         };
+        let (primary_facet, facet_mask) =
+            BoundaryFacet::validate_pair(observed.primary_facet, observed.facet_mask)
+                .unwrap_or((BoundaryFacet::NONE, 0));
         Self {
             step_index: observed.step_index,
             space_id: observed.space_id,
@@ -122,6 +129,8 @@ impl FirstDivergenceCell {
             observed_lacuna,
             shadow_status,
             trace_flags: observed.trace_flags,
+            primary_facet,
+            facet_mask,
             why_rejected_mask: observed.why_rejected_mask & 0x0F,
             provenance_status,
             diverged_parent_slot: slot,

@@ -782,6 +782,13 @@ pub(crate) fn write_confined_slot_file(
     #[cfg(windows)] acl_enforcer: &dyn FileAclEnforcer,
 ) -> Result<(), StorageError> {
     let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
+    // F-12: `read_confined_slot_file` unconditionally requires owner-only permissions; reject
+    // non-owner-only confined slot writes fail-closed so world-readable slots can never be written.
+    if !owner_only {
+        return Err(StorageError::Acl(
+            liminika_codec::AclEnforceError::VerificationFailed,
+        ));
+    }
     if !overwrite && checked.target_exists {
         return Err(StorageError::AlreadyExists);
     }

@@ -220,8 +220,32 @@ fn release_single_path_latency_probe() {
     dyn_in.observations[3].deficit_q7 = 32;
     dyn_in.observations[3].locality_sig = 0x12_34_56_00;
 
+    let warmup_iters: u64 = 10_000;
     let iters: u64 = 1_000_000;
     let mut sink: u64 = 0;
+
+    // 0-alloc internal warmup before timing to reduce cold-process / branch-predictor jitter.
+    {
+        let mut warm_nom = KernelState::new(8_192, 0);
+        let mut warm_dyn = KernelState::new(8_192, 0);
+        for _ in 0..warmup_iters {
+            let d0 = step_kernel(
+                std::hint::black_box(&topo),
+                std::hint::black_box(&strict_policy),
+                &mut warm_nom,
+                std::hint::black_box(&nominal_in),
+            );
+            let d1 = step_kernel(
+                std::hint::black_box(&topo),
+                std::hint::black_box(&policy),
+                &mut warm_dyn,
+                std::hint::black_box(&dyn_in),
+            );
+            sink = sink
+                .wrapping_add(u64::from(d0.pulse.selected_port_mask))
+                .wrapping_add(u64::from(d1.junctions.link_count));
+        }
+    }
 
     let t0 = Instant::now();
     for _ in 0..iters {

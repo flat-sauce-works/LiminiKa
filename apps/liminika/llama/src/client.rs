@@ -348,6 +348,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         permit: EgressPermit,
         sink: &mut S,
     ) -> Result<PublicTurnResult, LlamaClientError> {
+        if !permit.is_public_only() {
+            return Err(LlamaClientError::FailClosedAborted);
+        }
         let endpoint = loopback_target_to_endpoint(request.target)?;
         let force_no_cache = self.kv_tainted_by_confined;
         let permit_ref = LoopbackPermitRef::Public(&permit);
@@ -507,6 +510,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         F: Fn(&str) -> usize,
         S: EventSink,
     {
+        if !permit.is_public_only() {
+            return Err(LlamaClientError::FailClosedAborted);
+        }
         if !arbiter.downward().scope().is_public_only()
             || arbiter.upward().is_confined_source_active()
         {

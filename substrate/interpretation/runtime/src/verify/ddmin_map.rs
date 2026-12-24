@@ -246,6 +246,21 @@ fn write_first_divergence_json(out: &mut String, cell: &FirstDivergenceCell, ind
     );
     let _ = writeln!(
         out,
+        "{indent}  \"primary_facet\": \"{}\",",
+        cell.primary_facet.root_label()
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"primary_facet_raw\": \"0x{:02x}\",",
+        cell.primary_facet.raw()
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"facet_mask\": \"0x{:02x}\",",
+        cell.facet_mask
+    );
+    let _ = writeln!(
+        out,
         "{indent}  \"why_rejected_mask\": \"0x{:02x}\",",
         cell.why_rejected_mask
     );

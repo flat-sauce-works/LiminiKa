@@ -500,6 +500,80 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         },
         LMNK_ERR_INVALID_ARGUMENT
     );
+    // F-06: malformed wire encodings on `observations[p]` are rejected atomically without
+    // mutating `state_inout`, while legitimate fault reports (`lacuna_code == 3` or
+    // `PORT_OBS_FLAG_FAULT`) pass through to `step_kernel`.
+    type ObsMutator = fn(&mut PortObservation);
+    let malformed_cases: [(&str, ObsMutator); 8] = [
+        ("lacuna_code=4", |o| o.lacuna_code = 4),
+        ("policy_tag_unknown", |o| o.policy_tag = 0x10),
+        ("restrict_mask_unknown", |o| o.restrict_mask = 0x80),
+        ("obs_flags_unknown", |o| o.obs_flags = 0x80),
+        ("pressure_q15_oob", |o| o.pressure_q15 = Q15_UNIT + 1),
+        ("conflict_q7_oob", |o| o.conflict_q7 = Q7_MAX + 1),
+        ("deficit_q7_oob", |o| o.deficit_q7 = Q7_UNIT + 1),
+        ("confidence_q7_oob", |o| o.confidence_q7 = Q7_UNIT + 1),
+    ];
+    for (label, mutate) in malformed_cases {
+        for port_idx in [0usize, 15] {
+            let mut bad_obs = params;
+            mutate(&mut bad_obs.observations[port_idx]);
+            let before_state = state;
+            let before_pulse = pulse;
+            let before_dec = decision;
+            assert_eq!(
+                // SAFETY: Valid aligned storage; verifying atomic rejection of malformed wire obs.
+                unsafe {
+                    lmnk_kernel_step(
+                        &topo,
+                        &policy,
+                        &mut state,
+                        &bad_obs,
+                        &mut pulse,
+                        &mut decision,
+                    )
+                },
+                LMNK_ERR_INVALID_ARGUMENT,
+                "expected LMNK_ERR_INVALID_ARGUMENT for {label} at port {port_idx}"
+            );
+            assert_eq!(
+                state, before_state,
+                "state_inout mutated on {label} at port {port_idx}"
+            );
+            assert_eq!(pulse, before_pulse);
+            assert_eq!(decision, before_dec);
+        }
+    }
+    // Positive control: legitimate `Undefined` / `PORT_OBS_FLAG_FAULT` reports pass entry validation.
+    for (lac, flags) in [(3u8, 0u8), (1u8, liminika_liminal::PORT_OBS_FLAG_FAULT)] {
+        let mut fault_obs = params;
+        fault_obs.observations[0].lacuna_code = lac;
+        fault_obs.observations[0].obs_flags = flags;
+        let mut fault_state = KernelState::new(8_192, 0);
+        let mut fault_pulse = LmnkBoundaryPulse::zeroed();
+        let mut fault_dec = LmnkKernelStepDecision {
+            struct_size: size_of::<LmnkKernelStepDecision>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            // SAFETY: Valid aligned storage with legitimate wire-valid fault report.
+            unsafe {
+                lmnk_kernel_step(
+                    &topo,
+                    &policy,
+                    &mut fault_state,
+                    &fault_obs,
+                    &mut fault_pulse,
+                    &mut fault_dec,
+                )
+            },
+            LMNK_OK
+        );
+        assert_ne!(
+            fault_pulse.pulse_flags & liminika_liminal::PULSE_FLAG_FAULT,
+            0
+        );
+    }
     for port_idx in [0usize, 15] {
         for bad_val in [0x0001u16, 0x0100u16] {
             let mut bad_obs_res = params;

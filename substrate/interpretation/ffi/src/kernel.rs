@@ -352,7 +352,7 @@ pub unsafe extern "C" fn lmnk_kernel_step(
         }
         let mut p = 0usize;
         while p < MAX_PORTS {
-            if step_params.observations[p].reserved != 0 {
+            if !step_params.observations[p].is_wire_valid() {
                 return LMNK_ERR_INVALID_ARGUMENT;
             }
             p += 1;

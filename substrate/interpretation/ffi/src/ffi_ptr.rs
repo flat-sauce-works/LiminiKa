@@ -21,7 +21,8 @@ use liminika_core::MAX_CONTAINER_BYTES;
 
 use crate::types::{
     LMNK_ERR_ALIGNMENT, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_NULL_POINTER, LMNK_ERR_STRUCT_SIZE,
-    LmnkSectionInput, LmnkStatus, MAX_VERSIONED_POD_BYTES, OutSlotWrite, PrefixPod,
+    LmnkSectionInput, LmnkShadowSelectParams, LmnkStatus, MAX_VERSIONED_POD_BYTES, OutSlotWrite,
+    PrefixPod,
 };
 
 /// Maximum forward-extension byte slack accepted above `size_of::<T>()` in bidirectional
@@ -208,6 +209,41 @@ pub(crate) fn decode_prefix_input<T: PrefixPod>(raw: &[u8]) -> Result<T, LmnkSta
     let copy_len = actual.min(dll_size);
     padded[..copy_len].copy_from_slice(&raw[..copy_len]);
     Ok(T::decode_le_bytes(&padded[..dll_size]))
+}
+
+struct PaddedDecodeScrubber([u8; MAX_VERSIONED_POD_BYTES]);
+
+impl Drop for PaddedDecodeScrubber {
+    #[inline]
+    fn drop(&mut self) {
+        liminika_liminal::scrub_bytes_in_place(&mut self.0);
+    }
+}
+
+/// Safely decodes a `struct_size`-prefixed [`LmnkShadowSelectParams`] byte slice via bidirectional
+/// Prefix-Compat (`0 unsafe`), unconditionally scrubbing its `288 B` stack staging buffer on every
+/// exit path via RAII `Drop` without adding scrub cost to public-only kernel hot paths.
+#[inline]
+pub(crate) fn decode_shadow_select_params_scrubbed(
+    raw: &[u8],
+) -> Result<LmnkShadowSelectParams, LmnkStatus> {
+    let dll_size = size_of::<LmnkShadowSelectParams>();
+    debug_assert!(dll_size <= MAX_VERSIONED_POD_BYTES);
+    let actual = raw.len();
+    if actual < LmnkShadowSelectParams::MIN_PREFIX_SIZE
+        || actual > max_prefix_size::<LmnkShadowSelectParams>()
+    {
+        return Err(LMNK_ERR_STRUCT_SIZE);
+    }
+    if actual > dll_size && raw[dll_size..].iter().any(|&b| b != 0) {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    let mut padded = PaddedDecodeScrubber([0u8; MAX_VERSIONED_POD_BYTES]);
+    let copy_len = actual.min(dll_size);
+    padded.0[..copy_len].copy_from_slice(&raw[..copy_len]);
+    Ok(LmnkShadowSelectParams::decode_le_bytes(
+        &padded.0[..dll_size],
+    ))
 }
 
 /// Validated exclusive reference acquired from a caller-owned initialized in-out POD pointer.

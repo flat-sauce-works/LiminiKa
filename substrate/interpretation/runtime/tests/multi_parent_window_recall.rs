@@ -958,3 +958,58 @@ fn zone_separated_recall_ea04_scrub_and_zero_bit_non_interference() {
     let det_aud = audit_blueprint(&det_bp).expect("detached audit");
     assert_eq!(full_aud.public_base_crc32(), det_aud.public_base_crc32());
 }
+
+#[test]
+fn f08_local_inclusive_window_focus_does_not_evict_public_residency() {
+    let origin = WallClockSec::new(1_770_000_000);
+    let tel = StaticTelemetrySource::new([2_048, 2_048]);
+    let bp = build_deep_window_world(4);
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    // Step public space S5 so it is resident in public RAM.
+    let mut b = StepBudget::new(4);
+    let _ = rt
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(5),
+                base_input: &nominal_input(0x11_22_33_05),
+                query_sig: 0xAA_00_00_00,
+                telemetry: &tel,
+                hop_budget: &mut b,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .expect("step S5");
+    assert!(
+        rt.resident_state(SpaceId(5), TelemetryScope::PublicOnly)
+            .is_some()
+    );
+    let pub_traces_before = rt.public_trace_store().total_emitted();
+    let pub_recall_before = rt.public_recall_count();
+
+    // First focus LocalInclusive on S5, then move LocalInclusive focus to confined space S11
+    // (exiting S5 from `local_window`). S5 MUST remain resident in public RAM with 0 public trace
+    // or public recall perturbation (`INV-09`).
+    let _ = rt
+        .focus_window_and_release(SpaceId(5), 2, TelemetryScope::LocalInclusive)
+        .expect("local focus S5");
+    let tr = rt
+        .focus_window_and_release(SpaceId(11), 2, TelemetryScope::LocalInclusive)
+        .expect("local focus confined S11");
+    assert!(tr.exited_spaces.contains(&SpaceId(5)));
+    assert!(
+        rt.resident_state(SpaceId(5), TelemetryScope::PublicOnly)
+            .is_some(),
+        "LocalInclusive window shift must never evict public space residency"
+    );
+    assert_eq!(rt.public_trace_store().total_emitted(), pub_traces_before);
+    assert_eq!(rt.public_recall_count(), pub_recall_before);
+}

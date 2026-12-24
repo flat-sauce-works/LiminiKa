@@ -42,8 +42,9 @@ pub fn mint_verified_egress_permit(
 }
 
 /// Mints a single-use [`LoopbackConfinedPermit`] strictly by consuming an authentic caller-provided
-/// `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] (rejecting `RESTRICT_NO_EGRESS`, malformed
-/// junction info, or zero `topology_crc32` fail-closed).
+/// `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] (admitting local confined clearances carrying
+/// `SECRET`, `LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or `RESTRICT_NO_EGRESS` while rejecting
+/// malformed junction info or zero `topology_crc32` fail-closed).
 ///
 /// # Errors
 /// Returns [`KitError::Net`] (`EgressDenied`) when clearance validation fails.

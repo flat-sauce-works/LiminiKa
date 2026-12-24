@@ -40,10 +40,10 @@ use core::fmt;
 use core::mem::{align_of, size_of};
 
 use crate::axiom::Lacuna;
-use crate::frame::Lanes4;
+use crate::frame::{Lanes4, is_valid_raw_lanes4};
 use crate::invariants::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED,
-    LANES4_ACTIVE_MASK_ALL, NESTING_FANOUT, SHADOW_BRANCH_FLAG_BYPASS_OK,
+    LACUNA_TABLE_STATES, LANES4_ACTIVE_MASK_ALL, NESTING_FANOUT, SHADOW_BRANCH_FLAG_BYPASS_OK,
     SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
     SHADOW_BRANCH_KNOWN_FLAGS, SHADOW_MAX_BRANCHES, SHADOW_PREF_RANK_INTERIOR,
     SHADOW_STATUS_EVALUATED, SHADOW_STATUS_NOMINAL, SHADOW_STATUS_SKIP, SHADOW_STATUS_UNDEFINED,
@@ -53,6 +53,15 @@ use crate::invariants::{
 
 /// Immutable 256-bit set over all 256 position-preserving [`Lanes4`] states (`[u64; 4]`, `32 B`,
 /// `0 alloc`, `0 float`, not exposed over C-ABI).
+///
+/// Intentionally does **not** implement [`core::ops::Not`] so callers cannot perform an unguarded
+/// whole-256-bit inversion outside an admitted lane universe; use
+/// [`Self::relative_complement`] against [`Self::admitted_universe`] instead (`E0600`):
+///
+/// ```compile_fail,E0600
+/// use liminika_liminal::StateMask256;
+/// let _inverted = !StateMask256::EMPTY;
+/// ```
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct StateMask256([u64; STATE_MASK256_WORDS]);
@@ -65,6 +74,39 @@ impl StateMask256 {
     #[inline(always)]
     #[must_use]
     pub(crate) const fn from_words(words: [u64; STATE_MASK256_WORDS]) -> Self {
+        Self(words)
+    }
+
+    /// Returns the exact admitted universe of [`Lanes4`] states legal under `active_mask`
+    /// (`0x00..=0x0F`, exact cardinality `4^k` where `k = active_mask.count_ones()`), or `None`
+    /// when reserved upper bits of `active_mask` are set.
+    #[must_use]
+    pub const fn admitted_universe(active_mask: u8) -> Option<Self> {
+        if (active_mask & !LANES4_ACTIVE_MASK_ALL) != 0 {
+            return None;
+        }
+        let mut words = [0u64; STATE_MASK256_WORDS];
+        let mut s = 0usize;
+        while s < LACUNA_TABLE_STATES {
+            if is_valid_raw_lanes4(s as u8, active_mask) {
+                words[s >> STATE_MASK256_WORD_SHIFT] |= 1u64 << (s & STATE_MASK256_BIT_MASK);
+            }
+            s += 1;
+        }
+        Some(Self(words))
+    }
+
+    /// Computes the exact relative complement `universe \ self` (`(!self) & universe`), ensuring
+    /// excluded or inactive lanes outside `universe` never enter the complemented set.
+    #[inline(always)]
+    #[must_use]
+    pub const fn relative_complement(self, universe: Self) -> Self {
+        let mut words = [0u64; STATE_MASK256_WORDS];
+        let mut w = 0usize;
+        while w < STATE_MASK256_WORDS {
+            words[w] = (!self.0[w]) & universe.0[w];
+            w += 1;
+        }
         Self(words)
     }
 

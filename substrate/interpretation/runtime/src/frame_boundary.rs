@@ -51,8 +51,9 @@ use core::marker::PhantomData;
 
 use liminika_core::compute_crc32_ieee;
 use liminika_liminal::{
-    BoundaryPulse, Lacuna, LacunaRuleTable, LacunaTableError, Lanes4, LogicalEpoch,
-    MAX_RULES_PER_CELL, PathBound, Pathless, RejectFilter, StateMask256,
+    BoundaryPulse, CounterfactualMirrorReport, LANES4_ACTIVE_MASK_ALL, Lacuna, LacunaRuleTable,
+    LacunaTableError, Lanes4, LogicalEpoch, MAX_RULES_PER_CELL, PathBound, Pathless, RejectFilter,
+    StateMask256,
 };
 
 use crate::confinement::biba::RuntimeId;
@@ -307,6 +308,8 @@ where
         }
         runtime.ensure_space_exists(src_space)?;
         runtime.ensure_space_exists(dst_space)?;
+        runtime.ensure_space_public_under_lockout(src_space)?;
+        runtime.ensure_space_public_under_lockout(dst_space)?;
 
         let pathless: Pathless<BoundaryPulse> = src_bound.strip_path();
         let pulse = pathless.into_inner();
@@ -409,8 +412,8 @@ pub fn evaluate_path_bound_frame(
     Ok(PathBound::new(path, verdict).strip_path())
 }
 
-/// Exact 256-state preimage partition and baseline diff summary of a 64-byte [`LacunaRuleTable`]
-/// (`0 alloc`, `0 float`).
+/// Exact 256-state preimage partition, admitted relative complement, counterfactual mirror audit,
+/// and baseline diff summary of a 64-byte [`LacunaRuleTable`] (`0 alloc`, `0 float`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleTablePartitionSummary {
     /// States mapping to [`Lacuna::Unobserved`].
@@ -421,22 +424,34 @@ pub struct RuleTablePartitionSummary {
     pub exterior: StateMask256,
     /// States mapping to [`Lacuna::Undefined`].
     pub undefined: StateMask256,
+    /// Relative complement of [`Self::undefined`] inside the full 4-lane admitted universe (`81`
+    /// non-fault states for constitutional tables).
+    pub non_undefined: StateMask256,
+    /// Counterfactual mirror symmetry, `Undefined` absorption, and exterior monotonicity report.
+    pub counterfactual_mirror: CounterfactualMirrorReport,
     /// States whose verdict differs from `baseline`.
     pub diff_from_baseline: StateMask256,
 }
 
-/// Computes the exact 4-partition preimages and baseline diff mask for `table` against `baseline`
-/// (`0 alloc`, `0 float`).
+/// Computes the exact 4-partition preimages, relative complement, counterfactual mirror report,
+/// and baseline diff mask for `table` against `baseline` (`0 alloc`, `0 float`).
 #[must_use]
 pub const fn summarize_rule_table_partitions(
     table: &LacunaRuleTable,
     baseline: &LacunaRuleTable,
 ) -> RuleTablePartitionSummary {
+    let undefined = table.explain_mask(Lacuna::Undefined);
+    let universe = match StateMask256::admitted_universe(LANES4_ACTIVE_MASK_ALL) {
+        Some(u) => u,
+        None => StateMask256::EMPTY,
+    };
     RuleTablePartitionSummary {
         unobserved: table.explain_mask(Lacuna::Unobserved),
         interior: table.explain_mask(Lacuna::Interior),
         exterior: table.explain_mask(Lacuna::Exterior),
-        undefined: table.explain_mask(Lacuna::Undefined),
+        undefined,
+        non_undefined: undefined.relative_complement(universe),
+        counterfactual_mirror: table.counterfactual_mirror(),
         diff_from_baseline: table.diff_mask(baseline),
     }
 }

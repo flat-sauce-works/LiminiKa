@@ -792,6 +792,12 @@ impl PageManager {
         if self.graph.node(id).is_none() {
             return Err(PagerError::UnknownSpace(id));
         }
+        Ok(self.release_residency_infallible(id))
+    }
+
+    /// Infallible RAM-only residency release for an already-validated `id`, used after fallible
+    /// backing-store deletion succeeds in `Runtime::release_persistent` (`INV-11`).
+    pub(crate) fn release_residency_infallible(&mut self, id: SpaceId) -> bool {
         let partition = self.partition_for(id);
         let vec = match partition {
             ResidencyPartition::Public => &mut self.public_resident,
@@ -805,7 +811,7 @@ impl PageManager {
             false
         };
         self.dynamic.clear_dirty(id);
-        Ok(was_resident)
+        was_resident
     }
 
     /// Permanently deletes `id`'s persisted `.lmnkl` slot (if configured) and resets its dormant

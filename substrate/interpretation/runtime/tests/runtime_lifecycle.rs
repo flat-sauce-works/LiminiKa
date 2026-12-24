@@ -2956,3 +2956,269 @@ fn fault_isolated_blocks_unfolded_child_cross_link_and_overlays_preserving_inv09
     );
     assert_eq!(budget_link.remaining(), 5);
 }
+
+#[test]
+fn f01_f02_f09_f10_release_atomicity_mutation_reset_lockout_and_timeless_seed() {
+    use liminika_kernel::{
+        ContactLens, JunctionPolicy, KernelPolicy, KernelState, PhysicalBoundSpec, ResidualPolicy,
+        step_kernel,
+    };
+    use liminika_liminal::{
+        BoundaryPath, BoundaryPulse, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
+        LACUNA_CODE_UNDEFINED, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PathBound, PolicyTag,
+        PortObservation, Q7_MAX, pack_pulse_state,
+    };
+    use liminika_runtime::{
+        ChildFrame, DormantSpaceState, FrameBoundary, FrameBoundaryError, ParentFrame,
+        PersistenceMode, RecallQuery, RuntimeError, SpaceBindingSpec, SpaceOperationalStatus,
+        SpaceStateStore, StateLoadExpectation, StateStoreError,
+    };
+
+    struct FailDeleteStore;
+    impl SpaceStateStore for FailDeleteStore {
+        fn mode(&self) -> PersistenceMode {
+            PersistenceMode::Persistent
+        }
+        fn compute_space_binding(&self, _spec: SpaceBindingSpec<'_>) -> [u8; 32] {
+            [0x33; 32]
+        }
+        fn load_state(
+            &self,
+            _rel_path: &str,
+            _expect: StateLoadExpectation,
+        ) -> Result<Option<DormantSpaceState>, StateStoreError> {
+            Ok(None)
+        }
+        fn save_state(
+            &self,
+            _rel_path: &str,
+            _space_binding_blake3: [u8; 32],
+            _state: &DormantSpaceState,
+        ) -> Result<(), StateStoreError> {
+            Ok(())
+        }
+        fn delete_state(&self, _rel_path: &str) -> Result<(), StateStoreError> {
+            Err(StateStoreError::Io(std::io::ErrorKind::PermissionDenied))
+        }
+    }
+
+    let origin = WallClockSec::new(1_770_000_000);
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        None,
+    );
+    root_sp.page_locator.state_rel = Some("spaces/root.lmnkl".to_string());
+    let mut conf_sp = make_space(
+        "conf",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, true),
+        None,
+    );
+    conf_sp.is_local_only = true;
+    let tl_sp = make_space(
+        "tl",
+        None,
+        0,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        None,
+    );
+    let bp = GraphBlueprint {
+        spaces: vec![root_sp, conf_sp, tl_sp],
+        cross_links: Vec::new(),
+    };
+
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(FailDeleteStore),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    // Step root_sp so it becomes resident in RAM.
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    let mut b0 = StepBudget::new(4);
+    let _ = rt
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b0,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("step root");
+    assert!(
+        rt.resident_state(SpaceId(0), TelemetryScope::PublicOnly)
+            .is_some()
+    );
+
+    // F-01 (`INV-11`): When backing-store delete fails, RAM residency and lease epoch remain intact.
+    let lease_before = rt.session_lease_epoch();
+    let witness = rt
+        .authorize_persistent_release(SpaceId(0))
+        .expect("witness");
+    let del_err = rt
+        .release_persistent(witness)
+        .expect_err("disk delete failure must propagate");
+    assert!(matches!(del_err, RuntimeError::Pager(_)));
+    assert!(
+        rt.resident_state(SpaceId(0), TelemetryScope::PublicOnly)
+            .is_some(),
+        "F-01: failed delete_persisted_state must leave RAM residency intact"
+    );
+    assert_eq!(rt.session_lease_epoch(), lease_before);
+
+    // F-10: Fault-isolated Timeless space rejects seed_timeless_pulse; once reset, seed refreshes recall.
+    let mut fault_pulse = BoundaryPulse::zeroed();
+    fault_pulse.epoch_id = LogicalEpoch::new(1);
+    fault_pulse.state_code = pack_pulse_state(LACUNA_CODE_UNDEFINED, CLEARANCE_CODE_OBSERVED);
+    fault_pulse.pulse_flags = PULSE_FLAG_OBSERVED | PULSE_FLAG_FAULT;
+    let fb = FrameBoundary::<ChildFrame, ParentFrame>::new();
+    let _ = fb
+        .adapter_undefined_fault(
+            &mut rt,
+            PathBound::new(BoundaryPath::root(), fault_pulse),
+            SpaceId(2),
+            SpaceId(0),
+        )
+        .expect("latch tl");
+    let mut new_seed = BoundaryPulse::zeroed();
+    new_seed.locality_sig = 0xAB_CD_EF_01;
+    assert_eq!(
+        rt.seed_timeless_pulse(SpaceId(2), new_seed).unwrap_err(),
+        RuntimeError::SpaceFaultIsolated(SpaceId(2))
+    );
+    assert!(rt.reset_fault_isolation(SpaceId(2)));
+    rt.seed_timeless_pulse(SpaceId(2), new_seed)
+        .expect("seed succeeds after reset");
+    let recall_hits = rt.recall_public_dormant(RecallQuery::by_locality_sig(0xAB_CD_EF_01, 4, 8));
+    assert!(
+        recall_hits.iter().any(|e| e.space_id == SpaceId(2)),
+        "F-10: seed_timeless_pulse must refresh PublicRecallIndex"
+    );
+
+    // F-09: Latch confined SpaceId(1) -> critical_fault_log has confined entry; lock_broadcast_profile
+    // scrubs confined fault entries and adapter_undefined_fault rejects confined dst_space under lockout.
+    let _ = fb
+        .adapter_undefined_fault(
+            &mut rt,
+            PathBound::new(BoundaryPath::root(), fault_pulse),
+            SpaceId(1),
+            SpaceId(0),
+        )
+        .expect("latch conf");
+    assert!(
+        rt.critical_fault_events()
+            .iter()
+            .any(|g| g.source_space == SpaceId(1))
+    );
+    let mut rt_lock = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_lock");
+    let _ = fb
+        .adapter_undefined_fault(
+            &mut rt_lock,
+            PathBound::new(BoundaryPath::root(), fault_pulse),
+            SpaceId(1),
+            SpaceId(0),
+        )
+        .expect("latch conf on rt_lock");
+    let _profile = rt_lock.lock_broadcast_profile();
+    assert!(
+        rt_lock.critical_fault_events().is_empty(),
+        "F-09: lock_broadcast_profile must scrub confined critical_fault_log entries"
+    );
+    let dst_denied = fb
+        .adapter_undefined_fault(
+            &mut rt_lock,
+            PathBound::new(BoundaryPath::root(), fault_pulse),
+            SpaceId(0),
+            SpaceId(1),
+        )
+        .expect_err("confined dst_space must be denied under broadcast lockout");
+    assert_eq!(
+        dst_denied,
+        FrameBoundaryError::Runtime(RuntimeError::BroadcastLockoutActive(SpaceId(1)))
+    );
+
+    // F-02: commit_topology_mutation clears fault_isolated and critical_fault_log so stale latches
+    // never bleed onto reused SpaceIds in the new topology.
+    let mut rt_mut = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_mut");
+    let _ = fb
+        .adapter_undefined_fault(
+            &mut rt_mut,
+            PathBound::new(BoundaryPath::root(), fault_pulse),
+            SpaceId(0),
+            SpaceId(2),
+        )
+        .expect("latch SpaceId(0)");
+    assert!(matches!(
+        rt_mut.space_operational_status(SpaceId(0)),
+        SpaceOperationalStatus::Suspended(_)
+    ));
+    let mut cl_topo = SpaceTopology::empty();
+    cl_topo.port_count = 2;
+    cl_topo.lane_count = 1;
+    cl_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    cl_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    cl_topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+    cl_topo.recompute_masks();
+    let cl_policy = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        contact_lens: ContactLens::open(0x1122_3344, 0),
+        junction_policy: JunctionPolicy::with_egress_triad(),
+        step_budget_limit: 8,
+    };
+    let mut cl_state = KernelState::new(0, 0);
+    let mut cl_in = KernelInput::empty();
+    cl_in.scope = ScopeFrame::new(0b11, 0b11, 0);
+    cl_in.observations[0] = PortObservation {
+        locality_sig: 0x1122_3344,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        conflict_q7: 64,
+        confidence_q7: Q7_MAX,
+        ..PortObservation::unobserved()
+    };
+    cl_in.observations[1] = cl_in.observations[0];
+    let commit_cl = step_kernel(&cl_topo, &cl_policy, &mut cl_state, &cl_in)
+        .take_commit_clearance()
+        .expect("real Lv.1 commit clearance");
+    rt_mut
+        .commit_topology_mutation(commit_cl, &bp, DecayUnitSec::DISABLED, None)
+        .expect("commit topology mutation");
+    assert_eq!(
+        rt_mut.space_operational_status(SpaceId(0)),
+        SpaceOperationalStatus::Active,
+        "F-02: commit_topology_mutation must clear stale fault_isolated latches"
+    );
+    assert!(rt_mut.critical_fault_events().is_empty());
+}

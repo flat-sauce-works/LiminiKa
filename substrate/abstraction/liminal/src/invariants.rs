@@ -628,3 +628,48 @@ pub const POD_SIZE_LOGICAL_EPOCH: usize = 4;
 
 /// Exact byte size of `AgeEpochs` (`1` byte, `#[repr(transparent)]` over `u8`).
 pub const POD_SIZE_AGE_EPOCHS: usize = 1;
+
+/// Exact byte size of `BoundaryFacet` (`1` byte, `#[repr(transparent)]` over `u8`).
+pub(crate) const POD_SIZE_BOUNDARY_FACET: usize = 1;
+
+/// Bitmask isolating a 2-bit `BoundaryFacet` member (`L1`, `L2`, `L3`, or `depth`: `0x03`).
+pub(crate) const BOUNDARY_FACET_BITS_MASK: u8 = 0x03;
+
+/// Bit shift of the `L3` sub-facet member inside a packed `BoundaryFacet` byte (`2`).
+pub(crate) const BOUNDARY_FACET_L3_SHIFT: u8 = 2;
+
+/// Bit shift of the `L2` sub-facet member inside a packed `BoundaryFacet` byte (`4`).
+pub(crate) const BOUNDARY_FACET_L2_SHIFT: u8 = 4;
+
+/// Bit shift of the `L1` root-facet member inside a packed `BoundaryFacet` byte (`6`).
+pub(crate) const BOUNDARY_FACET_L1_SHIFT: u8 = 6;
+
+/// Bitmask isolating the `L1` root-facet bits (`bits 6..8`: `0xC0`) for reversible folding.
+pub(crate) const BOUNDARY_FACET_ROOT_BITS_MASK: u8 = 0xC0;
+
+/// `BoundaryFacet` root-facet code `0`: Confinement (`L1`).
+pub(crate) const BOUNDARY_FACET_L1_CONFINEMENT: u8 = 0;
+
+/// `BoundaryFacet` root-facet code `1`: Integrity (`L1`).
+pub(crate) const BOUNDARY_FACET_L1_INTEGRITY: u8 = 1;
+
+/// `BoundaryFacet` root-facet code `2`: Temporal (`L1`).
+pub(crate) const BOUNDARY_FACET_L1_TEMPORAL: u8 = 2;
+
+/// `BoundaryFacet` root-facet code `3`: Resource (`L1`).
+pub(crate) const BOUNDARY_FACET_L1_RESOURCE: u8 = 3;
+
+/// `BoundaryFacet` depth code `0`: unassigned / none (`0x00` only).
+pub(crate) const BOUNDARY_FACET_DEPTH_NONE: u8 = 0;
+
+/// `BoundaryFacet` depth code `1`: `v1.0` known root facet (`L2 == 0 && L3 == 0`).
+pub(crate) const BOUNDARY_FACET_DEPTH_ROOT: u8 = 1;
+
+/// `BoundaryFacet` depth code `2`: `v1.1+` forward-compatible L2 sub-facet (`L3 == 0`).
+pub(crate) const BOUNDARY_FACET_DEPTH_L2: u8 = 2;
+
+/// `BoundaryFacet` depth code `3`: `v1.1+` forward-compatible L3 sub-facet (all 8 bits active).
+pub(crate) const BOUNDARY_FACET_DEPTH_L3: u8 = 3;
+
+/// Bitmask isolating the 4 defined root-facet presence bits in `facet_mask` (`0x0F`).
+pub(crate) const BOUNDARY_FACET_MASK_KNOWN: u8 = 0x0F;

@@ -18,7 +18,12 @@ path = "src/lib.rs"
 
 [features]
 default = ["llama"]
-llama = ["dep:liminika-llama", "dep:liminika-llm", "dep:liminika-platform-net"]
+llama = [
+    "dep:liminika-llama",
+    "dep:liminika-llm",
+    "dep:liminika-platform-net",
+    "dep:liminika-platform-process",
+]
 
 [dependencies]
 liminika-llama = { version = "0.10.0", path = "../llama", optional = true }
@@ -26,9 +31,12 @@ liminika-llm = { version = "0.10.0", path = "../../../adapters/llm", optional = 
 liminika-platform-crypto = { version = "0.10.0", path = "../../../platform/crypto" }
 liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs" }
 liminika-platform-net = { version = "0.10.0", path = "../../../platform/net", optional = true }
-liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
+liminika-platform-process = { version = "0.10.0", path = "../../../platform/process", optional = true }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
 liminika-spec = { version = "0.10.0", path = "../../../substrate/interpretation/spec" }
+
+[target.'cfg(windows)'.dependencies]
+liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
 
 [package.metadata.liminika]
 role = "app_shell"

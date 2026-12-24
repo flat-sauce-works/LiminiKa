@@ -11,17 +11,17 @@ use liminika_codec::{ShadowTraceRecord, TRACE_NO_SLOT, TraceChannel, TraceProven
 use liminika_core::TraceBank;
 use liminika_kernel::{KernelInput, LANE_FLAG_EGRESS_PATH, SpaceTopology, StepBudget};
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, ConfinedShadowFrame, LACUNA_CODE_EXTERIOR,
-    LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS, PortObservation,
-    PublicShadowFrame, Q7_MAX, Q7_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    AgeEpochs, BoundaryFacet, BoundaryPulse, CLEARANCE_CODE_OBSERVED, ConfinedShadowFrame,
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch, MAX_PORTS,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS,
+    PortObservation, PublicShadowFrame, Q7_MAX, Q7_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
     RESTRICT_UPWARD_TAINT_MASK, SHADOW_BRANCH_FLAG_BYPASS_OK, SHADOW_BRANCH_FLAG_CONFINED,
     SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED, SHADOW_MAX_BRANCHES, ScopeFrame,
     ShadowBranch, ShadowError, ShadowStatus, TemporalKind, pack_pulse_state,
 };
 
-use crate::clock::{AbsenceClockMode, WallClockSec};
+use crate::clock::WallClockSec;
 use crate::overlay::{OverlayError, OverlaySpawnRequest};
 use crate::pager::{ExecutorSlotHook, PageManager, PagerError, ResidencyPartition};
 use crate::runtime::{
@@ -29,12 +29,12 @@ use crate::runtime::{
 };
 use crate::state_store::{MAX_ABSENCE_TICKS, RUNTIME_TRACE_CAP};
 use crate::telemetry::AxisTelemetrySource;
-use crate::telemetry_map::{TelemetryScope, is_pulse_public_eligible, is_space_public_eligible};
+use crate::telemetry_map::{TelemetryScope, is_space_public_eligible};
 use crate::topology_graph::{SpaceId, SpaceNode};
 
 use super::arena::{ReservedTurnInit, TxLifecycleState};
 use super::cas::{
-    ReadOnlyRuntimeView, StageTurnParams, build_staged_ingress, input_has_confidential_observation,
+    ShadowTxGate, StageTurnParams, build_staged_ingress, input_has_confidential_observation,
 };
 use super::{ConfinedShadowTurnOutcome, PublicShadowTurnOutcome, ShadowStepRequest};
 
@@ -50,20 +50,11 @@ struct ShadowVerdictTrace {
 }
 
 impl Runtime {
-    /// Evaluates up to `4` independent public-zone candidate branches against the current live
-    /// snapshot, converges deterministically via `Lv.0` [`PublicShadowFrame`], and commits at most
-    /// one winning branch via 4-tuple CAS (`PublicShadowArena` only; never touches
-    /// `ConfinedShadowArena`).
-    ///
-    /// # Errors
-    /// Returns [`RuntimeError`] fail-closed if `required_mask` is invalid, any active branch
-    /// targets a non-public space or carries confidential input/pulse, a space is unknown or
-    /// fault-isolated, or the winning branch's I/O/hook commit fails.
-    pub fn step_shadow_public(
-        &mut self,
-        req: ShadowStepRequest<'_>,
-        hook: Option<&mut dyn ExecutorSlotHook>,
-    ) -> Result<PublicShadowTurnOutcome, RuntimeError> {
+    fn validate_shadow_branches(
+        &self,
+        req: &ShadowStepRequest<'_>,
+        confined: bool,
+    ) -> Result<u8, RuntimeError> {
         let mut active_mask = 0u8;
         for (i, b) in req.branches.iter().enumerate() {
             if b.is_some() {
@@ -73,8 +64,6 @@ impl Runtime {
         if (req.required_mask & !active_mask) != 0 {
             return Err(RuntimeError::Shadow(ShadowError::InvalidRequiredMask));
         }
-
-        // Pre-validate every active branch strictly fail-closed before touching any arena.
         for branch in req.branches.iter().flatten() {
             if self.fault_isolated.contains_key(&branch.focus_id) {
                 return Err(RuntimeError::SpaceFaultIsolated(branch.focus_id));
@@ -99,18 +88,160 @@ impl Runtime {
                     branch.focus_id,
                 )));
             }
-            let is_pub = is_space_public_eligible(
-                node.is_local_only,
-                node.transitive_tags,
-                node.transitive_restrict,
+            let has_conf_in = input_has_confidential_observation(branch.base_input);
+            if confined {
+                if has_conf_in && !node.is_local_only {
+                    return Err(RuntimeError::ConfidentialInputInPortableSpace(
+                        branch.focus_id,
+                    ));
+                }
+            } else {
+                let is_pub = is_space_public_eligible(
+                    node.is_local_only,
+                    node.transitive_tags,
+                    node.transitive_restrict,
+                );
+                if !is_pub || has_conf_in {
+                    return Err(RuntimeError::ConfidentialInputInPortableSpace(
+                        branch.focus_id,
+                    ));
+                }
+            }
+        }
+        Ok(active_mask)
+    }
+
+    fn stage_shadow_branches(
+        gate: &mut ShadowTxGate<'_>,
+        req: &ShadowStepRequest<'_>,
+        confined: bool,
+    ) -> Result<
+        (
+            [ShadowBranch; SHADOW_MAX_BRANCHES],
+            [SpaceId; SHADOW_MAX_BRANCHES],
+        ),
+        RuntimeError,
+    > {
+        let mut shadow_branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
+        let mut branch_focus_ids = [SpaceId(0); SHADOW_MAX_BRANCHES];
+        let mut staged_clock = gate.rt().obs.physical_clock;
+        let (physical_sec_epoch, _) = staged_clock.observe(req.now_unix_sec);
+        let turn_macro_epoch = gate.rt().obs.macro_epoch.next();
+        let sim_pub_clk = gate.rt().obs.pager.lru_clock(ResidencyPartition::Public);
+        let sim_conf_clk = gate.rt().obs.pager.lru_clock(ResidencyPartition::Confined);
+
+        for i in 0..SHADOW_MAX_BRANCHES {
+            let Some(branch) = req.branches[i].as_ref() else {
+                continue;
+            };
+            branch_focus_ids[i] = branch.focus_id;
+            let (turn_conf_in, base_conf_flag) = if confined {
+                let node = *gate.rt().obs.pager.graph().node(branch.focus_id).ok_or(
+                    RuntimeError::Pager(PagerError::UnknownSpace(branch.focus_id)),
+                )?;
+                let conf_in = input_has_confidential_observation(branch.base_input);
+                let space_pub = is_space_public_eligible(
+                    node.is_local_only,
+                    node.transitive_tags,
+                    node.transitive_restrict,
+                );
+                let flag = if !space_pub || conf_in {
+                    SHADOW_BRANCH_FLAG_CONFINED
+                } else {
+                    0
+                };
+                (conf_in, flag)
+            } else {
+                (false, 0)
+            };
+            if branch.masked {
+                shadow_branches[i] = ShadowBranch {
+                    lacuna: Lacuna::Unobserved,
+                    flags: SHADOW_BRANCH_FLAG_MASKED | base_conf_flag,
+                    cost: branch.cost,
+                    branch_tag: branch.branch_tag,
+                };
+                continue;
+            }
+            let precondition = gate.rt().capture_cas_precondition(branch.focus_id);
+            let branch_topo = gate
+                .rt()
+                .obs
+                .pager
+                .graph()
+                .validated_topology(branch.focus_id)
+                .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
+                    branch.focus_id,
+                )))?
+                .inner();
+            let staged_ingress = build_staged_ingress(
+                branch.focus_id,
+                branch_topo,
+                branch.base_input,
+                branch.query_sig,
+                *req.hop_budget,
+                req.now_unix_sec.raw(),
+                confined,
             );
-            if !is_pub || input_has_confidential_observation(branch.base_input) {
+            let init = ReservedTurnInit {
+                precondition,
+                is_confined: confined,
+                staged_clock,
+                physical_sec_epoch,
+                turn_macro_epoch,
+                staged_budget: *req.hop_budget,
+                sim_public_lru_clock: sim_pub_clk,
+                sim_confined_lru_clock: sim_conf_clk,
+                staged_ingress,
+            };
+            let branch_params = StageTurnParams {
+                base_input: branch.base_input,
+                query_sig: branch.query_sig,
+                telemetry: req.telemetry,
+                now_unix_sec: req.now_unix_sec,
+                turn_input_confidential: turn_conf_in,
+            };
+            let summary = gate.stage_slot(i, branch.focus_id, &branch_params, init)?;
+            if !confined && !summary.pulse_public {
                 return Err(RuntimeError::ConfidentialInputInPortableSpace(
                     branch.focus_id,
                 ));
             }
+            let mut flags = base_conf_flag;
+            if confined && !summary.pulse_public {
+                flags |= SHADOW_BRANCH_FLAG_CONFINED;
+            }
+            if summary.early_nominal_return {
+                flags |= SHADOW_BRANCH_FLAG_BYPASS_OK;
+            }
+            if summary.vetoed {
+                flags |= SHADOW_BRANCH_FLAG_VETOED;
+            }
+            shadow_branches[i] = ShadowBranch {
+                lacuna: summary.lacuna,
+                flags,
+                cost: branch.cost,
+                branch_tag: branch.branch_tag,
+            };
         }
+        Ok((shadow_branches, branch_focus_ids))
+    }
 
+    /// Evaluates up to `4` independent public-zone candidate branches against the current live
+    /// snapshot, converges deterministically via `Lv.0` [`PublicShadowFrame`], and commits at most
+    /// one winning branch via 4-tuple CAS (`PublicShadowArena` only; never touches
+    /// `ConfinedShadowArena`).
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] fail-closed if `required_mask` is invalid, any active branch
+    /// targets a non-public space or carries confidential input/pulse, a space is unknown or
+    /// fault-isolated, or the winning branch's I/O/hook commit fails.
+    pub fn step_shadow_public(
+        &mut self,
+        req: ShadowStepRequest<'_>,
+        hook: Option<&mut dyn ExecutorSlotHook>,
+    ) -> Result<PublicShadowTurnOutcome, RuntimeError> {
+        let active_mask = self.validate_shadow_branches(&req, false)?;
         if active_mask == 0 {
             let frame =
                 PublicShadowFrame::try_new([ShadowBranch::inactive(); SHADOW_MAX_BRANCHES], 0, 0)
@@ -122,167 +253,49 @@ impl Runtime {
             });
         }
 
-        let mut shadow_branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
-        let mut branch_focus_ids = [SpaceId(0); SHADOW_MAX_BRANCHES];
-        let mut staged_clock = self.obs.physical_clock;
-        let (physical_sec_epoch, _) = staged_clock.observe(req.now_unix_sec);
-        let turn_macro_epoch = self.obs.macro_epoch.next();
-        let sim_pub_clk = self.obs.pager.lru_clock(ResidencyPartition::Public);
-        let sim_conf_clk = self.obs.pager.lru_clock(ResidencyPartition::Confined);
-
-        let stage_all: Result<(), RuntimeError> = (|| {
-            for i in 0..SHADOW_MAX_BRANCHES {
-                let Some(branch) = req.branches[i].as_ref() else {
-                    continue;
-                };
-                branch_focus_ids[i] = branch.focus_id;
-                if branch.masked {
-                    shadow_branches[i] = ShadowBranch {
-                        lacuna: Lacuna::Unobserved,
-                        flags: SHADOW_BRANCH_FLAG_MASKED,
-                        cost: branch.cost,
-                        branch_tag: branch.branch_tag,
-                    };
-                    continue;
-                }
-                let precondition = self.capture_cas_precondition(branch.focus_id);
-                let branch_topo = self
-                    .obs
-                    .pager
-                    .graph()
-                    .validated_topology(branch.focus_id)
-                    .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
-                        branch.focus_id,
-                    )))?
-                    .inner();
-                let staged_ingress = build_staged_ingress(
-                    branch.focus_id,
-                    branch_topo,
-                    branch.base_input,
-                    branch.query_sig,
-                    *req.hop_budget,
-                    req.now_unix_sec.raw(),
-                    false,
-                );
-                let init = ReservedTurnInit {
-                    precondition,
-                    is_confined: false,
-                    staged_clock,
-                    physical_sec_epoch,
-                    turn_macro_epoch,
-                    staged_budget: *req.hop_budget,
-                    sim_public_lru_clock: sim_pub_clk,
-                    sim_confined_lru_clock: sim_conf_clk,
-                    staged_ingress,
-                };
-                let exec = {
-                    let view = ReadOnlyRuntimeView {
-                        pager: &self.obs.pager,
-                        observer_index: &self.obs.observer_index,
-                        telemetry_index: &self.obs.telemetry_index,
-                        fault_isolated: &self.fault_isolated,
-                        macro_epoch: self.obs.macro_epoch,
-                        broadcast_locked: self.public_only_lock.is_some(),
-                    };
-                    let slot = self.public_shadow_arena.slot_mut(i);
-                    slot.begin_reserved(init);
-                    let branch_params = StageTurnParams {
-                        base_input: branch.base_input,
-                        query_sig: branch.query_sig,
-                        telemetry: req.telemetry,
-                        now_unix_sec: req.now_unix_sec,
-                        turn_input_confidential: false,
-                    };
-                    view.stage_space_recursive(branch.focus_id, 0, &branch_params, slot)?
-                };
-                if !is_pulse_public_eligible(&exec.decision.pulse) {
-                    return Err(RuntimeError::ConfidentialInputInPortableSpace(
-                        branch.focus_id,
-                    ));
-                }
-                let mut flags = 0u8;
-                if exec.decision.early_nominal_return {
-                    flags |= SHADOW_BRANCH_FLAG_BYPASS_OK;
-                }
-                if exec.decision.turn_taint_vetoed
-                    || (exec.decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
-                {
-                    flags |= SHADOW_BRANCH_FLAG_VETOED;
-                }
-                shadow_branches[i] = ShadowBranch {
-                    lacuna: exec.decision.pulse.lacuna(),
-                    flags,
-                    cost: branch.cost,
-                    branch_tag: branch.branch_tag,
-                };
-                self.public_shadow_arena.slot_mut(i).focus_exec = Some(exec);
+        let (verdict, winner_focus, committed) = {
+            let mut gate = ShadowTxGate::new(self, false);
+            let (shadow_branches, branch_focus_ids) =
+                Self::stage_shadow_branches(&mut gate, &req, false)?;
+            let frame = PublicShadowFrame::try_new(shadow_branches, active_mask, req.required_mask)
+                .map_err(RuntimeError::Shadow)?;
+            let verdict = frame.select_best();
+            if let Some(winner_slot) = verdict.selected_slot() {
+                let w = winner_slot as usize;
+                let outcome = gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget)?;
+                (verdict, branch_focus_ids[w], Some(outcome))
+            } else {
+                (verdict, branch_focus_ids[0], None)
             }
-            Ok(())
-        })();
-
-        if let Err(err) = stage_all {
-            self.public_shadow_arena.clear_all();
-            return Err(err);
-        }
-
-        let frame = PublicShadowFrame::try_new(shadow_branches, active_mask, req.required_mask)
-            .map_err(|e| {
-                self.public_shadow_arena.clear_all();
-                RuntimeError::Shadow(e)
-            })?;
-        let verdict = frame.select_best();
-
-        let Some(winner_slot) = verdict.selected_slot() else {
-            self.public_shadow_arena.clear_all();
-            self.record_shadow_verdict_trace(ShadowVerdictTrace {
-                space_id: branch_focus_ids[0],
-                status: verdict.status(),
-                outcome_lacuna: verdict.outcome_lacuna(),
-                selected_slot: None,
-                why_rejected_mask: verdict.why_rejected_mask(),
-                selected_cost: 0,
-                selected_branch_tag: 0,
-                confined_zone: false,
-            });
-            return Ok(PublicShadowTurnOutcome {
-                verdict,
-                committed_outcome: None,
-                lifecycle: TxLifecycleState::Disabled,
-            });
         };
 
-        let w = winner_slot as usize;
-        for i in 0..SHADOW_MAX_BRANCHES {
-            if i != w {
-                self.public_shadow_arena.slot_mut(i).clear_fast();
-            }
-        }
-        let mut winning_delta = self.public_shadow_arena.take_slot(w);
-        let commit_res = self.commit_delta(
-            branch_focus_ids[w],
-            &mut winning_delta,
-            hook,
-            req.hop_budget,
-        );
-        winning_delta.clear_fast();
-        self.public_shadow_arena.restore_slot(w, winning_delta);
-        self.public_shadow_arena.clear_all();
-
-        let outcome = commit_res?;
         self.record_shadow_verdict_trace(ShadowVerdictTrace {
-            space_id: branch_focus_ids[w],
+            space_id: winner_focus,
             status: verdict.status(),
             outcome_lacuna: verdict.outcome_lacuna(),
-            selected_slot: Some(winner_slot),
+            selected_slot: verdict.selected_slot(),
             why_rejected_mask: verdict.why_rejected_mask(),
-            selected_cost: verdict.selected_cost(),
-            selected_branch_tag: verdict.selected_branch_tag(),
+            selected_cost: if committed.is_some() {
+                verdict.selected_cost()
+            } else {
+                0
+            },
+            selected_branch_tag: if committed.is_some() {
+                verdict.selected_branch_tag()
+            } else {
+                0
+            },
             confined_zone: false,
         });
+        let lifecycle = if committed.is_some() {
+            TxLifecycleState::Active
+        } else {
+            TxLifecycleState::Disabled
+        };
         Ok(PublicShadowTurnOutcome {
             verdict,
-            committed_outcome: Some(outcome),
-            lifecycle: TxLifecycleState::Active,
+            committed_outcome: committed,
+            lifecycle,
         })
     }
 
@@ -310,47 +323,7 @@ impl Runtime {
             return Err(RuntimeError::BroadcastLockoutActive(first_focus));
         }
 
-        let mut active_mask = 0u8;
-        for (i, b) in req.branches.iter().enumerate() {
-            if b.is_some() {
-                active_mask |= 1u8 << i;
-            }
-        }
-        if (req.required_mask & !active_mask) != 0 {
-            return Err(RuntimeError::Shadow(ShadowError::InvalidRequiredMask));
-        }
-
-        for branch in req.branches.iter().flatten() {
-            if self.fault_isolated.contains_key(&branch.focus_id) {
-                return Err(RuntimeError::SpaceFaultIsolated(branch.focus_id));
-            }
-            let node = *self
-                .obs
-                .pager
-                .graph()
-                .node(branch.focus_id)
-                .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
-                    branch.focus_id,
-                )))?;
-            if self.obs.pager.cold_spec(branch.focus_id).is_none()
-                || self
-                    .obs
-                    .pager
-                    .graph()
-                    .validated_topology(branch.focus_id)
-                    .is_none()
-            {
-                return Err(RuntimeError::Pager(PagerError::UnknownSpace(
-                    branch.focus_id,
-                )));
-            }
-            if input_has_confidential_observation(branch.base_input) && !node.is_local_only {
-                return Err(RuntimeError::ConfidentialInputInPortableSpace(
-                    branch.focus_id,
-                ));
-            }
-        }
-
+        let active_mask = self.validate_shadow_branches(&req, true)?;
         if active_mask == 0 {
             let frame =
                 ConfinedShadowFrame::try_new([ShadowBranch::inactive(); SHADOW_MAX_BRANCHES], 0, 0)
@@ -362,180 +335,48 @@ impl Runtime {
             ));
         }
 
-        let mut shadow_branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
-        let mut branch_focus_ids = [SpaceId(0); SHADOW_MAX_BRANCHES];
-        let mut staged_clock = self.obs.physical_clock;
-        let (physical_sec_epoch, _) = staged_clock.observe(req.now_unix_sec);
-        let turn_macro_epoch = self.obs.macro_epoch.next();
-        let sim_pub_clk = self.obs.pager.lru_clock(ResidencyPartition::Public);
-        let sim_conf_clk = self.obs.pager.lru_clock(ResidencyPartition::Confined);
-
-        let stage_all: Result<(), RuntimeError> =
-            (|| {
-                for i in 0..SHADOW_MAX_BRANCHES {
-                    let Some(branch) = req.branches[i].as_ref() else {
-                        continue;
-                    };
-                    branch_focus_ids[i] = branch.focus_id;
-                    let node = *self.obs.pager.graph().node(branch.focus_id).ok_or(
-                        RuntimeError::Pager(PagerError::UnknownSpace(branch.focus_id)),
-                    )?;
-                    let turn_conf_in = input_has_confidential_observation(branch.base_input);
-                    let space_pub = is_space_public_eligible(
-                        node.is_local_only,
-                        node.transitive_tags,
-                        node.transitive_restrict,
-                    );
-                    let base_conf_flag = if !space_pub || turn_conf_in {
-                        SHADOW_BRANCH_FLAG_CONFINED
-                    } else {
-                        0
-                    };
-                    if branch.masked {
-                        shadow_branches[i] = ShadowBranch {
-                            lacuna: Lacuna::Unobserved,
-                            flags: SHADOW_BRANCH_FLAG_MASKED | base_conf_flag,
-                            cost: branch.cost,
-                            branch_tag: branch.branch_tag,
-                        };
-                        continue;
-                    }
-                    let precondition = self.capture_cas_precondition(branch.focus_id);
-                    let branch_topo = self
-                        .obs
-                        .pager
-                        .graph()
-                        .validated_topology(branch.focus_id)
-                        .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(
-                            branch.focus_id,
-                        )))?
-                        .inner();
-                    let staged_ingress = build_staged_ingress(
-                        branch.focus_id,
-                        branch_topo,
-                        branch.base_input,
-                        branch.query_sig,
-                        *req.hop_budget,
-                        req.now_unix_sec.raw(),
-                        true,
-                    );
-                    let init = ReservedTurnInit {
-                        precondition,
-                        is_confined: true,
-                        staged_clock,
-                        physical_sec_epoch,
-                        turn_macro_epoch,
-                        staged_budget: *req.hop_budget,
-                        sim_public_lru_clock: sim_pub_clk,
-                        sim_confined_lru_clock: sim_conf_clk,
-                        staged_ingress,
-                    };
-                    let exec = {
-                        let view = ReadOnlyRuntimeView {
-                            pager: &self.obs.pager,
-                            observer_index: &self.obs.observer_index,
-                            telemetry_index: &self.obs.telemetry_index,
-                            fault_isolated: &self.fault_isolated,
-                            macro_epoch: self.obs.macro_epoch,
-                            broadcast_locked: self.public_only_lock.is_some(),
-                        };
-                        let slot = self.confined_shadow_arena.slot_mut(i);
-                        slot.begin_reserved(init);
-                        let branch_params = StageTurnParams {
-                            base_input: branch.base_input,
-                            query_sig: branch.query_sig,
-                            telemetry: req.telemetry,
-                            now_unix_sec: req.now_unix_sec,
-                            turn_input_confidential: turn_conf_in,
-                        };
-                        view.stage_space_recursive(branch.focus_id, 0, &branch_params, slot)?
-                    };
-                    let mut flags = base_conf_flag;
-                    if !is_pulse_public_eligible(&exec.decision.pulse) {
-                        flags |= SHADOW_BRANCH_FLAG_CONFINED;
-                    }
-                    if exec.decision.early_nominal_return {
-                        flags |= SHADOW_BRANCH_FLAG_BYPASS_OK;
-                    }
-                    if exec.decision.turn_taint_vetoed
-                        || (exec.decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
-                    {
-                        flags |= SHADOW_BRANCH_FLAG_VETOED;
-                    }
-                    shadow_branches[i] = ShadowBranch {
-                        lacuna: exec.decision.pulse.lacuna(),
-                        flags,
-                        cost: branch.cost,
-                        branch_tag: branch.branch_tag,
-                    };
-                    self.confined_shadow_arena.slot_mut(i).focus_exec = Some(exec);
-                }
-                Ok(())
-            })();
-
-        if let Err(err) = stage_all {
-            self.confined_shadow_arena.scrub_turn();
-            return Err(err);
-        }
-
-        let frame = ConfinedShadowFrame::try_new(shadow_branches, active_mask, req.required_mask)
-            .map_err(|e| {
-            self.confined_shadow_arena.scrub_turn();
-            RuntimeError::Shadow(e)
-        })?;
-        let verdict = frame.select_best();
-
-        let Some(winner_slot) = verdict.selected_slot() else {
-            self.confined_shadow_arena.scrub_turn();
-            self.record_shadow_verdict_trace(ShadowVerdictTrace {
-                space_id: branch_focus_ids[0],
-                status: verdict.status(),
-                outcome_lacuna: verdict.outcome_lacuna(),
-                selected_slot: None,
-                why_rejected_mask: verdict.why_rejected_mask(),
-                selected_cost: 0,
-                selected_branch_tag: 0,
-                confined_zone: true,
-            });
-            return Ok(ConfinedShadowTurnOutcome::new(
-                verdict,
-                None,
-                TxLifecycleState::Disabled,
-            ));
+        let (verdict, winner_focus, committed) = {
+            let mut gate = ShadowTxGate::new(self, true);
+            let (shadow_branches, branch_focus_ids) =
+                Self::stage_shadow_branches(&mut gate, &req, true)?;
+            let frame =
+                ConfinedShadowFrame::try_new(shadow_branches, active_mask, req.required_mask)
+                    .map_err(RuntimeError::Shadow)?;
+            let verdict = frame.select_best();
+            if let Some(winner_slot) = verdict.selected_slot() {
+                let w = winner_slot as usize;
+                let outcome = gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget)?;
+                (verdict, branch_focus_ids[w], Some(outcome))
+            } else {
+                (verdict, branch_focus_ids[0], None)
+            }
         };
 
-        let w = winner_slot as usize;
-        for i in 0..SHADOW_MAX_BRANCHES {
-            if i != w {
-                self.confined_shadow_arena.slot_mut(i).zero_scrub(false);
-            }
-        }
-        let mut winning_delta = self.confined_shadow_arena.take_slot(w);
-        let commit_res = self.commit_delta(
-            branch_focus_ids[w],
-            &mut winning_delta,
-            hook,
-            req.hop_budget,
-        );
-        winning_delta.zero_scrub(false);
-        self.confined_shadow_arena.restore_slot(w, winning_delta);
-        self.confined_shadow_arena.scrub_turn();
-
-        let outcome = commit_res?;
         self.record_shadow_verdict_trace(ShadowVerdictTrace {
-            space_id: branch_focus_ids[w],
+            space_id: winner_focus,
             status: verdict.status(),
             outcome_lacuna: verdict.outcome_lacuna(),
-            selected_slot: Some(winner_slot),
+            selected_slot: verdict.selected_slot(),
             why_rejected_mask: verdict.why_rejected_mask(),
-            selected_cost: verdict.selected_cost(),
-            selected_branch_tag: verdict.selected_branch_tag(),
+            selected_cost: if committed.is_some() {
+                verdict.selected_cost()
+            } else {
+                0
+            },
+            selected_branch_tag: if committed.is_some() {
+                verdict.selected_branch_tag()
+            } else {
+                0
+            },
             confined_zone: true,
         });
+        let lifecycle = if committed.is_some() {
+            TxLifecycleState::Active
+        } else {
+            TxLifecycleState::Disabled
+        };
         Ok(ConfinedShadowTurnOutcome::new(
-            verdict,
-            Some(outcome),
-            TxLifecycleState::Active,
+            verdict, committed, lifecycle,
         ))
     }
 
@@ -576,6 +417,12 @@ impl Runtime {
         rec.why_rejected_mask = trace.why_rejected_mask & 0x0F;
         rec.provenance_status = TraceProvenanceStatus::Valid.code();
         rec.diverged_parent_slot = TRACE_NO_SLOT;
+        let extra = if trace.confined_zone {
+            BoundaryFacet::CONFINEMENT.root_bit()
+        } else {
+            0
+        };
+        rec.set_boundary_facet(BoundaryFacet::INTEGRITY, extra);
         if trace.confined_zone {
             self.emit_confined_trace(rec);
         } else {
@@ -663,16 +510,12 @@ impl Runtime {
             let absence_ticks = if cold.absence_mode.is_disabled() {
                 0
             } else {
-                match cold.absence_mode {
-                    AbsenceClockMode::WallClockSec(_) => cold.absence_mode.physical_sec_ticks(
-                        now_unix_sec,
-                        res.meta.last_active_unix_sec,
-                        MAX_ABSENCE_TICKS,
-                    ),
-                    AbsenceClockMode::ParentTurns(_) => cold
-                        .absence_mode
-                        .parent_turn_ticks(parent_delta, MAX_ABSENCE_TICKS),
-                }
+                cold.absence_mode.elapsed_ticks(
+                    now_unix_sec,
+                    res.meta.last_active_unix_sec,
+                    parent_delta,
+                    MAX_ABSENCE_TICKS,
+                )
             };
             let total_ticks = absence_ticks.saturating_add(1);
             for _ in 0..total_ticks {

@@ -15,7 +15,7 @@ use liminika_codec::{
     TraceProvenanceStatus, VerifiedPackage, compile_lmnk_source_to_audited_blueprint,
     default_runtime_bounds, default_runtime_residual,
 };
-use liminika_liminal::{Lacuna, ShadowStatus};
+use liminika_liminal::{BoundaryFacet, Lacuna, ShadowStatus};
 
 use crate::clock::{DecayUnitSec, WallClockSec};
 use crate::runtime::{Runtime, RuntimeError, SimulationProbe};
@@ -577,6 +577,7 @@ fn build_violation_cell(
         .graph()
         .node(sid)
         .map_or((RootDomain::State, 0), |n| (n.root_domain, n.depth));
+    let facet = BoundaryFacet::INTEGRITY;
     FirstDivergenceCell {
         step_index: step_index as u64,
         space_id: space_index as u32,
@@ -587,6 +588,8 @@ fn build_violation_cell(
         observed_lacuna,
         shadow_status: ShadowStatus::Undefined,
         trace_flags: 0,
+        primary_facet: facet,
+        facet_mask: facet.root_bit(),
         why_rejected_mask: 0,
         provenance_status,
         diverged_parent_slot: parent_slot,

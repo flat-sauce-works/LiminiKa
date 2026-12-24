@@ -34,14 +34,53 @@ use core::mem::{align_of, size_of};
 
 use crate::axiom::Lacuna;
 use crate::invariants::{
-    ATOMIC_FRAME_BYTES, BOUNDARY_PATH_ALIGN, BOUNDARY_PATH_BYTES, LACUNA_CODE_UNDEFINED,
-    LACUNA_CODE_UNOBSERVED, LACUNA_CONSTITUTION_ALLOWED_MASKS, LACUNA_LANE_BITS, LACUNA_LANE_MASK,
-    LACUNA_LANE1_SHIFT, LACUNA_LANE2_SHIFT, LACUNA_LANE3_SHIFT, LACUNA_PAIR_DIFF_MASK,
-    LACUNA_TABLE_STATES, LANES4_ACTIVE_MASK_ALL, MAX_PATH_DEPTH, MAX_RULES_PER_CELL,
-    REJECT_CODE_ALLOW, REJECT_CODE_MASK_UNOBSERVED, REJECT_CODE_VETO_UNDEFINED,
-    STATE_MASK256_BIT_MASK, STATE_MASK256_WORD_SHIFT, STATE_MASK256_WORDS,
+    ATOMIC_FRAME_BYTES, BOUNDARY_PATH_ALIGN, BOUNDARY_PATH_BYTES, LACUNA_CODE_EXTERIOR,
+    LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED,
+    LACUNA_CONSTITUTION_ALLOWED_MASKS, LACUNA_LANE_BITS, LACUNA_LANE_MASK, LACUNA_LANE1_SHIFT,
+    LACUNA_LANE2_SHIFT, LACUNA_LANE3_SHIFT, LACUNA_PAIR_DIFF_MASK, LACUNA_TABLE_STATES,
+    LANES4_ACTIVE_MASK_ALL, MAX_PATH_DEPTH, MAX_RULES_PER_CELL, REJECT_CODE_ALLOW,
+    REJECT_CODE_MASK_UNOBSERVED, REJECT_CODE_VETO_UNDEFINED, STATE_MASK256_BIT_MASK,
+    STATE_MASK256_WORD_SHIFT, STATE_MASK256_WORDS,
 };
 use crate::shadow::StateMask256;
+
+/// Exact 256-state counterfactual mirror verification report over a 64-byte [`LacunaRuleTable`]
+/// (`0 alloc`, `0 float`, `#![no_std]`):
+/// - `lane_mirror_diff`: states where reversing lane positions `[l0, l1, l2, l3] -> [l3, l2, l1, l0]`
+///   changes the verdict (`EMPTY` for lane-symmetric tables such as `lossless_join`).
+/// - `undefined_absorption_violations`: any of the 175 `Undefined`-containing states failing to
+///   absorb to [`Lacuna::Undefined`] (always `EMPTY` for constitutional tables).
+/// - `exterior_monotonicity_violations`: any state where degrading an `Interior` lane to `Exterior`
+///   improperly retains [`Lacuna::Interior`] (always `EMPTY` for constitutional tables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CounterfactualMirrorReport {
+    /// States whose verdict differs under lane reversal `[l0, l1, l2, l3] -> [l3, l2, l1, l0]`.
+    pub lane_mirror_diff: StateMask256,
+    /// `Undefined`-containing states violating strict absorption to [`Lacuna::Undefined`].
+    pub undefined_absorption_violations: StateMask256,
+    /// States where degrading an `Interior` input lane to `Exterior` yields [`Lacuna::Interior`].
+    pub exterior_monotonicity_violations: StateMask256,
+}
+
+impl CounterfactualMirrorReport {
+    /// Returns `true` iff both constitutional absorption and exterior-degradation monotonicity
+    /// hold across all 256 states (`0` violations).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_constitutionally_clean(&self) -> bool {
+        self.undefined_absorption_violations.is_empty()
+            && self.exterior_monotonicity_violations.is_empty()
+    }
+}
+
+#[inline(always)]
+const fn mirror_raw_lanes4(raw: u8) -> u8 {
+    let l0 = raw & LACUNA_LANE_MASK;
+    let l1 = (raw >> LACUNA_LANE1_SHIFT) & LACUNA_LANE_MASK;
+    let l2 = (raw >> LACUNA_LANE2_SHIFT) & LACUNA_LANE_MASK;
+    let l3 = (raw >> LACUNA_LANE3_SHIFT) & LACUNA_LANE_MASK;
+    l3 | (l2 << LACUNA_LANE1_SHIFT) | (l1 << LACUNA_LANE2_SHIFT) | (l0 << LACUNA_LANE3_SHIFT)
+}
 
 /// Fail-closed error returned by [`LacunaRuleTable`] and [`RejectFilter`] validation/evaluation.
 #[non_exhaustive]
@@ -421,6 +460,52 @@ impl LacunaRuleTable {
             s += 1;
         }
         StateMask256::from_words(words)
+    }
+
+    /// Executes an exhaustive 256-state `OutOfExecution` counterfactual mirror audit (`0 alloc`,
+    /// `0 float`, `#![no_std]`):
+    /// 1. Lane mirror symmetry (`[l0, l1, l2, l3] -> [l3, l2, l1, l0]`),
+    /// 2. Strict absorption of all `175` `Undefined`-containing states to [`Lacuna::Undefined`],
+    /// 3. Exterior-degradation monotonicity: replacing any `Interior` lane with `Exterior` never
+    ///    retains [`Lacuna::Interior`].
+    #[must_use]
+    pub const fn counterfactual_mirror(&self) -> CounterfactualMirrorReport {
+        let mut mirror_diff = [0u64; STATE_MASK256_WORDS];
+        let mut undef_viol = [0u64; STATE_MASK256_WORDS];
+        let mut ext_viol = [0u64; STATE_MASK256_WORDS];
+        let mut s = 0usize;
+        while s < LACUNA_TABLE_STATES {
+            let state = s as u8;
+            let out = read_packed_2bit(&self.packed, state);
+            let mirrored_out = read_packed_2bit(&self.packed, mirror_raw_lanes4(state));
+            let word = s >> STATE_MASK256_WORD_SHIFT;
+            let bit = 1u64 << (s & STATE_MASK256_BIT_MASK);
+            if out != mirrored_out {
+                mirror_diff[word] |= bit;
+            }
+            if max_lane_code4(state) == LACUNA_CODE_UNDEFINED && out != LACUNA_CODE_UNDEFINED {
+                undef_viol[word] |= bit;
+            }
+            let mut lane = 0u8;
+            while (lane as usize) < MAX_RULES_PER_CELL {
+                let shift = lane * LACUNA_LANE1_SHIFT;
+                let code = (state >> shift) & LACUNA_LANE_MASK;
+                if code == LACUNA_CODE_INTERIOR {
+                    let degraded =
+                        (state & !(LACUNA_LANE_MASK << shift)) | (LACUNA_CODE_EXTERIOR << shift);
+                    if read_packed_2bit(&self.packed, degraded) == LACUNA_CODE_INTERIOR {
+                        ext_viol[word] |= bit;
+                    }
+                }
+                lane += 1;
+            }
+            s += 1;
+        }
+        CounterfactualMirrorReport {
+            lane_mirror_diff: StateMask256::from_words(mirror_diff),
+            undefined_absorption_violations: StateMask256::from_words(undef_viol),
+            exterior_monotonicity_violations: StateMask256::from_words(ext_viol),
+        }
     }
 }
 
@@ -955,5 +1040,49 @@ mod tests {
         let stripped: Pathless<u32> = bound.strip_path();
         assert_eq!(*stripped.as_ref(), 0xCAFEu32);
         assert_eq!(stripped.into_inner(), 0xCAFEu32);
+    }
+
+    #[test]
+    fn state_mask256_relative_complement_and_counterfactual_mirror_invariants() {
+        assert!(StateMask256::admitted_universe(0x10).is_none());
+        let u0 = StateMask256::admitted_universe(0b0000).expect("k=0");
+        let u1 = StateMask256::admitted_universe(0b0001).expect("k=1");
+        let u2 = StateMask256::admitted_universe(0b0101).expect("k=2");
+        let u4 = StateMask256::admitted_universe(0b1111).expect("k=4");
+        assert_eq!(u0.count(), 1);
+        assert_eq!(u1.count(), 4);
+        assert_eq!(u2.count(), 16);
+        assert_eq!(u4.count(), 256);
+
+        let join = LacunaRuleTable::lossless_join();
+        let undef = join.explain_mask(Lacuna::Undefined);
+        let non_undef = undef.relative_complement(u4);
+        assert_eq!(undef.count(), 175);
+        assert_eq!(non_undef.count(), 81);
+        assert_eq!(undef.relative_complement(u1).count(), 3);
+
+        let report = join.counterfactual_mirror();
+        assert!(report.is_constitutionally_clean());
+        assert!(report.lane_mirror_diff.is_empty());
+
+        // Asymmetric constitutional filter: veto lane-0 Interior-only state (0x01) while leaving
+        // mirrored lane-3 state (0x40) untouched -> clean constitution, non-empty lane_mirror_diff.
+        let filter = RejectFilter::allow_all()
+            .with_entry(0x01, REJECT_CODE_VETO_UNDEFINED)
+            .expect("valid filter entry");
+        let asym = filter.apply_to(&join).expect("constitutional filter");
+        let asym_rep = asym.counterfactual_mirror();
+        assert!(asym_rep.is_constitutionally_clean());
+        assert_eq!(asym_rep.lane_mirror_diff.count(), 2);
+        assert!(
+            asym_rep
+                .lane_mirror_diff
+                .contains(Lanes4::try_from_raw(0x01, 0x0F).unwrap())
+        );
+        assert!(
+            asym_rep
+                .lane_mirror_diff
+                .contains(Lanes4::try_from_raw(0x40, 0x0F).unwrap())
+        );
     }
 }

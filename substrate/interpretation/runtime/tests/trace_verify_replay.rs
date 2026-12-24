@@ -768,6 +768,8 @@ fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with
         diverged_parent_id: 0,
         shadow_status: ShadowStatus::Evaluated,
         trace_flags: TRACE_FLAG_EGRESS_BLOCKED,
+        primary_facet: liminika_liminal::BoundaryFacet::CONFINEMENT,
+        facet_mask: liminika_liminal::BoundaryFacet::CONFINEMENT.root_bit(),
     });
     let mp_mermaid = format_ddmin_map_mermaid(&graph_dag, &mp_report, TelemetryScope::PublicOnly);
     assert!(mp_mermaid.contains("PROVENANCE_CONFLICT slot=0"));
@@ -779,6 +781,9 @@ fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with
         &mp_report,
         TelemetryScope::PublicOnly,
     );
+    assert!(mp_json.contains("\"primary_facet\": \"confinement\""));
+    assert!(mp_json.contains("\"primary_facet_raw\": \"0x01\""));
+    assert!(mp_json.contains("\"facet_mask\": \"0x01\""));
     assert!(mp_json.contains(&format!(
         "\"schema_version\": {DDMIN_MAP_JSON_SCHEMA_VERSION}"
     )));
@@ -885,6 +890,8 @@ fn verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with
         diverged_parent_id: 0,
         shadow_status: ShadowStatus::Evaluated,
         trace_flags: TRACE_FLAG_EGRESS_BLOCKED,
+        primary_facet: liminika_liminal::BoundaryFacet::CONFINEMENT,
+        facet_mask: liminika_liminal::BoundaryFacet::CONFINEMENT.root_bit(),
     });
     let mut no_div_pub = pub_rep.clone();
     no_div_pub.first_divergence_cell = None;

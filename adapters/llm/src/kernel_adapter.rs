@@ -677,8 +677,14 @@ impl LlmKernelAdapter {
         // Guaranteed `-1 LSB` minimum decay across cross-turn state banks.
         let _ = self.trace_bank.decay_all(self.policy.residual.decay_shift);
 
-        // Consumptive trace recall addressed at the verified candidate's exact signature.
-        let trace_recall = best.and_then(|(_, sig, _, _)| {
+        // Consumptive trace recall:
+        // - On verified `ShortTextMemory` hit (`best = Some`), recall the verified candidate's
+        //   exact signature.
+        // - On `ShortTextMemory` miss (`best = None`, e.g., after FIFO eviction), scan live
+        //   confidential `TraceBank` slots (never non-secret slots, preserving exact cosine
+        //   verification for public steering) so live secret taint cannot be bypassed after FIFO
+        //   eviction (F-07).
+        let trace_recall = if let Some((_, sig, _, _)) = best {
             self.trace_bank.recall_and_consume(
                 sig,
                 FULL_SIMHASH_BAND_MASK,
@@ -687,7 +693,36 @@ impl LlmKernelAdapter {
                 0,
                 0,
             )
-        });
+        } else if usable && !input.external_fault && !direct_tainted_egress {
+            let mut matched_secret_sig: Option<u32> = None;
+            for idx in 0..DEFAULT_MEMORY_CAPACITY {
+                if let Some(slot) = self.trace_bank.get(idx)
+                    && slot.trace.level_q7 > 0
+                    && (slot
+                        .policy_tag
+                        .has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+                        || liminika_liminal::restrict_blocks_egress(slot.restrict_mask))
+                    && (slot.locality_sig == locality_sig
+                        || (self.sig_policy.min_bands > 0
+                            && self.sig_policy.accepts(locality_sig, slot.locality_sig)))
+                {
+                    matched_secret_sig = Some(slot.locality_sig);
+                    break;
+                }
+            }
+            matched_secret_sig.and_then(|sig| {
+                self.trace_bank.recall_and_consume(
+                    sig,
+                    FULL_SIMHASH_BAND_MASK,
+                    1,
+                    self.policy.residual.emit_cost_q7,
+                    0,
+                    0,
+                )
+            })
+        } else {
+            None
+        };
 
         // Assemble directed `ScopeFrame` and `PortObservation` table for `step_kernel`.
         let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
@@ -1460,6 +1495,40 @@ mod tests {
             t2.decision.turn_taint_vetoed,
             "recalled secret ShortTextMemory must still propagate onto PORT_RESIDUAL and trigger TAINTED_EGRESS_TRIAD"
         );
+        assert!(t2.egress_blocked);
+        assert!(!t2.action_clearance_granted);
+        assert!(t2.recalled_memory.is_none());
+    }
+
+    #[test]
+    fn f07_live_trace_bank_secret_taint_still_vetoes_egress_after_short_text_fifo_eviction() {
+        let artifact = build_artifact();
+        let mut adapter =
+            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
+        let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 8889));
+
+        // Turn 1: deposit secret into both ShortTextMemory and TraceBank.
+        let t1 = adapter.process_turn(&turn("confined secret", secret_q.clone(), true, false));
+        assert!(t1.trace_deposited);
+
+        // Evict ShortTextMemory entry (simulating FIFO eviction while TraceBank remains live).
+        adapter.text_memory = ShortTextMemory::new();
+        assert_eq!(adapter.text_memory.len(), 0);
+        assert!(adapter.trace_bank().active_count() >= 1);
+
+        // Turn 2: query with the same locality signature requesting egress -> TraceBank fallback
+        // MUST propagate POLICY_TAG_SECRET, veto egress fail-closed, and sanitize trace_recall.
+        let t2 = adapter.process_turn(&turn("egress after fifo evict", secret_q, false, true));
+        assert!(
+            t2.trace_recall.is_none(),
+            "egress-blocked outcome must sanitize recalled secret TraceRecall metadata"
+        );
+        assert_ne!(
+            t2.decision.pulse.active_tag_mask & POLICY_TAG_SECRET,
+            0,
+            "live TraceBank POLICY_TAG_SECRET must propagate after ShortTextMemory FIFO eviction"
+        );
+        assert!(t2.decision.turn_taint_vetoed);
         assert!(t2.egress_blocked);
         assert!(!t2.action_clearance_granted);
         assert!(t2.recalled_memory.is_none());

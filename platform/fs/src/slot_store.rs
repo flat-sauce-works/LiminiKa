@@ -428,6 +428,15 @@ mod tests {
         assert_local_blob_store_contract(&liminika_codec::MemoryBlobStore::new());
         assert_local_blob_store_contract(&fs_store);
 
+        // F-12: non-owner-only confined slot writes are rejected fail-closed before touching disk.
+        assert_eq!(
+            fs_store
+                .write_confined_slot_atomic("acl/world_readable.a.lmnkl", b"nope", false)
+                .unwrap_err(),
+            StorageError::Acl(liminika_codec::AclEnforceError::VerificationFailed)
+        );
+        assert!(!dir.join("acl/world_readable.a.lmnkl").exists());
+
         // Positive/negative owner-only ACL enforcement on FsSlotStore::read_confined_slot (R0-D3).
         #[cfg(unix)]
         {

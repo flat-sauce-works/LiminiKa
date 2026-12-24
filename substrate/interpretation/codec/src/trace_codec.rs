@@ -18,7 +18,7 @@ use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_TRACE, ContainerView,
     SECTION_KIND_CONTENT_HASH, SectionInput,
 };
-use liminika_liminal::{LACUNA_CODE_UNDEFINED, ShadowStatus};
+use liminika_liminal::{BoundaryFacet, LACUNA_CODE_UNDEFINED, ShadowStatus};
 
 use crate::blueprint::RootDomain;
 use crate::clock::WallClockSec;
@@ -274,8 +274,10 @@ pub struct ShadowTraceRecord {
     pub diverged_parent_slot: u8,
     /// Bitwise OR of `TRACE_FLAG_*` bits (`0..=0x1F`, `@41`).
     pub trace_flags: u8,
-    /// Explicit zero-filled reserved member (`0`, `@42..44`).
-    pub reserved_u16: u16,
+    /// Prefix-ordered primary [`BoundaryFacet`] wire byte (`0x00` = unassigned, `@42`).
+    pub primary_facet: u8,
+    /// 4-bit root-facet presence bitmask (`0x00..=0x0F`, bits `4..8` zero, `@43`).
+    pub facet_mask: u8,
     /// Explicit zero-filled forward-extension reserve (`[0; 20]`, `@44..64`).
     pub reserved: [u8; 20],
 }
@@ -300,7 +302,8 @@ const _: () = {
     assert!(offset_of!(ShadowTraceRecord, provenance_status) == 39);
     assert!(offset_of!(ShadowTraceRecord, diverged_parent_slot) == 40);
     assert!(offset_of!(ShadowTraceRecord, trace_flags) == 41);
-    assert!(offset_of!(ShadowTraceRecord, reserved_u16) == 42);
+    assert!(offset_of!(ShadowTraceRecord, primary_facet) == 42);
+    assert!(offset_of!(ShadowTraceRecord, facet_mask) == 43);
     assert!(offset_of!(ShadowTraceRecord, reserved) == 44);
 };
 
@@ -371,12 +374,27 @@ impl ShadowTraceRecord {
             provenance_status: 0,
             diverged_parent_slot: TRACE_NO_SLOT,
             trace_flags: 0,
-            reserved_u16: 0,
+            primary_facet: BoundaryFacet::NONE.raw(),
+            facet_mask: 0,
             reserved: [0u8; 20],
         }
     }
 
-    /// Validates all wire, enum, reserved, and `diverged_parent_slot` discriminator invariants.
+    /// Stamps `primary_facet` and `facet_mask` (guaranteeing `primary.root_bit()` is set in
+    /// `facet_mask` whenever `!primary.is_none()`).
+    #[inline(always)]
+    pub const fn set_boundary_facet(&mut self, primary: BoundaryFacet, extra_mask: u8) {
+        if primary.is_none() {
+            self.primary_facet = 0;
+            self.facet_mask = 0;
+        } else {
+            self.primary_facet = primary.raw();
+            self.facet_mask = (extra_mask & 0x0F) | primary.root_bit();
+        }
+    }
+
+    /// Validates all wire, enum, reserved, [`BoundaryFacet`] pair, and `diverged_parent_slot`
+    /// discriminator invariants.
     ///
     /// # Errors
     /// Returns [`TraceCodecError::MalformedRecord`] if any invariant is violated.
@@ -390,7 +408,7 @@ impl ShadowTraceRecord {
             || TraceProvenanceStatus::from_code(self.provenance_status).is_none()
             || (self.diverged_parent_slot > 3 && self.diverged_parent_slot != TRACE_NO_SLOT)
             || (self.trace_flags & !TRACE_KNOWN_FLAGS) != 0
-            || self.reserved_u16 != 0
+            || BoundaryFacet::validate_pair(self.primary_facet, self.facet_mask).is_none()
             || self.reserved != [0u8; 20]
         {
             return Err(TraceCodecError::MalformedRecord);
@@ -433,7 +451,8 @@ impl ShadowTraceRecord {
         out[39] = self.provenance_status;
         out[40] = self.diverged_parent_slot;
         out[41] = self.trace_flags;
-        out[42..44].copy_from_slice(&self.reserved_u16.to_le_bytes());
+        out[42] = self.primary_facet;
+        out[43] = self.facet_mask;
         out[44..64].copy_from_slice(&self.reserved);
         Ok(out)
     }
@@ -468,7 +487,8 @@ impl ShadowTraceRecord {
             provenance_status: raw[39],
             diverged_parent_slot: raw[40],
             trace_flags: raw[41],
-            reserved_u16: u16::from_le_bytes([raw[42], raw[43]]),
+            primary_facet: raw[42],
+            facet_mask: raw[43],
             reserved,
         };
         rec.validate()?;
@@ -924,13 +944,43 @@ mod tests {
             assert_eq!(m.validate(), Err(TraceCodecError::MalformedRecord));
         }
 
-        // Unknown trace_flags bit, reserved_u16 != 0, reserved != 0 must fail closed.
+        // Unknown trace_flags bit, malformed BoundaryFacet pair, and reserved != 0 must fail closed.
         let mut bad_flags = rec;
         bad_flags.trace_flags = 0x20;
         assert_eq!(bad_flags.validate(), Err(TraceCodecError::MalformedRecord));
-        let mut bad_res16 = rec;
-        bad_res16.reserved_u16 = 1;
-        assert_eq!(bad_res16.validate(), Err(TraceCodecError::MalformedRecord));
+        let mut bad_facet_zero = rec;
+        bad_facet_zero.primary_facet = 0x04; // depth == 0 with non-zero upper bits
+        assert_eq!(
+            bad_facet_zero.validate(),
+            Err(TraceCodecError::MalformedRecord)
+        );
+        let mut bad_facet_mask = rec;
+        bad_facet_mask.primary_facet = BoundaryFacet::INTEGRITY.raw();
+        bad_facet_mask.facet_mask = BoundaryFacet::CONFINEMENT.root_bit(); // missing own root bit
+        assert_eq!(
+            bad_facet_mask.validate(),
+            Err(TraceCodecError::MalformedRecord)
+        );
+        let mut bad_upper_mask = rec;
+        bad_upper_mask.primary_facet = BoundaryFacet::INTEGRITY.raw();
+        bad_upper_mask.facet_mask = BoundaryFacet::INTEGRITY.root_bit() | 0x10;
+        assert_eq!(
+            bad_upper_mask.validate(),
+            Err(TraceCodecError::MalformedRecord)
+        );
+        // Forward-compatible v1.1+ depth=2 sub-facet under Integrity must roundtrip cleanly.
+        let future_facet = BoundaryFacet::from_parts(1, 2, 0, 2).expect("valid depth=2");
+        let mut fwd = rec;
+        fwd.set_boundary_facet(future_facet, BoundaryFacet::CONFINEMENT.root_bit());
+        let fwd_bytes = fwd.to_le_bytes().expect("encode forward-compat facet");
+        let fwd_dec = ShadowTraceRecord::from_le_bytes(&fwd_bytes).expect("decode forward-compat");
+        assert_eq!(fwd_dec, fwd);
+        assert_eq!(
+            BoundaryFacet::try_from_raw(fwd_dec.primary_facet)
+                .unwrap()
+                .fold_to_root(),
+            BoundaryFacet::INTEGRITY
+        );
         let mut bad_res20 = rec;
         bad_res20.reserved[19] = 1;
         assert_eq!(bad_res20.validate(), Err(TraceCodecError::MalformedRecord));

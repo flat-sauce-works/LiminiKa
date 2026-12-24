@@ -148,4 +148,29 @@ fn real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forge
     assert_eq!(&reply, b"PONG");
     conf_stream.shutdown_both();
     server.join().expect("server thread");
+
+    // F-11: `run_public_turn` rejects an EgressPermit with `public_only == false` fail-closed
+    // before opening any network connection.
+    let non_public_action =
+        step_for_action_clearance(PolicyTag::NONE, 0).expect("clean action clearance");
+    let non_public_permit =
+        EgressPermit::from_action_clearance(non_public_action, 0xCAFE_BABE, false)
+            .expect("non-public egress permit");
+    let target =
+        liminika_llm::wire_error::LoopbackTarget::ipv4_loopback(port).expect("loopback target");
+    let req = liminika_llm::wire::PublicCompletionRequest::new(
+        target,
+        liminika_llama::WireDialect::NativeCompletion,
+        liminika_llm::confinement::PublicText::new("sys"),
+        liminika_llm::confinement::PublicText::new("hi"),
+    );
+    let mut client = liminika_llama::LlamaSidecarClient::new(
+        liminika_llama::TcpLoopbackTransport::new(LoopbackTransportConfig::conservative()),
+        liminika_llama::SidecarClientConfig::new(liminika_runtime::AxisId::new(0).unwrap()),
+    );
+    let mut sink = liminika_llm::diagnostics::CoalescingEventRing::<8>::new();
+    let err = client
+        .run_public_turn(&req, non_public_permit, &mut sink)
+        .expect_err("non-public permit must be rejected by run_public_turn");
+    assert_eq!(err, liminika_llama::LlamaClientError::FailClosedAborted);
 }

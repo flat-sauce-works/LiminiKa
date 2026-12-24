@@ -624,14 +624,6 @@ impl ConfinedShadowArena {
         self.slots[index] = Some(slot);
     }
 
-    /// Zero-scrubs all four speculative branch slots after a confined turn completes (`Active` or
-    /// `Disabled`), overwriting both active entries and spare heap capacities in place (`0` alloc).
-    pub(crate) fn scrub_turn(&mut self) {
-        for slot in self.slots.iter_mut().flatten() {
-            slot.zero_scrub(false);
-        }
-    }
-
     /// Zero-scrubs all four speculative branch slots and releases all backing heap capacities to
     /// `0` (invoked on [`crate::Runtime::lock_broadcast_profile`] and [`Drop`]).
     pub(crate) fn zero_scrub(&mut self) {

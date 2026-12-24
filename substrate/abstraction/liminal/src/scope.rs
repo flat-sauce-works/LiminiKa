@@ -171,6 +171,23 @@ impl PortObservation {
         PolicyTag::new(self.policy_tag)
     }
 
+    /// Returns `true` iff every member satisfies its wire-encoding bounds and reserved-bit
+    /// invariants without rejecting legitimate fault reports (`lacuna_code == 3 [Undefined]` or
+    /// `PORT_OBS_FLAG_FAULT` remain wire-valid).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_wire_valid(self) -> bool {
+        (self.reserved == 0)
+            & (self.lacuna_code <= LACUNA_CODE_UNDEFINED)
+            & ((self.policy_tag & !POLICY_TAG_KNOWN_MASK) == 0)
+            & ((self.restrict_mask & !RESTRICT_KNOWN_MASK) == 0)
+            & ((self.obs_flags & !PORT_OBS_KNOWN_FLAGS) == 0)
+            & (self.pressure_q15 <= Q15_UNIT)
+            & (self.conflict_q7 <= Q7_MAX)
+            & (self.deficit_q7 <= Q7_UNIT)
+            & (self.confidence_q7 <= Q7_UNIT)
+    }
+
     /// Returns `true` when this observation carries a terminal fault, `Lacuna::Undefined`,
     /// non-zero `reserved` bytes, out-of-range fixed-point values (`conflict_q7` fault bit /
     /// `> Q7_MAX`, `pressure_q15 > Q15_UNIT`, `deficit_q7 > Q7_UNIT`, `confidence_q7 > Q7_UNIT`),

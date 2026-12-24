@@ -5,7 +5,7 @@
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [BOUNDARY_CELL_MAP.md](./BOUNDARY_CELL_MAP.md) (`docs/maps/BOUNDARY_CELL_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 > Design rationale: [design_rationale.md](../guides/design_rationale.md).
 
-Summary: **Layer 1** static allowlists projected write-only from `xtask/src/envelope/` (**18** FFI `unsafe` cap, **6** audited external crypto deps in `platform/crypto`, **5** declassification call cap, **2** manual `#[ignore]` probes, **6** strict zero-float crates / **10** float-permitted System crates); **Layer 2** in-code semantic exceptions **6 / 8** (**3** Verified, **3** PendingR5Audit).
+Summary: **Layer 1** static allowlists projected write-only from `xtask/src/envelope/` (**18** FFI `unsafe` cap, **6** audited external crypto deps in `platform/crypto`, **5** declassification call cap, **2** manual `#[ignore]` probes, **14** strict zero-float crates / **2** float-permitted System crates); **Layer 2** in-code semantic exceptions **6 / 8** (**3** Verified, **3** PendingR5Audit).
 
 ## 1. Layer 1: Static Capability & Boundary Allowlists
 
@@ -32,16 +32,12 @@ Every `std::{fs,net,time,process,os,env}` entry below is enforced by the Static 
 
 | Crate | `zero_float` | `std::fs` | `std::net` | `std::time` (clock) | `std::process` |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| `liminika-runtime` | `false` | `0` | `0` | `0` | `0` |
 | `liminika-projection` | `false` | `0` | `0` | `0` | `0` |
 | `liminika-llm` | `false` | `0` | `0` | `0` | `0` |
-| `liminika-platform-fs` | `false` | [`platform/fs/src/fs_io.rs`](../../platform/fs/src/fs_io.rs), [`platform/fs/src/path_guard.rs`](../../platform/fs/src/path_guard.rs) | `0` | `0` | `0` |
-| `liminika-platform-crypto` | `false` | `0` | `0` | `0` | `0` |
-| `liminika-platform-net` | `false` | `0` | [`platform/net/src/transport.rs`](../../platform/net/src/transport.rs) | [`platform/net/src/transport.rs`](../../platform/net/src/transport.rs) | `0` |
-| `liminika-platform-process` | `false` | [`platform/process/src/acl.rs`](../../platform/process/src/acl.rs) | `0` | `0` | [`platform/process/src/acl.rs`](../../platform/process/src/acl.rs), [`platform/process/src/launcher.rs`](../../platform/process/src/launcher.rs) |
-| `liminika-cli` | `false` | `0` | `0` | `0` | [`apps/liminika/cli/src/main.rs`](../../apps/liminika/cli/src/main.rs) |
-| `liminika-kit` | `false` | `0` | `0` | `0` | `0` |
-| `liminika-llama` | `false` | `0` | `0` | `0` | `0` |
+| `liminika-platform-fs` | `true` | [`platform/fs/src/fs_io.rs`](../../platform/fs/src/fs_io.rs), [`platform/fs/src/path_guard.rs`](../../platform/fs/src/path_guard.rs) | `0` | `0` | `0` |
+| `liminika-platform-net` | `true` | `0` | [`platform/net/src/transport.rs`](../../platform/net/src/transport.rs) | [`platform/net/src/transport.rs`](../../platform/net/src/transport.rs) | `0` |
+| `liminika-platform-process` | `true` | [`platform/process/src/acl.rs`](../../platform/process/src/acl.rs) | `0` | `0` | [`platform/process/src/acl.rs`](../../platform/process/src/acl.rs), [`platform/process/src/launcher.rs`](../../platform/process/src/launcher.rs) |
+| `liminika-cli` | `true` | `0` | `0` | `0` | [`apps/liminika/cli/src/main.rs`](../../apps/liminika/cli/src/main.rs) |
 
 Additional `EA-01` thin-shell OS/environment allowlists:
 - `EA01_ALLOWED_STD_OS_SRC_FILES` (3): [`platform/fs/src/fs_io.rs`](../../platform/fs/src/fs_io.rs), [`platform/fs/src/path_guard.rs`](../../platform/fs/src/path_guard.rs), [`platform/process/src/acl.rs`](../../platform/process/src/acl.rs)

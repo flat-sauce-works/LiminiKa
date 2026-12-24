@@ -290,7 +290,9 @@ impl DormantSpaceState {
     ///
     /// - Unstepped spaces (`meta.logical_epoch_id == LogicalEpoch::ZERO`) always apply `0` ticks.
     /// - [`AbsenceClockMode::WallClockSec`] uses depth-0 physical wall-clock seconds (NTP-safe).
-    /// - [`AbsenceClockMode::ParentTurns`] uses discrete elapsed parent step turns.
+    /// - [`AbsenceClockMode::ParentTurns`] uses discrete elapsed turns of the primary temporal
+    ///   parent (`parents[0]` under the `v1.0` contract; all `0..4` parent epochs are preserved
+    ///   independently in `meta.last_seen_parent_epochs` for `ProvenancePin4`).
     /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to decay.
     pub fn apply_absence_for_mode(
         &mut self,
@@ -303,16 +305,12 @@ impl DormantSpaceState {
         if self.meta.logical_epoch_id == LogicalEpoch::ZERO || mode.is_disabled() {
             return 0;
         }
-        let ticks = match mode {
-            AbsenceClockMode::WallClockSec(_) => mode.physical_sec_ticks(
-                now_unix_sec,
-                self.meta.last_active_unix_sec,
-                MAX_ABSENCE_TICKS,
-            ),
-            AbsenceClockMode::ParentTurns(_) => {
-                mode.parent_turn_ticks(parent_delta_epochs, MAX_ABSENCE_TICKS)
-            }
-        };
+        let ticks = mode.elapsed_ticks(
+            now_unix_sec,
+            self.meta.last_active_unix_sec,
+            parent_delta_epochs,
+            MAX_ABSENCE_TICKS,
+        );
         let applied = self.apply_absence_ticks(ticks, decay_shift, residual_floor_q7);
         if applied > 0 && mode.is_wall_clock_sec() {
             self.meta.last_active_unix_sec =

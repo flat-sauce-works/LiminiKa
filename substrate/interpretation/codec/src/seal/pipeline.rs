@@ -354,6 +354,25 @@ where
         Ok(probe)
     }
 
+    fn current_high_water(&self, rel_path: &str) -> Result<u64, SlotSealError> {
+        let guard = self
+            .high_water_save_seq
+            .lock()
+            .map_err(|_| SlotSealError::TransientIo(std::io::ErrorKind::Other))?;
+        Ok(guard.get(rel_path).copied().unwrap_or(0))
+    }
+
+    fn check_high_water(&self, rel_path: &str, observed: u64) -> Result<(), SlotSealError> {
+        let hw = self.current_high_water(rel_path)?;
+        if hw > 0 && observed < hw {
+            return Err(SlotSealError::RollbackDetected {
+                high_water: hw,
+                observed,
+            });
+        }
+        Ok(())
+    }
+
     fn enforce_high_water(&self, rel_path: &str, observed: u64) -> Result<(), SlotSealError> {
         let mut guard = self
             .high_water_save_seq
@@ -457,8 +476,8 @@ where
         let Some((loaded, health)) = resolve_slot_pair(probe_a, probe_b)? else {
             return Ok(None);
         };
-        self.enforce_high_water(rel_path, loaded.save_seq)?;
         validate_state_load_expectation(&loaded.state, expect)?;
+        self.enforce_high_water(rel_path, loaded.save_seq)?;
 
         let active_slot = match health {
             SlotHealth::Healthy { active_slot, .. }
@@ -505,7 +524,8 @@ where
         };
 
         let (target_slot, next_seq) = if let Some((prev_slot, prev_seq)) = cached {
-            let next_seq = prev_seq
+            let base_seq = prev_seq.max(self.current_high_water(rel_path)?);
+            let next_seq = base_seq
                 .checked_add(1)
                 .ok_or(SlotSealError::SaveSeqOverflow)?;
             (prev_slot.peer(), next_seq)
@@ -523,7 +543,11 @@ where
                 self.keys.as_ref(),
             )?;
             match resolve_slot_pair(probe_a, probe_b)? {
-                None => (SlotId::SlotA, 1u64),
+                None => {
+                    let hw = self.current_high_water(rel_path)?;
+                    let next_seq = hw.checked_add(1).ok_or(SlotSealError::SaveSeqOverflow)?;
+                    (SlotId::SlotA, next_seq)
+                }
                 Some((loaded, health)) => {
                     self.enforce_high_water(rel_path, loaded.save_seq)?;
                     let active_slot = match health {
@@ -694,8 +718,8 @@ where
         let Some((loaded, health)) = resolve_slot_pair(probe_a, probe_b)? else {
             return Err(SlotSealError::NotFound);
         };
-        self.enforce_high_water(rel_path, loaded.save_seq)?;
         validate_state_load_expectation(&loaded.state, expect)?;
+        self.enforce_high_water(rel_path, loaded.save_seq)?;
 
         let active_slot = match health {
             SlotHealth::Healthy { active_slot, .. }
@@ -844,6 +868,7 @@ where
         validate_state_load_expectation(&state, expect)?;
 
         let import_seq = unsealed.header.save_seq.max(1);
+        self.check_high_water(rel_path, import_seq)?;
         self.write_sealed_slot(
             SealWriteTarget {
                 phys_path: &path_a,
@@ -2399,5 +2424,130 @@ mod tests {
             SlotSealError::NotFound.recovery_action(),
             SlotRecoveryAction::InvalidInputOrConfig
         );
+    }
+
+    #[test]
+    fn f03_and_f04_high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
+        use std::sync::Arc;
+
+        let store = Arc::new(MemorySlotStore::new());
+        let ring = SlotKeyRing::new(make_kek(0x41), Some(make_kek(0x42))).expect("ring");
+        let mut pipe = SealedSlotPipeline::new(
+            Arc::clone(&store),
+            TestAuthCipher,
+            CounterNonceSource::new(0x4100),
+            Box::new(ring),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let rel = "spaces/f03_f04.lmnkl";
+        let binding = [0x44u8; 32];
+        let state_v1 = make_state(0x1111_2222, 1, true);
+        let expect_v1 = StateLoadExpectation {
+            topology_crc32: 0x1111_2222,
+            space_binding_blake3: binding,
+            is_local_only: true,
+            parent_count: 0,
+        };
+
+        // Save seq=1 under topology 0x1111_2222 and export a Recovery capsule at seq=1.
+        let s1 = pipe.save(rel, binding, &state_v1).expect("save seq 1");
+        assert_eq!(s1.save_seq, 1);
+        let lease_seq1 = pipe
+            .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, expect_v1)
+            .expect("export seq 1");
+
+        // Advance to seq=2 with mismatched topology, then verify `load_with_health` rejects
+        // `TopologyCrcMismatch` AND `ConfidentialDowngradeDenied` WITHOUT poisoning high_water.
+        let wrong_topo_state = make_state(0x9999_8888, 2, true);
+        let s2 = pipe
+            .save(rel, binding, &wrong_topo_state)
+            .expect("save seq 2 with mismatched topo");
+        assert_eq!(s2.save_seq, 2);
+
+        // Fresh pipeline has high_water=0; semantic rejections MUST leave high_water=0.
+        let probe_pipe = SealedSlotPipeline::new(
+            Arc::clone(&store),
+            TestAuthCipher,
+            CounterNonceSource::new(0x4200),
+            Box::new(SlotKeyRing::new(make_kek(0x41), Some(make_kek(0x42))).expect("ring2")),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let topo_err = probe_pipe
+            .load_with_health(rel, expect_v1)
+            .expect_err("TopologyCrcMismatch");
+        assert!(matches!(
+            topo_err,
+            SlotSealError::StateIo(StateIoError::TopologyCrcMismatch { .. })
+        ));
+        let downgrade_err = probe_pipe
+            .load_with_health(
+                rel,
+                StateLoadExpectation {
+                    topology_crc32: 0x9999_8888,
+                    space_binding_blake3: binding,
+                    is_local_only: false,
+                    parent_count: 0,
+                },
+            )
+            .expect_err("ConfidentialDowngradeDenied");
+        assert!(matches!(
+            downgrade_err,
+            SlotSealError::StateIo(StateIoError::ConfidentialDowngradeDenied)
+        ));
+        // Because high_water was NOT poisoned by seq=2, deleting seq=2 and loading seq=1 succeeds.
+        store.delete_slot("spaces/f03_f04.b.lmnkl").unwrap();
+        let (loaded1, _) = probe_pipe
+            .load_with_health(rel, expect_v1)
+            .expect("seq=1 must still load cleanly because seq=2 was semantically rejected")
+            .expect("some");
+        assert_eq!(loaded1.meta.topology_crc32, 0x1111_2222);
+
+        // F-04a: After `replace_keys` clears `last_active_slot` and both physical slots vanish,
+        // `save()` MUST continue above `high_water_save_seq` (seq=2 -> seq=3), NOT reset to 1.
+        pipe.replace_keys(
+            SlotKeyRing::new(make_kek(0x41), Some(make_kek(0x42))).expect("replace ring"),
+        );
+        store.delete_slot("spaces/f03_f04.a.lmnkl").unwrap();
+        store.delete_slot("spaces/f03_f04.b.lmnkl").unwrap();
+        let state_v3 = make_state(0x1111_2222, 3, true);
+        let s3 = pipe.save(rel, binding, &state_v3).expect("save after wipe");
+        assert_eq!(s3.save_seq, 3);
+        let (reloaded, _) = pipe
+            .load_with_health(rel, expect_v1)
+            .expect("load_with_health after wipe+save must not self-DoS")
+            .expect("some");
+        assert_eq!(reloaded.meta.logical_epoch_id, LogicalEpoch::new(3));
+
+        // F-04b: Deleting both slots and attempting to import an older seq=1 export capsule into
+        // the SAME pipeline that already observed high_water=3 MUST fail with `RollbackDetected`.
+        store.delete_slot("spaces/f03_f04.a.lmnkl").unwrap();
+        store.delete_slot("spaces/f03_f04.b.lmnkl").unwrap();
+        let import_rb = pipe
+            .import_sealed_export(rel, lease_seq1.as_bytes(), expect_v1)
+            .expect_err("older export into higher-water pipeline must be rejected");
+        assert_eq!(
+            import_rb,
+            SlotSealError::RollbackDetected {
+                high_water: 3,
+                observed: 1,
+            }
+        );
+
+        // Positive control: a fresh recovery pipeline (5-year clean restore) imports seq=1 cleanly.
+        let fresh_store = MemorySlotStore::new();
+        let fresh_pipe = SealedSlotPipeline::new(
+            fresh_store,
+            TestAuthCipher,
+            CounterNonceSource::new(0x4300),
+            Box::new(SlotKeyRing::new(make_kek(0x55), Some(make_kek(0x42))).expect("fresh ring")),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let imported = fresh_pipe
+            .import_sealed_export(rel, lease_seq1.as_bytes(), expect_v1)
+            .expect("fresh pipeline 5-year recovery import succeeds");
+        assert_eq!(imported.save_seq, 1);
     }
 }

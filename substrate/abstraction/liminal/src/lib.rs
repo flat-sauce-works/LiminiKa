@@ -27,6 +27,8 @@
 pub mod axiom;
 /// Clockless zero-overhead logical epoch and saturating age primitives.
 pub mod epoch;
+/// Prefix-ordered 1-byte forward-compatible boundary facet taxonomy (`BoundaryFacet`).
+pub mod facet;
 /// Universal width-4 frame primitives (`Lanes4`, `LacunaRuleTable`, `RejectFilter`,
 /// `BoundaryPath`, `PathBound`, and `Pathless`).
 pub mod frame;
@@ -43,6 +45,7 @@ pub mod shadow;
 
 pub use self::axiom::*;
 pub use self::epoch::*;
+pub use self::facet::*;
 pub use self::frame::*;
 pub use self::invariants::*;
 pub use self::policy::*;

@@ -270,32 +270,26 @@ impl AbsenceClockMode {
         matches!(self, Self::WallClockSec(_))
     }
 
-    /// Computes bounded absence ticks for [`AbsenceClockMode::ParentTurns`] from `delta_parent`
-    /// (`0` for disabled or non-`ParentTurns` modes).
+    /// Computes bounded absence ticks across both [`AbsenceClockMode`] axes:
+    /// - [`Self::WallClockSec`]: elapsed depth-0 physical wall-clock seconds (NTP-safe).
+    /// - [`Self::ParentTurns`]: discrete elapsed turns of the primary temporal parent (`parents[0]`
+    ///   under the `v1.0` clock contract; multi-parent epochs `[0..4]` remain independently
+    ///   persisted for `ProvenancePin4`).
     #[inline(always)]
     #[must_use]
-    pub const fn parent_turn_ticks(self, delta_parent: u32, max_ticks: u32) -> u32 {
-        match self {
-            Self::ParentTurns(unit) if unit > 0 => {
-                let raw = delta_parent / unit;
-                if raw > max_ticks { max_ticks } else { raw }
-            }
-            _ => 0,
-        }
-    }
-
-    /// Computes bounded absence ticks for [`AbsenceClockMode::WallClockSec`] from wall-clock
-    /// timestamps (`0` for disabled or non-`WallClockSec` modes).
-    #[inline(always)]
-    #[must_use]
-    pub const fn physical_sec_ticks(
+    pub const fn elapsed_ticks(
         self,
         now: WallClockSec,
         last_active: WallClockSec,
+        delta_parent: u32,
         max_ticks: u32,
     ) -> u32 {
         match self {
             Self::WallClockSec(unit) => now.decay_ticks_since(last_active, unit, max_ticks),
+            Self::ParentTurns(unit) if unit > 0 => {
+                let raw = delta_parent / unit;
+                if raw > max_ticks { max_ticks } else { raw }
+            }
             Self::ParentTurns(_) => 0,
         }
     }

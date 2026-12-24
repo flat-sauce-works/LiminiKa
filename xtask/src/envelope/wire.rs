@@ -444,6 +444,14 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
         reserved_fields: &[],
     },
     MonitoredWirePod {
+        rust_name: "LmnkTraceBank",
+        c_typedef: Some("lmnk_trace_bank_t"),
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
+        direction: PodDirection::Bidirectional,
+        fields: &["slots"],
+        reserved_fields: &[],
+    },
+    MonitoredWirePod {
         rust_name: "LmnkTraceBankStepParams",
         c_typedef: Some("lmnk_trace_bank_step_params_t"),
         defining_file: "substrate/interpretation/ffi/src/types.rs",

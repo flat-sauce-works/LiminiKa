@@ -647,6 +647,8 @@
     },
     {
       "c_type": "lmnk_trace_bank_t",
+      "rust_type": "LmnkTraceBank",
+      "direction": "bidirectional",
       "pointer_free": true,
       "struct_size_versioned": false,
       "size": 256,

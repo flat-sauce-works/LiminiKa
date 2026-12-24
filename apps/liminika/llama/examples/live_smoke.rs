@@ -76,7 +76,6 @@ fn main() -> ExitCode {
         PublicText::new("Reply with one short word: ok"),
     );
     req.max_tokens = 16;
-    req.temperature = 0.0;
 
     let mut topo = SpaceTopology::empty();
     topo.port_count = 2;

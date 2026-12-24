@@ -37,9 +37,9 @@ use liminika_kernel::{
     CrossKindTension, JunctionMatchInfo, KernelDecision, KernelInput, StepBudget,
 };
 use liminika_liminal::{
-    BoundaryPath, BoundaryPulse, Clearance, Commit, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_SECRET, PULSE_FLAG_TIMELESS, PathBound, Pathless, ShadowError, ShadowStatus,
-    TemporalKind, restrict_blocks_egress,
+    BoundaryFacet, BoundaryPath, BoundaryPulse, Clearance, Commit, LogicalEpoch,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_TIMELESS, PathBound, Pathless,
+    ShadowError, ShadowStatus, TemporalKind, restrict_blocks_egress,
 };
 
 use crate::broker::{AxisReading, BrokerClient, BrokerDecision, BrokerPolicy, ResourceBroker};
@@ -579,6 +579,16 @@ impl Runtime {
         self.confined_trace_store.zero_scrub();
         self.confined_ingress_ring.zero_scrub();
         self.confined_trace_seq = 0;
+        let graph = self.obs.pager.graph();
+        self.critical_fault_log.retain(|gap| {
+            let src_pub = graph.node(gap.source_space).is_some_and(|n| {
+                is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
+            });
+            let dst_pub = graph.node(gap.destination_space).is_some_and(|n| {
+                is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
+            });
+            src_pub && dst_pub
+        });
         let space_count = self.obs.pager.graph().len();
         for idx in 0..space_count {
             let sid = SpaceId(idx as u32);
@@ -734,8 +744,11 @@ impl Runtime {
                 current_epoch: self.obs.macro_epoch,
             });
         }
-        let was_resident = self.obs.pager.release_residency(space_id)?;
+        self.ensure_space_exists(space_id)?;
+        // F-01 (`INV-11`): run fallible backing-store deletion strictly BEFORE releasing RAM
+        // residency so any disk error leaves resident RAM and dirty flags intact.
         self.obs.pager.delete_persisted_state(space_id)?;
+        let was_resident = self.obs.pager.release_residency_infallible(space_id);
         self.fault_isolated.remove(&space_id);
         self.public_recall_index.remove(space_id);
         self.confined_recall_index.remove(space_id);
@@ -810,6 +823,28 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn ensure_space_public_under_lockout(
+        &self,
+        space_id: SpaceId,
+    ) -> Result<(), RuntimeError> {
+        let node = self
+            .obs
+            .pager
+            .graph()
+            .node(space_id)
+            .ok_or(RuntimeError::Pager(PagerError::UnknownSpace(space_id)))?;
+        if self.is_public_only_locked()
+            && !is_space_public_eligible(
+                node.is_local_only,
+                node.transitive_tags,
+                node.transitive_restrict,
+            )
+        {
+            return Err(RuntimeError::BroadcastLockoutActive(space_id));
+        }
+        Ok(())
+    }
+
     pub(crate) fn latch_fault_isolated(
         &mut self,
         space_id: SpaceId,
@@ -858,6 +893,9 @@ impl Runtime {
         if node.temporal_kind != TemporalKind::Timeless {
             return Err(RuntimeError::NotTimelessSpace(space_id));
         }
+        if self.fault_isolated.contains_key(&space_id) {
+            return Err(RuntimeError::SpaceFaultIsolated(space_id));
+        }
         let space_public = is_space_public_eligible(
             node.is_local_only,
             node.transitive_tags,
@@ -880,6 +918,7 @@ impl Runtime {
             .pager
             .dynamic_mut()
             .seed_dormant_pulse(space_id, pulse);
+        self.index_dormant_space_for_recall(space_id);
         Ok(())
     }
 
@@ -932,6 +971,16 @@ impl Runtime {
         self.obs.observer_index =
             ObserverIndex::for_graph(self.obs.pager.graph(), DEFAULT_WARM_POOL_CAPACITY);
         self.obs.telemetry_index = MapTelemetryIndex::new(space_count);
+        self.obs.public_trace_store = PublicTraceStore::new();
+        self.obs.public_ingress_ring = PublicIngressRing::new();
+        self.fault_isolated.clear();
+        self.critical_fault_log.clear();
+        self.public_shadow_arena.clear_all();
+        self.confined_shadow_arena.zero_scrub();
+        self.confined_trace_store.zero_scrub();
+        self.confined_ingress_ring.zero_scrub();
+        self.public_trace_seq = 0;
+        self.confined_trace_seq = 0;
         self.overlay_pool.clear_all();
         self.public_window.clear();
         self.local_window.clear();
@@ -1015,6 +1064,20 @@ impl Runtime {
         let active_count = window.active_entries().len();
         let mut released_reports = Vec::with_capacity(exited_spaces.len());
         for &sid in &exited_spaces {
+            // F-08 (`INV-09`): `LocalInclusive` focus shifts must never evict public-eligible
+            // residency or perturb `PublicOnly` observability.
+            if effective_scope == TelemetryScope::LocalInclusive {
+                let is_public = self.obs.pager.graph().node(sid).is_some_and(|n| {
+                    is_space_public_eligible(
+                        n.is_local_only,
+                        n.transitive_tags,
+                        n.transitive_restrict,
+                    )
+                });
+                if is_public {
+                    continue;
+                }
+            }
             if let Ok(report) = self.release_residency(sid) {
                 released_reports.push(report);
             }
@@ -1498,6 +1561,7 @@ impl Runtime {
         rec.provenance_status = TraceProvenanceStatus::Valid.code();
         rec.diverged_parent_slot = TRACE_NO_SLOT;
         rec.trace_flags = TRACE_FLAG_RESIDENCY_RELEASE;
+        rec.set_boundary_facet(BoundaryFacet::RESOURCE, 0);
         if is_public {
             self.emit_public_trace(rec);
         } else {

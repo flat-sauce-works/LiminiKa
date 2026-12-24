@@ -13,9 +13,9 @@ use liminika_codec::{
 };
 use liminika_kernel::{KernelInput, SpaceTopology, StepBudget};
 use liminika_liminal::{
-    LACUNA_CODE_UNDEFINED, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_SECRET, PULSE_FLAG_POLICY_VETO, PolicyTag, Q7_MAX, ShadowStatus, propagate_upward,
-    restrict_blocks_egress,
+    BoundaryFacet, LACUNA_CODE_UNDEFINED, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_POLICY_VETO,
+    PolicyTag, Q7_MAX, SHADOW_MAX_BRANCHES, ShadowStatus, propagate_upward, restrict_blocks_egress,
 };
 
 use crate::observer_index::is_deviation_pulse;
@@ -31,6 +31,126 @@ use crate::topology_graph::{ExecutorSlotId, SpaceId};
 use super::arena::{CasPrecondition, ReservedTurnInit, StagedTurnDelta};
 pub(super) use super::cas_stage::{ReadOnlyRuntimeView, StageTurnParams};
 use super::inline_list::{InlineList, STEP_OUTCOME_INLINE_CAP};
+
+/// Compact `Copy` summary of a staged speculative slot returned by [`ShadowTxGate::stage_slot`]
+/// without moving [`super::arena::SingleSpaceExec`] off the pre-allocated arena slot.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StagedSlotSummary {
+    pub(super) lacuna: Lacuna,
+    pub(super) pulse_public: bool,
+    pub(super) early_nominal_return: bool,
+    pub(super) vetoed: bool,
+}
+
+/// Internal RAII transaction gate unifying `Reserved -> Active | Disabled` staging, 4-tuple CAS
+/// commit, and automatic zone-aware arena cleanup/scrubbing across `step_space`,
+/// `step_shadow_public`, and `step_shadow_confined` (`0 unsafe`, `0 B` heap alloc).
+pub(super) struct ShadowTxGate<'a> {
+    rt: &'a mut Runtime,
+    confined: bool,
+    touched_mask: u8,
+}
+
+impl<'a> ShadowTxGate<'a> {
+    #[inline]
+    pub(super) fn new(rt: &'a mut Runtime, confined: bool) -> Self {
+        Self {
+            rt,
+            confined,
+            touched_mask: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn rt(&self) -> &Runtime {
+        self.rt
+    }
+
+    pub(super) fn stage_slot(
+        &mut self,
+        slot_idx: usize,
+        focus_id: SpaceId,
+        params: &StageTurnParams<'_>,
+        init: ReservedTurnInit,
+    ) -> Result<StagedSlotSummary, RuntimeError> {
+        self.touched_mask |= 1u8 << slot_idx;
+        let view = ReadOnlyRuntimeView {
+            pager: &self.rt.obs.pager,
+            observer_index: &self.rt.obs.observer_index,
+            telemetry_index: &self.rt.obs.telemetry_index,
+            fault_isolated: &self.rt.fault_isolated,
+            macro_epoch: self.rt.obs.macro_epoch,
+            broadcast_locked: self.rt.public_only_lock.is_some(),
+        };
+        let slot = if self.confined {
+            self.rt.confined_shadow_arena.slot_mut(slot_idx)
+        } else {
+            self.rt.public_shadow_arena.slot_mut(slot_idx)
+        };
+        slot.begin_reserved(init);
+        match view.stage_space_recursive(focus_id, 0, params, slot) {
+            Ok(exec) => {
+                let summary = StagedSlotSummary {
+                    lacuna: exec.decision.pulse.lacuna(),
+                    pulse_public: is_pulse_public_eligible(&exec.decision.pulse),
+                    early_nominal_return: exec.decision.early_nominal_return,
+                    vetoed: exec.decision.turn_taint_vetoed
+                        || (exec.decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0,
+                };
+                slot.focus_exec = Some(exec);
+                Ok(summary)
+            }
+            Err(err) => {
+                slot.lifecycle.mark_disabled();
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn commit_slot(
+        &mut self,
+        slot_idx: usize,
+        focus_id: SpaceId,
+        hook: Option<&mut dyn ExecutorSlotHook>,
+        hop_budget: &mut StepBudget,
+    ) -> Result<StepOutcome, RuntimeError> {
+        let mut delta = if self.confined {
+            self.rt.confined_shadow_arena.take_slot(slot_idx)
+        } else {
+            self.rt.public_shadow_arena.take_slot(slot_idx)
+        };
+        let res = self.rt.commit_delta(focus_id, &mut delta, hook, hop_budget);
+        if res.is_err() {
+            delta.lifecycle.mark_disabled();
+        }
+        if self.confined {
+            delta.zero_scrub(false);
+            self.rt.confined_shadow_arena.restore_slot(slot_idx, delta);
+        } else {
+            delta.clear_fast();
+            self.rt.public_shadow_arena.restore_slot(slot_idx, delta);
+        }
+        self.touched_mask &= !(1u8 << slot_idx);
+        res
+    }
+}
+
+impl Drop for ShadowTxGate<'_> {
+    fn drop(&mut self) {
+        let mut i = 0usize;
+        while i < SHADOW_MAX_BRANCHES {
+            if (self.touched_mask & (1u8 << i)) != 0 {
+                if self.confined {
+                    self.rt.confined_shadow_arena.slot_mut(i).zero_scrub(false);
+                } else {
+                    self.rt.public_shadow_arena.slot_mut(i).clear_fast();
+                }
+            }
+            i += 1;
+        }
+        self.touched_mask = 0;
+    }
+}
 
 impl Runtime {
     /// Captures the 4-tuple [`CasPrecondition`] for `focus_id` without mutating state.
@@ -153,39 +273,15 @@ impl Runtime {
             turn_input_confidential,
         };
 
-        // Move pre-allocated boxed slot 0 by 8-byte pointer (`0 B` alloc, `0` struct `memcpy`,
-        // strictly isolated between `PublicShadowArena` and `ConfinedShadowArena`).
-        let mut slot = if is_confined_turn {
-            self.confined_shadow_arena.take_slot(0)
-        } else {
-            self.public_shadow_arena.take_slot(0)
-        };
-        slot.begin_reserved(init);
-        let stage_res = {
-            let view = self.read_only_view();
-            view.stage_space_recursive(focus_id, 0, &stage_params, &mut slot)
-        };
-        let final_res = match stage_res {
-            Ok(focus_exec) => {
-                slot.focus_exec = Some(focus_exec);
-                let res = self.commit_delta(focus_id, &mut slot, hook, req.hop_budget);
-                if res.is_err() {
-                    slot.lifecycle.mark_disabled();
-                }
-                res
-            }
-            Err(err) => {
-                slot.lifecycle.mark_disabled();
-                Err(err)
+        // Unified RAII gate: moves pre-allocated boxed slot 0 by 8-byte pointer (`0 B` alloc)
+        // and guarantees zone-aware cleanup/scrubbing on every exit path.
+        let final_res = {
+            let mut gate = ShadowTxGate::new(self, is_confined_turn);
+            match gate.stage_slot(0, focus_id, &stage_params, init) {
+                Ok(_) => gate.commit_slot(0, focus_id, hook, req.hop_budget),
+                Err(err) => Err(err),
             }
         };
-        if is_confined_turn {
-            slot.zero_scrub(false);
-            self.confined_shadow_arena.restore_slot(0, slot);
-        } else {
-            slot.clear_fast();
-            self.public_shadow_arena.restore_slot(0, slot);
-        }
 
         match &final_res {
             Ok(outcome) => self.record_step_outcome_trace(focus_id, is_confined_turn, outcome),
@@ -260,6 +356,32 @@ impl Runtime {
         rec.provenance_status = TraceProvenanceStatus::Valid.code();
         rec.trace_flags = trace_flags;
 
+        let mut facet_mask = 0u8;
+        let mut primary = BoundaryFacet::NONE;
+        if (trace_flags & TRACE_FLAG_EGRESS_BLOCKED) != 0 {
+            facet_mask |= BoundaryFacet::CONFINEMENT.root_bit();
+            primary = BoundaryFacet::CONFINEMENT;
+        }
+        if (trace_flags & TRACE_FLAG_FAULT_ISOLATED) != 0 {
+            facet_mask |= BoundaryFacet::INTEGRITY.root_bit();
+            if primary.is_none() {
+                primary = BoundaryFacet::INTEGRITY;
+            }
+        }
+        if (outcome.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT) != 0 {
+            facet_mask |= BoundaryFacet::TEMPORAL.root_bit();
+            if primary.is_none() {
+                primary = BoundaryFacet::TEMPORAL;
+            }
+        }
+        if (trace_flags & TRACE_FLAG_CUTOFF) != 0 {
+            facet_mask |= BoundaryFacet::RESOURCE.root_bit();
+            if primary.is_none() {
+                primary = BoundaryFacet::RESOURCE;
+            }
+        }
+        rec.set_boundary_facet(primary, facet_mask);
+
         if !is_confined_turn && is_pulse_public_eligible(&outcome.pulse) {
             self.emit_public_trace(rec);
         } else {
@@ -326,6 +448,7 @@ impl Runtime {
                     rec.diverged_parent_slot = slot_idx as u8;
                     rec.diverged_parent_id = parent_id.0;
                 }
+                rec.set_boundary_facet(BoundaryFacet::INTEGRITY, 0);
             }
             RuntimeError::SpaceFaultIsolated(_) => {
                 rec.channel = TraceChannel::Critical.code();
@@ -333,6 +456,7 @@ impl Runtime {
                 rec.outcome_lacuna = LACUNA_CODE_UNDEFINED;
                 rec.provenance_status = TraceProvenanceStatus::Valid.code();
                 rec.trace_flags = TRACE_FLAG_FAULT_ISOLATED;
+                rec.set_boundary_facet(BoundaryFacet::INTEGRITY, 0);
             }
             RuntimeError::ConfidentialInputInPortableSpace(_) => {
                 rec.channel = TraceChannel::Critical.code();
@@ -340,12 +464,14 @@ impl Runtime {
                 rec.outcome_lacuna = LACUNA_CODE_UNDEFINED;
                 rec.provenance_status = TraceProvenanceStatus::Valid.code();
                 rec.trace_flags = TRACE_FLAG_EGRESS_BLOCKED;
+                rec.set_boundary_facet(BoundaryFacet::CONFINEMENT, 0);
             }
             RuntimeError::CasPreconditionFailed | RuntimeError::Pager(_) => {
                 rec.channel = TraceChannel::Routine.code();
                 rec.shadow_status = ShadowStatus::Evaluated.code();
                 rec.outcome_lacuna = 0;
                 rec.provenance_status = TraceProvenanceStatus::Disabled.code();
+                rec.set_boundary_facet(BoundaryFacet::INTEGRITY, 0);
             }
             _ => return,
         }
