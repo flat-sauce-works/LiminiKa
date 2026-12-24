@@ -793,13 +793,14 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
 
     run_step(
         &mut results,
-        "rustdoc -D warnings (workspace + llm minimal)",
+        "rustdoc -D warnings (workspace + llm/kit minimal + xtask)",
         || {
             let doc_env = &[("RUSTDOCFLAGS", "-D warnings")];
             for extra in [
                 &["--workspace", "--exclude", "xtask", "--all-features"][..],
                 &["-p", "liminika-llm", "--no-default-features"][..],
                 &["-p", "liminika-kit", "--no-default-features"][..],
+                &["-p", "xtask", "--target-dir", "target/xtask-self"][..],
             ] {
                 let mut args = vec!["doc", "--locked", "--no-deps"];
                 args.extend_from_slice(extra);

@@ -7,8 +7,9 @@
 //!
 //! Security boundary:
 //! - Inner runtime references remain strictly private so callers holding a
-//!   [`TelemetryScope::PublicOnly`] view have zero escape hatch to read raw [`ObserverIndex`],
-//!   [`TopologyGraph`], [`DynamicSpaceTable`], or local-plane telemetry for confined spaces.
+//!   [`TelemetryScope::PublicOnly`] view have zero escape hatch to read raw
+//!   [`crate::ObserverIndex`], [`crate::TopologyGraph`], [`crate::DynamicSpaceTable`], or
+//!   local-plane telemetry for confined spaces.
 //! - Shared physical resource headroom ([`AxisTelemetrySnapshot`]) carries only anonymous
 //!   `AxisId(0..8)` headroom and hysteresis counters (never space names, focus flags, or eviction
 //!   identities), so both visibility scopes may inspect physical axis headroom safely.

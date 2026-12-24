@@ -303,6 +303,23 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             ],
         ),
         (
+            "clippy (liminika-kit minimal)",
+            false,
+            &[
+                "clippy",
+                "--locked",
+                "--target",
+                UNIX_CHECK_TARGET,
+                "-p",
+                "liminika-kit",
+                "--no-default-features",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        (
             "rustdoc (workspace)",
             true,
             &[
@@ -333,6 +350,22 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
                 "1",
             ],
         ),
+        (
+            "rustdoc (liminika-kit minimal)",
+            true,
+            &[
+                "doc",
+                "--locked",
+                "--target",
+                UNIX_CHECK_TARGET,
+                "--no-deps",
+                "-p",
+                "liminika-kit",
+                "--no-default-features",
+                "-j",
+                "1",
+            ],
+        ),
     ];
     for &(label, set_rustdocflags, step_args) in steps {
         let mut cmd = Command::new(&cargo);
@@ -354,7 +387,7 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
     }
 
     println!(
-        "Linux cross-target clippy + rustdoc passed (`{UNIX_CHECK_TARGET}`, workspace + liminika-llm minimal)."
+        "Linux cross-target clippy + rustdoc passed (`{UNIX_CHECK_TARGET}`, workspace + llm/kit minimal)."
     );
     Ok(())
 }
