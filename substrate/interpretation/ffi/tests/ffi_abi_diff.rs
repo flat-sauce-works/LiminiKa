@@ -824,7 +824,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
                 let base = arena.0.as_mut_ptr();
                 assert_eq!(
                     lmnk_trace_bank_step(base.cast(), base.add(8).cast(), &mut tr),
-                    LMNK_ERR_INVALID_ARGUMENT
+                    LMNK_ERR_POINTER_OVERLAP
                 );
             }
             hits.err_overlap += 1;

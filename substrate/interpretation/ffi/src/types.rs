@@ -101,6 +101,9 @@ pub const LMNK_ERR_BUFFER_TOO_SMALL: LmnkStatus = -5;
 /// Internal panic was caught at the `extern "C"` boundary without unwinding into C.
 pub const LMNK_ERR_PANIC_CAUGHT: LmnkStatus = -6;
 
+/// Two caller-supplied pointer ranges overlapped where strict disjointness is required.
+pub const LMNK_ERR_POINTER_OVERLAP: LmnkStatus = -7;
+
 // Band 2: Domain / State Errors (-10 ..= -19)
 /// Caller-supplied state POD violated structural or invariant constraints.
 pub const LMNK_ERR_INVALID_STATE: LmnkStatus = -10;
@@ -113,6 +116,10 @@ pub const LMNK_ERR_CAPACITY_EXHAUSTED: LmnkStatus = -12;
 
 /// Requested section or entry was not present.
 pub const LMNK_ERR_NOT_FOUND: LmnkStatus = -13;
+
+/// Caller-supplied policy parameters (`KernelPolicy`, `PhysicalBoundSpec`, `ResidualPolicy`, or
+/// `Shadow` required/flag combination) violated domain policy constraints.
+pub const LMNK_ERR_POLICY_INVALID: LmnkStatus = -14;
 
 // Band 3: Wire / Container Errors (-20 ..= -29)
 /// Container format version or minor revision (`format_minor != 0`) did not match this ABI.
@@ -1841,6 +1848,26 @@ const _: () = {
     assert!(offset_of!(LmnkShadowSelectParams, flags) == 7);
     assert!(offset_of!(LmnkShadowSelectParams, branches) == 8);
     assert!(offset_of!(LmnkShadowSelectParams, reserved_tail) == 72);
+    // Compile-time witness anchoring wire-readability of `zone_mode` when
+    // `shadow.rs` decodes the scrubbed stack byte buffer directly at offset 4.
+    let zero_branch = LmnkShadowBranch {
+        lacuna: 0,
+        flags: 0,
+        reserved: 0,
+        cost: 0,
+        branch_tag: 0,
+        reserved_tail: 0,
+    };
+    let sample_shadow = LmnkShadowSelectParams {
+        struct_size: 80,
+        zone_mode: 0,
+        active_mask: 0,
+        required_mask: 0,
+        flags: 0,
+        branches: [zero_branch; 4],
+        reserved_tail: 0,
+    };
+    assert!(sample_shadow.zone_mode == 0);
 
     assert!(size_of::<LmnkShadowVerdict>() == 24);
     assert!(align_of::<LmnkShadowVerdict>() == align_of::<u64>());

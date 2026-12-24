@@ -32,16 +32,16 @@ fn map_container_err(err: ContainerError) -> LmnkStatus {
 }
 
 /// Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` (`0x0000_0A00`) binary
-/// container inside caller-owned `out_buf` (`0 alloc`, `0 void*`). `params` supports bidirectional
+/// container inside caller-owned `buf_out` (`0 alloc`, `0 void*`). `params` supports bidirectional
 /// Prefix-Compat.
 ///
 /// Size-query mode (zero exceptions to Error Atomicity):
-/// - `out_buf == NULL && out_capacity == 0`: validates all inputs, writes the exact required
-///   container byte length into `*out_written`, and returns [`LMNK_OK`].
-/// - `out_buf == NULL && out_capacity != 0`: returns [`crate::types::LMNK_ERR_NULL_POINTER`]
-///   without touching `*out_written`.
-/// - `out_buf != NULL && out_capacity < required`: returns [`LMNK_ERR_BUFFER_TOO_SMALL`] while
-///   leaving BOTH `out_buf` AND `*out_written` completely unchanged.
+/// - `buf_out == NULL && out_capacity == 0`: validates all inputs, writes the exact required
+///   container byte length into `*written_out`, and returns [`LMNK_OK`].
+/// - `buf_out == NULL && out_capacity != 0`: returns [`crate::types::LMNK_ERR_NULL_POINTER`]
+///   without touching `*written_out`.
+/// - `buf_out != NULL && out_capacity < required`: returns [`LMNK_ERR_BUFFER_TOO_SMALL`] while
+///   leaving BOTH `buf_out` AND `*written_out` completely unchanged.
 /// - `format_minor != 0`: returns [`LMNK_ERR_VERSION_MISMATCH`].
 /// - `byte_len` / payload exceeding `MAX_CONTAINER_BYTES` (`64 MiB`): returns
 ///   [`LMNK_ERR_INVALID_ARGUMENT`].
@@ -56,19 +56,19 @@ pub unsafe extern "C" fn lmnk_container_write(
     params: *const LmnkContainerWriteParams,
     sections: *const LmnkSectionInput,
     section_count: usize,
-    out_buf: *mut u8,
+    buf_out: *mut u8,
     out_capacity: usize,
-    out_written: *mut usize,
+    written_out: *mut usize,
 ) -> LmnkStatus {
     ffi_guard(|| {
         if let Err(code) = ffi_ptr::check_ptr_align(params) {
             return code;
         }
-        if let Err(code) = ffi_ptr::check_ptr_align(out_written) {
+        if let Err(code) = ffi_ptr::check_ptr_align(written_out) {
             return code;
         }
-        let is_size_query = out_buf.is_null() && out_capacity == 0;
-        if !is_size_query && let Err(code) = ffi_ptr::check_ptr_align(out_buf) {
+        let is_size_query = buf_out.is_null() && out_capacity == 0;
+        if !is_size_query && let Err(code) = ffi_ptr::check_ptr_align(buf_out) {
             return code;
         }
         if out_capacity > (isize::MAX as usize) {
@@ -77,9 +77,9 @@ pub unsafe extern "C" fn lmnk_container_write(
         let out_range = if is_size_query {
             (0usize, 0usize)
         } else {
-            (out_buf.addr(), out_capacity)
+            (buf_out.addr(), out_capacity)
         };
-        let written_range = (out_written.addr(), size_of::<usize>());
+        let written_range = (written_out.addr(), size_of::<usize>());
         if let Err(code) = ffi_ptr::check_disjoint(out_range, &[written_range]) {
             return code;
         }
@@ -95,7 +95,7 @@ pub unsafe extern "C" fn lmnk_container_write(
         let max_desc_bytes = (MAX_CONTAINER_SECTIONS as usize) * size_of::<LmnkSectionInput>();
 
         // SAFETY: Alignment, capacity cap, and output disjointness verified above; delegates
-        // strictly to audited `ffi_ptr::*` constructors without touching `out_buf`.
+        // strictly to audited `ffi_ptr::*` constructors without touching `buf_out`.
         let (p, written_slot, out_buf_guard) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
                 let in_hp = ffi_ptr::prefix_const_head_ptr(params, &[out_range, written_range])?;
@@ -141,6 +141,7 @@ pub unsafe extern "C" fn lmnk_container_write(
                         LMNK_ERR_INVALID_ARGUMENT,
                         &[out_range, written_range],
                     )?;
+                    ffi_ptr::validate_section_entries_bounds(raw_sections)?;
                     let mut total_payload_bytes = 0usize;
                     let mut i = 0usize;
                     while i < section_count {
@@ -166,7 +167,7 @@ pub unsafe extern "C" fn lmnk_container_write(
                         i += 1;
                     }
                 }
-                let (wp, wlen) = ffi_ptr::check_out_unversioned_ptr(out_written, &[])?;
+                let (wp, wlen) = ffi_ptr::check_out_unversioned_ptr(written_out, &[])?;
                 let wraw = ffi_ptr::raw_mut_uninit_bytes(wp, wlen, wlen, &[])?;
                 let written_slot: ffi_ptr::OutPrefixSlot<'_, usize> =
                     ffi_ptr::out_slot_unversioned(wraw);
@@ -174,7 +175,7 @@ pub unsafe extern "C" fn lmnk_container_write(
                     None
                 } else {
                     let braw = ffi_ptr::raw_mut_uninit_bytes(
-                        out_buf,
+                        buf_out,
                         out_capacity,
                         isize::MAX as usize,
                         &[written_range],

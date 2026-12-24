@@ -745,11 +745,21 @@ impl Runtime {
             });
         }
         self.ensure_space_exists(space_id)?;
+        let space_public = self.obs.pager.graph().node(space_id).is_some_and(|n| {
+            is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
+        });
         // F-01 (`INV-11`): run fallible backing-store deletion strictly BEFORE releasing RAM
         // residency so any disk error leaves resident RAM and dirty flags intact.
         self.obs.pager.delete_persisted_state(space_id)?;
         let was_resident = self.obs.pager.release_residency_infallible(space_id);
         self.fault_isolated.remove(&space_id);
+        self.critical_fault_log
+            .retain(|g| g.source_space != space_id && g.destination_space != space_id);
+        self.overlay_pool.evict_for_anchor(space_id);
+        self.local_window.remove_space(space_id);
+        if space_public {
+            self.public_window.remove_space(space_id);
+        }
         self.public_recall_index.remove(space_id);
         self.confined_recall_index.remove(space_id);
         self.record_residency_release_trace(space_id);
@@ -984,6 +994,12 @@ impl Runtime {
         self.overlay_pool.clear_all();
         self.public_window.clear();
         self.local_window.clear();
+        // Advance macro/session/local epochs monotonically on topology replacement so
+        // pre-mutation `HumanPersistentReleaseWitness` authorizations cannot replay against a
+        // different space occupying the same numeric `SpaceId(k)` on the new graph.
+        self.obs.macro_epoch = LogicalEpoch::new(self.obs.macro_epoch.raw().saturating_add(1));
+        self.session_lease_epoch = self.session_lease_epoch.saturating_add(1);
+        self.base_local_epoch = self.base_local_epoch.saturating_add(1);
         seed_all_timeless_anchors(&mut self.obs.pager);
         self.rebuild_recall_indices();
         Ok(())

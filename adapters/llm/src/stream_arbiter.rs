@@ -36,7 +36,10 @@ use liminika_liminal::{
     Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, TagClause,
 };
 
-use crate::confinement::{PackScope, REDACTED_LABEL, scrub_string_capacity, scrub_vec_capacity};
+use crate::confinement::{
+    PackScope, REDACTED_LABEL, extend_vec_scrubbing, push_str_scrubbing, scrub_string_capacity,
+    scrub_vec_capacity,
+};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::diagnostics::{DiagnosticEventCode, EventSink, SanitizedEvent};
 use crate::json_stream::TokenEvent;
@@ -268,7 +271,11 @@ impl UpwardInterpreter {
     ) -> (UpwardTokenMetrics, KernelInput) {
         if !event.text.is_empty() {
             self.sketcher.push_str(&event.text);
-            self.generated_text.push_str(&event.text);
+            if self.confined_source_active {
+                push_str_scrubbing(&mut self.generated_text, &event.text);
+            } else {
+                self.generated_text.push_str(&event.text);
+            }
             self.update_repetition(&event.text);
         }
 
@@ -471,10 +478,11 @@ impl UpwardInterpreter {
         let buf = &mut self.recent_tokens[target_slot];
         if self.confined_source_active {
             scrub_vec_capacity(buf);
+            extend_vec_scrubbing(buf, norm_bytes);
         } else {
             buf.clear();
+            buf.extend_from_slice(norm_bytes);
         }
-        buf.extend_from_slice(norm_bytes);
     }
 
     fn has_ngram_loop(&self) -> bool {

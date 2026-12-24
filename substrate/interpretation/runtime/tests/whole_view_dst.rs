@@ -3007,14 +3007,14 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         let foreign_ov = rt_x
             .spawn_ephemeral_overlay(ov_req)
             .expect("spawn rt_x overlay");
-        assert!(matches!(
+        assert_eq!(
             rt_y.step_ephemeral_overlay(
                 foreign_ov,
                 &make_public_input(0xA100_0001, true, 16),
                 &telemetry
             ),
-            Err(OverlayError::IntegrityPinMismatch { .. })
-        ));
+            Err(OverlayError::RuntimeMismatch)
+        );
         let prof_x = rt_x.lock_broadcast_profile();
         let _prof_y = rt_y.lock_broadcast_profile();
         assert_eq!(

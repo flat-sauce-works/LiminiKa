@@ -141,6 +141,16 @@ impl WindowFrame {
         self.active_focus = None;
     }
 
+    /// Removes `space_id` from both active and staging buffers (clearing `active_focus` when
+    /// `space_id` was focused).
+    pub(crate) fn remove_space(&mut self, space_id: SpaceId) {
+        self.active.retain(|e| e.space_id != space_id);
+        self.staging.retain(|e| e.space_id != space_id);
+        if self.active_focus == Some(space_id) {
+            self.active_focus = None;
+        }
+    }
+
     /// Builds a candidate `[-radius..=+radius]` neighborhood in `staging` via diamond-safe visited
     /// BFS and atomically swaps it into `active`, returning the list of spaces that exited the
     /// prior active window.

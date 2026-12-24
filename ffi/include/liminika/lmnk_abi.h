@@ -23,9 +23,9 @@
  *   Prefix-Compat `struct_size`, and arguments before mutating any output or in-out storage. On
  *   ANY non-`LMNK_OK` return (with ZERO exceptions across all 18 exports), every caller `*out` and
  *   `*inout` argument remains byte-for-byte unchanged. Size-query mode on `lmnk_container_write`
- *   (`out_buf == NULL && out_capacity == 0`) writes `*out_written = required` and returns
+ *   (`buf_out == NULL && out_capacity == 0`) writes `*written_out = required` and returns
  *   `LMNK_OK`. Because overlapping pointers have defined fail-closed behavior
- *   (`LMNK_ERR_INVALID_ARGUMENT`) rather than caller-side undefined behavior, parameter
+ *   (`LMNK_ERR_POINTER_OVERLAP`) rather than caller-side undefined behavior, parameter
  *   declarations omit `restrict` qualifiers (analogous to ISO C11 `memmove` vs. `memcpy`).
  * - `lmnk_container_section_view_t` is pointer-free (`24 B` fixed across 32-bit and 64-bit);
  *   callers slice container payloads directly via `(offset, payload_len)` on their input buffer.
@@ -126,27 +126,27 @@ lmnk_lacuna_table_validate(const lmnk_lacuna_rule_table_t* table) LMNK_NOEXCEPT;
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_lacuna_table_eval(const lmnk_lacuna_rule_table_t* table, uint8_t raw_lanes4,
-                       uint8_t active_mask, uint8_t* out_lacuna) LMNK_NOEXCEPT;
+                       uint8_t active_mask, uint8_t* lacuna_out) LMNK_NOEXCEPT;
 
 /**
  * Exhaustively validates `base` (all 256 states) and `filter` (2-bit codes in `{0, 1, 2}`), checks
- * strict non-overlap with `out_table`, and writes the monotone composition `base o filter` into
- * `out_table` (`0 alloc`, `0 float`).
+ * strict non-overlap with `table_out`, and writes the monotone composition `base o filter` into
+ * `table_out` (`0 alloc`, `0 float`).
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_lacuna_table_apply_reject(
     const lmnk_lacuna_rule_table_t* base, const lmnk_reject_filter_t* filter,
-    lmnk_lacuna_rule_table_t* out_table) LMNK_NOEXCEPT;
+    lmnk_lacuna_rule_table_t* table_out) LMNK_NOEXCEPT;
 
 /**
  * Executes one strict width-4 zone-typed `Shadow` branch convergence step (`0 alloc`, `0 float`,
  * `0 liminika-runtime` dependency). Enforces `min_size = 80 B` on `params` and `min_size = 24 B`
- * on `out_verdict` with `v1.x` forward-extension support, `required_mask` non-fallback guards,
+ * on `verdict_out` with `v1.x` forward-extension support, `required_mask` non-fallback guards,
  * `zone_mode` confinement (`0 = PublicOnly`, `1 = Confined`; `CONFINED` branch in `PublicOnly`
  * fails closed with `LMNK_ERR_LOCAL_CONTAMINATION`), and 4-tier total-order selection. On any
- * error, `*out_verdict` is left completely unchanged.
+ * error, `*verdict_out` is left completely unchanged.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_shadow_select_best(
-    const lmnk_shadow_select_params_t* params, lmnk_shadow_verdict_t* out_verdict) LMNK_NOEXCEPT;
+    const lmnk_shadow_select_params_t* params, lmnk_shadow_verdict_t* verdict_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
 /* 4. In-Place Fixed-Capacity State Banks (2 functions)                       */
@@ -176,15 +176,15 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_bound_bank_observe(
 
 /**
  * Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` (`0x00000A00`) binary
- * container inside `out_buf` (`0 alloc`, `0 void*`). `params` supports bidirectional Prefix-Compat.
- * Passing `out_buf == NULL` with `out_capacity == 0` validates all inputs, writes the exact
- * required byte count into `*out_written`, and returns `LMNK_OK`. On `LMNK_ERR_BUFFER_TOO_SMALL`
- * (`out_buf != NULL && out_capacity < required`) or any other error, BOTH `out_buf` AND
- * `*out_written` remain completely unchanged.
+ * container inside `buf_out` (`0 alloc`, `0 void*`). `params` supports bidirectional Prefix-Compat.
+ * Passing `buf_out == NULL` with `out_capacity == 0` validates all inputs, writes the exact
+ * required byte count into `*written_out`, and returns `LMNK_OK`. On `LMNK_ERR_BUFFER_TOO_SMALL`
+ * (`buf_out != NULL && out_capacity < required`) or any other error, BOTH `buf_out` AND
+ * `*written_out` remain completely unchanged.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_container_write(
     const lmnk_container_write_params_t* params, const lmnk_section_input_t* sections,
-    size_t section_count, uint8_t* out_buf, size_t out_capacity, size_t* out_written) LMNK_NOEXCEPT;
+    size_t section_count, uint8_t* buf_out, size_t out_capacity, size_t* written_out) LMNK_NOEXCEPT;
 
 /**
  * Exhaustively verifies a `LMNK` (`0x00000A00`) binary container buffer (signature, version,

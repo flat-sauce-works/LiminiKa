@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 
 use liminika_liminal::scrub_bytes_in_place;
 
-use crate::confinement::scrub_vec_capacity;
+use crate::confinement::{extend_vec_scrubbing, scrub_vec_capacity};
 use crate::json_stream::{TokenEvent, parse_sse_json_event};
 use crate::wire::{ConfinedAuthToken, encode_http_post_frame};
 use crate::wire_error::{HttpError, LoopbackTarget, WireDialect, WireProtocolError};
@@ -220,7 +220,7 @@ pub fn read_http_control_status<R: Read>(reader: &mut R) -> Result<u16, WireProt
             if n == 0 {
                 break;
             }
-            collected.0.extend_from_slice(&chunk.0[..n]);
+            extend_vec_scrubbing(&mut collected.0, &chunk.0[..n]);
         }
         if !collected.0.is_empty() && core::str::from_utf8(&collected.0).is_err() {
             return Err(WireProtocolError::Http(HttpError::InvalidUtf8));

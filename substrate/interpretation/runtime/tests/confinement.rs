@@ -261,16 +261,12 @@ fn biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift() {
     assert_ne!(handle_a.biba_pin(), handle_b.biba_pin());
 
     // 1. Cross-runtime injection (distinct blueprint): passing handle_a into rt_b MUST fail closed
-    //    on step, promote, delete, and snapshot even though slot 0 / generation 1 is live in rt_b.
+    //    with `OverlayError::RuntimeMismatch` on step, promote, delete, and snapshot even though
+    //    slot 0 / generation 1 is live in rt_b.
     let conf_inp = confined_input(0x99AA_BBCC);
     assert_eq!(
         rt_b.step_ephemeral_overlay(handle_a, &conf_inp, &telemetry),
-        Err(OverlayError::IntegrityPinMismatch {
-            expected_crc32: rt_a.graph().public_base_crc32(),
-            observed_crc32: rt_b.graph().public_base_crc32(),
-            expected_macro_epoch: 1,
-            observed_macro_epoch: 0,
-        })
+        Err(OverlayError::RuntimeMismatch)
     );
     assert_eq!(
         rt_b.promote_ephemeral_overlay(
@@ -278,22 +274,13 @@ fn biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift() {
             mint_commit(LogicalEpoch::new(1)),
             LogicalEpoch::new(1)
         ),
-        Err(OverlayError::IntegrityPinMismatch {
-            expected_crc32: rt_a.graph().public_base_crc32(),
-            observed_crc32: rt_b.graph().public_base_crc32(),
-            expected_macro_epoch: 1,
-            observed_macro_epoch: 0,
-        })
+        Err(OverlayError::RuntimeMismatch)
     );
     assert_eq!(
         rt_b.delete_ephemeral_overlay_state(handle_a),
-        Err(OverlayError::IntegrityPinMismatch {
-            expected_crc32: rt_a.graph().public_base_crc32(),
-            observed_crc32: rt_b.graph().public_base_crc32(),
-            expected_macro_epoch: 1,
-            observed_macro_epoch: 0,
-        })
+        Err(OverlayError::RuntimeMismatch)
     );
+    assert!(!OverlayError::RuntimeMismatch.to_string().is_empty());
     assert!(
         rt_b.whole_view(TelemetryScope::LocalInclusive)
             .overlay_snapshot(handle_a)
@@ -332,22 +319,22 @@ fn biba_integrity_pin_blocks_cross_runtime_handles_and_public_epoch_drift() {
         rt_a.graph().public_base_crc32(),
         rt_a_clone.graph().public_base_crc32()
     );
-    assert!(matches!(
+    assert_eq!(
         rt_a_clone.step_ephemeral_overlay(handle_a, &conf_inp, &telemetry),
-        Err(OverlayError::IntegrityPinMismatch { .. })
-    ));
-    assert!(matches!(
+        Err(OverlayError::RuntimeMismatch)
+    );
+    assert_eq!(
         rt_a_clone.promote_ephemeral_overlay(
             handle_a,
             mint_commit(LogicalEpoch::new(1)),
             LogicalEpoch::new(1)
         ),
-        Err(OverlayError::IntegrityPinMismatch { .. })
-    ));
-    assert!(matches!(
+        Err(OverlayError::RuntimeMismatch)
+    );
+    assert_eq!(
         rt_a_clone.delete_ephemeral_overlay_state(handle_a),
-        Err(OverlayError::IntegrityPinMismatch { .. })
-    ));
+        Err(OverlayError::RuntimeMismatch)
+    );
     assert!(
         rt_a_clone
             .whole_view(TelemetryScope::LocalInclusive)
@@ -1082,4 +1069,194 @@ fn debug_inspector_feature_tracks_live_overlays_and_lockout_read_only() {
     let snap2 = rt.debug_inspector_snapshot();
     assert!(snap2.public_only_locked);
     assert_eq!(snap2.active_overlay_count, 0);
+}
+
+#[test]
+fn commit_topology_mutation_invalidates_stale_release_witness_and_release_evicts_overlays_ni() {
+    use liminika_runtime::{ShadowBranchRequest, ShadowStepRequest};
+
+    let bp = build_blueprint("topo_mut_a", true);
+    let bp_next = build_blueprint("topo_mut_b", true);
+    let origin = WallClockSec::new(1_760_000_500);
+    let telemetry = StaticTelemetry([1_024, 1_024]);
+
+    // 1. Stale HumanPersistentReleaseWitness minted before commit_topology_mutation MUST be
+    //    rejected after topology replacement even when SpaceId(1) exists in the new graph.
+    let mut rt_mut = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_mut");
+    let stale_witness = rt_mut
+        .authorize_persistent_release(SpaceId(1))
+        .expect("authorize witness");
+    let epoch_before = rt_mut
+        .whole_view(TelemetryScope::LocalInclusive)
+        .effective_macro_epoch();
+    rt_mut
+        .commit_topology_mutation(
+            mint_commit(LogicalEpoch::new(1)),
+            &bp_next,
+            DecayUnitSec::DISABLED,
+            None,
+        )
+        .expect("commit_topology_mutation succeeds");
+    assert!(
+        rt_mut
+            .whole_view(TelemetryScope::LocalInclusive)
+            .effective_macro_epoch()
+            .raw()
+            > epoch_before.raw(),
+        "commit_topology_mutation must monotonically advance macro_epoch"
+    );
+    assert!(matches!(
+        rt_mut.release_persistent(stale_witness),
+        Err(RuntimeError::StaleReleaseWitness {
+            space_id: SpaceId(1),
+            ..
+        })
+    ));
+
+    // 2. Paired-world 0-bit NI + anchor overlay eviction on `release_persistent(confined)`:
+    //    world_a spawns an overlay anchored on SpaceId(1) and then releases SpaceId(1);
+    //    world_b never spawns or releases any confined overlay. Both PublicOnly views stay
+    //    bit-identical while world_a's overlay handle becomes stale with zero residue.
+    let mut world_a = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("world_a");
+    let mut world_b = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("world_b");
+    let pub_inp = public_input(0x2222_3333);
+    for rt in [&mut world_a, &mut world_b] {
+        let mut b = StepBudget::new(4);
+        rt.step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &pub_inp,
+                query_sig: 0x2222_3333,
+                telemetry: &telemetry,
+                hop_budget: &mut b,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .expect("public step");
+        rt.focus_window_and_release(SpaceId(0), 2, TelemetryScope::PublicOnly)
+            .expect("public focus_window");
+    }
+
+    let mut req = OverlaySpawnRequest::for_local_space(SpaceId(1), 0xABCD_1234);
+    req.min_strain_threshold = 0;
+    let ov_handle = world_a
+        .spawn_ephemeral_overlay(req)
+        .expect("spawn confined overlay");
+    world_a
+        .focus_window_and_release(SpaceId(1), 2, TelemetryScope::LocalInclusive)
+        .expect("local focus_window");
+    assert_eq!(
+        world_a
+            .whole_view(TelemetryScope::LocalInclusive)
+            .has_overlay_residue(),
+        Some(true)
+    );
+
+    let witness_a = world_a
+        .authorize_persistent_release(SpaceId(1))
+        .expect("authorize witness_a");
+    world_a
+        .release_persistent(witness_a)
+        .expect("release confined space");
+    assert_eq!(
+        world_a
+            .whole_view(TelemetryScope::LocalInclusive)
+            .has_overlay_residue(),
+        Some(false),
+        "release_persistent must evict and scrub overlays anchored on the released space"
+    );
+    assert_eq!(
+        world_a.step_ephemeral_overlay(ov_handle, &confined_input(0xABCD_1234), &telemetry),
+        Err(OverlayError::StaleHandle(ov_handle))
+    );
+    assert!(
+        world_a
+            .active_window(TelemetryScope::LocalInclusive)
+            .iter()
+            .all(|e| e.space_id != SpaceId(1))
+    );
+
+    // 0-bit NI: PublicOnly WholeView, Mermaid, window entries, and macro_epoch remain identical.
+    assert_eq!(
+        world_a
+            .whole_view(TelemetryScope::PublicOnly)
+            .effective_macro_epoch(),
+        world_b
+            .whole_view(TelemetryScope::PublicOnly)
+            .effective_macro_epoch()
+    );
+    assert_eq!(
+        world_a
+            .whole_view(TelemetryScope::PublicOnly)
+            .render_live_mermaid(MapFilter::All),
+        world_b
+            .whole_view(TelemetryScope::PublicOnly)
+            .render_live_mermaid(MapFilter::All)
+    );
+    assert_eq!(
+        world_a.active_window(TelemetryScope::PublicOnly),
+        world_b.active_window(TelemetryScope::PublicOnly)
+    );
+
+    // 3. Unselected Shadow verdict when slot 0 is None stamps the first active slot's
+    //    focus SpaceId (NOT SpaceId(0)) into the trace record.
+    let mut bad_inp = confined_input(0x5555_6666);
+    bad_inp.external_fault = true;
+    let mut b_sh = StepBudget::new(4);
+    let _sh_out = world_a
+        .step_shadow_confined(
+            ShadowStepRequest {
+                branches: [
+                    None,
+                    None,
+                    Some(ShadowBranchRequest {
+                        focus_id: SpaceId(2),
+                        base_input: &bad_inp,
+                        query_sig: 0x5555_6666,
+                        cost: 5,
+                        branch_tag: 99,
+                        masked: false,
+                    }),
+                    None,
+                ],
+                required_mask: 0b0100,
+                telemetry: &telemetry,
+                hop_budget: &mut b_sh,
+                now_unix_sec: origin.saturating_add_sec(2),
+            },
+            None,
+        )
+        .expect("confined shadow step with slot 0 absent");
+    let batch = world_a
+        .confined_trace_snapshot()
+        .expect("confined trace snapshot");
+    let last_rec = batch
+        .record_at(batch.len().saturating_sub(1))
+        .expect("unselected fault verdict must emit confined trace record");
+    assert_eq!(
+        last_rec.space_id, 2,
+        "unselected shadow trace must record active slot 2 focus SpaceId(2), not SpaceId(0)"
+    );
 }

@@ -51,26 +51,26 @@ pub unsafe extern "C" fn lmnk_lacuna_table_validate(
 /// zero) and the `O(1)` point-wise `ALLOWED[max_in]` constitutional check even if the caller
 /// skipped `lmnk_lacuna_table_validate`.
 ///
-/// On any error, `*out_lacuna` is left completely unchanged.
+/// On any error, `*lacuna_out` is left completely unchanged.
 ///
 /// # Safety
-/// `table` and `out_lacuna` must either be `NULL` (rejected fail-closed) or point to valid
-/// non-overlapping storage (`64 B` readable for `table`, `1 B` writable for `out_lacuna`).
+/// `table` and `lacuna_out` must either be `NULL` (rejected fail-closed) or point to valid
+/// non-overlapping storage (`64 B` readable for `table`, `1 B` writable for `lacuna_out`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_lacuna_table_eval(
     table: *const LmnkLacunaRuleTable,
     raw_lanes4: u8,
     active_mask: u8,
-    out_lacuna: *mut u8,
+    lacuna_out: *mut u8,
 ) -> LmnkStatus {
     ffi_guard(|| {
         let table_bytes = size_of::<LmnkLacunaRuleTable>();
         // SAFETY: Delegates strictly to audited `ffi_ptr::*` constructors verifying non-null,
-        // alignment, and pairwise disjointness before reading `table` or preparing `out_lacuna`.
+        // alignment, and pairwise disjointness before reading `table` or preparing `lacuna_out`.
         let (table_slice, out_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let (op, olen) = ffi_ptr::check_out_unversioned_ptr(out_lacuna, &[])?;
+                let (op, olen) = ffi_ptr::check_out_unversioned_ptr(lacuna_out, &[])?;
                 let out_raw = ffi_ptr::raw_mut_uninit_bytes(op, olen, olen, &[])?;
                 let out_slot: ffi_ptr::OutPrefixSlot<'_, u8> =
                     ffi_ptr::out_slot_unversioned(out_raw);
@@ -104,30 +104,30 @@ pub unsafe extern "C" fn lmnk_lacuna_table_eval(
 }
 
 /// Composes a 64-byte [`LmnkLacunaRuleTable`] with a 64-byte [`LmnkRejectFilter`] (`base o filter`)
-/// and writes the resulting constitutionally valid table into `out_table` (`0 alloc`, `0 float`).
+/// and writes the resulting constitutionally valid table into `table_out` (`0 alloc`, `0 float`).
 ///
 /// At entry, exhaustively validates all 256 states of `base`, validates all 256 2-bit filter codes
 /// of `filter` (rejecting code `3`), and verifies strict pointer non-overlap across
-/// `(base, filter, out_table)`. On any error, `*out_table` is left completely unchanged.
+/// `(base, filter, table_out)`. On any error, `*table_out` is left completely unchanged.
 ///
 /// # Safety
 /// Every pointer must either be `NULL` (rejected fail-closed) or point to valid 64-byte storage
-/// with `out_table` strictly disjoint from `base` and `filter`.
+/// with `table_out` strictly disjoint from `base` and `filter`.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_lacuna_table_apply_reject(
     base: *const LmnkLacunaRuleTable,
     filter: *const LmnkRejectFilter,
-    out_table: *mut LmnkLacunaRuleTable,
+    table_out: *mut LmnkLacunaRuleTable,
 ) -> LmnkStatus {
     ffi_guard(|| {
         let table_bytes = size_of::<LmnkLacunaRuleTable>();
         let filter_bytes = size_of::<LmnkRejectFilter>();
         // SAFETY: Delegates strictly to audited `ffi_ptr::*` constructors enforcing non-null and
-        // non-overlap across `(base, filter, out_table)` before reading inputs.
+        // non-overlap across `(base, filter, table_out)` before reading inputs.
         let (base_slice, filter_slice, out_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let (op, olen) = ffi_ptr::check_out_unversioned_ptr(out_table, &[])?;
+                let (op, olen) = ffi_ptr::check_out_unversioned_ptr(table_out, &[])?;
                 let out_raw = ffi_ptr::raw_mut_uninit_bytes(op, olen, olen, &[])?;
                 let out_slot: ffi_ptr::OutPrefixSlot<'_, LmnkLacunaRuleTable> =
                     ffi_ptr::out_slot_unversioned(out_raw);

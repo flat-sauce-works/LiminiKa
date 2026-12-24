@@ -105,7 +105,30 @@ fn category1_handshake_and_abi_info_error_matrix() {
     let ver = unsafe { CStr::from_ptr(lmnk_abi_version_string()) };
     assert_eq!(ver.to_str().unwrap(), "0.10.0");
 
-    for unknown in [1, -7, -14, -22, -31, -999, i32::MIN, i32::MAX] {
+    for (code, expected_name) in [
+        (LMNK_OK, "LMNK_OK"),
+        (LMNK_ERR_INVALID_ARGUMENT, "LMNK_ERR_INVALID_ARGUMENT"),
+        (LMNK_ERR_NULL_POINTER, "LMNK_ERR_NULL_POINTER"),
+        (LMNK_ERR_ALIGNMENT, "LMNK_ERR_ALIGNMENT"),
+        (LMNK_ERR_STRUCT_SIZE, "LMNK_ERR_STRUCT_SIZE"),
+        (LMNK_ERR_BUFFER_TOO_SMALL, "LMNK_ERR_BUFFER_TOO_SMALL"),
+        (LMNK_ERR_PANIC_CAUGHT, "LMNK_ERR_PANIC_CAUGHT"),
+        (LMNK_ERR_POINTER_OVERLAP, "LMNK_ERR_POINTER_OVERLAP"),
+        (LMNK_ERR_INVALID_STATE, "LMNK_ERR_INVALID_STATE"),
+        (LMNK_ERR_TOPOLOGY_INVALID, "LMNK_ERR_TOPOLOGY_INVALID"),
+        (LMNK_ERR_CAPACITY_EXHAUSTED, "LMNK_ERR_CAPACITY_EXHAUSTED"),
+        (LMNK_ERR_NOT_FOUND, "LMNK_ERR_NOT_FOUND"),
+        (LMNK_ERR_POLICY_INVALID, "LMNK_ERR_POLICY_INVALID"),
+        (LMNK_ERR_VERSION_MISMATCH, "LMNK_ERR_VERSION_MISMATCH"),
+        (LMNK_ERR_CONTAINER_CORRUPTED, "LMNK_ERR_CONTAINER_CORRUPTED"),
+        (LMNK_ERR_LOCAL_CONTAMINATION, "LMNK_ERR_LOCAL_CONTAMINATION"),
+    ] {
+        // SAFETY: `lmnk_status_to_string` always returns a static NUL-terminated string.
+        let s = unsafe { CStr::from_ptr(lmnk_status_to_string(code)) };
+        assert_eq!(s.to_str().unwrap(), expected_name);
+    }
+
+    for unknown in [1, -8, -15, -22, -31, -999, i32::MIN, i32::MAX] {
         // SAFETY: `lmnk_status_to_string` always returns a static NUL-terminated string.
         let s = unsafe { CStr::from_ptr(lmnk_status_to_string(unknown)) };
         assert_eq!(s.to_str().unwrap(), "LMNK_ERR_UNKNOWN");
@@ -357,59 +380,66 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         // state_inout vs {topology, policy, params, pulse_out, decision_out}
         assert_eq!(
             lmnk_kernel_step(t0, &policy, s4, &params, &mut pulse, &mut decision),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_kernel_step(&topo, pol0, s4, &params, &mut pulse, &mut decision),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, s4, par0, &mut pulse, &mut decision),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, s4, &params, p0, &mut decision),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        // Priority check: simultaneous overlap + invalid policy MUST return LMNK_ERR_POINTER_OVERLAP (-7).
+        let mut invalid_pol_priority = policy;
+        invalid_pol_priority.bound_spec.ema_shift = 0;
+        assert_eq!(
+            lmnk_kernel_step(&topo, &invalid_pol_priority, s4, &params, p0, &mut decision),
+            LMNK_ERR_POINTER_OVERLAP
         );
         let d0 = base.cast::<LmnkKernelStepDecision>();
         ptr::addr_of_mut!((*d0).struct_size).write(size_of::<LmnkKernelStepDecision>() as u32);
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, s4, &params, &mut pulse, d0),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         ptr::addr_of_mut!((*d0).struct_size).write(0);
 
         // pulse_out vs {topology, policy, params, decision_out}
         assert_eq!(
             lmnk_kernel_step(t0, &policy, &mut state, &params, p64, &mut decision),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_kernel_step(&topo, pol8, &mut state, &params, p0, &mut decision),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, &mut state, par0, p64, &mut decision),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, &mut state, &params, p0, d8),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
 
         // decision_out vs {topology, policy, params}
         ptr::addr_of_mut!((*d8).struct_size).write(size_of::<LmnkKernelStepDecision>() as u32);
         assert_eq!(
             lmnk_kernel_step(t0, &policy, &mut state, &params, &mut pulse, d8),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_kernel_step(&topo, pol0, &mut state, &params, &mut pulse, d8),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, &mut state, par0, &mut pulse, d8),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
     }
 
@@ -466,7 +496,7 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
                 &mut decision,
             )
         },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POLICY_INVALID
     );
     let mut bad_sp = params;
     bad_sp.reserved = 1;
@@ -709,17 +739,17 @@ fn category4_state_banks_error_matrix() {
         // Partial overlaps (all 3 pairs, all 8B-aligned, distinct offsets).
         assert_eq!(
             lmnk_trace_bank_step(base.cast(), base.add(8).cast(), &mut tres),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         let tr8 = base.add(8).cast::<LmnkTraceBankStepResult>();
         ptr::addr_of_mut!((*tr8).struct_size).write(size_of::<LmnkTraceBankStepResult>() as u32);
         assert_eq!(
             lmnk_trace_bank_step(base.cast(), &tparams, tr8),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_trace_bank_step(&mut tbank, base.cast(), tr8),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
     }
     for bad in bad_sizes::<LmnkTraceBankStepParams>() {
@@ -824,17 +854,25 @@ fn category4_state_banks_error_matrix() {
         );
         assert_eq!(
             lmnk_bound_bank_observe(base.cast(), base.add(8).cast(), &mut bsum),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_bound_bank_observe(base.cast(), &bparams, base.add(4).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_bound_bank_observe(&mut bbank, base.cast(), base.add(4).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
     }
+    // Invalid PhysicalBoundSpec policy (ema_shift == 0) fails with LMNK_ERR_POLICY_INVALID (-14).
+    let mut bad_bound_pol = bparams;
+    bad_bound_pol.specs[0].ema_shift = 0;
+    assert_eq!(
+        // SAFETY: Valid aligned storage.
+        unsafe { lmnk_bound_bank_observe(&mut bbank, &bad_bound_pol, &mut bsum) },
+        LMNK_ERR_POLICY_INVALID
+    );
     for bad in bad_sizes::<LmnkBoundBankObserveParams>() {
         let mut p = bparams;
         p.struct_size = bad;
@@ -1150,14 +1188,14 @@ fn category5_container_exports_error_matrix() {
             LMNK_ERR_ALIGNMENT
         );
 
-        // Aligned partial overlaps: out_buf vs out_written, out_buf vs params, out_written vs params.
+        // Aligned partial overlaps: buf_out vs written_out, buf_out vs params, written_out vs params.
         assert_eq!(
             lmnk_container_write(&wp, &sec, 1, base, 256, base.add(8).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_container_write(base.add(8).cast(), &sec, 1, base, 256, &mut written),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_container_write(
@@ -1168,12 +1206,12 @@ fn category5_container_exports_error_matrix() {
                 512,
                 base.add(8).cast()
             ),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
-        // out_buf vs sections, out_written vs sections.
+        // buf_out vs sections, written_out vs sections.
         assert_eq!(
             lmnk_container_write(&wp, base.add(16).cast(), 1, base, 256, &mut written),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_container_write(
@@ -1184,16 +1222,16 @@ fn category5_container_exports_error_matrix() {
                 512,
                 base.add(8).cast()
             ),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
-        // out_buf vs section payload, out_written vs section payload.
+        // buf_out vs section payload, written_out vs section payload.
         let overlap_out_sec = LmnkSectionInput {
             payload: base.add(32),
             ..sec
         };
         assert_eq!(
             lmnk_container_write(&wp, &overlap_out_sec, 1, base, 256, &mut written),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         let overlap_written_sec = LmnkSectionInput {
             payload: base,
@@ -1209,7 +1247,7 @@ fn category5_container_exports_error_matrix() {
                 512,
                 base.add(8).cast()
             ),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
     }
 
@@ -1368,7 +1406,7 @@ fn category5_container_exports_error_matrix() {
         ptr::addr_of_mut!((*rep8).struct_size).write(size_of::<LmnkContainerVerifyReport>() as u32);
         assert_eq!(
             lmnk_container_verify(arena.0.as_ptr(), 128, rep8),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_container_verify(ptr::null(), 0, &mut rep),
@@ -1443,7 +1481,7 @@ fn category5_container_exports_error_matrix() {
         ptr::addr_of_mut!((*view8).struct_size).write(size_of::<LmnkContainerSectionView>() as u32);
         assert_eq!(
             lmnk_container_find_section(arena.0.as_ptr(), 128, SECTION_KIND_KERNEL_STATE, view8),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_container_find_section(
@@ -1778,7 +1816,7 @@ fn category8_pre10_zero_debt_reserved_role_deposit_and_size_bound_summary_checks
                 ptr::null_mut(),
             )
         },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POLICY_INVALID
     );
     bad_lens_policy = build_valid_policy();
     bad_lens_policy.contact_lens.forbid_roles = 0x80; // reserved bit 7
@@ -1794,7 +1832,7 @@ fn category8_pre10_zero_debt_reserved_role_deposit_and_size_bound_summary_checks
                 ptr::null_mut(),
             )
         },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POLICY_INVALID
     );
 
     let mut bad_tail_params = valid_params;
@@ -2012,7 +2050,7 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
         );
         assert_eq!(
             lmnk_eval_public_default(base.cast(), base.add(4).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
     }
     for bad in bad_sizes::<LmnkPublicEvalParams>() {
@@ -2137,7 +2175,7 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
         );
         assert_eq!(
             lmnk_eval_public_default(base.cast(), base.add(40).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
     }
 
@@ -2181,15 +2219,15 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
         let base = tbl_arena.0.as_mut_ptr();
         assert_eq!(
             lmnk_lacuna_table_eval(base.cast(), 0, 0, base.add(4)),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_lacuna_table_apply_reject(base.cast(), &valid_filter, base.add(4).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_lacuna_table_apply_reject(&valid_table, base.cast(), base.add(4).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
     }
 
@@ -2304,23 +2342,31 @@ fn category10_shadow_select_best_error_matrix_and_atomicity() {
     );
 
     // 3. Semantic, zone, flag, mask, and reserved-byte rejections.
-    let mut cases = [valid; 11];
-    cases[0].zone_mode = 2;
-    cases[1].flags = 1;
-    cases[2].reserved_tail = 1;
-    cases[3].branches[0].reserved = 1;
-    cases[4].branches[0].reserved_tail = 1;
-    cases[5].branches[3].reserved = 1;
-    cases[6].branches[3].reserved_tail = 1;
-    cases[7].active_mask = 0x11;
-    cases[8].required_mask = 0x02;
-    cases[9].branches[0].lacuna = 4;
-    cases[10].branches[0].flags = SHADOW_BRANCH_FLAG_VETOED | SHADOW_BRANCH_FLAG_MASKED;
-    for bad in &cases {
+    let mut arg_cases = [valid; 9];
+    arg_cases[0].zone_mode = 2;
+    arg_cases[1].flags = 1;
+    arg_cases[2].reserved_tail = 1;
+    arg_cases[3].branches[0].reserved = 1;
+    arg_cases[4].branches[0].reserved_tail = 1;
+    arg_cases[5].branches[3].reserved = 1;
+    arg_cases[6].branches[3].reserved_tail = 1;
+    arg_cases[7].active_mask = 0x11;
+    arg_cases[8].branches[0].lacuna = 4;
+    for bad in &arg_cases {
         assert_eq!(
             // SAFETY: Valid aligned disjoint buffers; testing fail-closed argument rejection.
             unsafe { lmnk_shadow_select_best(bad, &mut out) },
             LMNK_ERR_INVALID_ARGUMENT
+        );
+    }
+    let mut policy_cases = [valid; 2];
+    policy_cases[0].required_mask = 0x02;
+    policy_cases[1].branches[0].flags = SHADOW_BRANCH_FLAG_VETOED | SHADOW_BRANCH_FLAG_MASKED;
+    for bad in &policy_cases {
+        assert_eq!(
+            // SAFETY: Valid aligned disjoint buffers; testing fail-closed policy rejection.
+            unsafe { lmnk_shadow_select_best(bad, &mut out) },
+            LMNK_ERR_POLICY_INVALID
         );
     }
     let mut confined_in_public = valid;
@@ -2367,7 +2413,7 @@ fn category10_shadow_select_best_error_matrix_and_atomicity() {
             .write(size_of::<LmnkShadowVerdict>() as u32);
         assert_eq!(
             lmnk_shadow_select_best(base.cast(), base.add(96).cast()),
-            LMNK_ERR_INVALID_ARGUMENT
+            LMNK_ERR_POINTER_OVERLAP
         );
     }
 }

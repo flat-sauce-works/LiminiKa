@@ -8,10 +8,10 @@
 use core::mem::size_of;
 
 use liminika_kernel::{
-    ContactLens, JunctionPolicy, KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT, KernelInput, KernelMode,
-    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
-    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    ValidatedTopologyRef, step_kernel_validated,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
+    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, ValidatedTopologyRef,
+    step_kernel_validated,
 };
 use liminika_liminal::{
     Lanes4, MAX_PORTS, MAX_RULES_PER_CELL, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY,
@@ -53,41 +53,6 @@ const DEFAULT_PUBLIC_POLICY: KernelPolicy = KernelPolicy {
     junction_policy: JunctionPolicy::with_egress_triad(),
     step_budget_limit: 4,
 };
-
-fn decode_kernel_policy(raw: &LmnkKernelPolicy) -> Result<KernelPolicy, LmnkStatus> {
-    if raw.reserved != [0; 7] || raw.reserved_tail != 0 {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    }
-    let mode = match raw.residual.mode {
-        KERNEL_MODE_STRICT => KernelMode::Strict,
-        KERNEL_MODE_RESIDUAL => KernelMode::Residual,
-        _ => return Err(LMNK_ERR_INVALID_ARGUMENT),
-    };
-    let residual = ResidualPolicy::new(
-        mode,
-        raw.residual.decay_shift,
-        raw.residual.emit_cost_q7,
-        raw.residual.floor_q7,
-    );
-    let mut c = 0usize;
-    while c < raw.junction_policy.tag_clauses.len() {
-        if !raw.junction_policy.tag_clauses[c].is_valid() {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
-        }
-        c += 1;
-    }
-    let policy = KernelPolicy {
-        bound_spec: raw.bound_spec,
-        residual,
-        contact_lens: raw.contact_lens,
-        junction_policy: raw.junction_policy,
-        step_budget_limit: raw.step_budget_limit,
-    };
-    if !policy.is_valid() {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    }
-    Ok(policy)
-}
 
 /// Validates a 216-byte [`SpaceTopology`] fail-closed across port counts, masks, flags, lanes,
 /// and TCAM clauses.
@@ -233,146 +198,121 @@ pub unsafe extern "C" fn lmnk_kernel_step(
         let state_r = (state_inout.addr(), size_of::<KernelState>());
         let topo_bytes = size_of::<SpaceTopology>();
         // SAFETY: Alignment was verified above; delegates strictly to audited `ffi_ptr::*`
-        // constructors that enforce caller_size-width pairwise disjointness BEFORE decoding
-        // versioned inputs or forming `&mut KernelState`.
-        let (topo_slice, policy_val, mut state_ref, step_params, pulse_slot, dec_slot) = match unsafe {
-            (|| -> Result<_, LmnkStatus> {
-                let (pp, plen) = ffi_ptr::check_out_unversioned_ptr(pulse_out, &[])?;
-                let pulse_raw = ffi_ptr::raw_mut_uninit_bytes(pp, plen, plen, &[])?;
-                let pulse_slot: ffi_ptr::OutPrefixSlot<'_, LmnkBoundaryPulse> =
-                    ffi_ptr::out_slot_unversioned(pulse_raw);
-                let pulse_r = ffi_ptr::out_slot_range(&pulse_slot);
-                let dec_slot = if decision_out.is_null() {
-                    None
-                } else {
-                    let dec_head_ptr = ffi_ptr::prefix_head_ptr(decision_out, &[pulse_r])?;
-                    let dec_head = ffi_ptr::read_slice_bounded(
-                        dec_head_ptr,
+        // constructors that enforce caller_size-width pairwise disjointness, decode versioned
+        // inputs, and validate policy/topology/step parameters strictly BEFORE forming
+        // `&mut KernelState`.
+        let (validated_topo, decoded_policy, mut state_ref, step_params, pulse_slot, dec_slot) =
+            match unsafe {
+                (|| -> Result<_, LmnkStatus> {
+                    let (pp, plen) = ffi_ptr::check_out_unversioned_ptr(pulse_out, &[])?;
+                    let pulse_raw = ffi_ptr::raw_mut_uninit_bytes(pp, plen, plen, &[])?;
+                    let pulse_slot: ffi_ptr::OutPrefixSlot<'_, LmnkBoundaryPulse> =
+                        ffi_ptr::out_slot_unversioned(pulse_raw);
+                    let pulse_r = ffi_ptr::out_slot_range(&pulse_slot);
+                    let dec_slot = if decision_out.is_null() {
+                        None
+                    } else {
+                        let dec_head_ptr = ffi_ptr::prefix_head_ptr(decision_out, &[pulse_r])?;
+                        let dec_head = ffi_ptr::read_slice_bounded(
+                            dec_head_ptr,
+                            1,
+                            ffi_ptr::PREFIX_HEAD_BYTES,
+                            LMNK_ERR_STRUCT_SIZE,
+                            &[pulse_r],
+                        )?;
+                        let dec_sz = ffi_ptr::validate_prefix_size::<LmnkKernelStepDecision>(
+                            ffi_ptr::mut_ptr_addr(decision_out),
+                            dec_head,
+                            &[pulse_r],
+                        )?;
+                        let dec_raw = ffi_ptr::raw_mut_uninit_bytes(
+                            ffi_ptr::out_bytes_ptr(decision_out),
+                            dec_sz,
+                            ffi_ptr::max_prefix_size::<LmnkKernelStepDecision>(),
+                            &[pulse_r],
+                        )?;
+                        let slot: ffi_ptr::OutPrefixSlot<'_, LmnkKernelStepDecision> =
+                            ffi_ptr::out_slot_versioned(dec_raw);
+                        Some(slot)
+                    };
+                    let dec_r = ffi_ptr::opt_out_slot_range(&dec_slot);
+                    ffi_ptr::check_disjoint(state_r, &[pulse_r, dec_r])?;
+                    let mut_ranges = [state_r, pulse_r, dec_r];
+                    let topo_slice = ffi_ptr::read_slice_bounded(
+                        topology,
+                        1,
+                        topo_bytes,
+                        LMNK_ERR_INVALID_ARGUMENT,
+                        &mut_ranges,
+                    )?;
+                    let pol_hp = ffi_ptr::prefix_const_head_ptr(policy, &mut_ranges)?;
+                    let pol_head = ffi_ptr::read_slice_bounded(
+                        pol_hp,
                         1,
                         ffi_ptr::PREFIX_HEAD_BYTES,
                         LMNK_ERR_STRUCT_SIZE,
-                        &[pulse_r],
+                        &mut_ranges,
                     )?;
-                    let dec_sz = ffi_ptr::validate_prefix_size::<LmnkKernelStepDecision>(
-                        ffi_ptr::mut_ptr_addr(decision_out),
-                        dec_head,
-                        &[pulse_r],
+                    let pol_sz = ffi_ptr::validate_prefix_size::<LmnkKernelPolicy>(
+                        ffi_ptr::const_ptr_addr(policy),
+                        pol_head,
+                        &mut_ranges,
                     )?;
-                    let dec_raw = ffi_ptr::raw_mut_uninit_bytes(
-                        ffi_ptr::out_bytes_ptr(decision_out),
-                        dec_sz,
-                        ffi_ptr::max_prefix_size::<LmnkKernelStepDecision>(),
-                        &[pulse_r],
+                    let pol_raw = ffi_ptr::read_slice_bounded(
+                        ffi_ptr::prefix_const_bytes_ptr(policy),
+                        pol_sz,
+                        ffi_ptr::max_prefix_size::<LmnkKernelPolicy>(),
+                        LMNK_ERR_STRUCT_SIZE,
+                        &mut_ranges,
                     )?;
-                    let slot: ffi_ptr::OutPrefixSlot<'_, LmnkKernelStepDecision> =
-                        ffi_ptr::out_slot_versioned(dec_raw);
-                    Some(slot)
-                };
-                let dec_r = ffi_ptr::opt_out_slot_range(&dec_slot);
-                ffi_ptr::check_disjoint(state_r, &[pulse_r, dec_r])?;
-                let mut_ranges = [state_r, pulse_r, dec_r];
-                let topo_slice = ffi_ptr::read_slice_bounded(
-                    topology,
-                    1,
-                    topo_bytes,
-                    LMNK_ERR_INVALID_ARGUMENT,
-                    &mut_ranges,
-                )?;
-                let pol_hp = ffi_ptr::prefix_const_head_ptr(policy, &mut_ranges)?;
-                let pol_head = ffi_ptr::read_slice_bounded(
-                    pol_hp,
-                    1,
-                    ffi_ptr::PREFIX_HEAD_BYTES,
-                    LMNK_ERR_STRUCT_SIZE,
-                    &mut_ranges,
-                )?;
-                let pol_sz = ffi_ptr::validate_prefix_size::<LmnkKernelPolicy>(
-                    ffi_ptr::const_ptr_addr(policy),
-                    pol_head,
-                    &mut_ranges,
-                )?;
-                let pol_raw = ffi_ptr::read_slice_bounded(
-                    ffi_ptr::prefix_const_bytes_ptr(policy),
-                    pol_sz,
-                    ffi_ptr::max_prefix_size::<LmnkKernelPolicy>(),
-                    LMNK_ERR_STRUCT_SIZE,
-                    &mut_ranges,
-                )?;
-                let policy_val = ffi_ptr::decode_prefix_input::<LmnkKernelPolicy>(pol_raw)?;
+                    let policy_val = ffi_ptr::decode_prefix_input::<LmnkKernelPolicy>(pol_raw)?;
 
-                let par_hp = ffi_ptr::prefix_const_head_ptr(params, &mut_ranges)?;
-                let par_head = ffi_ptr::read_slice_bounded(
-                    par_hp,
-                    1,
-                    ffi_ptr::PREFIX_HEAD_BYTES,
-                    LMNK_ERR_STRUCT_SIZE,
-                    &mut_ranges,
-                )?;
-                let par_sz = ffi_ptr::validate_prefix_size::<LmnkKernelStepParams>(
-                    ffi_ptr::const_ptr_addr(params),
-                    par_head,
-                    &mut_ranges,
-                )?;
-                let par_raw = ffi_ptr::read_slice_bounded(
-                    ffi_ptr::prefix_const_bytes_ptr(params),
-                    par_sz,
-                    ffi_ptr::max_prefix_size::<LmnkKernelStepParams>(),
-                    LMNK_ERR_STRUCT_SIZE,
-                    &mut_ranges,
-                )?;
-                let step_params = ffi_ptr::decode_prefix_input::<LmnkKernelStepParams>(par_raw)?;
-                let state_ref = ffi_ptr::MutRef::from_raw_disjoint(state_inout, &[])?;
-                Ok((
-                    topo_slice,
-                    policy_val,
-                    state_ref,
-                    step_params,
-                    pulse_slot,
-                    dec_slot,
-                ))
-            })()
-        } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
+                    let par_hp = ffi_ptr::prefix_const_head_ptr(params, &mut_ranges)?;
+                    let par_head = ffi_ptr::read_slice_bounded(
+                        par_hp,
+                        1,
+                        ffi_ptr::PREFIX_HEAD_BYTES,
+                        LMNK_ERR_STRUCT_SIZE,
+                        &mut_ranges,
+                    )?;
+                    let par_sz = ffi_ptr::validate_prefix_size::<LmnkKernelStepParams>(
+                        ffi_ptr::const_ptr_addr(params),
+                        par_head,
+                        &mut_ranges,
+                    )?;
+                    let par_raw = ffi_ptr::read_slice_bounded(
+                        ffi_ptr::prefix_const_bytes_ptr(params),
+                        par_sz,
+                        ffi_ptr::max_prefix_size::<LmnkKernelStepParams>(),
+                        LMNK_ERR_STRUCT_SIZE,
+                        &mut_ranges,
+                    )?;
+                    let step_params =
+                        ffi_ptr::decode_prefix_input::<LmnkKernelStepParams>(par_raw)?;
+                    let (validated_topo, decoded_policy) =
+                        ffi_ptr::validate_kernel_step_pre_borrow(
+                            &topo_slice[0],
+                            &policy_val,
+                            &step_params,
+                        )?;
+                    let state_ref = ffi_ptr::MutRef::from_raw_disjoint(state_inout, &[])?;
+                    Ok((
+                        validated_topo,
+                        decoded_policy,
+                        state_ref,
+                        step_params,
+                        pulse_slot,
+                        dec_slot,
+                    ))
+                })()
+            } {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
 
-        if step_params.reserved != 0
-            || step_params.reserved_tail != 0
-            || step_params.external_fault > 1
-            || step_params.load_sample_q15 > Q15_UNIT
-        {
-            return LMNK_ERR_INVALID_ARGUMENT;
-        }
-        let mut l = 0usize;
-        while l < MAX_LANES {
-            if step_params.lane_scores_q7[l] > Q7_MAX {
-                return LMNK_ERR_INVALID_ARGUMENT;
-            }
-            l += 1;
-        }
-        let mut p = 0usize;
-        while p < MAX_PORTS {
-            if !step_params.observations[p].is_wire_valid() {
-                return LMNK_ERR_INVALID_ARGUMENT;
-            }
-            p += 1;
-        }
-        let Ok(validated_topo) = ValidatedTopologyRef::try_from_ref(&topo_slice[0]) else {
-            return LMNK_ERR_TOPOLOGY_INVALID;
-        };
-        let decoded_policy = match decode_kernel_policy(&policy_val) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
         let state = state_ref.get_mut();
         if !state.is_valid() {
             return LMNK_ERR_INVALID_STATE;
-        }
-        if !step_params
-            .scope
-            .is_valid(validated_topo.inner().valid_port_mask)
-        {
-            return LMNK_ERR_INVALID_ARGUMENT;
         }
 
         let input = KernelInput {

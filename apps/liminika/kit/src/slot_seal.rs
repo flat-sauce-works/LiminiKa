@@ -123,11 +123,17 @@ pub fn rotate_slot_kek(
     Ok(pipeline.rotate_kek(rel_path, expect, old_keys, new_keys)?)
 }
 
-/// Atomically replaces the active [`SlotKeyRing`] on `pipeline` (e.g., immediately after
-/// [`rotate_slot_kek`]) while preserving monotonic `high_water_save_seq` anti-rollback state and
-/// immediately zero-scrubbing the replaced key ring on drop.
-pub fn replace_slot_keys(pipeline: &mut PhysicalSlotSealPipeline, new_keys: SlotKeyRing) {
-    pipeline.replace_keys(new_keys);
+/// Atomically replaces the active [`SlotKeyRing`] on `pipeline` via shared reference (`&self`,
+/// safe across `Arc<PhysicalSlotSealPipeline>`) while preserving monotonic `high_water_save_seq`
+/// anti-rollback state and immediately zero-scrubbing the replaced key ring on drop.
+///
+/// # Errors
+/// Returns [`KitError::SlotSeal`] if the pipeline's internal serialization lock was poisoned.
+pub fn replace_slot_keys(
+    pipeline: &PhysicalSlotSealPipeline,
+    new_keys: SlotKeyRing,
+) -> Result<(), KitError> {
+    Ok(pipeline.replace_keys(new_keys)?)
 }
 
 /// Consumes an affine [`HumanExportWitness`] to mint a Recovery-only [`SealedExportLease`]

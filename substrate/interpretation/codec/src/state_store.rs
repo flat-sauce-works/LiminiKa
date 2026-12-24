@@ -557,6 +557,42 @@ pub trait SpaceStateStore: Send + Sync {
     }
 }
 
+impl<T: SpaceStateStore + ?Sized> SpaceStateStore for std::sync::Arc<T> {
+    #[inline(always)]
+    fn mode(&self) -> PersistenceMode {
+        (**self).mode()
+    }
+
+    #[inline(always)]
+    fn compute_space_binding(&self, spec: SpaceBindingSpec<'_>) -> [u8; 32] {
+        (**self).compute_space_binding(spec)
+    }
+
+    #[inline(always)]
+    fn load_state(
+        &self,
+        rel_path: &str,
+        expect: StateLoadExpectation,
+    ) -> Result<Option<DormantSpaceState>, StateStoreError> {
+        (**self).load_state(rel_path, expect)
+    }
+
+    #[inline(always)]
+    fn save_state(
+        &self,
+        rel_path: &str,
+        space_binding_blake3: [u8; 32],
+        state: &DormantSpaceState,
+    ) -> Result<(), StateStoreError> {
+        (**self).save_state(rel_path, space_binding_blake3, state)
+    }
+
+    #[inline(always)]
+    fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
+        (**self).delete_state(rel_path)
+    }
+}
+
 /// Strictly volatile [`SpaceStateStore`] backed by zero filesystem I/O.
 ///
 /// Always reports [`PersistenceMode::Ephemeral`], returns `Ok(None)` on valid relative paths

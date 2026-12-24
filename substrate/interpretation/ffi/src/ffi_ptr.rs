@@ -18,11 +18,19 @@ use core::marker::PhantomData;
 use core::mem::{MaybeUninit, align_of, size_of};
 
 use liminika_core::MAX_CONTAINER_BYTES;
+use liminika_kernel::{
+    DECAY_SHIFT_MAX, KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT, KernelMode, KernelPolicy, MAX_LANES,
+    PhysicalBoundSpec, ResidualPolicy, SpaceTopology, ValidatedTopologyRef,
+};
+use liminika_liminal::{MAX_PORTS, POLICY_TAG_KNOWN_MASK, Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK};
 
 use crate::types::{
-    LMNK_ERR_ALIGNMENT, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_NULL_POINTER, LMNK_ERR_STRUCT_SIZE,
-    LmnkSectionInput, LmnkShadowSelectParams, LmnkStatus, MAX_VERSIONED_POD_BYTES, OutSlotWrite,
-    PrefixPod,
+    LMNK_BOUND_BANK_MAX_AXES, LMNK_BOUND_OP_INIT, LMNK_BOUND_OP_OBSERVE, LMNK_ERR_ALIGNMENT,
+    LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_NULL_POINTER, LMNK_ERR_POINTER_OVERLAP,
+    LMNK_ERR_POLICY_INVALID, LMNK_ERR_STRUCT_SIZE, LMNK_ERR_TOPOLOGY_INVALID, LMNK_TRACE_OP_DECAY,
+    LMNK_TRACE_OP_DEPOSIT, LMNK_TRACE_OP_INIT, LMNK_TRACE_OP_RECALL, LmnkBoundBankObserveParams,
+    LmnkKernelPolicy, LmnkKernelStepParams, LmnkSectionInput, LmnkShadowSelectParams, LmnkStatus,
+    LmnkTraceBankStepParams, MAX_VERSIONED_POD_BYTES, OutSlotWrite, PrefixPod,
 };
 
 /// Maximum forward-extension byte slack accepted above `size_of::<T>()` in bidirectional
@@ -119,7 +127,7 @@ pub(crate) fn ranges_overlap(a_addr: usize, a_bytes: usize, b_addr: usize, b_byt
 }
 
 /// Checks that `candidate` does not overlap any range in `others`, returning
-/// [`LMNK_ERR_INVALID_ARGUMENT`] on any overlap.
+/// [`LMNK_ERR_POINTER_OVERLAP`] on any overlap.
 #[inline]
 pub(crate) fn check_disjoint(
     candidate: (usize, usize),
@@ -127,7 +135,7 @@ pub(crate) fn check_disjoint(
 ) -> Result<(), LmnkStatus> {
     for &(oa, ob) in others {
         if ranges_overlap(candidate.0, candidate.1, oa, ob) {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
+            return Err(LMNK_ERR_POINTER_OVERLAP);
         }
     }
     Ok(())
@@ -165,6 +173,32 @@ pub(crate) fn opt_out_slot_range<T>(slot: &Option<OutPrefixSlot<'_, T>>) -> (usi
         Some(s) => out_slot_range(s),
         None => (0, 0),
     }
+}
+
+/// Validates reserved bytes, non-zero per-section lengths, cumulative `MAX_CONTAINER_BYTES` cap,
+/// and payload pointer non-null/alignment across all `raw_sections` BEFORE checking disjointness
+/// so cumulative oversized requests fail deterministically with [`LMNK_ERR_INVALID_ARGUMENT`]
+/// regardless of stack address layout.
+#[inline]
+pub(crate) fn validate_section_entries_bounds(
+    raw_sections: &[LmnkSectionInput],
+) -> Result<(), LmnkStatus> {
+    let mut total_payload_bytes = 0usize;
+    let mut i = 0usize;
+    while i < raw_sections.len() {
+        let entry = raw_sections[i];
+        if entry.reserved != 0 || entry.payload_len == 0 || entry.payload_len > MAX_CONTAINER_BYTES
+        {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        total_payload_bytes = total_payload_bytes.saturating_add(entry.payload_len);
+        if total_payload_bytes > MAX_CONTAINER_BYTES {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        check_ptr_align(entry.payload)?;
+        i += 1;
+    }
+    Ok(())
 }
 
 /// Validates a single [`LmnkSectionInput`] entry's reserved member, non-zero payload length,
@@ -211,24 +245,20 @@ pub(crate) fn decode_prefix_input<T: PrefixPod>(raw: &[u8]) -> Result<T, LmnkSta
     Ok(T::decode_le_bytes(&padded[..dll_size]))
 }
 
-struct PaddedDecodeScrubber([u8; MAX_VERSIONED_POD_BYTES]);
+/// Exact byte size of `LmnkShadowSelectParams` (`80 B`).
+pub(crate) const SHADOW_SELECT_PARAMS_BYTES: usize = size_of::<LmnkShadowSelectParams>();
 
-impl Drop for PaddedDecodeScrubber {
-    #[inline]
-    fn drop(&mut self) {
-        liminika_liminal::scrub_bytes_in_place(&mut self.0);
-    }
-}
-
-/// Safely decodes a `struct_size`-prefixed [`LmnkShadowSelectParams`] byte slice via bidirectional
-/// Prefix-Compat (`0 unsafe`), unconditionally scrubbing its `288 B` stack staging buffer on every
-/// exit path via RAII `Drop` without adding scrub cost to public-only kernel hot paths.
+/// Safely validates and copies a `struct_size`-prefixed [`LmnkShadowSelectParams`] byte slice into
+/// caller-owned 80-byte RAII scratch storage `dst` (`0 unsafe`, `0` by-value struct return copies).
+///
+/// Enforces bidirectional Prefix-Compat (`MIN_PREFIX_SIZE..=80 + 256`) and rejects any non-zero
+/// unknown tail byte beyond `80 B` with [`LMNK_ERR_INVALID_ARGUMENT`].
 #[inline]
-pub(crate) fn decode_shadow_select_params_scrubbed(
+pub(crate) fn copy_shadow_select_bytes_into(
     raw: &[u8],
-) -> Result<LmnkShadowSelectParams, LmnkStatus> {
-    let dll_size = size_of::<LmnkShadowSelectParams>();
-    debug_assert!(dll_size <= MAX_VERSIONED_POD_BYTES);
+    dst: &mut [u8; SHADOW_SELECT_PARAMS_BYTES],
+) -> Result<(), LmnkStatus> {
+    let dll_size = SHADOW_SELECT_PARAMS_BYTES;
     let actual = raw.len();
     if actual < LmnkShadowSelectParams::MIN_PREFIX_SIZE
         || actual > max_prefix_size::<LmnkShadowSelectParams>()
@@ -238,12 +268,185 @@ pub(crate) fn decode_shadow_select_params_scrubbed(
     if actual > dll_size && raw[dll_size..].iter().any(|&b| b != 0) {
         return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
-    let mut padded = PaddedDecodeScrubber([0u8; MAX_VERSIONED_POD_BYTES]);
     let copy_len = actual.min(dll_size);
-    padded.0[..copy_len].copy_from_slice(&raw[..copy_len]);
-    Ok(LmnkShadowSelectParams::decode_le_bytes(
-        &padded.0[..dll_size],
-    ))
+    dst[..copy_len].copy_from_slice(&raw[..copy_len]);
+    if copy_len < dll_size {
+        dst[copy_len..].fill(0);
+    }
+    Ok(())
+}
+
+/// Safe zero-`unsafe` `TraceBank` parameter validation invoked strictly BEFORE acquiring a live
+/// `MutRef` over `bank_inout`.
+pub(crate) fn validate_trace_params(p: &LmnkTraceBankStepParams) -> Result<(), LmnkStatus> {
+    if p.reserved != [0; 3] || p.reserved_tail != 0 {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    match p.op {
+        LMNK_TRACE_OP_INIT => Ok(()),
+        LMNK_TRACE_OP_DEPOSIT => {
+            if (p.policy_tag & !POLICY_TAG_KNOWN_MASK) != 0
+                || (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+                || p.amount_q7 > Q7_MAX
+                || p.floor_q7 > Q7_MAX
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(())
+        }
+        LMNK_TRACE_OP_RECALL => {
+            if p.threshold_q7 > Q7_MAX
+                || p.emit_cost_q7 > Q7_MAX
+                || (p.forbid_tags & !POLICY_TAG_KNOWN_MASK) != 0
+                || (p.forbid_restrict & !RESTRICT_KNOWN_MASK) != 0
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(())
+        }
+        LMNK_TRACE_OP_DECAY => {
+            if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(())
+        }
+        _ => Err(LMNK_ERR_INVALID_ARGUMENT),
+    }
+}
+
+const ZERO_BOUND_SPEC_FFI: PhysicalBoundSpec = PhysicalBoundSpec {
+    ceiling_q15: 0,
+    floor_q15: 0,
+    ema_shift: 0,
+    recovery_q7: 0,
+    min_headroom_q7: 0,
+    reserved: 0,
+};
+
+/// Safe zero-`unsafe` `BoundBank` parameter validation invoked strictly BEFORE acquiring a live
+/// `MutRef` over `bank_inout`, separating reserved/argument errors (`-1`) from policy
+/// range/combination errors (`LMNK_ERR_POLICY_INVALID = -14`).
+pub(crate) fn validate_bound_params(p: &LmnkBoundBankObserveParams) -> Result<(), LmnkStatus> {
+    if p.reserved != [0; 3] || p.reserved_pad != [0; 3] || p.reserved_tail != 0 {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    let mut s = 0usize;
+    while s < LMNK_BOUND_BANK_MAX_AXES {
+        if p.specs[s].reserved != 0 {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        s += 1;
+    }
+    match p.op {
+        LMNK_BOUND_OP_INIT => {
+            let n = p.axis_count as usize;
+            if n == 0 || n > LMNK_BOUND_BANK_MAX_AXES || p.fault_mask != 0 {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            let mut i = 0usize;
+            while i < n {
+                if !p.specs[i].is_valid() {
+                    return Err(LMNK_ERR_POLICY_INVALID);
+                }
+                if p.samples_q15[i] > Q15_UNIT {
+                    return Err(LMNK_ERR_INVALID_ARGUMENT);
+                }
+                i += 1;
+            }
+            while i < LMNK_BOUND_BANK_MAX_AXES {
+                if p.specs[i] != ZERO_BOUND_SPEC_FFI || p.samples_q15[i] != 0 {
+                    return Err(LMNK_ERR_INVALID_ARGUMENT);
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        LMNK_BOUND_OP_OBSERVE => Ok(()),
+        _ => Err(LMNK_ERR_INVALID_ARGUMENT),
+    }
+}
+
+/// Safe zero-`unsafe` `LmnkKernelPolicy` decoder separating reserved-byte violations (`-1`) from
+/// domain policy range/mode/clause violations (`LMNK_ERR_POLICY_INVALID = -14`).
+pub(crate) fn decode_kernel_policy(raw: &LmnkKernelPolicy) -> Result<KernelPolicy, LmnkStatus> {
+    if raw.reserved != [0; 7]
+        || raw.reserved_tail != 0
+        || raw.bound_spec.reserved != 0
+        || raw.contact_lens.reserved != 0
+    {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    let mode = match raw.residual.mode {
+        KERNEL_MODE_STRICT => KernelMode::Strict,
+        KERNEL_MODE_RESIDUAL => KernelMode::Residual,
+        _ => return Err(LMNK_ERR_POLICY_INVALID),
+    };
+    let residual = ResidualPolicy::new(
+        mode,
+        raw.residual.decay_shift,
+        raw.residual.emit_cost_q7,
+        raw.residual.floor_q7,
+    );
+    let mut c = 0usize;
+    while c < raw.junction_policy.tag_clauses.len() {
+        if !raw.junction_policy.tag_clauses[c].is_valid() {
+            return Err(LMNK_ERR_POLICY_INVALID);
+        }
+        c += 1;
+    }
+    let policy = KernelPolicy {
+        bound_spec: raw.bound_spec,
+        residual,
+        contact_lens: raw.contact_lens,
+        junction_policy: raw.junction_policy,
+        step_budget_limit: raw.step_budget_limit,
+    };
+    if !policy.is_valid() {
+        return Err(LMNK_ERR_POLICY_INVALID);
+    }
+    Ok(policy)
+}
+
+/// Safe zero-`unsafe` `lmnk_kernel_step` pre-borrow validator enforcing the unified priority order
+/// (policy `-14` -> topology `-11` -> step args / wire observations / scope `-1`) strictly BEFORE
+/// forming `&mut KernelState`.
+pub(crate) fn validate_kernel_step_pre_borrow<'a>(
+    topo: &'a SpaceTopology,
+    policy_val: &LmnkKernelPolicy,
+    step_params: &LmnkKernelStepParams,
+) -> Result<(ValidatedTopologyRef<'a>, KernelPolicy), LmnkStatus> {
+    let decoded_policy = decode_kernel_policy(policy_val)?;
+    if step_params.reserved != 0
+        || step_params.reserved_tail != 0
+        || step_params.external_fault > 1
+        || step_params.load_sample_q15 > Q15_UNIT
+    {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    let mut l = 0usize;
+    while l < MAX_LANES {
+        if step_params.lane_scores_q7[l] > Q7_MAX {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        l += 1;
+    }
+    let mut p = 0usize;
+    while p < MAX_PORTS {
+        if !step_params.observations[p].is_wire_valid() {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        p += 1;
+    }
+    let Ok(validated_topo) = ValidatedTopologyRef::try_from_ref(topo) else {
+        return Err(LMNK_ERR_TOPOLOGY_INVALID);
+    };
+    if !step_params
+        .scope
+        .is_valid(validated_topo.inner().valid_port_mask)
+    {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    Ok((validated_topo, decoded_policy))
 }
 
 /// Validated exclusive reference acquired from a caller-owned initialized in-out POD pointer.
@@ -303,6 +506,23 @@ impl<'a, T> OutPrefixSlot<'a, T> {
             raw,
             versioned: true,
             _marker: PhantomData,
+        }
+    }
+
+    /// Writes a pre-encoded little-endian versioned byte buffer (`buf.len() == size_of::<T>()`)
+    /// directly into the validated output slot (`0 unsafe`, `0` by-value POD struct move),
+    /// stamping `struct_size` at `buf[0..4]` and zero-filling any forward-extension tail.
+    #[inline]
+    pub(crate) fn write_versioned_le_bytes(self, buf: &mut [u8]) {
+        let dll_size = size_of::<T>();
+        debug_assert!(self.versioned);
+        debug_assert_eq!(buf.len(), dll_size);
+        let caller_size = self.raw.len();
+        let write_len = caller_size.min(dll_size);
+        buf[0..4].copy_from_slice(&(write_len as u32).to_le_bytes());
+        self.raw[..write_len].write_copy_of_slice(&buf[..write_len]);
+        if caller_size > dll_size {
+            self.raw[dll_size..].fill(MaybeUninit::new(0));
         }
     }
 }
@@ -681,6 +901,6 @@ mod tests {
         // SAFETY: Testing caller_size-width overlap rejection before reading tail bytes.
         let overlap_res =
             unsafe { test_read_prefix((&raw const new_in).cast::<SynthV11Pod>(), &[tail_overlap]) };
-        assert_eq!(overlap_res.err(), Some(LMNK_ERR_INVALID_ARGUMENT));
+        assert_eq!(overlap_res.err(), Some(LMNK_ERR_POINTER_OVERLAP));
     }
 }

@@ -85,7 +85,7 @@ impl KitError {
             StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed) => {
                 Self::Integrity(IntegrityError::RngFailed)
             }
-            StorageError::Acl(_) => Self::Io(std::io::ErrorKind::PermissionDenied),
+            StorageError::Acl(e) => Self::Storage(StorageError::Acl(e)),
             StorageError::TransientIo(kind) => Self::Io(kind),
             other => Self::Storage(other),
         }

@@ -17,7 +17,8 @@
 use liminika_liminal::{Lacuna, PolicyTag, Q7_UNIT};
 
 use crate::confinement::{
-    BoundaryTextItem, ConfinedText, PackScope, PublicText, TextSensitivity, scrub_string_capacity,
+    BoundaryTextItem, ConfinedText, PackScope, PublicText, TextSensitivity, push_str_scrubbing,
+    scrub_string_capacity,
 };
 use crate::contour::LlmContourDirective;
 
@@ -395,10 +396,13 @@ where
             let piece_bytes = piece.len();
             let piece_chars = piece.chars().count();
             let piece_tokens = token_counter(&piece);
-            assembled.push_str(sep);
-            assembled.push_str(&piece);
             if scrub_temps {
+                push_str_scrubbing(&mut assembled, sep);
+                push_str_scrubbing(&mut assembled, &piece);
                 scrub_string_capacity(&mut piece);
+            } else {
+                assembled.push_str(sep);
+                assembled.push_str(&piece);
             }
             if cand.priority == PackPriority::GuardRequired {
                 guard_bytes_used = guard_bytes_used.saturating_add(piece_bytes);

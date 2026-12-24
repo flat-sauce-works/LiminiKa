@@ -22,7 +22,7 @@ use liminika_core::MAX_CONTAINER_BYTES;
 
 use crate::blueprint::RootDomain;
 use crate::path_policy::PathGuardError;
-use crate::ports::{CryptoError, HashAlgorithm, StateSealCipher, StorageError};
+use crate::ports::{AclEnforceError, CryptoError, HashAlgorithm, StateSealCipher, StorageError};
 use crate::state_io::StateIoError;
 use crate::state_store::{StateStoreError, StateVerificationFailure, scrub_vec_capacity};
 
@@ -314,6 +314,9 @@ pub enum SlotSealError {
     PathGuard(PathGuardError),
     /// Transient backing-store OS I/O error (`ErrorKind` only; never falls back to older slot).
     TransientIo(std::io::ErrorKind),
+    /// Owner-only OS ACL enforcement or verification failed (persistent tamper/misconfiguration;
+    /// fail-closed without falling back to the peer slot).
+    Acl(AclEnforceError),
     /// Underlying cryptographic realization failure (RNG, invalid key/nonce, AEAD failure).
     Crypto(CryptoError),
     /// Inner `LMNK` container verification or semantic check failed after outer decryption.
@@ -389,7 +392,8 @@ impl SlotSealError {
             | Self::StateIo(StateIoError::UnsupportedSchema(_)) => {
                 SlotRecoveryAction::UnsupportedFutureScheme
             }
-            Self::MalformedEnvelope
+            Self::Acl(_)
+            | Self::MalformedEnvelope
             | Self::SealSchemeDowngrade { .. }
             | Self::SlotIdMismatch { .. }
             | Self::SpaceBindingMismatch
@@ -418,6 +422,7 @@ impl fmt::Display for SlotSealError {
             Self::EphemeralPersistDenied => f.write_str("slot seal write denied in ephemeral mode"),
             Self::PathGuard(e) => write!(f, "slot seal path guard error: {e}"),
             Self::TransientIo(kind) => write!(f, "slot seal transient I/O error: {kind:?}"),
+            Self::Acl(e) => write!(f, "slot seal ACL verification/enforcement error: {e}"),
             Self::Crypto(e) => write!(f, "slot seal crypto error: {e}"),
             Self::StateIo(e) => write!(f, "slot seal inner state error: {e}"),
             Self::MalformedEnvelope => f.write_str("malformed LMSL slot seal envelope"),
@@ -487,7 +492,7 @@ impl From<StorageError> for SlotSealError {
         match e {
             StorageError::PathGuard(pg) => Self::PathGuard(pg),
             StorageError::TransientIo(kind) => Self::TransientIo(kind),
-            StorageError::Acl(_) => Self::TransientIo(std::io::ErrorKind::PermissionDenied),
+            StorageError::Acl(e) => Self::Acl(e),
             StorageError::AlreadyExists => Self::AlreadyExists,
             StorageError::LimitExceeded => Self::MalformedEnvelope,
             StorageError::EphemeralPersistDenied => Self::EphemeralPersistDenied,
@@ -513,7 +518,8 @@ impl From<SlotSealError> for StateStoreError {
             SlotSealError::RollbackDetected { .. } => {
                 Self::VerificationFailed(StateVerificationFailure::RollbackDetected)
             }
-            SlotSealError::Crypto(_)
+            SlotSealError::Acl(_)
+            | SlotSealError::Crypto(_)
             | SlotSealError::MalformedEnvelope
             | SlotSealError::UnsupportedFormatVersion(_)
             | SlotSealError::UnsupportedSealScheme(_)

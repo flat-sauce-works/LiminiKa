@@ -312,7 +312,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     // Persistent Runtime session bootstrap (Facade 1).
     let state_root = dir.join("state_store");
     let kek_ring = SlotKeyRing::new(test_kek(0x41), Some(test_kek(0x42))).expect("valid key ring");
-    let (session_checked, mut rt) = open_persistent_runtime_session(
+    let (session_checked, mut rt, _session_pipe) = open_persistent_runtime_session(
         &lmnk_path,
         &state_root,
         kek_ring,
@@ -495,7 +495,7 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
 
     // Mint an authentic DormantSpaceState via a live Runtime turn (0 R0 crates required).
     let rt_ring = SlotKeyRing::new(test_kek(0x19), Some(test_kek(0x29))).expect("rt ring");
-    let (_, mut seed_rt) = open_persistent_runtime_session(
+    let (_, mut seed_rt, _) = open_persistent_runtime_session(
         &lmnk_path,
         &dir.join("seed_state"),
         rt_ring,
@@ -614,24 +614,32 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
             .expect("stamp non-owner ACE")
             .status;
         assert!(st.success(), "icacls grant non-owner ACE must succeed");
+        let acl_err = inspect_slot_health(&pipe_import, rel, expect)
+            .expect_err("non-owner ACE must fail closed with SlotSealError::Acl");
         assert!(matches!(
-            inspect_slot_health(&pipe_import, rel, expect),
-            Err(KitError::SlotSeal(
-                liminika_runtime::SlotSealError::TransientIo(std::io::ErrorKind::PermissionDenied)
-            ))
+            acl_err,
+            KitError::SlotSeal(liminika_runtime::SlotSealError::Acl(_))
         ));
+        assert_eq!(
+            acl_err.slot_recovery_action(),
+            Some(SlotRecoveryAction::TamperOrCorrupt)
+        );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&imported_slot_a, fs::Permissions::from_mode(0o644))
             .expect("chmod 0o644");
+        let acl_err = inspect_slot_health(&pipe_import, rel, expect)
+            .expect_err("0o644 permissions must fail closed with SlotSealError::Acl");
         assert!(matches!(
-            inspect_slot_health(&pipe_import, rel, expect),
-            Err(KitError::SlotSeal(
-                liminika_runtime::SlotSealError::TransientIo(std::io::ErrorKind::PermissionDenied)
-            ))
+            acl_err,
+            KitError::SlotSeal(liminika_runtime::SlotSealError::Acl(_))
         ));
+        assert_eq!(
+            acl_err.slot_recovery_action(),
+            Some(SlotRecoveryAction::TamperOrCorrupt)
+        );
     }
 
     // Seed real-FS orphan temp files for target AND sibling prefix `confined_space_2` before release.
@@ -690,7 +698,7 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
 
     // Year 0: normal operation under Primary #1 + Recovery KEK, writing SlotA(1) & SlotB(2).
     let initial_ring = SlotKeyRing::new(test_kek(0xA1), Some(test_kek(0xB1))).expect("year0 ring");
-    let (_, mut rt) = open_persistent_runtime_session(
+    let (_, mut rt, _) = open_persistent_runtime_session(
         &lmnk_path,
         &state_root,
         initial_ring,
@@ -731,7 +739,7 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
     // 1. Boot strictly Recovery-only: read-only inspect_slot_health diagnoses DegradedCorruptPeer
     //    (used_recovery_only = true) without modifying disk; heal is refused with
     //    PrimaryKekRequired -> SlotRecoveryAction::RecoveryKeyRequired.
-    let mut pipe = open_sealed_pipeline(
+    let pipe = open_sealed_pipeline(
         &state_root,
         SlotKeyRing::recovery_only(test_kek(0xB1)),
         PersistenceMode::Persistent,
@@ -772,9 +780,10 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
     // 3. Install new Primary #2 + Recovery in place via replace_slot_keys: high_water_save_seq (4)
     //    must never rewind (re-injecting old SlotB seq=2 triggers RollbackDetected -> TamperOrCorrupt).
     replace_slot_keys(
-        &mut pipe,
+        &pipe,
         SlotKeyRing::new(test_kek(0xA2), Some(test_kek(0xB1))).expect("replacement ring"),
-    );
+    )
+    .expect("replace_slot_keys succeeds");
     let seq4_slot_b = fs::read(&slot_b_path).expect("read seq4 slot B");
     pipe.raw_store()
         .delete_slot("spaces/confined_space.a.lmnkl")
@@ -825,15 +834,17 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
     assert_eq!(healed.save_seq, 5);
 
     // 5. Replacing back to Recovery-only re-engages PrimaryKekRequired fail-closed guard.
-    replace_slot_keys(&mut pipe, SlotKeyRing::recovery_only(test_kek(0xB1)));
+    replace_slot_keys(&pipe, SlotKeyRing::recovery_only(test_kek(0xB1)))
+        .expect("replace to recovery-only");
     assert_eq!(
         heal_degraded_slot(&pipe, rel, expect),
         Err(KitError::SlotSeal(SlotSealError::PrimaryKekRequired))
     );
     replace_slot_keys(
-        &mut pipe,
+        &pipe,
         SlotKeyRing::new(test_kek(0xA2), Some(test_kek(0xB1))).expect("restore primary ring"),
-    );
+    )
+    .expect("restore primary ring");
 
     // 6. Export Recovery-only capsule -> import into brand-new store -> verify epoch parity ->
     //    crash-safe persistent_release_slot.
@@ -887,7 +898,7 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
 
     let state_root = dir.join("rt_state");
     let ring = SlotKeyRing::new(test_kek(0x61), Some(test_kek(0x62))).expect("ring");
-    let (_, mut rt) = open_persistent_runtime_session(
+    let (_, mut rt, _) = open_persistent_runtime_session(
         &lmnk_path,
         &state_root,
         ring,
@@ -1041,6 +1052,143 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
     assert!(matches!(
         mint_verified_launch_permit(zero_step.commit.expect("commit"), 0, zero_step.epoch),
         Err(KitError::Process(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shared_arc_pipeline_real_fs_concurrent_runtime_step_rotate_and_replace_keys() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = unique_test_dir("shared_arc_pipeline");
+    let bp_path = dir.join("kit_e2e.lmnk");
+    fs::write(&bp_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
+    let slots_root = dir.join("slots");
+
+    let origin = WallClockSec::new(1_770_000_200);
+    let initial_ring =
+        SlotKeyRing::new(test_kek(0xC1), Some(test_kek(0xD1))).expect("initial key ring");
+    let (checked, mut rt, pipe) = open_persistent_runtime_session(
+        &bp_path,
+        &slots_root,
+        initial_ring,
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("open shared persistent runtime session");
+
+    let rel = "spaces/confined_space.lmnkl";
+    let sid = SpaceId(2);
+    let topo_crc = checked
+        .graph
+        .node(sid)
+        .expect("confined_space node")
+        .topology_crc32;
+    let expect = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_blake3: compute_space_binding_blake3(
+            &AuditedCryptoProvider,
+            "kit_e2e.lmnk",
+            "confined_space",
+            RootDomain::State,
+            true,
+        ),
+        is_local_only: true,
+        parent_count: 1,
+    };
+
+    // Seed persisted state through Runtime::step_probe -> flush_all using the shared Arc pipeline.
+    let tel = StaticTelemetrySource::new([1_024, 1_024]);
+    let _ = rt
+        .step_probe(
+            &SimulationProbe {
+                focus_id: sid,
+                query_sig: 0x00C1_0001,
+                conflict_q7: 0,
+                inject_secret: false,
+                request_egress: false,
+                hop_budget: 8,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            &tel,
+        )
+        .expect("initial confined step");
+    rt.flush_all()
+        .expect("flush initial state via shared Arc pipeline");
+
+    // Verify concurrent read-only health inspections and runtime flush_all never split-brain or
+    // deadlock on real NTFS/Unix FS.
+    let barrier = Arc::new(Barrier::new(2));
+    let pipe_reader = Arc::clone(&pipe);
+    let barrier_r = Arc::clone(&barrier);
+    let reader = std::thread::spawn(move || {
+        barrier_r.wait();
+        for _ in 0..4 {
+            let loaded = inspect_slot_health(&pipe_reader, rel, expect)
+                .expect("concurrent inspect_slot_health");
+            assert!(loaded.is_some());
+        }
+    });
+    barrier.wait();
+    for step in 2..=5u64 {
+        let _ = rt
+            .step_probe(
+                &SimulationProbe {
+                    focus_id: sid,
+                    query_sig: 0x00C1_0000 + step as u32,
+                    conflict_q7: 0,
+                    inject_secret: false,
+                    request_egress: false,
+                    hop_budget: 8,
+                    now_unix_sec: origin.saturating_add_sec(step),
+                },
+                &tel,
+            )
+            .expect("concurrent runtime step");
+        rt.flush_all().expect("concurrent runtime flush");
+    }
+    reader.join().expect("reader thread joined cleanly");
+
+    // Rotate KEK and replace_slot_keys(&pipe) in-place WITHOUT recreating Runtime: the exact same
+    // Runtime immediately flushes under the replacement Primary KEK with zero split-brain.
+    let old_ref = SlotKeyRing::new(test_kek(0xC1), Some(test_kek(0xD1))).expect("old ref");
+    let new_ref = SlotKeyRing::new(test_kek(0xC2), Some(test_kek(0xD1))).expect("new ref");
+    let rot = rotate_slot_kek(&pipe, rel, expect, &old_ref, &new_ref).expect("rotate KEK");
+    assert!(rot.save_seq >= 4);
+    replace_slot_keys(
+        &pipe,
+        SlotKeyRing::new(test_kek(0xC2), Some(test_kek(0xD1))).expect("install new key ring"),
+    )
+    .expect("replace_slot_keys(&pipe) succeeds while Runtime holds Arc");
+
+    let _ = rt
+        .step_probe(
+            &SimulationProbe {
+                focus_id: sid,
+                query_sig: 0x00C2_0001,
+                conflict_q7: 0,
+                inject_secret: false,
+                request_egress: false,
+                hop_budget: 8,
+                now_unix_sec: origin.saturating_add_sec(10),
+            },
+            &tel,
+        )
+        .expect("post-rotation runtime step");
+    rt.flush_all()
+        .expect("post-rotation flush uses new KEK via shared Arc");
+    let (_, health_after) = inspect_slot_health(&pipe, rel, expect)
+        .expect("post-rotation inspect")
+        .expect("some");
+    assert!(matches!(
+        health_after,
+        SlotHealth::Healthy {
+            save_seq,
+            used_recovery_only: false,
+            ..
+        } if save_seq == rot.save_seq + 1
     ));
 
     let _ = fs::remove_dir_all(&dir);

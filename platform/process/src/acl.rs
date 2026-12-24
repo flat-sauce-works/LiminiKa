@@ -187,10 +187,12 @@ fn next_unpredictable_sddl_dir_name(pid: u32, seq: u64) -> String {
 
 #[cfg(windows)]
 fn yield_retry_backoff(attempt: usize) {
-    let spins = (attempt + 1).saturating_mul(64);
-    for _ in 0..spins {
-        std::thread::yield_now();
-    }
+    // Bounded millisecond backoff (< 1 s cumulative across retries) using `core::time::Duration`
+    // so `platform/process` never imports `std::time` clocks while letting `icacls`/Defender
+    // handle drains settle under heavy parallel NTFS load.
+    const BACKOFF_MS: [u64; 5] = [10, 25, 50, 100, 150];
+    let ms = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
+    std::thread::sleep(core::time::Duration::from_millis(ms));
 }
 
 #[cfg(windows)]
@@ -783,8 +785,28 @@ fn read_icacls_save_sddl(
         return Err(AclEnforceError::VerificationFailed);
     }
 
-    let sddl_meta = std::fs::symlink_metadata(&tmp_guard.sddl_file)
-        .map_err(|_| AclEnforceError::VerificationFailed)?;
+    let mut sddl_meta = None;
+    for attempt in 0..5usize {
+        match std::fs::symlink_metadata(&tmp_guard.sddl_file) {
+            Ok(meta) => {
+                sddl_meta = Some(meta);
+                break;
+            }
+            Err(e)
+                if (matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) || matches!(
+                    e.raw_os_error(),
+                    Some(WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
+                )) && attempt < 4 =>
+            {
+                yield_retry_backoff(attempt);
+            }
+            Err(_) => return Err(AclEnforceError::VerificationFailed),
+        }
+    }
+    let sddl_meta = sddl_meta.ok_or(AclEnforceError::VerificationFailed)?;
     if is_symlink_or_reparse_point(&sddl_meta) || !sddl_meta.file_type().is_file() {
         return Err(AclEnforceError::VerificationFailed);
     }

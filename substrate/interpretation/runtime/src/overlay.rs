@@ -172,8 +172,11 @@ pub enum OverlayError {
     /// Anchor space is currently fault-isolated (`Suspended(FaultIsolated)`) and refuses overlay
     /// spawn, stepping, or promotion fail-closed.
     AnchorFaultIsolated(SpaceId),
-    /// Handle or slot [`BibaIntegrityPin`] disagreed with the runtime's owning instance or
-    /// `(public_base_crc32, public_macro_epoch)` (cross-runtime injection or public-plane drift).
+    /// Handle was minted by a different [`crate::Runtime`] instance (cross-runtime injection
+    /// rejected fail-closed via non-public `RuntimeId`, even across identical blueprints).
+    RuntimeMismatch,
+    /// Handle or slot [`BibaIntegrityPin`] disagreed with the runtime's
+    /// `(public_base_crc32, public_macro_epoch)` (public-plane drift or graph mismatch).
     IntegrityPinMismatch {
         /// Expected `public_base_crc32` recorded in the overlay handle or slot.
         expected_crc32: u32,
@@ -232,6 +235,9 @@ impl fmt::Display for OverlayError {
                 f,
                 "overlay anchor space {} is fault-isolated; overlay operation denied",
                 id.0
+            ),
+            Self::RuntimeMismatch => f.write_str(
+                "overlay handle belongs to a different runtime instance; cross-runtime injection denied",
             ),
             Self::IntegrityPinMismatch {
                 expected_crc32,
@@ -551,6 +557,7 @@ fn verify_overlay_pin(
         observe_parent,
     ) {
         ProvenanceStatus::Valid => Ok(()),
+        ProvenanceStatus::RuntimeMismatch => Err(OverlayError::RuntimeMismatch),
         ProvenanceStatus::Disabled(mismatch) => Err(OverlayError::ProvenanceDisabled(mismatch)),
         ProvenanceStatus::ProtectedViolation(mismatch) => {
             Err(OverlayError::ProtectedParentViolation(mismatch))
@@ -843,6 +850,9 @@ impl OverlayPool {
         handle: OverlayHandle,
         current_pin: BibaIntegrityPin,
     ) -> Result<(), OverlayError> {
+        if handle.biba_pin.runtime_id() != current_pin.runtime_id() {
+            return Err(OverlayError::RuntimeMismatch);
+        }
         if !handle.biba_pin.matches_graph(current_pin) {
             return Err(OverlayError::IntegrityPinMismatch {
                 expected_crc32: handle.biba_pin.public_base_crc32(),
@@ -883,6 +893,48 @@ impl OverlayPool {
             }
         }
         self.promoted.clear();
+    }
+
+    /// Zero-scrubs and evicts all live transient overlays and promoted records anchored on
+    /// `anchor_space` (invoked during `Runtime::release_persistent`).
+    pub(crate) fn evict_for_anchor(&mut self, anchor_space: SpaceId) {
+        for slot in self.slots.iter_mut() {
+            let matches_anchor = slot
+                .state
+                .as_ref()
+                .is_some_and(|st| st.anchor_space == anchor_space);
+            if matches_anchor && slot.delete_state() {
+                self.active_count = self.active_count.saturating_sub(1);
+                self.deleted_count = self.deleted_count.saturating_add(1);
+            }
+        }
+        let mut scrubbed = false;
+        for rec in &mut self.promoted {
+            if rec.anchor_space == anchor_space {
+                *rec = PromotedOverlayRecord {
+                    anchor_space: SpaceId(0),
+                    locality_sig: 0,
+                    promoted_at_epoch: LogicalEpoch::ZERO,
+                    is_local_only: true,
+                    restrict_mask: 0,
+                    step_count: 0,
+                    last_pulse: BoundaryPulse::zeroed(),
+                };
+                scrubbed = true;
+            }
+        }
+        if scrubbed {
+            let _ = black_box(self.promoted.as_slice());
+            self.promoted.retain(|rec| {
+                !(rec.anchor_space == SpaceId(0)
+                    && rec.locality_sig == 0
+                    && rec.promoted_at_epoch == LogicalEpoch::ZERO
+                    && rec.restrict_mask == 0
+                    && rec.step_count == 0)
+            });
+            let mut barrier = [0u8; 8];
+            scrub_bytes_in_place(&mut barrier);
+        }
     }
 
     pub(crate) fn promote(

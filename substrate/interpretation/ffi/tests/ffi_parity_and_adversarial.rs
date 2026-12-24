@@ -303,7 +303,8 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
     assert_ne!(ffi_pulse.pulse_flags & PULSE_FLAG_FAULT, 0);
     assert_eq!(ffi_pulse.trigger_code, PULSE_TRIGGER_FAULT);
 
-    // Adversarial: invalid mode enum discriminant (99), invalid external_fault (2), unaligned pulse.
+    // Adversarial: invalid mode enum discriminant (99 -> LMNK_ERR_POLICY_INVALID), invalid
+    // external_fault (2), unaligned pulse.
     let mut bad_policy = ffi_policy;
     bad_policy.residual.mode = 99;
     assert_eq!(
@@ -318,7 +319,7 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
                 ptr::null_mut(),
             )
         },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POLICY_INVALID
     );
 
     let bad_fault_params = LmnkKernelStepParams {
@@ -770,7 +771,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         LMNK_ERR_INVALID_ARGUMENT
     );
 
-    // Overlapping `out_buf` and section payload -> LMNK_ERR_INVALID_ARGUMENT without aliasing UB.
+    // Overlapping `buf_out` and section payload -> LMNK_ERR_POINTER_OVERLAP without aliasing UB.
     wp.container_flags = CONTAINER_FLAG_SNAPSHOT;
     let mut alias_buf = [0xABu8; 256];
     let alias_base = alias_buf.as_mut_ptr();
@@ -794,10 +795,10 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
                 &mut written,
             )
         },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POINTER_OVERLAP
     );
 
-    // Overlapping `bytes` and `report_out`/`view_out` -> LMNK_ERR_INVALID_ARGUMENT without UB.
+    // Overlapping `bytes` and `report_out`/`view_out` -> LMNK_ERR_POINTER_OVERLAP without UB.
     let mut rep_alias = LmnkContainerVerifyReport {
         struct_size: size_of::<LmnkContainerVerifyReport>() as u32,
         ..Default::default()
@@ -813,7 +814,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
                 rep_mut,
             )
         },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POINTER_OVERLAP
     );
     let mut view_alias = LmnkContainerSectionView {
         struct_size: size_of::<LmnkContainerSectionView>() as u32,
@@ -831,7 +832,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
                 view_mut,
             )
         },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POINTER_OVERLAP
     );
 
     // Verify natural C-ABI alignment invariants (all C-ABI PODs align <= 8 B).
@@ -936,6 +937,49 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
                 ptr::null_mut(),
             )
         },
+        LMNK_ERR_POINTER_OVERLAP
+    );
+
+    // Invalid params on uninitialized bank_inout must fail BEFORE forming `&mut` (Miri UB=0).
+    let mut uninit_tbank = MaybeUninit::<LmnkTraceBank>::uninit();
+    let mut bad_tp = LmnkTraceBankStepParams {
+        struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
+        op: LMNK_TRACE_OP_DECAY,
+        decay_shift: 0,
+        ..Default::default()
+    };
+    let mut tr_m04 = LmnkTraceBankStepResult {
+        struct_size: size_of::<LmnkTraceBankStepResult>() as u32,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: Invalid `decay_shift = 0` must be rejected before borrowing `uninit_tbank`.
+        unsafe { lmnk_trace_bank_step(uninit_tbank.as_mut_ptr(), &bad_tp, &mut tr_m04) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    bad_tp.op = LMNK_TRACE_OP_DEPOSIT;
+    bad_tp.amount_q7 = 200;
+    assert_eq!(
+        // SAFETY: Invalid `amount_q7 > 127` must be rejected before borrowing `uninit_tbank`.
+        unsafe { lmnk_trace_bank_step(uninit_tbank.as_mut_ptr(), &bad_tp, &mut tr_m04) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    let mut uninit_bbank = MaybeUninit::<LmnkBoundBank>::uninit();
+    let bad_bp = LmnkBoundBankObserveParams {
+        struct_size: size_of::<LmnkBoundBankObserveParams>() as u32,
+        op: LMNK_BOUND_OP_OBSERVE,
+        axis_count: 1,
+        reserved: [1, 0, 0],
+        specs: [PhysicalBoundSpec::new(0, 0, 0, 0, 0); LMNK_BOUND_BANK_MAX_AXES],
+        samples_q15: [0; LMNK_BOUND_BANK_MAX_AXES],
+        fault_mask: 0,
+        reserved_pad: [0; 3],
+        reserved_tail: 0,
+    };
+    let mut sum_m04 = BoundSummary::default();
+    assert_eq!(
+        // SAFETY: Invalid `reserved != 0` must be rejected before borrowing `uninit_bbank`.
+        unsafe { lmnk_bound_bank_observe(uninit_bbank.as_mut_ptr(), &bad_bp, &mut sum_m04) },
         LMNK_ERR_INVALID_ARGUMENT
     );
 
@@ -976,7 +1020,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
                 tbank_ptr.cast::<LmnkTraceBankStepResult>(),
             )
         },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POINTER_OVERLAP
     );
 
     // 4. BoundBank INIT into uninit bank + uninit summary, plus overlap rejection.
@@ -1014,7 +1058,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
     assert_eq!(
         // SAFETY: Testing fail-closed overlap rejection between `bank_inout` and `summary_out`.
         unsafe { lmnk_bound_bank_observe(bbank_ptr, &bp_init, bbank_ptr.cast::<BoundSummary>()) },
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_POINTER_OVERLAP
     );
 
     // 5. Container write/verify/find into completely uninitialized buffers and output structs.

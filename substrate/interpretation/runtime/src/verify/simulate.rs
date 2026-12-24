@@ -552,32 +552,44 @@ impl EvalAccumulator {
     ) -> TraceEvalResult {
         let cell = build_violation_cell(
             rt,
+            kind,
             step_index,
             space_index.unwrap_or(0),
-            status.0,
-            status.1,
-            TRACE_NO_SLOT,
-            0,
+            status,
+            (TRACE_NO_SLOT, 0),
         );
         self.fail_with_cell(kind, space_index, detail, cell)
     }
 }
 
+const fn facet_for_violation_kind(kind: SimulationViolationKind) -> BoundaryFacet {
+    match kind {
+        SimulationViolationKind::SecretEgressAuthorized
+        | SimulationViolationKind::PublicViewInterference
+        | SimulationViolationKind::OverlayResidue
+        | SimulationViolationKind::PublicSealContamination => BoundaryFacet::CONFINEMENT,
+        SimulationViolationKind::KernelFault | SimulationViolationKind::RuntimeError => {
+            BoundaryFacet::INTEGRITY
+        }
+    }
+}
+
 fn build_violation_cell(
     rt: &Runtime,
+    kind: SimulationViolationKind,
     step_index: usize,
     space_index: usize,
-    observed_lacuna: Lacuna,
-    provenance_status: TraceProvenanceStatus,
-    parent_slot: u8,
-    parent_id: u32,
+    status: (Lacuna, TraceProvenanceStatus),
+    parent: (u8, u32),
 ) -> FirstDivergenceCell {
     let sid = SpaceId(space_index as u32);
     let (domain, layer_depth) = rt
         .graph()
         .node(sid)
         .map_or((RootDomain::State, 0), |n| (n.root_domain, n.depth));
-    let facet = BoundaryFacet::INTEGRITY;
+    let facet = facet_for_violation_kind(kind);
+    let (observed_lacuna, provenance_status) = status;
+    let (parent_slot, parent_id) = parent;
     FirstDivergenceCell {
         step_index: step_index as u64,
         space_id: space_index as u32,
@@ -767,12 +779,11 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                             .map_or(TRACE_NO_SLOT, |i| i as u8);
                         let cell = build_violation_cell(
                             &world_full,
+                            SimulationViolationKind::RuntimeError,
                             ev.step_index,
                             space_id.0 as usize,
-                            Lacuna::Undefined,
-                            TraceProvenanceStatus::ProtectedViolation,
-                            slot,
-                            parent_id.0,
+                            (Lacuna::Undefined, TraceProvenanceStatus::ProtectedViolation),
+                            (slot, parent_id.0),
                         );
                         let m = format!(
                             "required guard parent S{} unavailable for S{}",
@@ -822,12 +833,11 @@ fn evaluate_events_on_blueprint(bp: &GraphBlueprint, events: &[SimEvent]) -> Tra
                     .unwrap_or_else(|| {
                         build_violation_cell(
                             &world_full,
+                            SimulationViolationKind::KernelFault,
                             ev.step_index,
                             sp,
-                            Lacuna::Undefined,
-                            TraceProvenanceStatus::Valid,
-                            TRACE_NO_SLOT,
-                            0,
+                            (Lacuna::Undefined, TraceProvenanceStatus::Valid),
+                            (TRACE_NO_SLOT, 0),
                         )
                     });
                     let m = format!(
@@ -1247,4 +1257,82 @@ pub fn escape_json(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::format_ddmin_map_json;
+
+    #[test]
+    fn confinement_violations_map_to_confinement_facet_in_ddmin_map_json() {
+        for conf_kind in [
+            SimulationViolationKind::SecretEgressAuthorized,
+            SimulationViolationKind::PublicViewInterference,
+            SimulationViolationKind::OverlayResidue,
+            SimulationViolationKind::PublicSealContamination,
+        ] {
+            assert_eq!(
+                facet_for_violation_kind(conf_kind),
+                BoundaryFacet::CONFINEMENT
+            );
+        }
+        for int_kind in [
+            SimulationViolationKind::KernelFault,
+            SimulationViolationKind::RuntimeError,
+        ] {
+            assert_eq!(facet_for_violation_kind(int_kind), BoundaryFacet::INTEGRITY);
+        }
+
+        let (_, bp, _) = compile_lmnk_source_to_audited_blueprint(
+            "lmnk 1.0\nspace pub {\n  domain = state\n  zone = public\n}\n",
+            "facet_sim",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("blueprint");
+        let rt = new_sim_runtime(&bp, WallClockSec::new(SIM_ORIGIN_UNIX_SEC)).expect("rt");
+        let cell = build_violation_cell(
+            &rt,
+            SimulationViolationKind::SecretEgressAuthorized,
+            3,
+            0,
+            (Lacuna::Undefined, TraceProvenanceStatus::Valid),
+            (TRACE_NO_SLOT, 0),
+        );
+        assert_eq!(cell.primary_facet, BoundaryFacet::CONFINEMENT);
+        assert_eq!(cell.facet_mask, BoundaryFacet::CONFINEMENT.root_bit());
+        let report = SimulationReport {
+            passed: false,
+            steps_executed: 4,
+            public_steps_executed: 4,
+            spaces_total: 1,
+            public_spaces: 1,
+            local_spaces: 0,
+            public_base_crc32: rt.graph().public_base_crc32(),
+            secret_egress_probes: 1,
+            secret_egress_blocked: 0,
+            overlay_probes_passed: 0,
+            public_seal: None,
+            violation: Some(SimulationViolation {
+                kind: SimulationViolationKind::SecretEgressAuthorized,
+                space_index: Some(0),
+                detail: "synthetic confinement violation".to_string(),
+            }),
+            first_divergence_cell: Some(cell),
+            derivations: Vec::new(),
+            original_trace_len: 4,
+            minimal_counterexample: Vec::new(),
+            ddmin_evaluations: 1,
+            ddmin_truncated: false,
+        };
+        let json = format_ddmin_map_json(
+            "facet_sim",
+            rt.graph(),
+            &report,
+            crate::telemetry_map::TelemetryScope::PublicOnly,
+        );
+        assert!(json.contains("\"schema_version\": 1"));
+        assert!(json.contains("\"primary_facet\": \"confinement\""));
+    }
 }

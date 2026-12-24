@@ -90,12 +90,14 @@ typedef int32_t lmnk_status_t;
 #define LMNK_ERR_STRUCT_SIZE ((lmnk_status_t) - 4)
 #define LMNK_ERR_BUFFER_TOO_SMALL ((lmnk_status_t) - 5)
 #define LMNK_ERR_PANIC_CAUGHT ((lmnk_status_t) - 6)
+#define LMNK_ERR_POINTER_OVERLAP ((lmnk_status_t) - 7)
 
 /* Band 2: Domain / State Errors (-10..-19) */
 #define LMNK_ERR_INVALID_STATE ((lmnk_status_t) - 10)
 #define LMNK_ERR_TOPOLOGY_INVALID ((lmnk_status_t) - 11)
 #define LMNK_ERR_CAPACITY_EXHAUSTED ((lmnk_status_t) - 12)
 #define LMNK_ERR_NOT_FOUND ((lmnk_status_t) - 13)
+#define LMNK_ERR_POLICY_INVALID ((lmnk_status_t) - 14)
 
 /* Band 3: Wire / Container Errors (-20..-29) */
 #define LMNK_ERR_VERSION_MISMATCH ((lmnk_status_t) - 20)

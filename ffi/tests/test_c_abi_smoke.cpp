@@ -478,6 +478,16 @@ void test_handshake_and_prefix_compat() {
     LMNK_CHECK(std::strcmp(lmnk_status_to_string(LMNK_OK), "LMNK_OK") == 0);
     LMNK_CHECK(std::strcmp(lmnk_status_to_string(LMNK_ERR_STRUCT_SIZE), "LMNK_ERR_STRUCT_SIZE") ==
                0);
+    LMNK_CHECK(std::strcmp(lmnk_status_to_string(LMNK_ERR_POINTER_OVERLAP),
+                           "LMNK_ERR_POINTER_OVERLAP") == 0);
+    LMNK_CHECK(std::strcmp(lmnk_status_to_string(LMNK_ERR_POLICY_INVALID),
+                           "LMNK_ERR_POLICY_INVALID") == 0);
+
+    // Asymmetric v1.x SemVer check matching Rust `is_abi_version_compatible_against(rt, caller)`.
+    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00010100U, 0x00010000U) != 0);
+    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00010000U, 0x00010100U) == 0);
+    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00020000U, 0x00010000U) == 0);
+    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00010000U, 0x00020000U) == 0);
 
     lmnk_abi_info_t info = lmnk_abi_info_init();
     LMNK_CHECK(lmnk_abi_info(&info) == LMNK_OK);
@@ -605,6 +615,13 @@ void test_spatial_kernel_and_natural_alignment() {
                LMNK_ERR_INVALID_ARGUMENT);
     LMNK_CHECK(state.epoch_id == 1U);
 
+    // 1C. Policy validation error returns LMNK_ERR_POLICY_INVALID (-14) without mutating state.
+    lmnk_kernel_policy_t bad_pol = policy;
+    bad_pol.bound_spec.ema_shift = 0U;
+    LMNK_CHECK(lmnk_kernel_step(&topo, &bad_pol, &state, &params, &holder.pulse, &dec) ==
+               LMNK_ERR_POLICY_INVALID);
+    LMNK_CHECK(state.epoch_id == 1U);
+
     // 2. Untrusted exterior signal on secret + egress lane triggers TAINTED_EGRESS_TRIAD veto.
     params.scope = {0x0001U, 0x0003U, 0x0004U, 0U};
     params.lane_scores_q7[1] = 120U;
@@ -722,10 +739,10 @@ void test_lacuna_rule_table() {
     LMNK_CHECK(lmnk_lacuna_table_eval(&composed, lanes_ie, 0x03U, &out) == LMNK_OK);
     LMNK_CHECK(out == LMNK_LACUNA_UNOBSERVED);
 
-    // Overlapping out_table == base rejected fail-closed without mutating `holder.table`.
+    // Overlapping table_out == base rejected fail-closed with LMNK_ERR_POINTER_OVERLAP (-7).
     const lmnk_lacuna_rule_table_t before_overlap = holder.table;
     LMNK_CHECK(lmnk_lacuna_table_apply_reject(&holder.table, &filter, &holder.table) ==
-               LMNK_ERR_INVALID_ARGUMENT);
+               LMNK_ERR_POINTER_OVERLAP);
     LMNK_CHECK(std::memcmp(&holder.table, &before_overlap, sizeof(before_overlap)) == 0);
 }
 
@@ -1023,6 +1040,13 @@ void test_shadow_select_best() {
     }
     ext_p.tail[0] = 1U;
     LMNK_CHECK(lmnk_shadow_select_best(&ext_p.base, &ext_v.base) == LMNK_ERR_INVALID_ARGUMENT);
+
+    // 6. Conflicting VETOED | MASKED returns LMNK_ERR_POLICY_INVALID (-14).
+    verdict.struct_size = static_cast<uint32_t>(sizeof(verdict));
+    lmnk_shadow_select_params_t bad_shadow_pol = params;
+    bad_shadow_pol.branches[1].flags =
+        static_cast<uint8_t>(LMNK_SHADOW_BRANCH_FLAG_VETOED | LMNK_SHADOW_BRANCH_FLAG_MASKED);
+    LMNK_CHECK(lmnk_shadow_select_best(&bad_shadow_pol, &verdict) == LMNK_ERR_POLICY_INVALID);
 }
 
 } // namespace

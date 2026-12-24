@@ -170,6 +170,8 @@ pub struct ProvenanceMismatch {
 pub enum ProvenanceStatus {
     /// Owning runtime, graph digest, public macro epoch, and all active parent slots match.
     Valid,
+    /// Pin was minted by a different [`crate::Runtime`] instance (cross-runtime rejection).
+    RuntimeMismatch,
     /// A `Frozen` or `Reserved` parent changed externally; dependent state is disabled.
     Disabled(ProvenanceMismatch),
     /// A `Protected` (required-guard) parent changed externally or entered `FaultIsolated`.
@@ -348,12 +350,7 @@ impl ProvenancePin4 {
             _ => false,
         };
         if !same_runtime {
-            return ProvenanceStatus::BaseDrift {
-                expected_crc32: self.public_base_crc32,
-                observed_crc32,
-                expected_macro_epoch: self.public_macro_epoch,
-                observed_macro_epoch,
-            };
+            return ProvenanceStatus::RuntimeMismatch;
         }
         self.verify(observed_crc32, observed_macro_epoch, observe_parent)
     }
@@ -460,19 +457,14 @@ mod tests {
         let dbg = format!("{pin:?}");
         assert!(!dbg.contains("runtime_id"));
 
-        // 0. Distinct RuntimeId with identical CRC and epoch fails closed => BaseDrift.
+        // 0. Distinct RuntimeId with identical CRC and epoch fails closed => RuntimeMismatch.
         assert_eq!(
             pin.verify_for_runtime(Some(rid_b), 0xAA, 10, |id| match id.0 {
                 1 => (5, false),
                 2 => (9, false),
                 _ => (0, false),
             }),
-            ProvenanceStatus::BaseDrift {
-                expected_crc32: 0xAA,
-                observed_crc32: 0xAA,
-                expected_macro_epoch: 10,
-                observed_macro_epoch: 10,
-            }
+            ProvenanceStatus::RuntimeMismatch
         );
 
         // 1. Exact match => Valid.

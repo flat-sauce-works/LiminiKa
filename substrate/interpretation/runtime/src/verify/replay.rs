@@ -7,7 +7,9 @@
 //!   trace + ingress skeleton containers, replays offline over an isolated in-memory
 //!   [`crate::Runtime`], proves bit-exact determinism (`INV-10`), and pinpoints
 //!   [`crate::FirstDivergenceCell`] including `ProvenancePin4` parent-divergence coordinates
-//!   without decrypting Level-2 payloads.
+//!   without decrypting Level-2 payloads. Current Level-1 Skeleton Replay scope covers single-space
+//!   `step_space` / `step_probe` ingress sequences; multi-branch shadow and residency-release
+//!   replay extensions are planned for `v1.1+`.
 //! - **Level 2 (Opt-In `LMR2` AEAD Replay)**: verifies Level-1 binding and decrypts the matching
 //!   independent-signature `LMR2` snapshot from [`liminika_codec::LocalBlobStore`] under
 //!   [`liminika_codec::SlotKek`], returning an `EA-04` move-only drop-scrubbing

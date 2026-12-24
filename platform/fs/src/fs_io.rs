@@ -185,35 +185,27 @@ fn retry_windows_sharing_io<T, F>(retry_permission_denied: bool, mut op: F) -> s
 where
     F: FnMut() -> std::io::Result<T>,
 {
-    const MAX_ATTEMPTS: usize = 5;
+    const BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 150];
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
 
-    let mut last_err = None;
-    for attempt in 0..MAX_ATTEMPTS {
+    for &delay_ms in &BACKOFF_MS {
         match op() {
             Ok(val) => return Ok(val),
             Err(e)
-                if ((retry_permission_denied
+                if (retry_permission_denied
                     && e.kind() == std::io::ErrorKind::PermissionDenied)
                     || matches!(
                         e.raw_os_error(),
                         Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                    ))
-                    && attempt + 1 < MAX_ATTEMPTS =>
+                    ) =>
             {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
+                std::thread::sleep(core::time::Duration::from_millis(delay_ms));
             }
             Err(e) => return Err(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "windows sharing retry exhausted",
-        )
-    }))
+    op()
 }
 
 fn hard_link_create_new(from: &Path, to: &Path) -> Result<(), StorageError> {
@@ -340,10 +332,12 @@ fn open_regular_file_nofollow(
     let open_res = {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
+        retry_windows_sharing_io(true, || {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        })
     };
     #[cfg(not(any(unix, windows)))]
     let open_res = File::open(path);
@@ -365,8 +359,8 @@ fn open_regular_file_nofollow(
     if require_owner_only_unix {
         use std::os::unix::fs::PermissionsExt as _;
         if (fd_meta.permissions().mode() & 0o077) != 0 {
-            return Err(StorageError::TransientIo(
-                std::io::ErrorKind::PermissionDenied,
+            return Err(StorageError::Acl(
+                liminika_codec::AclEnforceError::VerificationFailed,
             ));
         }
     }
@@ -710,7 +704,7 @@ fn write_secret_seed_windows(
     reject_symlink_or_reparse_at(&tmp_path, 0)?;
 
     {
-        let mut file = retry_windows_sharing_io(false, || {
+        let mut file = retry_windows_sharing_io(true, || {
             OpenOptions::new()
                 .write(true)
                 .share_mode(0)
@@ -970,7 +964,7 @@ mod tests {
             let perm_err = read_secret_seed_into(&permissive_path, 32, &mut perm_out).unwrap_err();
             assert_eq!(
                 perm_err,
-                StorageError::TransientIo(std::io::ErrorKind::PermissionDenied)
+                StorageError::Acl(liminika_codec::AclEnforceError::VerificationFailed)
             );
             assert!(perm_out.is_empty());
         }

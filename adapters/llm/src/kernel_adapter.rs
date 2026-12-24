@@ -677,14 +677,15 @@ impl LlmKernelAdapter {
         // Guaranteed `-1 LSB` minimum decay across cross-turn state banks.
         let _ = self.trace_bank.decay_all(self.policy.residual.decay_shift);
 
-        // Consumptive trace recall:
+        // Consumptive trace recall + unconditional confidential TraceBank taint union:
         // - On verified `ShortTextMemory` hit (`best = Some`), recall the verified candidate's
         //   exact signature.
-        // - On `ShortTextMemory` miss (`best = None`, e.g., after FIFO eviction), scan live
+        // - Regardless of whether `ShortTextMemory` matched a non-secret entry or missed (e.g.,
+        //   after FIFO eviction or lower-cosine secret entry), unconditionally scan live
         //   confidential `TraceBank` slots (never non-secret slots, preserving exact cosine
-        //   verification for public steering) so live secret taint cannot be bypassed after FIFO
-        //   eviction (F-07).
-        let trace_recall = if let Some((_, sig, _, _)) = best {
+        //   verification for public steering) and union their taint onto `PORT_RESIDUAL` so
+        //   concurrent non-secret hits can never shadow active secret taint.
+        let primary_recall = best.and_then(|(_, sig, _, _)| {
             self.trace_bank.recall_and_consume(
                 sig,
                 FULL_SIMHASH_BAND_MASK,
@@ -693,8 +694,11 @@ impl LlmKernelAdapter {
                 0,
                 0,
             )
-        } else if usable && !input.external_fault && !direct_tainted_egress {
-            let mut matched_secret_sig: Option<u32> = None;
+        });
+        let mut bank_secret_tags = PolicyTag::NONE;
+        let mut bank_secret_restrict = 0u8;
+        let mut matched_secret_sig: Option<u32> = None;
+        if usable && !input.external_fault && !direct_tainted_egress {
             for idx in 0..DEFAULT_MEMORY_CAPACITY {
                 if let Some(slot) = self.trace_bank.get(idx)
                     && slot.trace.level_q7 > 0
@@ -706,10 +710,20 @@ impl LlmKernelAdapter {
                         || (self.sig_policy.min_bands > 0
                             && self.sig_policy.accepts(locality_sig, slot.locality_sig)))
                 {
-                    matched_secret_sig = Some(slot.locality_sig);
-                    break;
+                    bank_secret_tags = bank_secret_tags.union(PolicyTag::new(
+                        slot.policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
+                    ));
+                    bank_secret_restrict =
+                        propagate_upward(bank_secret_restrict, slot.restrict_mask);
+                    if matched_secret_sig.is_none() {
+                        matched_secret_sig = Some(slot.locality_sig);
+                    }
                 }
             }
+        }
+        let trace_recall = if let Some(r) = primary_recall {
+            Some(r)
+        } else {
             matched_secret_sig.and_then(|sig| {
                 self.trace_bank.recall_and_consume(
                     sig,
@@ -720,8 +734,6 @@ impl LlmKernelAdapter {
                     0,
                 )
             })
-        } else {
-            None
         };
 
         // Assemble directed `ScopeFrame` and `PortObservation` table for `step_kernel`.
@@ -733,7 +745,9 @@ impl LlmKernelAdapter {
         if input.requests_egress {
             write_mask |= 1u16 << PORT_EGRESS;
         }
-        let mut recalled_secret = best.is_some_and(|(_, _, is_sec, _)| is_sec);
+        let mut recalled_secret = best.is_some_and(|(_, _, is_sec, _)| is_sec)
+            || bank_secret_tags.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+            || liminika_liminal::restrict_blocks_egress(bank_secret_restrict);
         let residual_active = trace_recall.is_some() || recalled_secret;
         if residual_active {
             read_mask |= 1u16 << PORT_RESIDUAL;
@@ -813,6 +827,8 @@ impl LlmKernelAdapter {
                 ));
                 recalled_restrict = propagate_upward(recalled_restrict, r.restrict_mask);
             }
+            recalled_tag = recalled_tag.union(bank_secret_tags);
+            recalled_restrict = propagate_upward(recalled_restrict, bank_secret_restrict);
             if recalled_secret {
                 recalled_tag = recalled_tag.union(PolicyTag::new(POLICY_TAG_SECRET));
                 recalled_restrict = propagate_upward(recalled_restrict, RESTRICT_NO_EGRESS);
@@ -1532,6 +1548,52 @@ mod tests {
         assert!(t2.egress_blocked);
         assert!(!t2.action_clearance_granted);
         assert!(t2.recalled_memory.is_none());
+    }
+
+    #[test]
+    fn non_secret_short_text_hit_never_shadows_live_confidential_trace_bank_taint() {
+        let artifact = build_artifact();
+        let mut adapter =
+            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
+        let (vec_shared, _) = artifact.base_prior.residualize(&synth_vec(DIM, 7771));
+
+        // Turn 1: deposit a confidential secret into TraceBank + ShortTextMemory.
+        let t1 = adapter.process_turn(&turn("confined secret", vec_shared.clone(), true, false));
+        assert!(t1.trace_deposited);
+
+        // Replace ShortTextMemory with a high-cosine NON-SECRET entry sharing the exact same
+        // query vector while the confidential TraceBank slot remains live (simulating FIFO
+        // eviction of the secret text entry or a higher-scoring public memory hit).
+        let shared_sig = t1.locality_sig;
+        adapter.text_memory = ShortTextMemory::new();
+        adapter.text_memory.insert(ShortTextEntry {
+            id: 9001,
+            locality_sig: shared_sig,
+            residual: vec_shared.clone(),
+            text: "public high-score note".to_string(),
+            created_epoch: liminika_liminal::LogicalEpoch::new(2),
+            is_secret: false,
+        });
+        assert_eq!(adapter.text_memory.len(), 1);
+        assert!(adapter.trace_bank().active_count() >= 1);
+
+        // Turn 2: query with the exact same vector requesting egress. Even though ShortTextMemory
+        // matches the non-secret entry (`best = Some(..., is_secret = false)`), the live
+        // confidential TraceBank taint MUST still union onto PORT_RESIDUAL and veto egress.
+        let t3 = adapter.process_turn(&turn("egress while public hits", vec_shared, false, true));
+        assert!(
+            t3.trace_recall.is_none(),
+            "egress-blocked outcome must sanitize recalled TraceRecall metadata"
+        );
+        assert_ne!(
+            t3.decision.pulse.active_tag_mask & POLICY_TAG_SECRET,
+            0,
+            "live TraceBank POLICY_TAG_SECRET must union even when a non-secret ShortTextMemory entry hits"
+        );
+        assert!(t3.decision.turn_taint_vetoed);
+        assert!(t3.egress_blocked);
+        assert!(!t3.action_clearance_granted);
+        assert!(t3.recalled_memory.is_none());
     }
 
     #[test]

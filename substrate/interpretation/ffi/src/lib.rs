@@ -83,21 +83,22 @@ pub(crate) fn ffi_guard_val<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
     }
 }
 
-/// Evaluates SemVer compatibility between a caller-compiled packed ABI version (`caller_abi_hex`)
-/// and a runtime packed ABI version (`runtime_abi_hex`):
+/// Evaluates SemVer compatibility between a runtime packed ABI version (`runtime_abi_hex`) and a
+/// caller-compiled packed ABI version (`caller_abi_hex`), matching the C helper
+/// `lmnk_abi_is_compatible(runtime_hex, caller_hex)` parameter order 1:1:
 /// - Pre-1.0 (`runtime_major == 0`): requires exact `(major, minor)` match (patch ignored).
 /// - `1.0+` (`runtime_major >= 1`): requires `caller_major == runtime_major` and
 ///   `caller_minor <= runtime_minor` (patch ignored).
 #[inline]
 #[must_use]
-pub const fn is_abi_version_compatible_against(caller_abi_hex: u32, runtime_abi_hex: u32) -> bool {
-    let caller_major = (caller_abi_hex & LMNK_ABI_COMPAT_MASK) >> 16;
+pub const fn is_abi_version_compatible_against(runtime_abi_hex: u32, caller_abi_hex: u32) -> bool {
     let runtime_major = (runtime_abi_hex & LMNK_ABI_COMPAT_MASK) >> 16;
+    let caller_major = (caller_abi_hex & LMNK_ABI_COMPAT_MASK) >> 16;
     if caller_major != runtime_major {
         return false;
     }
-    let caller_minor = (caller_abi_hex >> 8) & 0xFF;
     let runtime_minor = (runtime_abi_hex >> 8) & 0xFF;
+    let caller_minor = (caller_abi_hex >> 8) & 0xFF;
     if runtime_major == 0 {
         caller_minor == runtime_minor
     } else {
@@ -119,7 +120,7 @@ pub const fn is_abi_version_compatible_against(caller_abi_hex: u32, runtime_abi_
 #[inline]
 #[must_use]
 pub const fn validate_abi_version(caller_abi_hex: u32) -> bool {
-    is_abi_version_compatible_against(caller_abi_hex, LMNK_ABI_VERSION_HEX)
+    is_abi_version_compatible_against(LMNK_ABI_VERSION_HEX, caller_abi_hex)
 }
 
 const fn compiled_capability_flags() -> u64 {
@@ -169,12 +170,14 @@ pub extern "C" fn lmnk_status_to_string(status: LmnkStatus) -> *const c_char {
             LMNK_ERR_INVALID_ARGUMENT => c"LMNK_ERR_INVALID_ARGUMENT",
             LMNK_ERR_BUFFER_TOO_SMALL => c"LMNK_ERR_BUFFER_TOO_SMALL",
             LMNK_ERR_PANIC_CAUGHT => c"LMNK_ERR_PANIC_CAUGHT",
+            LMNK_ERR_POINTER_OVERLAP => c"LMNK_ERR_POINTER_OVERLAP",
             LMNK_ERR_NULL_POINTER => c"LMNK_ERR_NULL_POINTER",
             LMNK_ERR_INVALID_STATE => c"LMNK_ERR_INVALID_STATE",
             LMNK_ERR_VERSION_MISMATCH => c"LMNK_ERR_VERSION_MISMATCH",
             LMNK_ERR_ALIGNMENT => c"LMNK_ERR_ALIGNMENT",
             LMNK_ERR_CAPACITY_EXHAUSTED => c"LMNK_ERR_CAPACITY_EXHAUSTED",
             LMNK_ERR_NOT_FOUND => c"LMNK_ERR_NOT_FOUND",
+            LMNK_ERR_POLICY_INVALID => c"LMNK_ERR_POLICY_INVALID",
             LMNK_ERR_CONTAINER_CORRUPTED => c"LMNK_ERR_CONTAINER_CORRUPTED",
             LMNK_ERR_TOPOLOGY_INVALID => c"LMNK_ERR_TOPOLOGY_INVALID",
             LMNK_ERR_LOCAL_CONTAMINATION => c"LMNK_ERR_LOCAL_CONTAMINATION",
@@ -278,13 +281,20 @@ mod tests {
         assert!(!validate_abi_version(0x0000_0B00));
         assert!(!validate_abi_version(0x0001_0000));
 
+        // 1.x asymmetric check matching C `lmnk_abi_is_compatible(runtime_hex, caller_hex)`:
+        // runtime 1.1 accepts caller 1.0, whereas runtime 1.0 rejects caller 1.1; major 2 vs 1 fails.
+        assert!(is_abi_version_compatible_against(0x0001_0100, 0x0001_0000));
+        assert!(!is_abi_version_compatible_against(0x0001_0000, 0x0001_0100));
+        assert!(!is_abi_version_compatible_against(0x0002_0000, 0x0001_0000));
+        assert!(!is_abi_version_compatible_against(0x0001_0000, 0x0002_0000));
+
         // 1.x (e.g., runtime 1.3.2): accepts caller 1.0.x ..= 1.3.x; rejects 1.4.0 and 0.10.0 / 2.0.0.
         let rt_1_3_2 = 0x0001_0302;
-        assert!(is_abi_version_compatible_against(0x0001_0000, rt_1_3_2));
-        assert!(is_abi_version_compatible_against(0x0001_0209, rt_1_3_2));
-        assert!(is_abi_version_compatible_against(0x0001_03FF, rt_1_3_2));
-        assert!(!is_abi_version_compatible_against(0x0001_0400, rt_1_3_2));
-        assert!(!is_abi_version_compatible_against(0x0000_0A00, rt_1_3_2));
-        assert!(!is_abi_version_compatible_against(0x0002_0000, rt_1_3_2));
+        assert!(is_abi_version_compatible_against(rt_1_3_2, 0x0001_0000));
+        assert!(is_abi_version_compatible_against(rt_1_3_2, 0x0001_0209));
+        assert!(is_abi_version_compatible_against(rt_1_3_2, 0x0001_03FF));
+        assert!(!is_abi_version_compatible_against(rt_1_3_2, 0x0001_0400));
+        assert!(!is_abi_version_compatible_against(rt_1_3_2, 0x0000_0A00));
+        assert!(!is_abi_version_compatible_against(rt_1_3_2, 0x0002_0000));
     }
 }

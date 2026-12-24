@@ -438,7 +438,10 @@ pub fn hash_bounded_file_blake3(input: &Path) -> Result<[u8; 32], KitError> {
 }
 
 /// Compiles a `.lmnk 1.0` blueprint file and opens a persistent Per-File Slot Seal [`Runtime`]
-/// session backed by `state_root` (`FsSlotStore` + `AuditedCryptoProvider` + `OsNonceSource`).
+/// session sharing a single `Arc<PhysicalSlotSealPipeline>` between the runtime's backing
+/// [`liminika_runtime::SpaceStateStore`] and host key-lifecycle operations (`rotate_slot_kek`,
+/// `replace_slot_keys`, `inspect_slot_health`, `heal_degraded_slot`, `export_sealed_slot`),
+/// preventing split-brain KEK or stale-slot cache drift.
 ///
 /// # Errors
 /// Returns [`KitError`] on blueprint compilation, path guard, or runtime construction failure.
@@ -449,20 +452,27 @@ pub fn open_persistent_runtime_session(
     lru_capacity: usize,
     default_decay_unit: DecayUnitSec,
     start_unix_sec: WallClockSec,
-) -> Result<(CheckedBlueprint, Runtime), KitError> {
+) -> Result<
+    (
+        CheckedBlueprint,
+        Runtime,
+        std::sync::Arc<crate::slot_seal::PhysicalSlotSealPipeline>,
+    ),
+    KitError,
+> {
     let checked = check_blueprint_file(blueprint_path, false)?;
-    let pipeline = open_sealed_pipeline(
+    let pipeline = std::sync::Arc::new(open_sealed_pipeline(
         state_root,
         key_ring,
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
-    )?;
+    )?);
     let runtime = Runtime::new(
         &checked.blueprint,
-        Box::new(pipeline),
+        Box::new(std::sync::Arc::clone(&pipeline)),
         lru_capacity,
         default_decay_unit,
         start_unix_sec,
     )?;
-    Ok((checked, runtime))
+    Ok((checked, runtime, pipeline))
 }

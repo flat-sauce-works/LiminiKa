@@ -145,7 +145,7 @@ fn parse_c_int_atom(raw: &str) -> Option<i64> {
     }
 }
 
-fn eval_simple_define_expr(raw: &str) -> Option<i64> {
+fn eval_simple_define_expr(raw: &str, env: &BTreeMap<String, i64>) -> Option<i64> {
     let cleaned = raw
         .replace("(lmnk_status_t)", " ")
         .trim()
@@ -154,13 +154,117 @@ fn eval_simple_define_expr(raw: &str) -> Option<i64> {
         .trim()
         .to_string();
     let inner = cleaned.trim_start_matches('(').trim_end_matches(')').trim();
+    if inner.contains('|') {
+        let mut acc = 0i64;
+        for part in inner.split('|') {
+            acc |= eval_simple_define_expr(part, env)?;
+        }
+        return Some(acc);
+    }
+    if inner.contains('*') {
+        let mut acc = 1i64;
+        for part in inner.split('*') {
+            acc = acc.checked_mul(eval_simple_define_expr(part, env)?)?;
+        }
+        return Some(acc);
+    }
     if let Some((lhs, rhs)) = inner.split_once("<<") {
-        let l = parse_c_int_atom(lhs)?;
-        let r = parse_c_int_atom(rhs)?;
+        let l = eval_simple_define_expr(lhs, env)?;
+        let r = eval_simple_define_expr(rhs, env)?;
         let shift = u32::try_from(r).ok()?;
         return l.checked_shl(shift);
     }
-    parse_c_int_atom(inner)
+    parse_c_int_atom(inner).or_else(|| env.get(inner).copied())
+}
+
+fn parse_scalar_typedefs(types_h: &str) -> BTreeMap<String, String> {
+    let clean = strip_comments_preserve_lines(types_h);
+    let mut map = BTreeMap::new();
+    for raw_line in clean.lines() {
+        let line = collapse_ws(raw_line);
+        let Some(after) = line.strip_prefix("typedef ") else {
+            continue;
+        };
+        if after.starts_with("struct") || !after.ends_with(';') {
+            continue;
+        }
+        let body = after.trim_end_matches(';').trim();
+        if let Ok((base, alias)) = split_c_decl_type_and_name(body)
+            && alias.starts_with("lmnk_")
+        {
+            map.insert(alias, base);
+        }
+    }
+    map
+}
+
+fn constant_group_for_name(name: &str) -> Option<&'static str> {
+    if matches!(
+        name,
+        "LMNK_ABI_VERSION_MAJOR"
+            | "LMNK_ABI_VERSION_MINOR"
+            | "LMNK_ABI_VERSION_PATCH"
+            | "LMNK_ABI_VERSION_HEX"
+            | "LMNK_ABI_COMPAT_MASK"
+            | "LMNK_OK"
+    ) || name.starts_with("LMNK_ERR_")
+        || name.starts_with("LMNK_CAP_")
+    {
+        return None;
+    }
+    if name.starts_with("LMNK_SHADOW_") {
+        return Some("shadow");
+    }
+    if name.starts_with("LMNK_LACUNA_")
+        || name.starts_with("LMNK_LANES4_")
+        || name.starts_with("LMNK_REJECT_")
+    {
+        return Some("lacuna_reject");
+    }
+    if name.starts_with("LMNK_POLICY_TAG_") || name.starts_with("LMNK_RESTRICT_") {
+        return Some("policy_tags_restrict");
+    }
+    if name.starts_with("LMNK_CLEARANCE_")
+        || name.starts_with("LMNK_PULSE_")
+        || name.starts_with("LMNK_PORT_OBS_")
+        || name.starts_with("LMNK_TEMPORAL_KIND_")
+        || name.starts_with("LMNK_TENSION_KIND_")
+    {
+        return Some("clearance_pulse");
+    }
+    if name.starts_with("LMNK_CONTAINER_") || name.starts_with("LMNK_SECTION_") {
+        return Some("container");
+    }
+    if name.starts_with("LMNK_TOPOLOGY_")
+        || name.starts_with("LMNK_PORT_ROLE_")
+        || name.starts_with("LMNK_LANE_")
+        || name.starts_with("LMNK_DECISION_")
+        || name.starts_with("LMNK_KERNEL_MODE_")
+        || name.starts_with("LMNK_BOUND_")
+        || name.starts_with("LMNK_TRACE_")
+    {
+        return Some("topology_kernel_banks");
+    }
+    Some("capacities_scales")
+}
+
+fn param_direction(name: &str, c_type: &str) -> &'static str {
+    if !c_type.contains('*') || c_type.starts_with("const ") {
+        "in"
+    } else if name.ends_with("_inout") {
+        "inout"
+    } else {
+        "out"
+    }
+}
+
+fn param_is_nullable(fn_name: &str, param_name: &str) -> bool {
+    matches!(
+        (fn_name, param_name),
+        ("lmnk_kernel_step", "decision_out")
+            | ("lmnk_container_write", "sections")
+            | ("lmnk_container_write", "buf_out")
+    )
 }
 
 fn parse_header_defines(types_h: &str) -> Result<ParsedDefines, String> {
@@ -235,7 +339,7 @@ fn parse_header_defines(types_h: &str) -> Result<ParsedDefines, String> {
             continue;
         }
         if name == "LMNK_OK" || name.starts_with("LMNK_ERR_") {
-            let val_i64 = eval_simple_define_expr(body).ok_or_else(|| {
+            let val_i64 = eval_simple_define_expr(body, &nums).ok_or_else(|| {
                 format!("ABI manifest: failed to evaluate status `{name}` = `{body}`")
             })?;
             let code = i32::try_from(val_i64)
@@ -249,7 +353,7 @@ fn parse_header_defines(types_h: &str) -> Result<ParsedDefines, String> {
             nums.insert(name.to_string(), val_i64);
             continue;
         }
-        if let Some(val) = eval_simple_define_expr(body) {
+        if let Some(val) = eval_simple_define_expr(body, &nums) {
             nums.insert(name.to_string(), val);
         }
     }
@@ -542,6 +646,7 @@ fn render_abi_manifest_from_sources(
     smoke_cpp: &str,
 ) -> Result<String, String> {
     let defines = parse_header_defines(types_h)?;
+    let typedefs = parse_scalar_typedefs(types_h);
     let (structs, init_helpers) = parse_c_structs_with_fields(types_h, &defines.nums)?;
     let (sizes, aligns) = parse_static_size_align(types_h)?;
     let offsets = parse_smoke_offsets(smoke_cpp)?;
@@ -606,7 +711,23 @@ fn render_abi_manifest_from_sources(
         "    \"container_format_version\": \"0x{container_ver:08X}\","
     );
     out.push_str("    \"byte_order\": \"little_endian\",\n");
+    out.push_str("    \"calling_convention\": \"cdecl\",\n");
+    out.push_str("    \"library_stem\": \"liminika_ffi\",\n");
+    out.push_str("    \"max_prefix_tail_slack\": 256,\n");
     out.push_str("    \"error_atomicity_exceptions\": 0\n");
+    out.push_str("  },\n");
+
+    // Scalar typedefs
+    out.push_str("  \"typedefs\": {\n");
+    for (idx, (alias, base)) in typedefs.iter().enumerate() {
+        let comma = if idx + 1 < typedefs.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {}: {}{comma}",
+            json_escape(alias),
+            json_escape(base),
+        );
+    }
     out.push_str("  },\n");
 
     // 4 semantic status bands + ok
@@ -654,6 +775,29 @@ fn render_abi_manifest_from_sources(
     }
     out.push_str("  ],\n");
 
+    // Grouped numeric wire constants derived from `lmnk_types.h`
+    let mut grouped_consts: BTreeMap<&'static str, Vec<(&String, i64)>> = BTreeMap::new();
+    for (name, &val) in &defines.nums {
+        if let Some(group) = constant_group_for_name(name) {
+            grouped_consts.entry(group).or_default().push((name, val));
+        }
+    }
+    out.push_str("  \"constants\": {\n");
+    for (g_idx, (group, items)) in grouped_consts.iter().enumerate() {
+        let g_comma = if g_idx + 1 < grouped_consts.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "    {}: {{", json_escape(group));
+        for (i_idx, (cname, cval)) in items.iter().enumerate() {
+            let i_comma = if i_idx + 1 < items.len() { "," } else { "" };
+            let _ = writeln!(out, "      {}: {cval}{i_comma}", json_escape(cname));
+        }
+        let _ = writeln!(out, "    }}{g_comma}");
+    }
+    out.push_str("  },\n");
+
     // Exported functions
     out.push_str("  \"functions\": [\n");
     for (f_idx, func) in functions.iter().enumerate() {
@@ -665,6 +809,9 @@ fn render_abi_manifest_from_sources(
             "      \"return_type\": {},",
             json_escape(&func.return_type)
         );
+        if func.return_type == "const char*" {
+            out.push_str("      \"returns_static_cstr\": true,\n");
+        }
         if func.params.is_empty() {
             out.push_str("      \"params\": []\n");
         } else {
@@ -675,12 +822,26 @@ fn render_abi_manifest_from_sources(
                 } else {
                     ""
                 };
-                let _ = writeln!(
-                    out,
-                    "        {{\"name\": {}, \"c_type\": {}}}{p_comma}",
-                    json_escape(&p.name),
-                    json_escape(&p.c_type),
-                );
+                let dir = param_direction(&p.name, &p.c_type);
+                if p.c_type.contains('*') {
+                    let nullable = param_is_nullable(&func.name, &p.name);
+                    let _ = writeln!(
+                        out,
+                        "        {{\"name\": {}, \"c_type\": {}, \"direction\": {}, \
+                         \"nullable\": {nullable}}}{p_comma}",
+                        json_escape(&p.name),
+                        json_escape(&p.c_type),
+                        json_escape(dir),
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        {{\"name\": {}, \"c_type\": {}, \"direction\": {}}}{p_comma}",
+                        json_escape(&p.name),
+                        json_escape(&p.c_type),
+                        json_escape(dir),
+                    );
+                }
             }
             out.push_str("      ]\n");
         }
@@ -747,8 +908,15 @@ fn render_abi_manifest_from_sources(
             out,
             "      \"struct_size_versioned\": {struct_size_versioned},"
         );
+        if struct_size_versioned {
+            let _ = writeln!(out, "      \"min_prefix_size\": {size_64},");
+        }
         if let Some(helper) = init_helper {
-            let _ = writeln!(out, "      \"init_helper\": {},", json_escape(helper));
+            let _ = writeln!(
+                out,
+                "      \"c_inline_init_helper\": {},",
+                json_escape(helper)
+            );
         }
         if size_64 == size_32 && align_64 == align_32 {
             let _ = writeln!(out, "      \"size\": {size_64},");
@@ -839,11 +1007,38 @@ fn validate_rendered_manifest_json(json_text: &str) -> Result<(), String> {
         .get("status_codes")
         .and_then(JsonValue::as_array)
         .ok_or("ABI manifest: missing `status_codes` array")?;
-    if statuses.len() != 14 {
+    if statuses.len() != 16 {
         return Err(format!(
-            "ABI manifest: expected 14 status codes, found {}",
+            "ABI manifest: expected 16 status codes, found {}",
             statuses.len()
         ));
+    }
+    let abi_obj = parsed
+        .get("abi")
+        .ok_or("ABI manifest: missing `abi` object")?;
+    if abi_obj
+        .get("calling_convention")
+        .and_then(JsonValue::as_str)
+        != Some("cdecl")
+    {
+        return Err("ABI manifest: abi.calling_convention must equal \"cdecl\"".to_string());
+    }
+    if abi_obj.get("library_stem").and_then(JsonValue::as_str) != Some("liminika_ffi") {
+        return Err("ABI manifest: abi.library_stem must equal \"liminika_ffi\"".to_string());
+    }
+    if parsed
+        .get("typedefs")
+        .and_then(JsonValue::as_object)
+        .is_none()
+    {
+        return Err("ABI manifest: missing `typedefs` object".to_string());
+    }
+    if parsed
+        .get("constants")
+        .and_then(JsonValue::as_object)
+        .is_none()
+    {
+        return Err("ABI manifest: missing `constants` object".to_string());
     }
     let caps = parsed
         .get("capability_flags")

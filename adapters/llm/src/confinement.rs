@@ -59,6 +59,48 @@ pub fn scrub_string_capacity(s: &mut String) {
     scrub_vec_capacity(&mut bytes);
 }
 
+/// Appends `src` to `buf` with `0` heap reallocations and `0` scrubbing while within existing
+/// capacity; when growth is required, allocates a doubling-capacity replacement buffer (`O(N)`
+/// amortized, avoiding `O(N^2)` copies) and scrubs the entire prior allocation via
+/// [`scrub_vec_capacity`] before freeing it (`0 unsafe`).
+pub(crate) fn extend_vec_scrubbing(buf: &mut Vec<u8>, src: &[u8]) {
+    if src.is_empty() {
+        return;
+    }
+    let needed = buf.len().saturating_add(src.len());
+    if needed <= buf.capacity() {
+        buf.extend_from_slice(src);
+        return;
+    }
+    let next_cap = buf.capacity().saturating_mul(2).max(needed).max(16);
+    let mut next = Vec::with_capacity(next_cap);
+    next.extend_from_slice(buf);
+    next.extend_from_slice(src);
+    let mut old = core::mem::replace(buf, next);
+    scrub_vec_capacity(&mut old);
+}
+
+/// Appends `src` to `dst` with `0` heap reallocations and `0` scrubbing while within existing
+/// capacity; when growth is required, allocates a doubling-capacity replacement `String` (`O(N)`
+/// amortized) and scrubs the entire prior allocation via [`scrub_string_capacity`] before freeing
+/// it (`0 unsafe`).
+pub(crate) fn push_str_scrubbing(dst: &mut String, src: &str) {
+    if src.is_empty() {
+        return;
+    }
+    let needed = dst.len().saturating_add(src.len());
+    if needed <= dst.capacity() {
+        dst.push_str(src);
+        return;
+    }
+    let next_cap = dst.capacity().saturating_mul(2).max(needed).max(16);
+    let mut next = String::with_capacity(next_cap);
+    next.push_str(dst);
+    next.push_str(src);
+    let mut old = core::mem::replace(dst, next);
+    scrub_string_capacity(&mut old);
+}
+
 /// Classification separating public text from confined (`local_only` / `SECRET` / `NO_EGRESS`) text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TextSensitivity {
@@ -450,5 +492,44 @@ mod tests {
         assert_eq!(pt.into_inner(), "alpha");
         assert!(PackScope::PublicOnly.is_public_only());
         assert!(!PackScope::LocalInclusive.is_public_only());
+    }
+
+    #[test]
+    fn scrubbing_append_helpers_preserve_fast_path_and_doubling_growth() {
+        let mut buf = Vec::with_capacity(16);
+        let ptr0 = buf.as_ptr();
+        extend_vec_scrubbing(&mut buf, b"hello");
+        assert_eq!(
+            buf.as_ptr(),
+            ptr0,
+            "within-capacity append must not reallocate"
+        );
+        assert_eq!(buf.as_slice(), b"hello");
+
+        extend_vec_scrubbing(&mut buf, b"-0123456789ABCDEF");
+        assert!(buf.capacity() >= 32, "growth must double prior capacity");
+        assert_eq!(buf.as_slice(), b"hello-0123456789ABCDEF");
+        let cap_after_grow = buf.capacity();
+        let ptr1 = buf.as_ptr();
+        extend_vec_scrubbing(&mut buf, b"!");
+        assert_eq!(buf.as_ptr(), ptr1);
+        assert_eq!(buf.capacity(), cap_after_grow);
+        scrub_vec_capacity(&mut buf);
+
+        let mut s = String::with_capacity(16);
+        let sp0 = s.as_ptr();
+        push_str_scrubbing(&mut s, "secret");
+        assert_eq!(
+            s.as_ptr(),
+            sp0,
+            "within-capacity push_str must not reallocate"
+        );
+        push_str_scrubbing(&mut s, "-0123456789ABCDEF");
+        assert!(
+            s.capacity() >= 32,
+            "String growth must double prior capacity"
+        );
+        assert_eq!(s.as_str(), "secret-0123456789ABCDEF");
+        scrub_string_capacity(&mut s);
     }
 }

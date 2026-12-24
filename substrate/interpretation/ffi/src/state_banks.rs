@@ -11,8 +11,8 @@ use liminika_core::{
     bound_slice_summary, trace_slots_counts, trace_slots_decay_all, trace_slots_deposit,
     trace_slots_recall_and_consume, trace_slots_validate,
 };
-use liminika_kernel::{DECAY_SHIFT_MAX, PhysicalBoundSpec, ResourceBound};
-use liminika_liminal::{POLICY_TAG_KNOWN_MASK, PolicyTag, Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK};
+use liminika_kernel::{PhysicalBoundSpec, ResourceBound};
+use liminika_liminal::{PolicyTag, Q15_UNIT};
 
 use crate::ffi_ptr::BankTarget;
 use crate::types::{
@@ -27,42 +27,6 @@ use crate::{ffi_guard, ffi_ptr};
 // ===================================================================
 // 1. TraceBank<16> (`lmnk_trace_bank_step`)
 // ===================================================================
-
-fn validate_trace_params(p: &LmnkTraceBankStepParams) -> Result<(), LmnkStatus> {
-    if p.reserved != [0; 3] || p.reserved_tail != 0 {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    }
-    match p.op {
-        LMNK_TRACE_OP_INIT => Ok(()),
-        LMNK_TRACE_OP_DEPOSIT => {
-            if (p.policy_tag & !POLICY_TAG_KNOWN_MASK) != 0
-                || (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
-                || p.amount_q7 > Q7_MAX
-                || p.floor_q7 > Q7_MAX
-            {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            }
-            Ok(())
-        }
-        LMNK_TRACE_OP_RECALL => {
-            if p.threshold_q7 > Q7_MAX
-                || p.emit_cost_q7 > Q7_MAX
-                || (p.forbid_tags & !POLICY_TAG_KNOWN_MASK) != 0
-                || (p.forbid_restrict & !RESTRICT_KNOWN_MASK) != 0
-            {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            }
-            Ok(())
-        }
-        LMNK_TRACE_OP_DECAY => {
-            if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            }
-            Ok(())
-        }
-        _ => Err(LMNK_ERR_INVALID_ARGUMENT),
-    }
-}
 
 /// Executes one `INIT`, `DEPOSIT`, `RECALL`, or `DECAY` step directly in place on a
 /// caller-owned 256-byte [`LmnkTraceBank`] (`0 alloc`, `0 float`, `0` full-bank copy).
@@ -139,6 +103,7 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                     &[bank_r, out_r],
                 )?;
                 let p = ffi_ptr::decode_prefix_input::<LmnkTraceBankStepParams>(in_raw)?;
+                ffi_ptr::validate_trace_params(&p)?;
                 let target = match p.op {
                     LMNK_TRACE_OP_INIT => {
                         let (bp, blen) = ffi_ptr::check_out_unversioned_ptr(bank_inout, &[])?;
@@ -161,9 +126,6 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_trace_params(&p) {
-            return code;
-        }
         let mut out = LmnkTraceBankStepResult {
             struct_size: size_of::<LmnkTraceBankStepResult>() as u32,
             id: 0,
@@ -275,43 +237,6 @@ const ZERO_RESOURCE_BOUND: ResourceBound = ResourceBound {
     reserved: [0; 3],
 };
 
-fn validate_bound_params(p: &LmnkBoundBankObserveParams) -> Result<(), LmnkStatus> {
-    if p.reserved != [0; 3] || p.reserved_pad != [0; 3] || p.reserved_tail != 0 {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    }
-    let mut s = 0usize;
-    while s < LMNK_BOUND_BANK_MAX_AXES {
-        if p.specs[s].reserved != 0 {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
-        }
-        s += 1;
-    }
-    match p.op {
-        LMNK_BOUND_OP_INIT => {
-            let n = p.axis_count as usize;
-            if n == 0 || n > LMNK_BOUND_BANK_MAX_AXES || p.fault_mask != 0 {
-                return Err(LMNK_ERR_INVALID_ARGUMENT);
-            }
-            let mut i = 0usize;
-            while i < n {
-                if !p.specs[i].is_valid() || p.samples_q15[i] > Q15_UNIT {
-                    return Err(LMNK_ERR_INVALID_ARGUMENT);
-                }
-                i += 1;
-            }
-            while i < LMNK_BOUND_BANK_MAX_AXES {
-                if p.specs[i] != ZERO_BOUND_SPEC || p.samples_q15[i] != 0 {
-                    return Err(LMNK_ERR_INVALID_ARGUMENT);
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        LMNK_BOUND_OP_OBSERVE => Ok(()),
-        _ => Err(LMNK_ERR_INVALID_ARGUMENT),
-    }
-}
-
 /// Executes `INIT` or `OBSERVE` directly in place on a caller-owned 132-byte multi-axis
 /// [`LmnkBoundBank`] (`1..=8` axes, natural `align(2)`) and emits the folded 8-byte
 /// [`BoundSummary`] (`0 alloc`, `0 float`, `0` full-bank copy). `params` supports bidirectional
@@ -370,6 +295,7 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
                     &[bank_r, out_r],
                 )?;
                 let p = ffi_ptr::decode_prefix_input::<LmnkBoundBankObserveParams>(in_raw)?;
+                ffi_ptr::validate_bound_params(&p)?;
                 let target = match p.op {
                     LMNK_BOUND_OP_INIT => {
                         let (bp, blen) = ffi_ptr::check_out_unversioned_ptr(bank_inout, &[])?;
@@ -389,9 +315,6 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_bound_params(&p) {
-            return code;
-        }
 
         match target {
             BankTarget::Init(init_slot) => {

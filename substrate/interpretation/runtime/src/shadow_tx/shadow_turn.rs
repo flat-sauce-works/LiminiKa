@@ -265,7 +265,8 @@ impl Runtime {
                 let outcome = gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget)?;
                 (verdict, branch_focus_ids[w], Some(outcome))
             } else {
-                (verdict, branch_focus_ids[0], None)
+                let fallback_idx = active_mask.trailing_zeros() as usize;
+                (verdict, branch_focus_ids[fallback_idx], None)
             }
         };
 
@@ -348,7 +349,8 @@ impl Runtime {
                 let outcome = gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget)?;
                 (verdict, branch_focus_ids[w], Some(outcome))
             } else {
-                (verdict, branch_focus_ids[0], None)
+                let fallback_idx = active_mask.trailing_zeros() as usize;
+                (verdict, branch_focus_ids[fallback_idx], None)
             }
         };
 

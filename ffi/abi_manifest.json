@@ -11,7 +11,14 @@
     "compat_mask": "0xFFFF0000",
     "container_format_version": "0x00000A00",
     "byte_order": "little_endian",
+    "calling_convention": "cdecl",
+    "library_stem": "liminika_ffi",
+    "max_prefix_tail_slack": 256,
     "error_atomicity_exceptions": 0
+  },
+  "typedefs": {
+    "lmnk_capability_flags_t": "uint64_t",
+    "lmnk_status_t": "int32_t"
   },
   "status_bands": [
     {"band": "ok", "min": 0, "max": 0},
@@ -28,10 +35,12 @@
     {"name": "LMNK_ERR_STRUCT_SIZE", "code": -4, "band": "call_boundary"},
     {"name": "LMNK_ERR_BUFFER_TOO_SMALL", "code": -5, "band": "call_boundary"},
     {"name": "LMNK_ERR_PANIC_CAUGHT", "code": -6, "band": "call_boundary"},
+    {"name": "LMNK_ERR_POINTER_OVERLAP", "code": -7, "band": "call_boundary"},
     {"name": "LMNK_ERR_INVALID_STATE", "code": -10, "band": "domain_state"},
     {"name": "LMNK_ERR_TOPOLOGY_INVALID", "code": -11, "band": "domain_state"},
     {"name": "LMNK_ERR_CAPACITY_EXHAUSTED", "code": -12, "band": "domain_state"},
     {"name": "LMNK_ERR_NOT_FOUND", "code": -13, "band": "domain_state"},
+    {"name": "LMNK_ERR_POLICY_INVALID", "code": -14, "band": "domain_state"},
     {"name": "LMNK_ERR_VERSION_MISMATCH", "code": -20, "band": "wire_container"},
     {"name": "LMNK_ERR_CONTAINER_CORRUPTED", "code": -21, "band": "wire_container"},
     {"name": "LMNK_ERR_LOCAL_CONTAMINATION", "code": -30, "band": "confinement_security"}
@@ -47,6 +56,160 @@
     {"name": "LMNK_CAP_LACUNA_TABLE_64B", "bit": 7, "mask": 128},
     {"name": "LMNK_CAP_SHADOW_SELECT", "bit": 8, "mask": 256}
   ],
+  "constants": {
+    "capacities_scales": {
+      "LMNK_DECAY_SHIFT_MAX": 7,
+      "LMNK_EMA_SHIFT_MAX": 6,
+      "LMNK_FULL_CHANNEL_MASK": 65535,
+      "LMNK_FULL_SIG_MASK": 4294967295,
+      "LMNK_MAX_CONTAINER_BYTES": 67108864,
+      "LMNK_MAX_CONTAINER_SECTIONS": 32,
+      "LMNK_MAX_LANES": 8,
+      "LMNK_MAX_POLICY_CLAUSES": 16,
+      "LMNK_MAX_PORTS": 16,
+      "LMNK_MAX_TAG_CLAUSES": 8,
+      "LMNK_MIN_OVERLAP_BITS": 2,
+      "LMNK_NO_LANE_SELECTED": 255,
+      "LMNK_NO_SLOT_INDEX": 65535,
+      "LMNK_Q15_UNIT": 32768,
+      "LMNK_Q7_MAX": 127,
+      "LMNK_Q7_UNIT": 128
+    },
+    "clearance_pulse": {
+      "LMNK_CLEARANCE_ACTION": 2,
+      "LMNK_CLEARANCE_COMMIT": 3,
+      "LMNK_CLEARANCE_NONE": 0,
+      "LMNK_CLEARANCE_OBSERVED": 1,
+      "LMNK_PORT_OBS_FLAG_CROSS_KIND_TENSION": 16,
+      "LMNK_PORT_OBS_FLAG_CROSS_SPACE": 1,
+      "LMNK_PORT_OBS_FLAG_FAULT": 2,
+      "LMNK_PORT_OBS_FLAG_MACRO_SPLIT": 64,
+      "LMNK_PORT_OBS_FLAG_RESOLVED": 8,
+      "LMNK_PORT_OBS_FLAG_TIMELESS_SOURCE": 32,
+      "LMNK_PORT_OBS_FLAG_VETOED": 4,
+      "LMNK_PORT_OBS_KNOWN_FLAGS": 127,
+      "LMNK_PULSE_FLAG_BOUND_CEILING": 32,
+      "LMNK_PULSE_FLAG_CLOCK_DRIFT": 1024,
+      "LMNK_PULSE_FLAG_CROSS_KIND_TENSION": 512,
+      "LMNK_PULSE_FLAG_EXTERIOR_ALERT": 4,
+      "LMNK_PULSE_FLAG_FAULT": 2,
+      "LMNK_PULSE_FLAG_JUNCTION_ACTIVE": 64,
+      "LMNK_PULSE_FLAG_NOMINAL_RETURN": 8,
+      "LMNK_PULSE_FLAG_OBSERVED": 1,
+      "LMNK_PULSE_FLAG_POLICY_VETO": 16,
+      "LMNK_PULSE_FLAG_RESIDUAL_EMITTED": 128,
+      "LMNK_PULSE_FLAG_TIMELESS": 256,
+      "LMNK_PULSE_FLAG_TOPOLOGY_VIEW": 2048,
+      "LMNK_PULSE_KNOWN_FLAGS": 4095,
+      "LMNK_PULSE_STATE_CLEARANCE_SHIFT": 2,
+      "LMNK_PULSE_STATE_LACUNA_MASK": 3,
+      "LMNK_PULSE_STATE_MASK": 15,
+      "LMNK_PULSE_TRIGGER_BOUND_CONTRACTED": 3,
+      "LMNK_PULSE_TRIGGER_FAULT": 5,
+      "LMNK_PULSE_TRIGGER_JUNCTION_RESOLVED": 1,
+      "LMNK_PULSE_TRIGGER_NONE": 0,
+      "LMNK_PULSE_TRIGGER_POLICY_VETO": 4,
+      "LMNK_PULSE_TRIGGER_RESIDUAL_EMITTED": 2,
+      "LMNK_TEMPORAL_KIND_TEMPORAL": 0,
+      "LMNK_TEMPORAL_KIND_TIMELESS": 1,
+      "LMNK_TENSION_KIND_BRANCH_DIVERGENCE": 3,
+      "LMNK_TENSION_KIND_CLOCK_DRIFT": 4,
+      "LMNK_TENSION_KIND_INTER_TIMELESS": 2,
+      "LMNK_TENSION_KIND_NONE": 0,
+      "LMNK_TENSION_KIND_TEMPORAL_TIMELESS": 1,
+      "LMNK_TENSION_KIND_UNOBSERVED_GAP": 5
+    },
+    "container": {
+      "LMNK_CONTAINER_FLAG_COMPILED_CACHE": 2,
+      "LMNK_CONTAINER_FLAG_LOCAL": 16,
+      "LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE": 4,
+      "LMNK_CONTAINER_FLAG_SNAPSHOT": 1,
+      "LMNK_CONTAINER_FORMAT_VERSION": 2560,
+      "LMNK_CONTAINER_HEADER_BYTES": 64,
+      "LMNK_CONTAINER_KNOWN_FLAGS": 23,
+      "LMNK_CONTAINER_PROFILE_CACHE": 2,
+      "LMNK_CONTAINER_PROFILE_FORK_MIN": 32768,
+      "LMNK_CONTAINER_PROFILE_STATE": 1,
+      "LMNK_CONTAINER_PROFILE_TRACE": 3,
+      "LMNK_CONTAINER_SIGNATURE": 1263422796,
+      "LMNK_SECTION_BOUND_BANK": 2,
+      "LMNK_SECTION_CONTENT_HASH": 65281,
+      "LMNK_SECTION_ENTRY_BYTES": 16,
+      "LMNK_SECTION_KERNEL_STATE": 3,
+      "LMNK_SECTION_SIGNATURE": 65282,
+      "LMNK_SECTION_TRACE_BANK": 1
+    },
+    "lacuna_reject": {
+      "LMNK_LACUNA_EXTERIOR": 2,
+      "LMNK_LACUNA_INTERIOR": 1,
+      "LMNK_LACUNA_UNDEFINED": 3,
+      "LMNK_LACUNA_UNOBSERVED": 0,
+      "LMNK_LANES4_ACTIVE_MASK_ALL": 15,
+      "LMNK_REJECT_ALLOW": 0,
+      "LMNK_REJECT_MASK_UNOBSERVED": 1,
+      "LMNK_REJECT_VETO_UNDEFINED": 2
+    },
+    "policy_tags_restrict": {
+      "LMNK_POLICY_TAG_DESTRUCTIVE": 8,
+      "LMNK_POLICY_TAG_EGRESS_SINK": 4,
+      "LMNK_POLICY_TAG_KNOWN_MASK": 207,
+      "LMNK_POLICY_TAG_LOCAL_ONLY": 128,
+      "LMNK_POLICY_TAG_PINNED_GUARD": 64,
+      "LMNK_POLICY_TAG_SECRET": 1,
+      "LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD": 7,
+      "LMNK_POLICY_TAG_UNTRUSTED_IN": 2,
+      "LMNK_RESTRICT_EPHEMERAL": 4,
+      "LMNK_RESTRICT_KNOWN_MASK": 23,
+      "LMNK_RESTRICT_LOCAL_ONLY": 1,
+      "LMNK_RESTRICT_NO_EGRESS": 2,
+      "LMNK_RESTRICT_PINNED": 16,
+      "LMNK_RESTRICT_UPWARD_TAINT_MASK": 7
+    },
+    "shadow": {
+      "LMNK_SHADOW_BRANCH_FLAG_BYPASS_OK": 1,
+      "LMNK_SHADOW_BRANCH_FLAG_CONFINED": 2,
+      "LMNK_SHADOW_BRANCH_FLAG_MASKED": 8,
+      "LMNK_SHADOW_BRANCH_FLAG_VETOED": 4,
+      "LMNK_SHADOW_BRANCH_KNOWN_FLAGS": 15,
+      "LMNK_SHADOW_MAX_BRANCHES": 4,
+      "LMNK_SHADOW_NO_SELECTION": 255,
+      "LMNK_SHADOW_STATUS_EVALUATED": 2,
+      "LMNK_SHADOW_STATUS_NOMINAL": 1,
+      "LMNK_SHADOW_STATUS_SKIP": 0,
+      "LMNK_SHADOW_STATUS_UNDEFINED": 3,
+      "LMNK_SHADOW_ZONE_CONFINED": 1,
+      "LMNK_SHADOW_ZONE_PUBLIC_ONLY": 0
+    },
+    "topology_kernel_banks": {
+      "LMNK_BOUND_BANK_MAX_AXES": 8,
+      "LMNK_BOUND_FLAG_CEILING": 1,
+      "LMNK_BOUND_FLAG_FAULT": 4,
+      "LMNK_BOUND_FLAG_FLOOR": 2,
+      "LMNK_BOUND_OP_INIT": 0,
+      "LMNK_BOUND_OP_OBSERVE": 1,
+      "LMNK_DECISION_FLAG_BYPASS_OK": 4,
+      "LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN": 1,
+      "LMNK_DECISION_FLAG_TURN_TAINT_VETOED": 2,
+      "LMNK_KERNEL_MODE_RESIDUAL": 1,
+      "LMNK_KERNEL_MODE_STRICT": 0,
+      "LMNK_LANE_FLAG_BYPASS_OK": 1,
+      "LMNK_LANE_FLAG_EGRESS_PATH": 2,
+      "LMNK_PORT_ROLE_ANCHOR": 1,
+      "LMNK_PORT_ROLE_RESIDUAL": 4,
+      "LMNK_PORT_ROLE_SUBSPACE": 2,
+      "LMNK_PORT_ROLE_TEMPORAL": 8,
+      "LMNK_PORT_ROLE_TIMELESS": 16,
+      "LMNK_PORT_ROLE_TOPOLOGY_VIEW": 32,
+      "LMNK_TOPOLOGY_FLAG_ALLOW_BYPASS": 1,
+      "LMNK_TOPOLOGY_FLAG_TIMELESS": 2,
+      "LMNK_TRACE_BANK_CAPACITY": 16,
+      "LMNK_TRACE_OP_DECAY": 3,
+      "LMNK_TRACE_OP_DEPOSIT": 1,
+      "LMNK_TRACE_OP_INIT": 0,
+      "LMNK_TRACE_OP_RECALL": 2,
+      "LMNK_TRACE_SLOT_FLAG_OCCUPIED": 1
+    }
+  },
   "functions": [
     {
       "name": "lmnk_abi_version_hex",
@@ -56,146 +219,148 @@
     {
       "name": "lmnk_abi_version_string",
       "return_type": "const char*",
+      "returns_static_cstr": true,
       "params": []
     },
     {
       "name": "lmnk_status_to_string",
       "return_type": "const char*",
+      "returns_static_cstr": true,
       "params": [
-        {"name": "status", "c_type": "lmnk_status_t"}
+        {"name": "status", "c_type": "lmnk_status_t", "direction": "in"}
       ]
     },
     {
       "name": "lmnk_abi_info",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "info_out", "c_type": "lmnk_abi_info_t*"}
+        {"name": "info_out", "c_type": "lmnk_abi_info_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_topology_validate",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "topology", "c_type": "const lmnk_space_topology_t*"}
+        {"name": "topology", "c_type": "const lmnk_space_topology_t*", "direction": "in", "nullable": false}
       ]
     },
     {
       "name": "lmnk_topology_finalize",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "topology_inout", "c_type": "lmnk_space_topology_t*"}
+        {"name": "topology_inout", "c_type": "lmnk_space_topology_t*", "direction": "inout", "nullable": false}
       ]
     },
     {
       "name": "lmnk_kernel_state_init",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "initial_load_q15", "c_type": "uint16_t"},
-        {"name": "residual_floor_q7", "c_type": "uint8_t"},
-        {"name": "state_out", "c_type": "lmnk_kernel_state_t*"}
+        {"name": "initial_load_q15", "c_type": "uint16_t", "direction": "in"},
+        {"name": "residual_floor_q7", "c_type": "uint8_t", "direction": "in"},
+        {"name": "state_out", "c_type": "lmnk_kernel_state_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_kernel_step",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "topology", "c_type": "const lmnk_space_topology_t*"},
-        {"name": "policy", "c_type": "const lmnk_kernel_policy_t*"},
-        {"name": "state_inout", "c_type": "lmnk_kernel_state_t*"},
-        {"name": "params", "c_type": "const lmnk_kernel_step_params_t*"},
-        {"name": "pulse_out", "c_type": "lmnk_boundary_pulse_t*"},
-        {"name": "decision_out", "c_type": "lmnk_kernel_step_decision_t*"}
+        {"name": "topology", "c_type": "const lmnk_space_topology_t*", "direction": "in", "nullable": false},
+        {"name": "policy", "c_type": "const lmnk_kernel_policy_t*", "direction": "in", "nullable": false},
+        {"name": "state_inout", "c_type": "lmnk_kernel_state_t*", "direction": "inout", "nullable": false},
+        {"name": "params", "c_type": "const lmnk_kernel_step_params_t*", "direction": "in", "nullable": false},
+        {"name": "pulse_out", "c_type": "lmnk_boundary_pulse_t*", "direction": "out", "nullable": false},
+        {"name": "decision_out", "c_type": "lmnk_kernel_step_decision_t*", "direction": "out", "nullable": true}
       ]
     },
     {
       "name": "lmnk_eval_public_default",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "params", "c_type": "const lmnk_public_eval_params_t*"},
-        {"name": "pulse_out", "c_type": "lmnk_boundary_pulse_t*"}
+        {"name": "params", "c_type": "const lmnk_public_eval_params_t*", "direction": "in", "nullable": false},
+        {"name": "pulse_out", "c_type": "lmnk_boundary_pulse_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_lacuna_table_validate",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "table", "c_type": "const lmnk_lacuna_rule_table_t*"}
+        {"name": "table", "c_type": "const lmnk_lacuna_rule_table_t*", "direction": "in", "nullable": false}
       ]
     },
     {
       "name": "lmnk_lacuna_table_eval",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "table", "c_type": "const lmnk_lacuna_rule_table_t*"},
-        {"name": "raw_lanes4", "c_type": "uint8_t"},
-        {"name": "active_mask", "c_type": "uint8_t"},
-        {"name": "out_lacuna", "c_type": "uint8_t*"}
+        {"name": "table", "c_type": "const lmnk_lacuna_rule_table_t*", "direction": "in", "nullable": false},
+        {"name": "raw_lanes4", "c_type": "uint8_t", "direction": "in"},
+        {"name": "active_mask", "c_type": "uint8_t", "direction": "in"},
+        {"name": "lacuna_out", "c_type": "uint8_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_lacuna_table_apply_reject",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "base", "c_type": "const lmnk_lacuna_rule_table_t*"},
-        {"name": "filter", "c_type": "const lmnk_reject_filter_t*"},
-        {"name": "out_table", "c_type": "lmnk_lacuna_rule_table_t*"}
+        {"name": "base", "c_type": "const lmnk_lacuna_rule_table_t*", "direction": "in", "nullable": false},
+        {"name": "filter", "c_type": "const lmnk_reject_filter_t*", "direction": "in", "nullable": false},
+        {"name": "table_out", "c_type": "lmnk_lacuna_rule_table_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_shadow_select_best",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "params", "c_type": "const lmnk_shadow_select_params_t*"},
-        {"name": "out_verdict", "c_type": "lmnk_shadow_verdict_t*"}
+        {"name": "params", "c_type": "const lmnk_shadow_select_params_t*", "direction": "in", "nullable": false},
+        {"name": "verdict_out", "c_type": "lmnk_shadow_verdict_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_trace_bank_step",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "bank_inout", "c_type": "lmnk_trace_bank_t*"},
-        {"name": "params", "c_type": "const lmnk_trace_bank_step_params_t*"},
-        {"name": "result_out", "c_type": "lmnk_trace_bank_step_result_t*"}
+        {"name": "bank_inout", "c_type": "lmnk_trace_bank_t*", "direction": "inout", "nullable": false},
+        {"name": "params", "c_type": "const lmnk_trace_bank_step_params_t*", "direction": "in", "nullable": false},
+        {"name": "result_out", "c_type": "lmnk_trace_bank_step_result_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_bound_bank_observe",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "bank_inout", "c_type": "lmnk_bound_bank_t*"},
-        {"name": "params", "c_type": "const lmnk_bound_bank_observe_params_t*"},
-        {"name": "summary_out", "c_type": "lmnk_bound_summary_t*"}
+        {"name": "bank_inout", "c_type": "lmnk_bound_bank_t*", "direction": "inout", "nullable": false},
+        {"name": "params", "c_type": "const lmnk_bound_bank_observe_params_t*", "direction": "in", "nullable": false},
+        {"name": "summary_out", "c_type": "lmnk_bound_summary_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_container_write",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "params", "c_type": "const lmnk_container_write_params_t*"},
-        {"name": "sections", "c_type": "const lmnk_section_input_t*"},
-        {"name": "section_count", "c_type": "size_t"},
-        {"name": "out_buf", "c_type": "uint8_t*"},
-        {"name": "out_capacity", "c_type": "size_t"},
-        {"name": "out_written", "c_type": "size_t*"}
+        {"name": "params", "c_type": "const lmnk_container_write_params_t*", "direction": "in", "nullable": false},
+        {"name": "sections", "c_type": "const lmnk_section_input_t*", "direction": "in", "nullable": true},
+        {"name": "section_count", "c_type": "size_t", "direction": "in"},
+        {"name": "buf_out", "c_type": "uint8_t*", "direction": "out", "nullable": true},
+        {"name": "out_capacity", "c_type": "size_t", "direction": "in"},
+        {"name": "written_out", "c_type": "size_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_container_verify",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "bytes", "c_type": "const uint8_t*"},
-        {"name": "byte_len", "c_type": "size_t"},
-        {"name": "report_out", "c_type": "lmnk_container_verify_report_t*"}
+        {"name": "bytes", "c_type": "const uint8_t*", "direction": "in", "nullable": false},
+        {"name": "byte_len", "c_type": "size_t", "direction": "in"},
+        {"name": "report_out", "c_type": "lmnk_container_verify_report_t*", "direction": "out", "nullable": false}
       ]
     },
     {
       "name": "lmnk_container_find_section",
       "return_type": "lmnk_status_t",
       "params": [
-        {"name": "bytes", "c_type": "const uint8_t*"},
-        {"name": "byte_len", "c_type": "size_t"},
-        {"name": "kind", "c_type": "uint16_t"},
-        {"name": "view_out", "c_type": "lmnk_container_section_view_t*"}
+        {"name": "bytes", "c_type": "const uint8_t*", "direction": "in", "nullable": false},
+        {"name": "byte_len", "c_type": "size_t", "direction": "in"},
+        {"name": "kind", "c_type": "uint16_t", "direction": "in"},
+        {"name": "view_out", "c_type": "lmnk_container_section_view_t*", "direction": "out", "nullable": false}
       ]
     }
   ],
@@ -265,7 +430,7 @@
     },
     {
       "c_type": "lmnk_boundary_pulse_t",
-      "rust_type": "BoundaryPulse",
+      "rust_type": "LmnkBoundaryPulse",
       "direction": "output",
       "pointer_free": true,
       "struct_size_versioned": false,
@@ -362,7 +527,7 @@
     {
       "c_type": "lmnk_space_topology_t",
       "rust_type": "SpaceTopology",
-      "direction": "input",
+      "direction": "bidirectional",
       "pointer_free": true,
       "struct_size_versioned": false,
       "size": 216,
@@ -445,7 +610,7 @@
     },
     {
       "c_type": "lmnk_residual_policy_t",
-      "rust_type": "ResidualPolicy",
+      "rust_type": "LmnkResidualPolicy",
       "direction": "input",
       "pointer_free": true,
       "struct_size_versioned": false,
@@ -531,7 +696,8 @@
       "direction": "output",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_abi_info_init",
+      "min_prefix_size": 64,
+      "c_inline_init_helper": "lmnk_abi_info_init",
       "size": 64,
       "align": 8,
       "fields": [
@@ -557,7 +723,8 @@
       "direction": "input",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_kernel_policy_init",
+      "min_prefix_size": 64,
+      "c_inline_init_helper": "lmnk_kernel_policy_init",
       "size": 64,
       "align": 8,
       "fields": [
@@ -577,7 +744,8 @@
       "direction": "input",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_kernel_step_params_init",
+      "min_prefix_size": 288,
+      "c_inline_init_helper": "lmnk_kernel_step_params_init",
       "size": 288,
       "align": 8,
       "fields": [
@@ -597,7 +765,8 @@
       "direction": "output",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_kernel_step_decision_init",
+      "min_prefix_size": 32,
+      "c_inline_init_helper": "lmnk_kernel_step_decision_init",
       "size": 32,
       "align": 8,
       "fields": [
@@ -625,7 +794,8 @@
       "direction": "input",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_public_eval_params_init",
+      "min_prefix_size": 32,
+      "c_inline_init_helper": "lmnk_public_eval_params_init",
       "size": 32,
       "align": 8,
       "fields": [
@@ -663,7 +833,8 @@
       "direction": "input",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_trace_bank_step_params_init",
+      "min_prefix_size": 40,
+      "c_inline_init_helper": "lmnk_trace_bank_step_params_init",
       "size": 40,
       "align": 8,
       "fields": [
@@ -691,7 +862,8 @@
       "direction": "output",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_trace_bank_step_result_init",
+      "min_prefix_size": 32,
+      "c_inline_init_helper": "lmnk_trace_bank_step_result_init",
       "size": 32,
       "align": 8,
       "fields": [
@@ -731,7 +903,8 @@
       "direction": "input",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_bound_bank_observe_params_init",
+      "min_prefix_size": 104,
+      "c_inline_init_helper": "lmnk_bound_bank_observe_params_init",
       "size": 104,
       "align": 8,
       "fields": [
@@ -770,7 +943,8 @@
       "direction": "input",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_container_write_params_init",
+      "min_prefix_size": 32,
+      "c_inline_init_helper": "lmnk_container_write_params_init",
       "size": 32,
       "align": 8,
       "fields": [
@@ -789,7 +963,8 @@
       "direction": "output",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_container_verify_report_init",
+      "min_prefix_size": 64,
+      "c_inline_init_helper": "lmnk_container_verify_report_init",
       "size": 64,
       "align": 8,
       "fields": [
@@ -818,7 +993,8 @@
       "direction": "output",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_container_section_view_init",
+      "min_prefix_size": 24,
+      "c_inline_init_helper": "lmnk_container_section_view_init",
       "size": 24,
       "align": 8,
       "fields": [
@@ -853,7 +1029,8 @@
       "direction": "input",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_shadow_select_params_init",
+      "min_prefix_size": 80,
+      "c_inline_init_helper": "lmnk_shadow_select_params_init",
       "size": 80,
       "align": 8,
       "fields": [
@@ -872,7 +1049,8 @@
       "direction": "output",
       "pointer_free": true,
       "struct_size_versioned": true,
-      "init_helper": "lmnk_shadow_verdict_init",
+      "min_prefix_size": 24,
+      "c_inline_init_helper": "lmnk_shadow_verdict_init",
       "size": 24,
       "align": 8,
       "fields": [

@@ -507,6 +507,25 @@ impl PublicShadowFrame {
             raw: evaluate_shadow_frame(&self.branches, self.active_mask, self.required_mask),
         }
     }
+
+    /// Validates and evaluates `branches` strictly by shared reference without copying the
+    /// 4-branch array into a frame value (`0 alloc`, `0 float`).
+    ///
+    /// # Errors
+    /// Returns [`ShadowError`] under the exact same rules as [`Self::try_new`].
+    #[inline]
+    pub const fn eval_branches_ref(
+        branches: &[ShadowBranch; SHADOW_MAX_BRANCHES],
+        active_mask: u8,
+        required_mask: u8,
+    ) -> Result<PublicShadowVerdict, ShadowError> {
+        match validate_shadow_frame(branches, active_mask, required_mask, true) {
+            Ok(()) => Ok(PublicShadowVerdict {
+                raw: evaluate_shadow_frame(branches, active_mask, required_mask),
+            }),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Public-zone convergence verdict produced exclusively by [`PublicShadowFrame::select_best`].
@@ -597,6 +616,25 @@ impl ConfinedShadowFrame {
     pub const fn select_best(&self) -> ConfinedShadowVerdict {
         ConfinedShadowVerdict {
             raw: evaluate_shadow_frame(&self.branches, self.active_mask, self.required_mask),
+        }
+    }
+
+    /// Validates and evaluates `branches` strictly by shared reference without copying the
+    /// 4-branch array into a frame value (`0 alloc`, `0 float`).
+    ///
+    /// # Errors
+    /// Returns [`ShadowError`] under the exact same rules as [`Self::try_new`].
+    #[inline]
+    pub const fn eval_branches_ref(
+        branches: &[ShadowBranch; SHADOW_MAX_BRANCHES],
+        active_mask: u8,
+        required_mask: u8,
+    ) -> Result<ConfinedShadowVerdict, ShadowError> {
+        match validate_shadow_frame(branches, active_mask, required_mask, false) {
+            Ok(()) => Ok(ConfinedShadowVerdict {
+                raw: evaluate_shadow_frame(branches, active_mask, required_mask),
+            }),
+            Err(e) => Err(e),
         }
     }
 }
