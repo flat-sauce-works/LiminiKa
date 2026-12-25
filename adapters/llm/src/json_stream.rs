@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 
-use crate::confinement::scrub_string_capacity;
+use crate::confinement::{push_str_scrubbing, scrub_string_capacity};
 use crate::wire_error::{JsonError, WireDialect};
 
 /// Hard JSON object/array nesting ceiling enforced on every streaming chunk.
@@ -890,7 +890,7 @@ impl<'a> JsonCursor<'a> {
             }
             if b == b'\\' {
                 let mut out = String::with_capacity(self.pos - start + 16);
-                out.push_str(&self.src[start..self.pos]);
+                push_str_scrubbing(&mut out, &self.src[start..self.pos]);
                 self.parse_string_tail_into(&mut out)?;
                 return Ok(Cow::Owned(out));
             }
@@ -905,7 +905,7 @@ impl<'a> JsonCursor<'a> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
-                out.push_str(&self.src[start..self.pos]);
+                push_str_scrubbing(out, &self.src[start..self.pos]);
                 self.pos += 1;
                 return Ok(());
             }
@@ -913,7 +913,7 @@ impl<'a> JsonCursor<'a> {
                 return Err(JsonError::UnexpectedByte { offset: self.pos });
             }
             if b == b'\\' {
-                out.push_str(&self.src[start..self.pos]);
+                push_str_scrubbing(out, &self.src[start..self.pos]);
                 return self.parse_string_tail_into(out);
             }
             self.pos += 1;
@@ -933,7 +933,8 @@ impl<'a> JsonCursor<'a> {
             }
             if b == b'\\' {
                 let ch = self.decode_escape_char()?;
-                out.push(ch);
+                let mut utf8_buf = [0u8; 4];
+                push_str_scrubbing(out, ch.encode_utf8(&mut utf8_buf));
                 continue;
             }
             let chunk_start = self.pos;
@@ -944,7 +945,7 @@ impl<'a> JsonCursor<'a> {
                 }
                 self.pos += 1;
             }
-            out.push_str(&self.src[chunk_start..self.pos]);
+            push_str_scrubbing(out, &self.src[chunk_start..self.pos]);
         }
         Err(JsonError::UnexpectedEof { offset: self.pos })
     }

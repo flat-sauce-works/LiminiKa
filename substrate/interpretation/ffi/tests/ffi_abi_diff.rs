@@ -822,8 +822,11 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
             // forming any Rust references.
             unsafe {
                 let base = arena.0.as_mut_ptr();
+                let tp8 = base.add(8).cast::<LmnkTraceBankStepParams>();
+                ptr::addr_of_mut!((*tp8).struct_size)
+                    .write(size_of::<LmnkTraceBankStepParams>() as u32);
                 assert_eq!(
-                    lmnk_trace_bank_step(base.cast(), base.add(8).cast(), &mut tr),
+                    lmnk_trace_bank_step(base.cast(), tp8, &mut tr),
                     LMNK_ERR_POINTER_OVERLAP
                 );
             }

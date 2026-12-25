@@ -504,11 +504,14 @@ fn encode_container_inner(
 
 /// Encodes `sections` directly into an uninitialized caller-owned byte buffer (`0 alloc`,
 /// `0 unsafe`, zero reads of uninitialized memory) using precomputed `total_len` from
-/// [`required_container_len`].
+/// [`required_container_len`], enforcing the exact same single validation gate (empty sections,
+/// non-zero section flags, invalid namespaces, duplicate kinds, and exact `total_len`) as
+/// [`encode_container_with_len`].
 ///
 /// # Errors
-/// Returns [`ContainerError`] on invalid flags, `LOCAL`/`PORTABLE` contamination, section count
-/// overflow, or insufficient `out_buf` capacity.
+/// Returns [`ContainerError`] on invalid flags, `LOCAL`/`PORTABLE` contamination, invalid/empty/
+/// duplicate sections, mismatched `total_len`, section count overflow, or insufficient `out_buf`
+/// capacity.
 #[inline]
 pub fn encode_container_into_uninit(
     profile_kind: u16,
@@ -529,7 +532,8 @@ pub fn encode_container_into_uninit(
     if is_local && is_portable {
         return Err(ContainerError::LocalContamination);
     }
-    if sections.len() > (MAX_CONTAINER_SECTIONS as usize) || total_len > MAX_CONTAINER_BYTES {
+    let exact_len = required_container_len(sections)?;
+    if exact_len != total_len {
         return Err(ContainerError::InvalidArgument);
     }
     if out_buf.len() < total_len {
@@ -1043,5 +1047,115 @@ mod tests {
                 expected_err
             );
         }
+    }
+
+    #[test]
+    fn encode_container_into_uninit_enforces_single_validation_gate() {
+        let mut out = [core::mem::MaybeUninit::<u8>::uninit(); 512];
+        let valid_sec = SectionInput {
+            kind: 1,
+            flags: 0,
+            payload: b"topology-bytes",
+        };
+        let valid_len = required_container_len(&[valid_sec]).expect("valid len");
+
+        // 1. Empty payload rejected.
+        let empty_sec = [SectionInput {
+            kind: 1,
+            flags: 0,
+            payload: &[],
+        }];
+        assert_eq!(
+            encode_container_into_uninit(
+                CONTAINER_PROFILE_STATE,
+                CONTAINER_FLAG_LOCAL,
+                0,
+                0,
+                &empty_sec,
+                128,
+                &mut out,
+            ),
+            Err(ContainerError::InvalidArgument)
+        );
+
+        // 2. Non-zero section flags rejected.
+        let bad_flags = [SectionInput {
+            kind: 1,
+            flags: 1,
+            payload: b"abc",
+        }];
+        assert_eq!(
+            encode_container_into_uninit(
+                CONTAINER_PROFILE_STATE,
+                CONTAINER_FLAG_LOCAL,
+                0,
+                0,
+                &bad_flags,
+                valid_len,
+                &mut out,
+            ),
+            Err(ContainerError::InvalidArgument)
+        );
+
+        // 3. Invalid section namespace kind rejected.
+        let bad_kind = [SectionInput {
+            kind: 4,
+            flags: 0,
+            payload: b"abc",
+        }];
+        assert_eq!(
+            encode_container_into_uninit(
+                CONTAINER_PROFILE_STATE,
+                CONTAINER_FLAG_LOCAL,
+                0,
+                0,
+                &bad_kind,
+                valid_len,
+                &mut out,
+            ),
+            Err(ContainerError::InvalidArgument)
+        );
+
+        // 4. Duplicate section kind rejected.
+        let dup = [valid_sec, valid_sec];
+        assert_eq!(
+            encode_container_into_uninit(
+                CONTAINER_PROFILE_STATE,
+                CONTAINER_FLAG_LOCAL,
+                0,
+                0,
+                &dup,
+                256,
+                &mut out,
+            ),
+            Err(ContainerError::InvalidArgument)
+        );
+
+        // 5. Mismatched total_len rejected.
+        assert_eq!(
+            encode_container_into_uninit(
+                CONTAINER_PROFILE_STATE,
+                CONTAINER_FLAG_LOCAL,
+                0,
+                0,
+                &[valid_sec],
+                valid_len + 64,
+                &mut out,
+            ),
+            Err(ContainerError::InvalidArgument)
+        );
+
+        // 6. Valid call succeeds and round-trips through ContainerView::parse.
+        let written = encode_container_into_uninit(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_LOCAL,
+            0x1234_5678,
+            0,
+            &[valid_sec],
+            valid_len,
+            &mut out,
+        )
+        .expect("valid encode_container_into_uninit");
+        assert_eq!(written, valid_len);
     }
 }

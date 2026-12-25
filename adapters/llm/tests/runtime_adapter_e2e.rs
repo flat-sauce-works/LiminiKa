@@ -3946,3 +3946,160 @@ fn paged_llm_runtime_is_send_and_sync() {
 
     assert_send_sync::<PagedLlmRuntime>();
 }
+
+#[test]
+fn commit_topology_mutation_unconditionally_clears_sidecar_memories_on_reused_space_id() {
+    use liminika_kernel::{
+        ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+        LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
+        ResidualPolicy, SpaceTopology, step_kernel,
+    };
+    use liminika_liminal::{LACUNA_CODE_EXTERIOR, PolicyTag, PortObservation, Q7_MAX, ScopeFrame};
+
+    let origin = WallClockSec::new(1_700_000_000);
+    let secret_bp = GraphBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "confined_v1".to_string(),
+            parents: Vec::new(),
+            required_parent_mask: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: true,
+            locality_sig_hint: space_sig(0),
+            space_tag: 0,
+            topology: build_leaf_topology(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
+            page_locator: PageLocator {
+                blueprint_rel: "secret_graph_v1.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: None,
+            absence_mode: None,
+            root_domain: None,
+        }],
+        cross_links: Vec::new(),
+    };
+    let mut rt = PagedLlmRuntime::new_sidecar(
+        Runtime::new(
+            &secret_bp,
+            Box::new(NoopStateStore),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("runtime"),
+    );
+
+    // 1. Deposit a confidential sidecar memory into SpaceId(0).
+    let canary_prompt = "CONFIDENTIAL_SIDECAR_CANARY_ALPHA_9173";
+    let dep_out = rt
+        .process_sidecar_turn(
+            SpaceId(0),
+            &SidecarTurnInput {
+                prompt_text: canary_prompt.to_string(),
+                explicit_locality_sig: Some(0xABCD_1234),
+                anchor_sig: Some(0x1111_2222),
+                input_lacuna: liminika_liminal::Lacuna::Exterior,
+                coherence_excess_q7: 64,
+                novelty_excess_q7: 96,
+                guard_excess_q7: 0,
+                reads_secret: true,
+                requests_egress: false,
+                vram_load_q15: 0,
+                latency_load_q15: 0,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("deposit secret sidecar memory");
+    assert!(
+        dep_out.trace_deposited,
+        "positive control: secret sidecar memory must be deposited in SpaceId(0)"
+    );
+
+    // 2. Mint an authentic Lv.1 Commit clearance and replace the topology with a new public graph
+    //    reusing numeric SpaceId(0).
+    let mut c_topo = SpaceTopology::empty();
+    c_topo.port_count = 2;
+    c_topo.lane_count = 1;
+    c_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    c_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    c_topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+    c_topo.recompute_masks();
+    let c_pol = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        contact_lens: ContactLens::open(0x5566_7788, 0),
+        junction_policy: JunctionPolicy::with_egress_triad(),
+        step_budget_limit: 8,
+    };
+    let mut c_st = KernelState::new(0, 0);
+    let mut c_in = KernelInput::empty();
+    c_in.scope = ScopeFrame::new(0b11, 0b11, 0);
+    for obs in c_in.observations.iter_mut().take(2) {
+        *obs = PortObservation {
+            locality_sig: 0x5566_7788,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+    }
+    let commit = step_kernel(&c_topo, &c_pol, &mut c_st, &c_in)
+        .take_commit_clearance()
+        .expect("clean commit clearance");
+
+    let public_bp = GraphBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "public_v2".to_string(),
+            parents: Vec::new(),
+            required_parent_mask: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: space_sig(0),
+            space_tag: 0,
+            topology: build_leaf_topology(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
+            page_locator: PageLocator {
+                blueprint_rel: "public_graph_v2.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: None,
+            absence_mode: None,
+            root_domain: None,
+        }],
+        cross_links: Vec::new(),
+    };
+    rt.commit_topology_mutation(commit, &public_bp, DecayUnitSec::DISABLED)
+        .expect("commit_topology_mutation succeeds");
+
+    // 3. Probing the exact same SpaceId(0) and locality_sig on the replacement topology must
+    //    yield zero recalled memory from the prior topology's secret space.
+    let probe = rt
+        .process_sidecar_turn(
+            SpaceId(0),
+            &SidecarTurnInput {
+                prompt_text: "public probe".to_string(),
+                explicit_locality_sig: Some(0xABCD_1234),
+                anchor_sig: Some(0x1111_2222),
+                input_lacuna: liminika_liminal::Lacuna::Exterior,
+                coherence_excess_q7: 64,
+                novelty_excess_q7: 16,
+                guard_excess_q7: 0,
+                reads_secret: false,
+                requests_egress: false,
+                vram_load_q15: 0,
+                latency_load_q15: 0,
+                external_fault: false,
+            },
+            WallClockSec::new(1_700_000_010),
+        )
+        .expect("probe on replacement SpaceId(0)");
+    assert!(
+        probe.recalled_memory.is_none(),
+        "stale secret sidecar memory must never survive commit_topology_mutation on reused SpaceId(0)"
+    );
+}

@@ -25,7 +25,7 @@ pub mod transport;
 pub use liminika_llm::{http, json_stream, stream_arbiter, wire, wire_error};
 
 pub use self::client::{
-    CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, LoopbackPermitRef,
+    CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, LoopbackAttemptPermit,
     MAX_TRANSIENT_RETRIES, PublicTurnResult, SidecarClientConfig, SsePostParams, StreamTransport,
     TransportTurnTiming,
 };
@@ -54,7 +54,9 @@ pub use liminika_llm::wire::{
 };
 pub use liminika_llm::wire_error::{LoopbackHostAddr, LoopbackTarget, WireDialect};
 pub use liminika_platform_net::{LoopbackEndpoint, LoopbackHost, LoopbackTransportConfig};
-pub use liminika_runtime::{EgressPermit, LoopbackConfinedPermit};
+pub use liminika_runtime::{
+    EgressPermit, LoopbackConfinedPermit, LoopbackErasePermit, LoopbackInferencePermit,
+};
 
 /// Safe one-way projection from a validated physical [`LoopbackEndpoint`] to a pure `R1`
 /// [`LoopbackTarget`] with zero re-parsing and zero differential interpretation.

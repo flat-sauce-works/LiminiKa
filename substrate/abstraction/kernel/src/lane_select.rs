@@ -9,7 +9,8 @@
 
 use liminika_liminal::{
     MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
-    PolicyEvalReport, PolicyTag, Q7_MAX, ScopeFrame, eval_policy_masked, restrict_blocks_egress,
+    PolicyEvalReport, PolicyTag, Q7_MAX, ScopeFrame, eval_policy_masked, eval_tag_clauses_masked,
+    restrict_blocks_egress,
 };
 
 use crate::invariants::{LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, MAX_LANES, NO_LANE_SELECTED};
@@ -51,8 +52,8 @@ impl ActiveClauseMasks {
         }
     }
 
-    /// Evaluates stage-1 member-mask clauses and stage-2 tag clauses over
-    /// `turn_taint_tags` unioned with active port tags (3-Way Turn-Taint TCAM).
+    /// Evaluates stage-1 member-mask clauses and stage-2 tag clauses over a concrete candidate
+    /// `wiring` and `turn_taint_tags` (3-Way Turn-Taint TCAM).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn eval_with_turn_taint(
@@ -70,6 +71,18 @@ impl ActiveClauseMasks {
             &topology.tag_clauses,
             (self.policy_mask, self.tag_mask),
         )
+    }
+
+    /// Evaluates strictly stage-2 tag-union clauses sparsely over `turn_taint_tags` without
+    /// fabricating a dummy candidate port wiring for stage-1 member-mask `policy_clauses`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn eval_tag_clauses_for_turn_taint(
+        self,
+        topology: &SpaceTopology,
+        turn_taint_tags: PolicyTag,
+    ) -> PolicyEvalReport {
+        eval_tag_clauses_masked(turn_taint_tags, &topology.tag_clauses, self.tag_mask)
     }
 }
 

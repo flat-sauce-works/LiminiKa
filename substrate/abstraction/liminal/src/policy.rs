@@ -304,6 +304,42 @@ pub const fn eval_tag_clauses(
     }
 }
 
+/// Evaluates enabled tag-union [`TagClause`] entries sparsely via `tag_mask` against `active_tags`,
+/// returning an unforgeable [`PolicyEvalReport`] proof witness without touching member-mask
+/// [`PolicyClause`] rules.
+#[inline(always)]
+#[must_use]
+pub const fn eval_tag_clauses_masked(
+    active_tags: PolicyTag,
+    clauses: &[TagClause; MAX_TAG_CLAUSES],
+    tag_mask: u8,
+) -> PolicyEvalReport {
+    let raw = active_tags.raw();
+    let mut tag_violation_mask = 0u8;
+    let mut tm = tag_mask;
+    while tm != 0 {
+        let t = tm.trailing_zeros() as usize;
+        tm &= tm - 1;
+        if clauses[t].matches(raw) {
+            tag_violation_mask |= 1u8 << t;
+        }
+    }
+    let violation_count = tag_violation_mask.count_ones() as u8;
+    let status = if tag_violation_mask != 0 {
+        POLICY_STATUS_VETOED
+    } else {
+        POLICY_STATUS_CLEAR
+    };
+    PolicyEvalReport {
+        clause_violation_mask: 0,
+        violated_member_mask: 0,
+        tag_violation_mask,
+        active_tag_mask: raw,
+        violation_count,
+        status,
+    }
+}
+
 /// Evaluates enabled member-mask and tag-union clauses sparsely over `wiring` plus
 /// `turn_taint_tags`, returning an unforgeable [`PolicyEvalReport`].
 #[inline(always)]

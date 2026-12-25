@@ -159,7 +159,14 @@ All sizes, alignments, and member offsets below are enforced at compile time on 
 
 ### 4.2 Status Codes (`lmnk_status_t`, 16 Codes in 4 Semantic Bands)
 
-Validation priority across all 18 exports is strictly ordered: (1) `NULL` (`-2`) / alignment (`-3`) / basic non-pointer bounds (`-1`) -> (2) pointer overlap (`-7`, strictly before any `&mut` borrow) -> (3) `struct_size` (`-4`) / Prefix-Compat decoding -> (4) domain policy validation (`-14`) -> (5) wire observations and zone/confinement checks.
+Validation priority across all 18 exports follows one canonical 7-stage order (with every mutable `&mut` borrow deferred strictly until after all overlap checks pass):
+1. All required top-level pointers non-`NULL` (`-2`) (including `sections` when `section_count > 0` and `buf_out` when `out_capacity > 0` in `lmnk_container_write`).
+2. All non-`NULL` top-level pointers satisfy natural alignment (`-3`) (including optional `decision_out` and `sections` even when `section_count == 0`).
+3. Hard span caps (`-1`: `byte_len > LMNK_MAX_CONTAINER_BYTES`, `out_capacity > isize::MAX`, `section_count > LMNK_MAX_CONTAINER_SECTIONS`) and immutable leading `struct_size` Prefix-Compat bounds (`-4`) for every versioned POD.
+4. Full `caller_size`-width pairwise `mut x mut` and `mut x in` pointer overlap checks (`-7`), followed on `lmnk_container_write` (`section_count > 0`) by the nested section-payload sub-stage: `payload == NULL` (`-2`) -> per-section reserved / `1..=64 MiB` / cumulative `64 MiB` bounds (`-1`) -> `payload[i]` disjointness against `buf_out`/`written_out` (`-7`; read-only `payload[i] == payload[j]` sharing permitted).
+5. Prefix-Compat Case B unknown tail bytes zero, `reserved`/`reserved_tail == 0`, scalar bounds, unknown ops/flags/profiles, `Lanes4` / `RejectFilter` / `PortObservation` wire validity (`-1`).
+6. Domain policy (`-14`) -> format version (`-20`) -> topology (`-11`, plus topology-dependent `scope` `-1`) -> live state / rule-table invariants (`-10`).
+7. Zone/confinement checks (`-30`), container structural parsing (`-21`), absent section (`-13`), bank capacity exhaustion (`-12`), and insufficient output buffer (`-5`).
 
 | Band | Code | Constant | Meaning |
 | :--- | ---: | :--- | :--- |

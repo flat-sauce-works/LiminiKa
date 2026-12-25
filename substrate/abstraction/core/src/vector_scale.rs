@@ -182,10 +182,10 @@ const fn scale_selected_lane_vector(
 /// [`Clearance<Action, JunctionMatchInfo>`] witness is presented against an eligible [`KernelDecision`].
 ///
 /// Rejects fail-closed (`None`) if the witness carries zero energy, does not match
-/// `decision.pulse.epoch_id`, touches a port blocked by egress confinement (including
-/// `overlap_mask`), conflicts with turn-level
-/// local/no-egress taint symmetrically across both witness and pulse tags, or if `decision` is
-/// nominal, faulted, vetoed, infeasible, or lacks a valid single adopted lane.
+/// `decision.pulse.epoch_id`, touches a port blocked by egress confinement (across witness
+/// endpoints or the adopted lane's resolved port mask), conflicts with turn-level local/no-egress
+/// taint symmetrically across both witness and pulse tags, or if `decision` is nominal, faulted,
+/// vetoed, infeasible, or lacks a valid single adopted lane.
 #[inline]
 #[must_use]
 pub const fn scale_authorized(
@@ -205,7 +205,7 @@ pub const fn scale_authorized(
     if blocked != 0
         && (channel_touches_blocked(info.left_channel, blocked)
             || channel_touches_blocked(info.right_channel, blocked)
-            || (info.overlap_mask & blocked) != 0)
+            || (decision.lane.drop_res.resolved_mask & blocked) != 0)
     {
         return None;
     }
@@ -350,6 +350,64 @@ mod tests {
             scale_authorized(
                 egress_dec.action_clearance().unwrap(),
                 &egress_dec,
+                &lane_vecs
+            )
+            .is_none()
+        );
+
+        // 5. Same-domain port-mask isolation: blocking an unrelated port (port 0) must NOT reject
+        //    a disjoint winning lane over ports 1 & 2 even when `info.overlap_mask` has bit 0 set
+        //    (channel feature bit `CHANNEL_BIT_OBSERVED`), whereas blocking a port inside the
+        //    adopted lane's `resolved_mask` MUST reject fail-closed.
+        let mut disjoint_topo = SpaceTopology::empty();
+        disjoint_topo.port_count = 3;
+        disjoint_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        disjoint_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        disjoint_topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        disjoint_topo.recompute_masks();
+        disjoint_topo.lane_count = 1;
+        disjoint_topo.lanes[0] = LaneSpec::new(0b110, 0b010, 64, 0);
+
+        let mut disjoint_state = KernelState::new(4_096, 0);
+        let mut disjoint_input = KernelInput::empty();
+        disjoint_input.scope = ScopeFrame::new(0b110, 0b110, 0);
+        disjoint_input.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+        disjoint_input.observations[1].confidence_q7 = 100;
+        disjoint_input.observations[1].locality_sig = 0x12_34_56_78;
+        disjoint_input.observations[2].lacuna_code = LACUNA_CODE_INTERIOR;
+        disjoint_input.observations[2].confidence_q7 = 100;
+        disjoint_input.observations[2].locality_sig = 0x12_34_56_78;
+
+        let mut disjoint_dec = step_kernel(
+            &disjoint_topo,
+            &policy,
+            &mut disjoint_state,
+            &disjoint_input,
+        );
+        let disjoint_w = disjoint_dec
+            .action_clearance()
+            .expect("disjoint winning lane mints action clearance");
+        assert_ne!(
+            disjoint_w.as_ref().overlap_mask & 1,
+            0,
+            "channel feature bit 0 (OBSERVED) is set on overlap_mask"
+        );
+        // Port 0 blocked on an unrelated lane -> disjoint winning lane (ports 1..=2) still passes.
+        disjoint_dec.pulse.egress_blocked_mask = 1u16 << 0;
+        assert!(
+            scale_authorized(
+                disjoint_dec.action_clearance().unwrap(),
+                &disjoint_dec,
+                &lane_vecs
+            )
+            .is_some()
+        );
+        // Port 1 blocked on the adopted lane itself -> rejected fail-closed.
+        disjoint_dec.pulse.egress_blocked_mask = 1u16 << 1;
+        assert!(
+            scale_authorized(
+                disjoint_dec.action_clearance().unwrap(),
+                &disjoint_dec,
                 &lane_vecs
             )
             .is_none()

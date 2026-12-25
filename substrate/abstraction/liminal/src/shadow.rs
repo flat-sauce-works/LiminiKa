@@ -311,7 +311,7 @@ const fn lacuna_preference_rank(lacuna: Lacuna) -> u8 {
 /// Strict total-order comparison (`Interior > Exterior > Unobserved`, lower `cost`, non-bypass
 /// before `SHADOW_BRANCH_FLAG_BYPASS_OK`; caller iterates `0..4` so ties keep lowest slot index).
 #[inline(always)]
-const fn is_strictly_better_candidate(candidate: ShadowBranch, incumbent: ShadowBranch) -> bool {
+const fn is_strictly_better_candidate(candidate: &ShadowBranch, incumbent: &ShadowBranch) -> bool {
     let cand_rank = lacuna_preference_rank(candidate.lacuna);
     let inc_rank = lacuna_preference_rank(incumbent.lacuna);
     if cand_rank != inc_rank {
@@ -334,33 +334,156 @@ const fn validate_shadow_frame(
     if (active_mask & !LANES4_ACTIVE_MASK_ALL) != 0 {
         return Err(ShadowError::InvalidActiveMask);
     }
+    // Stage 5: structural slot invariants (inactive non-zero, reserved bits) precede policy/zone.
+    let mut i = 0usize;
+    while i < SHADOW_MAX_BRANCHES {
+        let bit = 1u8 << i;
+        let b = &branches[i];
+        if (active_mask & bit) == 0 {
+            if !b.is_strictly_zero() {
+                return Err(ShadowError::InactiveSlotNonZero);
+            }
+        } else if (b.flags & !SHADOW_BRANCH_KNOWN_FLAGS) != 0 {
+            return Err(ShadowError::ReservedBitsNonZero);
+        }
+        i += 1;
+    }
+    // Stage 6: policy mask and conflicting branch-flag combinations (`LMNK_ERR_POLICY_INVALID`).
     if (required_mask & !active_mask) != 0 {
         return Err(ShadowError::InvalidRequiredMask);
     }
     let mut i = 0usize;
     while i < SHADOW_MAX_BRANCHES {
         let bit = 1u8 << i;
-        let b = branches[i];
-        if (active_mask & bit) == 0 {
-            if !b.is_strictly_zero() {
-                return Err(ShadowError::InactiveSlotNonZero);
-            }
-        } else {
-            if (b.flags & !SHADOW_BRANCH_KNOWN_FLAGS) != 0 {
-                return Err(ShadowError::ReservedBitsNonZero);
-            }
+        if (active_mask & bit) != 0 {
+            let b = &branches[i];
             if (b.flags & SHADOW_BRANCH_FLAG_VETOED) != 0
                 && (b.flags & SHADOW_BRANCH_FLAG_MASKED) != 0
             {
                 return Err(ShadowError::ConflictingBranchFlags);
             }
-            if public_zone && (b.flags & SHADOW_BRANCH_FLAG_CONFINED) != 0 {
+        }
+        i += 1;
+    }
+    // Stage 7: zone confinement (`LMNK_ERR_LOCAL_CONTAMINATION`).
+    if public_zone {
+        let mut i = 0usize;
+        while i < SHADOW_MAX_BRANCHES {
+            let bit = 1u8 << i;
+            if (active_mask & bit) != 0 && (branches[i].flags & SHADOW_BRANCH_FLAG_CONFINED) != 0 {
                 return Err(ShadowError::ZoneViolation);
+            }
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates `branches` strictly by shared reference and delivers scalar verdict members directly
+/// to `emit` without constructing or returning a by-value `ShadowBranch` or verdict struct copy.
+#[inline(always)]
+fn evaluate_shadow_frame_into<F>(
+    branches: &[ShadowBranch; SHADOW_MAX_BRANCHES],
+    active_mask: u8,
+    required_mask: u8,
+    emit: F,
+) where
+    F: FnOnce(ShadowStatus, Lacuna, Option<u8>, u8, u32, u32),
+{
+    if active_mask == 0 {
+        emit(ShadowStatus::Skip, Lacuna::Unobserved, None, 0, 0, 0);
+        return;
+    }
+
+    let mut why_rejected_mask = 0u8;
+    let mut any_fault_or_veto = false;
+    let mut required_fault_or_veto = false;
+    let mut best_slot: Option<u8> = None;
+
+    let mut i = 0usize;
+    while i < SHADOW_MAX_BRANCHES {
+        let bit = 1u8 << i;
+        if (active_mask & bit) != 0 {
+            let b = &branches[i];
+            let is_required = (required_mask & bit) != 0;
+            let is_vetoed = (b.flags & SHADOW_BRANCH_FLAG_VETOED) != 0;
+            let is_masked = (b.flags & SHADOW_BRANCH_FLAG_MASKED) != 0;
+            if b.lacuna.code() == LACUNA_CODE_UNDEFINED || is_vetoed {
+                why_rejected_mask |= bit;
+                any_fault_or_veto = true;
+                if is_required {
+                    required_fault_or_veto = true;
+                }
+            } else if is_masked {
+                // Masked branches (including required ones) are excluded as Unobserved without
+                // forcing Undefined.
+                why_rejected_mask |= bit;
+            } else {
+                match best_slot {
+                    None => {
+                        best_slot = Some(i as u8);
+                    }
+                    Some(prev) => {
+                        if is_strictly_better_candidate(b, &branches[prev as usize]) {
+                            best_slot = Some(i as u8);
+                        }
+                    }
+                }
             }
         }
         i += 1;
     }
-    Ok(())
+
+    if required_fault_or_veto {
+        emit(
+            ShadowStatus::Undefined,
+            Lacuna::Undefined,
+            None,
+            why_rejected_mask,
+            0,
+            0,
+        );
+        return;
+    }
+
+    if let Some(slot) = best_slot {
+        let winner = &branches[slot as usize];
+        let status = if active_mask.count_ones() == 1 {
+            ShadowStatus::Nominal
+        } else {
+            ShadowStatus::Evaluated
+        };
+        emit(
+            status,
+            winner.lacuna,
+            Some(slot),
+            why_rejected_mask,
+            winner.cost,
+            winner.branch_tag,
+        );
+        return;
+    }
+
+    if any_fault_or_veto {
+        emit(
+            ShadowStatus::Undefined,
+            Lacuna::Undefined,
+            None,
+            why_rejected_mask,
+            0,
+            0,
+        );
+    } else {
+        // Active mask was non-zero, zero faults/vetoes occurred, and every active slot was MASKED.
+        emit(
+            ShadowStatus::Evaluated,
+            Lacuna::Unobserved,
+            None,
+            why_rejected_mask,
+            0,
+            0,
+        );
+    }
 }
 
 const fn evaluate_shadow_frame(
@@ -388,7 +511,7 @@ const fn evaluate_shadow_frame(
     while i < SHADOW_MAX_BRANCHES {
         let bit = 1u8 << i;
         if (active_mask & bit) != 0 {
-            let b = branches[i];
+            let b = &branches[i];
             let is_required = (required_mask & bit) != 0;
             let is_vetoed = (b.flags & SHADOW_BRANCH_FLAG_VETOED) != 0;
             let is_masked = (b.flags & SHADOW_BRANCH_FLAG_MASKED) != 0;
@@ -408,7 +531,7 @@ const fn evaluate_shadow_frame(
                         best_slot = Some(i as u8);
                     }
                     Some(prev) => {
-                        if is_strictly_better_candidate(b, branches[prev as usize]) {
+                        if is_strictly_better_candidate(b, &branches[prev as usize]) {
                             best_slot = Some(i as u8);
                         }
                     }
@@ -430,7 +553,7 @@ const fn evaluate_shadow_frame(
     }
 
     if let Some(slot) = best_slot {
-        let winner = branches[slot as usize];
+        let winner = &branches[slot as usize];
         let status = if active_mask.count_ones() == 1 {
             ShadowStatus::Nominal
         } else {
@@ -508,23 +631,25 @@ impl PublicShadowFrame {
         }
     }
 
-    /// Validates and evaluates `branches` strictly by shared reference without copying the
-    /// 4-branch array into a frame value (`0 alloc`, `0 float`).
+    /// Validates and evaluates `branches` strictly by shared reference and delivers scalar verdict
+    /// members directly to `emit` without copying the 4-branch array or returning a verdict struct
+    /// copy (`0 alloc`, `0 float`).
     ///
     /// # Errors
     /// Returns [`ShadowError`] under the exact same rules as [`Self::try_new`].
     #[inline]
-    pub const fn eval_branches_ref(
+    pub fn eval_branches_into<F>(
         branches: &[ShadowBranch; SHADOW_MAX_BRANCHES],
         active_mask: u8,
         required_mask: u8,
-    ) -> Result<PublicShadowVerdict, ShadowError> {
-        match validate_shadow_frame(branches, active_mask, required_mask, true) {
-            Ok(()) => Ok(PublicShadowVerdict {
-                raw: evaluate_shadow_frame(branches, active_mask, required_mask),
-            }),
-            Err(e) => Err(e),
-        }
+        emit: F,
+    ) -> Result<(), ShadowError>
+    where
+        F: FnOnce(ShadowStatus, Lacuna, Option<u8>, u8, u32, u32),
+    {
+        validate_shadow_frame(branches, active_mask, required_mask, true)?;
+        evaluate_shadow_frame_into(branches, active_mask, required_mask, emit);
+        Ok(())
     }
 }
 
@@ -619,23 +744,25 @@ impl ConfinedShadowFrame {
         }
     }
 
-    /// Validates and evaluates `branches` strictly by shared reference without copying the
-    /// 4-branch array into a frame value (`0 alloc`, `0 float`).
+    /// Validates and evaluates `branches` strictly by shared reference and delivers scalar verdict
+    /// members directly to `emit` without copying the 4-branch array or returning a by-value
+    /// [`ConfinedShadowVerdict`] copy onto the caller's stack (`0 alloc`, `0 float`).
     ///
     /// # Errors
     /// Returns [`ShadowError`] under the exact same rules as [`Self::try_new`].
     #[inline]
-    pub const fn eval_branches_ref(
+    pub fn eval_branches_into<F>(
         branches: &[ShadowBranch; SHADOW_MAX_BRANCHES],
         active_mask: u8,
         required_mask: u8,
-    ) -> Result<ConfinedShadowVerdict, ShadowError> {
-        match validate_shadow_frame(branches, active_mask, required_mask, false) {
-            Ok(()) => Ok(ConfinedShadowVerdict {
-                raw: evaluate_shadow_frame(branches, active_mask, required_mask),
-            }),
-            Err(e) => Err(e),
-        }
+        emit: F,
+    ) -> Result<(), ShadowError>
+    where
+        F: FnOnce(ShadowStatus, Lacuna, Option<u8>, u8, u32, u32),
+    {
+        validate_shadow_frame(branches, active_mask, required_mask, false)?;
+        evaluate_shadow_frame_into(branches, active_mask, required_mask, emit);
+        Ok(())
     }
 }
 

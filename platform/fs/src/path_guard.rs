@@ -140,7 +140,20 @@ pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGu
     let mut depth = 0usize;
     for comp in dir.components() {
         match comp {
-            Component::Prefix(_) | Component::RootDir => {
+            Component::Prefix(prefix_comp) => match prefix_comp.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+                    cur.push(prefix_comp.as_os_str());
+                }
+                Prefix::DeviceNS(_)
+                | Prefix::Verbatim(_)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::UNC(_, _) => {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix,
+                    ));
+                }
+            },
+            Component::RootDir => {
                 cur.push(comp.as_os_str());
             }
             Component::CurDir => {
@@ -894,5 +907,23 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reject_deepest_existing_ancestor_reparse_blocks_unc_and_device_namespaces() {
+        for bad in [
+            Path::new(r"\\attacker\share\dir"),
+            Path::new(r"\\?\UNC\attacker\share\dir"),
+            Path::new(r"\\.\C:\Temp"),
+        ] {
+            assert_eq!(
+                reject_deepest_existing_ancestor_reparse(bad),
+                Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::DisallowedNamespacePrefix
+                )),
+                "expected DisallowedNamespacePrefix for {bad:?}"
+            );
+        }
     }
 }

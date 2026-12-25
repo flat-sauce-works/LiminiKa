@@ -13,10 +13,10 @@ pub mod common;
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
     ConfinedAuthToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedPermit, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget,
-    MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES, PublicCompletionRequest, SidecarClientConfig,
-    SsePostParams, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, WireDialect,
-    WireProtocolError, parse_sse_json_event, read_http_control_status, stream_http_sse,
+    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, MAX_HTTP_HEADER_BYTES,
+    MAX_SSE_LINE_BYTES, PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamControl,
+    StreamTransport, TokenEvent, TransportTurnTiming, WireDialect, WireProtocolError,
+    parse_sse_json_event, read_http_control_status, stream_http_sse,
     write_http_post_empty_with_auth, write_http_post_request_with_auth,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
@@ -133,7 +133,7 @@ impl StreamTransport for MockScriptTransport {
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
         _auth: Option<&ConfinedAuthToken>,
-        _permit: &LoopbackConfinedPermit,
+        _permit: liminika_runtime::LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         self.erase_calls.push(slot_id);
         self.erase_statuses.pop_front().unwrap_or(Ok(404))

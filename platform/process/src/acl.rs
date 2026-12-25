@@ -12,7 +12,7 @@
 use std::collections::hash_map::RandomState;
 #[cfg(windows)]
 use std::hash::BuildHasher as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 #[cfg(windows)]
 use std::sync::OnceLock;
 #[cfg(windows)]
@@ -73,10 +73,77 @@ const fn is_known_os_system_ancestor_symlink(_path: &Path) -> bool {
     false
 }
 
+/// Validates a Windows local disk prefix strictly under Positive-Only Cut (`Prefix::Disk` or
+/// `Prefix::VerbatimDisk` only), rejecting UNC, VerbatimUNC, DeviceNS, and Verbatim namespaces.
+#[inline]
+fn is_allowed_disk_prefix(prefix: Prefix<'_>) -> bool {
+    matches!(prefix, Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+}
+
+#[cfg(windows)]
+fn is_valid_windows_normal_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.chars().any(char::is_control)
+        && !seg.contains(':')
+        && !seg.ends_with('.')
+        && !seg.ends_with(' ')
+}
+
+#[cfg(windows)]
+fn is_valid_windows_bootstrap_dir(val: &std::ffi::OsStr) -> bool {
+    let Some(s) = val.to_str() else {
+        return false;
+    };
+    if s.is_empty() || s.chars().any(char::is_control) {
+        return false;
+    }
+    let path = Path::new(s);
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut saw_disk = false;
+    let mut saw_root = false;
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                if !is_allowed_disk_prefix(p.kind()) {
+                    return false;
+                }
+                saw_disk = true;
+            }
+            Component::RootDir => {
+                if !saw_disk {
+                    return false;
+                }
+                saw_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return false,
+            Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return false;
+                };
+                if !is_valid_windows_normal_segment(seg_str) {
+                    return false;
+                }
+                saw_normal = true;
+            }
+        }
+    }
+    saw_disk && saw_root && saw_normal
+}
+
 /// Validates an executable path for [`crate::VerifiedProcessLauncher`], confining all `std::fs`
 /// and `std::os` metadata inspection to `platform/process/src/acl.rs` (`EA-01`).
 pub(crate) fn validate_executable_path(executable: &Path) -> Result<(), ProcessError> {
     if executable.as_os_str().is_empty() || !executable.is_absolute() {
+        return Err(ProcessError::InvalidPermit);
+    }
+    let Some(raw_str) = executable.to_str() else {
+        return Err(ProcessError::InvalidPermit);
+    };
+    if raw_str.chars().any(char::is_control) {
         return Err(ProcessError::InvalidPermit);
     }
     let components: Vec<Component<'_>> = executable.components().collect();
@@ -89,17 +156,49 @@ pub(crate) fn validate_executable_path(executable: &Path) -> Result<(), ProcessE
     else {
         return Err(ProcessError::InvalidPermit);
     };
+    let mut saw_disk_prefix = false;
+    let mut saw_root_after_disk = false;
     let mut cur = PathBuf::new();
     for (idx, comp) in components.into_iter().enumerate() {
         match comp {
-            Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
+            Component::Prefix(prefix_comp) => {
+                if !is_allowed_disk_prefix(prefix_comp.kind()) {
+                    return Err(ProcessError::InvalidPermit);
+                }
+                saw_disk_prefix = true;
+                cur.push(prefix_comp.as_os_str());
+            }
+            Component::RootDir => {
+                if saw_disk_prefix {
+                    saw_root_after_disk = true;
+                }
+                cur.push(comp.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => return Err(ProcessError::InvalidPermit),
             Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return Err(ProcessError::InvalidPermit);
+                };
+                if seg_str.chars().any(char::is_control) {
+                    return Err(ProcessError::InvalidPermit);
+                }
+                let is_leaf = idx == last_normal_idx;
+                #[cfg(windows)]
+                {
+                    if !is_valid_windows_normal_segment(seg_str) {
+                        return Err(ProcessError::InvalidPermit);
+                    }
+                    if is_leaf {
+                        let lower = seg_str.to_ascii_lowercase();
+                        if lower.len() <= 4 || !lower.ends_with(".exe") {
+                            return Err(ProcessError::InvalidPermit);
+                        }
+                    }
+                }
                 cur.push(seg);
                 let meta = std::fs::symlink_metadata(&cur)
                     .map_err(|e| ProcessError::SpawnFailed(e.kind()))?;
-                let is_leaf = idx == last_normal_idx;
                 if is_symlink_or_reparse_point(&meta) {
                     if is_leaf || !is_known_os_system_ancestor_symlink(&cur) {
                         return Err(ProcessError::InvalidPermit);
@@ -109,6 +208,9 @@ pub(crate) fn validate_executable_path(executable: &Path) -> Result<(), ProcessE
                 }
             }
         }
+    }
+    if saw_disk_prefix && !saw_root_after_disk {
+        return Err(ProcessError::InvalidPermit);
     }
     Ok(())
 }
@@ -120,8 +222,7 @@ pub(crate) fn windows_minimal_bootstrap_env() -> Vec<(&'static str, std::ffi::Os
     let mut vars = Vec::new();
     for key in ["SystemRoot", "WINDIR"] {
         if let Some(val) = std::env::var_os(key)
-            && let Some(s) = val.to_str()
-            && !s.chars().any(char::is_control)
+            && is_valid_windows_bootstrap_dir(&val)
         {
             vars.push((key, val));
         }
@@ -149,9 +250,27 @@ fn reject_reparse_at(path: &Path, depth: usize) -> Result<(), AclEnforceError> {
 fn reject_ancestor_and_leaf_reparse(path: &Path) -> Result<(), AclEnforceError> {
     let mut cur = PathBuf::new();
     let mut depth = 0usize;
+    let mut saw_disk_prefix = false;
+    let mut saw_root_after_disk = false;
     for comp in path.components() {
         match comp {
-            Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
+            Component::Prefix(prefix_comp) => {
+                if !is_allowed_disk_prefix(prefix_comp.kind()) {
+                    return Err(AclEnforceError::PathGuard(
+                        PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::DisallowedNamespacePrefix,
+                        ),
+                    ));
+                }
+                saw_disk_prefix = true;
+                cur.push(prefix_comp.as_os_str());
+            }
+            Component::RootDir => {
+                if saw_disk_prefix {
+                    saw_root_after_disk = true;
+                }
+                cur.push(comp.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 return Err(AclEnforceError::PathGuard(
@@ -159,11 +278,26 @@ fn reject_ancestor_and_leaf_reparse(path: &Path) -> Result<(), AclEnforceError> 
                 ));
             }
             Component::Normal(seg) => {
+                let seg_str = seg
+                    .to_str()
+                    .ok_or(AclEnforceError::PathGuard(PathGuardError::InvalidUtf8))?;
+                if !is_valid_windows_normal_segment(seg_str) {
+                    return Err(AclEnforceError::PathGuard(
+                        PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::DisallowedNamespacePrefix,
+                        ),
+                    ));
+                }
                 cur.push(seg);
                 depth = depth.saturating_add(1);
                 reject_reparse_at(&cur, depth)?;
             }
         }
+    }
+    if saw_disk_prefix && !saw_root_after_disk {
+        return Err(AclEnforceError::PathGuard(
+            PathGuardError::DisallowedPathSyntax(PathSyntaxReason::DriveRelativePath),
+        ));
     }
     Ok(())
 }
@@ -257,27 +391,24 @@ impl Drop for SddlTempDirGuard {
 #[cfg(windows)]
 pub fn resolve_system32_tool(tool_name: &str) -> Result<PathBuf, AclEnforceError> {
     let sys_root = std::env::var_os("SystemRoot").ok_or(AclEnforceError::InvalidSystemRoot)?;
+    if !is_valid_windows_bootstrap_dir(&sys_root) {
+        return Err(AclEnforceError::InvalidSystemRoot);
+    }
     let sys_root_str = sys_root
         .to_str()
         .ok_or(AclEnforceError::InvalidSystemRoot)?;
-    let bytes = sys_root_str.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || !matches!(bytes[2], b'\\' | b'/')
-        || sys_root_str.starts_with(r"\\")
-        || sys_root_str.starts_with("//")
-        || sys_root_str.chars().any(char::is_control)
-    {
-        return Err(AclEnforceError::InvalidSystemRoot);
-    }
-
     let root_path = Path::new(sys_root_str);
     let mut cur = PathBuf::new();
     let mut depth = 0usize;
     for comp in root_path.components() {
         match comp {
-            Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
+            Component::Prefix(prefix_comp) => {
+                if !is_allowed_disk_prefix(prefix_comp.kind()) {
+                    return Err(AclEnforceError::InvalidSystemRoot);
+                }
+                cur.push(prefix_comp.as_os_str());
+            }
+            Component::RootDir => cur.push(comp.as_os_str()),
             Component::Normal(seg) => {
                 cur.push(seg);
                 depth = depth.saturating_add(1);
@@ -1147,6 +1278,74 @@ mod tests {
         enforcer
             .verify_owner_only(&f)
             .expect("verify acl after stripping BA ACE");
+        #[cfg(windows)]
+        {
+            // Positive control: uppercase `.EXE` regular file under a local disk root passes.
+            let ok_upper = dir.join("SAFE_TOOL.EXE");
+            std::fs::write(&ok_upper, b"MZ").expect("write upper exe");
+            assert_eq!(validate_executable_path(&ok_upper), Ok(()));
+
+            // Negative controls: shell scripts (.bat/.cmd), UNC, DeviceNS, ADS, trailing dot/space,
+            // and control chars all fail closed before touching the OS launcher.
+            let bat = dir.join("script.bat");
+            let cmd = dir.join("script.cmd");
+            std::fs::write(&bat, b"@echo off\r\n").expect("write bat");
+            std::fs::write(&cmd, b"@echo off\r\n").expect("write cmd");
+            for bad in [
+                bat.as_path(),
+                cmd.as_path(),
+                Path::new(r"\\attacker\share\evil.exe"),
+                Path::new(r"\\?\UNC\attacker\share\evil.exe"),
+                Path::new(r"\\.\C:\Windows\System32\whoami.exe"),
+                Path::new(r"C:\Windows\System32\whoami.exe:ads"),
+                Path::new(r"C:\Windows\System32\whoami.exe."),
+                Path::new(r"C:\Windows\System32\whoami.exe "),
+                Path::new("C:\\Windows\\System32\\who\x07ami.exe"),
+            ] {
+                assert_eq!(
+                    validate_executable_path(bad),
+                    Err(ProcessError::InvalidPermit),
+                    "expected InvalidPermit for {bad:?}"
+                );
+            }
+
+            // Reparse ancestor walker also rejects UNC / DeviceNS / ADS fail-closed.
+            assert!(matches!(
+                reject_ancestor_and_leaf_reparse(Path::new(r"\\attacker\share\secret.bin")),
+                Err(AclEnforceError::PathGuard(
+                    PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix
+                    )
+                ))
+            ));
+            assert!(matches!(
+                reject_ancestor_and_leaf_reparse(Path::new(r"\\.\C:\secret.bin")),
+                Err(AclEnforceError::PathGuard(
+                    PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix
+                    )
+                ))
+            ));
+
+            // Bootstrap env dir validator accepts local disk SystemRoot and rejects UNC / traversal.
+            assert!(is_valid_windows_bootstrap_dir(std::ffi::OsStr::new(
+                r"C:\Windows"
+            )));
+            for bad_env in [
+                r"\\attacker\Windows",
+                r"\\.\C:\Windows",
+                r"Windows",
+                r"C:\Windows\..\Temp",
+                r"C:\Windows:stream",
+                "C:\\Win\x00dows",
+            ] {
+                assert!(
+                    !is_valid_windows_bootstrap_dir(std::ffi::OsStr::new(bad_env)),
+                    "expected bootstrap dir rejection for {bad_env:?}"
+                );
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1210,6 +1409,74 @@ mod tests {
                 validate_executable_path(&sym),
                 Err(ProcessError::InvalidPermit)
             );
+        }
+
+        #[cfg(windows)]
+        {
+            // Positive control: uppercase `.EXE` regular file under a local disk root passes.
+            let ok_upper = dir.join("SAFE_TOOL.EXE");
+            std::fs::write(&ok_upper, b"MZ").expect("write upper exe");
+            assert_eq!(validate_executable_path(&ok_upper), Ok(()));
+
+            // Negative controls: shell scripts (.bat/.cmd), UNC, DeviceNS, ADS, trailing dot/space,
+            // and control chars all fail closed before touching the OS launcher.
+            let bat = dir.join("script.bat");
+            let cmd = dir.join("script.cmd");
+            std::fs::write(&bat, b"@echo off\r\n").expect("write bat");
+            std::fs::write(&cmd, b"@echo off\r\n").expect("write cmd");
+            for bad in [
+                bat.as_path(),
+                cmd.as_path(),
+                Path::new(r"\\attacker\share\evil.exe"),
+                Path::new(r"\\?\UNC\attacker\share\evil.exe"),
+                Path::new(r"\\.\C:\Windows\System32\whoami.exe"),
+                Path::new(r"C:\Windows\System32\whoami.exe:ads"),
+                Path::new(r"C:\Windows\System32\whoami.exe."),
+                Path::new(r"C:\Windows\System32\whoami.exe "),
+                Path::new("C:\\Windows\\System32\\who\x07ami.exe"),
+            ] {
+                assert_eq!(
+                    validate_executable_path(bad),
+                    Err(ProcessError::InvalidPermit),
+                    "expected InvalidPermit for {bad:?}"
+                );
+            }
+
+            // Reparse ancestor walker also rejects UNC / DeviceNS / ADS fail-closed.
+            assert!(matches!(
+                reject_ancestor_and_leaf_reparse(Path::new(r"\\attacker\share\secret.bin")),
+                Err(AclEnforceError::PathGuard(
+                    PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix
+                    )
+                ))
+            ));
+            assert!(matches!(
+                reject_ancestor_and_leaf_reparse(Path::new(r"\\.\C:\secret.bin")),
+                Err(AclEnforceError::PathGuard(
+                    PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix
+                    )
+                ))
+            ));
+
+            // Bootstrap env dir validator accepts local disk SystemRoot and rejects UNC / traversal.
+            assert!(is_valid_windows_bootstrap_dir(std::ffi::OsStr::new(
+                r"C:\Windows"
+            )));
+            for bad_env in [
+                r"\\attacker\Windows",
+                r"\\.\C:\Windows",
+                r"Windows",
+                r"C:\Windows\..\Temp",
+                r"C:\Windows:stream",
+                "C:\\Win\x00dows",
+            ] {
+                assert!(
+                    !is_valid_windows_bootstrap_dir(std::ffi::OsStr::new(bad_env)),
+                    "expected bootstrap dir rejection for {bad_env:?}"
+                );
+            }
         }
 
         let _ = std::fs::remove_dir_all(&dir);

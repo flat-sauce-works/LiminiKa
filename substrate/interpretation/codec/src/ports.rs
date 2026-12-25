@@ -426,6 +426,18 @@ impl VerifiedLaunchPermit {
     }
 }
 
+/// Maximum bounded extra connection attempts conserved inside a single turn-level [`EgressPermit`]
+/// (1 primary + up to 8 bounded retries/rewinds = 9 max connections per `Clearance<Action>`).
+const MAX_EGRESS_EXTRA_ATTEMPTS: u8 = 8;
+
+/// Maximum bounded extra inference attempts conserved inside a [`LoopbackInferencePermit`]
+/// (1 primary + up to 2 transient `429`/`503` retries = 3 max connections).
+const MAX_CONFINED_INFERENCE_EXTRA_ATTEMPTS: u8 = 2;
+
+/// Maximum bounded extra erase attempts conserved inside a [`LoopbackErasePermit`]
+/// (1 primary dedicated-slot erase + at most 1 secondary mismatched-slot erase = 2 max calls).
+const MAX_CONFINED_ERASE_EXTRA_ATTEMPTS: u8 = 1;
+
 /// Affine (non-`Copy`, non-`Clone`) witness authorizing one loopback network egress operation.
 ///
 /// Can only be minted by consuming an `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] whose
@@ -455,6 +467,7 @@ impl VerifiedLaunchPermit {
 pub struct EgressPermit {
     topology_crc32: u32,
     public_only: bool,
+    remaining_extra_attempts: u8,
 }
 
 impl EgressPermit {
@@ -486,6 +499,7 @@ impl EgressPermit {
         Ok(Self {
             topology_crc32,
             public_only,
+            remaining_extra_attempts: MAX_EGRESS_EXTRA_ATTEMPTS,
         })
     }
 
@@ -501,6 +515,25 @@ impl EgressPermit {
     #[must_use]
     pub const fn is_public_only(&self) -> bool {
         self.public_only
+    }
+
+    /// Splits off one strictly single-use (`0`-retry leaf) [`EgressPermit`] from this turn's
+    /// finite conserved attempt budget for a bounded retry or rewind attempt.
+    ///
+    /// Leaf permits return `None`, guaranteeing strict linear conservation (`<= 9` total
+    /// connections per `Clearance<Action>`) with zero amplification.
+    #[inline]
+    #[must_use]
+    pub fn take_retry_permit(&mut self) -> Option<Self> {
+        if self.remaining_extra_attempts == 0 {
+            return None;
+        }
+        self.remaining_extra_attempts -= 1;
+        Some(Self {
+            topology_crc32: self.topology_crc32,
+            public_only: self.public_only,
+            remaining_extra_attempts: 0,
+        })
     }
 }
 
@@ -575,6 +608,145 @@ impl LoopbackConfinedPermit {
     #[must_use]
     pub const fn topology_crc32(&self) -> u32 {
         self.topology_crc32
+    }
+
+    /// Consumes this turn-level [`LoopbackConfinedPermit`] by value and splits it into two
+    /// disjoint affine phase permits: one [`LoopbackInferencePermit`] for numeric-loopback
+    /// inference and one [`LoopbackErasePermit`] for post-turn `/slots/{id}?action=erase` cleanup.
+    ///
+    /// Even if inference fails or disconnects mid-stream, the caller retains ownership of
+    /// [`LoopbackErasePermit`] to run slot cleanup without ever re-borrowing or reusing a spent
+    /// permit.
+    #[inline]
+    #[must_use]
+    pub const fn split_for_turn(self) -> (LoopbackInferencePermit, LoopbackErasePermit) {
+        let crc = self.topology_crc32;
+        (
+            LoopbackInferencePermit {
+                topology_crc32: crc,
+                remaining_extra_attempts: MAX_CONFINED_INFERENCE_EXTRA_ATTEMPTS,
+            },
+            LoopbackErasePermit {
+                topology_crc32: crc,
+                remaining_extra_attempts: MAX_CONFINED_ERASE_EXTRA_ATTEMPTS,
+            },
+        )
+    }
+}
+
+/// Affine (non-`Copy`, non-`Clone`) phase permit authorizing confined numeric-loopback inference.
+///
+/// Can only be obtained by consuming a [`LoopbackConfinedPermit`] via
+/// [`LoopbackConfinedPermit::split_for_turn`].
+///
+/// 1. Affine move-only reuse is rejected (`E0382`):
+///
+/// ```compile_fail,E0382
+/// use liminika_codec::LoopbackInferencePermit;
+///
+/// fn consume(_: LoopbackInferencePermit) {}
+/// fn cannot_reuse(p: LoopbackInferencePermit) {
+///     consume(p);
+///     consume(p);
+/// }
+/// ```
+///
+/// 2. Cannot be substituted for [`LoopbackErasePermit`] or [`EgressPermit`] (`E0308`):
+///
+/// ```compile_fail,E0308
+/// use liminika_codec::{LoopbackErasePermit, LoopbackInferencePermit};
+///
+/// fn require_erase(_: LoopbackErasePermit) {}
+/// fn reject_phase_swap(p: LoopbackInferencePermit) {
+///     require_erase(p);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoopbackInferencePermit {
+    topology_crc32: u32,
+    remaining_extra_attempts: u8,
+}
+
+impl LoopbackInferencePermit {
+    /// Returns the bound `topology_crc32`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn topology_crc32(&self) -> u32 {
+        self.topology_crc32
+    }
+
+    /// Splits off one strictly single-use (`0`-retry leaf) [`LoopbackInferencePermit`] for a
+    /// bounded transient `429`/`503` retry attempt (`<= 3` total attempts per turn).
+    #[inline]
+    #[must_use]
+    pub fn take_retry_permit(&mut self) -> Option<Self> {
+        if self.remaining_extra_attempts == 0 {
+            return None;
+        }
+        self.remaining_extra_attempts -= 1;
+        Some(Self {
+            topology_crc32: self.topology_crc32,
+            remaining_extra_attempts: 0,
+        })
+    }
+}
+
+/// Affine (non-`Copy`, non-`Clone`) phase permit authorizing confined post-turn KV slot erase
+/// (`POST /slots/{id}?action=erase`) strictly over numeric loopback.
+///
+/// Can only be obtained by consuming a [`LoopbackConfinedPermit`] via
+/// [`LoopbackConfinedPermit::split_for_turn`].
+///
+/// 1. Affine move-only reuse is rejected (`E0382`):
+///
+/// ```compile_fail,E0382
+/// use liminika_codec::LoopbackErasePermit;
+///
+/// fn consume(_: LoopbackErasePermit) {}
+/// fn cannot_reuse(p: LoopbackErasePermit) {
+///     consume(p);
+///     consume(p);
+/// }
+/// ```
+///
+/// 2. Cannot be substituted for [`LoopbackInferencePermit`] or [`EgressPermit`] (`E0308`):
+///
+/// ```compile_fail,E0308
+/// use liminika_codec::{LoopbackErasePermit, LoopbackInferencePermit};
+///
+/// fn require_infer(_: LoopbackInferencePermit) {}
+/// fn reject_phase_swap(p: LoopbackErasePermit) {
+///     require_infer(p);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoopbackErasePermit {
+    topology_crc32: u32,
+    remaining_extra_attempts: u8,
+}
+
+impl LoopbackErasePermit {
+    /// Returns the bound `topology_crc32`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn topology_crc32(&self) -> u32 {
+        self.topology_crc32
+    }
+
+    /// Splits off one strictly single-use (`0`-retry leaf) [`LoopbackErasePermit`] when a
+    /// server-assigned `observed_slot` differs from `dedicated_slot_id` and both slots require
+    /// best-effort cleanup (`<= 2` total erase calls per turn).
+    #[inline]
+    #[must_use]
+    pub fn take_secondary_erase_permit(&mut self) -> Option<Self> {
+        if self.remaining_extra_attempts == 0 {
+            return None;
+        }
+        self.remaining_extra_attempts -= 1;
+        Some(Self {
+            topology_crc32: self.topology_crc32,
+            remaining_extra_attempts: 0,
+        })
     }
 }
 

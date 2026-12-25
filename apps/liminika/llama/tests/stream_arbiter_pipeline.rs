@@ -19,10 +19,10 @@ use liminika_kernel::{PhysicalBoundSpec, ValidatedTopology};
 use liminika_liminal::{POLICY_TAG_SECRET, PolicyTag, RESTRICT_NO_EGRESS};
 use liminika_llama::{
     ArbiterAction, ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedAuthToken,
-    FinishReason, LlamaClientError, LlamaSidecarClient, LoopbackConfinedPermit, LoopbackEndpoint,
-    LoopbackTarget, MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR, PublicCompletionRequest,
-    SidecarClientConfig, SsePostParams, StreamArbiter, StreamControl, StreamTransport, TokenEvent,
-    TransportTurnTiming, WireDialect, compute_entropy_and_margin, default_stream_arbiter_policy,
+    FinishReason, LlamaClientError, LlamaSidecarClient, LoopbackEndpoint, LoopbackTarget,
+    MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR, PublicCompletionRequest, SidecarClientConfig,
+    SsePostParams, StreamArbiter, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming,
+    WireDialect, compute_entropy_and_margin, default_stream_arbiter_policy,
     default_stream_arbiter_topology, latency_sample_to_axis_reading, stream_http_sse,
 };
 use liminika_llm::confinement::{BoundaryTextItem, PackScope, PublicText};
@@ -302,7 +302,7 @@ impl StreamTransport for ArbiterMockTransport {
         _endpoint: LoopbackEndpoint,
         _slot_id: u32,
         _auth: Option<&ConfinedAuthToken>,
-        _permit: &LoopbackConfinedPermit,
+        _permit: liminika_runtime::LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         Ok(200)
     }

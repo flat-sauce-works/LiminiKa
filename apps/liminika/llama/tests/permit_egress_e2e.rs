@@ -105,7 +105,7 @@ fn real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forge
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let port = listener.local_addr().expect("local addr").port();
     let server = thread::spawn(move || {
-        for expected in [b"PING", b"CONF"] {
+        for expected in [b"PING", b"CONF", b"ERAS"] {
             let (mut sock, _) = listener.accept().expect("accept loopback client");
             let mut buf = [0u8; 4];
             sock.read_exact(&mut buf).expect("read ping");
@@ -123,7 +123,7 @@ fn real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forge
     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
     let ep = LoopbackEndpoint::ipv4_loopback(port).expect("valid loopback endpoint");
     let mut stream = conn
-        .connect_with_permit(ep, &permit)
+        .connect_with_permit(ep, permit)
         .expect("loopback connect with verified EgressPermit must succeed");
     stream.write_all(b"PING").expect("write ping");
     let mut reply = [0u8; 4];
@@ -140,13 +140,24 @@ fn real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forge
         LoopbackConfinedPermit::from_action_clearance(confined_action, 0xCAFE_BABE)
             .expect("confined action mints LoopbackConfinedPermit");
     assert_eq!(confined_permit.topology_crc32(), 0xCAFE_BABE);
+    let (infer_permit, erase_permit) = confined_permit.split_for_turn();
+    assert_eq!(infer_permit.topology_crc32(), 0xCAFE_BABE);
+    assert_eq!(erase_permit.topology_crc32(), 0xCAFE_BABE);
     let mut conf_stream = conn
-        .connect_confined_loopback(ep, &confined_permit)
-        .expect("loopback connect with verified LoopbackConfinedPermit must succeed");
+        .connect_confined_inference(ep, infer_permit)
+        .expect("loopback connect with verified LoopbackInferencePermit must succeed");
     conf_stream.write_all(b"CONF").expect("write confined ping");
     conf_stream.read_exact(&mut reply).expect("read pong");
     assert_eq!(&reply, b"PONG");
     conf_stream.shutdown_both();
+
+    let mut erase_stream = conn
+        .connect_confined_erase(ep, erase_permit)
+        .expect("loopback connect with verified LoopbackErasePermit must succeed");
+    erase_stream.write_all(b"ERAS").expect("write erase ping");
+    erase_stream.read_exact(&mut reply).expect("read pong");
+    assert_eq!(&reply, b"PONG");
+    erase_stream.shutdown_both();
     server.join().expect("server thread");
 
     // F-11: `run_public_turn` rejects an EgressPermit with `public_only == false` fail-closed

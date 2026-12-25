@@ -40,34 +40,50 @@ pub(crate) const MAX_PREFIX_TAIL_SLACK: usize = 256;
 /// Exact byte width of the leading `struct_size: u32` prefix header (`4` bytes).
 pub(crate) const PREFIX_HEAD_BYTES: usize = size_of::<u32>();
 
-/// Validates non-null, alignment, and `MIN_PREFIX_SIZE` disjointness for a versioned output POD
-/// and returns its leading `u32` `struct_size` pointer for audited reading via
-/// [`read_slice_bounded`].
-#[inline]
-pub(crate) fn prefix_head_ptr<T: PrefixPod>(
-    ptr: *mut T,
-    disjoint_ranges: &[(usize, usize)],
-) -> Result<*const u32, LmnkStatus> {
-    check_ptr_align(ptr)?;
-    check_disjoint((ptr.addr(), T::MIN_PREFIX_SIZE), disjoint_ranges)?;
-    debug_assert!(size_of::<T>() >= PREFIX_HEAD_BYTES);
-    debug_assert!(align_of::<T>() >= align_of::<u32>());
-    Ok(ptr.cast::<u32>())
+/// Stage 1: verifies that a required pointer is non-null (`-2`) without checking alignment or
+/// dereferencing.
+#[inline(always)]
+pub(crate) fn check_non_null<T>(ptr: *const T) -> Result<(), LmnkStatus> {
+    if ptr.is_null() {
+        return Err(LMNK_ERR_NULL_POINTER);
+    }
+    Ok(())
 }
 
-/// Validates non-null, alignment, and `MIN_PREFIX_SIZE` disjointness for a versioned input POD
-/// and returns its leading `u32` `struct_size` pointer for audited reading via
-/// [`read_slice_bounded`].
-#[inline]
-pub(crate) fn prefix_const_head_ptr<T: PrefixPod>(
-    ptr: *const T,
-    disjoint_ranges: &[(usize, usize)],
-) -> Result<*const u32, LmnkStatus> {
-    check_ptr_align(ptr)?;
-    check_disjoint((ptr.addr(), T::MIN_PREFIX_SIZE), disjoint_ranges)?;
+/// Stage 2: verifies that a non-null pointer satisfies its natural alignment (`-3`).
+#[inline(always)]
+pub(crate) fn check_aligned<T>(ptr: *const T) -> Result<(), LmnkStatus> {
+    if !ptr.is_aligned() {
+        return Err(LMNK_ERR_ALIGNMENT);
+    }
+    Ok(())
+}
+
+/// Stage 2: verifies natural alignment (`-3`) for an optional pointer when non-null.
+#[inline(always)]
+pub(crate) fn check_optional_aligned<T>(ptr: *const T) -> Result<(), LmnkStatus> {
+    if !ptr.is_null() && !ptr.is_aligned() {
+        return Err(LMNK_ERR_ALIGNMENT);
+    }
+    Ok(())
+}
+
+/// Stage 3: casts an already non-null, aligned versioned POD pointer to its immutable leading
+/// `u32` `struct_size` head pointer (provenance-preserving, zero overlap check yet).
+#[inline(always)]
+pub(crate) fn prefix_head_u32_ptr<T: PrefixPod>(ptr: *const T) -> *const u32 {
     debug_assert!(size_of::<T>() >= PREFIX_HEAD_BYTES);
     debug_assert!(align_of::<T>() >= align_of::<u32>());
-    Ok(ptr.cast::<u32>())
+    ptr.cast::<u32>()
+}
+
+/// Stage 3: casts an already non-null, aligned versioned mutable POD pointer to its immutable
+/// leading `u32` `struct_size` head pointer (provenance-preserving, zero `&mut` borrow yet).
+#[inline(always)]
+pub(crate) fn prefix_mut_head_u32_ptr<T: PrefixPod>(ptr: *mut T) -> *const u32 {
+    debug_assert!(size_of::<T>() >= PREFIX_HEAD_BYTES);
+    debug_assert!(align_of::<T>() >= align_of::<u32>());
+    ptr.cast::<u32>()
 }
 
 /// Casts an already-validated const POD pointer to `*const u8` (provenance-preserving).
@@ -103,13 +119,8 @@ pub(crate) const fn max_prefix_size<T>() -> usize {
 /// Checks that `ptr` is non-null and properly aligned for `T` without forming a reference.
 #[inline]
 pub(crate) fn check_ptr_align<T>(ptr: *const T) -> Result<(), LmnkStatus> {
-    if ptr.is_null() {
-        return Err(LMNK_ERR_NULL_POINTER);
-    }
-    if !ptr.is_aligned() {
-        return Err(LMNK_ERR_ALIGNMENT);
-    }
-    Ok(())
+    check_non_null(ptr)?;
+    check_aligned(ptr)
 }
 
 /// Returns `true` when byte ranges `[a_addr, a_addr + a_bytes)` and
@@ -141,13 +152,12 @@ pub(crate) fn check_disjoint(
     Ok(())
 }
 
-/// Validates the single-element `struct_size` head read at `ptr` against Prefix-Compat bounds
-/// `[MIN_PREFIX_SIZE, size_of::<T>() + 256]` and full `caller_size`-width disjointness.
+/// Stage 3: validates the immutable single-element `struct_size` head read at `ptr_addr` against
+/// Prefix-Compat bounds `[MIN_PREFIX_SIZE, size_of::<T>() + 256]` (`-4`) prior to Stage 4 overlap.
 #[inline]
-pub(crate) fn validate_prefix_size<T: PrefixPod>(
+pub(crate) fn validate_prefix_head<T: PrefixPod>(
     ptr_addr: usize,
     head: &[u32],
-    disjoint_ranges: &[(usize, usize)],
 ) -> Result<usize, LmnkStatus> {
     if head.len() != 1 || head.as_ptr().addr() != ptr_addr {
         return Err(LMNK_ERR_STRUCT_SIZE);
@@ -156,37 +166,31 @@ pub(crate) fn validate_prefix_size<T: PrefixPod>(
     if caller_size < T::MIN_PREFIX_SIZE || caller_size > max_prefix_size::<T>() {
         return Err(LMNK_ERR_STRUCT_SIZE);
     }
-    check_disjoint((ptr_addr, caller_size), disjoint_ranges)?;
     Ok(caller_size)
 }
 
-/// Returns the `(addr, byte_len)` span of an acquired [`OutPrefixSlot`].
-#[inline(always)]
-pub(crate) fn out_slot_range<T>(slot: &OutPrefixSlot<'_, T>) -> (usize, usize) {
-    (slot.raw.as_ptr().addr(), slot.raw.len())
-}
-
-/// Returns the `(addr, byte_len)` span of an optional [`OutPrefixSlot`] (`(0, 0)` when `None`).
-#[inline(always)]
-pub(crate) fn opt_out_slot_range<T>(slot: &Option<OutPrefixSlot<'_, T>>) -> (usize, usize) {
-    match slot {
-        Some(s) => out_slot_range(s),
-        None => (0, 0),
-    }
-}
-
-/// Validates reserved bytes, non-zero per-section lengths, cumulative `MAX_CONTAINER_BYTES` cap,
-/// and payload pointer non-null/alignment across all `raw_sections` BEFORE checking disjointness
-/// so cumulative oversized requests fail deterministically with [`LMNK_ERR_INVALID_ARGUMENT`]
-/// regardless of stack address layout.
+/// Nested pointer sub-stage for `lmnk_container_write`: validates all `raw_sections` in strict
+/// canonical order:
+/// 1. Every `entry.payload` non-null (`-2`),
+/// 2. Every `entry.reserved == 0`, `1 <= payload_len <= MAX_CONTAINER_BYTES`, and cumulative
+///    `sum(payload_len) <= MAX_CONTAINER_BYTES` (`-1`),
+/// 3. Every `entry.payload[..payload_len]` disjoint from `[out_range, written_range]` (`-7`,
+///    preserving read-only `payload[i] == payload[j]` sharing).
 #[inline]
-pub(crate) fn validate_section_entries_bounds(
+pub(crate) fn validate_section_entries_staged(
     raw_sections: &[LmnkSectionInput],
+    out_range: (usize, usize),
+    written_range: (usize, usize),
 ) -> Result<(), LmnkStatus> {
-    let mut total_payload_bytes = 0usize;
     let mut i = 0usize;
     while i < raw_sections.len() {
-        let entry = raw_sections[i];
+        check_non_null(raw_sections[i].payload)?;
+        i += 1;
+    }
+    let mut total_payload_bytes = 0usize;
+    let mut j = 0usize;
+    while j < raw_sections.len() {
+        let entry = raw_sections[j];
         if entry.reserved != 0 || entry.payload_len == 0 || entry.payload_len > MAX_CONTAINER_BYTES
         {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
@@ -195,33 +199,18 @@ pub(crate) fn validate_section_entries_bounds(
         if total_payload_bytes > MAX_CONTAINER_BYTES {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
-        check_ptr_align(entry.payload)?;
-        i += 1;
+        j += 1;
+    }
+    let mut k = 0usize;
+    while k < raw_sections.len() {
+        let entry = raw_sections[k];
+        check_disjoint(
+            (entry.payload.addr(), entry.payload_len),
+            &[out_range, written_range],
+        )?;
+        k += 1;
     }
     Ok(())
-}
-
-/// Validates a single [`LmnkSectionInput`] entry's reserved member, non-zero payload length,
-/// cumulative `MAX_CONTAINER_BYTES` cap, alignment, and disjointness against output buffers.
-#[inline]
-pub(crate) fn validate_section_entry(
-    entry: LmnkSectionInput,
-    total_payload_bytes: &mut usize,
-    out_range: (usize, usize),
-    written_range: (usize, usize),
-) -> Result<(), LmnkStatus> {
-    if entry.reserved != 0 || entry.payload_len == 0 || entry.payload_len > MAX_CONTAINER_BYTES {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    }
-    *total_payload_bytes = total_payload_bytes.saturating_add(entry.payload_len);
-    if *total_payload_bytes > MAX_CONTAINER_BYTES {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    }
-    check_ptr_align(entry.payload)?;
-    check_disjoint(
-        (entry.payload.addr(), entry.payload_len),
-        &[out_range, written_range],
-    )
 }
 
 /// Safely decodes a `struct_size`-prefixed input byte slice via bidirectional Prefix-Compat (`0 unsafe`):
@@ -407,16 +396,22 @@ pub(crate) fn decode_kernel_policy(raw: &LmnkKernelPolicy) -> Result<KernelPolic
     Ok(policy)
 }
 
-/// Safe zero-`unsafe` `lmnk_kernel_step` pre-borrow validator enforcing the unified priority order
-/// (policy `-14` -> topology `-11` -> step args / wire observations / scope `-1`) strictly BEFORE
-/// forming `&mut KernelState`.
+/// Safe zero-`unsafe` `lmnk_kernel_step` pre-borrow validator enforcing the canonical priority
+/// order strictly BEFORE forming `&mut KernelState`:
+/// 1. Stage 5 (`-1`): reserved bytes across policy/step params, scalar bounds, and `PortObservation`
+///    wire validity.
+/// 2. Stage 6 (`-14` -> `-11`): domain policy validation, then `SpaceTopology` structural/TCAM
+///    validation, followed by topology-dependent `scope.is_valid(valid_port_mask)` (`-1`).
 pub(crate) fn validate_kernel_step_pre_borrow<'a>(
     topo: &'a SpaceTopology,
     policy_val: &LmnkKernelPolicy,
     step_params: &LmnkKernelStepParams,
 ) -> Result<(ValidatedTopologyRef<'a>, KernelPolicy), LmnkStatus> {
-    let decoded_policy = decode_kernel_policy(policy_val)?;
-    if step_params.reserved != 0
+    if policy_val.reserved != [0; 7]
+        || policy_val.reserved_tail != 0
+        || policy_val.bound_spec.reserved != 0
+        || policy_val.contact_lens.reserved != 0
+        || step_params.reserved != 0
         || step_params.reserved_tail != 0
         || step_params.external_fault > 1
         || step_params.load_sample_q15 > Q15_UNIT
@@ -437,6 +432,7 @@ pub(crate) fn validate_kernel_step_pre_borrow<'a>(
         }
         p += 1;
     }
+    let decoded_policy = decode_kernel_policy(policy_val)?;
     let Ok(validated_topo) = ValidatedTopologyRef::try_from_ref(topo) else {
         return Err(LMNK_ERR_TOPOLOGY_INVALID);
     };
@@ -742,12 +738,14 @@ mod tests {
         ptr: *const T,
         disjoint: &[(usize, usize)],
     ) -> Result<T, LmnkStatus> {
-        let hp = prefix_const_head_ptr(ptr, disjoint)?;
+        check_non_null(ptr)?;
+        check_aligned(ptr)?;
+        let hp = prefix_head_u32_ptr(ptr);
         // SAFETY: Test helper delegates to audited `read_slice_bounded`.
-        let head = unsafe {
-            read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, disjoint)
-        }?;
-        let caller_size = validate_prefix_size::<T>(ptr.addr(), head, disjoint)?;
+        let head =
+            unsafe { read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[]) }?;
+        let caller_size = validate_prefix_head::<T>(ptr.addr(), head)?;
+        check_disjoint((ptr.addr(), caller_size), disjoint)?;
         // SAFETY: `caller_size` bounds and disjointness verified above.
         let raw = unsafe {
             read_slice_bounded(
@@ -755,7 +753,7 @@ mod tests {
                 caller_size,
                 max_prefix_size::<T>(),
                 LMNK_ERR_STRUCT_SIZE,
-                disjoint,
+                &[],
             )
         }?;
         decode_prefix_input::<T>(raw)
@@ -766,20 +764,17 @@ mod tests {
         ptr: *mut T,
         disjoint: &[(usize, usize)],
     ) -> Result<OutPrefixSlot<'a, T>, LmnkStatus> {
-        let hp = prefix_head_ptr(ptr, disjoint)?;
+        check_non_null(ptr)?;
+        check_aligned(ptr)?;
+        let hp = prefix_mut_head_u32_ptr(ptr);
         // SAFETY: Test helper delegates to audited `read_slice_bounded` and `raw_mut_uninit_bytes`.
-        let head = unsafe {
-            read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, disjoint)
-        }?;
-        let caller_size = validate_prefix_size::<T>(ptr.addr(), head, disjoint)?;
+        let head =
+            unsafe { read_slice_bounded(hp, 1, PREFIX_HEAD_BYTES, LMNK_ERR_STRUCT_SIZE, &[]) }?;
+        let caller_size = validate_prefix_head::<T>(ptr.addr(), head)?;
+        check_disjoint((ptr.addr(), caller_size), disjoint)?;
         // SAFETY: `caller_size` bounds and disjointness verified above.
         let raw = unsafe {
-            raw_mut_uninit_bytes(
-                out_bytes_ptr(ptr),
-                caller_size,
-                max_prefix_size::<T>(),
-                disjoint,
-            )
+            raw_mut_uninit_bytes(out_bytes_ptr(ptr), caller_size, max_prefix_size::<T>(), &[])
         }?;
         Ok(OutPrefixSlot::from_versioned_bytes(raw))
     }

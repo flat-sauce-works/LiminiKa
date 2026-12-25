@@ -28,7 +28,10 @@ use liminika_llm::wire::{
 };
 use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::LoopbackEndpoint;
-use liminika_runtime::{AxisId, AxisReading, EgressPermit, LoopbackConfinedPermit};
+use liminika_runtime::{
+    AxisId, AxisReading, EgressPermit, LoopbackConfinedPermit, LoopbackErasePermit,
+    LoopbackInferencePermit,
+};
 
 use crate::error::{HttpError, LlamaClientError};
 use crate::loopback_target_to_endpoint;
@@ -58,16 +61,41 @@ pub struct TransportTurnTiming {
     pub mean_itl_ms: Option<u32>,
 }
 
-/// Borrowed zone-typed permit authorizing one physical loopback connection inside a turn.
-#[derive(Debug, Clone, Copy)]
-pub enum LoopbackPermitRef<'a> {
+/// Move-only zone-typed affine permit authorizing one physical loopback connection attempt.
+#[derive(Debug)]
+pub enum LoopbackAttemptPermit {
     /// Public-zone loopback egress authorization.
-    Public(&'a EgressPermit),
+    Public(EgressPermit),
     /// Confined numeric-loopback inference authorization.
-    Confined(&'a LoopbackConfinedPermit),
+    ConfinedInference(LoopbackInferencePermit),
 }
 
-/// Borrowed parameters for a single loopback HTTP/SSE `POST` attempt.
+impl LoopbackAttemptPermit {
+    /// Splits off one single-use leaf permit from the conserved turn retry budget.
+    #[inline]
+    fn take_retry_permit(&mut self) -> Option<Self> {
+        match self {
+            Self::Public(p) => p.take_retry_permit().map(Self::Public),
+            Self::ConfinedInference(p) => p.take_retry_permit().map(Self::ConfinedInference),
+        }
+    }
+}
+
+/// Draws the next affine single-attempt permit from `slot`, splitting a leaf retry permit while
+/// extra budget remains and moving the final permit out on the last attempt.
+#[inline]
+fn take_next_attempt_permit(
+    slot: &mut Option<LoopbackAttemptPermit>,
+) -> Result<LoopbackAttemptPermit, LlamaClientError> {
+    if let Some(current) = slot.as_mut()
+        && let Some(leaf) = current.take_retry_permit()
+    {
+        return Ok(leaf);
+    }
+    slot.take().ok_or(LlamaClientError::FailClosedAborted)
+}
+
+/// Parameters for a single loopback HTTP/SSE `POST` attempt (consuming `permit` by value).
 pub struct SsePostParams<'a> {
     /// Validated numeric loopback endpoint.
     pub endpoint: LoopbackEndpoint,
@@ -77,8 +105,8 @@ pub struct SsePostParams<'a> {
     pub body: &'a [u8],
     /// Optional validated Move-only bearer authentication token.
     pub auth: Option<&'a ConfinedAuthToken>,
-    /// Zone-typed Clearance-minted permit authorizing this loopback socket connection.
-    pub permit: LoopbackPermitRef<'a>,
+    /// Move-only zone-typed Clearance-minted permit authorizing this loopback socket connection.
+    pub permit: LoopbackAttemptPermit,
     /// Target inference streaming dialect.
     pub dialect: WireDialect,
     /// Hard cumulative response byte ceiling.
@@ -88,8 +116,8 @@ pub struct SsePostParams<'a> {
 /// Abstract stream transport separating pure client logic (`0 std::net`) from physical loopback
 /// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
 pub trait StreamTransport: Send {
-    /// Sends a `POST` request described by `params` (carrying a Clearance-minted
-    /// [`LoopbackPermitRef`] and optional [`ConfinedAuthToken`]) and streams decoded
+    /// Sends a `POST` request described by `params` (consuming a Clearance-minted
+    /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedAuthToken`]) and streams decoded
     /// [`TokenEvent`] chunks to `on_event`.
     fn execute_sse_post(
         &mut self,
@@ -97,14 +125,15 @@ pub trait StreamTransport: Send {
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError>;
 
-    /// Sends a `POST /slots/{slot_id}?action=erase` control call authorized by `permit` with
-    /// optional [`ConfinedAuthToken`] bearer header, returning the raw HTTP status.
+    /// Sends a `POST /slots/{slot_id}?action=erase` control call by consuming a move-only
+    /// [`LoopbackErasePermit`] with optional [`ConfinedAuthToken`] bearer header, returning the
+    /// raw HTTP status.
     fn post_slot_erase(
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
-        permit: &LoopbackConfinedPermit,
+        permit: LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError>;
 }
 
@@ -353,13 +382,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         }
         let endpoint = loopback_target_to_endpoint(request.target)?;
         let force_no_cache = self.kv_tainted_by_confined;
-        let permit_ref = LoopbackPermitRef::Public(&permit);
+        let permit_slot = LoopbackAttemptPermit::Public(permit);
         let (text, attempts, timing) = if self.auth_token.is_some() {
             let wire_body = request.encode_confined_wire_body(force_no_cache)?;
             let outcome = self.execute_with_bounded_retry(
                 endpoint,
                 OutboundPayload::Confined(&wire_body),
-                permit_ref,
+                permit_slot,
                 request.dialect,
                 PackScope::PublicOnly,
                 sink,
@@ -371,7 +400,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             self.execute_with_bounded_retry(
                 endpoint,
                 OutboundPayload::Plain(&body),
-                permit_ref,
+                permit_slot,
                 request.dialect,
                 PackScope::PublicOnly,
                 sink,
@@ -433,10 +462,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             DiagnosticEventCode::KvTaintLatched,
         ));
 
+        let (inference_permit, mut erase_permit) = permit.split_for_turn();
         let outcome = self.execute_with_bounded_retry(
             endpoint,
             OutboundPayload::Confined(&body),
-            LoopbackPermitRef::Confined(&permit),
+            LoopbackAttemptPermit::ConfinedInference(inference_permit),
             request.dialect,
             PackScope::LocalInclusive,
             sink,
@@ -460,18 +490,23 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             && slot_verified;
 
         if let Some(slot_id) = request.dedicated_slot_id {
-            self.try_erase_kv_slot(endpoint, slot_id, allow_clear, &permit, sink);
             if let Some(actual_slot) = observed_slot
                 && actual_slot != slot_id
             {
-                // Best-effort cleanup of the unexpected slot the server actually used, while
-                // preserving the fail-closed KV taint latch (`allow_clear = false`).
-                self.try_erase_kv_slot(endpoint, actual_slot, false, &permit, sink);
+                let secondary = erase_permit.take_secondary_erase_permit();
+                self.try_erase_kv_slot(endpoint, slot_id, allow_clear, erase_permit, sink);
+                if let Some(secondary_permit) = secondary {
+                    // Best-effort cleanup of the unexpected slot the server actually used, while
+                    // preserving the fail-closed KV taint latch (`allow_clear = false`).
+                    self.try_erase_kv_slot(endpoint, actual_slot, false, secondary_permit, sink);
+                }
+            } else {
+                self.try_erase_kv_slot(endpoint, slot_id, allow_clear, erase_permit, sink);
             }
         } else if let Some(actual_slot) = observed_slot {
             // Even when no dedicated slot was pre-assigned, best-effort erase the server-assigned
             // KV slot while preserving the fail-closed KV taint latch (`allow_clear = false`).
-            self.try_erase_kv_slot(endpoint, actual_slot, false, &permit, sink);
+            self.try_erase_kv_slot(endpoint, actual_slot, false, erase_permit, sink);
         }
 
         let (text, attempts, timing) = outcome?;
@@ -521,6 +556,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         arbiter.reset_for_new_turn();
         let endpoint = loopback_target_to_endpoint(base_request.target)?;
         let mut active_req = base_request.clone();
+        let mut permit_slot = Some(LoopbackAttemptPermit::Public(permit));
         let mut total_attempts = 0u8;
         let mut rewinds_performed = 0u8;
 
@@ -548,11 +584,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 let mut accumulated = String::new();
                 let mut pending_repack = None;
                 let mut fail_closed = false;
+                let attempt_permit = take_next_attempt_permit(&mut permit_slot)?;
 
                 let res = self.send_sse_attempt(
                     endpoint,
                     payload,
-                    LoopbackPermitRef::Public(&permit),
+                    attempt_permit,
                     active_req.dialect,
                     &mut |ev| {
                         if ev.is_done_marker {
@@ -647,7 +684,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         &mut self,
         endpoint: LoopbackEndpoint,
         payload: OutboundPayload<'_>,
-        permit: LoopbackPermitRef<'_>,
+        permit: LoopbackAttemptPermit,
         dialect: WireDialect,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
@@ -675,26 +712,29 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         &mut self,
         endpoint: LoopbackEndpoint,
         payload: OutboundPayload<'_>,
-        permit: LoopbackPermitRef<'_>,
+        permit: LoopbackAttemptPermit,
         dialect: WireDialect,
         scope: PackScope,
         sink: &mut S,
     ) -> Result<(String, u8, TransportTurnTiming), LlamaClientError> {
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
         let scrub_on_err = scope == PackScope::LocalInclusive;
+        let mut permit_slot = Some(permit);
         let mut attempt = 0u8;
         loop {
             attempt = attempt.saturating_add(1);
             let mut text = PartialTextGuard::new(scrub_on_err);
-            let res = self.send_sse_attempt(endpoint, payload, permit, dialect, &mut |mut ev| {
-                if !ev.is_done_marker {
-                    text.push_str(&ev.text);
-                }
-                if scrub_on_err {
-                    ev.scrub();
-                }
-                Ok(StreamControl::Continue)
-            });
+            let attempt_permit = take_next_attempt_permit(&mut permit_slot)?;
+            let res =
+                self.send_sse_attempt(endpoint, payload, attempt_permit, dialect, &mut |mut ev| {
+                    if !ev.is_done_marker {
+                        text.push_str(&ev.text);
+                    }
+                    if scrub_on_err {
+                        ev.scrub();
+                    }
+                    Ok(StreamControl::Continue)
+                });
             match res {
                 Ok(timing) => return Ok((text.into_string(), attempt, timing)),
                 Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
@@ -730,7 +770,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         allow_clear: bool,
-        permit: &LoopbackConfinedPermit,
+        permit: LoopbackErasePermit,
         sink: &mut S,
     ) {
         let epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);

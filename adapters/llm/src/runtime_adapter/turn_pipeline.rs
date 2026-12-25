@@ -70,7 +70,7 @@ impl From<&SidecarTurnInput> for TurnControlFlags {
 }
 
 pub(super) struct PreparedTurnFeatures {
-    pub(super) residual: Vec<f32>,
+    pub(super) residual: crate::confinement::ScrubF32VecGuard,
     pub(super) residual_ratio: f32,
     pub(super) neutral_coherence: f32,
     pub(super) locality_sig: u32,
@@ -92,40 +92,57 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Computes a deterministic, `.lmnkc`-free 32-bit character-trigram Rademacher SimHash for
-/// sidecar prompt text across both ASCII and non-ASCII (e.g., Japanese/CJK) scripts.
+/// Computes a deterministic, `.lmnkc`-free, zero-heap 32-bit character-trigram Rademacher SimHash
+/// for sidecar prompt text across both ASCII and non-ASCII (e.g., Japanese/CJK) scripts.
 ///
-/// Returns `0` strictly for empty or whitespace-only text; non-empty text always produces a
-/// non-zero 32-bit locality signature preserving trigram overlap under Hamming distance.
+/// Uses a fixed `[u32; 3]` stack sliding window (`0` heap allocations, zero unscrubbed heap
+/// buffers on confined prompts). Returns `0` strictly for empty or whitespace-only text; non-empty
+/// text always produces a non-zero 32-bit locality signature preserving trigram overlap under
+/// Hamming distance.
 #[must_use]
 pub fn sidecar_text_locality_sig(text: &str) -> u32 {
-    let chars: Vec<u32> = text
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| c.to_ascii_lowercase() as u32)
-        .collect();
-    if chars.is_empty() {
-        return 0;
-    }
     let mut acc = [0i32; 32];
-    if chars.len() >= 3 {
-        for win in chars.windows(3) {
-            let key = (u64::from(win[0]) << 42)
-                ^ (u64::from(win[1]) << 21)
-                ^ u64::from(win[2])
-                ^ 0x51DE_CA20_7369_6701;
-            let mask = (splitmix64(key) >> 32) as u32;
-            for (b, slot) in acc.iter_mut().enumerate() {
-                if ((mask >> b) & 1) != 0 {
-                    *slot += 1;
-                } else {
-                    *slot -= 1;
-                }
+    let mut win = [0u32; 3];
+    let mut count = 0usize;
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let v = ch.to_ascii_lowercase() as u32;
+        if count < 2 {
+            win[count] = v;
+            count += 1;
+            continue;
+        }
+        if count == 2 {
+            win[2] = v;
+            count = 3;
+        } else {
+            win[0] = win[1];
+            win[1] = win[2];
+            win[2] = v;
+        }
+        let key = (u64::from(win[0]) << 42)
+            ^ (u64::from(win[1]) << 21)
+            ^ u64::from(win[2])
+            ^ 0x51DE_CA20_7369_6701;
+        let mask = (splitmix64(key) >> 32) as u32;
+        for (b, slot) in acc.iter_mut().enumerate() {
+            if ((mask >> b) & 1) != 0 {
+                *slot += 1;
+            } else {
+                *slot -= 1;
             }
         }
-    } else {
+    }
+
+    if count == 0 {
+        return 0;
+    }
+    if count < 3 {
         let mut key = 0x51DE_CA20_7369_6702u64;
-        for &c in &chars {
+        for &c in &win[..count] {
             key = splitmix64(key ^ u64::from(c));
         }
         let mask = (key >> 32) as u32;
@@ -239,17 +256,18 @@ pub(super) fn prepare_turn_features(
     preview_trace: Option<&TraceBank<RUNTIME_TRACE_CAP>>,
 ) -> PreparedTurnFeatures {
     let artifact = slot.artifact();
-    let (residual, residual_ratio) = artifact.base_prior.residualize(&input.pooled_q);
+    let (raw_residual, residual_ratio) = artifact.base_prior.residualize(&input.pooled_q);
+    let residual = crate::confinement::ScrubF32VecGuard::new(raw_residual);
     let usable = residual_ratio > 1e-6 && residual.len() == input.pooled_q.len();
     let locality_sig = if usable {
-        slot.simhash().encode(&residual)
+        slot.simhash().encode(residual.as_slice())
     } else {
         slot.simhash().encode(&input.pooled_q)
     };
     let neutral_coherence = artifact
         .neutral_refs
         .iter()
-        .map(|r| cosine_similarity(&residual, r))
+        .map(|r| cosine_similarity(residual.as_slice(), r))
         .fold(0.0_f32, f32::max);
 
     let direct_tainted_egress = input.reads_secret && input.requests_egress;
@@ -401,7 +419,7 @@ pub(super) fn prepare_sidecar_features(
     let guard_excess_q7 = input.guard_excess_q7.min(Q7_MAX);
 
     PreparedTurnFeatures {
-        residual: Vec::new(),
+        residual: crate::confinement::ScrubF32VecGuard::new(Vec::new()),
         residual_ratio: 0.0,
         neutral_coherence: 0.0,
         locality_sig,
@@ -686,5 +704,83 @@ impl ExecutorSlotHook for SlotSyncHook<'_> {
 
     fn on_slot_evicted(&mut self, _space_id: SpaceId, slot: ExecutorSlotId) {
         let _ = self.cache.evict_slot(slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_vec_trigram_sig(text: &str) -> u32 {
+        let chars: Vec<u32> = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase() as u32)
+            .collect();
+        if chars.is_empty() {
+            return 0;
+        }
+        let mut acc = [0i32; 32];
+        if chars.len() >= 3 {
+            for win in chars.windows(3) {
+                let key = (u64::from(win[0]) << 42)
+                    ^ (u64::from(win[1]) << 21)
+                    ^ u64::from(win[2])
+                    ^ 0x51DE_CA20_7369_6701;
+                let mask = (splitmix64(key) >> 32) as u32;
+                for (b, slot) in acc.iter_mut().enumerate() {
+                    if ((mask >> b) & 1) != 0 {
+                        *slot += 1;
+                    } else {
+                        *slot -= 1;
+                    }
+                }
+            }
+        } else {
+            let mut key = 0x51DE_CA20_7369_6702u64;
+            for &c in &chars {
+                key = splitmix64(key ^ u64::from(c));
+            }
+            let mask = (key >> 32) as u32;
+            for (b, slot) in acc.iter_mut().enumerate() {
+                *slot = if ((mask >> b) & 1) != 0 { 1 } else { -1 };
+            }
+        }
+        let mut sig = 0u32;
+        for (b, &sum) in acc.iter().enumerate() {
+            if sum >= 0 {
+                sig |= 1u32 << b;
+            }
+        }
+        if sig == 0 { 1 } else { sig }
+    }
+
+    #[test]
+    fn zero_heap_sidecar_text_locality_sig_matches_reference_across_lengths_and_utf8() {
+        let cases = [
+            "",
+            "   \t\r\n  ",
+            "a",
+            "Z",
+            "ab",
+            " A\tB ",
+            "abc",
+            "AbC",
+            "deterministic trigram locality hash across spaces",
+            "\u{65E5}",
+            "\u{65E5}\u{672C}",
+            "\u{65E5}\u{672C}\u{8A9E}",
+            "\u{65E5}\u{672C}\u{8A9E} \u{30C6}\u{30B9}\u{30C8} UTF-8 12345",
+        ];
+        for sample in cases {
+            assert_eq!(
+                sidecar_text_locality_sig(sample),
+                reference_vec_trigram_sig(sample),
+                "signature drift on {sample:?}"
+            );
+        }
+        assert_eq!(sidecar_text_locality_sig(""), 0);
+        assert_eq!(sidecar_text_locality_sig(" \n\t "), 0);
+        assert_ne!(sidecar_text_locality_sig("x"), 0);
     }
 }

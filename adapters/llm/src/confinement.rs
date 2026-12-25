@@ -59,6 +59,63 @@ pub fn scrub_string_capacity(s: &mut String) {
     scrub_vec_capacity(&mut bytes);
 }
 
+/// Overwrites every allocated `f32` element of `buf` up to `buf.capacity()` (`0 unsafe`), clears
+/// its length, and prevents dead-store elimination via `core::hint::black_box` and a `SeqCst`
+/// compiler fence.
+///
+/// Confined to `adapters/llm` so pure integer `substrate/` crates remain strictly `zero_float`.
+pub(crate) fn scrub_f32_vec_capacity(buf: &mut Vec<f32>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0.0);
+        buf.fill(0.0);
+        let _ = core::hint::black_box(buf.as_mut_slice());
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+    buf.clear();
+}
+
+/// Zero-`unsafe` RAII guard owning a potentially confidential `Vec<f32>` residual/activation
+/// vector and scrubbing its full allocation capacity on `Drop` unless transferred via
+/// [`Self::into_vec`].
+pub(crate) struct ScrubF32VecGuard(Vec<f32>);
+
+impl ScrubF32VecGuard {
+    /// Wraps `buf` so every non-depositing or error exit path scrubs its full capacity.
+    #[inline]
+    pub(crate) const fn new(buf: Vec<f32>) -> Self {
+        Self(buf)
+    }
+
+    /// Borrows the underlying `f32` slice.
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[f32] {
+        &self.0
+    }
+
+    /// Transfers ownership of the inner `Vec<f32>` without scrubbing (for example into a
+    /// drop-scrubbing [`crate::ShortTextEntry`]).
+    #[inline]
+    pub(crate) fn into_vec(mut self) -> Vec<f32> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl core::ops::Deref for ScrubF32VecGuard {
+    type Target = [f32];
+
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        &self.0
+    }
+}
+
+impl Drop for ScrubF32VecGuard {
+    fn drop(&mut self) {
+        scrub_f32_vec_capacity(&mut self.0);
+    }
+}
+
 /// Appends `src` to `buf` with `0` heap reallocations and `0` scrubbing while within existing
 /// capacity; when growth is required, allocates a doubling-capacity replacement buffer (`O(N)`
 /// amortized, avoiding `O(N^2)` copies) and scrubs the entire prior allocation via
@@ -531,5 +588,16 @@ mod tests {
         );
         assert_eq!(s.as_str(), "secret-0123456789ABCDEF");
         scrub_string_capacity(&mut s);
+
+        let mut fbuf = Vec::with_capacity(16);
+        fbuf.extend_from_slice(&[1.25_f32, -2.5, 3.75, 4.5]);
+        scrub_f32_vec_capacity(&mut fbuf);
+        assert!(fbuf.is_empty());
+
+        let guard = ScrubF32VecGuard::new(vec![0.5_f32, -0.25, 0.75]);
+        assert_eq!(guard.len(), 3);
+        let moved = guard.into_vec();
+        assert_eq!(moved, vec![0.5_f32, -0.25, 0.75]);
+        drop(ScrubF32VecGuard::new(moved));
     }
 }

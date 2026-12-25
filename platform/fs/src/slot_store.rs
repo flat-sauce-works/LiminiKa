@@ -457,7 +457,7 @@ mod tests {
                 fs_store
                     .read_confined_slot("acl/slot.a.lmnkl", 64)
                     .unwrap_err(),
-                StorageError::TransientIo(std::io::ErrorKind::PermissionDenied)
+                StorageError::Acl(liminika_codec::AclEnforceError::VerificationFailed)
             );
         }
         #[cfg(windows)]

@@ -1047,6 +1047,14 @@ void test_shadow_select_best() {
     bad_shadow_pol.branches[1].flags =
         static_cast<uint8_t>(LMNK_SHADOW_BRANCH_FLAG_VETOED | LMNK_SHADOW_BRANCH_FLAG_MASKED);
     LMNK_CHECK(lmnk_shadow_select_best(&bad_shadow_pol, &verdict) == LMNK_ERR_POLICY_INVALID);
+
+    // 7. Canonical Stage 1 NULL (-2) precedes Stage 3 struct_size (-4) with untouched output.
+    lmnk_shadow_verdict_t null_sentinel{};
+    std::memset(&null_sentinel, 0xA5, sizeof(null_sentinel));
+    null_sentinel.struct_size = 0U;
+    const lmnk_shadow_verdict_t null_sentinel_before = null_sentinel;
+    LMNK_CHECK(lmnk_shadow_select_best(nullptr, &null_sentinel) == LMNK_ERR_NULL_POINTER);
+    LMNK_CHECK(std::memcmp(&null_sentinel, &null_sentinel_before, sizeof(null_sentinel)) == 0);
 }
 
 } // namespace

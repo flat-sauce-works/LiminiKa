@@ -144,27 +144,63 @@ pub unsafe extern "C" fn lmnk_shadow_select_best(
     verdict_out: *mut LmnkShadowVerdict,
 ) -> LmnkStatus {
     ffi_guard(|| {
+        // Stage 1: all required top-level pointers non-null (-2).
+        if let Err(code) = ffi_ptr::check_non_null(params) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_non_null(verdict_out) {
+            return code;
+        }
+        // Stage 2: all non-null top-level pointers naturally aligned (-3).
+        if let Err(code) = ffi_ptr::check_aligned(params) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_aligned(verdict_out) {
+            return code;
+        }
+
         let mut scratch = ShadowEvalScratch::new();
 
-        // SAFETY: Delegates strictly to audited `ffi_ptr::*` helpers enforcing non-null,
-        // alignment, `struct_size` Prefix-Compat bounds, and full caller_size-width disjointness,
-        // copying the input prefix directly into `scratch.params_bytes` (`80 B`) without by-value
-        // struct copies.
+        // SAFETY: Stages 1-2 verified above; delegates strictly to audited `ffi_ptr::*` helpers
+        // reading immutable `struct_size` heads (Stage 3, -4), verifying full caller_size-width
+        // disjointness BEFORE forming any `&mut` slice (Stage 4, -7), and copying the input prefix
+        // directly into `scratch.params_bytes` (`80 B`) without by-value struct copies.
         let verdict_slot = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let head_ptr = ffi_ptr::prefix_head_ptr(verdict_out, &[])?;
-                let head = ffi_ptr::read_slice_bounded(
-                    head_ptr,
+                let in_head = ffi_ptr::read_slice_bounded(
+                    ffi_ptr::prefix_head_u32_ptr(params),
                     1,
                     ffi_ptr::PREFIX_HEAD_BYTES,
                     LMNK_ERR_STRUCT_SIZE,
                     &[],
                 )?;
-                let out_sz = ffi_ptr::validate_prefix_size::<LmnkShadowVerdict>(
-                    ffi_ptr::mut_ptr_addr(verdict_out),
-                    head,
+                let in_sz = ffi_ptr::validate_prefix_head::<LmnkShadowSelectParams>(
+                    ffi_ptr::const_ptr_addr(params),
+                    in_head,
+                )?;
+                let out_head = ffi_ptr::read_slice_bounded(
+                    ffi_ptr::prefix_mut_head_u32_ptr(verdict_out),
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    LMNK_ERR_STRUCT_SIZE,
                     &[],
                 )?;
+                let out_sz = ffi_ptr::validate_prefix_head::<LmnkShadowVerdict>(
+                    ffi_ptr::mut_ptr_addr(verdict_out),
+                    out_head,
+                )?;
+                let in_r = (ffi_ptr::const_ptr_addr(params), in_sz);
+                let out_r = (ffi_ptr::mut_ptr_addr(verdict_out), out_sz);
+                ffi_ptr::check_disjoint(out_r, &[in_r])?;
+
+                let in_raw = ffi_ptr::read_slice_bounded(
+                    ffi_ptr::prefix_const_bytes_ptr(params),
+                    in_sz,
+                    ffi_ptr::max_prefix_size::<LmnkShadowSelectParams>(),
+                    LMNK_ERR_STRUCT_SIZE,
+                    &[],
+                )?;
+                ffi_ptr::copy_shadow_select_bytes_into(in_raw, &mut scratch.params_bytes)?;
                 let out_raw = ffi_ptr::raw_mut_uninit_bytes(
                     ffi_ptr::out_bytes_ptr(verdict_out),
                     out_sz,
@@ -173,28 +209,6 @@ pub unsafe extern "C" fn lmnk_shadow_select_best(
                 )?;
                 let verdict_slot: ffi_ptr::OutPrefixSlot<'_, LmnkShadowVerdict> =
                     ffi_ptr::out_slot_versioned(out_raw);
-                let out_r = ffi_ptr::out_slot_range(&verdict_slot);
-                let in_hp = ffi_ptr::prefix_const_head_ptr(params, &[out_r])?;
-                let in_head = ffi_ptr::read_slice_bounded(
-                    in_hp,
-                    1,
-                    ffi_ptr::PREFIX_HEAD_BYTES,
-                    LMNK_ERR_STRUCT_SIZE,
-                    &[out_r],
-                )?;
-                let in_sz = ffi_ptr::validate_prefix_size::<LmnkShadowSelectParams>(
-                    ffi_ptr::const_ptr_addr(params),
-                    in_head,
-                    &[out_r],
-                )?;
-                let in_raw = ffi_ptr::read_slice_bounded(
-                    ffi_ptr::prefix_const_bytes_ptr(params),
-                    in_sz,
-                    ffi_ptr::max_prefix_size::<LmnkShadowSelectParams>(),
-                    LMNK_ERR_STRUCT_SIZE,
-                    &[out_r],
-                )?;
-                ffi_ptr::copy_shadow_select_bytes_into(in_raw, &mut scratch.params_bytes)?;
                 Ok(verdict_slot)
             })()
         } {
@@ -207,7 +221,10 @@ pub unsafe extern "C" fn lmnk_shadow_select_best(
         let required_mask = scratch.params_bytes[6];
         let flags = scratch.params_bytes[7];
         let reserved_tail = read_le_u64(&scratch.params_bytes, 72);
-        if flags != 0 || reserved_tail != 0 {
+        if flags != 0
+            || reserved_tail != 0
+            || (zone_mode != SHADOW_ZONE_PUBLIC_ONLY && zone_mode != SHADOW_ZONE_CONFINED)
+        {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
 
@@ -230,46 +247,43 @@ pub unsafe extern "C" fn lmnk_shadow_select_best(
             i += 1;
         }
 
-        match zone_mode {
-            SHADOW_ZONE_PUBLIC_ONLY => {
-                let v = match PublicShadowFrame::eval_branches_ref(
-                    &scratch.branches,
-                    active_mask,
-                    required_mask,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return map_shadow_err(e),
-                };
-                encode_verdict_bytes(
-                    &mut scratch.verdict_bytes,
-                    v.status().code(),
-                    v.outcome_lacuna().code(),
-                    v.selected_slot().unwrap_or(SHADOW_NO_SELECTION),
-                    v.why_rejected_mask(),
-                    v.selected_cost(),
-                    v.selected_branch_tag(),
-                );
-            }
-            SHADOW_ZONE_CONFINED => {
-                let v = match ConfinedShadowFrame::eval_branches_ref(
-                    &scratch.branches,
-                    active_mask,
-                    required_mask,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return map_shadow_err(e),
-                };
-                encode_verdict_bytes(
-                    &mut scratch.verdict_bytes,
-                    v.status().code(),
-                    v.outcome_lacuna().code(),
-                    v.selected_slot().unwrap_or(SHADOW_NO_SELECTION),
-                    v.why_rejected_mask(),
-                    v.selected_cost(),
-                    v.selected_branch_tag(),
-                );
-            }
+        let eval_res = match zone_mode {
+            SHADOW_ZONE_PUBLIC_ONLY => PublicShadowFrame::eval_branches_into(
+                &scratch.branches,
+                active_mask,
+                required_mask,
+                |status, lacuna, slot, why_rejected, cost, tag| {
+                    encode_verdict_bytes(
+                        &mut scratch.verdict_bytes,
+                        status.code(),
+                        lacuna.code(),
+                        slot.unwrap_or(SHADOW_NO_SELECTION),
+                        why_rejected,
+                        cost,
+                        tag,
+                    );
+                },
+            ),
+            SHADOW_ZONE_CONFINED => ConfinedShadowFrame::eval_branches_into(
+                &scratch.branches,
+                active_mask,
+                required_mask,
+                |status, lacuna, slot, why_rejected, cost, tag| {
+                    encode_verdict_bytes(
+                        &mut scratch.verdict_bytes,
+                        status.code(),
+                        lacuna.code(),
+                        slot.unwrap_or(SHADOW_NO_SELECTION),
+                        why_rejected,
+                        cost,
+                        tag,
+                    );
+                },
+            ),
             _ => return LMNK_ERR_INVALID_ARGUMENT,
+        };
+        if let Err(err) = eval_res {
+            return map_shadow_err(err);
         }
 
         verdict_slot.write_versioned_le_bytes(&mut scratch.verdict_bytes);

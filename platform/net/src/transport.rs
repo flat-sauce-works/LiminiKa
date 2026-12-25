@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use liminika_codec::{EgressPermit, LoopbackConfinedPermit, NetError};
+use liminika_codec::{EgressPermit, LoopbackErasePermit, LoopbackInferencePermit, NetError};
 
 use crate::endpoint::{LoopbackEndpoint, LoopbackHost};
 
@@ -209,9 +209,10 @@ impl Read for LoopbackDeadlineReader<'_> {
 }
 
 /// Physical loopback TCP connector enforcing [`LoopbackEndpoint`], [`LoopbackTransportConfig`],
-/// and mandatory `Lv.1` Clearance-minted permits ([`EgressPermit`] or [`LoopbackConfinedPermit`]).
+/// and move-only `Lv.1` Clearance-minted permits ([`EgressPermit`], [`LoopbackInferencePermit`],
+/// or [`LoopbackErasePermit`]).
 ///
-/// Unguarded `connect()` does not exist (`E0599`):
+/// 1. Unguarded `connect()` does not exist (`E0599`):
 ///
 /// ```compile_fail,E0599
 /// use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
@@ -221,15 +222,54 @@ impl Read for LoopbackDeadlineReader<'_> {
 /// let _ = conn.connect(ep);
 /// ```
 ///
-/// [`LoopbackConfinedPermit`] cannot be passed to [`Self::connect_with_permit`] (`E0308`):
+/// 2. [`LoopbackInferencePermit`] cannot be passed to [`Self::connect_with_permit`] (`E0308`):
 ///
 /// ```compile_fail,E0308
-/// use liminika_codec::LoopbackConfinedPermit;
+/// use liminika_codec::LoopbackInferencePermit;
 /// use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
 ///
-/// fn reject_cross_zone(ep: LoopbackEndpoint, permit: &LoopbackConfinedPermit) {
+/// fn reject_cross_zone(ep: LoopbackEndpoint, permit: LoopbackInferencePermit) {
 ///     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
 ///     let _ = conn.connect_with_permit(ep, permit);
+/// }
+/// ```
+///
+/// 3. Consuming the same [`EgressPermit`] twice fails at compile time (`E0382`):
+///
+/// ```compile_fail,E0382
+/// use liminika_codec::EgressPermit;
+/// use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
+///
+/// fn reject_double_egress(ep: LoopbackEndpoint, permit: EgressPermit) {
+///     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
+///     let _ = conn.connect_with_permit(ep, permit);
+///     let _ = conn.connect_with_permit(ep, permit);
+/// }
+/// ```
+///
+/// 4. Consuming the same [`LoopbackInferencePermit`] twice fails at compile time (`E0382`):
+///
+/// ```compile_fail,E0382
+/// use liminika_codec::LoopbackInferencePermit;
+/// use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
+///
+/// fn reject_double_infer(ep: LoopbackEndpoint, permit: LoopbackInferencePermit) {
+///     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
+///     let _ = conn.connect_confined_inference(ep, permit);
+///     let _ = conn.connect_confined_inference(ep, permit);
+/// }
+/// ```
+///
+/// 5. Consuming the same [`LoopbackErasePermit`] twice fails at compile time (`E0382`):
+///
+/// ```compile_fail,E0382
+/// use liminika_codec::LoopbackErasePermit;
+/// use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
+///
+/// fn reject_double_erase(ep: LoopbackEndpoint, permit: LoopbackErasePermit) {
+///     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
+///     let _ = conn.connect_confined_erase(ep, permit);
+///     let _ = conn.connect_confined_erase(ep, permit);
 /// }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,8 +308,8 @@ impl TcpLoopbackConnector {
         Ok(TcpLoopbackStream { stream })
     }
 
-    /// Opens a configured loopback TCP connection strictly authorized by a Clearance-minted
-    /// [`EgressPermit`].
+    /// Opens one configured loopback TCP connection by consuming a Clearance-minted
+    /// [`EgressPermit`] by value.
     ///
     /// # Errors
     /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
@@ -277,7 +317,7 @@ impl TcpLoopbackConnector {
     pub fn connect_with_permit(
         &self,
         endpoint: LoopbackEndpoint,
-        permit: &EgressPermit,
+        permit: EgressPermit,
     ) -> Result<TcpLoopbackStream, NetError> {
         if permit.topology_crc32() == 0 {
             return Err(NetError::EgressDenied);
@@ -285,16 +325,33 @@ impl TcpLoopbackConnector {
         self.connect_inner(endpoint)
     }
 
-    /// Opens a configured numeric-loopback TCP connection strictly authorized by a Clearance-minted
-    /// [`LoopbackConfinedPermit`] (for confined loopback inference and paired `/slots` erase).
+    /// Opens one configured numeric-loopback TCP connection for confined inference by consuming a
+    /// [`LoopbackInferencePermit`] by value.
     ///
     /// # Errors
     /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
     /// socket errors on connect failure.
-    pub fn connect_confined_loopback(
+    pub fn connect_confined_inference(
         &self,
         endpoint: LoopbackEndpoint,
-        permit: &LoopbackConfinedPermit,
+        permit: LoopbackInferencePermit,
+    ) -> Result<TcpLoopbackStream, NetError> {
+        if permit.topology_crc32() == 0 {
+            return Err(NetError::EgressDenied);
+        }
+        self.connect_inner(endpoint)
+    }
+
+    /// Opens one configured numeric-loopback TCP connection for post-turn confined KV slot erase
+    /// by consuming a [`LoopbackErasePermit`] by value.
+    ///
+    /// # Errors
+    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
+    /// socket errors on connect failure.
+    pub fn connect_confined_erase(
+        &self,
+        endpoint: LoopbackEndpoint,
+        permit: LoopbackErasePermit,
     ) -> Result<TcpLoopbackStream, NetError> {
         if permit.topology_crc32() == 0 {
             return Err(NetError::EgressDenied);

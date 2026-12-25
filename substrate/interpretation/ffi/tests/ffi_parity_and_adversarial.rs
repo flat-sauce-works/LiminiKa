@@ -1010,18 +1010,20 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
     assert_eq!(tr.active_count, 0);
     let mut tbank_aligned = liminika_core::Aligned64(tbank);
     let tbank_ptr = ptr::from_mut(&mut tbank_aligned.0);
-    assert_eq!(
-        // SAFETY: Testing fail-closed overlap rejection between `bank_inout` and `result_out`
-        // using 64-byte aligned storage so alignment checks pass first.
-        unsafe {
+    // SAFETY: Stamp a valid leading `struct_size` so Stage 3 passes and Stage 4 rejects overlap
+    // between `bank_inout` and `result_out` before forming any `&mut` references.
+    unsafe {
+        ptr::addr_of_mut!((*tbank_ptr.cast::<LmnkTraceBankStepResult>()).struct_size)
+            .write(size_of::<LmnkTraceBankStepResult>() as u32);
+        assert_eq!(
             lmnk_trace_bank_step(
                 tbank_ptr,
                 &tp_init,
                 tbank_ptr.cast::<LmnkTraceBankStepResult>(),
-            )
-        },
-        LMNK_ERR_POINTER_OVERLAP
-    );
+            ),
+            LMNK_ERR_POINTER_OVERLAP
+        );
+    }
 
     // 4. BoundBank INIT into uninit bank + uninit summary, plus overlap rejection.
     let mut bbank_uninit = MaybeUninit::<LmnkBoundBank>::uninit();

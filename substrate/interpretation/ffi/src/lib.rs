@@ -202,22 +202,26 @@ pub extern "C" fn lmnk_status_to_string(status: LmnkStatus) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: Delegates strictly to audited `ffi_ptr::*` helpers verifying non-null,
-        // alignment, and Prefix-Compat `struct_size` bounds before writing `info_out`.
+        if let Err(code) = ffi_ptr::check_non_null(info_out) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_aligned(info_out) {
+            return code;
+        }
+        // SAFETY: Non-null and alignment verified above; delegates strictly to audited
+        // `ffi_ptr::*` helpers verifying Prefix-Compat `struct_size` bounds before writing.
         let out_slot = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let head_ptr = ffi_ptr::prefix_head_ptr(info_out, &[])?;
                 let head = ffi_ptr::read_slice_bounded(
-                    head_ptr,
+                    ffi_ptr::prefix_mut_head_u32_ptr(info_out),
                     1,
                     ffi_ptr::PREFIX_HEAD_BYTES,
                     LMNK_ERR_STRUCT_SIZE,
                     &[],
                 )?;
-                let caller_size = ffi_ptr::validate_prefix_size::<LmnkAbiInfo>(
+                let caller_size = ffi_ptr::validate_prefix_head::<LmnkAbiInfo>(
                     ffi_ptr::mut_ptr_addr(info_out),
                     head,
-                    &[],
                 )?;
                 let raw = ffi_ptr::raw_mut_uninit_bytes(
                     ffi_ptr::out_bytes_ptr(info_out),
@@ -225,7 +229,7 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
                     ffi_ptr::max_prefix_size::<LmnkAbiInfo>(),
                     &[],
                 )?;
-                Ok(ffi_ptr::OutPrefixSlot::from_versioned_bytes(raw))
+                Ok(ffi_ptr::out_slot_versioned(raw))
             })()
         } {
             Ok(slot) => slot,

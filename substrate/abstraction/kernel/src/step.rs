@@ -730,7 +730,7 @@ pub fn step_kernel_validated(
     };
 
     let clauses = ActiveClauseMasks::scan(topology);
-    let turn_rep = clauses.eval_with_turn_taint(topology, 0, &eff_tags, turn_taint_tags);
+    let turn_rep = clauses.eval_tag_clauses_for_turn_taint(topology, turn_taint_tags);
     let turn_taint_vetoed = turn_rep.is_vetoed();
     let turn_blocks_egress = restrict_blocks_egress(turn_restrict_bits);
     let (scope_blocks_egress, scope_egress_mask) =
@@ -2440,5 +2440,87 @@ mod tests {
             "on equal score, active non-bypass lane must take precedence over LANE_FLAG_BYPASS_OK"
         );
         assert!(!decision.lane.bypass_ok);
+    }
+
+    #[test]
+    fn prerequisite_policy_clause_evaluates_real_lane_wiring_without_turn_taint_misfire() {
+        use liminika_liminal::{
+            POLICY_TAG_EGRESS_SINK, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyClause,
+            TagClause,
+        };
+
+        // Prerequisite PolicyClause: `(wiring & 0b0011) == 0` is forbidden (requires at least
+        // port 0 or port 1 in every selected wiring).
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 64, 0);
+        topo.policy_clauses[0] = PolicyClause {
+            watch_mask: 0b0011,
+            bad_pattern: 0,
+        };
+        topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+        assert!(topo.validate().is_ok());
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x1122_3344, 0),
+            junction_policy: JunctionPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+        };
+
+        // Positive control: lane wiring `0b0011` satisfies the prerequisite clause -> no misfire,
+        // clearances minted cleanly.
+        let mut state_ok = KernelState::new(4_096, 0);
+        let mut input_ok = KernelInput::empty();
+        input_ok.scope = ScopeFrame::new(0b0011, 0b0011, 0);
+        for obs in input_ok.observations.iter_mut().take(2) {
+            obs.lacuna_code = Lacuna::Exterior.code();
+            obs.confidence_q7 = 100;
+            obs.conflict_q7 = 32;
+            obs.locality_sig = 0x1122_3344;
+        }
+        let dec_ok = step_kernel(&topo, &policy, &mut state_ok, &input_ok);
+        assert!(!dec_ok.turn_taint_vetoed);
+        assert_eq!(dec_ok.pulse.vetoed_clause_mask, 0);
+        assert_eq!(dec_ok.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert!(dec_ok.lane.is_selected());
+        assert!(dec_ok.action_clearance().is_some());
+        assert!(dec_ok.commit_clearance().is_some());
+
+        // Negative control 1: lane wiring `0b0100` violates `(wiring & 0b0011) == 0` -> vetoed
+        // with `vetoed_clause_mask` bit 0 set and zero clearances.
+        let mut topo_bad_lane = topo;
+        topo_bad_lane.lanes[0] = LaneSpec::new(0b0100, 0b0100, 64, 0);
+        let mut state_bad = KernelState::new(4_096, 0);
+        let mut input_bad = KernelInput::empty();
+        input_bad.scope = ScopeFrame::new(0b0100, 0b0100, 0);
+        input_bad.observations[2].lacuna_code = Lacuna::Exterior.code();
+        input_bad.observations[2].confidence_q7 = 100;
+        input_bad.observations[2].locality_sig = 0x1122_3344;
+        let dec_bad = step_kernel(&topo_bad_lane, &policy, &mut state_bad, &input_bad);
+        assert!(!dec_bad.turn_taint_vetoed);
+        assert_eq!(dec_bad.pulse.vetoed_clause_mask, 1);
+        assert_ne!(dec_bad.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert!(!dec_bad.lane.is_selected());
+        assert!(dec_bad.action_clearance().is_none());
+        assert!(dec_bad.commit_clearance().is_none());
+
+        // Negative control 2: turn-level TAINTED_EGRESS_TRIAD still vetoes unconditionally.
+        let mut state_taint = KernelState::new(4_096, 0);
+        let mut input_taint = input_ok;
+        input_taint.observations[0].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN;
+        input_taint.observations[1].policy_tag = POLICY_TAG_EGRESS_SINK;
+        let dec_taint = step_kernel(&topo, &policy, &mut state_taint, &input_taint);
+        assert!(dec_taint.turn_taint_vetoed);
+        assert_ne!(dec_taint.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert!(!dec_taint.lane.is_selected());
+        assert!(dec_taint.action_clearance().is_none());
+        assert!(dec_taint.commit_clearance().is_none());
     }
 }

@@ -14,9 +14,9 @@ use liminika_platform_net::{
     LoopbackDeadlineReader, LoopbackEndpoint, LoopbackTransportConfig, MonotonicStopwatch,
     TcpLoopbackConnector,
 };
-use liminika_runtime::LoopbackConfinedPermit;
+use liminika_runtime::LoopbackErasePermit;
 
-use crate::client::{LoopbackPermitRef, SsePostParams, StreamTransport, TransportTurnTiming};
+use crate::client::{LoopbackAttemptPermit, SsePostParams, StreamTransport, TransportTurnTiming};
 use crate::error::LlamaClientError;
 use crate::loopback_endpoint_to_target;
 
@@ -47,12 +47,12 @@ impl StreamTransport for TcpLoopbackTransport {
         let target = loopback_endpoint_to_target(params.endpoint)?;
         let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
         let mut stream = match params.permit {
-            LoopbackPermitRef::Public(p) => {
+            LoopbackAttemptPermit::Public(p) => {
                 self.connector.connect_with_permit(params.endpoint, p)?
             }
-            LoopbackPermitRef::Confined(p) => self
+            LoopbackAttemptPermit::ConfinedInference(p) => self
                 .connector
-                .connect_confined_loopback(params.endpoint, p)?,
+                .connect_confined_inference(params.endpoint, p)?,
         };
         write_http_post_request_with_auth(
             &mut stream,
@@ -120,10 +120,10 @@ impl StreamTransport for TcpLoopbackTransport {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
-        permit: &LoopbackConfinedPermit,
+        permit: LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         let target = loopback_endpoint_to_target(endpoint)?;
-        let mut stream = self.connector.connect_confined_loopback(endpoint, permit)?;
+        let mut stream = self.connector.connect_confined_erase(endpoint, permit)?;
         let path = format!("/slots/{slot_id}?action=erase");
         write_http_post_empty_with_auth(&mut stream, target, &path, auth)?;
         let status = read_http_control_status(&mut stream).map_err(LlamaClientError::from);

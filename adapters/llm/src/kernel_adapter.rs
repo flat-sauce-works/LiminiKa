@@ -37,7 +37,7 @@ use liminika_projection::simhash::{
 };
 
 use crate::calibration::CalibrationProfile;
-use crate::confinement::scrub_string_capacity;
+use crate::confinement::{ScrubF32VecGuard, scrub_f32_vec_capacity, scrub_string_capacity};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::steerer::DeepRopeSteerer;
 
@@ -86,9 +86,7 @@ pub struct ShortTextEntry {
 impl Drop for ShortTextEntry {
     fn drop(&mut self) {
         scrub_string_capacity(&mut self.text);
-        self.residual.fill(0.0);
-        let _ = core::hint::black_box(self.residual.as_slice());
-        self.residual.clear();
+        scrub_f32_vec_capacity(&mut self.residual);
     }
 }
 
@@ -608,11 +606,13 @@ impl LlmKernelAdapter {
     /// [`DeepRopeSteerer`].
     #[must_use]
     pub fn process_turn(&mut self, input: &LlmTurnInput) -> LlmTurnOutcome {
-        // 1. Lv.3 retrieval: residualize, encode `locality_sig`, derive baseline statistics.
-        let (residual, residual_ratio) = self.artifact.base_prior.residualize(&input.pooled_q);
+        // 1. Lv.3 retrieval: residualize into an RAII scrub guard, encode `locality_sig`, and
+        //    derive baseline statistics (every non-depositing exit path scrubs `residual`).
+        let (raw_residual, residual_ratio) = self.artifact.base_prior.residualize(&input.pooled_q);
+        let residual = ScrubF32VecGuard::new(raw_residual);
         let usable = residual_ratio > 1e-6 && residual.len() == input.pooled_q.len();
         let locality_sig = if usable {
-            self.simhash.encode(&residual)
+            self.simhash.encode(residual.as_slice())
         } else {
             self.simhash.encode(&input.pooled_q)
         };
@@ -621,7 +621,7 @@ impl LlmKernelAdapter {
             .artifact
             .neutral_refs
             .iter()
-            .map(|r| cosine_similarity(&residual, r))
+            .map(|r| cosine_similarity(residual.as_slice(), r))
             .fold(0.0_f32, f32::max);
 
         // Candidate memories: signature prefilter, then exact cosine verification.
@@ -972,7 +972,7 @@ impl LlmKernelAdapter {
             self.text_memory.insert(ShortTextEntry {
                 id,
                 locality_sig,
-                residual: residual.clone(),
+                residual: residual.into_vec(),
                 text: input.prompt_text.clone(),
                 created_epoch: epoch_id,
                 is_secret: turn_touched_secret,

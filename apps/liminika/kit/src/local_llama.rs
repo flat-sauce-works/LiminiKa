@@ -93,7 +93,7 @@ pub fn probe_verified_loopback_target(
     let permit = mint_verified_egress_permit(clearance, topology_crc32, public_only)?;
     let endpoint = loopback_target_to_endpoint(target)?;
     let connector = TcpLoopbackConnector::new(transport_config);
-    let stream = connector.connect_with_permit(endpoint, &permit)?;
+    let stream = connector.connect_with_permit(endpoint, permit)?;
     stream.shutdown_both();
     Ok(())
 }

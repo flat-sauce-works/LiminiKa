@@ -382,14 +382,23 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
             lmnk_kernel_step(t0, &policy, s4, &params, &mut pulse, &mut decision),
             LMNK_ERR_POINTER_OVERLAP
         );
+        // Compound priority: struct_size == 0 + overlap -> LMNK_ERR_STRUCT_SIZE (-4),
+        // valid struct_size + overlap -> LMNK_ERR_POINTER_OVERLAP (-7).
+        assert_eq!(
+            lmnk_kernel_step(&topo, pol0, s4, &params, &mut pulse, &mut decision),
+            LMNK_ERR_STRUCT_SIZE
+        );
+        ptr::addr_of_mut!((*pol0).struct_size).write(size_of::<LmnkKernelPolicy>() as u32);
         assert_eq!(
             lmnk_kernel_step(&topo, pol0, s4, &params, &mut pulse, &mut decision),
             LMNK_ERR_POINTER_OVERLAP
         );
+        ptr::addr_of_mut!((*par0).struct_size).write(size_of::<LmnkKernelStepParams>() as u32);
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, s4, par0, &mut pulse, &mut decision),
             LMNK_ERR_POINTER_OVERLAP
         );
+        ptr::addr_of_mut!((*pol0).struct_size).write(0);
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, s4, &params, p0, &mut decision),
             LMNK_ERR_POINTER_OVERLAP
@@ -414,29 +423,35 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
             lmnk_kernel_step(t0, &policy, &mut state, &params, p64, &mut decision),
             LMNK_ERR_POINTER_OVERLAP
         );
+        ptr::addr_of_mut!((*pol8).struct_size).write(size_of::<LmnkKernelPolicy>() as u32);
         assert_eq!(
             lmnk_kernel_step(&topo, pol8, &mut state, &params, p0, &mut decision),
             LMNK_ERR_POINTER_OVERLAP
         );
+        ptr::addr_of_mut!((*pol8).struct_size).write(0);
+        ptr::addr_of_mut!((*par0).struct_size).write(size_of::<LmnkKernelStepParams>() as u32);
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, &mut state, par0, p64, &mut decision),
             LMNK_ERR_POINTER_OVERLAP
         );
+        ptr::addr_of_mut!((*par0).struct_size).write(0);
+        ptr::addr_of_mut!((*d8).struct_size).write(size_of::<LmnkKernelStepDecision>() as u32);
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, &mut state, &params, p0, d8),
             LMNK_ERR_POINTER_OVERLAP
         );
 
         // decision_out vs {topology, policy, params}
-        ptr::addr_of_mut!((*d8).struct_size).write(size_of::<LmnkKernelStepDecision>() as u32);
         assert_eq!(
             lmnk_kernel_step(t0, &policy, &mut state, &params, &mut pulse, d8),
             LMNK_ERR_POINTER_OVERLAP
         );
+        ptr::addr_of_mut!((*pol0).struct_size).write(size_of::<LmnkKernelPolicy>() as u32);
         assert_eq!(
             lmnk_kernel_step(&topo, pol0, &mut state, &params, &mut pulse, d8),
             LMNK_ERR_POINTER_OVERLAP
         );
+        ptr::addr_of_mut!((*par0).struct_size).write(size_of::<LmnkKernelStepParams>() as u32);
         assert_eq!(
             lmnk_kernel_step(&topo, &policy, &mut state, par0, &mut pulse, d8),
             LMNK_ERR_POINTER_OVERLAP
@@ -737,8 +752,10 @@ fn category4_state_banks_error_matrix() {
             LMNK_ERR_ALIGNMENT
         );
         // Partial overlaps (all 3 pairs, all 8B-aligned, distinct offsets).
+        let tp8 = base.add(8).cast::<LmnkTraceBankStepParams>();
+        ptr::addr_of_mut!((*tp8).struct_size).write(size_of::<LmnkTraceBankStepParams>() as u32);
         assert_eq!(
-            lmnk_trace_bank_step(base.cast(), base.add(8).cast(), &mut tres),
+            lmnk_trace_bank_step(base.cast(), tp8, &mut tres),
             LMNK_ERR_POINTER_OVERLAP
         );
         let tr8 = base.add(8).cast::<LmnkTraceBankStepResult>();
@@ -747,8 +764,10 @@ fn category4_state_banks_error_matrix() {
             lmnk_trace_bank_step(base.cast(), &tparams, tr8),
             LMNK_ERR_POINTER_OVERLAP
         );
+        let tp0 = base.cast::<LmnkTraceBankStepParams>();
+        ptr::addr_of_mut!((*tp0).struct_size).write(size_of::<LmnkTraceBankStepParams>() as u32);
         assert_eq!(
-            lmnk_trace_bank_step(&mut tbank, base.cast(), tr8),
+            lmnk_trace_bank_step(&mut tbank, tp0, tr8),
             LMNK_ERR_POINTER_OVERLAP
         );
     }
@@ -852,16 +871,20 @@ fn category4_state_banks_error_matrix() {
             lmnk_bound_bank_observe(&mut bbank, base.add(1).cast(), &mut bsum),
             LMNK_ERR_ALIGNMENT
         );
+        let bp8 = base.add(8).cast::<LmnkBoundBankObserveParams>();
+        ptr::addr_of_mut!((*bp8).struct_size).write(size_of::<LmnkBoundBankObserveParams>() as u32);
         assert_eq!(
-            lmnk_bound_bank_observe(base.cast(), base.add(8).cast(), &mut bsum),
+            lmnk_bound_bank_observe(base.cast(), bp8, &mut bsum),
             LMNK_ERR_POINTER_OVERLAP
         );
         assert_eq!(
             lmnk_bound_bank_observe(base.cast(), &bparams, base.add(4).cast()),
             LMNK_ERR_POINTER_OVERLAP
         );
+        let bp0 = base.cast::<LmnkBoundBankObserveParams>();
+        ptr::addr_of_mut!((*bp0).struct_size).write(size_of::<LmnkBoundBankObserveParams>() as u32);
         assert_eq!(
-            lmnk_bound_bank_observe(&mut bbank, base.cast(), base.add(4).cast()),
+            lmnk_bound_bank_observe(&mut bbank, bp0, base.add(4).cast()),
             LMNK_ERR_POINTER_OVERLAP
         );
     }
@@ -1193,13 +1216,17 @@ fn category5_container_exports_error_matrix() {
             lmnk_container_write(&wp, &sec, 1, base, 256, base.add(8).cast()),
             LMNK_ERR_POINTER_OVERLAP
         );
+        let wp8 = base.add(8).cast::<LmnkContainerWriteParams>();
+        ptr::addr_of_mut!((*wp8).struct_size).write(size_of::<LmnkContainerWriteParams>() as u32);
         assert_eq!(
-            lmnk_container_write(base.add(8).cast(), &sec, 1, base, 256, &mut written),
+            lmnk_container_write(wp8, &sec, 1, base, 256, &mut written),
             LMNK_ERR_POINTER_OVERLAP
         );
+        let wp0 = base.cast::<LmnkContainerWriteParams>();
+        ptr::addr_of_mut!((*wp0).struct_size).write(size_of::<LmnkContainerWriteParams>() as u32);
         assert_eq!(
             lmnk_container_write(
-                base.cast(),
+                wp0,
                 &sec,
                 1,
                 out_buf.0.as_mut_ptr(),
@@ -2048,8 +2075,10 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
             lmnk_eval_public_default(&valid_eval, base.add(1).cast()),
             LMNK_ERR_ALIGNMENT
         );
+        let ep0 = base.cast::<LmnkPublicEvalParams>();
+        ptr::addr_of_mut!((*ep0).struct_size).write(size_of::<LmnkPublicEvalParams>() as u32);
         assert_eq!(
-            lmnk_eval_public_default(base.cast(), base.add(4).cast()),
+            lmnk_eval_public_default(ep0, base.add(4).cast()),
             LMNK_ERR_POINTER_OVERLAP
         );
     }
@@ -2416,4 +2445,152 @@ fn category10_shadow_select_best_error_matrix_and_atomicity() {
             LMNK_ERR_POINTER_OVERLAP
         );
     }
+
+    // 5. Canonical 7-stage validation priority across exports with 0xA5 Error Atomicity.
+    let mut sentinel_verdict = LmnkShadowVerdict {
+        struct_size: 0,
+        status: 0xA5,
+        outcome_lacuna: 0xA5,
+        selected_slot: 0xA5,
+        why_rejected_mask: 0xA5,
+        selected_cost: 0xA5A5_A5A5,
+        selected_branch_tag: 0xA5A5_A5A5,
+        reserved_tail: 0xA5A5_A5A5_A5A5_A5A5,
+    };
+    let sentinel_verdict_before = sentinel_verdict;
+    // Stage 1 (-2) precedes Stage 3 (-4): params == NULL with verdict_out->struct_size == 0 -> -2.
+    assert_eq!(
+        // SAFETY: Testing Stage 1 NULL precedence over Stage 3 struct_size.
+        unsafe { lmnk_shadow_select_best(ptr::null(), &mut sentinel_verdict) },
+        LMNK_ERR_NULL_POINTER
+    );
+    assert_eq!(sentinel_verdict, sentinel_verdict_before);
+
+    // Stage 1 (-2) precedes Stage 6 (-20) on lmnk_container_write:
+    // sections == NULL (section_count == 1) + format_minor != 0 -> -2.
+    let mut bad_minor_wp = LmnkContainerWriteParams {
+        struct_size: size_of::<LmnkContainerWriteParams>() as u32,
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 1,
+        ..Default::default()
+    };
+    let mut written_sentinel = 0xA5A5_usize;
+    let mut buf_sentinel = Aligned64([0xA5u8; 128]);
+    assert_eq!(
+        // SAFETY: Testing Stage 1 NULL precedence over Stage 6 format_minor.
+        unsafe {
+            lmnk_container_write(
+                &bad_minor_wp,
+                ptr::null(),
+                1,
+                buf_sentinel.0.as_mut_ptr(),
+                buf_sentinel.0.len(),
+                &mut written_sentinel,
+            )
+        },
+        LMNK_ERR_NULL_POINTER
+    );
+    assert_eq!(written_sentinel, 0xA5A5_usize);
+    assert!(buf_sentinel.0.iter().all(|&b| b == 0xA5));
+
+    // Stage 5 (-1) precedes Stage 6 (-20) on lmnk_container_write:
+    // invalid profile_kind (0) + format_minor != 0 -> -1.
+    bad_minor_wp.profile_kind = 0;
+    assert_eq!(
+        // SAFETY: Testing Stage 5 profile_kind precedence over Stage 6 format_minor.
+        unsafe {
+            lmnk_container_write(
+                &bad_minor_wp,
+                ptr::null(),
+                0,
+                buf_sentinel.0.as_mut_ptr(),
+                buf_sentinel.0.len(),
+                &mut written_sentinel,
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(written_sentinel, 0xA5A5_usize);
+    assert!(buf_sentinel.0.iter().all(|&b| b == 0xA5));
+
+    // Stage 1 (-2) precedes Stage 4 (-7) on lmnk_lacuna_table_apply_reject:
+    // filter == NULL + base/table_out overlap -> -2.
+    let mut tbl_sentinel = LmnkLacunaRuleTable { packed: [0xA5; 64] };
+    let tbl_sentinel_before = tbl_sentinel;
+    assert_eq!(
+        // SAFETY: Testing Stage 1 NULL precedence over Stage 4 overlap.
+        unsafe { lmnk_lacuna_table_apply_reject(&tbl_sentinel, ptr::null(), &mut tbl_sentinel) },
+        LMNK_ERR_NULL_POINTER
+    );
+    assert_eq!(tbl_sentinel, tbl_sentinel_before);
+
+    // Stage 1 (-2) precedes Stage 2 (-3), and Stage 5 (-1) precedes Stage 7 (-30) on
+    // lmnk_eval_public_default.
+    let mut align_arena = Aligned64([0xA5u8; 128]);
+    assert_eq!(
+        // SAFETY: Testing Stage 1 NULL precedence over Stage 2 misaligned pulse_out.
+        unsafe { lmnk_eval_public_default(ptr::null(), align_arena.0.as_mut_ptr().add(1).cast()) },
+        LMNK_ERR_NULL_POINTER
+    );
+    assert!(align_arena.0.iter().all(|&b| b == 0xA5));
+    let bad_lanes_and_secret = LmnkPublicEvalParams {
+        struct_size: size_of::<LmnkPublicEvalParams>() as u32,
+        raw_lanes4: 0x05,
+        active_mask: 0x01,
+        policy_tag: POLICY_TAG_SECRET,
+        ..Default::default()
+    };
+    let mut pulse_sentinel = LmnkBoundaryPulse::zeroed();
+    pulse_sentinel.locality_sig = 0xA5A5_A5A5;
+    let pulse_sentinel_before = pulse_sentinel;
+    assert_eq!(
+        // SAFETY: Testing Stage 5 Lanes4 precedence over Stage 7 confinement.
+        unsafe { lmnk_eval_public_default(&bad_lanes_and_secret, &mut pulse_sentinel) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(pulse_sentinel, pulse_sentinel_before);
+
+    // Stage 5 (-1) precedes Stage 6 (-14 -> -11) on lmnk_kernel_step.
+    let bad_topo = SpaceTopology::empty();
+    let mut bad_pol = build_valid_policy();
+    let mut bad_step = build_valid_step_params();
+    bad_step.load_sample_q15 = liminika_liminal::Q15_UNIT + 1;
+    let mut st_sentinel = KernelState::new(0x1234, 5);
+    let st_sentinel_before = st_sentinel;
+    assert_eq!(
+        // SAFETY: Testing Stage 5 step_params scalar precedence over Stage 6 policy/topology.
+        unsafe {
+            lmnk_kernel_step(
+                &bad_topo,
+                &bad_pol,
+                &mut st_sentinel,
+                &bad_step,
+                &mut pulse_sentinel,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(st_sentinel, st_sentinel_before);
+    assert_eq!(pulse_sentinel, pulse_sentinel_before);
+
+    // Once Stage 5 is clean, Stage 6 policy (-14) precedes topology (-11).
+    bad_step.load_sample_q15 = 0;
+    bad_pol.bound_spec.ema_shift = 0;
+    assert_eq!(
+        // SAFETY: Testing Stage 6 policy precedence over topology.
+        unsafe {
+            lmnk_kernel_step(
+                &bad_topo,
+                &bad_pol,
+                &mut st_sentinel,
+                &bad_step,
+                &mut pulse_sentinel,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_POLICY_INVALID
+    );
+    assert_eq!(st_sentinel, st_sentinel_before);
+    assert_eq!(pulse_sentinel, pulse_sentinel_before);
 }

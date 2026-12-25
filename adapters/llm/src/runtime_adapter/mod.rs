@@ -536,9 +536,9 @@ impl PagedLlmRuntime {
             return Err(err);
         }
         res?;
-        let next_graph = self.runtime.graph();
-        self.sidecar_memories
-            .retain(|&id, _| next_graph.node(id).is_some());
+        // Unconditionally clear and drop-scrub every sidecar text memory across topology
+        // replacement so reused numeric `SpaceId(k)` values can never inherit prior secret text.
+        self.sidecar_memories.clear();
         Ok(())
     }
 
@@ -830,7 +830,7 @@ impl PagedLlmRuntime {
                 slot.text_memory_mut().insert(ShortTextEntry {
                     id: record_id,
                     locality_sig: prep.locality_sig,
-                    residual: prep.residual,
+                    residual: prep.residual.into_vec(),
                     text: input.prompt_text.clone(),
                     created_epoch: record_epoch,
                     is_secret: turn_touched_secret,

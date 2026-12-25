@@ -44,66 +44,77 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
     result_out: *mut LmnkTraceBankStepResult,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        if let Err(code) = ffi_ptr::check_ptr_align(bank_inout) {
+        // Stage 1: all required top-level pointers non-null (-2).
+        if let Err(code) = ffi_ptr::check_non_null(bank_inout) {
             return code;
         }
-        if let Err(code) = ffi_ptr::check_ptr_align(params) {
+        if let Err(code) = ffi_ptr::check_non_null(params) {
             return code;
         }
-        if let Err(code) = ffi_ptr::check_ptr_align(result_out) {
+        if let Err(code) = ffi_ptr::check_non_null(result_out) {
+            return code;
+        }
+        // Stage 2: all non-null top-level pointers naturally aligned (-3).
+        if let Err(code) = ffi_ptr::check_aligned(bank_inout) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_aligned(params) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_aligned(result_out) {
             return code;
         }
         let bank_r = (bank_inout.addr(), size_of::<LmnkTraceBank>());
 
-        // SAFETY: Alignment verified above; delegates strictly to audited `ffi_ptr::*`
-        // constructors enforcing caller_size-width disjointness and checking `op` BEFORE
-        // borrowing `bank_inout` as initialized `MutRef` (or write-only `OutPrefixSlot` on `INIT`).
+        // SAFETY: Stages 1-2 verified above; reads immutable `struct_size` heads (Stage 3, -4),
+        // enforces full caller_size-width disjointness BEFORE any `&mut` borrow (Stage 4, -7),
+        // and validates `params` BEFORE borrowing `bank_inout` (Stage 5, -1).
         let (p, target, out_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let out_head_ptr = ffi_ptr::prefix_head_ptr(result_out, &[bank_r])?;
-                let out_head = ffi_ptr::read_slice_bounded(
-                    out_head_ptr,
-                    1,
-                    ffi_ptr::PREFIX_HEAD_BYTES,
-                    crate::types::LMNK_ERR_STRUCT_SIZE,
-                    &[bank_r],
-                )?;
-                let out_sz = ffi_ptr::validate_prefix_size::<LmnkTraceBankStepResult>(
-                    ffi_ptr::mut_ptr_addr(result_out),
-                    out_head,
-                    &[bank_r],
-                )?;
-                let out_raw = ffi_ptr::raw_mut_uninit_bytes(
-                    ffi_ptr::out_bytes_ptr(result_out),
-                    out_sz,
-                    ffi_ptr::max_prefix_size::<LmnkTraceBankStepResult>(),
-                    &[bank_r],
-                )?;
-                let out_slot: ffi_ptr::OutPrefixSlot<'_, LmnkTraceBankStepResult> =
-                    ffi_ptr::out_slot_versioned(out_raw);
-                let out_r = ffi_ptr::out_slot_range(&out_slot);
-                let in_hp = ffi_ptr::prefix_const_head_ptr(params, &[bank_r, out_r])?;
                 let in_head = ffi_ptr::read_slice_bounded(
-                    in_hp,
+                    ffi_ptr::prefix_head_u32_ptr(params),
                     1,
                     ffi_ptr::PREFIX_HEAD_BYTES,
                     crate::types::LMNK_ERR_STRUCT_SIZE,
-                    &[bank_r, out_r],
+                    &[],
                 )?;
-                let in_sz = ffi_ptr::validate_prefix_size::<LmnkTraceBankStepParams>(
+                let in_sz = ffi_ptr::validate_prefix_head::<LmnkTraceBankStepParams>(
                     ffi_ptr::const_ptr_addr(params),
                     in_head,
-                    &[bank_r, out_r],
                 )?;
+                let out_head = ffi_ptr::read_slice_bounded(
+                    ffi_ptr::prefix_mut_head_u32_ptr(result_out),
+                    1,
+                    ffi_ptr::PREFIX_HEAD_BYTES,
+                    crate::types::LMNK_ERR_STRUCT_SIZE,
+                    &[],
+                )?;
+                let out_sz = ffi_ptr::validate_prefix_head::<LmnkTraceBankStepResult>(
+                    ffi_ptr::mut_ptr_addr(result_out),
+                    out_head,
+                )?;
+                let out_r = (ffi_ptr::mut_ptr_addr(result_out), out_sz);
+                let in_r = (ffi_ptr::const_ptr_addr(params), in_sz);
+                ffi_ptr::check_disjoint(bank_r, &[out_r])?;
+                ffi_ptr::check_disjoint(in_r, &[bank_r, out_r])?;
+
                 let in_raw = ffi_ptr::read_slice_bounded(
                     ffi_ptr::prefix_const_bytes_ptr(params),
                     in_sz,
                     ffi_ptr::max_prefix_size::<LmnkTraceBankStepParams>(),
                     crate::types::LMNK_ERR_STRUCT_SIZE,
-                    &[bank_r, out_r],
+                    &[],
                 )?;
                 let p = ffi_ptr::decode_prefix_input::<LmnkTraceBankStepParams>(in_raw)?;
                 ffi_ptr::validate_trace_params(&p)?;
+                let out_raw = ffi_ptr::raw_mut_uninit_bytes(
+                    ffi_ptr::out_bytes_ptr(result_out),
+                    out_sz,
+                    ffi_ptr::max_prefix_size::<LmnkTraceBankStepResult>(),
+                    &[],
+                )?;
+                let out_slot: ffi_ptr::OutPrefixSlot<'_, LmnkTraceBankStepResult> =
+                    ffi_ptr::out_slot_versioned(out_raw);
                 let target = match p.op {
                     LMNK_TRACE_OP_INIT => {
                         let (bp, blen) = ffi_ptr::check_out_unversioned_ptr(bank_inout, &[])?;
@@ -253,49 +264,62 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
     summary_out: *mut BoundSummary,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        if let Err(code) = ffi_ptr::check_ptr_align(bank_inout) {
+        // Stage 1: all required top-level pointers non-null (-2).
+        if let Err(code) = ffi_ptr::check_non_null(bank_inout) {
             return code;
         }
-        if let Err(code) = ffi_ptr::check_ptr_align(params) {
+        if let Err(code) = ffi_ptr::check_non_null(params) {
             return code;
         }
-        if let Err(code) = ffi_ptr::check_ptr_align(summary_out) {
+        if let Err(code) = ffi_ptr::check_non_null(summary_out) {
+            return code;
+        }
+        // Stage 2: all non-null top-level pointers naturally aligned (-3).
+        if let Err(code) = ffi_ptr::check_aligned(bank_inout) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_aligned(params) {
+            return code;
+        }
+        if let Err(code) = ffi_ptr::check_aligned(summary_out) {
             return code;
         }
         let bank_r = (bank_inout.addr(), size_of::<LmnkBoundBank>());
+        let out_r = (summary_out.addr(), size_of::<BoundSummary>());
 
-        // SAFETY: Alignment verified above; delegates strictly to audited `ffi_ptr::*`
-        // constructors enforcing caller_size-width disjointness and checking `op` BEFORE
-        // borrowing `bank_inout`.
+        // SAFETY: Stages 1-2 verified above; reads immutable `params->struct_size` (Stage 3, -4),
+        // enforces full caller_size-width disjointness BEFORE any `&mut` borrow (Stage 4, -7),
+        // and validates `params` BEFORE borrowing `bank_inout`.
         let (p, target, out_slot) = match unsafe {
             (|| -> Result<_, LmnkStatus> {
-                let (sp, slen) = ffi_ptr::check_out_unversioned_ptr(summary_out, &[bank_r])?;
-                let sraw = ffi_ptr::raw_mut_uninit_bytes(sp, slen, slen, &[bank_r])?;
-                let out_slot: ffi_ptr::OutPrefixSlot<'_, BoundSummary> =
-                    ffi_ptr::out_slot_unversioned(sraw);
-                let out_r = ffi_ptr::out_slot_range(&out_slot);
-                let in_hp = ffi_ptr::prefix_const_head_ptr(params, &[bank_r, out_r])?;
                 let in_head = ffi_ptr::read_slice_bounded(
-                    in_hp,
+                    ffi_ptr::prefix_head_u32_ptr(params),
                     1,
                     ffi_ptr::PREFIX_HEAD_BYTES,
                     crate::types::LMNK_ERR_STRUCT_SIZE,
-                    &[bank_r, out_r],
+                    &[],
                 )?;
-                let in_sz = ffi_ptr::validate_prefix_size::<LmnkBoundBankObserveParams>(
+                let in_sz = ffi_ptr::validate_prefix_head::<LmnkBoundBankObserveParams>(
                     ffi_ptr::const_ptr_addr(params),
                     in_head,
-                    &[bank_r, out_r],
                 )?;
+                let in_r = (ffi_ptr::const_ptr_addr(params), in_sz);
+                ffi_ptr::check_disjoint(bank_r, &[out_r])?;
+                ffi_ptr::check_disjoint(in_r, &[bank_r, out_r])?;
+
                 let in_raw = ffi_ptr::read_slice_bounded(
                     ffi_ptr::prefix_const_bytes_ptr(params),
                     in_sz,
                     ffi_ptr::max_prefix_size::<LmnkBoundBankObserveParams>(),
                     crate::types::LMNK_ERR_STRUCT_SIZE,
-                    &[bank_r, out_r],
+                    &[],
                 )?;
                 let p = ffi_ptr::decode_prefix_input::<LmnkBoundBankObserveParams>(in_raw)?;
                 ffi_ptr::validate_bound_params(&p)?;
+                let (sp, slen) = ffi_ptr::check_out_unversioned_ptr(summary_out, &[])?;
+                let sraw = ffi_ptr::raw_mut_uninit_bytes(sp, slen, slen, &[])?;
+                let out_slot: ffi_ptr::OutPrefixSlot<'_, BoundSummary> =
+                    ffi_ptr::out_slot_unversioned(sraw);
                 let target = match p.op {
                     LMNK_BOUND_OP_INIT => {
                         let (bp, blen) = ffi_ptr::check_out_unversioned_ptr(bank_inout, &[])?;

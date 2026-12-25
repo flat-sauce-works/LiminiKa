@@ -13,9 +13,9 @@ pub mod common;
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
     ConfinedAuthToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedPermit, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget,
-    PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamControl, StreamTransport,
-    TokenEvent, TransportTurnTiming, WireDialect, WireProtocolError, loopback_endpoint_to_target,
+    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, PublicCompletionRequest,
+    SidecarClientConfig, SsePostParams, StreamControl, StreamTransport, TokenEvent,
+    TransportTurnTiming, WireDialect, WireProtocolError, loopback_endpoint_to_target,
     loopback_target_to_endpoint, parse_sse_json_event, read_http_control_status, stream_http_sse,
     write_http_post_empty_with_auth, write_http_post_request_with_auth,
 };
@@ -79,7 +79,7 @@ impl StreamTransport for ReplayTransport {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedAuthToken>,
-        _permit: &LoopbackConfinedPermit,
+        _permit: liminika_runtime::LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         let target = loopback_endpoint_to_target(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");

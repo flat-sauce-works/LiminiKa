@@ -52,30 +52,33 @@ struct SealWriteTarget<'a> {
     create_new: bool,
 }
 
-/// Pure `5 x 5 = 25`-state deterministic A/B slot resolver.
+/// Pure `6 x 6 = 36`-state deterministic A/B slot resolver.
 ///
-/// Enforces:
-/// 1. Any `TransientIo` (9 cells) fails closed with `TransientIo` (zero fallback, zero quarantine).
-/// 2. Any `KeyUnwrapFailed` (remaining 7 cells) fails closed unconditionally with
+/// Enforces a strict monotonic severity precedence:
+/// 1. Any `Acl` (11 cells) fails closed unconditionally with `SlotSealError::Acl` (confirmed
+///    ownership/permission tamper takes priority over transient I/O and all other states).
+/// 2. Any remaining `TransientIo` (9 cells) fails closed with `TransientIo` (zero fallback, zero
+///    quarantine).
+/// 3. Any remaining `KeyUnwrapFailed` (7 cells) fails closed unconditionally with
 ///    `KeyUnwrapFailed` (never trusting an unauthenticated plaintext `save_seq`).
-/// 3. `(Valid(N), Valid(N))` fails closed with `IntegrityUndefined` (clone/rollback rejection).
-/// 4. `(Valid(N), Corrupt)` / `(Corrupt, Valid(N))` returns the healthy slot plus
+/// 4. `(Valid(N), Valid(N))` fails closed with `IntegrityUndefined` (clone/rollback rejection).
+/// 5. `(Valid(N), Corrupt)` / `(Corrupt, Valid(N))` returns the healthy slot plus
 ///    `SlotHealth::DegradedCorruptPeer` without mutating storage.
 fn resolve_slot_pair(
     slot_a: SlotProbe,
     slot_b: SlotProbe,
 ) -> Result<Option<(LoadedSlot, SlotHealth)>, SlotSealError> {
-    if let SlotProbe::TransientIo(kind) = slot_a {
-        return Err(SlotSealError::TransientIo(kind));
-    }
-    if let SlotProbe::TransientIo(kind) = slot_b {
-        return Err(SlotSealError::TransientIo(kind));
-    }
     if let SlotProbe::Acl(e) = slot_a {
         return Err(SlotSealError::Acl(e));
     }
     if let SlotProbe::Acl(e) = slot_b {
         return Err(SlotSealError::Acl(e));
+    }
+    if let SlotProbe::TransientIo(kind) = slot_a {
+        return Err(SlotSealError::TransientIo(kind));
+    }
+    if let SlotProbe::TransientIo(kind) = slot_b {
+        return Err(SlotSealError::TransientIo(kind));
     }
     if matches!(slot_a, SlotProbe::KeyUnwrapFailed) || matches!(slot_b, SlotProbe::KeyUnwrapFailed)
     {
@@ -778,6 +781,9 @@ where
             SlotId::Export => return Err(SlotSealError::MalformedEnvelope),
         };
         // Step 1: Write peer slot first so winning slot remains intact on mid-rotation crash.
+        // Invalidate the warm active-slot cache instead of caching the new_keys write because
+        // `st.keys` still holds `old_keys` until `replace_keys(new_keys)` is called; any
+        // premature `save()` must re-probe disk and fail closed with `KeyUnwrapFailed`.
         self.write_sealed_slot(
             SealWriteTarget {
                 phys_path: peer_path,
@@ -789,7 +795,8 @@ where
             &loaded.state,
             new_keys,
         )?;
-        Self::record_written_slot_locked(&mut st, rel_path, peer_slot, seq1);
+        Self::enforce_high_water_locked(&mut st, rel_path, seq1)?;
+        st.last_active_slot.remove(rel_path);
 
         // Step 2: Converge the original winning slot so zero old-KEK material remains on disk.
         self.write_sealed_slot(
@@ -803,7 +810,8 @@ where
             &loaded.state,
             new_keys,
         )?;
-        Self::record_written_slot_locked(&mut st, rel_path, active_slot, seq2);
+        Self::enforce_high_water_locked(&mut st, rel_path, seq2)?;
+        st.last_active_slot.remove(rel_path);
         Ok(SaveReceipt {
             slot: active_slot,
             save_seq: seq2,
@@ -1242,43 +1250,68 @@ mod tests {
 
     #[test]
     fn exhaustive_25_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum ProbeKind {
+            Absent,
+            Valid,
+            Corrupt,
+            KeyUnwrapFailed,
+            Acl,
+            TransientIo,
+        }
+        const ALL_PROBES: [ProbeKind; 6] = [
+            ProbeKind::Absent,
+            ProbeKind::Valid,
+            ProbeKind::Corrupt,
+            ProbeKind::KeyUnwrapFailed,
+            ProbeKind::Acl,
+            ProbeKind::TransientIo,
+        ];
+
         let s1 = make_state(0x1111, 1, true);
         let s2 = make_state(0x1111, 2, true);
-        let mk_probe = |kind: usize, seq: u64, state: &DormantSpaceState| -> SlotProbe {
+        let mk_probe = |kind: ProbeKind, seq: u64, state: &DormantSpaceState| -> SlotProbe {
             match kind {
-                0 => SlotProbe::Absent,
-                1 => SlotProbe::Valid(Box::new(LoadedSlot {
+                ProbeKind::Absent => SlotProbe::Absent,
+                ProbeKind::Valid => SlotProbe::Valid(Box::new(LoadedSlot {
                     state: state.clone(),
                     save_seq: seq,
                     used_recovery_only: false,
                 })),
-                2 => SlotProbe::Corrupt(SlotSealError::MalformedEnvelope),
-                3 => SlotProbe::KeyUnwrapFailed,
-                4 => SlotProbe::TransientIo(std::io::ErrorKind::Interrupted),
-                _ => unreachable!(),
+                ProbeKind::Corrupt => SlotProbe::Corrupt(SlotSealError::MalformedEnvelope),
+                ProbeKind::KeyUnwrapFailed => SlotProbe::KeyUnwrapFailed,
+                ProbeKind::Acl => SlotProbe::Acl(AclEnforceError::VerificationFailed),
+                ProbeKind::TransientIo => SlotProbe::TransientIo(std::io::ErrorKind::Interrupted),
             }
         };
 
-        // Cover ALL 5 x 5 = 25 state pairs deterministically.
+        // Exhaustively cover ALL 6 x 6 = 36 state pairs deterministically (including all 11 Acl cells).
         let mut cell_count = 0usize;
-        for a in 0..5 {
-            for b in 0..5 {
+        for a in ALL_PROBES {
+            for b in ALL_PROBES {
                 cell_count += 1;
                 let res = resolve_slot_pair(mk_probe(a, 10, &s1), mk_probe(b, 11, &s2));
                 match (a, b) {
-                    // 9 TransientIo cells -> strictly Err(TransientIo)
-                    (4, _) | (_, 4) => {
+                    // 11 Acl cells (including Acl x TransientIo) -> strictly Err(Acl)
+                    (ProbeKind::Acl, _) | (_, ProbeKind::Acl) => {
+                        assert_eq!(
+                            res.unwrap_err(),
+                            SlotSealError::Acl(AclEnforceError::VerificationFailed)
+                        );
+                    }
+                    // 9 remaining TransientIo cells -> strictly Err(TransientIo)
+                    (ProbeKind::TransientIo, _) | (_, ProbeKind::TransientIo) => {
                         assert_eq!(
                             res.unwrap_err(),
                             SlotSealError::TransientIo(std::io::ErrorKind::Interrupted)
                         );
                     }
-                    // 7 KeyUnwrapFailed cells (including Valid + KeyUnwrapFailed!) -> Err(KeyUnwrapFailed)
-                    (3, _) | (_, 3) => {
+                    // 7 remaining KeyUnwrapFailed cells (including Valid + KeyUnwrapFailed) -> Err(KeyUnwrapFailed)
+                    (ProbeKind::KeyUnwrapFailed, _) | (_, ProbeKind::KeyUnwrapFailed) => {
                         assert_eq!(res.unwrap_err(), SlotSealError::KeyUnwrapFailed);
                     }
-                    (0, 0) => assert!(res.unwrap().is_none()),
-                    (1, 0) => {
+                    (ProbeKind::Absent, ProbeKind::Absent) => assert!(res.unwrap().is_none()),
+                    (ProbeKind::Valid, ProbeKind::Absent) => {
                         let (_, h) = res.unwrap().unwrap();
                         assert_eq!(
                             h,
@@ -1289,7 +1322,7 @@ mod tests {
                             }
                         );
                     }
-                    (0, 1) => {
+                    (ProbeKind::Absent, ProbeKind::Valid) => {
                         let (_, h) = res.unwrap().unwrap();
                         assert_eq!(
                             h,
@@ -1300,7 +1333,7 @@ mod tests {
                             }
                         );
                     }
-                    (1, 1) => {
+                    (ProbeKind::Valid, ProbeKind::Valid) => {
                         let (loaded, h) = res.unwrap().unwrap();
                         assert_eq!(loaded.save_seq, 11);
                         assert_eq!(
@@ -1312,7 +1345,7 @@ mod tests {
                             }
                         );
                     }
-                    (1, 2) => {
+                    (ProbeKind::Valid, ProbeKind::Corrupt) => {
                         let (_, h) = res.unwrap().unwrap();
                         assert_eq!(
                             h,
@@ -1324,7 +1357,7 @@ mod tests {
                             }
                         );
                     }
-                    (2, 1) => {
+                    (ProbeKind::Corrupt, ProbeKind::Valid) => {
                         let (_, h) = res.unwrap().unwrap();
                         assert_eq!(
                             h,
@@ -1336,18 +1369,23 @@ mod tests {
                             }
                         );
                     }
-                    (2, 0) | (0, 2) | (2, 2) => {
+                    (ProbeKind::Corrupt, ProbeKind::Absent)
+                    | (ProbeKind::Absent, ProbeKind::Corrupt)
+                    | (ProbeKind::Corrupt, ProbeKind::Corrupt) => {
                         assert_eq!(res.unwrap_err(), SlotSealError::MalformedEnvelope);
                     }
-                    _ => unreachable!(),
                 }
             }
         }
-        assert_eq!(cell_count, 25);
+        assert_eq!(cell_count, 36);
 
         // Equal save_seq (Valid(N), Valid(N)) fails closed as IntegrityUndefined.
         assert_eq!(
-            resolve_slot_pair(mk_probe(1, 10, &s1), mk_probe(1, 10, &s2)).unwrap_err(),
+            resolve_slot_pair(
+                mk_probe(ProbeKind::Valid, 10, &s1),
+                mk_probe(ProbeKind::Valid, 10, &s2)
+            )
+            .unwrap_err(),
             SlotSealError::IntegrityUndefined
         );
 
@@ -2251,6 +2289,28 @@ mod tests {
             2,
             "rotate_kek must read each physical slot strictly once"
         );
+
+        // Regression: calling `save()` immediately after `rotate_kek()` (before `replace_keys`)
+        // MUST miss the invalidated warm cache, probe disk, and fail closed with `KeyUnwrapFailed`
+        // rather than writing a mixed-key chimera under `old_keys`.
+        let s_next = make_state(0x4444, 3, true);
+        assert_eq!(
+            pipe.save("spaces/dual.lmnkl", bind, &s_next).unwrap_err(),
+            SlotSealError::KeyUnwrapFailed
+        );
+
+        // Switching the pipeline to `new_ring` recovers cleanly with intact seq and next save.
+        pipe.replace_keys(SlotKeyRing::new(make_kek(0x21), Some(make_kek(0x22))).unwrap())
+            .expect("replace_keys to new_ring");
+        let (_, health) = pipe
+            .load_with_health("spaces/dual.lmnkl", expect)
+            .expect("load after replace_keys")
+            .expect("slot intact");
+        assert!(matches!(health, SlotHealth::Healthy { save_seq: 4, .. }));
+        let next_receipt = pipe
+            .save("spaces/dual.lmnkl", bind, &s_next)
+            .expect("save under new_ring after replace_keys");
+        assert_eq!(next_receipt.save_seq, 5);
 
         // 2. Dual-key probe with two mismatched rings returns KeyUnwrapFailed in strictly 1 read.
         pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
