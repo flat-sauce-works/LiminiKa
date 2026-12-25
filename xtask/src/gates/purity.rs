@@ -8,12 +8,13 @@
 use std::path::Path;
 
 use crate::envelope::{
-    ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CANONICAL_SPDX_TOKEN,
+    ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, BoundaryRole, CANONICAL_SPDX_TOKEN,
     CONSTITUTIONAL_BANNED_VOCAB, CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS,
-    GLOBAL_BANNED_COMPOUNDS, MAX_FILE_TOTAL_LINES, MAX_INTEGRATION_TEST_LINES, MAX_LINE_COLS,
-    MAX_PROD_LOC_PER_FILE, MAX_XTASK_PROD_LOC, NORMALIZED_FORBIDDEN_COMPOUNDS,
-    NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy,
-    WORKSPACE_CRATES, WorkspaceTier,
+    GLOBAL_BANNED_COMPOUNDS, MAX_FILE_TOTAL_LINES, MAX_INTEGRATION_TEST_LINES_PCT, MAX_LINE_COLS,
+    MAX_PROD_LOC_PER_FILE, MAX_XTASK_PROD_LOC_PCT, MIN_INTEGRATION_TEST_LINES_FLOOR,
+    MIN_XTASK_PROD_LOC_FLOOR, NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS,
+    NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES, WorkspaceTier,
+    effective_integration_test_lines_cap, effective_xtask_prod_loc_cap, ratio_basis_points,
 };
 use crate::scanner::{
     ParsedRustFile, RepoTree, is_ident_cont, iter_idents, line_number_at, read_ident,
@@ -171,7 +172,7 @@ pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec
 
 fn scan_disallowed_unsafe_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    let code_only = parsed.prod_code();
+    let code_only = parsed.full_code();
     for (offset, ident) in iter_idents(code_only) {
         if ident == "unsafe" {
             let lineno = line_number_at(code_only, offset);
@@ -181,7 +182,7 @@ fn scan_disallowed_unsafe_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec
             ));
         }
     }
-    for attr in parsed.ir.iter_attributes(&parsed.source, false) {
+    for attr in parsed.ir.iter_attributes(&parsed.source, true) {
         if attr_allows_unsafe_code(&attr.compact) {
             violations.push(format!(
                 "Unsafe prohibition gate: {rel_path}:{}: `allow(unsafe_code)` / \
@@ -891,13 +892,78 @@ pub fn check_file_basic_hygiene(
     violations
 }
 
-/// Pure validator enforcing the workspace-wide `*/tests/*.rs` total-line ceiling.
-pub fn check_integration_test_line_budget(total_lines: usize) -> Option<String> {
-    if total_lines > MAX_INTEGRATION_TEST_LINES {
+fn format_pct_bp(actual: usize, system_prod_loc: usize) -> String {
+    match ratio_basis_points(actual, system_prod_loc) {
+        Some(bp) => format!("{}.{:02}%", bp / 100, bp % 100),
+        None => "N/A".to_string(),
+    }
+}
+
+/// Computes the root workspace System 16-crate production LOC denominator (`boundary_role !=
+/// Envelope`, strictly excluding `xtask`, `archive/eval/candle_eval`, and `fuzz`).
+pub fn compute_system_prod_loc(repo_root: &Path, tree: &RepoTree) -> usize {
+    let mut total = 0usize;
+    for spec in WORKSPACE_CRATES {
+        if spec.boundary_role == BoundaryRole::Envelope {
+            continue;
+        }
+        let src_prefix = format!("{}/src", spec.dir);
+        for rel in tree.rs_files_under(&src_prefix) {
+            if rel.contains("/tests/") {
+                continue;
+            }
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+                total += parsed.prod_loc();
+            }
+        }
+    }
+    total
+}
+
+/// Pure validator enforcing the floored integer relative-ratio ceiling on `xtask/src/` total
+/// production LOC (`max(MIN_XTASK_PROD_LOC_FLOOR, (system_prod_loc * 36) / 100)`).
+pub fn check_xtask_prod_loc_budget(
+    xtask_prod_loc: usize,
+    system_prod_loc: usize,
+) -> Option<String> {
+    let Some(effective_cap) = effective_xtask_prod_loc_cap(system_prod_loc) else {
+        return Some(format!(
+            "Envelope LOC budget gate: root System 16-crate prod LOC denominator is 0 \
+             (fail-closed; xtask prod LOC is {xtask_prod_loc})"
+        ));
+    };
+    if xtask_prod_loc > effective_cap {
+        let pct = format_pct_bp(xtask_prod_loc, system_prod_loc);
+        Some(format!(
+            "Envelope LOC budget gate: `xtask/src/` total prod LOC is {xtask_prod_loc} \
+             ({pct} of System {system_prod_loc} prod LOC), exceeding effective cap \
+             {effective_cap} (max(floor {MIN_XTASK_PROD_LOC_FLOOR}, \
+             {MAX_XTASK_PROD_LOC_PCT}% of System))"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Pure validator enforcing the floored integer relative-ratio ceiling on workspace
+/// `*/tests/*.rs` total lines (`max(MIN_INTEGRATION_TEST_LINES_FLOOR, (system_prod_loc * 50) / 100)`).
+pub fn check_integration_test_line_budget(
+    total_lines: usize,
+    system_prod_loc: usize,
+) -> Option<String> {
+    let Some(effective_cap) = effective_integration_test_lines_cap(system_prod_loc) else {
+        return Some(format!(
+            "Integration test LOC budget gate: root System 16-crate prod LOC denominator is 0 \
+             (fail-closed; workspace `*/tests/*.rs` total is {total_lines} lines)"
+        ));
+    };
+    if total_lines > effective_cap {
+        let pct = format_pct_bp(total_lines, system_prod_loc);
         Some(format!(
             "Integration test LOC budget gate: workspace `*/tests/*.rs` total is \
-             {total_lines} lines, exceeding MAX_INTEGRATION_TEST_LINES \
-             ({MAX_INTEGRATION_TEST_LINES})"
+             {total_lines} lines ({pct} of System {system_prod_loc} prod LOC), exceeding \
+             effective cap {effective_cap} (max(floor {MIN_INTEGRATION_TEST_LINES_FLOOR}, \
+             {MAX_INTEGRATION_TEST_LINES_PCT}% of System))"
         ))
     } else {
         None
@@ -994,11 +1060,11 @@ pub fn check_single_crate_active_sources(
         }
     }
 
-    if spec.tier == WorkspaceTier::Tooling && xtask_prod_loc > MAX_XTASK_PROD_LOC {
-        violations.push(format!(
-            "Envelope LOC budget gate: `xtask/src/` total prod LOC is {xtask_prod_loc}, \
-             exceeding MAX_XTASK_PROD_LOC ({MAX_XTASK_PROD_LOC})"
-        ));
+    if spec.tier == WorkspaceTier::Tooling {
+        let system_prod_loc = compute_system_prod_loc(repo_root, tree);
+        if let Some(err) = check_xtask_prod_loc_budget(xtask_prod_loc, system_prod_loc) {
+            violations.push(err);
+        }
     }
     violations
 }
@@ -1022,7 +1088,8 @@ pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
             }
         }
     }
-    if let Some(err) = check_integration_test_line_budget(integration_test_lines) {
+    let system_prod_loc = compute_system_prod_loc(repo_root, tree);
+    if let Some(err) = check_integration_test_line_budget(integration_test_lines, system_prod_loc) {
         violations.push(err);
     }
 
@@ -1063,10 +1130,193 @@ mod tests {
     }
 
     #[test]
-    fn integration_test_line_budget_accepts_exact_ceiling_and_rejects_overflow() {
-        assert!(check_integration_test_line_budget(MAX_INTEGRATION_TEST_LINES).is_none());
-        let err = check_integration_test_line_budget(MAX_INTEGRATION_TEST_LINES + 1)
-            .expect("overflow must fail closed");
-        assert!(err.contains("MAX_INTEGRATION_TEST_LINES"));
+    fn floored_ratio_loc_budgets_cover_ratio_region_floor_protection_and_zero_fail_closed() {
+        // 1. Ratio-dominant region (System = 80,000 -> xtask cap 28,800 [36%], integ cap 40,000 [50%]).
+        assert_eq!(effective_xtask_prod_loc_cap(80_000), Some(28_800));
+        assert!(check_xtask_prod_loc_budget(28_800, 80_000).is_none());
+        let xtask_ratio_err =
+            check_xtask_prod_loc_budget(28_801, 80_000).expect("ratio +1 overflow must fail");
+        assert!(xtask_ratio_err.contains("28801") && xtask_ratio_err.contains("28800"));
+        assert!(xtask_ratio_err.contains("36.00%"));
+
+        assert_eq!(effective_integration_test_lines_cap(80_000), Some(40_000));
+        assert!(check_integration_test_line_budget(40_000, 80_000).is_none());
+        let integ_ratio_err = check_integration_test_line_budget(40_001, 80_000)
+            .expect("ratio +1 overflow must fail");
+        assert!(integ_ratio_err.contains("40001") && integ_ratio_err.contains("40000"));
+        assert!(integ_ratio_err.contains("50.00%"));
+
+        // 2. Floor-protected region: shrinking System (e.g. 50,000) must NOT penalize simplification.
+        assert_eq!(
+            effective_xtask_prod_loc_cap(50_000),
+            Some(MIN_XTASK_PROD_LOC_FLOOR)
+        );
+        assert!(check_xtask_prod_loc_budget(MIN_XTASK_PROD_LOC_FLOOR, 50_000).is_none());
+        let xtask_floor_err = check_xtask_prod_loc_budget(MIN_XTASK_PROD_LOC_FLOOR + 1, 50_000)
+            .expect("floor +1 overflow must fail");
+        assert!(xtask_floor_err.contains("floor 25500"));
+
+        assert_eq!(
+            effective_integration_test_lines_cap(50_000),
+            Some(MIN_INTEGRATION_TEST_LINES_FLOOR)
+        );
+        assert!(
+            check_integration_test_line_budget(MIN_INTEGRATION_TEST_LINES_FLOOR, 50_000).is_none()
+        );
+        let integ_floor_err =
+            check_integration_test_line_budget(MIN_INTEGRATION_TEST_LINES_FLOOR + 1, 50_000)
+                .expect("floor +1 overflow must fail");
+        assert!(integ_floor_err.contains("floor 35500"));
+
+        // 3. Fail-closed on zero System prod LOC denominator.
+        assert_eq!(effective_xtask_prod_loc_cap(0), None);
+        assert_eq!(effective_integration_test_lines_cap(0), None);
+        assert!(
+            check_xtask_prod_loc_budget(1, 0)
+                .expect("zero denom must fail closed")
+                .contains("fail-closed")
+        );
+        assert!(
+            check_integration_test_line_budget(1, 0)
+                .expect("zero denom must fail closed")
+                .contains("fail-closed")
+        );
+    }
+
+    #[test]
+    fn file_level_cfg_test_ssot_matches_inline_cfg_test_and_preserves_security_non_exemptions() {
+        use crate::envelope::EXCISIONS;
+        use crate::gates::axioms::audit_axiom_ea01_source;
+        use crate::gates::constitution::scan_disallowed_allow_or_expect_parsed;
+        use crate::gates::excisions::scan_ident_tombstones_in_code;
+        use crate::gates::verification::scan_ignored_tests_in_source;
+
+        let rt_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|s| s.dir == "substrate/interpretation/runtime")
+            .expect("runtime spec");
+        let rel = "substrate/interpretation/runtime/src/helper_tests.rs";
+
+        // (a) Leading `#![cfg(test)]` after header + `//!` doc comment: prod_loc == 0,
+        //     prod_code_lines == 0, and exempt from production-only EA-01 / purity checks.
+        let valid_test_file = concat!(
+            "// name: substrate/interpretation/runtime/src/helper_tests.rs\n",
+            "// SPDX-License-Identifier: MIT OR Apache-2.0\n",
+            "//! Sibling test helper module.\n",
+            "#![cfg(test)]\n",
+            "use std::net::TcpStream;\n",
+            "#[test]\n",
+            "fn demo_test() { let _ = (42u32, 1.5f32, std::any::type_name::<TcpStream>()); }\n",
+        );
+        let parsed_ok = ParsedRustFile::from_source(valid_test_file.to_string());
+        assert!(parsed_ok.ir.is_file_cfg_test);
+        assert_eq!(parsed_ok.prod_loc(), 0);
+        assert_eq!(parsed_ok.prod_code_lines(), 0);
+        assert!(audit_axiom_ea01_source(&parsed_ok.source, &parsed_ok.ir, rel, rt_spec).is_empty());
+        assert!(scan_float_usage_in_source(parsed_ok.prod_code_no_attrs(), rel).is_empty());
+        assert!(scan_magic_numbers_in_source(valid_test_file, rel).is_empty());
+
+        // (b) Spoofed comment `// #![cfg(test)]`, mid-file `#![cfg(test)]`, and nested module
+        //     inner attribute are treated as production code and fail EA-01.
+        for spoof in [
+            "// #![cfg(test)]\npub fn leak() { let _ = std::net::TcpStream::connect(\"x\"); }\n",
+            "/* #![cfg(test)] */\npub fn leak() { let _ = std::fs::read(\"x\"); }\n",
+            "pub fn leak() { let _ = std::fs::read(\"x\"); }\n#![cfg(test)]\n",
+            "mod inner { #![cfg(test)] }\npub fn leak() { let _ = std::fs::read(\"x\"); }\n",
+        ] {
+            let p = ParsedRustFile::from_source(spoof.to_string());
+            assert!(!p.ir.is_file_cfg_test, "spoof must not match: `{spoof}`");
+            assert!(p.prod_loc() > 0 && p.prod_code_lines() > 0);
+            assert!(
+                !audit_axiom_ea01_source(&p.source, &p.ir, rel, rt_spec).is_empty(),
+                "EA-01 must catch spoofed file: `{spoof}`"
+            );
+        }
+
+        // (c) Security non-exemption proof: `#![cfg(test)]` files STILL fail closed on
+        //     `unsafe`, `#[allow(...)]`, unauthorized `#[ignore]`, `P-04` banned tokens, and
+        //     `MAX_FILE_TOTAL_LINES` overflow.
+        let hostile_test_file = concat!(
+            "// name: substrate/interpretation/runtime/src/helper_tests.rs\n",
+            "// SPDX-License-Identifier: MIT OR Apache-2.0\n",
+            "#![cfg(test)]\n",
+            "#[allow(dead_code)]\n",
+            "fn forbidden_allow() {}\n",
+            "#[test]\n",
+            "#[ignore]\n",
+            "fn forbidden_ignore() {\n",
+            "    let _ = unsafe { core::mem::zeroed::<u8>() };\n",
+            "    let _ = ",
+            "air",
+            "lock;\n",
+            "}\n",
+        );
+        let hostile = ParsedRustFile::from_source(hostile_test_file.to_string());
+        assert!(hostile.ir.is_file_cfg_test);
+        assert!(
+            !scan_disallowed_unsafe_in_source(hostile_test_file, rel).is_empty(),
+            "unsafe inside #![cfg(test)] file must fail closed"
+        );
+        assert!(
+            !scan_disallowed_allow_or_expect_parsed(&hostile, rel, false).is_empty(),
+            "#[allow(...)] inside #![cfg(test)] file must fail closed"
+        );
+        assert!(
+            !scan_ignored_tests_in_source(hostile_test_file).is_empty(),
+            "#[ignore] inside #![cfg(test)] file must fail closed"
+        );
+        assert!(
+            !scan_ident_tombstones_in_code(EXCISIONS, hostile.full_code(), rel).is_empty(),
+            "P-04 banned token inside #![cfg(test)] file must fail closed"
+        );
+
+        let mut huge = format!("// name: {rel}\n// {CANONICAL_SPDX_TOKEN}\n#![cfg(test)]\n");
+        for _ in 3..=MAX_FILE_TOTAL_LINES {
+            huge.push_str("// pad\n");
+        }
+        let huge_parsed = ParsedRustFile::from_source(huge);
+        assert!(huge_parsed.ir.is_file_cfg_test);
+        assert_eq!(huge_parsed.prod_loc(), 0);
+        let size_errs = check_file_basic_hygiene(&huge_parsed, rel, "Test gate", true);
+        assert!(
+            size_errs.iter().any(|e| e.contains("total lines >")),
+            "MAX_FILE_TOTAL_LINES must still reject oversized #![cfg(test)] file: {size_errs:?}"
+        );
+    }
+
+    #[test]
+    fn live_system_prod_loc_denominator_excludes_envelope_and_passes_ratio_budgets() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let tree = RepoTree::scan(root).expect("scan repo");
+        let system_loc = compute_system_prod_loc(root, &tree);
+        assert!(system_loc > 0, "System 16-crate prod LOC must be non-zero");
+
+        let xtask_loc: usize = tree
+            .rs_files_under("xtask/src")
+            .into_iter()
+            .filter_map(|rel| tree.parsed_rust(root, rel).ok())
+            .map(|p| p.prod_loc())
+            .sum();
+        assert!(
+            check_xtask_prod_loc_budget(xtask_loc, system_loc).is_none(),
+            "live xtask prod LOC ({xtask_loc}) exceeded cap for System {system_loc}"
+        );
+
+        let mut integ_lines = 0usize;
+        for spec in WORKSPACE_CRATES {
+            for rel in tree.rs_files_under(spec.dir) {
+                if rel.contains("/tests/")
+                    && let Ok(p) = tree.parsed_rust(root, rel)
+                {
+                    integ_lines += p.source.lines().count();
+                }
+            }
+        }
+        assert!(
+            check_integration_test_line_budget(integ_lines, system_loc).is_none(),
+            "live integration test lines ({integ_lines}) exceeded cap for System {system_loc}"
+        );
     }
 }

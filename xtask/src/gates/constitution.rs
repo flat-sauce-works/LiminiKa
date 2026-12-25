@@ -283,13 +283,20 @@ pub fn check_single_crate_unsafe_constitution(
             violations.extend(file_v);
             total_blocks += count;
             if spec.dir == "substrate/interpretation/ffi"
-                && count > 0
                 && !ALLOWED_FFI_UNSAFE_FILES.contains(&rel)
             {
-                violations.push(format!(
-                    "FFI unsafe constitution: `{rel}` contains {count} `unsafe` block(s) \
-                     but is not listed in ALLOWED_FFI_UNSAFE_FILES"
-                ));
+                if count > 0 {
+                    violations.push(format!(
+                        "FFI unsafe constitution: `{rel}` contains {count} `unsafe` block(s) \
+                         but is not listed in ALLOWED_FFI_UNSAFE_FILES"
+                    ));
+                } else {
+                    violations.extend(scan_forbidden_unsafe_idents(
+                        parsed.full_code(),
+                        rel,
+                        "non-allowlisted FFI files",
+                    ));
+                }
             }
         }
         if spec.dir == "substrate/interpretation/ffi"

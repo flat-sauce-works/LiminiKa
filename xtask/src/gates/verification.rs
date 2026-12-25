@@ -11,16 +11,17 @@
 //! 3. Complementary external-tool contracts inside `.github/workflows/ci.yml`.
 //! 4. Repository-wide copyleft and non-permissive license keyword prohibition (`--check-copyleft`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    BINARY_OR_NON_LF_EXTS, BOUNDARY_CELLS, BoundaryCellSpec, CI_WORKFLOW_REL_PATH,
-    COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS, CircularSegment, CoverageState,
-    EXTERNAL_TOOL_CONTRACTS, EnvelopeBranch, ExternalToolContract, GLOBAL_IGNORE_ALLOWLIST,
-    IGNORE_SCAN_ROOTS, INVARIANT_OBLIGATIONS, IgnoredTestAllowEntry, InvariantObligation,
-    MAX_BOUNDARY_CELLS, MIN_BOUNDARY_CELLS, REGISTERED_XTASK_GATE_IDS, VerificationAnchor,
+    BINARY_OR_NON_LF_EXTS, BOUNDARY_CELL_MIN_LEAVES, BOUNDARY_CELLS, BoundaryCellSpec,
+    CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS, CellFoldPath,
+    CircularSegment, CoverageState, EXTERNAL_TOOL_CONTRACTS, EnvelopeBranch, ExternalToolContract,
+    GLOBAL_IGNORE_ALLOWLIST, IGNORE_SCAN_ROOTS, INVARIANT_OBLIGATIONS, IgnoredTestAllowEntry,
+    InvariantObligation, MACRO_CELL_MAX_DEPTH, MACRO_CELL_MAX_FANOUT, MACRO_CELL_MAX_LEAVES,
+    MACRO_CELLS, MacroCellSpec, REGISTERED_XTASK_GATE_IDS, VerificationAnchor,
 };
 use crate::scanner::{
     ParsedRustFile, RepoTree, line_number_at, parse_ci_job_blocks, read_ident, skip_balanced_delim,
@@ -637,28 +638,206 @@ pub fn check_invariant_obligations(
     violations
 }
 
-/// Verifies all curated [`BoundaryCellSpec`] entries in [`BOUNDARY_CELLS`]:
-/// 1. Cell count lies within `MIN_BOUNDARY_CELLS..=MAX_BOUNDARY_CELLS` (`15..=40`).
-/// 2. Unique IDs, unique `cell-...` kebab-case anchor IDs, non-empty `rule_mask`/`duality`.
-/// 3. Distinct paired positive + veto anchors, both live non-ignored `#[test]` functions (FK JOIN).
-/// 4. Complete coverage across all 5 [`CircularSegment`] intervals and all 4 [`EnvelopeBranch`]es.
-pub fn check_boundary_cells(
-    repo_root: &Path,
-    tree: &RepoTree,
+/// Pure Prefix-Free width-4 x depth-4 `MacroCell` 4-Tree structural validator (independent of
+/// filesystem I/O so unit tests can inject adversarial trees directly).
+pub fn audit_macro_cell_tree(
+    macro_cells: &[MacroCellSpec],
     cells: &[BoundaryCellSpec],
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    if cells.len() < MIN_BOUNDARY_CELLS || cells.len() > MAX_BOUNDARY_CELLS {
+    let max_coord = MACRO_CELL_MAX_FANOUT as u8;
+    let max_depth = MACRO_CELL_MAX_DEPTH as u8;
+
+    let mut seen_macro_ids = BTreeSet::new();
+    let mut macro_map: BTreeMap<(EnvelopeBranch, u8), &MacroCellSpec> = BTreeMap::new();
+    let mut macro_counts_per_branch: BTreeMap<EnvelopeBranch, usize> = BTreeMap::new();
+    for mc in macro_cells {
+        if !seen_macro_ids.insert(mc.id) {
+            violations.push(format!(
+                "Boundary cell gate (MacroCell `{}`): duplicate MacroCell ID",
+                mc.id
+            ));
+        }
+        if mc.title.trim().is_empty() {
+            violations.push(format!(
+                "Boundary cell gate (MacroCell `{}`): title must be non-empty",
+                mc.id
+            ));
+        }
+        if mc.slot >= max_coord {
+            violations.push(format!(
+                "Boundary cell gate (MacroCell `{}`): slot {} exceeds max fan-out 0..={}",
+                mc.id,
+                mc.slot,
+                max_coord - 1
+            ));
+        }
+        if macro_map.insert((mc.branch, mc.slot), mc).is_some() {
+            violations.push(format!(
+                "Boundary cell gate (MacroCell `{}`): duplicate ({}, slot {}) coordinate",
+                mc.id,
+                mc.branch.label(),
+                mc.slot
+            ));
+        }
+        let branch_count = macro_counts_per_branch.entry(mc.branch).or_insert(0);
+        *branch_count += 1;
+        if *branch_count > MACRO_CELL_MAX_FANOUT {
+            violations.push(format!(
+                "Boundary cell gate (MacroCell `{}`): branch `{}` exceeds max fan-out \
+                 {MACRO_CELL_MAX_FANOUT}",
+                mc.id,
+                mc.branch.label()
+            ));
+        }
+    }
+
+    let mut used_macros: BTreeSet<(EnvelopeBranch, u8)> = BTreeSet::new();
+    let mut valid_paths: Vec<(Vec<u8>, CellFoldPath, &str)> = Vec::new();
+    let mut children_per_parent: BTreeMap<Vec<u8>, BTreeSet<u8>> = BTreeMap::new();
+
+    for cell in cells {
+        let tag = format!("{} [#{}]", cell.id, cell.anchor_id);
+        let fp = cell.fold_path;
+        let mut path_valid = true;
+
+        if fp.depth < 2 || fp.depth > max_depth {
+            violations.push(format!(
+                "Boundary cell gate ({tag}): fold_path depth {} outside 2..={max_depth}",
+                fp.depth
+            ));
+            path_valid = false;
+        }
+        let active_len = (fp.depth as usize).min(MACRO_CELL_MAX_DEPTH);
+        for (idx, &coord) in fp.coords[..active_len].iter().enumerate() {
+            if coord >= max_coord {
+                violations.push(format!(
+                    "Boundary cell gate ({tag}): fold_path coord[{idx}] = {coord} exceeds \
+                     max fan-out 0..={}",
+                    max_coord - 1
+                ));
+                path_valid = false;
+            }
+        }
+        for (idx, &trail) in fp.coords[active_len..].iter().enumerate() {
+            if trail != 0 {
+                violations.push(format!(
+                    "Boundary cell gate ({tag}): unused trailing fold_path coord[{}] must be 0, \
+                     got {trail}",
+                    active_len + idx
+                ));
+                path_valid = false;
+            }
+        }
+        if fp.coords[0] != cell.branch.ordinal() {
+            violations.push(format!(
+                "Boundary cell gate ({tag}): fold_path coords[0] ({}) mismatches branch `{}` ({})",
+                fp.coords[0],
+                cell.branch.label(),
+                cell.branch.ordinal()
+            ));
+            path_valid = false;
+        }
+        if path_valid {
+            let macro_key = (cell.branch, fp.coords[1]);
+            if macro_map.contains_key(&macro_key) {
+                used_macros.insert(macro_key);
+            } else {
+                violations.push(format!(
+                    "Boundary cell gate ({tag}): fold_path `{}` references unregistered MacroCell \
+                     ({}, slot {})",
+                    fp.display_dotted(),
+                    cell.branch.label(),
+                    fp.coords[1]
+                ));
+            }
+            let active = fp.active_coords().to_vec();
+            for prefix_len in 1..active.len() {
+                children_per_parent
+                    .entry(active[..prefix_len].to_vec())
+                    .or_default()
+                    .insert(active[prefix_len]);
+            }
+            valid_paths.push((active, fp, cell.id));
+        }
+    }
+
+    for (parent, children) in &children_per_parent {
+        if children.len() > MACRO_CELL_MAX_FANOUT {
+            violations.push(format!(
+                "Boundary cell gate: internal node `{parent:?}` has {} children, exceeding max \
+                 fan-out {MACRO_CELL_MAX_FANOUT}",
+                children.len()
+            ));
+        }
+    }
+
+    valid_paths.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(b.2)));
+    for pair in valid_paths.windows(2) {
+        let (_, fp_a, id_a) = &pair[0];
+        let (_, fp_b, id_b) = &pair[1];
+        if fp_a == fp_b {
+            violations.push(format!(
+                "Boundary cell gate: duplicate fold_path `{}` shared by `{id_a}` and `{id_b}`",
+                fp_a.display_dotted()
+            ));
+        } else if fp_a.is_strict_prefix_of(fp_b) {
+            violations.push(format!(
+                "Boundary cell gate: prefix collision — `{id_a}` (`{}`) is a strict prefix of \
+                 `{id_b}` (`{}`)",
+                fp_a.display_dotted(),
+                fp_b.display_dotted()
+            ));
+        }
+    }
+
+    for mc in macro_cells {
+        if !used_macros.contains(&(mc.branch, mc.slot)) {
+            violations.push(format!(
+                "Boundary cell gate (MacroCell `{}`): unused ghost MacroCell has 0 assigned \
+                 boundary cells",
+                mc.id
+            ));
+        }
+    }
+
+    violations
+}
+
+/// Verifies all curated [`BoundaryCellSpec`] entries in `cells` against `macro_cells`:
+/// 1. Cell count lies within `BOUNDARY_CELL_MIN_LEAVES..=MACRO_CELL_MAX_LEAVES` (`15..=256`).
+/// 2. Prefix-Free width-4 x depth-4 `MacroCell` 4-Tree integrity (no ghost or unregistered macros,
+///    no duplicate or prefix-colliding paths, `coords[0] == branch`, fan-out `<= 4`).
+/// 3. Sequential unique `CELL-NN` IDs, unique `cell-...` kebab-case anchor IDs, non-empty
+///    `rule_mask`/`duality`.
+/// 4. Distinct paired positive + veto anchors, both live non-ignored `#[test]` functions (FK JOIN).
+/// 5. Complete coverage across all 5 [`CircularSegment`] intervals and all 4 [`EnvelopeBranch`]es.
+pub fn check_boundary_cells_with_macros(
+    repo_root: &Path,
+    tree: &RepoTree,
+    macro_cells: &[MacroCellSpec],
+    cells: &[BoundaryCellSpec],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    if cells.len() < BOUNDARY_CELL_MIN_LEAVES || cells.len() > MACRO_CELL_MAX_LEAVES {
         violations.push(format!(
-            "Boundary cell gate: expected {MIN_BOUNDARY_CELLS}..={MAX_BOUNDARY_CELLS} curated \
-             cells, found {}",
+            "Boundary cell gate: expected {BOUNDARY_CELL_MIN_LEAVES}..={MACRO_CELL_MAX_LEAVES} \
+             curated cells (width-4 x depth-4 MacroCell 4-Tree), found {}",
             cells.len()
         ));
     }
+    violations.extend(audit_macro_cell_tree(macro_cells, cells));
+
     let mut seen_ids = BTreeSet::new();
     let mut seen_anchors = BTreeSet::new();
-    for cell in cells {
+    for (idx, cell) in cells.iter().enumerate() {
         let tag = format!("{} [#{}]", cell.id, cell.anchor_id);
+        let expected_id = format!("CELL-{:02}", idx + 1);
+        if cell.id != expected_id {
+            violations.push(format!(
+                "Boundary cell gate ({tag}): expected sequential ID `{expected_id}`"
+            ));
+        }
         if !seen_ids.insert(cell.id) {
             violations.push(format!("Boundary cell gate ({tag}): duplicate cell ID"));
         }
@@ -704,6 +883,15 @@ pub fn check_boundary_cells(
         &mut violations,
     );
     violations
+}
+
+/// Verifies all curated [`BoundaryCellSpec`] entries in [`BOUNDARY_CELLS`] against [`MACRO_CELLS`].
+pub fn check_boundary_cells(
+    repo_root: &Path,
+    tree: &RepoTree,
+    cells: &[BoundaryCellSpec],
+) -> Vec<String> {
+    check_boundary_cells_with_macros(repo_root, tree, MACRO_CELLS, cells)
 }
 
 /// Runs all verification-envelope gates across the repository using a shared [`RepoTree`].
@@ -907,7 +1095,7 @@ jobs:
         bad.veto_anchor = bad.positive_anchor;
         let bad_hits = check_boundary_cells(root, &tree, &[bad]);
         assert!(
-            bad_hits.iter().any(|m| m.contains("15..=40")),
+            bad_hits.iter().any(|m| m.contains("15..=256")),
             "expected cell-count floor violation: {bad_hits:?}"
         );
         assert!(
@@ -925,6 +1113,99 @@ jobs:
         assert!(
             bad_hits.iter().any(|m| m.contains("Envelope branch")),
             "expected uncovered Envelope branch violation: {bad_hits:?}"
+        );
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_prefix_free_4x4_macro_cell_tree() {
+        // 1. Live MACRO_CELLS + BOUNDARY_CELLS passes cleanly.
+        assert!(audit_macro_cell_tree(MACRO_CELLS, BOUNDARY_CELLS).is_empty());
+
+        // 2. Valid depth-4 folding expansion (split slot 0.0.3 into 0.0.3.0 and 0.0.3.1) PASSES.
+        let mut folded: Vec<BoundaryCellSpec> = BOUNDARY_CELLS.to_vec();
+        folded[3].fold_path = CellFoldPath::d4(EnvelopeBranch::Static, 0, 3, 0);
+        let mut extra = folded[3];
+        extra.id = "CELL-37";
+        extra.anchor_id = "cell-depth4-fold-extra";
+        extra.fold_path = CellFoldPath::d4(EnvelopeBranch::Static, 0, 3, 1);
+        folded.push(extra);
+        let fold_hits = audit_macro_cell_tree(MACRO_CELLS, &folded);
+        assert!(
+            fold_hits.is_empty(),
+            "valid depth-4 fold expansion must pass: {fold_hits:?}"
+        );
+
+        // 3. Prefix collision (0.0.3 coexisting with 0.0.3.1) FAILS CLOSED.
+        let mut prefix_bad: Vec<BoundaryCellSpec> = BOUNDARY_CELLS.to_vec();
+        prefix_bad.push(extra);
+        let prefix_hits = audit_macro_cell_tree(MACRO_CELLS, &prefix_bad);
+        assert!(
+            prefix_hits.iter().any(|m| m.contains("prefix collision")),
+            "expected prefix collision rejection: {prefix_hits:?}"
+        );
+
+        // 4. Fan-out > 4 (coord == 4), depth > 4 (depth == 5), trailing nonzero, branch mismatch,
+        //    unregistered MacroCell, and duplicate 5th leaf under one parent all FAIL CLOSED.
+        let mut fanout_bad = BOUNDARY_CELLS.to_vec();
+        fanout_bad[0].fold_path = CellFoldPath {
+            coords: [0, 0, 4, 0],
+            depth: 3,
+        };
+        assert!(
+            audit_macro_cell_tree(MACRO_CELLS, &fanout_bad)
+                .iter()
+                .any(|m| m.contains("max fan-out"))
+        );
+
+        let mut dup_leaf = BOUNDARY_CELLS.to_vec();
+        let mut fifth = dup_leaf[0];
+        fifth.id = "CELL-37";
+        dup_leaf.push(fifth);
+        assert!(
+            audit_macro_cell_tree(MACRO_CELLS, &dup_leaf)
+                .iter()
+                .any(|m| m.contains("duplicate fold_path"))
+        );
+
+        let mut depth_bad = BOUNDARY_CELLS.to_vec();
+        depth_bad[0].fold_path = CellFoldPath {
+            coords: [0, 0, 0, 0],
+            depth: 5,
+        };
+        assert!(
+            audit_macro_cell_tree(MACRO_CELLS, &depth_bad)
+                .iter()
+                .any(|m| m.contains("depth 5 outside"))
+        );
+
+        let mut branch_bad = BOUNDARY_CELLS.to_vec();
+        branch_bad[0].fold_path = CellFoldPath::d3(EnvelopeBranch::Law, 0, 0);
+        assert!(
+            audit_macro_cell_tree(MACRO_CELLS, &branch_bad)
+                .iter()
+                .any(|m| m.contains("mismatches branch"))
+        );
+
+        let mut unreg_bad = BOUNDARY_CELLS.to_vec();
+        unreg_bad[0].fold_path = CellFoldPath::d3(EnvelopeBranch::Static, 1, 0);
+        assert!(
+            audit_macro_cell_tree(MACRO_CELLS, &unreg_bad)
+                .iter()
+                .any(|m| m.contains("unregistered MacroCell"))
+        );
+
+        // 5. Unused ghost MacroCell FAILS CLOSED.
+        let mut with_ghost = MACRO_CELLS.to_vec();
+        with_ghost.push(MacroCellSpec {
+            id: "MC-S1",
+            branch: EnvelopeBranch::Static,
+            slot: 1,
+            title: "Unused Ghost Cluster",
+        });
+        assert!(
+            audit_macro_cell_tree(&with_ghost, BOUNDARY_CELLS)
+                .iter()
+                .any(|m| m.contains("unused ghost MacroCell"))
         );
     }
 }

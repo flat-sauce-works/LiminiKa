@@ -74,6 +74,7 @@ pub struct ParsedRustFile {
     test_only_code: OnceLock<String>,
     prod_text: OnceLock<String>,
     prod_loc: OnceLock<usize>,
+    prod_code_lines: OnceLock<usize>,
     prod_type_defs: OnceLock<Vec<TypeDefSpan>>,
     extern_c_fns: OnceLock<Vec<ExternCFnSpan>>,
     top_level_inner_attrs: OnceLock<Vec<(usize, String)>>,
@@ -101,6 +102,7 @@ impl ParsedRustFile {
             test_only_code: OnceLock::new(),
             prod_text: OnceLock::new(),
             prod_loc: OnceLock::new(),
+            prod_code_lines: OnceLock::new(),
             prod_type_defs: OnceLock::new(),
             extern_c_fns: OnceLock::new(),
             top_level_inner_attrs: OnceLock::new(),
@@ -161,9 +163,13 @@ impl ParsedRustFile {
             .as_str()
     }
 
-    /// Returns the exact count of non-`#[cfg(test)]` lines in O(N) without re-lexing.
+    /// Returns the exact count of non-`#[cfg(test)]` lines in O(N) without re-lexing (`0` for
+    /// `#![cfg(test)]` sibling test files via the single `RustIr::is_file_cfg_test` SSOT).
     pub fn prod_loc(&self) -> usize {
         *self.prod_loc.get_or_init(|| {
+            if self.ir.is_file_cfg_test {
+                return 0;
+            }
             if self.ir.cfg_test_spans.is_empty() {
                 return self.source.lines().count();
             }
@@ -183,6 +189,20 @@ impl ParsedRustFile {
                 offset += orig.len() + 1;
             }
             count
+        })
+    }
+
+    /// Returns the exact count of non-empty pure executable production code lines (excluding
+    /// comments, blank lines, `#[cfg(test)]` blocks, and `#![cfg(test)]` files).
+    pub fn prod_code_lines(&self) -> usize {
+        *self.prod_code_lines.get_or_init(|| {
+            if self.ir.is_file_cfg_test {
+                return 0;
+            }
+            self.prod_no_comments()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
         })
     }
 

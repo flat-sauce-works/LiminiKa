@@ -10,9 +10,11 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::envelope::{
-    ARCHITECTURE_MAP_REL_PATH, AbstractionFamily, BoundaryRole, CircularLayer,
-    LEGACY_R3_RANK_INVERSION_EXCEPTIONS, UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES,
-    WorkspaceTier, classify_circular_path,
+    ADVISORY_FILE_PROD_CODE_LINES, ARCHITECTURE_MAP_REL_PATH, AbstractionFamily, BoundaryRole,
+    CircularLayer, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, MAX_INTEGRATION_TEST_LINES_PCT,
+    MAX_XTASK_PROD_LOC_PCT, MIN_INTEGRATION_TEST_LINES_FLOOR, MIN_XTASK_PROD_LOC_FLOOR,
+    UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier, classify_circular_path,
+    effective_integration_test_lines_cap, effective_xtask_prod_loc_cap, ratio_basis_points,
 };
 use crate::scanner::{
     RepoTree, parse_manifest_deps_classified, read_abi_version_hex, read_workspace_version,
@@ -45,10 +47,21 @@ fn collect_recent_git_churn(
     Some(counts)
 }
 
-/// Formats production LOC hotspot table across active workspace crates plus optional Git
-/// churn x LOC instability diagnostics (last 50 commits) when `.git` is available.
+fn format_ratio_pct(actual: usize, denom: usize) -> String {
+    match ratio_basis_points(actual, denom) {
+        Some(bp) => format!("{}.{:02}%", bp / 100, bp % 100),
+        None => "N/A".to_string(),
+    }
+}
+
+/// Formats production LOC hotspot table across active workspace crates, floored ratio budget
+/// diagnostics, soft pure-code folding advisories (`> ADVISORY_FILE_PROD_CODE_LINES`), and
+/// optional Git churn x LOC instability diagnostics (last 50 commits) when `.git` is available.
 pub fn format_hotspots(repo_root: &Path, tree: &RepoTree) -> String {
-    let mut rows: Vec<(usize, String)> = Vec::new();
+    let mut rows: Vec<(usize, usize, String)> = Vec::new();
+    let mut system_prod_loc = 0usize;
+    let mut xtask_prod_loc = 0usize;
+
     for spec in WORKSPACE_CRATES {
         let src_prefix = format!("{}/src", spec.dir);
         for rel in tree.rs_files_under(&src_prefix) {
@@ -56,18 +69,33 @@ pub fn format_hotspots(repo_root: &Path, tree: &RepoTree) -> String {
                 continue;
             }
             if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
-                rows.push((parsed.prod_loc(), rel.to_string()));
+                let loc = parsed.prod_loc();
+                let code_lines = parsed.prod_code_lines();
+                if spec.boundary_role == BoundaryRole::Envelope {
+                    xtask_prod_loc += loc;
+                } else {
+                    system_prod_loc += loc;
+                }
+                rows.push((loc, code_lines, rel.to_string()));
             }
         }
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
     let mut out = String::from("Active workspace production LOC report:\n");
     let mut total = 0usize;
-    for (loc, rel) in &rows {
+    for (loc, _, rel) in &rows {
         total += *loc;
         out.push_str(&format!("  {loc:5}  {rel}\n"));
     }
     out.push_str(&format!("  {total:5}  TOTAL\n"));
+
+    let xtask_cap = effective_xtask_prod_loc_cap(system_prod_loc).unwrap_or(0);
+    let xtask_pct = format_ratio_pct(xtask_prod_loc, system_prod_loc);
+    out.push_str(&format!(
+        "\nFloored Ratio LOC Budgets (denominator = root System 16-crate prod LOC {system_prod_loc}):\n\
+         \x20 xtask/src/: {xtask_prod_loc} / {xtask_cap} prod LOC ({xtask_pct}; \
+         max(floor {MIN_XTASK_PROD_LOC_FLOOR}, {MAX_XTASK_PROD_LOC_PCT}%))\n"
+    ));
 
     let mut test_rows: Vec<(usize, String)> = Vec::new();
     for spec in WORKSPACE_CRATES {
@@ -80,6 +108,39 @@ pub fn format_hotspots(repo_root: &Path, tree: &RepoTree) -> String {
     }
     test_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let test_total: usize = test_rows.iter().map(|(loc, _)| *loc).sum();
+    let test_cap = effective_integration_test_lines_cap(system_prod_loc).unwrap_or(0);
+    let test_pct = format_ratio_pct(test_total, system_prod_loc);
+    out.push_str(&format!(
+        "  */tests/*.rs: {test_total} / {test_cap} lines ({test_pct}; \
+         max(floor {MIN_INTEGRATION_TEST_LINES_FLOOR}, {MAX_INTEGRATION_TEST_LINES_PCT}%))\n"
+    ));
+
+    let mut folding_advisories: Vec<(usize, usize, &str)> = rows
+        .iter()
+        .filter_map(|(loc, code_lines, rel)| {
+            (*code_lines > ADVISORY_FILE_PROD_CODE_LINES).then_some((
+                *code_lines,
+                *loc,
+                rel.as_str(),
+            ))
+        })
+        .collect();
+    folding_advisories.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2)));
+    out.push_str(&format!(
+        "\nFolding Advisory (on-touch fold candidates; pure prod_code > \
+         {ADVISORY_FILE_PROD_CODE_LINES} lines, advisory only; {} file(s)):\n",
+        folding_advisories.len()
+    ));
+    if folding_advisories.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for (code_lines, loc, rel) in &folding_advisories {
+            out.push_str(&format!(
+                "  prod_code={code_lines:5}  prod_loc={loc:5}  {rel}\n"
+            ));
+        }
+    }
+
     out.push_str(&format!(
         "\nActive workspace integration tests ({} files, {} total lines; top 5):\n",
         test_rows.len(),
@@ -92,7 +153,7 @@ pub fn format_hotspots(repo_root: &Path, tree: &RepoTree) -> String {
     if let Some(churn_map) = collect_recent_git_churn(repo_root, 50) {
         let mut churn_rows: Vec<(usize, usize, usize, &str)> = rows
             .iter()
-            .filter_map(|(loc, rel)| {
+            .filter_map(|(loc, _, rel)| {
                 let commits = churn_map.get(rel).copied().unwrap_or(0);
                 (commits > 0).then_some((commits.saturating_mul(*loc), commits, *loc, rel.as_str()))
             })
@@ -480,5 +541,62 @@ pub fn check_architecture_map_freshness(repo_root: &Path) -> Vec<String> {
     match RepoTree::scan(repo_root) {
         Ok(tree) => check_architecture_map_freshness_with_tree(repo_root, &tree),
         Err(e) => vec![format!("Architecture map gate: failed to scan repo: {e}")],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::ParsedRustFile;
+
+    #[test]
+    fn prod_code_lines_excludes_comments_blanks_and_cfg_test_without_penalizing_docs() {
+        let src = concat!(
+            "// name: demo.rs\n",
+            "// SPDX-License-Identifier: MIT OR Apache-2.0\n",
+            "//! Thorough module documentation.\n",
+            "\n",
+            "/// Doc comment line 1.\n",
+            "/// Doc comment line 2.\n",
+            "pub fn live_add(a: u32, b: u32) -> u32 {\n",
+            "    /* block comment */\n",
+            "    a.wrapping_add(b)\n",
+            "}\n",
+            "\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn t() { assert_eq!(super::live_add(1, 2), 3); }\n",
+            "}\n",
+        );
+        let parsed = ParsedRustFile::from_source(src.to_string());
+        assert_eq!(parsed.prod_loc(), 11);
+        assert_eq!(parsed.prod_code_lines(), 3);
+
+        let file_test = concat!(
+            "//! Sibling test file.\n",
+            "#![cfg(test)]\n",
+            "#[test]\n",
+            "fn ok() {}\n",
+        );
+        let parsed_test = ParsedRustFile::from_source(file_test.to_string());
+        assert_eq!(parsed_test.prod_loc(), 0);
+        assert_eq!(parsed_test.prod_code_lines(), 0);
+
+        assert_eq!(format_ratio_pct(25_367, 72_976), "34.76%");
+        assert_eq!(format_ratio_pct(35_465, 72_976), "48.59%");
+        assert_eq!(format_ratio_pct(1, 0), "N/A");
+    }
+
+    #[test]
+    fn format_hotspots_reports_floored_ratio_budgets_and_folding_advisory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let tree = RepoTree::scan(root).expect("scan repo");
+        let report = format_hotspots(root, &tree);
+        assert!(report.contains("Floored Ratio LOC Budgets"));
+        assert!(report.contains("Folding Advisory"));
+        assert!(report.contains("advisory only"));
     }
 }

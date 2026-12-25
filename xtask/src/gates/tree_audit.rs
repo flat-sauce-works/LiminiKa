@@ -1429,21 +1429,42 @@ mod tests {
     use super::*;
     use crate::scanner::RepoFile;
 
+    fn rf(rel: impl Into<String>, size_bytes: u64) -> RepoFile {
+        RepoFile {
+            rel: rel.into(),
+            size_bytes,
+        }
+    }
+
+    fn assert_hits_contain(hits: &[String], needles: &[&str]) {
+        for &needle in needles {
+            assert!(
+                hits.iter().any(|v| v.contains(needle)),
+                "expected hit containing `{needle}`, got: {hits:?}"
+            );
+        }
+    }
+
+    fn test_root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+    }
+
     fn make_synthetic_clean_tree() -> RepoTree {
         let files: Vec<RepoFile> = ALLOWED_REPO_ROOT_ENTRIES
             .iter()
             .map(|&entry| {
                 let is_dir = matches!(entry, ".cargo" | ".github")
                     || (!entry.contains('.') && !entry.starts_with("LICENSE"));
-                let rel = if is_dir {
-                    format!("{entry}/ok.rs")
-                } else {
-                    entry.to_string()
-                };
-                RepoFile {
-                    rel,
-                    size_bytes: 128,
-                }
+                rf(
+                    if is_dir {
+                        format!("{entry}/ok.rs")
+                    } else {
+                        entry.to_string()
+                    },
+                    128,
+                )
             })
             .collect();
         let total_bytes = files.iter().map(|f| f.size_bytes).sum();
@@ -1459,75 +1480,55 @@ mod tests {
             "unexpected clean tree hits: {clean_hits:?}"
         );
 
-        // Positive controls: oversized file, total size overflow, forbidden ext, unknown ext,
-        // leaked `.git/`, unclassified root, and ghost root.
         let mut bad = clean.clone();
         bad.files.retain(|f| !f.rel.starts_with("archive/"));
-        bad.files.push(RepoFile {
-            rel: ".git/HEAD".to_string(),
-            size_bytes: 23,
-        });
-        bad.files.push(RepoFile {
-            rel: "substrate/abstraction/core/secret.key".to_string(),
-            size_bytes: 64,
-        });
-        bad.files.push(RepoFile {
-            rel: "substrate/abstraction/core/state.lmnkl.corrupt".to_string(),
-            size_bytes: 64,
-        });
-        bad.files.push(RepoFile {
-            rel: "substrate/abstraction/core/weird.xyz".to_string(),
-            size_bytes: 64,
-        });
-        bad.files.push(RepoFile {
-            rel: "substrate/abstraction/core/huge.rs".to_string(),
-            size_bytes: MAX_REPO_SINGLE_FILE_BYTES + 1,
-        });
-        bad.files.push(RepoFile {
-            rel: "stray_dir/foo.rs".to_string(),
-            size_bytes: 32,
-        });
+        bad.files.extend([
+            rf(".git/HEAD", 23),
+            rf("substrate/abstraction/core/secret.key", 64),
+            rf("substrate/abstraction/core/state.lmnkl.corrupt", 64),
+            rf("substrate/abstraction/core/weird.xyz", 64),
+            rf(
+                "substrate/abstraction/core/huge.rs",
+                MAX_REPO_SINGLE_FILE_BYTES + 1,
+            ),
+            rf("stray_dir/foo.rs", 32),
+        ]);
         if let Some(agents) = bad.files.iter_mut().find(|f| f.rel == "AGENTS.md") {
             agents.size_bytes = MAX_AGENTS_MD_BYTES + 1;
         }
         bad.total_bytes = MAX_REPO_TREE_TOTAL_BYTES + 1;
 
-        let hits = audit_repo_tree_safety_and_roots(&bad);
-        assert!(hits.iter().any(|v| v.contains("total size")));
-        assert!(hits.iter().any(|v| v.contains("file size")));
-        assert!(hits.iter().any(|v| v.contains("AGENTS.md ceiling")));
-        assert!(hits.iter().any(|v| v.contains("`.git` path leaked")));
-        assert!(hits.iter().any(|v| v.contains("`.key`")));
-        assert!(hits.iter().any(|v| v.contains("`.lmnkl`")));
-        assert!(hits.iter().any(|v| v.contains("unknown ext/name")));
-        assert!(hits.iter().any(|v| v.contains("unclassified root")));
-        assert!(hits.iter().any(|v| v.contains("ghost root")));
+        assert_hits_contain(
+            &audit_repo_tree_safety_and_roots(&bad),
+            &[
+                "total size",
+                "file size",
+                "AGENTS.md ceiling",
+                "`.git` path leaked",
+                "`.key`",
+                "`.lmnkl`",
+                "unknown ext/name",
+                "unclassified root",
+                "ghost root",
+            ],
+        );
     }
 
     #[test]
     fn offline_gitignore_fallback_matches_git_ls_files_exactly_and_excludes_dot_git() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root");
+        let root = test_root();
         let fallback = RepoTree::scan_fallback(root);
         assert!(
             !fallback
                 .files
                 .iter()
-                .any(|f| f.rel == ".git" || f.rel.starts_with(".git/")),
-            "fallback walker must never include .git/"
+                .any(|f| f.rel == ".git" || f.rel.starts_with(".git/"))
         );
         if root.join(".git").exists()
             && let Ok(git_tree) = RepoTree::scan_git(root)
         {
-            let git_set = git_tree.rel_set();
-            let fb_set = fallback.rel_set();
-            let only_git: Vec<&&str> = git_set.difference(&fb_set).collect();
-            let only_fb: Vec<&&str> = fb_set.difference(&git_set).collect();
-            assert!(
-                only_git.is_empty() && only_fb.is_empty(),
-                "git vs fallback tree mismatch: only_git={only_git:?}, only_fb={only_fb:?}"
-            );
+            let (git_set, fb_set) = (git_tree.rel_set(), fallback.rel_set());
+            assert_eq!(git_set, fb_set, "git vs fallback tree mismatch");
         }
     }
 
@@ -1552,56 +1553,38 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("license-ip-gate") && v.contains("schedule"))
         );
-        assert!(
-            ci_hits
-                .iter()
-                .any(|v| v.contains("40-char lowercase hex SHA"))
+        assert_hits_contain(
+            &ci_hits,
+            &[
+                "40-char lowercase hex SHA",
+                "persist-credentials: false",
+                "missing `wasm32`",
+                "ghost `wasm32`",
+                "ghost `#![no_std]`",
+            ],
         );
-        assert!(
-            ci_hits
-                .iter()
-                .any(|v| v.contains("persist-credentials: false"))
-        );
-        assert!(ci_hits.iter().any(|v| v.contains("missing `wasm32`")));
-        assert!(ci_hits.iter().any(|v| v.contains("ghost `wasm32`")));
-        assert!(ci_hits.iter().any(|v| v.contains("ghost `#![no_std]`")));
 
-        // Positive control for unclassified manifest + stray fuzz/Cargo.lock + build.rs.
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root");
+        let root = test_root();
         let mut tree = RepoTree::scan(root).expect("scan repo");
-        tree.files.push(RepoFile {
-            rel: "substrate/rogue/Cargo.toml".to_string(),
-            size_bytes: 64,
-        });
-        tree.files.push(RepoFile {
-            rel: "platform/rogue/Cargo.toml".to_string(),
-            size_bytes: 64,
-        });
-        tree.files.push(RepoFile {
-            rel: "fuzz/Cargo.lock".to_string(),
-            size_bytes: 64,
-        });
-        tree.files.push(RepoFile {
-            rel: "substrate/interpretation/runtime/build.rs".to_string(),
-            size_bytes: 64,
-        });
+        tree.files.extend([
+            rf("substrate/rogue/Cargo.toml", 64),
+            rf("platform/rogue/Cargo.toml", 64),
+            rf("fuzz/Cargo.lock", 64),
+            rf("substrate/interpretation/runtime/build.rs", 64),
+        ]);
         let parity_hits = check_bidirectional_tree_envelope_parity(root, &tree);
-        assert!(parity_hits.iter().any(|v| {
-            v.contains("unclassified manifest")
-                && v.contains("substrate/rogue")
-                && v.contains("[package.metadata.liminika]")
-                && v.contains("role = \"core_runtime\"")
-                && v.contains("unsafe_policy = \"forbid\"")
-        }));
-        assert!(parity_hits.iter().any(|v| {
-            v.contains("unclassified manifest")
-                && v.contains("platform/rogue")
-                && v.contains("[package.metadata.liminika]")
-                && v.contains("role = \"platform_layer\"")
-                && v.contains("unsafe_policy = \"forbid\"")
-        }));
+        for (dir, role) in [
+            ("substrate/rogue", "core_runtime"),
+            ("platform/rogue", "platform_layer"),
+        ] {
+            assert!(parity_hits.iter().any(|v| {
+                v.contains("unclassified manifest")
+                    && v.contains(dir)
+                    && v.contains("[package.metadata.liminika]")
+                    && v.contains(&format!("role = \"{role}\""))
+                    && v.contains("unsafe_policy = \"forbid\"")
+            }));
+        }
         assert!(
             parity_hits
                 .iter()
@@ -1617,17 +1600,12 @@ mod tests {
     fn positive_and_negative_controls_for_subdir_ceiling_and_workflow_security() {
         let mut clean = make_synthetic_clean_tree();
         for sub in ["a", "b", "c", "d"] {
-            clean.files.push(RepoFile {
-                rel: format!("platform/{sub}/lib.rs"),
-                size_bytes: 32,
-            });
+            clean.files.push(rf(format!("platform/{sub}/lib.rs"), 32));
         }
-        // Crate src/ subtrees are exempt even with 5 subdirs.
         for sub in ["m1", "m2", "m3", "m4", "m5"] {
-            clean.files.push(RepoFile {
-                rel: format!("adapters/llm/src/{sub}/mod.rs"),
-                size_bytes: 32,
-            });
+            clean
+                .files
+                .push(rf(format!("adapters/llm/src/{sub}/mod.rs"), 32));
         }
         assert!(
             audit_immediate_subdir_ceiling(&clean).is_empty(),
@@ -1635,10 +1613,7 @@ mod tests {
         );
 
         let mut bad = clean;
-        bad.files.push(RepoFile {
-            rel: "platform/e/lib.rs".to_string(),
-            size_bytes: 32,
-        });
+        bad.files.push(rf("platform/e/lib.rs", 32));
         let hits = audit_immediate_subdir_ceiling(&bad);
         assert!(
             hits.iter()
@@ -1646,19 +1621,13 @@ mod tests {
             "expected subdir ceiling violation for 5th platform dir, got: {hits:?}"
         );
 
-        // Workflow security: persist-credentials: false beyond 6 lines in `with:` must PASS;
-        // missing persist-credentials or missing permissions must FAIL.
         let long_with_ok = concat!(
             "permissions:\n  contents: read\njobs:\n  j:\n    steps:\n",
             "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
             "        with:\n",
-            "          fetch-depth: 0\n",
-            "          submodules: false\n",
-            "          lfs: false\n",
-            "          clean: true\n",
-            "          sparse-checkout-cone-mode: true\n",
-            "          set-safe-directory: true\n",
-            "          persist-credentials: false\n",
+            "          fetch-depth: 0\n          submodules: false\n          lfs: false\n",
+            "          clean: true\n          sparse-checkout-cone-mode: true\n",
+            "          set-safe-directory: true\n          persist-credentials: false\n",
         );
         assert!(
             audit_workflow_security_yaml(".github/workflows/demo.yml", long_with_ok).is_empty(),
@@ -1669,145 +1638,88 @@ mod tests {
             "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
             "      - run: echo hi\n",
         );
-        let wf_hits = audit_workflow_security_yaml(".github/workflows/autofix.yml", missing_creds);
-        assert!(wf_hits.iter().any(|v| v.contains("persist-credentials")));
-        assert!(wf_hits.iter().any(|v| v.contains("permissions:")));
+        assert_hits_contain(
+            &audit_workflow_security_yaml(".github/workflows/autofix.yml", missing_creds),
+            &["persist-credentials", "permissions:"],
+        );
     }
 
     #[test]
     fn positive_and_negative_controls_for_isolated_workspace_four_way_lockstep() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root");
+        let root = test_root();
         let root_deny = fs::read_to_string(root.join("deny.toml")).expect("read root deny.toml");
-        let eval_deny = fs::read_to_string(root.join("archive/eval/candle_eval/deny.toml"))
-            .expect("read archive/eval/candle_eval/deny.toml");
-
-        let clean_deny = audit_deny_toml_subset_strictness(
-            &root_deny,
-            &eval_deny,
-            "archive/eval/candle_eval/deny.toml",
-        );
-        assert!(
-            clean_deny.is_empty(),
-            "valid archive/eval/candle_eval/deny.toml failed: {clean_deny:?}"
-        );
+        let eval_rel = "archive/eval/candle_eval/deny.toml";
+        let eval_deny = fs::read_to_string(root.join(eval_rel)).expect("read eval deny.toml");
+        assert!(audit_deny_toml_subset_strictness(&root_deny, &eval_deny, eval_rel).is_empty());
 
         let relaxed_deny = concat!(
-            "[licenses]\n",
-            "allow = [\"MIT\", \"Apache-2.0\", \"Artistic-2.0\"]\n",
-            "confidence-threshold = 0.5\n",
-            "[bans]\n",
-            "wildcards = \"warn\"\n",
-            "[advisories]\n",
-            "unmaintained = \"none\"\n",
-            "yanked = \"allow\"\n",
-            "[sources]\n",
-            "unknown-registry = \"warn\"\n",
-            "unknown-git = \"warn\"\n",
+            "[licenses]\nallow = [\"MIT\", \"Apache-2.0\", \"Artistic-2.0\"]\n",
+            "confidence-threshold = 0.5\n[bans]\nwildcards = \"warn\"\n",
+            "[advisories]\nunmaintained = \"none\"\nyanked = \"allow\"\n",
+            "[sources]\nunknown-registry = \"warn\"\nunknown-git = \"warn\"\n",
             "allow-registry = [\"https://evil.example/index\"]\n",
             "allow-git = [\"https://github.com/rogue/repo\"]\n",
         );
-        let deny_hits = audit_deny_toml_subset_strictness(
-            &root_deny,
-            relaxed_deny,
-            "archive/eval/candle_eval/deny.toml",
+        assert_hits_contain(
+            &audit_deny_toml_subset_strictness(&root_deny, relaxed_deny, eval_rel),
+            &[
+                "Artistic-2.0",
+                "confidence-threshold",
+                "wildcards",
+                "unmaintained",
+                "yanked",
+                "unknown-registry",
+                "unknown-git",
+                "allow-git",
+                "evil.example",
+            ],
         );
-        assert!(deny_hits.iter().any(|v| v.contains("Artistic-2.0")));
-        assert!(deny_hits.iter().any(|v| v.contains("confidence-threshold")));
-        assert!(deny_hits.iter().any(|v| v.contains("wildcards")));
-        assert!(deny_hits.iter().any(|v| v.contains("unmaintained")));
-        assert!(deny_hits.iter().any(|v| v.contains("yanked")));
-        assert!(deny_hits.iter().any(|v| v.contains("unknown-registry")));
-        assert!(deny_hits.iter().any(|v| v.contains("unknown-git")));
-        assert!(deny_hits.iter().any(|v| v.contains("allow-git")));
-        assert!(deny_hits.iter().any(|v| v.contains("evil.example")));
 
         let live_ci =
             fs::read_to_string(root.join(CI_WORKFLOW_REL_PATH)).expect("read live ci.yml");
-        assert!(
-            audit_ci_yaml_isolated_workspaces(&live_ci, SUB_MANIFESTS).is_empty(),
-            "live ci.yml must satisfy all SUB_MANIFESTS contracts"
-        );
+        assert!(audit_ci_yaml_isolated_workspaces(&live_ci, SUB_MANIFESTS).is_empty());
         let stripped_ci = live_ci.replace(
             "cargo test --locked --manifest-path archive/eval/candle_eval/Cargo.toml",
             "# stripped",
         );
-        let ci_hits = audit_ci_yaml_isolated_workspaces(&stripped_ci, SUB_MANIFESTS);
         assert!(
-            ci_hits
+            audit_ci_yaml_isolated_workspaces(&stripped_ci, SUB_MANIFESTS)
                 .iter()
-                .any(|v| v.contains("archive/eval/candle_eval") && v.contains("cargo test")),
-            "expected missing archive/eval/candle_eval cargo test violation, got: {ci_hits:?}"
+                .any(|v| v.contains("archive/eval/candle_eval") && v.contains("cargo test"))
         );
     }
 
     #[test]
     fn positive_and_negative_controls_for_circular_path_membership() {
-        let valid_tree = RepoTree::from_parts(
-            vec![
-                RepoFile {
-                    rel: "substrate/abstraction/liminal/src/lib.rs".to_string(),
-                    size_bytes: 100,
-                },
-                RepoFile {
-                    rel: "substrate/interpretation/runtime/src/lib.rs".to_string(),
-                    size_bytes: 100,
-                },
-                RepoFile {
-                    rel: "platform/fs/src/lib.rs".to_string(),
-                    size_bytes: 100,
-                },
-                RepoFile {
-                    rel: "apps/liminika/cli/src/main.rs".to_string(),
-                    size_bytes: 100,
-                },
-                RepoFile {
-                    rel: "docs/maps/ARCHITECTURE_MAP.md".to_string(),
-                    size_bytes: 100,
-                },
-                RepoFile {
-                    rel: "xtask/src/main.rs".to_string(),
-                    size_bytes: 100,
-                },
-            ],
-            600,
-            true,
-        );
+        let valid_files = [
+            "substrate/abstraction/liminal/src/lib.rs",
+            "substrate/interpretation/runtime/src/lib.rs",
+            "platform/fs/src/lib.rs",
+            "apps/liminika/cli/src/main.rs",
+            "docs/maps/ARCHITECTURE_MAP.md",
+            "xtask/src/main.rs",
+        ]
+        .into_iter()
+        .map(|p| rf(p, 100))
+        .collect();
         assert!(
-            audit_circular_path_membership(&valid_tree).is_empty(),
-            "valid circular paths must pass"
+            audit_circular_path_membership(&RepoTree::from_parts(valid_files, 600, true))
+                .is_empty()
         );
 
-        let floating_tree = RepoTree::from_parts(
-            vec![
-                RepoFile {
-                    rel: "docs/floating.md".to_string(),
-                    size_bytes: 50,
-                },
-                RepoFile {
-                    rel: "mystery/stray.rs".to_string(),
-                    size_bytes: 50,
-                },
-            ],
+        let floating = RepoTree::from_parts(
+            vec![rf("docs/floating.md", 50), rf("mystery/stray.rs", 50)],
             100,
             true,
         );
-        let hits = audit_circular_path_membership(&floating_tree);
-        assert_eq!(
-            hits.len(),
-            2,
-            "expected 2 floating path hits, got: {hits:?}"
-        );
-        assert!(hits.iter().any(|v| v.contains("docs/floating.md")));
-        assert!(hits.iter().any(|v| v.contains("mystery/stray.rs")));
+        let hits = audit_circular_path_membership(&floating);
+        assert_eq!(hits.len(), 2, "expected 2 floating path hits: {hits:?}");
+        assert_hits_contain(&hits, &["docs/floating.md", "mystery/stray.rs"]);
     }
 
     #[test]
     fn positive_and_negative_controls_for_yaml_syntax_traps() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root");
+        let root = test_root();
         for rel in [
             ".github/workflows/ci.yml",
             ".github/workflows/autofix.yml",
@@ -1815,116 +1727,80 @@ mod tests {
             ".github/dependabot.yml",
         ] {
             let text = fs::read_to_string(root.join(rel)).expect("read live yaml");
-            let live_hits = audit_yaml_syntax_traps(rel, &text);
             assert!(
-                live_hits.is_empty(),
-                "live `{rel}` failed YAML syntax guard: {live_hits:?}"
+                audit_yaml_syntax_traps(rel, &text).is_empty(),
+                "live `{rel}` failed YAML syntax guard"
             );
         }
 
         let valid_yaml = concat!(
-            "name: Don't break valid YAML\n",
-            "permissions:\n",
-            "  contents: read\n",
-            "jobs:\n",
-            "  demo:\n",
+            "name: Don't break valid YAML\npermissions:\n  contents: read\njobs:\n  demo:\n",
             "    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'schedule') }}\n",
-            "    steps:\n",
-            "      - name: \"Quoted: colon space is legal\"\n",
-            "        run: |\n",
+            "    steps:\n      - name: \"Quoted: colon space is legal\"\n        run: |\n",
             "          if ! command -v foo >/dev/null; then\n",
-            "            echo \"note: literal block allows colon-space\"\n",
-            "          fi\n",
-            "      - name: Folded scalar ok\n",
-            "        if: >-\n",
+            "            echo \"note: literal block allows colon-space\"\n          fi\n",
+            "      - name: Folded scalar ok\n        if: >-\n",
             "          github.event_name == 'pull_request' &&\n",
-            "          github.event.label.name == 'autofix'\n",
-            "        run: echo ok\n",
+            "          github.event.label.name == 'autofix'\n        run: echo ok\n",
         );
-        let ok_hits = audit_yaml_syntax_traps(".github/workflows/valid.yml", valid_yaml);
         assert!(
-            ok_hits.is_empty(),
-            "valid YAML triggered false positive: {ok_hits:?}"
+            audit_yaml_syntax_traps(".github/workflows/valid.yml", valid_yaml).is_empty(),
+            "valid YAML triggered false positive"
         );
 
         let broken_yaml = concat!(
-            "jobs:\n",
-            "\tbad_indent:\n",
-            "    if: !cancelled()\n",
-            "    steps:\n",
+            "jobs:\n\tbad_indent:\n    if: !cancelled()\n    steps:\n",
             "      - name: Run cargo-deny check (Root Workspace: Advisories)\n",
-            "      - name: Trailing colon:\n",
-            "      - name: \"Unclosed double quote\n",
+            "      - name: Trailing colon:\n      - name: \"Unclosed double quote\n",
             "      - name: 'Unclosed single quote\n",
-            "      - if: ${{ github.ref == 'refs/heads/main'\n",
-            "        run: echo hi\n",
-            "      - if: ${{ (github.ref == 'refs/heads/main' }}\n",
-            "        run: echo hi\n",
+            "      - if: ${{ github.ref == 'refs/heads/main'\n        run: echo hi\n",
+            "      - if: ${{ (github.ref == 'refs/heads/main' }}\n        run: echo hi\n",
         );
         let bad_hits = audit_yaml_syntax_traps(".github/workflows/broken.yml", broken_yaml);
-        assert!(bad_hits.iter().any(|v| v.contains("tab character")));
-        assert!(bad_hits.iter().any(|v| v.contains("unquoted leading `!`")));
-        assert!(
-            bad_hits
-                .iter()
-                .filter(|v| v.contains("unquoted `: ` or trailing `:`"))
-                .count()
-                == 2,
-            "expected 2 colon-in-plain-scalar hits, got: {bad_hits:?}"
+        assert_hits_contain(
+            &bad_hits,
+            &[
+                "tab character",
+                "unquoted leading `!`",
+                "unclosed `${{`",
+                "unbalanced parentheses",
+            ],
         );
-        assert!(
-            bad_hits
-                .iter()
-                .filter(|v| v.contains("unclosed quoted scalar"))
-                .count()
-                == 2,
-            "expected 2 unclosed quote hits, got: {bad_hits:?}"
-        );
-        assert!(bad_hits.iter().any(|v| v.contains("unclosed `${{`")));
-        assert!(
-            bad_hits
-                .iter()
-                .any(|v| v.contains("unbalanced parentheses"))
-        );
+        for (needle, expected) in [
+            ("unquoted `: ` or trailing `:`", 2),
+            ("unclosed quoted scalar", 2),
+        ] {
+            assert_eq!(
+                bad_hits.iter().filter(|v| v.contains(needle)).count(),
+                expected,
+                "expected {expected} `{needle}` hits, got: {bad_hits:?}"
+            );
+        }
     }
 
     #[test]
     fn positive_and_negative_controls_for_forbidden_default_features() {
-        let clean = concat!("[features]\n", "default = []\n", "debug-inspector = []\n",);
+        let clean = "[features]\ndefault = []\ndebug-inspector = []\n";
         assert!(
             audit_forbidden_default_features("substrate/interpretation/runtime/Cargo.toml", clean)
                 .is_empty()
         );
-
-        let direct_bad = concat!(
-            "[features]\n",
-            "default = [\"debug-inspector\"]\n",
-            "debug-inspector = []\n",
-        );
-        let direct_hits = audit_forbidden_default_features(
-            "substrate/interpretation/runtime/Cargo.toml",
-            direct_bad,
-        );
-        assert!(
-            direct_hits
-                .iter()
-                .any(|v| v.contains("Default-feature gate") && v.contains("debug-inspector")),
-            "expected direct default-feature violation, got: {direct_hits:?}"
-        );
-
-        let forwarded_bad = concat!(
-            "[features]\n",
-            "default = [\n",
-            "    \"liminika-runtime/debug-inspector\",\n",
-            "]\n",
-        );
-        let fwd_hits =
-            audit_forbidden_default_features("apps/liminika/cli/Cargo.toml", forwarded_bad);
-        assert!(
-            fwd_hits
-                .iter()
-                .any(|v| v.contains("Default-feature gate") && v.contains("debug-inspector")),
-            "expected forwarded default-feature violation, got: {fwd_hits:?}"
-        );
+        for (rel, body) in [
+            (
+                "substrate/interpretation/runtime/Cargo.toml",
+                "[features]\ndefault = [\"debug-inspector\"]\ndebug-inspector = []\n",
+            ),
+            (
+                "apps/liminika/cli/Cargo.toml",
+                "[features]\ndefault = [\n    \"liminika-runtime/debug-inspector\",\n]\n",
+            ),
+        ] {
+            let hits = audit_forbidden_default_features(rel, body);
+            assert!(
+                hits.iter()
+                    .any(|v| v.contains("Default-feature gate") && v.contains("debug-inspector")),
+                "expected default-feature violation for `{rel}`, got: {hits:?}"
+            );
+        }
     }
 }

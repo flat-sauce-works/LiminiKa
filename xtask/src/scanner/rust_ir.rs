@@ -155,7 +155,12 @@ pub struct ExternCFnSpan {
 pub struct RustIr {
     /// Ordered non-comment tokens across the full file.
     pub tokens: Vec<Token>,
-    /// Exact byte ranges `[start, end)` belonging exclusively to `#[cfg(test)]` items.
+    /// `true` when the file declares a leading top-level `#![cfg(test)]` inner attribute
+    /// strictly before the first non-inner-attribute item (single SSOT shared by all gates and
+    /// `prod_loc` aggregations; strictly equivalent to inline `#[cfg(test)] mod tests`).
+    pub is_file_cfg_test: bool,
+    /// Exact byte ranges `[start, end)` belonging exclusively to `#[cfg(test)]` items (or
+    /// `[(0, source.len())]` when [`Self::is_file_cfg_test`] is `true`).
     pub cfg_test_spans: Vec<(usize, usize)>,
     /// Fail-closed lexical or delimiter-balance errors detected during parsing.
     pub parse_errors: Vec<IrError>,
@@ -226,6 +231,37 @@ fn norm_ident_slice(tok: Token, src: &str) -> &str {
     } else {
         raw
     }
+}
+
+fn is_top_level_file_cfg_test(tokens: &[Token], src: &str) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].kind == TokKind::Punct(b'#')
+            && tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::Punct(b'!'))
+            && tokens.get(i + 2).map(|t| t.kind) == Some(TokKind::OpenBracket)
+            && let Some(close) = tokens[i + 2].pair
+        {
+            if close == i + 7 {
+                let t_cfg = tokens[i + 3];
+                let t_lp = tokens[i + 4];
+                let t_test = tokens[i + 5];
+                let t_rp = tokens[i + 6];
+                if t_cfg.kind == TokKind::Ident
+                    && norm_ident_slice(t_cfg, src) == "cfg"
+                    && t_lp.kind == TokKind::OpenParen
+                    && t_test.kind == TokKind::Ident
+                    && norm_ident_slice(t_test, src) == "test"
+                    && t_rp.kind == TokKind::CloseParen
+                {
+                    return true;
+                }
+            }
+            i = close + 1;
+            continue;
+        }
+        break;
+    }
+    false
 }
 
 fn is_cfg_test_attr_tokens(tokens: &[Token], src: &str, hash_idx: usize) -> Option<usize> {
@@ -704,32 +740,41 @@ impl RustIr {
             });
         }
 
-        // Locate exact byte spans of `#[cfg(test)]` items (fail-closed if unclosed).
+        // Recognize leading top-level `#![cfg(test)]` (single SSOT for sibling test-only files)
+        // or locate exact byte spans of `#[cfg(test)]` items (fail-closed if unclosed).
+        let is_file_cfg_test = is_top_level_file_cfg_test(&tokens, source);
         let mut cfg_test_spans = Vec::new();
-        let mut ti = 0usize;
-        while ti < tokens.len() {
-            if tokens[ti].kind == TokKind::Punct(b'#')
-                && let Some(attr_close) = is_cfg_test_attr_tokens(&tokens, source, ti)
-            {
-                let span_start = tokens[ti].start;
-                if let Some(end_tok) = find_item_end_token(&tokens, source, attr_close + 1) {
-                    let span_end = tokens[end_tok].end;
-                    cfg_test_spans.push((span_start, span_end));
-                    ti = end_tok + 1;
-                    continue;
-                }
-                errors.push(IrError {
-                    line: tokens[ti].line,
-                    byte_offset: span_start,
-                    message: "unclosed `#[cfg(test)]` item".to_string(),
-                });
-                break;
+        if is_file_cfg_test {
+            if !source.is_empty() {
+                cfg_test_spans.push((0, source.len()));
             }
-            ti += 1;
+        } else {
+            let mut ti = 0usize;
+            while ti < tokens.len() {
+                if tokens[ti].kind == TokKind::Punct(b'#')
+                    && let Some(attr_close) = is_cfg_test_attr_tokens(&tokens, source, ti)
+                {
+                    let span_start = tokens[ti].start;
+                    if let Some(end_tok) = find_item_end_token(&tokens, source, attr_close + 1) {
+                        let span_end = tokens[end_tok].end;
+                        cfg_test_spans.push((span_start, span_end));
+                        ti = end_tok + 1;
+                        continue;
+                    }
+                    errors.push(IrError {
+                        line: tokens[ti].line,
+                        byte_offset: span_start,
+                        message: "unclosed `#[cfg(test)]` item".to_string(),
+                    });
+                    break;
+                }
+                ti += 1;
+            }
         }
 
         Self {
             tokens,
+            is_file_cfg_test,
             cfg_test_spans,
             parse_errors: errors,
         }
@@ -741,12 +786,15 @@ impl RustIr {
         norm_ident_slice(tok, source)
     }
 
-    /// Returns `true` when `byte_offset` lies inside any `#[cfg(test)]` item span.
+    /// Returns `true` when `byte_offset` lies inside a `#![cfg(test)]` file or any `#[cfg(test)]`
+    /// item span.
     #[inline]
     pub fn is_in_cfg_test(&self, byte_offset: usize) -> bool {
-        self.cfg_test_spans
-            .iter()
-            .any(|&(s, e)| byte_offset >= s && byte_offset < e)
+        self.is_file_cfg_test
+            || self
+                .cfg_test_spans
+                .iter()
+                .any(|&(s, e)| byte_offset >= s && byte_offset < e)
     }
 
     /// Reconstructs comment-stripped Rust code directly from [`Self::tokens`], preserving exact

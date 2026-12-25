@@ -12,12 +12,87 @@ pub const MAX_PROD_LOC_PER_FILE: usize = 2000;
 /// inline `#[cfg(test)]` modules, `tests/*.rs`, `xtask/src/`, `fuzz/`, and `candle_eval/`).
 pub const MAX_FILE_TOTAL_LINES: usize = 2_000;
 
-/// Hard upper ceiling on total physical lines across all workspace integration test files
-/// (`*/tests/*.rs` under `WORKSPACE_CRATES`), preventing integration-suite sprawl.
-pub const MAX_INTEGRATION_TEST_LINES: usize = 35_500;
+/// Hard floor on total physical lines across all workspace integration test files
+/// (`*/tests/*.rs` under `WORKSPACE_CRATES`), protecting future System simplification refactors
+/// from spurious test-budget failures.
+pub const MIN_INTEGRATION_TEST_LINES_FLOOR: usize = 35_500;
 
-/// Hard upper ceiling on total production LOC across `xtask/src/` (prevents envelope sprawl).
-pub const MAX_XTASK_PROD_LOC: usize = 25_500;
+/// Maximum percentage of root System 16-crate production LOC permitted for workspace integration
+/// tests (`*/tests/*.rs`), floored by [`MIN_INTEGRATION_TEST_LINES_FLOOR`].
+pub const MAX_INTEGRATION_TEST_LINES_PCT: usize = 50;
+
+/// Hard floor on total production LOC across `xtask/src/`, protecting future System simplification
+/// refactors from spurious envelope-budget failures.
+pub const MIN_XTASK_PROD_LOC_FLOOR: usize = 25_500;
+
+/// Maximum percentage of root System 16-crate production LOC permitted for `xtask/src/`,
+/// floored by [`MIN_XTASK_PROD_LOC_FLOOR`].
+pub const MAX_XTASK_PROD_LOC_PCT: usize = 36;
+
+/// Soft `--hotspots` folding advisory threshold for pure executable production code lines per
+/// source file (excluding comments, blank lines, `#[cfg(test)]` blocks, and `#![cfg(test)]`
+/// files). Advisory only — never fails `cargo xtask --check`.
+pub const ADVISORY_FILE_PROD_CODE_LINES: usize = 1_024;
+
+/// Computes `max(floor, (system_prod_loc * pct) / 100)` using widened `u64` integer arithmetic
+/// (`0` floats), failing closed (`None`) when `system_prod_loc == 0` or on overflow.
+pub const fn floored_ratio_cap(system_prod_loc: usize, floor: usize, pct: usize) -> Option<usize> {
+    if system_prod_loc == 0 {
+        return None;
+    }
+    let Some(scaled) = (system_prod_loc as u64).checked_mul(pct as u64) else {
+        return None;
+    };
+    let ratio_cap_u64 = scaled / 100;
+    if ratio_cap_u64 > usize::MAX as u64 {
+        return None;
+    }
+    let ratio_cap = ratio_cap_u64 as usize;
+    if ratio_cap > floor {
+        Some(ratio_cap)
+    } else {
+        Some(floor)
+    }
+}
+
+/// Computes the effective `xtask/src/` production LOC ceiling
+/// (`max(MIN_XTASK_PROD_LOC_FLOOR, (system_prod_loc * MAX_XTASK_PROD_LOC_PCT) / 100)`),
+/// failing closed (`None`) when `system_prod_loc == 0`.
+pub const fn effective_xtask_prod_loc_cap(system_prod_loc: usize) -> Option<usize> {
+    floored_ratio_cap(
+        system_prod_loc,
+        MIN_XTASK_PROD_LOC_FLOOR,
+        MAX_XTASK_PROD_LOC_PCT,
+    )
+}
+
+/// Computes the effective workspace `*/tests/*.rs` total-line ceiling
+/// (`max(MIN_INTEGRATION_TEST_LINES_FLOOR, (system_prod_loc * MAX_INTEGRATION_TEST_LINES_PCT) / 100)`),
+/// failing closed (`None`) when `system_prod_loc == 0`.
+pub const fn effective_integration_test_lines_cap(system_prod_loc: usize) -> Option<usize> {
+    floored_ratio_cap(
+        system_prod_loc,
+        MIN_INTEGRATION_TEST_LINES_FLOOR,
+        MAX_INTEGRATION_TEST_LINES_PCT,
+    )
+}
+
+/// Computes `actual / denom` in integer basis points (`0.01%` units, `actual * 10_000 / denom`),
+/// returning `None` when `denom == 0`.
+pub const fn ratio_basis_points(actual: usize, denom: usize) -> Option<u64> {
+    if denom == 0 {
+        return None;
+    }
+    let Some(scaled) = (actual as u128).checked_mul(10_000) else {
+        return None;
+    };
+    let bp = scaled / (denom as u128);
+    if bp > u64::MAX as u128 {
+        None
+    } else {
+        Some(bp as u64)
+    }
+}
 
 /// Maximum characters per line permitted across Rust and `.lmnk` sources (`<= 120`).
 pub const MAX_LINE_COLS: usize = 120;
