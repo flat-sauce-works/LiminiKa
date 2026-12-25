@@ -155,6 +155,18 @@ fn collect_public_headers(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(headers)
 }
 
+fn collect_ffi_test_sources(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir = root.join("ffi/tests");
+    let mut tests: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "c" || e == "cpp"))
+        .collect();
+    tests.sort();
+    Ok(tests)
+}
+
 fn run_cmd(bin: &Path, args: &[String], cwd: &Path, label: &str) -> Result<(), String> {
     let output = Command::new(bin)
         .args(args)
@@ -183,8 +195,8 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
     }
 
     let headers = collect_public_headers(root)?;
+    let test_sources = collect_ffi_test_sources(root)?;
     let c_example = root.join("ffi/examples/minimal_kernel_example.c");
-    let cpp_smoke = root.join("ffi/tests/test_c_abi_smoke.cpp");
     let c_example_std = "-std=c11";
 
     if let Some(c_cc) = c_cc_opt.as_deref() {
@@ -228,6 +240,29 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
             ];
             run_cmd(c_cc, &args, root, "C11 example minimal_kernel_example.c")?;
         }
+        for src in &test_sources {
+            if src.extension().is_some_and(|e| e == "c") {
+                let rel = src
+                    .strip_prefix(root)
+                    .unwrap_or(src)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let args = vec![
+                    "-std=c11".into(),
+                    "-Wall".into(),
+                    "-Wextra".into(),
+                    "-Werror".into(),
+                    "-Wpedantic".into(),
+                    "-Wconversion".into(),
+                    "-Wno-unused-parameter".into(),
+                    "-Wstrict-prototypes".into(),
+                    "-Iffi/include".into(),
+                    "-fsyntax-only".into(),
+                    rel.clone(),
+                ];
+                run_cmd(c_cc, &args, root, &format!("C11 test {rel}"))?;
+            }
+        }
     } else {
         println!(
             "[xtask --check-cpp] Note: native C compiler not found; skipping C11 syntax checks."
@@ -256,25 +291,27 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
             ];
             run_cmd(cxx_cc, &args, root, &format!("C++20 header {rel}"))?;
         }
-        if cpp_smoke.is_file() {
-            let args = vec![
-                "-std=c++20".into(),
-                "-Wall".into(),
-                "-Wextra".into(),
-                "-Werror".into(),
-                "-Wpedantic".into(),
-                "-Wconversion".into(),
-                "-Wno-unused-parameter".into(),
-                "-Iffi/include".into(),
-                "-fsyntax-only".into(),
-                "ffi/tests/test_c_abi_smoke.cpp".into(),
-            ];
-            run_cmd(
-                cxx_cc,
-                &args,
-                root,
-                "C++20 smoke ffi/tests/test_c_abi_smoke.cpp",
-            )?;
+        for src in &test_sources {
+            if src.extension().is_some_and(|e| e == "cpp") {
+                let rel = src
+                    .strip_prefix(root)
+                    .unwrap_or(src)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let args = vec![
+                    "-std=c++20".into(),
+                    "-Wall".into(),
+                    "-Wextra".into(),
+                    "-Werror".into(),
+                    "-Wpedantic".into(),
+                    "-Wconversion".into(),
+                    "-Wno-unused-parameter".into(),
+                    "-Iffi/include".into(),
+                    "-fsyntax-only".into(),
+                    rel.clone(),
+                ];
+                run_cmd(cxx_cc, &args, root, &format!("C++20 test {rel}"))?;
+            }
         }
     } else {
         println!(
@@ -295,8 +332,13 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
         if c_example.is_file() {
             args.push("ffi/examples/minimal_kernel_example.c".into());
         }
-        if cpp_smoke.is_file() {
-            args.push("ffi/tests/test_c_abi_smoke.cpp".into());
+        for src in &test_sources {
+            args.push(
+                src.strip_prefix(root)
+                    .unwrap_or(src)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
         }
         run_cmd(cfmt, &args, root, "clang-format --dry-run --Werror")?;
     } else {
@@ -347,11 +389,13 @@ fn run_wsl_cpp_checks(root: &Path) -> Result<(), String> {
         "\"$C_CC\" -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
         "-Wno-unused-parameter -Wstrict-prototypes -Iffi/include -fsyntax-only ",
         "ffi/examples/minimal_kernel_example.c\n",
-        "\"$CXX_CC\" -std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
-        "-Wno-unused-parameter -Iffi/include -fsyntax-only ffi/tests/test_c_abi_smoke.cpp\n",
+        "for t in ffi/tests/*.cpp; do\n",
+        "  \"$CXX_CC\" -std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
+        "-Wno-unused-parameter -Iffi/include -fsyntax-only \"$t\"\n",
+        "done\n",
         "if command -v clang-format >/dev/null 2>&1; then\n",
         "  clang-format --dry-run --Werror -style=file ffi/include/liminika/*.h ",
-        "ffi/examples/minimal_kernel_example.c ffi/tests/test_c_abi_smoke.cpp\n",
+        "ffi/examples/minimal_kernel_example.c ffi/tests/*.cpp\n",
         "fi\n",
         "echo \"WSL Linux C/C++ checks passed (C=$(\"$C_CC\" --version | head -n 1), ",
         "C++=$(\"$CXX_CC\" --version | head -n 1)).\"\n",

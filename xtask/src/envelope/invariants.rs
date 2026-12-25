@@ -1074,7 +1074,19 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::CTest {
                 cmake_file: "ffi/tests/CMakeLists.txt",
+                test_name: "liminika_c_abi_adversarial_test",
+            },
+            VerificationAnchor::CTest {
+                cmake_file: "ffi/tests/CMakeLists.txt",
                 test_name: "liminika_c_abi_shared_smoke_test",
+            },
+            VerificationAnchor::CTest {
+                cmake_file: "ffi/tests/CMakeLists.txt",
+                test_name: "liminika_c_abi_shared_adversarial_test",
+            },
+            VerificationAnchor::CTest {
+                cmake_file: "ffi/tests/CMakeLists.txt",
+                test_name: "liminika_python_ffi_adversarial_test",
             },
             VerificationAnchor::CTest {
                 cmake_file: "ffi/examples/CMakeLists.txt",
