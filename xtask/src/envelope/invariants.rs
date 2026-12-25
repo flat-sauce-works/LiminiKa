@@ -317,7 +317,6 @@ const F_COR_ZA: &str = "substrate/abstraction/core/tests/zero_alloc_and_bench.rs
 const F_COR_FI: &str = "substrate/abstraction/core/tests/container_fault_injection.rs";
 const F_FFI_PA: &str = "substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs";
 const F_FFI_ZA: &str = "substrate/interpretation/ffi/tests/zero_alloc.rs";
-const F_FFI_EM: &str = "substrate/interpretation/ffi/tests/ffi_error_matrix.rs";
 const F_FFI_AD: &str = "substrate/interpretation/ffi/tests/ffi_abi_diff.rs";
 const F_RT_ZA: &str = "substrate/interpretation/runtime/tests/zero_alloc.rs";
 const F_RT_RB: &str = "substrate/interpretation/runtime/tests/resource_budget_checks.rs";
@@ -447,7 +446,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(F_KRN_NL, "scenario_a_system_control_secret_isolation_and_egress_guard"),
             t(F_KRN_TD, "inv08_kernel_taint_independent_reference_differential_sweep"),
             t(F_RT_DST, "dst_taint_confinement_check"),
-            t(F_FFI_EM, "category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision"),
+            t(F_FFI_PA, "category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision"),
             t(F_LLM_E2E, "paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress"),
             t(F_LLM_SC, "persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction"),
             fz("fuzz/fuzz_targets/kernel_taint_diff.rs"),

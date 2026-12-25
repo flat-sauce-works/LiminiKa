@@ -748,7 +748,7 @@ impl Runtime {
         let space_public = self.obs.pager.graph().node(space_id).is_some_and(|n| {
             is_space_public_eligible(n.is_local_only, n.transitive_tags, n.transitive_restrict)
         });
-        // F-01 (`INV-11`): run fallible backing-store deletion strictly BEFORE releasing RAM
+        // `INV-11`: run fallible backing-store deletion strictly BEFORE releasing RAM
         // residency so any disk error leaves resident RAM and dirty flags intact.
         self.obs.pager.delete_persisted_state(space_id)?;
         let was_resident = self.obs.pager.release_residency_infallible(space_id);
@@ -1082,7 +1082,7 @@ impl Runtime {
         let active_count = window.active_entries().len();
         let mut released_reports = Vec::with_capacity(exited_spaces.len());
         for &sid in &exited_spaces {
-            // F-08 (`INV-09`): `LocalInclusive` focus shifts must never evict public-eligible
+            // `INV-09`: `LocalInclusive` focus shifts must never evict public-eligible
             // residency or perturb `PublicOnly` observability.
             if effective_scope == TelemetryScope::LocalInclusive {
                 let is_public = self.obs.pager.graph().node(sid).is_some_and(|n| {

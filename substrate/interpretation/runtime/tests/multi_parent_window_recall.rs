@@ -1,7 +1,7 @@
 // name: substrate/interpretation/runtime/tests/multi_parent_window_recall.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Integration verification of Phase 3A architectural boundaries:
+//! Integration verification of multi-parent DAG, window, and recall architectural boundaries:
 //! - Multi-parent one-way DAG (`parents = a | b`, `required_parent_mask`), diamond-safe single
 //!   visitation across CSR traversal and recursive unfold.
 //! - Tree-Borrows width-4 [`ProvenancePin4`] (`ProtectedViolation` vs `Disabled` vs `BaseDrift`)
@@ -960,7 +960,7 @@ fn zone_separated_recall_ea04_scrub_and_zero_bit_non_interference() {
 }
 
 #[test]
-fn f08_local_inclusive_window_focus_does_not_evict_public_residency() {
+fn local_inclusive_window_focus_does_not_evict_public_residency() {
     let origin = WallClockSec::new(1_770_000_000);
     let tel = StaticTelemetrySource::new([2_048, 2_048]);
     let bp = build_deep_window_world(4);

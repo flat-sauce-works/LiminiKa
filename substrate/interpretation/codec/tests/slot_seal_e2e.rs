@@ -9,13 +9,13 @@ use std::sync::{Arc, Barrier};
 
 use liminika_codec::{
     CounterNonceSource, CryptoError, DecayUnitSec, DormantSpaceState, HashAlgorithm,
-    HumanExportWitness, IntegrityPolicy, KeyProvider, LMNKL_SCHEMA_VERSION,
-    LMSL_MAX_ENVELOPE_BYTES, MemorySlotStore, PersistenceMode, RUNTIME_BOUND_AXES,
-    RUNTIME_TRACE_CAP, RawSlotStore, RootDomain, STATE_META_FLAG_EVER_CONFIDENTIAL,
-    STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SealedSlotPipeline, SigScheme, SignatureVerifier,
-    SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceStateMeta,
-    SpaceStateStore, StateIoError, StateLoadExpectation, StateSealCipher, WallClockSec,
-    compute_space_binding_blake3, scrub_bytes,
+    HumanExportWitness, IntegrityPolicy, KEYWRAP_FLAG_RECOVERY, KeyProvider, KeyWrapEntry,
+    LMNKL_SCHEMA_VERSION, LMSL_HEADER_BYTES, LMSL_MAX_ENVELOPE_BYTES, LmslHeader, MemorySlotStore,
+    PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RawSlotStore, RootDomain,
+    STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SealedSlotPipeline,
+    SigScheme, SignatureVerifier, SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction,
+    SlotSealError, SpaceStateMeta, SpaceStateStore, StateIoError, StateLoadExpectation,
+    StateSealCipher, WallClockSec, compute_space_binding_blake3, scrub_bytes, unseal_slot_bytes,
 };
 use liminika_core::{BoundBank, TraceBank, compute_crc32_ieee};
 use liminika_kernel::{KernelState, PhysicalBoundSpec};
@@ -310,7 +310,7 @@ fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recov
 }
 
 #[test]
-fn f03_and_f04_high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
+fn high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
     let store = Arc::new(MemorySlotStore::new());
     let pipe = mk_pipe(
         Arc::clone(&store),
@@ -318,9 +318,9 @@ fn f03_and_f04_high_water_not_poisoned_on_semantic_reject_and_save_import_monoto
         Box::new(mk_ring(0x41, Some(0x42))),
     );
     let (rel, fa, fb) = (
-        "spaces/f03_f04.lmnkl",
-        "spaces/f03_f04.a.lmnkl",
-        "spaces/f03_f04.b.lmnkl",
+        "spaces/hw_monotonic.lmnkl",
+        "spaces/hw_monotonic.a.lmnkl",
+        "spaces/hw_monotonic.b.lmnkl",
     );
     let bind = [0x44u8; 32];
     let exp1 = mk_exp(0x1111_2222, bind);
@@ -417,8 +417,13 @@ fn shared_arc_pipeline_serializes_concurrent_saves_loads_and_key_replacement() {
     fn assert_send_sync_store<T: SpaceStateStore + Send + Sync>() {}
     assert_send_sync_store::<Arc<Pipe<MemorySlotStore>>>();
 
-    let bind =
-        compute_space_binding_blake3(&TestAuthCipher, "bp_m07", "s0", RootDomain::State, true);
+    let bind = compute_space_binding_blake3(
+        &TestAuthCipher,
+        "bp_concurrent",
+        "s0",
+        RootDomain::State,
+        true,
+    );
     let exp = mk_exp(0x7777, bind);
     let rel = "spaces/shared_arc.lmnkl";
     let pipe = Arc::new(mk_pipe(
@@ -457,4 +462,132 @@ fn shared_arc_pipeline_serializes_concurrent_saves_loads_and_key_replacement() {
         pipe.load_with_health(rel, exp).unwrap().unwrap().1,
         SlotHealth::Healthy { save_seq: 17, .. }
     ));
+}
+
+#[test]
+fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
+    let pipe = mk_pipe(
+        MemorySlotStore::new(),
+        100,
+        Box::new(mk_ring(0x31, Some(0x42))),
+    );
+    let bind = compute_space_binding_blake3(
+        &TestAuthCipher,
+        "dialogue.lmnk",
+        "local_mem",
+        RootDomain::State,
+        true,
+    );
+    let exp = mk_exp(0xCAFE_BABE, bind);
+    let (st1, st2) = (make_state(0xCAFE_BABE, 1), make_state(0xCAFE_BABE, 2));
+    let (rel, fa, fb) = ("local/mem.lmnkl", "local/mem.a.lmnkl", "local/mem.b.lmnkl");
+    pipe.save(rel, bind, &st1).unwrap();
+    pipe.save(rel, bind, &st2).unwrap();
+
+    // 1. Corrupt SlotA -> strictly read-only DegradedCorruptPeer.
+    let orig_a = rd(pipe.raw_store(), fa);
+    assert_eq!(orig_a.len(), LMSL_HEADER_BYTES + 4096 + 16);
+    let mut corrupt_a = orig_a.clone();
+    corrupt_a[0] ^= 0xFF;
+    wr(pipe.raw_store(), fa, &corrupt_a);
+
+    let (loaded, health) = pipe.load_with_health(rel, exp).unwrap().unwrap();
+    assert_eq!(loaded, st2);
+    assert_eq!(
+        health,
+        SlotHealth::DegradedCorruptPeer {
+            active_slot: S::SlotB,
+            corrupt_slot: S::SlotA,
+            save_seq: 2,
+            used_recovery_only: false,
+        }
+    );
+    assert_eq!(pipe.raw_store().quarantined_count(), 0);
+    assert_eq!(rd(pipe.raw_store(), fa), corrupt_a);
+
+    // 2. Explicit N+1 heal re-seals ONLY SlotA with save_seq=3.
+    assert_eq!(
+        pipe.heal_degraded_slot(rel, exp).unwrap(),
+        SaveReceipt {
+            slot: S::SlotA,
+            save_seq: 3,
+        }
+    );
+    assert_eq!(
+        pipe.load_with_health(rel, exp).unwrap().unwrap().1,
+        SlotHealth::Healthy {
+            active_slot: S::SlotA,
+            save_seq: 3,
+            used_recovery_only: false,
+        }
+    );
+    assert_eq!(
+        pipe.heal_degraded_slot(rel, exp).unwrap_err(),
+        SlotSealError::NoDegradedSlot
+    );
+
+    // 3. Pathless topology_crc32 change: outer LMSL succeeds, inner LMNK catches TopologyCrcMismatch.
+    let a_bytes = rd(pipe.raw_store(), fa);
+    let ring = mk_ring(0x31, Some(0x42));
+    let unsealed = unseal_slot_bytes(&a_bytes, S::SlotA, bind, 1, &ring, &TestAuthCipher);
+    assert!(!unsealed.unwrap().inner_lmnk.is_empty());
+    assert!(matches!(
+        pipe.load_with_health(rel, mk_exp(0xDEAD_0001, bind)),
+        Err(E::StateIo(StateIoError::TopologyCrcMismatch { .. }))
+    ));
+
+    // 4. Swapping .a/.b filenames fails closed.
+    let b_bytes = rd(pipe.raw_store(), fb);
+    wr(pipe.raw_store(), fa, &b_bytes);
+    wr(pipe.raw_store(), fb, &a_bytes);
+    assert_eq!(
+        pipe.load_with_health(rel, exp).unwrap_err(),
+        E::IntegrityUndefined
+    );
+    wr(pipe.raw_store(), fa, &a_bytes);
+    wr(pipe.raw_store(), fb, &b_bytes);
+
+    // 5. Export -> SealedExportLease & Import chimera rejection.
+    let hw = HumanExportWitness::for_human_export();
+    let lease = pipe.export_sealed_capsule(hw, rel, exp).unwrap();
+    let eh = LmslHeader::decode(lease.as_bytes()).unwrap();
+    assert_eq!(
+        (eh.slot_id, eh.keywrap_flags),
+        (S::Export, KEYWRAP_FLAG_RECOVERY)
+    );
+    assert_eq!(eh.key_wrap[0], KeyWrapEntry::EMPTY);
+    assert_eq!((lease.save_seq(), lease.space_binding_blake3()), (3, bind));
+    let lb = lease.as_bytes();
+    assert_eq!(
+        pipe.import_sealed_export(rel, lb, exp).unwrap_err(),
+        E::AlreadyExists
+    );
+    wr(pipe.raw_store(), "local/chimera.b.lmnkl", &b_bytes);
+    assert_eq!(
+        pipe.import_sealed_export("local/chimera.lmnkl", lb, exp)
+            .unwrap_err(),
+        E::AlreadyExists
+    );
+    assert_eq!(
+        pipe.import_sealed_export("local/imported.lmnkl", lb, exp)
+            .unwrap(),
+        SaveReceipt {
+            slot: S::SlotA,
+            save_seq: 3,
+        }
+    );
+    assert_eq!(
+        pipe.load_with_health("local/imported.lmnkl", exp)
+            .unwrap()
+            .unwrap()
+            .0,
+        st2
+    );
+
+    // 6. Quarantine + 4-file Persistent Release leaves zero residue.
+    pipe.quarantine_corrupt_slot(rel, S::SlotB).unwrap();
+    assert_eq!(pipe.raw_store().quarantined_count(), 1);
+    pipe.persistent_release_space(rel).unwrap();
+    assert!(pipe.load_with_health(rel, exp).unwrap().is_none());
+    assert_eq!(pipe.raw_store().quarantined_count(), 0);
 }

@@ -14,11 +14,9 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use common::{binding_bytes, default_residual, interior_input, space_bp, step_rt};
+use common::{TestMemStore, default_residual, eph_rt, interior_input, mem_rt, space_bp, step_rt};
 use liminika_core::{BoundBank, TraceBank, TraceDeposit};
 use liminika_kernel::{
     ContactLens, JunctionMatchInfo, JunctionPolicy, KernelInput, KernelPolicy, KernelState,
@@ -35,11 +33,10 @@ use liminika_liminal::{
 use liminika_runtime::{
     AbsenceClockMode, DecayUnitSec, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId,
     GraphBlueprint, GraphError, LMNKL_SCHEMA_VERSION, NoopStateStore, PageManager, PagerError,
-    PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, Runtime, RuntimeError, SlotHookError,
-    SlotHookErrorKind, SpaceBindingSpec, SpaceBlueprint, SpaceId, SpaceStateMeta, SpaceStateStore,
-    StateLoadExpectation, StateStoreError, StateVerificationFailure, StaticTelemetrySource,
-    StepRequest, TelemetryScope, TopologyGraph, WallClockSec, compute_topology_crc32,
-    validate_archive_relative_path,
+    RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, Runtime, RuntimeError, SlotHookError, SlotHookErrorKind,
+    SpaceBlueprint, SpaceId, SpaceStateMeta, SpaceStateStore, StateStoreError,
+    StaticTelemetrySource, StepRequest, TelemetryScope, TopologyGraph, WallClockSec,
+    compute_topology_crc32,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
@@ -231,81 +228,6 @@ fn build_4096_tree(with_absence_modes: bool) -> (GraphBlueprint, usize, usize) {
     )
 }
 
-type StoredStateMap = BTreeMap<String, ([u8; 32], DormantSpaceState)>;
-
-/// Configurable pure in-memory `SpaceStateStore` supporting normal persistence and injected faults.
-#[derive(Clone, Default)]
-struct MemoryStateStore {
-    entries: Arc<Mutex<StoredStateMap>>,
-    fail_save: bool,
-    corrupt_load_rel: Option<String>,
-}
-
-impl SpaceStateStore for MemoryStateStore {
-    fn mode(&self) -> PersistenceMode {
-        PersistenceMode::Persistent
-    }
-
-    fn compute_space_binding(&self, spec: SpaceBindingSpec<'_>) -> [u8; 32] {
-        binding_bytes(spec)
-    }
-
-    fn load_state(
-        &self,
-        rel_path: &str,
-        expect: StateLoadExpectation,
-    ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        validate_archive_relative_path(rel_path)?;
-        if self.corrupt_load_rel.as_deref() == Some(rel_path) {
-            return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::ContainerCorrupted,
-            ));
-        }
-        let Some((saved_bind, state)) = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(rel_path)
-            .cloned()
-        else {
-            return Ok(None);
-        };
-        if state.meta.topology_crc32 != expect.topology_crc32 {
-            return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::TopologyCrcMismatch,
-            ));
-        }
-        if saved_bind != expect.space_binding_blake3 {
-            return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::SpaceBindingMismatch,
-            ));
-        }
-        if !expect.is_local_only && state.has_confidential_markers() {
-            return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::ConfidentialDowngradeDenied,
-            ));
-        }
-        Ok(Some(state))
-    }
-
-    fn save_state(
-        &self,
-        rel_path: &str,
-        space_binding_blake3: [u8; 32],
-        state: &DormantSpaceState,
-    ) -> Result<(), StateStoreError> {
-        validate_archive_relative_path(rel_path)?;
-        if self.fail_save {
-            return Err(StateStoreError::Io(std::io::ErrorKind::StorageFull));
-        }
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(rel_path.to_string(), (space_binding_blake3, state.clone()));
-        Ok(())
-    }
-}
-
 struct RecordingSlotHook {
     fail_slot: Option<(ExecutorSlotId, SlotHookErrorKind)>,
     activated: Vec<ExecutorSlotId>,
@@ -353,14 +275,12 @@ impl ExecutorSlotHook for RecordingSlotHook {
 #[test]
 fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     let (blueprint, _, _) = build_4096_tree(false);
-    let mut runtime = Runtime::new(
+    let mut runtime = eph_rt(
         &blueprint,
-        Box::new(NoopStateStore::new()),
         8,
         DecayUnitSec::DISABLED,
         WallClockSec::new(1_000),
-    )
-    .expect("4096 runtime");
+    );
 
     let topo_bytes = runtime.graph().topology_storage_bytes();
     assert_eq!(runtime.graph().topology_template_count(), 2);
@@ -450,85 +370,6 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     )
     .expect("step zero budget");
     assert!(rep_zero.unfolded_children.is_empty());
-}
-
-#[test]
-fn test2_in_memory_store_eviction_reload_and_absence_decay() {
-    let store = MemoryStateStore::default();
-    let mut root = sp("root", None, make_hub_topology(4));
-    root.locality_sig_hint = 0x01_02_03_04;
-    root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
-    root.absence_mode = Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60)));
-    let mut sub_a = sp("sub_a", Some((0, 1)), make_leaf_topology(false));
-    sub_a.locality_sig_hint = 0xAA_BB_CC_11;
-    sub_a.page_locator.state_rel = Some("local/sub_a.lmnkl".to_string());
-    sub_a.absence_mode = Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60)));
-    let blueprint = GraphBlueprint {
-        spaces: vec![root, sub_a],
-        cross_links: Vec::new(),
-    };
-
-    // LRU capacity 1 forces eviction flush to MemoryStateStore between child and root execution.
-    let mut runtime = Runtime::new(
-        &blueprint,
-        Box::new(store.clone()),
-        1,
-        DecayUnitSec::new(60),
-        WallClockSec::new(1_700_000_000),
-    )
-    .expect("runtime");
-
-    let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
-    let mut input = interior_input(0);
-    input.observations[0].confidence_q7 = 96;
-
-    let rep = step_rt(
-        &mut runtime,
-        (0, 2),
-        &input,
-        0xAA_BB_CC_11,
-        &telemetry,
-        WallClockSec::new(1_700_000_000),
-        None,
-    )
-    .expect("step 1");
-    assert_eq!(rep.evictions, 1);
-    assert_eq!(runtime.flush_all().expect("flush"), 1);
-    assert_eq!(
-        store
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len(),
-        2
-    );
-
-    // Reload into a fresh Runtime backed by the same in-memory store at +300s (5 decay ticks).
-    let mut runtime2 = Runtime::new(
-        &blueprint,
-        Box::new(store),
-        2,
-        DecayUnitSec::new(60),
-        WallClockSec::new(1_700_000_300),
-    )
-    .expect("runtime2");
-    let rep2 = step_rt(
-        &mut runtime2,
-        (0, 2),
-        &input,
-        0xAA_BB_CC_11,
-        &telemetry,
-        WallClockSec::new(1_700_000_300),
-        None,
-    )
-    .expect("step 2 after reload");
-    assert_eq!(rep2.unfolded_children.len(), 1);
-    assert_eq!(
-        runtime2
-            .whole_view(TelemetryScope::LocalInclusive)
-            .resident_space_count(),
-        Some(2)
-    );
 }
 
 #[test]
@@ -841,18 +682,15 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         spaces: vec![mk("s0", 0x11_22_33_44, 0), mk("s1", 0x55_66_77_88, 1)],
         cross_links: Vec::new(),
     };
-    let store = MemoryStateStore {
-        fail_save: true,
-        ..Default::default()
-    };
-    let mut runtime = Runtime::new(
+    let store = TestMemStore::default();
+    store.lock().fail_save = true;
+    let mut runtime = mem_rt(
         &blueprint,
-        Box::new(store),
+        store,
         1,
         DecayUnitSec::DISABLED,
         WallClockSec::new(100),
-    )
-    .expect("runtime");
+    );
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let input = interior_input(0);
 
@@ -911,15 +749,14 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         ],
         cross_links: Vec::new(),
     };
-    let store = MemoryStateStore::default();
-    let mut runtime = Runtime::new(
+    let store = TestMemStore::default();
+    let mut runtime = mem_rt(
         &blueprint,
-        Box::new(store.clone()),
+        store.clone(),
         2,
         DecayUnitSec::DISABLED,
         WallClockSec::new(100),
-    )
-    .expect("runtime");
+    );
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let input = interior_input(0);
 
@@ -970,38 +807,34 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
     assert_eq!(v_pop.space_is_dirty(SpaceId(0)), Some(true));
     let s0_pulse_before = *v_pop.space_pulse(SpaceId(0)).expect("s0 pulse");
     assert_eq!(s0_pulse_before.epoch_id, LogicalEpoch::new(1));
-    let other_err = SlotHookError::new(
-        SlotHookErrorKind::Other,
-        SpaceId(0),
-        ExecutorSlotId(0),
-        None,
-    );
-    assert_eq!(other_err.kind(), SlotHookErrorKind::Other);
 
-    // 3. Cache-hit hook failure on dirty s0 preserves s0 resident + dirty & does not bump lru_tick.
-    let mut hit_fail = RecordingSlotHook::failing(0, SlotHookErrorKind::Incompatible);
-    let err_hit = step_rt(
-        &mut runtime,
-        (0, 2),
-        &input,
-        0x11_22_33_44,
-        &telemetry,
-        WallClockSec::new(103),
-        Some(&mut hit_fail),
-    )
-    .expect_err("cache-hit hook failure must propagate");
-    assert!(matches!(
-        err_hit,
-        RuntimeError::Pager(PagerError::SlotHook(ref e))
-            if e.kind() == SlotHookErrorKind::Incompatible
-                && e.space_id() == SpaceId(0)
-                && e.slot() == ExecutorSlotId(0)
-    ));
-    let v_hit = runtime.whole_view(TelemetryScope::LocalInclusive);
-    assert_eq!(v_hit.resident_space_count(), Some(2));
-    assert_eq!(v_hit.space_is_dirty(SpaceId(0)), Some(true));
-    assert_eq!(v_hit.space_pulse(SpaceId(0)), Some(&s0_pulse_before));
-    assert!(hit_fail.activated.is_empty());
+    // 3. Cache-hit hook failures (Other + Incompatible) on dirty s0 preserve s0 resident + dirty
+    //    and do not bump lru_tick.
+    for fail_kind in [SlotHookErrorKind::Other, SlotHookErrorKind::Incompatible] {
+        let mut hit_fail = RecordingSlotHook::failing(0, fail_kind);
+        let err_hit = step_rt(
+            &mut runtime,
+            (0, 2),
+            &input,
+            0x11_22_33_44,
+            &telemetry,
+            WallClockSec::new(103),
+            Some(&mut hit_fail),
+        )
+        .expect_err("cache-hit hook failure must propagate");
+        assert!(matches!(
+            err_hit,
+            RuntimeError::Pager(PagerError::SlotHook(ref e))
+                if e.kind() == fail_kind
+                    && e.space_id() == SpaceId(0)
+                    && e.slot() == ExecutorSlotId(0)
+        ));
+        let v_hit = runtime.whole_view(TelemetryScope::LocalInclusive);
+        assert_eq!(v_hit.resident_space_count(), Some(2));
+        assert_eq!(v_hit.space_is_dirty(SpaceId(0)), Some(true));
+        assert_eq!(v_hit.space_pulse(SpaceId(0)), Some(&s0_pulse_before));
+        assert!(hit_fail.activated.is_empty());
+    }
 
     // 4. Stepping s2 must evict s0 (NOT s1) and flush s0's intact dirty state to the backing store.
     let rep2 = step_rt(
@@ -1018,9 +851,8 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
     assert_eq!(rep2.evicted_slots, vec![ExecutorSlotId(0)]);
     assert_eq!(
         store
-            .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .entries
             .get("s0.lmnkl")
             .expect("dirty s0 flushed on eviction")
             .1
@@ -1170,15 +1002,16 @@ fn commit_graph_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         cross_links: Vec::new(),
     };
     let bad_clearance = step_test_commit_clearance(PolicyTag::NONE).unwrap();
-    assert!(
-        runtime
-            .commit_topology_mutation(
-                bad_clearance,
-                &bad_bp,
-                DecayUnitSec::DISABLED,
-                Some(&mut tracker)
-            )
-            .is_err()
+    assert_eq!(
+        runtime.commit_topology_mutation(
+            bad_clearance,
+            &bad_bp,
+            DecayUnitSec::DISABLED,
+            Some(&mut tracker)
+        ),
+        Err(RuntimeError::Pager(PagerError::Graph(
+            GraphError::EmptyBlueprint
+        )))
     );
     assert!(tracker.evicted.is_empty());
     assert_eq!(
@@ -1231,18 +1064,15 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         spaces: vec![root, child],
         cross_links: Vec::new(),
     };
-    let store = MemoryStateStore {
-        corrupt_load_rel: Some("state/corrupt_child.lmnkl".to_string()),
-        ..Default::default()
-    };
-    let mut runtime = Runtime::new(
+    let store = TestMemStore::default();
+    store.lock().corrupt_load_rel = Some("state/corrupt_child.lmnkl".to_string());
+    let mut runtime = mem_rt(
         &bp,
-        Box::new(store),
+        store,
         1,
         DecayUnitSec::DISABLED,
         WallClockSec::new(100),
-    )
-    .expect("runtime");
+    );
 
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut input = interior_input(0x1122_3344);

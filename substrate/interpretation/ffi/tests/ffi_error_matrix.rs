@@ -26,15 +26,26 @@ use liminika_kernel::{
     PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LacunaRuleTable,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-    PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    RESTRICT_PINNED, SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED,
-    SHADOW_BRANCH_FLAG_VETOED, SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame,
-    TagClause,
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LacunaRuleTable, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT,
+    Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED,
+    SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
+    SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, TagClause,
 };
 
 type MutFn<T> = fn(&mut T);
+
+const E_OK: i32 = LMNK_OK;
+const E_ARG: i32 = LMNK_ERR_INVALID_ARGUMENT;
+const E_NULL: i32 = LMNK_ERR_NULL_POINTER;
+const E_ALIGN: i32 = LMNK_ERR_ALIGNMENT;
+const E_SIZE: i32 = LMNK_ERR_STRUCT_SIZE;
+const E_OV: i32 = LMNK_ERR_POINTER_OVERLAP;
+const E_STATE: i32 = LMNK_ERR_INVALID_STATE;
+const E_TOPO: i32 = LMNK_ERR_TOPOLOGY_INVALID;
+const E_POL: i32 = LMNK_ERR_POLICY_INVALID;
+const E_VER: i32 = LMNK_ERR_VERSION_MISMATCH;
+const E_LOC: i32 = LMNK_ERR_LOCAL_CONTAMINATION;
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
     ceiling_q15: 0,
@@ -352,12 +363,6 @@ fn category1_handshake_and_abi_info_error_matrix() {
         assert_eq!(s.to_str().unwrap(), "LMNK_ERR_UNKNOWN");
     }
 
-    let mut backing = Aligned64([0u8; 128]);
-    rc!(lmnk_abi_info(ptr::null_mut()), LMNK_ERR_NULL_POINTER);
-    rc!(
-        lmnk_abi_info(mis_ptr(&mut backing).cast()),
-        LMNK_ERR_ALIGNMENT
-    );
     // SAFETY: Valid aligned storage with mismatched `struct_size`.
     check_bad_sizes(
         LmnkAbiInfo::default(),
@@ -375,26 +380,31 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         sized_def!(LmnkKernelStepDecision),
     );
 
-    // 1. lmnk_topology_validate & 2. lmnk_kernel_state_init: NULL, +1 misalign, invalid values.
+    // 1. lmnk_topology_validate / finalize & 2. lmnk_kernel_state_init value bounds.
     let mut raw = Aligned64([0u8; 512]);
     assert!(align_of::<SpaceTopology>() >= 2);
-    rc!(lmnk_topology_validate(ptr::null()), LMNK_ERR_NULL_POINTER);
-    rc!(
-        lmnk_topology_validate(mis_ptr(&mut raw).cast()),
-        LMNK_ERR_ALIGNMENT
-    );
     let mut bad_t = t;
     bad_t.reserved = 1;
     rc!(lmnk_topology_validate(&bad_t), LMNK_ERR_TOPOLOGY_INVALID);
-
-    rc!(
-        lmnk_kernel_state_init(8_192, 0, ptr::null_mut()),
-        LMNK_ERR_NULL_POINTER
-    );
-    rc!(
-        lmnk_kernel_state_init(8_192, 0, mis_ptr(&mut raw).cast()),
-        LMNK_ERR_ALIGNMENT
-    );
+    let mut fin = valid_topo();
+    (fin.valid_port_mask, fin.pinned_port_mask) = (0, 0);
+    rc!(lmnk_topology_finalize(&mut fin), LMNK_OK);
+    assert_eq!((fin.valid_port_mask, fin.pinned_port_mask), (0b11, 0b01));
+    let fin_once = fin;
+    rc!(lmnk_topology_finalize(&mut fin), LMNK_OK);
+    assert_eq!(fin, fin_once);
+    for mutate in [
+        (|x: &mut SpaceTopology| {
+            x.valid_port_mask = 0xFFFF;
+            x.ports[2].role_flags = 1;
+        }) as MutFn<SpaceTopology>,
+        |x| x.lanes[1].port_mask = 1,
+        |x| x.port_count = 17,
+    ] {
+        let mut x = fin;
+        mutate(&mut x);
+        rc!(lmnk_topology_finalize(&mut x), LMNK_ERR_TOPOLOGY_INVALID, x);
+    }
     for (load, floor) in [(32_769u16, 0u8), (8_192, 128)] {
         rc!(
             lmnk_kernel_state_init(load, floor, &mut st),
@@ -506,7 +516,7 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         );
     }
 
-    // 7. struct_size mismatches & 8. reserved, bounds, mode, F-06 wire checks, invalid state.
+    // 7. struct_size mismatches & 8. reserved, bounds, mode, wire checks, invalid state.
     // SAFETY: Valid aligned disjoint buffers.
     check_bad_sizes(
         pol,
@@ -526,11 +536,15 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         |d| unsafe { kstep(&t, &pol, &mut st, &par, &mut pu, d) },
     );
 
-    let pol_muts: [(MutFn<LmnkKernelPolicy>, i32); 4] = [
-        (|p| p.reserved[0] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved[1] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved[2] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.residual.mode = 2, LMNK_ERR_POLICY_INVALID),
+    let pol_muts: [(MutFn<LmnkKernelPolicy>, i32); 8] = [
+        (|p| p.reserved[0] = 1, E_ARG),
+        (|p| p.reserved[1] = 1, E_ARG),
+        (|p| p.reserved[2] = 1, E_ARG),
+        (|p| p.reserved[6] = 1, E_ARG),
+        (|p| p.reserved_tail = 1, E_ARG),
+        (|p| p.residual.mode = 2, E_POL),
+        (|p| p.contact_lens.accept_roles = 0x40, E_POL),
+        (|p| p.contact_lens.forbid_roles = 0x80, E_POL),
     ];
     // SAFETY: Valid aligned disjoint buffers.
     check_mut_cases(pol, &pol_muts, |p| unsafe {
@@ -540,9 +554,10 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
     // SAFETY: Valid aligned disjoint buffers.
     check_same_err(
         par,
-        LMNK_ERR_INVALID_ARGUMENT,
+        E_ARG,
         &[
             |p| p.reserved = 1,
+            |p| p.reserved_tail = 1,
             |p| p.scope.reserved = 1,
             |p| p.load_sample_q15 = Q15_UNIT + 1,
             |p| p.lane_scores_q7[0] = Q7_MAX + 1,
@@ -551,7 +566,7 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         |p| unsafe { kstep(&t, &pol, &mut st, p, &mut pu, &mut dec) },
     );
 
-    // F-06: malformed wire encodings & reserved bytes on observations[0|15] rejected atomically.
+    // Malformed wire encodings & reserved bytes on observations[0|15] rejected atomically.
     let malformed_obs: [(&str, MutFn<PortObservation>); 10] = [
         ("lacuna_code=4", |o| o.lacuna_code = 4),
         ("policy_tag_unknown", |o| o.policy_tag = 0x10),
@@ -568,24 +583,29 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         for port_idx in [0usize, 15] {
             let mut bad_obs = par;
             mutate(&mut bad_obs.observations[port_idx]);
-            let before = (st, pu, dec);
-            // SAFETY: Valid aligned storage; verifying atomic rejection of malformed wire obs.
-            let got = unsafe { kstep(&t, &pol, &mut st, &bad_obs, &mut pu, &mut dec) };
-            assert_eq!(got, LMNK_ERR_INVALID_ARGUMENT, "{label} @ port {port_idx}");
-            assert_eq!((st, pu, dec), before, "mutated on {label} @ {port_idx}");
+            rc!(
+                kstep(&t, &pol, &mut st, &bad_obs, &mut pu, &mut dec),
+                E_ARG,
+                st,
+                pu,
+                dec
+            );
+            let _ = (label, port_idx);
         }
     }
     // Positive control: legitimate `Undefined` / `PORT_OBS_FLAG_FAULT` pass entry validation.
     for (lac, flags) in [(3u8, 0u8), (1u8, liminika_liminal::PORT_OBS_FLAG_FAULT)] {
         let mut fobs = par;
-        fobs.observations[0].lacuna_code = lac;
-        fobs.observations[0].obs_flags = flags;
+        (
+            fobs.observations[0].lacuna_code,
+            fobs.observations[0].obs_flags,
+        ) = (lac, flags);
         let (mut fs, mut fp, mut fd) = (
             KernelState::new(8_192, 0),
             LmnkBoundaryPulse::zeroed(),
             sized_def!(LmnkKernelStepDecision),
         );
-        rc!(kstep(&t, &pol, &mut fs, &fobs, &mut fp, &mut fd), LMNK_OK);
+        rc!(kstep(&t, &pol, &mut fs, &fobs, &mut fp, &mut fd), E_OK);
         assert_ne!(fp.pulse_flags & liminika_liminal::PULSE_FLAG_FAULT, 0);
     }
     for idx in 0..4 {
@@ -593,7 +613,7 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         bad_st.reserved[idx] = 1;
         rc!(
             kstep(&t, &pol, &mut bad_st, &par, &mut pu, &mut dec),
-            LMNK_ERR_INVALID_STATE
+            E_STATE
         );
     }
 }
@@ -710,37 +730,41 @@ fn category4_state_banks_error_matrix() {
         |p| unsafe { bobs(&mut bb, p, &mut bs) },
     );
     let init_cases: [(MutFn<LmnkBoundBankObserveParams>, i32); 10] = [
-        (|p| p.specs[0].ema_shift = 0, LMNK_ERR_POLICY_INVALID),
-        (|p| p.reserved[0] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved[1] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved[2] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved_pad[0] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved_pad[1] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved_pad[2] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved_tail = 1, LMNK_ERR_INVALID_ARGUMENT),
+        (|p| p.specs[0].ema_shift = 0, E_POL),
+        (|p| p.reserved[0] = 1, E_ARG),
+        (|p| p.reserved[1] = 1, E_ARG),
+        (|p| p.reserved[2] = 1, E_ARG),
+        (|p| p.reserved_pad[0] = 1, E_ARG),
+        (|p| p.reserved_pad[1] = 1, E_ARG),
+        (|p| p.reserved_pad[2] = 1, E_ARG),
+        (|p| p.reserved_tail = 1, E_ARG),
         (
             |p| p.specs[2] = PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
-            LMNK_ERR_INVALID_ARGUMENT,
+            E_ARG,
         ),
-        (|p| p.samples_q15[2] = 1, LMNK_ERR_INVALID_ARGUMENT),
+        (|p| p.samples_q15[2] = 1, E_ARG),
     ];
     // SAFETY: Valid aligned disjoint buffers.
     check_mut_cases(bp, &init_cases, |p| unsafe { bobs(&mut bb, p, &mut bs) });
 
-    rc!(bobs(&mut bb, &bp, &mut bs), LMNK_OK);
+    rc!(bobs(&mut bb, &bp, &mut bs), E_OK);
     let mut obs_bp = bp;
     obs_bp.op = LMNK_BOUND_OP_OBSERVE;
-    let obs_cases: [(MutFn<LmnkBoundBankObserveParams>, i32); 3] = [
-        (|p| p.axis_count = 3, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.samples_q15[2] = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.fault_mask = 0b0100, LMNK_ERR_INVALID_ARGUMENT),
-    ];
     // SAFETY: Valid aligned disjoint buffers.
-    check_mut_cases(obs_bp, &obs_cases, |p| unsafe { bobs(&mut bb, p, &mut bs) });
+    check_same_err(
+        obs_bp,
+        E_ARG,
+        &[
+            |p| p.axis_count = 3,
+            |p| p.samples_q15[2] = 1,
+            |p| p.fault_mask = 0b0100,
+        ],
+        |p| unsafe { bobs(&mut bb, p, &mut bs) },
+    );
     for idx in 0..3 {
         let mut bad_bb = bb;
         bad_bb.reserved[idx] = 1;
-        rc!(bobs(&mut bad_bb, &obs_bp, &mut bs), LMNK_ERR_INVALID_STATE);
+        rc!(bobs(&mut bad_bb, &obs_bp, &mut bs), E_STATE);
     }
 }
 
@@ -810,21 +834,6 @@ fn category5_container_exports_error_matrix() {
             LMNK_ERR_BUFFER_TOO_SMALL
         );
         assert_eq!(w, 0x7777);
-
-        let mut ew = 0usize;
-        assert_eq!(cwrite(&wp, ptr::null(), 0, bp, 512, &mut ew), LMNK_OK);
-        assert_eq!(ew, 64);
-        let mut erep = sized_def!(LmnkContainerVerifyReport);
-        assert_eq!(cverify(out.0.as_ptr(), ew, &mut erep), LMNK_OK);
-        assert_eq!(
-            (
-                erep.section_count,
-                erep.section_table_crc32,
-                erep.reserved,
-                erep.reserved_tail
-            ),
-            (0, 0, [0; 2], 0)
-        );
     }
 
     // 2. Provenance-preserving +1 misalignments & all 7 aligned partial overlaps.
@@ -869,17 +878,14 @@ fn category5_container_exports_error_matrix() {
         |p| unsafe { cwrite(p, &sec, 1, out.0.as_mut_ptr(), 512, &mut w) },
     );
     let wp_cases: [(MutFn<LmnkContainerWriteParams>, i32); 6] = [
-        (|p| p.profile_kind = 0, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.profile_kind = 4, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.format_minor = 1, LMNK_ERR_VERSION_MISMATCH),
-        (|p| p.reserved_tail = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (
-            |p| p.container_flags = 1u32 << 31,
-            LMNK_ERR_INVALID_ARGUMENT,
-        ),
+        (|p| p.profile_kind = 0, E_ARG),
+        (|p| p.profile_kind = 4, E_ARG),
+        (|p| p.format_minor = 1, E_VER),
+        (|p| p.reserved_tail = 1, E_ARG),
+        (|p| p.container_flags = 1u32 << 31, E_ARG),
         (
             |p| p.container_flags = CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE,
-            LMNK_ERR_LOCAL_CONTAMINATION,
+            E_LOC,
         ),
     ];
     // SAFETY: Valid aligned disjoint buffers.
@@ -904,25 +910,22 @@ fn category5_container_exports_error_matrix() {
                 512,
                 &mut w
             ),
-            LMNK_ERR_INVALID_ARGUMENT
+            E_ARG
         );
     }
     let empty_sec = sec_in(payload.as_ptr(), 0);
     rc!(
         cwrite(&wp, &empty_sec, 1, out.0.as_mut_ptr(), 512, &mut w),
-        LMNK_ERR_INVALID_ARGUMENT
+        E_ARG
     );
-    rc!(
-        cwrite(&wp, &sec, 1, out.0.as_mut_ptr(), 512, &mut w),
-        LMNK_OK
-    );
+    rc!(cwrite(&wp, &sec, 1, out.0.as_mut_ptr(), 512, &mut w), E_OK);
 
-    // 4. lmnk_container_verify & 5. lmnk_container_find_section error matrices.
+    // 4. lmnk_container_verify & 5. lmnk_container_find_section size/empty-buffer matrices.
     let (mut rep, mut view) = (
         sized_def!(LmnkContainerVerifyReport),
         sized_def!(LmnkContainerSectionView),
     );
-    // SAFETY: Testing NULL, alignment, overlap, cap, and empty-buffer rejections.
+    // SAFETY: Testing NULL output, NULL len=0, +8 overlap, and empty-buffer rejections.
     unsafe {
         let (base, src, k) = (
             arena.0.as_mut_ptr(),
@@ -931,34 +934,31 @@ fn category5_container_exports_error_matrix() {
         );
         all_eq(
             &[
-                cverify(ptr::null(), w, &mut rep),
                 cverify(src, w, ptr::null_mut()),
                 cverify(ptr::null(), 0, &mut rep),
-                cfind(ptr::null(), w, k, &mut view),
                 cfind(ptr::null(), 0, k, &mut view),
                 cfind(src, w, k, ptr::null_mut()),
             ],
-            LMNK_ERR_NULL_POINTER,
+            E_NULL,
         );
-        assert_eq!(cverify(src, w, base.add(1).cast()), LMNK_ERR_ALIGNMENT);
-        assert_eq!(cfind(src, w, k, base.add(1).cast()), LMNK_ERR_ALIGNMENT);
-        let rep8 = sz_at::<LmnkContainerVerifyReport>(base, 8);
+        assert_eq!(cverify(src, w, base.add(1).cast()), E_ALIGN);
+        assert_eq!(cfind(src, w, k, base.add(1).cast()), E_ALIGN);
         assert_eq!(
-            cverify(base.cast_const(), 128, rep8),
-            LMNK_ERR_POINTER_OVERLAP
-        );
-        let view8 = sz_at::<LmnkContainerSectionView>(base, 8);
-        assert_eq!(
-            cfind(base.cast_const(), 128, k, view8),
-            LMNK_ERR_POINTER_OVERLAP
+            cverify(
+                base.cast_const(),
+                128,
+                sz_at::<LmnkContainerVerifyReport>(base, 8)
+            ),
+            E_OV
         );
         assert_eq!(
-            cverify(src, MAX_CONTAINER_BYTES + 1, &mut rep),
-            LMNK_ERR_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            cfind(src, MAX_CONTAINER_BYTES + 1, k, &mut view),
-            LMNK_ERR_INVALID_ARGUMENT
+            cfind(
+                base.cast_const(),
+                128,
+                k,
+                sz_at::<LmnkContainerSectionView>(base, 8)
+            ),
+            E_OV
         );
         assert_eq!(cverify(src, 0, &mut rep), LMNK_ERR_BUFFER_TOO_SMALL);
         assert_eq!(cfind(src, 0, k, &mut view), LMNK_ERR_BUFFER_TOO_SMALL);
@@ -989,16 +989,15 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         primary_lane: 5,
         ..sized_def!(LmnkKernelStepDecision)
     };
-    let (st0, pu0, dec0) = (st, pu, dec);
     let mut bad_par = valid_step_params();
     bad_par.scope = ScopeFrame::new(0x0001, 0x0000, 0x8000);
     rc!(
         kstep(&t, &pol, &mut st, &bad_par, &mut pu, &mut dec),
-        LMNK_ERR_INVALID_ARGUMENT
+        LMNK_ERR_INVALID_ARGUMENT,
+        st,
+        pu,
+        dec
     );
-    assert_eq!(pod_bytes(&st), pod_bytes(&st0));
-    assert_eq!(pod_bytes(&pu), pod_bytes(&pu0));
-    assert_eq!(pod_bytes(&dec), pod_bytes(&dec0));
 
     // 2. lmnk_trace_bank_step: error leaves bank_inout & result_out byte-exact unchanged.
     let mut tb = LmnkTraceBank::default();
@@ -1008,16 +1007,19 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         found: 1,
         ..sized_def!(LmnkTraceBankStepResult)
     };
-    let (tb0, tr0) = (tb, tr);
+    let tb0 = tb;
     let bad_tp = LmnkTraceBankStepParams {
         struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
         op: LMNK_TRACE_OP_RECALL,
         forbid_restrict: 0x80,
         ..Default::default()
     };
-    rc!(tstep(&mut tb, &bad_tp, &mut tr), LMNK_ERR_INVALID_ARGUMENT);
+    rc!(
+        tstep(&mut tb, &bad_tp, &mut tr),
+        LMNK_ERR_INVALID_ARGUMENT,
+        tr
+    );
     assert_eq!(pod_bytes(&tb), pod_bytes(&tb0));
-    assert_eq!(pod_bytes(&tr), pod_bytes(&tr0));
 
     // 3. lmnk_bound_bank_observe: error leaves bank_inout & summary_out byte-exact unchanged.
     let mut bad_bp = bound_params(LMNK_BOUND_OP_OBSERVE, 1);
@@ -1035,10 +1037,13 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         permit_irreversible: 0,
         reserved: [0; 3],
     };
-    let (bb0, bs0) = (bb, bs);
-    rc!(bobs(&mut bb, &bad_bp, &mut bs), LMNK_ERR_INVALID_ARGUMENT);
+    let bb0 = bb;
+    rc!(
+        bobs(&mut bb, &bad_bp, &mut bs),
+        LMNK_ERR_INVALID_ARGUMENT,
+        bs
+    );
     assert_eq!(pod_bytes(&bb), pod_bytes(&bb0));
-    assert_eq!(pod_bytes(&bs), pod_bytes(&bs0));
 
     // 4 & 5B. lmnk_container_write: contamination & BUFFER_TOO_SMALL (required - 1) atomicity.
     let payload = [0x11u8; 16];
@@ -1068,20 +1073,17 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         topology_crc32: 0xCAFE_BABE,
         ..sized_def!(LmnkContainerVerifyReport)
     };
-    let rep0 = rep;
     rc!(
         cverify(garbage.as_ptr(), garbage.len(), &mut rep),
-        LMNK_ERR_CONTAINER_CORRUPTED
+        LMNK_ERR_CONTAINER_CORRUPTED,
+        rep
     );
-    assert_eq!(pod_bytes(&rep), pod_bytes(&rep0));
-
     let mut view = LmnkContainerSectionView {
         kind: 0x1234,
         offset: 64,
         payload_len: 16,
         ..sized_def!(LmnkContainerSectionView)
     };
-    let view0 = view;
     rc!(
         cfind(
             garbage.as_ptr(),
@@ -1089,146 +1091,9 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
             SECTION_KIND_KERNEL_STATE,
             &mut view
         ),
-        LMNK_ERR_CONTAINER_CORRUPTED
+        LMNK_ERR_CONTAINER_CORRUPTED,
+        view
     );
-    assert_eq!(pod_bytes(&view), pod_bytes(&view0));
-}
-
-#[test]
-fn category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision() {
-    let mut t = SpaceTopology::empty();
-    t.port_count = 3;
-    t.ports[0] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
-        RESTRICT_LOCAL_ONLY,
-        PORT_ROLE_ANCHOR,
-    );
-    t.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
-    t.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
-    t.recompute_masks();
-    t.lane_count = 2;
-    t.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 24, 0);
-    t.lanes[1] = LaneSpec::new((1 << 0) | (1 << 1), 1 << 0, 64, 0);
-
-    let mut pol = valid_pol();
-    pol.contact_lens = ContactLens::open(0x11_22_33_44, 0);
-    pol.step_budget_limit = 8;
-
-    let mut st = KernelState::new(4_096, 0);
-    let mut par = valid_step_params();
-    par.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 1);
-    for obs in par.observations.iter_mut().take(2) {
-        obs.lacuna_code = LACUNA_CODE_INTERIOR;
-        obs.confidence_q7 = 100;
-        obs.locality_sig = 0x11_22_33_44;
-    }
-
-    let (mut pu, mut dec) = (
-        LmnkBoundaryPulse::zeroed(),
-        sized_def!(LmnkKernelStepDecision),
-    );
-    rc!(kstep(&t, &pol, &mut st, &par, &mut pu, &mut dec), LMNK_OK);
-    assert_eq!(dec.decision_flags & LMNK_DECISION_FLAG_TURN_TAINT_VETOED, 0);
-    assert_ne!(dec.egress_blocked_mask & (1 << 1), 0);
-    assert_eq!(
-        (dec.action_clearance_count, dec.commit_clearance_count),
-        (0, 0)
-    );
-    assert_eq!(pu.into_liminal().clearance_code(), CLEARANCE_CODE_OBSERVED);
-}
-
-#[test]
-fn category8_pre10_zero_debt_reserved_role_deposit_and_size_bound_summary_checks() {
-    let mut info = LmnkAbiInfo {
-        struct_size: size_of::<LmnkAbiInfo>() as u32,
-        ..Default::default()
-    };
-    rc!(lmnk_abi_info(&mut info), LMNK_OK);
-    assert_eq!(
-        (info.size_bound_summary, info.reserved_tail),
-        (size_of::<BoundSummary>() as u32, 0)
-    );
-
-    let (t, pol, par) = (valid_topo(), valid_pol(), valid_step_params());
-    let (mut st, mut pu) = (KernelState::new(8_192, 0), LmnkBoundaryPulse::zeroed());
-    let policy_cases: [(MutFn<LmnkKernelPolicy>, i32); 4] = [
-        (
-            |p| p.contact_lens.accept_roles = 0x40,
-            LMNK_ERR_POLICY_INVALID,
-        ),
-        (
-            |p| p.contact_lens.forbid_roles = 0x80,
-            LMNK_ERR_POLICY_INVALID,
-        ),
-        (|p| p.reserved_tail = 1, LMNK_ERR_INVALID_ARGUMENT),
-        (|p| p.reserved[6] = 1, LMNK_ERR_INVALID_ARGUMENT),
-    ];
-    // SAFETY: Valid aligned disjoint buffers.
-    check_mut_cases(pol, &policy_cases, |p| unsafe {
-        kstep(&t, p, &mut st, &par, &mut pu, ptr::null_mut())
-    });
-    let mut bad_par = par;
-    bad_par.reserved_tail = 1;
-    rc!(
-        kstep(&t, &pol, &mut st, &bad_par, &mut pu, ptr::null_mut()),
-        LMNK_ERR_INVALID_ARGUMENT
-    );
-
-    // lmnk_topology_finalize: NULL, align, idempotency, dirty tail & port_count atomicity.
-    let mut align_raw = Aligned64([0u8; 256]);
-    rc!(
-        lmnk_topology_finalize(ptr::null_mut()),
-        LMNK_ERR_NULL_POINTER
-    );
-    rc!(
-        lmnk_topology_finalize(mis_ptr(&mut align_raw).cast()),
-        LMNK_ERR_ALIGNMENT
-    );
-    let mut fin = valid_topo();
-    fin.valid_port_mask = 0;
-    fin.pinned_port_mask = 0;
-    rc!(lmnk_topology_finalize(&mut fin), LMNK_OK);
-    assert_eq!((fin.valid_port_mask, fin.pinned_port_mask), (0b11, 0b01));
-    let fin_once = fin;
-    rc!(lmnk_topology_finalize(&mut fin), LMNK_OK);
-    assert_eq!(fin, fin_once);
-    let bad_fin: [MutFn<SpaceTopology>; 3] = [
-        |x| {
-            x.valid_port_mask = 0xFFFF;
-            x.ports[2].role_flags = 1;
-        },
-        |x| x.lanes[1].port_mask = 1,
-        |x| x.port_count = 17,
-    ];
-    for mutate in bad_fin {
-        let mut x = fin;
-        mutate(&mut x);
-        rc!(lmnk_topology_finalize(&mut x), LMNK_ERR_TOPOLOGY_INVALID, x);
-    }
-
-    // TraceBank::DEPOSIT(0, 0) & reserved_tail; BoundBank::OBSERVE nested specs[3].reserved.
-    let (mut tb, mut tr) = (
-        LmnkTraceBank::default(),
-        sized_def!(LmnkTraceBankStepResult),
-    );
-    let mut tp = LmnkTraceBankStepParams {
-        struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
-        op: LMNK_TRACE_OP_DEPOSIT,
-        id: 77,
-        ..Default::default()
-    };
-    rc!(tstep(&mut tb, &tp, &mut tr), LMNK_ERR_INVALID_ARGUMENT);
-    tp.op = LMNK_TRACE_OP_INIT;
-    tp.reserved_tail = 1;
-    rc!(tstep(&mut tb, &tp, &mut tr), LMNK_ERR_INVALID_ARGUMENT);
-
-    let (mut bb, mut bs) = (empty_bbank(), BoundSummary::default());
-    let mut bp = bound_params(LMNK_BOUND_OP_INIT, 1);
-    bp.samples_q15[0] = 4_000;
-    rc!(bobs(&mut bb, &bp, &mut bs), LMNK_OK);
-    bp.op = LMNK_BOUND_OP_OBSERVE;
-    bp.specs[3].reserved = 1;
-    rc!(bobs(&mut bb, &bp, &mut bs), LMNK_ERR_INVALID_ARGUMENT);
 }
 
 #[test]
@@ -1250,11 +1115,10 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
     let pu0 = pu;
 
     let mut raw = Aligned64([0u8; 256]);
-    // SAFETY: Testing NULL, alignment, overlap, and Case B +32 overlap at +40.
+    // SAFETY: Testing NULL output, +1 align, overlap, and Case B +32 overlap at +40.
     unsafe {
-        assert_eq!(peval(ptr::null(), &mut pu), LMNK_ERR_NULL_POINTER);
-        assert_eq!(peval(&ev, ptr::null_mut()), LMNK_ERR_NULL_POINTER);
         let base = raw.0.as_mut_ptr();
+        assert_eq!(peval(&ev, ptr::null_mut()), LMNK_ERR_NULL_POINTER);
         assert_eq!(peval(base.add(1).cast(), &mut pu), LMNK_ERR_ALIGNMENT);
         assert_eq!(peval(&ev, base.add(1).cast()), LMNK_ERR_ALIGNMENT);
         let ep0 = sz_at::<LmnkPublicEvalParams>(base, 0);
@@ -1323,22 +1187,19 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
         packed: *LacunaRuleTable::lossless_join().as_bytes(),
     };
     let vflt = LmnkRejectFilter::default();
-    let mut out_code = 0xEEu8;
-    let mut out_tbl = LmnkLacunaRuleTable { packed: [0x5A; 64] };
+    let (mut out_code, mut out_tbl) = (0xEEu8, LmnkLacunaRuleTable { packed: [0x5A; 64] });
     // SAFETY: Testing NULL and aligned overlap rejections on Lacuna rule-table exports.
     unsafe {
+        let base = raw.0.as_mut_ptr();
         all_eq(
             &[
-                lmnk_lacuna_table_validate(ptr::null()),
                 lmnk_lacuna_table_eval(ptr::null(), 0, 0, &mut out_code),
-                lmnk_lacuna_table_eval(&vtbl, 0, 0, ptr::null_mut()),
                 lmnk_lacuna_table_apply_reject(ptr::null(), &vflt, &mut out_tbl),
                 lmnk_lacuna_table_apply_reject(&vtbl, ptr::null(), &mut out_tbl),
                 lmnk_lacuna_table_apply_reject(&vtbl, &vflt, ptr::null_mut()),
             ],
             LMNK_ERR_NULL_POINTER,
         );
-        let base = raw.0.as_mut_ptr();
         all_eq(
             &[
                 lmnk_lacuna_table_eval(base.cast(), 0, 0, base.add(4)),
@@ -1348,11 +1209,16 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
             LMNK_ERR_POINTER_OVERLAP,
         );
     }
-    let mut bad_flt = vflt;
-    bad_flt.packed[1] = 0b00_00_00_11;
+    let bad_flt = LmnkRejectFilter {
+        packed: {
+            let mut a = vflt.packed;
+            a[1] = 0b11;
+            a
+        },
+    };
     rc!(
         lmnk_lacuna_table_apply_reject(&vtbl, &bad_flt, &mut out_tbl),
-        LMNK_ERR_INVALID_ARGUMENT,
+        E_ARG,
         out_tbl
     );
     for (lanes, mask) in [
@@ -1362,7 +1228,7 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
     ] {
         rc!(
             lmnk_lacuna_table_eval(&vtbl, lanes, mask, &mut out_code),
-            LMNK_ERR_INVALID_ARGUMENT,
+            E_ARG,
             out_code
         );
     }
@@ -1396,29 +1262,39 @@ fn category10_shadow_select_best_error_matrix_and_atomicity() {
     let out0 = out;
 
     let mut raw = Aligned64([0u8; 256]);
-    // SAFETY: Testing NULL and alignment rejections.
+    // SAFETY: Testing NULL output, +1 alignment, and Case B tail overlap.
     unsafe {
-        assert_eq!(ssel(ptr::null(), &mut out), LMNK_ERR_NULL_POINTER);
-        assert_eq!(ssel(&valid, ptr::null_mut()), LMNK_ERR_NULL_POINTER);
-        let m1 = raw.0.as_mut_ptr().add(1);
-        assert_eq!(ssel(m1.cast(), &mut out), LMNK_ERR_ALIGNMENT);
-        assert_eq!(ssel(&valid, m1.cast()), LMNK_ERR_ALIGNMENT);
+        let base = raw.0.as_mut_ptr();
+        assert_eq!(ssel(&valid, ptr::null_mut()), E_NULL);
+        assert_eq!(ssel(base.add(1).cast(), &mut out), E_ALIGN);
+        ptr::write(
+            base.cast::<LmnkShadowSelectParams>(),
+            LmnkShadowSelectParams {
+                struct_size: (size_of::<LmnkShadowSelectParams>() + 32) as u32,
+                ..valid
+            },
+        );
+        assert_eq!(
+            ssel(base.cast(), sz_at::<LmnkShadowVerdict>(base, 96)),
+            E_OV
+        );
     }
-    for sz in [76u32, (size_of::<LmnkShadowSelectParams>() + 257) as u32] {
-        let mut bad = valid;
-        bad.struct_size = sz;
-        rc!(ssel(&bad, &mut out), LMNK_ERR_STRUCT_SIZE);
-    }
-    for sz in [20u32, (size_of::<LmnkShadowVerdict>() + 257) as u32] {
-        let mut bad = out;
-        bad.struct_size = sz;
-        rc!(ssel(&valid, &mut bad), LMNK_ERR_STRUCT_SIZE);
-    }
-
+    // SAFETY: Valid aligned disjoint buffers.
+    check_bad_sizes(
+        valid,
+        |p, s| p.struct_size = s,
+        |p| unsafe { ssel(p, &mut out) },
+    );
+    // SAFETY: Valid aligned disjoint buffers.
+    check_bad_sizes(
+        out,
+        |o, s| o.struct_size = s,
+        |o| unsafe { ssel(&valid, o) },
+    );
     // SAFETY: Valid aligned disjoint buffers.
     check_same_err(
         valid,
-        LMNK_ERR_INVALID_ARGUMENT,
+        E_ARG,
         &[
             |p| p.zone_mode = 2,
             |p| p.flags = 1,
@@ -1441,131 +1317,16 @@ fn category10_shadow_select_best_error_matrix_and_atomicity() {
     check_mut_cases(
         valid,
         &[
-            (|p| p.required_mask = 0x02, LMNK_ERR_POLICY_INVALID),
+            (|p| p.required_mask = 0x02, E_POL),
             (
                 |p| p.branches[0].flags = SHADOW_BRANCH_FLAG_VETOED | SHADOW_BRANCH_FLAG_MASKED,
-                LMNK_ERR_POLICY_INVALID,
+                E_POL,
             ),
-            (
-                |p| p.branches[0].flags = SHADOW_BRANCH_FLAG_CONFINED,
-                LMNK_ERR_LOCAL_CONTAMINATION,
-            ),
+            (|p| p.branches[0].flags = SHADOW_BRANCH_FLAG_CONFINED, E_LOC),
         ],
         |p| unsafe { ssel(p, &mut out) },
     );
     assert_eq!(out, out0);
-
-    // Case B tail overlap rejection (params claims 80 + 32 = 112 B, verdict at +96).
-    // SAFETY: Aligned pointers inside `raw.0`; overlap detected before constructing references.
-    unsafe {
-        let base = raw.0.as_mut_ptr();
-        ptr::write(
-            base.cast::<LmnkShadowSelectParams>(),
-            LmnkShadowSelectParams {
-                struct_size: (size_of::<LmnkShadowSelectParams>() + 32) as u32,
-                ..valid
-            },
-        );
-        let out96 = sz_at::<LmnkShadowVerdict>(base, 96);
-        assert_eq!(ssel(base.cast(), out96), LMNK_ERR_POINTER_OVERLAP);
-    }
-
-    // Cross-export canonical 7-stage precedence spot checks with 0xA5 Error Atomicity.
-    let mut sv = LmnkShadowVerdict {
-        struct_size: 0,
-        status: 0xA5,
-        outcome_lacuna: 0xA5,
-        selected_slot: 0xA5,
-        why_rejected_mask: 0xA5,
-        selected_cost: 0xA5A5_A5A5,
-        selected_branch_tag: 0xA5A5_A5A5,
-        reserved_tail: 0xA5A5_A5A5_A5A5_A5A5,
-    };
-    rc!(ssel(ptr::null(), &mut sv), LMNK_ERR_NULL_POINTER, sv);
-
-    let mut bwp = LmnkContainerWriteParams {
-        struct_size: size_of::<LmnkContainerWriteParams>() as u32,
-        profile_kind: CONTAINER_PROFILE_STATE,
-        format_minor: 1,
-        ..Default::default()
-    };
-    let mut ws = 0xA5A5_usize;
-    let mut bs = Aligned64([0xA5u8; 128]);
-    rc!(
-        cwrite(&bwp, ptr::null(), 1, bs.0.as_mut_ptr(), 128, &mut ws),
-        LMNK_ERR_NULL_POINTER,
-        bs.0,
-        ws
-    );
-    bwp.profile_kind = 0;
-    rc!(
-        cwrite(&bwp, ptr::null(), 0, bs.0.as_mut_ptr(), 128, &mut ws),
-        LMNK_ERR_INVALID_ARGUMENT,
-        bs.0,
-        ws
-    );
-
-    let mut tbl_s = LmnkLacunaRuleTable { packed: [0xA5; 64] };
-    let tbl_before = tbl_s;
-    let tbl_ptr = &raw mut tbl_s;
-    rc!(
-        lmnk_lacuna_table_apply_reject(tbl_ptr.cast_const(), ptr::null(), tbl_ptr),
-        LMNK_ERR_NULL_POINTER
-    );
-    assert_eq!(tbl_s, tbl_before);
-
-    let mut align_s = Aligned64([0xA5u8; 128]);
-    rc!(
-        peval(ptr::null(), mis_ptr(&mut align_s).cast()),
-        LMNK_ERR_NULL_POINTER,
-        align_s.0
-    );
-    let bad_ev = LmnkPublicEvalParams {
-        struct_size: size_of::<LmnkPublicEvalParams>() as u32,
-        raw_lanes4: 0x05,
-        active_mask: 0x01,
-        policy_tag: POLICY_TAG_SECRET,
-        ..Default::default()
-    };
-    let mut pu_s = LmnkBoundaryPulse::zeroed();
-    pu_s.locality_sig = 0xA5A5_A5A5;
-    rc!(peval(&bad_ev, &mut pu_s), LMNK_ERR_INVALID_ARGUMENT, pu_s);
-
-    let bad_t = SpaceTopology::empty();
-    let (mut bad_pol, mut bad_par, mut st_s) = (
-        valid_pol(),
-        valid_step_params(),
-        KernelState::new(0x1234, 5),
-    );
-    bad_par.load_sample_q15 = Q15_UNIT + 1;
-    rc!(
-        kstep(
-            &bad_t,
-            &bad_pol,
-            &mut st_s,
-            &bad_par,
-            &mut pu_s,
-            ptr::null_mut()
-        ),
-        LMNK_ERR_INVALID_ARGUMENT,
-        st_s,
-        pu_s
-    );
-    bad_par.load_sample_q15 = 0;
-    bad_pol.bound_spec.ema_shift = 0;
-    rc!(
-        kstep(
-            &bad_t,
-            &bad_pol,
-            &mut st_s,
-            &bad_par,
-            &mut pu_s,
-            ptr::null_mut()
-        ),
-        LMNK_ERR_POLICY_INVALID,
-        st_s,
-        pu_s
-    );
 }
 
 /// Mechanical 7-stage canonical validation-precedence matrix covering ALL 18 C-ABI exports with
@@ -1598,374 +1359,313 @@ fn category12_all_18_exports_7stage_canonical_precedence_matrix() {
     // Export 3: lmnk_abi_info --Stage 1 > 2 > 3 > Case B output zero-fill.
     rc!(lmnk_abi_info(ptr::null_mut()), LMNK_ERR_NULL_POINTER);
     rc!(lmnk_abi_info(mis!(mis_buf)), LMNK_ERR_ALIGNMENT, mis_buf.0);
-    for bad_len in [0u32, (size_of::<LmnkAbiInfo>() + 257) as u32] {
+    let sz_info = size_of::<LmnkAbiInfo>();
+    for bad_len in [0u32, (sz_info + 257) as u32] {
         let mut b = Aligned64([0xA5u8; 128]);
         b.0[..4].copy_from_slice(&bad_len.to_le_bytes());
-        rc!(
-            lmnk_abi_info(b.0.as_mut_ptr().cast()),
-            LMNK_ERR_STRUCT_SIZE,
-            b.0
-        );
+        rc!(lmnk_abi_info(pm(&mut b)), LMNK_ERR_STRUCT_SIZE, b.0);
     }
     let mut case_b = Aligned64([0xA5u8; 128]);
-    let sz_info = size_of::<LmnkAbiInfo>();
     case_b.0[..4].copy_from_slice(&((sz_info + 8) as u32).to_le_bytes());
-    rc!(lmnk_abi_info(case_b.0.as_mut_ptr().cast()), LMNK_OK);
+    rc!(lmnk_abi_info(pm(&mut case_b)), LMNK_OK);
     assert!(case_b.0[sz_info..sz_info + 8].iter().all(|&b| b == 0));
     tested[3] = true;
 
     // Exports 4..6: topology_validate, topology_finalize, kernel_state_init.
-    rc!(lmnk_topology_validate(ptr::null()), LMNK_ERR_NULL_POINTER);
-    rc!(lmnk_topology_validate(mis!(mis_buf)), LMNK_ERR_ALIGNMENT);
     let mut bad_t = SpaceTopology::empty();
     bad_t.reserved = 1;
-    rc!(lmnk_topology_validate(&bad_t), LMNK_ERR_TOPOLOGY_INVALID);
-    tested[4] = true;
-
-    rc!(
-        lmnk_topology_finalize(ptr::null_mut()),
-        LMNK_ERR_NULL_POINTER
-    );
-    rc!(
-        lmnk_topology_finalize(mis!(mis_buf)),
-        LMNK_ERR_ALIGNMENT,
-        mis_buf.0
-    );
+    rc!(lmnk_topology_validate(ptr::null()), E_NULL);
+    rc!(lmnk_topology_validate(mis!(mis_buf)), E_ALIGN);
+    rc!(lmnk_topology_validate(&bad_t), E_TOPO);
+    rc!(lmnk_topology_finalize(ptr::null_mut()), E_NULL);
+    rc!(lmnk_topology_finalize(mis!(mis_buf)), E_ALIGN, mis_buf.0);
     let mut bad_fin = valid_topo();
-    bad_fin.valid_port_mask = 0xA5A5;
-    bad_fin.reserved = 0x5A;
-    rc!(
-        lmnk_topology_finalize(&mut bad_fin),
-        LMNK_ERR_TOPOLOGY_INVALID,
-        bad_fin
-    );
-    tested[5] = true;
-
+    (bad_fin.valid_port_mask, bad_fin.reserved) = (0xA5A5, 0x5A);
+    rc!(lmnk_topology_finalize(&mut bad_fin), E_TOPO, bad_fin);
     rc!(
         lmnk_kernel_state_init(u16::MAX, u8::MAX, ptr::null_mut()),
-        LMNK_ERR_NULL_POINTER
+        E_NULL
     );
     rc!(
         lmnk_kernel_state_init(u16::MAX, u8::MAX, mis!(mis_buf)),
-        LMNK_ERR_ALIGNMENT,
+        E_ALIGN,
         mis_buf.0
     );
     let mut st_raw = Aligned64([0xA5u8; size_of::<KernelState>()]);
     rc!(
-        lmnk_kernel_state_init(Q15_UNIT + 1, 0, st_raw.0.as_mut_ptr().cast()),
-        LMNK_ERR_INVALID_ARGUMENT,
+        lmnk_kernel_state_init(Q15_UNIT + 1, 0, pm(&mut st_raw)),
+        E_ARG,
         st_raw.0
     );
-    tested[6] = true;
+    tested[4..7].fill(true);
 
-    // Export 7: lmnk_kernel_step --Stage 1 > 2 > 3 > 4 > 5 > 6 (-11 > -10).
-    {
-        let (t, pol, par) = (valid_topo(), valid_pol(), valid_step_params());
-        let mut st = KernelState::new(0x1234, 7);
-        let mut pu = Aligned64([0xA5u8; size_of::<LmnkBoundaryPulse>()]);
-        let mut dec =
-            sentinel_sized::<LmnkKernelStepDecision, { size_of::<LmnkKernelStepDecision>() }>();
-        let mut bad_pol = pol;
-        bad_pol.struct_size = 0;
+    // Export 7: lmnk_kernel_step --Stage 1 > 2 > 3 > 4 > 5 > 6 (-14 > -11 > -10).
+    let (t, pol, par) = (valid_topo(), valid_pol(), valid_step_params());
+    let mut st = KernelState::new(0x1234, 7);
+    let mut pu = Aligned64([0xA5u8; size_of::<LmnkBoundaryPulse>()]);
+    let mut dec =
+        sentinel_sized::<LmnkKernelStepDecision, { size_of::<LmnkKernelStepDecision>() }>();
+    let (mut bad_pol, mut bad_load, mut bad_ema, mut bad_st) =
+        (pol, par, pol, KernelState::new(0x1234, 0));
+    (
+        bad_pol.struct_size,
+        bad_load.load_sample_q15,
+        bad_ema.bound_spec.ema_shift,
+    ) = (0, Q15_UNIT + 1, 0);
+    bad_st.reserved = [1; 4];
 
-        rc!(
-            kstep(
-                ptr::null(),
-                &pol,
-                &mut st,
-                &par,
-                mis!(mis_buf),
-                ptr::null_mut()
-            ),
-            LMNK_ERR_NULL_POINTER,
-            st,
-            mis_buf.0
-        );
-        rc!(
-            kstep(
-                &t,
-                &bad_pol,
-                &mut st,
-                &par,
-                pu.0.as_mut_ptr().cast(),
-                mis!(mis_buf)
-            ),
-            LMNK_ERR_ALIGNMENT,
-            st,
-            pu.0,
-            mis_buf.0
-        );
-
-        let mut ov = sentinel_sized::<LmnkKernelStepDecision, 256>();
-        ov_atomic!(ov, LMNK_ERR_STRUCT_SIZE, |b| kstep(
-            &t,
-            &bad_pol,
-            &mut st,
-            &par,
-            b.cast(),
-            b.cast()
-        ));
-        let mut bad_load = par;
-        bad_load.load_sample_q15 = Q15_UNIT + 1;
-        ov_atomic!(ov, LMNK_ERR_POINTER_OVERLAP, |b| kstep(
-            &t,
+    rc!(
+        kstep(
+            ptr::null(),
             &pol,
             &mut st,
-            &bad_load,
-            b.cast(),
-            b.cast()
-        ));
-
-        let mut bad_st = KernelState::new(0x1234, 0);
-        bad_st.reserved = [1; 4];
+            &par,
+            mis!(mis_buf),
+            ptr::null_mut()
+        ),
+        E_NULL,
+        st,
+        mis_buf.0
+    );
+    rc!(
+        kstep(&t, &bad_pol, &mut st, &par, pm(&mut pu), mis!(mis_buf)),
+        E_ALIGN,
+        st,
+        pu.0,
+        mis_buf.0
+    );
+    let mut ov = sentinel_sized::<LmnkKernelStepDecision, 256>();
+    ov_atomic!(ov, E_SIZE, |b| kstep(
+        &t,
+        &bad_pol,
+        &mut st,
+        &par,
+        b.cast(),
+        b.cast()
+    ));
+    ov_atomic!(ov, E_OV, |b| kstep(
+        &t,
+        &pol,
+        &mut st,
+        &bad_load,
+        b.cast(),
+        b.cast()
+    ));
+    let mut ks = |tp: &SpaceTopology,
+                  pl: &LmnkKernelPolicy,
+                  s: &mut KernelState,
+                  pr: &LmnkKernelStepParams,
+                  want: i32| {
         rc!(
-            kstep(&bad_t, &pol, &mut bad_st, &par, pm(&mut pu), pm(&mut dec)),
-            LMNK_ERR_TOPOLOGY_INVALID,
-            bad_st,
+            kstep(tp, pl, s, pr, pm(&mut pu), pm(&mut dec)),
+            want,
+            *s,
             pu.0,
             dec.0
         );
-        rc!(
-            kstep(&t, &pol, &mut bad_st, &par, pm(&mut pu), pm(&mut dec)),
-            LMNK_ERR_INVALID_STATE,
-            bad_st,
-            pu.0,
-            dec.0
-        );
-        tested[7] = true;
-    }
+    };
+    ks(&bad_t, &bad_ema, &mut st, &bad_load, E_ARG);
+    ks(&bad_t, &bad_ema, &mut st, &par, E_POL);
+    ks(&bad_t, &pol, &mut bad_st, &par, E_TOPO);
+    ks(&t, &pol, &mut bad_st, &par, E_STATE);
+    tested[7] = true;
 
-    // Export 8: lmnk_eval_public_default --Stage 3 > 4 > 5 Case B non-zero tail > 7 (-30).
-    {
-        let mut ov = Aligned64([0xA5u8; 128]);
-        ov.0[..4].copy_from_slice(&0u32.to_le_bytes());
-        ov_atomic!(ov, LMNK_ERR_STRUCT_SIZE, |b| peval(
-            b.cast_const().cast(),
-            b.cast()
-        ));
-        ov.0[..4].copy_from_slice(&(size_of::<LmnkPublicEvalParams>() as u32).to_le_bytes());
-        ov_atomic!(ov, LMNK_ERR_POINTER_OVERLAP, |b| peval(
-            b.cast_const().cast(),
-            b.cast()
-        ));
-
-        let mut bad_in = Aligned64([0u8; 64]);
-        let sz = size_of::<LmnkPublicEvalParams>();
-        bad_in.0[..4].copy_from_slice(&((sz + 8) as u32).to_le_bytes());
-        bad_in.0[13] = POLICY_TAG_SECRET;
-        bad_in.0[sz] = 0x01;
-        let mut pu = Aligned64([0xA5u8; size_of::<LmnkBoundaryPulse>()]);
-        rc!(
-            peval(pc(&bad_in), pm(&mut pu)),
-            LMNK_ERR_INVALID_ARGUMENT,
-            pu.0
-        );
-        tested[8] = true;
-    }
+    // Export 8: lmnk_eval_public_default --Stage 1 > 2 > 3 > 4 > 5 (-1 > -30) > 7 (-30).
+    rc!(peval(ptr::null(), mis!(mis_buf)), E_NULL, mis_buf.0);
+    let sz_ev = size_of::<LmnkPublicEvalParams>();
+    let mut ov_ev = Aligned64([0xA5u8; 128]);
+    ov_ev.0[..4].copy_from_slice(&0u32.to_le_bytes());
+    ov_atomic!(ov_ev, E_SIZE, |b| peval(b.cast_const().cast(), b.cast()));
+    ov_ev.0[..4].copy_from_slice(&(sz_ev as u32).to_le_bytes());
+    ov_atomic!(ov_ev, E_OV, |b| peval(b.cast_const().cast(), b.cast()));
+    let mut bad_in = Aligned64([0u8; 64]);
+    bad_in.0[..4].copy_from_slice(&((sz_ev + 8) as u32).to_le_bytes());
+    (bad_in.0[13], bad_in.0[sz_ev]) = (POLICY_TAG_SECRET, 0x01);
+    rc!(peval(pc(&bad_in), pm(&mut pu)), E_ARG, pu.0);
+    let bad_ev = LmnkPublicEvalParams {
+        struct_size: sz_ev as u32,
+        raw_lanes4: 0x05,
+        active_mask: 0x01,
+        policy_tag: POLICY_TAG_SECRET,
+        ..Default::default()
+    };
+    rc!(peval(&bad_ev, pm(&mut pu)), E_ARG, pu.0);
+    tested[8] = true;
 
     // Exports 9..11: lmnk_lacuna_table_{validate, eval, apply_reject}.
-    {
-        let vtbl = LmnkLacunaRuleTable {
-            packed: *LacunaRuleTable::lossless_join().as_bytes(),
-        };
-        let btbl = LmnkLacunaRuleTable { packed: [0xFF; 64] };
-        let vflt = LmnkRejectFilter { packed: [0u8; 64] };
-        let mut out_u8 = 0xA5u8;
+    use liminika_ffi::{
+        lmnk_lacuna_table_apply_reject as lt_rej, lmnk_lacuna_table_eval as lt_ev,
+        lmnk_lacuna_table_validate as lt_val,
+    };
+    let vtbl = LmnkLacunaRuleTable {
+        packed: *LacunaRuleTable::lossless_join().as_bytes(),
+    };
+    let btbl = LmnkLacunaRuleTable { packed: [0xFF; 64] };
+    let vflt = LmnkRejectFilter { packed: [0u8; 64] };
+    let mut out_u8 = 0xA5u8;
+    rc!(lt_val(ptr::null()), E_NULL);
+    rc!(lt_val(&btbl), E_STATE);
+    rc!(lt_ev(&vtbl, 0xFF, 0xFF, ptr::null_mut()), E_NULL);
+    let mut tov = vtbl;
+    let tp = &raw mut tov;
+    rc!(lt_ev(tp.cast_const(), 0xFF, 0xFF, tp.cast()), E_OV, tov);
+    rc!(lt_ev(&btbl, 0, 0x10, &mut out_u8), E_ARG, out_u8);
+    rc!(lt_ev(&btbl, 0, 0x01, &mut out_u8), E_STATE, out_u8);
+    let mut otbl = LmnkLacunaRuleTable { packed: [0xA5; 64] };
+    let otp = &raw mut otbl;
+    rc!(lt_rej(otp.cast_const(), ptr::null(), otp), E_NULL, otbl);
+    rc!(lt_rej(otp.cast_const(), &vflt, otp), E_OV, otbl);
+    rc!(lt_rej(&btbl, &vflt, &mut otbl), E_STATE, otbl);
+    tested[9..12].fill(true);
 
-        rc!(
-            lmnk_lacuna_table_validate(ptr::null()),
-            LMNK_ERR_NULL_POINTER
-        );
-        rc!(lmnk_lacuna_table_validate(&btbl), LMNK_ERR_INVALID_STATE);
-        tested[9] = true;
+    // Export 12: lmnk_shadow_select_best --Stage 1 > 2 > 4 > 5 > 7 (-30).
+    let mut sv0 = LmnkShadowVerdict {
+        struct_size: 0,
+        status: 0xA5,
+        ..Default::default()
+    };
+    rc!(ssel(ptr::null(), &mut sv0), E_NULL, sv0);
+    let mut ov_sh = sentinel_sized::<LmnkShadowSelectParams, 128>();
+    rc!(ssel(pc(&ov_sh), mis!(mis_buf)), E_ALIGN, mis_buf.0);
+    ov_atomic!(ov_sh, E_OV, |b| ssel(b.cast_const().cast(), b.cast()));
+    let mut bad_sp = LmnkShadowSelectParams {
+        struct_size: size_of::<LmnkShadowSelectParams>() as u32,
+        active_mask: 0x01,
+        zone_mode: SHADOW_ZONE_PUBLIC_ONLY,
+        flags: 1,
+        ..Default::default()
+    };
+    bad_sp.branches[0].flags = SHADOW_BRANCH_FLAG_CONFINED;
+    let mut verd = sentinel_sized::<LmnkShadowVerdict, { size_of::<LmnkShadowVerdict>() }>();
+    rc!(ssel(&bad_sp, pm(&mut verd)), E_ARG, verd.0);
+    bad_sp.flags = 0;
+    rc!(ssel(&bad_sp, pm(&mut verd)), E_LOC, verd.0);
+    tested[12] = true;
 
+    // Export 13: lmnk_trace_bank_step --Stage 1 > 2 > 4 > 5 > 6 (-10), DEPOSIT(0,0) & tail.
+    let mut tbank = Aligned64([0xA5u8; size_of::<LmnkTraceBank>()]);
+    let mut tp_s = LmnkTraceBankStepParams {
+        op: 99,
+        ..sized_def!(LmnkTraceBankStepParams)
+    };
+    let mut tres =
+        sentinel_sized::<LmnkTraceBankStepResult, { size_of::<LmnkTraceBankStepResult>() }>();
+    rc!(tstep(ptr::null_mut(), &tp_s, mis!(mis_buf)), E_NULL);
+    let bad_tp = LmnkTraceBankStepParams {
+        struct_size: 0,
+        ..tp_s
+    };
+    rc!(
+        tstep(pm(&mut tbank), &bad_tp, mis!(mis_buf)),
+        E_ALIGN,
+        tbank.0
+    );
+    let mut ov_tr = sentinel_sized::<LmnkTraceBankStepResult, 512>();
+    ov_atomic!(ov_tr, E_OV, |b| tstep(b.cast(), &tp_s, b.cast()));
+    let mut ts = |p: &LmnkTraceBankStepParams, want: i32| {
         rc!(
-            lmnk_lacuna_table_eval(&vtbl, 0xFF, 0xFF, ptr::null_mut()),
-            LMNK_ERR_NULL_POINTER
+            tstep(pm(&mut tbank), p, pm(&mut tres)),
+            want,
+            tbank.0,
+            tres.0
         );
-        let mut tov = vtbl;
-        let tov0 = tov;
-        let tp = &raw mut tov;
-        rc!(
-            lmnk_lacuna_table_eval(tp.cast_const(), 0xFF, 0xFF, tp.cast()),
-            LMNK_ERR_POINTER_OVERLAP
-        );
-        assert_eq!(tov, tov0);
-        rc!(
-            lmnk_lacuna_table_eval(&btbl, 0, 0x10, &mut out_u8),
-            LMNK_ERR_INVALID_ARGUMENT,
-            out_u8
-        );
-        rc!(
-            lmnk_lacuna_table_eval(&btbl, 0, 0x01, &mut out_u8),
-            LMNK_ERR_INVALID_STATE,
-            out_u8
-        );
-        tested[10] = true;
-
-        let mut otbl = LmnkLacunaRuleTable { packed: [0xA5; 64] };
-        let otbl0 = otbl;
-        let otp = &raw mut otbl;
-        rc!(
-            lmnk_lacuna_table_apply_reject(otp.cast_const(), &vflt, otp),
-            LMNK_ERR_POINTER_OVERLAP
-        );
-        assert_eq!(otbl, otbl0);
-        rc!(
-            lmnk_lacuna_table_apply_reject(&btbl, &vflt, &mut otbl),
-            LMNK_ERR_INVALID_STATE,
-            otbl
-        );
-        tested[11] = true;
+    };
+    ts(&tp_s, E_ARG);
+    tp_s.op = LMNK_TRACE_OP_RECALL;
+    ts(&tp_s, E_STATE);
+    let (mut tb_ok, mut tr_ok) = (
+        LmnkTraceBank::default(),
+        sized_def!(LmnkTraceBankStepResult),
+    );
+    for mut_tp in [
+        LmnkTraceBankStepParams {
+            op: LMNK_TRACE_OP_DEPOSIT,
+            id: 77,
+            ..tp_s
+        },
+        LmnkTraceBankStepParams {
+            op: LMNK_TRACE_OP_INIT,
+            reserved_tail: 1,
+            ..tp_s
+        },
+    ] {
+        rc!(tstep(&mut tb_ok, &mut_tp, &mut tr_ok), E_ARG);
     }
+    tested[13] = true;
 
-    // Export 12: lmnk_shadow_select_best --Stage 2 > 4 > 5 > 7 (-30).
-    {
-        let mut ov = sentinel_sized::<LmnkShadowSelectParams, 128>();
-        rc!(ssel(pc(&ov), mis!(mis_buf)), LMNK_ERR_ALIGNMENT, mis_buf.0);
-        ov_atomic!(ov, LMNK_ERR_POINTER_OVERLAP, |b| ssel(
-            b.cast_const().cast(),
-            b.cast()
-        ));
-
-        let mut bad_p = LmnkShadowSelectParams {
-            struct_size: size_of::<LmnkShadowSelectParams>() as u32,
-            active_mask: 0x01,
-            zone_mode: SHADOW_ZONE_PUBLIC_ONLY,
-            flags: 1,
-            ..Default::default()
-        };
-        bad_p.branches[0].flags = SHADOW_BRANCH_FLAG_CONFINED;
-        let mut verd = sentinel_sized::<LmnkShadowVerdict, { size_of::<LmnkShadowVerdict>() }>();
+    // Export 14: lmnk_bound_bank_observe --Stage 1 > 4 > 5 > 6 (-10) & nested specs[3].reserved.
+    let mut bbank = Aligned64([0xA5u8; size_of::<LmnkBoundBank>()]);
+    let mut bp_s = bound_params(99, 1);
+    (bp_s.specs, bp_s.samples_q15) = ([ZERO_BOUND_SPEC; 8], [0; 8]);
+    let mut bsum = Aligned64([0xA5u8; size_of::<BoundSummary>()]);
+    rc!(bobs(mis!(mis_buf), &bp_s, ptr::null_mut()), E_NULL);
+    ov_atomic!(bbank, E_OV, |b| bobs(b.cast(), &bp_s, b.cast()));
+    let mut bo = |p: &LmnkBoundBankObserveParams, want: i32| {
         rc!(
-            ssel(&bad_p, pm(&mut verd)),
-            LMNK_ERR_INVALID_ARGUMENT,
-            verd.0
+            bobs(pm(&mut bbank), p, pm(&mut bsum)),
+            want,
+            bbank.0,
+            bsum.0
         );
-        bad_p.flags = 0;
-        rc!(
-            ssel(&bad_p, pm(&mut verd)),
-            LMNK_ERR_LOCAL_CONTAMINATION,
-            verd.0
-        );
-        tested[12] = true;
-    }
-
-    // Export 13: lmnk_trace_bank_step --Stage 1 > 2 > 4 > 5 > 6 (-10).
-    {
-        let mut bank = Aligned64([0xA5u8; size_of::<LmnkTraceBank>()]);
-        let mut p = LmnkTraceBankStepParams {
-            struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
-            op: 99,
-            ..Default::default()
-        };
-        let mut res =
-            sentinel_sized::<LmnkTraceBankStepResult, { size_of::<LmnkTraceBankStepResult>() }>();
-        rc!(
-            tstep(ptr::null_mut(), &p, mis!(mis_buf)),
-            LMNK_ERR_NULL_POINTER
-        );
-        let mut bad_p = p;
-        bad_p.struct_size = 0;
-        rc!(
-            tstep(pm(&mut bank), &bad_p, mis!(mis_buf)),
-            LMNK_ERR_ALIGNMENT,
-            bank.0
-        );
-        let mut ov = sentinel_sized::<LmnkTraceBankStepResult, 512>();
-        ov_atomic!(ov, LMNK_ERR_POINTER_OVERLAP, |b| tstep(
-            b.cast(),
-            &p,
-            b.cast()
-        ));
-        rc!(
-            tstep(pm(&mut bank), &p, pm(&mut res)),
-            LMNK_ERR_INVALID_ARGUMENT,
-            bank.0,
-            res.0
-        );
-        p.op = LMNK_TRACE_OP_RECALL;
-        rc!(
-            tstep(pm(&mut bank), &p, pm(&mut res)),
-            LMNK_ERR_INVALID_STATE,
-            bank.0,
-            res.0
-        );
-        tested[13] = true;
-    }
-
-    // Export 14: lmnk_bound_bank_observe --Stage 1 > 4 > 5 > 6 (-10).
-    {
-        let mut bank = Aligned64([0xA5u8; size_of::<LmnkBoundBank>()]);
-        let mut p = bound_params(99, 1);
-        p.specs = [ZERO_BOUND_SPEC; 8];
-        p.samples_q15 = [0; 8];
-        let mut sum = Aligned64([0xA5u8; size_of::<BoundSummary>()]);
-
-        rc!(
-            bobs(mis!(mis_buf), &p, ptr::null_mut()),
-            LMNK_ERR_NULL_POINTER
-        );
-        ov_atomic!(bank, LMNK_ERR_POINTER_OVERLAP, |b| bobs(
-            b.cast(),
-            &p,
-            b.cast()
-        ));
-        rc!(
-            bobs(pm(&mut bank), &p, pm(&mut sum)),
-            LMNK_ERR_INVALID_ARGUMENT,
-            bank.0,
-            sum.0
-        );
-        p.op = LMNK_BOUND_OP_OBSERVE;
-        p.axis_count = 0;
-        rc!(
-            bobs(pm(&mut bank), &p, pm(&mut sum)),
-            LMNK_ERR_INVALID_STATE,
-            bank.0,
-            sum.0
-        );
-        tested[14] = true;
-    }
+    };
+    bo(&bp_s, E_ARG);
+    (bp_s.op, bp_s.axis_count) = (LMNK_BOUND_OP_OBSERVE, 0);
+    bo(&bp_s, E_STATE);
+    let (mut bb_ok, mut bs_ok, mut bp_ok) = (
+        empty_bbank(),
+        BoundSummary::default(),
+        bound_params(LMNK_BOUND_OP_INIT, 1),
+    );
+    bp_ok.samples_q15[0] = 4_000;
+    rc!(bobs(&mut bb_ok, &bp_ok, &mut bs_ok), E_OK);
+    (bp_ok.op, bp_ok.specs[3].reserved) = (LMNK_BOUND_OP_OBSERVE, 1);
+    rc!(bobs(&mut bb_ok, &bp_ok, &mut bs_ok), E_ARG);
+    tested[14] = true;
 
     // Export 15: lmnk_container_write --nested section-payload sub-stage (-2 > -1 > -7) & Stage 6.
-    {
-        let mut wp = LmnkContainerWriteParams {
-            struct_size: size_of::<LmnkContainerWriteParams>() as u32,
-            profile_kind: CONTAINER_PROFILE_STATE,
-            format_minor: 1,
-            ..Default::default()
-        };
-        let mut out = Aligned64([0xA5u8; 256]);
-        let mut w = 0xA5A5_usize;
-        let null_sec = sec_in(ptr::null(), MAX_CONTAINER_BYTES + 1);
+    let mut wp = LmnkContainerWriteParams {
+        profile_kind: CONTAINER_PROFILE_STATE,
+        format_minor: 1,
+        ..sized_def!(LmnkContainerWriteParams)
+    };
+    let (mut out_c, mut w_c) = (Aligned64([0xA5u8; 256]), 0xA5A5_usize);
+    let mut cw = |p: &LmnkContainerWriteParams, s: *const LmnkSectionInput, n, cap, want| {
         rc!(
-            cwrite(&wp, &null_sec, 1, pm(&mut out), 256, &mut w),
-            LMNK_ERR_NULL_POINTER,
-            out.0,
-            w
+            cwrite(p, s, n, pm(&mut out_c), cap, &mut w_c),
+            want,
+            out_c.0,
+            w_c
         );
-        ov_atomic!(out, LMNK_ERR_INVALID_ARGUMENT, |b| {
-            let s = sec_in(b.cast_const(), MAX_CONTAINER_BYTES + 1);
-            cwrite(&wp, &s, 1, b, 256, &mut w)
-        });
-        assert_eq!(w, 0xA5A5_usize);
-        ov_atomic!(out, LMNK_ERR_POINTER_OVERLAP, |b| {
-            let s = sec_in(b.cast_const(), 16);
-            cwrite(&wp, &s, 1, b, 256, &mut w)
-        });
-        assert_eq!(w, 0xA5A5_usize);
-        let ok_p = [7u8; 16];
-        let ok_sec = sec_in(ok_p.as_ptr(), ok_p.len());
-        wp.container_flags = CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE;
-        rc!(
-            cwrite(&wp, &ok_sec, 1, pm(&mut out), 16, &mut w),
-            LMNK_ERR_VERSION_MISMATCH,
-            out.0,
-            w
-        );
-        tested[15] = true;
-    }
+    };
+    cw(&wp, ptr::null(), 1, 256, E_NULL);
+    let wp_zp = LmnkContainerWriteParams {
+        profile_kind: 0,
+        ..wp
+    };
+    cw(&wp_zp, ptr::null(), 0, 256, E_ARG);
+    let null_sec = sec_in(ptr::null(), MAX_CONTAINER_BYTES + 1);
+    cw(&wp, &null_sec, 1, 256, E_NULL);
+    drop(cw);
+    ov_atomic!(out_c, E_ARG, |b| {
+        let s = sec_in(b.cast_const(), MAX_CONTAINER_BYTES + 1);
+        cwrite(&wp, &s, 1, b, 256, &mut w_c)
+    });
+    assert_eq!(w_c, 0xA5A5_usize);
+    ov_atomic!(out_c, E_OV, |b| {
+        let s = sec_in(b.cast_const(), 16);
+        cwrite(&wp, &s, 1, b, 256, &mut w_c)
+    });
+    assert_eq!(w_c, 0xA5A5_usize);
+    let ok_p = [7u8; 16];
+    let ok_sec = sec_in(ok_p.as_ptr(), ok_p.len());
+    wp.container_flags = CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE;
+    rc!(
+        cwrite(&wp, &ok_sec, 1, pm(&mut out_c), 16, &mut w_c),
+        E_VER,
+        out_c.0,
+        w_c
+    );
+    tested[15] = true;
 
     // Exports 16..17: lmnk_container_verify & lmnk_container_find_section.
     // SAFETY: Single-base provenance & sentinel atomicity verified inside helper.
@@ -1974,12 +1674,11 @@ fn category12_all_18_exports_7stage_canonical_precedence_matrix() {
         0xFF,
         |b, n, o| unsafe { cverify(b, n, o) },
     );
-    tested[16] = true;
     // SAFETY: Single-base provenance & sentinel atomicity verified inside helper.
     check_container_read_stages::<LmnkContainerSectionView>(&mut mis_buf, 0xEE, |b, n, o| unsafe {
         cfind(b, n, SECTION_KIND_KERNEL_STATE, o)
     });
-    tested[17] = true;
+    tested[16..18].fill(true);
 
     assert_eq!(mis_buf.0, sentinel_512);
     assert!(

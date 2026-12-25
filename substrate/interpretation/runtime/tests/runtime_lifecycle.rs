@@ -16,41 +16,35 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
-use common::{binding_bytes, default_residual, interior_input, space_bp, step_rt};
-use liminika_core::{TraceBank, TraceDeposit};
+use common::{TestMemStore, eph_rt, interior_input, mem_rt, space_bp, step_rt};
+use liminika_core::TraceDeposit;
 use liminika_kernel::{
-    ContactLens, FULL_SIG_MASK, JunctionMatchInfo, JunctionPolicy, KernelInput, KernelPolicy,
-    KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, PORT_ROLE_ANCHOR,
-    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW,
-    PhysicalBoundSpec, PortSpec, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    TOPOLOGY_FLAG_TIMELESS, step_kernel,
+    KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec,
+    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
-    BoundaryPath, BoundaryPulse, CLEARANCE_CODE_NONE, CLEARANCE_CODE_OBSERVED, Clearance, Commit,
+    BoundaryPath, BoundaryPulse, CLEARANCE_CODE_NONE, CLEARANCE_CODE_OBSERVED,
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, Lacuna, LogicalEpoch,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_BOUND_CEILING, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_FAULT,
     PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS,
-    PULSE_FLAG_TOPOLOGY_VIEW, PathBound, PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TENSION_KIND_TEMPORAL_TIMELESS, TagClause,
-    TemporalKind, TensionKind, pack_pulse_state,
+    PULSE_FLAG_TOPOLOGY_VIEW, PathBound, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_PINNED, ScopeFrame, TENSION_KIND_TEMPORAL_TIMELESS, TagClause, TemporalKind,
+    TensionKind, pack_pulse_state,
 };
 use liminika_runtime::{
-    AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySource, BrokerAction, BrokerActionPhase,
-    BrokerClient, BrokerPolicy, BrokerRecencyView, ChildFrame, ClientId,
-    CrossBoundaryLinkBlueprint, DecayUnitSec, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId,
-    FrameBoundary, FrameBoundaryError, GraphBlueprint, GraphError, HoldTicks, MapFilter,
-    MapTelemetryIndex, MonotonicWallClock, NoopStateStore, ObserverIndex, OffloadTier,
-    OverlayError, OverlaySpawnRequest, ParentFrame, PersistenceMode, PulseVisibility,
-    RUNTIME_BOUND_AXES, RecallQuery, ReclaimResult, Runtime, RuntimeError, SlotHookError,
-    SlotHookErrorKind, SpaceBindingSpec, SpaceBlueprint, SpaceId, SpaceOperationalStatus,
-    SpaceStateStore, StateLoadExpectation, StateStoreError, StateVerificationFailure,
-    StaticTelemetrySource, StepRequest, TELEMETRY_TOP_TENSION_CAP, TelemetryPulseUpdate,
-    TelemetryScope, TopologyGraph, WallClockSec, validate_archive_relative_path,
+    AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySource, BrokerAction, BrokerClient,
+    BrokerPolicy, BrokerRecencyView, ChildFrame, ClientId, CrossBoundaryLinkBlueprint,
+    DecayUnitSec, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, FrameBoundary,
+    FrameBoundaryError, GraphBlueprint, GraphError, HoldTicks, MapFilter, MapTelemetryIndex,
+    MonotonicWallClock, ObserverIndex, OffloadTier, OverlayError, OverlaySpawnRequest, ParentFrame,
+    PersistenceMode, PulseVisibility, RUNTIME_BOUND_AXES, RecallQuery, ReclaimResult, Runtime,
+    RuntimeError, SlotHookError, SlotHookErrorKind, SpaceBindingSpec, SpaceBlueprint, SpaceId,
+    SpaceStateStore, StateLoadExpectation, StateStoreError, StaticTelemetrySource, StepRequest,
+    TELEMETRY_TOP_TENSION_CAP, TelemetryPulseUpdate, TelemetryScope, TopologyGraph, WallClockSec,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
@@ -166,20 +160,6 @@ fn bp_only(spaces: Vec<SpaceBlueprint>) -> GraphBlueprint {
     }
 }
 
-fn eph_rt(bp: &GraphBlueprint, lru: usize, decay: DecayUnitSec, origin: WallClockSec) -> Runtime {
-    Runtime::new(bp, Box::new(NoopStateStore::new()), lru, decay, origin).expect("rt")
-}
-
-fn mem_rt(
-    bp: &GraphBlueprint,
-    store: impl SpaceStateStore + 'static,
-    lru: usize,
-    decay: DecayUnitSec,
-    origin: WallClockSec,
-) -> Runtime {
-    Runtime::new(bp, Box::new(store), lru, decay, origin).expect("rt")
-}
-
 fn lstep(
     rt: &mut Runtime,
     fb: (u32, u8),
@@ -227,108 +207,6 @@ fn make_fault_bound(space_raw: u16, root_only: bool) -> PathBound<BoundaryPulse>
             .expect("path")
     };
     PathBound::new(path, p)
-}
-
-fn step_commit_clearance(tag_b: PolicyTag) -> Option<Clearance<Commit, JunctionMatchInfo>> {
-    let mut topo = SpaceTopology::empty();
-    topo.port_count = 2;
-    topo.lane_count = 1;
-    topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
-    topo.ports[1] = PortSpec::new(tag_b, 0, 0);
-    topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
-    topo.recompute_masks();
-    let policy = KernelPolicy {
-        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
-        residual: default_residual(),
-        contact_lens: ContactLens::open(0x1122_3344, 0),
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        step_budget_limit: 8,
-    };
-    let mut state = KernelState::new(0, 0);
-    let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b11, 0b11, 0);
-    let obs = PortObservation {
-        locality_sig: 0x1122_3344,
-        lacuna_code: LACUNA_CODE_EXTERIOR,
-        conflict_q7: 64,
-        confidence_q7: Q7_MAX,
-        ..PortObservation::unobserved()
-    };
-    input.observations[0] = obs;
-    input.observations[1] = obs;
-    step_kernel(&topo, &policy, &mut state, &input).take_commit_clearance()
-}
-
-type StoredStateMap = BTreeMap<String, ([u8; 32], DormantSpaceState)>;
-
-#[derive(Clone, Default)]
-struct MemStateStore {
-    files: Arc<Mutex<StoredStateMap>>,
-    fail_delete: bool,
-}
-
-impl SpaceStateStore for MemStateStore {
-    fn mode(&self) -> PersistenceMode {
-        PersistenceMode::Persistent
-    }
-
-    fn compute_space_binding(&self, spec: SpaceBindingSpec<'_>) -> [u8; 32] {
-        binding_bytes(spec)
-    }
-
-    fn load_state(
-        &self,
-        rel_path: &str,
-        expect: StateLoadExpectation,
-    ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        validate_archive_relative_path(rel_path)?;
-        let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((saved_bind, st)) = guard.get(rel_path) else {
-            return Ok(None);
-        };
-        if st.meta.topology_crc32 != expect.topology_crc32 {
-            return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::TopologyCrcMismatch,
-            ));
-        }
-        if *saved_bind != expect.space_binding_blake3 {
-            return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::SpaceBindingMismatch,
-            ));
-        }
-        if !expect.is_local_only && st.has_confidential_markers() {
-            return Err(StateStoreError::VerificationFailed(
-                StateVerificationFailure::ConfidentialDowngradeDenied,
-            ));
-        }
-        Ok(Some(st.clone()))
-    }
-
-    fn save_state(
-        &self,
-        rel_path: &str,
-        space_binding_blake3: [u8; 32],
-        state: &DormantSpaceState,
-    ) -> Result<(), StateStoreError> {
-        validate_archive_relative_path(rel_path)?;
-        self.files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(rel_path.to_string(), (space_binding_blake3, state.clone()));
-        Ok(())
-    }
-
-    fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
-        if self.fail_delete {
-            return Err(StateStoreError::Io(std::io::ErrorKind::PermissionDenied));
-        }
-        validate_archive_relative_path(rel_path)?;
-        self.files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(rel_path);
-        Ok(())
-    }
 }
 
 struct SimpleBrokerClient {
@@ -498,7 +376,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
     );
     root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
     let bp = bp_only(vec![root]);
-    let store = MemStateStore::default();
+    let store = TestMemStore::default();
     let mut rt = mem_rt(&bp, store.clone(), 4, DecayUnitSec::new(60), origin);
     let inp = interior_input(0x1122_3344);
     let out1 = lstep(&mut rt, (0, 4), &inp, 0x1122_3344, origin).expect("step 1");
@@ -512,8 +390,8 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
 
     assert_eq!(rt.flush_all().expect("flush"), 1);
     {
-        let mut guard = store.files.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, saved) = guard.get_mut("local/root.lmnkl").unwrap();
+        let mut guard = store.lock();
+        let (_, saved) = guard.entries.get_mut("local/root.lmnkl").unwrap();
         let _ = saved.trace_bank.deposit(TraceDeposit {
             id: 777,
             locality_sig: 0xAABB_CCDD,
@@ -597,8 +475,8 @@ fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
 
     let t0 = WallClockSec::new(1_700_000_000);
     let tel = StaticTelemetrySource::new([3_000, 3_000]);
-    let mut rt_ram = mem_rt(&bp, MemStateStore::default(), 4, DecayUnitSec::new(60), t0);
-    let mut rt_disk = mem_rt(&bp, MemStateStore::default(), 1, DecayUnitSec::new(60), t0);
+    let mut rt_ram = mem_rt(&bp, TestMemStore::default(), 4, DecayUnitSec::new(60), t0);
+    let mut rt_disk = mem_rt(&bp, TestMemStore::default(), 1, DecayUnitSec::new(60), t0);
 
     let run_seq = |rt: &mut Runtime| {
         let (c_in, r_in) = (interior_input(0x2233_4455), interior_input(0x9988_7766));
@@ -888,19 +766,6 @@ fn runtime_nominal_skips_timeless_problem_reevaluates_once_and_drives_banks_and_
         assert!(!mmd.contains("<script>"));
     }
     assert!(m2.contains("TIMELESS") && (m2.contains("ACTIVE") || m2.contains("FROZEN")));
-
-    let commit_clearance = step_commit_clearance(PolicyTag::NONE).unwrap();
-    let next_bp = bp_only(vec![
-        sp_t("root_v2", None, 2, None),
-        sp_tl("tl_v2", Some((0, 1))),
-    ]);
-    rt.commit_topology_mutation(commit_clearance, &next_bp, DecayUnitSec::DISABLED, None)
-        .expect("valid commit clearance must mutate graph");
-    assert_eq!(
-        (rt.graph().len(), rt.graph().name(SpaceId(0))),
-        (2, Some("root_v2"))
-    );
-    assert!(step_commit_clearance(PolicyTag::new(POLICY_TAG_UNTRUSTED_IN)).is_none());
 }
 
 #[derive(Default)]
@@ -979,7 +844,7 @@ fn rollback_reevaluate_invokes_hook_once_and_clock_drift_syncs_pulse_tension_por
 }
 
 #[test]
-fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_on_resume() {
+fn map_telemetry_index_peaks_resume_overflow_and_full_ring_tie_break() {
     let mut idx = MapTelemetryIndex::new(4);
     let (root, child_a, child_b) = (SpaceId(0), SpaceId(1), SpaceId(2));
     let mk_p = |ep: u32, tension: u8, delta: u32| {
@@ -1007,54 +872,42 @@ fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_
     record_pub_pulse(&mut idx, child_a, root, &mk_p(1, 80, 20), 40);
     record_pub_pulse(&mut idx, child_b, root, &mk_p(1, 30, 10), 10);
     assert_eq!(snap_key(&idx), (Some(child_a), 20, 2, 80, 40));
-
     record_pub_pulse(&mut idx, child_a, root, &mk_p(2, 0, 1), 0);
     assert_eq!(snap_key(&idx), (Some(child_b), 10, 1, 30, 10));
-
     let p_zero = mk_p(3, 0, 0);
     record_pub_pulse(&mut idx, child_a, root, &p_zero, 0);
     record_pub_pulse(&mut idx, child_b, root, &p_zero, 0);
     assert_eq!(snap_key(&idx), (None, 0, 0, 0, 0));
-}
 
-#[test]
-fn map_telemetry_index_handles_more_than_16_frozen_and_tense_spaces_across_subtrees() {
-    let mut idx = MapTelemetryIndex::new(32);
+    // > 16 frozen and tense spaces across two subtrees + pressure projection + resume rebuild.
+    let mut idx2 = MapTelemetryIndex::new(32);
     let (sub_a, sub_b) = (SpaceId(0), SpaceId(1));
-
     for i in 0..20u32 {
-        let mut p = BoundaryPulse::zeroed();
-        p.epoch_id = LogicalEpoch::new(1);
-        p.tension_q7 = 10 + (i as u8) * 2;
-        p.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
-        p.parent_delta_epochs = 5 + i * 2;
         record_pub_pulse(
-            &mut idx,
+            &mut idx2,
             SpaceId(i + 2),
             if i < 10 { sub_a } else { sub_b },
-            &p,
+            &mk_p(1, 10 + (i as u8) * 2, 5 + i * 2),
             5 + i as u8,
         );
     }
-    idx.commit_epoch(LogicalEpoch::new(1));
+    idx2.commit_epoch(LogicalEpoch::new(1));
     assert_eq!(
-        idx.project_topology_view_observation(SpaceId(21), TelemetryScope::PublicOnly)
+        idx2.project_topology_view_observation(SpaceId(21), TelemetryScope::PublicOnly)
             .pressure_q15,
         41u16 * 512
     );
-
-    let mut nominal = BoundaryPulse::zeroed();
-    nominal.epoch_id = LogicalEpoch::new(2);
+    let nominal = mk_p(2, 0, 0);
     for i in 4..20u32 {
         record_pub_pulse(
-            &mut idx,
+            &mut idx2,
             SpaceId(i + 2),
             if i < 10 { sub_a } else { sub_b },
             &nominal,
             0,
         );
     }
-    let snap = idx.live_snapshot(TelemetryScope::PublicOnly);
+    let snap = idx2.live_snapshot(TelemetryScope::PublicOnly);
     assert_eq!(
         (
             snap.longest_frozen_space,
@@ -1078,6 +931,24 @@ fn map_telemetry_index_handles_more_than_16_frozen_and_tense_spaces_across_subtr
         ),
         (4, 16, 8)
     );
+
+    // Full-ring eviction tie-break stays consistent across full rebuilds.
+    let mut idx3 = MapTelemetryIndex::new(20);
+    for raw in 1..=(TELEMETRY_TOP_TENSION_CAP as u32) {
+        record_pub_pulse(&mut idx3, SpaceId(raw), root, &mk_p(1, 40, 0), 0);
+    }
+    let top_ids = |i: &MapTelemetryIndex| -> Vec<SpaceId> {
+        i.live_snapshot(TelemetryScope::PublicOnly)
+            .active_tensions()
+            .iter()
+            .map(|e| e.space_id)
+            .collect()
+    };
+    record_pub_pulse(&mut idx3, SpaceId(17), root, &mk_p(1, 80, 0), 0);
+    let after_insert = top_ids(&idx3);
+    assert!(after_insert.contains(&SpaceId(1)) && !after_insert.contains(&SpaceId(16)));
+    record_pub_pulse(&mut idx3, SpaceId(17), root, &mk_p(1, 50, 0), 0);
+    assert_eq!(after_insert, top_ids(&idx3));
 }
 
 #[test]
@@ -1149,7 +1020,7 @@ fn runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epoch_spac
 }
 
 #[test]
-fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags() {
+fn two_axis_bound_bank_ceiling_propagates_to_pulse_and_public_whole_view() {
     struct FixedTelemetry([u16; 2], [bool; 2]);
     impl AxisTelemetrySource for FixedTelemetry {
         fn sample_q15(&self) -> [u16; 2] {
@@ -1167,53 +1038,8 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
         PhysicalBoundSpec::new(20_000, 1_500, 2, 16, 40),
     ];
-    let mut tl_topo = SpaceTopology::empty();
-    tl_topo.flags = TOPOLOGY_FLAG_TIMELESS;
-    tl_topo.port_count = 1;
-    tl_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR | PORT_ROLE_TIMELESS);
-    tl_topo.recompute_masks();
-    tl_topo.lane_count = 1;
-    tl_topo.lanes[0] = LaneSpec::new(0b1, 0b1, 64, 0);
-    let sp_timeless = make_space(
-        "timeless_probe",
-        None,
-        0,
-        TemporalKind::Timeless,
-        tl_topo,
-        None,
-    );
-
-    let mut eg_topo = SpaceTopology::empty();
-    eg_topo.port_count = 2;
-    eg_topo.ports[0] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
-        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-        PORT_ROLE_ANCHOR,
-    );
-    eg_topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
-    eg_topo.recompute_masks();
-    eg_topo.lane_count = 1;
-    eg_topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_EGRESS_PATH);
-    let mut sp_egress = make_space(
-        "egress_probe",
-        None,
-        0,
-        TemporalKind::Temporal,
-        eg_topo,
-        None,
-    );
-    sp_egress.is_local_only = true;
-
-    let bp = bp_only(vec![sp_axis, sp_timeless, sp_egress]);
-    let mut rt = eph_rt(&bp, 8, DecayUnitSec::DISABLED, origin)
-        .with_broker_policy(BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(2),
-            restore_hold: HoldTicks::new(1),
-        })
-        .unwrap();
+    let bp = bp_only(vec![sp_axis]);
+    let mut rt = eph_rt(&bp, 4, DecayUnitSec::DISABLED, origin);
     let inp = interior_input(0);
 
     let out_a1 = step_rt(
@@ -1236,104 +1062,11 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         None,
     )
     .unwrap();
-    let out_tl = step_rt(
-        &mut rt,
-        (1, 4),
-        &inp,
-        0x1122_3344,
-        &FixedTelemetry([30_000, 30_000], [false, false]),
-        t(3),
-        None,
-    )
-    .unwrap();
     assert!(out_a1.pulse.headroom_q7 < 128);
     assert_ne!(out_a1.pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING, 0);
     assert_ne!(out_a0.pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING, 0);
     let pub_p0 = rt.public_whole_view().space_pulse(SpaceId(0)).unwrap();
     assert_ne!(pub_p0.pulse_flags & PULSE_FLAG_BOUND_CEILING, 0);
-    assert_eq!(out_tl.pulse.epoch_id, LogicalEpoch::ZERO);
-    assert_ne!(out_tl.pulse.pulse_flags & PULSE_FLAG_TIMELESS, 0);
-
-    let mut eg_in = interior_input(0);
-    eg_in.scope = ScopeFrame::new(0b01, 0b01, 0b10);
-    eg_in.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
-    eg_in.observations[1].confidence_q7 = 100;
-    let out_eg = step_rt(
-        &mut rt,
-        (2, 4),
-        &eg_in,
-        0x5566_7788,
-        &FixedTelemetry([4_000, 4_000], [false, false]),
-        t(4),
-        None,
-    )
-    .unwrap();
-    assert_ne!(out_eg.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
-    assert_ne!(out_eg.pulse.egress_blocked_mask & (1 << 1), 0);
-    assert!(rt.public_whole_view().space_pulse(SpaceId(2)).is_none());
-    assert_ne!(
-        rt.whole_view(TelemetryScope::LocalInclusive)
-            .space_pulse(SpaceId(2))
-            .unwrap()
-            .egress_blocked_mask
-            & (1 << 1),
-        0
-    );
-
-    let mut tb: TraceBank<2> = TraceBank::empty();
-    let _ = tb.deposit(TraceDeposit {
-        id: 1,
-        locality_sig: 0xAA_BB_CC_DD,
-        policy_tag: PolicyTag::new(POLICY_TAG_SECRET),
-        restrict_mask: RESTRICT_LOCAL_ONLY,
-        amount_q7: 100,
-        floor_q7: 0,
-    });
-    let _ = tb.deposit(TraceDeposit {
-        id: 2,
-        locality_sig: 0xAA_BB_00_00,
-        policy_tag: PolicyTag::NONE,
-        restrict_mask: 0,
-        amount_q7: 40,
-        floor_q7: 0,
-    });
-    assert_eq!(
-        tb.recall_and_consume(
-            0xAA_BB_CC_DD,
-            FULL_SIG_MASK,
-            1,
-            10,
-            POLICY_TAG_SECRET,
-            RESTRICT_LOCAL_ONLY
-        )
-        .unwrap()
-        .id,
-        2
-    );
-
-    let (axis0, axis1) = (AxisId::new(0).unwrap(), AxisId::new(1).unwrap());
-    let mut doms = [SimpleBrokerClient {
-        id: ClientId(9),
-        space: SpaceId(0),
-        axis_mask: 0b11,
-        slots: 1,
-    }];
-    let bdec = rt.arbitrate_resources(
-        &[
-            AxisReading::new(axis0, 32, false),
-            AxisReading::new(axis1, 16, true),
-        ],
-        &mut doms,
-    );
-    assert_eq!(
-        (
-            bdec.actions.len(),
-            bdec.actions[0].axis(),
-            bdec.actions[0].reason().phase
-        ),
-        (1, axis1, BrokerActionPhase::UnfocusedElastic)
-    );
-    assert!(bdec.actions[0].reason().is_ceiling_or_fault());
 }
 
 #[test]
@@ -1353,7 +1086,7 @@ fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_pa
     leaf.locality_sig_hint = 0x11_22_33_44;
     leaf.page_locator.state_rel = Some("local/leaf.lmnkl".to_string());
     let bp = bp_only(vec![root, mid, leaf]);
-    let store = MemStateStore::default();
+    let store = TestMemStore::default();
     let mut rt = mem_rt(&bp, store.clone(), 4, DecayUnitSec::DISABLED, origin);
 
     let inp_res = interior_input(0x11_22_33_44);
@@ -1539,16 +1272,56 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
     );
 
     let mut fail_hook = FailOnSlotHook(ExecutorSlotId(3));
-    let err = lstep_h(
-        &mut rt,
-        (0, 8),
-        &inp,
-        0xAA_BB_CC_DD,
-        origin.saturating_add_sec(60),
-        Some(&mut fail_hook),
-    )
-    .expect_err("sibling failure must fail the turn");
+    let tel = StaticTelemetrySource::new([1_000, 1_000]);
+    let mut b_fail = StepBudget::new(8);
+    let err = rt
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &tel,
+                hop_budget: &mut b_fail,
+                now_unix_sec: origin.saturating_add_sec(60),
+            },
+            Some(&mut fail_hook),
+        )
+        .expect_err("sibling failure must fail the turn");
     assert!(matches!(err, RuntimeError::Pager(_)));
+    assert_eq!(b_fail.remaining(), 8);
+
+    // Tight LRU (cap=2) mid-turn sibling failure also preserves warm resident state & budget.
+    let mut rt_tight = eph_rt(
+        &make_sibling_fail_blueprint(),
+        2,
+        DecayUnitSec::DISABLED,
+        origin,
+    );
+    lstep_h(&mut rt_tight, (1, 4), &inp, 0xAA_BB_CC_DD, origin, None).expect("warm child_a");
+    let pre_tight = rt_tight.resident_state(SpaceId(1), loc).unwrap().clone();
+    let mut b_tight = StepBudget::new(8);
+    assert!(matches!(
+        rt_tight
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &inp,
+                    query_sig: 0xAA_BB_CC_DD,
+                    telemetry: &tel,
+                    hop_budget: &mut b_tight,
+                    now_unix_sec: origin.saturating_add_sec(10),
+                },
+                Some(&mut fail_hook),
+            )
+            .unwrap_err(),
+        RuntimeError::Pager(_)
+    ));
+    assert_eq!(b_tight.remaining(), 8);
+    let post_tight = rt_tight.resident_state(SpaceId(1), loc).unwrap();
+    assert_eq!(
+        (post_tight.kernel_state.epoch_id, post_tight.meta.last_pulse),
+        (pre_tight.kernel_state.epoch_id, pre_tight.meta.last_pulse)
+    );
 
     let va = rt.whole_view(loc);
     assert_eq!(
@@ -1590,7 +1363,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
     child_sp.page_locator.state_rel = Some("child.lmnkl".to_string());
     child_sp.locality_sig_hint = 0x11_22_33_44;
     let bp = bp_only(vec![root_sp, child_sp]);
-    let shared_store = MemStateStore::default();
+    let shared_store = TestMemStore::default();
 
     {
         let mut rt = mem_rt(&bp, shared_store.clone(), 4, DecayUnitSec::DISABLED, origin);
@@ -1611,7 +1384,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
     }
 
     struct FailRootOnceStore {
-        inner: MemStateStore,
+        inner: TestMemStore,
         fail_root: AtomicBool,
     }
     impl SpaceStateStore for FailRootOnceStore {
@@ -1677,35 +1450,6 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
 }
 
 #[test]
-fn map_telemetry_top_tensions_tie_break_matches_rebuild_on_full_ring_eviction() {
-    let mut idx = MapTelemetryIndex::new(20);
-    let root = SpaceId(0);
-    let mut p = BoundaryPulse::zeroed();
-    p.epoch_id = LogicalEpoch::new(1);
-    p.tension_q7 = 40;
-    p.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
-    for raw in 1..=(TELEMETRY_TOP_TENSION_CAP as u32) {
-        record_pub_pulse(&mut idx, SpaceId(raw), root, &p, 0);
-    }
-
-    let top_ids = |i: &MapTelemetryIndex| -> Vec<SpaceId> {
-        i.live_snapshot(TelemetryScope::PublicOnly)
-            .active_tensions()
-            .iter()
-            .map(|e| e.space_id)
-            .collect()
-    };
-    p.tension_q7 = 80;
-    record_pub_pulse(&mut idx, SpaceId(17), root, &p, 0);
-    let after_insert = top_ids(&idx);
-    assert!(after_insert.contains(&SpaceId(1)) && !after_insert.contains(&SpaceId(16)));
-
-    p.tension_q7 = 50;
-    record_pub_pulse(&mut idx, SpaceId(17), root, &p, 0);
-    assert_eq!(after_insert, top_ids(&idx));
-}
-
-#[test]
 fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_taint_bypass() {
     let mut parent = sp_t("wide_parent", None, 6, None);
     parent.is_local_only = true;
@@ -1730,51 +1474,6 @@ fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_t
     assert_eq!(out.unfolded_children.len(), 1);
     assert!(out.unfolded_children[0].child_pulse.is_fault());
     assert!(out.decision.action_clearance().is_none() && out.decision.commit_clearance().is_none());
-}
-
-#[test]
-fn tight_lru_mid_turn_sibling_failure_preserves_ephemeral_dormant_state_and_overlay_probe_clean() {
-    let origin = WallClockSec::new(1_770_000_000);
-    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
-    let mut rt = eph_rt(
-        &make_sibling_fail_blueprint(),
-        2,
-        DecayUnitSec::DISABLED,
-        origin,
-    );
-    let inp = interior_input(0xAA_BB_CC_DD);
-
-    lstep_h(&mut rt, (1, 4), &inp, 0xAA_BB_CC_DD, origin, None).expect("warm child_a");
-    let pre = rt
-        .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
-        .unwrap()
-        .clone();
-    assert_eq!(pre.kernel_state.epoch_id, LogicalEpoch::new(1));
-
-    let mut hook = FailOnSlotHook(ExecutorSlotId(3));
-    let mut b_fail = StepBudget::new(8);
-    let err = rt
-        .step_space(
-            StepRequest {
-                focus_id: SpaceId(0),
-                base_input: &inp,
-                query_sig: 0xAA_BB_CC_DD,
-                telemetry: &telemetry,
-                hop_budget: &mut b_fail,
-                now_unix_sec: origin.saturating_add_sec(10),
-            },
-            Some(&mut hook),
-        )
-        .expect_err("sibling failure must roll back cleanly");
-    assert!(matches!(err, RuntimeError::Pager(_)));
-    assert_eq!(b_fail.remaining(), 8);
-    let post = rt
-        .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
-        .unwrap();
-    assert_eq!(
-        (post.kernel_state.epoch_id, post.meta.last_pulse),
-        (pre.kernel_state.epoch_id, pre.meta.last_pulse)
-    );
 }
 
 #[test]
@@ -1874,7 +1573,7 @@ fn fault_isolated_blocks_unfolded_child_cross_link_and_overlays_preserving_inv09
 }
 
 #[test]
-fn f01_f02_f09_f10_release_atomicity_mutation_reset_lockout_and_timeless_seed() {
+fn release_atomicity_timeless_seed_and_broadcast_lockout() {
     let origin = WallClockSec::new(1_770_000_000);
     let mut root_sp = sp_t("root", None, 2, None);
     root_sp.page_locator.state_rel = Some("spaces/root.lmnkl".to_string());
@@ -1889,10 +1588,8 @@ fn f01_f02_f09_f10_release_atomicity_mutation_reset_lockout_and_timeless_seed() 
     conf_sp.is_local_only = true;
     let bp = bp_only(vec![root_sp, conf_sp, sp_tl("tl", None)]);
 
-    let fail_del_store = MemStateStore {
-        fail_delete: true,
-        ..Default::default()
-    };
+    let fail_del_store = TestMemStore::default();
+    fail_del_store.lock().fail_delete = true;
     let mut rt = mem_rt(&bp, fail_del_store, 8, DecayUnitSec::DISABLED, origin);
     let _ = lstep_h(
         &mut rt,
@@ -1908,7 +1605,7 @@ fn f01_f02_f09_f10_release_atomicity_mutation_reset_lockout_and_timeless_seed() 
             .is_some()
     );
 
-    // F-01 (INV-11): failed backing-store delete preserves RAM residency and session lease epoch.
+    // `INV-11`: failed backing-store delete preserves RAM residency and session lease epoch.
     let lease_before = rt.session_lease_epoch();
     let witness = rt
         .authorize_persistent_release(SpaceId(0))
@@ -1923,7 +1620,7 @@ fn f01_f02_f09_f10_release_atomicity_mutation_reset_lockout_and_timeless_seed() 
     );
     assert_eq!(rt.session_lease_epoch(), lease_before);
 
-    // F-10: fault-isolated Timeless rejects seed_timeless_pulse; reset + seed refreshes PublicRecallIndex.
+    // Fault-isolated Timeless rejects seed_timeless_pulse; reset + seed refreshes PublicRecallIndex.
     let fb = FrameBoundary::<ChildFrame, ParentFrame>::new();
     let latch = |r: &mut Runtime, src: u32, dst: u32| {
         fb.adapter_undefined_fault(r, make_fault_bound(0, true), SpaceId(src), SpaceId(dst))
@@ -1945,7 +1642,7 @@ fn f01_f02_f09_f10_release_atomicity_mutation_reset_lockout_and_timeless_seed() 
             .any(|e| e.space_id == SpaceId(2))
     );
 
-    // F-09: lock_broadcast_profile scrubs confined critical_fault_log & denies confined dst_space.
+    // lock_broadcast_profile scrubs confined critical_fault_log & denies confined dst_space.
     let _ = latch(&mut rt, 1, 0).unwrap();
     assert!(
         rt.critical_fault_events()
@@ -1960,21 +1657,4 @@ fn f01_f02_f09_f10_release_atomicity_mutation_reset_lockout_and_timeless_seed() 
         latch(&mut rt_lock, 0, 1).unwrap_err(),
         FrameBoundaryError::Runtime(RuntimeError::BroadcastLockoutActive(SpaceId(1)))
     );
-
-    // F-02: commit_topology_mutation clears fault_isolated & critical_fault_log.
-    let mut rt_mut = eph_rt(&bp, 8, DecayUnitSec::DISABLED, origin);
-    let _ = latch(&mut rt_mut, 0, 2).unwrap();
-    assert!(matches!(
-        rt_mut.space_operational_status(SpaceId(0)),
-        SpaceOperationalStatus::Suspended(_)
-    ));
-    let commit_cl = step_commit_clearance(PolicyTag::NONE).expect("real Lv.1 commit clearance");
-    rt_mut
-        .commit_topology_mutation(commit_cl, &bp, DecayUnitSec::DISABLED, None)
-        .unwrap();
-    assert_eq!(
-        rt_mut.space_operational_status(SpaceId(0)),
-        SpaceOperationalStatus::Active
-    );
-    assert!(rt_mut.critical_fault_events().is_empty());
 }

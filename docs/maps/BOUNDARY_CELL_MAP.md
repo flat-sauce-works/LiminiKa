@@ -182,7 +182,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 - **Position**: Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-codec`
 - **RuleMask**: `36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject`
 - **Boundary Duality**: Admits authenticated A/B sealed slots and portable archives over abstract ports; rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries
-- **Positive Witness**: [`exhaustive_25_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense`](../../substrate/interpretation/codec/src/seal/pipeline.rs)
+- **Positive Witness**: [`exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense`](../../substrate/interpretation/codec/src/seal/pipeline.rs)
 - **Veto Witness**: [`canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts`](../../substrate/interpretation/codec/src/package.rs)
 
 ### <a id="cell-ffi-prefix-compat-atomicity"></a>`CELL-18` — C-ABI 0x0000_0A00 Bidirectional Prefix-Compat & Error Atomicity

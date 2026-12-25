@@ -438,18 +438,68 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
         RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
     );
 
-    // Cover SlotHookErrorKind::ResourceExhausted display and matching.
-    let exhausted = liminika_runtime::SlotHookError::new(
-        liminika_runtime::SlotHookErrorKind::ResourceExhausted,
-        SpaceId(0),
-        liminika_runtime::ExecutorSlotId(7),
-        None,
-    );
-    assert!(matches!(
-        exhausted.kind,
-        liminika_runtime::SlotHookErrorKind::ResourceExhausted
-    ));
-    assert!(exhausted.to_string().contains("exhausted"));
+    // Fire SlotHookErrorKind::ResourceExhausted through a real ExecutorSlotHook callback.
+    struct ExhaustedSlotHook;
+    impl liminika_runtime::ExecutorSlotHook for ExhaustedSlotHook {
+        fn on_slot_activated(
+            &mut self,
+            space_id: SpaceId,
+            slot: liminika_runtime::ExecutorSlotId,
+        ) -> Result<(), liminika_runtime::SlotHookError> {
+            Err(liminika_runtime::SlotHookError::new(
+                liminika_runtime::SlotHookErrorKind::ResourceExhausted,
+                space_id,
+                slot,
+                None,
+            ))
+        }
+        fn on_slot_evicted(&mut self, _: SpaceId, _: liminika_runtime::ExecutorSlotId) {}
+    }
+    let mut slot_sp = make_space("slotted_root", None, 0, valid_topo(false));
+    slot_sp.executor_slot = Some(liminika_runtime::ExecutorSlotId(7));
+    let slot_bp = GraphBlueprint {
+        spaces: vec![slot_sp],
+        cross_links: Vec::new(),
+    };
+    let mut slot_rt = Runtime::new(
+        &slot_bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("slotted runtime");
+    let mut ex_in = KernelInput::empty();
+    ex_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    ex_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    ex_in.observations[0].confidence_q7 = 100;
+    let mut ex_hook = ExhaustedSlotHook;
+    let mut hop_ex = StepBudget::new(4);
+    let ex_err = slot_rt
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &ex_in,
+                query_sig: 0,
+                telemetry: &telemetry,
+                hop_budget: &mut hop_ex,
+                now_unix_sec: origin.saturating_add_sec(11),
+            },
+            Some(&mut ex_hook),
+        )
+        .unwrap_err();
+    match ex_err {
+        RuntimeError::Pager(PagerError::SlotHook(e)) => {
+            assert_eq!(
+                e.kind(),
+                liminika_runtime::SlotHookErrorKind::ResourceExhausted
+            );
+            assert_eq!(e.space_id(), SpaceId(0));
+            assert_eq!(e.slot(), liminika_runtime::ExecutorSlotId(7));
+            assert!(e.to_string().contains("exhausted"));
+        }
+        other => panic!("expected ResourceExhausted SlotHook error, got {other:?}"),
+    }
 }
 
 #[test]

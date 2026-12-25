@@ -430,6 +430,9 @@ fn spatial_boundary_cut_commit_topology_mutation_purges_all_subsystems_and_stale
     let stale_witness = rt
         .authorize_persistent_release(SpaceId(2))
         .expect("pre-mutation release witness");
+    let epoch_before_mut = rt
+        .whole_view(TelemetryScope::LocalInclusive)
+        .effective_macro_epoch();
 
     // 2. Replace topology with a brand-new public graph reusing numeric `SpaceId(0..4)`.
     let fresh_bp = build_replacement_public_blueprint();
@@ -442,6 +445,13 @@ fn spatial_boundary_cut_commit_topology_mutation_purges_all_subsystems_and_stale
     .expect("commit_topology_mutation succeeds");
 
     // 3. Verify EVERY subsystem is completely clean across all reused `SpaceId(0..4)`.
+    assert!(
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .effective_macro_epoch()
+            .raw()
+            > epoch_before_mut.raw(),
+        "commit_topology_mutation must monotonically advance macro_epoch"
+    );
     assert!(
         matches!(
             rt.release_persistent(stale_witness),
@@ -532,6 +542,8 @@ fn spatial_boundary_cut_release_persistent_purges_observer_telemetry_and_keeps_0
             None,
         )
         .expect("identical public step");
+        rt.focus_window_and_release(SpaceId(1), 2, TelemetryScope::PublicOnly)
+            .expect("public focus window");
     }
 
     // Populate confined SpaceId(2) strictly in World B.
@@ -562,6 +574,16 @@ fn spatial_boundary_cut_release_persistent_purges_observer_telemetry_and_keeps_0
     let _ = rt_b
         .promote_ephemeral_overlay(ov_h, mint_real_commit_clearance_at(ep2), ep2)
         .expect("promote");
+    let mut live_ov_req = OverlaySpawnRequest::for_local_space(SpaceId(2), 0xCAFE_1234);
+    live_ov_req.min_strain_threshold = 0;
+    let live_ov_h = rt_b
+        .spawn_ephemeral_overlay(live_ov_req)
+        .expect("spawn live overlay");
+    assert_eq!(
+        rt_b.whole_view(TelemetryScope::LocalInclusive)
+            .has_overlay_residue(),
+        Some(true)
+    );
     let _ = rt_b.flush_all().expect("flush to backing store");
     assert!(
         store_b_slots
@@ -620,7 +642,17 @@ fn spatial_boundary_cut_release_persistent_purges_observer_telemetry_and_keeps_0
         );
         assert_eq!(lv_b.overlay_summary().unwrap().active_count, 0);
         assert_eq!(lv_b.overlay_summary().unwrap().promoted_count, 0);
+        assert_eq!(lv_b.has_overlay_residue(), Some(false));
     }
+    assert_eq!(
+        rt_b.step_ephemeral_overlay(live_ov_h, &conf_inp, &telemetry),
+        Err(liminika_runtime::OverlayError::StaleHandle(live_ov_h))
+    );
+    assert!(
+        rt_b.active_window(TelemetryScope::LocalInclusive)
+            .iter()
+            .all(|e| e.space_id != SpaceId(2))
+    );
     assert!(
         rt_b.recall_confined_dormant(RecallQuery::by_locality_sig(0xDEAD_C0DE, 1, 8))
             .unwrap()
@@ -638,6 +670,14 @@ fn spatial_boundary_cut_release_persistent_purges_observer_telemetry_and_keeps_0
     assert_eq!(pub_a.prior_boundary_strain(), pub_b.prior_boundary_strain());
     assert_eq!(pub_a.warm_pool_stats(), pub_b.warm_pool_stats());
     assert_eq!(pub_a.space_pulse(SpaceId(1)), pub_b.space_pulse(SpaceId(1)));
+    assert_eq!(
+        pub_a.render_live_mermaid(liminika_runtime::MapFilter::All),
+        pub_b.render_live_mermaid(liminika_runtime::MapFilter::All)
+    );
+    assert_eq!(
+        rt_a.active_window(TelemetryScope::PublicOnly),
+        rt_b.active_window(TelemetryScope::PublicOnly)
+    );
 
     // 3. Re-stepping the released confined space starts cleanly from epoch 1 with zero zombie state.
     let mut rb = StepBudget::new(8);

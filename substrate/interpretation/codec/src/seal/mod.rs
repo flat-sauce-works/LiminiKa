@@ -8,7 +8,7 @@
 //! - Natural 8-byte-aligned `224 B` `LMSL` outer envelope with `KeyWrap[2]` (Primary Device KEK +
 //!   optional Recovery Portable KEK), double-AAD XChaCha20-Poly1305 sealing, and 4 KiB padded
 //!   payload buckets hiding all space names, paths, `topology_crc32`, and wall-clock timestamps.
-//! - Exhaustive 25-state (`5 x 5`) strictly read-only [`SealedSlotPipeline::load_with_health`],
+//! - Exhaustive 36-state (`6 x 6`) strictly read-only [`SealedSlotPipeline::load_with_health`],
 //!   unconditionally fail-closed on `TransientIo` and `KeyUnwrapFailed` (defeating unauthenticated
 //!   `save_seq` rollback attacks).
 //! - Explicit `N + 1` [`SealedSlotPipeline::heal_degraded_slot`], crash-resumable 2-slot
@@ -28,7 +28,7 @@ use crate::state_store::{StateStoreError, StateVerificationFailure, scrub_vec_ca
 
 /// Low-level `LMSL` `224 B` envelope framing, 4 KiB bucket padding, and double-AAD seal/unseal.
 pub mod envelope;
-/// Strict 2-slot 25-state `SealedSlotPipeline` implementing [`crate::state_store::SpaceStateStore`].
+/// Strict 2-slot 36-state `SealedSlotPipeline` implementing [`crate::state_store::SpaceStateStore`].
 pub mod pipeline;
 
 pub use self::envelope::{

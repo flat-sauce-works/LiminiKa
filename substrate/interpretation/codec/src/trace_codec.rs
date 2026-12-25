@@ -807,7 +807,7 @@ pub fn decode_level1_trace_container(
     ]);
 
     // Validate exact backing slice presence and byte length strictly BEFORE allocating
-    // `Vec::with_capacity` (R0-D8(3) anti-OOM amplification guard).
+    // `Vec::with_capacity` (anti-OOM amplification guard).
     let records = match (rec_count, rec_slice) {
         (0, None) => Vec::new(),
         (n, Some(slice)) if n > 0 && slice.len() == n * SHADOW_TRACE_RECORD_BYTES => {
@@ -1030,7 +1030,7 @@ mod tests {
         assert!(decode_level1_trace_container(&flipped, &cipher).is_err());
         assert!(decode_level1_trace_container(&encoded[..encoded.len() - 8], &cipher).is_err());
 
-        // R0-D8(3) OOM amplification guard: forged TraceHeader claiming 4,096 records with absent
+        // Anti-OOM amplification guard: forged TraceHeader claiming 4,096 records with absent
         // SECTION_TRACE_RECORDS section MUST fail closed before allocation.
         let mut forged_hdr = [0u8; TRACE_HEADER_BYTES];
         forged_hdr[0..2].copy_from_slice(&TRACE_HEADER_SCHEMA_V1.to_le_bytes());

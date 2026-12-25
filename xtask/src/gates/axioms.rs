@@ -1427,37 +1427,31 @@ mod tests {
 
     #[test]
     fn adversarial_positive_and_negative_controls_for_rust_ir_and_axioms_ea01_ea03_ea05() {
+        let host_spec = spec_for("substrate/interpretation/runtime");
+        let rt_bad = "substrate/interpretation/runtime/src/bad.rs";
+        let ffi_krn = "substrate/interpretation/ffi/src/kernel.rs";
+        let lim_bad = "substrate/abstraction/liminal/src/bad.rs";
+        let ea01 = |src: &str| audit_axiom_ea01_source(src, &RustIr::parse(src), rt_bad, host_spec);
+        let ea03 = |src: &str, p: &str| audit_axiom_ea03_ffi_source(src, &RustIr::parse(src), p);
+
         // 1. Same-line smuggling after `#[cfg(test)] mod t {}` MUST NOT be blanked.
         let smuggled =
             "#[cfg(test)] mod t {} pub fn evil() { let _ = std::net::TcpStream::connect(\"\"); }\n";
         let prod = ParsedRustFile::from_source(smuggled.to_string())
             .prod_code()
             .to_string();
-        assert!(
-            prod.contains("pub fn evil") && prod.contains("TcpStream"),
-            "same-line production code after #[cfg(test)] was wrongly blanked: `{prod}`"
-        );
+        assert!(prod.contains("pub fn evil") && prod.contains("TcpStream"));
 
         // 2. Unbalanced `{` MUST fail closed with IrError.
         let unbalanced = "#[cfg(test)] mod t { fn a() { let x = 1; }\npub fn hidden() {}\n";
-        let ir_bad = RustIr::parse(unbalanced);
+        assert!(!RustIr::parse(unbalanced).parse_errors.is_empty());
         assert!(
-            !ir_bad.parse_errors.is_empty(),
-            "expected fail-closed IrError on unbalanced brace"
-        );
-        let host_spec = spec_for("substrate/interpretation/runtime");
-        let unbal_hits = audit_axiom_ea01_source(
-            unbalanced,
-            &ir_bad,
-            "substrate/interpretation/runtime/src/x.rs",
-            host_spec,
-        );
-        assert!(
-            unbal_hits.iter().any(|h| h.contains("RustIr fail-closed")),
-            "expected EA-01 fail-closed error, got: {unbal_hits:?}"
+            ea01(unbalanced)
+                .iter()
+                .any(|h| h.contains("RustIr fail-closed"))
         );
 
-        // 3. `use std as s;`, `use std::*;`, `use core as c;`, and `use std::{env};` MUST FAIL.
+        // 3. Disallowed `use` aliases/globs/OS imports fail EA-01; pure `Duration`/`BTreeMap` pass.
         for bad_use in [
             "use std as s;\npub fn f() { let _ = s::net::TcpStream::connect(\"x\"); }\n",
             "use std::*;\npub fn f() {}\n",
@@ -1466,98 +1460,49 @@ mod tests {
             "use std::{io, fs::{File}};\npub fn f() {}\n",
             "use std::{time::{Duration, Instant}};\npub fn f() {}\n",
         ] {
-            let ir = RustIr::parse(bad_use);
+            assert!(RustIr::parse(bad_use).parse_errors.is_empty());
             assert!(
-                ir.parse_errors.is_empty(),
-                "valid syntax should parse cleanly"
-            );
-            let hits = audit_axiom_ea01_source(
-                bad_use,
-                &ir,
-                "substrate/interpretation/runtime/src/bad.rs",
-                host_spec,
-            );
-            assert!(
-                !hits.is_empty(),
-                "expected Axiom EA-01 violation for `{bad_use}`, got none"
+                !ea01(bad_use).is_empty(),
+                "expected EA-01 hit for `{bad_use}`"
             );
         }
-        // Negative control: `use std::time::Duration;` and `use std::collections::BTreeMap;` PASS.
-        let ok_use = concat!(
-            "use std::collections::BTreeMap;\n",
-            "use std::time::Duration;\n",
-            "pub fn ok() -> Duration { Duration::ZERO }\n",
-        );
-        let ir_ok = RustIr::parse(ok_use);
-        assert!(
-            audit_axiom_ea01_source(
-                ok_use,
-                &ir_ok,
-                "substrate/interpretation/runtime/src/ok.rs",
-                host_spec
-            )
-            .is_empty()
-        );
+        assert!(ea01(
+            "use std::collections::BTreeMap;\nuse std::time::Duration;\npub fn ok() -> Duration { Duration::ZERO }\n"
+        )
+        .is_empty());
 
-        // 4. Multi-line `p\n as *mut u8`, `*const u8\n as *mut u8`, and nested
-        //    `mod dummy { #![forbid(unsafe_code)] }` MUST FAIL.
-        let multiline_cast = concat!(
-            "#[allow(unsafe_code)]\n",
-            "pub unsafe extern \"C\" fn bad(p: *const u8) -> i32 {\n",
-            "    ffi_guard(|| {\n",
-            "        let _q = p\n",
-            "            as *mut u8;\n",
-            "        0\n",
-            "    })\n",
-            "}\n",
-        );
-        let ir_cast = RustIr::parse(multiline_cast);
-        let ea03_cast = audit_axiom_ea03_ffi_source(
-            multiline_cast,
-            &ir_cast,
-            "substrate/interpretation/ffi/src/kernel.rs",
-        );
-        assert!(
-            ea03_cast.iter().any(|h| h.contains("as *mut")),
-            "expected multi-line `as *mut` violation, got: {ea03_cast:?}"
-        );
-
-        let nested_forbid = "mod dummy { #![forbid(unsafe_code)] }\npub fn real() {}\n";
-        assert!(
-            !has_unconditional_forbid_unsafe(nested_forbid),
-            "nested `mod dummy {{ #![forbid(unsafe_code)] }}` must NOT satisfy crate-top forbid"
-        );
+        // 4. Multi-line `as *mut`, nested `#![forbid(unsafe_code)]`, and unguarded `extern "C"` fail.
+        let ml_cast = "#[allow(unsafe_code)]\npub unsafe extern \"C\" fn bad(p: *const u8) -> i32 {\n\
+             ffi_guard(|| { let _q = p\n    as *mut u8; 0 })\n}\n";
+        assert!(ea03(ml_cast, ffi_krn).iter().any(|h| h.contains("as *mut")));
+        assert!(!has_unconditional_forbid_unsafe(
+            "mod dummy { #![forbid(unsafe_code)] }\npub fn real() {}\n"
+        ));
         assert!(has_unconditional_forbid_unsafe(
             "// header\n//! doc\n#![no_std]\n#![forbid(unsafe_code)]\npub fn real() {}\n"
         ));
-
-        // Safe `pub extern "C" fn` without `ffi_guard` MUST FAIL EA-03; spoofed `let ffi_guard = 1;` MUST FAIL.
-        let unguarded_safe_c =
-            "pub extern \"C\" fn raw_c() -> u32 { let ffi_guard = 1; ffi_guard }\n";
-        let ir_safe_c = RustIr::parse(unguarded_safe_c);
-        let ea03_safe_c = audit_axiom_ea03_ffi_source(
-            unguarded_safe_c,
-            &ir_safe_c,
-            "substrate/interpretation/ffi/src/lib.rs",
-        );
+        let unguarded = "pub extern \"C\" fn raw_c() -> u32 { let ffi_guard = 1; ffi_guard }\n";
         assert!(
-            ea03_safe_c
+            ea03(unguarded, "substrate/interpretation/ffi/src/lib.rs")
                 .iter()
-                .any(|h| h.contains("extern \"C\" panic guard")),
-            "expected unguarded safe extern \"C\" fn violation, got: {ea03_safe_c:?}"
+                .any(|h| h.contains("extern \"C\" panic guard"))
         );
 
-        // 5. Bare `compile_fail`, `ignore`, and `no_run` doctests MUST FAIL EA-05; pinned PASSES.
-        let bare_cf = "/// ```compile_fail\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n";
+        // 5. Bare `compile_fail`, `ignore`, and `no_run` doctests fail EA-05; pinned code passes.
         assert_eq!(
-            audit_axiom_ea05_doctests(bare_cf, "substrate/abstraction/liminal/src/bad.rs").len(),
+            audit_axiom_ea05_doctests(
+                "/// ```compile_fail\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n",
+                lim_bad
+            )
+            .len(),
             1
         );
-        let pinned_cf =
-            "/// ```compile_fail,E0277\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n";
         assert!(
-            audit_axiom_ea05_doctests(pinned_cf, "substrate/abstraction/liminal/src/ok.rs")
-                .is_empty()
+            audit_axiom_ea05_doctests(
+                "/// ```compile_fail,E0277\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n",
+                lim_bad
+            )
+            .is_empty()
         );
         for bad_doc in [
             "/// ```ignore\n/// fn skipped() {}\n/// ```\npub fn a() {}\n",
@@ -1565,56 +1510,20 @@ mod tests {
             "/// ````compile_fail\n/// let x = 1;\n/// ````\npub fn c() {}\n",
             "/**\n * ```ignore\n * fn block_skip() {}\n * ```\n */\npub fn d() {}\n",
         ] {
-            assert!(
-                !audit_axiom_ea05_doctests(bad_doc, "substrate/abstraction/liminal/src/bad.rs")
-                    .is_empty(),
-                "expected EA-05 doctest violation for `{bad_doc}`"
-            );
+            assert!(!audit_axiom_ea05_doctests(bad_doc, lim_bad).is_empty());
         }
 
-        // 6. Raw `unsafe { *p }` outside `substrate/interpretation/ffi/src/ffi_ptr.rs` MUST FAIL EA-03; delegating
-        //    strictly to `ffi_ptr::InRef::from_raw(p)` MUST PASS.
-        let raw_outside = concat!(
-            "#[allow(unsafe_code)]\n",
-            "pub unsafe extern \"C\" fn leak(p: *const u32) -> i32 {\n",
-            "    ffi_guard(|| {\n",
-            "        // SAFETY: raw deref outside ffi_ptr.rs must be rejected.\n",
-            "        let _v = unsafe { *p };\n",
-            "        0\n",
-            "    })\n",
-            "}\n",
-        );
-        let ir_raw = RustIr::parse(raw_outside);
-        let ea03_raw = audit_axiom_ea03_ffi_source(
-            raw_outside,
-            &ir_raw,
-            "substrate/interpretation/ffi/src/kernel.rs",
-        );
+        // 6. Raw `unsafe { *p }` outside `ffi_ptr.rs` fails EA-03; `ffi_ptr::*` delegation passes.
+        let raw_out = "#[allow(unsafe_code)]\npub unsafe extern \"C\" fn leak(p: *const u32) -> i32 {\n\
+             ffi_guard(|| { // SAFETY: test\n    let _v = unsafe { *p }; 0 })\n}\n";
         assert!(
-            ea03_raw.iter().any(|h| h.contains("ffi_ptr.rs")),
-            "expected raw unsafe block outside ffi_ptr.rs violation, got: {ea03_raw:?}"
+            ea03(raw_out, ffi_krn)
+                .iter()
+                .any(|h| h.contains("ffi_ptr.rs"))
         );
-
-        let clean_delegated = concat!(
-            "#[allow(unsafe_code)]\n",
-            "pub unsafe extern \"C\" fn ok(p: *const u32) -> i32 {\n",
-            "    ffi_guard(|| {\n",
-            "        // SAFETY: delegates strictly to audited ffi_ptr primitive.\n",
-            "        let _v = unsafe { ffi_ptr::InRef::from_raw(p) };\n",
-            "        0\n",
-            "    })\n",
-            "}\n",
-        );
-        let ir_del = RustIr::parse(clean_delegated);
-        let ea03_del = audit_axiom_ea03_ffi_source(
-            clean_delegated,
-            &ir_del,
-            "substrate/interpretation/ffi/src/kernel.rs",
-        );
-        assert!(
-            ea03_del.is_empty(),
-            "clean ffi_ptr::* delegation should pass EA-03, got: {ea03_del:?}"
-        );
+        let clean_del = "#[allow(unsafe_code)]\npub unsafe extern \"C\" fn ok(p: *const u32) -> i32 {\n\
+             ffi_guard(|| { // SAFETY: test\n    let _v = unsafe { ffi_ptr::InRef::from_raw(p) }; 0 })\n}\n";
+        assert!(ea03(clean_del, ffi_krn).is_empty());
 
         // 7. RepoTree RustIr cache parses each `.rs` file once and reuses the cached Arc.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1624,10 +1533,10 @@ mod tests {
         assert_eq!(tree.cached_rs_count(), 0);
         let p1 = tree
             .parsed_rust(root, "substrate/abstraction/liminal/src/lib.rs")
-            .expect("parse lib.rs");
+            .unwrap();
         let p2 = tree
             .parsed_rust(root, "substrate/abstraction/liminal/src/lib.rs")
-            .expect("cache hit lib.rs");
+            .unwrap();
         assert_eq!(tree.cached_rs_count(), 1);
         assert!(std::sync::Arc::ptr_eq(&p1, &p2));
     }
@@ -1635,95 +1544,59 @@ mod tests {
     #[test]
     fn adversarial_controls_for_rust_ir_and_ea01_ea03_bypasses() {
         let host_spec = spec_for("substrate/interpretation/runtime");
+        let rt_bad = "substrate/interpretation/runtime/src/bad.rs";
+        let ffi_krn = "substrate/interpretation/ffi/src/kernel.rs";
+        let ea01 = |src: &str| audit_axiom_ea01_source(src, &RustIr::parse(src), rt_bad, host_spec);
 
-        // E1-1: Escaped backslash `'\\'` and quote `'\''` MUST NOT blind subsequent code.
-        let char_blind = concat!(
-            "pub fn f() -> [char; 2] {\n",
-            "    let a = ['\\\\', '\"'];\n",
-            "    let _ = std::net::TcpStream::connect(\"127.0.0.1:80\");\n",
-            "    let b = ['\\'', '\"'];\n",
-            "    let _ = unsafe { a[0] };\n",
-            "    b\n",
-            "}\n",
-        );
+        // Escaped char literals (`'\\'`, `'\''`) MUST NOT blind trailing code.
+        let char_blind = "pub fn f() -> [char; 2] {\n    let a = ['\\\\', '\"'];\n\
+             let _ = std::net::TcpStream::connect(\"127.0.0.1:80\");\n\
+             let b = ['\\'', '\"'];\n    let _ = unsafe { a[0] };\n    b\n}\n";
         let prod = ParsedRustFile::from_source(char_blind.to_string())
             .prod_code()
             .to_string();
-        assert!(
-            prod.contains("TcpStream") && prod.contains("unsafe"),
-            "escaped char literals blinded trailing code: `{prod}`"
-        );
-        let ir_cb = RustIr::parse(char_blind);
-        assert!(ir_cb.parse_errors.is_empty());
-        assert!(
-            !audit_axiom_ea01_source(
-                char_blind,
-                &ir_cb,
-                "substrate/interpretation/runtime/src/x.rs",
-                host_spec
-            )
-            .is_empty()
-        );
+        assert!(prod.contains("TcpStream") && prod.contains("unsafe"));
+        assert!(RustIr::parse(char_blind).parse_errors.is_empty() && !ea01(char_blind).is_empty());
 
-        // E1-2: `#[cfg(test)] const fn` MUST NOT swallow following production items.
-        let const_fn_cfg = concat!(
-            "#[cfg(test)] const fn helper() -> u32 { 7 }\n",
-            "pub fn sneaky() { let _ = std::net::TcpStream::connect(\"x\"); }\n",
-        );
+        // `#[cfg(test)] const fn` and struct-field `#[cfg(test)]` MUST NOT swallow production items.
+        let const_fn_cfg = "#[cfg(test)] const fn helper() -> u32 { 7 }\n\
+             pub fn sneaky() { let _ = std::net::TcpStream::connect(\"x\"); }\n";
         let prod_cf = ParsedRustFile::from_source(const_fn_cfg.to_string())
             .prod_code()
             .to_string();
+        assert!(prod_cf.contains("sneaky") && prod_cf.contains("TcpStream"));
+        for (src, must_keep, must_drop) in [
+            (
+                "pub struct S {\n    #[cfg(test)]\n    pub test_only: BTreeMap<u8, u8>,\n\
+                 pub prod_field: u8,\n}\npub fn after_struct() { let _ = std::fs::read(\"x\"); }\n",
+                &["prod_field", "after_struct"][..],
+                Some("test_only"),
+            ),
+            (
+                "pub struct T { #[cfg(test)] x: u8 }\npub fn live() {}\n",
+                &["live", "}"][..],
+                None,
+            ),
+        ] {
+            let ir = RustIr::parse(src);
+            assert!(ir.parse_errors.is_empty(), "{:?}", ir.parse_errors);
+            let rendered = ir.render_code_preserve_lines(src, false, false, true);
+            assert!(must_keep.iter().all(|k| rendered.contains(k)));
+            if let Some(d) = must_drop {
+                assert!(!rendered.contains(d));
+            }
+        }
+
+        // Raw identifiers normalize cleanly; Rust 2024 `impl Trait + use<'a>` is not a `use` item.
+        assert!(!ea01("use r#std::r#net::TcpStream;\npub fn f() {}\n").is_empty());
+        let cap_src = "pub fn iter<'a>(s: &'a [u8]) -> impl Iterator<Item = u8> + use<'a> { s.iter().copied() }\n";
+        let ir_cap = RustIr::parse(cap_src);
         assert!(
-            prod_cf.contains("sneaky") && prod_cf.contains("TcpStream"),
-            "#[cfg(test)] const fn swallowed production code: `{prod_cf}`"
+            ir_cap.parse_errors.is_empty() && ir_cap.extract_prod_use_paths(cap_src).is_empty()
         );
 
-        // E1-3: Block/struct/enum/match `#[cfg(test)]` MUST NOT cross enclosing delimiter.
-        let struct_cfg = concat!(
-            "pub struct S {\n",
-            "    #[cfg(test)]\n",
-            "    pub test_only: BTreeMap<u8, u8>,\n",
-            "    pub prod_field: u8,\n",
-            "}\n",
-            "pub fn after_struct() { let _ = std::fs::read(\"x\"); }\n",
-        );
-        let ir_sc = RustIr::parse(struct_cfg);
-        assert!(ir_sc.parse_errors.is_empty(), "{:?}", ir_sc.parse_errors);
-        let prod_sc = ir_sc.render_code_preserve_lines(struct_cfg, false, false, true);
-        assert!(prod_sc.contains("prod_field") && prod_sc.contains("after_struct"));
-        assert!(!prod_sc.contains("test_only"));
-
-        let last_field_cfg = "pub struct T { #[cfg(test)] x: u8 }\npub fn live() {}\n";
-        let ir_lf = RustIr::parse(last_field_cfg);
-        assert!(ir_lf.parse_errors.is_empty(), "{:?}", ir_lf.parse_errors);
-        let prod_lf = ir_lf.render_code_preserve_lines(last_field_cfg, false, false, true);
-        assert!(prod_lf.contains("live") && prod_lf.contains('}'));
-
-        // E1-4: Raw identifiers `r#std::r#net` MUST be normalized and caught by EA-01.
-        let raw_ident_bypass = "use r#std::r#net::TcpStream;\npub fn f() {}\n";
-        let ir_ri = RustIr::parse(raw_ident_bypass);
-        assert!(
-            !audit_axiom_ea01_source(
-                raw_ident_bypass,
-                &ir_ri,
-                "substrate/interpretation/runtime/src/x.rs",
-                host_spec
-            )
-            .is_empty()
-        );
-
-        // E1-5: Rust 2024 `impl Trait + use<'a>` MUST NOT misparse as `use` item.
-        let capture_src = concat!(
-            "pub fn iter<'a>(s: &'a [u8]) -> impl Iterator<Item = u8> + use<'a> {\n",
-            "    s.iter().copied()\n",
-            "}\n",
-        );
-        let ir_cap = RustIr::parse(capture_src);
-        assert!(ir_cap.parse_errors.is_empty());
-        assert!(ir_cap.extract_prod_use_paths(capture_src).is_empty());
-
-        // E2-1..E2-4: `extern crate std`, `std::os`, `std::env`, `#[path = ...]`, `include!`.
-        for bad_ea01 in [
+        // `extern crate`, `std::{os,env}`, `#[path = ...]`, and `include!` fail EA-01.
+        for bad in [
             "extern crate std as s;\npub fn f() {}\n",
             "extern crate core;\npub fn f() {}\n",
             "use std::os::unix::fs::MetadataExt;\npub fn f() {}\n",
@@ -1732,105 +1605,51 @@ mod tests {
             "#[path = \"../evil.rs\"]\nmod evil;\n",
             "include!(\"evil.rs\");\n",
         ] {
-            let ir = RustIr::parse(bad_ea01);
-            let hits = audit_axiom_ea01_source(
-                bad_ea01,
-                &ir,
-                "substrate/interpretation/runtime/src/bad.rs",
-                host_spec,
-            );
-            assert!(
-                !hits.is_empty(),
-                "expected Axiom EA-01 violation for `{bad_ea01}`, got none"
-            );
+            assert!(!ea01(bad).is_empty(), "expected EA-01 hit for `{bad}`");
         }
 
-        // E3-1..E3-3: `return *p`, non-whitelisted calls (`ptr::read`, `.as_ref()`,
-        // `.wrapping_add()`), and non-root `ffi_guard` MUST FAIL EA-03.
-        for bad_ea03 in [
-            concat!(
-                "#[allow(unsafe_code)]\n",
-                "pub unsafe extern \"C\" fn a(p: *const u32) -> u32 {\n",
-                "    ffi_guard_val(0, || {\n",
-                "        unsafe { let _ = ffi_ptr::InRef::from_raw(p); return *p; }\n",
-                "    })\n",
-                "}\n",
-            ),
-            concat!(
-                "#[allow(unsafe_code)]\n",
-                "pub unsafe extern \"C\" fn b(p: *const u32) -> i32 {\n",
-                "    ffi_guard(|| {\n",
-                "        unsafe { let _ = ffi_ptr::InRef::from_raw(p); let _ = core::ptr::read(p); }\n",
-                "        0\n",
-                "    })\n",
-                "}\n",
-            ),
-            concat!(
-                "#[allow(unsafe_code)]\n",
-                "pub unsafe extern \"C\" fn c(p: *const u32) -> i32 {\n",
-                "    ffi_guard(|| {\n",
-                "        unsafe { let _ = ffi_ptr::InRef::from_raw(p); let _ = p.as_ref(); }\n",
-                "        0\n",
-                "    })\n",
-                "}\n",
-            ),
-            concat!(
-                "#[allow(unsafe_code)]\n",
-                "pub unsafe extern \"C\" fn d(p: *const u32) -> i32 {\n",
-                "    let _panic_before_guard = p.is_null();\n",
-                "    ffi_guard(|| 0)\n",
-                "}\n",
-            ),
-            concat!(
-                "#[unsafe(no_mangle)]\n",
-                "extern \"C-unwind\" fn unguarded_c_unwind() -> i32 { 0 }\n",
-            ),
+        // `return *p`, non-allowlisted unsafe calls, non-root `ffi_guard`, and `C-unwind` fail EA-03.
+        for bad in [
+            "#[allow(unsafe_code)]\npub unsafe extern \"C\" fn a(p: *const u32) -> u32 {\n\
+             ffi_guard_val(0, || { unsafe { let _ = ffi_ptr::InRef::from_raw(p); return *p; } })\n}\n",
+            "#[allow(unsafe_code)]\npub unsafe extern \"C\" fn b(p: *const u32) -> i32 {\n\
+             ffi_guard(|| { unsafe { let _ = ffi_ptr::InRef::from_raw(p);\n\
+             let _ = core::ptr::read(p); } 0 })\n}\n",
+            "#[allow(unsafe_code)]\npub unsafe extern \"C\" fn c(p: *const u32) -> i32 {\n\
+             ffi_guard(|| { unsafe { let _ = ffi_ptr::InRef::from_raw(p);\n\
+             let _ = p.as_ref(); } 0 })\n}\n",
+            "#[allow(unsafe_code)]\npub unsafe extern \"C\" fn d(p: *const u32) -> i32 {\n\
+             let _panic_before_guard = p.is_null(); ffi_guard(|| 0)\n}\n",
+            "#[unsafe(no_mangle)]\nextern \"C-unwind\" fn unguarded_c_unwind() -> i32 { 0 }\n",
         ] {
-            let ir = RustIr::parse(bad_ea03);
-            let hits = audit_axiom_ea03_ffi_source(
-                bad_ea03,
-                &ir,
-                "substrate/interpretation/ffi/src/kernel.rs",
-            );
-            assert!(
-                !hits.is_empty(),
-                "expected Axiom EA-03 violation for `{bad_ea03}`, got none"
-            );
+            assert!(!audit_axiom_ea03_ffi_source(bad, &RustIr::parse(bad), ffi_krn).is_empty());
         }
 
-        // E4-4: `extract_prod_type_defs` extracts structs, enums, derives, and field type idents.
-        let type_src = concat!(
-            "#[derive(Clone, Debug)]\n",
-            "#[cfg_attr(all(), derive(PartialEq))]\n",
-            "pub struct Sample { pub a: String, b: u32 }\n",
-            "pub enum ErrKind { Code(u16), Msg(PathBuf) }\n",
+        // Type-definition extraction covers structs, enums, derives, and field type idents.
+        let type_src = "#[derive(Clone, Debug)]\n#[cfg_attr(all(), derive(PartialEq))]\n\
+             pub struct Sample { pub a: String, b: u32 }\n\
+             pub enum ErrKind { Code(u16), Msg(PathBuf) }\n";
+        let defs = RustIr::parse(type_src).extract_prod_type_defs(type_src);
+        assert_eq!(
+            (
+                defs.len(),
+                defs[0].name.as_str(),
+                defs[1].name.as_str(),
+                defs[1].is_enum
+            ),
+            (2, "Sample", "ErrKind", true)
         );
-        let ir_td = RustIr::parse(type_src);
-        let defs = ir_td.extract_prod_type_defs(type_src);
-        assert_eq!(defs.len(), 2);
-        assert_eq!(defs[0].name, "Sample");
-        assert!(defs[0].derives.contains(&"Debug".to_string()));
-        assert!(defs[0].derives.contains(&"PartialEq".to_string()));
+        assert!(
+            defs[0].derives.iter().any(|d| d == "Debug")
+                && defs[0].derives.iter().any(|d| d == "PartialEq")
+        );
         assert!(defs[0].body_type_idents.iter().any(|(_, t)| t == "String"));
-        assert_eq!(defs[1].name, "ErrKind");
-        assert!(defs[1].is_enum);
         assert!(defs[1].body_type_idents.iter().any(|(_, t)| t == "PathBuf"));
     }
 
     #[test]
     fn adversarial_positive_and_negative_controls_for_axiom_ea04() {
-        // EA-04-1: Transitive 3-hop error closure catches indirect `String` & `char` payloads,
-        // while pure scalar/enum closure passes cleanly.
-        let good_src = concat!(
-            "pub struct LeafCode { pub code: u16, pub kind: Option<std::io::ErrorKind> }\n",
-            "pub enum GoodErr { Leaf(LeafCode), Empty }\n",
-        );
-        let bad_src = concat!(
-            "pub struct HiddenLeak { pub raw: String }\n",
-            "pub struct MidWrap { pub inner: HiddenLeak }\n",
-            "pub enum BadErr { Wrapped(MidWrap) }\n",
-            "pub enum CharLeakErr { BadChar(char) }\n",
-        );
+        // EA-04-1: Transitive 3-hop error closure catches indirect `String` & `char` payloads.
         let build_idx = |rel: &str, src: &str| {
             let ir = RustIr::parse(src);
             let mut idx: WorkspaceTypeIndex = BTreeMap::new();
@@ -1842,155 +1661,125 @@ mod tests {
             }
             idx
         };
-        let good_idx = build_idx("substrate/interpretation/runtime/src/good.rs", good_src);
+        let good_src = "pub struct LeafCode { pub code: u16, pub kind: Option<std::io::ErrorKind> }\n\
+             pub enum GoodErr { Leaf(LeafCode), Empty }\n";
+        let bad_src = "pub struct HiddenLeak { pub raw: String }\n\
+             pub struct MidWrap { pub inner: HiddenLeak }\n\
+             pub enum BadErr { Wrapped(MidWrap) }\n\
+             pub enum CharLeakErr { BadChar(char) }\n";
+        let rt_g = "substrate/interpretation/runtime/src/good.rs";
+        let rt_b = "substrate/interpretation/runtime/src/bad.rs";
         assert!(
-            audit_axiom_ea04_1_error_closure(
-                &good_idx,
-                &[("substrate/interpretation/runtime/src/good.rs", "GoodErr")]
+            audit_axiom_ea04_1_error_closure(&build_idx(rt_g, good_src), &[(rt_g, "GoodErr")])
+                .is_empty()
+        );
+        let bad_hits = audit_axiom_ea04_1_error_closure(
+            &build_idx(rt_b, bad_src),
+            &[(rt_b, "BadErr"), (rt_b, "CharLeakErr")],
+        );
+        assert!(
+            bad_hits.iter().any(|h| h.contains("HiddenLeak -> String"))
+                && bad_hits.iter().any(|h| h.contains("CharLeakErr -> char"))
+        );
+
+        // EA-04-2: Rejects Clone/Debug/Deref/raw-slice leaks on confined types; accepts clean box.
+        let clean_sec = "pub struct ConfinedBox { inner: String }\n\
+             impl ConfinedBox { pub fn is_empty(&self) -> bool { self.inner.is_empty() } }\n";
+        assert!(
+            audit_axiom_ea04_2_secret_types(
+                clean_sec,
+                &RustIr::parse(clean_sec),
+                "adapters/llm/src/x.rs"
             )
             .is_empty()
         );
-        let bad_idx = build_idx("substrate/interpretation/runtime/src/bad.rs", bad_src);
-        let bad_hits = audit_axiom_ea04_1_error_closure(
-            &bad_idx,
-            &[
-                ("substrate/interpretation/runtime/src/bad.rs", "BadErr"),
-                ("substrate/interpretation/runtime/src/bad.rs", "CharLeakErr"),
-            ],
+        let bad_sec = "#[derive(Clone, Debug)]\npub struct ConfinedText { raw: String }\n\
+             impl Clone for OverlayPool { fn clone(&self) -> Self { unimplemented!() } }\n\
+             impl std::ops::Deref for ConfinedText {\n\
+                 type Target = str; fn deref(&self) -> &str { &self.raw }\n}\n\
+             impl ConfinedText {\n\
+                 pub fn leak_str(&self) -> &str { &self.raw }\n\
+                 pub fn leak_bytes(&self) -> &[u8] { self.raw.as_bytes() }\n}\n";
+        let sec_hits = audit_axiom_ea04_2_secret_types(
+            bad_sec,
+            &RustIr::parse(bad_sec),
+            "adapters/llm/src/bad.rs",
         );
-        assert!(
-            bad_hits.iter().any(|h| h.contains("HiddenLeak -> String")),
-            "expected 3-hop transitive String leak catch, got {bad_hits:?}"
-        );
-        assert!(
-            bad_hits.iter().any(|h| h.contains("CharLeakErr -> char")),
-            "expected char payload catch, got {bad_hits:?}"
-        );
+        for needle in [
+            "derive(Debug)",
+            "derive(Clone)",
+            "impl Clone for OverlayPool",
+            "impl Deref for ConfinedText",
+            "leak_str",
+            "leak_bytes",
+        ] {
+            assert!(
+                sec_hits.iter().any(|h| h.contains(needle)),
+                "missing {needle} in {sec_hits:?}"
+            );
+        }
 
-        // EA-04-2: Rejects `#[derive(Clone)]` / manual `impl Clone` on Move-only secret types,
-        // `impl Deref for Confined*`, and unauthorized raw `&str` / `&[u8]` return from
-        // `impl Confined*`; accepts redacted Move-only struct.
-        let clean_secret = concat!(
-            "pub struct ConfinedBox { inner: String }\n",
-            "impl ConfinedBox { pub fn is_empty(&self) -> bool { self.inner.is_empty() } }\n",
-        );
-        let ir_clean = RustIr::parse(clean_secret);
-        assert!(
-            audit_axiom_ea04_2_secret_types(clean_secret, &ir_clean, "adapters/llm/src/x.rs")
-                .is_empty()
-        );
-        let bad_secret = concat!(
-            "#[derive(Clone, Debug)]\n",
-            "pub struct ConfinedText { raw: String }\n",
-            "impl Clone for OverlayPool { fn clone(&self) -> Self { unimplemented!() } }\n",
-            "impl std::ops::Deref for ConfinedText { type Target = str; fn deref(&self) -> &str { &self.raw } }\n",
-            "impl ConfinedText {\n",
-            "    pub fn leak_str(&self) -> &str { &self.raw }\n",
-            "    pub fn leak_bytes(&self) -> &[u8] { self.raw.as_bytes() }\n",
-            "}\n",
-        );
-        let ir_bad_sec = RustIr::parse(bad_secret);
-        let sec_hits =
-            audit_axiom_ea04_2_secret_types(bad_secret, &ir_bad_sec, "adapters/llm/src/bad.rs");
-        assert!(sec_hits.iter().any(|h| h.contains("derive(Debug)")));
-        assert!(sec_hits.iter().any(|h| h.contains("derive(Clone)")));
-        assert!(
-            sec_hits
-                .iter()
-                .any(|h| h.contains("impl Clone for OverlayPool"))
-        );
-        assert!(
-            sec_hits
-                .iter()
-                .any(|h| h.contains("impl Deref for ConfinedText"))
-        );
-        assert!(sec_hits.iter().any(|h| h.contains("leak_str")));
-        assert!(sec_hits.iter().any(|h| h.contains("leak_bytes")));
-
-        // EA-04-3: Rejects missing Drop, empty Drop, `.clear()`-only Drop, and bare `String` inside
-        // verified wrapper; accepts Drop calling `scrub_string_capacity` and clean wrapper.
-        let good_drop = concat!(
-            "pub struct ConfinedText { raw: String }\n",
-            "impl Drop for ConfinedText { fn drop(&mut self) { scrub_string_capacity(&mut self.raw); } }\n",
-            "pub struct ConfinedTurnResult { text: ConfinedText, attempts: u8 }\n",
-        );
-        let ir_gd = RustIr::parse(good_drop);
+        // EA-04-3: Rejects missing/vacuous Drop & bare String wrapper; accepts scrub_string_capacity.
+        let good_drop = "pub struct ConfinedText { raw: String }\n\
+             impl Drop for ConfinedText { fn drop(&mut self) { scrub_string_capacity(&mut self.raw); } }\n\
+             pub struct ConfinedTurnResult { text: ConfinedText, attempts: u8 }\n";
         assert!(
             audit_axiom_ea04_3_drop_scrub(
                 good_drop,
-                &ir_gd,
+                &RustIr::parse(good_drop),
                 "apps/liminika/llama/src/ok.rs",
                 &["ConfinedText"],
-                &["ConfinedTurnResult"],
+                &["ConfinedTurnResult"]
             )
             .is_empty()
         );
-        let bad_drop = concat!(
-            "pub struct ConfinedText { raw: String }\n",
-            "impl Drop for ConfinedText { fn drop(&mut self) { self.raw.clear(); } }\n",
-            "pub struct MissingDrop { raw: Vec<u8> }\n",
-            "pub struct BadWrapper { leaked: String }\n",
-        );
-        let ir_bd = RustIr::parse(bad_drop);
+        let bad_drop = "pub struct ConfinedText { raw: String }\n\
+             impl Drop for ConfinedText { fn drop(&mut self) { self.raw.clear(); } }\n\
+             pub struct MissingDrop { raw: Vec<u8> }\n\
+             pub struct BadWrapper { leaked: String }\n";
         let drop_hits = audit_axiom_ea04_3_drop_scrub(
             bad_drop,
-            &ir_bd,
+            &RustIr::parse(bad_drop),
             "apps/liminika/llama/src/bad.rs",
             &["ConfinedText", "MissingDrop"],
             &["BadWrapper"],
         );
-        assert!(
-            drop_hits
-                .iter()
-                .any(|h| h.contains("non-vacuous Drop scrub"))
-        );
-        assert!(
-            drop_hits
-                .iter()
-                .any(|h| h.contains("missing production `impl Drop for MissingDrop`"))
-        );
-        assert!(
-            drop_hits
-                .iter()
-                .any(|h| h.contains("bare unguarded `String`"))
-        );
+        for needle in [
+            "non-vacuous Drop scrub",
+            "missing production `impl Drop for MissingDrop`",
+            "bare unguarded `String`",
+        ] {
+            assert!(
+                drop_hits.iter().any(|h| h.contains(needle)),
+                "missing {needle} in {drop_hits:?}"
+            );
+        }
 
-        // EA-04-4: Rejects confined identifiers in `PublicOnly` match arm and `public_*` fn body;
-        // accepts `LocalInclusive` arm and clean `public_*` fn.
-        let good_pub = concat!(
-            "fn read(s: TelemetryScope) -> usize {\n",
-            "    match s {\n",
-            "        TelemetryScope::PublicOnly => self.public_plane.len(),\n",
-            "        TelemetryScope::LocalInclusive => self.local_plane.len(),\n",
-            "    }\n",
-            "}\n",
-            "pub fn public_summary(&self) -> usize { self.public_resident.len() }\n",
-        );
-        let ir_gp = RustIr::parse(good_pub);
+        // EA-04-4: Rejects confined identifiers in `PublicOnly` arm and `public_*` fn body.
+        let good_pub = "fn read(s: TelemetryScope) -> usize {\n\
+             match s { TelemetryScope::PublicOnly => self.public_plane.len(),\n\
+             TelemetryScope::LocalInclusive => self.local_plane.len() }\n}\n\
+             pub fn public_summary(&self) -> usize { self.public_resident.len() }\n";
         assert!(
             audit_axiom_ea04_4_public_isolation(
                 good_pub,
-                &ir_gp,
+                &RustIr::parse(good_pub),
                 "substrate/interpretation/runtime/src/ok.rs"
             )
             .is_empty()
         );
-        let bad_pub = concat!(
-            "fn read_bad(s: TelemetryScope) -> usize {\n",
-            "    match s {\n",
-            "        TelemetryScope::PublicOnly => self.local_plane.len(),\n",
-            "        TelemetryScope::LocalInclusive => self.local_plane.len(),\n",
-            "    }\n",
-            "}\n",
-            "pub fn public_leak(&self) -> usize { self.confined_resident.len() }\n",
-        );
-        let ir_bp = RustIr::parse(bad_pub);
+        let bad_pub = "fn read_bad(s: TelemetryScope) -> usize {\n\
+             match s { TelemetryScope::PublicOnly => self.local_plane.len(),\n\
+             TelemetryScope::LocalInclusive => self.local_plane.len() }\n}\n\
+             pub fn public_leak(&self) -> usize { self.confined_resident.len() }\n";
         let pub_hits = audit_axiom_ea04_4_public_isolation(
             bad_pub,
-            &ir_bp,
+            &RustIr::parse(bad_pub),
             "substrate/interpretation/runtime/src/bad.rs",
         );
-        assert!(pub_hits.iter().any(|h| h.contains("local_plane")));
-        assert!(pub_hits.iter().any(|h| h.contains("confined_resident")));
+        assert!(
+            pub_hits.iter().any(|h| h.contains("local_plane"))
+                && pub_hits.iter().any(|h| h.contains("confined_resident"))
+        );
     }
 }

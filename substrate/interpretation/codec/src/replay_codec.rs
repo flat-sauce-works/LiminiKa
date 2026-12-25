@@ -772,7 +772,7 @@ mod tests {
             seal_level2_replay_snapshot(&l2_payload, &kek, &cipher, &nonces).expect("seal LMR2");
 
         // Same-KEK cross-format transplant: LMR2 fed to LMSL Slot Seal MUST fail closed.
-        assert!(
+        assert_eq!(
             unseal_slot_bytes(
                 &lmr2,
                 SlotId::SlotA,
@@ -781,7 +781,8 @@ mod tests {
                 &ring,
                 &cipher
             )
-            .is_err()
+            .err(),
+            Some(crate::seal::SlotSealError::MalformedEnvelope)
         );
 
         // Same-KEK cross-format transplant: LMSL Slot Seal fed to LMR2 MUST fail closed.

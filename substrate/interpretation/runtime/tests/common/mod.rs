@@ -4,15 +4,20 @@
 //! Shared pure in-memory helpers used by `runtime_integration`, `runtime_lifecycle`, and
 //! `whole_view_dst` integration tests (every item is consumed by all three binaries).
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use liminika_kernel::{
     KernelInput, KernelMode, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PhysicalBoundSpec,
     ResidualPolicy, SpaceTopology, StepBudget,
 };
 use liminika_liminal::{LACUNA_CODE_INTERIOR, ScopeFrame, TemporalKind};
 use liminika_runtime::{
-    AxisTelemetrySource, ExecutorSlotHook, PageLocator, ParentBinding, RUNTIME_BOUND_AXES, Runtime,
-    RuntimeError, SpaceBindingSpec, SpaceBlueprint, SpaceId, StepOutcome, StepRequest,
-    WallClockSec,
+    AxisTelemetrySource, DecayUnitSec, DormantSpaceState, ExecutorSlotHook, GraphBlueprint,
+    NoopStateStore, PageLocator, ParentBinding, PersistenceMode, RUNTIME_BOUND_AXES, Runtime,
+    RuntimeError, SpaceBindingSpec, SpaceBlueprint, SpaceId, SpaceStateStore, StateLoadExpectation,
+    StateStoreError, StateVerificationFailure, StepOutcome, StepRequest, WallClockSec,
+    validate_archive_relative_path,
 };
 
 pub fn default_residual() -> ResidualPolicy {
@@ -33,6 +38,136 @@ pub fn binding_bytes(spec: SpaceBindingSpec<'_>) -> [u8; 32] {
         out[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
     }
     out
+}
+
+#[derive(Debug, Default)]
+pub struct TestMemStoreInner {
+    pub entries: BTreeMap<String, ([u8; 32], DormantSpaceState)>,
+    pub fail_save: bool,
+    pub fail_next_save: bool,
+    pub fail_next_load: bool,
+    pub corrupt_next_load: bool,
+    pub corrupt_load_rel: Option<String>,
+    pub fail_after_saves: Option<usize>,
+    pub fail_delete: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TestMemStore {
+    inner: Arc<Mutex<TestMemStoreInner>>,
+}
+
+impl TestMemStore {
+    pub fn lock(&self) -> MutexGuard<'_, TestMemStoreInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl SpaceStateStore for TestMemStore {
+    fn mode(&self) -> PersistenceMode {
+        PersistenceMode::Persistent
+    }
+
+    fn compute_space_binding(&self, spec: SpaceBindingSpec<'_>) -> [u8; 32] {
+        binding_bytes(spec)
+    }
+
+    fn load_state(
+        &self,
+        rel_path: &str,
+        expect: StateLoadExpectation,
+    ) -> Result<Option<DormantSpaceState>, StateStoreError> {
+        validate_archive_relative_path(rel_path)?;
+        let mut g = self.lock();
+        if g.fail_next_load {
+            g.fail_next_load = false;
+            return Err(StateStoreError::Io(std::io::ErrorKind::Interrupted));
+        }
+        if g.corrupt_load_rel.as_deref() == Some(rel_path) {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::ContainerCorrupted,
+            ));
+        }
+        let Some((saved_bind, mut state)) = g.entries.get(rel_path).cloned() else {
+            return Ok(None);
+        };
+        if g.corrupt_next_load {
+            g.corrupt_next_load = false;
+            state.meta.topology_crc32 ^= 0x0001_0001;
+        }
+        if state.meta.topology_crc32 != expect.topology_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::TopologyCrcMismatch,
+            ));
+        }
+        if saved_bind != expect.space_binding_blake3 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::SpaceBindingMismatch,
+            ));
+        }
+        if !expect.is_local_only && state.has_confidential_markers() {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::ConfidentialDowngradeDenied,
+            ));
+        }
+        Ok(Some(state))
+    }
+
+    fn save_state(
+        &self,
+        rel_path: &str,
+        space_binding_blake3: [u8; 32],
+        state: &DormantSpaceState,
+    ) -> Result<(), StateStoreError> {
+        validate_archive_relative_path(rel_path)?;
+        let mut g = self.lock();
+        if g.fail_save {
+            return Err(StateStoreError::Io(std::io::ErrorKind::StorageFull));
+        }
+        if g.fail_next_save {
+            g.fail_next_save = false;
+            return Err(StateStoreError::Io(std::io::ErrorKind::StorageFull));
+        }
+        if let Some(rem) = g.fail_after_saves {
+            if rem == 0 {
+                g.fail_after_saves = None;
+                return Err(StateStoreError::Io(std::io::ErrorKind::WriteZero));
+            }
+            g.fail_after_saves = Some(rem - 1);
+        }
+        g.entries
+            .insert(rel_path.to_string(), (space_binding_blake3, state.clone()));
+        Ok(())
+    }
+
+    fn delete_state(&self, rel_path: &str) -> Result<(), StateStoreError> {
+        validate_archive_relative_path(rel_path)?;
+        let mut g = self.lock();
+        if g.fail_delete {
+            return Err(StateStoreError::Io(std::io::ErrorKind::PermissionDenied));
+        }
+        g.entries.remove(rel_path);
+        Ok(())
+    }
+}
+
+pub fn eph_rt(
+    bp: &GraphBlueprint,
+    lru: usize,
+    decay: DecayUnitSec,
+    origin: WallClockSec,
+) -> Runtime {
+    Runtime::new(bp, Box::new(NoopStateStore::new()), lru, decay, origin).expect("ephemeral rt")
+}
+
+pub fn mem_rt(
+    bp: &GraphBlueprint,
+    store: impl SpaceStateStore + 'static,
+    lru: usize,
+    decay: DecayUnitSec,
+    origin: WallClockSec,
+) -> Runtime {
+    Runtime::new(bp, Box::new(store), lru, decay, origin).expect("persistent rt")
 }
 
 pub fn space_bp(

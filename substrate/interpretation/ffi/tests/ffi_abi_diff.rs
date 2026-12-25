@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_abi_diff.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic differential verifier for `INV-17` (all 17 `0x0000_0A00` C-ABI exports vs safe
+//! Deterministic differential verifier for `INV-17` (all 18 `0x0000_0A00` C-ABI exports vs safe
 //! Rust bit-exact parity + adversarial pointer/size/alignment/overlap/uninit Miri stress).
 //!
 //! Supports `LMNK_DIFF_SEED=0x...` for single-seed counterexample replay and `LMNK_DIFF_ITERS=<n>`

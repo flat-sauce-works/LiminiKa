@@ -565,7 +565,7 @@ where
         Ok(Some((loaded.state, health)))
     }
 
-    /// Strictly read-only 25-state load over `<stem>.a.lmnkl` and `<stem>.b.lmnkl` (`0` writes,
+    /// Strictly read-only 36-state load over `<stem>.a.lmnkl` and `<stem>.b.lmnkl` (`0` writes,
     /// `0` quarantines, `0` deletes; safe on read-only mounts and deterministic under `INV-10`).
     ///
     /// # Errors
@@ -1127,10 +1127,9 @@ mod tests {
         ct_is_zero_32,
     };
     use crate::seal::{
-        KEYWRAP_FLAG_RECOVERY, KeyWrapEntry, LMSL_BUCKET_ALIGNMENT, LMSL_FORMAT_VERSION_V1,
-        LMSL_HEADER_BYTES, LMSL_MAGIC, LMSL_TAG_BYTES, LmslHeader, SlotRecoveryAction,
+        LMSL_BUCKET_ALIGNMENT, LMSL_FORMAT_VERSION_V1, LMSL_MAGIC, LMSL_TAG_BYTES, LmslHeader,
+        SlotRecoveryAction,
     };
-    use crate::state_io::StateIoError;
     use crate::state_store::{
         LMNKL_SCHEMA_VERSION, RUNTIME_TRACE_CAP, STATE_META_FLAG_EVER_CONFIDENTIAL,
         STATE_META_FLAG_LOCAL_ONLY, SpaceStateMeta, scrub_bytes,
@@ -1478,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn exhaustive_25_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense() {
+    fn exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense() {
         #[derive(Clone, Copy)]
         enum PK {
             Absent,
@@ -1545,6 +1544,11 @@ mod tests {
         assert_eq!(cells, 36);
         let dup = resolve_slot_pair(mk_p(PK::Valid, 10, &s1), mk_p(PK::Valid, 10, &s2));
         assert_eq!(dup.unwrap_err(), E::IntegrityUndefined);
+        let diff_corrupt = resolve_slot_pair(
+            SlotProbe::Corrupt(E::MalformedEnvelope),
+            SlotProbe::Corrupt(E::SpaceBindingMismatch),
+        );
+        assert_eq!(diff_corrupt.unwrap_err(), E::IntegrityUndefined);
 
         let pipe = mk_pipe(MemorySlotStore::new(), 1, make_ring(0x11, Some(0x22)));
         let bind = mk_bind("bp.lmnk", "confined_space");
@@ -1559,88 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_seal_lifecycle_heal_swap_topology_change_export_import_rotation_and_release() {
-        let pipe = mk_pipe(MemorySlotStore::new(), 100, make_ring(0x31, Some(0x42)));
-        let bind = mk_bind("dialogue.lmnk", "local_mem");
-        let exp = mk_exp(0xCAFE_BABE, bind);
-        let (st1, st2) = (
-            make_state(0xCAFE_BABE, 1, true),
-            make_state(0xCAFE_BABE, 2, true),
-        );
-        let (rel, fa, fb) = ("local/mem.lmnkl", "local/mem.a.lmnkl", "local/mem.b.lmnkl");
-        sv(&pipe, rel, bind, &st1);
-        sv(&pipe, rel, bind, &st2);
-
-        // 1. Corrupt SlotA -> strictly read-only DegradedCorruptPeer.
-        let orig_a = rd(pipe.raw_store(), fa);
-        assert_eq!(orig_a.len(), LMSL_HEADER_BYTES + 4096 + 16);
-        let mut corrupt_a = orig_a.clone();
-        corrupt_a[0] ^= 0xFF;
-        wr(pipe.raw_store(), fa, &corrupt_a);
-
-        let (loaded, health) = ld(&pipe, rel, exp);
-        assert_eq!(loaded, st2);
-        assert_eq!(health, deg(S::SlotB, S::SlotA, 2, false));
-        assert_eq!(pipe.raw_store().quarantined_count(), 0);
-        assert_eq!(rd(pipe.raw_store(), fa), corrupt_a);
-
-        // 2. Explicit N+1 heal re-seals ONLY SlotA with save_seq=3.
-        assert_eq!(pipe.heal_degraded_slot(rel, exp).unwrap(), rc(S::SlotA, 3));
-        assert_eq!(ld(&pipe, rel, exp).1, hl(S::SlotA, 3));
-        assert_eq!(
-            pipe.heal_degraded_slot(rel, exp).unwrap_err(),
-            SlotSealError::NoDegradedSlot
-        );
-
-        // 3. Pathless topology_crc32 change: outer LMSL succeeds, inner LMNK catches TopologyCrcMismatch.
-        let a_bytes = rd(pipe.raw_store(), fa);
-        let ring = mk_ring(0x31, Some(0x42));
-        let unsealed = unseal_slot_bytes(&a_bytes, S::SlotA, bind, 1, &ring, &TestAuthCipher);
-        assert!(!unsealed.unwrap().inner_lmnk.is_empty());
-        let mismatch = lde(&pipe, rel, mk_exp(0xDEAD_0001, bind));
-        assert!(matches!(
-            mismatch,
-            E::StateIo(StateIoError::TopologyCrcMismatch { .. })
-        ));
-
-        // 4. Swapping .a/.b filenames fails closed.
-        let b_bytes = rd(pipe.raw_store(), fb);
-        wr(pipe.raw_store(), fa, &b_bytes);
-        wr(pipe.raw_store(), fb, &a_bytes);
-        assert_eq!(lde(&pipe, rel, exp), E::IntegrityUndefined);
-        wr(pipe.raw_store(), fa, &a_bytes);
-        wr(pipe.raw_store(), fb, &b_bytes);
-
-        // 5. Export -> SealedExportLease & Import chimera rejection.
-        let hw = HumanExportWitness::for_human_export();
-        let lease = pipe.export_sealed_capsule(hw, rel, exp).unwrap();
-        let eh = LmslHeader::decode(lease.as_bytes()).unwrap();
-        assert_eq!(
-            (eh.slot_id, eh.keywrap_flags),
-            (S::Export, KEYWRAP_FLAG_RECOVERY)
-        );
-        assert_eq!(eh.key_wrap[0], KeyWrapEntry::EMPTY);
-        assert_eq!((lease.save_seq(), lease.space_binding_blake3()), (3, bind));
-        let lb = lease.as_bytes();
-        let e_dup = pipe.import_sealed_export(rel, lb, exp).unwrap_err();
-        assert_eq!(e_dup, E::AlreadyExists);
-        wr(pipe.raw_store(), "local/chimera.b.lmnkl", &b_bytes);
-        let ch = pipe.import_sealed_export("local/chimera.lmnkl", lb, exp);
-        assert_eq!(ch.unwrap_err(), E::AlreadyExists);
-        let imp = pipe.import_sealed_export("local/imported.lmnkl", lb, exp);
-        assert_eq!(imp.unwrap(), rc(S::SlotA, 3));
-        assert_eq!(ld(&pipe, "local/imported.lmnkl", exp).0, st2);
-
-        // 6. Quarantine + 4-file Persistent Release leaves zero residue.
-        pipe.quarantine_corrupt_slot(rel, S::SlotB).unwrap();
-        assert_eq!(pipe.raw_store().quarantined_count(), 1);
-        pipe.persistent_release_space(rel).unwrap();
-        assert!(pipe.load_with_health(rel, exp).unwrap().is_none());
-        assert_eq!(pipe.raw_store().quarantined_count(), 0);
-    }
-
-    #[test]
-    fn crash_resumable_two_slot_kek_rotation_and_recovery_only_heal_denial() {
+    fn crash_resumable_two_slot_kek_rotation_recovers_after_mid_write_fault() {
         let (old_r, new_r) = (mk_ring(0x51, Some(0x62)), mk_ring(0x73, Some(0x84)));
         let pipe = mk_pipe(FaultStore::default(), 500, make_ring(0x51, Some(0x62)));
         let bind = mk_bind("rot.lmnk", "s");
@@ -1661,17 +1584,7 @@ mod tests {
         wr(&fresh, fa, &a_bytes);
         wr(&fresh, fb, &b_bytes);
         let new_pipe = mk_pipe(fresh, 900, make_ring(0x73, Some(0x84)));
-        assert_eq!(ld(&new_pipe, rel, exp), (st.clone(), hl(S::SlotB, 4)));
-
-        let rec_store = MemorySlotStore::new();
-        wr(&rec_store, fa, b"corrupt");
-        wr(&rec_store, fb, &b_bytes);
-        let rec_k = Box::new(SlotKeyRing::recovery_only(make_kek(0x84)));
-        let rec_pipe = mk_pipe(rec_store, 1000, rec_k);
-        assert_eq!(ld(&rec_pipe, rel, exp).1, deg(S::SlotB, S::SlotA, 4, true));
-        let e_sv = rec_pipe.save(rel, bind, &st).unwrap_err();
-        let e_hl = rec_pipe.heal_degraded_slot(rel, exp).unwrap_err();
-        assert_eq!((e_sv, e_hl), (E::PrimaryKekRequired, E::PrimaryKekRequired));
+        assert_eq!(ld(&new_pipe, rel, exp), (st, hl(S::SlotB, 4)));
     }
 
     #[test]
@@ -1933,11 +1846,23 @@ mod tests {
 
         let ex = || ImportSlotCheck::Exists;
         let acl = || ImportSlotCheck::Acl(ACL_E);
+        let pg = || ImportSlotCheck::PathGuard(crate::path_policy::PathGuardError::EmptyPath);
+        let wb = || ImportSlotCheck::TransientIo(IO_WB);
+        // Full severity precedence: PathGuard > Acl > TransientIo > AlreadyExists.
+        assert_eq!(
+            resolve_import_slot_pair(pg(), acl()),
+            Err(E::PathGuard(crate::path_policy::PathGuardError::EmptyPath))
+        );
+        assert_eq!(
+            resolve_import_slot_pair(acl(), pg()),
+            Err(E::PathGuard(crate::path_policy::PathGuardError::EmptyPath))
+        );
+        assert_eq!(resolve_import_slot_pair(acl(), wb()), Err(E::Acl(ACL_E)));
+        assert_eq!(resolve_import_slot_pair(wb(), acl()), Err(E::Acl(ACL_E)));
         assert_eq!(resolve_import_slot_pair(ex(), acl()), Err(E::Acl(ACL_E)));
         assert_eq!(resolve_import_slot_pair(acl(), ex()), Err(E::Acl(ACL_E)));
-        let wb = ImportSlotCheck::TransientIo(IO_WB);
         assert_eq!(
-            resolve_import_slot_pair(ex(), wb),
+            resolve_import_slot_pair(ex(), wb()),
             Err(E::TransientIo(IO_WB))
         );
 

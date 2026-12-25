@@ -22,7 +22,7 @@
 //! - [`state_io`]: Pure `R1` inner `.lmnkl` container codec (`encode_lmnkl_with_port` /
 //!   `decode_lmnkl_for_space_with_port`).
 //! - [`seal`]: Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, `KeyWrap[2]`, 4 KiB
-//!   buckets, 25-state [`SealedSlotPipeline`], [`SealedExportLease`]).
+//!   buckets, 36-state [`SealedSlotPipeline`], [`SealedExportLease`]).
 //! - [`blueprint`]: Static graph blueprint types, deterministic CRC32 digests, public-eligibility
 //!   predicate, and fail-closed [`audit_blueprint`] SSOT producing [`AuditedBlueprint`].
 //! - [`spec_compiler`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
@@ -50,7 +50,7 @@ pub mod path_policy;
 pub mod ports;
 /// Pure `R1` independent-magic `LMR2` two-tier DEK-wrap AEAD Level-2 replay snapshot codec.
 pub mod replay_codec;
-/// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, 25-state `SealedSlotPipeline`).
+/// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, 36-state `SealedSlotPipeline`).
 pub mod seal;
 /// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `AuditedBlueprint`.
 pub mod spec_compiler;

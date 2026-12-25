@@ -1167,37 +1167,6 @@ mod tests {
         step_kernel(t, p, &mut KernelState::new(4_096, 0), i)
     }
 
-    fn nom_topo() -> SpaceTopology {
-        mk_topo(
-            TOPOLOGY_FLAG_ALLOW_BYPASS,
-            &[pt(0, RESTRICT_PINNED, PORT_ROLE_ANCHOR), PortSpec::empty()],
-            &[LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK)],
-        )
-    }
-
-    #[test]
-    fn nominal_early_return_and_fault_fail_closed_work_in_single_path() {
-        let topo = nom_topo();
-        let policy = mk_pol(0, 4);
-        let mut state = KernelState::new(8_192, 0);
-        let mut input = mk_in(1, 1, 2);
-        input.load_sample_q15 = 8_192;
-        set_obs(&mut input, 0, Lacuna::Interior, 100, 0);
-
-        let nominal = step_kernel(&topo, &policy, &mut state, &input);
-        assert!(nominal.early_nominal_return && nominal.pulse.validate_invariants());
-        assert!(nominal.lane.is_selected());
-
-        let valid_topo = ValidatedTopology::try_new(topo).unwrap();
-        let mut state_v = KernelState::new(8_192, 0);
-        let nominal_v = step_kernel_validated(valid_topo.as_ref(), &policy, &mut state_v, &input);
-        assert_eq!((nominal_v, state_v), (nominal, state));
-
-        input.external_fault = true;
-        let fault = step_kernel(&topo, &policy, &mut state, &input);
-        assert!(fault.pulse.is_fault() && !fault.lane.is_selected());
-    }
-
     #[test]
     fn kernel_state_from_verified_parts_roundtrips_and_rejects_invalid_state() {
         let spec = PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32);
@@ -1253,17 +1222,6 @@ mod tests {
     }
 
     #[test]
-    fn pressure_delta_saturates_at_i16_max_without_sign_inversion() {
-        let topo = nom_topo();
-        let mut state = KernelState::new(0, 0);
-        let mut input = mk_in(1, 1, 2);
-        input.load_sample_q15 = Q15_UNIT;
-        set_obs(&mut input, 0, Lacuna::Interior, 100, 0);
-        let d = step_kernel(&topo, &mk_pol(0, 4), &mut state, &input);
-        assert_eq!(d.pulse.pressure_delta_q15, i16::MAX);
-    }
-
-    #[test]
     fn folded_sig_weighted_bit_majority_prevents_xor_cancellation() {
         let anc = pt(0, 0, PORT_ROLE_ANCHOR);
         let topo = mk_topo(0, &[anc, anc, anc], &[LaneSpec::new(0b111, 1, 64, 0)]);
@@ -1308,51 +1266,25 @@ mod tests {
         set_obs(&mut nom_in, 0, Lacuna::Interior, 100, 0);
         set_obs(&mut nom_in, 1, Lacuna::Interior, 100, 0);
         let d_nom = step_kernel(&topo, &policy, &mut state, &nom_in);
-        assert!(d_nom.early_nominal_return && d_nom.junctions.link_count == 0);
+        assert!(d_nom.early_nominal_return && d_nom.lane.is_selected());
+        assert!(d_nom.junctions.link_count == 0 && d_nom.pulse.validate_invariants());
         assert_eq!(d_nom.budget_remaining, policy.step_budget_limit);
 
-        // (c) UnobservedGap: required port 0 Unobserved -> enters Stage 4 Timeless projection.
+        // (c) UnobservedGap: required port 0 Unobserved -> enters Stage 4 Timeless projection,
+        // leaves lane unselected, clears junction flags, and revokes clearances.
         let mut gap_in = mk_in(0b01, 0b11, 0);
         set_obs(&mut gap_in, 1, Lacuna::Exterior, 90, 0x11_22_33_44);
         let d_gap = step_kernel(&topo, &policy, &mut state, &gap_in);
-        assert!(!d_gap.early_nominal_return && d_gap.budget_remaining < policy.step_budget_limit);
+        assert!(!d_gap.early_nominal_return && !d_gap.lane.is_selected());
+        assert!(d_gap.action_clearance().is_none() && d_gap.commit_clearance().is_none());
+        assert!(d_gap.budget_remaining < policy.step_budget_limit);
+        assert_eq!(d_gap.pulse.pulse_flags & PULSE_FLAG_JUNCTION_ACTIVE, 0);
         assert_eq!(d_gap.tension().kind, TensionKind::UnobservedGap);
+        assert_ne!(d_gap.pulse.trigger_code, PULSE_TRIGGER_JUNCTION_RESOLVED);
+        assert_ne!(d_gap.tension().port_mask & 1, 0);
         assert_eq!(d_gap.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
         assert_ne!(d_gap.pulse.pulse_flags & PULSE_FLAG_CROSS_KIND_TENSION, 0);
         assert!(d_gap.pulse.validate_invariants());
-    }
-
-    #[test]
-    fn timeless_space_freezes_epoch_and_residual_while_preserving_fault_priority() {
-        let anc = pt(0, 0, PORT_ROLE_ANCHOR);
-        let topo = mk_topo(
-            TOPOLOGY_FLAG_TIMELESS,
-            &[anc, anc],
-            &[LaneSpec::new(0b11, 0b01, 64, 0)],
-        );
-        let mut policy = mk_pol(0xAA_BB_CC_DD, 4);
-        policy.residual = ResidualPolicy::new(KernelMode::Residual, 2, 8, 0);
-        let mut state = KernelState::new(4_096, 0);
-        state.epoch_id = LogicalEpoch::new(42);
-        state.residual_trace.deposit(30);
-        let frozen_trace = state.residual_trace;
-
-        let mut input = mk_in(0b01, 0b11, 0);
-        set_obs(&mut input, 0, Lacuna::Exterior, 100, 0);
-        input.observations[0].conflict_q7 = 80;
-        set_obs(&mut input, 1, Lacuna::Interior, 90, 0);
-
-        let d = step_kernel(&topo, &policy, &mut state, &input);
-        assert_eq!(state.epoch_id, LogicalEpoch::new(42));
-        assert_eq!(state.residual_trace, frozen_trace);
-        assert_eq!(d.emitted_residual_q7, 0);
-        assert_ne!(d.pulse.pulse_flags & PULSE_FLAG_TIMELESS, 0);
-        assert!(d.pulse.validate_invariants());
-
-        input.external_fault = true;
-        let df = step_kernel(&topo, &policy, &mut state, &input);
-        assert!(df.pulse.is_fault() && df.pulse.trigger_code == PULSE_TRIGGER_FAULT);
-        assert_eq!(state.epoch_id, LogicalEpoch::new(42));
     }
 
     #[test]
@@ -1578,27 +1510,6 @@ mod tests {
     }
 
     #[test]
-    fn unselected_lane_reports_unobserved_gap_and_clears_junction_active_flags() {
-        let anc = pt(0, 0, PORT_ROLE_ANCHOR);
-        let topo = mk_topo(
-            0,
-            &[anc, anc, pt(0, 0, PORT_ROLE_TEMPORAL)],
-            &[LaneSpec::new(7, 4, 64, 0)],
-        );
-        let mut input = mk_in(1, 3, 0);
-        set_obs(&mut input, 0, Lacuna::Interior, 100, 0x11_22_33_44);
-        set_obs(&mut input, 1, Lacuna::Interior, 100, 0x11_22_33_44);
-
-        let dec = step_fresh(&topo, &mk_pol(0x11_22_33_44, 8), &input);
-        assert!(!dec.lane.is_selected() && dec.action_clearance().is_none());
-        assert!(dec.commit_clearance().is_none());
-        assert_eq!(dec.pulse.pulse_flags & PULSE_FLAG_JUNCTION_ACTIVE, 0);
-        assert_eq!(dec.tension().kind, TensionKind::UnobservedGap);
-        assert_ne!(dec.pulse.trigger_code, PULSE_TRIGGER_JUNCTION_RESOLVED);
-        assert_ne!(dec.tension().port_mask & 4, 0);
-    }
-
-    #[test]
     fn two_port_sig_bucket_short_circuit_matches_full_weighted_bit_majority() {
         let cases: [(u32, u8, u32, u8, u32); 5] = [
             (0xAA_55_FF_00, 80, 0x0F_F0_12_34, 40, 0x0F_F0_12_34),
@@ -1673,7 +1584,24 @@ mod tests {
         let base_pol = mk_pol(0x11_22_33_44, 8);
         let anc = pt(0, 0, PORT_ROLE_ANCHOR);
 
-        // A1: Stage 3B nominal return must not mask a vetoed higher-priority lane.
+        // Pressure delta saturates at i16::MAX without signed wraparound.
+        let t_sat = mk_topo(
+            TOPOLOGY_FLAG_ALLOW_BYPASS,
+            &[pt(0, RESTRICT_PINNED, PORT_ROLE_ANCHOR), PortSpec::empty()],
+            &[LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK)],
+        );
+        let mut st_sat = KernelState::new(0, 0);
+        let mut in_sat = mk_in(1, 1, 2);
+        in_sat.load_sample_q15 = Q15_UNIT;
+        set_obs(&mut in_sat, 0, Lacuna::Interior, 100, 0);
+        assert_eq!(
+            step_kernel(&t_sat, &mk_pol(0, 4), &mut st_sat, &in_sat)
+                .pulse
+                .pressure_delta_q15,
+            i16::MAX
+        );
+
+        // Stage 3B nominal return must not mask a vetoed higher-priority lane.
         let mut t1 = mk_topo(
             TOPOLOGY_FLAG_ALLOW_BYPASS,
             &[
@@ -1696,7 +1624,7 @@ mod tests {
         assert!(!d1.early_nominal_return && (d1.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0);
         assert!(d1.lane.drop_res.dropped_mask != 0 && d1.lane.dropped_tag_violation_mask != 0);
 
-        // A2: PolicyClause-vetoed top junction pair revokes clearances even if safe lane survives.
+        // PolicyClause-vetoed top junction pair revokes clearances even if safe lane survives.
         let mut t2 = mk_topo(
             0,
             &[anc, anc, anc],
@@ -1711,7 +1639,7 @@ mod tests {
         assert!(d2.action_clearance().is_none() && d2.commit_clearance().is_none());
         assert_ne!(d2.pulse.vetoed_clause_mask & 1, 0);
 
-        // A4: floor_q7 > 0 creates zero energy; idle active_mask == 0 only decays.
+        // Residual floor_q7 > 0 creates zero energy; idle active_mask == 0 only decays.
         let t4 = mk_topo(
             TOPOLOGY_FLAG_ALLOW_BYPASS,
             &[anc],
@@ -1730,7 +1658,7 @@ mod tests {
         let _ = step_kernel(&t4, &floor_pol, &mut s4, &KernelInput::empty());
         assert_eq!(s4.residual_trace.level_q7, 35);
 
-        // A6+A7: POLICY_TAG_LOCAL_ONLY propagates RESTRICT_LOCAL_ONLY and blocks write egress.
+        // POLICY_TAG_LOCAL_ONLY propagates RESTRICT_LOCAL_ONLY and blocks write egress.
         let p6 = [
             pt(POLICY_TAG_LOCAL_ONLY, 0, PORT_ROLE_ANCHOR),
             pt(POLICY_TAG_EGRESS_SINK, 0, 0),
@@ -1743,7 +1671,7 @@ mod tests {
         assert!((d6.pulse.taint_restrict_mask & RESTRICT_LOCAL_ONLY) != 0);
         assert!((d6.pulse.egress_blocked_mask & 2) != 0 && d6.action_clearance().is_none());
 
-        // A8: Corrupted KernelState or invalid JunctionPolicy fails closed with PULSE_FLAG_FAULT.
+        // Corrupted KernelState or invalid JunctionPolicy fails closed with PULSE_FLAG_FAULT.
         let t8 = mk_topo(0, &[anc], &[LaneSpec::new(1, 1, 64, 0)]);
         let mut bad_st = KernelState::new(4_096, 0);
         bad_st.residual_trace.level_q7 = 200;
@@ -1759,7 +1687,7 @@ mod tests {
         let d8b = step_fresh(&t8, &bad_pol, &in8);
         assert_ne!(d8b.pulse.pulse_flags & PULSE_FLAG_FAULT, 0);
 
-        // A9: Pure Timeless domain with all active ports observed has no UnobservedGap.
+        // Pure Timeless domain with all active ports observed has no UnobservedGap.
         let p9 = [
             pt(0, 0, PORT_ROLE_ANCHOR | PORT_ROLE_TIMELESS),
             pt(0, 0, PORT_ROLE_TIMELESS),
@@ -1795,12 +1723,18 @@ mod tests {
         set_obs(&mut in1, 0, Lacuna::Exterior, 100, 0);
         in1.observations[0].conflict_q7 = 80;
         let d1 = step_kernel(&t1, &p1, &mut s1, &in1);
-        assert!(s1 == frozen && (d1.pulse.pulse_flags & PULSE_FLAG_TIMELESS) != 0);
+        assert!(
+            s1 == frozen
+                && d1.emitted_residual_q7 == 0
+                && (d1.pulse.pulse_flags & PULSE_FLAG_TIMELESS) != 0
+                && d1.pulse.validate_invariants()
+        );
         in1.external_fault = true;
         let df = step_kernel(&t1, &p1, &mut s1, &in1);
         assert!(
             s1 == frozen
                 && df.pulse.is_fault()
+                && df.pulse.trigger_code == PULSE_TRIGGER_FAULT
                 && (df.pulse.pulse_flags & PULSE_FLAG_TIMELESS) != 0
         );
 
@@ -1896,13 +1830,16 @@ mod tests {
         scenarios[5].external_fault = true;
 
         let (mut st_raw, mut st_val) = (KernelState::new(4_096, 4), KernelState::new(4_096, 4));
-        for inp in &scenarios {
+        for (idx, inp) in scenarios.iter().enumerate() {
             let dr = step_kernel(&topo, &policy, &mut st_raw, inp);
             let dv = step_kernel_validated(vtopo.as_ref(), &policy, &mut st_val, inp);
             assert_eq!((st_raw, dr.pulse, dr.lane), (st_val, dv.pulse, dv.lane));
             assert_eq!(dr.early_nominal_return, dv.early_nominal_return);
             assert_eq!(dr.turn_taint_vetoed, dv.turn_taint_vetoed);
             assert_eq!(dr.budget_remaining, dv.budget_remaining);
+            if idx == 5 {
+                assert!(dv.pulse.is_fault() && !dv.lane.is_selected());
+            }
             if let Some(act) = dv.action_clearance() {
                 assert_eq!(act.as_ref().match_flags, 0);
             }

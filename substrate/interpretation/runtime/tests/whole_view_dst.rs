@@ -16,9 +16,11 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 
-use common::{binding_bytes, default_residual, interior_input, space_bp, step_rt};
+use common::{
+    TestMemStore, binding_bytes, default_residual, eph_rt, interior_input, mem_rt, space_bp,
+    step_rt,
+};
 use liminika_kernel::{
     KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
     PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec,
@@ -34,12 +36,12 @@ use liminika_runtime::{
     AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySnapshot, BoundaryStrain, BroadcastError,
     BrokerAction, BrokerClient, BrokerPolicy, BrokerRecencyView, ClientId,
     CrossBoundaryLinkBlueprint, DecayUnitSec, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId,
-    GraphBlueprint, HoldTicks, MAX_BROKER_AXES, MapFilter, MapTelemetrySnapshot, NoopStateStore,
-    OffloadTier, OverlayError, OverlaySpawnRequest, PagerError, ParentBinding, PersistenceMode,
-    RUNTIME_BOUND_AXES, RecallQuery, ReclaimResult, RootDomain, Runtime, RuntimeError,
-    SlotHookError, SlotHookErrorKind, SpaceBindingSpec, SpaceBlueprint, SpaceEpochHeader, SpaceId,
-    SpaceStateStore, StateLoadExpectation, StateStoreError, StateVerificationFailure,
-    StaticTelemetrySource, TelemetryScope, WallClockSec, WarmPoolViewStats,
+    GraphBlueprint, HoldTicks, MAX_BROKER_AXES, MapFilter, MapTelemetrySnapshot, OffloadTier,
+    OverlayError, OverlaySpawnRequest, PagerError, ParentBinding, RUNTIME_BOUND_AXES, RecallQuery,
+    ReclaimResult, RootDomain, Runtime, RuntimeError, SlotHookError, SlotHookErrorKind,
+    SpaceBindingSpec, SpaceBlueprint, SpaceEpochHeader, SpaceId, StateStoreError,
+    StateVerificationFailure, StaticTelemetrySource, TelemetryScope, WallClockSec,
+    WarmPoolViewStats, WindowFocusError,
 };
 
 const DEFAULT_DST_SEEDS: usize = 32;
@@ -48,9 +50,7 @@ const MAX_SHRINK_EVALS: usize = 256;
 const SECRET_CANARY_NAME: &str = "secret_canary_confined";
 const SECRET_CANARY_SIG: u32 = 0x5EC0_CA4A;
 
-// ---------------------------------------------------------------------------
-// Inline SplitMix64 PRNG (0 external deps) & bounded ddmin shrinker
-// ---------------------------------------------------------------------------
+// === Inline SplitMix64 PRNG (0 external deps) & bounded ddmin shrinker ===
 
 #[derive(Debug, Clone, Copy)]
 struct SplitMix64(u64);
@@ -59,19 +59,15 @@ impl SplitMix64 {
     const fn new(seed: u64) -> Self {
         Self(seed)
     }
-
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-
     fn next_u32(&mut self) -> u32 {
         (self.next_u64() >> 32) as u32
     }
-
     fn range_usize(&mut self, upper: usize) -> usize {
         if upper == 0 {
             0
@@ -79,15 +75,14 @@ impl SplitMix64 {
             (self.next_u64() as usize) % upper
         }
     }
-
-    fn chance(&mut self, numerator: u32, denominator: u32) -> bool {
-        (self.next_u32() % denominator.max(1)) < numerator
+    fn chance(&mut self, num: u32, den: u32) -> bool {
+        (self.next_u32() % den.max(1)) < num
     }
 }
 
 fn configured_seeds() -> Vec<u64> {
-    if let Ok(single) = std::env::var("LMNK_DST_SEED")
-        && let Ok(parsed) = single.trim().parse::<u64>()
+    if let Ok(s) = std::env::var("LMNK_DST_SEED")
+        && let Ok(parsed) = s.trim().parse::<u64>()
     {
         return vec![parsed];
     }
@@ -125,27 +120,18 @@ fn ddmin_shrink<Op: Clone, F>(ops: &[Op], target: FailureKind, mut check: F) -> 
 where
     F: FnMut(&[Op]) -> Option<FailureReport>,
 {
-    let mut best = ops.to_vec();
-    let mut evals = 0usize;
-    let mut chunks = 2usize;
-
+    let (mut best, mut evals, mut chunks) = (ops.to_vec(), 0usize, 2usize);
     while best.len() >= 2 && evals < MAX_SHRINK_EVALS {
-        let mut reduced = false;
-        let step = best.len().div_ceil(chunks);
-        let mut start = 0usize;
+        let (mut reduced, step, mut start) = (false, best.len().div_ceil(chunks), 0usize);
         while start < best.len() && evals < MAX_SHRINK_EVALS {
             let end = (start + step).min(best.len());
             if end - start == best.len() {
                 break;
             }
-            let mut cand = Vec::with_capacity(best.len() - (end - start));
-            cand.extend_from_slice(&best[..start]);
-            cand.extend_from_slice(&best[end..]);
+            let cand: Vec<Op> = best[..start].iter().chain(&best[end..]).cloned().collect();
             evals += 1;
             if check(&cand).is_some_and(|r| r.kind == target) {
-                best = cand;
-                chunks = chunks.saturating_sub(1).max(2);
-                reduced = true;
+                (best, chunks, reduced) = (cand, chunks.saturating_sub(1).max(2), true);
                 break;
             }
             start = end;
@@ -157,12 +143,13 @@ where
             chunks = (chunks * 2).min(best.len());
         }
     }
-
     let mut idx = 0usize;
     while idx < best.len() && best.len() > 1 && evals < MAX_SHRINK_EVALS {
-        let mut cand = Vec::with_capacity(best.len() - 1);
-        cand.extend_from_slice(&best[..idx]);
-        cand.extend_from_slice(&best[idx + 1..]);
+        let cand: Vec<Op> = best[..idx]
+            .iter()
+            .chain(&best[idx + 1..])
+            .cloned()
+            .collect();
         evals += 1;
         if check(&cand).is_some_and(|r| r.kind == target) {
             best = cand;
@@ -184,11 +171,9 @@ fn run_dst_seeds<Op: Clone + std::fmt::Debug>(
             let shrunk = ddmin_shrink(&ops, first.kind, &mut check);
             let detail = check(&shrunk).map(|r| r.detail).unwrap_or(first.detail);
             panic!(
-                "{suite_name} failed ({:?}) on seed {seed} (shrunk {} -> {} ops)\n\
-                 reason: {detail}\n\
+                "{suite_name} failed ({:?}) on seed {seed} (shrunk {} -> {} ops): {detail}\n\
                  repro: LMNK_DST_SEED={seed} cargo test --locked -p liminika-runtime \
-                 --test whole_view_dst {suite_name}\n\
-                 minimal trace: {shrunk:#?}",
+                 --test whole_view_dst {suite_name}\ntrace: {shrunk:#?}",
                 first.kind,
                 ops.len(),
                 shrunk.len(),
@@ -197,109 +182,23 @@ fn run_dst_seeds<Op: Clone + std::fmt::Debug>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// In-memory Persistent SpaceStateStore with injectable save/load faults
-// ---------------------------------------------------------------------------
+// === In-memory Persistent SpaceStateStore with injectable save/load faults ===
 
-#[derive(Debug, Default)]
-struct FaultyStoreInner {
-    entries: BTreeMap<String, ([u8; 32], DormantSpaceState)>,
-    fail_next_save: bool,
-    fail_next_load: bool,
-    corrupt_next_load: bool,
-    fail_after_saves: Option<usize>,
-    saves: usize,
-    loads: usize,
+fn arm_store(store: &TestMemStore, save: bool, load: bool, corrupt: bool, after: Option<usize>) {
+    let mut g = store.lock();
+    g.fail_next_save = save;
+    g.fail_next_load = load;
+    g.corrupt_next_load = corrupt;
+    g.fail_after_saves = after;
 }
 
-#[derive(Debug, Clone, Default)]
-struct FaultyMemStore {
-    inner: Arc<Mutex<FaultyStoreInner>>,
-}
-
-impl FaultyMemStore {
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, FaultyStoreInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    fn arm(&self, save: bool, load: bool, corrupt: bool, after: Option<usize>) {
-        let mut g = self.lock_inner();
-        g.fail_next_save = save;
-        g.fail_next_load = load;
-        g.corrupt_next_load = corrupt;
-        g.fail_after_saves = after;
-    }
-    fn snapshot_entries(&self) -> BTreeMap<String, DormantSpaceState> {
-        self.lock_inner()
-            .entries
-            .iter()
-            .map(|(k, (_, v))| (k.clone(), v.clone()))
-            .collect()
-    }
-}
-
-impl SpaceStateStore for FaultyMemStore {
-    fn mode(&self) -> PersistenceMode {
-        PersistenceMode::Persistent
-    }
-    fn compute_space_binding(&self, spec: SpaceBindingSpec<'_>) -> [u8; 32] {
-        binding_bytes(spec)
-    }
-    fn load_state(
-        &self,
-        rel_path: &str,
-        expect: StateLoadExpectation,
-    ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        let mut g = self.lock_inner();
-        if g.fail_next_load {
-            g.fail_next_load = false;
-            return Err(StateStoreError::Io(std::io::ErrorKind::Interrupted));
-        }
-        let Some((saved_bind, mut st)) = g.entries.get(rel_path).cloned() else {
-            return Ok(None);
-        };
-        if g.corrupt_next_load {
-            g.corrupt_next_load = false;
-            st.meta.topology_crc32 ^= 0x0001_0001;
-        }
-        let verif = if st.meta.topology_crc32 != expect.topology_crc32 {
-            Some(StateVerificationFailure::TopologyCrcMismatch)
-        } else if saved_bind != expect.space_binding_blake3 {
-            Some(StateVerificationFailure::SpaceBindingMismatch)
-        } else if !expect.is_local_only && st.has_confidential_markers() {
-            Some(StateVerificationFailure::ConfidentialDowngradeDenied)
-        } else {
-            None
-        };
-        if let Some(v) = verif {
-            return Err(StateStoreError::VerificationFailed(v));
-        }
-        g.loads += 1;
-        Ok(Some(st))
-    }
-
-    fn save_state(
-        &self,
-        rel_path: &str,
-        bind: [u8; 32],
-        state: &DormantSpaceState,
-    ) -> Result<(), StateStoreError> {
-        let mut g = self.lock_inner();
-        if g.fail_next_save {
-            g.fail_next_save = false;
-            return Err(StateStoreError::Io(std::io::ErrorKind::StorageFull));
-        }
-        if let Some(rem) = g.fail_after_saves {
-            if rem == 0 {
-                g.fail_after_saves = None;
-                return Err(StateStoreError::Io(std::io::ErrorKind::WriteZero));
-            }
-            g.fail_after_saves = Some(rem - 1);
-        }
-        g.entries
-            .insert(rel_path.to_string(), (bind, state.clone()));
-        g.saves += 1;
-        Ok(())
-    }
+fn snapshot_store(store: &TestMemStore) -> BTreeMap<String, DormantSpaceState> {
+    store
+        .lock()
+        .entries
+        .iter()
+        .map(|(k, (_, v))| (k.clone(), v.clone()))
+        .collect()
 }
 
 struct SelectiveSlotHook {
@@ -325,14 +224,11 @@ impl ExecutorSlotHook for SelectiveSlotHook {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared blueprint & input builders (strictly domain-agnostic)
-// ---------------------------------------------------------------------------
+// === Shared blueprint & input builders (strictly domain-agnostic) ===
 
-fn dst_bounds() -> [PhysicalBoundSpec; RUNTIME_BOUND_AXES] {
-    let b = PhysicalBoundSpec::new(28_000, 2_048, 2, 16, 40);
-    [b, b]
-}
+const ANC_TMP: u8 = PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL;
+const SEC_TAG: u8 = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+const SEC_RES: u8 = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
 
 fn map5<T>(mut f: impl FnMut(SpaceId) -> T) -> Vec<T> {
     (0..5u32).map(|i| f(SpaceId(i))).collect()
@@ -356,7 +252,7 @@ fn dstep_pub(
     conf: u8,
     now: WallClockSec,
 ) -> Result<liminika_runtime::StepOutcome, RuntimeError> {
-    dstep(rt, (f, 6), &make_public_input(sig, true, conf), sig, now)
+    dstep(rt, (f, 6), &pub_in(sig, true, conf), sig, now)
 }
 
 fn mmd_axes(rt: &Runtime) -> String {
@@ -368,62 +264,48 @@ fn dst_space(
     name: &str,
     parent: Option<(usize, u8)>,
     topology: SpaceTopology,
-    sig: u32,
-    tag: u16,
-    slot: Option<u32>,
+    meta: (u32, u16, Option<u32>),
 ) -> SpaceBlueprint {
-    let mut s = space_bp(name, parent, topology, dst_bounds());
-    s.locality_sig_hint = sig;
-    s.space_tag = tag;
-    s.residual = default_residual();
+    let b = PhysicalBoundSpec::new(28_000, 2_048, 2, 16, 40);
+    let mut s = space_bp(name, parent, topology, [b; RUNTIME_BOUND_AXES]);
+    (s.locality_sig_hint, s.space_tag, s.residual) = (meta.0, meta.1, default_residual());
     s.page_locator.state_rel = Some(format!("state/{name}.lmnkl"));
-    s.executor_slot = slot.map(ExecutorSlotId);
+    s.executor_slot = meta.2.map(ExecutorSlotId);
     s.absence_mode = Some(AbsenceClockMode::WallClockSec(DecayUnitSec::new(60)));
     s
 }
 
-fn eph_rt(bp: &GraphBlueprint, lru: usize, decay: DecayUnitSec, origin: WallClockSec) -> Runtime {
-    Runtime::new(bp, Box::new(NoopStateStore::new()), lru, decay, origin).expect("ephemeral rt")
+fn build_topo(flags: u8, ports: &[PortSpec], lane_flags: u8, with_triad: bool) -> SpaceTopology {
+    let mut t = SpaceTopology::empty();
+    (t.flags, t.port_count, t.lane_count) = (flags, ports.len() as u8, 1);
+    t.ports[..ports.len()].copy_from_slice(ports);
+    t.recompute_masks();
+    t.lanes[0] = LaneSpec::new(t.valid_port_mask, 0b0001, 64, lane_flags);
+    if with_triad {
+        t.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    }
+    t
 }
 
-fn mem_rt(
-    bp: &GraphBlueprint,
-    store: FaultyMemStore,
-    lru: usize,
-    decay: DecayUnitSec,
-    origin: WallClockSec,
-) -> Runtime {
-    Runtime::new(bp, Box::new(store), lru, decay, origin).expect("persistent rt")
+fn port(tag: u8, res: u8, role: u8) -> PortSpec {
+    PortSpec::new(PolicyTag::new(tag), res, role)
 }
 
 fn make_portable_egress_view_topo() -> SpaceTopology {
-    let mut topo = SpaceTopology::empty();
-    topo.port_count = 4;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
-    topo.ports[0] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        RESTRICT_PINNED,
-        PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
-    );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
-    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
-    topo.ports[3] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
-        0,
-        PORT_ROLE_TEMPORAL,
-    );
-    topo.recompute_masks();
-    topo.lane_count = 1;
-    topo.lanes[0] = LaneSpec::new(0b1111, 0b0001, 64, LANE_FLAG_BYPASS_OK);
-    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
-    topo
+    let ps = [
+        port(POLICY_TAG_PINNED_GUARD, RESTRICT_PINNED, ANC_TMP),
+        port(0, 0, PORT_ROLE_TEMPORAL),
+        port(0, 0, PORT_ROLE_TOPOLOGY_VIEW),
+        port(POLICY_TAG_EGRESS_SINK, 0, PORT_ROLE_TEMPORAL),
+    ];
+    build_topo(TOPOLOGY_FLAG_ALLOW_BYPASS, &ps, LANE_FLAG_BYPASS_OK, true)
 }
 
 fn make_hub_topo() -> SpaceTopology {
     let mut topo = make_portable_egress_view_topo();
     topo.port_count = 7;
     for slot in topo.ports.iter_mut().take(7).skip(4) {
-        *slot = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL);
+        *slot = port(0, 0, PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL);
     }
     topo.recompute_masks();
     topo.lanes[0] = LaneSpec::new(0b111_1111, 0b0001, 64, LANE_FLAG_BYPASS_OK);
@@ -431,103 +313,75 @@ fn make_hub_topo() -> SpaceTopology {
 }
 
 fn make_confined_secret_topo() -> SpaceTopology {
-    let mut topo = SpaceTopology::empty();
-    topo.port_count = 3;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
-    topo.ports[0] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD | POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
-        RESTRICT_PINNED | RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-        PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
-    );
-    topo.ports[1] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
-        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-        PORT_ROLE_TEMPORAL,
-    );
-    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
-    topo.recompute_masks();
-    topo.lane_count = 1;
-    topo.lanes[0] = LaneSpec::new(0b0111, 0b0001, 64, LANE_FLAG_BYPASS_OK);
-    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
-    topo
+    let ps = [
+        port(
+            POLICY_TAG_PINNED_GUARD | SEC_TAG,
+            RESTRICT_PINNED | SEC_RES,
+            ANC_TMP,
+        ),
+        port(SEC_TAG, SEC_RES, PORT_ROLE_TEMPORAL),
+        port(0, 0, PORT_ROLE_TOPOLOGY_VIEW),
+    ];
+    build_topo(TOPOLOGY_FLAG_ALLOW_BYPASS, &ps, LANE_FLAG_BYPASS_OK, true)
 }
 
 fn build_mixed_blueprint() -> GraphBlueprint {
-    let (hub, pt) = (make_hub_topo(), make_portable_egress_view_topo());
+    let (hub, pt, ct) = (
+        make_hub_topo(),
+        make_portable_egress_view_topo(),
+        make_confined_secret_topo(),
+    );
     let mut confined = dst_space(
         SECRET_CANARY_NAME,
         None,
-        make_confined_secret_topo(),
-        SECRET_CANARY_SIG,
-        99,
-        Some(99),
+        ct,
+        (SECRET_CANARY_SIG, 99, Some(99)),
     );
     confined.is_local_only = true;
-    GraphBlueprint {
-        spaces: vec![
-            dst_space("portable_hub", None, hub, 0x1122_3300, 1, Some(10)),
-            dst_space(
-                "portable_leaf_a",
-                Some((0, 4)),
-                pt,
-                0x2233_4401,
-                2,
-                Some(11),
-            ),
-            dst_space(
-                "portable_leaf_b",
-                Some((0, 5)),
-                pt,
-                0x3344_5502,
-                3,
-                Some(12),
-            ),
-            dst_space(
-                "portable_leaf_c",
-                Some((0, 6)),
-                pt,
-                0x4455_6603,
-                4,
-                Some(13),
-            ),
-            confined,
-        ],
-        cross_links: Vec::new(),
+    let mut spaces = vec![dst_space(
+        "portable_hub",
+        None,
+        hub,
+        (0x1122_3300, 1, Some(10)),
+    )];
+    for (n, p, sig, tag, slot) in [
+        ("portable_leaf_a", 4, 0x2233_4401, 2, 11),
+        ("portable_leaf_b", 5, 0x3344_5502, 3, 12),
+        ("portable_leaf_c", 6, 0x4455_6603, 4, 13),
+    ] {
+        spaces.push(dst_space(n, Some((0, p)), pt, (sig, tag, Some(slot))));
     }
+    spaces.push(confined);
+    bp_of(spaces)
 }
 
-fn make_public_input(sig: u32, exterior: bool, conflict_q7: u8) -> KernelInput {
+fn pub_in(sig: u32, exterior: bool, conflict_q7: u8) -> KernelInput {
     let mut inp = interior_input(sig);
     inp.scope = ScopeFrame::new(0b0011, 0b0111, 0);
-    inp.observations[1].locality_sig = sig ^ 0x00FF_00FF;
-    inp.observations[1].lacuna_code = if exterior {
-        LACUNA_CODE_EXTERIOR
-    } else {
-        LACUNA_CODE_INTERIOR
-    };
-    inp.observations[1].confidence_q7 = 96;
-    inp.observations[1].conflict_q7 = conflict_q7;
+    let o1 = &mut inp.observations[1];
+    o1.locality_sig = sig ^ 0x00FF_00FF;
+    o1.lacuna_code = [LACUNA_CODE_INTERIOR, LACUNA_CODE_EXTERIOR][usize::from(exterior)];
+    (o1.confidence_q7, o1.conflict_q7) = (96, conflict_q7);
     inp
 }
 
-fn make_confined_secret_input(sig: u32, conflict_q7: u8) -> KernelInput {
+fn conf_in(sig: u32, conflict_q7: u8) -> KernelInput {
     let mut inp = interior_input(sig);
     inp.scope = ScopeFrame::new(0b0011, 0b0111, 0);
-    inp.observations[0].confidence_q7 = 110;
-    inp.observations[0].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
-    inp.observations[0].restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
-    inp.observations[1].locality_sig = sig;
-    inp.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
-    inp.observations[1].confidence_q7 = 115;
-    inp.observations[1].conflict_q7 = conflict_q7;
-    inp.observations[1].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
-    inp.observations[1].restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    let (o0, rest) = inp.observations.split_first_mut().unwrap();
+    (o0.confidence_q7, o0.policy_tag, o0.restrict_mask) = (110, SEC_TAG, SEC_RES);
+    let o1 = &mut rest[0];
+    (
+        o1.locality_sig,
+        o1.lacuna_code,
+        o1.confidence_q7,
+        o1.conflict_q7,
+    ) = (sig, LACUNA_CODE_EXTERIOR, 115, conflict_q7);
+    (o1.policy_tag, o1.restrict_mask) = (SEC_TAG, SEC_RES);
     inp
 }
 
-// ---------------------------------------------------------------------------
-// 1. NonInterferenceCheck (Paired-World PublicOnly Invariance + Leak Canary)
-// ---------------------------------------------------------------------------
+// === 1. NonInterferenceCheck (Paired-World PublicOnly Invariance + Leak Canary) ===
 
 #[derive(Debug, Clone)]
 enum PairedWorldOp {
@@ -585,28 +439,29 @@ fn capture_public_digest(rt: &Runtime) -> PublicViewDigest {
 }
 
 fn gen_paired_run_ops(seed: u64, len: usize) -> Vec<PairedWorldOp> {
-    let mut rng = SplitMix64::new(seed);
+    let mut r = SplitMix64::new(seed);
     (0..len)
         .map(|_| {
-            if rng.chance(2, 5) {
-                PairedWorldOp::ConfinedBurst(
-                    (rng.next_u32() % 3 + 1) as u8,
-                    SECRET_CANARY_SIG ^ (rng.next_u32() & 0x0000_00FF),
-                    (rng.next_u32() % 110 + 16) as u8,
-                    u64::from(rng.next_u32() % 180),
-                )
+            if r.chance(2, 5) {
+                let (s, sig, c, dt) = (
+                    (r.next_u32() % 3 + 1) as u8,
+                    SECRET_CANARY_SIG ^ (r.next_u32() & 0xFF),
+                    (r.next_u32() % 110 + 16) as u8,
+                    u64::from(r.next_u32() % 180),
+                );
+                PairedWorldOp::ConfinedBurst(s, sig, c, dt)
             } else {
-                let conf = if rng.chance(1, 3) {
-                    (rng.next_u32() % 96) as u8
+                let c = if r.chance(1, 3) {
+                    (r.next_u32() % 96) as u8
                 } else {
                     0
                 };
                 PairedWorldOp::PublicStep(
-                    rng.next_u32() % 4,
-                    0x1000_0001 | (rng.next_u32() & 0x00FF_FF00),
-                    rng.chance(1, 3),
-                    conf,
-                    u64::from(rng.next_u32() % 120),
+                    r.next_u32() % 4,
+                    0x1000_0001 | (r.next_u32() & 0x00FF_FF00),
+                    r.chance(1, 3),
+                    c,
+                    u64::from(r.next_u32() % 120),
                 )
             }
         })
@@ -629,7 +484,7 @@ fn run_non_interference_check(
             PairedWorldOp::PublicStep(space_idx, sig, exterior, conflict_q7, dt_sec) => {
                 pub_sec = pub_sec.saturating_add(dt_sec);
                 let now = WallClockSec::new(pub_sec);
-                let inp = make_public_input(sig, exterior, conflict_q7);
+                let inp = pub_in(sig, exterior, conflict_q7);
                 let out_a = dstep(&mut rt_a, (space_idx, 6), &inp, sig, now).expect("A");
                 let mut out_b = dstep(&mut rt_b, (space_idx, 6), &inp, sig, now).expect("B");
                 if inject_synthetic_leak && idx + 1 == ops.len() {
@@ -640,7 +495,7 @@ fn run_non_interference_check(
                 }
             }
             PairedWorldOp::ConfinedBurst(steps, sig, conflict_q7, extra_clock_sec) => {
-                let inp = make_confined_secret_input(sig, conflict_q7);
+                let inp = conf_in(sig, conflict_q7);
                 let mut csec = pub_sec.saturating_add(extra_clock_sec);
                 for _ in 0..steps {
                     let _ =
@@ -687,9 +542,7 @@ fn dst_non_interference_positive_control() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. ParityVerifier (Paged lru=2 + Persistent Store vs Unpaged lru=16)
-// ---------------------------------------------------------------------------
+// === 2. ParityVerifier (Paged lru=2 + Persistent Store vs Unpaged lru=16) ===
 
 #[derive(Debug, Clone)]
 struct ParityOp {
@@ -724,18 +577,15 @@ fn gen_parity_ops(seed: u64, len: usize) -> Vec<ParityOp> {
 }
 
 fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
-    let bp = build_mixed_blueprint();
-    let origin = WallClockSec::new(1_760_000_000);
-    let mut rt_p = mem_rt(
-        &bp,
-        FaultyMemStore::default(),
-        2,
+    let (bp, origin, d60) = (
+        build_mixed_blueprint(),
+        WallClockSec::new(1_760_000_000),
         DecayUnitSec::new(60),
-        origin,
     );
-    let mut rt_u = eph_rt(&bp, 16, DecayUnitSec::new(60), origin);
-
-    let (mut clock_sec, mut evictions) = (origin.raw(), 0usize);
+    let mut rt_p = mem_rt(&bp, TestMemStore::default(), 2, d60, origin);
+    let mut rt_u = eph_rt(&bp, 16, d60, origin);
+    let (mut clock_sec, mut evictions, loc) =
+        (origin.raw(), 0usize, TelemetryScope::LocalInclusive);
     for (idx, op) in ops.iter().enumerate() {
         clock_sec = if op.dt_sec >= 0 {
             clock_sec.saturating_add(op.dt_sec as u64)
@@ -744,43 +594,33 @@ fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
         };
         let now = WallClockSec::new(clock_sec);
         let inp = if op.space_idx == 4 {
-            make_confined_secret_input(op.sig, op.conflict_q7)
+            conf_in(op.sig, op.conflict_q7)
         } else {
-            make_public_input(op.sig, op.exterior, op.conflict_q7)
+            pub_in(op.sig, op.exterior, op.conflict_q7)
         };
         let out_p = dstep(&mut rt_p, (op.space_idx, 6), &inp, op.sig, now).expect("paged");
         let out_u = dstep(&mut rt_u, (op.space_idx, 6), &inp, op.sig, now).expect("unpaged");
         evictions += out_p.evictions;
-
-        let p_key = (
-            out_p.pulse,
-            out_p.tension,
-            out_p.absence_ticks,
-            out_p.trace_deposited,
-        );
-        let u_key = (
-            out_u.pulse,
-            out_u.tension,
-            out_u.absence_ticks,
-            out_u.trace_deposited,
-        );
-        if p_key != u_key {
+        let same_out = out_p.pulse == out_u.pulse
+            && out_p.tension == out_u.tension
+            && out_p.absence_ticks == out_u.absence_ticks
+            && out_p.trace_deposited == out_u.trace_deposited;
+        if !same_out {
             return (
-                fail(FailureKind::ParityMismatch, format!("op #{idx}: outcome")),
+                fail(FailureKind::ParityMismatch, format!("op #{idx}: out")),
                 evictions,
             );
         }
-        let vp = rt_p.whole_view(TelemetryScope::LocalInclusive);
-        let vu = rt_u.whole_view(TelemetryScope::LocalInclusive);
-        let tel_eq = vp.effective_macro_epoch() == vu.effective_macro_epoch()
+        let (vp, vu) = (rt_p.whole_view(loc), rt_u.whole_view(loc));
+        let ok = vp.effective_macro_epoch() == vu.effective_macro_epoch()
             && vp.live_telemetry() == vu.live_telemetry()
-            && vp.prior_telemetry() == vu.prior_telemetry();
-        let spaces_eq = (0..5u32).all(|sid| {
-            let id = SpaceId(sid);
-            vp.space_epoch_header(id) == vu.space_epoch_header(id)
-                && vp.space_pulse(id) == vu.space_pulse(id)
-        });
-        if !tel_eq || !spaces_eq {
+            && vp.prior_telemetry() == vu.prior_telemetry()
+            && (0..5u32).all(|sid| {
+                let id = SpaceId(sid);
+                vp.space_epoch_header(id) == vu.space_epoch_header(id)
+                    && vp.space_pulse(id) == vu.space_pulse(id)
+            });
+        if !ok {
             return (
                 fail(FailureKind::ParityMismatch, format!("op #{idx}: view")),
                 evictions,
@@ -804,9 +644,7 @@ fn dst_parity_verifier() {
     assert!(cumulative_evictions > 0);
 }
 
-// ---------------------------------------------------------------------------
-// 3. RollbackInvariantCheck (SlotHook + Store Save/Load Fault Injection)
-// ---------------------------------------------------------------------------
+// === 3. RollbackInvariantCheck (SlotHook + Store Save/Load Fault Injection) ===
 
 #[derive(Debug, Clone, Copy)]
 enum FaultKind {
@@ -825,7 +663,7 @@ struct RollbackOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FullRuntimeDigest {
+struct LogicalDigest {
     macro_epoch: LogicalEpoch,
     public_macro_epoch: LogicalEpoch,
     physical_clock_hw: WallClockSec,
@@ -833,34 +671,44 @@ struct FullRuntimeDigest {
     prior_local: MapTelemetrySnapshot,
     live_public: MapTelemetrySnapshot,
     prior_public: MapTelemetrySnapshot,
-    resident_count: usize,
-    resident_slots: Vec<ExecutorSlotId>,
     pulses: Vec<Option<BoundaryPulse>>,
     step_counts: Vec<Option<u32>>,
-    dirty_flags: Vec<Option<bool>>,
     worldlines: Vec<Option<SpaceEpochHeader>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StorageDigest {
+    resident_count: usize,
+    resident_slots: Vec<ExecutorSlotId>,
+    dirty_flags: Vec<Option<bool>>,
     store_entries: BTreeMap<String, DormantSpaceState>,
 }
 
-fn capture_full_digest(rt: &Runtime, store: &FaultyMemStore) -> FullRuntimeDigest {
-    let loc = rt.whole_view(TelemetryScope::LocalInclusive);
-    let pub_v = rt.public_whole_view();
-    FullRuntimeDigest {
-        macro_epoch: loc.effective_macro_epoch(),
-        public_macro_epoch: pub_v.effective_macro_epoch(),
-        physical_clock_hw: loc.physical_clock().expect("local clock").high_water(),
-        live_local: *loc.live_telemetry(),
-        prior_local: *loc.prior_telemetry(),
-        live_public: *pub_v.live_telemetry(),
-        prior_public: *pub_v.prior_telemetry(),
-        resident_count: loc.resident_space_count().unwrap_or(0),
-        resident_slots: loc.resident_executor_slots().unwrap_or_default(),
-        pulses: map5(|id| loc.space_pulse(id).copied()),
-        step_counts: map5(|id| loc.space_step_count(id)),
-        dirty_flags: map5(|id| loc.space_is_dirty(id)),
-        worldlines: map5(|id| loc.space_epoch_header(id)),
-        store_entries: store.snapshot_entries(),
-    }
+fn capture_full_digest(rt: &Runtime, store: &TestMemStore) -> (LogicalDigest, StorageDigest) {
+    let (loc, pub_v) = (
+        rt.whole_view(TelemetryScope::LocalInclusive),
+        rt.public_whole_view(),
+    );
+    (
+        LogicalDigest {
+            macro_epoch: loc.effective_macro_epoch(),
+            public_macro_epoch: pub_v.effective_macro_epoch(),
+            physical_clock_hw: loc.physical_clock().expect("local clock").high_water(),
+            live_local: *loc.live_telemetry(),
+            prior_local: *loc.prior_telemetry(),
+            live_public: *pub_v.live_telemetry(),
+            prior_public: *pub_v.prior_telemetry(),
+            pulses: map5(|id| loc.space_pulse(id).copied()),
+            step_counts: map5(|id| loc.space_step_count(id)),
+            worldlines: map5(|id| loc.space_epoch_header(id)),
+        },
+        StorageDigest {
+            resident_count: loc.resident_space_count().unwrap_or(0),
+            resident_slots: loc.resident_executor_slots().unwrap_or_default(),
+            dirty_flags: map5(|id| loc.space_is_dirty(id)),
+            store_entries: snapshot_store(store),
+        },
+    )
 }
 
 fn gen_rollback_ops(seed: u64, len: usize) -> Vec<RollbackOp> {
@@ -882,28 +730,28 @@ fn gen_rollback_ops(seed: u64, len: usize) -> Vec<RollbackOp> {
 }
 
 fn run_rollback_invariant_check(ops: &[RollbackOp]) -> (Option<FailureReport>, usize) {
-    let bp = build_mixed_blueprint();
-    let origin = WallClockSec::new(1_760_000_000);
-    let tel = StaticTelemetrySource::new([2_500, 2_500]);
-    let store = FaultyMemStore::default();
+    let (bp, origin) = (build_mixed_blueprint(), WallClockSec::new(1_760_000_000));
+    let (tel, store) = (
+        StaticTelemetrySource::new([2_500, 2_500]),
+        TestMemStore::default(),
+    );
     let mut rt = mem_rt(&bp, store.clone(), 2, DecayUnitSec::new(60), origin);
-
     let (mut clock_sec, mut rolled_back_faults) = (origin.raw(), 0usize);
     for (idx, op) in ops.iter().enumerate() {
         let before = capture_full_digest(&rt, &store);
-        store.arm(false, false, false, None);
+        arm_store(&store, false, false, false, None);
         let mut hook = SelectiveSlotHook { fail_slot: None };
         match op.fault {
             FaultKind::None => {}
             FaultKind::SlotHook(slot) => hook.fail_slot = Some(ExecutorSlotId(slot)),
-            FaultKind::StoreSave => store.arm(true, false, false, None),
-            FaultKind::StoreLoad => store.arm(false, true, false, None),
+            FaultKind::StoreSave => arm_store(&store, true, false, false, None),
+            FaultKind::StoreLoad => arm_store(&store, false, true, false, None),
         }
         let next_sec = clock_sec.saturating_add(op.dt_sec);
         let inp = if op.space_idx == 4 {
-            make_confined_secret_input(op.sig, 64)
+            conf_in(op.sig, 64)
         } else {
-            make_public_input(op.sig, true, 32)
+            pub_in(op.sig, true, 32)
         };
         let res = step_rt(
             &mut rt,
@@ -914,48 +762,29 @@ fn run_rollback_invariant_check(ops: &[RollbackOp]) -> (Option<FailureReport>, u
             WallClockSec::new(next_sec),
             Some(&mut hook),
         );
-        store.arm(false, false, false, None);
-
+        arm_store(&store, false, false, false, None);
         match res {
             Ok(_) => clock_sec = next_sec,
             Err(_) => {
                 rolled_back_faults += 1;
-                let after = capture_full_digest(&rt, &store);
-                let logical_equal = after.macro_epoch == before.macro_epoch
-                    && after.public_macro_epoch == before.public_macro_epoch
-                    && after.physical_clock_hw == before.physical_clock_hw
-                    && after.live_local == before.live_local
-                    && after.prior_local == before.prior_local
-                    && after.live_public == before.live_public
-                    && after.prior_public == before.prior_public
-                    && after.pulses == before.pulses
-                    && after.step_counts == before.step_counts
-                    && after.worldlines == before.worldlines;
-                let storage_ok = match op.fault {
-                    FaultKind::StoreSave | FaultKind::StoreLoad | FaultKind::None => {
-                        after.resident_count == before.resident_count
-                            && after.resident_slots == before.resident_slots
-                            && after.dirty_flags == before.dirty_flags
-                            && after.store_entries == before.store_entries
-                    }
+                let (a_log, a_st) = capture_full_digest(&rt, &store);
+                let st_ok = match op.fault {
                     FaultKind::SlotHook(_) => (0..5usize).all(|sid| {
-                        !(before.dirty_flags[sid] == Some(true)
-                            && after.dirty_flags[sid] != Some(true)
+                        !(before.1.dirty_flags[sid] == Some(true)
+                            && a_st.dirty_flags[sid] != Some(true)
                             && rt
                                 .graph()
                                 .locator(SpaceId(sid as u32))
                                 .and_then(|l| l.state_rel.as_deref())
-                                .is_none_or(|r| !after.store_entries.contains_key(r)))
+                                .is_none_or(|r| !a_st.store_entries.contains_key(r)))
                     }),
+                    _ => a_st == before.1,
                 };
-                if !logical_equal || !storage_ok {
+                if a_log != before.0 || !st_ok {
                     return (
                         fail(
                             FailureKind::RollbackPolluted,
-                            format!(
-                                "op #{idx} ({:?}) polluted ({logical_equal}/{storage_ok})",
-                                op.fault
-                            ),
+                            format!("op #{idx} ({:?}) polluted", op.fault),
                         ),
                         rolled_back_faults,
                     );
@@ -977,9 +806,7 @@ fn dst_rollback_invariant_check() {
     assert!(total_faults > 0);
 }
 
-// ---------------------------------------------------------------------------
-// 4. TaintConfinementCheck (Triad Veto + Portable Dynamic-Secret Redaction)
-// ---------------------------------------------------------------------------
+// === 4. TaintConfinementCheck (Triad Veto + Portable Dynamic-Secret Redaction) ===
 
 #[derive(Debug, Clone)]
 struct TaintOp {
@@ -1004,15 +831,13 @@ fn gen_taint_ops(seed: u64, len: usize) -> Vec<TaintOp> {
 }
 
 fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
-    let bp = build_mixed_blueprint();
     let origin = WallClockSec::new(1_760_000_000);
-    let mut rt = eph_rt(&bp, 16, DecayUnitSec::new(60), origin);
-
+    let mut rt = eph_rt(&build_mixed_blueprint(), 16, DecayUnitSec::new(60), origin);
     let mut clock_sec = origin.raw();
     for (idx, op) in ops.iter().enumerate() {
         clock_sec = clock_sec.saturating_add(op.dt_sec);
         let inp = if op.space_idx == 4 {
-            let mut c = make_confined_secret_input(SECRET_CANARY_SIG, 80);
+            let mut c = conf_in(SECRET_CANARY_SIG, 80);
             if op.inject_untrusted {
                 c.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
             }
@@ -1022,7 +847,7 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
             }
             c
         } else {
-            let mut b = make_public_input(0x4444_1111, true, 64);
+            let mut b = pub_in(0x4444_1111, true, 64);
             if op.inject_secret {
                 b.observations[1].policy_tag |= POLICY_TAG_SECRET;
                 b.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
@@ -1032,49 +857,35 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
                 b.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
             }
             if op.request_egress {
-                b.scope.write_mask |= 1u16 << 3;
-                b.scope.read_mask |= 1u16 << 3;
-                b.observations[3].lacuna_code = LACUNA_CODE_INTERIOR;
-                b.observations[3].confidence_q7 = 100;
-                b.observations[3].policy_tag |= POLICY_TAG_EGRESS_SINK;
+                (b.scope.write_mask, b.scope.read_mask) =
+                    (b.scope.write_mask | 8, b.scope.read_mask | 8);
+                let o3 = &mut b.observations[3];
+                (o3.lacuna_code, o3.confidence_q7) = (LACUNA_CODE_INTERIOR, 100);
+                o3.policy_tag |= POLICY_TAG_EGRESS_SINK;
             }
             b
         };
-
         let pre_pub = capture_public_digest(&rt);
-        let res = dstep(
-            &mut rt,
-            (op.space_idx, 4),
-            &inp,
-            SECRET_CANARY_SIG,
-            WallClockSec::new(clock_sec),
-        );
-
+        let now = WallClockSec::new(clock_sec);
+        let res = dstep(&mut rt, (op.space_idx, 4), &inp, SECRET_CANARY_SIG, now);
+        let tl = |m: &str| fail(FailureKind::TaintLeak, format!("op #{idx}: {m}"));
         if op.space_idx != 4 && op.inject_secret {
             let exp = RuntimeError::ConfidentialInputInPortableSpace(SpaceId(op.space_idx));
             if res.as_ref().err() != Some(&exp) || capture_public_digest(&rt) != pre_pub {
-                return fail(
-                    FailureKind::TaintLeak,
-                    format!("op #{idx}: portable secret"),
-                );
+                return tl("portable secret");
             }
             continue;
         }
         let out = res.expect("taint step");
-        let bad_clear = op.space_idx == 4
+        let veto_miss = op.space_idx == 4
             && op.inject_untrusted
             && op.request_egress
             && (out.decision.action_clearance().is_some()
                 || out.decision.commit_clearance().is_some());
-        if bad_clear {
-            return fail(
-                FailureKind::TaintLeak,
-                format!("op #{idx}: triad clearance"),
-            );
+        if veto_miss {
+            return tl("triad clearance");
         }
-
-        let pv = rt.public_whole_view();
-        let c4 = SpaceId(4);
+        let (pv, c4) = (rt.public_whole_view(), SpaceId(4));
         let leaked = pv.is_space_visible(c4)
             || pv.space_name(c4).is_some()
             || pv.space_pulse(c4).is_some()
@@ -1092,10 +903,7 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
                 .iter()
                 .any(|e| e.locality_sig == SECRET_CANARY_SIG);
         if leaked {
-            return fail(
-                FailureKind::TaintLeak,
-                format!("op #{idx}: confined leaked"),
-            );
+            return tl("confined leaked");
         }
     }
     None
@@ -1110,9 +918,7 @@ fn dst_taint_confinement_check() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 5. BrokerProtectionCheck (Asymmetric Axes + Focus Floor + Tightest Parity)
-// ---------------------------------------------------------------------------
+// === 5. BrokerProtectionCheck (Asymmetric Axes + Focus Floor + Tightest Parity) ===
 
 #[derive(Debug, Clone)]
 struct BrokerTickOp {
@@ -1126,9 +932,9 @@ struct SimBrokerClient {
     space: SpaceId,
     axis_mask: u8,
     focused: bool,
-    floor_slots: usize,
-    elastic_slots: usize,
-    max_elastic_slots: usize,
+    floor: usize,
+    elastic: usize,
+    max_elastic: usize,
     tier: OffloadTier,
     sleeping: bool,
 }
@@ -1140,9 +946,9 @@ impl SimBrokerClient {
             space: SpaceId(space),
             axis_mask,
             focused,
-            floor_slots: slots.0,
-            elastic_slots: slots.1,
-            max_elastic_slots: slots.1,
+            floor: slots.0,
+            elastic: slots.1,
+            max_elastic: slots.1,
             tier: OffloadTier::Tier0,
             sleeping: false,
         }
@@ -1151,7 +957,7 @@ impl SimBrokerClient {
         if self.sleeping {
             0
         } else {
-            self.floor_slots + self.elastic_slots
+            self.floor + self.elastic
         }
     }
 }
@@ -1176,10 +982,10 @@ impl BrokerClient for SimBrokerClient {
         self.sleeping
     }
     fn reclaim_one(&mut self, axis: AxisId, _: BrokerRecencyView<'_>) -> ReclaimResult {
-        if (self.axis_mask & axis.bit()) == 0 || self.sleeping || self.elastic_slots == 0 {
+        if (self.axis_mask & axis.bit()) == 0 || self.sleeping || self.elastic == 0 {
             return ReclaimResult::AlreadyAtFloor;
         }
-        self.elastic_slots -= 1;
+        self.elastic -= 1;
         if self.tier == OffloadTier::Tier0 {
             self.tier = OffloadTier::Tier1;
         }
@@ -1189,7 +995,7 @@ impl BrokerClient for SimBrokerClient {
         if self.focused || self.sleeping {
             return false;
         }
-        (self.elastic_slots, self.sleeping, self.tier) = (0, true, OffloadTier::Tier2);
+        (self.elastic, self.sleeping, self.tier) = (0, true, OffloadTier::Tier2);
         true
     }
     fn restore_one(&mut self, axis: AxisId) -> bool {
@@ -1198,16 +1004,16 @@ impl BrokerClient for SimBrokerClient {
         }
         if self.sleeping {
             self.sleeping = false;
-            self.tier = if self.max_elastic_slots == 0 {
+            self.tier = if self.max_elastic == 0 {
                 OffloadTier::Tier0
             } else {
                 OffloadTier::Tier1
             };
             return true;
         }
-        if self.elastic_slots < self.max_elastic_slots {
-            self.elastic_slots += 1;
-            if self.elastic_slots == self.max_elastic_slots {
+        if self.elastic < self.max_elastic {
+            self.elastic += 1;
+            if self.elastic == self.max_elastic {
                 self.tier = OffloadTier::Tier0;
             }
             return true;
@@ -1241,54 +1047,41 @@ fn gen_broker_ops(seed: u64, len: usize) -> Vec<BrokerTickOp> {
 }
 
 fn brute_force_tightest_for_mask(snap: &AxisTelemetrySnapshot, mask: u8) -> Option<AxisId> {
-    let mut best: Option<(bool, bool, u8, usize)> = None;
-    for (idx, &e) in snap.axes.iter().enumerate().take(MAX_BROKER_AXES) {
-        if ((mask >> idx) & 1) == 0 || !e.observed {
-            continue;
-        }
-        let cand = (e.ceiling_or_fault, e.under_pressure, e.headroom_q7, idx);
-        let better = match best {
-            None => true,
-            Some(cur) => (cand.0, cand.1, !cand.2, !cand.3) > (cur.0, cur.1, !cur.2, !cur.3),
-        };
-        if better {
-            best = Some(cand);
-        }
-    }
-    best.and_then(|(_, _, _, idx)| AxisId::new(idx as u8))
+    snap.axes
+        .iter()
+        .enumerate()
+        .take(MAX_BROKER_AXES)
+        .filter(|&(i, e)| ((mask >> i) & 1) != 0 && e.observed)
+        .max_by_key(|&(i, e)| (e.ceiling_or_fault, e.under_pressure, !e.headroom_q7, !i))
+        .and_then(|(i, _)| AxisId::new(i as u8))
 }
 
-fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
-    let bp = build_mixed_blueprint();
-    let origin = WallClockSec::new(1_760_000_000);
-    let mut rt = eph_rt(&bp, 16, DecayUnitSec::DISABLED, origin)
+fn mk_broker_rt(bp: &GraphBlueprint, origin: WallClockSec, ev: u32, su: u32) -> Runtime {
+    eph_rt(bp, 16, DecayUnitSec::DISABLED, origin)
         .with_broker_policy(BrokerPolicy {
             pressure_enter_headroom_q7: 32,
             pressure_exit_headroom_q7: 64,
-            evict_hold: HoldTicks::new(2),
-            suspend_hold: HoldTicks::new(4),
+            evict_hold: HoldTicks::new(ev),
+            suspend_hold: HoldTicks::new(su),
             restore_hold: HoldTicks::new(2),
         })
-        .expect("valid policy");
+        .expect("valid policy")
+}
 
+fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
+    let origin = WallClockSec::new(1_760_000_000);
+    let mut rt = mk_broker_rt(&build_mixed_blueprint(), origin, 2, 4);
     let mut domains = [
         SimBrokerClient::new(1, 0, 0b0001, true, (2, 2)),
         SimBrokerClient::new(2, 1, 0b0010, false, (1, 2)),
         SimBrokerClient::new(3, 2, 0b0011, false, (1, 2)),
     ];
-
     for (tick, op) in ops.iter().enumerate() {
+        let bv = |msg: &str| fail(FailureKind::BrokerViolation, format!("tick #{tick}: {msg}"));
         if let Some(sid) = op.advance_space {
             let sig = 0x5555_0000 | sid;
             let now = origin.saturating_add_sec(tick as u64);
-            let _ = dstep(
-                &mut rt,
-                (sid, 2),
-                &make_public_input(sig, false, 0),
-                sig,
-                now,
-            )
-            .expect("advance");
+            let _ = dstep(&mut rt, (sid, 2), &pub_in(sig, false, 0), sig, now).expect("adv");
         }
         let readings: Vec<AxisReading> = op
             .readings
@@ -1296,25 +1089,20 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
             .map(|&(a, h, f)| AxisReading::new(AxisId::new(a).unwrap(), h, f))
             .collect();
         let dec = rt.arbitrate_resources(&readings, &mut domains);
-
-        if domains[0].sleeping || domains[0].total_slots() < domains[0].floor_slots {
-            return fail(FailureKind::BrokerViolation, format!("tick #{tick}: floor"));
+        if domains[0].sleeping || domains[0].total_slots() < domains[0].floor {
+            return bv("floor");
         }
-
         let (mut restored, mut pressured) = (Vec::new(), Vec::new());
         for action in &dec.actions {
             let (axis, cid, reason) = (action.axis(), action.client_id(), action.reason());
             let dom = domains.iter().find(|d| d.id == cid).unwrap();
             if reason.axis != axis {
-                return fail(
-                    FailureKind::BrokerViolation,
-                    format!("tick #{tick}: reason"),
-                );
+                return bv("reason");
             }
             match *action {
                 BrokerAction::EvictedElasticSlot { .. } | BrokerAction::SuspendClient { .. } => {
                     if (dom.axis_mask & axis.bit()) == 0 {
-                        return fail(FailureKind::BrokerViolation, format!("tick #{tick}: axis"));
+                        return bv("axis");
                     }
                     pressured.push(cid);
                 }
@@ -1323,10 +1111,7 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
                         || (dom.axis_mask & axis.bit()) == 0
                         || restored.contains(&cid)
                     {
-                        return fail(
-                            FailureKind::BrokerViolation,
-                            format!("tick #{tick}: restore"),
-                        );
+                        return bv("restore");
                     }
                     restored.push(cid);
                 }
@@ -1334,20 +1119,13 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
             }
         }
         if restored.iter().any(|rid| pressured.contains(rid)) {
-            return fail(
-                FailureKind::BrokerViolation,
-                format!("tick #{tick}: thrash"),
-            );
+            return bv("thrash");
         }
-
         let view = rt.public_whole_view();
         let snap = view.axis_telemetry();
         for mask in [0u8, 0b0001, 0b0010, 0b0011, 0b0101, 0b1111, u8::MAX] {
             if view.tightest_axis_for_mask(mask) != brute_force_tightest_for_mask(snap, mask) {
-                return fail(
-                    FailureKind::BrokerViolation,
-                    format!("tick #{tick}: tightest(0x{mask:02X})"),
-                );
+                return bv("tightest");
             }
         }
     }
@@ -1363,27 +1141,17 @@ fn dst_broker_protection_check() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 6. Shrinker Positive-Control Test
-// ---------------------------------------------------------------------------
-
 #[test]
 fn dst_shrinker_positive_control_reduces_synthetic_failure() {
     let mut ops: Vec<u32> = (100..164).collect();
-    ops[7] = 1;
-    ops[29] = 2;
-    ops[54] = 3;
-
+    (ops[7], ops[29], ops[54]) = (1, 2, 3);
     let check = |slice: &[u32]| -> Option<FailureReport> {
         let mut stage = 0u8;
         for &v in slice {
             if (stage == 0 && v == 1) || (stage == 1 && v == 2) {
                 stage += 1;
             } else if stage == 2 && v == 3 {
-                return fail(
-                    FailureKind::SyntheticTrigger,
-                    "ordered 1 -> 2 -> 3".to_string(),
-                );
+                return fail(FailureKind::SyntheticTrigger, "1 -> 2 -> 3".to_string());
             }
         }
         None
@@ -1395,55 +1163,51 @@ fn dst_shrinker_positive_control_reduces_synthetic_failure() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 7. CrossBoundaryLink + Timeless + ParentTurns + Faulted Telemetry DST Check
-// ---------------------------------------------------------------------------
+// === 7. CrossBoundaryLink + Timeless + ParentTurns + Faulted Telemetry DST Check ===
 
 fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
     let (hub, portable) = (make_hub_topo(), make_portable_egress_view_topo());
-    let mut timeless_topo = SpaceTopology::empty();
-    timeless_topo.port_count = 2;
-    timeless_topo.flags = TOPOLOGY_FLAG_TIMELESS;
-    timeless_topo.ports[0] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
-        RESTRICT_PINNED,
-        PORT_ROLE_ANCHOR | PORT_ROLE_TIMELESS,
-    );
-    timeless_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
-    timeless_topo.recompute_masks();
-    timeless_topo.lane_count = 1;
-    timeless_topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, 0);
-
+    let ps = [
+        port(
+            POLICY_TAG_PINNED_GUARD,
+            RESTRICT_PINNED,
+            PORT_ROLE_ANCHOR | PORT_ROLE_TIMELESS,
+        ),
+        port(0, 0, PORT_ROLE_TIMELESS),
+    ];
+    let timeless_topo = build_topo(TOPOLOGY_FLAG_TIMELESS, &ps, 0, false);
     let mut leaf_tl = portable;
-    leaf_tl.port_count = 5;
-    leaf_tl.ports[4] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    (leaf_tl.port_count, leaf_tl.ports[4]) = (5, port(0, 0, PORT_ROLE_TIMELESS));
     leaf_tl.recompute_masks();
     leaf_tl.lanes[0] = LaneSpec::new(0b1_1111, 0b0_0001, 64, LANE_FLAG_BYPASS_OK);
 
-    let mut fast_leaf = dst_space("fast_leaf", Some((1, 1)), leaf_tl, 0x3030_4040, 3, Some(3));
+    let mut fast_leaf = dst_space(
+        "fast_leaf",
+        Some((1, 1)),
+        leaf_tl,
+        (0x3030_4040, 3, Some(3)),
+    );
     fast_leaf.absence_mode = Some(AbsenceClockMode::ParentTurns(2));
     let mut tl_rules = dst_space(
         "timeless_rules",
         Some((0, 5)),
         timeless_topo,
-        0x4040_5050,
-        4,
-        Some(4),
+        (0x4040_5050, 4, Some(4)),
     );
-    tl_rules.role_flags = PORT_ROLE_TIMELESS;
-    tl_rules.temporal_kind = TemporalKind::Timeless;
-    tl_rules.absence_mode = None;
+    (
+        tl_rules.role_flags,
+        tl_rules.temporal_kind,
+        tl_rules.absence_mode,
+    ) = (PORT_ROLE_TIMELESS, TemporalKind::Timeless, None);
 
     GraphBlueprint {
         spaces: vec![
-            dst_space("root_hub", None, hub, 0x1010_2020, 1, Some(1)),
+            dst_space("root_hub", None, hub, (0x1010_2020, 1, Some(1))),
             dst_space(
                 "branch_mid",
                 Some((0, 4)),
                 portable,
-                0x2020_3030,
-                2,
-                Some(2),
+                (0x2020_3030, 2, Some(2)),
             ),
             fast_leaf,
             tl_rules,
@@ -1458,60 +1222,50 @@ fn build_timeless_cross_link_blueprint() -> GraphBlueprint {
 
 #[test]
 fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
-    let bp = build_timeless_cross_link_blueprint();
-    let origin = WallClockSec::new(1_770_000_000);
+    let (bp, origin, d60) = (
+        build_timeless_cross_link_blueprint(),
+        WallClockSec::new(1_770_000_000),
+        DecayUnitSec::new(60),
+    );
     let clean_tel = StaticTelemetrySource::new([4_000, 4_000]);
     let fault_tel = StaticTelemetrySource::with_faults([28_000, 4_000], [true, false]);
-
     for seed in configured_seeds().into_iter().take(8) {
         let mut rng = SplitMix64::new(seed ^ 0x5449_4D45);
-        let mut rt_p = mem_rt(
-            &bp,
-            FaultyMemStore::default(),
-            2,
-            DecayUnitSec::new(60),
+        let (mut rt_p, mut rt_u, mut now) = (
+            mem_rt(&bp, TestMemStore::default(), 2, d60, origin),
+            eph_rt(&bp, 8, d60, origin),
             origin,
         );
-        let mut rt_u = eph_rt(&bp, 8, DecayUnitSec::new(60), origin);
-
-        let mut now = origin;
         for step in 0..32u64 {
             now = now.saturating_add_sec(15);
-            let focus = rng.next_u32() % 3;
-            let sig = 0x5500_0001 ^ (rng.next_u32() & 0x00FF_FFFF);
-            let exterior = rng.chance(1, 2);
-            let conflict = if exterior {
+            let (focus, sig, ext) = (
+                rng.next_u32() % 3,
+                0x5500_0001 ^ (rng.next_u32() & 0x00FF_FFFF),
+                rng.chance(1, 2),
+            );
+            let conf = if ext {
                 (rng.next_u32() % 80 + 16) as u8
             } else {
                 0
             };
-            let inp = make_public_input(sig, exterior, conflict);
-            let tel = if step % 7 == 0 {
-                &fault_tel
-            } else {
-                &clean_tel
-            };
-            let out_p = step_rt(&mut rt_p, (focus, 6), &inp, sig, tel, now, None).expect("paged");
-            let out_u = step_rt(&mut rt_u, (focus, 6), &inp, sig, tel, now, None).expect("unpaged");
-            let key = |o: &liminika_runtime::StepOutcome| {
-                (o.pulse, o.absence_ticks, o.timeless_links_consulted)
-            };
-            assert_eq!(key(&out_p), key(&out_u), "seed={seed} step={step}: parity");
+            let inp = pub_in(sig, ext, conf);
+            let tel = [&clean_tel, &fault_tel][usize::from(step % 7 == 0)];
+            let p = step_rt(&mut rt_p, (focus, 6), &inp, sig, tel, now, None).expect("paged");
+            let u = step_rt(&mut rt_u, (focus, 6), &inp, sig, tel, now, None).expect("unpaged");
             assert_eq!(
-                rt_p.whole_view(TelemetryScope::LocalInclusive)
-                    .space_epoch_header(SpaceId(3))
-                    .unwrap()
-                    .local_epoch,
-                LogicalEpoch::ZERO
+                (p.pulse, p.absence_ticks, p.timeless_links_consulted),
+                (u.pulse, u.absence_ticks, u.timeless_links_consulted)
             );
+            let ep3 = rt_p
+                .whole_view(TelemetryScope::LocalInclusive)
+                .space_epoch_header(SpaceId(3));
+            assert_eq!(ep3.unwrap().local_epoch, LogicalEpoch::ZERO);
             assert_eq!(mmd_axes(&rt_p), mmd_axes(&rt_u));
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// 8. 22-Category Hit-Count Guard, LRU Metamorphic Invariance & Cold-Restart NI
-// ---------------------------------------------------------------------------
+// === 8. 22-Category Hit-Count Guard, LRU Metamorphic Invariance & Cold-Restart NI ===
 
 #[derive(Debug, Clone, Copy)]
 #[repr(usize)]
@@ -1547,120 +1301,133 @@ impl DstHitCounts {
     fn hit(&mut self, cat: HitCat, n: usize) {
         self.0[cat as usize] += n;
     }
-
     fn assert_all_hit(&self) -> Result<(), String> {
-        for (idx, &count) in self.0.iter().enumerate() {
-            if count == 0 {
-                return Err(format!(
-                    "DST Hit-Count Guard failed: cat #{idx} hit 0 times"
-                ));
+        self.0
+            .iter()
+            .enumerate()
+            .find(|&(_, &c)| c == 0)
+            .map_or(Ok(()), |(i, _)| Err(format!("DST Hit-Count cat #{i} = 0")))
+    }
+}
+
+fn check_verif(
+    res: Result<liminika_runtime::StepOutcome, RuntimeError>,
+    want: Option<StateVerificationFailure>,
+) {
+    match res.unwrap_err() {
+        RuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(g))) => {
+            if let Some(exp) = want {
+                assert_eq!(g, exp);
             }
         }
-        Ok(())
+        other => panic!("expected VerificationFailed({want:?}), got {other:?}"),
     }
+}
+
+fn bp_of(spaces: Vec<SpaceBlueprint>) -> GraphBlueprint {
+    GraphBlueprint {
+        spaces,
+        cross_links: Vec::new(),
+    }
+}
+
+fn mk_eph(
+    n: &str,
+    p: Option<(usize, u8)>,
+    topo: SpaceTopology,
+    sig: u32,
+    tag: u16,
+    loc: bool,
+) -> SpaceBlueprint {
+    let mut s = dst_space(n, p, topo, (sig, tag, None));
+    (s.is_local_only, s.page_locator.state_rel, s.absence_mode) = (loc, None, None);
+    s
+}
+
+fn p_ep(rt: &Runtime) -> LogicalEpoch {
+    rt.public_whole_view().effective_macro_epoch()
 }
 
 #[test]
 fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
-    let mut hits = DstHitCounts::default();
-    let origin = WallClockSec::new(1_780_000_000);
+    use HitCat::*;
+    let (mut hits, origin, d60, dis) = (
+        DstHitCounts::default(),
+        WallClockSec::new(1_780_000_000),
+        DecayUnitSec::new(60),
+        DecayUnitSec::DISABLED,
+    );
+    let (pub_sc, loc_sc) = (TelemetryScope::PublicOnly, TelemetryScope::LocalInclusive);
     let t = |s: u64| origin.saturating_add_sec(s);
     let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
+    let spub = |rt: &mut Runtime, f, sig, c, s| dstep_pub(rt, f, sig, c, t(s));
+    let eph4 = |b: &GraphBlueprint| eph_rt(b, 4, dis, origin);
+    let mmd = |rt: &Runtime| rt.public_whole_view().render_live_mermaid(MapFilter::All);
+    let loc_ep = |rt: &Runtime, id| {
+        rt.whole_view(loc_sc)
+            .space_epoch_header(SpaceId(id))
+            .unwrap()
+            .local_epoch
+    };
 
     // A. LRU capacity metamorphic invariance across `lru_cap ∈ {1, 2, 4, 16}`.
     let bp = build_mixed_blueprint();
-    let caps = [1usize, 2, 4, 16];
-    let stores: Vec<FaultyMemStore> = (0..caps.len()).map(|_| FaultyMemStore::default()).collect();
-    let mut rts: Vec<Runtime> = caps
-        .iter()
-        .enumerate()
-        .map(|(i, &cap)| mem_rt(&bp, stores[i].clone(), cap, DecayUnitSec::new(60), origin))
+    let mut rts: Vec<Runtime> = [1, 2, 4, 16]
+        .into_iter()
+        .map(|c| mem_rt(&bp, TestMemStore::default(), c, d60, origin))
         .collect();
-
-    let mut rng = SplitMix64::new(0x0D57_1204_CAFE_0001);
-    let mut now = origin;
+    let (mut rng, mut now) = (SplitMix64::new(0x0D57_1204_CAFE_0001), origin);
     for step in 0..40u64 {
         now = now.saturating_add_sec(20);
-        let focus = rng.next_u32() % 4;
-        let sig = 0x2200_0001 ^ (rng.next_u32() & 0x00FF_FFFF);
-        let exterior = (step % 3) != 0;
-        let inp = make_public_input(sig, exterior, if exterior { 36 } else { 0 });
-
+        let (focus, sig, ext) = (
+            rng.next_u32() % 4,
+            0x2200_0001 ^ (rng.next_u32() & 0x00FF_FFFF),
+            (step % 3) != 0,
+        );
+        let inp = pub_in(sig, ext, if ext { 36 } else { 0 });
         let mut base = None;
-        for rt in &mut rts {
+        for (i, rt) in rts.iter_mut().enumerate() {
             let out = dstep(rt, (focus, 6), &inp, sig, now).expect("lru step");
+            if i == 0 {
+                hits.hit(Eviction, out.evictions);
+            }
             if let Some(b) = base {
-                assert_eq!((out.pulse, out.absence_ticks), b, "step={step}: LRU diff");
+                assert_eq!((out.pulse, out.absence_ticks), b);
             } else {
                 base = Some((out.pulse, out.absence_ticks));
-                let cat = if (out.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0 {
-                    HitCat::NominalReturn
-                } else {
-                    HitCat::DynamicStep
-                };
-                hits.hit(cat, 1);
+                let nom = (out.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0;
+                hits.hit(if nom { NominalReturn } else { DynamicStep }, 1);
             }
         }
         let mmd0 = mmd_axes(&rts[0]);
-        for rt in &rts[1..] {
-            assert_eq!(mmd_axes(rt), mmd0);
-        }
-        hits.hit(HitCat::LruMetamorphicSteps, 1);
+        assert!(rts[1..].iter().all(|rt| mmd_axes(rt) == mmd0));
+        hits.hit(LruMetamorphicSteps, 1);
     }
-    hits.hit(HitCat::Eviction, stores[0].lock_inner().saves);
 
     // B. Corrupt persisted load (`VerificationFailed`) + partial save fault rollback.
-    let assert_verif = |res: Result<liminika_runtime::StepOutcome, RuntimeError>,
-                        want: Option<StateVerificationFailure>| {
-        match res.unwrap_err() {
-            RuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(g))) => {
-                if let Some(exp) = want {
-                    assert_eq!(g, exp);
-                }
-            }
-            other => panic!("expected VerificationFailed({want:?}), got {other:?}"),
-        }
-    };
-    let fstore = FaultyMemStore::default();
-    let mut frt = mem_rt(&bp, fstore.clone(), 1, DecayUnitSec::new(60), origin);
+    let fstore = TestMemStore::default();
+    let mut frt = mem_rt(&bp, fstore.clone(), 1, d60, origin);
     for sid in [0u32, 1] {
-        let _ = dstep_pub(&mut frt, sid, 0x3300_0000 | sid, 24, t(60)).unwrap();
+        let _ = spub(&mut frt, sid, 0x3300_0000 | sid, 24, 60).unwrap();
     }
-    let pre = (
-        frt.public_whole_view().effective_macro_epoch(),
-        mmd_axes(&frt),
-    );
-    fstore.arm(false, false, true, None);
-    assert_verif(dstep_pub(&mut frt, 0, 0x4400_0001, 40, t(120)), None);
-    assert_eq!(
-        (
-            frt.public_whole_view().effective_macro_epoch(),
-            mmd_axes(&frt)
-        ),
-        pre
-    );
-    hits.hit(HitCat::CorruptLoadReject, 1);
-    hits.hit(HitCat::RollbackPreserved, 1);
+    let pre = (p_ep(&frt), mmd_axes(&frt));
+    arm_store(&fstore, false, false, true, None);
+    check_verif(spub(&mut frt, 0, 0x4400_0001, 40, 120), None);
+    assert_eq!((p_ep(&frt), mmd_axes(&frt)), pre);
+    hits.hit(CorruptLoadReject, 1);
+    hits.hit(RollbackPreserved, 1);
 
-    fstore.arm(false, false, false, None);
-    let _ = dstep_pub(&mut frt, 2, 0x4400_0002, 20, t(180)).unwrap();
-    fstore.arm(false, false, false, Some(0));
+    arm_store(&fstore, false, false, false, None);
+    let _ = spub(&mut frt, 2, 0x4400_0002, 20, 180).unwrap();
+    arm_store(&fstore, false, false, false, Some(0));
     assert!(matches!(
         frt.flush_all().unwrap_err(),
         RuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))
     ));
-    hits.hit(HitCat::PartialSaveReject, 1);
+    hits.hit(PartialSaveReject, 1);
 
     // C. Multi-axis simultaneous `ceiling_or_fault` pressure oscillation & Tier-2 sleep/restore.
-    let mut brt = eph_rt(&bp, 8, DecayUnitSec::DISABLED, origin)
-        .with_broker_policy(BrokerPolicy {
-            pressure_enter_headroom_q7: 32,
-            pressure_exit_headroom_q7: 64,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(2),
-            restore_hold: HoldTicks::new(2),
-        })
-        .expect("valid broker policy");
+    let mut brt = mk_broker_rt(&bp, origin, 1, 2);
     let mut domains = [
         SimBrokerClient::new(1, 0, 0b0011, true, (2, 2)),
         SimBrokerClient::new(2, 1, 0b0011, false, (1, 1)),
@@ -1668,321 +1435,255 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     let (a0, a1) = (AxisId::new(0).unwrap(), AxisId::new(1).unwrap());
     for tick in 0..12usize {
         let (h0, h1, f) = if tick < 6 {
-            hits.hit(HitCat::MultiAxisWallFault, 1);
+            hits.hit(MultiAxisWallFault, 1);
             (8, 12, true)
         } else {
             (120, 120, false)
         };
-        let readings = [AxisReading::new(a0, h0, f), AxisReading::new(a1, h1, f)];
-        let dec = brt.arbitrate_resources(&readings, &mut domains);
-        assert!(!domains[0].sleeping && domains[0].total_slots() >= domains[0].floor_slots);
+        let dec = brt.arbitrate_resources(
+            &[AxisReading::new(a0, h0, f), AxisReading::new(a1, h1, f)],
+            &mut domains,
+        );
+        assert!(!domains[0].sleeping && domains[0].total_slots() >= domains[0].floor);
         for act in dec.actions {
             match act {
-                BrokerAction::SuspendClient { .. } => hits.hit(HitCat::Tier2Sleep, 1),
-                BrokerAction::RestoredOneSlot { .. } => hits.hit(HitCat::Tier2Restore, 1),
+                BrokerAction::SuspendClient { .. } => hits.hit(Tier2Sleep, 1),
+                BrokerAction::RestoredOneSlot { .. } => hits.hit(Tier2Restore, 1),
                 _ => {}
             }
         }
     }
 
     // D. Cross-space `observes` chain + full cold restart `PublicOnly` 0-bit non-interference.
-    let mut xlink_bp = build_timeless_cross_link_blueprint();
-    let confined_idx = xlink_bp.spaces.len() as u32;
+    let mut xbp = build_timeless_cross_link_blueprint();
+    let c_idx = xbp.spaces.len() as u32;
+    let ctopo = make_confined_secret_topo();
     let mut c_sp = dst_space(
         SECRET_CANARY_NAME,
         None,
-        make_confined_secret_topo(),
-        SECRET_CANARY_SIG,
-        9,
-        Some(99),
+        ctopo,
+        (SECRET_CANARY_SIG, 9, Some(99)),
     );
     c_sp.is_local_only = true;
-    xlink_bp.spaces.push(c_sp);
-
-    let (store_a, store_b) = (FaultyMemStore::default(), FaultyMemStore::default());
-    let mut rt_a = mem_rt(&xlink_bp, store_a.clone(), 2, DecayUnitSec::new(60), origin);
-    let mut rt_b = mem_rt(&xlink_bp, store_b.clone(), 2, DecayUnitSec::new(60), origin);
-    let leaf_in = make_public_input(0x6600_0001, true, 30);
+    xbp.spaces.push(c_sp);
+    let (st_a, st_b) = (TestMemStore::default(), TestMemStore::default());
+    let leaf_in = pub_in(0x6600_0001, true, 30);
+    let (mut rt_a, mut rt_b) = (
+        mem_rt(&xbp, st_a.clone(), 2, d60, origin),
+        mem_rt(&xbp, st_b.clone(), 2, d60, origin),
+    );
     for rt in [&mut rt_a, &mut rt_b] {
-        let out = dstep(rt, (2, 6), &leaf_in, 0x6600_0001, t(60)).unwrap();
-        hits.hit(HitCat::CrossSpaceObserves, out.timeless_links_consulted);
+        let o = dstep(rt, (2, 6), &leaf_in, 0x6600_0001, t(60)).unwrap();
+        hits.hit(CrossSpaceObserves, o.timeless_links_consulted);
     }
     for k in 0..4u64 {
-        let sig = SECRET_CANARY_SIG ^ (k as u32);
-        let _ = dstep_pub(&mut rt_b, confined_idx, sig, 60, t(60 + k)).unwrap();
+        let _ = spub(&mut rt_b, c_idx, SECRET_CANARY_SIG ^ (k as u32), 60, 60 + k).unwrap();
     }
     rt_a.flush_all().unwrap();
     rt_b.flush_all().unwrap();
-
-    let mut cold_a = mem_rt(&xlink_bp, store_a, 2, DecayUnitSec::new(60), t(180));
-    let mut cold_b = mem_rt(&xlink_bp, store_b, 2, DecayUnitSec::new(60), t(180));
-    let out_a = dstep(&mut cold_a, (2, 6), &leaf_in, 0x6600_0001, t(240)).unwrap();
-    let out_b = dstep(&mut cold_b, (2, 6), &leaf_in, 0x6600_0001, t(240)).unwrap();
-    assert_eq!(out_a.pulse, out_b.pulse);
-    assert_eq!(
-        cold_a.public_whole_view().effective_macro_epoch(),
-        cold_b.public_whole_view().effective_macro_epoch()
+    let (mut cold_a, mut cold_b) = (
+        mem_rt(&xbp, st_a, 2, d60, t(180)),
+        mem_rt(&xbp, st_b, 2, d60, t(180)),
     );
-    assert_eq!(mmd_axes(&cold_a), mmd_axes(&cold_b));
-    hits.hit(HitCat::ColdRestartNonInterference, 1);
+    let (oa, ob) = (
+        dstep(&mut cold_a, (2, 6), &leaf_in, 0x6600_0001, t(240)).unwrap(),
+        dstep(&mut cold_b, (2, 6), &leaf_in, 0x6600_0001, t(240)).unwrap(),
+    );
+    assert_eq!(
+        (oa.pulse, p_ep(&cold_a), mmd_axes(&cold_a)),
+        (ob.pulse, p_ep(&cold_b), mmd_axes(&cold_b))
+    );
+    hits.hit(ColdRestartNonInterference, 1);
 
     // E1..E6: Security-Transition Hit-Count Guards.
-    {
-        let mut sec_in = make_public_input(0x7700_0001, true, 32);
-        sec_in.observations[1].policy_tag |= POLICY_TAG_SECRET;
-        sec_in.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
-        let pre_pub = capture_public_digest(&cold_a);
-        assert_eq!(
-            dstep(&mut cold_a, (0, 6), &sec_in, 0x7700_0001, t(250)).unwrap_err(),
-            RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
-        );
-        assert_eq!(capture_public_digest(&cold_a), pre_pub);
-        hits.hit(HitCat::ConfidentialPortableReject, 1);
+    let mut sec_in = pub_in(0x7700_0001, true, 32);
+    sec_in.observations[1].policy_tag = POLICY_TAG_SECRET;
+    sec_in.observations[1].restrict_mask = RESTRICT_NO_EGRESS;
+    let pre_pub = capture_public_digest(&cold_a);
+    assert_eq!(
+        dstep(&mut cold_a, (0, 6), &sec_in, 0x7700_0001, t(250)).unwrap_err(),
+        RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+    );
+    assert_eq!(capture_public_digest(&cold_a), pre_pub);
+    hits.hit(ConfidentialPortableReject, 1);
 
-        let mut pub_parent_topo = make_hub_topo();
-        pub_parent_topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
-        pub_parent_topo.recompute_masks();
-        let mut p_par = dst_space("pub_parent", None, pub_parent_topo, 0x8800_0001, 1, None);
-        (p_par.page_locator.state_rel, p_par.absence_mode) = (None, None);
-        let mut c_child = dst_space(
-            "confined_child",
-            Some((0, 4)),
-            make_confined_secret_topo(),
-            0x8800_0001,
-            2,
-            None,
-        );
-        (
-            c_child.is_local_only,
-            c_child.page_locator.state_rel,
-            c_child.absence_mode,
-        ) = (true, None, None);
-        let u_bp = GraphBlueprint {
-            spaces: vec![p_par, c_child],
-            cross_links: Vec::new(),
-        };
-        let mut unfold_rt = eph_rt(&u_bp, 4, DecayUnitSec::DISABLED, origin);
-        let unf = dstep(
-            &mut unfold_rt,
-            (0, 6),
-            &make_public_input(0x8800_0001, false, 0),
-            0x8800_0001,
-            origin,
-        )
-        .unwrap();
-        assert!(unf.unfolded_children.is_empty());
-        assert_eq!(
-            unfold_rt
-                .whole_view(TelemetryScope::LocalInclusive)
-                .space_epoch_header(SpaceId(1))
-                .unwrap()
-                .local_epoch,
-            LogicalEpoch::ZERO
-        );
-        hits.hit(HitCat::ConfinedUnfoldBlocked, 1);
+    let mut hub_t = make_hub_topo();
+    hub_t.ports[3] = port(0, 0, PORT_ROLE_TEMPORAL);
+    hub_t.recompute_masks();
+    let u_bp = bp_of(vec![
+        mk_eph("pub_parent", None, hub_t, 0x8800_0001, 1, false),
+        mk_eph("confined_child", Some((0, 4)), ctopo, 0x8800_0001, 2, true),
+    ]);
+    let mut unfold_rt = eph4(&u_bp);
+    let pin_u = pub_in(0x8800_0001, false, 0);
+    let unf = dstep(&mut unfold_rt, (0, 6), &pin_u, 0x8800_0001, origin).unwrap();
+    assert!(unf.unfolded_children.is_empty() && loc_ep(&unfold_rt, 1) == LogicalEpoch::ZERO);
+    hits.hit(ConfinedUnfoldBlocked, 1);
 
-        let pt = make_portable_egress_view_topo();
-        let mk_p = |name: &str, sig: u32, tag: u16, slot: u32, local: bool| {
-            let mut s = dst_space(name, None, pt, sig, tag, Some(slot));
+    let pt = make_portable_egress_view_topo();
+    let part_bp = bp_of(
+        [
+            ("pub_a", 0x9100_0001, 1u16, 1u32, false),
+            ("pub_b", 0x9100_0002, 2, 2, false),
+            ("conf_a", 0x9200_0001, 3, 3, true),
+            ("conf_b", 0x9200_0002, 4, 4, true),
+        ]
+        .into_iter()
+        .map(|(n, sig, tag, slot, local)| {
+            let mut s = dst_space(n, None, pt, (sig, tag, Some(slot)));
             (s.is_local_only, s.absence_mode) = (local, None);
             s
-        };
-        let part_bp = GraphBlueprint {
-            spaces: vec![
-                mk_p("pub_a", 0x9100_0001, 1, 1, false),
-                mk_p("pub_b", 0x9100_0002, 2, 2, false),
-                mk_p("conf_a", 0x9200_0001, 3, 3, true),
-                mk_p("conf_b", 0x9200_0002, 4, 4, true),
-            ],
-            cross_links: Vec::new(),
-        };
-        let pstore = FaultyMemStore::default();
-        let mut prt = mem_rt(&part_bp, pstore.clone(), 1, DecayUnitSec::DISABLED, origin);
-        let _ = dstep_pub(&mut prt, 0, 0x9100_0001, 16, origin).unwrap();
-        let mut conf_evictions = 0usize;
-        for (k, cid) in [2u32, 3, 2].into_iter().enumerate() {
-            let sig = 0x9200_0001 + k as u32;
-            conf_evictions += dstep_pub(&mut prt, cid, sig, 20, t(10 + k as u64))
+        })
+        .collect(),
+    );
+    let pstore = TestMemStore::default();
+    let mut prt = mem_rt(&part_bp, pstore.clone(), 1, dis, origin);
+    let _ = spub(&mut prt, 0, 0x9100_0001, 16, 0).unwrap();
+    let conf_ev: usize = [2u32, 3, 2]
+        .into_iter()
+        .enumerate()
+        .map(|(k, c)| {
+            spub(&mut prt, c, 0x9200_0001 + k as u32, 20, 10 + k as u64)
                 .unwrap()
-                .evictions;
-        }
-        assert!(conf_evictions > 0 && prt.public_whole_view().public_resident_space_count() == 1);
-        assert_eq!(
-            dstep_pub(&mut prt, 0, 0x9100_0001, 16, t(20))
-                .unwrap()
-                .evictions,
-            0
-        );
-        hits.hit(HitCat::PublicPartitionNiEviction, conf_evictions);
+                .evictions
+        })
+        .sum();
+    assert!(conf_ev > 0 && prt.public_whole_view().public_resident_space_count() == 1);
+    assert_eq!(spub(&mut prt, 0, 0x9100_0001, 16, 20).unwrap().evictions, 0);
+    hits.hit(PublicPartitionNiEviction, conf_ev);
 
-        let ov_req = OverlaySpawnRequest::for_local_space(SpaceId(2), 0x9300_0001);
-        let ov = prt.spawn_ephemeral_overlay(ov_req).unwrap();
-        let ov_in = make_public_input(0x9300_0001, true, 24);
-        let _ = prt.step_ephemeral_overlay(ov, &ov_in, &telemetry).unwrap();
-        prt.delete_ephemeral_overlay_state(ov).unwrap();
-        assert_eq!(
-            prt.whole_view(TelemetryScope::LocalInclusive)
-                .has_overlay_residue(),
-            Some(false)
-        );
-        hits.hit(HitCat::OverlayLifecycle, 1);
+    let req2 = OverlaySpawnRequest::for_local_space(SpaceId(2), 0x9300_0001);
+    let ov = prt.spawn_ephemeral_overlay(req2).unwrap();
+    let _ = prt
+        .step_ephemeral_overlay(ov, &pub_in(0x9300_0001, true, 24), &telemetry)
+        .unwrap();
+    prt.delete_ephemeral_overlay_state(ov).unwrap();
+    assert_eq!(prt.whole_view(loc_sc).has_overlay_residue(), Some(false));
+    hits.hit(OverlayLifecycle, 1);
 
-        prt.flush_all().unwrap();
-        let pub_a = pstore.lock_inner().entries["state/pub_a.lmnkl"].clone();
-        pstore
-            .lock_inner()
-            .entries
-            .insert("state/pub_b.lmnkl".to_string(), pub_a);
-        assert_verif(
-            dstep_pub(&mut prt, 1, 0x9100_0002, 16, t(30)),
-            Some(StateVerificationFailure::SpaceBindingMismatch),
-        );
-        hits.hit(HitCat::SpaceBindingCrcMismatch, 1);
+    prt.flush_all().unwrap();
+    let pub_a = pstore.lock().entries["state/pub_a.lmnkl"].clone();
+    pstore
+        .lock()
+        .entries
+        .insert("state/pub_b.lmnkl".to_string(), pub_a);
+    check_verif(
+        spub(&mut prt, 1, 0x9100_0002, 16, 30),
+        Some(StateVerificationFailure::SpaceBindingMismatch),
+    );
+    hits.hit(SpaceBindingCrcMismatch, 1);
 
-        let (_, conf_a) = pstore.lock_inner().entries["state/conf_a.lmnkl"].clone();
-        let n1 = prt.graph().node(SpaceId(1)).unwrap();
-        let b1 = binding_bytes(SpaceBindingSpec {
-            blueprint_scope: &prt.graph().locator(SpaceId(1)).unwrap().blueprint_rel,
-            space_name: prt.graph().name(SpaceId(1)).unwrap(),
-            domain: n1.root_domain,
-            is_local_only: n1.is_local_only,
-        });
-        pstore
-            .lock_inner()
-            .entries
-            .insert("state/pub_b.lmnkl".to_string(), (b1, conf_a));
-        assert_verif(
-            dstep_pub(&mut prt, 1, 0x9100_0002, 16, t(40)),
-            Some(StateVerificationFailure::ConfidentialDowngradeDenied),
-        );
-        hits.hit(HitCat::ConfidentialDowngradeDenied, 1);
+    let (_, conf_a) = pstore.lock().entries["state/conf_a.lmnkl"].clone();
+    let n1 = prt.graph().node(SpaceId(1)).unwrap();
+    let b1 = binding_bytes(SpaceBindingSpec {
+        blueprint_scope: &prt.graph().locator(SpaceId(1)).unwrap().blueprint_rel,
+        space_name: prt.graph().name(SpaceId(1)).unwrap(),
+        domain: n1.root_domain,
+        is_local_only: n1.is_local_only,
+    });
+    pstore
+        .lock()
+        .entries
+        .insert("state/pub_b.lmnkl".to_string(), (b1, conf_a));
+    check_verif(
+        spub(&mut prt, 1, 0x9100_0002, 16, 40),
+        Some(StateVerificationFailure::ConfidentialDowngradeDenied),
+    );
+    hits.hit(ConfidentialDowngradeDenied, 1);
+
+    // F1..F4: RuntimeId isolation, PublicIngressRing NI, BroadcastProfile lockout, and multi-parent DAG.
+    let (mut rt_x, mut rt_y) = (eph4(&bp), eph4(&bp));
+    let mut ov_req = OverlaySpawnRequest::for_local_space(SpaceId(4), 0xA100_0001);
+    ov_req.min_strain_threshold = 0;
+    let foreign_ov = rt_x.spawn_ephemeral_overlay(ov_req).unwrap();
+    assert_eq!(
+        rt_y.step_ephemeral_overlay(foreign_ov, &pub_in(0xA100_0001, true, 16), &telemetry),
+        Err(OverlayError::RuntimeMismatch)
+    );
+    let (prof_x, _) = (rt_x.lock_broadcast_profile(), rt_y.lock_broadcast_profile());
+    assert_eq!(
+        prof_x.view(&rt_y).unwrap_err(),
+        BroadcastError::RuntimeMismatch
+    );
+    hits.hit(RuntimeIdCrossIsolation, 1);
+
+    let (mut pub_w, mut conf_w) = (eph4(&bp), eph4(&bp));
+    let (p_in, c_in) = (pub_in(0xB100_0001, true, 24), conf_in(0xB200_0001, 40));
+    for rt in [&mut pub_w, &mut conf_w] {
+        let _ = dstep(rt, (0, 6), &p_in, 0xB100_0001, origin).unwrap();
     }
+    let _ = dstep(&mut conf_w, (4, 6), &c_in, 0xB200_0001, t(5)).unwrap();
+    assert_eq!(
+        dstep(&mut conf_w, (0, 6), &c_in, 0xB200_0002, t(6)).unwrap_err(),
+        RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+    );
+    assert_eq!(
+        pub_w.public_ingress_ring().snapshot_entries(),
+        conf_w.public_ingress_ring().snapshot_entries()
+    );
+    assert_eq!(pub_w.public_ingress_ring().len(), 1);
+    assert_eq!(conf_w.confined_ingress_snapshot().unwrap().len(), 1);
+    hits.hit(PublicIngressRingNi, 1);
 
-    // F1..F4: RuntimeId isolation, BroadcastProfile lockout + 0-bit NI, PublicIngressRing NI,
-    // and multi-parent diamond DAG + WindowFrame + Recall isolation.
-    {
-        let mut rt_x = eph_rt(&bp, 4, DecayUnitSec::DISABLED, origin);
-        let mut rt_y = eph_rt(&bp, 4, DecayUnitSec::DISABLED, origin);
-        let mut ov_req = OverlaySpawnRequest::for_local_space(SpaceId(4), 0xA100_0001);
-        ov_req.min_strain_threshold = 0;
-        let foreign_ov = rt_x.spawn_ephemeral_overlay(ov_req).unwrap();
-        let ov_in = make_public_input(0xA100_0001, true, 16);
-        assert_eq!(
-            rt_y.step_ephemeral_overlay(foreign_ov, &ov_in, &telemetry),
-            Err(OverlayError::RuntimeMismatch)
-        );
-        let (prof_x, _prof_y) = (rt_x.lock_broadcast_profile(), rt_y.lock_broadcast_profile());
-        assert_eq!(
-            prof_x.view(&rt_y).unwrap_err(),
-            BroadcastError::RuntimeMismatch
-        );
-        hits.hit(HitCat::RuntimeIdCrossIsolation, 1);
+    let (ppub, pconf) = (
+        pub_w.lock_broadcast_profile(),
+        conf_w.lock_broadcast_profile(),
+    );
+    assert!(conf_w.confined_ingress_snapshot().is_none());
+    let (vp, vc) = (ppub.view(&pub_w).unwrap(), pconf.view(&conf_w).unwrap());
+    assert_eq!(
+        (vp.effective_macro_epoch(), mmd(&pub_w)),
+        (vc.effective_macro_epoch(), mmd(&conf_w))
+    );
+    assert_eq!(
+        vp.render_live_mermaid(MapFilter::All),
+        vc.render_live_mermaid(MapFilter::All)
+    );
+    assert_eq!(
+        dstep(&mut pub_w, (4, 6), &c_in, 0xB200_0003, t(10)).unwrap_err(),
+        RuntimeError::BroadcastLockoutActive(SpaceId(4))
+    );
+    hits.hit(BroadcastLockoutAndNi, 1);
 
-        let mut pub_w = eph_rt(&bp, 4, DecayUnitSec::DISABLED, origin);
-        let mut conf_w = eph_rt(&bp, 4, DecayUnitSec::DISABLED, origin);
-        let pub_in = make_public_input(0xB100_0001, true, 24);
-        let conf_in = make_confined_secret_input(0xB200_0001, 40);
-        for rt in [&mut pub_w, &mut conf_w] {
-            let _ = dstep(rt, (0, 6), &pub_in, 0xB100_0001, origin).unwrap();
-        }
-        let _ = dstep(&mut conf_w, (4, 6), &conf_in, 0xB200_0001, t(5)).unwrap();
-        assert_eq!(
-            dstep(&mut conf_w, (0, 6), &conf_in, 0xB200_0002, t(6)).unwrap_err(),
-            RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
-        );
-        assert_eq!(
-            pub_w.public_ingress_ring().snapshot_entries(),
-            conf_w.public_ingress_ring().snapshot_entries()
-        );
-        assert_eq!(
-            (
-                pub_w.public_ingress_ring().len(),
-                conf_w.confined_ingress_snapshot().unwrap().len(),
-            ),
-            (1, 1)
-        );
-        hits.hit(HitCat::PublicIngressRingNi, 1);
-
-        let (prof_pub, prof_conf) = (
-            pub_w.lock_broadcast_profile(),
-            conf_w.lock_broadcast_profile(),
-        );
-        assert!(conf_w.confined_ingress_snapshot().is_none());
-        let (vp, vc) = (
-            prof_pub.view(&pub_w).unwrap(),
-            prof_conf.view(&conf_w).unwrap(),
-        );
-        assert_eq!(vp.effective_macro_epoch(), vc.effective_macro_epoch());
-        assert_eq!(
-            vp.render_live_mermaid(MapFilter::All),
-            vc.render_live_mermaid(MapFilter::All)
-        );
-        assert_eq!(
-            dstep(&mut pub_w, (4, 6), &conf_in, 0xB200_0003, t(10)).unwrap_err(),
-            RuntimeError::BroadcastLockoutActive(SpaceId(4))
-        );
-        hits.hit(HitCat::BroadcastLockoutAndNi, 1);
-
-        let mut dag_hub = make_hub_topo();
-        dag_hub.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
-        dag_hub.recompute_masks();
-        let mk_dag = |name: &str, sig: u32, tag: u16, topo: SpaceTopology, local: bool| {
-            let mut s = dst_space(name, None, topo, sig, tag, None);
-            s.is_local_only = local;
-            s.page_locator.blueprint_rel = "dag.lmnk".to_string();
-            s.page_locator.state_rel = None;
-            s.absence_mode = None;
-            s.root_domain = Some(RootDomain::State);
-            s
-        };
-        let mut join = mk_dag("dag_join", 0xC100_0003, 3, dag_hub, false);
-        join.parents = vec![
-            ParentBinding { parent: 0, port: 4 },
-            ParentBinding { parent: 1, port: 4 },
-        ];
-        (join.required_parent_mask, join.role_flags) = (0b01, PORT_ROLE_SUBSPACE);
-        let dag_bp = GraphBlueprint {
-            spaces: vec![
-                mk_dag("dag_a", 0xC100_0001, 1, dag_hub, false),
-                mk_dag("dag_b", 0xC100_0002, 2, dag_hub, false),
-                join,
-                mk_dag(
-                    "dag_conf",
-                    0xC100_0004,
-                    4,
-                    make_confined_secret_topo(),
-                    true,
-                ),
-            ],
-            cross_links: Vec::new(),
-        };
-        let mut dag_rt = eph_rt(&dag_bp, 4, DecayUnitSec::DISABLED, origin);
-        let pub_sc = TelemetryScope::PublicOnly;
-        assert!(
-            dag_rt
-                .focus_window_and_release(SpaceId(3), 4, pub_sc)
-                .is_err()
-        );
-        let _ = dag_rt
-            .focus_window_and_release(SpaceId(2), 4, pub_sc)
-            .unwrap();
-        let win = dag_rt.active_window(pub_sc);
-        assert!(
-            [0, 1, 2]
-                .into_iter()
-                .all(|i| win.iter().any(|e| e.space_id == SpaceId(i)))
-                && win.iter().all(|e| e.space_id != SpaceId(3))
-        );
-        let _ = dstep_pub(&mut dag_rt, 2, 0xC100_0003, 16, origin).unwrap();
-        let q = RecallQuery::by_locality_sig(0xC100_0004, 0, 4);
-        assert!(
-            dag_rt
-                .recall_public_dormant(q)
-                .iter()
-                .all(|c| c.space_id != SpaceId(3))
-        );
-        hits.hit(HitCat::MultiParentDagProvenanceWindowRecall, 1);
-    }
+    let mk_dag = |n: &str, sig, tag, topo, local| {
+        let mut s = mk_eph(n, None, topo, sig, tag, local);
+        (s.page_locator.blueprint_rel, s.root_domain) =
+            ("dag.lmnk".to_string(), Some(RootDomain::State));
+        s
+    };
+    let mut join = mk_dag("dag_join", 0xC100_0003, 3, hub_t, false);
+    join.parents = vec![
+        ParentBinding { parent: 0, port: 4 },
+        ParentBinding { parent: 1, port: 4 },
+    ];
+    (join.required_parent_mask, join.role_flags) = (0b01, PORT_ROLE_SUBSPACE);
+    let dag_bp = bp_of(vec![
+        mk_dag("dag_a", 0xC100_0001, 1, hub_t, false),
+        mk_dag("dag_b", 0xC100_0002, 2, hub_t, false),
+        join,
+        mk_dag("dag_conf", 0xC100_0004, 4, ctopo, true),
+    ]);
+    let mut dag_rt = eph4(&dag_bp);
+    assert_eq!(
+        dag_rt
+            .focus_window_and_release(SpaceId(3), 4, pub_sc)
+            .unwrap_err(),
+        WindowFocusError::FocusInaccessibleInScope(SpaceId(3))
+    );
+    let _ = dag_rt
+        .focus_window_and_release(SpaceId(2), 4, pub_sc)
+        .unwrap();
+    let win = dag_rt.active_window(pub_sc);
+    assert!(
+        [0, 1, 2]
+            .into_iter()
+            .all(|i| win.iter().any(|e| e.space_id == SpaceId(i)))
+    );
+    assert!(win.iter().all(|e| e.space_id != SpaceId(3)));
+    let _ = spub(&mut dag_rt, 2, 0xC100_0003, 16, 0).unwrap();
+    let rec = dag_rt.recall_public_dormant(RecallQuery::by_locality_sig(0xC100_0004, 0, 4));
+    assert!(rec.iter().all(|c| c.space_id != SpaceId(3)));
+    hits.hit(MultiParentDagProvenanceWindowRecall, 1);
 
     hits.assert_all_hit().expect("DST Hit-Count Guard");
     assert!(DstHitCounts::default().assert_all_hit().is_err());

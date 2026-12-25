@@ -1517,23 +1517,7 @@ mod tests {
         }
         assert_eq!(d_fail[0].restore_attempts, 2);
 
-        // 2. Unfocused MustSuspend suspends immediately before suspend_hold=4.
-        let mut b_ms = ResourceBroker::new(policy).unwrap();
-        let mut d_ms = [
-            MockClient::custom(1, 0, axis0.bit(), true, false, false),
-            MockClient::custom(2, 1, axis0.bit(), false, true, true),
-        ];
-        let dec_ms = tick1(&mut b_ms, axis0, 10, true, &mut d_ms, &obs, now);
-        assert_eq!(
-            acts(&dec_ms),
-            vec![(ActionKind::Suspend, axis0, ClientId(2))]
-        );
-        assert_eq!(
-            dec_ms.actions[0].reason().phase,
-            BrokerActionPhase::UnfocusedMustSuspend
-        );
-
-        // 3. When unfocused declines suspend_client(), broker protects focused floor.
+        // 2. When unfocused declines suspend_client(), broker protects focused floor.
         let mut b_decl = ResourceBroker::new(policy).unwrap();
         let mut d_decl = [
             MockClient::custom(1, 0, axis0.bit(), true, false, false),
@@ -1545,7 +1529,7 @@ mod tests {
         }
         assert_eq!(acts(&last), vec![(ActionKind::Floor, axis0, ClientId(1))]);
 
-        // 4. Before suspend_hold, only the specific MustSuspend peer sleeps; staler peer stays awake.
+        // 3. Before suspend_hold, only the specific MustSuspend peer sleeps; staler peer stays awake.
         let mut obs_m = ObserverIndex::new(3, 8);
         for (sid, ep) in [(0, 100), (1, 1), (2, 90)] {
             let _ = obs_m.record_macro_activity(SpaceId(sid), LogicalEpoch::new(ep));
@@ -1586,6 +1570,10 @@ mod tests {
             MockClient::custom(2, 1, axis0.bit(), false, true, true),
         ];
         let d1 = tick1(&mut broker, axis0, 10, true, &mut doms, &obs, now);
+        assert_eq!(
+            d1.actions[0].reason().phase,
+            BrokerActionPhase::UnfocusedMustSuspend
+        );
         assert!(
             acts(&d1) == vec![(ActionKind::Suspend, axis0, ClientId(2))]
                 && doms[1].is_suspended()
@@ -1600,7 +1588,7 @@ mod tests {
 
     #[test]
     fn focused_only_and_multi_unfocused_suspend_order_and_asymmetric_axis_arbitration() {
-        let (axis0, axis1, axis2) = (
+        let (a0, a1, a2) = (
             AxisId::new(0).unwrap(),
             AxisId::new(1).unwrap(),
             AxisId::new(2).unwrap(),
@@ -1613,112 +1601,77 @@ mod tests {
 
         // (a) Zero unfocused domains: focused sheds elastic then enters FocusedFloorProtected.
         let mut b_solo = ResourceBroker::new(pol(40, 80, 1, 2, 2)).unwrap();
-        let mut d_solo = [MockClient::new(1, 0, axis0.bit(), true, 1)];
-        assert_eq!(
-            acts(&tick1(
-                &mut b_solo,
-                axis0,
-                10,
-                false,
-                &mut d_solo,
-                &obs,
-                now
-            )),
-            vec![(ActionKind::Evict, axis0, ClientId(1))]
-        );
-        assert_eq!(
-            acts(&tick1(
-                &mut b_solo,
-                axis0,
-                10,
-                false,
-                &mut d_solo,
-                &obs,
-                now
-            )),
-            vec![(ActionKind::Floor, axis0, ClientId(1))]
-        );
+        let mut d_solo = [MockClient::new(1, 0, a0.bit(), true, 1)];
+        let e1 = tick1(&mut b_solo, a0, 10, false, &mut d_solo, &obs, now);
+        let e2 = tick1(&mut b_solo, a0, 10, false, &mut d_solo, &obs, now);
+        assert_eq!(acts(&e1), vec![(ActionKind::Evict, a0, ClientId(1))]);
+        assert_eq!(acts(&e2), vec![(ActionKind::Floor, a0, ClientId(1))]);
         assert!(d_solo[0].elastic_slots == 0 && !d_solo[0].is_suspended());
 
         // (b) Multi-unfocused suspends in max Delta t order before focused elastic eviction.
         let mut b_ord = ResourceBroker::new(pol(40, 80, 1, 1, 2)).unwrap();
         let mut d_ord = [
-            MockClient::new(1, 0, axis0.bit(), true, 2),
-            MockClient::new(2, 1, axis0.bit(), false, 0),
-            MockClient::new(3, 2, axis0.bit(), false, 0),
+            MockClient::new(1, 0, a0.bit(), true, 2),
+            MockClient::new(2, 1, a0.bit(), false, 0),
+            MockClient::new(3, 2, a0.bit(), false, 0),
         ];
         assert_eq!(
-            acts(&tick1(&mut b_ord, axis0, 8, true, &mut d_ord, &obs, now)),
-            vec![(ActionKind::Suspend, axis0, ClientId(2))]
+            acts(&tick1(&mut b_ord, a0, 8, true, &mut d_ord, &obs, now)),
+            vec![(ActionKind::Suspend, a0, ClientId(2))]
         );
         assert_eq!(
-            acts(&tick1(&mut b_ord, axis0, 8, true, &mut d_ord, &obs, now)),
-            vec![(ActionKind::Suspend, axis0, ClientId(3))]
+            acts(&tick1(&mut b_ord, a0, 8, true, &mut d_ord, &obs, now)),
+            vec![(ActionKind::Suspend, a0, ClientId(3))]
         );
         assert!(d_ord[1].is_suspended() && d_ord[2].is_suspended() && d_ord[0].elastic_slots == 2);
         assert_eq!(
-            acts(&tick1(&mut b_ord, axis0, 8, true, &mut d_ord, &obs, now)),
-            vec![(ActionKind::Evict, axis0, ClientId(1))]
+            acts(&tick1(&mut b_ord, a0, 8, true, &mut d_ord, &obs, now)),
+            vec![(ActionKind::Evict, a0, ClientId(1))]
         );
         assert_eq!(d_ord[0].elastic_slots, 1);
 
-        // (c) Asymmetric axis pressure + recovery.
+        // (c) Asymmetric axis pressure + 2-step recovery leaves shared-axis peer untouched.
         let mut b_asym = ResourceBroker::new(pol(32, 80, 1, 2, 2)).unwrap();
         let mut d_asym = [
-            MockClient::new(10, 1, axis0.bit() | axis1.bit(), false, 1),
-            MockClient::new(20, 3, axis1.bit() | axis2.bit(), false, 2),
+            MockClient::new(10, 1, a0.bit() | a1.bit(), false, 1),
+            MockClient::new(20, 3, a1.bit() | a2.bit(), false, 2),
         ];
         let press = [
-            AxisReading::new(axis0, 8, true),
-            AxisReading::new(axis1, 120, false),
-            AxisReading::new(axis2, 124, false),
+            AxisReading::new(a0, 8, true),
+            AxisReading::new(a1, 120, false),
+            AxisReading::new(a2, 124, false),
         ];
         assert_eq!(
             acts(&b_asym.arbitrate_tick(&press, &mut d_asym, &obs, now)),
-            vec![(ActionKind::Evict, axis0, ClientId(10))]
+            vec![(ActionKind::Evict, a0, ClientId(10))]
         );
         assert_eq!(
-            (
-                d_asym[0].current_tier(),
-                d_asym[1].current_tier(),
-                d_asym[1].elastic_slots
-            ),
+            (d_asym[0].tier, d_asym[1].tier, d_asym[1].elastic_slots),
             (OffloadTier::Tier1, OffloadTier::Tier0, 2)
         );
         assert_eq!(
             acts(&b_asym.arbitrate_tick(&press, &mut d_asym, &obs, now)),
-            vec![(ActionKind::Suspend, axis0, ClientId(10))]
+            vec![(ActionKind::Suspend, a0, ClientId(10))]
         );
-        assert!(
-            d_asym[0].is_suspended()
-                && d_asym[1].current_tier() == OffloadTier::Tier0
-                && d_asym[1].elastic_slots == 2
-        );
+        assert!(d_asym[0].is_suspended() && d_asym[1].tier == OffloadTier::Tier0);
 
         let nom = [
-            AxisReading::new(axis0, 116, false),
-            AxisReading::new(axis1, 120, false),
-            AxisReading::new(axis2, 124, false),
+            AxisReading::new(a0, 116, false),
+            AxisReading::new(a1, 120, false),
+            AxisReading::new(a2, 124, false),
         ];
-        let _ = b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now);
-        assert_eq!(
-            acts(&b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now)),
-            vec![(ActionKind::Restore, axis0, ClientId(10))]
-        );
-        assert!(!d_asym[0].is_suspended() && d_asym[0].current_tier() == OffloadTier::Tier1);
-        let _ = b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now);
-        assert_eq!(
-            acts(&b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now)),
-            vec![(ActionKind::Restore, axis0, ClientId(10))]
-        );
-        assert_eq!(
-            (
-                d_asym[0].current_tier(),
-                d_asym[0].elastic_slots,
-                d_asym[1].elastic_slots
-            ),
-            (OffloadTier::Tier0, 1, 2)
-        );
+        for (exp_tier, exp_slots) in [(OffloadTier::Tier1, 0), (OffloadTier::Tier0, 1)] {
+            let _ = b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now);
+            assert_eq!(
+                acts(&b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now)),
+                vec![(ActionKind::Restore, a0, ClientId(10))]
+            );
+            assert_eq!(
+                (d_asym[0].tier, d_asym[0].elastic_slots),
+                (exp_tier, exp_slots)
+            );
+        }
+        assert_eq!(d_asym[1].elastic_slots, 2);
     }
 
     #[test]

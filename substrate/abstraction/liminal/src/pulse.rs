@@ -311,6 +311,57 @@ mod tests {
             assert!(!bad_tag.validate_invariants());
         }
 
+        // Negative controls for remaining validate_invariants() clauses:
+        // state_code upper bits, trigger_code bound, pressure_q15 bound, Q7_UNIT bounds,
+        // Q7_MAX bounds, taint_restrict_mask forbidden bits, and NO_LANE_SELECTED + active mask.
+        for bad_state in [0x10u8, 0x80u8, !PULSE_STATE_MASK] {
+            let mut m = BoundaryPulse::zeroed();
+            m.state_code = bad_state;
+            assert!(!m.validate_invariants());
+        }
+        let mut bad_trigger = BoundaryPulse::zeroed();
+        bad_trigger.trigger_code = PULSE_TRIGGER_FAULT + 1;
+        assert!(!bad_trigger.validate_invariants());
+
+        let mut ok_pressure = BoundaryPulse::zeroed();
+        ok_pressure.pressure_q15 = Q15_UNIT;
+        assert!(ok_pressure.validate_invariants());
+        let mut bad_pressure = BoundaryPulse::zeroed();
+        bad_pressure.pressure_q15 = Q15_UNIT + 1;
+        assert!(!bad_pressure.validate_invariants());
+
+        for mutate in [
+            |m: &mut BoundaryPulse| m.headroom_q7 = Q7_UNIT + 1,
+            |m: &mut BoundaryPulse| m.deficit_q7 = Q7_UNIT + 1,
+            |m: &mut BoundaryPulse| m.confidence_q7 = Q7_UNIT + 1,
+            |m: &mut BoundaryPulse| m.conflict_q7 = Q7_MAX + 1,
+            |m: &mut BoundaryPulse| m.residual_q7 = Q7_MAX + 1,
+            |m: &mut BoundaryPulse| m.tension_q7 = Q7_MAX + 1,
+        ] {
+            let mut m = BoundaryPulse::zeroed();
+            mutate(&mut m);
+            assert!(!m.validate_invariants());
+        }
+
+        let mut ok_taint = BoundaryPulse::zeroed();
+        ok_taint.taint_restrict_mask = RESTRICT_UPWARD_TAINT_MASK;
+        assert!(ok_taint.validate_invariants());
+        for bad_taint in [!RESTRICT_UPWARD_TAINT_MASK, 0x01u8, 0x80u8] {
+            if (bad_taint & !RESTRICT_UPWARD_TAINT_MASK) != 0 {
+                let mut m = BoundaryPulse::zeroed();
+                m.taint_restrict_mask = bad_taint;
+                assert!(!m.validate_invariants());
+            }
+        }
+
+        let mut ok_no_lane = BoundaryPulse::zeroed();
+        ok_no_lane.primary_lane = NO_LANE_SELECTED;
+        assert!(ok_no_lane.validate_invariants());
+        let mut bad_no_lane = BoundaryPulse::zeroed();
+        bad_no_lane.primary_lane = NO_LANE_SELECTED;
+        bad_no_lane.active_lane_mask = 1;
+        assert!(!bad_no_lane.validate_invariants());
+
         for idx in 0..PULSE_RESERVED_LEN {
             let mut bad_res = BoundaryPulse::zeroed();
             bad_res.reserved[idx] = 1;

@@ -302,7 +302,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "Admits authenticated A/B sealed slots and portable archives over abstract ports; ",
             "rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries"
         ),
-        + (F_CODEC_PIPE, "exhaustive_25_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense"),
+        + (F_CODEC_PIPE, "exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense"),
         - (F_CODEC_PKG, "canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts"),
     ),
     cell!(

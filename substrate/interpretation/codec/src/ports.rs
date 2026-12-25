@@ -1566,10 +1566,18 @@ mod tests {
         assert_eq!(launch.epoch(), 7);
 
         let action_c = action_opt.expect("clean action clearance");
-        let permit = EgressPermit::from_action_clearance(action_c, 0x5678, true)
+        let mut permit = EgressPermit::from_action_clearance(action_c, 0x5678, true)
             .expect("valid egress permit");
         assert_eq!(permit.topology_crc32(), 0x5678);
         assert!(permit.is_public_only());
+        // Linear retry budget conservation: exactly MAX_EGRESS_EXTRA_ATTEMPTS leaves, each 0-retry.
+        for _ in 0..MAX_EGRESS_EXTRA_ATTEMPTS {
+            let mut leaf = permit.take_retry_permit().expect("egress retry leaf");
+            assert_eq!(leaf.topology_crc32(), 0x5678);
+            assert!(leaf.is_public_only());
+            assert!(leaf.take_retry_permit().is_none());
+        }
+        assert!(permit.take_retry_permit().is_none());
 
         // Negative controls: zero CRC32, zero epoch, mismatched bound_epoch, and tainted internal
         // clearances (SECRET / LOCAL_ONLY / RESTRICT_NO_EGRESS / RESTRICT_LOCAL_ONLY) MUST fail
@@ -1636,6 +1644,27 @@ mod tests {
             LoopbackConfinedPermit::from_action_clearance(confined_act.unwrap(), 0x5678)
                 .expect("confined action clearance mints LoopbackConfinedPermit");
         assert_eq!(confined_permit.topology_crc32(), 0x5678);
+        // split_for_turn() yields disjoint inference (2 extra retries) and erase (1 secondary)
+        // permits whose leaves cannot amplify further.
+        let (mut inf_permit, mut erase_permit) = confined_permit.split_for_turn();
+        assert_eq!(inf_permit.topology_crc32(), 0x5678);
+        assert_eq!(erase_permit.topology_crc32(), 0x5678);
+        for _ in 0..MAX_CONFINED_INFERENCE_EXTRA_ATTEMPTS {
+            let mut leaf = inf_permit
+                .take_retry_permit()
+                .expect("confined inference retry leaf");
+            assert_eq!(leaf.topology_crc32(), 0x5678);
+            assert!(leaf.take_retry_permit().is_none());
+        }
+        assert!(inf_permit.take_retry_permit().is_none());
+        for _ in 0..MAX_CONFINED_ERASE_EXTRA_ATTEMPTS {
+            let mut leaf = erase_permit
+                .take_secondary_erase_permit()
+                .expect("secondary erase leaf");
+            assert_eq!(leaf.topology_crc32(), 0x5678);
+            assert!(leaf.take_secondary_erase_permit().is_none());
+        }
+        assert!(erase_permit.take_secondary_erase_permit().is_none());
         let (confined_zero_crc, _) = step_clearances(
             liminika_liminal::PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
             RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,

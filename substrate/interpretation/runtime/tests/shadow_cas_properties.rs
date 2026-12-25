@@ -1,7 +1,7 @@
 // name: substrate/interpretation/runtime/tests/shadow_cas_properties.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Permanent deterministic property and adversarial regression tests for Phase 2B:
+//! Permanent deterministic property and adversarial regression tests for Tree-Borrows CAS and Shadow:
 //! 1. Tree-Borrows `Reserved -> Active | Disabled` 4-tuple CAS atomicity & `BibaIntegrityPin`
 //!    invariance on aborted turns.
 //! 2. `pager.rs` deferred `on_slot_evicted` atomicity (`on_slot_evicted == 0` on cold-miss hook

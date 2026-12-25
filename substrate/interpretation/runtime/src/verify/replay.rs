@@ -200,7 +200,11 @@ pub fn replay_level1_skeleton(
     l1_bytes: &[u8],
     cipher: &dyn StateSealCipher,
 ) -> Result<Level1ReplayReport, VerifyError> {
-    let (bundle, l1_digest) = decode_level1_trace_container(l1_bytes, cipher)?;
+    let (bundle, l1_digest) =
+        decode_level1_trace_container(l1_bytes, cipher).map_err(|e| match e {
+            liminika_codec::TraceCodecError::LimitExceeded => VerifyError::StepLimitExceeded,
+            other => VerifyError::TraceCodec(other),
+        })?;
     if bundle.ingress.is_empty() {
         return Err(VerifyError::EmptyIngress);
     }

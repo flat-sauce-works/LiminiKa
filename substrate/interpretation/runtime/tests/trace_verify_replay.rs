@@ -1,7 +1,7 @@
 // name: substrate/interpretation/runtime/tests/trace_verify_replay.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Integration verification for Phase 3B `Trace` and `Verify` root domains (`CELL-31` & `CELL-32`):
+//! Integration verification for `Trace` and `Verify` root domains (`CELL-31` & `CELL-32`):
 //! - Zone-separated fixed-capacity `0`-alloc `PublicTraceStore` / `ConfinedTraceStore`
 //!   (`0`-bit paired-world non-interference, `Skip`/`Nominal` `0`-emit, `CriticalChannel` pinning +
 //!   saturation, `RoutineChannel` coalescing, `BroadcastProfile` scrub).
@@ -24,18 +24,21 @@ use liminika_liminal::{
 };
 use liminika_runtime::{
     CounterNonceSource, CryptoError, DDMIN_MAP_JSON_SCHEMA_VERSION, DecayUnitSec,
-    FirstDivergenceCell, GraphBlueprint, HashAlgorithm, IngressEventKind, IngressSkeletonEntry,
-    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, MemoryBlobStore, NoopStateStore,
-    PageLocator, ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
-    ShadowBranchRequest, ShadowStepRequest, ShadowTraceRecord, SimEvent, SimEventKind, SlotId,
-    SlotKek, SlotKeyRing, SpaceBlueprint, SpaceId, StateSealCipher, StaticTelemetrySource,
-    StepRequest, TRACE_CRITICAL_CAPACITY, TRACE_FLAG_EGRESS_BLOCKED, TRACE_ROUTINE_CAPACITY,
+    FirstDivergenceCell, GraphBlueprint, GraphError, HashAlgorithm, IngressEventKind,
+    IngressSkeletonEntry, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload,
+    MAX_LEVEL1_INGRESS_ENTRIES, MemoryBlobStore, NoopStateStore, PageLocator, PagerError,
+    ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
+    SECTION_TRACE_HEADER, ShadowBranchRequest, ShadowStepRequest, ShadowTraceRecord, SimEvent,
+    SimEventKind, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceBlueprint, SpaceId,
+    StateSealCipher, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY,
+    TRACE_FLAG_EGRESS_BLOCKED, TRACE_HEADER_BYTES, TRACE_HEADER_SCHEMA_V1, TRACE_ROUTINE_CAPACITY,
     TelemetryScope, TopologyGraph, TraceChannel, TraceCodecError, TraceProvenanceStatus,
     VerifyError, WallClockSec, ddmin_minimize_bounded, decode_level1_trace_container,
     encode_level1_trace_container, find_first_divergence_cell, first_divergence_from_trace,
     format_ddmin_map_json, format_ddmin_map_mermaid, replay_level1_skeleton,
-    replay_level2_sealed_snapshot, scrub_bytes, seal_slot_bytes, simulate_blueprint_events,
-    store_level2_replay_blob, unseal_level2_replay_snapshot, unseal_slot_bytes,
+    replay_level2_sealed_snapshot, scrub_bytes, seal_container_sections_with_port, seal_slot_bytes,
+    simulate_blueprint_events, store_level2_replay_blob, unseal_level2_replay_snapshot,
+    unseal_slot_bytes,
 };
 
 struct DeterministicTestCipher;
@@ -465,6 +468,57 @@ fn trace_critical_pinning_saturation_routine_coalescing_and_shadow_eval_emission
     }
     assert_eq!(store.routine_len(), TRACE_ROUTINE_CAPACITY);
     assert_eq!(store.routine_coalesced_count(), 9);
+
+    // Unselected Shadow verdict when slot 0 is None stamps the first active slot's focus SpaceId
+    // (NOT SpaceId(0)) into the emitted confined trace record.
+    let bp = build_multi_parent_blueprint(2);
+    let origin = WallClockSec::new(1_770_000_000);
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt");
+    let tel = StaticTelemetrySource::new([1_024, 1_024]);
+    let mut bad_inp = KernelInput::empty();
+    bad_inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    bad_inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    bad_inp.observations[0].confidence_q7 = 100;
+    bad_inp.observations[0].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    bad_inp.observations[0].restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    bad_inp.external_fault = true;
+    let mut b_sh = StepBudget::new(4);
+    let _ = rt
+        .step_shadow_confined(
+            ShadowStepRequest {
+                branches: [
+                    None,
+                    None,
+                    Some(ShadowBranchRequest {
+                        focus_id: SpaceId(3),
+                        base_input: &bad_inp,
+                        query_sig: 0x5555_6666,
+                        cost: 5,
+                        branch_tag: 99,
+                        masked: false,
+                    }),
+                    None,
+                ],
+                required_mask: 0b0100,
+                telemetry: &tel,
+                hop_budget: &mut b_sh,
+                now_unix_sec: origin.saturating_add_sec(2),
+            },
+            None,
+        )
+        .expect("confined shadow step with slot 0 absent");
+    let batch = rt.confined_trace_snapshot().expect("confined trace");
+    let last_rec = batch
+        .record_at(batch.len().saturating_sub(1))
+        .expect("unselected fault verdict must emit confined trace record");
+    assert_eq!(last_rec.space_id, 3);
 }
 
 #[test]
@@ -663,14 +717,14 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
             &kek,
             &cipher
         )
-        .unwrap_err(),
-        TraceCodecError::MalformedEnvelope
+        .err(),
+        Some(TraceCodecError::MalformedEnvelope)
     );
     let raw_lmr2 =
         liminika_runtime::LocalBlobStore::get_blob(&blobs, "replay/session0.lmr2", 1_048_576)
             .unwrap()
             .expect("lmr2 bytes");
-    assert!(
+    assert_eq!(
         unseal_slot_bytes(
             &raw_lmr2,
             SlotId::SlotA,
@@ -679,31 +733,102 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
             &ring,
             &cipher,
         )
-        .is_err()
+        .err(),
+        Some(SlotSealError::MalformedEnvelope)
     );
 
-    // Fire all VerifyError variants for 100% Display & branch coverage.
+    // Fire EVERY VerifyError variant through real replay calls (zero manual array literals).
     let empty_bundle = baseline_rt
         .public_trace_store()
         .to_level1_bundle(graph.public_base_crc32(), Vec::new());
     let empty_l1 = encode_level1_trace_container(&empty_bundle, &cipher).expect("empty L1");
+    let err_empty = replay_level1_skeleton(&bp, &empty_l1, &cipher).unwrap_err();
+    assert_eq!(err_empty, VerifyError::EmptyIngress);
+    assert!(!err_empty.to_string().is_empty());
+
+    let mut other_bp = bp.clone();
+    other_bp.spaces[0].name = "other_root_space".to_string();
+    let other_graph = TopologyGraph::from_blueprint(&other_bp).expect("other graph");
+    let err_topo = replay_level1_skeleton(&other_bp, &l1_bytes, &cipher).unwrap_err();
     assert_eq!(
-        replay_level1_skeleton(&bp, &empty_l1, &cipher).unwrap_err(),
-        VerifyError::EmptyIngress
-    );
-    for err in [
-        VerifyError::TraceCodec(TraceCodecError::MissingBlob),
-        VerifyError::Runtime(RuntimeError::CasPreconditionFailed),
+        err_topo,
         VerifyError::TopologyBaseMismatch {
-            expected_crc32: 1,
-            observed_crc32: 2,
-        },
-        VerifyError::Level2BindingMismatch,
-        VerifyError::StepLimitExceeded,
-        VerifyError::EmptyIngress,
-    ] {
-        assert!(!err.to_string().is_empty());
-    }
+            expected_crc32: graph.public_base_crc32(),
+            observed_crc32: other_graph.public_base_crc32(),
+        }
+    );
+    assert!(!err_topo.to_string().is_empty());
+
+    let bad_binding_payload = Level2ReplayPayload {
+        public_base_crc32: graph.public_base_crc32(),
+        level1_blake3: [0x99u8; 32],
+        confined_records: &[conf_rec],
+        opaque_payload: secret_payload,
+    };
+    store_level2_replay_blob(
+        &blobs,
+        "replay/wrong_bind.lmr2",
+        &bad_binding_payload,
+        &kek,
+        &cipher,
+        &nonces,
+    )
+    .expect("store wrong-binding L2");
+    let err_bind = replay_level2_sealed_snapshot(
+        &bp,
+        &l1_bytes,
+        &blobs,
+        "replay/wrong_bind.lmr2",
+        &kek,
+        &cipher,
+    )
+    .unwrap_err();
+    assert_eq!(err_bind, VerifyError::Level2BindingMismatch);
+    assert!(!err_bind.to_string().is_empty());
+
+    let mut over_hdr = [0u8; TRACE_HEADER_BYTES];
+    over_hdr[0..2].copy_from_slice(&TRACE_HEADER_SCHEMA_V1.to_le_bytes());
+    over_hdr[4..8].copy_from_slice(&graph.public_base_crc32().to_le_bytes());
+    over_hdr[12..16].copy_from_slice(&((MAX_LEVEL1_INGRESS_ENTRIES + 1) as u32).to_le_bytes());
+    let over_l1 = seal_container_sections_with_port(
+        liminika_core::CONTAINER_PROFILE_TRACE,
+        liminika_core::CONTAINER_FLAG_SNAPSHOT,
+        graph.public_base_crc32(),
+        WallClockSec::new(0),
+        &[liminika_core::SectionInput {
+            kind: SECTION_TRACE_HEADER,
+            flags: 0,
+            payload: &over_hdr,
+        }],
+        &cipher,
+        None,
+    )
+    .expect("seal over-limit L1");
+    let err_step = replay_level1_skeleton(&bp, &over_l1, &cipher).unwrap_err();
+    assert_eq!(err_step, VerifyError::StepLimitExceeded);
+    assert!(!err_step.to_string().is_empty());
+
+    let err_codec =
+        replay_level2_sealed_snapshot(&bp, &l1_bytes, &blobs, "replay/missing.lmr2", &kek, &cipher)
+            .unwrap_err();
+    assert_eq!(
+        err_codec,
+        VerifyError::TraceCodec(TraceCodecError::MissingBlob)
+    );
+    assert!(!err_codec.to_string().is_empty());
+
+    let empty_bp = GraphBlueprint {
+        spaces: Vec::new(),
+        cross_links: Vec::new(),
+    };
+    let err_rt = replay_level1_skeleton(&empty_bp, &l1_bytes, &cipher).unwrap_err();
+    assert_eq!(
+        err_rt,
+        VerifyError::Runtime(RuntimeError::Pager(PagerError::Graph(
+            GraphError::EmptyBlueprint
+        )))
+    );
+    assert!(!err_rt.to_string().is_empty());
 }
 
 #[test]

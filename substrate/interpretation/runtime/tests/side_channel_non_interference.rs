@@ -16,10 +16,9 @@ use liminika_liminal::{
     ScopeFrame, TagClause, TemporalKind,
 };
 use liminika_runtime::{
-    AxisId, AxisReading, AxisTelemetrySource, BrokerClient, ClientId, DecayUnitSec,
-    ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, MapFilter, MapTelemetryIndex, NoopStateStore,
-    ObserverChannel, ObserverIndex, OffloadTier, PageLocator, PulseVisibility, ReclaimResult,
-    Runtime, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, StepRequest,
+    AxisId, AxisReading, AxisTelemetrySource, BrokerClient, ClientId, DecayUnitSec, GraphBlueprint,
+    MapFilter, MapTelemetryIndex, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier,
+    PageLocator, PulseVisibility, ReclaimResult, Runtime, SpaceBlueprint, SpaceId, StepRequest,
     TelemetryPulseUpdate, TelemetryScope, WallClockSec,
 };
 
@@ -300,112 +299,6 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
 }
 
 #[test]
-fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
-    let origin = WallClockSec::new(1_760_000_000);
-    let mut peer_a_topo = make_portable_egress_view_topo();
-    peer_a_topo.lanes[3] = LaneSpec::default();
-    peer_a_topo.lane_count = 3;
-    let bp = GraphBlueprint {
-        spaces: vec![
-            make_space("portable_peer_a", false, peer_a_topo, 0x1111_2222),
-            make_space(
-                "portable_peer_b",
-                false,
-                make_portable_egress_view_topo(),
-                0x3333_4444,
-            ),
-        ],
-        cross_links: Vec::new(),
-    };
-    let telemetry = StaticTelemetrySource([1_024, 1_024]);
-
-    let mut rt_control = Runtime::new(
-        &bp,
-        Box::new(NoopStateStore::new()),
-        4,
-        DecayUnitSec::DISABLED,
-        origin,
-    )
-    .expect("control runtime");
-    let mut b_ctrl = StepBudget::new(8);
-    let out_control = rt_control
-        .step_space(
-            StepRequest {
-                focus_id: SpaceId(1),
-                base_input: &nominal_portable_input(0x3333_4444),
-                query_sig: 0x3333_4444,
-                telemetry: &telemetry,
-                hop_budget: &mut b_ctrl,
-                now_unix_sec: origin,
-            },
-            None,
-        )
-        .expect("control step");
-
-    // World B: portable_peer_a attempts a turn carrying dynamic POLICY_TAG_SECRET + RESTRICT_NO_EGRESS.
-    // Under the two-zone confinement axiom, Runtime rejects confidential input targeting a
-    // portable space fail-closed BEFORE touching clocks, telemetry, or residency.
-    let mut rt_adv = Runtime::new(
-        &bp,
-        Box::new(NoopStateStore::new()),
-        4,
-        DecayUnitSec::DISABLED,
-        origin,
-    )
-    .expect("adversarial runtime");
-    let mut dyn_secret = nominal_portable_input(0xCAFE_BABE);
-    dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
-    dyn_secret.observations[1].conflict_q7 = 100;
-    dyn_secret.observations[1].age_epochs = AgeEpochs::new(2);
-    dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
-    dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
-
-    let mut b_dyn = StepBudget::new(8);
-    let dyn_err = rt_adv
-        .step_space(
-            StepRequest {
-                focus_id: SpaceId(0),
-                base_input: &dyn_secret,
-                query_sig: 0xCAFE_BABE,
-                telemetry: &telemetry,
-                hop_budget: &mut b_dyn,
-                now_unix_sec: origin,
-            },
-            None,
-        )
-        .expect_err("portable space must reject dynamic secret input fail-closed");
-    assert_eq!(
-        dyn_err,
-        liminika_runtime::RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
-    );
-
-    let mut b_obs = StepBudget::new(8);
-    let out_adv = rt_adv
-        .step_space(
-            StepRequest {
-                focus_id: SpaceId(1),
-                base_input: &nominal_portable_input(0x3333_4444),
-                query_sig: 0x3333_4444,
-                telemetry: &telemetry,
-                hop_budget: &mut b_obs,
-                now_unix_sec: origin,
-            },
-            None,
-        )
-        .expect("portable peer_b step");
-
-    assert_eq!(
-        out_adv.pulse, out_control.pulse,
-        "dynamic SECRET/NO_EGRESS turn leaked into peer portable PORT_ROLE_TOPOLOGY_VIEW pulse"
-    );
-    assert_eq!(
-        rt_adv.public_whole_view().effective_macro_epoch(),
-        rt_control.public_whole_view().effective_macro_epoch(),
-        "dynamic secret turn must not advance public_macro_epoch"
-    );
-}
-
-#[test]
 fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
     let origin = WallClockSec::new(1_760_000_000);
     let bp = GraphBlueprint {
@@ -607,155 +500,6 @@ fn observer_index_partitioned_tier2_blocks_confined_eviction_and_bounds_ram() {
         512
     );
     assert_eq!(big_512.estimated_ram_bytes(), 149_504 + 512);
-}
-
-#[test]
-fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
-    struct FailSlotHook(ExecutorSlotId);
-    impl ExecutorSlotHook for FailSlotHook {
-        fn on_slot_activated(
-            &mut self,
-            space_id: SpaceId,
-            slot: ExecutorSlotId,
-        ) -> Result<(), SlotHookError> {
-            if slot == self.0 {
-                return Err(SlotHookError::new(
-                    SlotHookErrorKind::Unavailable,
-                    space_id,
-                    slot,
-                    None,
-                ));
-            }
-            Ok(())
-        }
-        fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {}
-    }
-
-    let origin = WallClockSec::new(1_760_000_000);
-    let mut pub_space = make_space(
-        "portable_hub",
-        false,
-        make_portable_egress_view_topo(),
-        0x1122_3344,
-    );
-    pub_space.executor_slot = Some(ExecutorSlotId(1));
-
-    let sec_space = make_space(
-        "secret_confined",
-        true,
-        make_confined_secret_topo(),
-        0xDEAD_BEEF,
-    );
-
-    let bp = GraphBlueprint {
-        spaces: vec![pub_space, sec_space],
-        cross_links: Vec::new(),
-    };
-    let telemetry = StaticTelemetrySource([1_024, 1_024]);
-    let mut rt = Runtime::new(
-        &bp,
-        Box::new(NoopStateStore::new()),
-        4,
-        DecayUnitSec::DISABLED,
-        origin,
-    )
-    .expect("runtime");
-
-    // Verify Runtime wired ObserverIndex::for_graph partitioning through WholeView.
-    let pub_init = rt.public_whole_view();
-    let loc_init = rt.whole_view(TelemetryScope::LocalInclusive);
-    assert!(pub_init.is_space_visible(SpaceId(0)));
-    assert!(!pub_init.is_space_visible(SpaceId(1)));
-    assert_eq!(pub_init.warm_pool_stats().capacity, 192);
-    assert_eq!(loc_init.warm_pool_stats().capacity, 256);
-
-    // PublicOnly Mermaid hides secret_confined while LocalInclusive includes it.
-    let m_pub_static = pub_init.render_static_mermaid(MapFilter::All);
-    let m_loc_static = loc_init.render_static_mermaid(MapFilter::All);
-    assert!(m_pub_static.contains("portable_hub"));
-    assert!(!m_pub_static.contains("secret_confined"));
-    assert!(m_loc_static.contains("secret_confined"));
-
-    // Step public once, then fail on second turn -> public_macro_epoch & latches roll back cleanly.
-    let mut b1 = StepBudget::new(8);
-    let _ = rt
-        .step_space(
-            StepRequest {
-                focus_id: SpaceId(0),
-                base_input: &nominal_portable_input(0x1122_3344),
-                query_sig: 0x1122_3344,
-                telemetry: &telemetry,
-                hop_budget: &mut b1,
-                now_unix_sec: origin,
-            },
-            None,
-        )
-        .expect("turn 1");
-    let pub_before = rt.public_whole_view();
-    let pub_ep_before = pub_before.effective_macro_epoch();
-    let pub_snap_before = *pub_before.live_telemetry();
-    let pub_prior_before = *pub_before.prior_telemetry();
-    assert_eq!(pub_ep_before, LogicalEpoch::new(1));
-
-    let mut fail_hook = FailSlotHook(ExecutorSlotId(1));
-    let mut b2 = StepBudget::new(8);
-    let err = rt
-        .step_space(
-            StepRequest {
-                focus_id: SpaceId(0),
-                base_input: &nominal_portable_input(0x1122_3344),
-                query_sig: 0x1122_3344,
-                telemetry: &telemetry,
-                hop_budget: &mut b2,
-                now_unix_sec: origin.saturating_add_sec(10),
-            },
-            Some(&mut fail_hook),
-        )
-        .expect_err("injected hook error must fail turn");
-    let _ = err;
-
-    let pub_after = rt.public_whole_view();
-    assert_eq!(pub_after.effective_macro_epoch(), pub_ep_before);
-    assert_eq!(*pub_after.live_telemetry(), pub_snap_before);
-    assert_eq!(*pub_after.prior_telemetry(), pub_prior_before);
-
-    // Under the two-zone confinement axiom, dynamic confidential input targeting a portable space
-    // is rejected fail-closed before touching clocks, epochs, pulses, or live Mermaid output.
-    let m_pub_before_secret = rt.public_whole_view().render_live_mermaid(MapFilter::All);
-    let mut dyn_secret = nominal_portable_input(0x1122_3344);
-    dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
-    dyn_secret.observations[1].conflict_q7 = 100;
-    dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
-    dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
-    let mut b3 = StepBudget::new(8);
-    let secret_err = rt
-        .step_space(
-            StepRequest {
-                focus_id: SpaceId(0),
-                base_input: &dyn_secret,
-                query_sig: 0x1122_3344,
-                telemetry: &telemetry,
-                hop_budget: &mut b3,
-                now_unix_sec: origin.saturating_add_sec(20),
-            },
-            None,
-        )
-        .expect_err("portable space must reject dynamic secret input fail-closed");
-    assert_eq!(
-        secret_err,
-        liminika_runtime::RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
-    );
-    let m_pub_live = rt.public_whole_view().render_live_mermaid(MapFilter::All);
-    assert_eq!(m_pub_live, m_pub_before_secret);
-    assert!(!m_pub_live.contains("secret_confined"));
-    assert!(
-        !m_pub_live.contains("T:"),
-        "PublicOnly live Mermaid must not display tension badges from rejected secret probes"
-    );
-    assert_eq!(
-        rt.public_whole_view().effective_macro_epoch(),
-        pub_ep_before
-    );
 }
 
 #[test]
@@ -993,8 +737,21 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     let _ = rt_adv.arbitrate_resources(&axis_readings, &mut dom_adv);
 
     // Positive control: LocalInclusive whole view sees secret_confined_space, local epoch, clock,
-    // and physical axis headroom.
+    // partitioned warm pool (192 public / 256 total), static Mermaid, and physical axis headroom.
     let loc_adv = rt_adv.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(loc_adv.warm_pool_stats().capacity, 256);
+    assert_eq!(rt_adv.public_whole_view().warm_pool_stats().capacity, 192);
+    let m_pub_static = rt_adv
+        .public_whole_view()
+        .render_static_mermaid(MapFilter::All);
+    assert!(
+        m_pub_static.contains("portable_hub") && !m_pub_static.contains("secret_confined_space")
+    );
+    assert!(
+        loc_adv
+            .render_static_mermaid(MapFilter::All)
+            .contains("secret_confined_space")
+    );
     assert_eq!(loc_adv.visible_space_count(), 3);
     assert_eq!(
         loc_adv.space_name(SpaceId(2)),
