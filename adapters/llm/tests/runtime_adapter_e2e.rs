@@ -14,13 +14,12 @@
 //!    on-demand `Timeless` consultation, clearance-gated `DeepRopeSteerer`, and live Mermaid maps.
 
 mod common;
-use common::{
-    broker_policy, btick, calibrate_space_profile, make_probes, rope_geom, setup_profile,
-};
+mod stub_crypto;
+use common::{calibrate_space_profile, make_probes, rope_geom, setup_profile};
+use stub_crypto::TestStubCrypto;
 
 use std::sync::Arc;
 
-use liminika_core::compute_crc32_ieee;
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
     LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
@@ -36,112 +35,18 @@ use liminika_liminal::{
 use liminika_llm::{
     CalibrationConfig, CalibrationError, CalibrationFingerprint, CalibrationProfile,
     GPU_VRAM_DELTA_BYTES, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, LANE_NOMINAL_PASS,
-    LlmBrokerClient, LlmRuntimeError, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, RopeGeometry,
-    SidecarTurnInput, SlotMatchConfig, build_confined_llm_topology, build_public_llm_topology,
-    calibrate_from_probes, sidecar_text_locality_sig,
+    LlmRuntimeError, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, RopeGeometry, SidecarTurnInput,
+    SlotMatchConfig, build_confined_llm_topology, build_public_llm_topology, calibrate_from_probes,
+    sidecar_text_locality_sig,
 };
-use liminika_projection::{
-    RademacherSimHash, SIMHASH_BITS, SigMatchPolicy, SimHashEncoder, SimHashMode, SimHashProjection,
-};
+use liminika_projection::{RademacherSimHash, SigMatchPolicy, SimHashEncoder, SimHashMode};
 use liminika_runtime::{
-    AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySource, BrokerAction, BrokerClient,
-    ClientId, CounterNonceSource, CrossBoundaryLinkBlueprint, CryptoError, DecayUnitSec,
-    ExecutorSlotId, GraphBlueprint, HashAlgorithm, IntegrityPolicy, MapFilter, MemorySlotStore,
-    NoopStateStore, ObserverIndex, OffloadTier, PageLocator, ParentBinding, PersistenceMode,
-    RawSlotStore, ResourceBroker, Runtime, RuntimeError, SealedSlotPipeline, SigScheme,
-    SignatureVerifier, SlotKek, SlotKeyRing, SpaceBlueprint, SpaceId, StateSealCipher, StepRequest,
-    TelemetryScope, WallClockSec, default_runtime_bounds, default_runtime_residual, scrub_bytes,
+    AbsenceClockMode, AxisTelemetrySource, CounterNonceSource, CrossBoundaryLinkBlueprint,
+    DecayUnitSec, ExecutorSlotId, GraphBlueprint, IntegrityPolicy, MapFilter, MemorySlotStore,
+    NoopStateStore, PageLocator, ParentBinding, PersistenceMode, RawSlotStore, Runtime,
+    RuntimeError, SealedSlotPipeline, SlotKek, SlotKeyRing, SpaceBlueprint, SpaceId, StepRequest,
+    TelemetryScope, WallClockSec, default_runtime_bounds, default_runtime_residual,
 };
-
-#[derive(Clone, Copy)]
-struct TestStubCrypto;
-
-impl TestStubCrypto {
-    fn crc_out<const N: usize>(acc: &mut Vec<u8>) -> [u8; N] {
-        let mut out = [0u8; N];
-        for i in 0..(N / 4) {
-            acc.push(i as u8);
-            out[i * 4..(i + 1) * 4].copy_from_slice(&compute_crc32_ieee(acc).to_le_bytes());
-        }
-        out
-    }
-
-    fn tag(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        let mut acc = Vec::with_capacity(64 + aad.len() + ct.len());
-        acc.extend_from_slice(key);
-        acc.extend_from_slice(nonce);
-        acc.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-        acc.extend_from_slice(aad);
-        acc.extend_from_slice(&(ct.len() as u64).to_le_bytes());
-        acc.extend_from_slice(ct);
-        Self::crc_out(&mut acc)
-    }
-
-    fn keystream(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) {
-        let mut seed = [0u8; 60];
-        seed[0..32].copy_from_slice(key);
-        seed[32..56].copy_from_slice(nonce);
-        for (idx, chunk) in buf.chunks_mut(4).enumerate() {
-            seed[56..60].copy_from_slice(&(idx as u32).to_le_bytes());
-            let mask = compute_crc32_ieee(&seed).to_le_bytes();
-            for (b, m) in chunk.iter_mut().zip(mask.iter()) {
-                *b ^= *m;
-            }
-        }
-    }
-}
-
-impl StateSealCipher for TestStubCrypto {
-    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-        self.digest_chunks(algo, &[data])
-    }
-    fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
-        let mut acc = Vec::new();
-        acc.extend_from_slice(&algo.section_kind().to_le_bytes());
-        for c in chunks {
-            acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
-            acc.extend_from_slice(c);
-        }
-        Self::crc_out(&mut acc)
-    }
-    fn seal_aead_in_place(
-        &self,
-        k: &[u8; 32],
-        n: &[u8; 24],
-        aad: &[u8],
-        buf: &mut [u8],
-    ) -> Result<[u8; 16], CryptoError> {
-        Self::keystream(k, n, buf);
-        Ok(Self::tag(k, n, aad, buf))
-    }
-    fn open_aead_in_place(
-        &self,
-        k: &[u8; 32],
-        n: &[u8; 24],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Result<(), CryptoError> {
-        if Self::tag(k, n, aad, buf) != *tag {
-            scrub_bytes(buf);
-            return Err(CryptoError::AeadAuthFailed);
-        }
-        Self::keystream(k, n, buf);
-        Ok(())
-    }
-}
-
-impl SignatureVerifier for TestStubCrypto {
-    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CryptoError> {
-        if scheme != SigScheme::Ed25519 || pk.len() != 32 || pk.iter().all(|&b| b == 0) {
-            return Err(CryptoError::InvalidKey);
-        }
-        Ok(())
-    }
-    fn verify_strict(&self, _: SigScheme, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), CryptoError> {
-        Err(CryptoError::SignatureVerificationFailed)
-    }
-}
 
 struct NominalTelemetry;
 impl AxisTelemetrySource for NominalTelemetry {
@@ -386,16 +291,26 @@ fn build_32_space_blueprint() -> GraphBlueprint {
     bp_only(spaces)
 }
 
+fn obs_port(sig: u32, lac: u8, tag: u8, rest: u8, conf: u8) -> PortObservation {
+    PortObservation {
+        locality_sig: sig,
+        lacuna_code: lac,
+        policy_tag: tag,
+        restrict_mask: rest,
+        confidence_q7: conf,
+        ..PortObservation::unobserved()
+    }
+}
+
 fn nominal_kernel_input(query_sig: u32) -> KernelInput {
     let mut input = KernelInput::empty();
-    input.observations[0] = PortObservation {
-        locality_sig: query_sig,
-        lacuna_code: LACUNA_CODE_INTERIOR,
-        policy_tag: POLICY_TAG_PINNED_GUARD,
-        restrict_mask: RESTRICT_PINNED,
-        confidence_q7: 120,
-        ..PortObservation::unobserved()
-    };
+    input.observations[0] = obs_port(
+        query_sig,
+        LACUNA_CODE_INTERIOR,
+        POLICY_TAG_PINNED_GUARD,
+        RESTRICT_PINNED,
+        120,
+    );
     input.scope = ScopeFrame::new(1, 1, 0);
     input
 }
@@ -418,13 +333,47 @@ fn pstep(
     })
 }
 
+fn populate_32_slots(
+    model_hash: u64,
+    geom: RopeGeometry,
+    refs: &[&str],
+    seed_base: u64,
+    prefix: &str,
+    lru_cap: usize,
+) -> (LlmSlotCache, Vec<CalibrationProfile>) {
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], refs, geom);
+    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), lru_cap);
+    let mut arts = Vec::with_capacity(32);
+    for idx in 0..32u32 {
+        let slot = ExecutorSlotId(idx);
+        cache
+            .register_slot(slot, format!("{prefix}/slot_{idx:02}.lmnkc"))
+            .unwrap();
+        let art = calibrate_space_profile(model_hash, geom, refs, seed_base + u64::from(idx));
+        cache.write_slot_cache(slot, &art).unwrap();
+        arts.push(art);
+    }
+    (cache, arts)
+}
+
+fn single_slot_cache(
+    fp: CalibrationFingerprint,
+    art: &CalibrationProfile,
+    rel: &str,
+    lru_cap: usize,
+) -> LlmSlotCache {
+    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), lru_cap);
+    cache.register_slot(ExecutorSlotId(0), rel).unwrap();
+    cache.write_slot_cache(ExecutorSlotId(0), art).unwrap();
+    cache
+}
+
 #[test]
 fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_guard() {
     let geom = rope_geom(32, 2, 2, 4);
     let probes = make_probes("neutral probe", 12);
     let refs: Vec<&str> = probes.iter().map(String::as_str).collect();
     let model_hash: u64 = 0x5048_4934_4D49_4E49;
-    let expected_fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &refs, geom);
     let lru_cap = 4usize;
     let origin = WallClockSec::new(1_700_000_000);
     let dr = eph_rt(
@@ -433,18 +382,8 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
         DecayUnitSec::new(3600),
         origin,
     );
-    let mut llm_cache = LlmSlotCache::in_memory(expected_fp, SlotMatchConfig::default(), lru_cap);
-
-    let mut original_artifacts = Vec::with_capacity(32);
-    for idx in 0..32u32 {
-        let slot = ExecutorSlotId(idx);
-        llm_cache
-            .register_slot(slot, format!("spaces/slot_{idx:02}.lmnkc"))
-            .unwrap();
-        let art = calibrate_space_profile(model_hash, geom, &refs, 0x1000 + u64::from(idx));
-        llm_cache.write_slot_cache(slot, &art).unwrap();
-        original_artifacts.push(art);
-    }
+    let (llm_cache, original_artifacts) =
+        populate_32_slots(model_hash, geom, &refs, 0x1000, "spaces", lru_cap);
     assert_eq!(
         (llm_cache.resident_count(), llm_cache.gpu_vram_delta_bytes()),
         (0, GPU_VRAM_DELTA_BYTES)
@@ -528,14 +467,14 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
             reloaded_out.input_lacuna,
             reloaded_out.locality_sig,
             reloaded_out.residual_ratio.to_bits(),
-            reloaded_out.neutral_coherence.to_bits(),
+            reloaded_out.neutral_coherence.to_bits()
         ),
         (
             baseline_outcome.input_lacuna,
             baseline_outcome.locality_sig,
             baseline_outcome.residual_ratio.to_bits(),
-            baseline_outcome.neutral_coherence.to_bits(),
-        )
+            baseline_outcome.neutral_coherence.to_bits()
+        ),
     );
 
     let foreign_slot = ExecutorSlotId(10);
@@ -560,7 +499,8 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
             error: CalibrationError::FingerprintMismatch
         } if slot == foreign_slot
     );
-    assert!(is_fp && rt.llm_cache().stats().fingerprint_rejections == 1);
+    assert!(is_fp);
+    assert_eq!(rt.llm_cache().stats().fingerprint_rejections, 1);
     assert!(!rt.llm_cache().is_resident(foreign_slot));
     assert!(
         !rt.whole_view(TelemetryScope::LocalInclusive)
@@ -576,7 +516,6 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
     let probes = make_probes("mh probe", 12);
     let refs: Vec<&str> = probes.iter().map(String::as_str).collect();
     let model_hash: u64 = 0x4D49_4E49_5354_5241;
-    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &refs, geom);
 
     let mut bp = build_32_space_blueprint();
     let (shared_b0_b1, shared_b2_b3) = (0x7777_AA55u32, 0x8888_CC33u32);
@@ -588,15 +527,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
     let lru_cap = 3usize;
     let origin = WallClockSec::new(1_700_010_000);
     let dr = eph_rt(&bp, lru_cap, DecayUnitSec::new(3600), origin);
-    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), lru_cap);
-    for idx in 0..32u32 {
-        let slot = ExecutorSlotId(idx);
-        cache
-            .register_slot(slot, format!("mh/slot_{idx:02}.lmnkc"))
-            .unwrap();
-        let art = calibrate_space_profile(model_hash, geom, &refs, 0x2000 + u64::from(idx));
-        cache.write_slot_cache(slot, &art).unwrap();
-    }
+    let (cache, _) = populate_32_slots(model_hash, geom, &refs, 0x2000, "mh", lru_cap);
     let mut rt = PagedLlmRuntime::new(dr, cache);
 
     let out1 = pstep(
@@ -641,65 +572,9 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
             && out2.step_outcome.evicted_slots.len() == out2.step_outcome.evictions
     );
     assert!(
-        out2.resident_llm_slots <= lru_cap && rt.llm_cache().stats().peak_resident_slots <= lru_cap
-    );
-    assert_eq!(out2.gpu_vram_delta_bytes, 0);
-}
-
-#[test]
-fn shared_arc_calibration_deduplicates_model_profile_across_512_spaces() {
-    let geom = rope_geom(64, 4, 4, 4);
-    let probes = make_probes("shared probe", 12);
-    let refs: Vec<&str> = probes.iter().map(String::as_str).collect();
-    let model_hash: u64 = 0x5348_4152_4544_4D4F;
-    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &refs, geom);
-    let shared_art = calibrate_space_profile(model_hash, geom, &refs, 0xCAFE);
-
-    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 64);
-    let shared_rel = "models/shared_model.lmnkc";
-    cache.write_shared_cache(shared_rel, &shared_art).unwrap();
-    for idx in 0..512u32 {
-        cache
-            .register_slot(ExecutorSlotId(idx), shared_rel)
-            .unwrap();
-    }
-    for idx in 0..64u32 {
-        let _ = cache
-            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
-            .unwrap();
-    }
-    assert_eq!(
-        (
-            cache.shared_model_count(),
-            cache.resident_count(),
-            cache.gpu_vram_delta_bytes()
-        ),
-        (1, 64, GPU_VRAM_DELTA_BYTES)
-    );
-
-    let (s0, s63) = (
-        cache.resident(ExecutorSlotId(0)).unwrap(),
-        cache.resident(ExecutorSlotId(63)).unwrap(),
-    );
-    assert!(Arc::ptr_eq(s0.shared_artifact(), s63.shared_artifact()));
-    assert!(Arc::ptr_eq(s0.shared_simhash(), s63.shared_simhash()));
-
-    let model_ram = cache.shared_model_ram_bytes();
-    assert!(model_ram < 1024 * 1024);
-    assert!(cache.resident_ram_bytes() < (shared_art.estimated_ram_bytes() * 64) / 4);
-
-    for idx in 64..512u32 {
-        let _ = cache
-            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
-            .unwrap();
-    }
-    assert_eq!(
-        (
-            cache.shared_model_count(),
-            cache.shared_model_ram_bytes(),
-            cache.stats().shared_model_hits
-        ),
-        (1, model_ram, 511)
+        out2.resident_llm_slots <= lru_cap
+            && rt.llm_cache().stats().peak_resident_slots <= lru_cap
+            && out2.gpu_vram_delta_bytes == 0
     );
 }
 
@@ -789,31 +664,27 @@ fn single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_st
     tl_pulse.pulse_flags = PULSE_FLAG_OBSERVED | PULSE_FLAG_TIMELESS;
     dr.seed_timeless_pulse(SpaceId(2), tl_pulse).unwrap();
 
-    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 4);
-    cache
-        .register_slot(ExecutorSlotId(0), "spaces/deep_root.lmnkc")
-        .unwrap();
-    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
+    let cache = single_slot_cache(fp, &art, "spaces/deep_root.lmnkc", 4);
     let mut rt = PagedLlmRuntime::new(dr, cache);
 
     // 1. Sidecar space (`SpaceId(1)`, `executor_slot = None`) consults Timeless with 0 disk loads.
     let mut sidecar_in = KernelInput::empty();
     sidecar_in.scope = ScopeFrame::new(1 << 1, 0b11, 0);
-    sidecar_in.observations[0] = PortObservation {
-        locality_sig: 0x5566_7788,
-        lacuna_code: LACUNA_CODE_INTERIOR,
-        policy_tag: POLICY_TAG_PINNED_GUARD,
-        confidence_q7: Q7_MAX,
-        ..PortObservation::unobserved()
-    };
-    sidecar_in.observations[1] = PortObservation {
-        locality_sig: 0x1234_5678,
-        lacuna_code: LACUNA_CODE_EXTERIOR,
-        policy_tag: POLICY_TAG_UNTRUSTED_IN,
-        conflict_q7: 48,
-        confidence_q7: 96,
-        ..PortObservation::unobserved()
-    };
+    sidecar_in.observations[0] = obs_port(
+        0x5566_7788,
+        LACUNA_CODE_INTERIOR,
+        POLICY_TAG_PINNED_GUARD,
+        0,
+        Q7_MAX,
+    );
+    sidecar_in.observations[1] = obs_port(
+        0x1234_5678,
+        LACUNA_CODE_EXTERIOR,
+        POLICY_TAG_UNTRUSTED_IN,
+        0,
+        96,
+    );
+    sidecar_in.observations[1].conflict_q7 = 48;
     let sc_out = pstep(
         &mut rt,
         (1, 4),
@@ -843,22 +714,22 @@ fn single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_st
     // 2. `.lmnkc`-backed space (`SpaceId(0)`) produces DeepRopeSteerer output + TraceBank deposit.
     let mut deep_in = KernelInput::empty();
     deep_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
-    deep_in.observations[0] = sidecar_in.observations[0];
-    deep_in.observations[0].locality_sig = 0x1122_3344;
-    deep_in.observations[1] = PortObservation {
-        locality_sig: 0x1122_3344,
-        lacuna_code: LACUNA_CODE_INTERIOR,
-        policy_tag: POLICY_TAG_UNTRUSTED_IN,
-        confidence_q7: 100,
-        ..PortObservation::unobserved()
-    };
-    deep_in.observations[4] = PortObservation {
-        locality_sig: 0x1122_3344,
-        lacuna_code: LACUNA_CODE_EXTERIOR,
-        restrict_mask: RESTRICT_EPHEMERAL,
-        confidence_q7: 80,
-        ..PortObservation::unobserved()
-    };
+    deep_in.observations[0] = obs_port(
+        0x1122_3344,
+        LACUNA_CODE_INTERIOR,
+        POLICY_TAG_PINNED_GUARD,
+        0,
+        Q7_MAX,
+    );
+    deep_in.observations[1] = obs_port(
+        0x1122_3344,
+        LACUNA_CODE_INTERIOR,
+        POLICY_TAG_UNTRUSTED_IN,
+        0,
+        100,
+    );
+    deep_in.observations[4] =
+        obs_port(0x1122_3344, LACUNA_CODE_EXTERIOR, 0, RESTRICT_EPHEMERAL, 80);
     assert_eq!(deep_in.lane_scores_q7, [0; liminika_kernel::MAX_LANES]);
     let deep_out = pstep(
         &mut rt,
@@ -931,12 +802,10 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         abs,
     )]);
     let t0 = WallClockSec::new(1_760_000_000);
-    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 4);
-    cache
-        .register_slot(ExecutorSlotId(0), "spaces/dialogue.lmnkc")
-        .unwrap();
-    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
-    let mut rt = PagedLlmRuntime::new(eph_rt(&bp, 4, d60, t0), cache);
+    let mut rt = PagedLlmRuntime::new(
+        eph_rt(&bp, 4, d60, t0),
+        single_slot_cache(fp, &art, "spaces/dialogue.lmnkc", 4),
+    );
     let anchor_sig = SimHashEncoder::from_projection(dim, &art.simhash_projection)
         .unwrap()
         .encode(&art.base_prior.mean);
@@ -1044,7 +913,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
 }
 
 #[test]
-fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantines_broken_cache() {
+fn process_llm_turn_prunes_decayed_ram_memory_before_recall() {
     let geom = rope_geom(16, 4, 2, 4);
     let dim = geom.q_rot_len();
     let (fp, art) = calibrate_cone_profile(0x5151, None, geom, false);
@@ -1058,18 +927,10 @@ fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantin
         Some(AbsenceClockMode::WallClockSec(d60)),
     )]);
     let origin = WallClockSec::new(1_760_000_000);
-    let shared_slots = Arc::new(MemorySlotStore::new());
-    let mut cache = LlmSlotCache::new(
-        Box::new(Arc::clone(&shared_slots)),
-        fp,
-        SlotMatchConfig::default(),
-        2,
+    let mut rt = PagedLlmRuntime::new(
+        eph_rt(&bp, 2, d60, origin),
+        single_slot_cache(fp, &art, "caches/root.lmnkc", 2),
     );
-    cache
-        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
-        .unwrap();
-    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
-    let mut rt = PagedLlmRuntime::new(eph_rt(&bp, 2, d60, origin), cache);
 
     let novel_q: Vec<f32> = (0..dim)
         .map(|i| if i % 16 == 5 { 12.0 } else { 0.05 })
@@ -1093,46 +954,6 @@ fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantin
         origin.saturating_add_sec(21 * 86_400),
     );
     assert!(out2.recalled_memory.is_none() && out2.step_outcome.absence_ticks == 255);
-
-    let mut b_cache = LlmSlotCache::new(
-        Box::new(Arc::clone(&shared_slots)),
-        fp,
-        SlotMatchConfig::default(),
-        2,
-    );
-    b_cache
-        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
-        .unwrap();
-    let _ = b_cache
-        .ensure_loaded(SpaceId(0), ExecutorSlotId(0))
-        .unwrap();
-    let mut dom = LlmBrokerClient::new(ClientId(1), SpaceId(0), 1, false, &mut b_cache);
-    assert!(dom.suspend_client() && dom.is_suspended());
-    assert_eq!(
-        (dom.current_tier(), dom.queued_restore_count()),
-        (OffloadTier::Tier2, 1)
-    );
-
-    shared_slots
-        .write_confined_slot_atomic("caches/root.lmnkc", b"CORRUPTED_LMNKC", false)
-        .unwrap();
-    let mut broker = ResourceBroker::new(broker_policy(40, 80, 1, 2, 2)).unwrap();
-    let (obs, axis0) = (ObserverIndex::new(2, 2), AxisId::new(0).unwrap());
-    let mut domains = [dom];
-    for tick in 0..6u32 {
-        assert!(
-            btick(&mut broker, axis0, 120, &mut domains, &obs, tick + 1)
-                .actions
-                .is_empty()
-        );
-    }
-    assert_eq!(
-        (
-            domains[0].queued_restore_count(),
-            domains[0].quarantined_restore_count()
-        ),
-        (0, 1)
-    );
 }
 
 #[test]
@@ -1212,9 +1033,16 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
         .write_confined_slot_atomic("caches/child_corrupt.lmnkc", b"CORRUPTED", false)
         .unwrap();
     let fail_in = llm_turn("failing turn", novel_q, false, false, false);
-    let _ = rt
+    let fail_err = rt
         .process_llm_turn(SpaceId(0), &fail_in, origin.saturating_add_sec(21 * 86_400))
         .unwrap_err();
+    assert!(matches!(
+        fail_err,
+        LlmRuntimeError::Calibration {
+            slot,
+            error: CalibrationError::Container(_)
+        } if slot == ExecutorSlotId(1)
+    ));
     assert_eq!(txt_len(&rt, 0), 1);
 }
 
@@ -1310,144 +1138,6 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
 }
 
 #[test]
-fn broker_client_quarantined_suspend_must_not_spurious_wake_after_tick_7() {
-    let (_, fp, art) = setup_profile(0x5048_414E_544F_4D01, "phantom probe", 8, 0xFACE);
-    let slots = Arc::new(MemorySlotStore::new());
-    let mut cache = LlmSlotCache::new(
-        Box::new(Arc::clone(&slots)),
-        fp,
-        SlotMatchConfig::default(),
-        4,
-    );
-    cache
-        .register_slot(ExecutorSlotId(0), "slots/s0.lmnkc")
-        .unwrap();
-    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
-    let _ = cache.ensure_loaded(SpaceId(0), ExecutorSlotId(0)).unwrap();
-
-    let axis0 = AxisId::new(0).unwrap();
-    let mut dom = LlmBrokerClient::new(ClientId(1), SpaceId(0), axis0.bit(), false, &mut cache);
-    assert!(
-        dom.suspend_client()
-            && dom.is_suspended()
-            && dom.current_tier() == OffloadTier::Tier2
-            && dom.queued_restore_count() == 1
-    );
-    slots
-        .write_confined_slot_atomic("slots/s0.lmnkc", b"CORRUPTED_LMNKC", false)
-        .unwrap();
-
-    let mut broker = ResourceBroker::new(broker_policy(40, 80, 1, 2, 2)).unwrap();
-    let obs = ObserverIndex::new(4, 4);
-    let mut domains = [dom];
-
-    for tick in 1..=6u32 {
-        assert!(
-            btick(&mut broker, axis0, 120, &mut domains, &obs, tick)
-                .actions
-                .is_empty()
-        );
-    }
-    assert_eq!(domains[0].queued_restore_count(), 0);
-    assert_eq!(domains[0].quarantined_restore_count(), 1);
-    assert!(domains[0].is_suspended());
-
-    for tick in 7..=20u32 {
-        let dec = btick(&mut broker, axis0, 120, &mut domains, &obs, tick);
-        assert!(dec.actions.is_empty() && domains[0].is_suspended());
-        assert_eq!(domains[0].current_tier(), OffloadTier::Tier2);
-    }
-}
-
-#[test]
-fn paged_llm_runtime_arbitrates_llm_broker_client_via_recency_view_without_borrow_conflict() {
-    let geom = rope_geom(16, 4, 2, 4);
-    let probes = make_probes("direct broker probe", 8);
-    let refs: Vec<&str> = probes.iter().map(String::as_str).collect();
-    let model_hash: u64 = 0x51A7_000D;
-    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &refs, geom);
-    let art = calibrate_space_profile(model_hash, geom, &refs, 0x000D);
-
-    let mk = |name: &str, parent: Option<(usize, u8)>, slot: u32, sig: u32| {
-        let topo = if parent.is_none() {
-            build_hub_topology()
-        } else {
-            build_leaf_topology()
-        };
-        let mut s = llm_space(name, parent, topo, Some(slot), false, None);
-        s.locality_sig_hint = sig;
-        s
-    };
-    let bp = bp_only(vec![
-        mk("focus_space", None, 0, 0x1111_0001),
-        mk("stale_space", Some((0, 1)), 1, 0x2222_0002),
-        mk("recent_space", Some((0, 2)), 2, 0x3333_0003),
-    ]);
-    let origin = WallClockSec::new(1_760_000_000);
-    let host_rt = eph_rt(&bp, 8, DecayUnitSec::DISABLED, origin)
-        .with_broker_policy(broker_policy(32, 64, 1, 4, 1))
-        .unwrap();
-    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 8);
-    for slot in 0..3u32 {
-        let sid = ExecutorSlotId(slot);
-        cache.register_slot(sid, format!("s{slot}.lmnkc")).unwrap();
-        cache.write_slot_cache(sid, &art).unwrap();
-    }
-    let mut paged = PagedLlmRuntime::new(host_rt, cache);
-
-    for (sid, sig, dt) in [
-        (1u32, 0x2222_0002, 1u64),
-        (2, 0x3333_0003, 2),
-        (0, 0x1111_0001, 3),
-    ] {
-        let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
-        inp.observations[0] = PortObservation {
-            locality_sig: sig,
-            lacuna_code: LACUNA_CODE_INTERIOR,
-            confidence_q7: 100,
-            ..PortObservation::unobserved()
-        };
-        let _ = pstep(
-            &mut paged,
-            (sid, 1),
-            &inp,
-            sig,
-            origin.saturating_add_sec(dt),
-        )
-        .unwrap();
-    }
-    let _ = paged
-        .llm_cache_mut()
-        .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
-        .unwrap();
-    paged
-        .llm_cache_mut()
-        .set_focus_floor(Some(ExecutorSlotId(0)), None);
-
-    let axis0 = AxisId::new(0).unwrap();
-    let decision = {
-        let (runtime, llm_cache) = paged.parts_mut();
-        let mut domains = [LlmBrokerClient::new(
-            ClientId(7),
-            SpaceId(0),
-            axis0.bit(),
-            false,
-            llm_cache,
-        )];
-        runtime.arbitrate_resources(&[AxisReading::new(axis0, 8, false)], &mut domains)
-    };
-    let evicted = matches!(
-        decision.actions.as_slice(),
-        [BrokerAction::EvictedElasticSlot { axis, client_id: ClientId(7), .. }] if *axis == axis0
-    );
-    assert!(evicted && !paged.llm_cache().is_resident(ExecutorSlotId(1)));
-    assert!(paged.llm_cache().is_resident(ExecutorSlotId(2)));
-    assert!(paged.llm_cache().is_resident(ExecutorSlotId(0)));
-    assert_eq!(paged.public_whole_view().tightest_axis(), Some(axis0));
-}
-
-#[test]
 fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_slot_cache_is_warm()
 {
     let geom = rope_geom(16, 4, 2, 4);
@@ -1529,6 +1219,40 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
             .preview_surviving_banks(SpaceId(0), origin.saturating_add_sec(2), loc)
             .is_some()
     );
+
+    // Pre-decay egress turn while pager is cold and LlmSlotCache is warm must veto on recall taint.
+    let egress_in = llm_turn(
+        "attempt egress while pager is cold and slot cache is warm",
+        secret_q.clone(),
+        false,
+        true,
+        false,
+    );
+    let t_egress = paged
+        .process_llm_turn(SpaceId(0), &egress_in, origin.saturating_add_sec(2))
+        .unwrap();
+    assert!(t_egress.egress_blocked);
+    assert!(t_egress.step_outcome.decision.turn_taint_vetoed);
+    assert!(!t_egress.action_clearance_granted);
+    assert!(t_egress.recalled_memory.is_none());
+
+    // Re-evict SpaceId(0) from pager before verifying post-decay absence pruning.
+    let mut budget2 = StepBudget::new(1);
+    let _ = paged
+        .runtime_mut()
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(1),
+                base_input: &nom_in,
+                query_sig: 0x2222_3333,
+                telemetry: &NominalTelemetry,
+                hop_budget: &mut budget2,
+                now_unix_sec: origin.saturating_add_sec(3),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(paged.runtime().resident_state(SpaceId(0), loc).is_none());
 
     let t2_in = llm_turn(
         "re-query long after absence decay",
@@ -1663,14 +1387,24 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
                 && sc_u.runtime().resident_state(SpaceId(0), loc).is_some();
         }
         assert_eq!(
-            (op.locality_sig, op.step_outcome.pulse, op.contour),
-            (ou.locality_sig, ou.step_outcome.pulse, ou.contour)
-        );
-        assert_eq!(op.action_clearance_granted, ou.action_clearance_granted);
-        assert_eq!(op.commit_clearance_granted, ou.commit_clearance_granted);
-        assert_eq!(
-            (op.egress_blocked, op.trace_deposited),
-            (ou.egress_blocked, ou.trace_deposited)
+            (
+                op.locality_sig,
+                op.step_outcome.pulse,
+                op.contour,
+                op.action_clearance_granted,
+                op.commit_clearance_granted,
+                op.egress_blocked,
+                op.trace_deposited,
+            ),
+            (
+                ou.locality_sig,
+                ou.step_outcome.pulse,
+                ou.contour,
+                ou.action_clearance_granted,
+                ou.commit_clearance_granted,
+                ou.egress_blocked,
+                ou.trace_deposited,
+            )
         );
         fn mem_key(o: &liminika_llm::PagedLlmSidecarOutcome) -> Option<(u32, bool, &str)> {
             o.recalled_memory
@@ -1679,15 +1413,15 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
         }
         assert_eq!(mem_key(&op), mem_key(&ou));
         assert_eq!(
-            (op.resident_llm_slots, op.gpu_vram_delta_bytes),
-            (0, GPU_VRAM_DELTA_BYTES)
-        );
-        assert_eq!(
             (
+                op.resident_llm_slots,
+                op.gpu_vram_delta_bytes,
+                sc_p.llm_cache().resident_count(),
+                sc_p.llm_cache().shared_model_count(),
                 sc_p.llm_cache().stats().disk_loads,
-                sc_p.llm_cache().resident_ram_bytes()
+                sc_p.llm_cache().resident_ram_bytes(),
             ),
-            (0, 0)
+            (0, GPU_VRAM_DELTA_BYTES, 0, 0, 0, 0)
         );
     }
     assert!(observed_cold_eviction);
@@ -1748,8 +1482,10 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
 
     // (c) Paired-run WholeView PublicOnly 0-bit non-interference under local_only sidecar churn.
     let bp_p = make_bp(false);
-    let mut world_a = PagedLlmRuntime::new_sidecar(eph_rt(&bp_p, 8, d60, origin));
-    let mut world_b = PagedLlmRuntime::new_sidecar(eph_rt(&bp_p, 8, d60, origin));
+    let (mut world_a, mut world_b) = (
+        PagedLlmRuntime::new_sidecar(eph_rt(&bp_p, 8, d60, origin)),
+        PagedLlmRuntime::new_sidecar(eph_rt(&bp_p, 8, d60, origin)),
+    );
     for k in 0..3u64 {
         let mut ci = sidecar_in(
             &format!("CONFIDENTIAL_CONFINED_ENTRY_{k}"),
@@ -1778,9 +1514,14 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
         (pb.step_outcome.pulse, pb.contour)
     );
     let (va, vb) = (world_a.public_whole_view(), world_b.public_whole_view());
-    assert_eq!(va.effective_macro_epoch(), vb.effective_macro_epoch());
-    assert_eq!(va.warm_pool_stats(), vb.warm_pool_stats());
-    assert_eq!(va.scope(), TelemetryScope::PublicOnly);
+    assert_eq!(
+        (va.effective_macro_epoch(), va.warm_pool_stats(), va.scope()),
+        (
+            vb.effective_macro_epoch(),
+            vb.warm_pool_stats(),
+            TelemetryScope::PublicOnly
+        )
+    );
     assert!(va.space_pulse(SpaceId(3)).is_none() && vb.space_pulse(SpaceId(3)).is_none());
     assert_eq!(
         va.render_live_mermaid(MapFilter::All),
@@ -1804,66 +1545,10 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
         ),
         (0, 0, 0)
     );
-}
-
-#[test]
-fn runtime_error_variants_are_sanitized_and_exercised() {
-    let geom = rope_geom(8, 4, 2, 2);
-    let fp = CalibrationFingerprint::new(0x1111, [0u8; 32], &["alpha"], geom);
-    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 4);
-
     assert!(matches!(
-        cache.register_slot(ExecutorSlotId(1), "slot_one.txt"),
-        Err(LlmRuntimeError::InvalidCacheExtension)
-    ));
-    cache
-        .register_slot(ExecutorSlotId(2), "missing_slot.lmnkc")
-        .unwrap();
-    let io_err = cache
-        .ensure_loaded(SpaceId(0), ExecutorSlotId(2))
-        .unwrap_err();
-    assert!(
-        matches!(io_err, LlmRuntimeError::Io { .. })
-            && !io_err.to_string().contains("missing_slot.lmnkc")
-    );
-
-    let origin = WallClockSec::new(1_770_000_000);
-    let mut sp = llm_space("root", None, build_leaf_topology(), None, false, None);
-    sp.locality_sig_hint = space_sig(0);
-    let mut rt = PagedLlmRuntime::new_sidecar(eph_rt(
-        &bp_only(vec![sp]),
-        4,
-        DecayUnitSec::DISABLED,
-        origin,
-    ));
-    let hi = sidecar_in("hello", None, Lacuna::Interior, (0, 0), (false, false));
-    assert!(matches!(
-        rt.process_sidecar_turn(SpaceId(99), &hi, origin),
+        mixed.process_sidecar_turn(SpaceId(99), &pub_inp, origin),
         Err(LlmRuntimeError::Runtime(_))
     ));
-
-    let probes_8 = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
-    let mut bad_art = calibrate_space_profile(0x1111, geom, &probes_8, 1);
-    let dim = bad_art.fingerprint.activation_dim as usize;
-    bad_art.simhash_projection = SimHashProjection::ContinuousOrthogonal {
-        axes: vec![vec![0.0_f32; dim]; SIMHASH_BITS],
-    };
-    let mut bad_cache = LlmSlotCache::in_memory(bad_art.fingerprint, SlotMatchConfig::default(), 4);
-    bad_cache
-        .register_slot(ExecutorSlotId(9), "degenerate.lmnkc")
-        .unwrap();
-    bad_cache
-        .write_slot_cache(ExecutorSlotId(9), &bad_art)
-        .unwrap();
-    let scf = bad_cache
-        .ensure_loaded(SpaceId(0), ExecutorSlotId(9))
-        .unwrap_err();
-    assert!(
-        matches!(
-            scf,
-            LlmRuntimeError::SlotConstructionFailed(ExecutorSlotId(9))
-        ) && scf.to_string().contains('9')
-    );
 }
 
 #[test]
@@ -1926,13 +1611,8 @@ fn commit_topology_mutation_unconditionally_clears_sidecar_memories_on_reused_sp
     let mut c_in = KernelInput::empty();
     c_in.scope = ScopeFrame::new(0b11, 0b11, 0);
     for obs in c_in.observations.iter_mut().take(2) {
-        *obs = PortObservation {
-            locality_sig: 0x5566_7788,
-            lacuna_code: LACUNA_CODE_EXTERIOR,
-            conflict_q7: 64,
-            confidence_q7: Q7_MAX,
-            ..PortObservation::unobserved()
-        };
+        *obs = obs_port(0x5566_7788, LACUNA_CODE_EXTERIOR, 0, 0, Q7_MAX);
+        obs.conflict_q7 = 64;
     }
     let commit = step_kernel(&c_topo, &c_pol, &mut KernelState::new(0, 0), &c_in)
         .take_commit_clearance()

@@ -8,20 +8,55 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{
-    broker_policy, btick, calibrate_space_profile, make_probes, rope_geom, setup_profile,
+use common::{calibrate_space_profile, make_probes, rope_geom, setup_profile};
+use liminika_kernel::{
+    KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    PORT_ROLE_TEMPORAL, PortSpec, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
-use liminika_liminal::LogicalEpoch;
+use liminika_liminal::{
+    LACUNA_CODE_INTERIOR, LogicalEpoch, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
+    PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
+};
 use liminika_llm::runtime_adapter::{DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES};
 use liminika_llm::{
     CalibrationError, CalibrationFingerprint, GPU_VRAM_DELTA_BYTES, LlmBrokerClient,
-    LlmRuntimeError, LlmSlotCache, SlotMatchConfig,
+    LlmRuntimeError, LlmSlotCache, PagedLlmRuntime, SlotMatchConfig,
 };
+use liminika_projection::{SIMHASH_BITS, SimHashProjection};
 use liminika_runtime::{
-    AxisId, BrokerAction, BrokerClient, BrokerRecencyView, ClientId, ExecutorSlotId,
-    MemorySlotStore, ObserverChannel, ObserverIndex, OffloadTier, RawSlotStore, ReclaimResult,
-    ResourceBroker, SpaceId,
+    AxisId, AxisReading, AxisTelemetrySource, BrokerAction, BrokerClient, BrokerDecision,
+    BrokerPolicy, BrokerRecencyView, ClientId, DecayUnitSec, ExecutorSlotId, GraphBlueprint,
+    HoldTicks, MemorySlotStore, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier,
+    PageLocator, ParentBinding, RawSlotStore, ReclaimResult, ResourceBroker, Runtime,
+    SpaceBlueprint, SpaceId, StepRequest, WallClockSec, default_runtime_bounds,
+    default_runtime_residual,
 };
+
+fn broker_policy(enter: u8, exit: u8, evict: u32, suspend: u32, restore: u32) -> BrokerPolicy {
+    BrokerPolicy {
+        pressure_enter_headroom_q7: enter,
+        pressure_exit_headroom_q7: exit,
+        evict_hold: HoldTicks::new(evict),
+        suspend_hold: HoldTicks::new(suspend),
+        restore_hold: HoldTicks::new(restore),
+    }
+}
+
+fn btick(
+    broker: &mut ResourceBroker,
+    axis: AxisId,
+    headroom: u8,
+    doms: &mut [LlmBrokerClient<'_>],
+    obs: &ObserverIndex,
+    epoch: u32,
+) -> BrokerDecision {
+    broker.arbitrate_tick(
+        &[AxisReading::new(axis, headroom, false)],
+        doms,
+        obs,
+        LogicalEpoch::new(epoch),
+    )
+}
 
 #[test]
 fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload() {
@@ -492,4 +527,309 @@ fn broker_client_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
     assert!(doms[0].restore_one(axis0) && doms[0].current_tier() == OffloadTier::Tier1);
     assert!(doms[0].restore_one(axis0) && doms[0].current_tier() == OffloadTier::Tier0);
     assert!(doms[0].queued_restore_count() == 0 && !doms[0].restore_one(axis0));
+}
+
+#[test]
+fn broker_client_quarantined_suspend_must_not_spurious_wake_after_tick_7() {
+    let (_, fp, art) = setup_profile(0x5048_414E_544F_4D01, "phantom probe", 8, 0xFACE);
+    let slots = Arc::new(MemorySlotStore::new());
+    let mut cache = LlmSlotCache::new(
+        Box::new(Arc::clone(&slots)),
+        fp,
+        SlotMatchConfig::default(),
+        4,
+    );
+    cache
+        .register_slot(ExecutorSlotId(0), "slots/s0.lmnkc")
+        .unwrap();
+    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
+    let _ = cache.ensure_loaded(SpaceId(0), ExecutorSlotId(0)).unwrap();
+
+    let axis0 = AxisId::new(0).unwrap();
+    let mut dom = LlmBrokerClient::new(ClientId(1), SpaceId(0), axis0.bit(), false, &mut cache);
+    assert!(
+        dom.suspend_client()
+            && dom.is_suspended()
+            && dom.current_tier() == OffloadTier::Tier2
+            && dom.queued_restore_count() == 1
+    );
+    slots
+        .write_confined_slot_atomic("slots/s0.lmnkc", b"CORRUPTED_LMNKC", false)
+        .unwrap();
+
+    let mut broker = ResourceBroker::new(broker_policy(40, 80, 1, 2, 2)).unwrap();
+    let obs = ObserverIndex::new(4, 4);
+    let mut domains = [dom];
+
+    for tick in 1..=6u32 {
+        assert!(
+            btick(&mut broker, axis0, 120, &mut domains, &obs, tick)
+                .actions
+                .is_empty()
+        );
+    }
+    assert_eq!(domains[0].queued_restore_count(), 0);
+    assert_eq!(domains[0].quarantined_restore_count(), 1);
+    assert!(domains[0].is_suspended());
+
+    for tick in 7..=20u32 {
+        let dec = btick(&mut broker, axis0, 120, &mut domains, &obs, tick);
+        assert!(dec.actions.is_empty() && domains[0].is_suspended());
+        assert_eq!(domains[0].current_tier(), OffloadTier::Tier2);
+    }
+}
+
+#[test]
+fn paged_llm_runtime_arbitrates_llm_broker_client_via_recency_view_without_borrow_conflict() {
+    struct NominalTelemetry;
+    impl AxisTelemetrySource for NominalTelemetry {
+        fn sample_q15(&self) -> [u16; 2] {
+            [4_096, 4_096]
+        }
+        fn faults(&self) -> [bool; 2] {
+            [false, false]
+        }
+    }
+
+    let build_topo = |port_count: usize, secondary_role: u8| {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = port_count as u8;
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+            RESTRICT_PINNED,
+            PORT_ROLE_ANCHOR,
+        );
+        for port in topo.ports.iter_mut().take(port_count).skip(1) {
+            *port = PortSpec::new(PolicyTag::NONE, 0, secondary_role);
+        }
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(topo.valid_port_mask, 1, 64, LANE_FLAG_BYPASS_OK);
+        topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+        topo
+    };
+    let geom = rope_geom(16, 4, 2, 4);
+    let probes = make_probes("direct broker probe", 8);
+    let refs: Vec<&str> = probes.iter().map(String::as_str).collect();
+    let model_hash: u64 = 0x51A7_000D;
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &refs, geom);
+    let art = calibrate_space_profile(model_hash, geom, &refs, 0x000D);
+
+    let mk = |name: &str, parent: Option<(usize, u8)>, slot: u32, sig: u32| {
+        let topo = if parent.is_none() {
+            build_topo(MAX_PORTS, PORT_ROLE_SUBSPACE)
+        } else {
+            build_topo(2, PORT_ROLE_TEMPORAL)
+        };
+        SpaceBlueprint {
+            name: name.to_string(),
+            parents: parent
+                .map(|(p, port)| vec![ParentBinding { parent: p, port }])
+                .unwrap_or_default(),
+            required_parent_mask: 0,
+            role_flags: if parent.is_none() {
+                PORT_ROLE_ANCHOR
+            } else {
+                PORT_ROLE_SUBSPACE
+            },
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: sig,
+            space_tag: 0,
+            topology: topo,
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
+            page_locator: PageLocator {
+                blueprint_rel: format!("{name}.lmnk"),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(slot)),
+            absence_mode: None,
+            root_domain: None,
+        }
+    };
+    let bp = GraphBlueprint {
+        spaces: vec![
+            mk("focus_space", None, 0, 0x1111_0001),
+            mk("stale_space", Some((0, 1)), 1, 0x2222_0002),
+            mk("recent_space", Some((0, 2)), 2, 0x3333_0003),
+        ],
+        cross_links: Vec::new(),
+    };
+    let origin = WallClockSec::new(1_760_000_000);
+    let host_rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime")
+    .with_broker_policy(broker_policy(32, 64, 1, 4, 1))
+    .unwrap();
+    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 8);
+    for slot in 0..3u32 {
+        let sid = ExecutorSlotId(slot);
+        cache.register_slot(sid, format!("s{slot}.lmnkc")).unwrap();
+        cache.write_slot_cache(sid, &art).unwrap();
+    }
+    let mut paged = PagedLlmRuntime::new(host_rt, cache);
+
+    for (sid, sig, dt) in [
+        (1u32, 0x2222_0002, 1u64),
+        (2, 0x3333_0003, 2),
+        (0, 0x1111_0001, 3),
+    ] {
+        let mut inp = KernelInput::empty();
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+        inp.observations[0] = PortObservation {
+            locality_sig: sig,
+            lacuna_code: LACUNA_CODE_INTERIOR,
+            confidence_q7: 100,
+            ..PortObservation::unobserved()
+        };
+        let mut budget = StepBudget::new(1);
+        let _ = paged
+            .step_space(StepRequest {
+                focus_id: SpaceId(sid),
+                base_input: &inp,
+                query_sig: sig,
+                telemetry: &NominalTelemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: origin.saturating_add_sec(dt),
+            })
+            .unwrap();
+    }
+    let _ = paged
+        .llm_cache_mut()
+        .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
+        .unwrap();
+    paged
+        .llm_cache_mut()
+        .set_focus_floor(Some(ExecutorSlotId(0)), None);
+
+    let axis0 = AxisId::new(0).unwrap();
+    let decision = {
+        let (runtime, llm_cache) = paged.parts_mut();
+        let mut domains = [LlmBrokerClient::new(
+            ClientId(7),
+            SpaceId(0),
+            axis0.bit(),
+            false,
+            llm_cache,
+        )];
+        runtime.arbitrate_resources(&[AxisReading::new(axis0, 8, false)], &mut domains)
+    };
+    let evicted = matches!(
+        decision.actions.as_slice(),
+        [BrokerAction::EvictedElasticSlot { axis, client_id: ClientId(7), .. }] if *axis == axis0
+    );
+    assert!(evicted && !paged.llm_cache().is_resident(ExecutorSlotId(1)));
+    assert!(paged.llm_cache().is_resident(ExecutorSlotId(2)));
+    assert!(paged.llm_cache().is_resident(ExecutorSlotId(0)));
+    assert_eq!(paged.public_whole_view().tightest_axis(), Some(axis0));
+}
+
+#[test]
+fn shared_arc_calibration_deduplicates_model_profile_across_512_spaces() {
+    let geom = rope_geom(64, 4, 4, 4);
+    let probes = make_probes("shared probe", 12);
+    let refs: Vec<&str> = probes.iter().map(String::as_str).collect();
+    let model_hash: u64 = 0x5348_4152_4544_4D4F;
+    let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &refs, geom);
+    let shared_art = calibrate_space_profile(model_hash, geom, &refs, 0xCAFE);
+
+    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 64);
+    let shared_rel = "models/shared_model.lmnkc";
+    cache.write_shared_cache(shared_rel, &shared_art).unwrap();
+    for idx in 0..512u32 {
+        cache
+            .register_slot(ExecutorSlotId(idx), shared_rel)
+            .unwrap();
+    }
+    for idx in 0..64u32 {
+        let _ = cache
+            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
+            .unwrap();
+    }
+    assert_eq!(
+        (
+            cache.shared_model_count(),
+            cache.resident_count(),
+            cache.gpu_vram_delta_bytes()
+        ),
+        (1, 64, GPU_VRAM_DELTA_BYTES)
+    );
+
+    assert_eq!(GPU_VRAM_DELTA_BYTES, 0);
+    let s0 = cache.resident(ExecutorSlotId(0)).unwrap();
+    for idx in 1..64u32 {
+        let s = cache.resident(ExecutorSlotId(idx)).unwrap();
+        assert!(Arc::ptr_eq(s0.shared_artifact(), s.shared_artifact()));
+        assert!(Arc::ptr_eq(s0.shared_simhash(), s.shared_simhash()));
+    }
+
+    let model_ram = cache.shared_model_ram_bytes();
+    assert!(model_ram < 1024 * 1024);
+    assert!(cache.resident_ram_bytes() < (shared_art.estimated_ram_bytes() * 64) / 4);
+
+    for idx in 64..512u32 {
+        let _ = cache
+            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
+            .unwrap();
+    }
+    assert_eq!(
+        (
+            cache.shared_model_count(),
+            cache.shared_model_ram_bytes(),
+            cache.stats().shared_model_hits
+        ),
+        (1, model_ram, 511)
+    );
+}
+
+#[test]
+fn slot_cache_error_variants_are_sanitized_and_exercised() {
+    let geom = rope_geom(8, 4, 2, 2);
+    let fp = CalibrationFingerprint::new(0x1111, [0u8; 32], &["alpha"], geom);
+    let mut cache = LlmSlotCache::in_memory(fp, SlotMatchConfig::default(), 4);
+
+    assert!(matches!(
+        cache.register_slot(ExecutorSlotId(1), "slot_one.txt"),
+        Err(LlmRuntimeError::InvalidCacheExtension)
+    ));
+    cache
+        .register_slot(ExecutorSlotId(2), "missing_slot.lmnkc")
+        .unwrap();
+    let io_err = cache
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(2))
+        .unwrap_err();
+    assert!(
+        matches!(io_err, LlmRuntimeError::Io { .. })
+            && !io_err.to_string().contains("missing_slot.lmnkc")
+    );
+
+    let probes_8 = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+    let mut bad_art = calibrate_space_profile(0x1111, geom, &probes_8, 1);
+    let dim = bad_art.fingerprint.activation_dim as usize;
+    bad_art.simhash_projection = SimHashProjection::ContinuousOrthogonal {
+        axes: vec![vec![0.0_f32; dim]; SIMHASH_BITS],
+    };
+    let mut bad_cache = LlmSlotCache::in_memory(bad_art.fingerprint, SlotMatchConfig::default(), 4);
+    bad_cache
+        .register_slot(ExecutorSlotId(9), "degenerate.lmnkc")
+        .unwrap();
+    bad_cache
+        .write_slot_cache(ExecutorSlotId(9), &bad_art)
+        .unwrap();
+    let scf = bad_cache
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(9))
+        .unwrap_err();
+    assert!(
+        matches!(
+            scf,
+            LlmRuntimeError::SlotConstructionFailed(ExecutorSlotId(9))
+        ) && scf.to_string().contains('9')
+    );
 }

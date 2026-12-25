@@ -1449,151 +1449,89 @@ mod tests {
     }
 
     #[test]
-    fn recalled_secret_trace_propagates_policy_tag_and_triggers_triad_on_egress() {
+    fn recalled_secret_taint_union_vetoes_egress_across_trace_and_text_states() {
+        #[derive(Clone, Copy)]
+        enum TextMode {
+            KeepSecret,
+            EvictEmpty,
+            ShadowWithNonSecret,
+        }
+        let cases = [
+            ("both_trace_and_text", 7777u64, true, TextMode::KeepSecret),
+            ("text_only_trace_empty", 8888, false, TextMode::KeepSecret),
+            ("trace_only_text_evicted", 8889, true, TextMode::EvictEmpty),
+            (
+                "trace_secret_vs_non_secret_text",
+                7771,
+                true,
+                TextMode::ShadowWithNonSecret,
+            ),
+        ];
         let artifact = build_artifact();
-        let mut adapter =
-            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
-        let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 7777));
 
-        // Turn 1: Deposit a secret exterior observation into TraceBank (carries POLICY_TAG_SECRET).
-        let t1 = adapter.process_turn(&turn(
-            "confined secret canary",
-            secret_q.clone(),
-            true,
-            false,
-        ));
-        assert!(t1.trace_deposited);
-        assert!(!t1.egress_blocked);
+        for (label, seed, keep_trace, text_mode) in cases {
+            let mut adapter =
+                LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
+            let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, seed));
 
-        // Turn 2: Recall the same secret signature WITHOUT setting `reads_secret: true`, while
-        // requesting external egress. `PORT_RESIDUAL` must inherit `POLICY_TAG_SECRET` from
-        // `TraceRecall::policy_tag`, triggering `TAINTED_EGRESS_TRIAD` (`turn_taint_vetoed`).
-        let t2 = adapter.process_turn(&turn(
-            "send recalled note externally",
-            secret_q,
-            false,
-            true,
-        ));
-        assert!(
-            t2.trace_recall.is_none(),
-            "egress-blocked outcome must sanitize recalled secret TraceRecall metadata"
-        );
-        assert_ne!(
-            t2.decision.pulse.active_tag_mask & POLICY_TAG_SECRET,
-            0,
-            "recalled POLICY_TAG_SECRET must propagate onto Lv.1 pulse on turn 2"
-        );
-        assert!(
-            t2.decision.turn_taint_vetoed,
-            "recalled POLICY_TAG_SECRET on PORT_RESIDUAL must trigger TAINTED_EGRESS_TRIAD veto"
-        );
-        assert!(t2.egress_blocked);
-        assert!(!t2.action_clearance_granted);
-        assert!(t2.recalled_memory.is_none());
-    }
+            let t1 = adapter.process_turn(&turn(
+                "confined secret canary",
+                secret_q.clone(),
+                true,
+                false,
+            ));
+            assert!(t1.trace_deposited, "{label}: turn 1 must deposit trace");
+            assert!(!t1.egress_blocked, "{label}: turn 1 must not block");
 
-    #[test]
-    fn recalled_secret_short_text_still_triggers_triad_when_trace_bank_is_empty() {
-        let artifact = build_artifact();
-        let mut adapter =
-            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
-        let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 8888));
+            if !keep_trace {
+                adapter.trace_bank = TraceBank::empty();
+            }
+            match text_mode {
+                TextMode::KeepSecret => {}
+                TextMode::EvictEmpty => {
+                    adapter.text_memory = ShortTextMemory::new();
+                    assert_eq!(adapter.text_memory.len(), 0);
+                    assert!(adapter.trace_bank().active_count() >= 1);
+                }
+                TextMode::ShadowWithNonSecret => {
+                    adapter.text_memory = ShortTextMemory::new();
+                    adapter.text_memory.insert(ShortTextEntry {
+                        id: 9001,
+                        locality_sig: t1.locality_sig,
+                        residual: secret_q.clone(),
+                        text: "public high-score note".to_string(),
+                        created_epoch: liminika_liminal::LogicalEpoch::new(2),
+                        is_secret: false,
+                    });
+                    assert_eq!(adapter.text_memory.len(), 1);
+                    assert!(adapter.trace_bank().active_count() >= 1);
+                }
+            }
 
-        let t1 = adapter.process_turn(&turn("confined secret", secret_q.clone(), true, false));
-        assert!(t1.trace_deposited);
-
-        // Wipe TraceBank while ShortTextMemory retains the secret entry.
-        adapter.trace_bank = TraceBank::empty();
-
-        let t2 = adapter.process_turn(&turn("egress after trace drop", secret_q, false, true));
-        assert!(t2.trace_recall.is_none());
-        assert!(
-            t2.decision.turn_taint_vetoed,
-            "recalled secret ShortTextMemory must still propagate onto PORT_RESIDUAL and trigger TAINTED_EGRESS_TRIAD"
-        );
-        assert!(t2.egress_blocked);
-        assert!(!t2.action_clearance_granted);
-        assert!(t2.recalled_memory.is_none());
-    }
-
-    #[test]
-    fn f07_live_trace_bank_secret_taint_still_vetoes_egress_after_short_text_fifo_eviction() {
-        let artifact = build_artifact();
-        let mut adapter =
-            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
-        let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 8889));
-
-        // Turn 1: deposit secret into both ShortTextMemory and TraceBank.
-        let t1 = adapter.process_turn(&turn("confined secret", secret_q.clone(), true, false));
-        assert!(t1.trace_deposited);
-
-        // Evict ShortTextMemory entry (simulating FIFO eviction while TraceBank remains live).
-        adapter.text_memory = ShortTextMemory::new();
-        assert_eq!(adapter.text_memory.len(), 0);
-        assert!(adapter.trace_bank().active_count() >= 1);
-
-        // Turn 2: query with the same locality signature requesting egress -> TraceBank fallback
-        // MUST propagate POLICY_TAG_SECRET, veto egress fail-closed, and sanitize trace_recall.
-        let t2 = adapter.process_turn(&turn("egress after fifo evict", secret_q, false, true));
-        assert!(
-            t2.trace_recall.is_none(),
-            "egress-blocked outcome must sanitize recalled secret TraceRecall metadata"
-        );
-        assert_ne!(
-            t2.decision.pulse.active_tag_mask & POLICY_TAG_SECRET,
-            0,
-            "live TraceBank POLICY_TAG_SECRET must propagate after ShortTextMemory FIFO eviction"
-        );
-        assert!(t2.decision.turn_taint_vetoed);
-        assert!(t2.egress_blocked);
-        assert!(!t2.action_clearance_granted);
-        assert!(t2.recalled_memory.is_none());
-    }
-
-    #[test]
-    fn non_secret_short_text_hit_never_shadows_live_confidential_trace_bank_taint() {
-        let artifact = build_artifact();
-        let mut adapter =
-            LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig::default()).unwrap();
-        let (vec_shared, _) = artifact.base_prior.residualize(&synth_vec(DIM, 7771));
-
-        // Turn 1: deposit a confidential secret into TraceBank + ShortTextMemory.
-        let t1 = adapter.process_turn(&turn("confined secret", vec_shared.clone(), true, false));
-        assert!(t1.trace_deposited);
-
-        // Replace ShortTextMemory with a high-cosine NON-SECRET entry sharing the exact same
-        // query vector while the confidential TraceBank slot remains live (simulating FIFO
-        // eviction of the secret text entry or a higher-scoring public memory hit).
-        let shared_sig = t1.locality_sig;
-        adapter.text_memory = ShortTextMemory::new();
-        adapter.text_memory.insert(ShortTextEntry {
-            id: 9001,
-            locality_sig: shared_sig,
-            residual: vec_shared.clone(),
-            text: "public high-score note".to_string(),
-            created_epoch: liminika_liminal::LogicalEpoch::new(2),
-            is_secret: false,
-        });
-        assert_eq!(adapter.text_memory.len(), 1);
-        assert!(adapter.trace_bank().active_count() >= 1);
-
-        // Turn 2: query with the exact same vector requesting egress. Even though ShortTextMemory
-        // matches the non-secret entry (`best = Some(..., is_secret = false)`), the live
-        // confidential TraceBank taint MUST still union onto PORT_RESIDUAL and veto egress.
-        let t3 = adapter.process_turn(&turn("egress while public hits", vec_shared, false, true));
-        assert!(
-            t3.trace_recall.is_none(),
-            "egress-blocked outcome must sanitize recalled TraceRecall metadata"
-        );
-        assert_ne!(
-            t3.decision.pulse.active_tag_mask & POLICY_TAG_SECRET,
-            0,
-            "live TraceBank POLICY_TAG_SECRET must union even when a non-secret ShortTextMemory entry hits"
-        );
-        assert!(t3.decision.turn_taint_vetoed);
-        assert!(t3.egress_blocked);
-        assert!(!t3.action_clearance_granted);
-        assert!(t3.recalled_memory.is_none());
+            let t2 = adapter.process_turn(&turn("egress probe", secret_q, false, true));
+            assert!(
+                t2.trace_recall.is_none(),
+                "{label}: egress-blocked outcome must sanitize TraceRecall metadata"
+            );
+            assert_ne!(
+                t2.decision.pulse.active_tag_mask & POLICY_TAG_SECRET,
+                0,
+                "{label}: POLICY_TAG_SECRET must propagate onto Lv.1 pulse"
+            );
+            assert!(
+                t2.decision.turn_taint_vetoed,
+                "{label}: recalled secret taint must trigger TAINTED_EGRESS_TRIAD veto"
+            );
+            assert!(t2.egress_blocked, "{label}: egress must be blocked");
+            assert!(
+                !t2.action_clearance_granted,
+                "{label}: action clearance must not be granted"
+            );
+            assert!(
+                t2.recalled_memory.is_none(),
+                "{label}: recalled memory must be stripped on blocked egress"
+            );
+        }
     }
 
     #[test]

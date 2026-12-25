@@ -608,4 +608,28 @@ mod tests {
         bad[3] = f32::NAN;
         assert_eq!(hasher.encode(&bad), 0);
     }
+
+    #[test]
+    fn projection_simhash_table_fits_l1_cache_budget() {
+        const DIM_3B_CLASS: usize = 3_072;
+        const L1_TABLE_CEILING_BYTES: usize = 16 * 1024;
+
+        let hasher = RademacherSimHash::new(DIM_3B_CLASS, DEFAULT_SIMHASH_SEED).expect("3072-dim");
+        let packed_bytes = core::mem::size_of_val(hasher.packed_signs());
+        assert_eq!(packed_bytes, DIM_3B_CLASS * 4);
+        assert!(
+            packed_bytes <= L1_TABLE_CEILING_BYTES,
+            "packed Rademacher table exceeded 16 KiB L1 budget (got {packed_bytes} B)"
+        );
+
+        let enc = SimHashEncoder::from_projection(
+            DIM_3B_CLASS,
+            &SimHashProjection::RandomRademacher {
+                seed: DEFAULT_SIMHASH_SEED,
+            },
+        )
+        .expect("simhash encoder");
+        assert_eq!(enc.table_bytes(), 12_288);
+        assert!(enc.table_bytes() <= L1_TABLE_CEILING_BYTES);
+    }
 }

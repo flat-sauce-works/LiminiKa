@@ -1110,20 +1110,20 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     ));
 
     // 5. Duplicate JSON "id_slot" must fail closed on both dialects.
-    assert!(
+    assert!(matches!(
         parse_sse_json_event(
             WireDialect::NativeCompletion,
             br#"{"content":"a","id_slot":0,"id_slot":1,"stop":true}"#
-        )
-        .is_err()
-    );
-    assert!(
+        ),
+        Err(JsonError::UnexpectedByte { .. })
+    ));
+    assert!(matches!(
         parse_sse_json_event(
             WireDialect::OpenAiChatCompletions,
             br#"{"id_slot":0,"id_slot":2,"choices":[]}"#
-        )
-        .is_err()
-    );
+        ),
+        Err(JsonError::UnexpectedByte { .. })
+    ));
 
     // 6. Request path whitespace/control injection must fail closed.
     let mut sink = Vec::new();
@@ -1142,7 +1142,7 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     // 7. ArbiterConfig::validate() & non-finite top_logprobs fail closed.
     let mut bad_cfg = ArbiterConfig::conservative();
     bad_cfg.entropy_alert_nats = f64::NAN;
-    assert!(bad_cfg.validate().is_err());
+    assert_eq!(bad_cfg.validate(), Err(WireProtocolError::InvalidTopology));
     let (h_nan, m_nan) = compute_entropy_and_margin(&[f64::NAN, f64::INFINITY]);
     assert_eq!(h_nan, f64::MAX);
     assert_eq!(m_nan, 0.0);

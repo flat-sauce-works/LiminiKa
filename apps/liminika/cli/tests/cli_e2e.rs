@@ -4,13 +4,25 @@
 //! End-to-end integration tests invoking the compiled `liminika` binary across all
 //! example `.lmnk` blueprints (`check`, `pack`, `verify`, `inspect --mermaid`, `keygen`).
 
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::BuildHasher as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use liminika_platform_crypto::compute_blake3_bytes;
-use liminika_runtime::digest_to_hex;
+use liminika_cli::{
+    SimEvent, SimEventKind, SimulationViolationKind, ddmin_minimize, format_simulation_report_json,
+    format_simulation_report_text, simulate_blueprint_events, simulate_lmnk_source,
+};
+use liminika_kit::verify_package_public_seal_bytes;
+use liminika_platform_crypto::{AuditedCryptoProvider, compute_blake3_bytes};
+use liminika_runtime::{
+    HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder,
+    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
+    pack_lmnk_bytes_to_lmnkp_with_port,
+};
+use liminika_spec::parse_and_validate_lmnk;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -30,7 +42,9 @@ fn repo_root() -> PathBuf {
 fn fresh_temp_dir(label: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("liminika_cli_e2e_{label}_{pid}_{seq}"));
+    let salt = RandomState::new().hash_one((pid, seq, std::thread::current().id(), label));
+    let dir =
+        std::env::temp_dir().join(format!("liminika_cli_e2e_{label}_{pid}_{seq}_{salt:016x}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
@@ -176,6 +190,14 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         let ver_unsigned_out = String::from_utf8(ver_unsigned.stdout).unwrap();
         assert!(ver_unsigned_out.contains("trust=ContentHashVerified"));
         assert!(ver_unsigned_out.contains("hash=blake3"));
+        let chk_crc = chk_out
+            .split_whitespace()
+            .find(|t| t.starts_with("public_base_crc32=0x"))
+            .expect("check output public_base_crc32");
+        assert!(
+            ver_unsigned_out.contains(chk_crc),
+            "verify public_base_crc32 must match check ({chk_crc}) for {rel}: {ver_unsigned_out}"
+        );
 
         // 5. Pack with default hash (BLAKE3) + Ed25519 signature and verify with matching & wrong keys.
         let mut pack_args = vec![
@@ -670,6 +692,423 @@ fn cli_hash_computes_exact_blake3_and_rejects_missing_dir_and_symlink() {
         let sym_res = run_bin(&["hash", sym.to_str().unwrap()]);
         assert!(!sym_res.status.success());
     }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_init_pack_and_verify_simulate_e2e_text_and_json() {
+    let tmp = fresh_temp_dir("init_sim");
+    let starter = tmp.join("my_agent.lmnk");
+    let pkg = tmp.join("my_agent.lmnkp");
+
+    // 1. `liminika init` creates a valid starter .lmnk and refuses overwrite without --force.
+    let init_ok = run_bin(&["init", starter.to_str().unwrap()]);
+    assert_exit_code("init", &init_ok, 0);
+    let init_out = String::from_utf8(init_ok.stdout).unwrap();
+    assert!(init_out.contains("INITIALIZED ") && init_out.contains("spaces=3"));
+    assert!(
+        !run_bin(&["init", starter.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_exit_code(
+        "init --force",
+        &run_bin(&["init", starter.to_str().unwrap(), "--force"]),
+        0,
+    );
+
+    // 2. `liminika verify <starter.lmnk> --simulate` passes in text and JSON modes.
+    let sim_txt = run_bin(&[
+        "verify",
+        starter.to_str().unwrap(),
+        "--simulate",
+        "--steps",
+        "24",
+    ]);
+    assert_exit_code("verify --simulate", &sim_txt, 0);
+    let txt_out = String::from_utf8(sim_txt.stdout).unwrap();
+    assert!(
+        txt_out.contains("SIM_PASS ")
+            && txt_out.contains("spaces=3 (public=2 local=1)")
+            && txt_out.contains("overlay_probes=")
+    );
+
+    let sim_json = run_bin(&[
+        "verify",
+        starter.to_str().unwrap(),
+        "--simulate",
+        "--steps",
+        "20",
+        "--json",
+    ]);
+    assert_exit_code("verify --simulate --json", &sim_json, 0);
+    let json_out = String::from_utf8(sim_json.stdout).unwrap();
+    assert!(
+        json_out.contains("\"passed\": true")
+            && json_out.contains("\"public_spaces\": 2")
+            && json_out.contains("\"local_spaces\": 1")
+            && json_out.contains("\"minimal_counterexample\": []")
+    );
+
+    // 3. Pack starter with --detach-local and verify .lmnkp with --simulate (public seal + sim).
+    assert_exit_code(
+        "pack --detach-local",
+        &run_bin(&[
+            "pack",
+            starter.to_str().unwrap(),
+            "--out",
+            pkg.to_str().unwrap(),
+            "--detach-local",
+        ]),
+        0,
+    );
+    let pkg_sim = run_bin(&["verify", pkg.to_str().unwrap(), "--simulate", "--json"]);
+    assert_exit_code("verify .lmnkp --simulate --json", &pkg_sim, 0);
+    let pkg_json = String::from_utf8(pkg_sim.stdout).unwrap();
+    assert!(
+        pkg_json.contains("\"passed\": true")
+            && pkg_json.contains("\"local_spaces\": 0")
+            && pkg_json.contains("\"public_seal\": {")
+            && pkg_json.contains("\"violation\": null")
+    );
+
+    // 4. All repository example .lmnk blueprints pass bounded simulation cleanly.
+    let root = repo_root();
+    for rel in [
+        "examples/spec/composite_demo.lmnk",
+        "examples/spec/dialogue_space.lmnk",
+        "examples/spec/hierarchy_timescale.lmnk",
+    ] {
+        let p = root.join(rel);
+        let res = run_bin(&["verify", p.to_str().unwrap(), "--simulate", "--steps", "20"]);
+        assert_exit_code(rel, &res, 0);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_verify_simulate_ddmin_shrinks_real_unfold_fault_to_minimal_counterexample() {
+    let tmp = fresh_temp_dir("ddmin_fault");
+    let fault_lmnk = tmp.join("unfold_fault.lmnk");
+    let faulty_spec = "// name: unfold_fault.lmnk\n\
+// SPDX-License-Identifier: MIT OR Apache-2.0\n\
+\n\
+lmnk 1.0\n\
+\n\
+space parent_hub {\n\
+    role = anchor\n\
+    sig_hint = 0x10203040\n\
+\n\
+    port p0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
+    port p1 { slot = 1 role = subspace }\n\
+    port p2 { slot = 2 role = subspace tags = egress_sink }\n\
+    port p3 { slot = 3 role = subspace }\n\
+\n\
+    lane egress_lane {\n\
+        ports = p0 | p1 | p2\n\
+        required = p0 | p2\n\
+        bypass_ok = true\n\
+        egress_path = true\n\
+    }\n\
+}\n\
+\n\
+space narrow_child {\n\
+    parents = parent_hub:p1\n\
+    role = subspace | temporal\n\
+    sig_hint = 0x10203040\n\
+    port c0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
+    port c1 { slot = 1 role = temporal }\n\
+}\n";
+    fs::write(&fault_lmnk, faulty_spec).expect("write faulty lmnk");
+
+    let res = run_bin(&[
+        "verify",
+        fault_lmnk.to_str().unwrap(),
+        "--simulate",
+        "--steps",
+        "16",
+        "--json",
+    ]);
+    assert_exit_code("verify --simulate unfold fault", &res, 3);
+    let stdout = String::from_utf8(res.stdout).unwrap();
+    assert!(
+        stdout.contains("\"passed\": false")
+            && stdout.contains("\"kind\": \"kernel_fault\"")
+            && stdout.contains("\"original_trace_len\": 16")
+    );
+
+    let report = simulate_lmnk_source(faulty_spec, "unfold_fault.lmnk", 16).expect("compile");
+    assert!(!report.passed && report.original_trace_len == 16);
+    assert_eq!(
+        report.violation.as_ref().map(|v| v.kind),
+        Some(SimulationViolationKind::KernelFault)
+    );
+    assert_eq!(report.minimal_counterexample.len(), 1);
+    assert!(report.ddmin_evaluations > 0);
+
+    let doc = parse_and_validate_lmnk(faulty_spec).unwrap();
+    let bp = compile_spec_to_blueprint(
+        &doc,
+        "unfold_fault.lmnk",
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )
+    .unwrap();
+    let repro = simulate_blueprint_events(&bp, &report.minimal_counterexample).unwrap();
+    assert!(!repro.passed);
+    assert_eq!(
+        repro.violation.as_ref().map(|v| v.kind),
+        Some(SimulationViolationKind::KernelFault)
+    );
+
+    let txt = format_simulation_report_text("unfold_fault.lmnk", &report);
+    assert!(txt.contains("SIM_FAIL") && txt.contains("counterexample step="));
+    let js = format_simulation_report_json("unfold_fault.lmnk", &report);
+    assert!(js.contains("\"minimal_counterexample\": ["));
+
+    let trace: Vec<SimEvent> = (0..24)
+        .map(|i| SimEvent {
+            step_index: i,
+            space_index: i % 3,
+            kind: SimEventKind::PublicNominal,
+            conflict_q7: 0,
+        })
+        .collect();
+    let (shrunk, evals) = ddmin_minimize(&trace, 256, |sub| {
+        sub.iter().any(|e| e.step_index == 7) && sub.iter().any(|e| e.step_index == 19)
+    });
+    assert!(evals > 0 && shrunk.len() == 2);
+    assert_eq!((shrunk[0].step_index, shrunk[1].step_index), (7, 19));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
+    let tmp = fresh_temp_dir("public_seal");
+    let clean_spec = "// name: clean.lmnk\n// SPDX-License-Identifier: MIT OR Apache-2.0\n\
+                      lmnk 1.0\nspace pub_root { role = anchor }\n";
+
+    let clean_bytes = pack_lmnk_bytes_to_lmnkp_with_port(
+        clean_spec,
+        &[],
+        false,
+        HashAlgorithm::Blake3,
+        &AuditedCryptoProvider,
+        None,
+    )
+    .expect("pack clean bytes");
+    let clean_seal =
+        verify_package_public_seal_bytes(&clean_bytes, &IntegrityPolicy::RequireContentHash)
+            .expect("verify clean bytes");
+    assert!(clean_seal.passed && clean_seal.violation.is_none() && clean_seal.checked_entries == 2);
+
+    let tainted_spec = "// name: clean.lmnk\n\
+                        // SPDX-License-Identifier: MIT OR Apache-2.0\n\
+                        // leaked host hint: C:\\Users\\alice\\confined_private\n\
+                        lmnk 1.0\n\
+                        space pub_root { role = anchor }\n";
+    let mut builder = LmnkPackageBuilder::new();
+    builder
+        .add_entry(LMNKP_ENTRY_SOURCE, tainted_spec.as_bytes().to_vec(), false)
+        .expect("add source");
+    let tainted_bytes = builder
+        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+        .expect("build tainted package");
+
+    let tainted_seal =
+        verify_package_public_seal_bytes(&tainted_bytes, &IntegrityPolicy::RequireContentHash)
+            .expect("package integrity ok before seal");
+    assert!(!tainted_seal.passed);
+    assert!(
+        tainted_seal
+            .violation
+            .as_deref()
+            .is_some_and(|v| v.contains("host path fragment"))
+    );
+
+    let tainted_path = tmp.join("tainted_seal.lmnkp");
+    fs::write(&tainted_path, &tainted_bytes).expect("write tainted pkg");
+    let cli_res = run_bin(&[
+        "verify",
+        tainted_path.to_str().unwrap(),
+        "--simulate",
+        "--json",
+    ]);
+    assert_exit_code("tainted public seal", &cli_res, 3);
+    let cli_json = String::from_utf8(cli_res.stdout).unwrap();
+    assert!(
+        cli_json.contains("\"passed\": false")
+            && cli_json.contains("\"kind\": \"public_seal_contamination\"")
+    );
+
+    let mut extra_builder = LmnkPackageBuilder::new();
+    extra_builder
+        .add_entry(LMNKP_ENTRY_SOURCE, clean_spec.as_bytes().to_vec(), false)
+        .expect("source");
+    extra_builder
+        .add_entry("notes/extra_blob.txt", b"unexpected".to_vec(), false)
+        .expect("extra entry");
+    let extra_bytes = extra_builder
+        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+        .expect("build extra pkg");
+    let extra_res =
+        verify_package_public_seal_bytes(&extra_bytes, &IntegrityPolicy::RequireContentHash);
+    assert!(extra_res.is_err() || !extra_res.as_ref().unwrap().passed);
+
+    for frag in [
+        "c:\\users\\bob\\confined",
+        "\\\\fileserver\\share\\secret",
+        "/etc/passwd",
+        "/var/private/state",
+    ] {
+        let spec = format!(
+            "// name: clean.lmnk\n// SPDX-License-Identifier: MIT OR Apache-2.0\n\
+             // hint: {frag}\nlmnk 1.0\nspace pub_root {{ role = anchor }}\n"
+        );
+        let mut b = LmnkPackageBuilder::new();
+        b.add_entry(LMNKP_ENTRY_SOURCE, spec.into_bytes(), false)
+            .expect("source");
+        let pkg = b
+            .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+            .expect("build");
+        let seal = verify_package_public_seal_bytes(&pkg, &IntegrityPolicy::RequireContentHash)
+            .expect("seal check");
+        assert!(!seal.passed, "host path fragment `{frag}` must fail seal");
+    }
+
+    let mut legacy_builder = LmnkPackageBuilder::new();
+    legacy_builder
+        .add_entry("metadata.json", b"{\"format\":\"legacy\"}".to_vec(), false)
+        .expect("legacy json");
+    legacy_builder
+        .add_entry(LMNKP_ENTRY_SOURCE, clean_spec.as_bytes().to_vec(), false)
+        .expect("source");
+    let legacy_pkg = legacy_builder
+        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+        .expect("build");
+    assert!(
+        verify_package_public_seal_bytes(&legacy_pkg, &IntegrityPolicy::RequireContentHash)
+            .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_verify_simulate_map_pass_fail_usage_and_multi_parent_e2e() {
+    let tmp = fresh_temp_dir("HOST_MAP_CANARY");
+    let mp_path = repo_root().join("examples/spec/multi_parent_dag.lmnk");
+
+    let ok_json = run_bin(&[
+        "verify",
+        mp_path.to_str().unwrap(),
+        "--simulate",
+        "--map",
+        "--steps",
+        "12",
+        "--json",
+    ]);
+    assert_exit_code("verify --simulate --map --json", &ok_json, 0);
+    let ok_json_str = String::from_utf8(ok_json.stdout).unwrap();
+    assert!(
+        ok_json_str.contains("\"passed\": true")
+            && ok_json_str.contains("\"first_divergence_cell\": null")
+            && ok_json_str.contains("\"required_parent_mask\": \"0x01\"")
+            && !ok_json_str.contains("HOST_MAP_CANARY")
+            && !ok_json_str.contains(":\\")
+    );
+
+    let ok_text = run_bin(&[
+        "verify",
+        mp_path.to_str().unwrap(),
+        "--simulate",
+        "--map",
+        "--steps",
+        "12",
+    ]);
+    assert_exit_code("verify --simulate --map", &ok_text, 0);
+    let ok_text_str = String::from_utf8(ok_text.stdout).unwrap();
+    assert!(ok_text_str.contains("flowchart TD") && ok_text_str.contains("verify_map passed=true"));
+
+    let faulty_spec = "// name: faulty_map.lmnk\n\
+// SPDX-License-Identifier: MIT OR Apache-2.0\n\
+\n\
+lmnk 1.0\n\
+\n\
+space root_parent {\n\
+    role = anchor\n\
+    sig_hint = 0x10203040\n\
+    port p0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
+    port p1 { slot = 1 role = subspace }\n\
+    port p2 { slot = 2 role = subspace tags = egress_sink }\n\
+    port p3 { slot = 3 role = subspace }\n\
+    lane egress_lane {\n\
+        ports = p0 | p1 | p2\n\
+        required = p0 | p2\n\
+        bypass_ok = true\n\
+        egress_path = true\n\
+    }\n\
+}\n\
+\n\
+space narrow_child {\n\
+    parents = root_parent:p1\n\
+    role = subspace | temporal\n\
+    sig_hint = 0x10203040\n\
+    port c0 { slot = 0 role = anchor tags = pinned_guard restrict = pinned }\n\
+    port c1 { slot = 1 role = temporal }\n\
+}\n";
+    let faulty_path = tmp.join("faulty_map.lmnk");
+    fs::write(&faulty_path, faulty_spec).expect("write faulty");
+
+    let fail_json = run_bin(&[
+        "verify",
+        faulty_path.to_str().unwrap(),
+        "--simulate",
+        "--map",
+        "--steps",
+        "16",
+        "--json",
+    ]);
+    assert_exit_code("fail map --json", &fail_json, 3);
+    let fail_json_str = String::from_utf8(fail_json.stdout).unwrap();
+    assert!(
+        fail_json_str.contains("\"passed\": false")
+            && !fail_json_str.contains("\"first_divergence_cell\": null")
+            && fail_json_str.contains("\"probes_executed\":")
+            && !fail_json_str.contains("HOST_MAP_CANARY")
+    );
+
+    let fail_text = run_bin(&[
+        "verify",
+        faulty_path.to_str().unwrap(),
+        "--simulate",
+        "--map",
+        "--steps",
+        "16",
+    ]);
+    assert_exit_code("fail map text", &fail_text, 3);
+    let fail_text_str = String::from_utf8(fail_text.stdout).unwrap();
+    assert!(fail_text_str.contains("flowchart TD") && fail_text_str.contains("[FIRST_DIVERGENCE]"));
+
+    assert_exit_code(
+        "map without simulate",
+        &run_bin(&["verify", mp_path.to_str().unwrap(), "--map", "--json"]),
+        2,
+    );
+    assert_exit_code(
+        "duplicate --map",
+        &run_bin(&[
+            "verify",
+            mp_path.to_str().unwrap(),
+            "--simulate",
+            "--map",
+            "--map",
+            "--json",
+        ]),
+        2,
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

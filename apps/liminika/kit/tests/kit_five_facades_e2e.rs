@@ -39,18 +39,23 @@ use liminika_llm::diagnostics::{EventSink, SanitizedEvent};
 use liminika_llm::wire::{LoopbackConfinedRequest, PublicCompletionRequest};
 #[cfg(feature = "llama")]
 use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
-use liminika_platform_crypto::AuditedCryptoProvider;
+use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
 #[cfg(feature = "llama")]
 use liminika_platform_net::LoopbackTransportConfig;
 #[cfg(feature = "llama")]
-use liminika_runtime::{Action, AxisId, Clearance, Commit, JunctionMatchInfo, NetError};
 use liminika_runtime::{
-    AgeEpochs, DecayUnitSec, HashAlgorithm, HumanExportWitness, IntegrityPolicy, KernelInput,
-    LACUNA_CODE_EXTERIOR, Level2ReplayPayload, LogicalEpoch, MapFilter, PersistenceMode,
-    PortObservation, Q7_MAX, RawSlotStore, RootDomain, Runtime, ScopeFrame, SimulationProbe,
+    Action, AgeEpochs, AxisId, Clearance, Commit, JunctionMatchInfo, KernelInput,
+    LACUNA_CODE_EXTERIOR, NetError, PortObservation, Q7_MAX, Runtime, ScopeFrame, StepBudget,
+    StepRequest,
+};
+use liminika_runtime::{
+    DecayUnitSec, HashAlgorithm, HumanExportWitness, IntegrityPolicy,
+    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore, MapFilter,
+    PersistenceMode, RawSlotStore, RootDomain, SEAL_SCHEME_XCHACHA20_POLY1305, SimulationProbe,
     SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceId,
-    StateLoadExpectation, StateSealCipher, StaticTelemetrySource, StepBudget, StepRequest,
-    TelemetryScope, WallClockSec, compute_space_binding_blake3,
+    StateLoadExpectation, StateSealCipher, StaticTelemetrySource, TelemetryScope, TraceCodecError,
+    VerifyError, WallClockSec, compute_space_binding_blake3, seal_slot_bytes,
+    unseal_level2_replay_snapshot, unseal_slot_bytes,
 };
 
 const KIT_TEST_BLUEPRINT: &str = r#"// name: kit_e2e.lmnk
@@ -147,15 +152,14 @@ fn unique_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[cfg(feature = "llama")]
 struct SteppedClearances {
-    #[cfg(feature = "llama")]
     action: Option<Clearance<Action, JunctionMatchInfo>>,
-    #[cfg(feature = "llama")]
     commit: Option<Clearance<Commit, JunctionMatchInfo>>,
-    #[cfg(feature = "llama")]
     epoch: u32,
 }
 
+#[cfg(feature = "llama")]
 fn step_runtime_for_clearances(
     rt: &mut Runtime,
     focus_id: SpaceId,
@@ -188,7 +192,7 @@ fn step_runtime_for_clearances(
     }
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
     let mut budget = StepBudget::new(8);
-    let outcome = rt
+    let mut outcome = rt
         .step_space(
             StepRequest {
                 focus_id,
@@ -201,22 +205,13 @@ fn step_runtime_for_clearances(
             None,
         )
         .expect("step_space must succeed");
-    #[cfg(feature = "llama")]
-    {
-        let mut outcome = outcome;
-        let epoch = outcome.pulse.epoch_id.raw();
-        let action = outcome.decision.junctions.primary_action_clearance.take();
-        let commit = outcome.decision.take_commit_clearance();
-        SteppedClearances {
-            action,
-            commit,
-            epoch,
-        }
-    }
-    #[cfg(not(feature = "llama"))]
-    {
-        let _ = outcome;
-        SteppedClearances {}
+    let epoch = outcome.pulse.epoch_id.raw();
+    let action = outcome.decision.junctions.primary_action_clearance.take();
+    let commit = outcome.decision.take_commit_clearance();
+    SteppedClearances {
+        action,
+        commit,
+        epoch,
     }
 }
 
@@ -433,18 +428,82 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     );
     assert!(l2_snap.verify_opaque_payload_digest(&AuditedCryptoProvider, &expected_opaque_digest));
 
-    // Wrong KEK fails closed with KitError::Verify.
+    // Wrong KEK fails closed with KitError::Verify(VerifyError::TraceCodec(KeyUnwrapFailed)).
     let wrong_kek = test_kek(0x88);
-    assert!(matches!(
+    assert_eq!(
         replay_level2_snapshot(
             &session_checked.blueprint,
             &l1_bytes,
             &blob_store,
             "replay/snap.lmr2",
             &wrong_kek,
-        ),
-        Err(KitError::Verify(_))
-    ));
+        )
+        .err(),
+        Some(KitError::Verify(VerifyError::TraceCodec(
+            TraceCodecError::KeyUnwrapFailed
+        )))
+    );
+
+    // Real XChaCha20-Poly1305 same-KEK LMSL <-> LMR2 cross-format transplant rejection.
+    let same_ring = SlotKeyRing::new(test_kek(0x77), None).expect("same ring");
+    let nonces = OsNonceSource::new();
+    let lmsl_bytes = seal_slot_bytes(
+        b"inner-lmnk-slot-seal-payload",
+        SlotId::SlotA,
+        1,
+        [0x99u8; 32],
+        &same_ring,
+        &AuditedCryptoProvider,
+        &nonces,
+    )
+    .expect("seal real LMSL");
+    assert_eq!(
+        unseal_level2_replay_snapshot(
+            &lmsl_bytes,
+            LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+            &l2_kek,
+            &AuditedCryptoProvider,
+        )
+        .err(),
+        Some(TraceCodecError::MalformedEnvelope)
+    );
+    let raw_lmr2 = blob_store
+        .get_blob("replay/snap.lmr2", 1_048_576)
+        .expect("read raw LMR2")
+        .expect("LMR2 present");
+    assert_eq!(
+        unseal_slot_bytes(
+            &raw_lmr2,
+            SlotId::SlotA,
+            [0x99u8; 32],
+            SEAL_SCHEME_XCHACHA20_POLY1305,
+            &same_ring,
+            &AuditedCryptoProvider,
+        )
+        .err(),
+        Some(SlotSealError::MalformedEnvelope)
+    );
+
+    // 1-bit tamper on real-FS LMR2 fails closed with AuthenticationFailed.
+    let mut tampered_lmr2 = raw_lmr2;
+    let last_off = tampered_lmr2.len() - 32;
+    tampered_lmr2[last_off] ^= 0x01;
+    blob_store
+        .put_blob("replay/snap.lmr2", &tampered_lmr2)
+        .expect("overwrite tampered LMR2");
+    assert_eq!(
+        replay_level2_snapshot(
+            &session_checked.blueprint,
+            &l1_bytes,
+            &blob_store,
+            "replay/snap.lmr2",
+            &l2_kek,
+        )
+        .err(),
+        Some(KitError::Verify(VerifyError::TraceCodec(
+            TraceCodecError::AuthenticationFailed
+        )))
+    );
 
     // Facade 3: Broadcast confinement (rejects unlocked runtime, then locks irreversibly).
     assert!(matches!(
@@ -468,217 +527,8 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
 }
 
 #[test]
-fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
-    let dir = unique_test_dir("facade_2_slot_seal");
-    let state_root = dir.join("slots");
-    let lmnk_path = dir.join("kit_e2e.lmnk");
-    fs::write(&lmnk_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
-    let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
-    let confined_node = checked.graph.node(SpaceId(2)).expect("confined node");
-    let confined_topo_crc = confined_node.topology_crc32;
-    let rel = "spaces/confined_space.lmnkl";
-    let binding = compute_space_binding_blake3(
-        &AuditedCryptoProvider,
-        "kit_e2e.lmnk",
-        "confined_space",
-        RootDomain::State,
-        true,
-    );
-    let expect = StateLoadExpectation {
-        topology_crc32: confined_topo_crc,
-        space_binding_blake3: binding,
-        is_local_only: true,
-        parent_count: 1,
-    };
-
-    // Mint an authentic DormantSpaceState via a live Runtime turn (0 R0 crates required).
-    let rt_ring = SlotKeyRing::new(test_kek(0x19), Some(test_kek(0x29))).expect("rt ring");
-    let (_, mut seed_rt, _) = open_persistent_runtime_session(
-        &lmnk_path,
-        &dir.join("seed_state"),
-        rt_ring,
-        16,
-        DecayUnitSec::DISABLED,
-        WallClockSec::new(1_000),
-    )
-    .expect("open seed runtime");
-    let _ = step_runtime_for_clearances(&mut seed_rt, SpaceId(2), 0b0001, 1_010);
-    let mut state = seed_rt
-        .resident_state(SpaceId(2), TelemetryScope::LocalInclusive)
-        .expect("confined_space resident state")
-        .clone();
-
-    let ring_v1 = SlotKeyRing::new(test_kek(0x11), Some(test_kek(0x22))).expect("ring v1");
-    let pipe = open_sealed_pipeline(
-        &state_root,
-        ring_v1,
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    )
-    .expect("open sealed pipeline");
-
-    state.meta.logical_epoch_id = LogicalEpoch::new(5);
-    state.kernel_state.epoch_id = LogicalEpoch::new(5);
-    let r1 = pipe.save(rel, binding, &state).expect("save slot A");
-    assert_eq!(r1.slot, SlotId::SlotA);
-    assert_eq!(r1.save_seq, 1);
-
-    state.meta.logical_epoch_id = LogicalEpoch::new(6);
-    state.kernel_state.epoch_id = LogicalEpoch::new(6);
-    let r2 = pipe.save(rel, binding, &state).expect("save slot B");
-    assert_eq!(r2.slot, SlotId::SlotB);
-    assert_eq!(r2.save_seq, 2);
-
-    // Corrupt Slot A on disk; read-only inspect_slot_health must report DegradedCorruptPeer
-    // without touching disk, then explicit heal_degraded_slot re-seals Slot A at seq 3.
-    let slot_a_disk = state_root.join("spaces").join("confined_space.a.lmnkl");
-    let mut corrupt_bytes = fs::read(&slot_a_disk).expect("read slot A");
-    corrupt_bytes[240] ^= 0xFF;
-    fs::write(&slot_a_disk, &corrupt_bytes).expect("corrupt slot A");
-
-    let (_, health) = pipe
-        .load_with_health(rel, expect)
-        .expect("read-only health")
-        .expect("slot present");
-    assert!(matches!(
-        health,
-        SlotHealth::DegradedCorruptPeer {
-            active_slot: SlotId::SlotB,
-            corrupt_slot: SlotId::SlotA,
-            save_seq: 2,
-            ..
-        }
-    ));
-    assert_eq!(
-        fs::read(&slot_a_disk).expect("disk unchanged after read-only inspect"),
-        corrupt_bytes
-    );
-
-    let healed = pipe.heal_degraded_slot(rel, expect).expect("heal slot A");
-    assert_eq!(healed.slot, SlotId::SlotA);
-    assert_eq!(healed.save_seq, 3);
-
-    // KEK rotation v1 -> v2.
-    let old_keys = SlotKeyRing::new(test_kek(0x11), Some(test_kek(0x22))).expect("old ring");
-    let new_keys = SlotKeyRing::new(test_kek(0x33), Some(test_kek(0x22))).expect("new ring");
-    let rotated = pipe
-        .rotate_kek(rel, expect, &old_keys, &new_keys)
-        .expect("rotate slot KEK");
-    assert_eq!(rotated.save_seq, 5);
-
-    // Re-open pipeline under v2 keys, export Recovery-only lease, import into a fresh dir,
-    // verify chimera rejection, quarantine + 4-file persistent release.
-    let pipe_v2 = open_sealed_pipeline(
-        &state_root,
-        new_keys,
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    )
-    .expect("open v2 pipeline");
-    let lease = pipe_v2
-        .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, expect)
-        .expect("export sealed capsule");
-
-    let import_root = dir.join("imported_slots");
-    let pipe_import = open_sealed_pipeline(
-        &import_root,
-        SlotKeyRing::new(test_kek(0x55), Some(test_kek(0x22))).expect("import ring"),
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    )
-    .expect("open import pipeline");
-    let imported = pipe_import
-        .import_sealed_export(rel, lease.as_bytes(), expect)
-        .expect("import slot");
-    assert_eq!(imported.slot, SlotId::SlotA);
-    // Chimera prevention: second import into non-empty slot dir fails closed.
-    assert!(matches!(
-        pipe_import
-            .import_sealed_export(rel, lease.as_bytes(), expect)
-            .map_err(KitError::from),
-        Err(KitError::SlotSeal(_))
-    ));
-
-    // Real-OS owner-only ACL negative control on read_confined_slot (R0-D3):
-    // stamping a non-owner ACE on Windows or `0o644` on Unix MUST reject reading the slot.
-    let imported_slot_a = import_root.join("spaces").join("confined_space.a.lmnkl");
-    #[cfg(windows)]
-    {
-        let icacls =
-            liminika_platform_process::resolve_system32_tool("icacls.exe").expect("resolve icacls");
-        let st = std::process::Command::new(&icacls)
-            .arg(&imported_slot_a)
-            .args(["/grant", "*S-1-5-32-544:(R)", "/L", "/Q"])
-            .output()
-            .expect("stamp non-owner ACE")
-            .status;
-        assert!(st.success(), "icacls grant non-owner ACE must succeed");
-        let acl_err = pipe_import
-            .load_with_health(rel, expect)
-            .map_err(KitError::from)
-            .expect_err("non-owner ACE must fail closed with SlotSealError::Acl");
-        assert!(matches!(
-            acl_err,
-            KitError::SlotSeal(liminika_runtime::SlotSealError::Acl(_))
-        ));
-        assert_eq!(
-            acl_err.slot_recovery_action(),
-            Some(SlotRecoveryAction::TamperOrCorrupt)
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&imported_slot_a, fs::Permissions::from_mode(0o644))
-            .expect("chmod 0o644");
-        let acl_err = pipe_import
-            .load_with_health(rel, expect)
-            .map_err(KitError::from)
-            .expect_err("0o644 permissions must fail closed with SlotSealError::Acl");
-        assert!(matches!(
-            acl_err,
-            KitError::SlotSeal(liminika_runtime::SlotSealError::Acl(_))
-        ));
-        assert_eq!(
-            acl_err.slot_recovery_action(),
-            Some(SlotRecoveryAction::TamperOrCorrupt)
-        );
-    }
-
-    // Seed real-FS orphan temp files for target AND sibling prefix `confined_space_2` before release.
-    let orphan_target = import_root
-        .join("spaces")
-        .join(".confined_space.a.lmnkl.tmp.0.deadbeefcafebabe");
-    let orphan_sibling = import_root
-        .join("spaces")
-        .join(".confined_space_2.a.lmnkl.tmp.0.1122334455667788");
-    fs::write(&orphan_target, b"partial-tmp").expect("write orphan target tmp");
-    fs::write(&orphan_sibling, b"sibling-tmp").expect("write orphan sibling tmp");
-
-    pipe_import
-        .quarantine_corrupt_slot(rel, SlotId::SlotA)
-        .expect("quarantine slot A");
-    pipe_import
-        .persistent_release_space(rel)
-        .expect("persistent release 4 files + orphan temps");
-    assert!(!orphan_target.exists(), "target orphan temp must be swept");
-    assert!(
-        orphan_sibling.exists(),
-        "sibling prefix temp must NOT be deleted collaterally"
-    );
-    assert!(
-        pipe_import
-            .load_with_health(rel, expect)
-            .expect("post-release inspect")
-            .is_none()
-    );
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e2e() {
-    let dir = unique_test_dir("five_year_recovery");
+fn full_key_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e2e() {
+    let dir = unique_test_dir("full_key_recovery");
     let lmnk_path = dir.join("kit_e2e.lmnk");
     fs::write(&lmnk_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
     let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
@@ -704,8 +554,8 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         parent_count: 1,
     };
 
-    // Year 0: normal operation under Primary #1 + Recovery KEK, writing SlotA(1) & SlotB(2).
-    let initial_ring = SlotKeyRing::new(test_kek(0xA1), Some(test_kek(0xB1))).expect("year0 ring");
+    // Stage 1: normal operation under Primary #1 + Recovery KEK, writing SlotA(1) & SlotB(2).
+    let initial_ring = SlotKeyRing::new(test_kek(0xA1), Some(test_kek(0xB1))).expect("stage1 ring");
     let (_, mut rt, _) = open_persistent_runtime_session(
         &lmnk_path,
         &state_root,
@@ -714,7 +564,7 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         DecayUnitSec::DISABLED,
         WallClockSec::new(5_000),
     )
-    .expect("year0 session");
+    .expect("stage1 session");
     let tel = StaticTelemetrySource::new([1_024, 1_024]);
     for sec in [5_010u64, 5_020] {
         let _ = rt
@@ -730,12 +580,12 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
                 },
                 &tel,
             )
-            .expect("year0 confined step");
-        rt.flush_all().expect("year0 flush");
+            .expect("stage1 confined step");
+        rt.flush_all().expect("stage1 flush");
     }
     drop(rt);
 
-    // Year 5: Primary #1 device key is lost AND SlotA(1) has bitrot on disk.
+    // Stage 2: Primary #1 device key is lost AND SlotA(1) has bitrot on disk.
     let slot_a_path = state_root.join("spaces").join("confined_space.a.lmnkl");
     let slot_b_path = state_root.join("spaces").join("confined_space.b.lmnkl");
     let mut slot_a_bytes = fs::read(&slot_a_path).expect("read slot A");
@@ -758,6 +608,10 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         .load_with_health(rel, expect)
         .expect("recovery-only load")
         .expect("some state");
+    assert_eq!(
+        fs::read(&slot_a_path).expect("disk unchanged after read-only inspect"),
+        slot_a_bytes
+    );
     assert!(matches!(
         health_rec,
         SlotHealth::DegradedCorruptPeer {
@@ -861,8 +715,9 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
     )
     .expect("restore primary ring");
 
-    // 6. Export Recovery-only capsule -> import into brand-new store -> verify epoch parity ->
-    //    crash-safe persistent_release_space.
+    // 6. Export Recovery-only capsule -> import into brand-new store -> reject duplicate import ->
+    //    verify epoch parity -> real-OS owner-only ACL negative control -> quarantine + orphan temp
+    //    sweep + crash-safe persistent_release_space.
     let lease = pipe
         .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, expect)
         .expect("export sealed capsule");
@@ -879,6 +734,15 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         .expect("import capsule");
     assert_eq!(imp.slot, SlotId::SlotA);
     assert_eq!(imp.save_seq, 5);
+
+    // Chimera prevention: second import into non-empty slot dir fails closed with AlreadyExists.
+    assert_eq!(
+        fresh_pipe
+            .import_sealed_export(rel, lease.as_bytes(), expect)
+            .map_err(KitError::from),
+        Err(KitError::SlotSeal(SlotSealError::AlreadyExists))
+    );
+
     let (loaded_migrated, health_migrated) = fresh_pipe
         .load_with_health(rel, expect)
         .expect("inspect migrated")
@@ -896,9 +760,67 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         loaded_rec.meta.logical_epoch_id
     );
 
+    // Real-OS owner-only ACL negative control on read_confined_slot:
+    // stamping a non-owner ACE on Windows or `0o644` on Unix MUST reject reading the slot.
+    let imported_slot_a = fresh_root.join("spaces").join("confined_space.a.lmnkl");
+    #[cfg(windows)]
+    {
+        let icacls =
+            liminika_platform_process::resolve_system32_tool("icacls.exe").expect("resolve icacls");
+        let st = std::process::Command::new(&icacls)
+            .arg(&imported_slot_a)
+            .args(["/grant", "*S-1-5-32-544:(R)", "/L", "/Q"])
+            .output()
+            .expect("stamp non-owner ACE")
+            .status;
+        assert!(st.success(), "icacls grant non-owner ACE must succeed");
+        let acl_err = fresh_pipe
+            .load_with_health(rel, expect)
+            .map_err(KitError::from)
+            .expect_err("non-owner ACE must fail closed with SlotSealError::Acl");
+        assert!(matches!(acl_err, KitError::SlotSeal(SlotSealError::Acl(_))));
+        assert_eq!(
+            acl_err.slot_recovery_action(),
+            Some(SlotRecoveryAction::TamperOrCorrupt)
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&imported_slot_a, fs::Permissions::from_mode(0o644))
+            .expect("chmod 0o644");
+        let acl_err = fresh_pipe
+            .load_with_health(rel, expect)
+            .map_err(KitError::from)
+            .expect_err("0o644 permissions must fail closed with SlotSealError::Acl");
+        assert!(matches!(acl_err, KitError::SlotSeal(SlotSealError::Acl(_))));
+        assert_eq!(
+            acl_err.slot_recovery_action(),
+            Some(SlotRecoveryAction::TamperOrCorrupt)
+        );
+    }
+
+    // Seed real-FS orphan temp files for target AND sibling prefix `confined_space_2` before release.
+    let orphan_target = fresh_root
+        .join("spaces")
+        .join(".confined_space.a.lmnkl.tmp.0.deadbeefcafebabe");
+    let orphan_sibling = fresh_root
+        .join("spaces")
+        .join(".confined_space_2.a.lmnkl.tmp.0.1122334455667788");
+    fs::write(&orphan_target, b"partial-tmp").expect("write orphan target tmp");
+    fs::write(&orphan_sibling, b"sibling-tmp").expect("write orphan sibling tmp");
+
+    fresh_pipe
+        .quarantine_corrupt_slot(rel, SlotId::SlotA)
+        .expect("quarantine slot A");
     fresh_pipe
         .persistent_release_space(rel)
-        .expect("persistent release migrated slot");
+        .expect("persistent release migrated slot + orphan temps");
+    assert!(!orphan_target.exists(), "target orphan temp must be swept");
+    assert!(
+        orphan_sibling.exists(),
+        "sibling prefix temp must NOT be deleted collaterally"
+    );
     assert!(
         fresh_pipe
             .load_with_health(rel, expect)

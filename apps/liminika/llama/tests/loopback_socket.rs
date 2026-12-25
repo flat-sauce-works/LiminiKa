@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod common;
 
@@ -261,6 +261,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
         )
         .expect("stream arbiter over real tcp");
     assert_eq!(r5.text, "recovered-over-tcp");
+    assert!(!r5.text.contains("late"));
     assert_eq!(r5.rewinds_performed, 1);
     let _ = rx.recv().expect("gb attempt 1");
     let gb_req2 = rx.recv().expect("gb attempt 2");
@@ -281,4 +282,114 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
     let _ = rx.recv().expect("slow-drip req");
 
     server.join().expect("server thread join");
+}
+
+#[test]
+fn real_loopback_post_slot_erase_uses_independent_bounded_deadline() {
+    // Scenario 1: Confined slow-drip inference exceeds turn_deadline_ms -> post_slot_erase
+    // still executes under its own fresh bounded deadline and reaches the server cleanly while
+    // keeping kv_tainted_by_confined latched (since the inference stream did not succeed).
+    // Scenario 2: Confined inference succeeds (id_slot = 4), then the erase response hangs ->
+    // post_slot_erase terminates within its bounded deadline without hanging, keeping
+    // kv_tainted_by_confined latched.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0 loopback socket");
+    let port = listener.local_addr().expect("local addr").port();
+    let ep = LoopbackTarget::ipv4_loopback(port).expect("loopback target");
+
+    let (req_tx, req_rx) = mpsc::channel::<String>();
+    let (release_infer_tx, release_infer_rx) = mpsc::channel::<()>();
+    let (release_erase_tx, release_erase_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        // 1a. Slow-drip confined inference: drip chunks faster than read_timeout_ms until
+        // turn_deadline_ms fires or client closes the socket.
+        if let Ok((mut s, _)) = listener.accept() {
+            let req = read_http_request(&mut s);
+            let _ = req_tx.send(req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.flush();
+            while release_infer_rx.try_recv().is_err() {
+                thread::sleep(Duration::from_millis(40));
+                if s.write_all(b"data: {\"content\":\"drip\",\"stop\":false}\n\n")
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = s.flush();
+            }
+        }
+        // 1b. Post-timeout erase: respond immediately with 200 OK.
+        if let Ok((mut s, _)) = listener.accept() {
+            let req = read_http_request(&mut s);
+            let _ = req_tx.send(req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            let _ = s.flush();
+        }
+        // 2a. Healthy confined inference returning id_slot=4.
+        if let Ok((mut s, _)) = listener.accept() {
+            let req = read_http_request(&mut s);
+            let _ = req_tx.send(req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":4}\n\n",
+            );
+            let _ = s.flush();
+        }
+        // 2b. Hung erase response: hold socket open until released after client deadline fires.
+        if let Ok((mut s, _)) = listener.accept() {
+            let req = read_http_request(&mut s);
+            let _ = req_tx.send(req);
+            let _ = release_erase_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let transport = TcpLoopbackTransport::new(LoopbackTransportConfig {
+        connect_timeout_ms: 1_000,
+        read_timeout_ms: 400,
+        turn_deadline_ms: 150,
+    });
+    let axis = AxisId::new(0).expect("axis");
+    let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
+    let mut sink = CoalescingEventRing::<32>::new();
+
+    let mut confined = LoopbackConfinedRequest::new(
+        ep,
+        WireDialect::NativeCompletion,
+        PublicText::new("local"),
+        ConfinedText::new("private-deadline-payload"),
+    );
+    confined.dedicated_slot_id = Some(4);
+
+    // Scenario 1: Inference hits TurnDeadlineExceeded, yet erase still runs under its own fresh
+    // deadline and reaches /slots/4?action=erase; KV taint remains latched because inference failed.
+    let err1 = client
+        .run_confined_turn(&confined, mint_test_confined_permit(), &mut sink)
+        .expect_err("slow-drip confined inference must hit TurnDeadlineExceeded");
+    assert_eq!(err1, LlamaClientError::TurnDeadlineExceeded);
+    assert!(client.is_kv_tainted());
+    let _ = release_infer_tx.send(());
+    let req_1a = req_rx.recv().expect("req 1a");
+    assert!(req_1a.starts_with("POST /completion HTTP/1.1\r\n"));
+    let req_1b = req_rx.recv().expect("req 1b (post-timeout erase)");
+    assert!(req_1b.starts_with("POST /slots/4?action=erase HTTP/1.1\r\n"));
+
+    // Scenario 2: Inference succeeds, then hung erase terminates within bounded deadline without
+    // hanging and keeps kv_tainted_by_confined latched fail-closed.
+    let started = Instant::now();
+    let res2 = client
+        .run_confined_turn(&confined, mint_test_confined_permit(), &mut sink)
+        .expect("confined turn returns Ok while holding KV taint latch on erase timeout");
+    let elapsed = started.elapsed();
+    let _ = release_erase_tx.send(());
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "hung post_slot_erase must respect bounded deadline (took {elapsed:?})"
+    );
+    assert!(res2.kv_tainted_by_confined);
+    assert!(client.is_kv_tainted());
+    let req_2a = req_rx.recv().expect("req 2a");
+    assert!(req_2a.starts_with("POST /completion HTTP/1.1\r\n"));
+    let req_2b = req_rx.recv().expect("req 2b (hung erase)");
+    assert!(req_2b.starts_with("POST /slots/4?action=erase HTTP/1.1\r\n"));
+
+    server.join().expect("deadline server thread join");
 }

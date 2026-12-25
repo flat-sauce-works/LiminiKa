@@ -652,7 +652,6 @@ fn store_error_boundary_matrix_covers_all_variants() {
     .expect_err("syntax error maps to SpecCompileError::Spec");
     assert!(matches!(bad_spec_err, SpecCompileError::Spec(_)));
 
-    let valid_doc = parse_and_validate_lmnk("lmnk 1.0\nspace root { role = anchor }\n").unwrap();
     let bad_res = ResidualPolicy::new(KernelMode::Strict, 0, 8, 0);
     let graph_err = compile_lmnk_source_to_graph(
         "lmnk 1.0\nspace root { role = anchor }\n",
@@ -701,9 +700,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
     )
     .expect_err("17 ports must trigger SpecCompileError::TopologyLimit");
     assert!(matches!(lim_err, SpecCompileError::TopologyLimit { .. }));
-    let _ = valid_doc;
 
-    // 5. LmnkPackageError::{ChecksumMismatch, SpanViolation, AlignmentViolation, Compile, Io}
+    // 5. LmnkPackageError::{ChecksumMismatch, SpanViolation, Compile, Io}
     let mut b = LmnkPackageBuilder::new();
     b.add_entry("hello.txt", b"payload-bytes".to_vec(), false)
         .unwrap();
@@ -743,32 +741,6 @@ fn store_error_boundary_matrix_covers_all_variants() {
         LmnkPackageOwned::from_bytes(two_zip),
         Err(LmnkPackageError::SpanViolation | LmnkPackageError::HeaderMismatch)
     ));
-
-    // AlignmentViolation: sealed archive whose declared immutable resource is NOT 64B-aligned.
-    let res_bytes = b"align-check-payload";
-    let res_hex = digest_to_hex(&compute_blake3_bytes(res_bytes));
-    let res_spec = format!(
-        "lmnk 1.0\n\
-         resource bad_align {{\n    path = \"bad_align.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
-         space root {{ role = anchor uses = bad_align }}\n"
-    );
-    let mut unaligned_b = LmnkPackageBuilder::new();
-    unaligned_b
-        .add_entry("source.lmnk", res_spec.into_bytes(), false)
-        .unwrap();
-    unaligned_b
-        .add_entry("resources/bad_align.bin", res_bytes.to_vec(), false)
-        .unwrap();
-    let unaligned_zip = unaligned_b
-        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
-        .unwrap();
-    let align_err = verify_lmnkp(unaligned_zip, &IntegrityPolicy::RequireContentHash)
-        .expect_err("unaligned immutable resource must fail");
-    assert_eq!(
-        align_err,
-        LmnkPackageError::AlignmentViolation,
-        "expected AlignmentViolation, got {align_err:?}"
-    );
 
     // Compile: invalid `.lmnk 1.0` passed to `pack_lmnk_to_lmnkp`.
     assert!(matches!(

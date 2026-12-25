@@ -1097,12 +1097,18 @@ mod tests {
         );
         let mut other = fp;
         other.probe_set_hash ^= 1;
-        assert!(CalibrationProfile::decode(&bytes, &other).is_err());
+        assert_eq!(
+            CalibrationProfile::decode(&bytes, &other),
+            Err(CalibrationError::FingerprintMismatch)
+        );
 
         // Schema mismatch is rejected even when the header CRC matches the expectation.
         let mut other = fp;
         other.schema_version += 1;
-        assert!(CalibrationProfile::decode(&bytes, &other).is_err());
+        assert_eq!(
+            CalibrationProfile::decode(&bytes, &other),
+            Err(CalibrationError::FingerprintMismatch)
+        );
 
         // Truncation at every coarse length is rejected.
         for cut in [
@@ -1143,7 +1149,10 @@ mod tests {
         // Version mismatch (container version word at offset 4).
         let mut bad = bytes.clone();
         bad[4] ^= 1;
-        assert!(CalibrationProfile::decode(&bad, &fp).is_err());
+        assert_eq!(
+            CalibrationProfile::decode(&bad, &fp),
+            Err(CalibrationError::Container(ContainerError::VersionMismatch))
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub const MAX_FILE_TOTAL_LINES: usize = 2_000;
 
 /// Hard upper ceiling on total physical lines across all workspace integration test files
 /// (`*/tests/*.rs` under `WORKSPACE_CRATES`), preventing integration-suite sprawl.
-pub const MAX_INTEGRATION_TEST_LINES: usize = 38_500;
+pub const MAX_INTEGRATION_TEST_LINES: usize = 35_500;
 
 /// Hard upper ceiling on total production LOC across `xtask/src/` (prevents envelope sprawl).
 pub const MAX_XTASK_PROD_LOC: usize = 25_500;

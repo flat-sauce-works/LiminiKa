@@ -36,10 +36,6 @@ required-features = ["runtime"]
 name = "slot_cache_broker_e2e"
 required-features = ["runtime"]
 
-[[test]]
-name = "resource_budget_checks"
-required-features = ["runtime"]
-
 [package.metadata.liminika]
 role = "workload_adapter"
 envelope_profile = "workload_adapter"

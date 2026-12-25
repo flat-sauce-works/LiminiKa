@@ -1,17 +1,13 @@
 // name: adapters/llm/tests/common/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shared deterministic calibration and broker helpers for `liminika-llm` runtime integration tests.
+//! Shared deterministic calibration helpers for `liminika-llm` runtime integration tests.
 
-use liminika_liminal::LogicalEpoch;
 use liminika_llm::{
-    CalibrationConfig, CalibrationFingerprint, CalibrationProfile, LlmBrokerClient, RopeGeometry,
-    RopeLayout, calibrate_from_probes,
+    CalibrationConfig, CalibrationFingerprint, CalibrationProfile, RopeGeometry, RopeLayout,
+    calibrate_from_probes,
 };
 use liminika_projection::{SigMatchPolicy, SimHashMode};
-use liminika_runtime::{
-    AxisId, AxisReading, BrokerDecision, BrokerPolicy, HoldTicks, ObserverIndex, ResourceBroker,
-};
 
 pub fn rope_geom(
     head_dim: usize,
@@ -88,30 +84,4 @@ pub fn setup_profile(
     let fp = CalibrationFingerprint::new(model_hash, [0u8; 32], &refs, geom);
     let art = calibrate_space_profile(model_hash, geom, &refs, seed);
     (geom, fp, art)
-}
-
-pub fn broker_policy(enter: u8, exit: u8, evict: u32, suspend: u32, restore: u32) -> BrokerPolicy {
-    BrokerPolicy {
-        pressure_enter_headroom_q7: enter,
-        pressure_exit_headroom_q7: exit,
-        evict_hold: HoldTicks::new(evict),
-        suspend_hold: HoldTicks::new(suspend),
-        restore_hold: HoldTicks::new(restore),
-    }
-}
-
-pub fn btick(
-    broker: &mut ResourceBroker,
-    axis: AxisId,
-    headroom: u8,
-    doms: &mut [LlmBrokerClient<'_>],
-    obs: &ObserverIndex,
-    epoch: u32,
-) -> BrokerDecision {
-    broker.arbitrate_tick(
-        &[AxisReading::new(axis, headroom, false)],
-        doms,
-        obs,
-        LogicalEpoch::new(epoch),
-    )
 }

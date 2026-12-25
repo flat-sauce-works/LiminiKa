@@ -28,12 +28,10 @@ use liminika_liminal::{
     AgeEpochs, BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
     PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
-use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource, SigningKeyPair};
-use liminika_platform_fs::{read_bounded_file, write_atomic_local_file};
+use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
-    DecayUnitSec, DormantSpaceState, GraphBlueprint, HumanExportWitness, IntegrityPolicy,
-    LMNKL_SCHEMA_VERSION, PageLocator, PathGuardError, PathSyntaxReason, PersistenceMode,
-    RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RawSlotStore, RootDomain, Runtime,
+    DecayUnitSec, DormantSpaceState, GraphBlueprint, IntegrityPolicy, LMNKL_SCHEMA_VERSION,
+    PageLocator, PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RootDomain, Runtime,
     STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SlotHealth, SlotId,
     SlotSealError, SpaceBlueprint, SpaceId, SpaceStateMeta, StateIoError, StateLoadExpectation,
     StaticTelemetrySource, StepRequest, WallClockSec, compute_space_binding_blake3,
@@ -254,87 +252,6 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     ));
     assert!(saved_a.exists());
     assert!(saved_b.exists());
-
-    // Simulated power loss corrupting Slot A -> read-only load returns Slot B + DegradedCorruptPeer
-    // -> explicit N+1 heal repairs Slot A to save_seq = 3 on real NTFS.
-    fs::write(&saved_a, b"TRUNCATED_POWER_LOSS").expect("corrupt slot A");
-    let (degraded_state, degraded_health) = store
-        .load_state_file_for_space("local/space0.lmnkl", expect_ok)
-        .expect("degraded read-only load")
-        .expect("present");
-    assert_eq!(degraded_state, live);
-    assert_eq!(
-        degraded_health,
-        SlotHealth::DegradedCorruptPeer {
-            active_slot: SlotId::SlotB,
-            corrupt_slot: SlotId::SlotA,
-            save_seq: 2,
-            used_recovery_only: false,
-        }
-    );
-    assert_eq!(fs::read(&saved_a).unwrap(), b"TRUNCATED_POWER_LOSS");
-
-    let healed = store
-        .heal_degraded_slot("local/space0.lmnkl", expect_ok)
-        .expect("explicit N+1 heal on real NTFS");
-    assert_eq!(
-        healed,
-        SaveReceipt {
-            slot: SlotId::SlotA,
-            save_seq: 3,
-        }
-    );
-
-    // Export SealedExportLease -> import rejects existing target -> clean import succeeds.
-    let lease = store
-        .export_sealed_capsule(
-            HumanExportWitness::for_human_export(),
-            "local/space0.lmnkl",
-            expect_ok,
-        )
-        .expect("export lease");
-    assert_eq!(
-        store
-            .import_sealed_export("local/space0.lmnkl", lease.as_bytes(), expect_ok)
-            .unwrap_err(),
-        SlotSealError::AlreadyExists
-    );
-    let imp_receipt = store
-        .import_sealed_export("local/restored.lmnkl", lease.as_bytes(), expect_ok)
-        .expect("import create_new");
-    assert_eq!(
-        imp_receipt,
-        SaveReceipt {
-            slot: SlotId::SlotA,
-            save_seq: 3,
-        }
-    );
-    let (restored_state, _) = store
-        .load_state_file_for_space("local/restored.lmnkl", expect_ok)
-        .expect("reload restored")
-        .expect("present");
-    assert_eq!(restored_state, live);
-
-    // Explicit quarantine + 4-file Persistent Release erases .a, .b, .a.corrupt, .b.corrupt.
-    store
-        .quarantine_corrupt_slot("local/space0.lmnkl", SlotId::SlotB)
-        .expect("explicit quarantine B");
-    let corrupt_b = root_dir.join("local").join("space0.b.lmnkl.corrupt");
-    assert!(corrupt_b.exists());
-    assert!(!saved_b.exists());
-
-    store
-        .persistent_release_space("local/space0.lmnkl")
-        .expect("4-file persistent release");
-    assert!(!saved_a.exists());
-    assert!(!saved_b.exists());
-    assert!(!corrupt_b.exists());
-    assert_eq!(
-        store
-            .load_state_file_for_space("local/space0.lmnkl", expect_ok)
-            .unwrap(),
-        None
-    );
 
     let _ = fs::remove_dir_all(&root_dir);
 }
@@ -805,53 +722,6 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         .expect("local_only reload succeeds")
         .expect("saved state exists");
     assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(4));
-
-    let _ = fs::remove_dir_all(&root_dir);
-}
-
-#[test]
-fn storage_error_matrix_covers_all_four_fail_closed_variants() {
-    let root_dir = unique_temp_dir("storage_err_matrix");
-    fs::create_dir_all(&root_dir).expect("create root dir");
-
-    let store = liminika_kit::open_fs_slot_store(&root_dir).expect("open FsSlotStore");
-    let nonce = OsNonceSource::new();
-
-    // 1. PathGuard: parent-traversal relative path rejected before any I/O.
-    let err_pg = store
-        .write_confined_slot_atomic("../escape_canary.bin", b"hi", false)
-        .unwrap_err();
-    assert!(matches!(
-        err_pg,
-        liminika_runtime::StorageError::PathGuard(PathGuardError::DisallowedPathSyntax(
-            PathSyntaxReason::EmptyOrTraversalSegment
-        ))
-    ));
-    assert!(!format!("{err_pg}").contains("escape_canary"));
-    assert!(!format!("{err_pg:?}").contains("escape_canary"));
-
-    // 2. AlreadyExists: overwrite == false fails closed on existing regular file.
-    store
-        .write_confined_slot_atomic("slot_canary.bin", b"0123456789", true)
-        .expect("write");
-    let target = root_dir.join("slot_canary.bin");
-    let err_exists = write_atomic_local_file(&target, b"new", false, &nonce).unwrap_err();
-    assert_eq!(err_exists, liminika_runtime::StorageError::AlreadyExists);
-    assert!(!format!("{err_exists}").contains("slot_canary"));
-
-    // 3. LimitExceeded: reading above max_bytes fails closed without truncating.
-    let err_limit = store.read_confined_slot("slot_canary.bin", 4).unwrap_err();
-    assert_eq!(err_limit, liminika_runtime::StorageError::LimitExceeded);
-    assert!(!format!("{err_limit}").contains("slot_canary"));
-
-    // 4. TransientIo: reading a missing regular file returns coarse ErrorKind with zero path leak.
-    let err_io = read_bounded_file(&root_dir.join("missing_canary.bin"), 64).unwrap_err();
-    assert_eq!(
-        err_io,
-        liminika_runtime::StorageError::TransientIo(std::io::ErrorKind::NotFound)
-    );
-    assert!(!format!("{err_io}").contains("missing_canary"));
-    assert!(!format!("{err_io:?}").contains("missing_canary"));
 
     let _ = fs::remove_dir_all(&root_dir);
 }

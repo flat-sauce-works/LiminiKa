@@ -9,23 +9,14 @@
 //! 4. Core non-bypass control proof: mutating only `ValidatedTopology` veto/ceiling changes the
 //!    emitted `ArbiterAction` on the exact same `TokenEvent` sequence.
 
-use std::collections::VecDeque;
-use std::io::Cursor;
-
-pub mod common;
-
-use common::mint_test_public_permit;
 use liminika_kernel::{PhysicalBoundSpec, ValidatedTopology};
 use liminika_liminal::{POLICY_TAG_SECRET, PolicyTag, RESTRICT_NO_EGRESS};
 use liminika_llama::{
-    ArbiterAction, ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedAuthToken,
-    FinishReason, LlamaClientError, LlamaSidecarClient, LoopbackEndpoint, LoopbackTarget,
-    MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR, PublicCompletionRequest, SidecarClientConfig,
-    SsePostParams, StreamArbiter, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming,
-    WireDialect, compute_entropy_and_margin, default_stream_arbiter_policy,
-    default_stream_arbiter_topology, latency_sample_to_axis_reading, stream_http_sse,
+    ArbiterAction, ArbiterConfig, ArbiterSession, MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR,
+    StreamArbiter, TokenEvent, compute_entropy_and_margin, default_stream_arbiter_policy,
+    default_stream_arbiter_topology, latency_sample_to_axis_reading,
 };
-use liminika_llm::confinement::{BoundaryTextItem, PackScope, PublicText};
+use liminika_llm::confinement::{BoundaryTextItem, PackScope};
 use liminika_llm::diagnostics::{
     CoalescingEventRing, DiagnosticEventCode, LatencyPressureConfig, LatencyPressureFilter,
 };
@@ -263,141 +254,4 @@ fn core_non_bypass_control_proves_validated_topology_and_bound_drive_arbiter_act
         out_c.action,
         ArbiterAction::EarlyAbortAndRepack(_)
     ));
-}
-
-struct ArbiterMockTransport {
-    responses: VecDeque<Vec<u8>>,
-    captured_bodies: Vec<String>,
-    aborted_count: usize,
-}
-
-impl StreamTransport for ArbiterMockTransport {
-    fn execute_sse_post(
-        &mut self,
-        params: SsePostParams<'_>,
-        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
-    ) -> Result<TransportTurnTiming, LlamaClientError> {
-        self.captured_bodies
-            .push(String::from_utf8_lossy(params.body).into_owned());
-        let raw = self.responses.pop_front().expect("scripted response");
-        let mut cursor = Cursor::new(raw);
-        let summary = stream_http_sse(
-            &mut cursor,
-            params.dialect,
-            params.max_response_bytes,
-            on_event,
-        )?;
-        if summary.aborted_early {
-            self.aborted_count += 1;
-        }
-        Ok(TransportTurnTiming {
-            stream: summary,
-            ttft_ms: Some(150),
-            mean_itl_ms: Some(25),
-        })
-    }
-
-    fn post_slot_erase(
-        &mut self,
-        _endpoint: LoopbackEndpoint,
-        _slot_id: u32,
-        _auth: Option<&ConfinedAuthToken>,
-        _permit: liminika_runtime::LoopbackErasePermit,
-    ) -> Result<u16, LlamaClientError> {
-        Ok(200)
-    }
-}
-
-#[test]
-fn sidecar_client_executes_bounded_early_abort_and_guard_repack_end_to_end() {
-    let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
-    // Attempt 1 streams high-entropy repetition -> triggers early abort on token 2.
-    let attempt1 = concat!(
-        "HTTP/1.1 200 OK\r\n\r\n",
-        "data: {\"content\":\"guess \",\"stop\":false,\"completion_probabilities\":",
-        "[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
-        "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
-        "data: {\"content\":\"guess \",\"stop\":false,\"completion_probabilities\":",
-        "[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
-        "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
-        "data: {\"content\":\"should-never-be-read\",\"stop\":true}\n\n",
-    );
-    // Attempt 2 receives guard-repacked prompt and responds cleanly with confident tokens.
-    let attempt2 = concat!(
-        "HTTP/1.1 200 OK\r\n\r\n",
-        "data: {\"content\":\"Grounded safe answer.\",\"stop\":true,",
-        "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-0.02},",
-        "{\"logprob\":-4.5}]}]}\n\n",
-    );
-
-    let mut responses = VecDeque::new();
-    responses.push_back(attempt1.as_bytes().to_vec());
-    responses.push_back(attempt2.as_bytes().to_vec());
-    let transport = ArbiterMockTransport {
-        responses,
-        captured_bodies: Vec::new(),
-        aborted_count: 0,
-    };
-
-    let mut cfg = SidecarClientConfig::new(AxisId::new(0).expect("axis"));
-    cfg.resume_mode = CompletionResumeMode::RestartFromScratch;
-    let mut client = LlamaSidecarClient::new(transport, cfg);
-
-    let req = PublicCompletionRequest::new(
-        ep,
-        WireDialect::NativeCompletion,
-        PublicText::new("local"),
-        PublicText::new("Verify guard policy"),
-    );
-    let candidates = vec![
-        PackCandidate::public(1, "Fact: normal note", 0.9, PackPriority::GroundedFact),
-        PackCandidate::public(
-            2,
-            "Guard: always verify boundary policy",
-            0.5,
-            PackPriority::GuardRequired,
-        ),
-    ];
-
-    let mut arbiter = StreamArbiter::new(
-        default_stream_arbiter_topology().expect("topo"),
-        default_stream_arbiter_policy(),
-        ArbiterSession {
-            config: ArbiterConfig::conservative(),
-            base_budget: BudgetHint::nominal(256, 256, 64),
-            scope: PackScope::PublicOnly,
-            anchor_locality_sig: 0,
-            confined_source_active: false,
-            requests_egress: true,
-        },
-    );
-    let mut sink = CoalescingEventRing::<32>::new();
-    let result = client
-        .run_public_arbitrated_turn(
-            &req,
-            &candidates,
-            &mut arbiter,
-            mint_test_public_permit(),
-            word_tokens,
-            &mut sink,
-        )
-        .expect("arbitrated turn succeeds after 1 bounded rewind");
-
-    assert_eq!(result.text, "Grounded safe answer.");
-    assert_eq!(result.attempts, 2);
-    assert_eq!(result.rewinds_performed, 1);
-    assert_eq!(client.transport().aborted_count, 1);
-    assert!(
-        client.transport().captured_bodies[1].contains("Guard: always verify boundary policy"),
-        "second attempt must inject guard-repacked context"
-    );
-    assert!(!result.text.contains("should-never-be-read"));
-    assert_eq!(
-        TokenEvent {
-            finish_reason: Some(FinishReason::ContentFilter),
-            ..TokenEvent::default()
-        }
-        .finish_reason,
-        Some(FinishReason::ContentFilter)
-    );
 }

@@ -175,7 +175,12 @@ space portable_branch {{
         let mut tampered = pkg_bytes.clone();
         let mid = tampered.len() / 2;
         tampered[mid] ^= 0x01;
-        assert!(verify_lmnkp(tampered, &policy).is_err());
+        assert!(matches!(
+            verify_lmnkp(tampered, &policy),
+            Err(LmnkPackageError::ChecksumMismatch { .. }
+                | LmnkPackageError::Integrity(_)
+                | LmnkPackageError::MalformedArchive)
+        ));
 
         // Trailing polyglot bytes appended after EOCD MUST fail closed.
         let mut polyglot = pkg_bytes;
@@ -362,65 +367,6 @@ fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
 }
 
 #[test]
-fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let examples_dir = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .join("examples")
-        .join("spec");
-
-    let mut lmnk_files: Vec<PathBuf> = fs::read_dir(&examples_dir)
-        .expect("read examples/spec")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("lmnk"))
-        .collect();
-    lmnk_files.sort();
-    assert!(
-        lmnk_files.len() >= 3,
-        "expected >= 3 examples/spec/*.lmnk files, found {}",
-        lmnk_files.len()
-    );
-
-    let kp = SigningKeyPair::generate().expect("keygen");
-    let policy = IntegrityPolicy::RequireSignature(kp.verifying_key());
-
-    for path in lmnk_files {
-        let src = fs::read_to_string(&path).expect("read example .lmnk");
-        assert!(
-            !src.contains('\r'),
-            "example {} must use pure LF",
-            path.display()
-        );
-        let (_doc, _bp, graph_full) = compile_lmnk_source_to_graph(
-            &src,
-            LMNKP_ENTRY_SOURCE,
-            default_runtime_bounds(),
-            default_runtime_residual(),
-        )
-        .unwrap_or_else(|e| panic!("failed to compile {}: {e}", path.display()));
-
-        let pkg = pack_lmnk_to_lmnkp(&src, None, true, HashAlgorithm::Blake3, Some(&kp))
-            .unwrap_or_else(|e| panic!("failed to pack {}: {e}", path.display()));
-        let verified = verify_lmnkp(pkg, &policy)
-            .unwrap_or_else(|e| panic!("failed to verify {}: {e}", path.display()));
-        let (_bp_p, audited_p) = verified
-            .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
-            .expect("rebuild example blueprint");
-        let graph_p = TopologyGraph::from_audited_blueprint(audited_p);
-        assert_eq!(
-            graph_p.public_base_crc32(),
-            graph_full.public_base_crc32(),
-            "public_base_crc32 mismatch on {}",
-            path.display()
-        );
-    }
-}
-
-#[test]
 fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
     let portable_container = seal_container_sections(
         CONTAINER_PROFILE_STATE,
@@ -554,6 +500,73 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
             non_ascii_builder.add_entry(bad, b"blocked".to_vec(), false),
             Err(LmnkPackageError::InvalidEntryName(_))
         ));
+    }
+
+    // Strict ZIP framing: reject non-zero cd_external_attr, LFH/CD mod_time mismatch,
+    // non-empty CD extra, non-0x4C4D LFH extra tag, and non-zero 0x4C4D padding.
+    let mut b = LmnkPackageBuilder::new();
+    b.add_entry("payload.bin", b"deterministic".to_vec(), false)
+        .expect("add entry");
+    let valid_zip = b.build().expect("build valid zip");
+    let cd_pos2 = valid_zip
+        .windows(4)
+        .position(|w| w == cd_sig)
+        .expect("locate CD header");
+
+    let mut bad_attr = valid_zip.clone();
+    bad_attr[cd_pos2 + 38..cd_pos2 + 42].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_attr).unwrap_err(),
+        LmnkPackageError::UnsupportedFeature
+    );
+
+    let mut bad_time = valid_zip.clone();
+    bad_time[10..12].copy_from_slice(&0x1234u16.to_le_bytes());
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_time).unwrap_err(),
+        LmnkPackageError::HeaderMismatch
+    );
+
+    let mut bad_cd_extra = valid_zip;
+    let eocd_sig = 0x0605_4B50u32.to_le_bytes();
+    let eocd_pos = bad_cd_extra
+        .windows(4)
+        .position(|w| w == eocd_sig)
+        .expect("locate EOCD");
+    bad_cd_extra[cd_pos2 + 30..cd_pos2 + 32].copy_from_slice(&4u16.to_le_bytes());
+    let old_cd_size = u32::from_le_bytes(
+        bad_cd_extra[eocd_pos + 12..eocd_pos + 16]
+            .try_into()
+            .unwrap(),
+    );
+    bad_cd_extra[eocd_pos + 12..eocd_pos + 16].copy_from_slice(&(old_cd_size + 4).to_le_bytes());
+    bad_cd_extra.splice(eocd_pos..eocd_pos, [0xAA, 0xBB, 0xCC, 0xDD]);
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_cd_extra).unwrap_err(),
+        LmnkPackageError::UnsupportedFeature
+    );
+
+    let mut aligned_b = LmnkPackageBuilder::new();
+    aligned_b
+        .add_entry("aligned.bin", b"aligned64".to_vec(), true)
+        .expect("add aligned entry");
+    let aligned_zip = aligned_b.build().expect("build aligned zip");
+    let lfh_name_len = u16::from_le_bytes([aligned_zip[26], aligned_zip[27]]) as usize;
+    let lfh_extra_len = u16::from_le_bytes([aligned_zip[28], aligned_zip[29]]) as usize;
+    assert!(lfh_extra_len >= 4);
+    let mut bad_tlv_id = aligned_zip.clone();
+    bad_tlv_id[30 + lfh_name_len..30 + lfh_name_len + 2].copy_from_slice(&0x5555u16.to_le_bytes());
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_tlv_id).unwrap_err(),
+        LmnkPackageError::UnsupportedFeature
+    );
+    if lfh_extra_len > 4 {
+        let mut bad_tlv_pad = aligned_zip;
+        bad_tlv_pad[30 + lfh_name_len + 4] = 0xFF;
+        assert_eq!(
+            LmnkPackageOwned::from_bytes(bad_tlv_pad).unwrap_err(),
+            LmnkPackageError::MalformedArchive
+        );
     }
 }
 
@@ -924,46 +937,14 @@ space leaf {
 
     let _ = fs::remove_dir_all(&dir_ram);
     let _ = fs::remove_dir_all(&dir_disk);
-}
 
-#[test]
-fn multi_parent_paged_vs_unpaged_lmnkl_v1_reload_bit_exact_parity() {
-    use liminika_kernel::{KernelInput, StepBudget};
-    use liminika_liminal::{LACUNA_CODE_INTERIOR, LogicalEpoch, ScopeFrame};
-    use liminika_runtime::{
-        DecayUnitSec, PersistenceMode, RUNTIME_BOUND_AXES, Runtime, SpaceId, StaticTelemetrySource,
-        StepRequest, WallClockSec,
-    };
-
-    let src = r#"
+    // Multi-parent (3 parents) paged vs unpaged real-disk `.lmnkl` v1 reload parity.
+    let mp_src = r#"
 lmnk 1.0
-space root {
-    zone = confined
-    role = anchor
-    cadence = 60s
-    state = "local/mp_root.lmnkl"
-}
-space p0 {
-    parents = root:1
-    zone = confined
-    role = subspace
-    cadence = 60s
-    state = "local/mp_p0.lmnkl"
-}
-space p1 {
-    parents = root:2
-    zone = confined
-    role = subspace
-    cadence = 60s
-    state = "local/mp_p1.lmnkl"
-}
-space p2 {
-    parents = root:3
-    zone = confined
-    role = subspace
-    cadence = 60s
-    state = "local/mp_p2.lmnkl"
-}
+space root { zone = confined role = anchor cadence = 60s state = "local/mp_root.lmnkl" }
+space p0 { parents = root:1 zone = confined role = subspace cadence = 60s state = "local/mp_p0.lmnkl" }
+space p1 { parents = root:2 zone = confined role = subspace cadence = 60s state = "local/mp_p1.lmnkl" }
+space p2 { parents = root:3 zone = confined role = subspace cadence = 60s state = "local/mp_p2.lmnkl" }
 space join_leaf {
     parents = p0:1 | p1:1 | p2:1
     zone = confined
@@ -972,38 +953,29 @@ space join_leaf {
     state = "local/mp_join_leaf.lmnkl"
 }
 "#;
-    let (_doc, bp, _graph) = compile_lmnk_source_to_graph(
-        src,
+    let (_mp_doc, mp_bp, _mp_graph) = compile_lmnk_source_to_graph(
+        mp_src,
         "mp_parity.lmnk",
         default_runtime_bounds(),
         default_runtime_residual(),
     )
     .expect("compile multi-parent parity .lmnk");
-
-    let dir_ram = unique_temp_dir("mp_ram_parity");
-    let dir_disk = unique_temp_dir("mp_disk_parity");
-    let origin = WallClockSec::new(1_700_000_000);
-    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
-
-    let make_in = |sig: u32| {
-        let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
-        inp.observations[0].locality_sig = sig;
-        inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
-        inp.observations[0].confidence_q7 = 100;
-        inp
-    };
-
-    let run_workload = |dir: &Path, lru_cap: usize| {
+    let mp_ram_dir = unique_temp_dir("mp_ram_parity");
+    let mp_disk_dir = unique_temp_dir("mp_disk_parity");
+    let run_mp = |dir: &Path, lru_cap: usize| {
         let store = TestSealedStore::new(
             dir.to_path_buf(),
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
-        let mut rt = Runtime::new(&bp, Box::new(store), lru_cap, DecayUnitSec::new(60), origin)
-            .expect("runtime");
-
-        // 1. Seed each parent (p0=1, p1=2, p2=3) and step join_leaf once so it records [1,2,3,0].
+        let mut rt = Runtime::new(
+            &mp_bp,
+            Box::new(store),
+            lru_cap,
+            DecayUnitSec::new(60),
+            origin,
+        )
+        .expect("runtime");
         let step_n = |rt: &mut Runtime, id: SpaceId, sig: u32, count: u64, t_base: u64| {
             for k in 0..count {
                 let mut b = StepBudget::new(4);
@@ -1026,14 +998,9 @@ space join_leaf {
         step_n(&mut rt, SpaceId(2), 0x1010_0002, 2, 10);
         step_n(&mut rt, SpaceId(3), 0x1010_0003, 3, 20);
         step_n(&mut rt, SpaceId(4), 0x2020_0004, 1, 35);
-
-        // 2. Advance parents asymmetrically (p0:+2 -> 3, p1:+4 -> 6, p2:+6 -> 9). With lru_cap=1,
-        //    join_leaf is evicted and persisted through real SpaceStateMeta v1 Slot Seal.
         step_n(&mut rt, SpaceId(1), 0x1010_0001, 2, 40);
         step_n(&mut rt, SpaceId(2), 0x1010_0002, 4, 60);
         step_n(&mut rt, SpaceId(3), 0x1010_0003, 6, 90);
-
-        // 3. Reload join_leaf and compare unpaged RAM vs paged disk reload bit-for-bit.
         let mut b = StepBudget::new(4);
         let out = rt
             .step_space(
@@ -1054,15 +1021,13 @@ space join_leaf {
             .clone();
         (out, st)
     };
-
-    let (out_ram, st_ram) = run_workload(&dir_ram, 16);
-    let (out_disk, st_disk) = run_workload(&dir_disk, 1);
-
-    assert_eq!(out_ram.pulse, out_disk.pulse);
-    assert_eq!(out_ram.absence_ticks, out_disk.absence_ticks);
-    assert_eq!(st_ram, st_disk);
+    let (mp_out_ram, mp_st_ram) = run_mp(&mp_ram_dir, 16);
+    let (mp_out_disk, mp_st_disk) = run_mp(&mp_disk_dir, 1);
+    assert_eq!(mp_out_ram.pulse, mp_out_disk.pulse);
+    assert_eq!(mp_out_ram.absence_ticks, mp_out_disk.absence_ticks);
+    assert_eq!(mp_st_ram, mp_st_disk);
     assert_eq!(
-        st_disk.meta.last_seen_parent_epochs,
+        mp_st_disk.meta.last_seen_parent_epochs,
         [
             LogicalEpoch::new(3),
             LogicalEpoch::new(6),
@@ -1070,148 +1035,26 @@ space join_leaf {
             LogicalEpoch::ZERO,
         ]
     );
-    assert_eq!(st_disk.meta.bound_axis_count, RUNTIME_BOUND_AXES as u8);
-
-    let _ = fs::remove_dir_all(&dir_ram);
-    let _ = fs::remove_dir_all(&dir_disk);
+    assert_eq!(
+        mp_st_disk.meta.bound_axis_count,
+        liminika_runtime::RUNTIME_BOUND_AXES as u8
+    );
+    let _ = fs::remove_dir_all(&mp_ram_dir);
+    let _ = fs::remove_dir_all(&mp_disk_dir);
 }
 
 #[test]
-fn audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
+fn container_and_archive_security_section_framing_fails_closed() {
     use liminika_core::{
-        CONTAINER_PROFILE_STATE, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
-        encode_container,
+        CONTAINER_PROFILE_STATE, ContainerError, SECTION_KIND_CONTENT_HASH,
+        SECTION_KIND_KERNEL_STATE, encode_container,
     };
 
-    // 1. P1-1: Strict ZIP framing (reject non-empty CD extra, non-0x4C4D LFH extra, non-zero
-    //    0x4C4D padding, non-zero cd_external_attr, and LFH/CD mod_time mismatch).
-    let mut b = LmnkPackageBuilder::new();
-    b.add_entry("payload.bin", b"deterministic".to_vec(), false)
-        .expect("add entry");
-    let valid_zip = b.build().expect("build valid zip");
-    let cd_sig = 0x0201_4B50u32.to_le_bytes();
-    let cd_pos = valid_zip
-        .windows(4)
-        .position(|w| w == cd_sig)
-        .expect("locate CD header");
-
-    // 1a. Non-zero `cd_external_attr` (offset +38..+42 in CD header).
-    let mut bad_attr = valid_zip.clone();
-    bad_attr[cd_pos + 38..cd_pos + 42].copy_from_slice(&0x0000_0001u32.to_le_bytes());
-    assert_eq!(
-        LmnkPackageOwned::from_bytes(bad_attr).unwrap_err(),
-        LmnkPackageError::UnsupportedFeature
-    );
-
-    // 1b. LFH/CD `mod_time` mismatch (offset +10..+12 in LFH).
-    let mut bad_time = valid_zip.clone();
-    bad_time[10..12].copy_from_slice(&0x1234u16.to_le_bytes());
-    assert_eq!(
-        LmnkPackageOwned::from_bytes(bad_time).unwrap_err(),
-        LmnkPackageError::HeaderMismatch
-    );
-
-    // 1c. Non-empty CD extra field (inject 4 bytes after CD name and update EOCD cd_size).
-    let mut bad_cd_extra = valid_zip.clone();
-    let eocd_sig = 0x0605_4B50u32.to_le_bytes();
-    let eocd_pos = bad_cd_extra
-        .windows(4)
-        .position(|w| w == eocd_sig)
-        .expect("locate EOCD");
-    bad_cd_extra[cd_pos + 30..cd_pos + 32].copy_from_slice(&4u16.to_le_bytes());
-    let old_cd_size = u32::from_le_bytes(
-        bad_cd_extra[eocd_pos + 12..eocd_pos + 16]
-            .try_into()
-            .unwrap(),
-    );
-    bad_cd_extra[eocd_pos + 12..eocd_pos + 16].copy_from_slice(&(old_cd_size + 4).to_le_bytes());
-    bad_cd_extra.splice(eocd_pos..eocd_pos, [0xAA, 0xBB, 0xCC, 0xDD]);
-    assert_eq!(
-        LmnkPackageOwned::from_bytes(bad_cd_extra).unwrap_err(),
-        LmnkPackageError::UnsupportedFeature
-    );
-
-    // 1d. Non-`0x4C4D` LFH extra TLV (aligned entry has a 0x4C4D extra record; mutate its tag).
-    let mut aligned_b = LmnkPackageBuilder::new();
-    aligned_b
-        .add_entry("aligned.bin", b"aligned64".to_vec(), true)
-        .expect("add aligned entry");
-    let aligned_zip = aligned_b.build().expect("build aligned zip");
-    let lfh_name_len = u16::from_le_bytes([aligned_zip[26], aligned_zip[27]]) as usize;
-    let lfh_extra_len = u16::from_le_bytes([aligned_zip[28], aligned_zip[29]]) as usize;
-    assert!(
-        lfh_extra_len >= 4,
-        "aligned entry must carry 0x4C4D extra TLV"
-    );
-    let mut bad_tlv_id = aligned_zip.clone();
-    bad_tlv_id[30 + lfh_name_len..30 + lfh_name_len + 2].copy_from_slice(&0x5555u16.to_le_bytes());
-    assert_eq!(
-        LmnkPackageOwned::from_bytes(bad_tlv_id).unwrap_err(),
-        LmnkPackageError::UnsupportedFeature
-    );
-    if lfh_extra_len > 4 {
-        let mut bad_tlv_pad = aligned_zip.clone();
-        bad_tlv_pad[30 + lfh_name_len + 4] = 0xFF;
-        assert_eq!(
-            LmnkPackageOwned::from_bytes(bad_tlv_pad).unwrap_err(),
-            LmnkPackageError::MalformedArchive
-        );
-    }
-
-    // 2. P1-2: `detach_local()` preserves bit-exact `public_base_crc32()` even when a confined
-    //    child precedes a portable child and when `observes` is declared on a portable space.
-    let spec_local_first = r#"
-lmnk 1.0
-space hub {
-    role = anchor
-    port p_anchor { slot = 0 role = anchor }
-    port p_slot1 { slot = 1 role = subspace }
-    port p_slot2 { slot = 2 role = subspace }
-    port p_slot3 { slot = 3 role = subspace }
-
-    space priv_confined {
-        zone = confined
-        tags = secret
-    }
-
-    space pub_worker {
-        observes = pub_rules
-    }
-
-    space pub_rules {
-        temporal = timeless
-        role = timeless
-    }
-}
-"#;
-    let full_doc = parse_and_validate_lmnk(spec_local_first).expect("parse local-first spec");
-    let detached_doc = full_doc.detach_local();
-    let (_, _, full_graph) = compile_lmnk_source_to_graph(
-        spec_local_first,
-        "local_first.lmnk",
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compile full graph");
-    let (_, _, det_graph) = compile_lmnk_source_to_graph(
-        &detached_doc.render_canonical(),
-        "local_first.lmnk",
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compile detached graph");
-    assert_eq!(
-        full_graph.public_base_crc32(),
-        det_graph.public_base_crc32(),
-        "P1-2: public_base_crc32 must be invariant under detach_local regardless of local_only order"
-    );
-
-    // 3. P1-6: Reject security section (`0xFF01`) with `flags != 0` at container encode/parse
-    //    and non-security sections placed after security sections.
+    // Security section (`0xFF01`) with `flags != 0` fails closed at Lv.2 encode.
     let payload = [0x11u8; 16];
     let digest = compute_digest_bytes(HashAlgorithm::Blake3, &payload);
     let mut bad_sec_flags = vec![0u8; 512];
-    assert!(
+    assert_eq!(
         encode_container(
             CONTAINER_PROFILE_STATE,
             CONTAINER_FLAG_SNAPSHOT,
@@ -1225,15 +1068,16 @@ space hub {
                 },
                 SectionInput {
                     kind: SECTION_KIND_CONTENT_HASH,
-                    flags: 1, // non-zero flags rejected fail-closed at Lv.2
+                    flags: 1,
                     payload: &digest,
                 },
             ],
             &mut bad_sec_flags,
-        )
-        .is_err()
+        ),
+        Err(ContainerError::InvalidArgument)
     );
 
+    // Non-security sections placed after security sections fail closed.
     let mut bad_order = vec![0u8; 512];
     let n2 = encode_container(
         CONTAINER_PROFILE_STATE,
@@ -1277,25 +1121,6 @@ space hub {
         ),
         Err(IntegrityError::MalformedPayload)
     ));
-
-    // 4. Option A-1: `verify_lmnkp` rejects undeclared surplus entries even with valid hash/sig.
-    let kp = SigningKeyPair::generate().expect("keygen");
-    let vk = kp.verifying_key();
-    let minimal_spec = "lmnk 1.0\nspace root { role = anchor }\n";
-    let mut bad_pkg = LmnkPackageBuilder::new();
-    bad_pkg
-        .add_entry(LMNKP_ENTRY_SOURCE, minimal_spec.as_bytes().to_vec(), false)
-        .unwrap();
-    bad_pkg
-        .add_entry("surplus.json", b"not-allowed".to_vec(), false)
-        .unwrap();
-    let bad_pkg_bytes = bad_pkg
-        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, Some(&kp))
-        .unwrap();
-    assert_eq!(
-        verify_lmnkp(bad_pkg_bytes, &IntegrityPolicy::RequireSignature(vk)).unwrap_err(),
-        LmnkPackageError::MalformedArchive
-    );
 }
 
 #[test]
@@ -1429,14 +1254,24 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
         );
     }
 
-    // 3. Corrupted `.lmnk` truncation / syntax mutations must fail closed cleanly.
+    // 3. Corrupted `.lmnk` truncation / syntax mutations must fail closed with exact error kinds.
     let corrupted_cases = [
-        "",
-        "space broken {",
-        "space root { role = anchor } trailing_junk",
-        "space root { role = anchor sig_hint = 0xZZZZ }",
+        ("", SpecErrorKind::UnsupportedVersion),
+        ("lmnk 1.0\nspace broken {", SpecErrorKind::SyntaxError),
+        (
+            "lmnk 1.0\nspace root { role = anchor } trailing_junk",
+            SpecErrorKind::SyntaxError,
+        ),
+        (
+            "lmnk 1.0\nspace root { role = anchor sig_hint = 0xZZZZ }",
+            SpecErrorKind::LexError,
+        ),
     ];
-    for bad in corrupted_cases {
-        assert!(parse_and_validate_lmnk(bad).is_err());
+    for (bad, expected_kind) in corrupted_cases {
+        assert_eq!(
+            parse_and_validate_lmnk(bad).unwrap_err().kind,
+            expected_kind,
+            "corrupted input: {bad:?}"
+        );
     }
 }

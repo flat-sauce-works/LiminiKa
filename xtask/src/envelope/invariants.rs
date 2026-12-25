@@ -327,8 +327,8 @@ const F_RT_IN: &str = "substrate/interpretation/runtime/tests/runtime_integratio
 const F_RT_OV: &str = "substrate/interpretation/runtime/tests/ephemeral_overlay.rs";
 const F_RT_BRK: &str = "substrate/interpretation/runtime/src/broker.rs";
 const F_LLM_E2E: &str = "adapters/llm/tests/runtime_adapter_e2e.rs";
+const F_LLM_SB: &str = "adapters/llm/tests/slot_cache_broker_e2e.rs";
 const F_LLM_SC: &str = "adapters/llm/tests/secret_confinement.rs";
-const F_LLM_RB: &str = "adapters/llm/tests/resource_budget_checks.rs";
 const F_LLM_CT: &str = "adapters/llm/src/contour.rs";
 const F_LLM_DG: &str = "adapters/llm/src/diagnostics.rs";
 const F_LLM_SK: &str = "adapters/llm/src/sketcher.rs";
@@ -337,7 +337,6 @@ const F_CLI_SP: &str = "apps/liminika/cli/tests/spec_and_package.rs";
 const F_CLI_PE: &str = "apps/liminika/cli/tests/state_persistence_e2e.rs";
 const F_CLI_FI: &str = "apps/liminika/cli/tests/state_fault_injection.rs";
 const F_CLI_E2E: &str = "apps/liminika/cli/tests/cli_e2e.rs";
-const F_CLI_SI: &str = "apps/liminika/cli/tests/simulate_and_init.rs";
 const F_CLI_OV: &str = "apps/liminika/cli/tests/overlay_package_isolation.rs";
 const F_LLA_FI: &str = "apps/liminika/llama/tests/fault_injection_and_confinement.rs";
 const F_LLA_E2E: &str = "apps/liminika/llama/tests/e2e_adversarial_confinement.rs";
@@ -516,8 +515,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         [
             t(F_RT_BRK, "unfocused_must_suspend_takes_priority_over_focused_elastic_eviction"),
             t(F_RT_DST, "dst_broker_protection_check"),
-            t(F_LLM_E2E, "broker_client_quarantined_suspend_must_not_spurious_wake_after_tick_7"),
-            t(F_LLM_E2E, "paged_llm_runtime_arbitrates_llm_broker_client_via_recency_view_without_borrow_conflict"),
+            t(F_LLM_SB, "broker_client_quarantined_suspend_must_not_spurious_wake_after_tick_7"),
+            t(F_LLM_SB, "paged_llm_runtime_arbitrates_llm_broker_client_via_recency_view_without_borrow_conflict"),
         ]
     },
     inv! {
@@ -557,9 +556,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(F_CLI_SP, "test_lmnkp_three_stage_hard_reject_and_path_guard"),
             t(F_CLI_FI, "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed"),
             t(F_CLI_E2E, "cli_check_inspect_pack_verify_across_all_example_blueprints"),
-            t(F_CLI_SI, "cli_init_pack_and_verify_simulate_e2e_text_and_json"),
-            t(F_CLI_SI, "cli_verify_simulate_ddmin_shrinks_real_unfold_fault_to_minimal_counterexample"),
-            t(F_CLI_SI, "lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package"),
+            t(F_CLI_E2E, "cli_init_pack_and_verify_simulate_e2e_text_and_json"),
+            t(F_CLI_E2E, "cli_verify_simulate_ddmin_shrinks_real_unfold_fault_to_minimal_counterexample"),
+            t(F_CLI_E2E, "lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package"),
             fz("fuzz/fuzz_targets/lmnkp_package.rs"), ci("spec-validation"),
         ]
     },
@@ -608,9 +607,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         "Additional spaces grow GPU device-memory footprint or duplicate Arc<CalibrationProfile> profiles in RAM.",
         [
             t(F_RT_IN, "test1_4096_space_on_demand_paging_budget_and_trust_boundary"),
-            t(F_LLM_E2E, "shared_arc_calibration_deduplicates_model_profile_across_512_spaces"),
+            t(F_LLM_SB, "shared_arc_calibration_deduplicates_model_profile_across_512_spaces"),
             t(F_RT_RB, "scale_4096_spaces_graph_and_observer_index_ram_budgets"),
-            t(F_LLM_RB, "sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta"),
+            t(F_LLM_E2E, "sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference"),
             gpu(F_GPU_E2E, "Proof 2 flat +0 MiB GPU memory delta and 3.94x RAM dedup"),
         ]
     },
