@@ -34,7 +34,7 @@ flowchart TD
     AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1222 prod LOC)"]
     AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 1371 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 25325 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 25365 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -103,8 +103,8 @@ flowchart TD
 | Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 1474 | 0 | `std`, `0 unsafe`, `0 float` |
 | Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 1222 | 0 | `std`, `0 unsafe`, `0 float` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 1371 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
-| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 25325 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **17 crates** | — | **97059** | — | Unidirectional 3-tier DAG verified |
+| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 25365 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **17 crates** | — | **97099** | — | Unidirectional 3-tier DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
@@ -155,10 +155,10 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R0 (Abstraction)` | `r0/liminal` | 11 |
 | `System R0 (Abstraction)` | `r0/projection` | 8 |
 | `System R1 (Interpretation)` | `ffi` | 15 |
-| `System R1 (Interpretation)` | `r1/codec` | 18 |
+| `System R1 (Interpretation)` | `r1/codec` | 19 |
 | `System R1 (Interpretation)` | `r1/ffi` | 13 |
-| `System R1 (Interpretation)` | `r1/llm` | 26 |
-| `System R1 (Interpretation)` | `r1/runtime` | 42 |
+| `System R1 (Interpretation)` | `r1/llm` | 28 |
+| `System R1 (Interpretation)` | `r1/runtime` | 43 |
 | `System R1 (Interpretation)` | `r1/spec` | 6 |
 | `System R2 (Realization)` | `app/cli` | 13 |
 | `System R2 (Realization)` | `app/kit` | 9 |
@@ -168,4 +168,4 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R2 (Realization)` | `r2/fs` | 5 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 4 |
-| **Total** | **30 circular paths** | **345** |
+| **Total** | **30 circular paths** | **349** |

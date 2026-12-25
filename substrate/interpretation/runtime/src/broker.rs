@@ -1116,8 +1116,8 @@ mod tests {
         Restore,
     }
 
-    fn summarize_actions(actions: &[BrokerAction]) -> Vec<(ActionKind, AxisId, ClientId)> {
-        actions
+    fn acts(dec: &BrokerDecision) -> Vec<(ActionKind, AxisId, ClientId)> {
+        dec.actions
             .iter()
             .map(|a| {
                 let kind = match a {
@@ -1131,6 +1131,28 @@ mod tests {
             .collect()
     }
 
+    fn pol(enter: u8, exit: u8, evict: u32, suspend: u32, restore: u32) -> BrokerPolicy {
+        BrokerPolicy {
+            pressure_enter_headroom_q7: enter,
+            pressure_exit_headroom_q7: exit,
+            evict_hold: HoldTicks::new(evict),
+            suspend_hold: HoldTicks::new(suspend),
+            restore_hold: HoldTicks::new(restore),
+        }
+    }
+
+    fn tick1(
+        b: &mut ResourceBroker,
+        axis: AxisId,
+        hr: u8,
+        flt: bool,
+        doms: &mut [MockClient],
+        obs: &ObserverIndex,
+        now: LogicalEpoch,
+    ) -> BrokerDecision {
+        b.arbitrate_tick(&[AxisReading::new(axis, hr, flt)], doms, obs, now)
+    }
+
     #[derive(Debug, Clone)]
     struct MockClient {
         id: ClientId,
@@ -1141,6 +1163,10 @@ mod tests {
         elastic_slots: usize,
         max_elastic_slots: usize,
         floor_intact: bool,
+        must_suspend: bool,
+        allow_sleep: bool,
+        allow_restore: bool,
+        restore_attempts: usize,
     }
 
     impl MockClient {
@@ -1154,7 +1180,25 @@ mod tests {
                 elastic_slots,
                 max_elastic_slots: elastic_slots,
                 floor_intact: true,
+                must_suspend: false,
+                allow_sleep: true,
+                allow_restore: true,
+                restore_attempts: 0,
             }
+        }
+
+        fn custom(
+            id: u32,
+            space: u32,
+            mask: u8,
+            focused: bool,
+            must_suspend: bool,
+            allow_sleep: bool,
+        ) -> Self {
+            let mut c = Self::new(id, space, mask, focused, 0);
+            (c.tier, c.must_suspend, c.allow_sleep, c.allow_restore) =
+                (OffloadTier::Tier1, must_suspend, allow_sleep, false);
+            c
         }
     }
 
@@ -1162,30 +1206,28 @@ mod tests {
         fn client_id(&self) -> ClientId {
             self.id
         }
-
         fn space_id(&self) -> SpaceId {
             self.space
         }
-
         fn axis_mask(&self) -> u8 {
             self.mask
         }
-
         fn current_tier(&self) -> OffloadTier {
             self.tier
         }
-
         fn is_focused(&self) -> bool {
             self.focused
         }
-
         fn is_suspended(&self) -> bool {
             self.tier == OffloadTier::Tier2
         }
 
-        fn reclaim_one(&mut self, axis: AxisId, _recency: BrokerRecencyView<'_>) -> ReclaimResult {
+        fn reclaim_one(&mut self, axis: AxisId, _: BrokerRecencyView<'_>) -> ReclaimResult {
             if (self.mask & axis.bit()) == 0 || self.is_suspended() {
                 return ReclaimResult::AlreadyAtFloor;
+            }
+            if self.must_suspend {
+                return ReclaimResult::MustSuspend;
             }
             if self.elastic_slots > 0 {
                 self.elastic_slots -= 1;
@@ -1199,16 +1241,16 @@ mod tests {
         }
 
         fn suspend_client(&mut self) -> bool {
-            if self.is_suspended() {
+            if !self.allow_sleep || self.focused || self.is_suspended() {
                 return false;
             }
-            self.elastic_slots = 0;
-            self.tier = OffloadTier::Tier2;
+            (self.elastic_slots, self.tier) = (0, OffloadTier::Tier2);
             true
         }
 
         fn restore_one(&mut self, axis: AxisId) -> bool {
-            if (self.mask & axis.bit()) == 0 {
+            self.restore_attempts += 1;
+            if !self.allow_restore || (self.mask & axis.bit()) == 0 {
                 return false;
             }
             if self.is_suspended() {
@@ -1228,229 +1270,126 @@ mod tests {
 
     #[test]
     fn three_client_contention_respects_axis_mask_hysteresis_and_focused_floor() {
-        let axis0 = AxisId::new(0).unwrap();
-        let axis1 = AxisId::new(1).unwrap();
-        let axis2 = AxisId::new(2).unwrap();
+        let (axis0, axis1, axis2) = (
+            AxisId::new(0).unwrap(),
+            AxisId::new(1).unwrap(),
+            AxisId::new(2).unwrap(),
+        );
         assert!(AxisId::new(8).is_none());
-        assert!(OffloadTier::Tier0.can_offload_to(OffloadTier::Tier1));
-        assert!(OffloadTier::Tier1.can_offload_to(OffloadTier::Tier2));
-        assert!(!OffloadTier::Tier2.can_offload_to(OffloadTier::Tier0));
+        assert!(
+            OffloadTier::Tier0.can_offload_to(OffloadTier::Tier1)
+                && OffloadTier::Tier1.can_offload_to(OffloadTier::Tier2)
+                && !OffloadTier::Tier2.can_offload_to(OffloadTier::Tier0)
+        );
 
-        let policy = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(2),
-            suspend_hold: HoldTicks::new(4),
-            restore_hold: HoldTicks::new(2),
-        };
+        let policy = pol(40, 80, 2, 4, 2);
         let mut broker = ResourceBroker::new(policy).expect("valid policy");
-
         let mut obs = ObserverIndex::new(8, 8);
         let ch0 = ObserverChannel::new(0).unwrap();
-        // ClientA (space 0, focused): newest (epoch 100), Axis0 only.
-        // ClientB (space 1, unfocused): older (epoch 40), Axis0 only.
-        // ClientC (space 2, unfocused): oldest (epoch 10), Axis1 | Axis2 only.
-        obs.record_observation(SpaceId(0), ch0, LogicalEpoch::new(100));
-        obs.record_observation(SpaceId(1), ch0, LogicalEpoch::new(40));
-        obs.record_observation(SpaceId(2), ch0, LogicalEpoch::new(10));
-
-        let mut domains = [
+        for (sid, ep) in [(0, 100), (1, 40), (2, 10)] {
+            obs.record_observation(SpaceId(sid), ch0, LogicalEpoch::new(ep));
+        }
+        let mut doms = [
             MockClient::new(1, 0, axis0.bit(), true, 1),
             MockClient::new(2, 1, axis0.bit(), false, 1),
             MockClient::new(3, 2, axis1.bit() | axis2.bit(), false, 2),
         ];
         let now = LogicalEpoch::new(120);
 
-        // Scenario 1: Momentary 1-tick spike on Axis0 is ignored by `evict_hold = 2`.
-        let d_spike = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 20, true)],
-            &mut domains,
-            &obs,
-            now,
+        // 1. 1-tick spike ignored; immediate recovery clears pressure_hold.
+        assert!(
+            tick1(&mut broker, axis0, 20, true, &mut doms, &obs, now)
+                .actions
+                .is_empty()
         );
-        assert!(d_spike.actions.is_empty());
-        assert_eq!(domains[1].elastic_slots, 1);
-
-        // Immediate recovery clears pressure_hold without any eviction.
-        let d_recover = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 100, false)],
-            &mut domains,
-            &obs,
-            now,
+        assert_eq!(doms[1].elastic_slots, 1);
+        assert!(
+            tick1(&mut broker, axis0, 100, false, &mut doms, &obs, now)
+                .actions
+                .is_empty()
         );
-        assert!(d_recover.actions.is_empty());
         assert_eq!(broker.axis_state(axis0).pressure_hold, HoldTicks::ZERO);
 
-        // Scenario 2: Sustained Axis0 pressure evicts ClientB's elastic slot first (oldest on
-        // Axis0), leaves ClientC (Axis1 | Axis2) 100% untouched, and stops after 1 slot.
-        let _ = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 30, false)],
-            &mut domains,
-            &obs,
-            now,
-        ); // hold = 1
-        let d_evict = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 30, false)],
-            &mut domains,
-            &obs,
-            now,
-        ); // hold = 2 -> evict 1 elastic slot from ClientB
+        // 2. Sustained Axis0 pressure evicts oldest ClientB, leaving disjoint ClientC untouched.
+        let _ = tick1(&mut broker, axis0, 30, false, &mut doms, &obs, now);
+        let d_ev = tick1(&mut broker, axis0, 30, false, &mut doms, &obs, now);
+        assert_eq!(acts(&d_ev), vec![(ActionKind::Evict, axis0, ClientId(2))]);
         assert_eq!(
-            summarize_actions(&d_evict.actions),
-            vec![(ActionKind::Evict, axis0, ClientId(2))]
-        );
-        assert_eq!(
-            d_evict.actions[0].reason().phase,
+            d_ev.actions[0].reason().phase,
             BrokerActionPhase::UnfocusedElastic
         );
-        assert_eq!(domains[0].elastic_slots, 1);
-        assert_eq!(domains[1].elastic_slots, 0);
-        assert_eq!(domains[2].elastic_slots, 2); // Disjoint axis_mask completely untouched!
+        assert_eq!(
+            (
+                doms[0].elastic_slots,
+                doms[1].elastic_slots,
+                doms[2].elastic_slots
+            ),
+            (1, 0, 2)
+        );
 
-        // Scenario 3: Axis1 pressure targets ONLY ClientC, never touching ClientA or ClientB.
-        let _ = broker.arbitrate_tick(
-            &[AxisReading::new(axis1, 16, true)],
-            &mut domains,
-            &obs,
-            now,
-        );
-        let d_axis1 = broker.arbitrate_tick(
-            &[AxisReading::new(axis1, 16, true)],
-            &mut domains,
-            &obs,
-            now,
-        );
-        assert_eq!(
-            summarize_actions(&d_axis1.actions),
-            vec![(ActionKind::Evict, axis1, ClientId(3))]
-        );
-        assert!(d_axis1.actions[0].reason().is_ceiling_or_fault());
-        assert_eq!(domains[2].elastic_slots, 1);
-        assert_eq!(domains[0].elastic_slots, 1);
+        // 3. Axis1 pressure targets ONLY ClientC.
+        let _ = tick1(&mut broker, axis1, 16, true, &mut doms, &obs, now);
+        let d_a1 = tick1(&mut broker, axis1, 16, true, &mut doms, &obs, now);
+        assert_eq!(acts(&d_a1), vec![(ActionKind::Evict, axis1, ClientId(3))]);
+        assert!(d_a1.actions[0].reason().is_ceiling_or_fault());
+        assert_eq!((doms[2].elastic_slots, doms[0].elastic_slots), (1, 1));
 
-        // Scenario 4: Exogenous load on Axis0 pushes through elastic slots to accuracy floor:
-        // hold=3 frees ClientA's elastic slot; hold=4 suspends unfocused ClientB (Tier2),
-        // preserving focused ClientA's 100% accuracy floor.
-        let d_h3 = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 10, true)],
-            &mut domains,
-            &obs,
-            now,
-        );
+        // 4. Exogenous load frees focused elastic, suspends ClientB, then protects focused floor.
+        let d_h3 = tick1(&mut broker, axis0, 10, true, &mut doms, &obs, now);
+        assert_eq!(acts(&d_h3), vec![(ActionKind::Evict, axis0, ClientId(1))]);
         assert_eq!(
-            summarize_actions(&d_h3.actions),
-            vec![(ActionKind::Evict, axis0, ClientId(1))]
+            (d_h3.actions[0].reason().phase, doms[0].elastic_slots),
+            (BrokerActionPhase::FocusedElastic, 0)
         );
-        assert_eq!(
-            d_h3.actions[0].reason().phase,
-            BrokerActionPhase::FocusedElastic
-        );
-        assert_eq!(domains[0].elastic_slots, 0);
 
-        let d_h4 = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 10, true)],
-            &mut domains,
-            &obs,
-            now,
-        );
-        assert_eq!(
-            summarize_actions(&d_h4.actions),
-            vec![(ActionKind::Suspend, axis0, ClientId(2))]
-        );
+        let d_h4 = tick1(&mut broker, axis0, 10, true, &mut doms, &obs, now);
+        assert_eq!(acts(&d_h4), vec![(ActionKind::Suspend, axis0, ClientId(2))]);
         assert_eq!(
             d_h4.actions[0].reason().phase,
             BrokerActionPhase::UnfocusedSuspendHold
         );
-        assert!(domains[1].is_suspended());
-        assert_eq!(domains[1].current_tier(), OffloadTier::Tier2);
-        assert!(!domains[0].is_suspended());
-        assert!(domains[0].floor_intact);
-
-        // Continued extreme load with only focused ClientA awake reports FocusedFloorProtected
-        // instead of degrading ClientA's accuracy floor.
-        let d_h5 =
-            broker.arbitrate_tick(&[AxisReading::new(axis0, 0, true)], &mut domains, &obs, now);
-        assert_eq!(
-            summarize_actions(&d_h5.actions),
-            vec![(ActionKind::Floor, axis0, ClientId(1))]
+        assert!(
+            doms[1].is_suspended()
+                && doms[1].current_tier() == OffloadTier::Tier2
+                && !doms[0].is_suspended()
+                && doms[0].floor_intact
         );
+
+        let d_h5 = tick1(&mut broker, axis0, 0, true, &mut doms, &obs, now);
+        assert_eq!(acts(&d_h5), vec![(ActionKind::Floor, axis0, ClientId(1))]);
         assert_eq!(
             d_h5.actions[0].reason().phase,
             BrokerActionPhase::FocusedFloorProtected
         );
 
-        // Sustained nominal load restores one slot at a time (focused ClientA first, then resumes
-        // ClientB).
-        let _ = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 120, false)],
-            &mut domains,
-            &obs,
-            now,
-        );
-        let d_rest1 = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 120, false)],
-            &mut domains,
-            &obs,
-            now,
+        // 5. Sustained nominal restores focused ClientA then resumes ClientB.
+        let _ = tick1(&mut broker, axis0, 120, false, &mut doms, &obs, now);
+        let d_r1 = tick1(&mut broker, axis0, 120, false, &mut doms, &obs, now);
+        assert_eq!(acts(&d_r1), vec![(ActionKind::Restore, axis0, ClientId(1))]);
+        assert_eq!(
+            (
+                d_r1.actions[0].reason().nominal_hold,
+                broker.telemetry_snapshot().entry(axis0).nominal_hold,
+                broker.axis_state(axis0).nominal_hold
+            ),
+            (policy.restore_hold, policy.restore_hold, HoldTicks::ZERO)
         );
         assert_eq!(
-            summarize_actions(&d_rest1.actions),
-            vec![(ActionKind::Restore, axis0, ClientId(1))]
+            (doms[0].elastic_slots, doms[0].current_tier()),
+            (1, OffloadTier::Tier0)
         );
-        assert_eq!(
-            d_rest1.actions[0].reason().nominal_hold,
-            policy.restore_hold
-        );
-        assert_eq!(
-            broker.telemetry_snapshot().entry(axis0).nominal_hold,
-            policy.restore_hold
-        );
-        assert_eq!(broker.axis_state(axis0).nominal_hold, HoldTicks::ZERO);
-        assert_eq!(domains[0].elastic_slots, 1);
-        assert_eq!(domains[0].current_tier(), OffloadTier::Tier0);
 
-        // Next nominal hold window resumes ClientB one step (Tier2 -> Tier1).
-        let _ = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 120, false)],
-            &mut domains,
-            &obs,
-            now,
-        );
-        let d_rest2 = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 120, false)],
-            &mut domains,
-            &obs,
-            now,
-        );
-        assert_eq!(
-            summarize_actions(&d_rest2.actions),
-            vec![(ActionKind::Restore, axis0, ClientId(2))]
-        );
-        assert!(!domains[1].is_suspended());
-        assert_eq!(domains[1].current_tier(), OffloadTier::Tier1);
+        let _ = tick1(&mut broker, axis0, 120, false, &mut doms, &obs, now);
+        let d_r2 = tick1(&mut broker, axis0, 120, false, &mut doms, &obs, now);
+        assert_eq!(acts(&d_r2), vec![(ActionKind::Restore, axis0, ClientId(2))]);
+        assert!(!doms[1].is_suspended() && doms[1].current_tier() == OffloadTier::Tier1);
     }
 
     #[test]
     fn broker_policy_rejects_invalid_deadband_or_zero_holds() {
-        let bad_deadband = BrokerPolicy {
-            pressure_enter_headroom_q7: 90,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(2),
-            restore_hold: HoldTicks::new(1),
-        };
-        assert!(ResourceBroker::new(bad_deadband).is_none());
+        assert!(ResourceBroker::new(pol(90, 80, 1, 2, 1)).is_none());
+        assert!(ResourceBroker::new(pol(40, 80, 3, 2, 1)).is_none());
 
-        let bad_holds = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(3),
-            suspend_hold: HoldTicks::new(2),
-            restore_hold: HoldTicks::new(1),
-        };
-        assert!(ResourceBroker::new(bad_holds).is_none());
-
-        // Direct BoundBank -> AxisReading integration check.
         let specs = [
             liminika_kernel::PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
             liminika_kernel::PhysicalBoundSpec::new(20_000, 1_000, 2, 16, 40),
@@ -1459,273 +1398,134 @@ mod tests {
         let _ = bank.observe_all(&[32_000, 8_000], &[false, false]);
         let r0 = AxisReading::from_bound_bank(&bank, AxisId::new(0).unwrap()).unwrap();
         let r1 = AxisReading::from_bound_bank(&bank, AxisId::new(1).unwrap()).unwrap();
-        assert!(r0.ceiling_or_fault);
-        assert!(r0.headroom_q7 < Q7_UNIT);
-        assert!(!r1.ceiling_or_fault);
-        assert_eq!(r1.headroom_q7, Q7_UNIT);
+        assert!(
+            r0.ceiling_or_fault
+                && r0.headroom_q7 < Q7_UNIT
+                && !r1.ceiling_or_fault
+                && r1.headroom_q7 == Q7_UNIT
+        );
         assert!(AxisReading::from_bound_bank(&bank, AxisId::new(2).unwrap()).is_none());
     }
 
     #[test]
     fn broker_waits_for_suspend_hold_before_reporting_focused_floor_protected() {
-        let policy = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(3),
-            restore_hold: HoldTicks::new(2),
-        };
-        let mut broker = ResourceBroker::new(policy).expect("valid policy");
+        let mut broker = ResourceBroker::new(pol(40, 80, 1, 3, 2)).unwrap();
         let axis0 = AxisId::new(0).unwrap();
         let mut obs = ObserverIndex::new(8, 8);
         let ch0 = ObserverChannel::new(0).unwrap();
         obs.record_observation(SpaceId(0), ch0, LogicalEpoch::new(10));
         obs.record_observation(SpaceId(1), ch0, LogicalEpoch::new(2));
         let now = LogicalEpoch::new(10);
-
-        // Both focused and unfocused domains are already at their accuracy floor (0 elastic slots).
-        let mut domains = vec![
+        let mut doms = [
             MockClient::new(1, 0, axis0.bit(), true, 0),
             MockClient::new(2, 1, axis0.bit(), false, 0),
         ];
 
-        // Ticks 1 and 2 (< suspend_hold=3): unfocused domain is still awake awaiting suspend_hold,
-        // so broker must NOT prematurely report FocusedFloorProtected.
         for _ in 0..2 {
-            let dec = broker.arbitrate_tick(
-                &[AxisReading::new(axis0, 20, false)],
-                &mut domains,
-                &obs,
-                now,
-            );
             assert!(
-                dec.actions.is_empty(),
-                "expected no premature action before suspend_hold, got {:?}",
-                dec.actions
+                tick1(&mut broker, axis0, 20, false, &mut doms, &obs, now)
+                    .actions
+                    .is_empty()
             );
         }
-
-        // Tick 3 (== suspend_hold): suspends unfocused domain cleanly.
-        let dec3 = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 20, false)],
-            &mut domains,
-            &obs,
-            now,
+        let d3 = tick1(&mut broker, axis0, 20, false, &mut doms, &obs, now);
+        assert!(
+            acts(&d3) == vec![(ActionKind::Suspend, axis0, ClientId(2))] && doms[1].is_suspended()
         );
-        assert_eq!(
-            summarize_actions(&dec3.actions),
-            vec![(ActionKind::Suspend, axis0, ClientId(2))]
-        );
-        assert!(domains[1].is_suspended());
-
-        // Tick 4: no unfocused awake domain remains -> now emits FocusedFloorProtected.
-        let dec4 = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 20, false)],
-            &mut domains,
-            &obs,
-            now,
-        );
-        assert_eq!(
-            summarize_actions(&dec4.actions),
-            vec![(ActionKind::Floor, axis0, ClientId(1))]
-        );
+        let d4 = tick1(&mut broker, axis0, 20, false, &mut doms, &obs, now);
+        assert_eq!(acts(&d4), vec![(ActionKind::Floor, axis0, ClientId(1))]);
     }
 
     #[test]
     fn duplicate_axis_readings_in_single_tick_fold_conservatively_and_order_invariantly() {
-        let policy = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(2),
-            suspend_hold: HoldTicks::new(3),
-            restore_hold: HoldTicks::new(2),
-        };
-        let axis0 = AxisId::new(0).unwrap();
-        let axis1 = AxisId::new(1).unwrap();
+        let policy = pol(40, 80, 2, 3, 2);
+        let (axis0, axis1) = (AxisId::new(0).unwrap(), AxisId::new(1).unwrap());
         let mut obs = ObserverIndex::new(8, 8);
         let ch0 = ObserverChannel::new(0).unwrap();
         obs.record_observation(SpaceId(0), ch0, LogicalEpoch::new(10));
         obs.record_observation(SpaceId(1), ch0, LogicalEpoch::new(2));
         let now = LogicalEpoch::new(10);
 
-        // 5 duplicate spike readings on Axis0 within one tick must advance pressure_hold by
-        // strictly 1 tick and must NOT bypass evict_hold = 2.
-        let mut broker = ResourceBroker::new(policy).expect("valid policy");
-        let mut domains = vec![
+        let mut broker = ResourceBroker::new(policy).unwrap();
+        let mut doms = [
             MockClient::new(1, 0, axis0.bit(), true, 1),
             MockClient::new(2, 1, axis0.bit(), false, 1),
         ];
-        let dup_spikes = [
+        let dup = [
             AxisReading::new(axis0, 120, false),
             AxisReading::new(axis0, 25, false),
             AxisReading::new(axis0, 10, true),
             AxisReading::new(axis0, 90, false),
             AxisReading::new(axis0, 5, false),
         ];
-        let dec1 = broker.arbitrate_tick(&dup_spikes, &mut domains, &obs, now);
-        assert!(dec1.actions.is_empty());
-        assert_eq!(broker.axis_state(axis0).pressure_hold, HoldTicks::new(1));
-        assert!(broker.axis_state(axis0).under_pressure);
-        assert_eq!(domains[1].elastic_slots, 1);
+        assert!(
+            broker
+                .arbitrate_tick(&dup, &mut doms, &obs, now)
+                .actions
+                .is_empty()
+        );
+        assert!(
+            broker.axis_state(axis0).pressure_hold == HoldTicks::new(1)
+                && broker.axis_state(axis0).under_pressure
+                && doms[1].elastic_slots == 1
+        );
 
-        // Permuting reading order across axes and duplicate entries yields identical decisions.
-        let mut b_fwd = ResourceBroker::new(policy).expect("valid policy");
-        let mut b_rev = ResourceBroker::new(policy).expect("valid policy");
-        let mut d_fwd = vec![
+        let (mut b_fwd, mut b_rev) = (
+            ResourceBroker::new(policy).unwrap(),
+            ResourceBroker::new(policy).unwrap(),
+        );
+        let mut d_fwd = [
             MockClient::new(1, 0, axis0.bit(), false, 1),
             MockClient::new(2, 1, axis1.bit(), false, 1),
         ];
         let mut d_rev = d_fwd.clone();
-
-        let fwd_readings = [
+        let fwd = [
             AxisReading::new(axis0, 110, false),
             AxisReading::new(axis0, 20, false),
             AxisReading::new(axis1, 100, false),
             AxisReading::new(axis1, 10, true),
         ];
-        let rev_readings = [
-            AxisReading::new(axis1, 10, true),
-            AxisReading::new(axis0, 20, false),
-            AxisReading::new(axis1, 100, false),
-            AxisReading::new(axis0, 110, false),
-        ];
-
+        let rev = [fwd[3], fwd[1], fwd[2], fwd[0]];
         for _ in 0..2 {
-            let out_fwd = b_fwd.arbitrate_tick(&fwd_readings, &mut d_fwd, &obs, now);
-            let out_rev = b_rev.arbitrate_tick(&rev_readings, &mut d_rev, &obs, now);
-            assert_eq!(out_fwd, out_rev);
-            assert_eq!(b_fwd.axis_state(axis0), b_rev.axis_state(axis0));
-            assert_eq!(b_fwd.axis_state(axis1), b_rev.axis_state(axis1));
+            assert_eq!(
+                b_fwd.arbitrate_tick(&fwd, &mut d_fwd, &obs, now),
+                b_rev.arbitrate_tick(&rev, &mut d_rev, &obs, now)
+            );
+            assert_eq!(
+                (b_fwd.axis_state(axis0), b_fwd.axis_state(axis1)),
+                (b_rev.axis_state(axis0), b_rev.axis_state(axis1))
+            );
         }
-        assert_eq!(d_fwd[0].elastic_slots, 0);
-        assert_eq!(d_fwd[1].elastic_slots, 0);
+        assert_eq!((d_fwd[0].elastic_slots, d_fwd[1].elastic_slots), (0, 0));
     }
 
     #[test]
     fn broker_resets_nominal_hold_on_restore_failure_and_handles_must_suspend_and_declined_suspend()
     {
-        struct CustomClient {
-            id: ClientId,
-            space: SpaceId,
-            mask: u8,
-            focused: bool,
-            sleeping: bool,
-            force_must_suspend: bool,
-            allow_sleep: bool,
-            restore_attempts: usize,
-        }
-
-        impl BrokerClient for CustomClient {
-            fn client_id(&self) -> ClientId {
-                self.id
-            }
-            fn space_id(&self) -> SpaceId {
-                self.space
-            }
-            fn axis_mask(&self) -> u8 {
-                self.mask
-            }
-            fn current_tier(&self) -> OffloadTier {
-                if self.sleeping {
-                    OffloadTier::Tier2
-                } else {
-                    OffloadTier::Tier1
-                }
-            }
-            fn is_focused(&self) -> bool {
-                self.focused
-            }
-            fn is_suspended(&self) -> bool {
-                self.sleeping
-            }
-            fn reclaim_one(
-                &mut self,
-                _axis: AxisId,
-                _recency: BrokerRecencyView<'_>,
-            ) -> ReclaimResult {
-                if self.force_must_suspend {
-                    ReclaimResult::MustSuspend
-                } else {
-                    ReclaimResult::AlreadyAtFloor
-                }
-            }
-            fn suspend_client(&mut self) -> bool {
-                if self.allow_sleep && !self.focused && !self.sleeping {
-                    self.sleeping = true;
-                    true
-                } else {
-                    false
-                }
-            }
-            fn restore_one(&mut self, _axis: AxisId) -> bool {
-                self.restore_attempts += 1;
-                false
-            }
-        }
-
-        let policy = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(4),
-            restore_hold: HoldTicks::new(3),
-        };
+        let policy = pol(40, 80, 1, 4, 3);
         let axis0 = AxisId::new(0).unwrap();
         let mut obs = ObserverIndex::new(4, 4);
         obs.record_macro_activity(SpaceId(0), LogicalEpoch::new(10));
         obs.record_macro_activity(SpaceId(1), LogicalEpoch::new(2));
         let now = LogicalEpoch::new(10);
 
-        // 1. Failing restore_one must reset nominal_hold (pacing retries to once per restore_hold=3).
-        let mut b_nominal = ResourceBroker::new(policy).unwrap();
-        let mut d_fail = [CustomClient {
-            id: ClientId(1),
-            space: SpaceId(0),
-            mask: axis0.bit(),
-            focused: true,
-            sleeping: false,
-            force_must_suspend: false,
-            allow_sleep: false,
-            restore_attempts: 0,
-        }];
+        // 1. Failing restore_one resets nominal_hold (2 attempts in 6 ticks with restore_hold=3).
+        let mut b_nom = ResourceBroker::new(policy).unwrap();
+        let mut d_fail = [MockClient::custom(1, 0, axis0.bit(), true, false, false)];
         for _ in 0..6 {
-            let _ = b_nominal.arbitrate_tick(
-                &[AxisReading::new(axis0, 120, false)],
-                &mut d_fail,
-                &obs,
-                now,
-            );
+            let _ = tick1(&mut b_nom, axis0, 120, false, &mut d_fail, &obs, now);
         }
         assert_eq!(d_fail[0].restore_attempts, 2);
 
         // 2. Unfocused MustSuspend suspends immediately before suspend_hold=4.
         let mut b_ms = ResourceBroker::new(policy).unwrap();
         let mut d_ms = [
-            CustomClient {
-                id: ClientId(1),
-                space: SpaceId(0),
-                mask: axis0.bit(),
-                focused: true,
-                sleeping: false,
-                force_must_suspend: false,
-                allow_sleep: false,
-                restore_attempts: 0,
-            },
-            CustomClient {
-                id: ClientId(2),
-                space: SpaceId(1),
-                mask: axis0.bit(),
-                focused: false,
-                sleeping: false,
-                force_must_suspend: true,
-                allow_sleep: true,
-                restore_attempts: 0,
-            },
+            MockClient::custom(1, 0, axis0.bit(), true, false, false),
+            MockClient::custom(2, 1, axis0.bit(), false, true, true),
         ];
-        let dec_ms =
-            b_ms.arbitrate_tick(&[AxisReading::new(axis0, 10, true)], &mut d_ms, &obs, now);
+        let dec_ms = tick1(&mut b_ms, axis0, 10, true, &mut d_ms, &obs, now);
         assert_eq!(
-            summarize_actions(&dec_ms.actions),
+            acts(&dec_ms),
             vec![(ActionKind::Suspend, axis0, ClientId(2))]
         );
         assert_eq!(
@@ -1733,462 +1533,289 @@ mod tests {
             BrokerActionPhase::UnfocusedMustSuspend
         );
 
-        // 3. When unfocused declines suspend_client(), broker still protects focused floor.
+        // 3. When unfocused declines suspend_client(), broker protects focused floor.
         let mut b_decl = ResourceBroker::new(policy).unwrap();
         let mut d_decl = [
-            CustomClient {
-                id: ClientId(1),
-                space: SpaceId(0),
-                mask: axis0.bit(),
-                focused: true,
-                sleeping: false,
-                force_must_suspend: false,
-                allow_sleep: false,
-                restore_attempts: 0,
-            },
-            CustomClient {
-                id: ClientId(2),
-                space: SpaceId(1),
-                mask: axis0.bit(),
-                focused: false,
-                sleeping: false,
-                force_must_suspend: false,
-                allow_sleep: false,
-                restore_attempts: 0,
-            },
+            MockClient::custom(1, 0, axis0.bit(), true, false, false),
+            MockClient::custom(2, 1, axis0.bit(), false, false, false),
         ];
         let mut last = BrokerDecision::default();
         for _ in 0..4 {
-            last =
-                b_decl.arbitrate_tick(&[AxisReading::new(axis0, 10, true)], &mut d_decl, &obs, now);
+            last = tick1(&mut b_decl, axis0, 10, true, &mut d_decl, &obs, now);
         }
-        assert_eq!(
-            summarize_actions(&last.actions),
-            vec![(ActionKind::Floor, axis0, ClientId(1))]
-        );
+        assert_eq!(acts(&last), vec![(ActionKind::Floor, axis0, ClientId(1))]);
 
-        // 4. Before `suspend_hold`, only the specific unfocused domain that returned `MustSuspend`
-        //    may be suspended; a staler unfocused `AlreadyAtFloor` peer must remain active.
-        let mut obs_multi = ObserverIndex::new(3, 8);
-        let _ = obs_multi.record_macro_activity(SpaceId(0), LogicalEpoch::new(100));
-        let _ = obs_multi.record_macro_activity(SpaceId(1), LogicalEpoch::new(1)); // dt = 99
-        let _ = obs_multi.record_macro_activity(SpaceId(2), LogicalEpoch::new(90)); // dt = 10
-        let now_multi = LogicalEpoch::new(100);
-        let mut b_target = ResourceBroker::new(policy).unwrap();
-        let mut d_target = [
-            CustomClient {
-                id: ClientId(1),
-                space: SpaceId(0),
-                mask: axis0.bit(),
-                focused: true,
-                sleeping: false,
-                force_must_suspend: false,
-                allow_sleep: false,
-                restore_attempts: 0,
-            },
-            CustomClient {
-                id: ClientId(2),
-                space: SpaceId(1),
-                mask: axis0.bit(),
-                focused: false,
-                sleeping: false,
-                force_must_suspend: false, // AlreadyAtFloor, staler (dt = 99)
-                allow_sleep: true,
-                restore_attempts: 0,
-            },
-            CustomClient {
-                id: ClientId(3),
-                space: SpaceId(2),
-                mask: axis0.bit(),
-                focused: false,
-                sleeping: false,
-                force_must_suspend: true, // MustSuspend, fresher (dt = 10)
-                allow_sleep: true,
-                restore_attempts: 0,
-            },
+        // 4. Before suspend_hold, only the specific MustSuspend peer sleeps; staler peer stays awake.
+        let mut obs_m = ObserverIndex::new(3, 8);
+        for (sid, ep) in [(0, 100), (1, 1), (2, 90)] {
+            let _ = obs_m.record_macro_activity(SpaceId(sid), LogicalEpoch::new(ep));
+        }
+        let mut b_tgt = ResourceBroker::new(policy).unwrap();
+        let mut d_tgt = [
+            MockClient::custom(1, 0, axis0.bit(), true, false, false),
+            MockClient::custom(2, 1, axis0.bit(), false, false, true),
+            MockClient::custom(3, 2, axis0.bit(), false, true, true),
         ];
-        let dec_target = b_target.arbitrate_tick(
-            &[AxisReading::new(axis0, 10, true)],
-            &mut d_target,
-            &obs_multi,
-            now_multi,
+        let dec_t = tick1(
+            &mut b_tgt,
+            axis0,
+            10,
+            true,
+            &mut d_tgt,
+            &obs_m,
+            LogicalEpoch::new(100),
         );
         assert_eq!(
-            summarize_actions(&dec_target.actions),
+            acts(&dec_t),
             vec![(ActionKind::Suspend, axis0, ClientId(3))]
         );
-        assert!(
-            !d_target[1].sleeping,
-            "staler AlreadyAtFloor peer must stay awake"
-        );
-        assert!(d_target[2].sleeping, "MustSuspend domain must sleep");
+        assert!(!d_tgt[1].is_suspended() && d_tgt[2].is_suspended());
     }
 
     #[test]
     fn unfocused_must_suspend_takes_priority_over_focused_elastic_eviction() {
-        struct MixedClient {
-            id: ClientId,
-            space: SpaceId,
-            mask: u8,
-            focused: bool,
-            tier: OffloadTier,
-            elastic_slots: usize,
-            must_suspend: bool,
-        }
-
-        impl BrokerClient for MixedClient {
-            fn client_id(&self) -> ClientId {
-                self.id
-            }
-            fn space_id(&self) -> SpaceId {
-                self.space
-            }
-            fn axis_mask(&self) -> u8 {
-                self.mask
-            }
-            fn current_tier(&self) -> OffloadTier {
-                self.tier
-            }
-            fn is_focused(&self) -> bool {
-                self.focused
-            }
-            fn is_suspended(&self) -> bool {
-                self.tier == OffloadTier::Tier2
-            }
-            fn reclaim_one(
-                &mut self,
-                axis: AxisId,
-                _recency: BrokerRecencyView<'_>,
-            ) -> ReclaimResult {
-                if (self.mask & axis.bit()) == 0 || self.is_suspended() {
-                    return ReclaimResult::AlreadyAtFloor;
-                }
-                if self.must_suspend {
-                    return ReclaimResult::MustSuspend;
-                }
-                if self.elastic_slots > 0 {
-                    self.elastic_slots -= 1;
-                    if self.tier == OffloadTier::Tier0 {
-                        self.tier = OffloadTier::Tier1;
-                    }
-                    ReclaimResult::Freed
-                } else {
-                    ReclaimResult::AlreadyAtFloor
-                }
-            }
-            fn suspend_client(&mut self) -> bool {
-                if self.focused || self.is_suspended() {
-                    return false;
-                }
-                self.elastic_slots = 0;
-                self.tier = OffloadTier::Tier2;
-                true
-            }
-            fn restore_one(&mut self, _axis: AxisId) -> bool {
-                false
-            }
-        }
-
-        let policy = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(4),
-            restore_hold: HoldTicks::new(2),
-        };
         let axis0 = AxisId::new(0).unwrap();
         let mut obs = ObserverIndex::new(4, 4);
         obs.record_macro_activity(SpaceId(0), LogicalEpoch::new(100));
         obs.record_macro_activity(SpaceId(1), LogicalEpoch::new(20));
         let now = LogicalEpoch::new(100);
 
-        let mut broker = ResourceBroker::new(policy).unwrap();
-        let mut domains = [
-            MixedClient {
-                id: ClientId(1),
-                space: SpaceId(0),
-                mask: axis0.bit(),
-                focused: true,
-                tier: OffloadTier::Tier0,
-                elastic_slots: 2,
-                must_suspend: false,
-            },
-            MixedClient {
-                id: ClientId(2),
-                space: SpaceId(1),
-                mask: axis0.bit(),
-                focused: false,
-                tier: OffloadTier::Tier1,
-                elastic_slots: 0,
-                must_suspend: true,
-            },
+        let mut broker = ResourceBroker::new(pol(40, 80, 1, 4, 2)).unwrap();
+        let mut doms = [
+            MockClient::new(1, 0, axis0.bit(), true, 2),
+            MockClient::custom(2, 1, axis0.bit(), false, true, true),
         ];
-
-        // Tick 1: unfocused ClientId(2) signals MustSuspend while focused ClientId(1) still holds
-        // elastic slots. Broker must suspend ClientId(2) BEFORE evicting focused elastic slots.
-        let dec1 = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 10, true)],
-            &mut domains,
-            &obs,
-            now,
+        let d1 = tick1(&mut broker, axis0, 10, true, &mut doms, &obs, now);
+        assert!(
+            acts(&d1) == vec![(ActionKind::Suspend, axis0, ClientId(2))]
+                && doms[1].is_suspended()
+                && doms[0].elastic_slots == 2
         );
-        assert_eq!(
-            summarize_actions(&dec1.actions),
-            vec![(ActionKind::Suspend, axis0, ClientId(2))],
-            "unfocused MustSuspend must preempt focused elastic eviction"
+        let d2 = tick1(&mut broker, axis0, 10, true, &mut doms, &obs, now);
+        assert!(
+            acts(&d2) == vec![(ActionKind::Evict, axis0, ClientId(1))]
+                && doms[0].elastic_slots == 1
         );
-        assert!(domains[1].is_suspended());
-        assert_eq!(domains[0].elastic_slots, 2);
-
-        // Tick 2: now that all unfocused domains are suspended, focused elastic reclamation
-        // proceeds.
-        let dec2 = broker.arbitrate_tick(
-            &[AxisReading::new(axis0, 10, true)],
-            &mut domains,
-            &obs,
-            now,
-        );
-        assert_eq!(
-            summarize_actions(&dec2.actions),
-            vec![(ActionKind::Evict, axis0, ClientId(1))]
-        );
-        assert_eq!(domains[0].elastic_slots, 1);
     }
 
     #[test]
     fn focused_only_and_multi_unfocused_suspend_order_and_asymmetric_axis_arbitration() {
-        let axis0 = AxisId::new(0).unwrap();
-        let axis1 = AxisId::new(1).unwrap();
-        let axis2 = AxisId::new(2).unwrap();
+        let (axis0, axis1, axis2) = (
+            AxisId::new(0).unwrap(),
+            AxisId::new(1).unwrap(),
+            AxisId::new(2).unwrap(),
+        );
         let mut obs = ObserverIndex::new(8, 8);
-        obs.record_macro_activity(SpaceId(0), LogicalEpoch::new(100));
-        obs.record_macro_activity(SpaceId(1), LogicalEpoch::new(20)); // dt = 80 (stalest)
-        obs.record_macro_activity(SpaceId(2), LogicalEpoch::new(50)); // dt = 50
-        obs.record_macro_activity(SpaceId(3), LogicalEpoch::new(10)); // dt = 90
+        for (sid, ep) in [(0, 100), (1, 20), (2, 50), (3, 10)] {
+            obs.record_macro_activity(SpaceId(sid), LogicalEpoch::new(ep));
+        }
         let now = LogicalEpoch::new(100);
 
-        // (a) Zero unfocused domains: focused domain sheds elastic slots then enters
-        // FocusedFloorProtected without ever suspending.
-        let policy_solo = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(2),
-            restore_hold: HoldTicks::new(2),
-        };
-        let mut b_solo = ResourceBroker::new(policy_solo).unwrap();
+        // (a) Zero unfocused domains: focused sheds elastic then enters FocusedFloorProtected.
+        let mut b_solo = ResourceBroker::new(pol(40, 80, 1, 2, 2)).unwrap();
         let mut d_solo = [MockClient::new(1, 0, axis0.bit(), true, 1)];
-        let s1 = b_solo.arbitrate_tick(
-            &[AxisReading::new(axis0, 10, false)],
-            &mut d_solo,
-            &obs,
-            now,
-        );
         assert_eq!(
-            summarize_actions(&s1.actions),
+            acts(&tick1(
+                &mut b_solo,
+                axis0,
+                10,
+                false,
+                &mut d_solo,
+                &obs,
+                now
+            )),
             vec![(ActionKind::Evict, axis0, ClientId(1))]
         );
-        assert_eq!(d_solo[0].elastic_slots, 0);
-        let s2 = b_solo.arbitrate_tick(
-            &[AxisReading::new(axis0, 10, false)],
-            &mut d_solo,
-            &obs,
-            now,
-        );
         assert_eq!(
-            summarize_actions(&s2.actions),
+            acts(&tick1(
+                &mut b_solo,
+                axis0,
+                10,
+                false,
+                &mut d_solo,
+                &obs,
+                now
+            )),
             vec![(ActionKind::Floor, axis0, ClientId(1))]
         );
-        assert!(!d_solo[0].is_suspended());
+        assert!(d_solo[0].elastic_slots == 0 && !d_solo[0].is_suspended());
 
-        // (b) Once suspend_hold is reached, ALL unfocused domains complete suspension in
-        // max Delta t order BEFORE focused elastic reclamation starts (zero skips, zero loops).
-        let policy_order = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(1),
-            restore_hold: HoldTicks::new(2),
-        };
-        let mut b_ord = ResourceBroker::new(policy_order).unwrap();
+        // (b) Multi-unfocused suspends in max Delta t order before focused elastic eviction.
+        let mut b_ord = ResourceBroker::new(pol(40, 80, 1, 1, 2)).unwrap();
         let mut d_ord = [
             MockClient::new(1, 0, axis0.bit(), true, 2),
-            MockClient::new(2, 1, axis0.bit(), false, 0), // dt = 80
-            MockClient::new(3, 2, axis0.bit(), false, 0), // dt = 50
+            MockClient::new(2, 1, axis0.bit(), false, 0),
+            MockClient::new(3, 2, axis0.bit(), false, 0),
         ];
-        let o1 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
         assert_eq!(
-            summarize_actions(&o1.actions),
+            acts(&tick1(&mut b_ord, axis0, 8, true, &mut d_ord, &obs, now)),
             vec![(ActionKind::Suspend, axis0, ClientId(2))]
         );
-        assert_eq!(d_ord[0].elastic_slots, 2);
-
-        let o2 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
         assert_eq!(
-            summarize_actions(&o2.actions),
+            acts(&tick1(&mut b_ord, axis0, 8, true, &mut d_ord, &obs, now)),
             vec![(ActionKind::Suspend, axis0, ClientId(3))]
         );
-        assert!(d_ord[1].is_suspended() && d_ord[2].is_suspended());
-        assert_eq!(d_ord[0].elastic_slots, 2);
-
-        let o3 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
+        assert!(d_ord[1].is_suspended() && d_ord[2].is_suspended() && d_ord[0].elastic_slots == 2);
         assert_eq!(
-            summarize_actions(&o3.actions),
+            acts(&tick1(&mut b_ord, axis0, 8, true, &mut d_ord, &obs, now)),
             vec![(ActionKind::Evict, axis0, ClientId(1))]
         );
         assert_eq!(d_ord[0].elastic_slots, 1);
 
-        // (c) Asymmetric axis pressure: Axis0 saturated while Axis1 & Axis2 have full headroom.
-        // Domain 10 (mask 0b0011 = Axis0 | Axis1) steps cleanly Tier0 -> Tier1 -> Tier2 while
-        // Domain 20 (mask 0b0110 = Axis1 | Axis2) stays 100% untouched at Tier0, then Domain 10
-        // restores smoothly when Axis0 returns to nominal.
-        let policy_asym = BrokerPolicy {
-            pressure_enter_headroom_q7: 32,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(2),
-            restore_hold: HoldTicks::new(2),
-        };
-        let mut b_asym = ResourceBroker::new(policy_asym).unwrap();
+        // (c) Asymmetric axis pressure + recovery.
+        let mut b_asym = ResourceBroker::new(pol(32, 80, 1, 2, 2)).unwrap();
         let mut d_asym = [
-            MockClient::new(10, 1, axis0.bit() | axis1.bit(), false, 1), // mask 0b0011
-            MockClient::new(20, 3, axis1.bit() | axis2.bit(), false, 2), // mask 0b0110
+            MockClient::new(10, 1, axis0.bit() | axis1.bit(), false, 1),
+            MockClient::new(20, 3, axis1.bit() | axis2.bit(), false, 2),
         ];
-        let asym_pressure = [
+        let press = [
             AxisReading::new(axis0, 8, true),
             AxisReading::new(axis1, 120, false),
             AxisReading::new(axis2, 124, false),
         ];
-        let a1 = b_asym.arbitrate_tick(&asym_pressure, &mut d_asym, &obs, now);
         assert_eq!(
-            summarize_actions(&a1.actions),
+            acts(&b_asym.arbitrate_tick(&press, &mut d_asym, &obs, now)),
             vec![(ActionKind::Evict, axis0, ClientId(10))]
         );
-        assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier1);
-        assert_eq!(d_asym[1].current_tier(), OffloadTier::Tier0);
-        assert_eq!(d_asym[1].elastic_slots, 2);
-
-        let a2 = b_asym.arbitrate_tick(&asym_pressure, &mut d_asym, &obs, now);
         assert_eq!(
-            summarize_actions(&a2.actions),
+            (
+                d_asym[0].current_tier(),
+                d_asym[1].current_tier(),
+                d_asym[1].elastic_slots
+            ),
+            (OffloadTier::Tier1, OffloadTier::Tier0, 2)
+        );
+        assert_eq!(
+            acts(&b_asym.arbitrate_tick(&press, &mut d_asym, &obs, now)),
             vec![(ActionKind::Suspend, axis0, ClientId(10))]
         );
-        assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier2);
-        assert!(d_asym[0].is_suspended());
-        assert_eq!(d_asym[1].current_tier(), OffloadTier::Tier0);
-        assert_eq!(d_asym[1].elastic_slots, 2);
+        assert!(
+            d_asym[0].is_suspended()
+                && d_asym[1].current_tier() == OffloadTier::Tier0
+                && d_asym[1].elastic_slots == 2
+        );
 
-        // Recovery on Axis0 wakes Domain 10 (Tier2 -> Tier1 -> Tier0) while Domain 20 stays idle.
-        let asym_nominal = [
+        let nom = [
             AxisReading::new(axis0, 116, false),
             AxisReading::new(axis1, 120, false),
             AxisReading::new(axis2, 124, false),
         ];
-        let _ = b_asym.arbitrate_tick(&asym_nominal, &mut d_asym, &obs, now);
-        let r1 = b_asym.arbitrate_tick(&asym_nominal, &mut d_asym, &obs, now);
+        let _ = b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now);
         assert_eq!(
-            summarize_actions(&r1.actions),
+            acts(&b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now)),
             vec![(ActionKind::Restore, axis0, ClientId(10))]
         );
-        assert!(!d_asym[0].is_suspended());
-        assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier1);
-
-        let _ = b_asym.arbitrate_tick(&asym_nominal, &mut d_asym, &obs, now);
-        let r2 = b_asym.arbitrate_tick(&asym_nominal, &mut d_asym, &obs, now);
+        assert!(!d_asym[0].is_suspended() && d_asym[0].current_tier() == OffloadTier::Tier1);
+        let _ = b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now);
         assert_eq!(
-            summarize_actions(&r2.actions),
+            acts(&b_asym.arbitrate_tick(&nom, &mut d_asym, &obs, now)),
             vec![(ActionKind::Restore, axis0, ClientId(10))]
         );
-        assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier0);
-        assert_eq!(d_asym[0].elastic_slots, 1);
-        assert_eq!(d_asym[1].elastic_slots, 2);
+        assert_eq!(
+            (
+                d_asym[0].current_tier(),
+                d_asym[0].elastic_slots,
+                d_asym[1].elastic_slots
+            ),
+            (OffloadTier::Tier0, 1, 2)
+        );
     }
 
     #[test]
     fn axis_telemetry_snapshot_starts_zeroed_latches_each_tick_and_surfaces_tightest_axis_by_mask()
     {
-        let axis0 = AxisId::new(0).unwrap();
-        let axis1 = AxisId::new(1).unwrap();
-        let axis2 = AxisId::new(2).unwrap();
-        let axis5 = AxisId::new(5).unwrap();
-        let policy = BrokerPolicy {
-            pressure_enter_headroom_q7: 32,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(2),
-            suspend_hold: HoldTicks::new(4),
-            restore_hold: HoldTicks::new(2),
-        };
-        let mut broker = ResourceBroker::new(policy).expect("valid policy");
+        let (a0, a1, a2, a5) = (
+            AxisId::new(0).unwrap(),
+            AxisId::new(1).unwrap(),
+            AxisId::new(2).unwrap(),
+            AxisId::new(5).unwrap(),
+        );
+        let mut broker = ResourceBroker::new(pol(32, 80, 2, 4, 2)).unwrap();
         let obs = ObserverIndex::new(4, 4);
-        let mut domains: [MockClient; 0] = [];
+        let mut doms: [MockClient; 0] = [];
         let now = LogicalEpoch::new(1);
 
-        // Before first tick: deterministic zeroed state, never uninitialized or stale.
-        let snap0 = *broker.telemetry_snapshot();
-        assert_eq!(snap0.observed_mask, 0);
-        assert_eq!(snap0.pressured_mask, 0);
-        assert_eq!(snap0.tightest_axis, None);
-        assert_eq!(snap0.tightest_headroom_q7, 0);
-        assert_eq!(snap0.tightest_axis_for_mask(u8::MAX), None);
-        assert_eq!(snap0.min_headroom_q7_for_mask(u8::MAX), None);
-        assert!(!snap0.entry(axis0).observed);
+        let s0 = *broker.telemetry_snapshot();
+        assert_eq!(
+            (
+                s0.observed_mask,
+                s0.pressured_mask,
+                s0.tightest_axis,
+                s0.tightest_headroom_q7
+            ),
+            (0, 0, None, 0)
+        );
+        assert!(
+            s0.tightest_axis_for_mask(u8::MAX).is_none()
+                && s0.min_headroom_q7_for_mask(u8::MAX).is_none()
+                && !s0.entry(a0).observed
+        );
 
-        // Tick 1: Axis0 low headroom (10, no fault), Axis1 healthy (96), Axis2 faulted (50).
         let _ = broker.arbitrate_tick(
             &[
-                AxisReading::new(axis0, 10, false),
-                AxisReading::new(axis1, 96, false),
-                AxisReading::new(axis2, 50, true),
+                AxisReading::new(a0, 10, false),
+                AxisReading::new(a1, 96, false),
+                AxisReading::new(a2, 50, true),
             ],
-            &mut domains,
+            &mut doms,
             &obs,
             now,
         );
-        let snap1 = *broker.telemetry_snapshot();
-        assert_eq!(snap1.observed_mask, axis0.bit() | axis1.bit() | axis2.bit());
-        assert_eq!(snap1.pressured_mask, axis0.bit() | axis2.bit());
-        // ceiling_or_fault (Axis2) takes precedence over lower non-fault headroom (Axis0).
-        assert_eq!(snap1.tightest_axis, Some(axis2));
-        assert_eq!(snap1.tightest_headroom_q7, 50);
+        let s1 = *broker.telemetry_snapshot();
         assert_eq!(
-            snap1.tightest_axis_for_mask(axis0.bit() | axis1.bit()),
-            Some(axis0)
+            (
+                s1.observed_mask,
+                s1.pressured_mask,
+                s1.tightest_axis,
+                s1.tightest_headroom_q7
+            ),
+            (
+                a0.bit() | a1.bit() | a2.bit(),
+                a0.bit() | a2.bit(),
+                Some(a2),
+                50
+            )
         );
         assert_eq!(
-            snap1.tightest_axis_for_mask(axis1.bit() | axis2.bit()),
-            Some(axis2)
+            (
+                s1.tightest_axis_for_mask(a0.bit() | a1.bit()),
+                s1.tightest_axis_for_mask(a1.bit() | a2.bit()),
+                s1.tightest_axis_for_mask(a1.bit()),
+                s1.tightest_axis_for_mask(a5.bit())
+            ),
+            (Some(a0), Some(a2), Some(a1), None)
         );
-        assert_eq!(snap1.tightest_axis_for_mask(axis1.bit()), Some(axis1));
-        assert_eq!(snap1.tightest_axis_for_mask(axis5.bit()), None);
-        assert!(!snap1.any_under_pressure_for_mask(axis1.bit()));
-        assert!(snap1.any_under_pressure_for_mask(axis0.bit() | axis1.bit()));
-        assert_eq!(
-            snap1.min_headroom_q7_for_mask(axis0.bit() | axis1.bit() | axis2.bit()),
-            Some(10)
+        assert!(
+            !s1.any_under_pressure_for_mask(a1.bit())
+                && s1.any_under_pressure_for_mask(a0.bit() | a1.bit())
         );
         assert_eq!(
-            snap1.entry(axis0).pressure_hold,
-            broker.axis_state(axis0).pressure_hold
+            (
+                s1.min_headroom_q7_for_mask(a0.bit() | a1.bit() | a2.bit()),
+                s1.entry(a0).pressure_hold
+            ),
+            (Some(10), broker.axis_state(a0).pressure_hold)
         );
 
-        // Tick 2: Axis2 clears fault and exits pressure; Axis0 becomes globally tightest.
         let _ = broker.arbitrate_tick(
             &[
-                AxisReading::new(axis0, 12, false),
-                AxisReading::new(axis1, 100, false),
-                AxisReading::new(axis2, 120, false),
+                AxisReading::new(a0, 12, false),
+                AxisReading::new(a1, 100, false),
+                AxisReading::new(a2, 120, false),
             ],
-            &mut domains,
+            &mut doms,
             &obs,
             now,
         );
-        let snap2 = *broker.telemetry_snapshot();
-        assert_eq!(snap2.pressured_mask, axis0.bit());
-        assert_eq!(snap2.tightest_axis, Some(axis0));
-        assert_eq!(snap2.tightest_headroom_q7, 12);
+        let s2 = *broker.telemetry_snapshot();
         assert_eq!(
-            snap2.tightest_axis_for_mask(axis1.bit() | axis2.bit()),
-            Some(axis1)
+            (
+                s2.pressured_mask,
+                s2.tightest_axis,
+                s2.tightest_headroom_q7,
+                s2.tightest_axis_for_mask(a1.bit() | a2.bit())
+            ),
+            (a0.bit(), Some(a0), 12, Some(a1))
         );
     }
 
@@ -2196,63 +1823,56 @@ mod tests {
     fn broker_recency_view_debug_redacts_observer_index_internals() {
         let mut obs = ObserverIndex::with_confined_spaces(4, 8, &[SpaceId(3)]);
         let now = LogicalEpoch::new(10);
-        let ch0 = crate::observer_index::ObserverChannel::new(0).unwrap();
-        let ch1 = crate::observer_index::ObserverChannel::new(1).unwrap();
         let _ = obs.record_step(SpaceId(3), None);
-        let _ = obs.record_observation(SpaceId(3), ch0, now);
-        let _ = obs.record_observation(SpaceId(3), ch1, now);
+        let _ = obs.record_observation(SpaceId(3), ObserverChannel::new(0).unwrap(), now);
+        let _ = obs.record_observation(SpaceId(3), ObserverChannel::new(1).unwrap(), now);
 
-        let view = BrokerRecencyView::new(&obs, now);
-        let dbg = format!("{view:?}");
+        let dbg = format!("{:?}", BrokerRecencyView::new(&obs, now));
         assert!(dbg.contains("BrokerRecencyView"));
-        assert!(
-            !dbg.contains("confined_bitmap"),
-            "Debug leaked bitmap: {dbg}"
-        );
-        assert!(!dbg.contains("warm_pool"), "Debug leaked warm_pool: {dbg}");
-        assert!(!dbg.contains("headers"), "Debug leaked headers: {dbg}");
-        assert!(
-            !dbg.contains("confined_warm_evictions"),
-            "Debug leaked confined evictions: {dbg}"
-        );
+        for forbidden in [
+            "confined_bitmap",
+            "warm_pool",
+            "headers",
+            "confined_warm_evictions",
+        ] {
+            assert!(!dbg.contains(forbidden), "Debug leaked {forbidden}: {dbg}");
+        }
     }
 
     #[test]
     fn pass2_severity_ordering_attributes_higher_index_ceiling_before_mild_lower_axis() {
-        let axis0 = AxisId::new(0).unwrap();
-        let axis1 = AxisId::new(1).unwrap();
-        let policy = BrokerPolicy {
-            pressure_enter_headroom_q7: 40,
-            pressure_exit_headroom_q7: 80,
-            evict_hold: HoldTicks::new(1),
-            suspend_hold: HoldTicks::new(1),
-            restore_hold: HoldTicks::new(1),
-        };
-        let mut broker = ResourceBroker::new(policy).unwrap();
+        let (a0, a1) = (AxisId::new(0).unwrap(), AxisId::new(1).unwrap());
+        let mut broker = ResourceBroker::new(pol(40, 80, 1, 1, 1)).unwrap();
         let obs = ObserverIndex::new(4, 4);
-        let now = LogicalEpoch::new(10);
-        // Domain 7 spans both Axis0 and Axis1 and has only 1 elastic slot.
-        let mut domains = [MockClient::new(7, 0, axis0.bit() | axis1.bit(), false, 1)];
-
-        // Axis0 has mild non-ceiling pressure (headroom 36); Axis1 hits BOUND_FLAG_CEILING (headroom 20, ceiling=true).
-        // Severity-ordered Pass 2 MUST arbitrate Axis1 first and attribute the elastic eviction to Axis1.
+        let mut doms = [MockClient::new(7, 0, a0.bit() | a1.bit(), false, 1)];
         let dec = broker.arbitrate_tick(
             &[
-                AxisReading::new(axis0, 36, false),
-                AxisReading::new(axis1, 20, true),
+                AxisReading::new(a0, 36, false),
+                AxisReading::new(a1, 20, true),
             ],
-            &mut domains,
+            &mut doms,
             &obs,
-            now,
+            LogicalEpoch::new(10),
         );
-        assert!(!dec.actions.is_empty());
-        assert_eq!(dec.actions[0].axis(), axis1);
-        assert_eq!(dec.actions[0].client_id(), ClientId(7));
         let r0 = dec.actions[0].reason();
-        assert_eq!(r0.axis, axis1);
-        assert_eq!(r0.headroom_q7, 20);
+        assert_eq!(
+            (
+                dec.actions[0].axis(),
+                dec.actions[0].client_id(),
+                r0.axis,
+                r0.headroom_q7,
+                r0.phase,
+                r0.pressure_hold
+            ),
+            (
+                a1,
+                ClientId(7),
+                a1,
+                20,
+                BrokerActionPhase::UnfocusedElastic,
+                HoldTicks::new(1)
+            )
+        );
         assert!(r0.is_ceiling_or_fault());
-        assert_eq!(r0.phase, BrokerActionPhase::UnfocusedElastic);
-        assert_eq!(r0.pressure_hold, HoldTicks::new(1));
     }
 }

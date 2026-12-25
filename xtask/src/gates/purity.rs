@@ -10,9 +10,10 @@ use std::path::Path;
 use crate::envelope::{
     ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CANONICAL_SPDX_TOKEN,
     CONSTITUTIONAL_BANNED_VOCAB, CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS,
-    GLOBAL_BANNED_COMPOUNDS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, MAX_XTASK_PROD_LOC,
-    NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS,
-    UnsafePolicy, VocabPolicy, WORKSPACE_CRATES, WorkspaceTier,
+    GLOBAL_BANNED_COMPOUNDS, MAX_FILE_TOTAL_LINES, MAX_INTEGRATION_TEST_LINES, MAX_LINE_COLS,
+    MAX_PROD_LOC_PER_FILE, MAX_XTASK_PROD_LOC, NORMALIZED_FORBIDDEN_COMPOUNDS,
+    NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy,
+    WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::scanner::{
     ParsedRustFile, RepoTree, is_ident_cont, iter_idents, line_number_at, read_ident,
@@ -873,6 +874,12 @@ pub fn check_file_basic_hygiene(
             ));
         }
     }
+    if lines.len() > MAX_FILE_TOTAL_LINES {
+        violations.push(format!(
+            "{gate_label} (total lines > {MAX_FILE_TOTAL_LINES}): {rel}: {} lines",
+            lines.len()
+        ));
+    }
     if check_loc {
         let prod_loc = parsed.prod_loc();
         if prod_loc >= MAX_PROD_LOC_PER_FILE {
@@ -882,6 +889,19 @@ pub fn check_file_basic_hygiene(
         }
     }
     violations
+}
+
+/// Pure validator enforcing the workspace-wide `*/tests/*.rs` total-line ceiling.
+pub fn check_integration_test_line_budget(total_lines: usize) -> Option<String> {
+    if total_lines > MAX_INTEGRATION_TEST_LINES {
+        Some(format!(
+            "Integration test LOC budget gate: workspace `*/tests/*.rs` total is \
+             {total_lines} lines, exceeding MAX_INTEGRATION_TEST_LINES \
+             ({MAX_INTEGRATION_TEST_LINES})"
+        ))
+    } else {
+        None
+    }
 }
 
 /// Enforces LF, two-line SPDX header, `<= 120` columns, zero raw CJK, `< 2,000` prod LOC,
@@ -990,9 +1010,20 @@ pub fn check_single_crate_active_sources(
 /// `archive/eval/candle_eval/src/`).
 pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
+    let mut integration_test_lines = 0usize;
 
     for spec in WORKSPACE_CRATES {
         violations.extend(check_single_crate_active_sources(repo_root, tree, spec));
+        for rel in tree.rs_files_under(spec.dir) {
+            if rel.contains("/tests/")
+                && let Ok(parsed) = tree.parsed_rust(repo_root, rel)
+            {
+                integration_test_lines += parsed.source.lines().count();
+            }
+        }
+    }
+    if let Some(err) = check_integration_test_line_budget(integration_test_lines) {
+        violations.push(err);
     }
 
     for rel in tree.rs_files_under("archive/eval/candle_eval/src") {
@@ -1005,4 +1036,37 @@ pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     }
 
     violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_file(rel: &str, total_lines: usize) -> ParsedRustFile {
+        let mut s = format!("// name: {rel}\n// {CANONICAL_SPDX_TOKEN}\n");
+        for _ in 2..total_lines {
+            s.push_str("// pad\n");
+        }
+        ParsedRustFile::from_source(s)
+    }
+
+    #[test]
+    fn file_total_line_cap_accepts_exact_ceiling_and_rejects_overflow() {
+        let rel = "substrate/interpretation/runtime/tests/synthetic.rs";
+        let at_cap = synthetic_file(rel, MAX_FILE_TOTAL_LINES);
+        assert!(check_file_basic_hygiene(&at_cap, rel, "Test gate", false).is_empty());
+
+        let over_cap = synthetic_file(rel, MAX_FILE_TOTAL_LINES + 1);
+        let errs = check_file_basic_hygiene(&over_cap, rel, "Test gate", false);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("total lines >"));
+    }
+
+    #[test]
+    fn integration_test_line_budget_accepts_exact_ceiling_and_rejects_overflow() {
+        assert!(check_integration_test_line_budget(MAX_INTEGRATION_TEST_LINES).is_none());
+        let err = check_integration_test_line_budget(MAX_INTEGRATION_TEST_LINES + 1)
+            .expect("overflow must fail closed");
+        assert!(err.contains("MAX_INTEGRATION_TEST_LINES"));
+    }
 }

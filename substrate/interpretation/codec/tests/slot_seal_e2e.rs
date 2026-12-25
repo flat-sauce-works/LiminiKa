@@ -1,0 +1,460 @@
+// name: substrate/interpretation/codec/tests/slot_seal_e2e.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Public-API integration tests for `SealedSlotPipeline`: key replacement with high-water
+//! preservation, recovery-only KEK guards, semantic-rejection anti-rollback isolation, and
+//! concurrent `Arc<SealedSlotPipeline>` serialization.
+
+use std::sync::{Arc, Barrier};
+
+use liminika_codec::{
+    CounterNonceSource, CryptoError, DecayUnitSec, DormantSpaceState, HashAlgorithm,
+    HumanExportWitness, IntegrityPolicy, KeyProvider, LMNKL_SCHEMA_VERSION,
+    LMSL_MAX_ENVELOPE_BYTES, MemorySlotStore, PersistenceMode, RUNTIME_BOUND_AXES,
+    RUNTIME_TRACE_CAP, RawSlotStore, RootDomain, STATE_META_FLAG_EVER_CONFIDENTIAL,
+    STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SealedSlotPipeline, SigScheme, SignatureVerifier,
+    SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceStateMeta,
+    SpaceStateStore, StateIoError, StateLoadExpectation, StateSealCipher, WallClockSec,
+    compute_space_binding_blake3, scrub_bytes,
+};
+use liminika_core::{BoundBank, TraceBank, compute_crc32_ieee};
+use liminika_kernel::{KernelState, PhysicalBoundSpec};
+use liminika_liminal::{BoundaryPulse, LogicalEpoch};
+
+use SlotId as S;
+use SlotRecoveryAction as RA;
+use SlotSealError as E;
+
+#[derive(Clone, Copy)]
+struct TestAuthCipher;
+
+impl TestAuthCipher {
+    fn crc_out<const N: usize>(acc: &mut Vec<u8>) -> [u8; N] {
+        let mut out = [0u8; N];
+        for i in 0..(N / 4) {
+            acc.push(i as u8);
+            out[i * 4..(i + 1) * 4].copy_from_slice(&compute_crc32_ieee(acc).to_le_bytes());
+        }
+        out
+    }
+
+    fn keyed_tag(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        let mut acc = Vec::with_capacity(78 + aad.len() + ct.len());
+        acc.extend_from_slice(b"TEST-AUTH-TAG\0");
+        acc.extend_from_slice(key);
+        acc.extend_from_slice(nonce);
+        acc.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+        acc.extend_from_slice(aad);
+        acc.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+        acc.extend_from_slice(ct);
+        Self::crc_out(&mut acc)
+    }
+
+    fn apply_keystream(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) {
+        let mut seed = [0u8; 60];
+        seed[0..32].copy_from_slice(key);
+        seed[32..56].copy_from_slice(nonce);
+        for (idx, chunk) in buf.chunks_mut(4).enumerate() {
+            seed[56..60].copy_from_slice(&(idx as u32).to_le_bytes());
+            let mask = compute_crc32_ieee(&seed).to_le_bytes();
+            for (b, m) in chunk.iter_mut().zip(mask.iter()) {
+                *b ^= *m;
+            }
+        }
+    }
+
+    fn check_kn(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) -> Result<(), CryptoError> {
+        if key.iter().all(|&b| b == 0) {
+            scrub_bytes(buf);
+            return Err(CryptoError::InvalidKey);
+        }
+        if *nonce == [0u8; 24] {
+            scrub_bytes(buf);
+            return Err(CryptoError::InvalidNonce);
+        }
+        Ok(())
+    }
+}
+
+impl StateSealCipher for TestAuthCipher {
+    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
+        self.digest_chunks(algo, &[data])
+    }
+    fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+        let mut acc = Vec::new();
+        acc.extend_from_slice(&algo.section_kind().to_le_bytes());
+        for c in chunks {
+            acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
+            acc.extend_from_slice(c);
+        }
+        Self::crc_out(&mut acc)
+    }
+    fn seal_aead_in_place(
+        &self,
+        k: &[u8; 32],
+        n: &[u8; 24],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<[u8; 16], CryptoError> {
+        Self::check_kn(k, n, buf)?;
+        Self::apply_keystream(k, n, buf);
+        Ok(Self::keyed_tag(k, n, aad, buf))
+    }
+    fn open_aead_in_place(
+        &self,
+        k: &[u8; 32],
+        n: &[u8; 24],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), CryptoError> {
+        Self::check_kn(k, n, buf)?;
+        if Self::keyed_tag(k, n, aad, buf) != *tag {
+            scrub_bytes(buf);
+            return Err(CryptoError::AeadAuthFailed);
+        }
+        Self::apply_keystream(k, n, buf);
+        Ok(())
+    }
+}
+
+impl SignatureVerifier for TestAuthCipher {
+    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CryptoError> {
+        let arr: &[u8; 32] = pk.try_into().map_err(|_| CryptoError::InvalidKey)?;
+        if pk.len() != scheme.public_key_len() || arr.iter().all(|&b| b == 0) {
+            return Err(CryptoError::InvalidKey);
+        }
+        Ok(())
+    }
+    fn verify_strict(&self, _: SigScheme, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), CryptoError> {
+        Err(CryptoError::SignatureVerificationFailed)
+    }
+}
+
+type Pipe<St> = SealedSlotPipeline<St, TestAuthCipher, CounterNonceSource>;
+
+fn make_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
+    let mut ks = KernelState::new(4_000, 0);
+    ks.epoch_id = LogicalEpoch::new(epoch);
+    let mut pulse = BoundaryPulse::zeroed();
+    pulse.epoch_id = LogicalEpoch::new(epoch);
+    let bounds = [
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+        PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
+    ];
+    DormantSpaceState {
+        meta: SpaceStateMeta {
+            schema_version: LMNKL_SCHEMA_VERSION,
+            logical_epoch_id: LogicalEpoch::new(epoch),
+            last_active_unix_sec: WallClockSec::new(1_700_000_000 + u64::from(epoch)),
+            decay_unit_sec: DecayUnitSec::new(60),
+            topology_crc32: topo_crc,
+            phase_window_bits: 0,
+            origin_flags: STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL,
+            last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
+            bound_axis_count: RUNTIME_BOUND_AXES as u8,
+            last_pulse: pulse,
+        },
+        kernel_state: ks,
+        trace_bank: TraceBank::<RUNTIME_TRACE_CAP>::empty(),
+        bound_bank: BoundBank::new(bounds, [4_000, 4_000]).unwrap(),
+    }
+}
+
+fn make_kek(byte: u8) -> SlotKek {
+    let mut raw = [byte; 32];
+    let kek = SlotKek::from_bytes_zeroizing(&mut raw).unwrap();
+    assert_eq!(raw, [0u8; 32]);
+    kek
+}
+
+fn mk_ring(p: u8, r: Option<u8>) -> SlotKeyRing {
+    SlotKeyRing::new(make_kek(p), r.map(make_kek)).unwrap()
+}
+
+fn mk_pipe<St: RawSlotStore>(store: St, nonce: u64, keys: Box<dyn KeyProvider>) -> Pipe<St> {
+    SealedSlotPipeline::new(
+        store,
+        TestAuthCipher,
+        CounterNonceSource::new(nonce),
+        keys,
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    )
+}
+
+fn mk_exp(crc: u32, bind: [u8; 32]) -> StateLoadExpectation {
+    StateLoadExpectation {
+        topology_crc32: crc,
+        space_binding_blake3: bind,
+        is_local_only: true,
+        parent_count: 0,
+    }
+}
+
+fn rd(s: &impl RawSlotStore, rel: &str) -> Vec<u8> {
+    s.read_confined_slot(rel, LMSL_MAX_ENVELOPE_BYTES)
+        .unwrap()
+        .unwrap()
+}
+
+fn wr(s: &impl RawSlotStore, rel: &str, bytes: &[u8]) {
+    s.write_confined_slot_atomic(rel, bytes, true).unwrap();
+}
+
+#[test]
+fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recovery_actions() {
+    let bind =
+        compute_space_binding_blake3(&TestAuthCipher, "bp_replace", "s0", RootDomain::State, true);
+    let exp = mk_exp(0x5555, bind);
+    let rel = "spaces/replace_keys.lmnkl";
+    let (fa, fb) = ("spaces/replace_keys.a.lmnkl", "spaces/replace_keys.b.lmnkl");
+    let pipe = mk_pipe(
+        MemorySlotStore::new(),
+        0x50,
+        Box::new(mk_ring(0x11, Some(0x22))),
+    );
+    assert_eq!(
+        pipe.save(rel, bind, &make_state(0x5555, 1))
+            .unwrap()
+            .save_seq,
+        1
+    );
+    assert_eq!(
+        pipe.save(rel, bind, &make_state(0x5555, 2))
+            .unwrap()
+            .save_seq,
+        2
+    );
+    let old_b = rd(pipe.raw_store(), fb);
+
+    pipe.replace_keys(SlotKeyRing::recovery_only(make_kek(0x22)))
+        .unwrap();
+    assert_eq!(
+        pipe.save(rel, bind, &make_state(0x5555, 3)),
+        Err(E::PrimaryKekRequired)
+    );
+    assert_eq!(
+        E::PrimaryKekRequired.recovery_action(),
+        RA::RecoveryKeyRequired
+    );
+
+    wr(pipe.raw_store(), fa, b"corrupt-a");
+    assert_eq!(
+        pipe.load_with_health(rel, exp).unwrap().unwrap().1,
+        SlotHealth::DegradedCorruptPeer {
+            active_slot: S::SlotB,
+            corrupt_slot: S::SlotA,
+            save_seq: 2,
+            used_recovery_only: true,
+        }
+    );
+    assert_eq!(
+        pipe.heal_degraded_slot(rel, exp),
+        Err(E::PrimaryKekRequired)
+    );
+
+    let old_rec = SlotKeyRing::recovery_only(make_kek(0x22));
+    let new_ref = mk_ring(0x33, Some(0x22));
+    assert_eq!(
+        pipe.rotate_kek(rel, exp, &old_rec, &new_ref)
+            .unwrap()
+            .save_seq,
+        4
+    );
+
+    pipe.replace_keys(mk_ring(0x33, Some(0x22))).unwrap();
+    let (a3, b4) = (rd(pipe.raw_store(), fa), rd(pipe.raw_store(), fb));
+    pipe.raw_store().delete_slot(fa).unwrap();
+    wr(pipe.raw_store(), fb, &old_b);
+    let rb = pipe.load_with_health(rel, exp).unwrap_err();
+    assert_eq!(
+        rb,
+        E::RollbackDetected {
+            high_water: 4,
+            observed: 2
+        }
+    );
+    assert_eq!(rb.recovery_action(), RA::TamperOrCorrupt);
+
+    wr(pipe.raw_store(), fa, b"corrupt-peer");
+    wr(pipe.raw_store(), fb, &b4);
+    assert_eq!(
+        pipe.heal_degraded_slot(rel, exp).unwrap(),
+        SaveReceipt {
+            slot: S::SlotA,
+            save_seq: 5
+        }
+    );
+    assert!(!a3.is_empty());
+
+    assert_eq!(
+        E::TransientIo(std::io::ErrorKind::Interrupted)
+            .recovery_action()
+            .to_string(),
+        "retry_transient_io"
+    );
+    assert_eq!(
+        E::KeyUnwrapFailed.recovery_action(),
+        RA::RecoveryKeyRequired
+    );
+    assert_eq!(
+        E::UnsupportedSealScheme(99).recovery_action(),
+        RA::UnsupportedFutureScheme
+    );
+    assert_eq!(
+        E::StateIo(StateIoError::UnsupportedSchema(9)).recovery_action(),
+        RA::UnsupportedFutureScheme
+    );
+    assert_eq!(E::NotFound.recovery_action(), RA::InvalidInputOrConfig);
+}
+
+#[test]
+fn f03_and_f04_high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
+    let store = Arc::new(MemorySlotStore::new());
+    let pipe = mk_pipe(
+        Arc::clone(&store),
+        0x4100,
+        Box::new(mk_ring(0x41, Some(0x42))),
+    );
+    let (rel, fa, fb) = (
+        "spaces/f03_f04.lmnkl",
+        "spaces/f03_f04.a.lmnkl",
+        "spaces/f03_f04.b.lmnkl",
+    );
+    let bind = [0x44u8; 32];
+    let exp1 = mk_exp(0x1111_2222, bind);
+
+    assert_eq!(
+        pipe.save(rel, bind, &make_state(0x1111_2222, 1))
+            .unwrap()
+            .save_seq,
+        1
+    );
+    let lease1 = pipe
+        .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, exp1)
+        .unwrap();
+    assert_eq!(
+        pipe.save(rel, bind, &make_state(0x9999_8888, 2))
+            .unwrap()
+            .save_seq,
+        2
+    );
+
+    let probe = mk_pipe(
+        Arc::clone(&store),
+        0x4200,
+        Box::new(mk_ring(0x41, Some(0x42))),
+    );
+    assert!(matches!(
+        probe.load_with_health(rel, exp1),
+        Err(E::StateIo(StateIoError::TopologyCrcMismatch { .. }))
+    ));
+    let mut exp_pub = mk_exp(0x9999_8888, bind);
+    exp_pub.is_local_only = false;
+    assert!(matches!(
+        probe.load_with_health(rel, exp_pub),
+        Err(E::StateIo(StateIoError::ConfidentialDowngradeDenied))
+    ));
+    store.delete_slot(fb).unwrap();
+    assert_eq!(
+        probe
+            .load_with_health(rel, exp1)
+            .unwrap()
+            .unwrap()
+            .0
+            .meta
+            .topology_crc32,
+        0x1111_2222
+    );
+
+    pipe.replace_keys(mk_ring(0x41, Some(0x42))).unwrap();
+    store.delete_slot(fa).unwrap();
+    store.delete_slot(fb).unwrap();
+    assert_eq!(
+        pipe.save(rel, bind, &make_state(0x1111_2222, 3))
+            .unwrap()
+            .save_seq,
+        3
+    );
+    assert_eq!(
+        pipe.load_with_health(rel, exp1)
+            .unwrap()
+            .unwrap()
+            .0
+            .meta
+            .logical_epoch_id,
+        LogicalEpoch::new(3)
+    );
+
+    store.delete_slot(fa).unwrap();
+    store.delete_slot(fb).unwrap();
+    assert_eq!(
+        pipe.import_sealed_export(rel, lease1.as_bytes(), exp1)
+            .unwrap_err(),
+        E::RollbackDetected {
+            high_water: 3,
+            observed: 1
+        }
+    );
+
+    let fresh = mk_pipe(
+        MemorySlotStore::new(),
+        0x4300,
+        Box::new(mk_ring(0x55, Some(0x42))),
+    );
+    assert_eq!(
+        fresh
+            .import_sealed_export(rel, lease1.as_bytes(), exp1)
+            .unwrap()
+            .save_seq,
+        1
+    );
+}
+
+#[test]
+fn shared_arc_pipeline_serializes_concurrent_saves_loads_and_key_replacement() {
+    fn assert_send_sync_store<T: SpaceStateStore + Send + Sync>() {}
+    assert_send_sync_store::<Arc<Pipe<MemorySlotStore>>>();
+
+    let bind =
+        compute_space_binding_blake3(&TestAuthCipher, "bp_m07", "s0", RootDomain::State, true);
+    let exp = mk_exp(0x7777, bind);
+    let rel = "spaces/shared_arc.lmnkl";
+    let pipe = Arc::new(mk_pipe(
+        MemorySlotStore::new(),
+        0x7000,
+        Box::new(mk_ring(0x71, Some(0x72))),
+    ));
+    let store_view: Box<dyn SpaceStateStore> = Box::new(Arc::clone(&pipe));
+    store_view
+        .save_state(rel, bind, &make_state(0x7777, 1))
+        .unwrap();
+
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4u32)
+        .map(|tid| {
+            let (p, b) = (Arc::clone(&pipe), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..8u32 {
+                    if tid % 2 == 0 {
+                        let st = make_state(0x7777, tid * 100 + iter + 2);
+                        assert!(p.save(rel, bind, &st).unwrap().save_seq >= 2);
+                    } else if iter == 3 {
+                        p.replace_keys(mk_ring(0x71, Some(0x72))).unwrap();
+                    } else {
+                        assert!(p.load_with_health(rel, exp).unwrap().is_some());
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(matches!(
+        pipe.load_with_health(rel, exp).unwrap().unwrap().1,
+        SlotHealth::Healthy { save_seq: 17, .. }
+    ));
+}

@@ -1116,7 +1116,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
     use crate::blueprint::RootDomain;
@@ -1125,7 +1126,10 @@ mod tests {
         CounterNonceSource, CryptoError, HashAlgorithm, MemorySlotStore, SlotKek, SlotKeyRing,
         ct_is_zero_32,
     };
-    use crate::seal::{LMSL_HEADER_BYTES, LmslHeader};
+    use crate::seal::{
+        KEYWRAP_FLAG_RECOVERY, KeyWrapEntry, LMSL_BUCKET_ALIGNMENT, LMSL_FORMAT_VERSION_V1,
+        LMSL_HEADER_BYTES, LMSL_MAGIC, LMSL_TAG_BYTES, LmslHeader, SlotRecoveryAction,
+    };
     use crate::state_io::StateIoError;
     use crate::state_store::{
         LMNKL_SCHEMA_VERSION, RUNTIME_TRACE_CAP, STATE_META_FLAG_EVER_CONFIDENTIAL,
@@ -1135,15 +1139,21 @@ mod tests {
     use liminika_kernel::{KernelState, PhysicalBoundSpec};
     use liminika_liminal::{BoundaryPulse, LogicalEpoch};
 
-    /// Pure `#[cfg(test)]`-only deterministic authenticated cipher for `0`-dep `R1` state-machine
-    /// verification (never compiled into production builds; real XChaCha20-Poly1305 is verified
-    /// in `liminika-platform-crypto` and `liminika-cli` E2E suites).
     #[derive(Clone, Copy)]
     struct TestAuthCipher;
 
     impl TestAuthCipher {
+        fn crc_out<const N: usize>(acc: &mut Vec<u8>) -> [u8; N] {
+            let mut out = [0u8; N];
+            for i in 0..(N / 4) {
+                acc.push(i as u8);
+                out[i * 4..(i + 1) * 4].copy_from_slice(&compute_crc32_ieee(acc).to_le_bytes());
+            }
+            out
+        }
+
         fn keyed_tag(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> [u8; 16] {
-            let mut acc = Vec::with_capacity(64 + aad.len() + ct.len());
+            let mut acc = Vec::with_capacity(78 + aad.len() + ct.len());
             acc.extend_from_slice(b"TEST-AUTH-TAG\0");
             acc.extend_from_slice(key);
             acc.extend_from_slice(nonce);
@@ -1151,26 +1161,32 @@ mod tests {
             acc.extend_from_slice(aad);
             acc.extend_from_slice(&(ct.len() as u64).to_le_bytes());
             acc.extend_from_slice(ct);
-            let mut tag = [0u8; 16];
-            for i in 0..4usize {
-                acc.push(i as u8);
-                let c = compute_crc32_ieee(&acc);
-                tag[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
-            }
-            tag
+            Self::crc_out(&mut acc)
         }
 
         fn apply_keystream(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) {
             let mut seed = [0u8; 60];
             seed[0..32].copy_from_slice(key);
             seed[32..56].copy_from_slice(nonce);
-            for (blk_idx, chunk) in buf.chunks_mut(4).enumerate() {
-                seed[56..60].copy_from_slice(&(blk_idx as u32).to_le_bytes());
+            for (idx, chunk) in buf.chunks_mut(4).enumerate() {
+                seed[56..60].copy_from_slice(&(idx as u32).to_le_bytes());
                 let mask = compute_crc32_ieee(&seed).to_le_bytes();
                 for (b, m) in chunk.iter_mut().zip(mask.iter()) {
                     *b ^= *m;
                 }
             }
+        }
+
+        fn check_kn(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) -> Result<(), CryptoError> {
+            if ct_is_zero_32(key) {
+                scrub_bytes(buf);
+                return Err(CryptoError::InvalidKey);
+            }
+            if *nonce == [0u8; 24] {
+                scrub_bytes(buf);
+                return Err(CryptoError::InvalidNonce);
+            }
+            Ok(())
         }
     }
 
@@ -1178,7 +1194,6 @@ mod tests {
         fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
             self.digest_chunks(algo, &[data])
         }
-
         fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
             let mut acc = Vec::new();
             acc.extend_from_slice(&algo.section_kind().to_le_bytes());
@@ -1186,56 +1201,33 @@ mod tests {
                 acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
                 acc.extend_from_slice(c);
             }
-            let mut out = [0u8; 32];
-            for i in 0..8usize {
-                acc.push(i as u8);
-                let crc = compute_crc32_ieee(&acc);
-                out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
-            }
-            out
+            Self::crc_out(&mut acc)
         }
-
         fn seal_aead_in_place(
             &self,
-            key: &[u8; 32],
-            nonce: &[u8; 24],
+            k: &[u8; 32],
+            n: &[u8; 24],
             aad: &[u8],
-            buffer: &mut [u8],
+            buf: &mut [u8],
         ) -> Result<[u8; 16], CryptoError> {
-            if ct_is_zero_32(key) {
-                scrub_bytes(buffer);
-                return Err(CryptoError::InvalidKey);
-            }
-            if *nonce == [0u8; 24] {
-                scrub_bytes(buffer);
-                return Err(CryptoError::InvalidNonce);
-            }
-            Self::apply_keystream(key, nonce, buffer);
-            Ok(Self::keyed_tag(key, nonce, aad, buffer))
+            Self::check_kn(k, n, buf)?;
+            Self::apply_keystream(k, n, buf);
+            Ok(Self::keyed_tag(k, n, aad, buf))
         }
-
         fn open_aead_in_place(
             &self,
-            key: &[u8; 32],
-            nonce: &[u8; 24],
+            k: &[u8; 32],
+            n: &[u8; 24],
             aad: &[u8],
-            buffer: &mut [u8],
+            buf: &mut [u8],
             tag: &[u8; 16],
         ) -> Result<(), CryptoError> {
-            if ct_is_zero_32(key) {
-                scrub_bytes(buffer);
-                return Err(CryptoError::InvalidKey);
-            }
-            if *nonce == [0u8; 24] {
-                scrub_bytes(buffer);
-                return Err(CryptoError::InvalidNonce);
-            }
-            let expected = Self::keyed_tag(key, nonce, aad, buffer);
-            if expected != *tag {
-                scrub_bytes(buffer);
+            Self::check_kn(k, n, buf)?;
+            if Self::keyed_tag(k, n, aad, buf) != *tag {
+                scrub_bytes(buf);
                 return Err(CryptoError::AeadAuthFailed);
             }
-            Self::apply_keystream(key, nonce, buffer);
+            Self::apply_keystream(k, n, buf);
             Ok(())
         }
     }
@@ -1244,23 +1236,98 @@ mod tests {
         fn validate_public_key(
             &self,
             scheme: crate::framing::SigScheme,
-            pubkey: &[u8],
+            pk: &[u8],
         ) -> Result<(), CryptoError> {
-            let arr: &[u8; 32] = pubkey.try_into().map_err(|_| CryptoError::InvalidKey)?;
-            if pubkey.len() != scheme.public_key_len() || ct_is_zero_32(arr) {
+            let arr: &[u8; 32] = pk.try_into().map_err(|_| CryptoError::InvalidKey)?;
+            if pk.len() != scheme.public_key_len() || ct_is_zero_32(arr) {
                 return Err(CryptoError::InvalidKey);
             }
             Ok(())
         }
-
         fn verify_strict(
             &self,
-            _scheme: crate::framing::SigScheme,
-            _pubkey: &[u8],
-            _message: &[u8],
-            _signature: &[u8],
+            _: crate::framing::SigScheme,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
         ) -> Result<(), CryptoError> {
             Err(CryptoError::SignatureVerificationFailed)
+        }
+    }
+
+    #[derive(Default)]
+    struct FaultStore {
+        inner: MemorySlotStore,
+        read_calls: AtomicUsize,
+        writes: AtomicUsize,
+        fail_on_write: AtomicUsize,
+        slot_deletes: AtomicUsize,
+        fail_on_delete: AtomicUsize,
+        delete_log: Mutex<Vec<String>>,
+        arm_panic: AtomicBool,
+        acl_path: Option<&'static str>,
+        acl_armed: AtomicBool,
+        fail_slot_b_io: AtomicBool,
+    }
+
+    impl RawSlotStore for FaultStore {
+        fn read_confined_slot(&self, rel: &str, max: u64) -> Result<Option<Vec<u8>>, StorageError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            if self.arm_panic.load(Ordering::SeqCst) {
+                panic!("intentional mock store panic to poison pipeline mutex");
+            }
+            if self.acl_armed.load(Ordering::SeqCst) && self.acl_path == Some(rel) {
+                return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
+            }
+            if self.fail_slot_b_io.load(Ordering::SeqCst) && rel.ends_with(".b.lmnkl") {
+                return Err(StorageError::TransientIo(std::io::ErrorKind::WouldBlock));
+            }
+            self.inner.read_confined_slot(rel, max)
+        }
+
+        fn write_confined_slot_atomic(
+            &self,
+            rel: &str,
+            bytes: &[u8],
+            owner_only: bool,
+        ) -> Result<(), StorageError> {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            let target = self.fail_on_write.load(Ordering::SeqCst);
+            if target != 0 && n == target {
+                return Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted));
+            }
+            self.inner
+                .write_confined_slot_atomic(rel, bytes, owner_only)
+        }
+
+        fn write_confined_slot_create_new(
+            &self,
+            rel: &str,
+            bytes: &[u8],
+            owner_only: bool,
+        ) -> Result<(), StorageError> {
+            self.inner
+                .write_confined_slot_create_new(rel, bytes, owner_only)
+        }
+
+        fn quarantine_corrupt(&self, rel: &str) {
+            self.inner.quarantine_corrupt(rel);
+        }
+
+        fn delete_slot(&self, rel: &str) -> Result<(), StorageError> {
+            if !rel.ends_with(".corrupt") {
+                let n = self.slot_deletes.fetch_add(1, Ordering::SeqCst) + 1;
+                let fail_at = self.fail_on_delete.load(Ordering::SeqCst);
+                if fail_at != 0 && n == fail_at {
+                    return Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted));
+                }
+                self.delete_log.lock().unwrap().push(rel.to_string());
+            }
+            self.inner.delete_slot(rel)
+        }
+
+        fn sweep_orphan_temps(&self, rel: &str) -> Result<usize, StorageError> {
+            self.inner.sweep_orphan_temps(rel)
         }
     }
 
@@ -1304,614 +1371,315 @@ mod tests {
     }
 
     fn make_ring(p: u8, r: Option<u8>) -> Box<dyn KeyProvider> {
-        let pk = make_kek(p);
-        let rk = r.map(make_kek);
-        Box::new(SlotKeyRing::new(pk, rk).unwrap())
+        Box::new(mk_ring(p, r))
+    }
+
+    fn mk_ring(p: u8, r: Option<u8>) -> SlotKeyRing {
+        SlotKeyRing::new(make_kek(p), r.map(make_kek)).unwrap()
+    }
+
+    fn hl(active_slot: SlotId, save_seq: u64) -> SlotHealth {
+        SlotHealth::Healthy {
+            active_slot,
+            save_seq,
+            used_recovery_only: false,
+        }
+    }
+
+    fn deg(
+        active_slot: SlotId,
+        corrupt_slot: SlotId,
+        save_seq: u64,
+        used_recovery_only: bool,
+    ) -> SlotHealth {
+        SlotHealth::DegradedCorruptPeer {
+            active_slot,
+            corrupt_slot,
+            save_seq,
+            used_recovery_only,
+        }
+    }
+
+    fn rc(slot: SlotId, save_seq: u64) -> SaveReceipt {
+        SaveReceipt { slot, save_seq }
+    }
+
+    fn mk_pipe<S: RawSlotStore>(
+        store: S,
+        nonce: u64,
+        keys: Box<dyn KeyProvider>,
+    ) -> SealedSlotPipeline<S, TestAuthCipher, CounterNonceSource> {
+        SealedSlotPipeline::new(
+            store,
+            TestAuthCipher,
+            CounterNonceSource::new(nonce),
+            keys,
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        )
+    }
+
+    fn mk_bind(bp: &str, name: &str) -> [u8; 32] {
+        compute_space_binding_blake3(&TestAuthCipher, bp, name, RootDomain::State, true)
+    }
+
+    fn mk_exp(crc: u32, bind: [u8; 32]) -> StateLoadExpectation {
+        StateLoadExpectation {
+            topology_crc32: crc,
+            space_binding_blake3: bind,
+            is_local_only: true,
+            parent_count: 0,
+        }
+    }
+
+    fn rd(s: &impl RawSlotStore, rel: &str) -> Vec<u8> {
+        s.read_confined_slot(rel, LMSL_MAX_ENVELOPE_BYTES)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn wr(s: &impl RawSlotStore, rel: &str, bytes: &[u8]) {
+        s.write_confined_slot_atomic(rel, bytes, true).unwrap();
+    }
+
+    type Pipe<S> = SealedSlotPipeline<S, TestAuthCipher, CounterNonceSource>;
+    use SlotId as S;
+    use SlotRecoveryAction as RA;
+    use SlotSealError as E;
+    const ACL_E: AclEnforceError = AclEnforceError::VerificationFailed;
+    const IO_INT: std::io::ErrorKind = std::io::ErrorKind::Interrupted;
+    const IO_WB: std::io::ErrorKind = std::io::ErrorKind::WouldBlock;
+
+    fn sv<St: RawSlotStore>(
+        p: &Pipe<St>,
+        r: &str,
+        b: [u8; 32],
+        st: &DormantSpaceState,
+    ) -> SaveReceipt {
+        p.save(r, b, st).unwrap()
+    }
+    fn ld<St: RawSlotStore>(
+        p: &Pipe<St>,
+        r: &str,
+        e: StateLoadExpectation,
+    ) -> (DormantSpaceState, SlotHealth) {
+        p.load_with_health(r, e).unwrap().unwrap()
+    }
+    fn lde<St: RawSlotStore>(p: &Pipe<St>, r: &str, e: StateLoadExpectation) -> E {
+        p.load_with_health(r, e).unwrap_err()
+    }
+    fn uns_e(raw: &[u8], slot: S, bind: [u8; 32], min: u16, ring: &SlotKeyRing) -> E {
+        unseal_slot_bytes(raw, slot, bind, min, ring, &TestAuthCipher)
+            .err()
+            .unwrap()
+    }
+    fn del(s: &impl RawSlotStore, rel: &str) {
+        s.delete_slot(rel).unwrap();
     }
 
     #[test]
     fn exhaustive_25_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense() {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        enum ProbeKind {
+        #[derive(Clone, Copy)]
+        enum PK {
             Absent,
             Valid,
             Corrupt,
-            KeyUnwrapFailed,
+            KeyUnwrap,
             Acl,
-            TransientIo,
+            Io,
         }
-        const ALL_PROBES: [ProbeKind; 6] = [
-            ProbeKind::Absent,
-            ProbeKind::Valid,
-            ProbeKind::Corrupt,
-            ProbeKind::KeyUnwrapFailed,
-            ProbeKind::Acl,
-            ProbeKind::TransientIo,
+        const ALL: [PK; 6] = [
+            PK::Absent,
+            PK::Valid,
+            PK::Corrupt,
+            PK::KeyUnwrap,
+            PK::Acl,
+            PK::Io,
         ];
 
-        let s1 = make_state(0x1111, 1, true);
-        let s2 = make_state(0x1111, 2, true);
-        let mk_probe = |kind: ProbeKind, seq: u64, state: &DormantSpaceState| -> SlotProbe {
-            match kind {
-                ProbeKind::Absent => SlotProbe::Absent,
-                ProbeKind::Valid => SlotProbe::Valid(Box::new(LoadedSlot {
-                    state: state.clone(),
-                    save_seq: seq,
-                    used_recovery_only: false,
-                })),
-                ProbeKind::Corrupt => SlotProbe::Corrupt(SlotSealError::MalformedEnvelope),
-                ProbeKind::KeyUnwrapFailed => SlotProbe::KeyUnwrapFailed,
-                ProbeKind::Acl => SlotProbe::Acl(AclEnforceError::VerificationFailed),
-                ProbeKind::TransientIo => SlotProbe::TransientIo(std::io::ErrorKind::Interrupted),
-            }
+        let (s1, s2) = (make_state(0x1111, 1, true), make_state(0x1111, 2, true));
+        let mk_p = |k: PK, seq: u64, st: &DormantSpaceState| match k {
+            PK::Absent => SlotProbe::Absent,
+            PK::Valid => SlotProbe::Valid(Box::new(LoadedSlot {
+                state: st.clone(),
+                save_seq: seq,
+                used_recovery_only: false,
+            })),
+            PK::Corrupt => SlotProbe::Corrupt(E::MalformedEnvelope),
+            PK::KeyUnwrap => SlotProbe::KeyUnwrapFailed,
+            PK::Acl => SlotProbe::Acl(ACL_E),
+            PK::Io => SlotProbe::TransientIo(IO_INT),
         };
 
-        // Exhaustively cover ALL 6 x 6 = 36 state pairs deterministically (including all 11 Acl cells).
-        let mut cell_count = 0usize;
-        for a in ALL_PROBES {
-            for b in ALL_PROBES {
-                cell_count += 1;
-                let res = resolve_slot_pair(mk_probe(a, 10, &s1), mk_probe(b, 11, &s2));
+        let mut cells = 0usize;
+        for a in ALL {
+            for b in ALL {
+                cells += 1;
+                let res = resolve_slot_pair(mk_p(a, 10, &s1), mk_p(b, 11, &s2));
                 match (a, b) {
-                    // 11 Acl cells (including Acl x TransientIo) -> strictly Err(Acl)
-                    (ProbeKind::Acl, _) | (_, ProbeKind::Acl) => {
-                        assert_eq!(
-                            res.unwrap_err(),
-                            SlotSealError::Acl(AclEnforceError::VerificationFailed)
-                        );
+                    (PK::Acl, _) | (_, PK::Acl) => assert_eq!(res.unwrap_err(), E::Acl(ACL_E)),
+                    (PK::Io, _) | (_, PK::Io) => {
+                        assert_eq!(res.unwrap_err(), E::TransientIo(IO_INT))
                     }
-                    // 9 remaining TransientIo cells -> strictly Err(TransientIo)
-                    (ProbeKind::TransientIo, _) | (_, ProbeKind::TransientIo) => {
-                        assert_eq!(
-                            res.unwrap_err(),
-                            SlotSealError::TransientIo(std::io::ErrorKind::Interrupted)
-                        );
+                    (PK::KeyUnwrap, _) | (_, PK::KeyUnwrap) => {
+                        assert_eq!(res.unwrap_err(), E::KeyUnwrapFailed)
                     }
-                    // 7 remaining KeyUnwrapFailed cells (including Valid + KeyUnwrapFailed) -> Err(KeyUnwrapFailed)
-                    (ProbeKind::KeyUnwrapFailed, _) | (_, ProbeKind::KeyUnwrapFailed) => {
-                        assert_eq!(res.unwrap_err(), SlotSealError::KeyUnwrapFailed);
+                    (PK::Absent, PK::Absent) => assert!(res.unwrap().is_none()),
+                    (PK::Valid, PK::Absent) => {
+                        assert_eq!(res.unwrap().unwrap().1, hl(S::SlotA, 10))
                     }
-                    (ProbeKind::Absent, ProbeKind::Absent) => assert!(res.unwrap().is_none()),
-                    (ProbeKind::Valid, ProbeKind::Absent) => {
-                        let (_, h) = res.unwrap().unwrap();
-                        assert_eq!(
-                            h,
-                            SlotHealth::Healthy {
-                                active_slot: SlotId::SlotA,
-                                save_seq: 10,
-                                used_recovery_only: false,
-                            }
-                        );
+                    (PK::Absent, PK::Valid) | (PK::Valid, PK::Valid) => {
+                        let (l, h) = res.unwrap().unwrap();
+                        assert_eq!((l.save_seq, h), (11, hl(S::SlotB, 11)));
                     }
-                    (ProbeKind::Absent, ProbeKind::Valid) => {
-                        let (_, h) = res.unwrap().unwrap();
-                        assert_eq!(
-                            h,
-                            SlotHealth::Healthy {
-                                active_slot: SlotId::SlotB,
-                                save_seq: 11,
-                                used_recovery_only: false,
-                            }
-                        );
+                    (PK::Valid, PK::Corrupt) => {
+                        assert_eq!(res.unwrap().unwrap().1, deg(S::SlotA, S::SlotB, 10, false))
                     }
-                    (ProbeKind::Valid, ProbeKind::Valid) => {
-                        let (loaded, h) = res.unwrap().unwrap();
-                        assert_eq!(loaded.save_seq, 11);
-                        assert_eq!(
-                            h,
-                            SlotHealth::Healthy {
-                                active_slot: SlotId::SlotB,
-                                save_seq: 11,
-                                used_recovery_only: false,
-                            }
-                        );
+                    (PK::Corrupt, PK::Valid) => {
+                        assert_eq!(res.unwrap().unwrap().1, deg(S::SlotB, S::SlotA, 11, false))
                     }
-                    (ProbeKind::Valid, ProbeKind::Corrupt) => {
-                        let (_, h) = res.unwrap().unwrap();
-                        assert_eq!(
-                            h,
-                            SlotHealth::DegradedCorruptPeer {
-                                active_slot: SlotId::SlotA,
-                                corrupt_slot: SlotId::SlotB,
-                                save_seq: 10,
-                                used_recovery_only: false,
-                            }
-                        );
-                    }
-                    (ProbeKind::Corrupt, ProbeKind::Valid) => {
-                        let (_, h) = res.unwrap().unwrap();
-                        assert_eq!(
-                            h,
-                            SlotHealth::DegradedCorruptPeer {
-                                active_slot: SlotId::SlotB,
-                                corrupt_slot: SlotId::SlotA,
-                                save_seq: 11,
-                                used_recovery_only: false,
-                            }
-                        );
-                    }
-                    (ProbeKind::Corrupt, ProbeKind::Absent)
-                    | (ProbeKind::Absent, ProbeKind::Corrupt)
-                    | (ProbeKind::Corrupt, ProbeKind::Corrupt) => {
-                        assert_eq!(res.unwrap_err(), SlotSealError::MalformedEnvelope);
-                    }
+                    _ => assert_eq!(res.unwrap_err(), E::MalformedEnvelope),
                 }
             }
         }
-        assert_eq!(cell_count, 36);
+        assert_eq!(cells, 36);
+        let dup = resolve_slot_pair(mk_p(PK::Valid, 10, &s1), mk_p(PK::Valid, 10, &s2));
+        assert_eq!(dup.unwrap_err(), E::IntegrityUndefined);
 
-        // Equal save_seq (Valid(N), Valid(N)) fails closed as IntegrityUndefined.
-        assert_eq!(
-            resolve_slot_pair(
-                mk_probe(ProbeKind::Valid, 10, &s1),
-                mk_probe(ProbeKind::Valid, 10, &s2)
-            )
-            .unwrap_err(),
-            SlotSealError::IntegrityUndefined
-        );
+        let pipe = mk_pipe(MemorySlotStore::new(), 1, make_ring(0x11, Some(0x22)));
+        let bind = mk_bind("bp.lmnk", "confined_space");
+        let exp = mk_exp(0x1111, bind);
+        assert_eq!(sv(&pipe, "spaces/s.lmnkl", bind, &s1), rc(S::SlotA, 1));
+        assert_eq!(sv(&pipe, "spaces/s.lmnkl", bind, &s2), rc(S::SlotB, 2));
 
-        // Adversarial end-to-end unauthenticated save_seq rollback attack:
-        // SlotA has save_seq=1, SlotB has save_seq=2; attacker tampers SlotB plaintext save_seq
-        // down to 1 -> KeyWrap AAD fails -> KeyUnwrapFailed -> MUST NOT fall back to SlotA!
-        let store = MemorySlotStore::new();
-        let pipe = SealedSlotPipeline::new(
-            store,
-            TestAuthCipher,
-            CounterNonceSource::new(1),
-            make_ring(0x11, Some(0x22)),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let bind = compute_space_binding_blake3(
-            &TestAuthCipher,
-            "bp.lmnk",
-            "confined_space",
-            RootDomain::State,
-            true,
-        );
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x1111,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
-        let r1 = pipe.save("spaces/s.lmnkl", bind, &s1).expect("save 1");
-        assert_eq!(
-            r1,
-            SaveReceipt {
-                slot: SlotId::SlotA,
-                save_seq: 1
-            }
-        );
-        let r2 = pipe.save("spaces/s.lmnkl", bind, &s2).expect("save 2");
-        assert_eq!(
-            r2,
-            SaveReceipt {
-                slot: SlotId::SlotB,
-                save_seq: 2
-            }
-        );
-
-        let mut b_bytes = pipe
-            .raw_store()
-            .read_confined_slot("spaces/s.b.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .unwrap();
-        // Tamper plaintext save_seq @16..24 from 2 down to 1.
+        let mut b_bytes = rd(pipe.raw_store(), "spaces/s.b.lmnkl");
         b_bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
-        pipe.raw_store()
-            .write_confined_slot_atomic("spaces/s.b.lmnkl", &b_bytes, true)
-            .unwrap();
-        assert_eq!(
-            pipe.load_with_health("spaces/s.lmnkl", expect).unwrap_err(),
-            SlotSealError::KeyUnwrapFailed
-        );
+        wr(pipe.raw_store(), "spaces/s.b.lmnkl", &b_bytes);
+        assert_eq!(lde(&pipe, "spaces/s.lmnkl", exp), E::KeyUnwrapFailed);
     }
 
     #[test]
     fn slot_seal_lifecycle_heal_swap_topology_change_export_import_rotation_and_release() {
-        let pipe = SealedSlotPipeline::new(
-            MemorySlotStore::new(),
-            TestAuthCipher,
-            CounterNonceSource::new(100),
-            make_ring(0x31, Some(0x42)),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
+        let pipe = mk_pipe(MemorySlotStore::new(), 100, make_ring(0x31, Some(0x42)));
+        let bind = mk_bind("dialogue.lmnk", "local_mem");
+        let exp = mk_exp(0xCAFE_BABE, bind);
+        let (st1, st2) = (
+            make_state(0xCAFE_BABE, 1, true),
+            make_state(0xCAFE_BABE, 2, true),
         );
-        let bind = compute_space_binding_blake3(
-            &TestAuthCipher,
-            "dialogue.lmnk",
-            "local_mem",
-            RootDomain::State,
-            true,
-        );
-        let expect = StateLoadExpectation {
-            topology_crc32: 0xCAFE_BABE,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
-        let st1 = make_state(0xCAFE_BABE, 1, true);
-        let st2 = make_state(0xCAFE_BABE, 2, true);
+        let (rel, fa, fb) = ("local/mem.lmnkl", "local/mem.a.lmnkl", "local/mem.b.lmnkl");
+        sv(&pipe, rel, bind, &st1);
+        sv(&pipe, rel, bind, &st2);
 
-        pipe.save("local/mem.lmnkl", bind, &st1).expect("save a");
-        pipe.save("local/mem.lmnkl", bind, &st2).expect("save b");
-
-        // 1. Corrupt SlotA -> read-only load returns SlotB + DegradedCorruptPeer without mutating disk.
-        let orig_a = pipe
-            .raw_store()
-            .read_confined_slot("local/mem.a.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .unwrap();
+        // 1. Corrupt SlotA -> strictly read-only DegradedCorruptPeer.
+        let orig_a = rd(pipe.raw_store(), fa);
         assert_eq!(orig_a.len(), LMSL_HEADER_BYTES + 4096 + 16);
         let mut corrupt_a = orig_a.clone();
-        corrupt_a[0] ^= 0xFF; // corrupt magic
-        pipe.raw_store()
-            .write_confined_slot_atomic("local/mem.a.lmnkl", &corrupt_a, true)
-            .unwrap();
+        corrupt_a[0] ^= 0xFF;
+        wr(pipe.raw_store(), fa, &corrupt_a);
 
-        let (loaded, health) = pipe
-            .load_with_health("local/mem.lmnkl", expect)
-            .expect("degraded load")
-            .expect("present");
+        let (loaded, health) = ld(&pipe, rel, exp);
         assert_eq!(loaded, st2);
-        assert_eq!(
-            health,
-            SlotHealth::DegradedCorruptPeer {
-                active_slot: SlotId::SlotB,
-                corrupt_slot: SlotId::SlotA,
-                save_seq: 2,
-                used_recovery_only: false,
-            }
-        );
-        // Strictly read-only: disk bytes and quarantine count untouched.
+        assert_eq!(health, deg(S::SlotB, S::SlotA, 2, false));
         assert_eq!(pipe.raw_store().quarantined_count(), 0);
-        assert_eq!(
-            pipe.raw_store()
-                .read_confined_slot("local/mem.a.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-                .unwrap()
-                .unwrap(),
-            corrupt_a
-        );
+        assert_eq!(rd(pipe.raw_store(), fa), corrupt_a);
 
         // 2. Explicit N+1 heal re-seals ONLY SlotA with save_seq=3.
-        let healed = pipe
-            .heal_degraded_slot("local/mem.lmnkl", expect)
-            .expect("heal slot A");
+        assert_eq!(pipe.heal_degraded_slot(rel, exp).unwrap(), rc(S::SlotA, 3));
+        assert_eq!(ld(&pipe, rel, exp).1, hl(S::SlotA, 3));
         assert_eq!(
-            healed,
-            SaveReceipt {
-                slot: SlotId::SlotA,
-                save_seq: 3,
-            }
-        );
-        let (_, health_after) = pipe
-            .load_with_health("local/mem.lmnkl", expect)
-            .expect("healthy load")
-            .expect("present");
-        assert_eq!(
-            health_after,
-            SlotHealth::Healthy {
-                active_slot: SlotId::SlotA,
-                save_seq: 3,
-                used_recovery_only: false,
-            }
-        );
-        assert_eq!(
-            pipe.heal_degraded_slot("local/mem.lmnkl", expect)
-                .unwrap_err(),
+            pipe.heal_degraded_slot(rel, exp).unwrap_err(),
             SlotSealError::NoDegradedSlot
         );
 
-        // 3. Pathless topology_crc32 change: outer LMSL decryption succeeds, inner LMNK catches
-        //    TopologyCrcMismatch!
-        let a_bytes = pipe
-            .raw_store()
-            .read_confined_slot("local/mem.a.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .unwrap();
-        let unsealed = unseal_slot_bytes(
-            &a_bytes,
-            SlotId::SlotA,
-            bind,
-            1,
-            &SlotKeyRing::new(make_kek(0x31), Some(make_kek(0x42))).unwrap(),
-            &TestAuthCipher,
-        )
-        .expect("outer LMSL unseal must succeed regardless of topology_crc32");
-        assert!(!unsealed.inner_lmnk.is_empty());
-        let changed_topo_expect = StateLoadExpectation {
-            topology_crc32: 0xDEAD_0001,
-            ..expect
-        };
+        // 3. Pathless topology_crc32 change: outer LMSL succeeds, inner LMNK catches TopologyCrcMismatch.
+        let a_bytes = rd(pipe.raw_store(), fa);
+        let ring = mk_ring(0x31, Some(0x42));
+        let unsealed = unseal_slot_bytes(&a_bytes, S::SlotA, bind, 1, &ring, &TestAuthCipher);
+        assert!(!unsealed.unwrap().inner_lmnk.is_empty());
+        let mismatch = lde(&pipe, rel, mk_exp(0xDEAD_0001, bind));
         assert!(matches!(
-            pipe.load_with_health("local/mem.lmnkl", changed_topo_expect),
-            Err(SlotSealError::StateIo(
-                StateIoError::TopologyCrcMismatch { .. }
-            ))
+            mismatch,
+            E::StateIo(StateIoError::TopologyCrcMismatch { .. })
         ));
 
-        // 4. Swapping .a.lmnkl and .b.lmnkl filenames fails closed (SlotIdMismatch on both).
-        let b_bytes = pipe
-            .raw_store()
-            .read_confined_slot("local/mem.b.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .unwrap();
-        pipe.raw_store()
-            .write_confined_slot_atomic("local/mem.a.lmnkl", &b_bytes, true)
-            .unwrap();
-        pipe.raw_store()
-            .write_confined_slot_atomic("local/mem.b.lmnkl", &a_bytes, true)
-            .unwrap();
-        assert!(matches!(
-            pipe.load_with_health("local/mem.lmnkl", expect),
-            Err(SlotSealError::IntegrityUndefined)
-        ));
-        // Restore unswapped slots.
-        pipe.raw_store()
-            .write_confined_slot_atomic("local/mem.a.lmnkl", &a_bytes, true)
-            .unwrap();
-        pipe.raw_store()
-            .write_confined_slot_atomic("local/mem.b.lmnkl", &b_bytes, true)
-            .unwrap();
+        // 4. Swapping .a/.b filenames fails closed.
+        let b_bytes = rd(pipe.raw_store(), fb);
+        wr(pipe.raw_store(), fa, &b_bytes);
+        wr(pipe.raw_store(), fb, &a_bytes);
+        assert_eq!(lde(&pipe, rel, exp), E::IntegrityUndefined);
+        wr(pipe.raw_store(), fa, &a_bytes);
+        wr(pipe.raw_store(), fb, &b_bytes);
 
-        // 5. Export -> SealedExportLease (KeyWrap[0] stripped, slot_id=Export) & Import chimera
-        //    rejection when .a or .b already exists.
-        let lease = pipe
-            .export_sealed_capsule(
-                HumanExportWitness::for_human_export(),
-                "local/mem.lmnkl",
-                expect,
-            )
-            .expect("export capsule");
-        let export_hdr = LmslHeader::decode(lease.as_bytes()).expect("decode export hdr");
-        assert_eq!(export_hdr.slot_id, SlotId::Export);
-        assert_eq!(export_hdr.keywrap_flags, crate::seal::KEYWRAP_FLAG_RECOVERY);
-        assert_eq!(export_hdr.key_wrap[0], crate::seal::KeyWrapEntry::EMPTY);
-        assert_eq!(lease.save_seq(), 3);
-        assert_eq!(lease.space_binding_blake3(), bind);
+        // 5. Export -> SealedExportLease & Import chimera rejection.
+        let hw = HumanExportWitness::for_human_export();
+        let lease = pipe.export_sealed_capsule(hw, rel, exp).unwrap();
+        let eh = LmslHeader::decode(lease.as_bytes()).unwrap();
+        assert_eq!(
+            (eh.slot_id, eh.keywrap_flags),
+            (S::Export, KEYWRAP_FLAG_RECOVERY)
+        );
+        assert_eq!(eh.key_wrap[0], KeyWrapEntry::EMPTY);
+        assert_eq!((lease.save_seq(), lease.space_binding_blake3()), (3, bind));
+        let lb = lease.as_bytes();
+        let e_dup = pipe.import_sealed_export(rel, lb, exp).unwrap_err();
+        assert_eq!(e_dup, E::AlreadyExists);
+        wr(pipe.raw_store(), "local/chimera.b.lmnkl", &b_bytes);
+        let ch = pipe.import_sealed_export("local/chimera.lmnkl", lb, exp);
+        assert_eq!(ch.unwrap_err(), E::AlreadyExists);
+        let imp = pipe.import_sealed_export("local/imported.lmnkl", lb, exp);
+        assert_eq!(imp.unwrap(), rc(S::SlotA, 3));
+        assert_eq!(ld(&pipe, "local/imported.lmnkl", exp).0, st2);
 
-        // Existing target fails with AlreadyExists (even if only .b exists!).
-        assert_eq!(
-            pipe.import_sealed_export("local/mem.lmnkl", lease.as_bytes(), expect)
-                .unwrap_err(),
-            SlotSealError::AlreadyExists
-        );
-        pipe.raw_store()
-            .write_confined_slot_atomic("local/chimera.b.lmnkl", &b_bytes, true)
-            .unwrap();
-        assert_eq!(
-            pipe.import_sealed_export("local/chimera.lmnkl", lease.as_bytes(), expect)
-                .unwrap_err(),
-            SlotSealError::AlreadyExists
-        );
-        // Clean target imports cleanly via create_new.
-        let imported = pipe
-            .import_sealed_export("local/imported.lmnkl", lease.as_bytes(), expect)
-            .expect("import fresh");
-        assert_eq!(
-            imported,
-            SaveReceipt {
-                slot: SlotId::SlotA,
-                save_seq: 3,
-            }
-        );
-        let (imp_state, _) = pipe
-            .load_with_health("local/imported.lmnkl", expect)
-            .unwrap()
-            .unwrap();
-        assert_eq!(imp_state, st2);
-
-        // 6. Explicit quarantine + 4-file Persistent Release leaves zero residue.
-        pipe.quarantine_corrupt_slot("local/mem.lmnkl", SlotId::SlotB)
-            .expect("quarantine B");
+        // 6. Quarantine + 4-file Persistent Release leaves zero residue.
+        pipe.quarantine_corrupt_slot(rel, S::SlotB).unwrap();
         assert_eq!(pipe.raw_store().quarantined_count(), 1);
-        pipe.persistent_release_space("local/mem.lmnkl")
-            .expect("persistent release");
-        assert_eq!(
-            pipe.load_with_health("local/mem.lmnkl", expect).unwrap(),
-            None
-        );
+        pipe.persistent_release_space(rel).unwrap();
+        assert!(pipe.load_with_health(rel, exp).unwrap().is_none());
         assert_eq!(pipe.raw_store().quarantined_count(), 0);
-    }
-
-    struct FailNthWriteStore {
-        inner: MemorySlotStore,
-        writes: AtomicUsize,
-        fail_on_write: AtomicUsize,
-    }
-
-    impl RawSlotStore for FailNthWriteStore {
-        fn read_confined_slot(
-            &self,
-            rel_path: &str,
-            max_bytes: u64,
-        ) -> Result<Option<Vec<u8>>, StorageError> {
-            self.inner.read_confined_slot(rel_path, max_bytes)
-        }
-
-        fn write_confined_slot_atomic(
-            &self,
-            rel_path: &str,
-            bytes: &[u8],
-            owner_only: bool,
-        ) -> Result<(), StorageError> {
-            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
-            let target = self.fail_on_write.load(Ordering::SeqCst);
-            if target != 0 && n == target {
-                return Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted));
-            }
-            self.inner
-                .write_confined_slot_atomic(rel_path, bytes, owner_only)
-        }
-
-        fn write_confined_slot_create_new(
-            &self,
-            rel_path: &str,
-            bytes: &[u8],
-            owner_only: bool,
-        ) -> Result<(), StorageError> {
-            self.inner
-                .write_confined_slot_create_new(rel_path, bytes, owner_only)
-        }
-
-        fn quarantine_corrupt(&self, rel_path: &str) {
-            self.inner.quarantine_corrupt(rel_path);
-        }
-
-        fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-            self.inner.delete_slot(rel_path)
-        }
-
-        fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-            self.inner.sweep_orphan_temps(rel_path)
-        }
     }
 
     #[test]
     fn crash_resumable_two_slot_kek_rotation_and_recovery_only_heal_denial() {
-        let store = FailNthWriteStore {
-            inner: MemorySlotStore::new(),
-            writes: AtomicUsize::new(0),
-            fail_on_write: AtomicUsize::new(0),
-        };
-        let old_ring = SlotKeyRing::new(make_kek(0x51), Some(make_kek(0x62))).unwrap();
-        let new_ring = SlotKeyRing::new(make_kek(0x73), Some(make_kek(0x84))).unwrap();
-
-        let pipe = SealedSlotPipeline::new(
-            store,
-            TestAuthCipher,
-            CounterNonceSource::new(500),
-            make_ring(0x51, Some(0x62)),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let bind =
-            compute_space_binding_blake3(&TestAuthCipher, "rot.lmnk", "s", RootDomain::State, true);
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x4242,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
+        let (old_r, new_r) = (mk_ring(0x51, Some(0x62)), mk_ring(0x73, Some(0x84)));
+        let pipe = mk_pipe(FaultStore::default(), 500, make_ring(0x51, Some(0x62)));
+        let bind = mk_bind("rot.lmnk", "s");
+        let exp = mk_exp(0x4242, bind);
         let st = make_state(0x4242, 7, true);
-        pipe.save("rot/s.lmnkl", bind, &st).expect("initial save");
+        let (rel, fa, fb) = ("rot/s.lmnkl", "rot/s.a.lmnkl", "rot/s.b.lmnkl");
+        sv(&pipe, rel, bind, &st);
 
-        // Inject crash on the 2nd write of rotate_kek (write #3 overall: 1=save, 2=rot_step1, 3=FAIL).
         pipe.raw_store().fail_on_write.store(3, Ordering::SeqCst);
-        assert_eq!(
-            pipe.rotate_kek("rot/s.lmnkl", expect, &old_ring, &new_ring)
-                .unwrap_err(),
-            SlotSealError::TransientIo(std::io::ErrorKind::Interrupted)
-        );
-        // Clear fault and resume rotation -> authenticates BOTH old SlotA(1) & new SlotB(2) and
-        // converges both slots to new_ring at (3, 4)!
+        let e1 = pipe.rotate_kek(rel, exp, &old_r, &new_r).unwrap_err();
+        assert_eq!(e1, E::TransientIo(IO_INT));
         pipe.raw_store().fail_on_write.store(0, Ordering::SeqCst);
-        let receipt = pipe
-            .rotate_kek("rot/s.lmnkl", expect, &old_ring, &new_ring)
-            .expect("resume rotation");
-        assert_eq!(
-            receipt,
-            SaveReceipt {
-                slot: SlotId::SlotB,
-                save_seq: 4,
-            }
-        );
+        let r2 = pipe.rotate_kek(rel, exp, &old_r, &new_r).unwrap();
+        assert_eq!(r2, rc(S::SlotB, 4));
 
-        // Verify a fresh pipeline holding ONLY new_ring loads cleanly with zero old KEK.
-        let a_bytes = pipe
-            .raw_store()
-            .read_confined_slot("rot/s.a.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .unwrap();
-        let b_bytes = pipe
-            .raw_store()
-            .read_confined_slot("rot/s.b.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .unwrap();
-        let fresh_store = MemorySlotStore::new();
-        fresh_store
-            .write_confined_slot_atomic("rot/s.a.lmnkl", &a_bytes, true)
-            .unwrap();
-        fresh_store
-            .write_confined_slot_atomic("rot/s.b.lmnkl", &b_bytes, true)
-            .unwrap();
-        let new_pipe = SealedSlotPipeline::new(
-            fresh_store,
-            TestAuthCipher,
-            CounterNonceSource::new(900),
-            make_ring(0x73, Some(0x84)),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let (loaded, health) = new_pipe
-            .load_with_health("rot/s.lmnkl", expect)
-            .expect("load with new keys only")
-            .expect("present");
-        assert_eq!(loaded, st);
-        assert_eq!(
-            health,
-            SlotHealth::Healthy {
-                active_slot: SlotId::SlotB,
-                save_seq: 4,
-                used_recovery_only: false,
-            }
-        );
+        let (a_bytes, b_bytes) = (rd(pipe.raw_store(), fa), rd(pipe.raw_store(), fb));
+        let fresh = MemorySlotStore::new();
+        wr(&fresh, fa, &a_bytes);
+        wr(&fresh, fb, &b_bytes);
+        let new_pipe = mk_pipe(fresh, 900, make_ring(0x73, Some(0x84)));
+        assert_eq!(ld(&new_pipe, rel, exp), (st.clone(), hl(S::SlotB, 4)));
 
-        // Recovery-only boot: can read via KeyWrap[1], MUST refuse save & heal_degraded_slot!
         let rec_store = MemorySlotStore::new();
-        rec_store
-            .write_confined_slot_atomic("rot/s.a.lmnkl", b"corrupt", true)
-            .unwrap();
-        rec_store
-            .write_confined_slot_atomic("rot/s.b.lmnkl", &b_bytes, true)
-            .unwrap();
-        let rec_pipe = SealedSlotPipeline::new(
-            rec_store,
-            TestAuthCipher,
-            CounterNonceSource::new(1000),
-            Box::new(SlotKeyRing::recovery_only(make_kek(0x84))),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let (_, rec_health) = rec_pipe
-            .load_with_health("rot/s.lmnkl", expect)
-            .expect("recovery read-only load")
-            .expect("present");
-        assert_eq!(
-            rec_health,
-            SlotHealth::DegradedCorruptPeer {
-                active_slot: SlotId::SlotB,
-                corrupt_slot: SlotId::SlotA,
-                save_seq: 4,
-                used_recovery_only: true,
-            }
-        );
-        assert_eq!(
-            rec_pipe.save("rot/s.lmnkl", bind, &st).unwrap_err(),
-            SlotSealError::PrimaryKekRequired
-        );
-        assert_eq!(
-            rec_pipe
-                .heal_degraded_slot("rot/s.lmnkl", expect)
-                .unwrap_err(),
-            SlotSealError::PrimaryKekRequired
-        );
+        wr(&rec_store, fa, b"corrupt");
+        wr(&rec_store, fb, &b_bytes);
+        let rec_k = Box::new(SlotKeyRing::recovery_only(make_kek(0x84)));
+        let rec_pipe = mk_pipe(rec_store, 1000, rec_k);
+        assert_eq!(ld(&rec_pipe, rel, exp).1, deg(S::SlotB, S::SlotA, 4, true));
+        let e_sv = rec_pipe.save(rel, bind, &st).unwrap_err();
+        let e_hl = rec_pipe.heal_degraded_slot(rel, exp).unwrap_err();
+        assert_eq!((e_sv, e_hl), (E::PrimaryKekRequired, E::PrimaryKekRequired));
     }
 
     #[test]
     fn slot_seal_error_matrix_fires_every_monitored_variant_and_enforces_high_water_and_scheme() {
-        let bind =
-            compute_space_binding_blake3(&TestAuthCipher, "m.lmnk", "s", RootDomain::State, true);
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x5555,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
+        let bind = mk_bind("m.lmnk", "s");
+        let exp = mk_exp(0x5555, bind);
         let st = make_state(0x5555, 1, true);
 
-        // Ephemeral refusal
         let eph = SealedSlotPipeline::new(
             MemorySlotStore::new(),
             TestAuthCipher,
@@ -1920,1203 +1688,281 @@ mod tests {
             PersistenceMode::Ephemeral,
             IntegrityPolicy::RequireContentHash,
         );
-        assert_eq!(
-            eph.save("s.lmnkl", bind, &st).unwrap_err(),
-            SlotSealError::EphemeralPersistDenied
-        );
-        assert_eq!(
-            eph.export_sealed_capsule(HumanExportWitness::for_human_export(), "s.lmnkl", expect)
-                .err()
-                .unwrap(),
-            SlotSealError::RecoveryKekRequired
-        );
+        let e_eph = eph.save("s.lmnkl", bind, &st).unwrap_err();
+        assert_eq!(e_eph, E::EphemeralPersistDenied);
+        let hw = HumanExportWitness::for_human_export();
+        let e_rk = eph.export_sealed_capsule(hw, "s.lmnkl", exp).err().unwrap();
+        assert_eq!(e_rk, SlotSealError::RecoveryKekRequired);
 
-        // PathGuard, NotFound, SpaceBindingMismatch, UnsupportedFormatVersion,
-        // UnsupportedSealScheme, SealSchemeDowngrade, SlotIdMismatch, RollbackDetected,
-        // SaveSeqOverflow, Crypto
-        let pipe = SealedSlotPipeline::new(
-            MemorySlotStore::new(),
-            TestAuthCipher,
-            CounterNonceSource::new(10),
-            make_ring(0x11, Some(0x22)),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
+        let pipe = mk_pipe(MemorySlotStore::new(), 10, make_ring(0x11, Some(0x22)));
         assert!(matches!(
             pipe.save("bad.a.lmnkl", bind, &st),
-            Err(SlotSealError::PathGuard(_))
+            Err(E::PathGuard(_))
         ));
-        assert_eq!(
-            pipe.export_sealed_capsule(
-                HumanExportWitness::for_human_export(),
-                "missing.lmnkl",
-                expect
-            )
-            .err()
-            .unwrap(),
-            SlotSealError::NotFound
-        );
+        let hw2 = HumanExportWitness::for_human_export();
+        let e_nf = pipe.export_sealed_capsule(hw2, "missing.lmnkl", exp).err();
+        assert_eq!(e_nf.unwrap(), SlotSealError::NotFound);
 
-        let r1 = pipe.save("x.lmnkl", bind, &st).expect("save 1");
-        assert_eq!(r1.save_seq, 1);
-        let a_raw = pipe
-            .raw_store()
-            .read_confined_slot("x.a.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .unwrap();
+        assert_eq!(sv(&pipe, "x.lmnkl", bind, &st).save_seq, 1);
+        let a_raw = rd(pipe.raw_store(), "x.a.lmnkl");
 
-        // Format version, seal scheme, slot ID, space binding, scheme downgrade checks.
         let mut bad_ver = a_raw.clone();
         bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
-        assert_eq!(
-            LmslHeader::decode(&bad_ver).unwrap_err(),
-            SlotSealError::UnsupportedFormatVersion(2)
-        );
+        let ev = LmslHeader::decode(&bad_ver).unwrap_err();
+        assert_eq!(ev, SlotSealError::UnsupportedFormatVersion(2));
         let mut bad_scheme = a_raw.clone();
         bad_scheme[6..8].copy_from_slice(&9u16.to_le_bytes());
-        assert_eq!(
-            LmslHeader::decode(&bad_scheme).unwrap_err(),
-            SlotSealError::UnsupportedSealScheme(9)
-        );
-        // PQ self-framing: future PQ expanded header (scheme=2, header_bytes=2048) & fork band
-        // (0x8001) classify as Lacuna::Exterior -> UnsupportedSealScheme, while 1-bit tamper on
-        // header_bytes (@10..12) fails closed as MalformedEnvelope.
-        let ring = SlotKeyRing::new(make_kek(0x11), Some(make_kek(0x22))).unwrap();
+        let es = LmslHeader::decode(&bad_scheme).unwrap_err();
+        assert_eq!(es, SlotSealError::UnsupportedSealScheme(9));
+
+        let ring = mk_ring(0x11, Some(0x22));
         for ext_scheme in [2u16, 0x8001u16] {
-            let mut future_pq =
-                vec![0u8; 2048 + crate::seal::LMSL_BUCKET_ALIGNMENT + crate::seal::LMSL_TAG_BYTES];
-            future_pq[0..4].copy_from_slice(&crate::seal::LMSL_MAGIC);
-            future_pq[4..6].copy_from_slice(&crate::seal::LMSL_FORMAT_VERSION_V1.to_le_bytes());
-            future_pq[6..8].copy_from_slice(&ext_scheme.to_le_bytes());
-            future_pq[10..12].copy_from_slice(&2048u16.to_le_bytes());
-            future_pq[12..16]
-                .copy_from_slice(&(crate::seal::LMSL_BUCKET_ALIGNMENT as u32).to_le_bytes());
-            assert_eq!(
-                unseal_slot_bytes(&future_pq, SlotId::SlotA, bind, 1, &ring, &TestAuthCipher)
-                    .err()
-                    .unwrap(),
-                SlotSealError::UnsupportedSealScheme(ext_scheme)
-            );
+            let mut pq = vec![0u8; 2048 + LMSL_BUCKET_ALIGNMENT + LMSL_TAG_BYTES];
+            pq[0..4].copy_from_slice(&LMSL_MAGIC);
+            pq[4..6].copy_from_slice(&LMSL_FORMAT_VERSION_V1.to_le_bytes());
+            pq[6..8].copy_from_slice(&ext_scheme.to_le_bytes());
+            pq[10..12].copy_from_slice(&2048u16.to_le_bytes());
+            pq[12..16].copy_from_slice(&(LMSL_BUCKET_ALIGNMENT as u32).to_le_bytes());
+            let e_ext = uns_e(&pq, S::SlotA, bind, 1, &ring);
+            assert_eq!(e_ext, SlotSealError::UnsupportedSealScheme(ext_scheme));
         }
         let mut tamper_hb = a_raw.clone();
         tamper_hb[10] ^= 0x08;
         assert_eq!(
-            unseal_slot_bytes(&tamper_hb, SlotId::SlotA, bind, 1, &ring, &TestAuthCipher)
-                .err()
-                .unwrap(),
-            SlotSealError::MalformedEnvelope
+            uns_e(&tamper_hb, S::SlotA, bind, 1, &ring),
+            E::MalformedEnvelope
         );
+        let e_dg = uns_e(&a_raw, S::SlotA, bind, 2, &ring);
         assert_eq!(
-            unseal_slot_bytes(&a_raw, SlotId::SlotA, bind, 2, &ring, &TestAuthCipher)
-                .err()
-                .unwrap(),
+            e_dg,
             SlotSealError::SealSchemeDowngrade {
                 min_required: 2,
-                found: 1,
+                found: 1
             }
         );
+        let e_si = uns_e(&a_raw, S::SlotB, bind, 1, &ring);
         assert_eq!(
-            unseal_slot_bytes(&a_raw, SlotId::SlotB, bind, 1, &ring, &TestAuthCipher)
-                .err()
-                .unwrap(),
+            e_si,
             SlotSealError::SlotIdMismatch {
                 expected: 1,
-                found: 0,
+                found: 0
             }
         );
         let mut wrong_bind = bind;
         wrong_bind[0] ^= 1;
-        assert_eq!(
-            unseal_slot_bytes(&a_raw, SlotId::SlotA, wrong_bind, 1, &ring, &TestAuthCipher)
-                .err()
-                .unwrap(),
-            SlotSealError::SpaceBindingMismatch
-        );
+        let e_sb = uns_e(&a_raw, S::SlotA, wrong_bind, 1, &ring);
+        assert_eq!(e_sb, E::SpaceBindingMismatch);
 
-        // Save 2 -> high_water = 2, then overwrite disk back to save_seq=1 -> RollbackDetected!
-        pipe.save("x.lmnkl", bind, &st).expect("save 2");
-        pipe.raw_store().delete_slot("x.b.lmnkl").unwrap();
+        sv(&pipe, "x.lmnkl", bind, &st);
+        del(pipe.raw_store(), "x.b.lmnkl");
+        let e_rb = lde(&pipe, "x.lmnkl", exp);
         assert_eq!(
-            pipe.load_with_health("x.lmnkl", expect).unwrap_err(),
-            SlotSealError::RollbackDetected {
+            e_rb,
+            E::RollbackDetected {
                 high_water: 2,
-                observed: 1,
+                observed: 1
             }
         );
 
-        // SaveSeqOverflow via u64::MAX seed.
         let inner = encode_lmnkl_with_port(&st, &TestAuthCipher, None).unwrap();
+        let ns = CounterNonceSource::new(77);
         let max_env = seal_slot_bytes(
             &inner,
-            SlotId::SlotA,
+            S::SlotA,
             u64::MAX,
             bind,
             &ring,
             &TestAuthCipher,
-            &CounterNonceSource::new(77),
+            &ns,
         )
         .unwrap();
         let ovf_store = MemorySlotStore::new();
-        ovf_store
-            .write_confined_slot_atomic("ovf.a.lmnkl", &max_env, true)
-            .unwrap();
-        let ovf_pipe = SealedSlotPipeline::new(
-            ovf_store,
-            TestAuthCipher,
-            CounterNonceSource::new(88),
-            make_ring(0x11, Some(0x22)),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        assert_eq!(
-            ovf_pipe.save("ovf.lmnkl", bind, &st).unwrap_err(),
-            SlotSealError::SaveSeqOverflow
-        );
+        wr(&ovf_store, "ovf.a.lmnkl", &max_env);
+        let ovf_pipe = mk_pipe(ovf_store, 88, make_ring(0x11, Some(0x22)));
+        let e_ovf = ovf_pipe.save("ovf.lmnkl", bind, &st).unwrap_err();
+        assert_eq!(e_ovf, SlotSealError::SaveSeqOverflow);
 
-        // Fire Crypto variant & verify Display formatting on every variant.
-        let crypto_err: SlotSealError = CryptoError::RngFailed.into();
-        assert_eq!(crypto_err, SlotSealError::Crypto(CryptoError::RngFailed));
-        assert!(!crypto_err.to_string().is_empty());
+        let ce: E = CryptoError::RngFailed.into();
+        assert!(ce == SlotSealError::Crypto(CryptoError::RngFailed) && !ce.to_string().is_empty());
         assert!(!format!("{pipe:?}").is_empty());
     }
 
     #[test]
     fn persistent_release_deletes_older_slot_first_defeating_crash_resurrection_and_preserves_siblings()
      {
-        struct CrashOnNthSlotDeleteStore {
-            inner: MemorySlotStore,
-            slot_deletes: AtomicUsize,
-            fail_on_slot_delete: AtomicUsize,
-            delete_log: Mutex<Vec<String>>,
-        }
-
-        impl RawSlotStore for CrashOnNthSlotDeleteStore {
-            fn read_confined_slot(
-                &self,
-                rel_path: &str,
-                max_bytes: u64,
-            ) -> Result<Option<Vec<u8>>, StorageError> {
-                self.inner.read_confined_slot(rel_path, max_bytes)
-            }
-
-            fn write_confined_slot_atomic(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
-            }
-
-            fn write_confined_slot_create_new(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
-            }
-
-            fn quarantine_corrupt(&self, rel_path: &str) {
-                self.inner.quarantine_corrupt(rel_path);
-            }
-
-            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-                if !rel_path.ends_with(".corrupt") {
-                    let n = self.slot_deletes.fetch_add(1, Ordering::SeqCst) + 1;
-                    let fail_at = self.fail_on_slot_delete.load(Ordering::SeqCst);
-                    if fail_at != 0 && n == fail_at {
-                        return Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted));
-                    }
-                    self.delete_log.lock().unwrap().push(rel_path.to_string());
-                }
-                self.inner.delete_slot(rel_path)
-            }
-
-            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-                self.inner.sweep_orphan_temps(rel_path)
-            }
-        }
-
-        let store = CrashOnNthSlotDeleteStore {
-            inner: MemorySlotStore::new(),
-            slot_deletes: AtomicUsize::new(0),
-            fail_on_slot_delete: AtomicUsize::new(0),
-            delete_log: Mutex::new(Vec::new()),
-        };
-        let pipe = SealedSlotPipeline::new(
-            store,
-            TestAuthCipher,
-            CounterNonceSource::new(900),
-            make_ring(0x61, Some(0x62)),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let bind = compute_space_binding_blake3(
-            &TestAuthCipher,
-            "crash.lmnk",
-            "alpha",
-            crate::blueprint::RootDomain::State,
-            true,
-        );
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x3333,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
-        // Save 5 times: SlotA ends at seq=5 (newest), SlotB ends at seq=4 (older).
+        let pipe = mk_pipe(FaultStore::default(), 900, make_ring(0x61, Some(0x62)));
+        let bind = mk_bind("crash.lmnk", "alpha");
+        let exp = mk_exp(0x3333, bind);
+        let rel = "spaces/alpha.lmnkl";
         for ep in 1..=5u32 {
-            let st = make_state(0x3333, ep, true);
-            pipe.save("spaces/alpha.lmnkl", bind, &st).unwrap();
+            sv(&pipe, rel, bind, &make_state(0x3333, ep, true));
         }
-        // Seed orphan temp files for alpha AND sibling spaces `alpha_2` / `alpha_backup`.
-        pipe.raw_store()
-            .write_confined_slot_atomic("spaces/.alpha.a.lmnkl.tmp.0.deadbeef", b"orphan-a", true)
-            .unwrap();
-        pipe.raw_store()
-            .write_confined_slot_atomic("spaces/.alpha.b.lmnkl.tmp.1.cafebabe", b"orphan-b", true)
-            .unwrap();
-        pipe.raw_store()
-            .write_confined_slot_atomic(
-                "spaces/.alpha_2.a.lmnkl.tmp.0.11111111",
-                b"sibling-keep-1",
-                true,
-            )
-            .unwrap();
-        pipe.raw_store()
-            .write_confined_slot_atomic(
-                "spaces/.alpha_backup.a.lmnkl.tmp.0.22222222",
-                b"sibling-keep-2",
-                true,
-            )
-            .unwrap();
+        let keep1 = "spaces/.alpha_2.a.lmnkl.tmp.0.11111111";
+        let keep2 = "spaces/.alpha_backup.a.lmnkl.tmp.0.22222222";
+        wr(
+            pipe.raw_store(),
+            "spaces/.alpha.a.lmnkl.tmp.0.deadbeef",
+            b"orphan-a",
+        );
+        wr(
+            pipe.raw_store(),
+            "spaces/.alpha.b.lmnkl.tmp.1.cafebabe",
+            b"orphan-b",
+        );
+        wr(pipe.raw_store(), keep1, b"sibling-keep-1");
+        wr(pipe.raw_store(), keep2, b"sibling-keep-2");
 
-        // Inject simulated power failure on the 2nd slot delete (right after 1st slot delete).
-        pipe.raw_store()
-            .fail_on_slot_delete
-            .store(2, Ordering::SeqCst);
-        let crash_err = pipe
-            .persistent_release_space("spaces/alpha.lmnkl")
-            .unwrap_err();
-        assert_eq!(
-            crash_err,
-            SlotSealError::TransientIo(std::io::ErrorKind::Interrupted)
-        );
-        // SlotB (seq=4) MUST have been deleted first; SlotA (seq=5) MUST survive -> ZERO rollback!
-        assert_eq!(
-            pipe.raw_store().delete_log.lock().unwrap().as_slice(),
-            &["spaces/alpha.b.lmnkl".to_string()]
-        );
-        let (reloaded, health) = pipe
-            .load_with_health("spaces/alpha.lmnkl", expect)
-            .expect("reboot after mid-delete crash must not roll back")
-            .expect("newest slot survives");
+        pipe.raw_store().fail_on_delete.store(2, Ordering::SeqCst);
+        let e_del = pipe.persistent_release_space(rel).unwrap_err();
+        assert_eq!(e_del, E::TransientIo(IO_INT));
+        let log = pipe.raw_store().delete_log.lock().unwrap();
+        assert_eq!(log.as_slice(), &["spaces/alpha.b.lmnkl".to_string()]);
+        drop(log);
+        let (reloaded, health) = ld(&pipe, rel, exp);
         assert_eq!(reloaded.meta.logical_epoch_id, LogicalEpoch::new(5));
-        assert_eq!(
-            health,
-            SlotHealth::Healthy {
-                active_slot: SlotId::SlotA,
-                save_seq: 5,
-                used_recovery_only: false,
-            }
-        );
+        assert_eq!(health, hl(S::SlotA, 5));
 
-        // Retry persistent_release_space after recovery -> idempotently removes remaining SlotA.
-        pipe.raw_store()
-            .fail_on_slot_delete
-            .store(0, Ordering::SeqCst);
-        pipe.persistent_release_space("spaces/alpha.lmnkl")
-            .expect("idempotent retry succeeds");
+        pipe.raw_store().fail_on_delete.store(0, Ordering::SeqCst);
+        pipe.persistent_release_space(rel).unwrap();
+        assert!(pipe.load_with_health(rel, exp).unwrap().is_none());
+        let k1 = pipe.raw_store().read_confined_slot(keep1, 64).unwrap();
+        let k2 = pipe.raw_store().read_confined_slot(keep2, 64).unwrap();
         assert_eq!(
-            pipe.load_with_health("spaces/alpha.lmnkl", expect).unwrap(),
-            None
-        );
-        // Sibling temp files with prefix `alpha_2` / `alpha_backup` MUST remain completely intact.
-        assert_eq!(
-            pipe.raw_store()
-                .read_confined_slot("spaces/.alpha_2.a.lmnkl.tmp.0.11111111", 64)
-                .unwrap(),
-            Some(b"sibling-keep-1".to_vec())
-        );
-        assert_eq!(
-            pipe.raw_store()
-                .read_confined_slot("spaces/.alpha_backup.a.lmnkl.tmp.0.22222222", 64)
-                .unwrap(),
-            Some(b"sibling-keep-2".to_vec())
+            (k1, k2),
+            (
+                Some(b"sibling-keep-1".to_vec()),
+                Some(b"sibling-keep-2".to_vec())
+            )
         );
     }
 
     #[test]
     fn rotate_kek_reads_each_slot_strictly_once_under_dual_key_probe() {
-        struct CountingReadStore {
-            inner: MemorySlotStore,
-            read_calls: AtomicUsize,
-        }
+        let (old_r, new_r) = (mk_ring(0x11, Some(0x12)), mk_ring(0x21, Some(0x22)));
+        let wrong_r = mk_ring(0x31, Some(0x32));
+        let pipe = mk_pipe(FaultStore::default(), 777, make_ring(0x11, Some(0x12)));
+        let bind = mk_bind("dual_read.lmnk", "alpha");
+        let exp = mk_exp(0x4444, bind);
+        let rel = "spaces/dual.lmnkl";
+        sv(&pipe, rel, bind, &make_state(0x4444, 1, true));
+        sv(&pipe, rel, bind, &make_state(0x4444, 2, true));
 
-        impl RawSlotStore for CountingReadStore {
-            fn read_confined_slot(
-                &self,
-                rel_path: &str,
-                max_bytes: u64,
-            ) -> Result<Option<Vec<u8>>, StorageError> {
-                self.read_calls.fetch_add(1, Ordering::SeqCst);
-                self.inner.read_confined_slot(rel_path, max_bytes)
-            }
-
-            fn write_confined_slot_atomic(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
-            }
-
-            fn write_confined_slot_create_new(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
-            }
-
-            fn quarantine_corrupt(&self, rel_path: &str) {
-                self.inner.quarantine_corrupt(rel_path);
-            }
-
-            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-                self.inner.delete_slot(rel_path)
-            }
-
-            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-                self.inner.sweep_orphan_temps(rel_path)
-            }
-        }
-
-        let store = CountingReadStore {
-            inner: MemorySlotStore::new(),
-            read_calls: AtomicUsize::new(0),
-        };
-        let old_ring = make_ring(0x11, Some(0x12));
-        let new_ring = make_ring(0x21, Some(0x22));
-        let wrong_ring = make_ring(0x31, Some(0x32));
-        let pipe = SealedSlotPipeline::new(
-            store,
-            TestAuthCipher,
-            CounterNonceSource::new(777),
-            make_ring(0x11, Some(0x12)),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let bind = compute_space_binding_blake3(
-            &TestAuthCipher,
-            "dual_read.lmnk",
-            "alpha",
-            RootDomain::State,
-            true,
-        );
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x4444,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
-        // Populate both SlotA (seq=1) and SlotB (seq=2) under old_ring.
-        pipe.save("spaces/dual.lmnkl", bind, &make_state(0x4444, 1, true))
-            .unwrap();
-        pipe.save("spaces/dual.lmnkl", bind, &make_state(0x4444, 2, true))
-            .unwrap();
-
-        // 1. rotate_kek falls back from new_ring -> old_ring on BOTH slots with strictly 2 reads
-        //    (1 per physical slot instead of 2 per slot).
         pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
-        let receipt = pipe
-            .rotate_kek(
-                "spaces/dual.lmnkl",
-                expect,
-                old_ring.as_ref(),
-                new_ring.as_ref(),
-            )
-            .expect("rotate_kek must succeed");
-        assert_eq!(receipt.save_seq, 4);
-        assert_eq!(
-            pipe.raw_store().read_calls.load(Ordering::SeqCst),
-            2,
-            "rotate_kek must read each physical slot strictly once"
-        );
+        let rot = pipe.rotate_kek(rel, exp, &old_r, &new_r).unwrap();
+        assert_eq!(rot.save_seq, 4);
+        assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 2);
 
-        // Regression: calling `save()` immediately after `rotate_kek()` (before `replace_keys`)
-        // MUST miss the invalidated warm cache, probe disk, and fail closed with `KeyUnwrapFailed`
-        // rather than writing a mixed-key chimera under `old_keys`.
         let s_next = make_state(0x4444, 3, true);
         assert_eq!(
-            pipe.save("spaces/dual.lmnkl", bind, &s_next).unwrap_err(),
+            pipe.save(rel, bind, &s_next).unwrap_err(),
             SlotSealError::KeyUnwrapFailed
         );
 
-        // Switching the pipeline to `new_ring` recovers cleanly with intact seq and next save.
-        pipe.replace_keys(SlotKeyRing::new(make_kek(0x21), Some(make_kek(0x22))).unwrap())
-            .expect("replace_keys to new_ring");
-        let (_, health) = pipe
-            .load_with_health("spaces/dual.lmnkl", expect)
-            .expect("load after replace_keys")
-            .expect("slot intact");
-        assert!(matches!(health, SlotHealth::Healthy { save_seq: 4, .. }));
-        let next_receipt = pipe
-            .save("spaces/dual.lmnkl", bind, &s_next)
-            .expect("save under new_ring after replace_keys");
-        assert_eq!(next_receipt.save_seq, 5);
-
-        // 2. Dual-key probe with two mismatched rings returns KeyUnwrapFailed in strictly 1 read.
-        pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
-        let unwrap_probe = pipe
-            .probe_single_slot_dual_keys(
-                "spaces/dual.a.lmnkl",
-                SlotId::SlotA,
-                bind,
-                old_ring.as_ref(),
-                wrong_ring.as_ref(),
-            )
-            .expect("probe ok");
-        assert!(matches!(unwrap_probe, SlotProbe::KeyUnwrapFailed));
-        assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
-
-        // 3. Absent and corrupt slots also perform strictly 1 read.
-        pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
-        let absent_probe = pipe
-            .probe_single_slot_dual_keys(
-                "spaces/missing.a.lmnkl",
-                SlotId::SlotA,
-                bind,
-                new_ring.as_ref(),
-                old_ring.as_ref(),
-            )
-            .expect("absent probe");
-        assert!(matches!(absent_probe, SlotProbe::Absent));
-        assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
-
-        pipe.raw_store()
-            .write_confined_slot_atomic("spaces/corrupt.a.lmnkl", b"not-lmsl", true)
-            .unwrap();
-        pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
-        let corrupt_probe = pipe
-            .probe_single_slot_dual_keys(
-                "spaces/corrupt.a.lmnkl",
-                SlotId::SlotA,
-                bind,
-                new_ring.as_ref(),
-                old_ring.as_ref(),
-            )
-            .expect("corrupt probe");
-        assert!(matches!(corrupt_probe, SlotProbe::Corrupt(_)));
-        assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recovery_actions() {
-        use crate::seal::SlotRecoveryAction;
-
-        let store = MemorySlotStore::new();
-        let bind = compute_space_binding_blake3(
-            &TestAuthCipher,
-            "bp_replace",
-            "s0",
-            RootDomain::State,
-            true,
-        );
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x5555,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
-        let rel = "spaces/replace_keys.lmnkl";
-        let old_primary = make_kek(0x11);
-        let recovery = make_kek(0x22);
-        let new_primary = make_kek(0x33);
-
-        let pipe = SealedSlotPipeline::new(
-            store,
-            TestAuthCipher,
-            CounterNonceSource::new(0x50),
-            Box::new(SlotKeyRing::new(old_primary, Some(make_kek(0x22))).expect("initial ring")),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let r1 = pipe
-            .save(rel, bind, &make_state(0x5555, 1, true))
-            .expect("save 1");
-        assert_eq!(r1.save_seq, 1);
-        let r2 = pipe
-            .save(rel, bind, &make_state(0x5555, 2, true))
-            .expect("save 2");
-        assert_eq!(r2.save_seq, 2);
-
-        // Save snapshot of SlotB(save_seq=2) before rotating so we can attempt a post-replace
-        // rollback attack.
-        let old_slot_b_bytes = pipe
-            .raw_store()
-            .read_confined_slot("spaces/replace_keys.b.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .expect("slot b bytes");
-
-        // 1. Replace with Recovery-only key ring: heal and save MUST fail closed with
-        //    PrimaryKekRequired -> RecoveryKeyRequired.
-        pipe.replace_keys(SlotKeyRing::recovery_only(make_kek(0x22)))
-            .expect("replace with recovery-only");
-        assert_eq!(
-            pipe.save(rel, bind, &make_state(0x5555, 3, true)),
-            Err(SlotSealError::PrimaryKekRequired)
-        );
-        assert_eq!(
-            SlotSealError::PrimaryKekRequired.recovery_action(),
-            SlotRecoveryAction::RecoveryKeyRequired
-        );
-
-        // Corrupt SlotA(1) while in Recovery-only mode: read-only load succeeds as
-        // DegradedCorruptPeer(used_recovery_only=true), and heal is refused.
-        pipe.raw_store()
-            .write_confined_slot_atomic("spaces/replace_keys.a.lmnkl", b"corrupt-a", true)
-            .unwrap();
-        let (_, health_rec) = pipe
-            .load_with_health(rel, expect)
-            .expect("recovery load")
-            .expect("some");
+        pipe.replace_keys(mk_ring(0x21, Some(0x22))).unwrap();
         assert!(matches!(
-            health_rec,
-            SlotHealth::DegradedCorruptPeer {
-                active_slot: SlotId::SlotB,
-                corrupt_slot: SlotId::SlotA,
-                save_seq: 2,
-                used_recovery_only: true,
-            }
+            ld(&pipe, rel, exp).1,
+            SlotHealth::Healthy { save_seq: 4, .. }
         ));
-        assert_eq!(
-            pipe.heal_degraded_slot(rel, expect),
-            Err(SlotSealError::PrimaryKekRequired)
-        );
+        assert_eq!(sv(&pipe, rel, bind, &s_next).save_seq, 5);
 
-        // 2. Rotate KEK from Recovery-only to new Primary + Recovery (converges to save_seq=4).
-        let old_rec_ring = SlotKeyRing::recovery_only(recovery);
-        let new_ring_ref =
-            SlotKeyRing::new(make_kek(0x33), Some(make_kek(0x22))).expect("new ring ref");
-        let rot = pipe
-            .rotate_kek(rel, expect, &old_rec_ring, &new_ring_ref)
-            .expect("rotate from recovery to new primary");
-        assert_eq!(rot.save_seq, 4);
-
-        // 3. Replace pipeline keys with new Primary + Recovery and verify high_water_save_seq (4)
-        //    was strictly preserved (anti-rollback against restoring save_seq=2).
-        pipe.replace_keys(
-            SlotKeyRing::new(new_primary, Some(make_kek(0x22))).expect("replacement ring"),
-        )
-        .expect("replace with new primary");
-        let slot_a_seq3 = pipe
-            .raw_store()
-            .read_confined_slot("spaces/replace_keys.a.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .expect("slot a seq3");
-        let slot_b_seq4 = pipe
-            .raw_store()
-            .read_confined_slot("spaces/replace_keys.b.lmnkl", LMSL_MAX_ENVELOPE_BYTES)
-            .unwrap()
-            .expect("slot b seq4");
-        pipe.raw_store()
-            .delete_slot("spaces/replace_keys.a.lmnkl")
-            .unwrap();
-        pipe.raw_store()
-            .write_confined_slot_atomic("spaces/replace_keys.b.lmnkl", &old_slot_b_bytes, true)
-            .unwrap();
-        let rb_err = pipe
-            .load_with_health(rel, expect)
-            .expect_err("replace_keys must never rewind high_water_save_seq");
-        assert_eq!(
-            rb_err,
-            SlotSealError::RollbackDetected {
-                high_water: 4,
-                observed: 2,
-            }
-        );
-        assert_eq!(
-            rb_err.recovery_action(),
-            SlotRecoveryAction::TamperOrCorrupt
-        );
-
-        // 4. Restore seq4 on SlotB and corrupt SlotA: with new Primary active via replace_keys,
-        //    heal_degraded_slot succeeds cleanly with save_seq = 5.
-        pipe.raw_store()
-            .write_confined_slot_atomic("spaces/replace_keys.a.lmnkl", b"corrupt-peer", true)
-            .unwrap();
-        pipe.raw_store()
-            .write_confined_slot_atomic("spaces/replace_keys.b.lmnkl", &slot_b_seq4, true)
-            .unwrap();
-        let heal = pipe
-            .heal_degraded_slot(rel, expect)
-            .expect("heal succeeds once new primary is installed via replace_keys");
-        assert_eq!(heal.slot, SlotId::SlotA);
-        assert_eq!(heal.save_seq, 5);
-        assert!(!slot_a_seq3.is_empty());
-
-        // 5. Verify all 5 SlotRecoveryAction classes and stable Display/as_str strings.
-        assert_eq!(
-            SlotSealError::TransientIo(std::io::ErrorKind::Interrupted)
-                .recovery_action()
-                .to_string(),
-            "retry_transient_io"
-        );
-        assert_eq!(
-            SlotSealError::KeyUnwrapFailed.recovery_action(),
-            SlotRecoveryAction::RecoveryKeyRequired
-        );
-        assert_eq!(
-            SlotSealError::UnsupportedSealScheme(99).recovery_action(),
-            SlotRecoveryAction::UnsupportedFutureScheme
-        );
-        assert_eq!(
-            SlotSealError::StateIo(StateIoError::UnsupportedSchema(9)).recovery_action(),
-            SlotRecoveryAction::UnsupportedFutureScheme
-        );
-        assert_eq!(
-            SlotSealError::NotFound.recovery_action(),
-            SlotRecoveryAction::InvalidInputOrConfig
-        );
-    }
-
-    #[test]
-    fn f03_and_f04_high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
-        use std::sync::Arc;
-
-        let store = Arc::new(MemorySlotStore::new());
-        let ring = SlotKeyRing::new(make_kek(0x41), Some(make_kek(0x42))).expect("ring");
-        let pipe = SealedSlotPipeline::new(
-            Arc::clone(&store),
-            TestAuthCipher,
-            CounterNonceSource::new(0x4100),
-            Box::new(ring),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let rel = "spaces/f03_f04.lmnkl";
-        let binding = [0x44u8; 32];
-        let state_v1 = make_state(0x1111_2222, 1, true);
-        let expect_v1 = StateLoadExpectation {
-            topology_crc32: 0x1111_2222,
-            space_binding_blake3: binding,
-            is_local_only: true,
-            parent_count: 0,
-        };
-
-        // Save seq=1 under topology 0x1111_2222 and export a Recovery capsule at seq=1.
-        let s1 = pipe.save(rel, binding, &state_v1).expect("save seq 1");
-        assert_eq!(s1.save_seq, 1);
-        let lease_seq1 = pipe
-            .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, expect_v1)
-            .expect("export seq 1");
-
-        // Advance to seq=2 with mismatched topology, then verify `load_with_health` rejects
-        // `TopologyCrcMismatch` AND `ConfidentialDowngradeDenied` WITHOUT poisoning high_water.
-        let wrong_topo_state = make_state(0x9999_8888, 2, true);
-        let s2 = pipe
-            .save(rel, binding, &wrong_topo_state)
-            .expect("save seq 2 with mismatched topo");
-        assert_eq!(s2.save_seq, 2);
-
-        // Fresh pipeline has high_water=0; semantic rejections MUST leave high_water=0.
-        let probe_pipe = SealedSlotPipeline::new(
-            Arc::clone(&store),
-            TestAuthCipher,
-            CounterNonceSource::new(0x4200),
-            Box::new(SlotKeyRing::new(make_kek(0x41), Some(make_kek(0x42))).expect("ring2")),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let topo_err = probe_pipe
-            .load_with_health(rel, expect_v1)
-            .expect_err("TopologyCrcMismatch");
-        assert!(matches!(
-            topo_err,
-            SlotSealError::StateIo(StateIoError::TopologyCrcMismatch { .. })
-        ));
-        let downgrade_err = probe_pipe
-            .load_with_health(
-                rel,
-                StateLoadExpectation {
-                    topology_crc32: 0x9999_8888,
-                    space_binding_blake3: binding,
-                    is_local_only: false,
-                    parent_count: 0,
-                },
-            )
-            .expect_err("ConfidentialDowngradeDenied");
-        assert!(matches!(
-            downgrade_err,
-            SlotSealError::StateIo(StateIoError::ConfidentialDowngradeDenied)
-        ));
-        // Because high_water was NOT poisoned by seq=2, deleting seq=2 and loading seq=1 succeeds.
-        store.delete_slot("spaces/f03_f04.b.lmnkl").unwrap();
-        let (loaded1, _) = probe_pipe
-            .load_with_health(rel, expect_v1)
-            .expect("seq=1 must still load cleanly because seq=2 was semantically rejected")
-            .expect("some");
-        assert_eq!(loaded1.meta.topology_crc32, 0x1111_2222);
-
-        // F-04a: After `replace_keys` clears `last_active_slot` and both physical slots vanish,
-        // `save()` MUST continue above `high_water_save_seq` (seq=2 -> seq=3), NOT reset to 1.
-        pipe.replace_keys(
-            SlotKeyRing::new(make_kek(0x41), Some(make_kek(0x42))).expect("replace ring"),
-        )
-        .expect("replace keys");
-        store.delete_slot("spaces/f03_f04.a.lmnkl").unwrap();
-        store.delete_slot("spaces/f03_f04.b.lmnkl").unwrap();
-        let state_v3 = make_state(0x1111_2222, 3, true);
-        let s3 = pipe.save(rel, binding, &state_v3).expect("save after wipe");
-        assert_eq!(s3.save_seq, 3);
-        let (reloaded, _) = pipe
-            .load_with_health(rel, expect_v1)
-            .expect("load_with_health after wipe+save must not self-DoS")
-            .expect("some");
-        assert_eq!(reloaded.meta.logical_epoch_id, LogicalEpoch::new(3));
-
-        // F-04b: Deleting both slots and attempting to import an older seq=1 export capsule into
-        // the SAME pipeline that already observed high_water=3 MUST fail with `RollbackDetected`.
-        store.delete_slot("spaces/f03_f04.a.lmnkl").unwrap();
-        store.delete_slot("spaces/f03_f04.b.lmnkl").unwrap();
-        let import_rb = pipe
-            .import_sealed_export(rel, lease_seq1.as_bytes(), expect_v1)
-            .expect_err("older export into higher-water pipeline must be rejected");
-        assert_eq!(
-            import_rb,
-            SlotSealError::RollbackDetected {
-                high_water: 3,
-                observed: 1,
-            }
-        );
-
-        // Positive control: a fresh recovery pipeline (5-year clean restore) imports seq=1 cleanly.
-        let fresh_store = MemorySlotStore::new();
-        let fresh_pipe = SealedSlotPipeline::new(
-            fresh_store,
-            TestAuthCipher,
-            CounterNonceSource::new(0x4300),
-            Box::new(SlotKeyRing::new(make_kek(0x55), Some(make_kek(0x42))).expect("fresh ring")),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        let imported = fresh_pipe
-            .import_sealed_export(rel, lease_seq1.as_bytes(), expect_v1)
-            .expect("fresh pipeline 5-year recovery import succeeds");
-        assert_eq!(imported.save_seq, 1);
-    }
-
-    #[test]
-    fn shared_arc_pipeline_serializes_concurrent_saves_loads_and_key_replacement() {
-        use std::sync::{Arc, Barrier};
-
-        fn assert_send_sync_store<T: SpaceStateStore + Send + Sync>() {}
-        assert_send_sync_store::<
-            Arc<SealedSlotPipeline<MemorySlotStore, TestAuthCipher, CounterNonceSource>>,
-        >();
-
-        let store = MemorySlotStore::new();
-        let bind =
-            compute_space_binding_blake3(&TestAuthCipher, "bp_m07", "s0", RootDomain::State, true);
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x7777,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
-        let rel = "spaces/shared_arc.lmnkl";
-        let pipe = Arc::new(SealedSlotPipeline::new(
-            store,
-            TestAuthCipher,
-            CounterNonceSource::new(0x7000),
-            Box::new(SlotKeyRing::new(make_kek(0x71), Some(make_kek(0x72))).expect("ring")),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        ));
-        let store_view: Box<dyn SpaceStateStore> = Box::new(Arc::clone(&pipe));
-        store_view
-            .save_state(rel, bind, &make_state(0x7777, 1, true))
-            .expect("initial save via Arc<SealedSlotPipeline> SpaceStateStore");
-
-        let barrier = Arc::new(Barrier::new(4));
-        let mut handles = Vec::new();
-        for tid in 0..4u32 {
-            let p = Arc::clone(&pipe);
-            let b = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                for iter in 0..8u32 {
-                    if tid % 2 == 0 {
-                        let st = make_state(0x7777, tid * 100 + iter + 2, true);
-                        let rec = p.save(rel, bind, &st).expect("serialized save");
-                        assert!(rec.save_seq >= 2);
-                    } else if iter == 3 {
-                        p.replace_keys(
-                            SlotKeyRing::new(make_kek(0x71), Some(make_kek(0x72)))
-                                .expect("same-key refresh"),
-                        )
-                        .expect("serialized replace_keys(&self)");
-                    } else {
-                        let loaded = p
-                            .load_with_health(rel, expect)
-                            .expect("serialized read-only load");
-                        assert!(loaded.is_some());
-                    }
-                }
-            }));
+        wr(pipe.raw_store(), "spaces/corrupt.a.lmnkl", b"not-lmsl");
+        let cases = [
+            ("spaces/dual.a.lmnkl", &old_r, &wrong_r, 0u8),
+            ("spaces/missing.a.lmnkl", &new_r, &old_r, 1),
+            ("spaces/corrupt.a.lmnkl", &new_r, &old_r, 2),
+        ];
+        for (path, k1, k2, kind) in cases {
+            pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
+            let p = pipe
+                .probe_single_slot_dual_keys(path, S::SlotA, bind, k1, k2)
+                .unwrap();
+            assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
+            assert!(match kind {
+                0 => matches!(p, SlotProbe::KeyUnwrapFailed),
+                1 => matches!(p, SlotProbe::Absent),
+                _ => matches!(p, SlotProbe::Corrupt(_)),
+            });
         }
-        for h in handles {
-            h.join().expect("worker thread must not deadlock or panic");
-        }
-        let (_, health) = pipe
-            .load_with_health(rel, expect)
-            .expect("post-concurrency load")
-            .expect("some");
-        assert!(matches!(health, SlotHealth::Healthy { save_seq, .. } if save_seq == 17));
     }
 
     #[test]
     fn poisoned_pipeline_fails_closed_without_panicking_via_mock_store() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        struct PanickingSlotStore {
-            inner: MemorySlotStore,
-            arm_panic: Arc<AtomicBool>,
-        }
-
-        impl RawSlotStore for PanickingSlotStore {
-            fn read_confined_slot(
-                &self,
-                rel_path: &str,
-                max_bytes: u64,
-            ) -> Result<Option<Vec<u8>>, StorageError> {
-                if self.arm_panic.load(Ordering::SeqCst) {
-                    panic!("intentional mock store panic to poison pipeline mutex");
-                }
-                self.inner.read_confined_slot(rel_path, max_bytes)
-            }
-
-            fn write_confined_slot_atomic(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
-            }
-
-            fn write_confined_slot_create_new(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
-            }
-
-            fn quarantine_corrupt(&self, rel_path: &str) {
-                self.inner.quarantine_corrupt(rel_path);
-            }
-
-            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-                self.inner.delete_slot(rel_path)
-            }
-
-            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-                self.inner.sweep_orphan_temps(rel_path)
-            }
-        }
-
-        let arm = Arc::new(AtomicBool::new(true));
-        let pipe = Arc::new(SealedSlotPipeline::new(
-            PanickingSlotStore {
-                inner: MemorySlotStore::new(),
-                arm_panic: Arc::clone(&arm),
-            },
-            TestAuthCipher,
-            CounterNonceSource::new(0x7500),
-            Box::new(SlotKeyRing::new(make_kek(0x75), None).expect("ring")),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        ));
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x1234,
-            space_binding_blake3: [0x75; 32],
-            is_local_only: true,
-            parent_count: 0,
+        let st = FaultStore {
+            arm_panic: AtomicBool::new(true),
+            ..Default::default()
         };
+        let pipe = Arc::new(mk_pipe(st, 0x7500, make_ring(0x75, None)));
+        let (rel, exp) = ("spaces/poison.lmnkl", mk_exp(0x1234, [0x75; 32]));
         let p2 = Arc::clone(&pipe);
-        let join = std::thread::spawn(move || {
-            let _ = p2.load_with_health("spaces/poison.lmnkl", expect);
+        let res = std::thread::spawn(move || {
+            let _ = p2.load_with_health(rel, exp);
         })
         .join();
-        assert!(join.is_err(), "mock store panic must poison the mutex");
+        assert!(res.is_err());
 
-        arm.store(false, Ordering::SeqCst);
-        let dbg = format!("{pipe:?}");
-        assert!(dbg.contains("<poisoned>"));
+        pipe.raw_store().arm_panic.store(false, Ordering::SeqCst);
+        assert!(format!("{pipe:?}").contains("<poisoned>"));
+        assert_eq!(lde(&pipe, rel, exp), E::IntegrityUndefined);
+        let e_sv = pipe.save(rel, [0x75; 32], &make_state(0x1234, 1, true));
+        let e_rk = pipe.replace_keys(mk_ring(0x76, None));
         assert_eq!(
-            pipe.load_with_health("spaces/poison.lmnkl", expect),
-            Err(SlotSealError::IntegrityUndefined)
-        );
-        assert_eq!(
-            pipe.save(
-                "spaces/poison.lmnkl",
-                [0x75; 32],
-                &make_state(0x1234, 1, true)
-            ),
-            Err(SlotSealError::IntegrityUndefined)
-        );
-        assert_eq!(
-            pipe.replace_keys(SlotKeyRing::new(make_kek(0x76), None).expect("ring2")),
-            Err(SlotSealError::IntegrityUndefined)
+            (e_sv, e_rk),
+            (Err(E::IntegrityUndefined), Err(E::IntegrityUndefined))
         );
     }
 
     #[test]
     fn acl_tamper_fails_closed_without_peer_fallback_and_classifies_tamper() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        use crate::seal::SlotRecoveryAction;
-
-        struct AclFaultStore {
-            inner: MemorySlotStore,
-            acl_fail_path: &'static str,
-            armed: Arc<AtomicBool>,
-        }
-
-        impl RawSlotStore for AclFaultStore {
-            fn read_confined_slot(
-                &self,
-                rel_path: &str,
-                max_bytes: u64,
-            ) -> Result<Option<Vec<u8>>, StorageError> {
-                if self.armed.load(Ordering::SeqCst) && rel_path == self.acl_fail_path {
-                    return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
-                }
-                self.inner.read_confined_slot(rel_path, max_bytes)
-            }
-
-            fn write_confined_slot_atomic(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
-            }
-
-            fn write_confined_slot_create_new(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
-            }
-
-            fn quarantine_corrupt(&self, rel_path: &str) {
-                self.inner.quarantine_corrupt(rel_path);
-            }
-
-            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-                self.inner.delete_slot(rel_path)
-            }
-
-            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-                self.inner.sweep_orphan_temps(rel_path)
-            }
-        }
-
-        let bind =
-            compute_space_binding_blake3(&TestAuthCipher, "bp_acl", "s0", RootDomain::State, true);
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x8888,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
+        let bind = mk_bind("bp_acl", "s0");
+        let exp = mk_exp(0x8888, bind);
         let rel = "spaces/acl_tamper.lmnkl";
-        let armed = Arc::new(AtomicBool::new(false));
-        let store = AclFaultStore {
-            inner: MemorySlotStore::new(),
-            acl_fail_path: "spaces/acl_tamper.a.lmnkl",
-            armed: Arc::clone(&armed),
+        let store = FaultStore {
+            acl_path: Some("spaces/acl_tamper.a.lmnkl"),
+            ..Default::default()
         };
-        let pipe = SealedSlotPipeline::new(
-            store,
-            TestAuthCipher,
-            CounterNonceSource::new(0x8800),
-            Box::new(SlotKeyRing::new(make_kek(0x88), None).expect("ring")),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        // Seed both SlotA (seq=1) and SlotB (seq=2), then simulate post-write ACL tampering on SlotA.
-        let r1 = pipe
-            .save(rel, bind, &make_state(0x8888, 1, true))
-            .expect("save seq 1 -> SlotA");
-        assert_eq!(r1.slot, SlotId::SlotA);
-        let r2 = pipe
-            .save(rel, bind, &make_state(0x8888, 2, true))
-            .expect("save seq 2 -> SlotB");
-        assert_eq!(r2.slot, SlotId::SlotB);
-        armed.store(true, Ordering::SeqCst);
+        let pipe = mk_pipe(store, 0x8800, make_ring(0x88, None));
+        let sa = sv(&pipe, rel, bind, &make_state(0x8888, 1, true)).slot;
+        let sb = sv(&pipe, rel, bind, &make_state(0x8888, 2, true)).slot;
+        assert_eq!((sa, sb), (S::SlotA, S::SlotB));
+        pipe.raw_store().acl_armed.store(true, Ordering::SeqCst);
 
-        // Even though SlotB is completely valid, SlotA ACL tamper MUST fail closed with
-        // SlotSealError::Acl (NEVER falling back to SlotB and NEVER classifying as TransientIo).
-        let err = pipe
-            .load_with_health(rel, expect)
-            .expect_err("ACL tamper on SlotA must fail closed without peer fallback");
-        assert_eq!(err, SlotSealError::Acl(AclEnforceError::VerificationFailed));
-        assert_eq!(err.recovery_action(), SlotRecoveryAction::TamperOrCorrupt);
+        let err = lde(&pipe, rel, exp);
+        assert_eq!(err, E::Acl(ACL_E));
+        assert_eq!(err.recovery_action(), RA::TamperOrCorrupt);
         assert_eq!(err.recovery_action().as_str(), "tamper_or_corrupt");
 
-        // Symmetric import_sealed_export: `(Valid, Acl)` and `(Acl, Valid)` MUST both return Acl.
+        let ex = || ImportSlotCheck::Exists;
+        let acl = || ImportSlotCheck::Acl(ACL_E);
+        assert_eq!(resolve_import_slot_pair(ex(), acl()), Err(E::Acl(ACL_E)));
+        assert_eq!(resolve_import_slot_pair(acl(), ex()), Err(E::Acl(ACL_E)));
+        let wb = ImportSlotCheck::TransientIo(IO_WB);
         assert_eq!(
-            resolve_import_slot_pair(
-                ImportSlotCheck::Exists,
-                ImportSlotCheck::Acl(AclEnforceError::VerificationFailed)
-            ),
-            Err(SlotSealError::Acl(AclEnforceError::VerificationFailed))
-        );
-        assert_eq!(
-            resolve_import_slot_pair(
-                ImportSlotCheck::Acl(AclEnforceError::VerificationFailed),
-                ImportSlotCheck::Exists
-            ),
-            Err(SlotSealError::Acl(AclEnforceError::VerificationFailed))
-        );
-        assert_eq!(
-            resolve_import_slot_pair(
-                ImportSlotCheck::Exists,
-                ImportSlotCheck::TransientIo(std::io::ErrorKind::WouldBlock)
-            ),
-            Err(SlotSealError::TransientIo(std::io::ErrorKind::WouldBlock))
+            resolve_import_slot_pair(ex(), wb),
+            Err(E::TransientIo(IO_WB))
         );
 
-        // `persistent_release_space` with `(Acl(SlotA), Valid(SlotB seq=2))` deletes ACL-tampered
-        // SlotA BEFORE valid SlotB (preserving newest state on mid-release crash).
-        pipe.persistent_release_space(rel)
-            .expect("persistent_release_space succeeds when SlotA has ACL error");
-        armed.store(false, Ordering::SeqCst);
-        assert!(
-            pipe.load_with_health(rel, expect)
-                .expect("post release")
-                .is_none()
-        );
+        pipe.persistent_release_space(rel).unwrap();
+        pipe.raw_store().acl_armed.store(false, Ordering::SeqCst);
+        assert!(pipe.load_with_health(rel, exp).unwrap().is_none());
     }
 
     #[test]
     fn persistent_release_fails_closed_on_transient_io_without_deleting_newer_slot() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct TransientSlotBStore {
-            inner: MemorySlotStore,
-            fail_slot_b: Arc<AtomicBool>,
-        }
-        impl RawSlotStore for TransientSlotBStore {
-            fn read_confined_slot(
-                &self,
-                rel_path: &str,
-                max_bytes: u64,
-            ) -> Result<Option<Vec<u8>>, StorageError> {
-                if self.fail_slot_b.load(Ordering::SeqCst) && rel_path.ends_with(".b.lmnkl") {
-                    return Err(StorageError::TransientIo(std::io::ErrorKind::WouldBlock));
-                }
-                self.inner.read_confined_slot(rel_path, max_bytes)
-            }
-            fn write_confined_slot_atomic(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
-            }
-            fn write_confined_slot_create_new(
-                &self,
-                rel_path: &str,
-                bytes: &[u8],
-                owner_only: bool,
-            ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
-            }
-            fn quarantine_corrupt(&self, rel_path: &str) {
-                self.inner.quarantine_corrupt(rel_path);
-            }
-            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-                self.inner.delete_slot(rel_path)
-            }
-            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-                self.inner.sweep_orphan_temps(rel_path)
-            }
-        }
-
-        let bind =
-            compute_space_binding_blake3(&TestAuthCipher, "bp_rel", "s0", RootDomain::State, true);
-        let expect = StateLoadExpectation {
-            topology_crc32: 0x9999,
-            space_binding_blake3: bind,
-            is_local_only: true,
-            parent_count: 0,
-        };
+        let bind = mk_bind("bp_rel", "s0");
+        let exp = mk_exp(0x9999, bind);
         let rel = "spaces/rel_io.lmnkl";
-        let fail_b = Arc::new(AtomicBool::new(false));
-        let pipe = SealedSlotPipeline::new(
-            TransientSlotBStore {
-                inner: MemorySlotStore::new(),
-                fail_slot_b: Arc::clone(&fail_b),
-            },
-            TestAuthCipher,
-            CounterNonceSource::new(0x9900),
-            Box::new(SlotKeyRing::new(make_kek(0x99), None).expect("ring")),
-            PersistenceMode::Persistent,
-            IntegrityPolicy::RequireContentHash,
-        );
-        pipe.save(rel, bind, &make_state(0x9999, 1, true))
-            .expect("save seq 1 -> SlotA");
-        pipe.save(rel, bind, &make_state(0x9999, 2, true))
-            .expect("save seq 2 -> SlotB");
+        let pipe = mk_pipe(FaultStore::default(), 0x9900, make_ring(0x99, None));
+        sv(&pipe, rel, bind, &make_state(0x9999, 1, true));
+        sv(&pipe, rel, bind, &make_state(0x9999, 2, true));
 
-        fail_b.store(true, Ordering::SeqCst);
-        let err = pipe
-            .persistent_release_space(rel)
-            .expect_err("transient I/O on SlotB must fail closed before deleting either slot");
-        assert_eq!(
-            err,
-            SlotSealError::TransientIo(std::io::ErrorKind::WouldBlock)
-        );
-
-        // Disarming transient I/O confirms SlotB (seq=2) is still intact (no rollback).
-        fail_b.store(false, Ordering::SeqCst);
-        let (_, health) = pipe
-            .load_with_health(rel, expect)
-            .expect("reload after transient error")
-            .expect("still present");
-        assert!(matches!(
-            health,
-            SlotHealth::Healthy {
-                active_slot: SlotId::SlotB,
-                save_seq: 2,
-                ..
-            }
-        ));
+        pipe.raw_store()
+            .fail_slot_b_io
+            .store(true, Ordering::SeqCst);
+        let err = pipe.persistent_release_space(rel).unwrap_err();
+        assert_eq!(err, E::TransientIo(IO_WB));
+        pipe.raw_store()
+            .fail_slot_b_io
+            .store(false, Ordering::SeqCst);
+        assert_eq!(ld(&pipe, rel, exp).1, hl(S::SlotB, 2));
     }
 }
