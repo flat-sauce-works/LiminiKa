@@ -59,8 +59,10 @@ pub mod state_io;
 /// Pure in-memory persistence boundary (`DormantSpaceState`, `SpaceStateStore`, `NoopStateStore`).
 pub mod state_store;
 /// Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`) trace codec (re-exports
-/// [`replay_codec`]).
+/// [`replay_codec`] and [`trace_shadow_codec`]).
 pub mod trace_codec;
+/// Pure `R1` lossless width-4 public shadow ingress wire codec (`SECTION_TRACE_SHADOW_INGRESS`).
+pub mod trace_shadow_codec;
 mod zip_codec;
 
 /// Number of default turn-cadence physical bound axes tracked by `liminika-runtime` (`2`, e.g.,

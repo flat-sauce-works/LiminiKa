@@ -4,28 +4,31 @@
 //! Two-level deterministic `Ingress-Snapshot` Replay engine (`0 unsafe`, `0 float`, `0 std::fs`,
 //! WASM-compatible):
 //! - **Level 1 (Skeleton Replay)**: decodes BLAKE3-sealed `LMNK` (`CONTAINER_PROFILE_TRACE = 3`)
-//!   trace + ingress skeleton containers, replays offline over an isolated in-memory
-//!   [`crate::Runtime`], proves bit-exact determinism (`INV-10`), and pinpoints
+//!   trace + ingress skeleton containers (`0x0400..=0x0402` and optional `0x0403` width-4 public
+//!   shadow ingress), replays offline over an isolated in-memory [`crate::Runtime`] covering both
+//!   single-space `step_space`/`step_probe` and width-4 `step_shadow_public` (`Active` and
+//!   `Disabled`), proves bit-exact determinism (`INV-10`), and pinpoints
 //!   [`crate::FirstDivergenceCell`] including `ProvenancePin4` parent-divergence coordinates
-//!   without decrypting Level-2 payloads. Current Level-1 Skeleton Replay scope covers single-space
-//!   `step_space` / `step_probe` ingress sequences; multi-branch shadow and residency-release
-//!   replay extensions are planned for `v1.1+`.
+//!   without decrypting Level-2 payloads.
 //! - **Level 2 (Opt-In `LMR2` AEAD Replay)**: verifies Level-1 binding and decrypts the matching
 //!   independent-signature `LMR2` snapshot from [`liminika_codec::LocalBlobStore`] under
 //!   [`liminika_codec::SlotKek`], returning an `EA-04` move-only drop-scrubbing
 //!   [`liminika_codec::ConfinedReplaySnapshot`].
 
 use liminika_codec::{
-    ConfinedReplaySnapshot, GraphBlueprint, IngressEventKind, IngressSkeletonEntry, LocalBlobStore,
-    MAX_LEVEL1_INGRESS_ENTRIES, RootDomain, ShadowTraceRecord, SlotKek, StateSealCipher,
+    ConfinedReplaySnapshot, GraphBlueprint, IngressEventKind, IngressSkeletonEntry,
+    Level1ShadowTraceBundle, Level1TraceBundle, LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES,
+    RootDomain, ShadowIngressSkeletonEntry, ShadowTraceRecord, SlotKek, StateSealCipher,
     TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
-    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_NO_SLOT, TraceProvenanceStatus,
-    decode_level1_trace_container, load_level2_replay_blob,
+    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_NO_SLOT, TraceCodecError, TraceProvenanceStatus,
+    decode_level1_shadow_trace_container, load_level2_replay_blob,
 };
-use liminika_liminal::{Lacuna, ShadowStatus};
+use liminika_kernel::{KernelInput, StepBudget};
+use liminika_liminal::{Lacuna, SHADOW_MAX_BRANCHES, ShadowStatus};
 
 use crate::clock::{DecayUnitSec, WallClockSec};
 use crate::runtime::{Runtime, RuntimeError, SimulationProbe};
+use crate::shadow_tx::{ShadowBranchRequest, ShadowStepRequest};
 use crate::state_store::NoopStateStore;
 use crate::telemetry::StaticTelemetrySource;
 use crate::topology_graph::{SpaceId, TopologyGraph};
@@ -189,8 +192,242 @@ fn execute_ingress_entry(
     }
 }
 
+/// Self-contained replayable Level-1 step pairing a `32 B` [`IngressSkeletonEntry`] (`0x0402`)
+/// with its optional `1,216 B` [`ShadowIngressSkeletonEntry`] (`0x0403`) so subset shrinking
+/// (`ddmin`) preserves strict `0x0402`<->`0x0403` `step_index` bijection across arbitrary subsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Level1ReplayStep {
+    /// Core `32 B` Level-1 ingress skeleton entry (`0x0402`).
+    pub ingress: IngressSkeletonEntry,
+    /// Paired `1,216 B` width-4 public shadow payload (`0x0403`), `Some` iff
+    /// `ingress.event_kind == IngressEventKind::PublicShadow`.
+    pub shadow: Option<ShadowIngressSkeletonEntry>,
+}
+
+impl Level1ReplayStep {
+    /// Pairs `bundle.base.ingress` (`0x0402`) with `bundle.shadow_ingress` (`0x0403`) in strict
+    /// 1:1 `step_index` order, failing closed on any missing, orphaned, or mismatched payload.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::TraceCodec`] (`MalformedRecord`) on any linkage mismatch.
+    pub fn from_bundle(bundle: &Level1ShadowTraceBundle) -> Result<Vec<Self>, VerifyError> {
+        let mut out = Vec::with_capacity(bundle.base.ingress.len());
+        let mut sh_idx = 0usize;
+        for &ing in &bundle.base.ingress {
+            if ing.event_kind == IngressEventKind::PublicShadow {
+                let Some(&sh) = bundle.shadow_ingress.get(sh_idx) else {
+                    return Err(VerifyError::TraceCodec(TraceCodecError::MalformedRecord));
+                };
+                if ing.step_index != sh.step_index
+                    || ing.now_unix_sec != sh.now_unix_sec
+                    || ing.hop_budget != sh.hop_budget
+                {
+                    return Err(VerifyError::TraceCodec(TraceCodecError::MalformedRecord));
+                }
+                sh_idx += 1;
+                out.push(Self {
+                    ingress: ing,
+                    shadow: Some(sh),
+                });
+            } else {
+                out.push(Self {
+                    ingress: ing,
+                    shadow: None,
+                });
+            }
+        }
+        if sh_idx != bundle.shadow_ingress.len() {
+            return Err(VerifyError::TraceCodec(TraceCodecError::MalformedRecord));
+        }
+        Ok(out)
+    }
+
+    /// Reassembles a sealable [`Level1ShadowTraceBundle`] from an arbitrary ordered subset of
+    /// [`Level1ReplayStep`]s (preserving strict `0x0402`<->`0x0403` `step_index` linkage).
+    #[must_use]
+    pub fn to_shadow_bundle(
+        public_base_crc32: u32,
+        records: Vec<ShadowTraceRecord>,
+        steps: &[Self],
+    ) -> Level1ShadowTraceBundle {
+        let mut ingress = Vec::with_capacity(steps.len());
+        let mut shadow_ingress = Vec::new();
+        for step in steps {
+            ingress.push(step.ingress);
+            if let Some(sh) = step.shadow {
+                shadow_ingress.push(sh);
+            }
+        }
+        Level1ShadowTraceBundle {
+            base: Level1TraceBundle {
+                public_base_crc32,
+                critical_overflow_count: 0,
+                routine_coalesced_count: 0,
+                records,
+                ingress,
+            },
+            shadow_ingress,
+        }
+    }
+}
+
+fn execute_shadow_ingress_step(
+    rt: &mut Runtime,
+    step_index: u64,
+    sh: &ShadowIngressSkeletonEntry,
+) -> DerivationStep {
+    let mut branch_inputs = [KernelInput::empty(); SHADOW_MAX_BRANCHES];
+    for (i, dst) in branch_inputs.iter_mut().enumerate() {
+        if ((sh.active_mask >> i) & 1) != 0 {
+            *dst = sh.branches[i].to_kernel_input();
+        }
+    }
+    let mut branches: [Option<ShadowBranchRequest<'_>>; SHADOW_MAX_BRANCHES] =
+        [None, None, None, None];
+    for i in 0..SHADOW_MAX_BRANCHES {
+        if ((sh.active_mask >> i) & 1) != 0 {
+            let b = &sh.branches[i];
+            branches[i] = Some(ShadowBranchRequest {
+                focus_id: SpaceId(b.focus_id),
+                base_input: &branch_inputs[i],
+                query_sig: b.query_sig,
+                cost: b.cost,
+                branch_tag: b.branch_tag,
+                masked: b.is_masked(),
+            });
+        }
+    }
+    let shadow_tel = StaticTelemetrySource::with_faults(
+        sh.telemetry_loads_q15,
+        [
+            (sh.telemetry_fault_mask & 0b01) != 0,
+            (sh.telemetry_fault_mask & 0b10) != 0,
+        ],
+    );
+    let mut hop_budget = StepBudget::new(sh.hop_budget);
+    let first_idx = (sh.active_mask.trailing_zeros() as usize).min(SHADOW_MAX_BRANCHES - 1);
+    let fallback_sid = SpaceId(sh.branches[first_idx].focus_id);
+    let res = rt.step_shadow_public(
+        ShadowStepRequest {
+            branches,
+            required_mask: sh.required_mask,
+            telemetry: &shadow_tel,
+            hop_budget: &mut hop_budget,
+            now_unix_sec: WallClockSec::new(sh.now_unix_sec),
+        },
+        None,
+    );
+    let node_meta = |sid: SpaceId| {
+        rt.graph()
+            .node(sid)
+            .map_or((RootDomain::State, 0), |n| (n.root_domain, n.depth))
+    };
+
+    match res {
+        Ok(out) => {
+            let target_sid = out.verdict.selected_slot().map_or(fallback_sid, |slot| {
+                SpaceId(sh.branches[slot as usize].focus_id)
+            });
+            let (domain, layer_depth) = node_meta(target_sid);
+            let epoch_delta = out
+                .committed_outcome
+                .as_ref()
+                .map_or(0, |c| c.pulse.epoch_id.raw());
+            DerivationStep {
+                step_index,
+                space_id: target_sid,
+                domain,
+                layer_depth,
+                epoch_delta,
+                outcome_lacuna: out.verdict.outcome_lacuna(),
+                provenance_status: TraceProvenanceStatus::Valid,
+                diverged_parent_slot: TRACE_NO_SLOT,
+                diverged_parent_id: 0,
+            }
+        }
+        Err(RuntimeError::RequiredParentUnavailable {
+            space_id,
+            parent_id,
+        }) => {
+            let (domain, layer_depth) = node_meta(space_id);
+            let slot = rt
+                .graph()
+                .parents(space_id)
+                .iter()
+                .position(|&p| p == parent_id)
+                .map_or(TRACE_NO_SLOT, |i| i as u8);
+            let pid = if slot <= 3 { parent_id.0 } else { 0 };
+            DerivationStep {
+                step_index,
+                space_id,
+                domain,
+                layer_depth,
+                epoch_delta: 0,
+                outcome_lacuna: Lacuna::Undefined,
+                provenance_status: TraceProvenanceStatus::ProtectedViolation,
+                diverged_parent_slot: slot,
+                diverged_parent_id: pid,
+            }
+        }
+        Err(_) => {
+            let (domain, layer_depth) = node_meta(fallback_sid);
+            DerivationStep {
+                step_index,
+                space_id: fallback_sid,
+                domain,
+                layer_depth,
+                epoch_delta: 0,
+                outcome_lacuna: Lacuna::Undefined,
+                provenance_status: TraceProvenanceStatus::Disabled,
+                diverged_parent_slot: TRACE_NO_SLOT,
+                diverged_parent_id: 0,
+            }
+        }
+    }
+}
+
+fn execute_replay_step(
+    rt: &mut Runtime,
+    step: &Level1ReplayStep,
+    telemetry: &StaticTelemetrySource,
+) -> DerivationStep {
+    if step.ingress.event_kind == IngressEventKind::PublicShadow
+        && let Some(sh) = step.shadow.as_ref()
+    {
+        return execute_shadow_ingress_step(rt, step.ingress.step_index, sh);
+    }
+    execute_ingress_entry(rt, &step.ingress, telemetry)
+}
+
+pub(crate) fn replay_level1_steps_internal(
+    bp: &GraphBlueprint,
+    steps: &[Level1ReplayStep],
+) -> Result<(Vec<ShadowTraceRecord>, Vec<DerivationStep>), VerifyError> {
+    if steps.is_empty() {
+        return Err(VerifyError::EmptyIngress);
+    }
+    if steps.len() > MAX_LEVEL1_INGRESS_ENTRIES {
+        return Err(VerifyError::StepLimitExceeded);
+    }
+    let origin = WallClockSec::new(steps[0].ingress.now_unix_sec.saturating_sub(5));
+    let mut rt = Runtime::new(
+        bp,
+        Box::new(NoopStateStore::new()),
+        REPLAY_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )?;
+    let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
+    let mut derivations = Vec::with_capacity(steps.len());
+    for step in steps {
+        derivations.push(execute_replay_step(&mut rt, step, &telemetry));
+    }
+    Ok((rt.public_trace_store().snapshot_records(), derivations))
+}
+
 /// Decodes a BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container and replays
-/// its ingress skeleton deterministically offline over `bp`.
+/// its ingress skeleton (`0x0402` and optional `0x0403` width-4 public shadow ingress)
+/// deterministically offline over `bp`.
 ///
 /// # Errors
 /// Returns [`VerifyError`] on integrity/container failure, `public_base_crc32` mismatch, empty
@@ -201,50 +438,36 @@ pub fn replay_level1_skeleton(
     cipher: &dyn StateSealCipher,
 ) -> Result<Level1ReplayReport, VerifyError> {
     let (bundle, l1_digest) =
-        decode_level1_trace_container(l1_bytes, cipher).map_err(|e| match e {
-            liminika_codec::TraceCodecError::LimitExceeded => VerifyError::StepLimitExceeded,
+        decode_level1_shadow_trace_container(l1_bytes, cipher).map_err(|e| match e {
+            TraceCodecError::LimitExceeded => VerifyError::StepLimitExceeded,
             other => VerifyError::TraceCodec(other),
         })?;
-    if bundle.ingress.is_empty() {
+    if bundle.base.ingress.is_empty() {
         return Err(VerifyError::EmptyIngress);
     }
-    if bundle.ingress.len() > MAX_LEVEL1_INGRESS_ENTRIES {
+    if bundle.base.ingress.len() > MAX_LEVEL1_INGRESS_ENTRIES {
         return Err(VerifyError::StepLimitExceeded);
     }
 
     let graph = TopologyGraph::from_blueprint(bp).map_err(RuntimeError::from)?;
     let observed_crc = graph.public_base_crc32();
-    if bundle.public_base_crc32 != observed_crc {
+    if bundle.base.public_base_crc32 != observed_crc {
         return Err(VerifyError::TopologyBaseMismatch {
-            expected_crc32: bundle.public_base_crc32,
+            expected_crc32: bundle.base.public_base_crc32,
             observed_crc32: observed_crc,
         });
     }
 
-    let origin = WallClockSec::new(bundle.ingress[0].now_unix_sec.saturating_sub(5));
-    let mut rt = Runtime::new(
-        bp,
-        Box::new(NoopStateStore::new()),
-        REPLAY_LRU_CAPACITY,
-        DecayUnitSec::DISABLED,
-        origin,
-    )?;
-    let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
-
-    let mut derivations = Vec::with_capacity(bundle.ingress.len());
-    for entry in &bundle.ingress {
-        derivations.push(execute_ingress_entry(&mut rt, entry, &telemetry));
-    }
-
-    let replayed_records = rt.public_trace_store().snapshot_records();
-    let first_divergence = find_first_divergence_cell(&bundle.records, &replayed_records);
+    let steps = Level1ReplayStep::from_bundle(&bundle)?;
+    let (replayed_records, derivations) = replay_level1_steps_internal(bp, &steps)?;
+    let first_divergence = find_first_divergence_cell(&bundle.base.records, &replayed_records);
     let deterministic_match = first_divergence.is_none();
 
     Ok(Level1ReplayReport {
         deterministic_match,
         public_base_crc32: observed_crc,
         level1_blake3: l1_digest,
-        steps_replayed: bundle.ingress.len(),
+        steps_replayed: steps.len(),
         replayed_records,
         derivations,
         first_divergence,

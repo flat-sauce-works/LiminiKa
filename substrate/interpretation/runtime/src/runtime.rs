@@ -30,8 +30,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_codec::{
-    Level1TraceBundle, ShadowTraceRecord, TRACE_FLAG_RESIDENCY_RELEASE, TRACE_NO_SLOT,
-    TraceChannel, TraceProvenanceStatus,
+    Level1ShadowTraceBundle, Level1TraceBundle, ShadowTraceRecord, TRACE_FLAG_RESIDENCY_RELEASE,
+    TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus,
 };
 use liminika_kernel::{
     CrossKindTension, JunctionMatchInfo, KernelDecision, KernelInput, StepBudget,
@@ -1489,13 +1489,26 @@ impl Runtime {
     }
 
     /// Packages the retained public trace records and automatically recorded public ingress
-    /// skeleton ring into a deterministic [`Level1TraceBundle`] ready for Level-1 `LMNK
-    /// (profile = 3)` encoding and offline skeleton replay.
+    /// skeleton ring into a deterministic [`Level1TraceBundle`] ready for legacy `0x0400..=0x0402`
+    /// encoding.
     #[must_use]
     pub fn to_level1_trace_bundle(&self) -> Level1TraceBundle {
         self.obs.public_trace_store.to_level1_bundle(
             self.obs.pager.graph().public_base_crc32(),
             self.obs.public_ingress_ring.snapshot_entries(),
+        )
+    }
+
+    /// Packages the retained public trace records, `0x0402` public ingress skeleton ring, and
+    /// paired `0x0403` width-4 public shadow ingress entries into a complete
+    /// [`Level1ShadowTraceBundle`] ready for Level-1 `LMNK (profile = 3)` encoding and offline
+    /// skeleton replay.
+    #[must_use]
+    pub fn to_level1_shadow_trace_bundle(&self) -> Level1ShadowTraceBundle {
+        self.obs.public_trace_store.to_level1_shadow_bundle(
+            self.obs.pager.graph().public_base_crc32(),
+            self.obs.public_ingress_ring.snapshot_entries(),
+            self.obs.public_ingress_ring.snapshot_shadow_entries(),
         )
     }
 

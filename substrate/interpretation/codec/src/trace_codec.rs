@@ -6,9 +6,11 @@
 //! - Naturally 8-byte-aligned `64 B` [`ShadowTraceRecord`] (zero implicit padding, strict
 //!   `diverged_parent_slot` discriminator preventing `SpaceId(0)` ambiguity).
 //! - Layer-local `LMNK` (`CONTAINER_PROFILE_TRACE = 3`, `timestamp_epoch_sec == 0`, BLAKE3
-//!   `0xFF01`) Level-1 skeleton trace & ingress codec (`0x0400` / `0x0401` / `0x0402`).
+//!   `0xFF01`) Level-1 skeleton trace & ingress codec (`0x0400` / `0x0401` / `0x0402` / optional
+//!   `0x0403`).
 //!
-//! Level-2 independent-magic `LMR2` AEAD replay snapshots live in [`crate::replay_codec`] and are
+//! Level-2 independent-magic `LMR2` AEAD replay snapshots live in [`crate::replay_codec`] and
+//! width-4 public shadow ingress (`0x0403`) lives in [`crate::trace_shadow_codec`]; both are
 //! re-exported here for backwards-compatible module paths.
 
 use core::mem::{align_of, offset_of, size_of};
@@ -30,6 +32,7 @@ use crate::integrity_codec::{
 use crate::ports::{CryptoError, SignatureVerifier, StateSealCipher, StorageError};
 
 pub use crate::replay_codec::*;
+pub use crate::trace_shadow_codec::*;
 
 /// Layer-local `Trace` section ID `0x0400`: `64 B` canonical LE `TraceHeader`.
 pub const SECTION_TRACE_HEADER: u16 = 0x0400;
@@ -496,7 +499,7 @@ impl ShadowTraceRecord {
     }
 }
 
-/// Strongly typed wire discriminant for [`IngressSkeletonEntry::event_kind`] (`0..=5`).
+/// Strongly typed wire discriminant for [`IngressSkeletonEntry::event_kind`] (`0..=6`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IngressEventKind {
@@ -512,17 +515,19 @@ pub enum IngressEventKind {
     SecretEgressProbe = 4,
     /// Bounded local-only ephemeral overlay probe (`5`).
     LocalOverlayProbe = 5,
+    /// Width-4 public `step_shadow_public` turn paired 1:1 with `0x0403` (`6`).
+    PublicShadow = 6,
 }
 
 impl IngressEventKind {
-    /// Returns the canonical wire byte code (`0..=5`).
+    /// Returns the canonical wire byte code (`0..=6`).
     #[inline(always)]
     #[must_use]
     pub const fn code(self) -> u8 {
         self as u8
     }
 
-    /// Parses a wire byte code (`0..=5`) fail-closed.
+    /// Parses a wire byte code (`0..=6`) fail-closed.
     #[inline(always)]
     #[must_use]
     pub const fn from_code(code: u8) -> Option<Self> {
@@ -533,6 +538,7 @@ impl IngressEventKind {
             3 => Some(Self::LocalConfined),
             4 => Some(Self::SecretEgressProbe),
             5 => Some(Self::LocalOverlayProbe),
+            6 => Some(Self::PublicShadow),
             _ => None,
         }
     }
@@ -668,20 +674,49 @@ pub struct Level1TraceBundle {
     pub ingress: Vec<IngressSkeletonEntry>,
 }
 
-/// Encodes a public [`Level1TraceBundle`] into a BLAKE3-sealed `LMNK` container
-/// (`CONTAINER_PROFILE_TRACE = 3`, `CONTAINER_FLAG_SNAPSHOT`, `timestamp_epoch_sec == 0`).
+/// Encodes a public [`Level1TraceBundle`] (`0x0400..=0x0402`, zero `PublicShadow` entries) into
+/// a BLAKE3-sealed `LMNK` container (`CONTAINER_PROFILE_TRACE = 3`, `CONTAINER_FLAG_SNAPSHOT`,
+/// `timestamp_epoch_sec == 0`).
 ///
 /// # Errors
-/// Returns [`TraceCodecError`] if ceilings or record validation fail or sealing errors.
+/// Returns [`TraceCodecError`] if ceilings, record validation, or `0x0402`<->`0x0403` bijection
+/// fail, or if sealing errors.
 pub fn encode_level1_trace_container(
     bundle: &Level1TraceBundle,
     cipher: &dyn StateSealCipher,
 ) -> Result<Vec<u8>, TraceCodecError> {
+    encode_level1_sections(bundle, &[], cipher)
+}
+
+/// Encodes a complete [`Level1ShadowTraceBundle`] (`0x0400..=0x0402` plus optional `0x0403`
+/// width-4 public shadow ingress) into a BLAKE3-sealed `LMNK` (`CONTAINER_PROFILE_TRACE = 3`)
+/// container.
+///
+/// Omits `0x0403` when `bundle.shadow_ingress` is empty, producing byte-identical output to
+/// [`encode_level1_trace_container`].
+///
+/// # Errors
+/// Returns [`TraceCodecError`] on ceiling overflow, invalid records, broken `0x0402`<->`0x0403`
+/// bijection, or sealing error.
+pub fn encode_level1_shadow_trace_container(
+    bundle: &Level1ShadowTraceBundle,
+    cipher: &dyn StateSealCipher,
+) -> Result<Vec<u8>, TraceCodecError> {
+    encode_level1_sections(&bundle.base, &bundle.shadow_ingress, cipher)
+}
+
+fn encode_level1_sections(
+    bundle: &Level1TraceBundle,
+    shadow_ingress: &[ShadowIngressSkeletonEntry],
+    cipher: &dyn StateSealCipher,
+) -> Result<Vec<u8>, TraceCodecError> {
     if bundle.records.len() > MAX_LEVEL1_TRACE_RECORDS
         || bundle.ingress.len() > MAX_LEVEL1_INGRESS_ENTRIES
+        || shadow_ingress.len() > MAX_LEVEL1_INGRESS_ENTRIES
     {
         return Err(TraceCodecError::LimitExceeded);
     }
+    validate_shadow_ingress_bijection(&bundle.ingress, shadow_ingress)?;
 
     let mut hdr = [0u8; TRACE_HEADER_BYTES];
     hdr[0..2].copy_from_slice(&TRACE_HEADER_SCHEMA_V1.to_le_bytes());
@@ -692,6 +727,7 @@ pub fn encode_level1_trace_container(
     hdr[12..16].copy_from_slice(&(bundle.ingress.len() as u32).to_le_bytes());
     hdr[16..24].copy_from_slice(&bundle.critical_overflow_count.to_le_bytes());
     hdr[24..32].copy_from_slice(&bundle.routine_coalesced_count.to_le_bytes());
+    hdr[32..36].copy_from_slice(&(shadow_ingress.len() as u32).to_le_bytes());
 
     let mut rec_bytes = Vec::with_capacity(bundle.records.len() * SHADOW_TRACE_RECORD_BYTES);
     for rec in &bundle.records {
@@ -701,8 +737,13 @@ pub fn encode_level1_trace_container(
     for ing in &bundle.ingress {
         ing_bytes.extend_from_slice(&ing.to_le_bytes()?);
     }
+    let mut shadow_bytes =
+        Vec::with_capacity(shadow_ingress.len() * SHADOW_INGRESS_SKELETON_ENTRY_BYTES);
+    for sh in shadow_ingress {
+        shadow_bytes.extend_from_slice(&sh.to_le_bytes()?);
+    }
 
-    let mut sections: Vec<SectionInput<'_>> = Vec::with_capacity(3);
+    let mut sections: Vec<SectionInput<'_>> = Vec::with_capacity(4);
     sections.push(SectionInput {
         kind: SECTION_TRACE_HEADER,
         flags: 0,
@@ -722,6 +763,13 @@ pub fn encode_level1_trace_container(
             payload: &ing_bytes,
         });
     }
+    if !shadow_bytes.is_empty() {
+        sections.push(SectionInput {
+            kind: SECTION_TRACE_SHADOW_INGRESS,
+            flags: 0,
+            payload: &shadow_bytes,
+        });
+    }
 
     let sealed = seal_container_sections_with_port(
         CONTAINER_PROFILE_TRACE,
@@ -735,15 +783,34 @@ pub fn encode_level1_trace_container(
     Ok(sealed)
 }
 
-/// Verifies and decodes a BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container.
+/// Verifies and decodes a BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container
+/// without `0x0403` shadow ingress (fails closed with [`TraceCodecError::InvalidContainer`] if
+/// `0x0403` is present; use [`decode_level1_shadow_trace_container`] for shadow-bearing bundles).
 ///
 /// # Errors
-/// Returns [`TraceCodecError`] on integrity failure, profile/flag/timestamp mismatch, unknown
-/// section, or malformed record/header payload.
+/// Returns [`TraceCodecError`] on integrity failure, profile/flag/timestamp mismatch, unknown or
+/// shadow section, or malformed record/header payload.
 pub fn decode_level1_trace_container(
     bytes: &[u8],
     cipher: &dyn StateSealCipher,
 ) -> Result<(Level1TraceBundle, [u8; 32]), TraceCodecError> {
+    let (decoded, digest) = decode_level1_shadow_trace_container(bytes, cipher)?;
+    if !decoded.shadow_ingress.is_empty() {
+        return Err(TraceCodecError::InvalidContainer);
+    }
+    Ok((decoded.base, digest))
+}
+
+/// Verifies and decodes a BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container
+/// supporting both legacy `0x0400..=0x0402` containers and `0x0403` width-4 shadow bundles.
+///
+/// # Errors
+/// Returns [`TraceCodecError`] on integrity failure, profile/flag/timestamp mismatch, unknown
+/// section, malformed record/header payload, or broken `0x0402`<->`0x0403` bijection.
+pub fn decode_level1_shadow_trace_container(
+    bytes: &[u8],
+    cipher: &dyn StateSealCipher,
+) -> Result<(Level1ShadowTraceBundle, [u8; 32]), TraceCodecError> {
     let report = verify_container_integrity_with_port(
         bytes,
         &IntegrityPolicy::RequireContentHash,
@@ -763,6 +830,7 @@ pub fn decode_level1_trace_container(
     let mut hdr_slice: Option<&[u8]> = None;
     let mut rec_slice: Option<&[u8]> = None;
     let mut ing_slice: Option<&[u8]> = None;
+    let mut shadow_slice: Option<&[u8]> = None;
     for i in 0..view.section_count() {
         let Some((entry, payload)) = view.section_at(i) else {
             return Err(TraceCodecError::InvalidContainer);
@@ -771,6 +839,7 @@ pub fn decode_level1_trace_container(
             SECTION_TRACE_HEADER => hdr_slice = Some(payload),
             SECTION_TRACE_RECORDS => rec_slice = Some(payload),
             SECTION_TRACE_INGRESS_SKELETON => ing_slice = Some(payload),
+            SECTION_TRACE_SHADOW_INGRESS => shadow_slice = Some(payload),
             SECTION_KIND_CONTENT_HASH => {}
             _ => return Err(TraceCodecError::InvalidContainer),
         }
@@ -786,7 +855,7 @@ pub fn decode_level1_trace_container(
     if schema != TRACE_HEADER_SCHEMA_V1
         || zone_kind != 0
         || reserved_u8 != 0
-        || hdr[32..64] != [0u8; 32]
+        || hdr[36..64] != [0u8; 28]
     {
         return Err(TraceCodecError::InvalidContainer);
     }
@@ -796,7 +865,11 @@ pub fn decode_level1_trace_container(
     }
     let rec_count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
     let ing_count = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-    if rec_count > MAX_LEVEL1_TRACE_RECORDS || ing_count > MAX_LEVEL1_INGRESS_ENTRIES {
+    let shadow_count = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]) as usize;
+    if rec_count > MAX_LEVEL1_TRACE_RECORDS
+        || ing_count > MAX_LEVEL1_INGRESS_ENTRIES
+        || shadow_count > MAX_LEVEL1_INGRESS_ENTRIES
+    {
         return Err(TraceCodecError::LimitExceeded);
     }
     let critical_overflow_count = u64::from_le_bytes([
@@ -832,13 +905,30 @@ pub fn decode_level1_trace_container(
         _ => return Err(TraceCodecError::InvalidContainer),
     };
 
+    let shadow_ingress = match (shadow_count, shadow_slice) {
+        (0, None) => Vec::new(),
+        (n, Some(slice)) if n > 0 && slice.len() == n * SHADOW_INGRESS_SKELETON_ENTRY_BYTES => {
+            let mut out = Vec::with_capacity(n);
+            for chunk in slice.as_chunks::<SHADOW_INGRESS_SKELETON_ENTRY_BYTES>().0 {
+                out.push(ShadowIngressSkeletonEntry::from_le_bytes(chunk)?);
+            }
+            out
+        }
+        _ => return Err(TraceCodecError::InvalidContainer),
+    };
+
+    validate_shadow_ingress_bijection(&ingress, &shadow_ingress)?;
+
     Ok((
-        Level1TraceBundle {
-            public_base_crc32,
-            critical_overflow_count,
-            routine_coalesced_count,
-            records,
-            ingress,
+        Level1ShadowTraceBundle {
+            base: Level1TraceBundle {
+                public_base_crc32,
+                critical_overflow_count,
+                routine_coalesced_count,
+                records,
+                ingress,
+            },
+            shadow_ingress,
         },
         report.computed_hash,
     ))

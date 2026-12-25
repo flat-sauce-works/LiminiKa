@@ -113,13 +113,16 @@ impl<'a> ShadowTxGate<'a> {
         focus_id: SpaceId,
         hook: Option<&mut dyn ExecutorSlotHook>,
         hop_budget: &mut StepBudget,
+        record_ingress: bool,
     ) -> Result<StepOutcome, RuntimeError> {
         let mut delta = if self.confined {
             self.rt.confined_shadow_arena.take_slot(slot_idx)
         } else {
             self.rt.public_shadow_arena.take_slot(slot_idx)
         };
-        let res = self.rt.commit_delta(focus_id, &mut delta, hook, hop_budget);
+        let res = self
+            .rt
+            .commit_delta(focus_id, &mut delta, hook, hop_budget, record_ingress);
         if res.is_err() {
             delta.lifecycle.mark_disabled();
         }
@@ -278,7 +281,7 @@ impl Runtime {
         let final_res = {
             let mut gate = ShadowTxGate::new(self, is_confined_turn);
             match gate.stage_slot(0, focus_id, &stage_params, init) {
-                Ok(_) => gate.commit_slot(0, focus_id, hook, req.hop_budget),
+                Ok(_) => gate.commit_slot(0, focus_id, hook, req.hop_budget, true),
                 Err(err) => Err(err),
             }
         };
@@ -495,6 +498,7 @@ impl Runtime {
         delta: &mut StagedTurnDelta,
         mut hook: Option<&mut dyn ExecutorSlotHook>,
         caller_hop_budget: &mut StepBudget,
+        record_ingress: bool,
     ) -> Result<StepOutcome, RuntimeError> {
         self.verify_cas_precondition(focus_id, delta.precondition)?;
 
@@ -618,20 +622,24 @@ impl Runtime {
             .ok_or(RuntimeError::CasPreconditionFailed)?;
         let pulse = focus_exec.decision.pulse;
         // Single authoritative Active-commit ingress recording point (`0 B` alloc; unreachable on
-        // Phase 0/1/2a failures or Disabled shadow branches; strictly zone-separated under INV-09).
-        if !delta.is_confined && is_pulse_public_eligible(&pulse) {
-            let _ = self.obs.public_ingress_ring.record(delta.staged_ingress);
-        } else if !self.is_public_only_locked() {
-            let mut confined_entry = delta.staged_ingress;
-            if matches!(
-                confined_entry.event_kind,
-                IngressEventKind::PublicNominal
-                    | IngressEventKind::PublicTension
-                    | IngressEventKind::PublicEgress
-            ) {
-                confined_entry.event_kind = IngressEventKind::LocalConfined;
+        // Phase 0/1/2a failures or Disabled shadow branches; strictly zone-separated under INV-09;
+        // suppressed for `step_shadow_public`, which records its authoritative paired `PublicShadow`
+        // entry across both Active and Disabled verdicts).
+        if record_ingress {
+            if !delta.is_confined && is_pulse_public_eligible(&pulse) {
+                let _ = self.obs.public_ingress_ring.record(delta.staged_ingress);
+            } else if !self.is_public_only_locked() {
+                let mut confined_entry = delta.staged_ingress;
+                if matches!(
+                    confined_entry.event_kind,
+                    IngressEventKind::PublicNominal
+                        | IngressEventKind::PublicTension
+                        | IngressEventKind::PublicEgress
+                ) {
+                    confined_entry.event_kind = IngressEventKind::LocalConfined;
+                }
+                let _ = self.confined_ingress_ring.record(confined_entry);
             }
-            let _ = self.confined_ingress_ring.record(confined_entry);
         }
         let tension = focus_exec.decision.tension();
         let unfolded = std::mem::replace(

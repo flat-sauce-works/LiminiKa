@@ -46,7 +46,7 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 - Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`. Duplicate `kind` IDs are unconditionally rejected.
 - **Namespace Policy (`is_valid_section_kind`)**:
   - `0x0000..=0x00FF` (Core registry): zero-gap IDs `1`, `2`, and `3` only (`0` and `4..=0x00FF` fail closed).
-  - `0x0100..=0xFEFF` (Layer-local extension bands): `0x0100..` (`.lmnkl` state), `0x0300..` (`.lmnkc` calibration cache), and `0x0400..=0x0402` (`Trace` Level-1 skeleton & records).
+  - `0x0100..=0xFEFF` (Layer-local extension bands): `0x0100..` (`.lmnkl` state), `0x0300..` (`.lmnkc` calibration cache), and `0x0400..=0x0403` (`Trace` Level-1 skeleton, records, and optional width-4 public shadow ingress).
   - `0xFF00..=0xFFFF` (Reserved security): `0xFF01` (content hash) and `0xFF02` (signature) only (`0xFF03` reserved for future AEAD; all unknown `>= 0xFF00` IDs fail closed).
 
 ### 2.3 Canonical Section Kind Registry
@@ -59,7 +59,7 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 | `0x0100` | `SECTION_SPACE_STATE_META` | `Lv.3 codec` | Inner `.lmnkl` `SpaceStateMeta` (`64 B`, schema v1, naturally 8 B aligned: `last_seen_parent_epochs: [u32; 4]` `@32..48`, `bound_axis_count: u8` `@48`, `15 B` zero-enforced reserved `@49..64`) |
 | `0x0101` | `SECTION_DORMANT_PULSE` | `Lv.3 codec` | `.lmnkl` dormant `BoundaryPulse` snapshot (`64 B`) |
 | `0x0300..=0x0305` | `SECTION_CALIBRATION_*` | `adapters/llm` | `.lmnkc` Calibration v1 (`CONTAINER_PROFILE_CACHE`, `COMPILED_CACHE \| LOCAL`, `timestamp_epoch_sec == 0`): metadata + `tokenizer_hash`, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0305` SimHash hyperplanes |
-| `0x0400..=0x0402` | `SECTION_TRACE_*` | `Lv.3 codec` | Level-1 `Trace` (`CONTAINER_PROFILE_TRACE = 3`, `SNAPSHOT`, `timestamp_epoch_sec == 0`): `64 B` `TraceHeader`, `64 B` `ShadowTraceRecord`s, and `32 B` `IngressSkeletonEntry` array (opt-in Level-2 snapshots use independent PQ-self-framed `160 B` `LMR2` 2-tier DEK-wrap AEAD with `min_seal_scheme` over `LocalBlobStore`) |
+| `0x0400..=0x0403` | `SECTION_TRACE_*` | `Lv.3 codec` | Level-1 `Trace` (`CONTAINER_PROFILE_TRACE = 3`, `SNAPSHOT`, `timestamp_epoch_sec == 0`): `64 B` `TraceHeader` (`shadow_ing_count: u32` `@32..36`, `28 B` zero reserve `@36..64`), `64 B` `ShadowTraceRecord`s (`0x0401`), `32 B` `IngressSkeletonEntry` array (`0x0402`), and optional `1,216 B` `ShadowIngressSkeletonEntry` array (`0x0403`, omitted when `shadow_ing_count == 0`, strict 1:1 `step_index` bijection with `IngressEventKind::PublicShadow`) (opt-in Level-2 snapshots use independent PQ-self-framed `160 B` `LMR2` 2-tier DEK-wrap AEAD with `min_seal_scheme` over `LocalBlobStore`) |
 | `0xFF01` | `SECTION_KIND_CONTENT_HASH` | `Lv.0 / Lv.3 codec` | `40 B` `CryptoEnvelopeHeader` (`8 B`, `HashScheme::Blake3 = 1`) + `32 B` BLAKE3 content digest |
 | `0xFF02` | `SECTION_KIND_SIGNATURE` | `Lv.0 / Lv.3 codec` | `72 B` `CryptoEnvelopeHeader` (`8 B`, `SigScheme::Ed25519 = 1`) + `64 B` Ed25519 signature (`verify_strict`), bound to `0xFF01` and `sig_scheme_id` |
 

@@ -20,8 +20,9 @@ use core::hint::black_box;
 use std::fmt;
 
 use liminika_codec::{
-    IngressSkeletonEntry, Level1TraceBundle, ShadowTraceRecord, TraceChannel,
-    TraceProvenanceStatus, shadow_status_from_code,
+    IngressEventKind, IngressSkeletonEntry, Level1ShadowTraceBundle, Level1TraceBundle,
+    ShadowIngressSkeletonEntry, ShadowTraceRecord, TraceChannel, TraceProvenanceStatus,
+    shadow_status_from_code,
 };
 use liminika_liminal::{ShadowStatus, scrub_bytes_in_place};
 
@@ -254,6 +255,21 @@ impl PublicTraceStore {
             routine_coalesced_count: self.routine_coalesced_count,
             records: self.snapshot_records(),
             ingress,
+        }
+    }
+
+    /// Packages retained public trace records, `0x0402` ingress skeleton entries, and paired
+    /// `0x0403` width-4 public shadow ingress entries into a complete [`Level1ShadowTraceBundle`].
+    #[must_use]
+    pub fn to_level1_shadow_bundle(
+        &self,
+        public_base_crc32: u32,
+        ingress: Vec<IngressSkeletonEntry>,
+        shadow_ingress: Vec<ShadowIngressSkeletonEntry>,
+    ) -> Level1ShadowTraceBundle {
+        Level1ShadowTraceBundle {
+            base: self.to_level1_bundle(public_base_crc32, ingress),
+            shadow_ingress,
         }
     }
 }
@@ -490,12 +506,121 @@ impl Drop for ConfinedTraceStore {
     }
 }
 
+/// Fixed-capacity `0`-alloc public-zone [`ShadowIngressSkeletonEntry`] ring buffer (`0` confined
+/// entries; paired at identical capacity with [`PublicIngressRing`]).
+///
+/// Allocates its backing slice once on the heap via `vec![...; cap].into_boxed_slice()` (`0`
+/// inline stack array on [`crate::Runtime`], `0 B` per-turn heap growth), ensuring every retained
+/// `PublicShadow` entry in `0x0402` always retains its matching `0x0403` payload across arbitrary
+/// wrap-around.
+#[derive(Debug, Clone)]
+pub struct PublicShadowIngressRing {
+    entries: Box<[ShadowIngressSkeletonEntry]>,
+    head: usize,
+    len: usize,
+    total_recorded: u64,
+    dropped_count: u64,
+}
+
+impl Default for PublicShadowIngressRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PublicShadowIngressRing {
+    /// Allocates a fixed-capacity shadow ingress ring (`INGRESS_RING_DEFAULT_CAPACITY` slots).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(INGRESS_RING_DEFAULT_CAPACITY)
+    }
+
+    /// Allocates a fixed-capacity shadow ingress ring with `capacity.max(1)` slots on the heap.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            entries: vec![ShadowIngressSkeletonEntry::empty(); cap].into_boxed_slice(),
+            head: 0,
+            len: 0,
+            total_recorded: 0,
+            dropped_count: 0,
+        }
+    }
+
+    pub(crate) fn record_prevalidated(&mut self, entry: ShadowIngressSkeletonEntry) {
+        let cap = self.entries.len();
+        self.entries[self.head] = entry;
+        self.head = (self.head + 1) % cap;
+        self.total_recorded = self.total_recorded.saturating_add(1);
+        if self.len < cap {
+            self.len += 1;
+        } else {
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+    }
+
+    /// Returns the fixed slot capacity of this shadow ingress ring.
+    #[inline(always)]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns the number of currently retained shadow entries (`0..=self.capacity()`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when zero public shadow ingress entries are retained.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns cumulative public shadow ingress entries recorded since construction.
+    #[inline(always)]
+    #[must_use]
+    pub const fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+
+    /// Returns cumulative public shadow ingress entries overwritten due to wrap-around.
+    #[inline(always)]
+    #[must_use]
+    pub const fn dropped_count(&self) -> u64 {
+        self.dropped_count
+    }
+
+    /// Exports retained shadow entries with `step_index >= min_step_index` in chronological order.
+    #[must_use]
+    pub fn snapshot_from_step(&self, min_step_index: u64) -> Vec<ShadowIngressSkeletonEntry> {
+        let cap = self.entries.len();
+        if cap == 0 || self.len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.len);
+        let start = if self.len == cap { self.head } else { 0 };
+        for i in 0..self.len {
+            let entry = self.entries[(start + i) % cap];
+            if entry.step_index >= min_step_index {
+                out.push(entry);
+            }
+        }
+        out
+    }
+}
+
 /// Fixed-capacity `0`-alloc public-zone [`IngressSkeletonEntry`] ring buffer (`0` confined entries;
 /// strictly `0`-bit non-interfering under confined activity).
 ///
-/// Allocates its backing slice once directly on the heap via `vec![...; cap].into_boxed_slice()`
-/// (`0` stack staging, `0 B` per-turn heap growth), maintains monotonic `dropped_count`, and
-/// exports entries in strict oldest-to-newest chronological order even after wrap-around.
+/// Allocates its backing slice and equal-capacity [`PublicShadowIngressRing`] once directly on the
+/// heap via `vec![...; cap].into_boxed_slice()` (`0` stack staging, `0 B` per-turn heap growth),
+/// maintains monotonic `dropped_count`, and exports entries in strict oldest-to-newest
+/// chronological order with exact `0x0402`<->`0x0403` `step_index` bijection even after wrap-around.
 #[derive(Debug, Clone)]
 pub struct PublicIngressRing {
     entries: Box<[IngressSkeletonEntry]>,
@@ -503,6 +628,7 @@ pub struct PublicIngressRing {
     len: usize,
     total_recorded: u64,
     dropped_count: u64,
+    shadow: PublicShadowIngressRing,
 }
 
 impl Default for PublicIngressRing {
@@ -518,8 +644,8 @@ impl PublicIngressRing {
         Self::with_capacity(INGRESS_RING_DEFAULT_CAPACITY)
     }
 
-    /// Allocates a fixed-capacity public ingress ring with `capacity.max(1)` slots directly on
-    /// the heap (`0` stack staging).
+    /// Allocates a fixed-capacity public ingress ring and paired shadow ingress ring with
+    /// `capacity.max(1)` slots directly on the heap (`0` stack staging).
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         let cap = capacity.max(1);
@@ -529,12 +655,19 @@ impl PublicIngressRing {
             len: 0,
             total_recorded: 0,
             dropped_count: 0,
+            shadow: PublicShadowIngressRing::with_capacity(cap),
         }
     }
 
-    /// Records one committed public-zone [`IngressSkeletonEntry`] with strictly `0 B` heap
-    /// allocation, stamping its public-zone-isolated `step_index`.
+    /// Records one committed single-space public-zone [`IngressSkeletonEntry`] with strictly `0 B`
+    /// heap allocation, stamping its public-zone-isolated `step_index`.
+    ///
+    /// Rejects [`IngressEventKind::PublicShadow`] fail-closed (returns `false` without mutation);
+    /// width-4 public shadow turns must record atomically through [`Self::record_shadow`].
     pub fn record(&mut self, mut entry: IngressSkeletonEntry) -> bool {
+        if entry.event_kind == IngressEventKind::PublicShadow {
+            return false;
+        }
         entry.step_index = self.total_recorded;
         if entry.validate().is_err() {
             return false;
@@ -549,6 +682,61 @@ impl PublicIngressRing {
             self.dropped_count = self.dropped_count.saturating_add(1);
         }
         true
+    }
+
+    /// Atomically validates and records one [`IngressEventKind::PublicShadow`] header (`0x0402`)
+    /// paired with its lossless [`ShadowIngressSkeletonEntry`] (`0x0403`) at identical
+    /// `step_index`, strictly with `0 B` heap allocation and `INV-11` zero-mutation on failure.
+    pub fn record_shadow(
+        &mut self,
+        mut entry: IngressSkeletonEntry,
+        mut shadow: ShadowIngressSkeletonEntry,
+    ) -> bool {
+        if entry.event_kind != IngressEventKind::PublicShadow {
+            return false;
+        }
+        let step_index = self.total_recorded;
+        entry.step_index = step_index;
+        shadow.step_index = step_index;
+        if entry.validate().is_err()
+            || shadow.validate().is_err()
+            || entry.now_unix_sec != shadow.now_unix_sec
+            || entry.hop_budget != shadow.hop_budget
+        {
+            return false;
+        }
+        let cap = self.entries.len();
+        self.entries[self.head] = entry;
+        self.head = (self.head + 1) % cap;
+        self.total_recorded = self.total_recorded.saturating_add(1);
+        if self.len < cap {
+            self.len += 1;
+        } else {
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+        self.shadow.record_prevalidated(shadow);
+        true
+    }
+
+    /// Borrows the paired fixed-capacity [`PublicShadowIngressRing`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn shadow_ring(&self) -> &PublicShadowIngressRing {
+        &self.shadow
+    }
+
+    /// Exports all retained `0x0403` shadow ingress entries whose companion `0x0402` header is
+    /// still retained in this ring (guaranteeing exact 1:1 `step_index` bijection with zero
+    /// orphans even after ring wrap-around).
+    #[must_use]
+    pub fn snapshot_shadow_entries(&self) -> Vec<ShadowIngressSkeletonEntry> {
+        let cap = self.entries.len();
+        if cap == 0 || self.len == 0 {
+            return Vec::new();
+        }
+        let start = if self.len == cap { self.head } else { 0 };
+        let min_step = self.entries[start].step_index;
+        self.shadow.snapshot_from_step(min_step)
     }
 
     /// Returns the fixed slot capacity of this ring.
@@ -746,6 +934,9 @@ impl ConfinedIngressRing {
     /// Records one committed confined-zone [`IngressSkeletonEntry`] with strictly `0 B` heap
     /// allocation, stamping its confined-zone-isolated `step_index`.
     pub fn record(&mut self, mut entry: IngressSkeletonEntry) -> bool {
+        if entry.event_kind == IngressEventKind::PublicShadow {
+            return false;
+        }
         entry.step_index = self.total_recorded;
         if entry.validate().is_err() {
             return false;
@@ -971,5 +1162,98 @@ mod tests {
         assert_eq!(conf_ring.dropped_count(), 0);
         assert!(conf_ring.is_complete_from_genesis());
         assert!(conf_ring.snapshot_batch().is_empty());
+    }
+
+    #[test]
+    fn shadow_ingress_ring_wraparound_atomic_reject_and_bijection() {
+        use liminika_codec::ShadowBranchSkeleton;
+        use liminika_kernel::KernelInput;
+
+        let mut pub_ring = PublicIngressRing::with_capacity(4);
+        assert_eq!(pub_ring.shadow_ring().capacity(), 4);
+        assert!(pub_ring.shadow_ring().is_empty());
+
+        // Bare `record` rejects PublicShadow without mutating either ring.
+        let mut bare_shadow = IngressSkeletonEntry::empty();
+        bare_shadow.event_kind = IngressEventKind::PublicShadow;
+        assert!(!pub_ring.record(bare_shadow));
+        assert_eq!(pub_ring.total_recorded(), 0);
+        assert_eq!(pub_ring.shadow_ring().total_recorded(), 0);
+
+        // ConfinedIngressRing also rejects PublicShadow.
+        let mut conf_ring = ConfinedIngressRing::with_capacity(4);
+        assert!(!conf_ring.record(bare_shadow));
+        assert_eq!(conf_ring.total_recorded(), 0);
+
+        // `record_shadow` rejects invalid shadow entry or mismatched timestamp atomically (INV-11).
+        let empty_bad_sh = ShadowIngressSkeletonEntry::empty();
+        assert!(!pub_ring.record_shadow(bare_shadow, empty_bad_sh));
+        assert_eq!(pub_ring.total_recorded(), 0);
+        assert_eq!(pub_ring.shadow_ring().total_recorded(), 0);
+
+        let make_shadow = |ts: u64, space_id: u32, cost: u32| {
+            let mut ing = IngressSkeletonEntry::empty();
+            ing.now_unix_sec = ts;
+            ing.space_id = space_id;
+            ing.query_sig = 0x1000 + space_id;
+            ing.event_kind = IngressEventKind::PublicShadow;
+            ing.hop_budget = 4;
+
+            let mut sh = ShadowIngressSkeletonEntry::empty();
+            sh.now_unix_sec = ts;
+            sh.branch_count = 1;
+            sh.active_mask = 0b0001;
+            sh.hop_budget = 4;
+            sh.branches[0] = ShadowBranchSkeleton::from_public_branch_input(
+                space_id,
+                0x1000 + space_id,
+                cost,
+                700 + space_id,
+                false,
+                &KernelInput::empty(),
+            );
+            (ing, sh)
+        };
+
+        let (bad_ing, mut mismatch_sh) = make_shadow(1_000, 0, 10);
+        mismatch_sh.now_unix_sec = 9_999;
+        assert!(!pub_ring.record_shadow(bad_ing, mismatch_sh));
+        assert_eq!(pub_ring.total_recorded(), 0);
+        assert_eq!(pub_ring.shadow_ring().total_recorded(), 0);
+
+        // Wrap around capacity=4 across 12 interleaved single-space and PublicShadow turns:
+        // steps 0,2,4,6,8,10 are PublicShadow; steps 1,3,5,7,9,11 are PublicNominal.
+        // Retained window is steps 8, 9, 10, 11 -> snapshot_shadow_entries MUST return strictly
+        // steps 8 and 10 (zero orphans from steps 4, 6; zero missing payloads).
+        for step in 0..12u32 {
+            let ts = 2_000 + u64::from(step);
+            if step % 2 == 0 {
+                let (ing, sh) = make_shadow(ts, step % 3, 10 + step);
+                assert!(pub_ring.record_shadow(ing, sh));
+            } else {
+                let mut ing = IngressSkeletonEntry::empty();
+                ing.now_unix_sec = ts;
+                ing.space_id = step % 3;
+                ing.event_kind = IngressEventKind::PublicNominal;
+                assert!(pub_ring.record(ing));
+            }
+        }
+
+        assert_eq!(pub_ring.total_recorded(), 12);
+        assert_eq!(pub_ring.dropped_count(), 8);
+        assert_eq!(pub_ring.shadow_ring().total_recorded(), 6);
+        assert_eq!(pub_ring.shadow_ring().dropped_count(), 2);
+        assert_eq!(pub_ring.shadow_ring().len(), 4);
+
+        let retained_ing = pub_ring.snapshot_entries();
+        let retained_sh = pub_ring.snapshot_shadow_entries();
+        assert_eq!(retained_ing.len(), 4);
+        assert_eq!(retained_ing[0].step_index, 8);
+        assert_eq!(retained_ing[3].step_index, 11);
+        assert_eq!(retained_sh.len(), 2);
+        assert_eq!(retained_sh[0].step_index, 8);
+        assert_eq!(retained_sh[1].step_index, 10);
+        assert_eq!(retained_sh[0].now_unix_sec, retained_ing[0].now_unix_sec);
+        assert_eq!(retained_sh[1].now_unix_sec, retained_ing[2].now_unix_sec);
     }
 }

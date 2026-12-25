@@ -25,15 +25,17 @@ use liminika_liminal::{
 use liminika_runtime::{
     CounterNonceSource, CryptoError, DDMIN_MAP_JSON_SCHEMA_VERSION, DecayUnitSec,
     FirstDivergenceCell, GraphBlueprint, GraphError, HashAlgorithm, IngressEventKind,
-    IngressSkeletonEntry, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload,
-    MAX_LEVEL1_INGRESS_ENTRIES, MemoryBlobStore, NoopStateStore, PageLocator, PagerError,
-    ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
+    IngressSkeletonEntry, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1ReplayStep,
+    Level2ReplayPayload, MAX_LEVEL1_INGRESS_ENTRIES, MemoryBlobStore, NoopStateStore, PageLocator,
+    PagerError, ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
     SECTION_TRACE_HEADER, ShadowBranchRequest, ShadowStepRequest, ShadowTraceRecord, SimEvent,
     SimEventKind, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceBlueprint, SpaceId,
     StateSealCipher, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY,
     TRACE_FLAG_EGRESS_BLOCKED, TRACE_HEADER_BYTES, TRACE_HEADER_SCHEMA_V1, TRACE_ROUTINE_CAPACITY,
     TelemetryScope, TopologyGraph, TraceChannel, TraceCodecError, TraceProvenanceStatus,
-    VerifyError, WallClockSec, ddmin_minimize_bounded, decode_level1_trace_container,
+    TxLifecycleState, VerifyError, WallClockSec, ddmin_minimize_bounded,
+    ddmin_minimize_level1_trace, decode_level1_shadow_trace_container,
+    decode_level1_trace_container, encode_level1_shadow_trace_container,
     encode_level1_trace_container, find_first_divergence_cell, first_divergence_from_trace,
     format_ddmin_map_json, format_ddmin_map_mermaid, replay_level1_skeleton,
     replay_level2_sealed_snapshot, scrub_bytes, seal_container_sections_with_port, seal_slot_bytes,
@@ -415,13 +417,13 @@ fn trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub() {
     );
 
     let cipher = DeterministicTestCipher;
-    let l1_0 =
-        encode_level1_trace_container(&w0.to_level1_trace_bundle(), &cipher).expect("encode L1 w0");
-    let l1_n =
-        encode_level1_trace_container(&wn.to_level1_trace_bundle(), &cipher).expect("encode L1 wn");
+    let l1_0 = encode_level1_shadow_trace_container(&w0.to_level1_shadow_trace_bundle(), &cipher)
+        .expect("encode L1 w0");
+    let l1_n = encode_level1_shadow_trace_container(&wn.to_level1_shadow_trace_bundle(), &cipher)
+        .expect("encode L1 wn");
     assert_eq!(
         l1_0, l1_n,
-        "Level-1 LMNK trace+ingress bytes must be 0-bit NI"
+        "Level-1 LMNK trace+ingress+0x0403 shadow bytes must be 0-bit NI"
     );
 
     // 5. BroadcastProfile lockout scrubs ConfinedTraceStore AND ConfinedIngressRing irreversibly.
@@ -1180,4 +1182,442 @@ fn runtime_auto_ingress_ring_single_point_wraparound_ni_and_inv11_rollback() {
     for (idx, entry) in snap.iter().enumerate() {
         assert_eq!(entry.step_index, 6 + idx as u64);
     }
+}
+
+#[test]
+fn level1_public_shadow_replay_active_disabled_divergence_ddmin_and_ni() {
+    let bp = build_multi_parent_blueprint(2);
+    let origin = WallClockSec::new(1_770_000_000);
+    let tel = StaticTelemetrySource::new([2_048, 1_536]);
+    let cipher = DeterministicTestCipher;
+
+    let mut clean0 = KernelInput::empty();
+    clean0.scope = ScopeFrame::new(0b01, 0, 0);
+    clean0.observations[0].locality_sig = 0x10_10_10_10;
+    clean0.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    clean0.observations[0].confidence_q7 = 100;
+
+    let mut clean1 = clean0;
+    clean1.observations[0].locality_sig = 0x20_20_20_20;
+
+    let mut fault0 = clean0;
+    fault0.external_fault = true;
+
+    let mut sec_in = clean0;
+    sec_in.observations[0].policy_tag |= POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    sec_in.observations[0].restrict_mask |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+
+    let run_mixed_public_sequence = |rt: &mut Runtime, interleave_confined: bool| {
+        // Step 0: single-space public probe.
+        let _ = rt
+            .step_probe(
+                &liminika_runtime::SimulationProbe {
+                    focus_id: SpaceId(0),
+                    query_sig: 0x10_10_10_10,
+                    conflict_q7: 0,
+                    inject_secret: false,
+                    request_egress: false,
+                    hop_budget: 6,
+                    now_unix_sec: origin.saturating_add_sec(10),
+                },
+                &tel,
+            )
+            .expect("step 0 probe");
+
+        if interleave_confined {
+            let mut cb = StepBudget::new(4);
+            let _ = rt
+                .step_shadow_confined(
+                    ShadowStepRequest {
+                        branches: [
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(3),
+                                base_input: &sec_in,
+                                query_sig: 0x40_40_40_40,
+                                cost: 5,
+                                branch_tag: 900,
+                                masked: false,
+                            }),
+                            None,
+                            None,
+                            None,
+                        ],
+                        required_mask: 0,
+                        telemetry: &tel,
+                        hop_budget: &mut cb,
+                        now_unix_sec: origin.saturating_add_sec(12),
+                    },
+                    None,
+                )
+                .expect("confined active");
+        }
+
+        // Step 1: Active width-4 step_shadow_public (branch 0 wins on lower cost 10 < 25).
+        let mut b1 = StepBudget::new(6);
+        let out_act = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &clean0,
+                            query_sig: 0x10_10_10_10,
+                            cost: 10,
+                            branch_tag: 700,
+                            masked: false,
+                        }),
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(1),
+                            base_input: &clean1,
+                            query_sig: 0x20_20_20_20,
+                            cost: 25,
+                            branch_tag: 701,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                    ],
+                    required_mask: 0b0001,
+                    telemetry: &tel,
+                    hop_budget: &mut b1,
+                    now_unix_sec: origin.saturating_add_sec(20),
+                },
+                None,
+            )
+            .expect("step 1 shadow active");
+        assert_eq!(out_act.lifecycle, TxLifecycleState::Active);
+        assert_eq!(out_act.verdict.selected_slot(), Some(0));
+
+        // Phase-0 Err + Skip MUST record 0 ingress entries (INV-11).
+        let mut b_err = StepBudget::new(4);
+        assert!(
+            rt.step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &clean0,
+                            query_sig: 0x10_10_10_10,
+                            cost: 10,
+                            branch_tag: 710,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    required_mask: 0b0100,
+                    telemetry: &tel,
+                    hop_budget: &mut b_err,
+                    now_unix_sec: origin.saturating_add_sec(22),
+                },
+                None,
+            )
+            .is_err()
+        );
+        let _ = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [None, None, None, None],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut b_err,
+                    now_unix_sec: origin.saturating_add_sec(23),
+                },
+                None,
+            )
+            .expect("skip");
+
+        // Step 2: Disabled all-masked Evaluated verdict.
+        let mut b2 = StepBudget::new(6);
+        let out_mask = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &clean0,
+                            query_sig: 0x10_10_10_10,
+                            cost: 10,
+                            branch_tag: 720,
+                            masked: true,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut b2,
+                    now_unix_sec: origin.saturating_add_sec(30),
+                },
+                None,
+            )
+            .expect("step 2 shadow all-masked");
+        assert_eq!(out_mask.lifecycle, TxLifecycleState::Disabled);
+        assert_eq!(out_mask.verdict.status(), ShadowStatus::Evaluated);
+
+        if interleave_confined {
+            let mut cb = StepBudget::new(4);
+            let _ = rt
+                .step_shadow_confined(
+                    ShadowStepRequest {
+                        branches: [
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(4),
+                                base_input: &sec_in,
+                                query_sig: 0x50_50_50_50,
+                                cost: 8,
+                                branch_tag: 901,
+                                masked: true,
+                            }),
+                            None,
+                            None,
+                            None,
+                        ],
+                        required_mask: 0,
+                        telemetry: &tel,
+                        hop_budget: &mut cb,
+                        now_unix_sec: origin.saturating_add_sec(35),
+                    },
+                    None,
+                )
+                .expect("confined disabled");
+        }
+
+        // Step 3: Disabled required_mask Undefined verdict (external_fault on required branch 0).
+        let mut b3 = StepBudget::new(6);
+        let out_undef = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &fault0,
+                            query_sig: 0x10_10_10_10,
+                            cost: 5,
+                            branch_tag: 730,
+                            masked: false,
+                        }),
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(1),
+                            base_input: &clean1,
+                            query_sig: 0x20_20_20_20,
+                            cost: 15,
+                            branch_tag: 731,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                    ],
+                    required_mask: 0b0001,
+                    telemetry: &tel,
+                    hop_budget: &mut b3,
+                    now_unix_sec: origin.saturating_add_sec(40),
+                },
+                None,
+            )
+            .expect("step 3 shadow required undefined");
+        assert_eq!(out_undef.lifecycle, TxLifecycleState::Disabled);
+        assert_eq!(out_undef.verdict.status(), ShadowStatus::Undefined);
+    };
+
+    // 1 & 4. Paired-world 0-bit NI + bit-exact Level-1 replay across Active & Disabled shadow.
+    let mut rt_a = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_a");
+    let mut rt_b = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_b");
+    run_mixed_public_sequence(&mut rt_a, false);
+    run_mixed_public_sequence(&mut rt_b, true);
+
+    let bundle_a = rt_a.to_level1_shadow_trace_bundle();
+    let bundle_b = rt_b.to_level1_shadow_trace_bundle();
+    assert_eq!(bundle_a.base.ingress.len(), 4);
+    assert_eq!(bundle_a.shadow_ingress.len(), 3);
+    assert_eq!(bundle_a.base.records.len(), 3);
+
+    let l1_a = encode_level1_shadow_trace_container(&bundle_a, &cipher).expect("encode L1 A");
+    let l1_b = encode_level1_shadow_trace_container(&bundle_b, &cipher).expect("encode L1 B");
+    assert_eq!(l1_a, l1_b, "0x0400..=0x0403 bytes must be 0-bit NI");
+
+    let rep_a = replay_level1_skeleton(&bp, &l1_a, &cipher).expect("replay L1 A");
+    let rep_b = replay_level1_skeleton(&bp, &l1_b, &cipher).expect("replay L1 B");
+    assert!(rep_a.deterministic_match);
+    assert_eq!(rep_a.first_divergence, None);
+    assert_eq!(rep_a.steps_replayed, 4);
+    assert_eq!(rep_a.replayed_records, bundle_a.base.records);
+    assert_eq!(rep_a, rep_b);
+
+    // 2. Positive controls (Divergence): tamper 1 field in 0x0403 and 1 field in baseline record.
+    let mut tampered_0403 = bundle_a.clone();
+    tampered_0403.shadow_ingress[0].branches[0].cost = 999; // flips winner from slot 0 to slot 1
+    let l1_tampered_sh =
+        encode_level1_shadow_trace_container(&tampered_0403, &cipher).expect("encode tampered sh");
+    let rep_t_sh = replay_level1_skeleton(&bp, &l1_tampered_sh, &cipher).expect("replay tampered");
+    assert!(!rep_t_sh.deterministic_match);
+    let div_sh = rep_t_sh
+        .first_divergence
+        .expect("divergence on 0x0403 tamper");
+    assert_eq!(div_sh.step_index, 1);
+    assert_eq!(div_sh.space_id, 1);
+
+    let mut tampered_rec = bundle_a.clone();
+    tampered_rec.base.records[2].why_rejected_mask = 0b0011;
+    let l1_tampered_rec =
+        encode_level1_shadow_trace_container(&tampered_rec, &cipher).expect("encode tampered rec");
+    let rep_t_rec = replay_level1_skeleton(&bp, &l1_tampered_rec, &cipher).expect("replay t rec");
+    assert!(!rep_t_rec.deterministic_match);
+    let div_rec = rep_t_rec
+        .first_divergence
+        .expect("divergence on record tamper");
+    assert_eq!(div_rec.step_index, 3);
+    assert_eq!(div_rec.why_rejected_mask, 0b0001);
+    assert_eq!(
+        div_rec.primary_facet,
+        liminika_liminal::BoundaryFacet::INTEGRITY
+    );
+
+    // 3. Positive control (ddmin real shrinking on 10-step mixed single-space + PublicShadow L1).
+    let mut rt_dd = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_dd");
+    for idx in 0..10u64 {
+        let ts = origin.saturating_add_sec(100 + idx * 5);
+        if idx == 7 {
+            let mut b = StepBudget::new(6);
+            let _ = rt_dd
+                .step_shadow_public(
+                    ShadowStepRequest {
+                        branches: [
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(0),
+                                base_input: &fault0,
+                                query_sig: 0x10_10_10_10,
+                                cost: 5,
+                                branch_tag: 807,
+                                masked: false,
+                            }),
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(1),
+                                base_input: &clean1,
+                                query_sig: 0x20_20_20_20,
+                                cost: 15,
+                                branch_tag: 808,
+                                masked: false,
+                            }),
+                            None,
+                            None,
+                        ],
+                        required_mask: 0b0001,
+                        telemetry: &tel,
+                        hop_budget: &mut b,
+                        now_unix_sec: ts,
+                    },
+                    None,
+                )
+                .expect("trigger step 7");
+        } else if idx % 2 == 0 {
+            let _ = rt_dd
+                .step_probe(
+                    &liminika_runtime::SimulationProbe {
+                        focus_id: SpaceId((idx % 2) as u32),
+                        query_sig: 0x10_10_10_10,
+                        conflict_q7: 0,
+                        inject_secret: false,
+                        request_egress: false,
+                        hop_budget: 6,
+                        now_unix_sec: ts,
+                    },
+                    &tel,
+                )
+                .expect("noisy probe");
+        } else {
+            let mut b = StepBudget::new(6);
+            let _ = rt_dd
+                .step_shadow_public(
+                    ShadowStepRequest {
+                        branches: [
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(0),
+                                base_input: &clean0,
+                                query_sig: 0x10_10_10_10,
+                                cost: 10,
+                                branch_tag: 800 + idx as u32,
+                                masked: false,
+                            }),
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(1),
+                                base_input: &clean1,
+                                query_sig: 0x20_20_20_20,
+                                cost: 20,
+                                branch_tag: 810 + idx as u32,
+                                masked: false,
+                            }),
+                            None,
+                            None,
+                        ],
+                        required_mask: 0,
+                        telemetry: &tel,
+                        hop_budget: &mut b,
+                        now_unix_sec: ts,
+                    },
+                    None,
+                )
+                .expect("noisy active shadow");
+        }
+    }
+    let dd_l1 =
+        encode_level1_shadow_trace_container(&rt_dd.to_level1_shadow_trace_bundle(), &cipher)
+            .expect("encode 10-step dd L1");
+    let (decoded_dd, _) =
+        decode_level1_shadow_trace_container(&dd_l1, &cipher).expect("decode 10-step dd L1");
+    assert_eq!(decoded_dd.base.ingress.len(), 10);
+    assert_eq!(decoded_dd.shadow_ingress.len(), 5);
+
+    let shrunk = ddmin_minimize_level1_trace(&bp, &decoded_dd, 256, |recs, _| {
+        recs.iter()
+            .any(|r| r.shadow_status == ShadowStatus::Undefined.code())
+    })
+    .expect("ddmin shrink");
+    assert_eq!(shrunk.original_len, 10);
+    assert_eq!(shrunk.minimal_events.len(), 1);
+    assert!(!shrunk.truncated);
+    assert!(shrunk.probes_executed > 0);
+    assert_eq!(shrunk.minimal_events[0].ingress.step_index, 7);
+    assert_eq!(
+        shrunk.minimal_events[0].ingress.event_kind,
+        IngressEventKind::PublicShadow
+    );
+    assert!(shrunk.minimal_events[0].shadow.is_some());
+
+    // Re-encode the minimized subset into a valid 0x0400..=0x0403 container and verify replay.
+    let min_bundle = Level1ReplayStep::to_shadow_bundle(
+        decoded_dd.base.public_base_crc32,
+        Vec::new(),
+        &shrunk.minimal_events,
+    );
+    let min_l1 = encode_level1_shadow_trace_container(&min_bundle, &cipher).expect("encode min L1");
+    let min_rep = replay_level1_skeleton(&bp, &min_l1, &cipher).expect("replay min L1");
+    assert_eq!(min_rep.steps_replayed, 1);
+    assert_eq!(min_rep.replayed_records.len(), 1);
+    let min_div = first_divergence_from_trace(&min_rep.replayed_records).expect("min undefined");
+    assert_eq!(min_div.observed_lacuna, Lacuna::Undefined);
+    assert_eq!(min_div.why_rejected_mask, 0b0001);
 }

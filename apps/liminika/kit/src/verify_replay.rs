@@ -12,7 +12,7 @@ use liminika_platform_fs::FsSlotStore;
 use liminika_runtime::{
     ConfinedReplaySnapshot, GraphBlueprint, IntegrityPolicy, Level1ReplayReport,
     Level2ReplayPayload, Runtime, SimulationReport, SlotKek, TelemetryScope, TopologyGraph,
-    VerifiedPackage, encode_level1_trace_container, format_ddmin_map_json,
+    VerifiedPackage, encode_level1_shadow_trace_container, format_ddmin_map_json,
     format_ddmin_map_mermaid, replay_level1_skeleton, replay_level2_sealed_snapshot,
     simulate_lmnk_source_with_graph, simulate_verified_package, store_level2_replay_blob,
 };
@@ -91,14 +91,15 @@ pub fn simulate_package_file(
 }
 
 /// Captures the public-zone trace store and automatically recorded public ingress skeleton ring
-/// from `runtime` and encodes a BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`)
-/// container without requiring callers to assemble `Vec<IngressSkeletonEntry>` manually.
+/// (including optional `0x0403` width-4 public shadow ingress) from `runtime` and encodes a
+/// BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container without requiring
+/// callers to assemble ingress vectors manually.
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] if record ceilings or wire validation fail.
 pub fn seal_level1_trace_from_runtime(runtime: &Runtime) -> Result<Vec<u8>, KitError> {
-    let bundle = runtime.to_level1_trace_bundle();
-    Ok(encode_level1_trace_container(
+    let bundle = runtime.to_level1_shadow_trace_bundle();
+    Ok(encode_level1_shadow_trace_container(
         &bundle,
         &AuditedCryptoProvider,
     )?)

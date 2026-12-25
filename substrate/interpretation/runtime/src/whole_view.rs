@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use liminika_codec::Level1TraceBundle;
+use liminika_codec::{Level1ShadowTraceBundle, Level1TraceBundle};
 use liminika_liminal::{BoundaryPulse, Lacuna, LogicalEpoch, Q7_UNIT};
 
 use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
@@ -109,6 +109,18 @@ impl<'a> WholeView<'a> {
         self.obs.public_trace_store.to_level1_bundle(
             self.obs.pager.graph().public_base_crc32(),
             self.obs.public_ingress_ring.snapshot_entries(),
+        )
+    }
+
+    /// Packages the public trace store, `0x0402` ingress skeleton, and paired `0x0403` width-4
+    /// public shadow ingress into a complete [`Level1ShadowTraceBundle`] (`0` confined entries in
+    /// both scopes).
+    #[must_use]
+    pub fn to_level1_shadow_trace_bundle(&self) -> Level1ShadowTraceBundle {
+        self.obs.public_trace_store.to_level1_shadow_bundle(
+            self.obs.pager.graph().public_base_crc32(),
+            self.obs.public_ingress_ring.snapshot_entries(),
+            self.obs.public_ingress_ring.snapshot_shadow_entries(),
         )
     }
 

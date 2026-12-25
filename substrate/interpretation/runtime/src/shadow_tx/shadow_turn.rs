@@ -7,7 +7,10 @@
 
 use std::sync::Arc;
 
-use liminika_codec::{ShadowTraceRecord, TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus};
+use liminika_codec::{
+    IngressEventKind, IngressSkeletonEntry, ShadowBranchSkeleton, ShadowIngressSkeletonEntry,
+    ShadowTraceRecord, TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus,
+};
 use liminika_core::TraceBank;
 use liminika_kernel::{KernelInput, LANE_FLAG_EGRESS_PATH, SpaceTopology, StepBudget};
 use liminika_liminal::{
@@ -15,10 +18,11 @@ use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch, MAX_PORTS,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS,
-    PortObservation, PublicShadowFrame, Q7_MAX, Q7_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    RESTRICT_UPWARD_TAINT_MASK, SHADOW_BRANCH_FLAG_BYPASS_OK, SHADOW_BRANCH_FLAG_CONFINED,
-    SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED, SHADOW_MAX_BRANCHES, ScopeFrame,
-    ShadowBranch, ShadowError, ShadowStatus, TemporalKind, pack_pulse_state,
+    PortObservation, PublicShadowFrame, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY,
+    RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, SHADOW_BRANCH_FLAG_BYPASS_OK,
+    SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
+    SHADOW_MAX_BRANCHES, ScopeFrame, ShadowBranch, ShadowError, ShadowStatus, TemporalKind,
+    pack_pulse_state, restrict_blocks_egress,
 };
 
 use crate::clock::WallClockSec;
@@ -96,12 +100,17 @@ impl Runtime {
                     ));
                 }
             } else {
+                let any_conf_obs = branch.base_input.observations.iter().any(|obs| {
+                    obs.tags()
+                        .has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+                        || restrict_blocks_egress(obs.restrict_mask)
+                });
                 let is_pub = is_space_public_eligible(
                     node.is_local_only,
                     node.transitive_tags,
                     node.transitive_restrict,
                 );
-                if !is_pub || has_conf_in {
+                if !is_pub || has_conf_in || any_conf_obs {
                     return Err(RuntimeError::ConfidentialInputInPortableSpace(
                         branch.focus_id,
                     ));
@@ -253,6 +262,7 @@ impl Runtime {
             });
         }
 
+        let initial_hop_budget = req.hop_budget.remaining().clamp(1, 16);
         let (verdict, winner_focus, committed) = {
             let mut gate = ShadowTxGate::new(self, false);
             let (shadow_branches, branch_focus_ids) =
@@ -262,13 +272,21 @@ impl Runtime {
             let verdict = frame.select_best();
             if let Some(winner_slot) = verdict.selected_slot() {
                 let w = winner_slot as usize;
-                let outcome = gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget)?;
+                let outcome =
+                    gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget, false)?;
                 (verdict, branch_focus_ids[w], Some(outcome))
             } else {
                 let fallback_idx = active_mask.trailing_zeros() as usize;
                 (verdict, branch_focus_ids[fallback_idx], None)
             }
         };
+
+        let (pub_ingress, shadow_ingress) =
+            build_public_shadow_ingress_pair(&req, active_mask, initial_hop_budget);
+        let _ = self
+            .obs
+            .public_ingress_ring
+            .record_shadow(pub_ingress, shadow_ingress);
 
         self.record_shadow_verdict_trace(ShadowVerdictTrace {
             space_id: winner_focus,
@@ -346,7 +364,8 @@ impl Runtime {
             let verdict = frame.select_best();
             if let Some(winner_slot) = verdict.selected_slot() {
                 let w = winner_slot as usize;
-                let outcome = gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget)?;
+                let outcome =
+                    gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget, true)?;
                 (verdict, branch_focus_ids[w], Some(outcome))
             } else {
                 let fallback_idx = active_mask.trailing_zeros() as usize;
@@ -621,6 +640,70 @@ impl Runtime {
     }
 }
 
+fn build_public_shadow_ingress_pair(
+    req: &ShadowStepRequest<'_>,
+    active_mask: u8,
+    initial_hop_budget: u8,
+) -> (IngressSkeletonEntry, ShadowIngressSkeletonEntry) {
+    let mut shadow = ShadowIngressSkeletonEntry::empty();
+    shadow.now_unix_sec = req.now_unix_sec.raw();
+    shadow.branch_count = active_mask.count_ones() as u8;
+    shadow.active_mask = active_mask;
+    shadow.required_mask = req.required_mask;
+    shadow.hop_budget = initial_hop_budget;
+    let raw_loads = req.telemetry.sample_q15();
+    shadow.telemetry_loads_q15 = [raw_loads[0].min(Q15_UNIT), raw_loads[1].min(Q15_UNIT)];
+    let raw_faults = req.telemetry.faults();
+    shadow.telemetry_fault_mask = u8::from(raw_faults[0]) | (u8::from(raw_faults[1]) << 1);
+
+    let mut first_focus = 0u32;
+    let mut first_sig = 0u32;
+    let mut first_seen = false;
+    let mut max_conflict_q7 = 0u8;
+    for i in 0..SHADOW_MAX_BRANCHES {
+        let Some(branch) = req.branches[i].as_ref() else {
+            continue;
+        };
+        if !first_seen {
+            first_focus = branch.focus_id.0;
+            first_sig = branch.query_sig;
+            first_seen = true;
+        }
+        shadow.branches[i] = ShadowBranchSkeleton::from_public_branch_input(
+            branch.focus_id.0,
+            branch.query_sig,
+            branch.cost,
+            branch.branch_tag,
+            branch.masked,
+            branch.base_input,
+        );
+        let mut scan = branch.base_input.scope.active_mask();
+        while scan != 0 {
+            let p = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            if p < MAX_PORTS {
+                let c = branch.base_input.observations[p].conflict_q7.min(Q7_MAX);
+                if c > max_conflict_q7 {
+                    max_conflict_q7 = c;
+                }
+            }
+        }
+    }
+
+    let ingress = IngressSkeletonEntry {
+        step_index: 0,
+        now_unix_sec: req.now_unix_sec.raw(),
+        space_id: first_focus,
+        query_sig: first_sig,
+        event_kind: IngressEventKind::PublicShadow,
+        conflict_q7: max_conflict_q7,
+        hop_budget: initial_hop_budget,
+        flags: 0,
+        reserved_u32: 0,
+    };
+    (ingress, shadow)
+}
+
 pub(crate) fn seed_all_timeless_anchors(pager: &mut PageManager) {
     let anchors: Vec<(SpaceId, BoundaryPulse)> = (0..pager.graph().len())
         .filter_map(|idx| {
@@ -749,5 +832,381 @@ fn summarize_probe_outcome(
         tension_q7: outcome.pulse.tension_q7,
         local_epoch: outcome.pulse.epoch_id.raw(),
         unfolded_count: outcome.unfolded_children.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::DecayUnitSec;
+    use crate::shadow_tx::ShadowBranchRequest;
+    use crate::state_store::NoopStateStore;
+    use crate::telemetry::StaticTelemetrySource;
+    use crate::topology_graph::{GraphBlueprint, PageLocator, SpaceBlueprint};
+    use liminika_kernel::{
+        KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
+        ResidualPolicy, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    };
+    use liminika_liminal::PolicyTag;
+
+    fn unit_bp() -> GraphBlueprint {
+        let mut pub_topo = SpaceTopology::empty();
+        pub_topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        pub_topo.port_count = 2;
+        pub_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        pub_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        pub_topo.recompute_masks();
+        pub_topo.lane_count = 1;
+        pub_topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
+
+        let mut sec_topo = SpaceTopology::empty();
+        sec_topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        sec_topo.port_count = 1;
+        sec_topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            PORT_ROLE_ANCHOR,
+        );
+        sec_topo.recompute_masks();
+        sec_topo.lane_count = 1;
+        sec_topo.lanes[0] = LaneSpec::new(0b01, 0b01, 64, LANE_FLAG_BYPASS_OK);
+
+        let bounds = [
+            PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+            PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+        ];
+        let residual = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
+        GraphBlueprint {
+            spaces: vec![
+                SpaceBlueprint {
+                    name: "pub_a".to_string(),
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0x11_11_11_11,
+                    space_tag: 1,
+                    topology: pub_topo,
+                    bound_specs: bounds,
+                    residual,
+                    page_locator: PageLocator {
+                        blueprint_rel: "pub_a.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: None,
+                },
+                SpaceBlueprint {
+                    name: "pub_b".to_string(),
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0x22_22_22_22,
+                    space_tag: 2,
+                    topology: pub_topo,
+                    bound_specs: bounds,
+                    residual,
+                    page_locator: PageLocator {
+                        blueprint_rel: "pub_b.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: None,
+                },
+                SpaceBlueprint {
+                    name: "conf_c".to_string(),
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: true,
+                    locality_sig_hint: 0x33_33_33_33,
+                    space_tag: 3,
+                    topology: sec_topo,
+                    bound_specs: bounds,
+                    residual,
+                    page_locator: PageLocator {
+                        blueprint_rel: "conf_c.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: None,
+                },
+            ],
+            cross_links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn step_shadow_public_active_disabled_err_skip_and_broadcast_lock_symmetry() {
+        let bp = unit_bp();
+        let origin = WallClockSec::new(1_770_000_000);
+        let tel = StaticTelemetrySource::new([1_024, 1_024]);
+        let mut rt = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            8,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("rt");
+
+        let mut clean = KernelInput::empty();
+        clean.scope = ScopeFrame::new(0b01, 0, 0);
+        clean.observations[0].locality_sig = 0x11_11_11_11;
+        clean.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        clean.observations[0].confidence_q7 = 100;
+
+        // 1. Skip (active_mask == 0) records 0 ingress entries.
+        let mut b = StepBudget::new(4);
+        let skip = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [None, None, None, None],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(5),
+                },
+                None,
+            )
+            .expect("skip");
+        assert_eq!(skip.verdict.status(), ShadowStatus::Skip);
+        assert_eq!(rt.public_ingress_ring().total_recorded(), 0);
+        assert_eq!(rt.public_ingress_ring().shadow_ring().total_recorded(), 0);
+
+        // 2. Phase-0 Err (invalid required_mask and inactive-port secret) records 0 entries.
+        let mut b_err = StepBudget::new(4);
+        assert_eq!(
+            rt.step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &clean,
+                            query_sig: 0x11_11_11_11,
+                            cost: 10,
+                            branch_tag: 1,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    required_mask: 0b0010,
+                    telemetry: &tel,
+                    hop_budget: &mut b_err,
+                    now_unix_sec: origin.saturating_add_sec(6),
+                },
+                None,
+            )
+            .unwrap_err(),
+            RuntimeError::Shadow(ShadowError::InvalidRequiredMask)
+        );
+        let mut inactive_secret = clean;
+        inactive_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
+        assert_eq!(
+            rt.step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &inactive_secret,
+                            query_sig: 0x11_11_11_11,
+                            cost: 10,
+                            branch_tag: 1,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut b_err,
+                    now_unix_sec: origin.saturating_add_sec(7),
+                },
+                None,
+            )
+            .unwrap_err(),
+            RuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+        );
+        assert_eq!(rt.public_ingress_ring().total_recorded(), 0);
+
+        // 3. Active verdict records strictly 1 PublicShadow entry (no duplicate single-space).
+        let mut b_act = StepBudget::new(5);
+        let act = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &clean,
+                            query_sig: 0x11_11_11_11,
+                            cost: 10,
+                            branch_tag: 100,
+                            masked: false,
+                        }),
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(1),
+                            base_input: &clean,
+                            query_sig: 0x22_22_22_22,
+                            cost: 20,
+                            branch_tag: 101,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                    ],
+                    required_mask: 0b0001,
+                    telemetry: &tel,
+                    hop_budget: &mut b_act,
+                    now_unix_sec: origin.saturating_add_sec(10),
+                },
+                None,
+            )
+            .expect("active");
+        assert_eq!(act.lifecycle, TxLifecycleState::Active);
+        assert_eq!(rt.public_ingress_ring().total_recorded(), 1);
+        assert_eq!(rt.public_ingress_ring().shadow_ring().total_recorded(), 1);
+
+        // 4. Disabled verdicts (all-masked Evaluated + required_mask fault Undefined) each record 1.
+        let mut b_mask = StepBudget::new(5);
+        let masked_out = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &clean,
+                            query_sig: 0x11_11_11_11,
+                            cost: 10,
+                            branch_tag: 200,
+                            masked: true,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut b_mask,
+                    now_unix_sec: origin.saturating_add_sec(15),
+                },
+                None,
+            )
+            .expect("all-masked");
+        assert_eq!(masked_out.lifecycle, TxLifecycleState::Disabled);
+        assert_eq!(rt.public_ingress_ring().total_recorded(), 2);
+
+        let mut fault_in = clean;
+        fault_in.external_fault = true;
+        let mut b_req = StepBudget::new(5);
+        let req_abort = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &fault_in,
+                            query_sig: 0x11_11_11_11,
+                            cost: 10,
+                            branch_tag: 300,
+                            masked: false,
+                        }),
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(1),
+                            base_input: &clean,
+                            query_sig: 0x22_22_22_22,
+                            cost: 5,
+                            branch_tag: 301,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                    ],
+                    required_mask: 0b0001,
+                    telemetry: &tel,
+                    hop_budget: &mut b_req,
+                    now_unix_sec: origin.saturating_add_sec(20),
+                },
+                None,
+            )
+            .expect("required abort");
+        assert_eq!(req_abort.lifecycle, TxLifecycleState::Disabled);
+        assert_eq!(req_abort.verdict.status(), ShadowStatus::Undefined);
+        assert_eq!(rt.public_ingress_ring().total_recorded(), 3);
+        assert_eq!(rt.public_ingress_ring().shadow_ring().total_recorded(), 3);
+
+        // 5. Under BroadcastProfile lock: public shadow continues recording cleanly; confined denied.
+        let _profile = rt.lock_broadcast_profile();
+        let mut b_lock = StepBudget::new(4);
+        assert!(matches!(
+            rt.step_shadow_confined(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(2),
+                            base_input: &clean,
+                            query_sig: 0x33_33_33_33,
+                            cost: 10,
+                            branch_tag: 400,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut b_lock,
+                    now_unix_sec: origin.saturating_add_sec(25),
+                },
+                None,
+            ),
+            Err(RuntimeError::BroadcastLockoutActive(SpaceId(2)))
+        ));
+        assert_eq!(rt.public_ingress_ring().total_recorded(), 3);
+
+        let after_lock = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &clean,
+                            query_sig: 0x11_11_11_11,
+                            cost: 10,
+                            branch_tag: 500,
+                            masked: false,
+                        }),
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(1),
+                            base_input: &clean,
+                            query_sig: 0x22_22_22_22,
+                            cost: 5,
+                            branch_tag: 501,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                    ],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut b_lock,
+                    now_unix_sec: origin.saturating_add_sec(30),
+                },
+                None,
+            )
+            .expect("public shadow after broadcast lock");
+        assert_eq!(after_lock.lifecycle, TxLifecycleState::Active);
+        assert_eq!(rt.public_ingress_ring().total_recorded(), 4);
+        assert_eq!(rt.public_ingress_ring().shadow_ring().total_recorded(), 4);
     }
 }

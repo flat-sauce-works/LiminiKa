@@ -21,8 +21,9 @@ use liminika_liminal::{
 };
 use liminika_runtime::{
     DecayUnitSec, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, NoopStateStore, PageLocator,
-    PagerError, Runtime, RuntimeError, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
-    StaticTelemetrySource, StepRequest, WallClockSec,
+    PagerError, Runtime, RuntimeError, ShadowBranchRequest, ShadowStepRequest, SlotHookError,
+    SlotHookErrorKind, SpaceBlueprint, SpaceId, StaticTelemetrySource, StepRequest,
+    TxLifecycleState, WallClockSec,
 };
 
 thread_local! {
@@ -370,8 +371,85 @@ fn nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes() {
         Some(&mut fail_hook),
     );
 
+    // 3. `step_shadow_public` (Active + Disabled all-masked + Disabled required_mask abort)
+    //    recording into pre-allocated `PublicIngressRing` + `PublicShadowIngressRing` +
+    //    `PublicTraceStore` MUST allocate strictly 0 B heap.
+    let mut b_sh_act = StepBudget::new(4);
+    let sh_act = rt.step_shadow_public(
+        ShadowStepRequest {
+            branches: [
+                Some(ShadowBranchRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &nominal,
+                    query_sig: 0x11_22_33_44,
+                    cost: 10,
+                    branch_tag: 1,
+                    masked: false,
+                }),
+                Some(ShadowBranchRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &nominal_child,
+                    query_sig: 0xAA_BB_CC_DD,
+                    cost: 20,
+                    branch_tag: 2,
+                    masked: false,
+                }),
+                None,
+                None,
+            ],
+            required_mask: 0b0001,
+            telemetry: &tel,
+            hop_budget: &mut b_sh_act,
+            now_unix_sec: origin.saturating_add_sec(23),
+        },
+        None,
+    );
+    let mut fault_in = nominal;
+    fault_in.external_fault = true;
+    let mut b_sh_dis = StepBudget::new(4);
+    let sh_dis = rt.step_shadow_public(
+        ShadowStepRequest {
+            branches: [
+                Some(ShadowBranchRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &fault_in,
+                    query_sig: 0x11_22_33_44,
+                    cost: 10,
+                    branch_tag: 3,
+                    masked: false,
+                }),
+                Some(ShadowBranchRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &nominal_child,
+                    query_sig: 0xAA_BB_CC_DD,
+                    cost: 20,
+                    branch_tag: 4,
+                    masked: true,
+                }),
+                None,
+                None,
+            ],
+            required_mask: 0b0001,
+            telemetry: &tel,
+            hop_budget: &mut b_sh_dis,
+            now_unix_sec: origin.saturating_add_sec(24),
+        },
+        None,
+    );
+
     let (calls, bytes) = guard.snapshot();
     drop(guard);
+
+    assert_eq!(sh_act.expect("sh_act").lifecycle, TxLifecycleState::Active);
+    assert_eq!(
+        sh_dis.expect("sh_dis").lifecycle,
+        TxLifecycleState::Disabled
+    );
+    assert_eq!(
+        rt.public_ingress_ring().shadow_ring().total_recorded(),
+        2,
+        "both Active and Disabled step_shadow_public turns must record at 0 B heap"
+    );
 
     assert_eq!(
         e_unknown.err(),

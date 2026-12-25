@@ -44,16 +44,16 @@ use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
 use liminika_platform_net::LoopbackTransportConfig;
 #[cfg(feature = "llama")]
 use liminika_runtime::{
-    Action, AgeEpochs, AxisId, Clearance, Commit, JunctionMatchInfo, KernelInput,
-    LACUNA_CODE_EXTERIOR, NetError, PortObservation, Q7_MAX, Runtime, ScopeFrame, StepBudget,
-    StepRequest,
+    Action, AgeEpochs, AxisId, Clearance, Commit, JunctionMatchInfo, LACUNA_CODE_EXTERIOR,
+    NetError, PortObservation, Q7_MAX, Runtime, StepRequest,
 };
 use liminika_runtime::{
-    DecayUnitSec, HashAlgorithm, HumanExportWitness, IntegrityPolicy,
-    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore, MapFilter,
-    PersistenceMode, RawSlotStore, RootDomain, SEAL_SCHEME_XCHACHA20_POLY1305, SimulationProbe,
-    SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceId,
-    StateLoadExpectation, StateSealCipher, StaticTelemetrySource, TelemetryScope, TraceCodecError,
+    DecayUnitSec, HashAlgorithm, HumanExportWitness, IntegrityPolicy, KernelInput,
+    LACUNA_CODE_INTERIOR, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore,
+    MapFilter, PersistenceMode, RawSlotStore, RootDomain, SEAL_SCHEME_XCHACHA20_POLY1305,
+    ScopeFrame, ShadowBranchRequest, ShadowStepRequest, SimulationProbe, SlotHealth, SlotId,
+    SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceId, StateLoadExpectation,
+    StateSealCipher, StaticTelemetrySource, StepBudget, TelemetryScope, TraceCodecError,
     VerifyError, WallClockSec, compute_space_binding_blake3, seal_slot_bytes,
     unseal_level2_replay_snapshot, unseal_slot_bytes,
 };
@@ -381,7 +381,51 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
             &replay_tel,
         )
         .expect("public tension probe 2");
-    assert_eq!(rt.public_whole_view().public_ingress_ring().len(), 2);
+    let mut sh_in = KernelInput::empty();
+    sh_in.scope = ScopeFrame::new(0b01, 0, 0);
+    sh_in.observations[0].locality_sig = 0x11_22_33_44;
+    sh_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    sh_in.observations[0].confidence_q7 = 100;
+    let mut sh_budget = StepBudget::new(4);
+    let _ = rt
+        .step_shadow_public(
+            ShadowStepRequest {
+                branches: [
+                    Some(ShadowBranchRequest {
+                        focus_id: SpaceId(1),
+                        base_input: &sh_in,
+                        query_sig: 0x11_22_33_44,
+                        cost: 10,
+                        branch_tag: 1,
+                        masked: false,
+                    }),
+                    Some(ShadowBranchRequest {
+                        focus_id: SpaceId(1),
+                        base_input: &sh_in,
+                        query_sig: 0x11_22_33_44,
+                        cost: 20,
+                        branch_tag: 2,
+                        masked: false,
+                    }),
+                    None,
+                    None,
+                ],
+                required_mask: 0b0001,
+                telemetry: &replay_tel,
+                hop_budget: &mut sh_budget,
+                now_unix_sec: WallClockSec::new(1_030),
+            },
+            None,
+        )
+        .expect("public shadow turn recorded into 0x0403");
+    assert_eq!(rt.public_whole_view().public_ingress_ring().len(), 3);
+    assert_eq!(
+        rt.public_whole_view()
+            .public_ingress_ring()
+            .shadow_ring()
+            .len(),
+        1
+    );
     assert!(
         rt.public_whole_view()
             .public_ingress_ring()
@@ -398,7 +442,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     let l1_rep = replay_level1_container(&session_checked.blueprint, &l1_bytes)
         .expect("replay auto L1 container");
     assert!(l1_rep.deterministic_match);
-    assert_eq!(l1_rep.steps_replayed, 2);
+    assert_eq!(l1_rep.steps_replayed, 3);
 
     let blob_store = open_fs_slot_store(&dir.join("replay_blobs")).expect("open blob store");
     let l2_kek = test_kek(0x77);

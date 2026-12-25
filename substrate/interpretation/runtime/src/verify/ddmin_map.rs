@@ -12,7 +12,10 @@
 
 use std::fmt::Write as _;
 
-use liminika_codec::{RootDomain, TRACE_NO_SLOT, TraceProvenanceStatus};
+use liminika_codec::{
+    GraphBlueprint, Level1ShadowTraceBundle, RootDomain, ShadowTraceRecord, TRACE_NO_SLOT,
+    TraceProvenanceStatus,
+};
 use liminika_liminal::{Lacuna, ShadowStatus};
 
 /// Current structured `ddmin --map` JSON schema version (`1`).
@@ -85,9 +88,13 @@ fn sanitize_cell_for_scope(
     Some(sanitized)
 }
 
+use crate::runtime::RuntimeError;
 use crate::telemetry_map::{TelemetryScope, is_space_public_eligible};
 use crate::topology_graph::{SpaceId, TopologyGraph};
-use crate::verify::{FirstDivergenceCell, SimulationReport, escape_json};
+use crate::verify::{
+    DerivationStep, FirstDivergenceCell, Level1ReplayStep, SimulationReport, VerifyError,
+    escape_json, replay_level1_steps_internal,
+};
 
 /// Hard upper bound on input events accepted by bounded single-run `ddmin --map`.
 pub const MAX_DDMIN_STEPS: usize = 256;
@@ -211,6 +218,48 @@ where
 {
     let rep = ddmin_minimize_bounded(events, MAX_DDMIN_STEPS, max_evals, fails);
     (rep.minimal_events, rep.probes_executed as usize)
+}
+
+/// Runs bounded single-run `ddmin` shrinking directly over a decoded Level-1 trace bundle
+/// (supporting both single-space `0x0402` and width-4 `PublicShadow` `0x0403` turns without
+/// breaking `step_index` linkage).
+///
+/// Each probe replays the candidate [`Level1ReplayStep`] subsequence on a fresh isolated
+/// [`crate::Runtime`] and evaluates `predicate(&replayed_records, &derivations)`.
+///
+/// # Errors
+/// Returns [`VerifyError`] on empty ingress, topology CRC32 mismatch, or malformed `0x0402`<->
+/// `0x0403` pairing.
+pub fn ddmin_minimize_level1_trace<F>(
+    bp: &GraphBlueprint,
+    bundle: &Level1ShadowTraceBundle,
+    max_evals: usize,
+    mut predicate: F,
+) -> Result<DdminRunReport<Level1ReplayStep>, VerifyError>
+where
+    F: FnMut(&[ShadowTraceRecord], &[DerivationStep]) -> bool,
+{
+    if bundle.base.ingress.is_empty() {
+        return Err(VerifyError::EmptyIngress);
+    }
+    let graph = TopologyGraph::from_blueprint(bp).map_err(RuntimeError::from)?;
+    let observed_crc = graph.public_base_crc32();
+    if bundle.base.public_base_crc32 != observed_crc {
+        return Err(VerifyError::TopologyBaseMismatch {
+            expected_crc32: bundle.base.public_base_crc32,
+            observed_crc32: observed_crc,
+        });
+    }
+    let steps = Level1ReplayStep::from_bundle(bundle)?;
+    Ok(ddmin_minimize_bounded(
+        &steps,
+        MAX_DDMIN_STEPS,
+        max_evals.min(MAX_DDMIN_EVALUATIONS),
+        |sub| match replay_level1_steps_internal(bp, sub) {
+            Ok((records, derivations)) => predicate(&records, &derivations),
+            Err(_) => false,
+        },
+    ))
 }
 
 fn write_first_divergence_json(out: &mut String, cell: &FirstDivergenceCell, indent: &str) {
