@@ -19,7 +19,7 @@ Four self-contained headers live under [`ffi/include/liminika/`](../../ffi/inclu
   - `LMNK_ABI_VERSION_HEX = 0x0000_0A00`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_0000` (major-level bitmask), `LMNK_ABI_VERSION_STRING = "0.10.0"`.
   - `LMNK_CONTAINER_FORMAT_VERSION = 0x0000_0A00`.
   - SemVer handshake helper `LMNK_ABI_IS_COMPATIBLE(runtime_ver, compiled_ver)` enforces exact minor equality while `major == 0`, and same-major with `runtime_minor >= compiled_minor` for `major >= 1`.
-- **Natural Alignment (`<= 8 B`) & 10-Year Versioned POD Freeze**:
+- **Natural Alignment (`<= 8 B`) & Long-Horizon Versioned POD Freeze**:
   - Over-aligned (`align(64)`) C-ABI POD requirements are completely eliminated so standard heap allocators, Python `ctypes`, C# `P/Invoke`, and Go `cgo` interoperate without custom aligned buffers or compiler padding warnings.
   - All **13** `struct_size`-versioned PODs satisfy `sizeof(T) % 8 == 0`, `LMNK_ALIGNOF(T) == LMNK_ALIGNOF(uint64_t)` (`8 B`), `0 B` implicit padding, an 8-byte-aligned trailing `uint64_t reserved_tail` zero-enforced forward-extension reserve, and a matching `LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR <type> <prefix>_init(void) LMNK_NOEXCEPT` constructor.
   - `lmnk_container_section_view_t` is a fixed **24-byte** pointer-free descriptor across 32-bit and 64-bit targets (`offset`, `payload_len`, with guaranteed postconditions `offset % 64 == 0`, `payload_len > 0`, and `offset + payload_len <= byte_len`); callers in every language slice container payloads directly from their verified input byte buffer.
@@ -32,7 +32,7 @@ Four self-contained headers live under [`ffi/include/liminika/`](../../ffi/inclu
 - **Zero-Exception Error Atomicity, Strict `reserved == 0`, & Audited `unsafe` Cap (`<= 18`)**:
   - All pointer inputs route through `substrate/interpretation/ffi/src/ffi_ptr.rs` (3 audited `unsafe` blocks in `ffi_ptr.rs` + 15 pointer-taking exports = **18** total audited `unsafe` blocks under `EA-03`, with zero `assume_init`, zero `transmute`, zero `c_void`, zero `cast_mut`) and check `is_null()`, Strict Provenance `ptr.is_aligned()`, `caller_size`-width byte-range disjointness, leading `uint32_t struct_size`, strict `reserved == 0` across all input PODs, Q15/Q7 numeric ranges, and execute inside root `ffi_guard`/`std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`).
   - **Zero exceptions to Error Atomicity**: On ANY non-`LMNK_OK` return across all 18 exports — including `LMNK_ERR_BUFFER_TOO_SMALL` and `LMNK_ERR_NOT_FOUND` — every caller `*out` and `*inout` buffer remains byte-for-byte unchanged. Size-query mode on `lmnk_container_write` (`buf_out == NULL && out_capacity == 0`) validates inputs, writes `*written_out = required`, and returns `LMNK_OK`.
-  - `lmnk_shadow_select_best` scrubs stack temporaries on `SHADOW_ZONE_CONFINED` paths before returning.
+  - `lmnk_shadow_select_best` unconditionally scrubs its pure-byte evaluation scratch buffer before returning across all zone modes.
   - All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
 - **Mandatory Result Checking**: Every export carries `LMNK_NODISCARD`. Canonical byte order is Little-Endian.
 
@@ -191,17 +191,17 @@ Validation priority across all 18 exports follows one canonical 7-stage order (w
 
 ## 5. Build, Link & Test (`ffi/`)
 
-The standalone C11 example lives in [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c), and the C++20 smoke and adversarial parity suite lives in [`ffi/tests/test_c_abi_smoke.cpp`](../../ffi/tests/test_c_abi_smoke.cpp).
+The standalone C11 example lives in [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c), the C++20 smoke and 6-pillar adversarial suites live in [`ffi/tests/test_c_abi_smoke.cpp`](../../ffi/tests/test_c_abi_smoke.cpp) and [`ffi/tests/test_c_abi_adversarial.cpp`](../../ffi/tests/test_c_abi_adversarial.cpp), and the zero-`pip` Python `>= 3.10` `ctypes` bindings and mirrored 6-pillar adversarial suite live under [`ffi/bindings/python/`](../../ffi/bindings/python/README.md).
 
 ```bash
 # 1. Build liminika-ffi static/shared library
 cargo build --locked --release -p liminika-ffi
 
-# 2. Configure and build C11/C++20 targets via ffi/CMakeLists.txt (add -DLMNK_TEST_SHARED=ON for cdylib test)
-cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release
+# 2. Configure and build C11/C++20 targets via ffi/CMakeLists.txt (add -DLMNK_TEST_SHARED=ON for cdylib + Python tests)
+cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release -DLMNK_TEST_SHARED=ON
 cmake --build build --config Release
 
-# 3. Execute CTest (minimal_kernel_example + test_c_abi_smoke [+ shared smoke when LMNK_TEST_SHARED=ON])
+# 3. Execute CTest (3 static tests with -DLMNK_TEST_SHARED=OFF; 6 tests incl. shared C++20 + Python with -DLMNK_TEST_SHARED=ON)
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 

@@ -12,6 +12,8 @@
 *.lmnkc binary
 *.lmnkl binary
 *.lmnkp binary
+*.lmr2 binary
+*.whl binary
 *.safetensors binary
 *.gguf binary
 *.onnx binary

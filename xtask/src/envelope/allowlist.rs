@@ -54,8 +54,12 @@ pub const REQUIRED_GITIGNORE_PATTERNS: &[&str] = &[
     "*.lmnkl",
     "*.lmnkc",
     "*.lmnkp",
+    "*.lmr2",
+    "*.corrupt",
     "*.key",
     "*.pem",
+    "*.token",
+    "*.dmp",
     "__pycache__/",
     "/.scratch/",
 ];

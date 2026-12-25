@@ -44,7 +44,7 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 - **Unsafe code policy**: All 16 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `18` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
 - **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in `substrate/abstraction/liminal/src/invariants.rs` and each crate's `invariants.rs`.
 - **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, or `adapters/llm/src/pooling/startup_prior_probes.txt`.
-- **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `< 2,000` prod LOC/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
+- **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `<= 2,000` total lines/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
 - **Low-pressure & automated hygiene**: Outside `license-ip-gate`, failing formatting or build checks are never treated as rejections. Routine formatting and header normalization can be applied locally via `cargo xtask --fix` or on demand via the standalone `autofix` workflow.
 
 ---

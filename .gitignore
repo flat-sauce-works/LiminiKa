@@ -16,6 +16,10 @@
 *.antigravity*
 .cursor/
 .windsurf/
+.claude/
+.codex/
+.aider*
+.roo/
 .clinerules
 .continuerules
 SESSION_STATE.md
@@ -72,6 +76,17 @@ _build/
 *.pdb
 *.ilk
 *.exe
+*.pch
+*.gch
+*.dSYM/
+*.idb
+*.tlog
+*.ipch
+*.suo
+*.user
+*.VC.db
+CMakeUserPresets.json
+.cmake/
 
 # GPU Compiled Shaders & Kernels (CUDA / Metal / Vulkan)
 *.ptx
@@ -107,15 +122,53 @@ __pycache__/
 *$py.class
 *.egg-info/
 .eggs/
+*.whl
+/wheelhouse/
 /dist/
 /sdist/
+.coverage
+.coverage.*
+htmlcov/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.tox/
+.nox/
+.hypothesis/
+pip-wheel-metadata/
 .venv/
-venv/
-ENV/
-env/
+/venv/
+/ENV/
+/env/
+
+# -----------------------------------------------------------------------------
+# Multi-Language FFI Bindings & Companion Tooling (Scoped)
+# -----------------------------------------------------------------------------
+# C# / .NET
+ffi/bindings/csharp/**/bin/
+ffi/bindings/csharp/**/obj/
+*.nupkg
+*.snupkg
+*.csproj.user
+.vs/
+
+# Go
+ffi/bindings/go/**/*.test
+coverage.out
+
+# Node / TypeScript / Web
+node_modules/
+.npm/
+.pnpm-store/
+*.tsbuildinfo
+
+# Zig / Swift / JVM
+.zig-cache/
+zig-out/
+.swiftpm/
+*.class
+*.jar
+.gradle/
 
 # -----------------------------------------------------------------------------
 # LLM Model Weights, Checkpoints & Large Datasets
@@ -143,11 +196,31 @@ datasets/*
 # LiminiKa Runtime State & Binary Containers (Universal 4-Extension Model)
 # -----------------------------------------------------------------------------
 # Tracked: *.lmnk (portable declarative boundary blueprint, UTF-8 text)
-# Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package)
+# Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package), *.lmr2 (Level-2 replay)
 *.lmnkl
 *.lmnkl.*
 *.lmnkc
 *.lmnkp
+*.lmr2
+*.lmr2.*
+*.corrupt
+*.corrupt.*
+*.lmnk.tmp
+*.lmnkhash
+*.lmnksig
+
+# Benchmark datasets, local DBs, and demo recordings
+*.parquet
+*.arrow
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.mp4
+*.mov
+*.webm
+*.mkv
 
 # -----------------------------------------------------------------------------
 # Environment Variables, Secrets & Local Configs
@@ -161,6 +234,24 @@ datasets/*
 *.pfx
 *.key
 *.crt
+*.jks
+*.keystore
+*.sec
+*.secret
+*.secrets
+*credentials*.json
+.netrc
+*.token
+*.bearer
+liminika-serve.token
+*.sock
+*.pid
+
+# Crash dumps
+*.dmp
+*.stackdump
+*.core
+core.*
 
 # -----------------------------------------------------------------------------
 # Logs & Temporary Files
@@ -183,6 +274,7 @@ nul
 .DS_Store
 .AppleDouble
 .LSOverride
+._*
 
 # Windows
 Thumbs.db

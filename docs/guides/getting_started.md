@@ -34,7 +34,7 @@ The repository contains **17 unified root workspace crates** organized under **N
   - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`kit` `default-features = false`, `0` LLM, `0 std::fs`/`env` in `commands.rs`).
   - `apps/liminika/kit` (`liminika-kit`): 5 minimal `R2` workflow facades (`default = ["llama"]`; `--no-default-features` non-LLM mode; `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
   - `apps/liminika/llama` (`liminika-llama`): `#![forbid(unsafe_code)]`, `0` external crates, `0 platform/{fs,crypto,process}`, thin permit-gated loopback HTTP/1.1 + SSE client wired over `adapters/llm` + `platform/net` with fail-closed KV taint latch.
-- **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, Static Zero-Use Ratchet, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, `--ci-local`, `--perf-radar`, `--audit-dead`, `--why-locus`, `--allowlist-map`, and `--sync-maps`.
+- **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, Static Zero-Use Ratchet, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, `--ci-local`, `--check-toolchains`, `--perf-radar`, `--audit-dead`, `--why-locus`, `--allowlist-map`, and `--sync-maps`.
 
 ```bash
 # Run all unified workspace and minimal non-LLM / adapter unit, integration, and doc tests
@@ -110,7 +110,7 @@ cargo xtask --check-cpp        # Native Clang/GCC
 cargo xtask --check-cpp=wsl    # Windows opt-in WSL Linux GCC/G++
 ```
 
-See the [C-ABI Specification](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c) for API usage.
+See the [C-ABI Specification](../specs/c_abi_spec.md), [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c), and [`ffi/bindings/python/README.md`](../../ffi/bindings/python/README.md) for C/C++ and zero-`pip` Python `ctypes` usage.
 
 ---
 

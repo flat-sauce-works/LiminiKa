@@ -224,7 +224,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "Single-source constitutional guard blocking metaphors, companion-app bleed, and ",
             "retired vocabulary across Rust, C headers, .lmnk examples, and public docs."
         ),
-        guarding_anchor: "xtask:excisions + xtask:purity + xtask:doc_tone",
+        guarding_anchor: "xtask:excisions + xtask:purity + xtask:integrity_audit",
         reconstruction_trigger: "None; colorless one-concept-one-word vocabulary is permanently enforced.",
     },
     // =========================================================================

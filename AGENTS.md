@@ -9,7 +9,7 @@
 | `R2` OS/crypto (`platform/`, `apps/`) | [`ALLOWLIST_MAP.md`](./docs/maps/ALLOWLIST_MAP.md) -> [`ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md) |
 | C-ABI (`substrate/interpretation/ffi/`, `ffi/`) | [`c_abi_spec.md`](./docs/specs/c_abi_spec.md) -> [`ffi/abi_manifest.json`](./ffi/abi_manifest.json) |
 | Tests, CI, `xtask/`, excisions | [`testing.md`](./docs/guides/testing.md) -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md) -> [`EXCISION_MAP.md`](./docs/maps/EXCISION_MAP.md) |
-| Public documentation | [`design_rationale.md`](./docs/guides/design_rationale.md) -> `xtask/src/gates/doc_tone.rs` -> `cargo xtask --sync-maps` |
+| Public documentation | [`design_rationale.md`](./docs/guides/design_rationale.md) -> `xtask/src/gates/integrity_audit.rs` -> `cargo xtask --sync-maps` |
 
 Consult generated SSOT maps rather than hardcoding counts.
 
@@ -33,7 +33,7 @@ Consult generated SSOT maps rather than hardcoding counts.
 - `platform/{fs,crypto,net,process}` (4 environment-isolation `R2` capability layers over `liminika-codec` only, per-crate ext allowlists, `0 runtime`/cross-layer deps, `Law R2 = 0`): `fs` (`FsSlotStore`, `path_guard`, owner-only ACL), `crypto` (sole 6 audited crypto crates), `net` (permit-gated loopback, sole `std::net`/`Instant`), `process` (`VerifiedProcessLauncher`).
 - `apps/liminika/{cli,kit,llama}`: `cli` (`0 std::fs/env` in `commands.rs`), `kit` (`default = ["llama"]`, 5 `R2` facades, `0` direct OS I/O, `Copy` `KitError`), `llama` (loopback client, `0 platform/{fs,crypto,process}`). Models stay gitignored in `apps/liminika/models/`.
 - `xtask/` (`Envelope`, `0 unsafe/ext/ws deps`): [`envelope/`](./xtask/src/envelope/mod.rs) (`EA-01..EA-05`), 1-pass [`RustIr`](./xtask/src/scanner/rust_ir.rs), `gates/`, `render/`, `perf_radar.rs`.
-- `archive/`: frozen fixtures/benchmarks & GPU lab. `ffi/`: C11/C++20 + CTest. `examples/spec/`: `.lmnk`. `fuzz/`: libFuzzer (never track `fuzz/Cargo.lock`).
+- `archive/`: frozen fixtures/benchmarks & GPU lab. `ffi/`: C11/C++20 + zero-`pip` Python `>= 3.10` `ctypes` (`ffi/bindings/python/`) + `6/6` CTest. `examples/spec/`: `.lmnk`. `fuzz/`: libFuzzer (never track `fuzz/Cargo.lock`).
 
 ## 2. Permanent Principles & Hard Invariants (`xtask` & CI)
 
@@ -41,7 +41,7 @@ Consult generated SSOT maps rather than hardcoding counts.
 - **Accuracy-First & Security-Hole-First**: Hardcode only fidelity (parity, confinement, fail-closed integrity); derive physical ranks from `BoundBank` and `ResourceBroker`. Close defect classes via types and `Envelope Axioms`.
 - **Unsafe & Air-Gap**: Non-FFI crates forbid `unsafe`; audited `unsafe` stays in `ffi` under `EA-03` (`<= 18` blocks, `ffi_ptr.rs`, `ffi_guard`, `// SAFETY:`, `0 void*/float/alloc`). `Law R2/R3 = 0`. No `build.rs` in System crates; OS APIs follow Default-Deny allowlists + Static Zero-Use Ratchet ([`ALLOWLIST_MAP.md`](./docs/maps/ALLOWLIST_MAP.md)).
 - **Confinement & Frozen**: Keep `ConfinedText`, `declassify_constitution`, `Drop` scrubbing, and cold telemetry off `Lv.0..=Lv.2` and C-ABI. Frozen (`0 B`): `CITATION.cff`, `docs/paper/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, `startup_prior_probes.txt`. Run `--why-locus` before restoring excised symbols.
-- **Style & Licensing**: Code `MIT OR Apache-2.0`, docs `CC BY 4.0`, `0` Copyleft. Ed2024, MSRV `1.100.0`, `resolver = "3"`, LF, `< 2,000` LOC/file, `<= 120` cols (`.rs`/`.lmnk`), `<= 100` (C/C++), `0 #[allow(clippy::...)]`, `0` CJK in src, 2-line path+SPDX headers (never `.md`), neutral EN, `AGENTS.md <= 8,192 B`.
+- **Style & Licensing**: Code `MIT OR Apache-2.0`, docs `CC BY 4.0`, `0` Copyleft. Ed2024, MSRV `1.100.0`, `resolver = "3"`, LF, `<= 2,000` lines/file, `<= 120` cols (`.rs`/`.lmnk`), `<= 100` (C/C++), `0 #[allow(clippy::...)]`, `0` CJK in src, 2-line path+SPDX headers (never `.md`), neutral EN, `AGENTS.md <= 8,192 B`.
 
 ## 3. Standard Verification Commands (`--locked`)
 
@@ -55,4 +55,4 @@ MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance" cargo +nigh
 cargo build --locked --release -p liminika-ffi && cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release -DLMNK_TEST_SHARED=ON && cmake --build build --config Release && ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-Maps & radar: `--sync-maps`, `--perf-radar`, `--mermaid-workspace`, `--verification-map`, `--boundary-cell-map`, `--excision-map`, `--allowlist-map`, `--check-crate`, `--why-locus`. Guide: [`testing.md`](./docs/guides/testing.md).
+Maps & radar: `--sync-maps`, `--check-toolchains`, `--perf-radar`, `--mermaid-workspace`, `--verification-map`, `--boundary-cell-map`, `--excision-map`, `--allowlist-map`, `--check-crate`, `--why-locus`. Guide: [`testing.md`](./docs/guides/testing.md).

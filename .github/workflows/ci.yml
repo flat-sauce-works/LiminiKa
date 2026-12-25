@@ -480,6 +480,7 @@ jobs:
       - name: Configure, Build & Test CMake Static + Shared FFI (Linux)
         if: runner.os == 'Linux'
         run: |
+          python3 --version
           CMAKE_EXTRA_ARGS=()
           if command -v ninja >/dev/null 2>&1; then
             CMAKE_EXTRA_ARGS+=(-GNinja)
@@ -497,6 +498,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          python --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake -B build -S ffi -G "NMake Makefiles" `
             -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
@@ -619,7 +622,7 @@ jobs:
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
 
-      - name: Run cargo check/clippy (no_std, liminika-llm minimal, default, and all-features) (Linux)
+      - name: Run cargo check/clippy (no_std, minimal llm/kit, default, and all-features) (Linux)
         if: runner.os == 'Linux'
         run: |
           cargo metadata --format-version 1 --locked >/dev/null
@@ -627,10 +630,11 @@ jobs:
           cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run cargo check/clippy (no_std, liminika-llm minimal, default, and all-features) (Windows)
+      - name: Run cargo check/clippy (no_std, minimal llm/kit, default, and all-features) (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -645,6 +649,8 @@ jobs:
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -673,6 +679,7 @@ jobs:
         run: |
           cargo doc --locked --workspace --no-deps --all-features
           cargo doc --locked -p liminika-llm --no-default-features --no-deps
+          cargo doc --locked -p liminika-kit --no-default-features --no-deps
 
       - name: Run Rust workspace unit, integration, & zero-alloc tests via nextest (Linux)
         if: runner.os == 'Linux'
@@ -680,6 +687,7 @@ jobs:
           ulimit -s 16384 || true
           cargo test --locked --workspace --doc --all-features
           cargo test --locked -p liminika-llm --no-default-features
+          cargo test --locked -p liminika-kit --no-default-features
           cargo nextest run --locked --workspace --all-targets --all-features
 
       - name: Run Rust workspace unit, integration, & zero-alloc tests via nextest (Windows)
@@ -691,6 +699,8 @@ jobs:
           cargo test --locked --workspace --doc --all-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p liminika-llm --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p liminika-kit --no-default-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --locked --workspace --all-targets --all-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -745,10 +755,12 @@ jobs:
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
           cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           ulimit -s 16384 || true
           cargo test --locked --workspace --doc --all-features
           cargo test --locked -p liminika-llm --no-default-features
+          cargo test --locked -p liminika-kit --no-default-features
           cargo nextest run --locked --workspace --all-targets --all-features
 
       - name: Verify C11/C++20 Headers & CMake Static + Shared FFI CTest (macOS)
@@ -765,6 +777,7 @@ jobs:
             fi
             clang++ -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror -Iffi/include -fsyntax-only -x c++ "$header"
           done
+          python3 --version
           cmake -B build -S ffi -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLMNK_TEST_SHARED=ON
           cmake --build build --parallel
           ulimit -s 16384 || true
@@ -851,8 +864,72 @@ jobs:
           cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo check --locked -p liminika-llm --no-default-features --all-targets
+          cargo check --locked -p liminika-kit --no-default-features --all-targets
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --all-features
+
+  # =========================================================================
+  # 4D. WEEKLY LATEST-STABLE RUST REGRESSION WATCH (SCHEDULE ONLY)
+  # =========================================================================
+  weekly-stable-rust-check:
+    name: Weekly Latest-Stable Rust Check (Schedule)
+    if: ${{ github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install latest stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Setup cargo-nextest
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Enable Rust caching (weekly stable)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: . -> target
+          key: weekly-stable-linux
+
+      - name: Verify formatting, wasm32 (8), clippy, rustdoc, and nextest on latest stable
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo fmt --all -- --check
+          if [ -d "fuzz/fuzz_targets" ]; then
+            rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
+          fi
+          rustup target add wasm32-unknown-unknown
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-codec --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-runtime --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
+          cargo doc --locked --workspace --no-deps --all-features
+          cargo doc --locked -p liminika-llm --no-default-features --no-deps
+          cargo doc --locked -p liminika-kit --no-default-features --no-deps
+          ulimit -s 16384 || true
+          cargo test --locked --workspace --doc --all-features
+          cargo test --locked -p liminika-llm --no-default-features
+          cargo test --locked -p liminika-kit --no-default-features
+          cargo nextest run --locked --workspace --all-targets --all-features
 
   # =========================================================================
   # 5. SPEC, EXAMPLES & PACKAGE E2E VALIDATION

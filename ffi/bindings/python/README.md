@@ -23,7 +23,8 @@ cargo build --locked --release -p liminika-ffi
 
 2. Point `PYTHONPATH` to `ffi/bindings/python` (no `pip` install or native extension build is
    required). Pass an explicit absolute path to the shared library via `lib_path=...` or
-   `LIMINIKA_FFI_LIB` (bare relative library names are rejected fail-closed).
+   `LIMINIKA_FFI_LIB` (bare relative library names are rejected fail-closed); when both are
+   omitted, the loader automatically resolves the repository's `target/release/` absolute path.
 
 ## Quickstart
 

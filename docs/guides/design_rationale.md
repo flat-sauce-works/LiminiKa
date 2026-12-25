@@ -112,11 +112,11 @@ The patterns below were evaluated and intentionally rejected (specific excised i
 
 ---
 
-## 6. 12-Perspective Self-Review Rubric & "Fortress Core, Open Ecosystem" Ethos
+## 6. 13-Perspective Self-Review Rubric & "Fortress Core, Open Ecosystem" Ethos
 
-### 6.1 12-Perspective Review Rubric & 3-Tier Arbitration
+### 6.1 13-Perspective Review Rubric & 3-Tier Arbitration
 
-Significant design and code changes are evaluated across 12 perspectives under a strict 3-tier arbitration hierarchy:
+Significant design and code changes are evaluated across 13 perspectives under a strict 3-tier arbitration hierarchy:
 
 1. **Tier 1 -- Non-Negotiable (zero compromise for convenience or speed)**:
    - **(1) Security**: non-forgeable clearances/permits/`RuntimeId`, ACL/symlink/TOCTOU safety, constant-time checks, `INV-11` error atomicity, `EA-01..EA-05` closure.
@@ -128,7 +128,7 @@ Significant design and code changes are evaluated across 12 perspectives under a
    - **(10) Generality**: 100% domain-neutral `substrate/`, concrete Micro/Meso/Macro separation.
    - **(11) Axiom Alignment**: derive behavior naturally from `Unclassified x Lacuna`, `PathBound -> Pathless`, Width-4, and Tree-Borrows monotonicity -- adopted only when it subtracts complexity (never gratuitous abstraction).
 3. **Tier 3 -- Reconciliation via Subtraction**:
-   - **(3) Long-Term Ops** (5-year recovery, crash consistency, weekly CI `cargo deny`), **(5) Maintainability** (kill/collapse before split, single SSOT, `< 2,000` prod LOC), **(6) Usability / DX** (fail-closed defaults, `Send + Sync`, actionable error enums), **(7) Extensibility** (`liminika-kit --no-default-features`, `liminika-llm --no-default-features`, open fork bands), and **(8) Optimization** (`0 alloc` hot paths, lean stack, `0 B` per-space VRAM growth).
+   - **(3) Long-Term Ops** (long-horizon full key-recovery lifecycle, crash consistency, weekly CI `cargo deny`), **(5) Maintainability** (kill/collapse before split, single SSOT, `<= 2,000` total lines/file), **(6) Usability / DX** (fail-closed defaults, `Send + Sync`, actionable error enums), **(7) Extensibility** (`liminika-kit --no-default-features`, `liminika-llm --no-default-features`, open fork bands), **(8) Optimization** (`0 alloc` hot paths, lean stack, `0 B` per-space VRAM growth), and **(13) Spec & Toolchain Currency** (3-tier toolchain hygiene across latest `stable`, pinned MSRV `1.100.0`, and pinned Miri via `cargo xtask --check-toolchains` plus weekly `schedule:` CI, keeping specifications synchronized with verified code).
 
 ### 6.2 "Fortress Core, Open Ecosystem" Community Ethos
 

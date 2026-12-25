@@ -88,7 +88,7 @@ For C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts that cannot call R
 
 - **18 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `lmnk_topology_finalize`, `step_kernel`, `lmnk_eval_public_default`, `64 B` `LacunaRuleTable` validate/eval/apply-reject, width-4 `lmnk_shadow_select_best`, in-place fixed-capacity state banks `TraceBank` / `BoundBank`, and unified `LMNK` Container `0x0000_0A00` write/verify/find).
 - **36 natural-aligned (`align <= 8 B`) POD structs** with bidirectional Miri-verified Prefix-Compat, zero opaque handles, zero `void*`, zero heap allocations, zero floats, strict `reserved == 0` enforcement, byte-exact error atomicity, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0A00`).
-- All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
+- All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md), [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c), and the zero-`pip` Python `>= 3.10` `ctypes` bindings in [`ffi/bindings/python/`](../../ffi/bindings/python/README.md).
 
 ---
 
