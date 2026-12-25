@@ -26,10 +26,10 @@ use liminika_kit::{
 };
 use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError,
-    LmnkPackageError, MAX_SIMULATION_STEPS, PathGuardError, RuleTablePartitionSummary,
-    SlotRecoveryAction, SlotSealError, SpecCompileFailure, TelemetryScope,
-    canonical_lossless_rule_table_summary, digest_to_hex, escape_json,
-    format_simulation_report_json, format_simulation_report_text,
+    LmnkPackageError, MAX_SIMULATION_STEPS, PagerError, PathGuardError, RuleTablePartitionSummary,
+    RuntimeError, SlotHookErrorKind, SlotRecoveryAction, SlotSealError, SpecCompileFailure,
+    StateStoreError, StorageError, TelemetryScope, canonical_lossless_rule_table_summary,
+    digest_to_hex, escape_json, format_simulation_report_json, format_simulation_report_text,
 };
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
@@ -142,6 +142,10 @@ pub enum CliError {
     Integrity(IntegrityError),
     /// Per-File Slot Seal (`LMSL`) persistence or recovery failure.
     SlotSeal(SlotSealError),
+    /// Confined physical storage or owner-only ACL enforcement failure.
+    Storage(StorageError),
+    /// Runtime confinement, integrity, residency, or state-store failure.
+    Runtime(RuntimeError),
     /// Bounded in-memory simulation or `.lmnkp` public-seal audit detected a violation.
     SimulationFailed(String),
     /// Bounded filesystem or output-stream I/O error.
@@ -173,6 +177,15 @@ impl CliError {
                 Some(SlotRecoveryAction::RetryTransientIo) => 1,
                 _ => 3,
             },
+            Self::Storage(StorageError::TransientIo(_)) => 1,
+            Self::Storage(_) => 3,
+            Self::Runtime(RuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))) => 1,
+            Self::Runtime(RuntimeError::Pager(PagerError::SlotHook(h)))
+                if matches!(h.kind, SlotHookErrorKind::Io) =>
+            {
+                1
+            }
+            Self::Runtime(_) => 3,
         }
     }
 
@@ -193,11 +206,19 @@ impl CliError {
             Self::Integrity(IntegrityError::Io(_) | IntegrityError::RngFailed) => {
                 "integrity_io_error"
             }
+            Self::Integrity(IntegrityError::Acl(_)) => "key_acl_violation",
             Self::Integrity(_) => "integrity_verification_failed",
             Self::SlotSeal(e) => match KitError::SlotSeal(*e).slot_recovery_action() {
                 Some(action) => action.as_str(),
                 None => "slot_seal_error",
             },
+            Self::Storage(StorageError::TransientIo(_)) => "storage_io_error",
+            Self::Storage(StorageError::Acl(_)) => "storage_acl_violation",
+            Self::Storage(_) => "storage_integrity_error",
+            Self::Runtime(RuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))) => {
+                "runtime_io_error"
+            }
+            Self::Runtime(_) => "runtime_integrity_error",
             Self::SimulationFailed(_) => "simulation_failed",
             Self::Io(_) => "io_error",
         }
@@ -223,6 +244,8 @@ impl fmt::Display for CliError {
             Self::Package(e) => write!(f, "{e}"),
             Self::Integrity(e) => write!(f, "{e}"),
             Self::SlotSeal(e) => write!(f, "{e}"),
+            Self::Storage(e) => write!(f, "{e}"),
+            Self::Runtime(e) => write!(f, "{e}"),
             Self::SimulationFailed(msg) => write!(f, "simulation verification failed: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
@@ -251,6 +274,11 @@ impl From<KitError> for CliError {
             KitError::Package(e) => Self::Package(e),
             KitError::Integrity(e) => Self::Integrity(e),
             KitError::SlotSeal(e) => Self::SlotSeal(e),
+            KitError::Storage(e) => Self::Storage(e),
+            KitError::Runtime(e) => Self::Runtime(e),
+            KitError::Broadcast(e) => Self::SimulationFailed(e.to_string()),
+            KitError::Verify(e) => Self::SimulationFailed(e.to_string()),
+            KitError::TraceCodec(e) => Self::SimulationFailed(e.to_string()),
             KitError::DistinctPathsRequired => {
                 Self::Usage("`--secret` and `--public` must refer to distinct paths".to_string())
             }
@@ -1538,7 +1566,9 @@ mod tests {
             is_local_only: true,
             parent_count: 0,
         };
-        let seal_err = liminika_kit::heal_degraded_slot(&pipe, "spaces/s0.lmnkl", expect)
+        let seal_err = pipe
+            .heal_degraded_slot("spaces/s0.lmnkl", expect)
+            .map_err(KitError::from)
             .map_err(CliError::from)
             .expect_err("recovery-only heal must trigger genuine CliError::SlotSeal");
         assert!(matches!(
@@ -1551,6 +1581,41 @@ mod tests {
             SlotRecoveryAction::RecoveryKeyRequired.as_str()
         );
         assert!(format_cli_error_json(&seal_err).contains("recovery_key_required"));
+
+        // Key-file ACL violations and Runtime-mediated integrity/poison failures MUST map to
+        // exit code 3 (never downgraded to exit code 1 I/O).
+        let key_acl = CliError::from(KitError::Integrity(KitError::map_storage_for_key(
+            StorageError::Acl(liminika_runtime::AclEnforceError::VerificationFailed),
+        )));
+        assert!(matches!(
+            key_acl,
+            CliError::Integrity(IntegrityError::Acl(_))
+        ));
+        assert_eq!(key_acl.exit_code(), 3);
+        assert_eq!(key_acl.error_code(), "key_acl_violation");
+
+        let storage_acl = CliError::from(KitError::Storage(StorageError::Acl(
+            liminika_runtime::AclEnforceError::VerificationFailed,
+        )));
+        assert!(matches!(
+            storage_acl,
+            CliError::Storage(StorageError::Acl(_))
+        ));
+        assert_eq!(storage_acl.exit_code(), 3);
+        assert_eq!(storage_acl.error_code(), "storage_acl_violation");
+
+        let runtime_poison = CliError::from(KitError::Runtime(RuntimeError::Pager(
+            PagerError::StateStore(StateStoreError::from(SlotSealError::IntegrityUndefined)),
+        )));
+        assert!(matches!(runtime_poison, CliError::Runtime(_)));
+        assert_eq!(runtime_poison.exit_code(), 3);
+        assert_eq!(runtime_poison.error_code(), "runtime_integrity_error");
+
+        let runtime_io = CliError::from(KitError::Runtime(RuntimeError::Pager(
+            PagerError::StateStore(StateStoreError::Io(std::io::ErrorKind::WouldBlock)),
+        )));
+        assert_eq!(runtime_io.exit_code(), 1);
+        assert_eq!(runtime_io.error_code(), "runtime_io_error");
 
         let _ = fs::remove_dir_all(&tmp);
     }

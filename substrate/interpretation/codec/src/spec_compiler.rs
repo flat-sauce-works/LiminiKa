@@ -1133,4 +1133,57 @@ space public_diamond_join {
             Err(GraphError::AmbiguousInheritedDomain { .. })
         ));
     }
+
+    #[test]
+    fn spec_compile_failure_covers_all_four_structured_variants() {
+        let spec_err = compile_lmnk_source_to_audited_blueprint(
+            "not valid lmnk",
+            "bad.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .unwrap_err();
+        let spec_fail = SpecCompileFailure::from(&spec_err);
+        assert!(matches!(spec_fail, SpecCompileFailure::Spec { .. }));
+        assert!(!spec_fail.to_string().is_empty());
+
+        let port_err = compile_lmnk_source_to_audited_blueprint(
+            "lmnk 1.0\nspace root {\n    port p0 { slot = 0 }\n    port p1 { slot = 1 }\n}\n\
+             space secret {\n    zone = confined\n    parents = root:1\n}\n\
+             space pub_child { parents = root }\n",
+            "bad_port.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            SpecCompileFailure::from(port_err),
+            SpecCompileFailure::InvalidParentPortBinding
+        );
+
+        let limit_err = compile_lmnk_source_to_audited_blueprint(
+            "lmnk 1.0\nspace root {\n    port p0 { slot = 0 role = subspace tags = egress_sink }\n}\n",
+            "egress_only.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            SpecCompileFailure::from(limit_err),
+            SpecCompileFailure::TopologyLimit
+        );
+
+        let graph_err = compile_lmnk_source_to_audited_blueprint(
+            "lmnk 1.0\nspace root { port p0 { slot = 0 } }\n\
+             space a { parents = root:0 }\nspace b { parents = root:0 }\n",
+            "dup_port.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            SpecCompileFailure::from(graph_err),
+            SpecCompileFailure::Graph(GraphError::InvalidParentPort { .. })
+        ));
+    }
 }

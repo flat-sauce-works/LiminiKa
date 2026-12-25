@@ -1,7 +1,8 @@
 // name: xtask/src/gates/integrity_audit.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Long-term code integrity hygiene and offline `INV-03` frozen archive SHA-256 integrity gates
+//! Long-term code integrity hygiene, offline `INV-03` frozen archive SHA-256 & `CITATION.cff`
+//! validation, `.gitignore` required-patterns guard, and public Markdown terminology/tone gates
 //! driven strictly by [`crate::envelope`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,18 +10,20 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, CANONICAL_SPDX_TOKEN,
-    COPYLEFT_FORBIDDEN_TOKENS, CrateSpec, FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST,
-    ISOLATED_HYGIENE_DIRS, LIB_STDOUT_MACROS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE,
-    NONDETERMINISTIC_API_IDENTS, PROD_PANIC_MACROS, PROD_PANIC_METHODS, WORKSPACE_CRATES,
-    WorkspaceTier,
+    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, COMPANION_FORBIDDEN_EXACT_WORDS,
+    CONSTITUTIONAL_BANNED_VOCAB, COPYLEFT_FORBIDDEN_TOKENS, CrateSpec, EXCISION_MAP_REL_PATH,
+    FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST, ISOLATED_HYGIENE_DIRS, LIB_STDOUT_MACROS,
+    NONDETERMINISTIC_API_IDENTS, NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS,
+    NORMALIZED_FORBIDDEN_WORDS, PROD_PANIC_MACROS, PROD_PANIC_METHODS,
+    PUBLIC_DOC_EXCLAMATION_ALLOWLIST, PUBLIC_DOC_FORBIDDEN_TOKENS, PUBLIC_DOC_HYPE_WORDS,
+    REQUIRED_GITIGNORE_PATTERNS, WORKSPACE_CRATES, WorkspaceTier,
 };
-use crate::gates::purity::scan_raw_cjk_in_source;
+use crate::gates::constitution::scan_disallowed_allow_or_expect_parsed;
+use crate::gates::purity::check_file_basic_hygiene;
 use crate::gates::tree_audit::audit_yaml_syntax_traps;
-use crate::gates::unsafe_constitution::scan_disallowed_allow_or_expect_code;
 use crate::scanner::{
     ParsedRustFile, RepoTree, collect_all_files, contains_ascii_word_or_token, iter_idents,
-    line_number_at, read_ident, rel_posix, sha256_hex, skip_ws,
+    line_number_at, rel_posix, scan_two_stage_forbidden_line, sha256_hex, skip_ws,
 };
 
 /// Offline `INV-03` check verifying every file under [`FROZEN_ARCHIVE_PATHS`] matches
@@ -301,7 +304,6 @@ pub fn scan_nondeterministic_apis(raw_source: &str, rel_path: &str) -> Vec<Strin
 fn scan_nondeterministic_apis_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
     let code = parsed.prod_code();
     let mut violations = Vec::new();
-    let bytes = code.as_bytes();
     for (offset, ident) in iter_idents(code) {
         if NONDETERMINISTIC_API_IDENTS.contains(&ident) {
             let lineno = line_number_at(code, offset);
@@ -309,30 +311,13 @@ fn scan_nondeterministic_apis_parsed(parsed: &ParsedRustFile, rel_path: &str) ->
                 "Determinism gate: {rel_path}:{lineno}: non-deterministic API `{ident}` is \
                  forbidden in pure core/projection production code"
             ));
-        } else if ident == "std" {
-            let mut pos = skip_ws(bytes, offset + ident.len());
-            if pos + 1 < bytes.len() && bytes[pos] == b':' && bytes[pos + 1] == b':' {
-                pos = skip_ws(bytes, pos + 2);
-                if let Some((next, _)) = read_ident(code, pos)
-                    && next == "env"
-                {
-                    let lineno = line_number_at(code, offset);
-                    violations.push(format!(
-                        "Determinism gate: {rel_path}:{lineno}: `std::env` is forbidden in pure \
-                         core/projection production code"
-                    ));
-                }
-            }
         }
     }
-    for entry in parsed.ir.extract_prod_use_paths(&parsed.source) {
-        if entry.segments.first().map(String::as_str) == Some("std")
-            && entry.segments.get(1).map(String::as_str) == Some("env")
-        {
+    for (line, sub, _, _) in parsed.ir.iter_prod_std_cap_refs(&parsed.source) {
+        if sub == "env" {
             let msg = format!(
-                "Determinism gate: {rel_path}:{}: `std::env` is forbidden in pure \
-                 core/projection production code",
-                entry.line
+                "Determinism gate: {rel_path}:{line}: `std::env` is forbidden in pure \
+                 core/projection production code"
             );
             if !violations.contains(&msg) {
                 violations.push(msg);
@@ -468,45 +453,222 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<St
                 violations.push(format!("Isolated hygiene gate: failed to read `{rel}`"));
                 continue;
             };
-            let raw = &parsed.source;
-            if raw.contains('\r') {
-                violations.push(format!("Isolated hygiene gate (LF): {rel}: contains CR"));
-            }
-            let lines: Vec<&str> = raw.lines().collect();
-            let expected_l1 = format!("// name: {rel}");
-            let expected_l2 = format!("// {CANONICAL_SPDX_TOKEN}");
-            if lines.first().copied() != Some(expected_l1.as_str()) {
-                violations.push(format!(
-                    "Isolated hygiene gate (header): {rel}:1: expected `{expected_l1}`"
-                ));
-            }
-            if lines.get(1).copied() != Some(expected_l2.as_str()) {
-                violations.push(format!(
-                    "Isolated hygiene gate (SPDX): {rel}:2: expected `{expected_l2}`"
-                ));
-            }
-            violations.extend(scan_raw_cjk_in_source(raw, rel));
-            for (idx, line) in lines.iter().enumerate() {
-                let col_len = line.chars().count();
-                if col_len > MAX_LINE_COLS {
-                    violations.push(format!(
-                        "Isolated hygiene gate (width > {MAX_LINE_COLS}): {rel}:{}: {col_len} chars",
-                        idx + 1
-                    ));
-                }
-            }
-            let prod_loc = parsed.prod_loc();
-            if prod_loc >= MAX_PROD_LOC_PER_FILE {
-                violations.push(format!(
-                    "Isolated hygiene gate (LOC >= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} LOC"
-                ));
-            }
-            violations.extend(scan_disallowed_allow_or_expect_code(
-                parsed.full_code(),
+            violations.extend(check_file_basic_hygiene(
+                &parsed,
                 rel,
-                false,
+                "Isolated hygiene gate",
+                true,
+            ));
+            violations.extend(scan_disallowed_allow_or_expect_parsed(&parsed, rel, false));
+        }
+    }
+    violations
+}
+
+/// Pure validator verifying every required `.gitignore` protection pattern in
+/// [`REQUIRED_GITIGNORE_PATTERNS`] is present as an active non-comment line.
+pub fn audit_gitignore_required_patterns(raw: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    if raw.contains('\r') {
+        violations.push("Gitignore gate: `.gitignore` must use pure LF line endings".to_string());
+    }
+    let active_lines: BTreeSet<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    for &pattern in REQUIRED_GITIGNORE_PATTERNS {
+        if !active_lines.contains(pattern) {
+            violations.push(format!(
+                "Gitignore gate: `.gitignore` is missing required ignore pattern `{pattern}`"
             ));
         }
+    }
+    violations
+}
+
+/// Verifies that the workspace `.gitignore` preserves every mandatory exclusion pattern.
+pub fn check_gitignore_required_patterns(repo_root: &Path) -> Vec<String> {
+    let path = repo_root.join(".gitignore");
+    match fs::read_to_string(&path) {
+        Ok(raw) => audit_gitignore_required_patterns(&raw),
+        Err(e) => vec![format!("Gitignore gate: failed to read `.gitignore`: {e}")],
+    }
+}
+
+fn strip_inline_backticks(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_tick = false;
+    for ch in line.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            out.push(' ');
+        } else if !in_tick {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_markdown_link_urls(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            out.push(']');
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+        } else {
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn contains_internal_step_label(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find("Step ") {
+        let start = pos + rel;
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after = start + 5;
+        if left_ok && after < bytes.len() && bytes[after].is_ascii_digit() {
+            let next = after + 1;
+            if next < bytes.len() && bytes[next].is_ascii_uppercase() {
+                let end = next + 1;
+                if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                    return true;
+                }
+            }
+        }
+        pos = start + 5;
+    }
+    false
+}
+
+/// Scans public Markdown prose (skipping fenced code blocks and inline backticks) for forbidden
+/// terminology, companion-app vocabulary, internal step labels, promotional hype (including
+/// standalone `magic`), and unescaped `!`.
+pub fn scan_public_doc_prose(raw_md: &str, rel_path: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut in_fence = false;
+
+    for (idx, raw_line) in raw_md.lines().enumerate() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let lineno = idx + 1;
+        for hit in scan_two_stage_forbidden_line(
+            raw_line,
+            NORMALIZED_FORBIDDEN_COMPOUNDS,
+            NORMALIZED_FORBIDDEN_WORDS,
+            NORMALIZED_FORBIDDEN_DOT_EXTS,
+        ) {
+            violations.push(format!(
+                "Public doc normalized gate: {rel_path}:{lineno}: forbidden {hit}"
+            ));
+        }
+        for hit in scan_two_stage_forbidden_line(raw_line, &[], CONSTITUTIONAL_BANNED_VOCAB, &[]) {
+            violations.push(format!(
+                "Public doc constitutional vocab gate: {rel_path}:{lineno}: forbidden {hit}"
+            ));
+        }
+        let prose = strip_inline_backticks(raw_line);
+        let lower = prose.to_ascii_lowercase();
+
+        for &tok in PUBLIC_DOC_FORBIDDEN_TOKENS {
+            if contains_ascii_word_or_token(&lower, tok) {
+                violations.push(format!(
+                    "Public doc terminology gate: {rel_path}:{lineno}: forbidden term `{tok}`"
+                ));
+            }
+        }
+        for &exact in COMPANION_FORBIDDEN_EXACT_WORDS {
+            if contains_ascii_word_or_token(&prose, exact) {
+                violations.push(format!(
+                    "Public doc terminology gate: {rel_path}:{lineno}: companion-only term \
+                     `{exact}`"
+                ));
+            }
+        }
+        if contains_internal_step_label(&prose) {
+            violations.push(format!(
+                "Public doc terminology gate: {rel_path}:{lineno}: internal step label \
+                 (`Step <N><A-Z>`) is forbidden in public docs"
+            ));
+        }
+        for &hype in PUBLIC_DOC_HYPE_WORDS {
+            if contains_ascii_word_or_token(&lower, hype) {
+                violations.push(format!(
+                    "Public doc tone gate: {rel_path}:{lineno}: promotional hype word `{hype}`"
+                ));
+            }
+        }
+
+        let mut cleaned = strip_markdown_link_urls(&prose);
+        for &allowed in PUBLIC_DOC_EXCLAMATION_ALLOWLIST {
+            cleaned = cleaned.replace(allowed, "");
+        }
+        cleaned = cleaned.replace("#![", "");
+        cleaned = cleaned.replace("![", "");
+        cleaned = cleaned.replace("[!NOTE]", "");
+        cleaned = cleaned.replace("[!TIP]", "");
+        cleaned = cleaned.replace("[!IMPORTANT]", "");
+        cleaned = cleaned.replace("[!WARNING]", "");
+        cleaned = cleaned.replace("[!CAUTION]", "");
+        let t_clean = cleaned.trim();
+        if (t_clean.starts_with("<!-- BEGIN:AUTO_") || t_clean.starts_with("<!-- END:AUTO_"))
+            && t_clean.ends_with("-->")
+        {
+            cleaned = t_clean.replacen("<!--", "", 1);
+        }
+        if cleaned.contains('!') {
+            violations.push(format!(
+                "Public doc tone gate: {rel_path}:{lineno}: exclamation mark `!` is forbidden in \
+                 neutral technical prose"
+            ));
+        }
+    }
+
+    violations
+}
+
+/// Checks every non-frozen `.md` file discovered in `tree` (excluding `docs/paper/`) for
+/// terminology and neutral technical tone.
+pub fn check_public_docs_terminology_and_tone(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+    let mut violations = Vec::new();
+    for file in &tree.files {
+        if file.rel.starts_with("docs/paper/")
+            || file.rel.starts_with("archive/")
+            || file.rel == EXCISION_MAP_REL_PATH
+        {
+            continue;
+        }
+        if !file.rel.ends_with(".md") && !file.rel.ends_with(".MD") {
+            continue;
+        }
+        let full = repo_root.join(&file.rel);
+        let Ok(raw) = fs::read_to_string(&full) else {
+            violations.push(format!("Public doc gate: failed to read `{}`", file.rel));
+            continue;
+        };
+        violations.extend(scan_public_doc_prose(&raw, &file.rel));
     }
     violations
 }
@@ -525,8 +687,8 @@ pub fn check_single_crate_integrity(
         let is_test = rel.contains("/tests/");
         let allow_ffi_unsafe_attr = ALLOWED_FFI_UNSAFE_FILES.contains(&rel);
         if spec.tier != WorkspaceTier::Tooling || !is_test {
-            violations.extend(scan_disallowed_allow_or_expect_code(
-                parsed.full_code(),
+            violations.extend(scan_disallowed_allow_or_expect_parsed(
+                &parsed,
                 rel,
                 allow_ffi_unsafe_attr && !is_test,
             ));
@@ -691,5 +853,79 @@ mod tests {
         assert!(bad_hits.iter().any(|m| m.contains("date-released")));
         assert!(bad_hits.iter().any(|m| m.contains("https://")));
         assert!(bad_hits.iter().any(|m| m.contains("preferred-citation")));
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_gitignore_required_patterns() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let live_hits = check_gitignore_required_patterns(root);
+        assert!(
+            live_hits.is_empty(),
+            "live .gitignore failed required patterns gate: {live_hits:?}"
+        );
+
+        let missing_hits = audit_gitignore_required_patterns("target/\n# __pycache__/\n");
+        assert!(missing_hits.iter().any(|m| m.contains("__pycache__/")));
+        assert!(missing_hits.iter().any(|m| m.contains("fuzz/Cargo.lock")));
+        assert!(missing_hits.iter().any(|m| m.contains(".scratch/")));
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_public_doc_terminology_and_tone() {
+        let bad_md = concat!(
+            "Our Oracle uses Spine and Ego with a zero-knob revolutionary magic design!\n",
+            "See SKILL.md from Step 1B for MonitorKernelAccess.\n",
+        );
+        let hits = scan_public_doc_prose(bad_md, "docs/bad.md");
+        assert!(hits.iter().any(|v| v.contains("oracle")));
+        assert!(hits.iter().any(|v| v.contains("Spine")));
+        assert!(hits.iter().any(|v| v.contains("Ego")));
+        assert!(hits.iter().any(|v| v.contains("zero-knob")));
+        assert!(hits.iter().any(|v| v.contains("revolutionary")));
+        assert!(hits.iter().any(|v| v.contains("`magic`")));
+        assert!(hits.iter().any(|v| v.contains("skill.md")));
+        assert!(hits.iter().any(|v| v.contains("internal step label")));
+        assert!(hits.iter().any(|v| v.contains("exclamation mark")));
+
+        let clean_md = concat!(
+            "> [!NOTE]\n",
+            "> Verified `#![no_std]` and `#![forbid(unsafe_code)]` with `LMNK_CONTAINER_SIGNATURE` ",
+            "(`magic` member) format signature, category, liminal, heartbeat, synchronize, chr.\n",
+            "[![Core: no_std](https://img.shields.io/badge/Core-%23!%5Bno__std%5D-blue.svg)](#arch)\n",
+            "Inspired by *Doki Doki Literature Club!* (*Limina* + *Monika*).\n",
+            "<!-- BEGIN:AUTO_ALLOWLIST_SUMMARY -->\n",
+            "<!-- END:AUTO_ALLOWLIST_SUMMARY -->\n",
+            "```rust\n// Inside code fence: Oracle! Spine! Step 1B! magic!\n```\n",
+        );
+        let ok_hits = scan_public_doc_prose(clean_md, "docs/ok.md");
+        assert!(ok_hits.is_empty(), "unexpected doc hits: {ok_hits:?}");
+
+        let sneaky_comment = "<!-- BEGIN:AUTO_ALLOWLIST_SUMMARY! -->\n<!-- ordinary comment! -->\n";
+        let sneaky_hits = scan_public_doc_prose(sneaky_comment, "docs/sneaky.md");
+        assert_eq!(
+            sneaky_hits.len(),
+            2,
+            "expected both sneaky `!` caught: {sneaky_hits:?}"
+        );
+
+        let variant_cases = [
+            concat!("ev", "er_gr", "een"),
+            concat!("ev", "er-gr", "een"),
+            concat!("EV", "ER GR", "EEN"),
+            concat!("Eg", "oNet"),
+            concat!("eg", "o_state"),
+            concat!("E.G", ".O"),
+            concat!("Presence_", "Anchor"),
+            concat!("avatar", ".chr"),
+        ];
+        for bad_variant in variant_cases {
+            let vhits = scan_public_doc_prose(bad_variant, "docs/variant.md");
+            assert!(
+                !vhits.is_empty(),
+                "expected normalized doc violation for `{bad_variant}`"
+            );
+        }
     }
 }

@@ -9,11 +9,11 @@ use core::mem::{align_of, size_of};
 use crate::axiom::{Lacuna, TensionKind};
 use crate::epoch::LogicalEpoch;
 use crate::invariants::{
-    ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, MAX_LANES, NO_LANE_SELECTED, PULSE_FLAG_FAULT,
-    PULSE_FLAG_JUNCTION_ACTIVE, PULSE_FLAG_OBSERVED, PULSE_FLAGS_RESERVED_MASK, PULSE_RESERVED_LEN,
-    PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK, PULSE_TRIGGER_FAULT,
-    PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, TENSION_KIND_MAX,
-    TENSION_KIND_NONE,
+    ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, MAX_LANES, NO_LANE_SELECTED, POLICY_TAG_KNOWN_MASK,
+    PULSE_FLAG_FAULT, PULSE_FLAG_JUNCTION_ACTIVE, PULSE_FLAG_OBSERVED, PULSE_FLAGS_RESERVED_MASK,
+    PULSE_RESERVED_LEN, PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK,
+    PULSE_TRIGGER_FAULT, PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK,
+    TENSION_KIND_MAX, TENSION_KIND_NONE,
 };
 
 /// Packs a 2-bit `Lacuna` code and a 2-bit `CLEARANCE_CODE_*` into a 4-bit pulse state code.
@@ -202,6 +202,7 @@ impl BoundaryPulse {
             & (self.residual_q7 <= Q7_MAX)
             & (self.tension_q7 <= Q7_MAX);
         let tension_ok = self.tension_kind <= TENSION_KIND_MAX;
+        let active_tag_ok = (self.active_tag_mask & !POLICY_TAG_KNOWN_MASK) == 0;
         let taint_ok = (self.taint_restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) == 0;
         let state_ok = (self.state_code & !PULSE_STATE_MASK) == 0;
         let trigger_ok = self.trigger_code <= PULSE_TRIGGER_FAULT;
@@ -217,6 +218,7 @@ impl BoundaryPulse {
             & q7_unit_ok
             & q7_max_ok
             & tension_ok
+            & active_tag_ok
             & taint_ok
             & state_ok
             & trigger_ok
@@ -298,6 +300,16 @@ mod tests {
         bad_multi_lane.primary_lane = 0;
         bad_multi_lane.active_lane_mask = 0b11;
         assert!(!bad_multi_lane.validate_invariants());
+
+        // Undefined active_tag_mask bits outside POLICY_TAG_KNOWN_MASK (0x30) must fail closed.
+        let mut ok_tags = BoundaryPulse::zeroed();
+        ok_tags.active_tag_mask = POLICY_TAG_KNOWN_MASK;
+        assert!(ok_tags.validate_invariants());
+        for bit in [0x10u8, 0x20u8, !POLICY_TAG_KNOWN_MASK] {
+            let mut bad_tag = BoundaryPulse::zeroed();
+            bad_tag.active_tag_mask = bit;
+            assert!(!bad_tag.validate_invariants());
+        }
 
         for idx in 0..PULSE_RESERVED_LEN {
             let mut bad_res = BoundaryPulse::zeroed();

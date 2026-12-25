@@ -1,7 +1,7 @@
 // name: substrate/interpretation/codec/src/seal/pipeline.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Strict 2-slot (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) 25-state Per-File Slot Seal pipeline
+//! Strict 2-slot (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) 36-state Per-File Slot Seal pipeline
 //! (`0` external deps, `0 std::fs`, `0 unsafe`, WASM).
 
 use std::collections::BTreeMap;
@@ -50,6 +50,50 @@ struct SealWriteTarget<'a> {
     save_seq: u64,
     space_binding_blake3: [u8; 32],
     create_new: bool,
+}
+
+enum ImportSlotCheck {
+    Absent,
+    Exists,
+    PathGuard(crate::path_policy::PathGuardError),
+    Acl(AclEnforceError),
+    TransientIo(std::io::ErrorKind),
+}
+
+/// Canonical severity-ordered precedence for `import_sealed_export` across `(SlotA, SlotB)`,
+/// mirroring [`resolve_slot_pair`]: `PathGuard > Acl > TransientIo > AlreadyExists`.
+fn resolve_import_slot_pair(
+    slot_a: ImportSlotCheck,
+    slot_b: ImportSlotCheck,
+) -> Result<(), SlotSealError> {
+    for probe in [&slot_a, &slot_b] {
+        if let ImportSlotCheck::PathGuard(pg) = *probe {
+            return Err(SlotSealError::PathGuard(pg));
+        }
+    }
+    for probe in [&slot_a, &slot_b] {
+        if let ImportSlotCheck::Acl(e) = *probe {
+            return Err(SlotSealError::Acl(e));
+        }
+    }
+    for probe in [&slot_a, &slot_b] {
+        if let ImportSlotCheck::TransientIo(kind) = *probe {
+            return Err(SlotSealError::TransientIo(kind));
+        }
+    }
+    if matches!(slot_a, ImportSlotCheck::Exists) || matches!(slot_b, ImportSlotCheck::Exists) {
+        return Err(SlotSealError::AlreadyExists);
+    }
+    Ok(())
+}
+
+/// Typed crash-safe deletion rank for `persistent_release_space`:
+/// - `Absent` / `CorruptOrAcl` rank `0` (deleted strictly before any `ValidHeaderSeq(n >= 1)`).
+/// - `ValidHeaderSeq(n)` orders lower `save_seq` strictly before higher `save_seq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReleaseDeleteRank {
+    AbsentOrCorrupt,
+    ValidHeaderSeq(u64),
 }
 
 /// Pure `6 x 6 = 36`-state deterministic A/B slot resolver.
@@ -890,16 +934,18 @@ where
         }
         let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
 
-        // Fail-closed chimera check: BOTH .a.lmnkl and .b.lmnkl must be absent before import.
-        for phys in [&path_a, &path_b] {
-            match self.slots.read_confined_slot(phys, 1) {
-                Ok(None) => {}
-                Ok(Some(_)) | Err(StorageError::LimitExceeded) => {
-                    return Err(SlotSealError::AlreadyExists);
-                }
-                Err(e) => return Err(SlotSealError::from(e)),
-            }
-        }
+        // Fail-closed symmetric chimera check: probe BOTH `.a.lmnkl` and `.b.lmnkl` before
+        // deciding so `(Valid, Acl)` and `(Acl, Valid)` obey identical `Acl > TransientIo >
+        // AlreadyExists` precedence.
+        let probe_import = |phys: &str| match self.slots.read_confined_slot(phys, 1) {
+            Ok(None) => ImportSlotCheck::Absent,
+            Ok(Some(_)) | Err(StorageError::LimitExceeded) => ImportSlotCheck::Exists,
+            Err(StorageError::PathGuard(pg)) => ImportSlotCheck::PathGuard(pg),
+            Err(StorageError::Acl(e)) => ImportSlotCheck::Acl(e),
+            Err(StorageError::TransientIo(kind)) => ImportSlotCheck::TransientIo(kind),
+            Err(_) => ImportSlotCheck::Exists,
+        };
+        resolve_import_slot_pair(probe_import(&path_a), probe_import(&path_b))?;
 
         let unsealed = unseal_slot_bytes(
             capsule_bytes,
@@ -937,45 +983,62 @@ where
         })
     }
 
-    /// Deterministically inspects slot `save_seq` for crash-safe release ordering:
-    /// - Absent / unreadable / corrupt / oversized -> `Ok(0)` (deleted first)
-    /// - Valid `LMSL` header -> `Ok(header.save_seq)` (`>= 1`; lower deleted strictly before higher)
-    fn inspect_release_delete_priority(&self, phys_path: &str) -> Result<u64, SlotSealError> {
+    /// Deterministically classifies one slot for crash-safe release deletion ordering:
+    /// - `PathGuard` / `TransientIo` -> fail closed (never guess delete order on transient I/O,
+    ///   which could delete a newer locked slot before an older slot and cause rollback on crash)
+    /// - Absent / corrupt / ACL-tampered / oversized -> `AbsentOrCorrupt` (deleted strictly first)
+    /// - Valid `LMSL` header (`save_seq >= 1`) -> `ValidHeaderSeq(save_seq)` (lower deleted first)
+    fn inspect_release_delete_rank(
+        &self,
+        phys_path: &str,
+    ) -> Result<ReleaseDeleteRank, SlotSealError> {
         match self
             .slots
             .read_confined_slot(phys_path, LMSL_MAX_ENVELOPE_BYTES)
         {
             Ok(Some(bytes)) => {
                 let raw = ScrubVecGuard::new(bytes);
-                Ok(LmslHeader::decode(&raw).map_or(0, |h| h.save_seq))
+                match LmslHeader::decode(&raw) {
+                    Ok(h) if h.save_seq > 0 => Ok(ReleaseDeleteRank::ValidHeaderSeq(h.save_seq)),
+                    _ => Ok(ReleaseDeleteRank::AbsentOrCorrupt),
+                }
             }
-            Ok(None) => Ok(0),
+            Ok(None) | Err(StorageError::Acl(_)) | Err(StorageError::LimitExceeded) => {
+                Ok(ReleaseDeleteRank::AbsentOrCorrupt)
+            }
             Err(StorageError::PathGuard(pg)) => Err(SlotSealError::PathGuard(pg)),
-            Err(_) => Ok(0),
+            Err(StorageError::TransientIo(kind)) => Err(SlotSealError::TransientIo(kind)),
+            Err(_) => Ok(ReleaseDeleteRank::AbsentOrCorrupt),
         }
     }
 
     /// Deterministically erases all orphan temp files, `.corrupt` files, and physical A/B slots
-    /// for logical `rel_path`, deleting corrupt/older (`lower save_seq`) slots strictly before the
-    /// newest (`higher save_seq`) slot so a mid-release power failure can never resurrect an older
-    /// state on reboot (`Persistent Release`).
+    /// for logical `rel_path`, deleting corrupt/ACL-tampered and older (`lower save_seq`) slots
+    /// strictly before the newest (`higher save_seq`) slot so a mid-release power failure can
+    /// never resurrect an older state on reboot (`Persistent Release`).
     ///
     /// # Errors
-    /// Returns [`SlotSealError`] on invalid locator or backing-store deletion failure.
+    /// Returns [`SlotSealError`] on invalid locator, transient I/O preventing safe order
+    /// determination, or backing-store deletion failure.
     pub fn persistent_release_space(&self, rel_path: &str) -> Result<(), SlotSealError> {
         let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
         if self.mode == PersistenceMode::Ephemeral {
             return Ok(());
         }
         let mut st = self.lock_state()?;
-        // 1. Sweep strictly matching orphan temp files first (never touching sibling prefixes).
+        // 1. Inspect both slots BEFORE mutating anything so a transient I/O error fails closed
+        //    with zero partial deletion and zero risk of rollback resurrection.
+        let rank_a = self.inspect_release_delete_rank(&path_a)?;
+        let rank_b = self.inspect_release_delete_rank(&path_b)?;
+
+        // 2. Sweep strictly matching orphan temp files first (never touching sibling prefixes).
         let stem_rel = &rel_path[..rel_path.len() - 6];
         let _ = self.slots.sweep_orphan_temps(&path_a)?;
         let _ = self.slots.sweep_orphan_temps(&path_b)?;
         let _ = self.slots.sweep_orphan_temps(rel_path)?;
         let _ = self.slots.sweep_orphan_temps(stem_rel)?;
 
-        // 2. Remove quarantined `.corrupt` siblings before active slots.
+        // 3. Remove quarantined `.corrupt` siblings before active slots.
         let corrupt_a = format!("{path_a}.corrupt");
         if corrupt_a.len() <= MAX_ARCHIVE_PATH_BYTES {
             self.slots.delete_slot(&corrupt_a)?;
@@ -985,13 +1048,11 @@ where
             self.slots.delete_slot(&corrupt_b)?;
         }
 
-        // 3. Delete absent/corrupt (0) and older (`lower save_seq`) slot strictly BEFORE the
-        //    newest (`higher save_seq`) slot so a crash after deleting the first slot never
+        // 4. Delete absent/corrupt/ACL (rank 0) and older (`lower save_seq`) slot strictly BEFORE
+        //    the newest (`higher save_seq`) slot so a crash after deleting the first slot never
         //    exposes an older snapshot for rollback resurrection, while always invoking
         //    `delete_slot` on both paths so backing stores also scrub any quarantined entries.
-        let prio_a = self.inspect_release_delete_priority(&path_a)?;
-        let prio_b = self.inspect_release_delete_priority(&path_b)?;
-        if prio_b < prio_a {
+        if rank_b < rank_a {
             self.slots.delete_slot(&path_b)?;
             self.slots.delete_slot(&path_a)?;
         } else {
@@ -2923,5 +2984,139 @@ mod tests {
         assert_eq!(err, SlotSealError::Acl(AclEnforceError::VerificationFailed));
         assert_eq!(err.recovery_action(), SlotRecoveryAction::TamperOrCorrupt);
         assert_eq!(err.recovery_action().as_str(), "tamper_or_corrupt");
+
+        // Symmetric import_sealed_export: `(Valid, Acl)` and `(Acl, Valid)` MUST both return Acl.
+        assert_eq!(
+            resolve_import_slot_pair(
+                ImportSlotCheck::Exists,
+                ImportSlotCheck::Acl(AclEnforceError::VerificationFailed)
+            ),
+            Err(SlotSealError::Acl(AclEnforceError::VerificationFailed))
+        );
+        assert_eq!(
+            resolve_import_slot_pair(
+                ImportSlotCheck::Acl(AclEnforceError::VerificationFailed),
+                ImportSlotCheck::Exists
+            ),
+            Err(SlotSealError::Acl(AclEnforceError::VerificationFailed))
+        );
+        assert_eq!(
+            resolve_import_slot_pair(
+                ImportSlotCheck::Exists,
+                ImportSlotCheck::TransientIo(std::io::ErrorKind::WouldBlock)
+            ),
+            Err(SlotSealError::TransientIo(std::io::ErrorKind::WouldBlock))
+        );
+
+        // `persistent_release_space` with `(Acl(SlotA), Valid(SlotB seq=2))` deletes ACL-tampered
+        // SlotA BEFORE valid SlotB (preserving newest state on mid-release crash).
+        pipe.persistent_release_space(rel)
+            .expect("persistent_release_space succeeds when SlotA has ACL error");
+        armed.store(false, Ordering::SeqCst);
+        assert!(
+            pipe.load_with_health(rel, expect)
+                .expect("post release")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn persistent_release_fails_closed_on_transient_io_without_deleting_newer_slot() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TransientSlotBStore {
+            inner: MemorySlotStore,
+            fail_slot_b: Arc<AtomicBool>,
+        }
+        impl RawSlotStore for TransientSlotBStore {
+            fn read_confined_slot(
+                &self,
+                rel_path: &str,
+                max_bytes: u64,
+            ) -> Result<Option<Vec<u8>>, StorageError> {
+                if self.fail_slot_b.load(Ordering::SeqCst) && rel_path.ends_with(".b.lmnkl") {
+                    return Err(StorageError::TransientIo(std::io::ErrorKind::WouldBlock));
+                }
+                self.inner.read_confined_slot(rel_path, max_bytes)
+            }
+            fn write_confined_slot_atomic(
+                &self,
+                rel_path: &str,
+                bytes: &[u8],
+                owner_only: bool,
+            ) -> Result<(), StorageError> {
+                self.inner
+                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
+            }
+            fn write_confined_slot_create_new(
+                &self,
+                rel_path: &str,
+                bytes: &[u8],
+                owner_only: bool,
+            ) -> Result<(), StorageError> {
+                self.inner
+                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
+            }
+            fn quarantine_corrupt(&self, rel_path: &str) {
+                self.inner.quarantine_corrupt(rel_path);
+            }
+            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_slot(rel_path)
+            }
+            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
+                self.inner.sweep_orphan_temps(rel_path)
+            }
+        }
+
+        let bind =
+            compute_space_binding_blake3(&TestAuthCipher, "bp_rel", "s0", RootDomain::State, true);
+        let expect = StateLoadExpectation {
+            topology_crc32: 0x9999,
+            space_binding_blake3: bind,
+            is_local_only: true,
+            parent_count: 0,
+        };
+        let rel = "spaces/rel_io.lmnkl";
+        let fail_b = Arc::new(AtomicBool::new(false));
+        let pipe = SealedSlotPipeline::new(
+            TransientSlotBStore {
+                inner: MemorySlotStore::new(),
+                fail_slot_b: Arc::clone(&fail_b),
+            },
+            TestAuthCipher,
+            CounterNonceSource::new(0x9900),
+            Box::new(SlotKeyRing::new(make_kek(0x99), None).expect("ring")),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        pipe.save(rel, bind, &make_state(0x9999, 1, true))
+            .expect("save seq 1 -> SlotA");
+        pipe.save(rel, bind, &make_state(0x9999, 2, true))
+            .expect("save seq 2 -> SlotB");
+
+        fail_b.store(true, Ordering::SeqCst);
+        let err = pipe
+            .persistent_release_space(rel)
+            .expect_err("transient I/O on SlotB must fail closed before deleting either slot");
+        assert_eq!(
+            err,
+            SlotSealError::TransientIo(std::io::ErrorKind::WouldBlock)
+        );
+
+        // Disarming transient I/O confirms SlotB (seq=2) is still intact (no rollback).
+        fail_b.store(false, Ordering::SeqCst);
+        let (_, health) = pipe
+            .load_with_health(rel, expect)
+            .expect("reload after transient error")
+            .expect("still present");
+        assert!(matches!(
+            health,
+            SlotHealth::Healthy {
+                active_slot: SlotId::SlotB,
+                save_seq: 2,
+                ..
+            }
+        ));
     }
 }

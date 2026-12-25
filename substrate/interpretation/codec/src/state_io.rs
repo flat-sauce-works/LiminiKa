@@ -17,7 +17,8 @@ use std::fmt;
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
     ContainerError, ContainerView, POD_SIZE_TRACE_SLOT, SECTION_KIND_BOUND_BANK,
-    SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceSlot,
+    SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE,
+    SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceSlot,
 };
 use liminika_kernel::{
     EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE, PhysicalBoundSpec, ResourceBound,
@@ -276,6 +277,26 @@ pub(crate) fn decode_lmnkl_structural_with_port(
     let req_flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
     if (hdr.container_flags & req_flags) != req_flags {
         return Err(StateIoError::MissingLocalSnapshotFlags);
+    }
+
+    // Positive-Only Cut: reject any unknown or smuggled section kind outside the canonical
+    // `.lmnkl` v1 state sections and optional `0xFF01`/`0xFF02` security sections.
+    for idx in 0..view.section_count() {
+        let Some((entry, _)) = view.section_at(idx) else {
+            return Err(StateIoError::Container(ContainerError::Corrupted));
+        };
+        if !matches!(
+            entry.kind,
+            SECTION_SPACE_STATE_META
+                | SECTION_DORMANT_PULSE
+                | SECTION_KIND_KERNEL_STATE
+                | SECTION_KIND_TRACE_BANK
+                | SECTION_KIND_BOUND_BANK
+                | SECTION_KIND_CONTENT_HASH
+                | SECTION_KIND_SIGNATURE
+        ) {
+            return Err(StateIoError::Container(ContainerError::InvalidArgument));
+        }
     }
 
     let (_, meta_raw) =
@@ -929,7 +950,7 @@ mod tests {
 
         // Reserved origin_flags, invalid bound_axis_count (0 / 9), and reserved 15-byte tail
         // (@49..64) fail closed.
-        let mut bad_flags = state;
+        let mut bad_flags = state.clone();
         bad_flags.meta.origin_flags = 1u32 << 5;
         assert_eq!(
             encode_lmnkl_with_port(&bad_flags, &crypto, None).unwrap_err(),
@@ -959,6 +980,158 @@ mod tests {
         assert_eq!(
             decode_space_state_meta(&raw_meta, pulse).unwrap_err(),
             StateIoError::ReservedBitsNonZero
+        );
+
+        // Unknown / smuggled extension section (0x0102) inside a validly sealed `.lmnkl`
+        // container must fail closed under Positive-Only section validation.
+        let valid_meta = encode_space_state_meta(&state.meta);
+        let valid_pulse = encode_pulse_le(&state.meta.last_pulse);
+        let valid_kstate = encode_kernel_state(&state.kernel_state);
+        let valid_trace = encode_trace_bank(&state.trace_bank);
+        let valid_bound = encode_bound_bank(&state.bound_bank);
+        let smuggled_sections = [
+            SectionInput {
+                kind: SECTION_SPACE_STATE_META,
+                flags: 0,
+                payload: &valid_meta,
+            },
+            SectionInput {
+                kind: SECTION_DORMANT_PULSE,
+                flags: 0,
+                payload: &valid_pulse,
+            },
+            SectionInput {
+                kind: SECTION_KIND_KERNEL_STATE,
+                flags: 0,
+                payload: &valid_kstate,
+            },
+            SectionInput {
+                kind: SECTION_KIND_TRACE_BANK,
+                flags: 0,
+                payload: &valid_trace,
+            },
+            SectionInput {
+                kind: SECTION_KIND_BOUND_BANK,
+                flags: 0,
+                payload: &valid_bound,
+            },
+            SectionInput {
+                kind: 0x0102,
+                flags: 0,
+                payload: b"smuggled",
+            },
+        ];
+        let smuggled_bytes = seal_container_sections_with_port(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
+            state.meta.topology_crc32,
+            WallClockSec::ZERO,
+            &smuggled_sections,
+            &crypto,
+            None,
+        )
+        .expect("seal smuggled container");
+        assert_eq!(
+            decode_lmnkl_structural_with_port(
+                &smuggled_bytes,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto
+            )
+            .unwrap_err(),
+            StateIoError::Container(ContainerError::InvalidArgument)
+        );
+
+        // Missing SpaceStateMeta, meta length mismatch, invalid pulse, invalid kernel state,
+        // epoch mismatch, and invalid trace bank each report their exact StateSectionFailure.
+        let missing_meta_bytes = seal_container_sections_with_port(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
+            state.meta.topology_crc32,
+            WallClockSec::ZERO,
+            &[SectionInput {
+                kind: SECTION_DORMANT_PULSE,
+                flags: 0,
+                payload: &valid_pulse,
+            }],
+            &crypto,
+            None,
+        )
+        .expect("seal missing meta");
+        assert_eq!(
+            decode_lmnkl_structural_with_port(
+                &missing_meta_bytes,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto
+            )
+            .unwrap_err(),
+            StateIoError::InvalidSectionPayload(StateSectionFailure::MissingSpaceStateMeta)
+        );
+        assert_eq!(
+            decode_space_state_meta(&[1u8, 0, 0, 0, 0, 0, 0, 0], pulse).unwrap_err(),
+            StateIoError::InvalidSectionPayload(StateSectionFailure::SpaceStateMetaLengthMismatch)
+        );
+        assert_eq!(
+            decode_pulse_le(&[0u8; 8]).unwrap_err(),
+            StateIoError::InvalidSectionPayload(StateSectionFailure::InvalidBoundaryPulse)
+        );
+        assert_eq!(
+            decode_kernel_state(&[0u8; 4]).unwrap_err(),
+            StateIoError::InvalidSectionPayload(StateSectionFailure::InvalidKernelState)
+        );
+        assert_eq!(
+            decode_trace_bank(&[0u8; 4]).unwrap_err(),
+            StateIoError::InvalidSectionPayload(StateSectionFailure::InvalidTraceBank)
+        );
+        let mut mismatch_kstate = state.kernel_state;
+        mismatch_kstate.epoch_id = LogicalEpoch::new(999);
+        let mismatch_kstate_bytes = encode_kernel_state(&mismatch_kstate);
+        let mismatch_bytes = seal_container_sections_with_port(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
+            state.meta.topology_crc32,
+            WallClockSec::ZERO,
+            &[
+                SectionInput {
+                    kind: SECTION_SPACE_STATE_META,
+                    flags: 0,
+                    payload: &valid_meta,
+                },
+                SectionInput {
+                    kind: SECTION_DORMANT_PULSE,
+                    flags: 0,
+                    payload: &valid_pulse,
+                },
+                SectionInput {
+                    kind: SECTION_KIND_KERNEL_STATE,
+                    flags: 0,
+                    payload: &mismatch_kstate_bytes,
+                },
+                SectionInput {
+                    kind: SECTION_KIND_TRACE_BANK,
+                    flags: 0,
+                    payload: &valid_trace,
+                },
+                SectionInput {
+                    kind: SECTION_KIND_BOUND_BANK,
+                    flags: 0,
+                    payload: &valid_bound,
+                },
+            ],
+            &crypto,
+            None,
+        )
+        .expect("seal epoch mismatch");
+        assert_eq!(
+            decode_lmnkl_structural_with_port(
+                &mismatch_bytes,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto
+            )
+            .unwrap_err(),
+            StateIoError::InvalidSectionPayload(StateSectionFailure::EpochMismatch)
         );
     }
 }

@@ -138,7 +138,7 @@ pub fn audit_axiom_ea01_source(
         }
     }
 
-    // 3. Brace-expanded `use` paths.
+    // 3. Brace-expanded `use` aliases/wildcards on `std`/`core` + unified `std::<cap>` checks.
     for entry in ir.extract_prod_use_paths(source) {
         let Some(root) = entry.segments.first().map(String::as_str) else {
             continue;
@@ -150,83 +150,21 @@ pub fn audit_axiom_ea01_source(
                      `use {root} as ...` is forbidden in System production code",
                     entry.line
                 ));
-                continue;
-            }
-            if entry.segments.len() == 1 && entry.is_wildcard {
+            } else if entry.segments.len() == 1 && entry.is_wildcard {
                 violations.push(format!(
                     "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{}: wildcard \
                      `use {root}::*` is forbidden in System production code",
                     entry.line
                 ));
-                continue;
             }
         }
-        if root != "std" {
-            continue;
-        }
-        let Some(sub) = entry.segments.get(1).map(String::as_str) else {
-            continue;
-        };
-        let leaf = entry.segments.get(2).map(String::as_str);
-        check_ea01_std_sub_capability(
-            sub,
-            leaf,
-            entry.is_wildcard,
-            entry.line,
-            rel_path,
-            spec,
-            &mut violations,
-        );
     }
-
-    // 4. Inline `std::<cap>::...` token paths (e.g. `std::os::...`, `std::env::var`, `r#std::r#net`).
-    let n = ir.tokens.len();
-    for i in 0..n.saturating_sub(2) {
-        let tok = ir.tokens[i];
-        if ir.is_in_cfg_test(tok.start) || tok.kind != TokKind::Ident {
-            continue;
-        }
-        if ir.ident_text(tok, source) != "std" {
-            continue;
-        }
-        if i > 0 && ir.tokens[i - 1].kind == TokKind::DoubleColon {
-            let prev_is_leading = i == 1
-                || !matches!(
-                    ir.tokens[i - 2].kind,
-                    TokKind::Ident | TokKind::CloseParen | TokKind::CloseBracket
-                );
-            if !prev_is_leading {
-                continue;
-            }
-        }
-        if ir.tokens[i + 1].kind != TokKind::DoubleColon || ir.tokens[i + 2].kind != TokKind::Ident
-        {
-            continue;
-        }
-        let sub = ir.ident_text(ir.tokens[i + 2], source);
-        // Braced `use std::<sub::>{...}` groups are already brace-expanded in Step 3 above.
-        if i + 4 < n
-            && ir.tokens[i + 3].kind == TokKind::DoubleColon
-            && ir.tokens[i + 4].kind == TokKind::OpenBrace
-        {
-            continue;
-        }
-        let leaf = if i + 4 < n
-            && ir.tokens[i + 3].kind == TokKind::DoubleColon
-            && ir.tokens[i + 4].kind == TokKind::Ident
-        {
-            Some(ir.ident_text(ir.tokens[i + 4], source))
-        } else {
-            None
-        };
-        let is_wildcard = i + 4 < n
-            && ir.tokens[i + 3].kind == TokKind::DoubleColon
-            && ir.tokens[i + 4].kind == TokKind::Punct(b'*');
+    for (line, sub, leaf, is_wildcard) in ir.iter_prod_std_cap_refs(source) {
         check_ea01_std_sub_capability(
-            sub,
-            leaf,
+            &sub,
+            leaf.as_deref(),
             is_wildcard,
-            tok.line,
+            line,
             rel_path,
             spec,
             &mut violations,
@@ -1336,6 +1274,61 @@ fn run_ea04_for_scope(
     }
 }
 
+fn run_ea01_and_ea03_for_crate(
+    repo_root: &Path,
+    tree: &RepoTree,
+    spec: &CrateSpec,
+    run_ea01: bool,
+    run_ea03: bool,
+    violations: &mut Vec<String>,
+) {
+    let src_prefix = format!("{}/src/", spec.dir);
+    for rel in tree.rs_files_under(&src_prefix) {
+        let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
+            continue;
+        };
+        if run_ea01 && spec.boundary_role != BoundaryRole::Envelope {
+            violations.extend(audit_axiom_ea01_source(
+                &parsed.source,
+                &parsed.ir,
+                rel,
+                spec,
+            ));
+        }
+        if run_ea03 && spec.dir == "substrate/interpretation/ffi" {
+            violations.extend(audit_axiom_ea03_ffi_source(&parsed.source, &parsed.ir, rel));
+        }
+    }
+}
+
+fn check_parse_and_doctests(
+    repo_root: &Path,
+    tree: &RepoTree,
+    rel: &str,
+    run_ea01: bool,
+    run_ea05: bool,
+    violations: &mut Vec<String>,
+) {
+    let parsed = match tree.parsed_rust(repo_root, rel) {
+        Ok(p) => p,
+        Err(e) => {
+            violations.push(format!("Envelope Axiom EA-01: {e}"));
+            return;
+        }
+    };
+    if run_ea01 {
+        for err in &parsed.ir.parse_errors {
+            violations.push(format!(
+                "Envelope Axiom EA-01 (RustIr fail-closed): {rel}:{}: {}",
+                err.line, err.message
+            ));
+        }
+    }
+    if run_ea05 {
+        violations.extend(audit_axiom_ea05_doctests(&parsed.source, rel));
+    }
+}
+
 /// Runs active `Envelope Axioms` (`EA-01`, `EA-03`, `EA-04`, `EA-05`) for a single crate
 /// (`--check-crate`).
 pub fn check_single_crate_envelope_axioms(
@@ -1344,44 +1337,16 @@ pub fn check_single_crate_envelope_axioms(
     spec: &CrateSpec,
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    let crate_prefix = format!("{}/", spec.dir);
-    let src_prefix = format!("{}/src/", spec.dir);
-    for file in &tree.files {
-        let rel = file.rel.as_str();
-        if !rel.starts_with(&crate_prefix) || !rel.ends_with(".rs") {
-            continue;
-        }
-        let parsed = match tree.parsed_rust(repo_root, rel) {
-            Ok(p) => p,
-            Err(e) => {
-                violations.push(format!("Envelope Axiom EA-01: {e}"));
-                continue;
-            }
-        };
-        for err in &parsed.ir.parse_errors {
-            violations.push(format!(
-                "Envelope Axiom EA-01 (RustIr fail-closed): {rel}:{}: {}",
-                err.line, err.message
-            ));
-        }
-        violations.extend(audit_axiom_ea05_doctests(&parsed.source, rel));
-        if spec.boundary_role != BoundaryRole::Envelope && rel.starts_with(&src_prefix) {
-            violations.extend(audit_axiom_ea01_source(
-                &parsed.source,
-                &parsed.ir,
-                rel,
-                spec,
-            ));
-        }
-        if spec.dir == "substrate/interpretation/ffi" && rel.starts_with(&src_prefix) {
-            violations.extend(audit_axiom_ea03_ffi_source(&parsed.source, &parsed.ir, rel));
-        }
+    for rel in tree.rs_files_under(spec.dir) {
+        check_parse_and_doctests(repo_root, tree, rel, true, true, &mut violations);
     }
+    run_ea01_and_ea03_for_crate(repo_root, tree, spec, true, true, &mut violations);
     if spec.boundary_role != BoundaryRole::Envelope
         && ENVELOPE_AXIOMS
             .iter()
             .any(|ax| ax.id == EnvelopeAxiomId::Ea04TransitiveTypeClosure && ax.active)
     {
+        let src_prefix = format!("{}/src/", spec.dir);
         run_ea04_for_scope(repo_root, tree, Some(&src_prefix), &mut violations);
     }
     violations
@@ -1402,8 +1367,6 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let run_ea04 = is_active(EnvelopeAxiomId::Ea04TransitiveTypeClosure);
     let run_ea05 = is_active(EnvelopeAxiomId::Ea05NonVacuousProofWitness);
 
-    // 1. Parse every active `.rs` file once into the shared `RepoTree` cache and fail closed on
-    //    any syntax/delimiter error + Axiom EA-05 bare `compile_fail` doctests + overdue migrations.
     if run_ea05 {
         let ws_ver = crate::scanner::read_workspace_version(repo_root);
         violations.extend(crate::gates::excisions::audit_excision_lifecycle(
@@ -1413,77 +1376,20 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     }
     for file in &tree.files {
         let rel = file.rel.as_str();
-        if !rel.ends_with(".rs") {
-            continue;
-        }
-        let in_scope = EA05_COMPILE_FAIL_SCAN_PREFIXES
-            .iter()
-            .any(|p| rel.starts_with(p));
-        if !in_scope {
-            continue;
-        }
-        let parsed = match tree.parsed_rust(repo_root, rel) {
-            Ok(p) => p,
-            Err(e) => {
-                violations.push(format!("Envelope Axiom EA-01: {e}"));
-                continue;
-            }
-        };
-        if run_ea01 {
-            for err in &parsed.ir.parse_errors {
-                violations.push(format!(
-                    "Envelope Axiom EA-01 (RustIr fail-closed): {rel}:{}: {}",
-                    err.line, err.message
-                ));
-            }
-        }
-        if run_ea05 {
-            violations.extend(audit_axiom_ea05_doctests(&parsed.source, rel));
+        if rel.ends_with(".rs")
+            && EA05_COMPILE_FAIL_SCAN_PREFIXES
+                .iter()
+                .any(|p| rel.starts_with(p))
+        {
+            check_parse_and_doctests(repo_root, tree, rel, run_ea01, run_ea05, &mut violations);
         }
     }
-
-    // 2. Axiom EA-01 across all System crate production `src/**/*.rs` files (cached hits).
-    if run_ea01 {
-        for spec in WORKSPACE_CRATES {
-            if spec.boundary_role == BoundaryRole::Envelope {
-                continue;
-            }
-            let src_prefix = format!("{}/src/", spec.dir);
-            for file in &tree.files {
-                let rel = file.rel.as_str();
-                if !rel.starts_with(&src_prefix) || !rel.ends_with(".rs") {
-                    continue;
-                }
-                if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
-                    violations.extend(audit_axiom_ea01_source(
-                        &parsed.source,
-                        &parsed.ir,
-                        rel,
-                        spec,
-                    ));
-                }
-            }
-        }
+    for spec in WORKSPACE_CRATES {
+        run_ea01_and_ea03_for_crate(repo_root, tree, spec, run_ea01, run_ea03, &mut violations);
     }
-
-    // 3. Axiom EA-03 across all `substrate/interpretation/ffi/src/**/*.rs` files (cached hits).
-    if run_ea03 {
-        for file in &tree.files {
-            let rel = file.rel.as_str();
-            if !rel.starts_with("substrate/interpretation/ffi/src/") || !rel.ends_with(".rs") {
-                continue;
-            }
-            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
-                violations.extend(audit_axiom_ea03_ffi_source(&parsed.source, &parsed.ir, rel));
-            }
-        }
-    }
-
-    // 4. Axiom EA-04 across all System crate production `src/**/*.rs` files (cached hits).
     if run_ea04 {
         run_ea04_for_scope(repo_root, tree, None, &mut violations);
     }
-
     violations
 }
 
@@ -1491,7 +1397,7 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::envelope::ENVELOPE_AXIOMS;
-    use crate::gates::unsafe_constitution::has_unconditional_forbid_unsafe;
+    use crate::gates::constitution::has_unconditional_forbid_unsafe;
     use crate::scanner::ParsedRustFile;
 
     fn spec_for(dir: &str) -> &'static CrateSpec {

@@ -57,15 +57,12 @@ fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
 
 #[cfg(target_os = "macos")]
 fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
-    matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+    matches!(path.to_str(), Some("/var" | "/tmp"))
 }
 
 #[cfg(target_os = "linux")]
 fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
-    matches!(
-        path.to_str(),
-        Some("/bin" | "/sbin" | "/lib" | "/lib64" | "/var/run" | "/var/lock")
-    )
+    matches!(path.to_str(), Some("/bin" | "/sbin" | "/lib" | "/lib64"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1056,7 +1053,7 @@ impl FileAclEnforcer for WindowsSystem32AclEnforcer {
 
     #[cfg(not(windows))]
     fn enforce_owner_only(&self, _path: &Path) -> Result<(), AclEnforceError> {
-        Ok(())
+        Err(AclEnforceError::ToolMissing)
     }
 
     #[cfg(windows)]
@@ -1069,7 +1066,7 @@ impl FileAclEnforcer for WindowsSystem32AclEnforcer {
 
     #[cfg(not(windows))]
     fn verify_owner_only(&self, _path: &Path) -> Result<(), AclEnforceError> {
-        Ok(())
+        Err(AclEnforceError::ToolMissing)
     }
 }
 
@@ -1480,5 +1477,57 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ex03_executable_os_ancestor_symlink_ablation_proves_narrow_exemption() {
+        // Runtime/data dirs and user-controlled symlink ancestors are NEVER exempted on any OS.
+        for never_allowed in [
+            Path::new("/var/run"),
+            Path::new("/var/lock"),
+            Path::new("/etc"),
+            Path::new("/home/user/bin"),
+            Path::new("/tmp/attacker_bin"),
+        ] {
+            assert!(
+                !is_known_os_system_ancestor_symlink(never_allowed),
+                "unexpected executable ancestor exemption for {never_allowed:?}"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/bin")));
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/sbin")));
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/lib")));
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/lib64")));
+            // Counterfactual ablation: usr-merged `/bin` is a real OS symlink on modern Linux;
+            // non-leaf ancestor `/bin` is admitted only while leaf executable symlinks fail closed.
+            if let Ok(bin_meta) = std::fs::symlink_metadata("/bin")
+                && is_symlink_or_reparse_point(&bin_meta)
+                && let Ok(leaf_meta) = std::fs::symlink_metadata("/bin/sh")
+                && !is_symlink_or_reparse_point(&leaf_meta)
+            {
+                assert!(validate_executable_path(Path::new("/bin/sh")).is_ok());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/var")));
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/tmp")));
+        }
+        #[cfg(not(windows))]
+        {
+            // Non-Windows WindowsSystem32AclEnforcer stub must fail closed rather than no-op Ok.
+            let stub = WindowsSystem32AclEnforcer::new();
+            assert_eq!(
+                stub.enforce_owner_only(Path::new("/tmp/dummy")),
+                Err(AclEnforceError::ToolMissing)
+            );
+            assert_eq!(
+                stub.verify_owner_only(Path::new("/tmp/dummy")),
+                Err(AclEnforceError::ToolMissing)
+            );
+        }
     }
 }

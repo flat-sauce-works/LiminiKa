@@ -140,15 +140,25 @@ fn discover_native_tools() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>
     }
 }
 
-fn collect_public_headers(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let dir = root.join("ffi/include/liminika");
-    let mut headers: Vec<PathBuf> = fs::read_dir(&dir)
+fn collect_dir_files_with_exts(dir: &Path, exts: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
         .flatten()
         .map(|entry| entry.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "h" || e == "hpp"))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.contains(&e))
+        })
         .collect();
-    headers.sort();
+    files.sort();
+    Ok(files)
+}
+
+fn collect_public_headers(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir = root.join("ffi/include/liminika");
+    let headers = collect_dir_files_with_exts(&dir, &["h", "hpp"])?;
     if headers.is_empty() {
         return Err(format!("no C/C++ headers found under {}", dir.display()));
     }
@@ -156,15 +166,40 @@ fn collect_public_headers(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn collect_ffi_test_sources(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let dir = root.join("ffi/tests");
-    let mut tests: Vec<PathBuf> = fs::read_dir(&dir)
-        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "c" || e == "cpp"))
-        .collect();
-    tests.sort();
-    Ok(tests)
+    collect_dir_files_with_exts(&root.join("ffi/tests"), &["c", "cpp"])
+}
+
+fn rel_from(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn run_syntax_check(
+    cc: &Path,
+    root: &Path,
+    std_flag: &str,
+    extra_flags: &[&str],
+    rel: &str,
+    label: &str,
+) -> Result<(), String> {
+    let mut args: Vec<String> = [
+        std_flag,
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wpedantic",
+        "-Wconversion",
+        "-Iffi/include",
+        "-fsyntax-only",
+    ]
+    .into_iter()
+    .chain(extra_flags.iter().copied())
+    .map(str::to_string)
+    .collect();
+    args.push(rel.to_string());
+    run_cmd(cc, &args, root, label)
 }
 
 fn run_cmd(bin: &Path, args: &[String], cwd: &Path, label: &str) -> Result<(), String> {
@@ -197,71 +232,45 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
     let headers = collect_public_headers(root)?;
     let test_sources = collect_ffi_test_sources(root)?;
     let c_example = root.join("ffi/examples/minimal_kernel_example.c");
-    let c_example_std = "-std=c11";
 
     if let Some(c_cc) = c_cc_opt.as_deref() {
-        for hdr in &headers {
-            if hdr.extension().is_some_and(|e| e == "h") {
-                let rel = hdr
-                    .strip_prefix(root)
-                    .unwrap_or(hdr)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let args = vec![
-                    "-std=c11".into(),
-                    "-Wall".into(),
-                    "-Wextra".into(),
-                    "-Werror".into(),
-                    "-Wpedantic".into(),
-                    "-Wconversion".into(),
-                    "-Wstrict-prototypes".into(),
-                    "-Iffi/include".into(),
-                    "-fsyntax-only".into(),
-                    "-x".into(),
-                    "c".into(),
-                    rel.clone(),
-                ];
-                run_cmd(c_cc, &args, root, &format!("C11 header {rel}"))?;
-            }
+        for hdr in headers
+            .iter()
+            .filter(|h| h.extension().is_some_and(|e| e == "h"))
+        {
+            let rel = rel_from(root, hdr);
+            run_syntax_check(
+                c_cc,
+                root,
+                "-std=c11",
+                &["-Wstrict-prototypes", "-x", "c"],
+                &rel,
+                &format!("C11 header {rel}"),
+            )?;
         }
         if c_example.is_file() {
-            let args = vec![
-                c_example_std.into(),
-                "-Wall".into(),
-                "-Wextra".into(),
-                "-Werror".into(),
-                "-Wpedantic".into(),
-                "-Wconversion".into(),
-                "-Wno-unused-parameter".into(),
-                "-Wstrict-prototypes".into(),
-                "-Iffi/include".into(),
-                "-fsyntax-only".into(),
-                "ffi/examples/minimal_kernel_example.c".into(),
-            ];
-            run_cmd(c_cc, &args, root, "C11 example minimal_kernel_example.c")?;
+            run_syntax_check(
+                c_cc,
+                root,
+                "-std=c11",
+                &["-Wno-unused-parameter", "-Wstrict-prototypes"],
+                "ffi/examples/minimal_kernel_example.c",
+                "C11 example minimal_kernel_example.c",
+            )?;
         }
-        for src in &test_sources {
-            if src.extension().is_some_and(|e| e == "c") {
-                let rel = src
-                    .strip_prefix(root)
-                    .unwrap_or(src)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let args = vec![
-                    "-std=c11".into(),
-                    "-Wall".into(),
-                    "-Wextra".into(),
-                    "-Werror".into(),
-                    "-Wpedantic".into(),
-                    "-Wconversion".into(),
-                    "-Wno-unused-parameter".into(),
-                    "-Wstrict-prototypes".into(),
-                    "-Iffi/include".into(),
-                    "-fsyntax-only".into(),
-                    rel.clone(),
-                ];
-                run_cmd(c_cc, &args, root, &format!("C11 test {rel}"))?;
-            }
+        for src in test_sources
+            .iter()
+            .filter(|s| s.extension().is_some_and(|e| e == "c"))
+        {
+            let rel = rel_from(root, src);
+            run_syntax_check(
+                c_cc,
+                root,
+                "-std=c11",
+                &["-Wno-unused-parameter", "-Wstrict-prototypes"],
+                &rel,
+                &format!("C11 test {rel}"),
+            )?;
         }
     } else {
         println!(
@@ -271,47 +280,29 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
 
     if let Some(cxx_cc) = cxx_cc_opt.as_deref() {
         for hdr in &headers {
-            let rel = hdr
-                .strip_prefix(root)
-                .unwrap_or(hdr)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let args = vec![
-                "-std=c++20".into(),
-                "-Wall".into(),
-                "-Wextra".into(),
-                "-Werror".into(),
-                "-Wpedantic".into(),
-                "-Wconversion".into(),
-                "-Iffi/include".into(),
-                "-fsyntax-only".into(),
-                "-x".into(),
-                "c++".into(),
-                rel.clone(),
-            ];
-            run_cmd(cxx_cc, &args, root, &format!("C++20 header {rel}"))?;
+            let rel = rel_from(root, hdr);
+            run_syntax_check(
+                cxx_cc,
+                root,
+                "-std=c++20",
+                &["-x", "c++"],
+                &rel,
+                &format!("C++20 header {rel}"),
+            )?;
         }
-        for src in &test_sources {
-            if src.extension().is_some_and(|e| e == "cpp") {
-                let rel = src
-                    .strip_prefix(root)
-                    .unwrap_or(src)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let args = vec![
-                    "-std=c++20".into(),
-                    "-Wall".into(),
-                    "-Wextra".into(),
-                    "-Werror".into(),
-                    "-Wpedantic".into(),
-                    "-Wconversion".into(),
-                    "-Wno-unused-parameter".into(),
-                    "-Iffi/include".into(),
-                    "-fsyntax-only".into(),
-                    rel.clone(),
-                ];
-                run_cmd(cxx_cc, &args, root, &format!("C++20 test {rel}"))?;
-            }
+        for src in test_sources
+            .iter()
+            .filter(|s| s.extension().is_some_and(|e| e == "cpp"))
+        {
+            let rel = rel_from(root, src);
+            run_syntax_check(
+                cxx_cc,
+                root,
+                "-std=c++20",
+                &["-Wno-unused-parameter"],
+                &rel,
+                &format!("C++20 test {rel}"),
+            )?;
         }
     } else {
         println!(
@@ -321,25 +312,11 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
 
     if let Some(cfmt) = cfmt_opt.as_deref() {
         let mut args = vec!["--dry-run".into(), "--Werror".into(), "-style=file".into()];
-        for hdr in &headers {
-            args.push(
-                hdr.strip_prefix(root)
-                    .unwrap_or(hdr)
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
-        }
+        args.extend(headers.iter().map(|h| rel_from(root, h)));
         if c_example.is_file() {
             args.push("ffi/examples/minimal_kernel_example.c".into());
         }
-        for src in &test_sources {
-            args.push(
-                src.strip_prefix(root)
-                    .unwrap_or(src)
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
-        }
+        args.extend(test_sources.iter().map(|s| rel_from(root, s)));
         run_cmd(cfmt, &args, root, "clang-format --dry-run --Werror")?;
     } else {
         println!("[xtask --check-cpp] Note: clang-format not found; skipping C/C++ format check.");

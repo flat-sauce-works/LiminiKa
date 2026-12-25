@@ -97,6 +97,40 @@ fn push_set_diff<T: Ord + std::fmt::Display>(
     }
 }
 
+fn push_fmt_diff<T: Ord + std::fmt::Display>(
+    actual: &BTreeSet<T>,
+    expected: &BTreeSet<T>,
+    violations: &mut Vec<String>,
+    extra_prefix: &str,
+    extra_suffix: &str,
+    missing_prefix: &str,
+    missing_suffix: &str,
+) {
+    push_set_diff(
+        actual,
+        expected,
+        violations,
+        |x| format!("{extra_prefix}`{x}`{extra_suffix}"),
+        |x| format!("{missing_prefix}`{x}`{missing_suffix}"),
+    );
+}
+
+fn check_toml_kv_checks(
+    manifest_rel: &str,
+    toml_text: &str,
+    checks: &[(&str, &str, &str)],
+    violations: &mut Vec<String>,
+) {
+    for &(sec, key, want) in checks {
+        let got = parse_toml_section_value(toml_text, sec, key);
+        if got.as_deref() != Some(want) {
+            violations.push(format!(
+                "Metadata parity gate: {manifest_rel} [{sec}].{key} expected `{want}`, got `{got:?}`"
+            ));
+        }
+    }
+}
+
 fn is_subdir_ceiling_exempt(dir: &str) -> bool {
     if dir.is_empty() {
         return true;
@@ -479,56 +513,39 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
     //     FuzzHarness (zero Cargo.lock).
     let root_deny_text = fs::read_to_string(repo_root.join("deny.toml")).unwrap_or_default();
     for sub in SUB_MANIFESTS {
-        match sub.kind {
-            SubManifestKind::IsolatedWorkspace => {
-                match sub.lockfile_rel {
-                    Some(lock_rel) => {
-                        if !rel_set.contains(lock_rel) {
-                            violations.push(format!(
-                                "Sub-manifest lockstep gate ({}): missing required `{lock_rel}`",
-                                sub.dir
-                            ));
-                        }
-                    }
-                    None => violations.push(format!(
-                        "Sub-manifest lockstep gate ({}): IsolatedWorkspace must declare \
-                         lockfile_rel",
-                        sub.dir
-                    )),
-                }
-                match sub.deny_toml_rel {
-                    Some(deny_rel) => {
-                        if !rel_set.contains(deny_rel) {
-                            violations.push(format!(
-                                "Sub-manifest lockstep gate ({}): missing required `{deny_rel}`",
-                                sub.dir
-                            ));
-                        } else if let Ok(sub_deny_text) =
-                            fs::read_to_string(repo_root.join(deny_rel))
-                        {
-                            violations.extend(audit_deny_toml_subset_strictness(
-                                &root_deny_text,
-                                &sub_deny_text,
-                                deny_rel,
-                            ));
-                        }
-                    }
-                    None => violations.push(format!(
-                        "Sub-manifest lockstep gate ({}): IsolatedWorkspace must declare \
-                         deny_toml_rel",
-                        sub.dir
-                    )),
-                }
+        if sub.kind == SubManifestKind::FuzzHarness {
+            let forbidden_lock = format!("{}/Cargo.lock", sub.dir);
+            if rel_set.contains(forbidden_lock.as_str()) {
+                violations.push(format!(
+                    "Sub-manifest lockstep gate ({}): FuzzHarness must not track `{forbidden_lock}`",
+                    sub.dir
+                ));
             }
-            SubManifestKind::FuzzHarness => {
-                let forbidden_lock = format!("{}/Cargo.lock", sub.dir);
-                if rel_set.contains(forbidden_lock.as_str()) {
-                    violations.push(format!(
-                        "Sub-manifest lockstep gate ({}): FuzzHarness must not track \
-                         `{forbidden_lock}`",
-                        sub.dir
-                    ));
+            continue;
+        }
+        for (field, opt_rel) in [
+            ("lockfile_rel", sub.lockfile_rel),
+            ("deny_toml_rel", sub.deny_toml_rel),
+        ] {
+            match opt_rel {
+                Some(r) if !rel_set.contains(r) => violations.push(format!(
+                    "Sub-manifest lockstep gate ({}): missing required `{r}`",
+                    sub.dir
+                )),
+                Some(r) if field == "deny_toml_rel" => {
+                    if let Ok(sub_deny_text) = fs::read_to_string(repo_root.join(r)) {
+                        violations.extend(audit_deny_toml_subset_strictness(
+                            &root_deny_text,
+                            &sub_deny_text,
+                            r,
+                        ));
+                    }
                 }
+                Some(_) => {}
+                None => violations.push(format!(
+                    "Sub-manifest lockstep gate ({}): IsolatedWorkspace must declare {field}",
+                    sub.dir
+                )),
             }
         }
     }
@@ -541,16 +558,14 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
         .map(|f| f.rel.as_str())
         .collect();
     let expected_locks: BTreeSet<&str> = ALLOWED_REPO_LOCKFILES.iter().copied().collect();
-    push_set_diff(
+    push_fmt_diff(
         &actual_locks,
         &expected_locks,
         &mut violations,
-        |extra| {
-            format!(
-                "Tree parity gate (unexpected lockfile): `{extra}` is not in ALLOWED_REPO_LOCKFILES"
-            )
-        },
-        |ghost| format!("Tree parity gate (missing lockfile): `{ghost}` is absent from RepoTree"),
+        "Tree parity gate (unexpected lockfile): ",
+        " is not in ALLOWED_REPO_LOCKFILES",
+        "Tree parity gate (missing lockfile): ",
+        " is absent from RepoTree",
     );
 
     // 3. Root Cargo.toml [workspace].members and [workspace].exclude bidirectional parity.
@@ -562,43 +577,27 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
             .filter(|s| s.is_root_member)
             .map(|s| s.dir)
             .collect();
-        push_set_diff(
+        push_fmt_diff(
             &actual_members,
             &expected_members,
             &mut violations,
-            |extra| {
-                format!(
-                    "Tree parity gate (workspace member): `{extra}` in Cargo.toml is missing from \
-                     root WORKSPACE_CRATES"
-                )
-            },
-            |ghost| {
-                format!(
-                    "Tree parity gate (workspace member): `{ghost}` in WORKSPACE_CRATES is missing \
-                     from Cargo.toml [workspace].members"
-                )
-            },
+            "Tree parity gate (workspace member): ",
+            " in Cargo.toml is missing from root WORKSPACE_CRATES",
+            "Tree parity gate (workspace member): ",
+            " in WORKSPACE_CRATES is missing from Cargo.toml [workspace].members",
         );
 
         let exclude_vec = parse_toml_string_array(&root_toml, "workspace", "exclude");
         let actual_excludes: BTreeSet<&str> = exclude_vec.iter().map(String::as_str).collect();
         let expected_excludes: BTreeSet<&str> = SUB_MANIFESTS.iter().map(|s| s.dir).collect();
-        push_set_diff(
+        push_fmt_diff(
             &actual_excludes,
             &expected_excludes,
             &mut violations,
-            |extra| {
-                format!(
-                    "Tree parity gate (workspace exclude): `{extra}` in Cargo.toml is missing from \
-                     SUB_MANIFESTS"
-                )
-            },
-            |ghost| {
-                format!(
-                    "Tree parity gate (workspace exclude): `{ghost}` from SUB_MANIFESTS is missing \
-                     from Cargo.toml [workspace].exclude"
-                )
-            },
+            "Tree parity gate (workspace exclude): ",
+            " in Cargo.toml is missing from SUB_MANIFESTS",
+            "Tree parity gate (workspace exclude): ",
+            " from SUB_MANIFESTS is missing from Cargo.toml [workspace].exclude",
         );
     }
 
@@ -724,39 +723,23 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
             .map(|s| (*s).to_string())
             .collect();
 
-        push_set_diff(
+        push_fmt_diff(
             &actual_eval_bins,
             &eval_entries,
             &mut violations,
-            |extra| {
-                format!(
-                    "Tree parity gate (eval bin): `{extra}` exists on disk but is undeclared in \
-                     archive/eval/candle_eval/Cargo.toml [[bin]]"
-                )
-            },
-            |ghost| {
-                format!(
-                    "Tree parity gate (eval bin): `{ghost}` declared in \
-                     archive/eval/candle_eval/Cargo.toml does not exist in RepoTree"
-                )
-            },
+            "Tree parity gate (eval bin): ",
+            " exists on disk but is undeclared in archive/eval/candle_eval/Cargo.toml [[bin]]",
+            "Tree parity gate (eval bin): ",
+            " declared in archive/eval/candle_eval/Cargo.toml does not exist in RepoTree",
         );
-        push_set_diff(
+        push_fmt_diff(
             &eval_entries,
             &expected_forbid,
             &mut violations,
-            |extra| {
-                format!(
-                    "Tree parity gate (eval unsafe): `{extra}` is missing from \
-                     ISOLATED_FORBID_UNSAFE_ENTRIES"
-                )
-            },
-            |ghost| {
-                format!(
-                    "Tree parity gate (eval unsafe): ghost entry `{ghost}` in \
-                     ISOLATED_FORBID_UNSAFE_ENTRIES"
-                )
-            },
+            "Tree parity gate (eval unsafe): ",
+            " is missing from ISOLATED_FORBID_UNSAFE_ENTRIES",
+            "Tree parity gate (eval unsafe): ghost entry ",
+            " in ISOLATED_FORBID_UNSAFE_ENTRIES",
         );
     }
 
@@ -770,26 +753,27 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
             .filter(|f| f.rel.starts_with("fuzz/fuzz_targets/") && f.rel.ends_with(".rs"))
             .map(|f| f.rel.clone())
             .collect();
-        push_set_diff(
+        push_fmt_diff(
             &actual_fuzz,
             &declared_fuzz,
             &mut violations,
-            |extra| {
-                format!(
-                    "Tree parity gate (fuzz bin): `{extra}` exists on disk but is undeclared in \
-                     fuzz/Cargo.toml [[bin]]"
-                )
-            },
-            |ghost| {
-                format!(
-                    "Tree parity gate (fuzz bin): `{ghost}` declared in fuzz/Cargo.toml does not \
-                     exist in RepoTree"
-                )
-            },
+            "Tree parity gate (fuzz bin): ",
+            " exists on disk but is undeclared in fuzz/Cargo.toml [[bin]]",
+            "Tree parity gate (fuzz bin): ",
+            " declared in fuzz/Cargo.toml does not exist in RepoTree",
         );
     }
 
     // 6. Zero ghost entries across static path allowlists and WORKSPACE_CRATES capability lists.
+    let mut check_ghosts = |origin: &str, entries: &[&str]| {
+        for &entry in entries {
+            if !rel_set.contains(entry) {
+                violations.push(format!(
+                    "Tree parity gate (ghost allowlist): `{entry}` in {origin} does not exist in RepoTree"
+                ));
+            }
+        }
+    };
     for spec in WORKSPACE_CRATES {
         for (field, entries) in [
             ("thin_shell_src_files", spec.thin_shell_src_files),
@@ -804,15 +788,7 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
                 spec.allowed_std_process_src_files,
             ),
         ] {
-            for &entry in entries {
-                if !rel_set.contains(entry) {
-                    violations.push(format!(
-                        "Tree parity gate (ghost allowlist): `{entry}` in WORKSPACE_CRATES({}) \
-                         .{field} does not exist in RepoTree",
-                        spec.dir
-                    ));
-                }
-            }
+            check_ghosts(&format!("WORKSPACE_CRATES({}).{field}", spec.dir), entries);
         }
     }
     for (list_name, entries) in [
@@ -835,14 +811,7 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
         ("HASH_HEADER_EXTRA_REL_PATHS", HASH_HEADER_EXTRA_REL_PATHS),
         ("PUBLIC_DOC_ROOT_FILES", PUBLIC_DOC_ROOT_FILES),
     ] {
-        for &entry in entries {
-            if !rel_set.contains(entry) {
-                violations.push(format!(
-                    "Tree parity gate (ghost allowlist): `{entry}` in {list_name} does not exist \
-                     in RepoTree"
-                ));
-            }
-        }
+        check_ghosts(list_name, entries);
     }
 
     violations
@@ -1272,36 +1241,30 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
                      marked `no_std` in WORKSPACE_CRATES"
                 ));
             }
-
             let actual_wasm = extract_ci_flag_pkgs(&active, "--target wasm32-unknown-unknown -p ");
-            push_set_diff(
+            push_fmt_diff(
                 &actual_wasm,
                 &expected_wasm,
                 &mut violations,
-                |ghost| {
-                    format!(
-                        "CI parity gate: `{job_name}` has ghost `wasm32` crate `{ghost}` not \
-                         marked `wasm_compatible` in WORKSPACE_CRATES"
-                    )
-                },
-                |missing| {
-                    format!("CI parity gate: `{job_name}` missing `wasm32` check for `{missing}`")
-                },
+                &format!("CI parity gate: `{job_name}` has ghost `wasm32` crate "),
+                " not marked `wasm_compatible` in WORKSPACE_CRATES",
+                &format!("CI parity gate: `{job_name}` missing `wasm32` check for "),
+                "",
             );
         }
     }
 
     if let Some(msrv_block) = jobs.get("msrv-check") {
-        let active = strip_hash_comments(msrv_block);
-        let actual_msrv_no_std = extract_ci_flag_pkgs(&active, "cargo rustc --locked -p ");
-        push_set_diff(
-            &actual_msrv_no_std,
+        let actual_msrv =
+            extract_ci_flag_pkgs(&strip_hash_comments(msrv_block), "cargo rustc --locked -p ");
+        push_fmt_diff(
+            &actual_msrv,
             &expected_no_std,
             &mut violations,
-            |ghost| format!("CI parity gate: `msrv-check` has ghost `#![no_std]` crate `{ghost}`"),
-            |missing| {
-                format!("CI parity gate: `msrv-check` missing `#![no_std]` check for `{missing}`")
-            },
+            "CI parity gate: `msrv-check` has ghost `#![no_std]` crate ",
+            "",
+            "CI parity gate: `msrv-check` missing `#![no_std]` check for ",
+            "",
         );
     }
 
@@ -1379,21 +1342,17 @@ pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path, tree: &RepoTree)
     let root_ver = read_workspace_version(repo_root);
     let root_toml_path = repo_root.join("Cargo.toml");
     if let Ok(root_toml) = fs::read_to_string(&root_toml_path) {
-        let checks = [
-            ("workspace", "resolver", REQUIRED_WORKSPACE_RESOLVER),
-            ("workspace.package", "edition", REQUIRED_WORKSPACE_EDITION),
-            ("workspace.package", "rust-version", REQUIRED_WORKSPACE_MSRV),
-            ("workspace.package", "license", REQUIRED_WORKSPACE_LICENSE),
-        ];
-        for (sec, key, want) in checks {
-            let got = parse_toml_section_value(&root_toml, sec, key);
-            if got.as_deref() != Some(want) {
-                violations.push(format!(
-                    "Metadata parity gate: Cargo.toml [{sec}].{key} expected `{want}`, got \
-                     `{got:?}`"
-                ));
-            }
-        }
+        check_toml_kv_checks(
+            "Cargo.toml",
+            &root_toml,
+            &[
+                ("workspace", "resolver", REQUIRED_WORKSPACE_RESOLVER),
+                ("workspace.package", "edition", REQUIRED_WORKSPACE_EDITION),
+                ("workspace.package", "rust-version", REQUIRED_WORKSPACE_MSRV),
+                ("workspace.package", "license", REQUIRED_WORKSPACE_LICENSE),
+            ],
+            &mut violations,
+        );
     } else {
         violations.push("Metadata parity gate: missing root Cargo.toml".to_string());
     }
@@ -1407,27 +1366,22 @@ pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path, tree: &RepoTree)
     }
 
     for &manifest_rel in ISOLATED_MANIFEST_PATHS {
-        let path = repo_root.join(manifest_rel);
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(text) = fs::read_to_string(repo_root.join(manifest_rel)) else {
             violations.push(format!("Metadata parity gate: missing `{manifest_rel}`"));
             continue;
         };
-        let checks = [
-            ("package", "version", root_ver.as_str()),
-            ("package", "edition", REQUIRED_WORKSPACE_EDITION),
-            ("package", "rust-version", REQUIRED_WORKSPACE_MSRV),
-            ("package", "license", REQUIRED_WORKSPACE_LICENSE),
-            ("workspace", "resolver", REQUIRED_WORKSPACE_RESOLVER),
-        ];
-        for (sec, key, want) in checks {
-            let got = parse_toml_section_value(&text, sec, key);
-            if got.as_deref() != Some(want) {
-                violations.push(format!(
-                    "Metadata parity gate: {manifest_rel} [{sec}].{key} expected `{want}`, got \
-                     `{got:?}`"
-                ));
-            }
-        }
+        check_toml_kv_checks(
+            manifest_rel,
+            &text,
+            &[
+                ("package", "version", root_ver.as_str()),
+                ("package", "edition", REQUIRED_WORKSPACE_EDITION),
+                ("package", "rust-version", REQUIRED_WORKSPACE_MSRV),
+                ("package", "license", REQUIRED_WORKSPACE_LICENSE),
+                ("workspace", "resolver", REQUIRED_WORKSPACE_RESOLVER),
+            ],
+            &mut violations,
+        );
         violations.extend(audit_internal_dep_versions(manifest_rel, &text, &root_ver));
         violations.extend(audit_forbidden_default_features(manifest_rel, &text));
     }

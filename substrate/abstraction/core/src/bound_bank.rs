@@ -165,18 +165,29 @@ impl<const N: usize> BoundBank<N> {
 
 /// Computes the folded [`BoundSummary`] directly over parallel `specs` and `bounds` slices
 /// (`0 alloc`, `0 copy`).
+///
+/// Fails closed (returns zero headroom, full deficit, faulted, irreversible actions denied) when
+/// slices are empty, differ in length, or exceed [`BOUND_BANK_MAX_AXES`].
 #[inline]
 #[must_use]
 pub const fn bound_slice_summary(
     specs: &[PhysicalBoundSpec],
     bounds: &[ResourceBound],
 ) -> BoundSummary {
-    let n = if specs.len() < bounds.len() {
-        specs.len()
-    } else {
-        bounds.len()
-    };
-    let (min_hr, max_def, breached) = ResourceBound::fold_bank(bounds);
+    let n = specs.len();
+    if n == 0 || n != bounds.len() || n > BOUND_BANK_MAX_AXES {
+        return BoundSummary {
+            min_headroom_q7: 0,
+            max_deficit_q7: Q7_UNIT,
+            bottleneck_axis: 0,
+            any_ceiling_or_fault: 1,
+            permit_irreversible: 0,
+            reserved: [0; BOUND_SUMMARY_RESERVED_LEN],
+        };
+    }
+    let mut min_hr = Q7_UNIT;
+    let mut max_def = 0u8;
+    let mut breached = false;
     let mut bottleneck = 0usize;
     let mut best_wall = false;
     let mut best_denies_irrev = false;
@@ -186,6 +197,15 @@ pub const fn bound_slice_summary(
     while i < n {
         let b = bounds[i];
         let wall = b.is_ceiling_or_fault();
+        if b.headroom_q7 < min_hr {
+            min_hr = b.headroom_q7;
+        }
+        if b.deficit_q7 > max_def {
+            max_def = b.deficit_q7;
+        }
+        if wall {
+            breached = true;
+        }
         let permit = b.permit_irreversible(specs[i]);
         let denies = !permit;
         if !permit {
@@ -300,5 +320,20 @@ mod tests {
         bad_bounds[1].status_flags |= liminika_kernel::BOUND_FLAG_FAULT;
         bad_bounds[1].headroom_q7 = 32;
         assert!(BoundBank::from_parts(specs, bad_bounds).is_none());
+
+        // `bound_slice_summary` fails closed on empty, length-mismatched, or oversized slices.
+        for bad in [
+            bound_slice_summary(&[], &[]),
+            bound_slice_summary(&specs[..1], live.as_slice()),
+            bound_slice_summary(
+                &[specs[0]; BOUND_BANK_MAX_AXES + 1],
+                &[live.as_slice()[0]; BOUND_BANK_MAX_AXES + 1],
+            ),
+        ] {
+            assert_eq!(bad.min_headroom_q7, 0);
+            assert_eq!(bad.max_deficit_q7, Q7_UNIT);
+            assert!(bad.has_ceiling_or_fault());
+            assert!(!bad.allows_irreversible());
+        }
     }
 }

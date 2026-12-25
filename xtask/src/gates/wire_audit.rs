@@ -23,71 +23,18 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    C_ABI_HEADER_REL_PATH, C_ABI_SMOKE_TEST_REL_PATH, CALLER_OR_SPEC_ONLY_FLAGS,
-    MONITORED_C_ERR_EXCLUSIONS, MONITORED_FLAG_PREFIXES, MONITORED_WIRE_PODS,
-    MonitoredCErrExclusion, MonitoredWirePod, PodDirection, WIRE_FLAG_LEDGER_FILES,
+    C_ABI_HEADER_REL_PATH, C_ABI_SMOKE_TEST_REL_PATH, C_TYPES_HEADER_REL_PATH,
+    CALLER_OR_SPEC_ONLY_FLAGS, LIVE_RESERVED_NAMED_OUTPUT_FIELDS, MONITORED_C_ERR_EXCLUSIONS,
+    MONITORED_FLAG_PREFIXES, MONITORED_WIRE_PODS, MonitoredCErrExclusion, MonitoredWirePod,
+    PodDirection, WIRE_FLAG_LEDGER_FILES,
 };
-use crate::gates::c_header_parity::{C_TYPES_HEADER_REL_PATH, parse_c_header_defines};
 #[cfg(test)]
 use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, contains_exact_ident, is_ident_cont, iter_idents, read_ident, skip_balanced_delim,
-    skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
+    ParsedCStruct, RepoTree, contains_exact_ident, iter_idents, parse_c_header_defines,
+    parse_c_structs, read_ident, skip_balanced_delim, skip_ws, strip_comments_preserve_lines,
+    strip_literals_preserve_lines, strip_use_statements,
 };
-
-/// Parsed C `typedef struct` descriptor extracted from `lmnk_types.h`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedCStruct {
-    /// Typedef alias name (e.g., `lmnk_boundary_pulse_t`).
-    pub alias: String,
-    /// Ordered field names declared inside the struct body.
-    pub fields: Vec<String>,
-    /// All type identifiers referenced inside the struct body (for reachability graph).
-    pub referenced_types: BTreeSet<String>,
-}
-
-/// Removes `use ...;` statements (including `pub use ...;`) from stripped Rust code so re-exports
-/// never masquerade as live production references.
-fn strip_use_statements(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(n);
-    let mut i = 0usize;
-    while i < n {
-        if let Some((ident, next)) = read_ident(code, i) {
-            if ident == "use" {
-                let prev_ok = i == 0 || !is_ident_cont(bytes[i - 1]);
-                let after_ws = skip_ws(bytes, next);
-                if prev_ok && after_ws > next {
-                    let mut j = after_ws;
-                    let mut brace_depth = 0usize;
-                    while j < n {
-                        match bytes[j] {
-                            b'{' => brace_depth += 1,
-                            b'}' => brace_depth = brace_depth.saturating_sub(1),
-                            b';' if brace_depth == 0 => {
-                                j += 1;
-                                break;
-                            }
-                            b'\n' => out.push('\n'),
-                            _ => {}
-                        }
-                        j += 1;
-                    }
-                    i = j;
-                    continue;
-                }
-            }
-            out.push_str(ident);
-            i = next;
-        } else {
-            let ch = code[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
 
 /// Skips a brace-delimited body `{ ... }` starting at `bytes[start] == b'{'`, emitting one `\n`
 /// per newline inside the skipped span so line numbers stay aligned.
@@ -411,17 +358,55 @@ pub fn audit_c_err_real_emission(
     violations
 }
 
-/// Pure Wire Contract 1c checker: verifies every field of every [`MonitoredWirePod`] obeys its
-/// [`PodDirection`] contract.
+/// Resolved live field inventory for one [`MonitoredWirePod`], auto-derived from `RustIr`.
+pub struct ResolvedWirePod {
+    /// Underlying declarative wire POD metadata.
+    pub spec: MonitoredWirePod,
+    /// All active non-`struct_size`, non-reserved fields extracted from the Rust struct.
+    pub fields: Vec<String>,
+    /// All `*reserved*` fields requiring non-zero rejection test coverage.
+    pub reserved_fields: Vec<String>,
+}
+
+/// Classifies raw struct field names extracted by `RustIr` into active wire fields and
+/// test-checked reserved fields for `spec`.
+pub fn classify_pod_fields(spec: MonitoredWirePod, raw_fields: Vec<String>) -> ResolvedWirePod {
+    let mut fields = Vec::new();
+    let mut reserved_fields = Vec::new();
+    for field in raw_fields {
+        if field == "struct_size" {
+            continue;
+        }
+        let is_live_reserved_output = LIVE_RESERVED_NAMED_OUTPUT_FIELDS
+            .iter()
+            .any(|&(s, f)| s == spec.rust_name && f == field.as_str());
+        if !is_live_reserved_output && field.contains("reserved") {
+            if spec.check_reserved_tests {
+                reserved_fields.push(field);
+            }
+        } else {
+            fields.push(field);
+        }
+    }
+    ResolvedWirePod {
+        spec,
+        fields,
+        reserved_fields,
+    }
+}
+
+/// Pure Wire Contract 1c checker: verifies every auto-derived field of every [`ResolvedWirePod`]
+/// obeys its [`PodDirection`] contract.
 pub fn audit_wire_pod_fields(
-    pods: &[MonitoredWirePod],
+    pods: &[ResolvedWirePod],
     prod_core_code: &str,
     consumer_code: &str,
 ) -> Vec<String> {
     let prod_no_structs = strip_struct_definitions(prod_core_code);
     let mut violations = Vec::new();
-    for pod in pods {
-        for &field in pod.fields {
+    for resolved in pods {
+        let pod = resolved.spec;
+        for field in &resolved.fields {
             match pod.direction {
                 PodDirection::Input | PodDirection::Bidirectional => {
                     if !has_field_read(&prod_no_structs, field) {
@@ -452,183 +437,6 @@ pub fn audit_wire_pod_fields(
         }
     }
     violations
-}
-
-/// Extracts all C `typedef struct` definitions (alias name, field names, referenced types) from
-/// `lmnk_types.h`.
-pub fn parse_c_structs(header_text: &str) -> Vec<ParsedCStruct> {
-    let clean = strip_literals_preserve_lines(&strip_comments_preserve_lines(header_text));
-    let bytes = clean.as_bytes();
-    let n = bytes.len();
-
-    let mut tag_bodies: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
-    let mut typedef_aliases: Vec<(String, String)> = Vec::new();
-    let mut inline_structs: Vec<ParsedCStruct> = Vec::new();
-
-    let mut i = 0usize;
-    while i < n {
-        let Some((ident, next)) = read_ident(&clean, i) else {
-            i += 1;
-            continue;
-        };
-
-        // Pattern A: `typedef struct <tag> { ... } <alias>;` OR `typedef struct <tag> <alias>;`
-        if ident == "typedef" {
-            let p1 = skip_ws(bytes, next);
-            if let Some((kw, after_kw)) = read_ident(&clean, p1)
-                && kw == "struct"
-            {
-                let mut p = skip_ws(bytes, after_kw);
-                // Optional alignment macro prefix `LMNK_ALIGN_PREFIX(N)`
-                if let Some((tok, after_tok)) = read_ident(&clean, p)
-                    && tok.starts_with("LMNK_ALIGN_")
-                {
-                    p = skip_ws(bytes, after_tok);
-                    if p < n && bytes[p] == b'(' {
-                        while p < n && bytes[p] != b')' {
-                            p += 1;
-                        }
-                        if p < n {
-                            p += 1;
-                        }
-                    }
-                    p = skip_ws(bytes, p);
-                }
-                let tag = if let Some((t, after_t)) = read_ident(&clean, p) {
-                    p = skip_ws(bytes, after_t);
-                    Some(t.to_string())
-                } else {
-                    None
-                };
-
-                if p < n && bytes[p] == b'{' {
-                    let body_start = p + 1;
-                    let mut depth = 1usize;
-                    p += 1;
-                    while p < n && depth > 0 {
-                        if bytes[p] == b'{' {
-                            depth += 1;
-                        } else if bytes[p] == b'}' {
-                            depth -= 1;
-                        }
-                        p += 1;
-                    }
-                    let body = &clean[body_start..p.saturating_sub(1)];
-                    let after_brace = skip_ws(bytes, p);
-                    if let Some((alias, after_alias)) = read_ident(&clean, after_brace) {
-                        let (fields, refs) = parse_c_struct_body(body);
-                        inline_structs.push(ParsedCStruct {
-                            alias: alias.to_string(),
-                            fields,
-                            referenced_types: refs,
-                        });
-                        i = after_alias;
-                        continue;
-                    }
-                } else if let Some(tag_name) = tag
-                    && let Some((alias, after_alias)) = read_ident(&clean, p)
-                {
-                    let semi = skip_ws(bytes, after_alias);
-                    if semi < n && bytes[semi] == b';' {
-                        typedef_aliases.push((tag_name, alias.to_string()));
-                        i = semi + 1;
-                        continue;
-                    }
-                }
-            }
-            i = next;
-            continue;
-        }
-
-        // Pattern B: `struct [LMNK_ALIGN_PREFIX(N)] <tag> { ... } [LMNK_ALIGN_SUFFIX(N)];`
-        if ident == "struct" {
-            let mut p = skip_ws(bytes, next);
-            if let Some((tok, after_tok)) = read_ident(&clean, p)
-                && tok.starts_with("LMNK_ALIGN_")
-            {
-                p = skip_ws(bytes, after_tok);
-                if p < n && bytes[p] == b'(' {
-                    while p < n && bytes[p] != b')' {
-                        p += 1;
-                    }
-                    if p < n {
-                        p += 1;
-                    }
-                }
-                p = skip_ws(bytes, p);
-            }
-            if let Some((tag, after_tag)) = read_ident(&clean, p) {
-                let bp = skip_ws(bytes, after_tag);
-                if bp < n && bytes[bp] == b'{' {
-                    let body_start = bp + 1;
-                    let mut depth = 1usize;
-                    let mut j = bp + 1;
-                    while j < n && depth > 0 {
-                        if bytes[j] == b'{' {
-                            depth += 1;
-                        } else if bytes[j] == b'}' {
-                            depth -= 1;
-                        }
-                        j += 1;
-                    }
-                    let body = &clean[body_start..j.saturating_sub(1)];
-                    tag_bodies.insert(tag.to_string(), parse_c_struct_body(body));
-                    i = j;
-                    continue;
-                }
-            }
-        }
-
-        i = next;
-    }
-
-    let mut out = inline_structs;
-    for (tag, alias) in typedef_aliases {
-        if let Some((fields, refs)) = tag_bodies.remove(&tag) {
-            out.push(ParsedCStruct {
-                alias,
-                fields,
-                referenced_types: refs,
-            });
-        }
-    }
-    out.sort_by(|a, b| a.alias.cmp(&b.alias));
-    out
-}
-
-fn parse_c_struct_body(body: &str) -> (Vec<String>, BTreeSet<String>) {
-    let mut fields = Vec::new();
-    let mut refs = BTreeSet::new();
-    for raw_decl in body.split(';') {
-        let decl = raw_decl.trim();
-        if decl.is_empty() {
-            continue;
-        }
-        // Strip leading `LMNK_ALIGN_MEMBER(N)` macro if present.
-        let mut s = decl;
-        if let Some(after) = s.strip_prefix("LMNK_ALIGN_MEMBER")
-            && let Some(close) = after.find(')')
-        {
-            s = after[close + 1..].trim_start();
-        }
-        // Strip array suffix `[...]` before taking the trailing identifier as field name.
-        let before_bracket = s.split('[').next().unwrap_or(s).trim_end();
-        let idents: Vec<&str> = iter_idents(before_bracket)
-            .into_iter()
-            .map(|(_, id)| id)
-            .collect();
-        if idents.len() >= 2 {
-            if let Some(&field_name) = idents.last() {
-                fields.push(field_name.to_string());
-            }
-            for &ty_tok in &idents[..idents.len() - 1] {
-                if ty_tok.starts_with("lmnk_") && ty_tok.ends_with("_t") {
-                    refs.insert(ty_tok.to_string());
-                }
-            }
-        }
-    }
-    (fields, refs)
 }
 
 /// Pure Layout Contract 2a + 2b checker: verifies every `typedef struct` in `types_header` is reachable
@@ -722,17 +530,18 @@ pub fn audit_c_abi_structs_and_smoke_layout(
     violations
 }
 
-/// Pure Layout Contract 2c checker: verifies every monitored POD with `reserved_fields` has at least one
-/// non-zero reserved-field rejection test across the test corpus.
+/// Pure Layout Contract 2c checker: verifies every monitored POD with auto-derived
+/// `reserved_fields` has at least one non-zero reserved-field rejection test across the test corpus.
 pub fn audit_reserved_rejection_test_coverage(
-    pods: &[MonitoredWirePod],
+    pods: &[ResolvedWirePod],
     test_corpus: &str,
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    for pod in pods {
-        if pod.reserved_fields.is_empty() {
+    for resolved in pods {
+        if resolved.reserved_fields.is_empty() {
             continue;
         }
+        let pod = resolved.spec;
         // Check that `test_corpus` references the struct (or C typedef) AND assigns a non-zero
         // reserved field in tests.
         let pod_mentioned = contains_exact_ident(test_corpus, pod.rust_name)
@@ -747,7 +556,7 @@ pub fn audit_reserved_rejection_test_coverage(
             ));
             continue;
         }
-        for &rfield in pod.reserved_fields {
+        for rfield in &resolved.reserved_fields {
             if !has_field_write(test_corpus, rfield) {
                 violations.push(format!(
                     "Wire audit (Layout Contract 2c reserved test): `{}::{rfield}` has no non-zero \
@@ -806,7 +615,7 @@ pub fn check_wire_and_c_abi_contracts(repo_root: &Path, tree: &RepoTree) -> Vec<
                 }
             } else {
                 let prod = parsed.prod_code();
-                let prod_no_use = strip_use_statements(prod);
+                let prod_no_use = strip_use_statements(prod, false);
                 if !WIRE_FLAG_LEDGER_FILES.contains(&rel) {
                     flag_consumer_prod.push_str(&prod_no_use);
                     flag_consumer_prod.push('\n');
@@ -870,33 +679,43 @@ pub fn check_wire_and_c_abi_contracts(repo_root: &Path, tree: &RepoTree) -> Vec<
         CALLER_OR_SPEC_ONLY_FLAGS,
     ));
 
-    let types_header = match fs::read_to_string(repo_root.join(C_TYPES_HEADER_REL_PATH)) {
-        Ok(s) => s,
-        Err(e) => {
-            violations.push(format!(
-                "Wire audit: failed to read `{C_TYPES_HEADER_REL_PATH}`: {e}"
-            ));
+    let read_req = |rel: &str| {
+        fs::read_to_string(repo_root.join(rel))
+            .map_err(|e| format!("Wire audit: failed to read `{rel}`: {e}"))
+    };
+    let (types_header, abi_header, smoke_cpp) = match (
+        read_req(C_TYPES_HEADER_REL_PATH),
+        read_req(C_ABI_HEADER_REL_PATH),
+        read_req(C_ABI_SMOKE_TEST_REL_PATH),
+    ) {
+        (Ok(t), Ok(a), Ok(s)) => (t, a, s),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            violations.push(e);
             return violations;
         }
     };
-    let abi_header = match fs::read_to_string(repo_root.join(C_ABI_HEADER_REL_PATH)) {
-        Ok(s) => s,
-        Err(e) => {
-            violations.push(format!(
-                "Wire audit: failed to read `{C_ABI_HEADER_REL_PATH}`: {e}"
-            ));
-            return violations;
+
+    let mut resolved_pods = Vec::with_capacity(MONITORED_WIRE_PODS.len());
+    for &spec in MONITORED_WIRE_PODS {
+        match tree.parsed_rust(repo_root, spec.defining_file) {
+            Ok(parsed) => match parsed
+                .ir
+                .extract_struct_field_names(&parsed.source, spec.rust_name)
+            {
+                Some(raw_fields) if !raw_fields.is_empty() => {
+                    resolved_pods.push(classify_pod_fields(spec, raw_fields));
+                }
+                _ => violations.push(format!(
+                    "Wire audit: failed to extract struct `{}` fields from `{}`",
+                    spec.rust_name, spec.defining_file
+                )),
+            },
+            Err(e) => violations.push(format!(
+                "Wire audit: failed to read `{}` for `{}`: {e}",
+                spec.defining_file, spec.rust_name
+            )),
         }
-    };
-    let smoke_cpp = match fs::read_to_string(repo_root.join(C_ABI_SMOKE_TEST_REL_PATH)) {
-        Ok(s) => s,
-        Err(e) => {
-            violations.push(format!(
-                "Wire audit: failed to read `{C_ABI_SMOKE_TEST_REL_PATH}`: {e}"
-            ));
-            return violations;
-        }
-    };
+    }
 
     violations.extend(audit_c_err_real_emission(
         &types_header,
@@ -904,7 +723,7 @@ pub fn check_wire_and_c_abi_contracts(repo_root: &Path, tree: &RepoTree) -> Vec<
         MONITORED_C_ERR_EXCLUSIONS,
     ));
     violations.extend(audit_wire_pod_fields(
-        MONITORED_WIRE_PODS,
+        &resolved_pods,
         &core_prod_code,
         &output_consumer_code,
     ));
@@ -914,7 +733,7 @@ pub fn check_wire_and_c_abi_contracts(repo_root: &Path, tree: &RepoTree) -> Vec<
         &smoke_cpp,
     ));
     violations.extend(audit_reserved_rejection_test_coverage(
-        MONITORED_WIRE_PODS,
+        &resolved_pods,
         &reserved_test_code,
     ));
 
@@ -938,6 +757,7 @@ pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_LIVE | PULSE_FLAG_DEAD;
         let prod_with_use_only = strip_use_statements(
             "use crate::invariants::{PULSE_FLAG_LIVE, PULSE_FLAG_DEAD};\n\
              pub fn f(x: u16) -> bool { (x & PULSE_FLAG_LIVE) != 0 }\n",
+            false,
         );
         let fhits = audit_live_bit_flags(&flags, &prod_with_use_only, &[]);
         assert_eq!(fhits.len(), 1);
@@ -966,24 +786,6 @@ pub fn real_fn() -> i32 { LMNK_ERR_USED }
         assert!(ehits[0].contains("LMNK_ERR_GHOST"));
 
         // Wire Contract 1c: PodDirection distinguishes write-only assignments from true reads.
-        let pods = [
-            MonitoredWirePod {
-                rust_name: "DemoInput",
-                c_typedef: None,
-                defining_file: "substrate/abstraction/demo/src/lib.rs",
-                direction: PodDirection::Input,
-                fields: &["used_field", "write_only_field"],
-                reserved_fields: &["reserved"],
-            },
-            MonitoredWirePod {
-                rust_name: "DemoOutput",
-                c_typedef: None,
-                defining_file: "substrate/abstraction/demo/src/lib.rs",
-                direction: PodDirection::Output,
-                fields: &["out_ok", "out_shorthand", "out_unread"],
-                reserved_fields: &[],
-            },
-        ];
         let prod = r#"
 pub struct DemoInput {
     pub used_field: u16,
@@ -1006,6 +808,35 @@ pub fn step(mut inp: DemoInput) -> DemoOutput {
     }
 }
 "#;
+        let parsed_prod = ParsedRustFile::from_source(prod.to_string());
+        let pods = [
+            classify_pod_fields(
+                MonitoredWirePod {
+                    rust_name: "DemoInput",
+                    c_typedef: None,
+                    defining_file: "substrate/abstraction/demo/src/lib.rs",
+                    direction: PodDirection::Input,
+                    check_reserved_tests: true,
+                },
+                parsed_prod
+                    .ir
+                    .extract_struct_field_names(&parsed_prod.source, "DemoInput")
+                    .expect("DemoInput fields"),
+            ),
+            classify_pod_fields(
+                MonitoredWirePod {
+                    rust_name: "DemoOutput",
+                    c_typedef: None,
+                    defining_file: "substrate/abstraction/demo/src/lib.rs",
+                    direction: PodDirection::Output,
+                    check_reserved_tests: false,
+                },
+                parsed_prod
+                    .ir
+                    .extract_struct_field_names(&parsed_prod.source, "DemoOutput")
+                    .expect("DemoOutput fields"),
+            ),
+        ];
         let consumers = "fn test_out(o: DemoOutput) { assert_eq!(o.out_ok, 1); assert_eq!(o.out_shorthand, 3); }";
         let phits = audit_wire_pod_fields(&pods, prod, consumers);
         assert!(
@@ -1088,14 +919,16 @@ static_assert(offsetof(lmnk_inner_t, reserved) == 2U);
         );
 
         // Layout Contract 2c reserved rejection coverage positive & negative control.
-        let pod = [MonitoredWirePod {
-            rust_name: "DemoInput",
-            c_typedef: Some("lmnk_inner_t"),
-            defining_file: "substrate/abstraction/demo/src/lib.rs",
-            direction: PodDirection::Input,
-            fields: &["alpha"],
-            reserved_fields: &["reserved"],
-        }];
+        let pod = [classify_pod_fields(
+            MonitoredWirePod {
+                rust_name: "DemoInput",
+                c_typedef: Some("lmnk_inner_t"),
+                defining_file: "substrate/abstraction/demo/src/lib.rs",
+                direction: PodDirection::Input,
+                check_reserved_tests: true,
+            },
+            vec!["alpha".to_string(), "reserved".to_string()],
+        )];
         assert!(
             !audit_reserved_rejection_test_coverage(&pod, "fn t() { let x: DemoInput; }")
                 .is_empty()

@@ -70,12 +70,12 @@ pub fn render_allowlist_map_md(repo_root: &Path) -> String {
          **{}** manual `#[ignore]` probes, **{zero_float_crates}** strict zero-float crates / \
          **{float_permitted_crates}** float-permitted System crates); **Layer 2** in-code semantic \
          exceptions **{} / {MAX_SEMANTIC_EXCEPTIONS}** (**{verified_count}** Verified, \
-         **{pending_count}** PendingR5Audit).\n\n\
+         **{pending_count}** PendingAudit).\n\n\
          ## 1. Layer 1: Static Capability & Boundary Allowlists\n\n\
          ### 1.1 Audited `unsafe` Boundary (`EA-03` & Test/Fuzz Harness Scope)\n\n\
          | Scope | Cap / Count | Authorized Files |\n\
          | :--- | :---: | :--- |\n\
-         | Production FFI (`ALLOWED_FFI_UNSAFE_FILES`) | `<= {MAX_FFI_UNSAFE_BLOCKS}` blocks ({} files) | {} |\n\
+         | Production FFI (`ALLOWED_FFI_UNSAFE_FILES`) | exact cap `{MAX_FFI_UNSAFE_BLOCKS}` blocks ({} files) | {} |\n\
          | Integration tests (`ALLOWED_TEST_UNSAFE_FILES`) | `{}` files | {} |\n\
          | Fuzz harnesses (`ALLOWED_FUZZ_UNSAFE_FILES`) | `{}` file | {} |\n\n\
          ### 1.2 External Crate Dependencies & Isolated Workspaces\n\n\
@@ -162,7 +162,7 @@ pub fn render_allowlist_map_md(repo_root: &Path) -> String {
          | Gate | Cap / Count | Authorized Symbols / Files |\n\
          | :--- | :---: | :--- |\n\
          | `ALLOWED_DECLASSIFY_DEFINITIONS` | `{}` defs | {} |\n\
-         | `ALLOWED_DECLASSIFY_CALL_FILES` | `<= {MAX_DECLASSIFY_CALLS}` calls ({} files) | {} |\n\
+         | `ALLOWED_DECLASSIFY_CALL_FILES` | exact cap `{MAX_DECLASSIFY_CALLS}` calls ({} files) | {} |\n\
          | `ALLOWED_CLEARANCE_GRANT_FILES` | `{}` files | {} |\n\
          | `ALLOWED_PURE_LUT_FILES` | `{}` file | {} |\n\
          | `GLOBAL_IGNORE_ALLOWLIST` | `{}` probes | {} |\n\n\
@@ -204,8 +204,9 @@ pub fn render_allowlist_map_md(repo_root: &Path) -> String {
             NecessityProof::Verified { file, fn_name } => {
                 format!("`Verified` ([`{fn_name}`](../../{file}))")
             }
-            NecessityProof::PendingR5Audit { ablation_plan } => {
-                format!("`PendingR5Audit`: {ablation_plan}")
+            #[cfg(test)]
+            NecessityProof::PendingAudit { ablation_plan } => {
+                format!("`PendingAudit`: {ablation_plan}")
             }
         };
         out.push_str(&format!(
@@ -275,7 +276,7 @@ pub fn render_design_rationale_allowlist_summary() -> String {
          `declassify_constitution` + Exact-Cap & Zero-Use Ratchet |\n\
          | Authorized manual `#[ignore]` probes | `{}` entries | `GLOBAL_IGNORE_ALLOWLIST` bidirectional |\n\
          | Layer 2 semantic exceptions | `{} / {MAX_SEMANTIC_EXCEPTIONS}` (`{verified}` Verified, \
-         `{pending}` PendingR5Audit) | `allowlist_ratchet` FK-JOIN |",
+         `{pending}` PendingAudit) | `allowlist_ratchet` FK-JOIN |",
         ALLOWED_FFI_UNSAFE_FILES.len(),
         ALLOWED_DECLASSIFY_CALL_FILES.len(),
         GLOBAL_IGNORE_ALLOWLIST.len(),
@@ -287,44 +288,12 @@ pub fn render_design_rationale_allowlist_summary() -> String {
 /// [`DESIGN_RATIONALE_SENTINEL_BEGIN`] and [`DESIGN_RATIONALE_SENTINEL_END`], preserving every
 /// byte outside the sentinels verbatim.
 pub fn splice_design_rationale_sentinel(target_md: &str, body: &str) -> Result<String, String> {
-    let begin_hits: Vec<usize> = target_md
-        .match_indices(DESIGN_RATIONALE_SENTINEL_BEGIN)
-        .map(|(i, _)| i)
-        .collect();
-    let end_hits: Vec<usize> = target_md
-        .match_indices(DESIGN_RATIONALE_SENTINEL_END)
-        .map(|(i, _)| i)
-        .collect();
-    if begin_hits.len() != 1 {
-        return Err(format!(
-            "expected exactly 1 `{DESIGN_RATIONALE_SENTINEL_BEGIN}` sentinel, found {}",
-            begin_hits.len()
-        ));
-    }
-    if end_hits.len() != 1 {
-        return Err(format!(
-            "expected exactly 1 `{DESIGN_RATIONALE_SENTINEL_END}` sentinel, found {}",
-            end_hits.len()
-        ));
-    }
-    let after_begin = begin_hits[0] + DESIGN_RATIONALE_SENTINEL_BEGIN.len();
-    let end_idx = end_hits[0];
-    if end_idx < after_begin {
-        return Err(format!(
-            "sentinel `{DESIGN_RATIONALE_SENTINEL_END}` appears before \
-             `{DESIGN_RATIONALE_SENTINEL_BEGIN}`"
-        ));
-    }
-    let prefix = &target_md[..after_begin];
-    let suffix = &target_md[end_idx..];
-    let body_trimmed = body.trim_end_matches('\n');
-    let mut out = String::with_capacity(prefix.len() + body_trimmed.len() + suffix.len() + 4);
-    out.push_str(prefix);
-    out.push('\n');
-    out.push_str(body_trimmed);
-    out.push('\n');
-    out.push_str(suffix);
-    Ok(out)
+    super::splice_sentinel_block(
+        target_md,
+        DESIGN_RATIONALE_SENTINEL_BEGIN,
+        DESIGN_RATIONALE_SENTINEL_END,
+        body,
+    )
 }
 
 /// Write-only `--sync-maps` helper updating strictly the sentinel block inside

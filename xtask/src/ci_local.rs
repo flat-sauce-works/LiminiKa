@@ -96,29 +96,21 @@ impl DiffImpact {
 
     /// Returns deterministic labels of all affected layers.
     pub fn layer_labels(self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if self.core_low {
-            out.push("core-low (liminal/kernel/core/ffi)");
-        }
-        if self.runtime_platform_apps {
-            out.push("runtime-platform-apps");
-        }
-        if self.adapters {
-            out.push("adapters (projection/llm)");
-        }
-        if self.eval {
-            out.push("eval (archive/eval/candle_eval)");
-        }
-        if self.fuzz {
-            out.push("fuzz");
-        }
-        if self.envelope_or_meta {
-            out.push("envelope-ci-meta (xtask/ci/manifests)");
-        }
-        if self.docs {
-            out.push("docs");
-        }
-        out
+        [
+            (self.core_low, "core-low (liminal/kernel/core/ffi)"),
+            (self.runtime_platform_apps, "runtime-platform-apps"),
+            (self.adapters, "adapters (projection/llm)"),
+            (self.eval, "eval (archive/eval/candle_eval)"),
+            (self.fuzz, "fuzz"),
+            (
+                self.envelope_or_meta,
+                "envelope-ci-meta (xtask/ci/manifests)",
+            ),
+            (self.docs, "docs"),
+        ]
+        .into_iter()
+        .filter_map(|(flag, label)| flag.then_some(label))
+        .collect()
     }
 
     /// Returns `true` when only Markdown docs changed (no Rust/C/manifest/CI changes).
@@ -289,48 +281,22 @@ fn run_fmt_checks(root: &Path, include_isolated: bool, include_fuzz: bool) -> Re
 }
 
 fn run_deny_checks(root: &Path, include_eval: bool) -> Result<(), String> {
-    let cargo = cargo_bin();
-    run_cmd_checked(
-        &cargo,
-        &[
-            "deny",
-            "--locked",
-            "check",
-            "advisories",
-            "bans",
-            "licenses",
-            "sources",
-        ],
+    run_cargo_line(
         root,
+        "deny --locked check advisories bans licenses sources",
         &[],
-        false,
     )?;
     for sub in SUB_MANIFESTS {
-        if sub.kind != SubManifestKind::IsolatedWorkspace || (sub.decoupled_eval && !include_eval) {
-            continue;
-        }
-        if let Some(deny_rel) = sub.deny_toml_rel
+        if sub.kind == SubManifestKind::IsolatedWorkspace
+            && (!sub.decoupled_eval || include_eval)
+            && let Some(deny_rel) = sub.deny_toml_rel
             && root.join(deny_rel).is_file()
         {
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "deny",
-                    "--locked",
-                    "--manifest-path",
-                    sub.manifest_rel,
-                    "--config",
-                    deny_rel,
-                    "check",
-                    "advisories",
-                    "bans",
-                    "licenses",
-                    "sources",
-                ],
-                root,
-                &[],
-                false,
-            )?;
+            let line = format!(
+                "deny --locked --manifest-path {} --config {deny_rel} check advisories bans licenses sources",
+                sub.manifest_rel
+            );
+            run_cargo_line(root, &line, &[])?;
         }
     }
     Ok(())
@@ -339,39 +305,24 @@ fn run_deny_checks(root: &Path, include_eval: bool) -> Result<(), String> {
 fn run_no_std_and_wasm_checks(root: &Path) -> Result<(), String> {
     let cargo = cargo_bin();
     for spec in WORKSPACE_CRATES.iter().filter(|c| c.no_std) {
-        run_cmd_checked(
-            &cargo,
-            &[
-                "rustc",
-                "--locked",
-                "-p",
-                spec.pkg_name,
-                "--no-default-features",
-                "--lib",
-                "--crate-type",
-                "rlib",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            root,
-            &[],
-            true,
-        )?;
+        let line = format!(
+            "rustc --locked -p {} --no-default-features --lib --crate-type rlib -- -D warnings",
+            spec.pkg_name
+        );
+        let args: Vec<&str> = line.split_ascii_whitespace().collect();
+        run_cmd_checked(&cargo, &args, root, &[], true)?;
     }
     for spec in WORKSPACE_CRATES.iter().filter(|c| c.wasm_compatible) {
-        let mut args = vec![
-            "rustc",
-            "--locked",
-            "--target",
-            "wasm32-unknown-unknown",
-            "-p",
-            spec.pkg_name,
-        ];
-        if spec.no_std {
-            args.push("--no-default-features");
-        }
-        args.extend(["--lib", "--crate-type", "rlib", "--", "-D", "warnings"]);
+        let feat = if spec.no_std {
+            " --no-default-features"
+        } else {
+            ""
+        };
+        let line = format!(
+            "rustc --locked --target wasm32-unknown-unknown -p {}{feat} --lib --crate-type rlib -- -D warnings",
+            spec.pkg_name
+        );
+        let args: Vec<&str> = line.split_ascii_whitespace().collect();
         run_cmd_checked(&cargo, &args, root, &[], true)?;
     }
     Ok(())
@@ -408,33 +359,24 @@ fn run_full_deep_checks(root: &Path, results: &mut Vec<StepResult>) {
         results,
         "4-crate Strict Provenance Miri (liminal/kernel/core/ffi)",
         || {
-            let miri_sysroot = root.join("target/miri-sysroot");
-            let miri_sysroot_str = miri_sysroot.to_string_lossy().into_owned();
+            let miri_sysroot = root
+                .join("target/miri-sysroot")
+                .to_string_lossy()
+                .into_owned();
+            let args: Vec<&str> = "+nightly-2026-11-20 miri test --locked -p liminika-liminal \
+            -p liminika-kernel -p liminika-core -p liminika-ffi --lib --tests"
+                .split_ascii_whitespace()
+                .collect();
             run_cmd_checked(
                 &cargo,
-                &[
-                    "+nightly-2026-11-20",
-                    "miri",
-                    "test",
-                    "--locked",
-                    "-p",
-                    "liminika-liminal",
-                    "-p",
-                    "liminika-kernel",
-                    "-p",
-                    "liminika-core",
-                    "-p",
-                    "liminika-ffi",
-                    "--lib",
-                    "--tests",
-                ],
+                &args,
                 root,
                 &[
                     (
                         "MIRIFLAGS",
                         "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance",
                     ),
-                    ("MIRI_SYSROOT", miri_sysroot_str.as_str()),
+                    ("MIRI_SYSROOT", miri_sysroot.as_str()),
                 ],
                 true,
             )
@@ -443,24 +385,21 @@ fn run_full_deep_checks(root: &Path, results: &mut Vec<StepResult>) {
 
     run_step(results, "C11/C++20 header checks + CMake/CTest FFI", || {
         cpp_check::run_cpp_checks(root, CppCheckMode::Native)?;
-        run_cmd_checked(
-            &cargo,
-            &["build", "--locked", "--release", "-p", "liminika-ffi"],
-            root,
-            &[],
-            false,
-        )?;
-        let build_dir = root.join("target/ci-local-ffi-build");
-        let build_str = build_dir.to_string_lossy().into_owned();
+        run_cargo_line(root, "build --locked --release -p liminika-ffi", &[])?;
+        let build_str = root
+            .join("target/ci-local-ffi-build")
+            .to_string_lossy()
+            .into_owned();
         let mut cmake_args = vec!["-B", build_str.as_str(), "-S", "ffi"];
         if cfg!(windows) {
-            cmake_args.push("-G");
-            cmake_args.push("NMake Makefiles");
-            cmake_args.push("-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded");
-            cmake_args.push("-DCMAKE_POLICY_DEFAULT_CMP0141=NEW");
+            cmake_args.extend([
+                "-G",
+                "NMake Makefiles",
+                "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
+                "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
+            ]);
         }
-        cmake_args.push("-DCMAKE_BUILD_TYPE=Release");
-        cmake_args.push("-DLMNK_TEST_SHARED=ON");
+        cmake_args.extend(["-DCMAKE_BUILD_TYPE=Release", "-DLMNK_TEST_SHARED=ON"]);
         run_cmd_checked(std::ffi::OsStr::new("cmake"), &cmake_args, root, &[], false)?;
         run_cmd_checked(
             std::ffi::OsStr::new("cmake"),
@@ -482,8 +421,7 @@ fn run_full_deep_checks(root: &Path, results: &mut Vec<StepResult>) {
             root,
             &[],
             false,
-        )?;
-        Ok(())
+        )
     });
 }
 
@@ -520,7 +458,6 @@ fn print_summary(results: &[StepResult], wall_secs: f64) -> Result<(), String> {
 /// checks, workspace `cargo fmt --check`, and `cargo check` across root workspace crates.
 pub fn run_fast_inner_loop(root: &Path) -> Result<(), String> {
     let t_start = Instant::now();
-    let cargo = cargo_bin();
     let mut results = Vec::new();
 
     run_inprocess_envelope(root, &mut results);
@@ -528,20 +465,10 @@ pub fn run_fast_inner_loop(root: &Path) -> Result<(), String> {
         run_fmt_checks(root, false, false)
     });
     run_step(&mut results, "cargo check workspace (excl. xtask)", || {
-        run_cmd_checked(
-            &cargo,
-            &[
-                "check",
-                "--locked",
-                "--workspace",
-                "--exclude",
-                "xtask",
-                "--all-targets",
-                "--all-features",
-            ],
+        run_cargo_line(
             root,
+            "check --locked --workspace --exclude xtask --all-targets --all-features",
             &[],
-            false,
         )
     });
 
@@ -553,138 +480,42 @@ fn run_cargo_cmd(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<()
     run_cmd_checked(&cargo, args, root, envs, false)
 }
 
+fn run_cargo_line(root: &Path, line: &str, envs: &[(&str, &str)]) -> Result<(), String> {
+    let args: Vec<&str> = line.split_ascii_whitespace().collect();
+    run_cargo_cmd(root, &args, envs)
+}
+
 fn run_workspace_clippy_core(root: &Path, include_kit_and_xtask: bool) -> Result<(), String> {
-    run_cargo_cmd(
-        root,
-        &[
-            "clippy",
-            "--locked",
-            "--workspace",
-            "--exclude",
-            "xtask",
-            "--all-targets",
-            "--all-features",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        &[],
-    )?;
-    run_cargo_cmd(
-        root,
-        &[
-            "clippy",
-            "--locked",
-            "-p",
-            "liminika-llm",
-            "--no-default-features",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        &[],
-    )?;
+    let mut lines = vec![
+        "clippy --locked --workspace --exclude xtask --all-targets --all-features -- -D warnings",
+        "clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings",
+    ];
     if include_kit_and_xtask {
-        run_cargo_cmd(
-            root,
-            &[
-                "clippy",
-                "--locked",
-                "-p",
-                "liminika-kit",
-                "--no-default-features",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            &[],
-        )?;
-        run_cargo_cmd(
-            root,
-            &[
-                "clippy",
-                "--locked",
-                "-p",
-                "xtask",
-                "--all-targets",
-                "--target-dir",
-                "target/xtask-self",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            &[],
-        )?;
+        lines.extend([
+            "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
+            "clippy --locked -p xtask --all-targets --target-dir target/xtask-self -- -D warnings",
+        ]);
+    }
+    for line in lines {
+        run_cargo_line(root, line, &[])?;
     }
     Ok(())
 }
 
 fn run_workspace_tests_core(root: &Path, include_doc_kit_xtask: bool) -> Result<(), String> {
-    run_cargo_cmd(
-        root,
-        &[
-            "test",
-            "--locked",
-            "--workspace",
-            "--exclude",
-            "xtask",
-            "--all-targets",
-            "--all-features",
-        ],
-        &[],
-    )?;
+    let mut lines = vec!["test --locked --workspace --exclude xtask --all-targets --all-features"];
     if include_doc_kit_xtask {
-        run_cargo_cmd(
-            root,
-            &[
-                "test",
-                "--locked",
-                "--workspace",
-                "--exclude",
-                "xtask",
-                "--doc",
-                "--all-features",
-            ],
-            &[],
-        )?;
+        lines.push("test --locked --workspace --exclude xtask --doc --all-features");
     }
-    run_cargo_cmd(
-        root,
-        &[
-            "test",
-            "--locked",
-            "-p",
-            "liminika-llm",
-            "--no-default-features",
-        ],
-        &[],
-    )?;
+    lines.push("test --locked -p liminika-llm --no-default-features");
     if include_doc_kit_xtask {
-        run_cargo_cmd(
-            root,
-            &[
-                "test",
-                "--locked",
-                "-p",
-                "liminika-kit",
-                "--no-default-features",
-            ],
-            &[],
-        )?;
-        run_cargo_cmd(
-            root,
-            &[
-                "test",
-                "--locked",
-                "-p",
-                "xtask",
-                "--target-dir",
-                "target/xtask-self",
-            ],
-            &[],
-        )?;
+        lines.extend([
+            "test --locked -p liminika-kit --no-default-features",
+            "test --locked -p xtask --target-dir target/xtask-self",
+        ]);
+    }
+    for line in lines {
+        run_cargo_line(root, line, &[])?;
     }
     Ok(())
 }
@@ -754,37 +585,17 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 {
                     continue;
                 }
-                run_cargo_cmd(
-                    root,
-                    &[
-                        "clippy",
-                        "--locked",
-                        "--manifest-path",
-                        sub.manifest_rel,
-                        "--all-targets",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                    &[],
-                )?;
+                let clippy = format!(
+                    "clippy --locked --manifest-path {} --all-targets -- -D warnings",
+                    sub.manifest_rel
+                );
+                run_cargo_line(root, &clippy, &[])?;
                 if opts.cuda && sub.dir == "archive/eval/candle_eval" {
-                    run_cargo_cmd(
-                        root,
-                        &[
-                            "clippy",
-                            "--locked",
-                            "--manifest-path",
-                            sub.manifest_rel,
-                            "--features",
-                            "cuda",
-                            "--all-targets",
-                            "--",
-                            "-D",
-                            "warnings",
-                        ],
-                        &[],
-                    )?;
+                    let cuda = format!(
+                        "clippy --locked --manifest-path {} --features cuda --all-targets -- -D warnings",
+                        sub.manifest_rel
+                    );
+                    run_cargo_line(root, &cuda, &[])?;
                 }
             }
             Ok(())
@@ -796,35 +607,24 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         "rustdoc -D warnings (workspace + llm/kit minimal + xtask)",
         || {
             let doc_env = &[("RUSTDOCFLAGS", "-D warnings")];
-            for extra in [
-                &["--workspace", "--exclude", "xtask", "--all-features"][..],
-                &["-p", "liminika-llm", "--no-default-features"][..],
-                &["-p", "liminika-kit", "--no-default-features"][..],
-                &["-p", "xtask", "--target-dir", "target/xtask-self"][..],
+            for line in [
+                "doc --locked --no-deps --workspace --exclude xtask --all-features -j 1",
+                "doc --locked --no-deps -p liminika-llm --no-default-features -j 1",
+                "doc --locked --no-deps -p liminika-kit --no-default-features -j 1",
+                "doc --locked --no-deps -p xtask --target-dir target/xtask-self -j 1",
             ] {
-                let mut args = vec!["doc", "--locked", "--no-deps"];
-                args.extend_from_slice(extra);
-                args.extend(["-j", "1"]);
-                run_cargo_cmd(root, &args, doc_env)?;
+                run_cargo_line(root, line, doc_env)?;
             }
             for sub in SUB_MANIFESTS {
                 if sub.kind == SubManifestKind::IsolatedWorkspace
                     && sub.run_rustdoc
                     && (!sub.decoupled_eval || include_eval)
                 {
-                    run_cargo_cmd(
-                        root,
-                        &[
-                            "doc",
-                            "--locked",
-                            "--no-deps",
-                            "--manifest-path",
-                            sub.manifest_rel,
-                            "-j",
-                            "1",
-                        ],
-                        doc_env,
-                    )?;
+                    let line = format!(
+                        "doc --locked --no-deps --manifest-path {} -j 1",
+                        sub.manifest_rel
+                    );
+                    run_cargo_line(root, &line, doc_env)?;
                 }
             }
             Ok(())
@@ -846,17 +646,8 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 args.extend_from_slice(sub.test_args);
                 run_cargo_cmd(root, &args, &[])?;
                 if sub.run_doctests {
-                    run_cargo_cmd(
-                        root,
-                        &[
-                            "test",
-                            "--locked",
-                            "--manifest-path",
-                            sub.manifest_rel,
-                            "--doc",
-                        ],
-                        &[],
-                    )?;
+                    let line = format!("test --locked --manifest-path {} --doc", sub.manifest_rel);
+                    run_cargo_line(root, &line, &[])?;
                 }
             }
             Ok(())
@@ -996,30 +787,14 @@ pub fn run_verify_diff(
             &mut results,
             "archive/eval/candle_eval clippy + offline tests",
             || {
-                run_cargo_cmd(
+                run_cargo_line(
                     root,
-                    &[
-                        "clippy",
-                        "--locked",
-                        "--manifest-path",
-                        "archive/eval/candle_eval/Cargo.toml",
-                        "--all-targets",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
+                    "clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets -- -D warnings",
                     &[],
                 )?;
-                run_cargo_cmd(
+                run_cargo_line(
                     root,
-                    &[
-                        "test",
-                        "--locked",
-                        "--manifest-path",
-                        "archive/eval/candle_eval/Cargo.toml",
-                        "--lib",
-                        "--bins",
-                    ],
+                    "test --locked --manifest-path archive/eval/candle_eval/Cargo.toml --lib --bins",
                     &[],
                 )
             },

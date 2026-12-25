@@ -22,11 +22,9 @@ use crate::envelope::{
     IGNORE_SCAN_ROOTS, INVARIANT_OBLIGATIONS, IgnoredTestAllowEntry, InvariantObligation,
     MAX_BOUNDARY_CELLS, MIN_BOUNDARY_CELLS, REGISTERED_XTASK_GATE_IDS, VerificationAnchor,
 };
-#[cfg(test)]
-use crate::scanner::ParsedRustFile;
 use crate::scanner::{
-    RepoTree, iter_all_attributes_with_spans, line_number_at, parse_ci_job_blocks, read_ident,
-    skip_balanced_delim, skip_ws, strip_hash_comments,
+    ParsedRustFile, RepoTree, line_number_at, parse_ci_job_blocks, read_ident, skip_balanced_delim,
+    skip_ws, strip_hash_comments,
 };
 
 /// Pure scanner detecting copyleft or non-permissive license keywords in text (case-insensitive).
@@ -93,12 +91,14 @@ pub fn check_copyleft_keywords(repo_root: &Path) -> Vec<String> {
     }
 }
 
-/// Extracts outer attribute blocks `(start_byte, end_byte, compact_bracket_text)` via the shared
-/// scanner primitive (preserving `#[cfg(test)]` modules).
-fn iter_outer_attributes(code: &str) -> Vec<(usize, usize, String)> {
-    iter_all_attributes_with_spans(code)
+/// Extracts outer attribute spans `(start_byte, end_byte, line, compact_bracket_text)` via
+/// `RustIr` (preserving `#[cfg(test)]` modules without re-lexing).
+fn iter_outer_attributes(parsed: &ParsedRustFile) -> Vec<(usize, usize, usize, String)> {
+    parsed
+        .ir
+        .iter_attributes(&parsed.source, true)
         .into_iter()
-        .filter_map(|(start, end, is_inner, compact)| (!is_inner).then_some((start, end, compact)))
+        .filter_map(|a| (!a.is_inner).then_some((a.start_byte, a.end_byte, a.line, a.compact)))
         .collect()
 }
 
@@ -223,9 +223,8 @@ pub fn scan_ignored_tests_in_source(raw_source: &str) -> Vec<(usize, String)> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
     let code = parsed.full_code();
     let mut found = Vec::new();
-    for (start, end, compact) in iter_outer_attributes(code) {
+    for (_, end, lineno, compact) in iter_outer_attributes(&parsed) {
         if attr_is_ignore_marker(&compact) {
-            let lineno = line_number_at(code, start);
             let fn_name =
                 find_attached_fn_name(code, end).unwrap_or_else(|| "<unattached>".to_string());
             found.push((lineno, fn_name));
@@ -234,7 +233,7 @@ pub fn scan_ignored_tests_in_source(raw_source: &str) -> Vec<(usize, String)> {
     found
 }
 
-/// Test convenience wrapper around [`verify_rust_test_anchor_in_code`].
+/// Test convenience wrapper around [`verify_rust_test_anchor_in_parsed`].
 #[cfg(test)]
 pub fn verify_rust_test_anchor_in_source(
     raw_source: &str,
@@ -244,27 +243,21 @@ pub fn verify_rust_test_anchor_in_source(
     obligation_id: &str,
 ) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
-    verify_rust_test_anchor_in_code(
-        parsed.full_code(),
-        rel_path,
-        fn_name,
-        allow_ignored,
-        obligation_id,
-    )
+    verify_rust_test_anchor_in_parsed(&parsed, rel_path, fn_name, allow_ignored, obligation_id)
 }
 
-/// Verifies pre-stripped `code` (`ParsedRustFile::full_code()`) for a [`VerificationAnchor::RustTest`]
-/// symbol without re-lexing the file.
-pub fn verify_rust_test_anchor_in_code(
-    code: &str,
+/// Verifies pre-parsed `parsed` for a [`VerificationAnchor::RustTest`] symbol without re-lexing.
+pub fn verify_rust_test_anchor_in_parsed(
+    parsed: &ParsedRustFile,
     rel_path: &str,
     fn_name: &str,
     allow_ignored: bool,
     obligation_id: &str,
 ) -> Vec<String> {
+    let code = parsed.full_code();
     let bytes = code.as_bytes();
     let n = bytes.len();
-    let attrs = iter_outer_attributes(code);
+    let attrs = iter_outer_attributes(parsed);
 
     let mut pos = 0usize;
     let mut matched_offsets: Vec<usize> = Vec::new();
@@ -310,7 +303,7 @@ pub fn verify_rust_test_anchor_in_code(
 
         let mut has_test_attr = false;
         let mut has_ignore_attr = false;
-        for &(start, end, ref compact) in &attrs {
+        for &(start, end, _, ref compact) in &attrs {
             if start >= boundary && end <= fn_offset {
                 if attr_is_test_marker(compact) {
                     has_test_attr = true;
@@ -366,9 +359,8 @@ pub fn check_global_ignore_allowlist(
                 }
             };
             let code = parsed.full_code();
-            for (start, end, compact) in iter_outer_attributes(code) {
+            for (_, end, lineno, compact) in iter_outer_attributes(&parsed) {
                 if attr_is_ignore_marker(&compact) {
-                    let lineno = line_number_at(code, start);
                     let fn_name = find_attached_fn_name(code, end)
                         .unwrap_or_else(|| "<unattached>".to_string());
                     if let Some((_, _, seen)) = allowed
@@ -539,8 +531,8 @@ pub fn check_invariant_obligations(
                         ));
                         continue;
                     };
-                    violations.extend(verify_rust_test_anchor_in_code(
-                        parsed.full_code(),
+                    violations.extend(verify_rust_test_anchor_in_parsed(
+                        &parsed,
                         file,
                         fn_name,
                         allow_ignored,
@@ -698,12 +690,8 @@ pub fn check_boundary_cells(
                 continue;
             };
             let role_tag = format!("{tag} {role}");
-            violations.extend(verify_rust_test_anchor_in_code(
-                parsed.full_code(),
-                file,
-                fn_name,
-                false,
-                &role_tag,
+            violations.extend(verify_rust_test_anchor_in_parsed(
+                &parsed, file, fn_name, false, &role_tag,
             ));
         }
     }

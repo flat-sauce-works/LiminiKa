@@ -309,124 +309,53 @@ pub fn contains_exact_ident(code: &str, needle: &str) -> bool {
     false
 }
 
-/// Extracts all inner (`#![...]`) and outer (`#[...]`) attribute blocks from stripped Rust code,
-/// returning `(start_byte, end_byte, is_inner, whitespace_free_bracket_text)`.
-pub fn iter_all_attributes_with_spans(code: &str) -> Vec<(usize, usize, bool, String)> {
+/// Removes `use ...;` statements (or strictly `pub use ...;` when `pub_only` is `true`) from
+/// stripped Rust code while preserving line numbers.
+pub fn strip_use_statements(code: &str, pub_only: bool) -> String {
     let bytes = code.as_bytes();
     let n = bytes.len();
-    let mut out = Vec::new();
+    let mut out = String::with_capacity(n);
     let mut i = 0usize;
     while i < n {
-        if bytes[i] == b'#' {
-            let mut j = i + 1;
-            let mut is_inner = false;
-            if j < n && bytes[j] == b'!' {
-                is_inner = true;
-                j += 1;
-            }
-            j = skip_ws(bytes, j);
-            if j < n && bytes[j] == b'[' {
-                let k = skip_balanced_delim(bytes, j, b'[', b']');
-                let compact: String = code[j..k]
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
-                out.push((i, k, is_inner, compact));
-                i = k;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-/// Extracts all inner (`#![...]`) and outer (`#[...]`) attribute blocks from stripped Rust code,
-/// returning `(byte_offset, is_inner, whitespace_free_bracket_text)`.
-pub fn iter_all_attributes(code: &str) -> Vec<(usize, bool, String)> {
-    iter_all_attributes_with_spans(code)
-        .into_iter()
-        .map(|(start, _, is_inner, compact)| (start, is_inner, compact))
-        .collect()
-}
-
-/// Extracts all top-level variant names of `pub enum <enum_name> { ... }` from attribute-free
-/// production Rust code (`ParsedRustFile::prod_code_no_attrs`).
-pub fn parse_rust_enum_variants_from_code(
-    code: &str,
-    enum_name: &str,
-) -> Result<Vec<String>, String> {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut pos = 0usize;
-
-    while pos < n {
-        let Some((ident, next)) = read_ident(code, pos) else {
-            pos += 1;
-            continue;
-        };
-        if ident == "enum" {
-            let name_pos = skip_ws(bytes, next);
-            if let Some((found, after_name)) = read_ident(code, name_pos)
-                && found == enum_name
-            {
-                let mut brace_pos = after_name;
-                while brace_pos < n && bytes[brace_pos] != b'{' && bytes[brace_pos] != b';' {
-                    brace_pos += 1;
+        if let Some((ident, next)) = read_ident(code, i) {
+            let skip_start = if pub_only {
+                if ident == "pub" {
+                    let p = skip_ws(bytes, next);
+                    read_ident(code, p).and_then(|(kw, after)| (kw == "use").then_some(after))
+                } else {
+                    None
                 }
-                if brace_pos >= n || bytes[brace_pos] != b'{' {
-                    return Err(format!("`enum {enum_name}` missing body `{{ ... }}`"));
-                }
-                let mut variants = Vec::new();
-                let mut i = brace_pos + 1;
-                let mut depth = 1usize;
-                let mut expect_variant = true;
-                while i < n && depth > 0 {
-                    let b = bytes[i];
-                    if depth == 1 {
-                        if b == b'}' {
+            } else if ident == "use" && (i == 0 || !is_ident_cont(bytes[i - 1])) {
+                let after_ws = skip_ws(bytes, next);
+                (after_ws > next).then_some(after_ws)
+            } else {
+                None
+            };
+            if let Some(mut j) = skip_start {
+                let mut brace_depth = 0usize;
+                while j < n {
+                    match bytes[j] {
+                        b'{' => brace_depth += 1,
+                        b'}' => brace_depth = brace_depth.saturating_sub(1),
+                        b';' if brace_depth == 0 => {
+                            j += 1;
                             break;
                         }
-                        if b == b',' {
-                            expect_variant = true;
-                            i += 1;
-                            continue;
-                        }
-                        if matches!(b, b'{' | b'(' | b'[') {
-                            depth += 1;
-                            expect_variant = false;
-                            i += 1;
-                            continue;
-                        }
-                        if expect_variant
-                            && is_ident_start(b)
-                            && let Some((vname, after_v)) = read_ident(code, i)
-                        {
-                            variants.push(vname.to_string());
-                            expect_variant = false;
-                            i = after_v;
-                            continue;
-                        }
-                        if b == b'=' {
-                            expect_variant = false;
-                        }
-                        i += 1;
-                    } else {
-                        if matches!(b, b'{' | b'(' | b'[') {
-                            depth += 1;
-                        } else if matches!(b, b'}' | b')' | b']') {
-                            depth = depth.saturating_sub(1);
-                        }
-                        i += 1;
+                        b'\n' => out.push('\n'),
+                        _ => {}
                     }
+                    j += 1;
                 }
-                if variants.is_empty() {
-                    return Err(format!("`enum {enum_name}` parsed zero variants"));
-                }
-                return Ok(variants);
+                i = j;
+                continue;
             }
+            out.push_str(ident);
+            i = next;
+        } else {
+            let ch = code[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        pos = next;
     }
-    Err(format!("missing `pub enum {enum_name}` definition"))
+    out
 }

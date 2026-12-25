@@ -16,13 +16,11 @@ use std::thread;
 
 use liminika_kit::{
     KitError, PackBlueprintOptions, attach_locked_broadcast_profile, check_blueprint_file,
-    emit_broadcast_frame, enter_broadcast_mode, export_sealed_slot, generate_signing_keypair_files,
-    hash_bounded_file_blake3, heal_degraded_slot, import_sealed_slot, inspect_slot_health,
-    open_fs_slot_store, open_persistent_runtime_session, open_sealed_pipeline, pack_blueprint_file,
-    persistent_release_slot, quarantine_corrupt_slot, render_ddmin_map_json,
-    render_ddmin_map_mermaid, replace_slot_keys, replay_level1_container, replay_level2_snapshot,
-    rotate_slot_kek, seal_level1_trace_from_runtime, simulate_blueprint_file,
-    simulate_package_file, store_level2_snapshot, verify_package_file,
+    emit_broadcast_frame, enter_broadcast_mode, generate_signing_keypair_files,
+    hash_bounded_file_blake3, open_fs_slot_store, open_persistent_runtime_session,
+    open_sealed_pipeline, pack_blueprint_file, render_ddmin_map_json, render_ddmin_map_mermaid,
+    replay_level1_container, replay_level2_snapshot, seal_level1_trace_from_runtime,
+    simulate_blueprint_file, simulate_package_file, store_level2_snapshot, verify_package_file,
     verify_package_public_seal_bytes, write_starter_blueprint_file,
 };
 #[cfg(feature = "llama")]
@@ -538,7 +536,8 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
     corrupt_bytes[240] ^= 0xFF;
     fs::write(&slot_a_disk, &corrupt_bytes).expect("corrupt slot A");
 
-    let (_, health) = inspect_slot_health(&pipe, rel, expect)
+    let (_, health) = pipe
+        .load_with_health(rel, expect)
         .expect("read-only health")
         .expect("slot present");
     assert!(matches!(
@@ -555,15 +554,16 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
         corrupt_bytes
     );
 
-    let healed = heal_degraded_slot(&pipe, rel, expect).expect("heal slot A");
+    let healed = pipe.heal_degraded_slot(rel, expect).expect("heal slot A");
     assert_eq!(healed.slot, SlotId::SlotA);
     assert_eq!(healed.save_seq, 3);
 
     // KEK rotation v1 -> v2.
     let old_keys = SlotKeyRing::new(test_kek(0x11), Some(test_kek(0x22))).expect("old ring");
     let new_keys = SlotKeyRing::new(test_kek(0x33), Some(test_kek(0x22))).expect("new ring");
-    let rotated =
-        rotate_slot_kek(&pipe, rel, expect, &old_keys, &new_keys).expect("rotate slot KEK");
+    let rotated = pipe
+        .rotate_kek(rel, expect, &old_keys, &new_keys)
+        .expect("rotate slot KEK");
     assert_eq!(rotated.save_seq, 5);
 
     // Re-open pipeline under v2 keys, export Recovery-only lease, import into a fresh dir,
@@ -575,13 +575,9 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
         IntegrityPolicy::RequireContentHash,
     )
     .expect("open v2 pipeline");
-    let lease = export_sealed_slot(
-        &pipe_v2,
-        HumanExportWitness::for_human_export(),
-        rel,
-        expect,
-    )
-    .expect("export sealed capsule");
+    let lease = pipe_v2
+        .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, expect)
+        .expect("export sealed capsule");
 
     let import_root = dir.join("imported_slots");
     let pipe_import = open_sealed_pipeline(
@@ -591,12 +587,15 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
         IntegrityPolicy::RequireContentHash,
     )
     .expect("open import pipeline");
-    let imported =
-        import_sealed_slot(&pipe_import, rel, lease.as_bytes(), expect).expect("import slot");
+    let imported = pipe_import
+        .import_sealed_export(rel, lease.as_bytes(), expect)
+        .expect("import slot");
     assert_eq!(imported.slot, SlotId::SlotA);
     // Chimera prevention: second import into non-empty slot dir fails closed.
     assert!(matches!(
-        import_sealed_slot(&pipe_import, rel, lease.as_bytes(), expect),
+        pipe_import
+            .import_sealed_export(rel, lease.as_bytes(), expect)
+            .map_err(KitError::from),
         Err(KitError::SlotSeal(_))
     ));
 
@@ -614,7 +613,9 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
             .expect("stamp non-owner ACE")
             .status;
         assert!(st.success(), "icacls grant non-owner ACE must succeed");
-        let acl_err = inspect_slot_health(&pipe_import, rel, expect)
+        let acl_err = pipe_import
+            .load_with_health(rel, expect)
+            .map_err(KitError::from)
             .expect_err("non-owner ACE must fail closed with SlotSealError::Acl");
         assert!(matches!(
             acl_err,
@@ -630,7 +631,9 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&imported_slot_a, fs::Permissions::from_mode(0o644))
             .expect("chmod 0o644");
-        let acl_err = inspect_slot_health(&pipe_import, rel, expect)
+        let acl_err = pipe_import
+            .load_with_health(rel, expect)
+            .map_err(KitError::from)
             .expect_err("0o644 permissions must fail closed with SlotSealError::Acl");
         assert!(matches!(
             acl_err,
@@ -652,15 +655,20 @@ fn facade2_slot_seal_health_heal_rotate_export_import_and_release_real_ntfs() {
     fs::write(&orphan_target, b"partial-tmp").expect("write orphan target tmp");
     fs::write(&orphan_sibling, b"sibling-tmp").expect("write orphan sibling tmp");
 
-    quarantine_corrupt_slot(&pipe_import, rel, SlotId::SlotA).expect("quarantine slot A");
-    persistent_release_slot(&pipe_import, rel).expect("persistent release 4 files + orphan temps");
+    pipe_import
+        .quarantine_corrupt_slot(rel, SlotId::SlotA)
+        .expect("quarantine slot A");
+    pipe_import
+        .persistent_release_space(rel)
+        .expect("persistent release 4 files + orphan temps");
     assert!(!orphan_target.exists(), "target orphan temp must be swept");
     assert!(
         orphan_sibling.exists(),
         "sibling prefix temp must NOT be deleted collaterally"
     );
     assert!(
-        inspect_slot_health(&pipe_import, rel, expect)
+        pipe_import
+            .load_with_health(rel, expect)
             .expect("post-release inspect")
             .is_none()
     );
@@ -746,7 +754,8 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         IntegrityPolicy::RequireContentHash,
     )
     .expect("open recovery-only pipeline");
-    let (loaded_rec, health_rec) = inspect_slot_health(&pipe, rel, expect)
+    let (loaded_rec, health_rec) = pipe
+        .load_with_health(rel, expect)
         .expect("recovery-only load")
         .expect("some state");
     assert!(matches!(
@@ -758,7 +767,9 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
             used_recovery_only: true,
         }
     ));
-    let heal_denied = heal_degraded_slot(&pipe, rel, expect)
+    let heal_denied = pipe
+        .heal_degraded_slot(rel, expect)
+        .map_err(KitError::from)
         .expect_err("recovery-only boot must refuse heal_degraded_slot");
     assert_eq!(
         heal_denied,
@@ -773,17 +784,17 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
     let old_recovery_ref = SlotKeyRing::recovery_only(test_kek(0xB1));
     let new_primary_ref =
         SlotKeyRing::new(test_kek(0xA2), Some(test_kek(0xB1))).expect("new primary ref");
-    let rotated = rotate_slot_kek(&pipe, rel, expect, &old_recovery_ref, &new_primary_ref)
+    let rotated = pipe
+        .rotate_kek(rel, expect, &old_recovery_ref, &new_primary_ref)
         .expect("rotate from recovery to new primary");
     assert_eq!(rotated.save_seq, 4);
 
-    // 3. Install new Primary #2 + Recovery in place via replace_slot_keys: high_water_save_seq (4)
+    // 3. Install new Primary #2 + Recovery in place via replace_keys: high_water_save_seq (4)
     //    must never rewind (re-injecting old SlotB seq=2 triggers RollbackDetected -> TamperOrCorrupt).
-    replace_slot_keys(
-        &pipe,
+    pipe.replace_keys(
         SlotKeyRing::new(test_kek(0xA2), Some(test_kek(0xB1))).expect("replacement ring"),
     )
-    .expect("replace_slot_keys succeeds");
+    .expect("replace_keys succeeds");
     let seq4_slot_b = fs::read(&slot_b_path).expect("read seq4 slot B");
     pipe.raw_store()
         .delete_slot("spaces/confined_space.a.lmnkl")
@@ -791,8 +802,10 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
     pipe.raw_store()
         .write_confined_slot_atomic("spaces/confined_space.b.lmnkl", &old_slot_b_bytes, true)
         .expect("inject rollback seq2 with owner-only ACL");
-    let rb_err = inspect_slot_health(&pipe, rel, expect)
-        .expect_err("replace_slot_keys must preserve high_water_save_seq anti-rollback");
+    let rb_err = pipe
+        .load_with_health(rel, expect)
+        .map_err(KitError::from)
+        .expect_err("replace_keys must preserve high_water_save_seq anti-rollback");
     assert_eq!(
         rb_err,
         KitError::SlotSeal(SlotSealError::RollbackDetected {
@@ -805,7 +818,7 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         Some(SlotRecoveryAction::TamperOrCorrupt)
     );
 
-    // 4. Restore seq=4 SlotB and corrupt SlotA again: under new Primary #2 (replace_slot_keys),
+    // 4. Restore seq=4 SlotB and corrupt SlotA again: under new Primary #2 (replace_keys),
     //    load_with_health reports used_recovery_only = false and heal_degraded_slot succeeds (seq=5).
     pipe.raw_store()
         .write_confined_slot_atomic("spaces/confined_space.b.lmnkl", &seq4_slot_b, true)
@@ -817,7 +830,8 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
             true,
         )
         .expect("corrupt slot A post-rotate with owner-only ACL");
-    let (_, health_post) = inspect_slot_health(&pipe, rel, expect)
+    let (_, health_post) = pipe
+        .load_with_health(rel, expect)
         .expect("post-rotate inspect")
         .expect("some");
     assert!(matches!(
@@ -829,26 +843,28 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
             used_recovery_only: false,
         }
     ));
-    let healed = heal_degraded_slot(&pipe, rel, expect).expect("heal under new Primary #2");
+    let healed = pipe
+        .heal_degraded_slot(rel, expect)
+        .expect("heal under new Primary #2");
     assert_eq!(healed.slot, SlotId::SlotA);
     assert_eq!(healed.save_seq, 5);
 
     // 5. Replacing back to Recovery-only re-engages PrimaryKekRequired fail-closed guard.
-    replace_slot_keys(&pipe, SlotKeyRing::recovery_only(test_kek(0xB1)))
+    pipe.replace_keys(SlotKeyRing::recovery_only(test_kek(0xB1)))
         .expect("replace to recovery-only");
     assert_eq!(
-        heal_degraded_slot(&pipe, rel, expect),
+        pipe.heal_degraded_slot(rel, expect).map_err(KitError::from),
         Err(KitError::SlotSeal(SlotSealError::PrimaryKekRequired))
     );
-    replace_slot_keys(
-        &pipe,
+    pipe.replace_keys(
         SlotKeyRing::new(test_kek(0xA2), Some(test_kek(0xB1))).expect("restore primary ring"),
     )
     .expect("restore primary ring");
 
     // 6. Export Recovery-only capsule -> import into brand-new store -> verify epoch parity ->
-    //    crash-safe persistent_release_slot.
-    let lease = export_sealed_slot(&pipe, HumanExportWitness::for_human_export(), rel, expect)
+    //    crash-safe persistent_release_space.
+    let lease = pipe
+        .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, expect)
         .expect("export sealed capsule");
     let fresh_root = dir.join("slots_migrated");
     let fresh_pipe = open_sealed_pipeline(
@@ -858,11 +874,13 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         IntegrityPolicy::RequireContentHash,
     )
     .expect("open fresh store");
-    let imp =
-        import_sealed_slot(&fresh_pipe, rel, lease.as_bytes(), expect).expect("import capsule");
+    let imp = fresh_pipe
+        .import_sealed_export(rel, lease.as_bytes(), expect)
+        .expect("import capsule");
     assert_eq!(imp.slot, SlotId::SlotA);
     assert_eq!(imp.save_seq, 5);
-    let (loaded_migrated, health_migrated) = inspect_slot_health(&fresh_pipe, rel, expect)
+    let (loaded_migrated, health_migrated) = fresh_pipe
+        .load_with_health(rel, expect)
         .expect("inspect migrated")
         .expect("some migrated");
     assert!(matches!(
@@ -878,9 +896,12 @@ fn five_year_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e
         loaded_rec.meta.logical_epoch_id
     );
 
-    persistent_release_slot(&fresh_pipe, rel).expect("persistent release migrated slot");
+    fresh_pipe
+        .persistent_release_space(rel)
+        .expect("persistent release migrated slot");
     assert!(
-        inspect_slot_health(&fresh_pipe, rel, expect)
+        fresh_pipe
+            .load_with_health(rel, expect)
             .expect("post-release inspect")
             .is_none()
     );
@@ -1126,8 +1147,9 @@ fn shared_arc_pipeline_real_fs_concurrent_runtime_step_rotate_and_replace_keys()
     let reader = std::thread::spawn(move || {
         barrier_r.wait();
         for _ in 0..4 {
-            let loaded = inspect_slot_health(&pipe_reader, rel, expect)
-                .expect("concurrent inspect_slot_health");
+            let loaded = pipe_reader
+                .load_with_health(rel, expect)
+                .expect("concurrent load_with_health");
             assert!(loaded.is_some());
         }
     });
@@ -1151,17 +1173,18 @@ fn shared_arc_pipeline_real_fs_concurrent_runtime_step_rotate_and_replace_keys()
     }
     reader.join().expect("reader thread joined cleanly");
 
-    // Rotate KEK and replace_slot_keys(&pipe) in-place WITHOUT recreating Runtime: the exact same
+    // Rotate KEK and replace_keys in-place WITHOUT recreating Runtime: the exact same
     // Runtime immediately flushes under the replacement Primary KEK with zero split-brain.
     let old_ref = SlotKeyRing::new(test_kek(0xC1), Some(test_kek(0xD1))).expect("old ref");
     let new_ref = SlotKeyRing::new(test_kek(0xC2), Some(test_kek(0xD1))).expect("new ref");
-    let rot = rotate_slot_kek(&pipe, rel, expect, &old_ref, &new_ref).expect("rotate KEK");
+    let rot = pipe
+        .rotate_kek(rel, expect, &old_ref, &new_ref)
+        .expect("rotate KEK");
     assert!(rot.save_seq >= 4);
-    replace_slot_keys(
-        &pipe,
+    pipe.replace_keys(
         SlotKeyRing::new(test_kek(0xC2), Some(test_kek(0xD1))).expect("install new key ring"),
     )
-    .expect("replace_slot_keys(&pipe) succeeds while Runtime holds Arc");
+    .expect("replace_keys succeeds while Runtime holds Arc");
 
     let _ = rt
         .step_probe(
@@ -1179,7 +1202,8 @@ fn shared_arc_pipeline_real_fs_concurrent_runtime_step_rotate_and_replace_keys()
         .expect("post-rotation runtime step");
     rt.flush_all()
         .expect("post-rotation flush uses new KEK via shared Arc");
-    let (_, health_after) = inspect_slot_health(&pipe, rel, expect)
+    let (_, health_after) = pipe
+        .load_with_health(rel, expect)
         .expect("post-rotation inspect")
         .expect("some");
     assert!(matches!(

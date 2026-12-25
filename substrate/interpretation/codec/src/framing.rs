@@ -581,7 +581,7 @@ enum SealInspect {
 }
 
 fn inspect_seal_bytes(raw: &[u8], policy: SealFramePolicy) -> SealInspect {
-    if raw.len() < 16 || raw[0..4] != policy.magic {
+    if raw.len() < 16 || raw[0..4] != policy.magic || policy.bucket_alignment == 0 {
         return SealInspect::Undefined(FramingReject::Malformed);
     }
     let format_version = u16::from_le_bytes([raw[4], raw[5]]);
@@ -598,17 +598,32 @@ fn inspect_seal_bytes(raw: &[u8], policy: SealFramePolicy) -> SealInspect {
             found: seal_scheme_id,
         });
     }
-    let hb_off = policy.header_bytes_offset;
-    let header_bytes = u16::from_le_bytes([raw[hb_off], raw[hb_off + 1]]);
+    let Some(hb_end) = policy.header_bytes_offset.checked_add(2) else {
+        return SealInspect::Undefined(FramingReject::Malformed);
+    };
+    let Some(hb_slice) = raw.get(policy.header_bytes_offset..hb_end) else {
+        return SealInspect::Undefined(FramingReject::Malformed);
+    };
+    let header_bytes = u16::from_le_bytes([hb_slice[0], hb_slice[1]]);
     let header_usize = usize::from(header_bytes);
     if !(16..=MAX_SEAL_HEADER_BYTES).contains(&header_usize)
         || !header_usize.is_multiple_of(8)
+        || hb_end > header_usize
         || raw.len() < header_usize
     {
         return SealInspect::Undefined(FramingReject::Malformed);
     }
     if let Some(flags_off) = policy.flags_offset {
-        let flags = u16::from_le_bytes([raw[flags_off], raw[flags_off + 1]]);
+        let Some(flags_end) = flags_off.checked_add(2) else {
+            return SealInspect::Undefined(FramingReject::Malformed);
+        };
+        if flags_end > header_usize {
+            return SealInspect::Undefined(FramingReject::Malformed);
+        }
+        let Some(flags_slice) = raw.get(flags_off..flags_end) else {
+            return SealInspect::Undefined(FramingReject::Malformed);
+        };
+        let flags = u16::from_le_bytes([flags_slice[0], flags_slice[1]]);
         if flags != 0 {
             return SealInspect::Undefined(FramingReject::Malformed);
         }
@@ -900,5 +915,35 @@ mod tests {
         assert_eq!(frame.header.len(), 160);
         assert_eq!(frame.bucket.len(), 4096);
         assert_eq!(frame.tag.len(), 16);
+
+        // Overflowing or out-of-bounds policy offsets and zero bucket alignment fail closed
+        // without panicking.
+        for bad_policy in [
+            SealFramePolicy {
+                header_bytes_offset: usize::MAX,
+                ..policy
+            },
+            SealFramePolicy {
+                header_bytes_offset: active.len(),
+                ..policy
+            },
+            SealFramePolicy {
+                flags_offset: Some(usize::MAX),
+                ..policy
+            },
+            SealFramePolicy {
+                flags_offset: Some(160),
+                ..policy
+            },
+            SealFramePolicy {
+                bucket_alignment: 0,
+                ..policy
+            },
+        ] {
+            assert_eq!(
+                classify_seal_frame(Unclassified::new(&active), bad_policy).unwrap_err(),
+                FramingReject::Malformed
+            );
+        }
     }
 }

@@ -424,7 +424,27 @@ pub fn read_secret_seed_into(
     scrub_vec_capacity(out);
     validate_local_output_path(path)?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
-    acl_enforcer.verify_owner_only(path)?;
+    // Check existence and leaf reparse BEFORE invoking `icacls` so missing files return
+    // `TransientIo(NotFound)` symmetrically with Unix without weakening ACL checks on existing
+    // files.
+    let meta = fs::symlink_metadata(path).map_err(|e| StorageError::TransientIo(e.kind()))?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
+    }
+    if !meta.file_type().is_file() {
+        return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
+    }
+    if let Err(err) = acl_enforcer.verify_owner_only(path) {
+        if matches!(
+            err,
+            liminika_codec::AclEnforceError::Io(std::io::ErrorKind::NotFound)
+        ) {
+            return Err(StorageError::TransientIo(std::io::ErrorKind::NotFound));
+        }
+        return Err(StorageError::Acl(err));
+    }
     let file = open_regular_file_nofollow(path, true)?;
     read_bounded_into(file, max_bytes, out, true)
 }
@@ -755,7 +775,15 @@ pub(crate) fn read_confined_slot_file(
         return Ok(None);
     }
     #[cfg(windows)]
-    acl_enforcer.verify_owner_only(&checked.path)?;
+    if let Err(err) = acl_enforcer.verify_owner_only(&checked.path) {
+        if matches!(
+            err,
+            liminika_codec::AclEnforceError::Io(std::io::ErrorKind::NotFound)
+        ) {
+            return Ok(None);
+        }
+        return Err(StorageError::Acl(err));
+    }
     let file = match open_regular_file_nofollow(&checked.path, true) {
         Ok(f) => f,
         Err(StorageError::TransientIo(std::io::ErrorKind::NotFound)) => return Ok(None),
@@ -1047,6 +1075,109 @@ mod tests {
             );
         }
 
+        // Missing secret seed file must return `TransientIo(NotFound)` symmetrically on all OSes
+        // without misclassifying as `StorageError::Acl`.
+        let missing_seed = dir.join("does_not_exist.key");
+        let mut out_missing = Vec::new();
+        #[cfg(windows)]
+        let missing_err = {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let ok_acl = CountingAclEnforcer {
+                calls: std::sync::Arc::clone(&calls),
+            };
+            let e = read_secret_seed_into(&missing_seed, 32, &mut out_missing, &ok_acl)
+                .expect_err("missing seed must fail closed");
+            assert_eq!(calls.load(AtomOrd::SeqCst), 0);
+            e
+        };
+        #[cfg(not(windows))]
+        let missing_err = read_secret_seed_into(&missing_seed, 32, &mut out_missing)
+            .expect_err("missing seed must fail closed");
+        assert_eq!(
+            missing_err,
+            StorageError::TransientIo(std::io::ErrorKind::NotFound)
+        );
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ex04_windows_sharing_retry_ablation_proves_bounded_recovery_and_fail_closed() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use std::sync::Arc;
+            use std::sync::Barrier;
+
+            let dir = std::env::temp_dir()
+                .join(format!("liminika_fs_ex04_ablation_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create ex04 dir");
+            let target = dir.join("locked_slot.bin");
+            fs::write(&target, b"sealed-payload").expect("seed file");
+
+            // 1. Real NTFS exclusive-handle contention ablation (0 retries vs bounded backoff):
+            //    Hold `share_mode(0)` for 25 ms on a worker thread, proving:
+            //    - 0-retry open fails immediately with ERROR_SHARING_VIOLATION (32)
+            //    - `retry_windows_sharing_io` recovers cleanly once the handle drains.
+            let barrier = Arc::new(Barrier::new(2));
+            let lock_path = target.clone();
+            let b_worker = Arc::clone(&barrier);
+            let holder = std::thread::spawn(move || {
+                let _exclusive = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&lock_path)
+                    .expect("acquire exclusive share_mode(0) handle");
+                b_worker.wait();
+                std::thread::sleep(core::time::Duration::from_millis(25));
+            });
+            barrier.wait();
+
+            let zero_retry_err = OpenOptions::new()
+                .read(true)
+                .open(&target)
+                .expect_err("0-retry open under active share_mode(0) lock must fail");
+            assert_eq!(zero_retry_err.raw_os_error(), Some(32));
+
+            let recovered =
+                retry_windows_sharing_io(false, || OpenOptions::new().read(true).open(&target));
+            holder.join().expect("holder thread joined");
+            assert!(
+                recovered.is_ok(),
+                "bounded retry_windows_sharing_io must recover once transient lock drains: {recovered:?}"
+            );
+
+            // 2. Negative controls: non-retryable errors fail in 1 attempt (0 retries), and
+            //    permanent sharing conflict exhausts strictly after 6 attempts (1 + 5 backoffs).
+            let mut non_retry_calls = 0usize;
+            let nr_err = retry_windows_sharing_io(true, || -> std::io::Result<()> {
+                non_retry_calls += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+            })
+            .expect_err("NotFound must not retry");
+            assert_eq!(nr_err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(non_retry_calls, 1);
+
+            let mut perm_calls = 0usize;
+            let perm_err = retry_windows_sharing_io(false, || -> std::io::Result<()> {
+                perm_calls += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            })
+            .expect_err("permanent sharing violation must fail closed after bounded attempts");
+            assert_eq!(perm_err.raw_os_error(), Some(32));
+            assert_eq!(perm_calls, 6);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+        #[cfg(not(windows))]
+        {
+            let missing = Path::new("/nonexistent_liminika_ex04_probe_path");
+            assert_eq!(
+                read_bounded_file(missing, 64).unwrap_err(),
+                StorageError::TransientIo(std::io::ErrorKind::NotFound)
+            );
+        }
     }
 }

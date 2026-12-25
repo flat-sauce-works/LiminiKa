@@ -805,7 +805,7 @@ pub fn calibrate_from_probes_with_layer_mask(
     // Non-leaking 2-fold cross-fitted OOD null calibration.
     let (mut fold_a, mut fold_b) = (Vec::new(), Vec::new());
     for (i, v) in pooled.iter().enumerate() {
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             fold_a.push(v.clone());
         } else {
             fold_b.push(v.clone());
@@ -818,7 +818,7 @@ pub fn calibrate_from_probes_with_layer_mask(
 
     let mut samples = Vec::with_capacity(n);
     for (i, (text, vec)) in probe_texts.iter().zip(pooled.iter()).enumerate() {
-        let (other_prior, other_refs) = if i % 2 == 0 {
+        let (other_prior, other_refs) = if i.is_multiple_of(2) {
             (&prior_b, &res_b)
         } else {
             (&prior_a, &res_a)

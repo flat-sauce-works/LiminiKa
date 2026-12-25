@@ -180,30 +180,32 @@ impl<'a> LoopbackDeadlineReader<'a> {
 
 impl Read for LoopbackDeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let now = Instant::now();
-        if now >= self.deadline {
-            return Err(io::Error::other("turn deadline exceeded"));
-        }
-        let remaining = self.deadline.saturating_duration_since(now);
-        let effective = remaining
-            .min(self.per_read_timeout)
-            .max(Duration::from_millis(1));
-        self.stream.set_read_timeout(Some(effective))?;
-        match self.stream.read(buf) {
-            Ok(n) => Ok(n),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                if Instant::now() >= self.deadline {
-                    Err(io::Error::other("turn deadline exceeded"))
-                } else {
-                    Err(err)
-                }
+        loop {
+            let now = Instant::now();
+            if now >= self.deadline {
+                return Err(io::Error::other("turn deadline exceeded"));
             }
-            Err(err) => Err(err),
+            let remaining = self.deadline.saturating_duration_since(now);
+            let effective = remaining
+                .min(self.per_read_timeout)
+                .max(Duration::from_millis(1));
+            self.stream.set_read_timeout(Some(effective))?;
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if Instant::now() >= self.deadline {
+                        return Err(io::Error::other("turn deadline exceeded"));
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 }

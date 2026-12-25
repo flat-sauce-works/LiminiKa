@@ -439,8 +439,8 @@ pub fn hash_bounded_file_blake3(input: &Path) -> Result<[u8; 32], KitError> {
 
 /// Compiles a `.lmnk 1.0` blueprint file and opens a persistent Per-File Slot Seal [`Runtime`]
 /// session sharing a single `Arc<PhysicalSlotSealPipeline>` between the runtime's backing
-/// [`liminika_runtime::SpaceStateStore`] and host key-lifecycle operations (`rotate_slot_kek`,
-/// `replace_slot_keys`, `inspect_slot_health`, `heal_degraded_slot`, `export_sealed_slot`),
+/// [`liminika_runtime::SpaceStateStore`] and host key-lifecycle methods (`rotate_kek`,
+/// `replace_keys`, `load_with_health`, `heal_degraded_slot`, `export_sealed_capsule`),
 /// preventing split-brain KEK or stale-slot cache drift.
 ///
 /// # Errors

@@ -27,8 +27,8 @@ use crate::framing::{
 };
 use crate::path_policy::PathGuardError;
 use crate::ports::{
-    CryptoError, HashAlgorithm, IntegrityFailureKind, SignatureVerifier, SigningKeyPort,
-    StateSealCipher, StorageError, ct_eq_32,
+    AclEnforceError, CryptoError, HashAlgorithm, IntegrityFailureKind, SignatureVerifier,
+    SigningKeyPort, StateSealCipher, StorageError, ct_eq_32,
 };
 
 /// Exact byte length of a BLAKE3 (`0xFF01`) content digest (`32`).
@@ -115,6 +115,8 @@ pub enum IntegrityError {
     Container(ContainerError),
     /// Path guard rejection during key file I/O.
     PathGuard(PathGuardError),
+    /// Owner-only ACL verification failed on a secret key file.
+    Acl(AclEnforceError),
     /// Coarse OS I/O error kind during key file I/O.
     Io(std::io::ErrorKind),
     /// OS entropy source failed or returned degenerate all-zero entropy.
@@ -149,6 +151,7 @@ impl fmt::Display for IntegrityError {
         match self {
             Self::Container(e) => write!(f, "container error: {e:?}"),
             Self::PathGuard(e) => write!(f, "path guard error: {e}"),
+            Self::Acl(e) => write!(f, "key file ACL error: {e}"),
             Self::Io(kind) => write!(f, "integrity I/O error: {kind:?}"),
             Self::RngFailed => f.write_str("CSPRNG entropy error"),
             Self::InvalidKey => f.write_str("invalid or weak Ed25519 key material"),
@@ -220,9 +223,10 @@ impl From<StorageError> for IntegrityError {
                 Self::PolicyRequirementUnmet
             }
             StorageError::IntegrityUndefined(_) => Self::MalformedPayload,
-            StorageError::AlreadyExists
-            | StorageError::EphemeralPersistDenied
-            | StorageError::Acl(_) => Self::Io(std::io::ErrorKind::PermissionDenied),
+            StorageError::Acl(e) => Self::Acl(e),
+            StorageError::AlreadyExists | StorageError::EphemeralPersistDenied => {
+                Self::Io(std::io::ErrorKind::PermissionDenied)
+            }
         }
     }
 }
@@ -1184,5 +1188,12 @@ mod tests {
             &m128.as_bytes()[a_len_off..a_len_off + 4],
             &(MAX_HASH_BYTES as u32).to_le_bytes()
         );
+
+        let acl_err = IntegrityError::from(StorageError::Acl(AclEnforceError::VerificationFailed));
+        assert_eq!(
+            acl_err,
+            IntegrityError::Acl(AclEnforceError::VerificationFailed)
+        );
+        assert!(acl_err.to_string().contains("ACL"));
     }
 }

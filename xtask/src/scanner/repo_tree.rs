@@ -410,6 +410,23 @@ impl RepoTree {
         Ok(Self::scan_fallback(repo_root))
     }
 
+    fn from_rel_map(by_rel: BTreeMap<String, u64>, used_git: bool) -> Self {
+        let mut total_bytes = 0u64;
+        let files: Vec<RepoFile> = by_rel
+            .into_iter()
+            .map(|(rel, size_bytes)| {
+                total_bytes = total_bytes.saturating_add(size_bytes);
+                RepoFile { rel, size_bytes }
+            })
+            .collect();
+        Self {
+            files,
+            total_bytes,
+            used_git,
+            rust_ir_cache: RefCell::new(BTreeMap::new()),
+        }
+    }
+
     /// Scans non-ignored repository files via `git ls-files -z --cached --others --exclude-standard`.
     pub fn scan_git(repo_root: &Path) -> Result<Self, String> {
         let output = Command::new("git")
@@ -447,20 +464,7 @@ impl RepoTree {
                 }
             }
         }
-        let mut total_bytes = 0u64;
-        let files: Vec<RepoFile> = by_rel
-            .into_iter()
-            .map(|(rel, size_bytes)| {
-                total_bytes = total_bytes.saturating_add(size_bytes);
-                RepoFile { rel, size_bytes }
-            })
-            .collect();
-        Ok(Self {
-            files,
-            total_bytes,
-            used_git: true,
-            rust_ir_cache: RefCell::new(BTreeMap::new()),
-        })
+        Ok(Self::from_rel_map(by_rel, true))
     }
 
     /// Scans non-ignored repository files offline by explicitly skipping `.git/` and applying
@@ -471,20 +475,7 @@ impl RepoTree {
             .unwrap_or_default();
         let mut by_rel: BTreeMap<String, u64> = BTreeMap::new();
         walk_gitignore_fallback(repo_root, repo_root, &rules, &mut by_rel);
-        let mut total_bytes = 0u64;
-        let files: Vec<RepoFile> = by_rel
-            .into_iter()
-            .map(|(rel, size_bytes)| {
-                total_bytes = total_bytes.saturating_add(size_bytes);
-                RepoFile { rel, size_bytes }
-            })
-            .collect();
-        Self {
-            files,
-            total_bytes,
-            used_git: false,
-            rust_ir_cache: RefCell::new(BTreeMap::new()),
-        }
+        Self::from_rel_map(by_rel, false)
     }
 
     /// Constructs a synthetic [`RepoTree`] from pre-built file descriptors (used by self-tests).

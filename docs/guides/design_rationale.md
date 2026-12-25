@@ -81,7 +81,7 @@ To prevent allowlists from decaying into stale exemptions:
 | Default-Deny OS files (`fs`/`net`/`time`/`process`) | `3` / `1` / `1` / `3` src files | `EA-01` + Static Zero-Use Ratchet |
 | Declassification call cap | `4` files / exact cap `5` calls | `declassify_constitution` + Exact-Cap & Zero-Use Ratchet |
 | Authorized manual `#[ignore]` probes | `2` entries | `GLOBAL_IGNORE_ALLOWLIST` bidirectional |
-| Layer 2 semantic exceptions | `6 / 8` (`3` Verified, `3` PendingR5Audit) | `allowlist_ratchet` FK-JOIN |
+| Layer 2 semantic exceptions | `6 / 8` (`6` Verified, `0` PendingAudit) | `allowlist_ratchet` FK-JOIN |
 <!-- END:AUTO_ALLOWLIST_SUMMARY -->
 
 ---

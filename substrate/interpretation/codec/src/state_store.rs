@@ -708,4 +708,27 @@ mod tests {
         assert_eq!(state.meta.last_pulse, BoundaryPulse::zeroed());
         assert_eq!(state.trace_bank.active_count(), 0);
     }
+
+    #[test]
+    fn state_verification_failure_all_variants_format_and_wrap_cleanly() {
+        let all = [
+            StateVerificationFailure::ContainerCorrupted,
+            StateVerificationFailure::IntegrityFailed,
+            StateVerificationFailure::MissingLocalSnapshotFlags,
+            StateVerificationFailure::UnsupportedSchema,
+            StateVerificationFailure::TopologyCrcMismatch,
+            StateVerificationFailure::SpaceBindingMismatch,
+            StateVerificationFailure::ConfidentialDowngradeDenied,
+            StateVerificationFailure::ReservedBitsNonZero,
+            StateVerificationFailure::InvalidSectionPayload,
+            StateVerificationFailure::KeyUnwrapFailed,
+            StateVerificationFailure::RollbackDetected,
+            StateVerificationFailure::SlotIntegrityUndefined,
+        ];
+        for reason in all {
+            let err = StateStoreError::VerificationFailed(reason);
+            assert!(!reason.to_string().is_empty());
+            assert!(err.to_string().contains(&reason.to_string()));
+        }
+    }
 }

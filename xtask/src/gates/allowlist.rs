@@ -17,121 +17,27 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::envelope::{
-    ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_DECLASSIFY_DEFINITIONS, ALLOWED_FFI_UNSAFE_FILES,
-    BOUNDARY_CELLS, DESIGN_RATIONALE_REL_PATH, EA01_ALLOWED_STD_ENV_SRC_FILES,
-    EA01_ALLOWED_STD_OS_SRC_FILES, INVARIANT_OBLIGATIONS, MAX_DECLASSIFY_CALLS,
-    MAX_FFI_UNSAFE_BLOCKS, MAX_SEMANTIC_EXCEPTIONS, NecessityProof, SEMANTIC_EXCEPTIONS,
-    SemanticExceptionSpec, WORKSPACE_CRATES, WorkspaceTier,
+    ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_FFI_UNSAFE_FILES, BOUNDARY_CELLS,
+    DESIGN_RATIONALE_REL_PATH, EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES,
+    INVARIANT_OBLIGATIONS, MAX_DECLASSIFY_CALLS, MAX_FFI_UNSAFE_BLOCKS, MAX_SEMANTIC_EXCEPTIONS,
+    NecessityProof, SEMANTIC_EXCEPTIONS, SemanticExceptionSpec, WORKSPACE_CRATES, WorkspaceTier,
 };
-use crate::gates::verification::verify_rust_test_anchor_in_code;
+use crate::gates::constitution::prod_source_has_declassify_call;
+use crate::gates::verification::verify_rust_test_anchor_in_parsed;
 use crate::scanner::{
-    RepoTree, RustIr, TokKind, contains_exact_ident, extract_rust_const_u64_array,
-    extract_rust_enum_variant_count, iter_idents, parse_manifest_deps,
+    RepoTree, RustIr, contains_exact_ident, extract_rust_const_u64_array,
+    extract_rust_enum_variant_count, parse_manifest_deps,
 };
 
 /// Returns `true` when production code in `source`/`ir` actually references `std::<cap>`
 /// (matching `EA-01` semantics: `time` requires non-`Duration` clock usage such as `Instant`,
 /// `SystemTime`, or `std::time::*`).
 pub fn prod_source_uses_std_capability(source: &str, ir: &RustIr, cap: &str) -> bool {
-    for entry in ir.extract_prod_use_paths(source) {
-        if entry.segments.first().map(String::as_str) != Some("std") {
-            continue;
-        }
-        let Some(sub) = entry.segments.get(1).map(String::as_str) else {
-            continue;
-        };
-        if sub != cap {
-            continue;
-        }
-        if cap == "time" {
-            let leaf = entry.segments.get(2).map(String::as_str);
-            if entry.is_wildcard || leaf != Some("Duration") {
-                return true;
-            }
-        } else {
-            return true;
-        }
-    }
-
-    let n = ir.tokens.len();
-    for i in 0..n.saturating_sub(2) {
-        let tok = ir.tokens[i];
-        if ir.is_in_cfg_test(tok.start) || tok.kind != TokKind::Ident {
-            continue;
-        }
-        if ir.ident_text(tok, source) != "std" {
-            continue;
-        }
-        if i > 0 && ir.tokens[i - 1].kind == TokKind::DoubleColon {
-            let prev_is_leading = i == 1
-                || !matches!(
-                    ir.tokens[i - 2].kind,
-                    TokKind::Ident | TokKind::CloseParen | TokKind::CloseBracket
-                );
-            if !prev_is_leading {
-                continue;
-            }
-        }
-        if ir.tokens[i + 1].kind != TokKind::DoubleColon || ir.tokens[i + 2].kind != TokKind::Ident
-        {
-            continue;
-        }
-        let sub = ir.ident_text(ir.tokens[i + 2], source);
-        if sub != cap {
-            continue;
-        }
-        if cap == "time" {
-            let leaf = if i + 4 < n
-                && ir.tokens[i + 3].kind == TokKind::DoubleColon
-                && ir.tokens[i + 4].kind == TokKind::Ident
-            {
-                Some(ir.ident_text(ir.tokens[i + 4], source))
-            } else {
-                None
-            };
-            let is_wildcard = i + 4 < n
-                && ir.tokens[i + 3].kind == TokKind::DoubleColon
-                && ir.tokens[i + 4].kind == TokKind::Punct(b'*');
-            if is_wildcard || leaf != Some("Duration") {
-                return true;
-            }
-        } else {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns `true` when production code contains at least one declassification call matching
-/// `ALLOWED_DECLASSIFY_DEFINITIONS` (excluding `fn` definitions and `use` lines).
-fn prod_source_has_declassify_call(prod_code: &str, prod_text: &str) -> bool {
-    let prod_lines: Vec<&str> = prod_text.lines().collect();
-    let idents = iter_idents(prod_code);
-    for (idx_i, &(offset, ident)) in idents.iter().enumerate() {
-        let is_decl = ALLOWED_DECLASSIFY_DEFINITIONS
-            .iter()
-            .any(|&(_, name)| name == ident);
-        if !is_decl {
-            continue;
-        }
-        let prev = idx_i
-            .checked_sub(1)
-            .and_then(|p| idents.get(p).map(|t| t.1));
-        if prev == Some("fn") {
-            continue;
-        }
-        let lineno = crate::scanner::line_number_at(prod_code, offset);
-        let line_trim = prod_lines
-            .get(lineno.saturating_sub(1))
-            .copied()
-            .unwrap_or("")
-            .trim();
-        if line_trim.starts_with("use ") || line_trim.starts_with("pub use ") {
-            continue;
-        }
-        return true;
-    }
-    false
+    ir.iter_prod_std_cap_refs(source)
+        .into_iter()
+        .any(|(_, sub, leaf, is_wildcard)| {
+            sub == cap && (cap != "time" || is_wildcard || leaf.as_deref() != Some("Duration"))
+        })
 }
 
 /// Checks that every declared external dependency in `allowed_external_deps` actually appears in
@@ -239,7 +145,7 @@ pub fn check_static_zero_use_ratchet(repo_root: &Path, tree: &RepoTree) -> Vec<S
         let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
             continue;
         };
-        if !prod_source_has_declassify_call(parsed.prod_code(), parsed.prod_text()) {
+        if !prod_source_has_declassify_call(&parsed) {
             violations.push(format!(
                 "Static zero-use ratchet (ALLOWED_DECLASSIFY_CALL_FILES): `{rel}` has 0 \
                  production declassification calls; remove stale allowlist entry"
@@ -313,12 +219,8 @@ pub fn check_semantic_exceptions(
                 continue;
             };
             let tag = format!("{} {role}", ex.id);
-            violations.extend(verify_rust_test_anchor_in_code(
-                parsed.full_code(),
-                file,
-                fn_name,
-                false,
-                &tag,
+            violations.extend(verify_rust_test_anchor_in_parsed(
+                &parsed, file, fn_name, false, &tag,
             ));
         }
         match ex.necessity_proof {
@@ -331,18 +233,15 @@ pub fn check_semantic_exceptions(
                     continue;
                 };
                 let tag = format!("{} necessity", ex.id);
-                violations.extend(verify_rust_test_anchor_in_code(
-                    parsed.full_code(),
-                    file,
-                    fn_name,
-                    false,
-                    &tag,
+                violations.extend(verify_rust_test_anchor_in_parsed(
+                    &parsed, file, fn_name, false, &tag,
                 ));
             }
-            NecessityProof::PendingR5Audit { ablation_plan } => {
+            #[cfg(test)]
+            NecessityProof::PendingAudit { ablation_plan } => {
                 if ablation_plan.trim().is_empty() {
                     violations.push(format!(
-                        "Semantic exception gate ({}): PendingR5Audit ablation_plan must be \
+                        "Semantic exception gate ({}): PendingAudit ablation_plan must be \
                          non-empty",
                         ex.id
                     ));
@@ -738,7 +637,7 @@ mod tests {
                 "substrate/interpretation/codec/src/ports.rs",
                 "port_error_enums_and_permits_fire_and_format_cleanly",
             ),
-            necessity_proof: NecessityProof::PendingR5Audit { ablation_plan: "" },
+            necessity_proof: NecessityProof::PendingAudit { ablation_plan: "" },
             removal_trigger: "never",
         };
         let ghost_hits = check_semantic_exceptions(root, &tree, &[ghost]);

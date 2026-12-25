@@ -176,9 +176,8 @@ pub fn load_verifying_key_raw_file(path: &Path) -> Result<VerifyingPublicKey, In
         StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed) => {
             IntegrityError::RngFailed
         }
-        StorageError::AlreadyExists | StorageError::Acl(_) => {
-            IntegrityError::Io(std::io::ErrorKind::PermissionDenied)
-        }
+        StorageError::AlreadyExists => IntegrityError::Io(std::io::ErrorKind::PermissionDenied),
+        StorageError::Acl(e) => IntegrityError::Acl(e),
         StorageError::TransientIo(kind) => IntegrityError::Io(kind),
         _ => IntegrityError::Io(std::io::ErrorKind::Other),
     })?;

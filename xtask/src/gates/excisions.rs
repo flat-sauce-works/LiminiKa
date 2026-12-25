@@ -38,7 +38,7 @@ const TOMBSTONE_SELF_OR_FROZEN_PREFIXES: &[&str] = &[
     "xtask/src/envelope/excisions.rs",
     "xtask/src/envelope/policy.rs",
     "xtask/src/gates/excisions.rs",
-    "xtask/src/gates/doc_tone.rs",
+    "xtask/src/gates/integrity_audit.rs",
 ];
 
 fn is_tombstone_exempt(rel: &str) -> bool {

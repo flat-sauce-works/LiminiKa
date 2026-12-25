@@ -69,6 +69,26 @@ pub fn format_hotspots(repo_root: &Path, tree: &RepoTree) -> String {
     }
     out.push_str(&format!("  {total:5}  TOTAL\n"));
 
+    let mut test_rows: Vec<(usize, String)> = Vec::new();
+    for spec in WORKSPACE_CRATES {
+        let tests_prefix = format!("{}/tests", spec.dir);
+        for rel in tree.rs_files_under(&tests_prefix) {
+            if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
+                test_rows.push((parsed.source.lines().count(), rel.to_string()));
+            }
+        }
+    }
+    test_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let test_total: usize = test_rows.iter().map(|(loc, _)| *loc).sum();
+    out.push_str(&format!(
+        "\nActive workspace integration tests ({} files, {} total lines; top 5):\n",
+        test_rows.len(),
+        test_total
+    ));
+    for (loc, rel) in test_rows.iter().take(5) {
+        out.push_str(&format!("  {loc:5}  {rel}\n"));
+    }
+
     if let Some(churn_map) = collect_recent_git_churn(repo_root, 50) {
         let mut churn_rows: Vec<(usize, usize, usize, &str)> = rows
             .iter()
@@ -248,45 +268,32 @@ fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
         .collect();
 
     let mut out = String::from("flowchart TD\n");
-    out.push_str("  subgraph Substrate[\"substrate/ (Pure Domain-Agnostic Substrate)\"]\n");
-    for s in summaries
-        .iter()
-        .filter(|s| s.tier == WorkspaceTier::CoreRuntime)
-    {
-        out.push_str(&format!("    {}\n", format_mermaid_node(s)));
-    }
-    out.push_str("  end\n");
-    out.push_str("  subgraph Adapters[\"adapters/ (Pure Domain-Translation Adapters)\"]\n");
-    for s in summaries
-        .iter()
-        .filter(|s| s.tier == WorkspaceTier::Adapter)
-    {
-        out.push_str(&format!("    {}\n", format_mermaid_node(s)));
-    }
-    out.push_str("  end\n");
-    let platforms: Vec<&CrateSummary> = summaries
-        .iter()
-        .filter(|s| s.tier == WorkspaceTier::Platform)
-        .collect();
-    if !platforms.is_empty() {
-        out.push_str(
-            "  subgraph Platform[\"platform/ (Environment-Isolation Capability Realization)\"]\n",
-        );
-        for s in platforms {
-            out.push_str(&format!("    {}\n", format_mermaid_node(s)));
+    for (tier, header) in [
+        (
+            WorkspaceTier::CoreRuntime,
+            "Substrate[\"substrate/ (Pure Domain-Agnostic Substrate)\"]",
+        ),
+        (
+            WorkspaceTier::Adapter,
+            "Adapters[\"adapters/ (Pure Domain-Translation Adapters)\"]",
+        ),
+        (
+            WorkspaceTier::Platform,
+            "Platform[\"platform/ (Environment-Isolation Capability Realization)\"]",
+        ),
+        (
+            WorkspaceTier::App,
+            "Apps[\"apps/liminika/ (Official Application Shells)\"]",
+        ),
+    ] {
+        let items: Vec<&CrateSummary> = summaries.iter().filter(|s| s.tier == tier).collect();
+        if !items.is_empty() {
+            out.push_str(&format!("  subgraph {header}\n"));
+            for s in items {
+                out.push_str(&format!("    {}\n", format_mermaid_node(s)));
+            }
+            out.push_str("  end\n");
         }
-        out.push_str("  end\n");
-    }
-    let apps: Vec<&CrateSummary> = summaries
-        .iter()
-        .filter(|s| s.tier == WorkspaceTier::App)
-        .collect();
-    if !apps.is_empty() {
-        out.push_str("  subgraph Apps[\"apps/liminika/ (Official Application Shells)\"]\n");
-        for s in apps {
-            out.push_str(&format!("    {}\n", format_mermaid_node(s)));
-        }
-        out.push_str("  end\n");
     }
     for s in summaries
         .iter()

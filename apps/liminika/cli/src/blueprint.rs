@@ -80,16 +80,38 @@ space local_confined {{\n\
     )
 }
 
+/// Maximum `.lmnk 1.0` identifier byte length (`LMNK_SPEC_MAX_IDENT_LEN`).
+const MAX_IDENT_BYTES: usize = 64;
+
+/// Reserved keywords and sibling starter space names avoided by [`sanitize_ident`].
+const RESERVED_STARTER_IDENTS: &[&str] = &[
+    "public_workspace",
+    "local_confined",
+    "lmnk",
+    "space",
+    "resource",
+    "port",
+    "lane",
+    "true",
+    "false",
+];
+
 fn sanitize_ident(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().min(MAX_IDENT_BYTES));
     for ch in raw.chars() {
+        if out.len() >= MAX_IDENT_BYTES {
+            break;
+        }
         if ch.is_ascii_alphanumeric() || ch == '_' {
             out.push(ch.to_ascii_lowercase());
         } else if ch == '-' {
             out.push('_');
         }
     }
-    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphabetic() {
+    if out.is_empty()
+        || !out.as_bytes()[0].is_ascii_alphabetic()
+        || RESERVED_STARTER_IDENTS.contains(&out.as_str())
+    {
         DEFAULT_STARTER_ROOT_NAME.to_string()
     } else {
         out
@@ -105,5 +127,44 @@ fn sanitize_header_label(raw: &str) -> String {
         "starter.lmnk".to_string()
     } else {
         clean
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_ident_enforces_lmnk_length_cap_and_avoids_reserved_and_sibling_collisions() {
+        let long_name = "a".repeat(90);
+        let sanitized = sanitize_ident(&long_name);
+        assert_eq!(sanitized.len(), MAX_IDENT_BYTES);
+        assert!(sanitized.bytes().all(|b| b == b'a'));
+
+        for reserved in [
+            "public_workspace",
+            "PUBLIC-WORKSPACE",
+            "local_confined",
+            "space",
+            "resource",
+            "lmnk",
+            "123_digits",
+            "_leading_underscore",
+            "",
+        ] {
+            assert_eq!(
+                sanitize_ident(reserved),
+                DEFAULT_STARTER_ROOT_NAME,
+                "expected fallback for {reserved:?}"
+            );
+            let rendered = render_starter_blueprint("test.lmnk", reserved);
+            assert!(
+                liminika_spec::parse_and_validate_lmnk(&rendered).is_ok(),
+                "starter blueprint must validate for input {reserved:?}"
+            );
+        }
+
+        let long_rendered = render_starter_blueprint("long.lmnk", &long_name);
+        assert!(liminika_spec::parse_and_validate_lmnk(&long_rendered).is_ok());
     }
 }

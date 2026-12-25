@@ -20,8 +20,9 @@ use crate::envelope::{
     C_TYPES_HEADER_REL_PATH, MONITORED_WIRE_PODS, PodDirection,
 };
 use crate::scanner::{
-    JsonValue, ParsedRustFile, PrefixMinSizeExpr, extract_prefix_pod_min_sizes, parse_json,
-    strip_comments_preserve_lines,
+    JsonValue, ParsedRustFile, PrefixMinSizeExpr, collapse_ws, eval_const_expr,
+    extract_c_define_entries, extract_prefix_pod_min_sizes, normalize_c_type, parse_c_structs,
+    parse_json, split_c_decl_type_and_name, strip_comments_preserve_lines,
 };
 
 const FFI_TYPES_RS_REL_PATH: &str = "substrate/interpretation/ffi/src/types.rs";
@@ -94,31 +95,6 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn collapse_ws(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_ws = true;
-    for ch in s.chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
-fn normalize_c_type(raw: &str) -> String {
-    let collapsed = collapse_ws(raw);
-    collapsed.replace(" *", "*").replace("* ", "*")
-}
-
 fn status_band_for_code(code: i32) -> Result<&'static str, String> {
     match code {
         0 => Ok("ok"),
@@ -130,56 +106,6 @@ fn status_band_for_code(code: i32) -> Result<&'static str, String> {
             "ABI manifest: status code `{other}` falls outside the 4 canonical bands"
         )),
     }
-}
-
-fn parse_c_int_atom(raw: &str) -> Option<i64> {
-    let s = raw
-        .trim()
-        .trim_end_matches(['U', 'u', 'L', 'l'])
-        .replace('_', "");
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        i64::from_str_radix(hex, 16).ok()
-    } else if let Some(neg) = s.strip_prefix('-') {
-        let rest = neg.trim();
-        parse_c_int_atom(rest).and_then(i64::checked_neg)
-    } else {
-        s.parse::<i64>().ok()
-    }
-}
-
-fn eval_simple_define_expr(raw: &str, env: &BTreeMap<String, i64>) -> Option<i64> {
-    let cleaned = raw
-        .replace("(lmnk_status_t)", " ")
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim()
-        .to_string();
-    let inner = cleaned.trim_start_matches('(').trim_end_matches(')').trim();
-    if inner.contains('|') {
-        let mut acc = 0i64;
-        for part in inner.split('|') {
-            acc |= eval_simple_define_expr(part, env)?;
-        }
-        return Some(acc);
-    }
-    if inner.contains('*') {
-        let mut acc = 1i64;
-        for part in inner.split('*') {
-            acc = acc.checked_mul(eval_simple_define_expr(part, env)?)?;
-        }
-        return Some(acc);
-    }
-    if let Some((lhs, rhs)) = inner.split_once("<<") {
-        let l = eval_simple_define_expr(lhs, env)?;
-        let r = eval_simple_define_expr(rhs, env)?;
-        let shift = u32::try_from(r).ok()?;
-        return l.checked_shl(shift);
-    }
-    parse_c_int_atom(inner).or_else(|| env.get(inner).copied())
 }
 
 fn parse_scalar_typedefs(types_h: &str) -> BTreeMap<String, String> {
@@ -273,52 +199,20 @@ fn param_is_nullable(fn_name: &str, param_name: &str) -> bool {
 }
 
 fn parse_header_defines(types_h: &str) -> Result<ParsedDefines, String> {
-    let mut joined: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for raw_line in types_h.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(prefix) = line.strip_suffix('\\') {
-            cur.push_str(prefix);
-            cur.push(' ');
-        } else {
-            cur.push_str(line);
-            joined.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        joined.push(cur);
-    }
-
     let mut abi_version_string: Option<String> = None;
+    let mut env128: BTreeMap<String, i128> = BTreeMap::new();
     let mut nums = BTreeMap::new();
     let mut caps = Vec::new();
     let mut statuses = Vec::new();
 
-    for line in joined {
-        let no_comment = strip_comments_preserve_lines(&line);
-        let trimmed = no_comment.trim();
-        let Some(after_def) = trimmed.strip_prefix("#define") else {
-            continue;
-        };
-        let rest = after_def.trim_start();
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        if !name.starts_with("LMNK_") || name.contains('(') {
-            continue;
-        }
-        let Some(body_raw) = parts.next() else {
-            continue;
-        };
-        let body = body_raw.trim();
+    for (name, body) in extract_c_define_entries(types_h) {
         if name == "LMNK_ABI_VERSION_STRING" {
             if let Some(inner) = body.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
                 abi_version_string = Some(inner.to_string());
             }
             continue;
         }
-        if body.is_empty() || body.starts_with('"') {
+        if body.starts_with('"') {
             continue;
         }
         if name.starts_with("LMNK_CAP_") {
@@ -328,38 +222,39 @@ fn parse_header_defines(types_h: &str) -> Result<ParsedDefines, String> {
                     "ABI manifest: capability macro `{name}` missing `<<` bit shift"
                 ));
             };
-            let bit_i64 = parse_c_int_atom(bit_str).ok_or_else(|| {
-                format!("ABI manifest: invalid shift bit in `{name}`: `{bit_str}`")
-            })?;
-            let bit = u32::try_from(bit_i64)
+            let bit_val = eval_const_expr(bit_str, &env128)
+                .map_err(|_| format!("ABI manifest: invalid shift bit in `{name}`: `{bit_str}`"))?;
+            let bit = u32::try_from(bit_val)
                 .map_err(|_| format!("ABI manifest: negative bit index in `{name}`"))?;
             let mask = 1u64
                 .checked_shl(bit)
                 .ok_or_else(|| format!("ABI manifest: bit overflow in `{name}`"))?;
-            caps.push(CapFlagEntry {
-                name: name.to_string(),
-                bit,
-                mask,
-            });
+            caps.push(CapFlagEntry { name, bit, mask });
             continue;
         }
         if name == "LMNK_OK" || name.starts_with("LMNK_ERR_") {
-            let val_i64 = eval_simple_define_expr(body, &nums).ok_or_else(|| {
+            let val128 = eval_const_expr(&body, &env128).map_err(|_| {
                 format!("ABI manifest: failed to evaluate status `{name}` = `{body}`")
             })?;
+            let val_i64 = i64::try_from(val128)
+                .map_err(|_| format!("ABI manifest: status `{name}` out of i64 range"))?;
             let code = i32::try_from(val_i64)
                 .map_err(|_| format!("ABI manifest: status `{name}` out of i32 range"))?;
             let band = status_band_for_code(code)?;
             statuses.push(StatusEntry {
-                name: name.to_string(),
+                name: name.clone(),
                 code,
                 band,
             });
-            nums.insert(name.to_string(), val_i64);
+            env128.insert(name.clone(), val128);
+            nums.insert(name, val_i64);
             continue;
         }
-        if let Some(val) = eval_simple_define_expr(body, &nums) {
-            nums.insert(name.to_string(), val);
+        if let Ok(val128) = eval_const_expr(&body, &env128)
+            && let Ok(val_i64) = i64::try_from(val128)
+        {
+            env128.insert(name.clone(), val128);
+            nums.insert(name, val_i64);
         }
     }
 
@@ -375,92 +270,49 @@ fn parse_header_defines(types_h: &str) -> Result<ParsedDefines, String> {
     })
 }
 
-fn split_c_decl_type_and_name(decl: &str) -> Result<(String, String), String> {
-    let trimmed = collapse_ws(decl);
-    let bytes = trimmed.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    let mut start = end;
-    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-        start -= 1;
-    }
-    if start == end || start == 0 {
-        return Err(format!("ABI manifest: malformed C declaration `{decl}`"));
-    }
-    let name = trimmed[start..end].to_string();
-    let c_type = normalize_c_type(&trimmed[..start]);
-    if c_type.is_empty() {
-        return Err(format!("ABI manifest: empty C type in `{decl}`"));
-    }
-    Ok((c_type, name))
-}
-
 fn parse_c_structs_with_fields(
     types_h: &str,
     nums: &BTreeMap<String, i64>,
 ) -> Result<(Vec<CStructDecl>, BTreeSet<String>), String> {
-    let clean = strip_comments_preserve_lines(types_h);
+    let env128: BTreeMap<String, i128> = nums
+        .iter()
+        .map(|(k, &v)| (k.clone(), i128::from(v)))
+        .collect();
     let mut structs = Vec::new();
-    let mut rest = clean.as_str();
-    while let Some(pos) = rest.find("typedef struct") {
-        let after = &rest[pos + "typedef struct".len()..];
-        let Some(brace_open) = after.find('{') else {
-            return Err("ABI manifest: `typedef struct` missing `{`".to_string());
-        };
-        let body_start = &after[brace_open + 1..];
-        let Some(brace_close) = body_start.find('}') else {
-            return Err("ABI manifest: `typedef struct` missing `}`".to_string());
-        };
-        let body = &body_start[..brace_close];
-        let after_close = &body_start[brace_close + 1..];
-        let Some(semi) = after_close.find(';') else {
-            return Err("ABI manifest: `typedef struct` missing `;`".to_string());
-        };
-        let alias = collapse_ws(&after_close[..semi]);
-        if alias.is_empty() {
-            return Err("ABI manifest: empty typedef struct alias".to_string());
-        }
-
-        let mut fields = Vec::new();
-        for stmt in body.split(';') {
-            let s = collapse_ws(stmt);
-            if s.is_empty() {
-                continue;
-            }
-            let (base_decl, array_len) = if let Some(lbrack) = s.find('[') {
-                let rbrack = s
-                    .find(']')
-                    .ok_or_else(|| format!("ABI manifest: missing `]` in `{alias}` field `{s}`"))?;
-                let dim_raw = s[lbrack + 1..rbrack].trim();
-                let dim_val = if let Some(n) = parse_c_int_atom(dim_raw) {
-                    n
-                } else if let Some(&n) = nums.get(dim_raw) {
-                    n
-                } else {
-                    return Err(format!(
-                        "ABI manifest: unresolved array dimension `{dim_raw}` in `{alias}`"
-                    ));
-                };
-                let dim = u32::try_from(dim_val).map_err(|_| {
-                    format!("ABI manifest: invalid array dimension `{dim_val}` in `{alias}`")
-                })?;
-                (&s[..lbrack], Some(dim))
-            } else {
-                (s.as_str(), None)
+    for parsed in parse_c_structs(types_h) {
+        let mut fields = Vec::with_capacity(parsed.field_decls.len());
+        for f in parsed.field_decls {
+            let array_len = match f.array_expr {
+                Some(dim_raw) => {
+                    let dim_val = eval_const_expr(&dim_raw, &env128).map_err(|_| {
+                        format!(
+                            "ABI manifest: unresolved array dimension `{dim_raw}` in `{}`",
+                            parsed.alias
+                        )
+                    })?;
+                    let dim = u32::try_from(dim_val).map_err(|_| {
+                        format!(
+                            "ABI manifest: invalid array dimension `{dim_val}` in `{}`",
+                            parsed.alias
+                        )
+                    })?;
+                    Some(dim)
+                }
+                None => None,
             };
-            let (c_type, name) = split_c_decl_type_and_name(base_decl)?;
             fields.push(CFieldDecl {
-                name,
-                c_type,
+                name: f.name,
+                c_type: f.c_type,
                 array_len,
             });
         }
-        structs.push(CStructDecl { alias, fields });
-        rest = &after_close[semi + 1..];
+        structs.push(CStructDecl {
+            alias: parsed.alias,
+            fields,
+        });
     }
 
+    let clean = strip_comments_preserve_lines(types_h);
     let mut init_helpers = BTreeSet::new();
     let mut scan = clean.as_str();
     while let Some(pos) = scan.find("_init(void)") {
@@ -631,13 +483,16 @@ fn direction_label(dir: PodDirection) -> &'static str {
     }
 }
 
+fn read_manifest_source(repo_root: &Path, rel: &str) -> Result<String, String> {
+    fs::read_to_string(repo_root.join(rel))
+        .map_err(|e| format!("ABI manifest: failed to read `{rel}`: {e}"))
+}
+
 /// Returns live `(exported_fn_count, total_pod_count, versioned_pod_count)` parsed strictly from
 /// the C headers (`lmnk_types.h` and `lmnk_abi.h`) so companion maps never hardcode ABI counts.
 pub fn inspect_live_abi_counts(repo_root: &Path) -> Result<(usize, usize, usize), String> {
-    let types_h = fs::read_to_string(repo_root.join(C_TYPES_HEADER_REL_PATH))
-        .map_err(|e| format!("ABI manifest: failed to read `{C_TYPES_HEADER_REL_PATH}`: {e}"))?;
-    let abi_h = fs::read_to_string(repo_root.join(C_ABI_HEADER_REL_PATH))
-        .map_err(|e| format!("ABI manifest: failed to read `{C_ABI_HEADER_REL_PATH}`: {e}"))?;
+    let types_h = read_manifest_source(repo_root, C_TYPES_HEADER_REL_PATH)?;
+    let abi_h = read_manifest_source(repo_root, C_ABI_HEADER_REL_PATH)?;
     let defines = parse_header_defines(&types_h)?;
     let (structs, _) = parse_c_structs_with_fields(&types_h, &defines.nums)?;
     let functions = parse_exported_functions(&abi_h)?;
@@ -657,15 +512,10 @@ pub fn inspect_live_abi_counts(repo_root: &Path) -> Result<(usize, usize, usize)
 /// `substrate/interpretation/ffi/src/types.rs` (`PrefixPod::MIN_PREFIX_SIZE`), and
 /// [`MONITORED_WIRE_PODS`].
 pub fn render_abi_manifest_json(repo_root: &Path) -> Result<String, String> {
-    let types_h = fs::read_to_string(repo_root.join(C_TYPES_HEADER_REL_PATH))
-        .map_err(|e| format!("ABI manifest: failed to read `{C_TYPES_HEADER_REL_PATH}`: {e}"))?;
-    let abi_h = fs::read_to_string(repo_root.join(C_ABI_HEADER_REL_PATH))
-        .map_err(|e| format!("ABI manifest: failed to read `{C_ABI_HEADER_REL_PATH}`: {e}"))?;
-    let smoke_cpp = fs::read_to_string(repo_root.join(C_ABI_SMOKE_TEST_REL_PATH))
-        .map_err(|e| format!("ABI manifest: failed to read `{C_ABI_SMOKE_TEST_REL_PATH}`: {e}"))?;
-    let ffi_types_rs = fs::read_to_string(repo_root.join(FFI_TYPES_RS_REL_PATH))
-        .map_err(|e| format!("ABI manifest: failed to read `{FFI_TYPES_RS_REL_PATH}`: {e}"))?;
-
+    let types_h = read_manifest_source(repo_root, C_TYPES_HEADER_REL_PATH)?;
+    let abi_h = read_manifest_source(repo_root, C_ABI_HEADER_REL_PATH)?;
+    let smoke_cpp = read_manifest_source(repo_root, C_ABI_SMOKE_TEST_REL_PATH)?;
+    let ffi_types_rs = read_manifest_source(repo_root, FFI_TYPES_RS_REL_PATH)?;
     render_abi_manifest_from_sources(&types_h, &abi_h, &smoke_cpp, &ffi_types_rs)
 }
 
@@ -685,72 +535,43 @@ fn render_abi_manifest_from_sources(
     let rust_min_prefixes = extract_prefix_pod_min_sizes(&ffi_parsed.source, &ffi_parsed.ir)
         .map_err(|e| format!("ABI manifest (`{FFI_TYPES_RS_REL_PATH}`): {e}"))?;
 
-    let major = *defines
-        .nums
-        .get("LMNK_ABI_VERSION_MAJOR")
-        .ok_or("ABI manifest: missing LMNK_ABI_VERSION_MAJOR")?;
-    let minor = *defines
-        .nums
-        .get("LMNK_ABI_VERSION_MINOR")
-        .ok_or("ABI manifest: missing LMNK_ABI_VERSION_MINOR")?;
-    let patch = *defines
-        .nums
-        .get("LMNK_ABI_VERSION_PATCH")
-        .ok_or("ABI manifest: missing LMNK_ABI_VERSION_PATCH")?;
-    let ver_hex = *defines
-        .nums
-        .get("LMNK_ABI_VERSION_HEX")
-        .ok_or("ABI manifest: missing LMNK_ABI_VERSION_HEX")?;
-    let compat_mask = *defines
-        .nums
-        .get("LMNK_ABI_COMPAT_MASK")
-        .ok_or("ABI manifest: missing LMNK_ABI_COMPAT_MASK")?;
-    let container_ver = *defines
-        .nums
-        .get("LMNK_CONTAINER_FORMAT_VERSION")
-        .ok_or("ABI manifest: missing LMNK_CONTAINER_FORMAT_VERSION")?;
+    let req_num = |k: &str| {
+        defines
+            .nums
+            .get(k)
+            .copied()
+            .ok_or_else(|| format!("ABI manifest: missing {k}"))
+    };
+    let major = req_num("LMNK_ABI_VERSION_MAJOR")?;
+    let minor = req_num("LMNK_ABI_VERSION_MINOR")?;
+    let patch = req_num("LMNK_ABI_VERSION_PATCH")?;
+    let ver_hex = req_num("LMNK_ABI_VERSION_HEX")?;
+    let compat_mask = req_num("LMNK_ABI_COMPAT_MASK")?;
+    let container_ver = req_num("LMNK_CONTAINER_FORMAT_VERSION")?;
 
-    let mut wire_meta: BTreeMap<&str, (&str, PodDirection)> = BTreeMap::new();
-    for pod in MONITORED_WIRE_PODS {
-        if let Some(c_td) = pod.c_typedef {
-            wire_meta.insert(c_td, (pod.rust_name, pod.direction));
-        }
-    }
+    let wire_meta: BTreeMap<&str, (&str, PodDirection)> = MONITORED_WIRE_PODS
+        .iter()
+        .filter_map(|p| p.c_typedef.map(|c| (c, (p.rust_name, p.direction))))
+        .collect();
 
     let mut out = String::with_capacity(24 * 1024);
-    out.push_str("{\n");
-    out.push_str("  \"schema_version\": 1,\n");
-    out.push_str("  \"generated_by\": \"cargo xtask --abi-manifest\",\n");
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "  \"sources\": [{}, {}, {}],",
+        "{{\n  \"schema_version\": 1,\n  \"generated_by\": \"cargo xtask --abi-manifest\",\n  \
+         \"sources\": [{}, {}, {}],\n  \"abi\": {{\n    \"version_major\": {major},\n    \
+         \"version_minor\": {minor},\n    \"version_patch\": {patch},\n    \"version_string\": {},\n    \
+         \"version_hex\": \"0x{ver_hex:08X}\",\n    \"compat_mask\": \"0x{compat_mask:08X}\",\n    \
+         \"container_format_version\": \"0x{container_ver:08X}\",\n    \
+         \"byte_order\": \"little_endian\",\n    \"calling_convention\": \"cdecl\",\n    \
+         \"library_stem\": \"liminika_ffi\",\n    \"max_prefix_tail_slack\": 256,\n    \
+         \"error_atomicity_exceptions\": 0\n  }},\n",
         json_escape(C_TYPES_HEADER_REL_PATH),
         json_escape(C_ABI_HEADER_REL_PATH),
         json_escape(C_ABI_SMOKE_TEST_REL_PATH),
+        json_escape(&defines.abi_version_string),
     );
-    out.push_str("  \"abi\": {\n");
-    let _ = writeln!(out, "    \"version_major\": {major},");
-    let _ = writeln!(out, "    \"version_minor\": {minor},");
-    let _ = writeln!(out, "    \"version_patch\": {patch},");
-    let _ = writeln!(
-        out,
-        "    \"version_string\": {},",
-        json_escape(&defines.abi_version_string)
-    );
-    let _ = writeln!(out, "    \"version_hex\": \"0x{ver_hex:08X}\",");
-    let _ = writeln!(out, "    \"compat_mask\": \"0x{compat_mask:08X}\",");
-    let _ = writeln!(
-        out,
-        "    \"container_format_version\": \"0x{container_ver:08X}\","
-    );
-    out.push_str("    \"byte_order\": \"little_endian\",\n");
-    out.push_str("    \"calling_convention\": \"cdecl\",\n");
-    out.push_str("    \"library_stem\": \"liminika_ffi\",\n");
-    out.push_str("    \"max_prefix_tail_slack\": 256,\n");
-    out.push_str("    \"error_atomicity_exceptions\": 0\n");
-    out.push_str("  },\n");
 
-    // Scalar typedefs
+    // Scalar typedefs, 4 semantic status bands, status codes, capability flags.
     out.push_str("  \"typedefs\": {\n");
     for (idx, (alias, base)) in typedefs.iter().enumerate() {
         let comma = if idx + 1 < typedefs.len() { "," } else { "" };
@@ -762,51 +583,50 @@ fn render_abi_manifest_from_sources(
         );
     }
     out.push_str("  },\n");
-
-    // 4 semantic status bands + ok
-    out.push_str("  \"status_bands\": [\n");
-    out.push_str("    {\"band\": \"ok\", \"min\": 0, \"max\": 0},\n");
-    out.push_str("    {\"band\": \"call_boundary\", \"min\": -9, \"max\": -1},\n");
-    out.push_str("    {\"band\": \"domain_state\", \"min\": -19, \"max\": -10},\n");
-    out.push_str("    {\"band\": \"wire_container\", \"min\": -29, \"max\": -20},\n");
-    out.push_str("    {\"band\": \"confinement_security\", \"min\": -39, \"max\": -30}\n");
-    out.push_str("  ],\n");
-
-    // Status codes
-    out.push_str("  \"status_codes\": [\n");
-    for (idx, st) in defines.statuses.iter().enumerate() {
-        let comma = if idx + 1 < defines.statuses.len() {
-            ","
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "    {{\"name\": {}, \"code\": {}, \"band\": {}}}{comma}",
-            json_escape(&st.name),
-            st.code,
-            json_escape(st.band),
-        );
-    }
-    out.push_str("  ],\n");
-
-    // Capability flags
-    out.push_str("  \"capability_flags\": [\n");
-    for (idx, cap) in defines.caps.iter().enumerate() {
-        let comma = if idx + 1 < defines.caps.len() {
-            ","
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "    {{\"name\": {}, \"bit\": {}, \"mask\": {}}}{comma}",
-            json_escape(&cap.name),
-            cap.bit,
-            cap.mask,
-        );
-    }
-    out.push_str("  ],\n");
+    let mut emit_list = |key: &str, items: &[String]| {
+        let _ = writeln!(out, "  {}: [", json_escape(key));
+        for (idx, line) in items.iter().enumerate() {
+            let comma = if idx + 1 < items.len() { "," } else { "" };
+            let _ = writeln!(out, "    {line}{comma}");
+        }
+        out.push_str("  ],\n");
+    };
+    emit_list(
+        "status_bands",
+        &[
+            "{\"band\": \"ok\", \"min\": 0, \"max\": 0}".to_string(),
+            "{\"band\": \"call_boundary\", \"min\": -9, \"max\": -1}".to_string(),
+            "{\"band\": \"domain_state\", \"min\": -19, \"max\": -10}".to_string(),
+            "{\"band\": \"wire_container\", \"min\": -29, \"max\": -20}".to_string(),
+            "{\"band\": \"confinement_security\", \"min\": -39, \"max\": -30}".to_string(),
+        ],
+    );
+    let status_lines: Vec<String> = defines
+        .statuses
+        .iter()
+        .map(|st| {
+            format!(
+                "{{\"name\": {}, \"code\": {}, \"band\": {}}}",
+                json_escape(&st.name),
+                st.code,
+                json_escape(st.band)
+            )
+        })
+        .collect();
+    emit_list("status_codes", &status_lines);
+    let cap_lines: Vec<String> = defines
+        .caps
+        .iter()
+        .map(|cap| {
+            format!(
+                "{{\"name\": {}, \"bit\": {}, \"mask\": {}}}",
+                json_escape(&cap.name),
+                cap.bit,
+                cap.mask
+            )
+        })
+        .collect();
+    emit_list("capability_flags", &cap_lines);
 
     // Grouped numeric wire constants derived from `lmnk_types.h`
     let mut grouped_consts: BTreeMap<&'static str, Vec<(&String, i64)>> = BTreeMap::new();
@@ -1032,26 +852,21 @@ fn validate_rendered_manifest_json(json_text: &str) -> Result<(), String> {
     if parsed.get("schema_version").and_then(JsonValue::as_u64) != Some(1) {
         return Err("ABI manifest: schema_version must equal 1".to_string());
     }
-    let funcs = parsed
-        .get("functions")
-        .and_then(JsonValue::as_array)
-        .ok_or("ABI manifest: missing `functions` array")?;
-    if funcs.len() != 18 {
-        return Err(format!(
-            "ABI manifest: expected 18 exported functions, found {}",
-            funcs.len()
-        ));
-    }
-    let pods = parsed
-        .get("pods")
-        .and_then(JsonValue::as_array)
-        .ok_or("ABI manifest: missing `pods` array")?;
-    if pods.len() != 36 {
-        return Err(format!(
-            "ABI manifest: expected 36 POD structs, found {}",
-            pods.len()
-        ));
-    }
+    let require_arr = |key: &str, want: usize, label: &str| -> Result<&[JsonValue], String> {
+        let arr = parsed
+            .get(key)
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("ABI manifest: missing `{key}` array"))?;
+        if arr.len() != want {
+            return Err(format!(
+                "ABI manifest: expected {want} {label}, found {}",
+                arr.len()
+            ));
+        }
+        Ok(arr)
+    };
+    require_arr("functions", 18, "exported functions")?;
+    let pods = require_arr("pods", 36, "POD structs")?;
     let versioned = pods
         .iter()
         .filter(|p| p.get("struct_size_versioned").and_then(JsonValue::as_bool) == Some(true))
@@ -1061,52 +876,23 @@ fn validate_rendered_manifest_json(json_text: &str) -> Result<(), String> {
             "ABI manifest: expected 13 struct_size-versioned PODs, found {versioned}"
         ));
     }
-    let statuses = parsed
-        .get("status_codes")
-        .and_then(JsonValue::as_array)
-        .ok_or("ABI manifest: missing `status_codes` array")?;
-    if statuses.len() != 16 {
-        return Err(format!(
-            "ABI manifest: expected 16 status codes, found {}",
-            statuses.len()
-        ));
-    }
+    require_arr("status_codes", 16, "status codes")?;
+    require_arr("capability_flags", 9, "capability flags")?;
     let abi_obj = parsed
         .get("abi")
         .ok_or("ABI manifest: missing `abi` object")?;
-    if abi_obj
-        .get("calling_convention")
-        .and_then(JsonValue::as_str)
-        != Some("cdecl")
-    {
-        return Err("ABI manifest: abi.calling_convention must equal \"cdecl\"".to_string());
+    for (k, want) in [
+        ("calling_convention", "cdecl"),
+        ("library_stem", "liminika_ffi"),
+    ] {
+        if abi_obj.get(k).and_then(JsonValue::as_str) != Some(want) {
+            return Err(format!("ABI manifest: abi.{k} must equal \"{want}\""));
+        }
     }
-    if abi_obj.get("library_stem").and_then(JsonValue::as_str) != Some("liminika_ffi") {
-        return Err("ABI manifest: abi.library_stem must equal \"liminika_ffi\"".to_string());
-    }
-    if parsed
-        .get("typedefs")
-        .and_then(JsonValue::as_object)
-        .is_none()
-    {
-        return Err("ABI manifest: missing `typedefs` object".to_string());
-    }
-    if parsed
-        .get("constants")
-        .and_then(JsonValue::as_object)
-        .is_none()
-    {
-        return Err("ABI manifest: missing `constants` object".to_string());
-    }
-    let caps = parsed
-        .get("capability_flags")
-        .and_then(JsonValue::as_array)
-        .ok_or("ABI manifest: missing `capability_flags` array")?;
-    if caps.len() != 9 {
-        return Err(format!(
-            "ABI manifest: expected 9 capability flags, found {}",
-            caps.len()
-        ));
+    for key in ["typedefs", "constants"] {
+        if parsed.get(key).and_then(JsonValue::as_object).is_none() {
+            return Err(format!("ABI manifest: missing `{key}` object"));
+        }
     }
     Ok(())
 }

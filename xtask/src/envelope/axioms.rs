@@ -79,40 +79,19 @@ pub const BANNED_STD_ALIAS_OR_WILDCARD_ROOTS: &[&str] = &["std", "core"];
 /// dereferencing, offset arithmetic, `ptr::write*`, or `slice::from_raw_parts*` (Axiom EA-03).
 pub const FFI_PTR_THIN_SHELL_FILE: &str = "substrate/interpretation/ffi/src/ffi_ptr.rs";
 
+macro_rules! words {
+    { $($w:literal),* $(,)? } => { &[$($w),*] };
+}
+
 /// Raw-pointer operations strictly forbidden inside any `unsafe { ... }` block outside
 /// [`FFI_PTR_THIN_SHELL_FILE`] in `substrate/interpretation/ffi/src/` (Axiom EA-03).
-pub const FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL: &[&str] = &[
-    "from_raw_parts",
-    "from_raw_parts_mut",
-    "write_bytes",
-    "write_unaligned",
-    "read_unaligned",
-    "read",
-    "write",
-    "copy",
-    "copy_nonoverlapping",
-    "offset",
-    "byte_offset",
-    "byte_add",
-    "sub",
-    "byte_sub",
-    "add",
-    "wrapping_add",
-    "wrapping_sub",
-    "wrapping_offset",
-    "wrapping_byte_add",
-    "wrapping_byte_sub",
-    "wrapping_byte_offset",
-    "as_ref",
-    "as_mut",
-    "new_unchecked",
-    "transmute",
-    "transmute_copy",
-    "get_unchecked",
-    "get_unchecked_mut",
-    "assume_init",
-    "cast_mut",
-];
+pub const FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL: &[&str] = words! {
+    "from_raw_parts", "from_raw_parts_mut", "write_bytes", "write_unaligned", "read_unaligned",
+    "read", "write", "copy", "copy_nonoverlapping", "offset", "byte_offset", "byte_add", "sub",
+    "byte_sub", "add", "wrapping_add", "wrapping_sub", "wrapping_offset", "wrapping_byte_add",
+    "wrapping_byte_sub", "wrapping_byte_offset", "as_ref", "as_mut", "new_unchecked", "transmute",
+    "transmute_copy", "get_unchecked", "get_unchecked_mut", "assume_init", "cast_mut",
+};
 
 /// Free-function / enum-variant calls permitted alongside `ffi_ptr::*` inside `unsafe { ... }`
 /// blocks outside [`FFI_PTR_THIN_SHELL_FILE`] (Axiom EA-03).
@@ -177,31 +156,11 @@ pub const EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES: &[&str] = &[
 
 /// Whitelisted primitive and standard-library scalar leaf types terminating transitive closure
 /// traversal under Axiom EA-04-1.
-pub const EA04_ALLOWED_SCALAR_LEAF_TYPES: &[&str] = &[
-    "u8",
-    "u16",
-    "u32",
-    "u64",
-    "u128",
-    "usize",
-    "i8",
-    "i16",
-    "i32",
-    "i64",
-    "i128",
-    "isize",
-    "bool",
-    "f32",
-    "f64",
-    "Option",
-    "NonZeroU8",
-    "NonZeroU16",
-    "NonZeroU32",
-    "NonZeroU64",
-    "NonZeroUsize",
-    "ErrorKind",
-    "PhantomData",
-];
+pub const EA04_ALLOWED_SCALAR_LEAF_TYPES: &[&str] = words! {
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool",
+    "f32", "f64", "Option", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroUsize",
+    "ErrorKind", "PhantomData",
+};
 
 /// Memory zeroization duty enforced by Axiom EA-04-3 on a confined or secret-bearing type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,186 +188,66 @@ pub struct ConfinedSecretTypeSpec {
     pub scrub: SecretScrubDuty,
 }
 
+macro_rules! secret_specs {
+    { $( $kind:ident ( $($arg:expr),* $(,)? ) ; )* } => {
+        &[ $( secret_specs!(@one $kind ( $($arg),* )) ),* ]
+    };
+    (@one drop ($name:expr, $file:expr)) => {
+        ConfinedSecretTypeSpec {
+            type_name: $name, forbid_derives: true, move_only: true,
+            scrub: SecretScrubDuty::DropScrub($file),
+        }
+    };
+    (@one wrap ($name:expr, $file:expr)) => {
+        ConfinedSecretTypeSpec {
+            type_name: $name, forbid_derives: true, move_only: true,
+            scrub: SecretScrubDuty::VerifiedWrapper($file),
+        }
+    };
+    (@one custom ($name:expr, $fd:expr, $mo:expr, $sc:expr)) => {
+        ConfinedSecretTypeSpec {
+            type_name: $name, forbid_derives: $fd, move_only: $mo, scrub: $sc,
+        }
+    };
+}
+
 /// Canonical unified table of secret-bearing types governed by Axiom EA-04 and
 /// `declassify_constitution`.
-pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
-    ConfinedSecretTypeSpec {
-        type_name: "DormantSpaceState",
-        forbid_derives: false,
-        move_only: false,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/state_store.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "SlotKek",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/ports.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "SlotKeyRing",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::VerifiedWrapper("substrate/interpretation/codec/src/ports.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "SealedExportLease",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/seal/mod.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedReplaySnapshot",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/replay_codec.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "OverlayTransientState",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/overlay.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "OverlayPool",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/overlay.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedShadowArena",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub(
-            "substrate/interpretation/runtime/src/shadow_tx/arena.rs",
-        ),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedShadowTurnOutcome",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::None,
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedRecallIndex",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/recall.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedRecallBatch",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/recall.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedTraceStore",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedTraceBatch",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedIngressRing",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedIngressBatch",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/trace.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedText",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/confinement.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "BoundaryTextItem",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::VerifiedWrapper("adapters/llm/src/confinement.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "PackCandidate",
-        forbid_derives: false,
-        move_only: true,
-        scrub: SecretScrubDuty::None,
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ScopedPackOutcome",
-        forbid_derives: false,
-        move_only: true,
-        scrub: SecretScrubDuty::None,
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ShortTextEntry",
-        forbid_derives: true,
-        move_only: false,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/kernel_adapter.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "LlmTurnInput",
-        forbid_derives: true,
-        move_only: false,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/kernel_adapter.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "SidecarTurnInput",
-        forbid_derives: true,
-        move_only: false,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/runtime_adapter/mod.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "SigningKeyPair",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::VerifiedWrapper("platform/crypto/src/lib.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedAuthToken",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/wire.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedWireBody",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/wire.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "LoopbackConfinedRequest",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::VerifiedWrapper("adapters/llm/src/wire.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "ConfinedTurnResult",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::VerifiedWrapper("apps/liminika/llama/src/client.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "UpwardInterpreter",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/stream_arbiter.rs"),
-    },
-    ConfinedSecretTypeSpec {
-        type_name: "StreamArbiter",
-        forbid_derives: true,
-        move_only: true,
-        scrub: SecretScrubDuty::VerifiedWrapper("adapters/llm/src/stream_arbiter.rs"),
-    },
-];
+pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! {
+    custom("DormantSpaceState", false, false,
+        SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/state_store.rs"));
+    drop("SlotKek", "substrate/interpretation/codec/src/ports.rs");
+    wrap("SlotKeyRing", "substrate/interpretation/codec/src/ports.rs");
+    drop("SealedExportLease", "substrate/interpretation/codec/src/seal/mod.rs");
+    drop("ConfinedReplaySnapshot", "substrate/interpretation/codec/src/replay_codec.rs");
+    drop("OverlayTransientState", "substrate/interpretation/runtime/src/overlay.rs");
+    drop("OverlayPool", "substrate/interpretation/runtime/src/overlay.rs");
+    drop("ConfinedShadowArena", "substrate/interpretation/runtime/src/shadow_tx/arena.rs");
+    custom("ConfinedShadowTurnOutcome", true, true, SecretScrubDuty::None);
+    drop("ConfinedRecallIndex", "substrate/interpretation/runtime/src/recall.rs");
+    drop("ConfinedRecallBatch", "substrate/interpretation/runtime/src/recall.rs");
+    drop("ConfinedTraceStore", "substrate/interpretation/runtime/src/trace.rs");
+    drop("ConfinedTraceBatch", "substrate/interpretation/runtime/src/trace.rs");
+    drop("ConfinedIngressRing", "substrate/interpretation/runtime/src/trace.rs");
+    drop("ConfinedIngressBatch", "substrate/interpretation/runtime/src/trace.rs");
+    drop("ConfinedText", "adapters/llm/src/confinement.rs");
+    wrap("BoundaryTextItem", "adapters/llm/src/confinement.rs");
+    custom("PackCandidate", false, true, SecretScrubDuty::None);
+    custom("ScopedPackOutcome", false, true, SecretScrubDuty::None);
+    custom("ShortTextEntry", true, false,
+        SecretScrubDuty::DropScrub("adapters/llm/src/kernel_adapter.rs"));
+    custom("LlmTurnInput", true, false,
+        SecretScrubDuty::DropScrub("adapters/llm/src/kernel_adapter.rs"));
+    custom("SidecarTurnInput", true, false,
+        SecretScrubDuty::DropScrub("adapters/llm/src/runtime_adapter/mod.rs"));
+    wrap("SigningKeyPair", "platform/crypto/src/lib.rs");
+    drop("ConfinedAuthToken", "adapters/llm/src/wire.rs");
+    drop("ConfinedWireBody", "adapters/llm/src/wire.rs");
+    wrap("LoopbackConfinedRequest", "adapters/llm/src/wire.rs");
+    wrap("ConfinedTurnResult", "apps/liminika/llama/src/client.rs");
+    drop("UpwardInterpreter", "adapters/llm/src/stream_arbiter.rs");
+    wrap("StreamArbiter", "adapters/llm/src/stream_arbiter.rs");
+};
 
 /// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty
 /// (empty `Drop` or `.clear()`-only fails closed under Axiom EA-04-3).
@@ -436,18 +275,9 @@ pub const EA04_PUBLIC_FN_PREFIXES: &[&str] = &["public_", "pack_public_", "run_p
 
 /// Confined/local-plane state identifiers strictly forbidden inside `PublicOnly` match-arm RHS
 /// expressions and [`EA04_PUBLIC_FN_PREFIXES`] function bodies (Axiom EA-04-4).
-pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = &[
-    "local_plane",
-    "confined_resident",
-    "confined_warm",
-    "overlay_pool",
-    "full_map_crc32",
-    "inclusive_deviation_epoch",
-    "expose_confined_str",
-    "expose_for_local_scope",
-    "confined_latency_filter",
-    "confined_shadow_arena",
-    "confined_recall_index",
-    "confined_trace_store",
-    "confined_ingress_ring",
-];
+pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = words! {
+    "local_plane", "confined_resident", "confined_warm", "overlay_pool", "full_map_crc32",
+    "inclusive_deviation_epoch", "expose_confined_str", "expose_for_local_scope",
+    "confined_latency_filter", "confined_shadow_arena", "confined_recall_index",
+    "confined_trace_store", "confined_ingress_ring",
+};

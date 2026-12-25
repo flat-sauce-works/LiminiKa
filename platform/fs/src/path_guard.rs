@@ -102,9 +102,9 @@ pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 }
 
 /// Returns `true` strictly for well-known OS-managed root directory symlinks (`/var` ->
-/// `/private/var`, `/tmp` -> `/private/tmp`, `/etc` -> `/private/etc` on macOS; merged-usr and
-/// runtime links on Linux) so traversing system temp/runtime roots does not false-positive while
-/// every user-controlled ancestor beneath them remains strictly checked fail-closed.
+/// `/private/var`, `/tmp` -> `/private/tmp`, `/etc` -> `/private/etc` on macOS; `/var/run` ->
+/// `/run`, `/var/lock` -> `/run/lock` on Linux) so traversing system temp/runtime roots does not
+/// false-positive while every user-controlled ancestor beneath them remains strictly fail-closed.
 #[cfg(target_os = "macos")]
 fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
     matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
@@ -112,10 +112,7 @@ fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
-    matches!(
-        path.to_str(),
-        Some("/bin" | "/sbin" | "/lib" | "/lib64" | "/var/run" | "/var/lock")
-    )
+    matches!(path.to_str(), Some("/var/run" | "/var/lock"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -920,6 +917,71 @@ mod tests {
                 )),
                 "expected DisallowedNamespacePrefix for {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn ex02_os_system_ancestor_symlink_ablation_proves_narrow_exemption() {
+        // Non-storage / usr-merged binary paths and user paths are NEVER exempted on any OS.
+        for never_allowed in [
+            Path::new("/bin"),
+            Path::new("/sbin"),
+            Path::new("/lib"),
+            Path::new("/lib64"),
+            Path::new("/usr"),
+            Path::new("/home/user/link"),
+            Path::new("/tmp/user_symlink"),
+            Path::new("/var/tmp_user_link"),
+        ] {
+            assert!(
+                !is_known_os_system_ancestor_symlink(never_allowed),
+                "unexpected storage-root ancestor exemption for {never_allowed:?}"
+            );
+        }
+
+        // Target-OS positive and counterfactual ablation:
+        // - macOS: `/var` and `/tmp` are OS-managed symlinks (`/private/var`, `/private/tmp`),
+        //   required so `std::env::temp_dir()` confined roots pass while user symlinks fail closed.
+        // - Linux: `/var/run` and `/var/lock` are OS runtime symlinks (`/run`, `/run/lock`), while
+        //   user symlinks under temp_dir still fail closed.
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/var")));
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/tmp")));
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/etc")));
+            if let Ok(meta) = fs::symlink_metadata("/var") {
+                assert!(is_symlink_or_reparse_point(&meta));
+                assert!(reject_deepest_existing_ancestor_reparse(&std::env::temp_dir()).is_ok());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/var/run")));
+            assert!(is_known_os_system_ancestor_symlink(Path::new("/var/lock")));
+            if let Ok(meta) = fs::symlink_metadata("/var/run")
+                && is_symlink_or_reparse_point(&meta)
+            {
+                assert!(
+                    reject_deepest_existing_ancestor_reparse(Path::new("/var/run/nonexistent_sub"))
+                        .is_ok()
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let base = std::env::temp_dir()
+                .join(format!("liminika_pg_ex02_ablation_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let real_dir = base.join("real_root");
+            fs::create_dir_all(&real_dir).expect("create real_dir");
+            let user_link = base.join("user_link");
+            symlink(&real_dir, &user_link).expect("create user symlink");
+            assert!(matches!(
+                reject_deepest_existing_ancestor_reparse(&user_link.join("child")),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+            let _ = fs::remove_dir_all(&base);
         }
     }
 }

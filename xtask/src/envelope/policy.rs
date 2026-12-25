@@ -8,6 +8,9 @@
 /// Maximum production lines of code permitted per source file (`< 2,000`).
 pub const MAX_PROD_LOC_PER_FILE: usize = 2000;
 
+/// Hard upper ceiling on total production LOC across `xtask/src/` (prevents envelope sprawl).
+pub const MAX_XTASK_PROD_LOC: usize = 25_500;
+
 /// Maximum characters per line permitted across Rust and `.lmnk` sources (`<= 120`).
 pub const MAX_LINE_COLS: usize = 120;
 
@@ -29,62 +32,23 @@ pub const FROZEN_ARCHIVE_PATHS: &[&str] = &[
     "adapters/llm/src/pooling/startup_prior_probes.txt",
 ];
 
+macro_rules! words {
+    { $($w:literal),* $(,)? } => { &[$($w),*] };
+}
+
 /// Directory names skipped during repository-wide hygiene and copyleft scans.
-pub const FIX_EXCLUDED_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "build",
-    "_build",
-    ".cargo",
-    ".venv",
-    ".scratch",
-    "node_modules",
-    "vendor",
-    "third_party",
-    "3rdparty",
-    "__pycache__",
-    ".cache",
-    "models",
-    ".agent",
-    ".agents",
-    ".antigravity",
-    ".gemini",
-    ".idx",
-    ".vscode",
-    ".idea",
-];
+pub const FIX_EXCLUDED_DIRS: &[&str] = words! {
+    ".git", "target", "build", "_build", ".cargo", ".venv", ".scratch", "node_modules", "vendor",
+    "third_party", "3rdparty", "__pycache__", ".cache", "models", ".agent", ".agents",
+    ".antigravity", ".gemini", ".idx", ".vscode", ".idea",
+};
 
 /// Binary or platform-CRLF extensions skipped during LF and text scans.
-pub const BINARY_OR_NON_LF_EXTS: &[&str] = &[
-    "lmnkc",
-    "lmnkl",
-    "lmnkp",
-    "safetensors",
-    "gguf",
-    "bin",
-    "spv",
-    "png",
-    "jpg",
-    "jpeg",
-    "gif",
-    "ico",
-    "pdf",
-    "zip",
-    "tar",
-    "gz",
-    "wasm",
-    "a",
-    "lib",
-    "so",
-    "dll",
-    "dylib",
-    "exe",
-    "o",
-    "obj",
-    "pdb",
-    "bat",
-    "cmd",
-];
+pub const BINARY_OR_NON_LF_EXTS: &[&str] = words! {
+    "lmnkc", "lmnkl", "lmnkp", "safetensors", "gguf", "bin", "spv", "png", "jpg", "jpeg", "gif",
+    "ico", "pdf", "zip", "tar", "gz", "wasm", "a", "lib", "so", "dll", "dylib", "exe", "o", "obj",
+    "pdb", "bat", "cmd",
+};
 
 /// File extensions requiring `// name: <rel>` + `// SPDX-License-Identifier:` headers.
 pub const SLASH_HEADER_EXTS: &[&str] = &[
@@ -120,35 +84,13 @@ pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] = &[
 pub const ALLOWED_PURE_LUT_FILES: &[&str] = &["substrate/abstraction/core/src/crc32_lut.rs"];
 
 /// Single-source-of-truth constitutional banned vocabulary enforced uniformly by `purity.rs`,
-/// `doc_tone.rs`, and Permanent Tombstone `P-04` (`xtask/src/envelope/excisions.rs`).
-pub const CONSTITUTIONAL_BANNED_VOCAB: &[&str] = &[
-    "gold",
-    "moe",
-    "hallucination",
-    "hallucinations",
-    "paranoia",
-    "pheromone",
-    "pheromones",
-    "atlas",
-    "seam",
-    "oracle",
-    "calm",
-    "airlock",
-    "bulkhead",
-    "swarm",
-    "hourglass",
-    "waist",
-    "gear",
-    "fossil",
-    "terrain",
-    "airbag",
-    "breathing",
-    "flightrecorder",
-    "flight_recorder",
-    "bulwark",
-    "sediment",
-    "twin_world",
-];
+/// `integrity_audit.rs`, and Permanent Tombstone `P-04` (`xtask/src/envelope/excisions.rs`).
+pub const CONSTITUTIONAL_BANNED_VOCAB: &[&str] = words! {
+    "gold", "moe", "hallucination", "hallucinations", "paranoia", "pheromone", "pheromones",
+    "atlas", "seam", "oracle", "calm", "airlock", "bulkhead", "swarm", "hourglass", "waist",
+    "gear", "fossil", "terrain", "airbag", "breathing", "flightrecorder", "flight_recorder",
+    "bulwark", "sediment", "twin_world",
+};
 
 /// Globally prohibited compound tokens across all non-tooling workspace crates.
 pub const GLOBAL_BANNED_COMPOUNDS: &[&str] = &["meta-os", "meta_os", "self_ref"];
@@ -157,155 +99,41 @@ pub const GLOBAL_BANNED_COMPOUNDS: &[&str] = &["meta-os", "meta_os", "self_ref"]
 pub const DOMAIN_BANNED_COMPOUNDS: &[&str] = &["kv_cache", "head_dim", "rest_api", "async_std"];
 
 /// (a) LLM / ML / AI inference vocabulary banned across domain-agnostic `substrate/*`.
-pub const DOMAIN_LLM_BANNED_WORDS: &[&str] = &[
-    "token",
-    "tokens",
-    "tokenizer",
-    "tokenizers",
-    "prompt",
-    "prompts",
-    "logit",
-    "logits",
-    "rope",
-    "rotary",
-    "persona",
-    "personas",
-    "vocab",
-    "gguf",
-    "ggml",
-    "safetensors",
-    "candle",
-    "llm",
-    "llms",
-    "attention",
-    "transformer",
-    "transformers",
-    "embedding",
-    "embeddings",
-    "cka",
-    "rank1",
-    "lora",
-    "finetune",
-    "finetuning",
-    "perplexity",
-    "chatml",
-    "cuda",
-    "cublas",
-    "vram",
-    "tensor",
-    "tensors",
-    "onnx",
-    "pytorch",
-    "huggingface",
-    "softmax",
-    "bpe",
-];
+pub const DOMAIN_LLM_BANNED_WORDS: &[&str] = words! {
+    "token", "tokens", "tokenizer", "tokenizers", "prompt", "prompts", "logit", "logits", "rope",
+    "rotary", "persona", "personas", "vocab", "gguf", "ggml", "safetensors", "candle", "llm",
+    "llms", "attention", "transformer", "transformers", "embedding", "embeddings", "cka", "rank1",
+    "lora", "finetune", "finetuning", "perplexity", "chatml", "cuda", "cublas", "vram", "tensor",
+    "tensors", "onnx", "pytorch", "huggingface", "softmax", "bpe",
+};
 
 /// (b) Network / Web / RPC / P2P vocabulary banned across domain-agnostic `substrate/*`.
-pub const DOMAIN_NET_BANNED_WORDS: &[&str] = &[
-    "http",
-    "https",
-    "websocket",
-    "websockets",
-    "grpc",
-    "graphql",
-    "tcp",
-    "udp",
-    "tls",
-    "ssl",
-    "dns",
-    "oauth",
-    "jwt",
-    "libp2p",
-    "socket",
-    "sockets",
-    "webhook",
-    "webhooks",
-    "mqtt",
-    "smtp",
+pub const DOMAIN_NET_BANNED_WORDS: &[&str] = words! {
+    "http", "https", "websocket", "websockets", "grpc", "graphql", "tcp", "udp", "tls", "ssl",
+    "dns", "oauth", "jwt", "libp2p", "socket", "sockets", "webhook", "webhooks", "mqtt", "smtp",
     "imap",
-];
+};
 
 /// (c) Database / external storage engine vocabulary banned across domain-agnostic `substrate/*`.
-pub const DOMAIN_DB_BANNED_WORDS: &[&str] = &[
-    "sql",
-    "sqlite",
-    "postgres",
-    "postgresql",
-    "mysql",
-    "mariadb",
-    "redis",
-    "mongodb",
-    "rocksdb",
-    "lmdb",
-    "duckdb",
-    "nosql",
-    "parquet",
-    "cassandra",
-    "dynamodb",
-    "clickhouse",
-    "leveldb",
-];
+pub const DOMAIN_DB_BANNED_WORDS: &[&str] = words! {
+    "sql", "sqlite", "postgres", "postgresql", "mysql", "mariadb", "redis", "mongodb", "rocksdb",
+    "lmdb", "duckdb", "nosql", "parquet", "cassandra", "dynamodb", "clickhouse", "leveldb",
+};
 
 /// (d) GUI / desktop / game / media vocabulary banned across domain-agnostic `substrate/*`.
-pub const DOMAIN_GUI_MEDIA_BANNED_WORDS: &[&str] = &[
-    "tauri",
-    "electron",
-    "webview",
-    "html5",
-    "xhtml",
-    "innerhtml",
-    "stylesheet",
-    "css",
-    "reactjs",
-    "webgl",
-    "wgpu",
-    "vulkan",
-    "directx",
-    "opengl",
-    "vrm",
-    "gltf",
-    "live2d",
-    "sprite",
-    "sprites",
-    "shader",
-    "shaders",
-    "mascot",
-    "avatar",
-    "avatars",
-    "steam",
-    "steamworks",
-    "unity3d",
-    "unrealengine",
-    "godot",
-    "ffmpeg",
-    "opencv",
-    "audio",
-    "microphone",
-    "webcam",
-    "pixel",
-    "pixels",
-    "framebuffer",
-];
+pub const DOMAIN_GUI_MEDIA_BANNED_WORDS: &[&str] = words! {
+    "tauri", "electron", "webview", "html5", "xhtml", "innerhtml", "stylesheet", "css", "reactjs",
+    "webgl", "wgpu", "vulkan", "directx", "opengl", "vrm", "gltf", "live2d", "sprite", "sprites",
+    "shader", "shaders", "mascot", "avatar", "avatars", "steam", "steamworks", "unity3d",
+    "unrealengine", "godot", "ffmpeg", "opencv", "audio", "microphone", "webcam", "pixel",
+    "pixels", "framebuffer",
+};
 
 /// (e) Cloud / external async runtime stack vocabulary banned across domain-agnostic `substrate/*`.
-pub const DOMAIN_CLOUD_ASYNC_BANNED_WORDS: &[&str] = &[
-    "docker",
-    "kubernetes",
-    "k8s",
-    "aws",
-    "gcp",
-    "azure",
-    "kafka",
-    "rabbitmq",
-    "tokio",
-    "smol",
-    "hyper",
-    "axum",
-    "actix",
-    "tonic",
-    "reqwest",
-];
+pub const DOMAIN_CLOUD_ASYNC_BANNED_WORDS: &[&str] = words! {
+    "docker", "kubernetes", "k8s", "aws", "gcp", "azure", "kafka", "rabbitmq", "tokio", "smol",
+    "hyper", "axum", "actix", "tonic", "reqwest",
+};
 
 /// Categorized external-domain banlists enforced on `VocabPolicy::CoreDomainAgnostic` crates.
 pub const CORE_DOMAIN_CATEGORIES: &[(&str, &[&str])] = &[
@@ -323,61 +151,23 @@ pub const CI_WORKFLOW_REL_PATH: &str = ".github/workflows/ci.yml";
 pub const EXCLUDED_DIR_PREFIXES: &[&str] = &["build-", "cmake-build"];
 
 /// Registered static gate identifiers referenceable by `VerificationAnchor::XtaskGate`.
-pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
-    "dag",
-    "passport",
-    "boundary_roles",
-    "default_deny_capabilities",
-    "relative_topology",
-    "sub_manifests",
-    "copyleft",
-    "purity",
-    "unsafe_boundary",
-    "clearance_confinement",
-    "adapter_feature_isolation",
-    "verification_envelope",
-    "frozen_archive_integrity",
-    "citation_cff_schema",
-    "integrity_and_docs",
-    "tree_audit",
-    "c_header_parity",
-    "boundary_coverage",
-    "wire_audit",
-    "excisions",
-    "declassify_constitution",
-    "no_raw_string_security_error",
-    "envelope_axioms",
-    "allowlist_ratchet",
+pub const REGISTERED_XTASK_GATE_IDS: &[&str] = words! {
+    "dag", "passport", "boundary_roles", "default_deny_capabilities", "relative_topology",
+    "sub_manifests", "copyleft", "purity", "unsafe_boundary", "clearance_confinement",
+    "adapter_feature_isolation", "verification_envelope", "frozen_archive_integrity",
+    "citation_cff_schema", "integrity_and_docs", "tree_audit", "c_header_parity",
+    "boundary_coverage", "wire_audit", "excisions", "declassify_constitution",
+    "no_raw_string_security_error", "envelope_axioms", "allowlist_ratchet",
     "design_rationale_freshness",
-];
+};
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files
 /// (matched case-insensitively).
-pub const COPYLEFT_FORBIDDEN_TOKENS: &[&str] = &[
-    "GPL-1.0",
-    "GPL-2.0",
-    "GPL-3.0",
-    "GPLv2",
-    "GPLv3",
-    "LGPL-2.1",
-    "LGPL-3.0",
-    "AGPL-3.0",
-    "SSPL-1.0",
-    "CC-BY-NC",
-    "CC-BY-SA",
-    "MPL-1.1",
-    "MPL-2.0",
-    "EPL-1.0",
-    "EPL-2.0",
-    "CDDL-1.0",
-    "EUPL-1.1",
-    "EUPL-1.2",
-    "PolyForm",
-    "CPAL-1.0",
-    "Watcom-1.0",
-    "BUSL-1.1",
-    "BSL-1.1",
-];
+pub const COPYLEFT_FORBIDDEN_TOKENS: &[&str] = words! {
+    "GPL-1.0", "GPL-2.0", "GPL-3.0", "GPLv2", "GPLv3", "LGPL-2.1", "LGPL-3.0", "AGPL-3.0",
+    "SSPL-1.0", "CC-BY-NC", "CC-BY-SA", "MPL-1.1", "MPL-2.0", "EPL-1.0", "EPL-2.0", "CDDL-1.0",
+    "EUPL-1.1", "EUPL-1.2", "PolyForm", "CPAL-1.0", "Watcom-1.0", "BUSL-1.1", "BSL-1.1",
+};
 
 /// Repository-relative paths excluded from the copyleft keyword scanner (policy/deny SSOTs only).
 pub const COPYLEFT_SCAN_EXCLUDED_PATHS: &[&str] = &[
@@ -503,54 +293,28 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
     },
 ];
 
+macro_rules! pairs {
+    { $( $a:literal => $b:literal ; )* } => { &[ $( ($a, $b) ),* ] };
+}
+
 /// Exact SHA-256 manifest of every file inside [`FROZEN_ARCHIVE_PATHS`] for offline `INV-03`
 /// integrity enforcement without invoking `git`.
-pub const FROZEN_ARCHIVE_SHA256_MANIFEST: &[(&str, &str)] = &[
-    (
-        "CITATION.cff",
-        "dcb238af3184ae692641d9b9d1efa13385bd60802b01c3eaad32d439d0f167e5",
-    ),
-    (
-        "docs/paper/README.md",
-        "02e12eb78bd3c40c100317e172ecc8cba4b752eb1b15ce96353e8bcb096e87dd",
-    ),
-    (
-        "docs/paper/en/GCSO.md",
-        "aaf59e855040e7bf48898193cf1e844263ff59d385b35e237f0ad480f294f714",
-    ),
-    (
-        "docs/paper/ja/GCSO.md",
-        "a2b4c0c13aea14608ea85aa6da5d912ab2eb4b92d447bfa9087964952a327817",
-    ),
-    (
-        "archive/eval/benchmarks.md",
-        "3be58eccabbdf326774cc761f88bccb38194a22a5541fbb4fd0b7f66b05462f5",
-    ),
-    (
-        "archive/fixtures/extended_boundary_probes.txt",
-        "43df612749871aab9058e216b603918e3da779dd76a2356b60cd6891f41c3351",
-    ),
-    (
-        "archive/fixtures/gcso_eval_samples.txt",
-        "73380cc5fe10c398c7df7e64d3cb8a6c39f5f407110aa620d294f3942d594782",
-    ),
-    (
-        "archive/fixtures/ja_multilingual_probes.txt",
-        "64d2099ea381cb0db22b846a23396c3b98ff73db4f761c3794fd988c87dc9644",
-    ),
-    (
-        "archive/fixtures/ood_selectivity_probes.txt",
-        "10f44575d95d420bec5cce5884d5314408fe11d57a14894779e0363a9a579d32",
-    ),
-    (
-        "archive/fixtures/steering_physics_probes.txt",
-        "3b31c0eac036a4eb9861dc383d596796caea9fe30eee96de4d4d73336ceb20db",
-    ),
-    (
-        "adapters/llm/src/pooling/startup_prior_probes.txt",
-        "057fc4ccfefeb7dc35d68d6b2af304df19548dfd6082375ee467ef37be1d0f36",
-    ),
-];
+pub const FROZEN_ARCHIVE_SHA256_MANIFEST: &[(&str, &str)] = pairs! {
+    "CITATION.cff" => "dcb238af3184ae692641d9b9d1efa13385bd60802b01c3eaad32d439d0f167e5";
+    "docs/paper/README.md" => "02e12eb78bd3c40c100317e172ecc8cba4b752eb1b15ce96353e8bcb096e87dd";
+    "docs/paper/en/GCSO.md" => "aaf59e855040e7bf48898193cf1e844263ff59d385b35e237f0ad480f294f714";
+    "docs/paper/ja/GCSO.md" => "a2b4c0c13aea14608ea85aa6da5d912ab2eb4b92d447bfa9087964952a327817";
+    "archive/eval/benchmarks.md" => "3be58eccabbdf326774cc761f88bccb38194a22a5541fbb4fd0b7f66b05462f5";
+    "archive/fixtures/extended_boundary_probes.txt"
+        => "43df612749871aab9058e216b603918e3da779dd76a2356b60cd6891f41c3351";
+    "archive/fixtures/gcso_eval_samples.txt" => "73380cc5fe10c398c7df7e64d3cb8a6c39f5f407110aa620d294f3942d594782";
+    "archive/fixtures/ja_multilingual_probes.txt" => "64d2099ea381cb0db22b846a23396c3b98ff73db4f761c3794fd988c87dc9644";
+    "archive/fixtures/ood_selectivity_probes.txt" => "10f44575d95d420bec5cce5884d5314408fe11d57a14894779e0363a9a579d32";
+    "archive/fixtures/steering_physics_probes.txt"
+        => "3b31c0eac036a4eb9861dc383d596796caea9fe30eee96de4d4d73336ceb20db";
+    "adapters/llm/src/pooling/startup_prior_probes.txt"
+        => "057fc4ccfefeb7dc35d68d6b2af304df19548dfd6082375ee467ef37be1d0f36";
+};
 
 /// Audited source files inside `substrate/interpretation/ffi/src/` permitted to contain `unsafe`
 /// blocks or item-scoped `#[allow(unsafe_code)]`.
@@ -634,48 +398,24 @@ pub const LIB_STDOUT_MACROS: &[&str] = &["println", "eprintln", "print", "eprint
 
 /// Model identifiers and evaluation probe tokens forbidden in non-test executable code and string
 /// literals inside `adapters/llm/src/` and `adapters/projection/src/` (anti-overfitting lock).
-pub const ADAPTER_FORBIDDEN_MODEL_TOKENS: &[&str] = &[
-    "phi4",
-    "phi-4",
-    "ministral",
-    "mistral",
-    "llama",
-    "gemma",
-    "qwen",
-    "deepseek",
-    "canary-gcso",
-    "beta_q7",
-    "theta_max",
-];
+pub const ADAPTER_FORBIDDEN_MODEL_TOKENS: &[&str] = words! {
+    "phi4", "phi-4", "ministral", "mistral", "llama", "gemma", "qwen", "deepseek", "canary-gcso",
+    "beta_q7", "theta_max",
+};
 
 /// Public Markdown roots scanned for prohibited terminology and neutral technical prose tone
 /// (frozen `docs/paper/` is excluded automatically).
-pub const PUBLIC_DOC_ROOT_FILES: &[&str] = &[
-    "README.md",
-    "README_ja.md",
-    "AGENTS.md",
-    "CONTRIBUTING.md",
-    ".github/SECURITY.md",
-];
+pub const PUBLIC_DOC_ROOT_FILES: &[&str] = words! {
+    "README.md", "README_ja.md", "AGENTS.md", "CONTRIBUTING.md", ".github/SECURITY.md",
+};
 
 /// Case-insensitive forbidden phrases/tokens in public Markdown prose (single-word constitutional
 /// vocabulary is enforced via [`CONSTITUTIONAL_BANNED_VOCAB`]).
-pub const PUBLIC_DOC_FORBIDDEN_TOKENS: &[&str] = &[
-    "monitorkernelaccess",
-    "skill.md",
-    "zero-knob",
-    "atomic brick",
-    "hard-reject wall",
-    "border gate",
-    "shader-cache",
-    "safety rails",
-    "confinement rails",
-    "zero-aperture",
-    "tare-subtracted",
-    "pre-contact",
-    "pure os",
-    "host os",
-];
+pub const PUBLIC_DOC_FORBIDDEN_TOKENS: &[&str] = words! {
+    "monitorkernelaccess", "skill.md", "zero-knob", "atomic brick", "hard-reject wall",
+    "border gate", "shader-cache", "safety rails", "confinement rails", "zero-aperture",
+    "tare-subtracted", "pre-contact", "pure os", "host os",
+};
 
 /// Case-sensitive external companion app vocabulary prohibited in LiminiKa public docs & core.
 pub const COMPANION_FORBIDDEN_EXACT_WORDS: &[&str] = &["Spine", "Ego", "Distortion"];
@@ -705,31 +445,19 @@ pub const NORMALIZED_FORBIDDEN_COMPOUNDS: &[&[&str]] = &[
 /// Stage B standalone short proper/external tokens prohibited after CamelCase + non-alphanumeric
 /// decomposition (exact token match only — prevents substring collisions like `ego` in `category`
 /// or `lami` in `liminal`). Constitutional single words live in [`CONSTITUTIONAL_BANNED_VOCAB`].
-pub const NORMALIZED_FORBIDDEN_WORDS: &[&str] = &[
-    "spine",
-    "ego",
-    "distortion",
-    "lamina",
-    "lami",
-    "steam",
-    "workshop",
-];
+pub const NORMALIZED_FORBIDDEN_WORDS: &[&str] = words! {
+    "spine", "ego", "distortion", "lamina", "lami", "steam", "workshop",
+};
 
 /// Dotted file-extension tokens prohibited across public docs and non-tooling crates, matched
 /// case-insensitively with a leading `.` and non-alphanumeric trailing boundary (e.g., `.chr`).
 pub const NORMALIZED_FORBIDDEN_DOT_EXTS: &[&str] = &["chr"];
 
 /// Promotional/hype words prohibited in public Markdown prose (outside code blocks and backticks).
-pub const PUBLIC_DOC_HYPE_WORDS: &[&str] = &[
-    "revolutionary",
-    "blazingly",
-    "game-changing",
-    "magic",
-    "magical",
-    "unprecedented",
-    "mind-blowing",
-    "silver bullet",
-];
+pub const PUBLIC_DOC_HYPE_WORDS: &[&str] = words! {
+    "revolutionary", "blazingly", "game-changing", "magic", "magical", "unprecedented",
+    "mind-blowing", "silver bullet",
+};
 
 /// Exact proper nouns allowed to carry `!` in public Markdown prose.
 pub const PUBLIC_DOC_EXCLAMATION_ALLOWLIST: &[&str] = &["Doki Doki Literature Club!"];
@@ -762,21 +490,11 @@ pub const MAX_REPO_SINGLE_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_AGENTS_MD_BYTES: u64 = 8 * 1024;
 
 /// Exact basenames permitted anywhere in the non-ignored repository tree regardless of extension.
-pub const ALLOWED_REPO_EXACT_FILENAMES: &[&str] = &[
-    ".clang-format",
-    ".editorconfig",
-    ".gitattributes",
-    ".gitignore",
-    ".gitkeep",
-    "CMakeLists.txt",
-    "CITATION.cff",
-    "Cargo.lock",
-    "Cargo.toml",
-    "LICENSE-APACHE",
-    "LICENSE-CC-BY-4.0",
-    "LICENSE-MIT",
-    "deny.toml",
-];
+pub const ALLOWED_REPO_EXACT_FILENAMES: &[&str] = words! {
+    ".clang-format", ".editorconfig", ".gitattributes", ".gitignore", ".gitkeep", "CMakeLists.txt",
+    "CITATION.cff", "Cargo.lock", "Cargo.toml", "LICENSE-APACHE", "LICENSE-CC-BY-4.0",
+    "LICENSE-MIT", "deny.toml",
+};
 
 /// Lowercase file extensions explicitly permitted in the non-ignored repository tree.
 pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
@@ -787,80 +505,22 @@ pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
 /// Lowercase dangerous, secret, temporary, container, or compiled artifact extensions strictly
 /// forbidden inside the non-ignored repository tree (checked across both final and compound
 /// segments such as `.lmnkl.corrupt`, `.tmp.1234`, or `.rs.bk`).
-pub const FORBIDDEN_REPO_EXTENSIONS: &[&str] = &[
-    "a",
-    "bak",
-    "bin",
-    "bk",
-    "ckpt",
-    "corrupt",
-    "crt",
-    "dll",
-    "dylib",
-    "exe",
-    "ggml",
-    "gguf",
-    "gz",
-    "key",
-    "lcov",
-    "lib",
-    "lmnkc",
-    "lmnkl",
-    "lmnkp",
-    "log",
-    "o",
-    "obj",
-    "onnx",
-    "p12",
-    "pdb",
-    "pem",
-    "pfx",
-    "profdata",
-    "profraw",
-    "pt",
-    "pth",
-    "pub",
-    "safetensors",
-    "so",
-    "swo",
-    "swp",
-    "tar",
-    "tmp",
-    "zip",
-];
+pub const FORBIDDEN_REPO_EXTENSIONS: &[&str] = words! {
+    "a", "bak", "bin", "bk", "ckpt", "corrupt", "crt", "dll", "dylib", "exe", "ggml", "gguf", "gz",
+    "key", "lcov", "lib", "lmnkc", "lmnkl", "lmnkp", "log", "o", "obj", "onnx", "p12", "pdb",
+    "pem", "pfx", "profdata", "profraw", "pt", "pth", "pub", "safetensors", "so", "swo", "swp",
+    "tar", "tmp", "zip",
+};
 
 /// Exact set of permitted top-level entries (files and directories) in the non-ignored repository
 /// tree; checked bidirectionally so stray root artifacts and stale allowlist entries fail closed.
-pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = &[
-    ".cargo",
-    ".clang-format",
-    ".editorconfig",
-    ".gitattributes",
-    ".github",
-    ".gitignore",
-    "AGENTS.md",
-    "CITATION.cff",
-    "CONTRIBUTING.md",
-    "Cargo.lock",
-    "Cargo.toml",
-    "LICENSE-APACHE",
-    "LICENSE-CC-BY-4.0",
-    "LICENSE-MIT",
-    "LICENSE.md",
-    "README.md",
-    "README_ja.md",
-    "adapters",
-    "apps",
-    "archive",
-    "deny.toml",
-    "docs",
-    "examples",
-    "ffi",
-    "fuzz",
-    "platform",
-    "substrate",
+pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = words! {
+    ".cargo", ".clang-format", ".editorconfig", ".gitattributes", ".github", ".gitignore",
+    "AGENTS.md", "CITATION.cff", "CONTRIBUTING.md", "Cargo.lock", "Cargo.toml", "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0", "LICENSE-MIT", "LICENSE.md", "README.md", "README_ja.md", "adapters",
+    "apps", "archive", "deny.toml", "docs", "examples", "ffi", "fuzz", "platform", "substrate",
     "xtask",
-];
+};
 
 /// Exact set of `Cargo.lock` files permitted in the non-ignored repository tree (prevents
 /// accidental creation of `fuzz/Cargo.lock` or stray lockfiles).
@@ -910,195 +570,62 @@ pub struct MonitoredErrorEnum {
     pub forbid_raw_string: bool,
 }
 
+macro_rules! err_enums {
+    { $( $mode:ident ( $file:literal , $name:literal ) ; )* } => {
+        &[ $( MonitoredErrorEnum {
+            file: $file,
+            enum_name: $name,
+            forbid_raw_string: err_enums!(@strict $mode),
+        } ),* ]
+    };
+    (@strict strict) => { true };
+    (@strict allow_str) => { false };
+}
+
 /// Monitored public boundary error enums whose variants are dynamically extracted and verified
 /// against test-only code across the workspace.
-pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
-    MonitoredErrorEnum {
-        file: "substrate/abstraction/kernel/src/topology.rs",
-        enum_name: "TopologyError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/abstraction/core/src/container.rs",
-        enum_name: "ContainerError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/spec/src/parser.rs",
-        enum_name: "SpecErrorKind",
-        forbid_raw_string: false,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/spec/src/validate.rs",
-        enum_name: "SpecDiagnosticKind",
-        forbid_raw_string: false,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/path_policy.rs",
-        enum_name: "PathGuardError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/state_store.rs",
-        enum_name: "StateStoreError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/blueprint.rs",
-        enum_name: "GraphError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/pager.rs",
-        enum_name: "PagerError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/pager.rs",
-        enum_name: "SlotHookErrorKind",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/runtime.rs",
-        enum_name: "RuntimeError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/abstraction/liminal/src/frame.rs",
-        enum_name: "LacunaTableError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/abstraction/liminal/src/shadow.rs",
-        enum_name: "ShadowError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/frame_boundary.rs",
-        enum_name: "FrameBoundaryError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/overlay.rs",
-        enum_name: "OverlayError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/confinement/broadcast.rs",
-        enum_name: "BroadcastError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/window_frame.rs",
-        enum_name: "WindowFocusError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/runtime/src/verify/mod.rs",
-        enum_name: "VerifyError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/ports.rs",
-        enum_name: "StorageError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/ports.rs",
-        enum_name: "CryptoError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/ports.rs",
-        enum_name: "AclEnforceError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/ports.rs",
-        enum_name: "ProcessError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/ports.rs",
-        enum_name: "NetError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/framing.rs",
-        enum_name: "FramingReject",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/integrity_codec.rs",
-        enum_name: "IntegrityError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/package.rs",
-        enum_name: "LmnkPackageError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/spec_compiler.rs",
-        enum_name: "SpecCompileError",
-        forbid_raw_string: false,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/state_io.rs",
-        enum_name: "StateIoError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/seal/mod.rs",
-        enum_name: "SlotSealError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "substrate/interpretation/codec/src/trace_codec.rs",
-        enum_name: "TraceCodecError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "apps/liminika/cli/src/commands.rs",
-        enum_name: "CliError",
-        forbid_raw_string: false,
-    },
-    MonitoredErrorEnum {
-        file: "adapters/llm/src/calibration.rs",
-        enum_name: "CalibrationError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "adapters/llm/src/runtime_adapter/mod.rs",
-        enum_name: "LlmRuntimeError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "adapters/llm/src/wire_error.rs",
-        enum_name: "HttpError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "adapters/llm/src/wire_error.rs",
-        enum_name: "JsonError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "adapters/llm/src/wire_error.rs",
-        enum_name: "WireProtocolError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "apps/liminika/kit/src/error.rs",
-        enum_name: "KitError",
-        forbid_raw_string: true,
-    },
-    MonitoredErrorEnum {
-        file: "apps/liminika/llama/src/error.rs",
-        enum_name: "LlamaClientError",
-        forbid_raw_string: true,
-    },
-];
+pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
+    strict("substrate/abstraction/liminal/src/frame.rs", "LacunaTableError");
+    strict("substrate/abstraction/liminal/src/shadow.rs", "ShadowError");
+    strict("substrate/abstraction/kernel/src/topology.rs", "TopologyError");
+    strict("substrate/abstraction/core/src/container.rs", "ContainerError");
+    allow_str("substrate/interpretation/spec/src/parser.rs", "SpecErrorKind");
+    allow_str("substrate/interpretation/spec/src/validate.rs", "SpecDiagnosticKind");
+    strict("substrate/interpretation/codec/src/path_policy.rs", "PathGuardError");
+    strict("substrate/interpretation/codec/src/state_store.rs", "StateStoreError");
+    strict("substrate/interpretation/codec/src/state_store.rs", "StateVerificationFailure");
+    strict("substrate/interpretation/codec/src/blueprint.rs", "GraphError");
+    strict("substrate/interpretation/codec/src/ports.rs", "StorageError");
+    strict("substrate/interpretation/codec/src/ports.rs", "CryptoError");
+    strict("substrate/interpretation/codec/src/ports.rs", "AclEnforceError");
+    strict("substrate/interpretation/codec/src/ports.rs", "ProcessError");
+    strict("substrate/interpretation/codec/src/ports.rs", "NetError");
+    strict("substrate/interpretation/codec/src/framing.rs", "FramingReject");
+    strict("substrate/interpretation/codec/src/integrity_codec.rs", "IntegrityError");
+    strict("substrate/interpretation/codec/src/package.rs", "LmnkPackageError");
+    allow_str("substrate/interpretation/codec/src/spec_compiler.rs", "SpecCompileError");
+    strict("substrate/interpretation/codec/src/spec_compiler.rs", "SpecCompileFailure");
+    strict("substrate/interpretation/codec/src/state_io.rs", "StateIoError");
+    strict("substrate/interpretation/codec/src/state_io.rs", "StateSectionFailure");
+    strict("substrate/interpretation/codec/src/seal/mod.rs", "SlotSealError");
+    strict("substrate/interpretation/codec/src/trace_codec.rs", "TraceCodecError");
+    strict("substrate/interpretation/runtime/src/pager.rs", "PagerError");
+    strict("substrate/interpretation/runtime/src/pager.rs", "SlotHookErrorKind");
+    strict("substrate/interpretation/runtime/src/runtime.rs", "RuntimeError");
+    strict("substrate/interpretation/runtime/src/frame_boundary.rs", "FrameBoundaryError");
+    strict("substrate/interpretation/runtime/src/overlay.rs", "OverlayError");
+    strict("substrate/interpretation/runtime/src/confinement/broadcast.rs", "BroadcastError");
+    strict("substrate/interpretation/runtime/src/window_frame.rs", "WindowFocusError");
+    strict("substrate/interpretation/runtime/src/verify/mod.rs", "VerifyError");
+    strict("adapters/llm/src/calibration.rs", "CalibrationError");
+    strict("adapters/llm/src/runtime_adapter/mod.rs", "LlmRuntimeError");
+    strict("adapters/llm/src/wire_error.rs", "HttpError");
+    strict("adapters/llm/src/wire_error.rs", "JsonError");
+    strict("adapters/llm/src/wire_error.rs", "WireProtocolError");
+    allow_str("apps/liminika/cli/src/commands.rs", "CliError");
+    strict("apps/liminika/kit/src/error.rs", "KitError");
+    strict("apps/liminika/llama/src/error.rs", "LlamaClientError");
+};
 
 /// Documented exclusion for a monitored Rust error enum variant that cannot be portably or
 /// practically triggered in deterministic CI tests.

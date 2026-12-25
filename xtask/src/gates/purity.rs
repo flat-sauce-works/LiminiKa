@@ -10,13 +10,13 @@ use std::path::Path;
 use crate::envelope::{
     ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CANONICAL_SPDX_TOKEN,
     CONSTITUTIONAL_BANNED_VOCAB, CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS,
-    GLOBAL_BANNED_COMPOUNDS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NORMALIZED_FORBIDDEN_COMPOUNDS,
-    NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy,
-    WORKSPACE_CRATES,
+    GLOBAL_BANNED_COMPOUNDS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, MAX_XTASK_PROD_LOC,
+    NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS,
+    UnsafePolicy, VocabPolicy, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::scanner::{
-    ParsedRustFile, RepoTree, is_ident_cont, iter_all_attributes, iter_idents, line_number_at,
-    read_ident, scan_two_stage_forbidden_line, skip_ws, split_ident_tokens,
+    ParsedRustFile, RepoTree, is_ident_cont, iter_idents, line_number_at, read_ident,
+    scan_two_stage_forbidden_line, skip_ws, split_ident_tokens,
 };
 
 const PRIMITIVE_NUMERIC_TYPES: &[&str] = &[
@@ -165,11 +165,12 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path, tree: &RepoTree
 #[cfg(test)]
 pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
-    scan_disallowed_unsafe_code(parsed.prod_code(), rel_path)
+    scan_disallowed_unsafe_parsed(&parsed, rel_path)
 }
 
-fn scan_disallowed_unsafe_code(code_only: &str, rel_path: &str) -> Vec<String> {
+fn scan_disallowed_unsafe_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
+    let code_only = parsed.prod_code();
     for (offset, ident) in iter_idents(code_only) {
         if ident == "unsafe" {
             let lineno = line_number_at(code_only, offset);
@@ -179,12 +180,12 @@ fn scan_disallowed_unsafe_code(code_only: &str, rel_path: &str) -> Vec<String> {
             ));
         }
     }
-    for (offset, _, compact) in iter_all_attributes(code_only) {
-        if attr_allows_unsafe_code(&compact) {
-            let lineno = line_number_at(code_only, offset);
+    for attr in parsed.ir.iter_attributes(&parsed.source, false) {
+        if attr_allows_unsafe_code(&attr.compact) {
             violations.push(format!(
-                "Unsafe prohibition gate: {rel_path}:{lineno}: `allow(unsafe_code)` / \
-                 `expect(unsafe_code)` is forbidden across all non-FFI workspace crates"
+                "Unsafe prohibition gate: {rel_path}:{}: `allow(unsafe_code)` / \
+                 `expect(unsafe_code)` is forbidden across all non-FFI workspace crates",
+                attr.line
             ));
         }
     }
@@ -248,17 +249,17 @@ fn attr_allows_unsafe_code(compact_attr: &str) -> bool {
 #[cfg(test)]
 pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
-    scan_disallowed_clippy_allow_code(parsed.prod_code(), rel_path)
+    scan_disallowed_clippy_allow_parsed(&parsed, rel_path)
 }
 
-fn scan_disallowed_clippy_allow_code(code_only: &str, rel_path: &str) -> Vec<String> {
+fn scan_disallowed_clippy_allow_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    for (offset, _, compact) in iter_all_attributes(code_only) {
-        if attr_allows_clippy(&compact) {
-            let lineno = line_number_at(code_only, offset);
+    for attr in parsed.ir.iter_attributes(&parsed.source, false) {
+        if attr_allows_clippy(&attr.compact) {
             violations.push(format!(
-                "Clippy allow gate: {rel_path}:{lineno}: `allow(clippy::...)` / \
-                 `expect(clippy::...)` is forbidden"
+                "Clippy allow gate: {rel_path}:{}: `allow(clippy::...)` / \
+                 `expect(clippy::...)` is forbidden",
+                attr.line
             ));
         }
     }
@@ -266,20 +267,20 @@ fn scan_disallowed_clippy_allow_code(code_only: &str, rel_path: &str) -> Vec<Str
 }
 
 /// Test-facing composite FFI boundary check delegating directly to the single-SSOT float,
-/// `unsafe_constitution`, and inner-attribute scanners (zero duplicated production logic).
+/// `constitution`, and inner-attribute scanners (zero duplicated production logic).
 #[cfg(test)]
 pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
     let mut violations = scan_float_usage_in_source(parsed.prod_code_no_attrs(), rel_path);
     let (unsafe_v, _) =
-        crate::gates::unsafe_constitution::scan_ffi_unsafe_constitution_parsed(&parsed, rel_path);
+        crate::gates::constitution::scan_ffi_unsafe_constitution_parsed(&parsed, rel_path);
     violations.extend(unsafe_v);
-    for (offset, is_inner, compact) in iter_all_attributes(parsed.prod_code()) {
-        if is_inner && attr_allows_unsafe_code(&compact) {
-            let lineno = line_number_at(parsed.prod_code(), offset);
+    for attr in parsed.ir.iter_attributes(&parsed.source, false) {
+        if attr.is_inner && attr_allows_unsafe_code(&attr.compact) {
             violations.push(format!(
-                "FFI boundary gate: {rel_path}:{lineno}: crate-wide `#![allow(unsafe_code)]` / \
-                 `#![expect(unsafe_code)]` is forbidden"
+                "FFI boundary gate: {rel_path}:{}: crate-wide `#![allow(unsafe_code)]` / \
+                 `#![expect(unsafe_code)]` is forbidden",
+                attr.line
             ));
         }
     }
@@ -367,7 +368,7 @@ pub fn scan_pure_lut_source(raw_source: &str, rel_path: &str) -> Vec<String> {
 
 fn scan_pure_lut_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec<String> {
     let mut violations = scan_invariants_ledger_parsed(parsed, rel_path);
-    violations.extend(scan_disallowed_unsafe_code(parsed.prod_code(), rel_path));
+    violations.extend(scan_disallowed_unsafe_parsed(parsed, rel_path));
 
     let code_no_attrs = parsed.prod_code_no_attrs();
     for (offset, ident) in iter_idents(code_no_attrs) {
@@ -387,6 +388,28 @@ fn is_tuple_field_index(bytes: &[u8], i: usize) -> bool {
     i > 0 && bytes[i - 1] == b'.' && !(i >= 2 && bytes[i - 2] == b'.')
 }
 
+/// Yields `(byte_offset, is_float, raw_token)` for every numeric literal token in `code_no_attrs`
+/// (excluding tuple field indices `.0` and identifier suffixes).
+fn iter_numeric_tokens(code_no_attrs: &str) -> Vec<(usize, bool, &str)> {
+    let bytes = code_no_attrs.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || !is_ident_cont(bytes[i - 1]))
+            && !is_tuple_field_index(bytes, i)
+        {
+            let (end, is_float, tok) = parse_numeric_token(code_no_attrs, i);
+            out.push((i, is_float, tok));
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Scans stripped Rust code for float types (`f32`/`f64`) or float literals (`1.0`, `1.`, `1e3`).
 pub fn scan_float_usage_in_source(code_no_attrs: &str, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -398,25 +421,13 @@ pub fn scan_float_usage_in_source(code_no_attrs: &str, rel_path: &str) -> Vec<St
             ));
         }
     }
-    let bytes = code_no_attrs.as_bytes();
-    let n = bytes.len();
-    let mut i = 0;
-    while i < n {
-        if bytes[i].is_ascii_digit()
-            && (i == 0 || !is_ident_cont(bytes[i - 1]))
-            && !is_tuple_field_index(bytes, i)
-        {
-            let (end, is_float, tok) = parse_numeric_token(code_no_attrs, i);
-            if is_float {
-                let lineno = line_number_at(code_no_attrs, i);
-                violations.push(format!(
-                    "Zero-float gate: {rel_path}:{lineno}: disallowed float literal `{tok}`"
-                ));
-            }
-            i = end;
-            continue;
+    for (offset, is_float, tok) in iter_numeric_tokens(code_no_attrs) {
+        if is_float {
+            let lineno = line_number_at(code_no_attrs, offset);
+            violations.push(format!(
+                "Zero-float gate: {rel_path}:{lineno}: disallowed float literal `{tok}`"
+            ));
         }
-        i += 1;
     }
     violations
 }
@@ -583,27 +594,14 @@ fn scan_magic_numbers_code(code_no_attrs: &str, rel_path: &str) -> Vec<String> {
         }
     }
 
-    let mut i = 0;
-    while i < n {
-        if bytes[i].is_ascii_digit()
-            && (i == 0 || !is_ident_cont(bytes[i - 1]))
-            && !is_tuple_field_index(bytes, i)
-        {
-            let (end, is_float, tok) = parse_numeric_token(code_no_attrs, i);
-            if !is_float {
-                let allowed_identity = matches!(eval_integer_literal(tok), Some(0 | 1));
-                if !allowed_identity {
-                    let lineno = line_number_at(code_no_attrs, i);
-                    violations.push(format!(
-                        "Magic-number gate: {rel_path}:{lineno}: raw numeric literal `{tok}` \
-                         outside invariants.rs (define a documented invariant instead)"
-                    ));
-                }
-            }
-            i = end;
-            continue;
+    for (offset, is_float, tok) in iter_numeric_tokens(code_no_attrs) {
+        if !is_float && !matches!(eval_integer_literal(tok), Some(0 | 1)) {
+            let lineno = line_number_at(code_no_attrs, offset);
+            violations.push(format!(
+                "Magic-number gate: {rel_path}:{lineno}: raw numeric literal `{tok}` \
+                 outside invariants.rs (define a documented invariant instead)"
+            ));
         }
-        i += 1;
     }
 
     violations
@@ -838,9 +836,58 @@ pub fn scan_raw_cjk_in_source(text: &str, rel_path: &str) -> Vec<String> {
     violations
 }
 
-/// Enforces source hygiene, clippy-allow prohibition, ledger/zero-float, unsafe boundary,
-/// clearance confinement, vocabulary isolation, and adapter host isolation for a single crate
-/// using the shared [`RepoTree`] parse cache.
+/// Shared single-file basic hygiene checker (LF, 2-line path + SPDX header, raw CJK ban,
+/// `<= MAX_LINE_COLS`, and optional `< MAX_PROD_LOC_PER_FILE`), reused by both active workspace
+/// and isolated crate gates.
+pub fn check_file_basic_hygiene(
+    parsed: &ParsedRustFile,
+    rel: &str,
+    gate_label: &str,
+    check_loc: bool,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let raw = &parsed.source;
+    if raw.contains('\r') {
+        violations.push(format!("{gate_label} (LF): {rel}: contains CR (`\\r`)"));
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let expected_l1 = format!("// name: {rel}");
+    let expected_l2 = format!("// {CANONICAL_SPDX_TOKEN}");
+    if lines.first().copied() != Some(expected_l1.as_str()) {
+        violations.push(format!(
+            "{gate_label} (header): {rel}:1: expected `{expected_l1}`"
+        ));
+    }
+    if lines.get(1).copied() != Some(expected_l2.as_str()) {
+        violations.push(format!(
+            "{gate_label} (SPDX): {rel}:2: expected `{expected_l2}`"
+        ));
+    }
+    violations.extend(scan_raw_cjk_in_source(raw, rel));
+    for (idx, line) in lines.iter().enumerate() {
+        let col_len = line.chars().count();
+        if col_len > MAX_LINE_COLS {
+            violations.push(format!(
+                "{gate_label} (width > {MAX_LINE_COLS}): {rel}:{}: {col_len} chars",
+                idx + 1
+            ));
+        }
+    }
+    if check_loc {
+        let prod_loc = parsed.prod_loc();
+        if prod_loc >= MAX_PROD_LOC_PER_FILE {
+            violations.push(format!(
+                "{gate_label} (LOC >= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} prod LOC"
+            ));
+        }
+    }
+    violations
+}
+
+/// Enforces LF, two-line SPDX header, `<= 120` columns, zero raw CJK, `< 2,000` prod LOC,
+/// `xtask` total prod LOC ceiling, workspace-wide zero `allow`/`expect(clippy::...)`,
+/// single-ledger `invariants.rs` magic-number prohibition, pure LUT isolation, `unsafe` boundary
+/// isolation, and multi-domain vocabulary isolation across one crate.
 pub fn check_single_crate_active_sources(
     repo_root: &Path,
     tree: &RepoTree,
@@ -857,6 +904,7 @@ pub fn check_single_crate_active_sources(
         .runtime_feature_isolation
         .map(|iso| format!("{}/src/{}/", spec.dir, iso.adapter_subdir));
     let lib_rel = format!("{}/src/lib.rs", spec.dir);
+    let mut xtask_prod_loc = 0usize;
 
     for rel in tree.rs_files_under(spec.dir) {
         let parsed = match tree.parsed_rust(repo_root, rel) {
@@ -866,51 +914,22 @@ pub fn check_single_crate_active_sources(
                 continue;
             }
         };
-        let raw = &parsed.source;
-
-        if raw.contains('\r') {
-            violations.push(format!("Hygiene gate (LF): {rel}: contains CR (`\\r`)"));
-        }
-
-        let lines: Vec<&str> = raw.lines().collect();
-        let expected_l1 = format!("// name: {rel}");
-        let expected_l2 = format!("// {CANONICAL_SPDX_TOKEN}");
-        if lines.first().copied() != Some(expected_l1.as_str()) {
-            violations.push(format!(
-                "Hygiene gate (header): {rel}:1: expected `{expected_l1}`"
-            ));
-        }
-        if lines.get(1).copied() != Some(expected_l2.as_str()) {
-            violations.push(format!(
-                "Hygiene gate (SPDX): {rel}:2: expected `{expected_l2}`"
-            ));
-        }
-
-        violations.extend(scan_raw_cjk_in_source(raw, rel));
-
-        for (idx, line) in lines.iter().enumerate() {
-            let col_len = line.chars().count();
-            if col_len > MAX_LINE_COLS {
-                violations.push(format!(
-                    "Hygiene gate (width > {MAX_LINE_COLS}): {rel}:{}: {col_len} chars",
-                    idx + 1
-                ));
-            }
-        }
-
-        if rel.contains("/tests/") {
+        let is_test_dir = rel.contains("/tests/");
+        violations.extend(check_file_basic_hygiene(
+            &parsed,
+            rel,
+            "Hygiene gate",
+            !is_test_dir,
+        ));
+        if is_test_dir {
             continue;
         }
-
-        let prod_loc = parsed.prod_loc();
-        if prod_loc >= MAX_PROD_LOC_PER_FILE {
-            violations.push(format!(
-                "Prod LOC ceiling (>= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} prod LOC"
-            ));
+        if spec.tier == WorkspaceTier::Tooling {
+            xtask_prod_loc += parsed.prod_loc();
         }
 
         let code_only = parsed.prod_code();
-        violations.extend(scan_disallowed_clippy_allow_code(code_only, rel));
+        violations.extend(scan_disallowed_clippy_allow_parsed(&parsed, rel));
 
         if spec.single_invariants_ledger {
             if rel == canonical_invariants {
@@ -925,7 +944,7 @@ pub fn check_single_crate_active_sources(
         }
 
         if spec.unsafe_policy == UnsafePolicy::Forbid {
-            violations.extend(scan_disallowed_unsafe_code(code_only, rel));
+            violations.extend(scan_disallowed_unsafe_parsed(&parsed, rel));
         }
 
         if spec.vocab_policy != VocabPolicy::ToolingExempt
@@ -954,6 +973,13 @@ pub fn check_single_crate_active_sources(
             }
         }
     }
+
+    if spec.tier == WorkspaceTier::Tooling && xtask_prod_loc > MAX_XTASK_PROD_LOC {
+        violations.push(format!(
+            "Envelope LOC budget gate: `xtask/src/` total prod LOC is {xtask_prod_loc}, \
+             exceeding MAX_XTASK_PROD_LOC ({MAX_XTASK_PROD_LOC})"
+        ));
+    }
     violations
 }
 
@@ -974,7 +1000,7 @@ pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
             continue;
         }
         if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
-            violations.extend(scan_disallowed_clippy_allow_code(parsed.prod_code(), rel));
+            violations.extend(scan_disallowed_clippy_allow_parsed(&parsed, rel));
         }
     }
 

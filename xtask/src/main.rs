@@ -136,14 +136,15 @@ fn print_help() {
 fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
     let mut it = iter.into_iter().peekable();
+    let next_req = |it: &mut std::iter::Peekable<_>, msg: &str| -> Result<String, String> {
+        it.next().ok_or_else(|| msg.to_string())
+    };
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => args.check = true,
             "--check-crate" => {
-                let Some(name) = it.next() else {
-                    return Err("missing crate name for `--check-crate`".to_string());
-                };
-                args.check_crate = Some(name);
+                args.check_crate =
+                    Some(next_req(&mut it, "missing crate name for `--check-crate`")?);
             }
             "--check-copyleft" => args.check_copyleft = true,
             "--fix" => args.fix = true,
@@ -182,42 +183,28 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--allowlist-map" => args.allowlist_map = true,
             "--abi-manifest" => args.abi_manifest = true,
             "--why-locus" => {
-                let Some(q) = it.next() else {
-                    return Err("missing query for `--why-locus`".to_string());
-                };
-                args.why_locus = Some(q);
+                args.why_locus = Some(next_req(&mut it, "missing query for `--why-locus`")?);
             }
             "--audit-dead" => args.audit_dead = true,
             "--with-rustc" => args.with_rustc = true,
             "--render-benchmarks" => {
-                let Some(json_p) = it.next() else {
-                    return Err("missing `<JSON>` path for `--render-benchmarks`".to_string());
-                };
-                let Some(md_p) = it.next() else {
-                    return Err("missing `<MD>` path for `--render-benchmarks`".to_string());
-                };
-                args.render_benchmarks = Some((PathBuf::from(json_p), PathBuf::from(md_p)));
+                let j = next_req(&mut it, "missing `<JSON>` path for `--render-benchmarks`")?;
+                let m = next_req(&mut it, "missing `<MD>` path for `--render-benchmarks`")?;
+                args.render_benchmarks = Some((PathBuf::from(j), PathBuf::from(m)));
             }
             "--check-benchmarks" => {
-                let Some(json_p) = it.next() else {
-                    return Err("missing `<JSON>` path for `--check-benchmarks`".to_string());
-                };
-                let Some(md_p) = it.next() else {
-                    return Err("missing `<MD>` path for `--check-benchmarks`".to_string());
-                };
-                args.check_benchmarks = Some((PathBuf::from(json_p), PathBuf::from(md_p)));
+                let j = next_req(&mut it, "missing `<JSON>` path for `--check-benchmarks`")?;
+                let m = next_req(&mut it, "missing `<MD>` path for `--check-benchmarks`")?;
+                args.check_benchmarks = Some((PathBuf::from(j), PathBuf::from(m)));
             }
             "--bench-id" => {
-                let Some(id) = it.next() else {
-                    return Err("missing value for `--bench-id`".to_string());
-                };
-                args.bench_id = Some(id);
+                args.bench_id = Some(next_req(&mut it, "missing value for `--bench-id`")?);
             }
             "--output" => {
-                let Some(path) = it.next() else {
-                    return Err("missing value for `--output`".to_string());
-                };
-                args.output = Some(PathBuf::from(path));
+                args.output = Some(PathBuf::from(next_req(
+                    &mut it,
+                    "missing value for `--output`",
+                )?));
             }
             "-h" | "--help" => args.help = true,
             other => return Err(format!("unknown argument `{other}` (use `--help`)")),
@@ -282,109 +269,46 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
     }
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let steps: &[(&str, bool, &[&str])] = &[
+    let steps: &[(&str, bool, &str)] = &[
         (
             "clippy (workspace)",
             false,
-            &[
-                "clippy",
-                "--locked",
-                "--target",
-                UNIX_CHECK_TARGET,
-                "--workspace",
-                "--all-targets",
-                "--all-features",
-                "--",
-                "-D",
-                "warnings",
-            ],
+            "clippy --locked --workspace --all-targets --all-features -- -D warnings",
         ),
         (
             "clippy (liminika-llm minimal)",
             false,
-            &[
-                "clippy",
-                "--locked",
-                "--target",
-                UNIX_CHECK_TARGET,
-                "-p",
-                "liminika-llm",
-                "--no-default-features",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
+            "clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings",
         ),
         (
             "clippy (liminika-kit minimal)",
             false,
-            &[
-                "clippy",
-                "--locked",
-                "--target",
-                UNIX_CHECK_TARGET,
-                "-p",
-                "liminika-kit",
-                "--no-default-features",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
+            "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
         ),
         (
             "rustdoc (workspace)",
             true,
-            &[
-                "doc",
-                "--locked",
-                "--target",
-                UNIX_CHECK_TARGET,
-                "--no-deps",
-                "--workspace",
-                "--all-features",
-                "-j",
-                "1",
-            ],
+            "doc --locked --no-deps --workspace --all-features -j 1",
         ),
         (
             "rustdoc (liminika-llm minimal)",
             true,
-            &[
-                "doc",
-                "--locked",
-                "--target",
-                UNIX_CHECK_TARGET,
-                "--no-deps",
-                "-p",
-                "liminika-llm",
-                "--no-default-features",
-                "-j",
-                "1",
-            ],
+            "doc --locked --no-deps -p liminika-llm --no-default-features -j 1",
         ),
         (
             "rustdoc (liminika-kit minimal)",
             true,
-            &[
-                "doc",
-                "--locked",
-                "--target",
-                UNIX_CHECK_TARGET,
-                "--no-deps",
-                "-p",
-                "liminika-kit",
-                "--no-default-features",
-                "-j",
-                "1",
-            ],
+            "doc --locked --no-deps -p liminika-kit --no-default-features -j 1",
         ),
     ];
-    for &(label, set_rustdocflags, step_args) in steps {
+    for &(label, set_rustdocflags, cmd_line) in steps {
+        let mut parts = cmd_line.split_ascii_whitespace();
+        let sub = parts.next().unwrap_or("");
         let mut cmd = Command::new(&cargo);
         cmd.env_remove("RUSTFLAGS")
-            .args(step_args)
+            .arg(sub)
+            .args(["--target", UNIX_CHECK_TARGET])
+            .args(parts)
             .current_dir(root);
         if set_rustdocflags {
             cmd.env("RUSTDOCFLAGS", "-D warnings");
@@ -412,81 +336,48 @@ fn build_stable_update_cmd_args() -> &'static [&'static str] {
 
 fn build_msrv_check_steps(msrv: &str) -> Vec<(&'static str, Vec<String>)> {
     let tc = format!("+{msrv}");
-    let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
-    let mut wasm_args = s(&[
-        &tc,
-        "check",
-        "--locked",
-        "--target",
-        "wasm32-unknown-unknown",
-        "--target-dir",
-        "target/msrv-check",
-    ]);
-    for spec in WORKSPACE_CRATES {
-        if spec.wasm_compatible {
-            wasm_args.push("-p".to_string());
-            wasm_args.push(spec.pkg_name.to_string());
-        }
+    let step = |line: &str| -> Vec<String> {
+        let mut out = vec![tc.clone(), "check".to_string(), "--locked".to_string()];
+        out.extend(line.split_ascii_whitespace().map(str::to_string));
+        out.extend(["--target-dir".to_string(), "target/msrv-check".to_string()]);
+        out
+    };
+    let mut wasm_args = step("--target wasm32-unknown-unknown");
+    for spec in WORKSPACE_CRATES.iter().filter(|c| c.wasm_compatible) {
+        wasm_args.extend(["-p".to_string(), spec.pkg_name.to_string()]);
     }
     vec![
         (
             "workspace (excl. xtask)",
-            s(&[
-                &tc,
-                "check",
-                "--locked",
-                "--workspace",
-                "--exclude",
-                "xtask",
-                "--all-targets",
-                "--all-features",
-                "--target-dir",
-                "target/msrv-check",
-            ]),
+            step("--workspace --exclude xtask --all-targets --all-features"),
         ),
-        (
-            "xtask (isolated)",
-            s(&[
-                &tc,
-                "check",
-                "--locked",
-                "-p",
-                "xtask",
-                "--all-targets",
-                "--target-dir",
-                "target/msrv-check",
-            ]),
-        ),
+        ("xtask (isolated)", step("-p xtask --all-targets")),
         (
             "liminika-llm minimal",
-            s(&[
-                &tc,
-                "check",
-                "--locked",
-                "-p",
-                "liminika-llm",
-                "--no-default-features",
-                "--all-targets",
-                "--target-dir",
-                "target/msrv-check",
-            ]),
+            step("-p liminika-llm --no-default-features --all-targets"),
         ),
         (
             "liminika-kit minimal",
-            s(&[
-                &tc,
-                "check",
-                "--locked",
-                "-p",
-                "liminika-kit",
-                "--no-default-features",
-                "--all-targets",
-                "--target-dir",
-                "target/msrv-check",
-            ]),
+            step("-p liminika-kit --no-default-features --all-targets"),
         ),
         ("wasm32-unknown-unknown crates", wasm_args),
     ]
+}
+
+fn run_cmd_stdout(bin: &str, args: &[&str], root: &Path) -> Result<String, String> {
+    let out = Command::new(bin)
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to execute `{bin} {}`: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`{bin} {}` failed (exit {:?})",
+            args.join(" "),
+            out.status.code()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn run_check_toolchains(root: &Path, update_stable: bool) -> Result<(), String> {
@@ -506,52 +397,38 @@ fn run_check_toolchains(root: &Path, update_stable: bool) -> Result<(), String> 
         }
     }
 
-    let stable_out = Command::new("rustc")
-        .args(["+stable", "--version"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("failed to execute `rustc +stable --version`: {e}"))?;
-    if !stable_out.status.success() {
-        return Err("active `+stable` toolchain is unavailable".to_string());
-    }
-    let stable_ver = String::from_utf8_lossy(&stable_out.stdout)
-        .trim()
-        .to_string();
+    let stable_ver = run_cmd_stdout("rustc", &["+stable", "--version"], root)
+        .map_err(|_| "active `+stable` toolchain is unavailable".to_string())?;
     println!("[toolchains] stable: {stable_ver}");
 
     let msrv_tc = format!("+{msrv}");
-    let msrv_out = Command::new("rustc")
-        .args([msrv_tc.as_str(), "--version"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("failed to execute `rustc +{msrv} --version`: {e}"))?;
-    if !msrv_out.status.success() {
-        return Err(format!(
-            "MSRV toolchain `{msrv}` (from root `Cargo.toml`) is not installed.\n  \
+    let msrv_ver =
+        run_cmd_stdout("rustc", &[msrv_tc.as_str(), "--version"], root).map_err(|_| {
+            format!(
+                "MSRV toolchain `{msrv}` (from root `Cargo.toml`) is not installed.\n  \
              Install it with:\n    \
              rustup toolchain install {msrv} --profile minimal\n    \
              rustup target add wasm32-unknown-unknown --toolchain {msrv}"
-        ));
-    }
-    let msrv_ver = String::from_utf8_lossy(&msrv_out.stdout).trim().to_string();
+            )
+        })?;
     println!("[toolchains] MSRV:   {msrv_ver}");
 
-    let wasm_targets = Command::new("rustup")
-        .args([
+    let targets = run_cmd_stdout(
+        "rustup",
+        &[
             "target",
             "list",
             "--installed",
             "--toolchain",
             msrv.as_str(),
-        ])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("failed to query installed targets for MSRV `{msrv}`: {e}"))?;
-    let wasm_ok = wasm_targets.status.success()
-        && String::from_utf8_lossy(&wasm_targets.stdout)
-            .lines()
-            .any(|l| l.trim() == "wasm32-unknown-unknown");
-    if !wasm_ok {
+        ],
+        root,
+    )
+    .unwrap_or_default();
+    if !targets
+        .lines()
+        .any(|l| l.trim() == "wasm32-unknown-unknown")
+    {
         return Err(format!(
             "MSRV `{msrv}` is missing target `wasm32-unknown-unknown`.\n  \
              Add it with:\n    \
@@ -605,6 +482,67 @@ fn emit_diagram(
     Ok(true)
 }
 
+fn run_fallible<T>(
+    res: Result<T, String>,
+    exit_code: &mut ExitCode,
+    printed_any: &mut bool,
+    sep_before: bool,
+) {
+    if sep_before && *printed_any {
+        println!();
+    }
+    if let Err(err) = res {
+        eprintln!("Error: {err}");
+        *exit_code = ExitCode::FAILURE;
+    }
+    *printed_any = true;
+}
+
+fn sync_all_maps(root: &Path, printed_any: bool) -> Result<(), String> {
+    let tree = scanner::RepoTree::scan(root)
+        .map_err(|e| format!("failed to scan repository tree: {e}"))?;
+    let abi_json = render::render_abi_manifest_json(root)?;
+    let targets = [
+        (
+            ARCHITECTURE_MAP_REL_PATH,
+            render::render_architecture_map_md(root, &tree),
+            "architecture map",
+        ),
+        (
+            VERIFICATION_MAP_REL_PATH,
+            render::render_verification_map_md(root),
+            "verification map",
+        ),
+        (
+            EXCISION_MAP_REL_PATH,
+            render::render_excision_map_md(root),
+            "excision map",
+        ),
+        (
+            BOUNDARY_CELL_MAP_REL_PATH,
+            render::render_boundary_cell_map_md(root),
+            "boundary cell map",
+        ),
+        (
+            ALLOWLIST_MAP_REL_PATH,
+            render::render_allowlist_map_md(root),
+            "allowlist map",
+        ),
+        (
+            ABI_MANIFEST_REL_PATH,
+            abi_json,
+            "C-ABI contract IR manifest",
+        ),
+    ];
+    for (rel, content, label) in targets {
+        emit_diagram(&content, Some(&root.join(rel)), label, printed_any)?;
+    }
+    if render::sync_design_rationale_sentinel(root)? {
+        println!("\nSynced allowlist summary sentinel in {DESIGN_RATIONALE_REL_PATH}");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args = match parse_args(env::args().skip(1)) {
         Ok(parsed) => parsed,
@@ -621,174 +559,97 @@ fn main() -> ExitCode {
     let root = repo_root();
     let mut exit_code = ExitCode::SUCCESS;
     let mut printed_any = false;
+    let ci_opts = CiLocalOptions {
+        full: args.full,
+        skip_deny: args.skip_deny,
+        eval: args.eval,
+        cuda: args.cuda,
+    };
 
     if args.fast {
-        if let Err(err) = ci_local::run_fast_inner_loop(&root) {
-            eprintln!("Error: {err}");
-            exit_code = ExitCode::FAILURE;
-        }
-        printed_any = true;
+        run_fallible(
+            ci_local::run_fast_inner_loop(&root),
+            &mut exit_code,
+            &mut printed_any,
+            false,
+        );
     }
-
     if args.sync_maps {
-        let tree = match scanner::RepoTree::scan(&root) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("Error: failed to scan repository tree: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let abi_json = match render::render_abi_manifest_json(&root) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Error: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let targets = [
-            (
-                ARCHITECTURE_MAP_REL_PATH,
-                render::render_architecture_map_md(&root, &tree),
-                "architecture map",
-            ),
-            (
-                VERIFICATION_MAP_REL_PATH,
-                render::render_verification_map_md(&root),
-                "verification map",
-            ),
-            (
-                EXCISION_MAP_REL_PATH,
-                render::render_excision_map_md(&root),
-                "excision map",
-            ),
-            (
-                BOUNDARY_CELL_MAP_REL_PATH,
-                render::render_boundary_cell_map_md(&root),
-                "boundary cell map",
-            ),
-            (
-                ALLOWLIST_MAP_REL_PATH,
-                render::render_allowlist_map_md(&root),
-                "allowlist map",
-            ),
-            (
-                ABI_MANIFEST_REL_PATH,
-                abi_json,
-                "C-ABI contract IR manifest",
-            ),
-        ];
-        for (rel, content, label) in targets {
-            let out_path = root.join(rel);
-            if let Err(e) = emit_diagram(&content, Some(&out_path), label, printed_any) {
-                eprintln!("Error: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-        match render::sync_design_rationale_sentinel(&root) {
-            Ok(true) => {
-                println!("\nSynced allowlist summary sentinel in {DESIGN_RATIONALE_REL_PATH}")
-            }
-            Ok(false) => {}
-            Err(e) => {
-                eprintln!("Error: {e}");
-                return ExitCode::FAILURE;
-            }
+        if let Err(e) = sync_all_maps(&root, printed_any) {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
         }
         printed_any = true;
     }
-
     if args.ci_local {
-        let opts = CiLocalOptions {
-            full: args.full,
-            skip_deny: args.skip_deny,
-            eval: args.eval,
-            cuda: args.cuda,
-        };
-        if let Err(err) = ci_local::run_ci_local(&root, opts) {
-            eprintln!("Error: {err}");
-            exit_code = ExitCode::FAILURE;
-        }
-        printed_any = true;
+        run_fallible(
+            ci_local::run_ci_local(&root, ci_opts),
+            &mut exit_code,
+            &mut printed_any,
+            false,
+        );
     }
-
     if args.verify_diff {
-        if printed_any {
-            println!();
-        }
-        let opts = CiLocalOptions {
-            full: args.full,
-            skip_deny: args.skip_deny,
-            eval: args.eval,
-            cuda: args.cuda,
-        };
-        if let Err(err) =
-            ci_local::run_verify_diff(&root, args.verify_diff_base.as_deref(), args.dry_run, opts)
-        {
-            eprintln!("Error: {err}");
-            exit_code = ExitCode::FAILURE;
-        }
-        printed_any = true;
+        run_fallible(
+            ci_local::run_verify_diff(
+                &root,
+                args.verify_diff_base.as_deref(),
+                args.dry_run,
+                ci_opts,
+            ),
+            &mut exit_code,
+            &mut printed_any,
+            true,
+        );
     }
-
     if args.fix {
         let mode = if args.check {
             FixMode::Check
         } else {
             FixMode::Apply
         };
-        match fix::run_fix(&root, mode) {
-            Ok(summary) => {
-                if mode == FixMode::Check && !summary.violations.is_empty() {
-                    exit_code = ExitCode::FAILURE;
-                }
-            }
-            Err(err) => {
-                eprintln!("Error: {err}");
+        let res = fix::run_fix(&root, mode).map(|s| {
+            if mode == FixMode::Check && !s.violations.is_empty() {
                 exit_code = ExitCode::FAILURE;
             }
-        }
-        printed_any = true;
+        });
+        run_fallible(res, &mut exit_code, &mut printed_any, false);
     }
-
     if args.check_copyleft {
         let violations = gates::check_copyleft_keywords(&root);
-        if !violations.is_empty() {
+        if violations.is_empty() {
+            println!("No copyleft or non-permissive license keywords detected (0 violations).");
+        } else {
             println!("Error: copyleft or non-permissive license keyword detected:");
             for v in violations {
                 println!("  {v}");
             }
             exit_code = ExitCode::FAILURE;
-        } else {
-            println!("No copyleft or non-permissive license keywords detected (0 violations).");
         }
         printed_any = true;
     }
-
     if let Some(ref crate_query) = args.check_crate {
         if printed_any {
             println!();
         }
         match gates::check_single_crate(&root, crate_query) {
+            Ok(report) if report.violations.is_empty() => println!(
+                "Single-crate check passed: `{}` ({}, role={}, profile={}, 0 violations).",
+                report.pkg_name,
+                report.dir,
+                report.role.as_str(),
+                report.envelope_profile.as_str()
+            ),
             Ok(report) => {
-                if report.violations.is_empty() {
-                    println!(
-                        "Single-crate check passed: `{}` ({}, role={}, profile={}, 0 violations).",
-                        report.pkg_name,
-                        report.dir,
-                        report.role.as_str(),
-                        report.envelope_profile.as_str()
-                    );
-                } else {
-                    println!(
-                        "Error: single-crate check failed for `{}` ({} violations):",
-                        report.pkg_name,
-                        report.violations.len()
-                    );
-                    for v in &report.violations {
-                        println!("  {v}");
-                    }
-                    exit_code = ExitCode::FAILURE;
+                println!(
+                    "Error: single-crate check failed for `{}` ({} violations):",
+                    report.pkg_name,
+                    report.violations.len()
+                );
+                for v in &report.violations {
+                    println!("  {v}");
                 }
+                exit_code = ExitCode::FAILURE;
             }
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -814,91 +675,77 @@ fn main() -> ExitCode {
         let tree = shared_tree.as_ref().expect("shared_tree scanned for check");
         let mut violations = gates::run_checks_with_tree(&root, tree);
         violations.extend(render::check_all_generated_artifacts_freshness(&root, tree));
-        if !violations.is_empty() {
-            println!("Error: architecture, purity, verification envelope, or hygiene violation:");
-            for v in violations {
-                println!("  {v}");
-            }
-            exit_code = ExitCode::FAILURE;
-        } else {
+        if violations.is_empty() {
             println!(
                 "All workspace DAG, zero-external-dep, #![no_std]/zero-float/domain-agnostic \
                  purity, verification envelope, map freshness, and file hygiene gates passed \
                  (0 violations)."
             );
-        }
-        printed_any = true;
-    }
-
-    if let Some(cpp_mode) = args.check_cpp {
-        if printed_any {
-            println!();
-        }
-        if let Err(err) = cpp_check::run_cpp_checks(&root, cpp_mode) {
-            eprintln!("Error: {err}");
+        } else {
+            println!("Error: architecture, purity, verification envelope, or hygiene violation:");
+            for v in violations {
+                println!("  {v}");
+            }
             exit_code = ExitCode::FAILURE;
         }
         printed_any = true;
     }
-
+    if let Some(cpp_mode) = args.check_cpp {
+        run_fallible(
+            cpp_check::run_cpp_checks(&root, cpp_mode),
+            &mut exit_code,
+            &mut printed_any,
+            true,
+        );
+    }
     if args.perf_radar {
-        if printed_any {
-            println!();
-        }
-        let radar_opts = perf_radar::PerfRadarOptions {
+        let opts = perf_radar::PerfRadarOptions {
             avx2: args.avx2,
             allow_approved_delta: args.allow_approved_delta,
         };
-        if let Err(err) = perf_radar::run_perf_radar(&root, radar_opts) {
-            eprintln!("Error: {err}");
-            exit_code = ExitCode::FAILURE;
-        }
-        printed_any = true;
+        run_fallible(
+            perf_radar::run_perf_radar(&root, opts),
+            &mut exit_code,
+            &mut printed_any,
+            true,
+        );
     }
-
     if args.check_unix {
-        if printed_any {
-            println!();
-        }
-        if let Err(err) = run_unix_clippy_check(&root) {
-            eprintln!("Error: {err}");
-            exit_code = ExitCode::FAILURE;
-        }
-        printed_any = true;
+        run_fallible(
+            run_unix_clippy_check(&root),
+            &mut exit_code,
+            &mut printed_any,
+            true,
+        );
     }
-
     if args.check_toolchains {
-        if printed_any {
-            println!();
-        }
-        if let Err(err) = run_check_toolchains(&root, args.update_stable) {
-            eprintln!("Error: {err}");
-            exit_code = ExitCode::FAILURE;
-        }
-        printed_any = true;
+        run_fallible(
+            run_check_toolchains(&root, args.update_stable),
+            &mut exit_code,
+            &mut printed_any,
+            true,
+        );
     }
-
     if args.hotspots {
         if printed_any {
             println!();
         }
-        let tree = shared_tree
-            .as_ref()
-            .expect("shared_tree scanned for hotspots");
-        print!("{}", render::format_hotspots(&root, tree));
+        print!(
+            "{}",
+            render::format_hotspots(&root, shared_tree.as_ref().expect("tree"))
+        );
         printed_any = true;
     }
-
     if args.mermaid_workspace {
         let tree = shared_tree
             .as_ref()
             .expect("shared_tree scanned for mermaid");
-        let is_markdown = args
+        let is_md = args
             .output
             .as_deref()
             .and_then(|p| p.extension().and_then(|e| e.to_str()))
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-        let rendered = if is_markdown {
+        let rendered = if is_md {
             render::render_architecture_map_md(&root, tree)
         } else {
             render::render_mermaid_workspace(&root, tree)
@@ -914,51 +761,30 @@ fn main() -> ExitCode {
         }
         printed_any = true;
     }
-
     if let Some((ref json_path, ref md_path)) = args.render_benchmarks {
-        if printed_any {
-            println!();
-        }
-        match render::render_benchmarks_file(json_path, md_path, args.bench_id.as_deref()) {
-            Ok((id, render::BenchmarkRenderStatus::Updated)) => {
-                println!(
-                    "Rendered benchmark block `{id}` into {}",
-                    md_path.to_string_lossy().replace('\\', "/")
-                );
-            }
-            Ok((id, render::BenchmarkRenderStatus::Unchanged)) => {
-                println!(
-                    "Benchmark block `{id}` in {} is already up to date (unchanged).",
-                    md_path.to_string_lossy().replace('\\', "/")
-                );
-            }
-            Err(err) => {
-                eprintln!("Error: {err}");
-                exit_code = ExitCode::FAILURE;
-            }
-        }
-        printed_any = true;
+        let res = render::render_benchmarks_file(json_path, md_path, args.bench_id.as_deref()).map(
+            |(id, st)| {
+                let p = md_path.to_string_lossy().replace('\\', "/");
+                match st {
+                    render::BenchmarkRenderStatus::Updated => {
+                        println!("Rendered benchmark block `{id}` into {p}")
+                    }
+                    render::BenchmarkRenderStatus::Unchanged => {
+                        println!("Benchmark block `{id}` in {p} is already up to date (unchanged).")
+                    }
+                }
+            },
+        );
+        run_fallible(res, &mut exit_code, &mut printed_any, true);
     }
-
     if let Some((ref json_path, ref md_path)) = args.check_benchmarks {
-        if printed_any {
-            println!();
-        }
-        match render::check_benchmarks_file(json_path, md_path, args.bench_id.as_deref()) {
-            Ok(id) => {
-                println!(
-                    "Benchmark freshness passed: `{id}` in {} matches JSON verbatim.",
-                    md_path.to_string_lossy().replace('\\', "/")
-                );
-            }
-            Err(err) => {
-                eprintln!("Error: {err}");
-                exit_code = ExitCode::FAILURE;
-            }
-        }
-        printed_any = true;
+        let res =
+            render::check_benchmarks_file(json_path, md_path, args.bench_id.as_deref()).map(|id| {
+                let p = md_path.to_string_lossy().replace('\\', "/");
+                println!("Benchmark freshness passed: `{id}` in {p} matches JSON verbatim.");
+            });
+        run_fallible(res, &mut exit_code, &mut printed_any, true);
     }
-
     for (enabled, label, rendered) in [
         (
             args.verification_map,
@@ -1006,7 +832,6 @@ fn main() -> ExitCode {
             printed_any = true;
         }
     }
-
     if let Some(ref query) = args.why_locus {
         if printed_any {
             println!();
@@ -1014,18 +839,9 @@ fn main() -> ExitCode {
         print!("{}", gates::query_why_locus(query));
         printed_any = true;
     }
-
     if args.audit_dead {
-        if printed_any {
-            println!();
-        }
-        match gates::run_dead_audit(&root, args.with_rustc) {
-            Ok(report) => print!("{report}"),
-            Err(err) => {
-                eprintln!("Error: {err}");
-                exit_code = ExitCode::FAILURE;
-            }
-        }
+        let res = gates::run_dead_audit(&root, args.with_rustc).map(|r| print!("{r}"));
+        run_fallible(res, &mut exit_code, &mut printed_any, true);
     }
 
     exit_code

@@ -12,10 +12,7 @@ use crate::envelope::{
     AbstractionFamily, BoundaryRole, CrateSpec, LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
     RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
 };
-use crate::scanner::{
-    ParsedRustFile, RepoTree, iter_idents, line_number_at, parse_manifest_deps, read_ident,
-    skip_balanced_delim, skip_ws,
-};
+use crate::scanner::{ParsedRustFile, RepoTree, iter_idents, line_number_at, parse_manifest_deps};
 
 struct LockPackage {
     name: String,
@@ -398,8 +395,8 @@ fn scan_adapter_lib_feature_gates_parsed(
     violations
 }
 
-/// Scans `raw_source` (after stripping comments and string literals) for any `std::<module_name>`
-/// path or braced import such as `use std::{fs};` / `use std::{io, net::TcpStream};`.
+/// Scans `raw_source` via `RustIr` for any `std::<module_name>` path or braced import such as
+/// `use std::{fs};` / `use std::{io, net::TcpStream};`.
 #[cfg(test)]
 pub fn scan_disallowed_std_module_in_source(
     raw_source: &str,
@@ -409,60 +406,28 @@ pub fn scan_disallowed_std_module_in_source(
     gate_label: &str,
 ) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
-    scan_disallowed_std_module_in_code(
-        parsed.full_code(),
-        rel_path,
-        crate_dir,
-        module_name,
-        gate_label,
-    )
+    scan_disallowed_std_module_parsed(&parsed, true, rel_path, crate_dir, module_name, gate_label)
 }
 
-fn scan_disallowed_std_module_in_code(
-    code: &str,
+fn scan_disallowed_std_module_parsed(
+    parsed: &ParsedRustFile,
+    include_tests: bool,
     rel_path: &str,
     crate_dir: &str,
     module_name: &str,
     gate_label: &str,
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-
-    for (offset, ident) in iter_idents(code) {
-        if ident != "std" {
-            continue;
-        }
-        let mut pos = skip_ws(bytes, offset + ident.len());
-        if pos + 1 >= n || bytes[pos] != b':' || bytes[pos + 1] != b':' {
-            continue;
-        }
-        pos = skip_ws(bytes, pos + 2);
-        if pos >= n {
-            continue;
-        }
-        if let Some((next_ident, _)) = read_ident(code, pos) {
-            if next_ident == module_name {
-                let lineno = line_number_at(code, offset);
-                violations.push(format!(
-                    "{gate_label}: {rel_path}:{lineno}: `std::{module_name}` is forbidden in \
-                     `{crate_dir}`"
-                ));
-            }
-        } else if bytes[pos] == b'{' {
-            let end = skip_balanced_delim(bytes, pos, b'{', b'}');
-            for (rel_off, group_ident) in iter_idents(&code[pos..end]) {
-                if group_ident == module_name {
-                    let lineno = line_number_at(code, pos + rel_off);
-                    violations.push(format!(
-                        "{gate_label}: {rel_path}:{lineno}: braced `std::{{...{module_name}...}}` \
-                         import is forbidden in `{crate_dir}`"
-                    ));
-                }
+    for (lineno, sub, _, _) in parsed.ir.iter_std_cap_refs(&parsed.source, include_tests) {
+        if sub == module_name {
+            let msg = format!(
+                "{gate_label}: {rel_path}:{lineno}: `std::{module_name}` is forbidden in `{crate_dir}`"
+            );
+            if !violations.contains(&msg) {
+                violations.push(msg);
             }
         }
     }
-
     violations
 }
 
@@ -550,13 +515,11 @@ pub fn check_single_crate_capabilities_and_roles(
             continue;
         };
         let in_src = rel.starts_with(&src_prefix) && !rel.contains("/tests/");
-        let full_code = parsed.full_code();
-        let prod = parsed.prod_code();
-
         // 1. Whole-crate `zero_fs` (including `tests/` and `#[cfg(test)]`; `src/` also checked by EA-01).
         if spec.zero_fs {
-            violations.extend(scan_disallowed_std_module_in_code(
-                full_code,
+            violations.extend(scan_disallowed_std_module_parsed(
+                &parsed,
+                true,
                 rel,
                 spec.dir,
                 "fs",
@@ -566,38 +529,25 @@ pub fn check_single_crate_capabilities_and_roles(
 
         // 2. Role-scoped `std::net` air-gap (including tests for Abstraction/Interpretation;
         //    production `src/` capabilities `fs`/`net`/`time`/`process`/`os`/`env` run once in EA-01).
-        match spec.boundary_role {
-            BoundaryRole::Abstraction | BoundaryRole::Interpretation => {
-                violations.extend(scan_disallowed_std_module_in_code(
-                    full_code,
-                    rel,
-                    spec.dir,
-                    "net",
-                    "Boundary-role std::net air-gap gate",
-                ));
+        let check_net = match spec.boundary_role {
+            BoundaryRole::Abstraction | BoundaryRole::Interpretation => Some(true),
+            BoundaryRole::Realization
+                if in_src && !spec.allowed_std_net_src_files.contains(&rel) =>
+            {
+                Some(true)
             }
-            BoundaryRole::Realization => {
-                if in_src && !spec.allowed_std_net_src_files.contains(&rel) {
-                    violations.extend(scan_disallowed_std_module_in_code(
-                        full_code,
-                        rel,
-                        spec.dir,
-                        "net",
-                        "Boundary-role std::net air-gap gate",
-                    ));
-                }
-            }
-            BoundaryRole::Envelope => {
-                if in_src {
-                    violations.extend(scan_disallowed_std_module_in_code(
-                        prod,
-                        rel,
-                        spec.dir,
-                        "net",
-                        "Boundary-role std::net air-gap gate",
-                    ));
-                }
-            }
+            BoundaryRole::Envelope if in_src => Some(false),
+            _ => None,
+        };
+        if let Some(include_tests) = check_net {
+            violations.extend(scan_disallowed_std_module_parsed(
+                &parsed,
+                include_tests,
+                rel,
+                spec.dir,
+                "net",
+                "Boundary-role std::net air-gap gate",
+            ));
         }
     }
 
@@ -634,8 +584,9 @@ pub fn scan_disallowed_std_process_in_source(
     crate_dir: &str,
 ) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
-    scan_disallowed_std_module_in_code(
-        parsed.prod_code(),
+    scan_disallowed_std_module_parsed(
+        &parsed,
+        false,
         rel_path,
         crate_dir,
         "process",
@@ -706,6 +657,25 @@ pub fn validate_relative_topology_edges(
     violations
 }
 
+fn scan_rank2_thin_shell_rank0_cut_code(
+    code: &str,
+    rel_path: &str,
+    rank0_idents: &[&str],
+) -> Vec<String> {
+    iter_idents(code)
+        .into_iter()
+        .filter(|&(_, ident)| rank0_idents.contains(&ident))
+        .map(|(offset, ident)| {
+            let lineno = line_number_at(code, offset);
+            format!(
+                "Relative topology Law R2: Rank 2 thin-shell `{rel_path}:{lineno}` must not \
+                 directly reference Rank 0 abstraction crate `{ident}` (route through a Rank 1 \
+                 Interpretation module)"
+            )
+        })
+        .collect()
+}
+
 /// Scans a `Rank 2` thin-shell file for Law R2 violations: direct `use` or path references to any
 /// `Rank 0` abstraction crate identifier (`liminika_{liminal,kernel,core,projection}`).
 #[cfg(test)]
@@ -715,19 +685,7 @@ pub fn scan_rank2_thin_shell_rank0_cut(
     rank0_idents: &[&str],
 ) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
-    let code = parsed.prod_code();
-    let mut violations = Vec::new();
-    for (offset, ident) in iter_idents(code) {
-        if rank0_idents.contains(&ident) {
-            let lineno = line_number_at(code, offset);
-            violations.push(format!(
-                "Relative topology Law R2: Rank 2 thin-shell `{rel_path}:{lineno}` must not \
-                 directly reference Rank 0 abstraction crate `{ident}` (route through a Rank 1 \
-                 Interpretation module)"
-            ));
-        }
-    }
-    violations
+    scan_rank2_thin_shell_rank0_cut_code(parsed.prod_code(), rel_path, rank0_idents)
 }
 
 /// Enforces auto-computed Relative Topology Laws R1, R2, and R3 for a single `System` crate.
@@ -788,17 +746,11 @@ pub fn check_single_crate_relative_topology(
                 continue;
             }
             if let Ok(parsed) = tree.parsed_rust(repo_root, shell_rel) {
-                let code = parsed.prod_code();
-                for (offset, ident) in iter_idents(code) {
-                    if rank0_idents.contains(&ident) {
-                        let lineno = line_number_at(code, offset);
-                        violations.push(format!(
-                            "Relative topology Law R2: Rank 2 thin-shell `{shell_rel}:{lineno}` \
-                             must not directly reference Rank 0 abstraction crate `{ident}` (route \
-                             through a Rank 1 Interpretation module)"
-                        ));
-                    }
-                }
+                violations.extend(scan_rank2_thin_shell_rank0_cut_code(
+                    parsed.prod_code(),
+                    shell_rel,
+                    &rank0_idents,
+                ));
             }
         }
     }
@@ -835,8 +787,9 @@ pub fn check_capabilities_and_boundary_roles(repo_root: &Path, tree: &RepoTree) 
             continue;
         }
         if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
-            violations.extend(scan_disallowed_std_module_in_code(
-                parsed.full_code(),
+            violations.extend(scan_disallowed_std_module_parsed(
+                &parsed,
+                true,
                 rel,
                 "examples/benches",
                 "net",

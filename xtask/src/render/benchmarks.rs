@@ -314,58 +314,20 @@ pub fn splice_benchmark_sentinel(
     bench_id: &str,
     rendered_body: &str,
 ) -> Result<String, String> {
-    let begin_marker = format!("<!-- BEGIN:AUTO_BENCH:{bench_id} -->");
-    let end_marker = format!("<!-- END:AUTO_BENCH:{bench_id} -->");
-
-    let begin_matches: Vec<usize> = target_md
-        .match_indices(&begin_marker)
-        .map(|(idx, _)| idx)
-        .collect();
-    let end_matches: Vec<usize> = target_md
-        .match_indices(&end_marker)
-        .map(|(idx, _)| idx)
-        .collect();
-
-    if begin_matches.len() != 1 {
-        return Err(format!(
-            "expected exactly 1 `{begin_marker}` sentinel, found {}",
-            begin_matches.len()
-        ));
-    }
-    if end_matches.len() != 1 {
-        return Err(format!(
-            "expected exactly 1 `{end_marker}` sentinel, found {}",
-            end_matches.len()
-        ));
-    }
-    let begin_idx = begin_matches[0];
-    let end_idx = end_matches[0];
-    let after_begin = begin_idx + begin_marker.len();
-    if end_idx < after_begin {
-        return Err(format!(
-            "sentinel `{end_marker}` appears before `{begin_marker}`"
-        ));
-    }
-
-    let prefix = &target_md[..after_begin];
-    let suffix = &target_md[end_idx..];
-    let body_trimmed = rendered_body.trim_end_matches('\n');
-    let mut out = String::with_capacity(prefix.len() + body_trimmed.len() + suffix.len() + 4);
-    out.push_str(prefix);
-    out.push('\n');
-    out.push_str(body_trimmed);
-    out.push('\n');
-    out.push_str(suffix);
-    Ok(out)
+    super::splice_sentinel_block(
+        target_md,
+        &format!("<!-- BEGIN:AUTO_BENCH:{bench_id} -->"),
+        &format!("<!-- END:AUTO_BENCH:{bench_id} -->"),
+        rendered_body,
+    )
 }
 
-/// Reads `json_path` and splices the deterministic Markdown table into `target_md_path` strictly
-/// between matching `AUTO_BENCH` sentinels (preserving mtime when unchanged).
-pub fn render_benchmarks_file(
+fn prepare_benchmark_splice(
     json_path: &Path,
     target_md_path: &Path,
     id_override: Option<&str>,
-) -> Result<(String, BenchmarkRenderStatus), String> {
+    cr_err: String,
+) -> Result<(String, String, String), String> {
     let json_text = fs::read_to_string(json_path).map_err(|e| {
         format!(
             "failed to read benchmark JSON `{}`: {e}",
@@ -379,10 +341,7 @@ pub fn render_benchmarks_file(
         )
     })?;
     if target_md.contains('\r') {
-        return Err(format!(
-            "target Markdown `{}` contains CR (`\\r`); normalize to LF first",
-            target_md_path.display()
-        ));
+        return Err(cr_err);
     }
     let stem = json_path
         .file_stem()
@@ -390,6 +349,25 @@ pub fn render_benchmarks_file(
         .unwrap_or("bench");
     let (bench_id, body) = render_benchmark_block_from_json(&json_text, id_override, stem)?;
     let expected = splice_benchmark_sentinel(&target_md, &bench_id, &body)?;
+    Ok((bench_id, target_md, expected))
+}
+
+/// Reads `json_path` and splices the deterministic Markdown table into `target_md_path` strictly
+/// between matching `AUTO_BENCH` sentinels (preserving mtime when unchanged).
+pub fn render_benchmarks_file(
+    json_path: &Path,
+    target_md_path: &Path,
+    id_override: Option<&str>,
+) -> Result<(String, BenchmarkRenderStatus), String> {
+    let (bench_id, target_md, expected) = prepare_benchmark_splice(
+        json_path,
+        target_md_path,
+        id_override,
+        format!(
+            "target Markdown `{}` contains CR (`\\r`); normalize to LF first",
+            target_md_path.display()
+        ),
+    )?;
     if expected == target_md {
         return Ok((bench_id, BenchmarkRenderStatus::Unchanged));
     }
@@ -409,30 +387,15 @@ pub fn check_benchmarks_file(
     target_md_path: &Path,
     id_override: Option<&str>,
 ) -> Result<String, String> {
-    let json_text = fs::read_to_string(json_path).map_err(|e| {
+    let (bench_id, target_md, expected) = prepare_benchmark_splice(
+        json_path,
+        target_md_path,
+        id_override,
         format!(
-            "failed to read benchmark JSON `{}`: {e}",
-            json_path.display()
-        )
-    })?;
-    let target_md = fs::read_to_string(target_md_path).map_err(|e| {
-        format!(
-            "failed to read target Markdown `{}`: {e}",
-            target_md_path.display()
-        )
-    })?;
-    if target_md.contains('\r') {
-        return Err(format!(
             "Benchmark freshness gate: `{}` contains CR (`\\r`)",
             target_md_path.display()
-        ));
-    }
-    let stem = json_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("bench");
-    let (bench_id, body) = render_benchmark_block_from_json(&json_text, id_override, stem)?;
-    let expected = splice_benchmark_sentinel(&target_md, &bench_id, &body)?;
+        ),
+    )?;
     if target_md != expected {
         return Err(format!(
             "Benchmark freshness gate: `{}` sentinel `{bench_id}` is stale; regenerate with \

@@ -78,8 +78,8 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 - **Position**: Ring `2. Envelope <-> System` | Branch `StaticEnvelope` | Axis `Envelope` | Domain `Envelope` | Crate `xtask`
 - **RuleMask**: `forbid(unsafe_code), declassify == 5, NoStringError`
 - **Boundary Duality**: Admits audited FFI thin shell and explicit declassify gate; rejects unsafe leaks and string-bearing security errors
-- **Positive Witness**: [`positive_and_negative_controls_for_unsafe_constitution_and_allow_gate`](../../xtask/src/gates/unsafe_constitution.rs)
-- **Veto Witness**: [`positive_and_negative_controls_for_declassify_constitution_and_security_errors`](../../xtask/src/gates/confinement_constitution.rs)
+- **Positive Witness**: [`positive_and_negative_controls_for_unsafe_constitution_and_allow_gate`](../../xtask/src/gates/constitution.rs)
+- **Veto Witness**: [`positive_and_negative_controls_for_declassify_constitution_and_security_errors`](../../xtask/src/gates/constitution.rs)
 
 ### <a id="cell-r0-lacuna-clearance"></a>`CELL-05` — Acyclic 4-Value Lacuna Semilattice & Affine Clearance Mint
 

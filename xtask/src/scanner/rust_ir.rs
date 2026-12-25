@@ -121,6 +121,10 @@ pub struct TypeDefSpan {
     pub is_enum: bool,
     /// `true` when preceded by `pub` (including `pub(...)`).
     pub is_pub: bool,
+    /// `true` strictly when preceded by unrestricted `pub` (not `pub(crate)` / `pub(super)`).
+    pub is_unrestricted_pub: bool,
+    /// `true` when carrying an attached `#[non_exhaustive]` outer attribute.
+    pub has_non_exhaustive: bool,
     /// Short trait names extracted from attached `#[derive(...)]` and `#[cfg_attr(..., derive(...))]`.
     pub derives: Vec<String>,
     /// Opening delimiter token index (`{` or `(`) when a body exists.
@@ -155,6 +159,41 @@ pub struct RustIr {
     pub cfg_test_spans: Vec<(usize, usize)>,
     /// Fail-closed lexical or delimiter-balance errors detected during parsing.
     pub parse_errors: Vec<IrError>,
+}
+
+#[inline]
+fn tok_leaf(kind: TokKind, start: usize, end: usize, line: usize) -> Token {
+    Token {
+        kind,
+        start,
+        end,
+        line,
+        pair: None,
+    }
+}
+
+#[inline]
+fn copy_tok_bytes(src_bytes: &[u8], out: &mut [u8], tok: Token) {
+    let start =
+        if tok.kind == TokKind::Ident && src_bytes.get(tok.start..tok.start + 2) == Some(b"r#") {
+            tok.start + 2
+        } else {
+            tok.start
+        };
+    let end = tok.end.min(src_bytes.len());
+    for pos in start..end {
+        if src_bytes[pos] != b'\n' {
+            out[pos] = src_bytes[pos];
+        }
+    }
+}
+
+#[inline]
+fn newline_blank_buf(src_bytes: &[u8]) -> Vec<u8> {
+    src_bytes
+        .iter()
+        .map(|&b| if b == b'\n' { b'\n' } else { b' ' })
+        .collect()
 }
 
 fn is_raw_str_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
@@ -464,13 +503,7 @@ impl RustIr {
                         message: "unclosed raw string literal".to_string(),
                     });
                 }
-                tokens.push(Token {
-                    kind: TokKind::StrLit,
-                    start: start_off,
-                    end: j,
-                    line: start_line,
-                    pair: None,
-                });
+                tokens.push(tok_leaf(TokKind::StrLit, start_off, j, start_line));
                 i = j;
                 continue;
             }
@@ -511,13 +544,7 @@ impl RustIr {
                         message: "unclosed string literal".to_string(),
                     });
                 }
-                tokens.push(Token {
-                    kind: TokKind::StrLit,
-                    start: start_off,
-                    end: j,
-                    line: start_line,
-                    pair: None,
-                });
+                tokens.push(tok_leaf(TokKind::StrLit, start_off, j, start_line));
                 i = j;
                 continue;
             }
@@ -552,13 +579,7 @@ impl RustIr {
                     }
                 }
                 if let Some(end_pos) = parsed_char {
-                    tokens.push(Token {
-                        kind: TokKind::CharLit,
-                        start: start_off,
-                        end: end_pos,
-                        line: start_line,
-                        pair: None,
-                    });
+                    tokens.push(tok_leaf(TokKind::CharLit, start_off, end_pos, start_line));
                     i = end_pos;
                     continue;
                 }
@@ -567,13 +588,7 @@ impl RustIr {
                     while j < n && is_ident_cont(bytes[j]) {
                         j += 1;
                     }
-                    tokens.push(Token {
-                        kind: TokKind::Lifetime,
-                        start: start_off,
-                        end: j,
-                        line: start_line,
-                        pair: None,
-                    });
+                    tokens.push(tok_leaf(TokKind::Lifetime, start_off, j, start_line));
                     i = j;
                     continue;
                 }
@@ -585,13 +600,7 @@ impl RustIr {
                 while j < n && is_ident_cont(bytes[j]) {
                     j += 1;
                 }
-                tokens.push(Token {
-                    kind: TokKind::Ident,
-                    start: start_off,
-                    end: j,
-                    line,
-                    pair: None,
-                });
+                tokens.push(tok_leaf(TokKind::Ident, start_off, j, line));
                 i = j;
                 continue;
             }
@@ -602,13 +611,7 @@ impl RustIr {
                 while j < n && is_ident_cont(bytes[j]) {
                     j += 1;
                 }
-                tokens.push(Token {
-                    kind: TokKind::Ident,
-                    start: start_off,
-                    end: j,
-                    line,
-                    pair: None,
-                });
+                tokens.push(tok_leaf(TokKind::Ident, start_off, j, line));
                 i = j;
                 continue;
             }
@@ -619,25 +622,13 @@ impl RustIr {
                 while j < n && (is_ident_cont(bytes[j]) || bytes[j] == b'_') {
                     j += 1;
                 }
-                tokens.push(Token {
-                    kind: TokKind::Number,
-                    start: start_off,
-                    end: j,
-                    line,
-                    pair: None,
-                });
+                tokens.push(tok_leaf(TokKind::Number, start_off, j, line));
                 i = j;
                 continue;
             }
             // Double colon `::`
             if b == b':' && i + 1 < n && bytes[i + 1] == b':' {
-                tokens.push(Token {
-                    kind: TokKind::DoubleColon,
-                    start: i,
-                    end: i + 2,
-                    line,
-                    pair: None,
-                });
+                tokens.push(tok_leaf(TokKind::DoubleColon, i, i + 2, line));
                 i += 2;
                 continue;
             }
@@ -655,13 +646,7 @@ impl RustIr {
                 let tok_idx = tokens.len();
                 if is_open {
                     stack.push((tok_idx, kind));
-                    tokens.push(Token {
-                        kind,
-                        start: i,
-                        end: i + 1,
-                        line,
-                        pair: None,
-                    });
+                    tokens.push(tok_leaf(kind, i, i + 1, line));
                 } else {
                     let expected = match kind {
                         TokKind::CloseBrace => TokKind::OpenBrace,
@@ -689,13 +674,7 @@ impl RustIr {
                                     b as char, tokens[open_idx].line
                                 ),
                             });
-                            tokens.push(Token {
-                                kind,
-                                start: i,
-                                end: i + 1,
-                                line,
-                                pair: None,
-                            });
+                            tokens.push(tok_leaf(kind, i, i + 1, line));
                         }
                         None => {
                             errors.push(IrError {
@@ -703,13 +682,7 @@ impl RustIr {
                                 byte_offset: i,
                                 message: format!("unexpected unmatched closing `{}`", b as char),
                             });
-                            tokens.push(Token {
-                                kind,
-                                start: i,
-                                end: i + 1,
-                                line,
-                                pair: None,
-                            });
+                            tokens.push(tok_leaf(kind, i, i + 1, line));
                         }
                     }
                 }
@@ -718,13 +691,7 @@ impl RustIr {
             }
             // Any other ASCII punctuation or non-ASCII UTF-8 char
             let step = source[i..].chars().next().map_or(1, char::len_utf8);
-            tokens.push(Token {
-                kind: TokKind::Punct(b),
-                start: i,
-                end: i + step,
-                line,
-                pair: None,
-            });
+            tokens.push(tok_leaf(TokKind::Punct(b), i, i + step, line));
             i += step;
         }
 
@@ -794,12 +761,7 @@ impl RustIr {
         include_attrs: bool,
     ) -> String {
         let src_bytes = source.as_bytes();
-        let mut out = vec![b' '; src_bytes.len()];
-        for (idx, &b) in src_bytes.iter().enumerate() {
-            if b == b'\n' {
-                out[idx] = b'\n';
-            }
-        }
+        let mut out = newline_blank_buf(src_bytes);
         let n = self.tokens.len();
         let mut i = 0usize;
         while i < n {
@@ -826,19 +788,7 @@ impl RustIr {
                 i += 1;
                 continue;
             }
-            let start = if tok.kind == TokKind::Ident
-                && src_bytes.get(tok.start..tok.start + 2) == Some(b"r#")
-            {
-                tok.start + 2
-            } else {
-                tok.start
-            };
-            let end = tok.end.min(src_bytes.len());
-            for pos in start..end {
-                if src_bytes[pos] != b'\n' {
-                    out[pos] = src_bytes[pos];
-                }
-            }
+            copy_tok_bytes(src_bytes, &mut out, tok);
             i += 1;
         }
         String::from_utf8(out).unwrap_or_default()
@@ -851,31 +801,12 @@ impl RustIr {
             return String::new();
         }
         let src_bytes = source.as_bytes();
-        let mut out = vec![b' '; src_bytes.len()];
-        for (idx, &b) in src_bytes.iter().enumerate() {
-            if b == b'\n' {
-                out[idx] = b'\n';
-            }
-        }
+        let mut out = newline_blank_buf(src_bytes);
         for &tok in &self.tokens {
-            if !self.is_in_cfg_test(tok.start) {
-                continue;
-            }
-            if matches!(tok.kind, TokKind::StrLit | TokKind::CharLit) {
-                continue;
-            }
-            let start = if tok.kind == TokKind::Ident
-                && src_bytes.get(tok.start..tok.start + 2) == Some(b"r#")
+            if self.is_in_cfg_test(tok.start)
+                && !matches!(tok.kind, TokKind::StrLit | TokKind::CharLit)
             {
-                tok.start + 2
-            } else {
-                tok.start
-            };
-            let end = tok.end.min(src_bytes.len());
-            for pos in start..end {
-                if src_bytes[pos] != b'\n' {
-                    out[pos] = src_bytes[pos];
-                }
+                copy_tok_bytes(src_bytes, &mut out, tok);
             }
         }
         String::from_utf8(out).unwrap_or_default()
@@ -1040,11 +971,13 @@ impl RustIr {
                 let name = self.ident_text(self.tokens[i + 1], source).to_string();
                 let line = tok.line;
                 let mut is_pub = false;
+                let mut is_unrestricted_pub = false;
                 let mut header_start_byte = tok.start;
                 if i >= 1 {
                     let prev = self.tokens[i - 1];
                     if prev.kind == TokKind::Ident && &source[prev.start..prev.end] == "pub" {
                         is_pub = true;
+                        is_unrestricted_pub = true;
                         header_start_byte = prev.start;
                     } else if prev.kind == TokKind::CloseParen
                         && let Some(open_p) = prev.pair
@@ -1060,6 +993,7 @@ impl RustIr {
                 // Walk backwards across consecutive outer attributes immediately before the item.
                 let mut attr_floor = header_start_byte;
                 let mut derives = Vec::new();
+                let mut has_non_exhaustive = false;
                 for attr in attrs.iter().rev() {
                     if attr.is_inner || attr.end_byte > attr_floor {
                         continue;
@@ -1073,6 +1007,9 @@ impl RustIr {
                         break;
                     }
                     attr_floor = attr.start_byte;
+                    if attr.compact == "[non_exhaustive]" {
+                        has_non_exhaustive = true;
+                    }
                     collect_derives_from_compact_attr(&attr.compact, &mut derives);
                 }
 
@@ -1126,6 +1063,8 @@ impl RustIr {
                     line,
                     is_enum,
                     is_pub,
+                    is_unrestricted_pub,
+                    has_non_exhaustive,
                     derives,
                     body_open_tok,
                     body_close_tok,
@@ -1137,15 +1076,76 @@ impl RustIr {
         out
     }
 
-    /// Extracts all flattened `use` paths from production (non-`#[cfg(test)]`) code, expanding
-    /// arbitrarily nested `{ ... }` import trees and preserving `*` wildcards and `as` aliases.
-    /// Skips Rust 2024 `impl Trait + use<'a>` precise-capture bounds and `r#use` identifiers.
-    pub fn extract_prod_use_paths(&self, source: &str) -> Vec<UsePathEntry> {
+    /// Extracts ordered named field identifiers from a production `struct <struct_name> { ... }`
+    /// definition (skipping outer attributes and visibility qualifiers).
+    pub fn extract_struct_field_names(
+        &self,
+        source: &str,
+        struct_name: &str,
+    ) -> Option<Vec<String>> {
+        let def = self
+            .extract_prod_type_defs(source)
+            .into_iter()
+            .find(|d| !d.is_enum && d.name == struct_name)?;
+        let (bo, bc) = (def.body_open_tok?, def.body_close_tok?);
+        if self.tokens[bo].kind != TokKind::OpenBrace {
+            return Some(Vec::new());
+        }
+        let mut fields = Vec::new();
+        let mut i = bo + 1;
+        let mut expect_field_name = true;
+        while i < bc {
+            let tok = self.tokens[i];
+            if tok.kind == TokKind::Punct(b'#')
+                && self.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
+                && let Some(ac) = self.tokens[i + 1].pair
+            {
+                i = ac + 1;
+                continue;
+            }
+            if expect_field_name {
+                if tok.kind == TokKind::Ident {
+                    let txt = self.ident_text(tok, source);
+                    if txt == "pub" {
+                        i += 1;
+                        if i < bc
+                            && self.tokens[i].kind == TokKind::OpenParen
+                            && let Some(cp) = self.tokens[i].pair
+                        {
+                            i = cp + 1;
+                        }
+                        continue;
+                    }
+                    if i + 1 < bc && self.tokens[i + 1].kind == TokKind::Punct(b':') {
+                        fields.push(txt.to_string());
+                        expect_field_name = false;
+                        i += 2;
+                        continue;
+                    }
+                }
+            } else {
+                match tok.kind {
+                    TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
+                        i = tok.pair.map_or(i + 1, |c| c + 1);
+                        continue;
+                    }
+                    TokKind::Punct(b',') => expect_field_name = true,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        Some(fields)
+    }
+
+    /// Extracts all flattened `use` paths from `source`, optionally including `#[cfg(test)]`
+    /// regions, expanding nested `{ ... }` trees and preserving `*` wildcards and `as` aliases.
+    pub fn extract_use_paths(&self, source: &str, include_tests: bool) -> Vec<UsePathEntry> {
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < self.tokens.len() {
             let tok = self.tokens[i];
-            if self.is_in_cfg_test(tok.start) {
+            if !include_tests && self.is_in_cfg_test(tok.start) {
                 i += 1;
                 continue;
             }
@@ -1183,6 +1183,11 @@ impl RustIr {
             i += 1;
         }
         out
+    }
+
+    /// Extracts all flattened `use` paths from production (non-`#[cfg(test)]`) code.
+    pub fn extract_prod_use_paths(&self, source: &str) -> Vec<UsePathEntry> {
+        self.extract_use_paths(source, false)
     }
 
     fn expand_use_tree(
@@ -1403,6 +1408,79 @@ impl RustIr {
             }
         }
         out
+    }
+
+    /// Extracts all `std::<sub>[::leaf]` references across both brace-expanded `use` items and
+    /// inline token paths (normalized across `r#` raw identifiers), optionally including test code.
+    pub fn iter_std_cap_refs(
+        &self,
+        source: &str,
+        include_tests: bool,
+    ) -> Vec<(usize, String, Option<String>, bool)> {
+        let mut out = Vec::new();
+        for entry in self.extract_use_paths(source, include_tests) {
+            if entry.segments.first().map(String::as_str) == Some("std")
+                && let Some(sub) = entry.segments.get(1)
+            {
+                let leaf = entry.segments.get(2).cloned();
+                out.push((entry.line, sub.clone(), leaf, entry.is_wildcard));
+            }
+        }
+        let n = self.tokens.len();
+        for i in 0..n.saturating_sub(2) {
+            let tok = self.tokens[i];
+            if (!include_tests && self.is_in_cfg_test(tok.start)) || tok.kind != TokKind::Ident {
+                continue;
+            }
+            if self.ident_text(tok, source) != "std" {
+                continue;
+            }
+            if i > 0 && self.tokens[i - 1].kind == TokKind::DoubleColon {
+                let prev_is_leading = i == 1
+                    || !matches!(
+                        self.tokens[i - 2].kind,
+                        TokKind::Ident | TokKind::CloseParen | TokKind::CloseBracket
+                    );
+                if !prev_is_leading {
+                    continue;
+                }
+            }
+            if self.tokens[i + 1].kind != TokKind::DoubleColon
+                || self.tokens[i + 2].kind != TokKind::Ident
+            {
+                continue;
+            }
+            // Braced `use std::<sub>::{...}` groups are already expanded above.
+            if i + 4 < n
+                && self.tokens[i + 3].kind == TokKind::DoubleColon
+                && self.tokens[i + 4].kind == TokKind::OpenBrace
+            {
+                continue;
+            }
+            let sub = self.ident_text(self.tokens[i + 2], source).to_string();
+            let leaf = if i + 4 < n
+                && self.tokens[i + 3].kind == TokKind::DoubleColon
+                && self.tokens[i + 4].kind == TokKind::Ident
+            {
+                Some(self.ident_text(self.tokens[i + 4], source).to_string())
+            } else {
+                None
+            };
+            let is_wildcard = i + 4 < n
+                && self.tokens[i + 3].kind == TokKind::DoubleColon
+                && self.tokens[i + 4].kind == TokKind::Punct(b'*');
+            out.push((tok.line, sub, leaf, is_wildcard));
+        }
+        out
+    }
+
+    /// Extracts all production `std::<sub>[::leaf]` references (Shared SSOT for Axiom `EA-01`
+    /// and the Static Zero-Use Ratchet).
+    pub fn iter_prod_std_cap_refs(
+        &self,
+        source: &str,
+    ) -> Vec<(usize, String, Option<String>, bool)> {
+        self.iter_std_cap_refs(source, false)
     }
 
     /// Detects multi-line or single-line `*const ... as *mut` casts in production code via the

@@ -358,48 +358,53 @@ fn run_formatter_cmd(bin: &str, args: &[String], cwd: &Path, label: &str) -> Res
     Ok(())
 }
 
-fn run_rust_formatters(root: &Path) -> Result<usize, String> {
-    let mut ran = 0usize;
-
-    // Only invoke mutating `cargo fmt` when `--check` detects drift to protect file mtimes.
-    let root_check = Command::new("cargo")
-        .args(["fmt", "--all", "--", "--check"])
+fn fmt_if_drifted(
+    root: &Path,
+    bin: &str,
+    check_args: &[String],
+    apply_args: &[String],
+    label: &str,
+) -> Result<usize, String> {
+    let check = Command::new(bin)
+        .args(check_args)
         .current_dir(root)
         .output()
-        .map_err(|e| format!("cargo fmt check failed to launch: {e}"))?;
-    if !root_check.status.success() {
-        run_formatter_cmd(
-            "cargo",
-            &["fmt".into(), "--all".into()],
-            root,
-            "cargo fmt --all",
-        )?;
-        ran += 1;
+        .map_err(|e| format!("{label} check failed to launch: {e}"))?;
+    if !check.status.success() {
+        run_formatter_cmd(bin, apply_args, root, label)?;
+        return Ok(1);
     }
+    Ok(0)
+}
+
+fn run_rust_formatters(root: &Path) -> Result<usize, String> {
+    let mut ran = fmt_if_drifted(
+        root,
+        "cargo",
+        &["fmt".into(), "--all".into(), "--".into(), "--check".into()],
+        &["fmt".into(), "--all".into()],
+        "cargo fmt --all",
+    )?;
 
     for sub in SUB_MANIFESTS {
-        if sub.kind != SubManifestKind::IsolatedWorkspace {
-            continue;
-        }
-        if root.join(sub.manifest_rel).is_file() {
-            let sub_check = Command::new("cargo")
-                .args(["fmt", "--manifest-path", sub.manifest_rel, "--", "--check"])
-                .current_dir(root)
-                .output()
-                .map_err(|e| format!("cargo fmt ({}) check failed to launch: {e}", sub.dir))?;
-            if !sub_check.status.success() {
-                run_formatter_cmd(
-                    "cargo",
-                    &[
-                        "fmt".into(),
-                        "--manifest-path".into(),
-                        sub.manifest_rel.into(),
-                    ],
-                    root,
-                    &format!("cargo fmt ({})", sub.dir),
-                )?;
-                ran += 1;
-            }
+        if sub.kind == SubManifestKind::IsolatedWorkspace && root.join(sub.manifest_rel).is_file() {
+            ran += fmt_if_drifted(
+                root,
+                "cargo",
+                &[
+                    "fmt".into(),
+                    "--manifest-path".into(),
+                    sub.manifest_rel.into(),
+                    "--".into(),
+                    "--check".into(),
+                ],
+                &[
+                    "fmt".into(),
+                    "--manifest-path".into(),
+                    sub.manifest_rel.into(),
+                ],
+                &format!("cargo fmt ({})", sub.dir),
+            )?;
         }
     }
 
@@ -420,20 +425,11 @@ fn run_rust_formatters(root: &Path) -> Result<usize, String> {
         if !fuzz_files.is_empty() {
             let mut check_args = vec!["--edition".into(), "2024".into(), "--check".into()];
             check_args.extend(fuzz_files.iter().cloned());
-            let fuzz_check = Command::new("rustfmt")
-                .args(&check_args)
-                .current_dir(root)
-                .output()
-                .map_err(|e| format!("rustfmt (fuzz) check failed to launch: {e}"))?;
-            if !fuzz_check.status.success() {
-                let mut fmt_args = vec!["--edition".into(), "2024".into()];
-                fmt_args.extend(fuzz_files);
-                run_formatter_cmd("rustfmt", &fmt_args, root, "rustfmt (fuzz)")?;
-                ran += 1;
-            }
+            let mut apply_args = vec!["--edition".into(), "2024".into()];
+            apply_args.extend(fuzz_files);
+            ran += fmt_if_drifted(root, "rustfmt", &check_args, &apply_args, "rustfmt (fuzz)")?;
         }
     }
-
     Ok(ran)
 }
 

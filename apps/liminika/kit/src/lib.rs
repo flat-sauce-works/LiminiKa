@@ -9,9 +9,8 @@
 //! fail-closed facades suitable for CLI tools and out-of-tree application shells:
 //! 1. [`session`]: Blueprint check/pack/verify/init, Ed25519 keygen, bounded BLAKE3 hashing, and
 //!    persistent [`liminika_runtime::Runtime`] session bootstrap.
-//! 2. [`slot_seal`]: Per-File Slot Seal (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) health inspection,
-//!    explicit `N + 1` heal, quarantine, KEK rotation, Recovery-only export/import, and 4-file
-//!    persistent release.
+//! 2. [`slot_seal`]: Per-File Slot Seal (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) physical store and
+//!    [`slot_seal::PhysicalSlotSealPipeline`] constructors over `platform/{fs,crypto,process}`.
 //! 3. [`broadcast`]: Irreversible `PublicOnly` broadcast lockout and type-checked `BroadcastFrame`
 //!    projection.
 //! 4. [`verify_replay`]: Bounded simulation, Level-1 `LMNK` (`profile = 3`) & Level-2 `LMR2` AEAD

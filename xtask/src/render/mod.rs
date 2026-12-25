@@ -84,3 +84,49 @@ pub(crate) fn check_rendered_file_freshness(
     }
     Vec::new()
 }
+
+/// Pure write-only sentinel splicer replacing strictly the text between `begin_marker` and
+/// `end_marker`, leaving every byte outside the sentinel pair untouched.
+pub(crate) fn splice_sentinel_block(
+    target_md: &str,
+    begin_marker: &str,
+    end_marker: &str,
+    rendered_body: &str,
+) -> Result<String, String> {
+    let begin_hits: Vec<usize> = target_md
+        .match_indices(begin_marker)
+        .map(|(i, _)| i)
+        .collect();
+    let end_hits: Vec<usize> = target_md
+        .match_indices(end_marker)
+        .map(|(i, _)| i)
+        .collect();
+    if begin_hits.len() != 1 {
+        return Err(format!(
+            "expected exactly 1 `{begin_marker}` sentinel, found {}",
+            begin_hits.len()
+        ));
+    }
+    if end_hits.len() != 1 {
+        return Err(format!(
+            "expected exactly 1 `{end_marker}` sentinel, found {}",
+            end_hits.len()
+        ));
+    }
+    let after_begin = begin_hits[0] + begin_marker.len();
+    let end_idx = end_hits[0];
+    if end_idx < after_begin {
+        return Err(format!(
+            "sentinel `{end_marker}` appears before `{begin_marker}`"
+        ));
+    }
+    let body_trimmed = rendered_body.trim_end_matches('\n');
+    let mut out =
+        String::with_capacity(after_begin + body_trimmed.len() + (target_md.len() - end_idx) + 4);
+    out.push_str(&target_md[..after_begin]);
+    out.push('\n');
+    out.push_str(body_trimmed);
+    out.push('\n');
+    out.push_str(&target_md[end_idx..]);
+    Ok(out)
+}

@@ -141,6 +141,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
     // 2. Index space names and validate per-space ports, lanes, and resource references.
     let mut space_index: BTreeMap<&str, usize> = BTreeMap::new();
     let mut port_names_by_space: Vec<BTreeMap<&str, u8>> = Vec::with_capacity(doc.spaces.len());
+    let mut explicit_max_slot_by_space: Vec<Option<u8>> = Vec::with_capacity(doc.spaces.len());
 
     for (idx, sp) in doc.spaces.iter().enumerate() {
         if space_index.insert(sp.name.as_str(), idx).is_some() {
@@ -148,6 +149,17 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 SpecErrorKind::DuplicateName,
                 sp.span,
                 format!("duplicate space `{}`", sp.name),
+            ));
+        }
+        if sp.roles.contains(&SpecPortRole::Temporal) && sp.roles.contains(&SpecPortRole::Timeless)
+        {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "space `{}` cannot declare both `temporal` and `timeless` roles",
+                    sp.name
+                ),
             ));
         }
         if sp.ports.len() > LMNK_SPEC_MAX_PORTS_PER_SPACE {
@@ -184,6 +196,19 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         let mut p_names: BTreeMap<&str, u8> = BTreeMap::new();
         let mut used_slots = BTreeSet::new();
         for (port_idx, p) in sp.ports.iter().enumerate() {
+            if p.roles.contains(&SpecPortRole::Temporal)
+                && p.roles.contains(&SpecPortRole::Timeless)
+            {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    p.span,
+                    format!(
+                        "port `{}` in space `{}` cannot declare both `temporal` and `timeless` \
+                         roles",
+                        p.name, sp.name
+                    ),
+                ));
+            }
             if p_names.insert(p.name.as_str(), port_idx as u8).is_some() {
                 return Err(SpecError::new(
                     SpecErrorKind::DuplicateName,
@@ -234,6 +259,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 next_auto += 1;
             }
         }
+        explicit_max_slot_by_space.push(used_slots.iter().next_back().copied());
 
         let mut lane_names = BTreeSet::new();
         let egress_port_names: BTreeSet<&str> = sp
@@ -406,6 +432,19 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                                 SpecErrorKind::InvalidStructure,
                                 sp.span,
                                 format!("parent port slot {slot} out of bounds"),
+                            ));
+                        }
+                        if let Some(parent_max) = explicit_max_slot_by_space[p_idx]
+                            && *slot > parent_max
+                        {
+                            return Err(SpecError::new(
+                                SpecErrorKind::InvalidStructure,
+                                sp.span,
+                                format!(
+                                    "space `{}` references parent port slot {slot} exceeding \
+                                     declared max slot {parent_max} on `{parent_name}`",
+                                    sp.name
+                                ),
                             ));
                         }
                     }

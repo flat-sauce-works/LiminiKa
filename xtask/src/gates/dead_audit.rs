@@ -21,8 +21,8 @@ use crate::envelope::{SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES, Workspac
 use crate::scanner::ParsedRustFile;
 use crate::scanner::{
     RepoTree, is_ident_cont, is_ident_start, iter_idents, line_number_at, parse_manifest_deps,
-    read_ident, skip_balanced_delim, skip_ws, strip_comments_preserve_lines,
-    strip_literals_preserve_lines,
+    read_ident, skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
+    strip_use_statements,
 };
 
 /// Extracted `pub` item candidate inspected by `--audit-dead`.
@@ -380,41 +380,7 @@ fn count_idents(text: &str) -> BTreeMap<String, usize> {
 
 /// Strips `pub use ...;` statements so re-exports in `lib.rs` do not count as real consumers.
 fn strip_pub_use_lines(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(n);
-    let mut i = 0usize;
-    while i < n {
-        if let Some((ident, next)) = read_ident(code, i) {
-            if ident == "pub" {
-                let p = skip_ws(bytes, next);
-                if let Some((kw, after_kw)) = read_ident(code, p)
-                    && kw == "use"
-                {
-                    let mut j = after_kw;
-                    while j < n {
-                        match bytes[j] {
-                            b'{' => j = skip_balanced_delim(bytes, j, b'{', b'}'),
-                            b';' => {
-                                j += 1;
-                                break;
-                            }
-                            _ => j += 1,
-                        }
-                    }
-                    i = j;
-                    continue;
-                }
-            }
-            out.push_str(ident);
-            i = next;
-        } else {
-            let ch = code[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
+    strip_use_statements(code, true)
 }
 
 /// Computes the set of workspace crate directories that can transitively import `crate_dir`
@@ -653,39 +619,30 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
         report.doctest_or_ffi.len(),
     );
 
-    out.push_str("\n[Bucket 1: Completely Orphaned (0 prod, 0 test, 0 doctest/FFI)]\n");
-    if report.completely_orphaned.is_empty() {
-        out.push_str("  (none)\n");
-    } else {
-        for item in &report.completely_orphaned {
-            out.push_str(&format!(
-                "  {}:{}  pub {} {}\n",
-                item.file, item.line, item.kind, item.name
-            ));
-        }
-    }
-
-    out.push_str("\n[Bucket 2: Test-Only (0 prod, >= 1 test/bench/fuzz)]\n");
-    if report.test_only.is_empty() {
-        out.push_str("  (none)\n");
-    } else {
-        for item in &report.test_only {
-            out.push_str(&format!(
-                "  {}:{}  pub {} {}\n",
-                item.file, item.line, item.kind, item.name
-            ));
-        }
-    }
-
-    out.push_str("\n[Bucket 3: Doctest / FFI Contract (0 prod, >= 1 doctest or C-ABI)]\n");
-    if report.doctest_or_ffi.is_empty() {
-        out.push_str("  (none)\n");
-    } else {
-        for item in &report.doctest_or_ffi {
-            out.push_str(&format!(
-                "  {}:{}  pub {} {}\n",
-                item.file, item.line, item.kind, item.name
-            ));
+    for (heading, items) in [
+        (
+            "[Bucket 1: Completely Orphaned (0 prod, 0 test, 0 doctest/FFI)]",
+            &report.completely_orphaned,
+        ),
+        (
+            "[Bucket 2: Test-Only (0 prod, >= 1 test/bench/fuzz)]",
+            &report.test_only,
+        ),
+        (
+            "[Bucket 3: Doctest / FFI Contract (0 prod, >= 1 doctest or C-ABI)]",
+            &report.doctest_or_ffi,
+        ),
+    ] {
+        out.push_str(&format!("\n{heading}\n"));
+        if items.is_empty() {
+            out.push_str("  (none)\n");
+        } else {
+            for item in items {
+                out.push_str(&format!(
+                    "  {}:{}  pub {} {}\n",
+                    item.file, item.line, item.kind, item.name
+                ));
+            }
         }
     }
 
@@ -694,8 +651,26 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
             "\n[Compiler-Assisted Check: RUSTFLAGS=\"-W unreachable-pub -W dead-code\"]\n",
         );
         let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let cmd_out = Command::new(&cargo)
-            .args([
+        let collect_warnings = |args: &[&str], label: &str| -> Result<Vec<String>, String> {
+            let cmd_out = Command::new(&cargo)
+                .args(args)
+                .env("RUSTFLAGS", "-W unreachable-pub -W dead-code")
+                .current_dir(repo_root)
+                .output()
+                .map_err(|e| format!("failed to run {label}: {e}"))?;
+            Ok(String::from_utf8_lossy(&cmd_out.stderr)
+                .lines()
+                .filter(|l| {
+                    l.contains("warning:")
+                        || l.contains("unreachable_pub")
+                        || l.contains("dead_code")
+                        || l.contains("--> ")
+                })
+                .map(str::to_string)
+                .collect())
+        };
+        let mut all_warn_lines = collect_warnings(
+            &[
                 "check",
                 "--locked",
                 "--workspace",
@@ -705,30 +680,17 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
                 "--all-features",
                 "--target-dir",
                 "target/dead-audit",
-            ])
-            .env("RUSTFLAGS", "-W unreachable-pub -W dead-code")
-            .current_dir(repo_root)
-            .output()
-            .map_err(|e| format!("failed to run compiler-assisted dead audit: {e}"))?;
-        let stderr = String::from_utf8_lossy(&cmd_out.stderr);
-        let mut all_warn_lines: Vec<String> = stderr
-            .lines()
-            .filter(|l| {
-                l.contains("warning:")
-                    || l.contains("unreachable_pub")
-                    || l.contains("dead_code")
-                    || l.contains("--> ")
-            })
-            .map(str::to_string)
-            .collect();
+            ],
+            "compiler-assisted dead audit",
+        )?;
 
         for sub in SUB_MANIFESTS {
             if sub.kind != SubManifestKind::IsolatedWorkspace || sub.decoupled_eval {
                 continue;
             }
             let target_dir = format!("target/dead-audit-{}", sub.dir.replace('/', "-"));
-            let sub_out = Command::new(&cargo)
-                .args([
+            all_warn_lines.extend(collect_warnings(
+                &[
                     "check",
                     "--locked",
                     "--manifest-path",
@@ -736,21 +698,9 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
                     "--lib",
                     "--target-dir",
                     target_dir.as_str(),
-                ])
-                .env("RUSTFLAGS", "-W unreachable-pub -W dead-code")
-                .current_dir(repo_root)
-                .output()
-                .map_err(|e| format!("failed to run dead audit for `{}`: {e}", sub.dir))?;
-            let sub_stderr = String::from_utf8_lossy(&sub_out.stderr);
-            for line in sub_stderr.lines() {
-                if line.contains("warning:")
-                    || line.contains("unreachable_pub")
-                    || line.contains("dead_code")
-                    || line.contains("--> ")
-                {
-                    all_warn_lines.push(line.to_string());
-                }
-            }
+                ],
+                &format!("dead audit for `{}`", sub.dir),
+            )?);
         }
 
         if all_warn_lines.is_empty() {

@@ -427,30 +427,33 @@ pub fn read_abi_version_hex(repo_root: &Path, wire_ssot_rel_path: &str) -> Strin
     format!("0x{:04X}_{:04X}", packed >> 16, packed & 0xFFFF)
 }
 
-/// Parses a single `key = "value"` entry inside `[target_section]` of a TOML document.
-pub fn parse_toml_section_value(text: &str, target_section: &str, key: &str) -> Option<String> {
-    let mut section = String::new();
+fn parse_toml_section_raw<'a>(text: &'a str, target_section: &str, key: &str) -> Option<&'a str> {
+    let mut section = "";
     for raw_line in text.lines() {
         let line = strip_hash_comment_line(raw_line).trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.trim();
             continue;
         }
         if section == target_section
             && let Some((lhs, rhs)) = line.split_once('=')
             && lhs.trim() == key
-            && let Some(inner) = rhs
-                .trim()
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
         {
-            return Some(inner.to_string());
+            return Some(rhs.trim());
         }
     }
     None
+}
+
+/// Parses a single `key = "value"` entry inside `[target_section]` of a TOML document.
+pub fn parse_toml_section_value(text: &str, target_section: &str, key: &str) -> Option<String> {
+    parse_toml_section_raw(text, target_section, key)?
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(str::to_string)
 }
 
 /// Parses a string array (`key = [ "a", "b" ]`, single or multiline) inside `[target_section]`.
@@ -531,24 +534,9 @@ pub struct DenyTomlPolicy {
 
 /// Parses a single numeric `key = <f64>` entry inside `[target_section]` of a TOML document.
 pub fn parse_toml_section_f64(text: &str, target_section: &str, key: &str) -> Option<f64> {
-    let mut section = String::new();
-    for raw_line in text.lines() {
-        let line = strip_hash_comment_line(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
-            continue;
-        }
-        if section == target_section
-            && let Some((lhs, rhs)) = line.split_once('=')
-            && lhs.trim() == key
-        {
-            return rhs.trim().parse::<f64>().ok();
-        }
-    }
-    None
+    parse_toml_section_raw(text, target_section, key)?
+        .parse()
+        .ok()
 }
 
 /// Parses core security directives from a `deny.toml` file for structural subset-strictness checks.

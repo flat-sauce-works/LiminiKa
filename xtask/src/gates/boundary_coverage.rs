@@ -15,17 +15,15 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    EXTERNAL_FORMAT_COVERAGE, ExternalFormatCoverage, MONITORED_C_ERR_EXCLUSIONS,
-    MONITORED_ERROR_ENUMS, MONITORED_ERROR_EXCLUSIONS, MonitoredCErrExclusion, MonitoredErrorEnum,
-    MonitoredErrorExclusion, WORKSPACE_CRATES,
+    C_TYPES_HEADER_REL_PATH, EXTERNAL_FORMAT_COVERAGE, ExternalFormatCoverage,
+    MONITORED_C_ERR_EXCLUSIONS, MONITORED_ERROR_ENUMS, MONITORED_ERROR_EXCLUSIONS,
+    MonitoredCErrExclusion, MonitoredErrorEnum, MonitoredErrorExclusion, WORKSPACE_CRATES,
 };
-use crate::gates::c_header_parity::{C_TYPES_HEADER_REL_PATH, parse_c_header_defines};
-use crate::gates::verification::verify_rust_test_anchor_in_code;
-#[cfg(test)]
-use crate::scanner::ParsedRustFile;
+use crate::gates::verification::verify_rust_test_anchor_in_parsed;
 use crate::scanner::{
-    RepoTree, contains_exact_ident, is_ident_cont, parse_rust_enum_variants_from_code, read_ident,
-    skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
+    ParsedRustFile, RepoTree, contains_exact_ident, extract_rust_enum_variants, is_ident_cont,
+    parse_c_header_defines, read_ident, skip_ws, strip_comments_preserve_lines,
+    strip_literals_preserve_lines,
 };
 
 fn has_call_site(code: &str, fn_name: &str) -> bool {
@@ -383,12 +381,10 @@ pub fn audit_error_and_c_err_coverage_sources(
         .iter()
         .map(|&(spec, raw)| (spec, ParsedRustFile::from_source(raw.to_string())))
         .collect();
-    let code_refs: Vec<(&MonitoredErrorEnum, &str)> = parsed_owned
-        .iter()
-        .map(|(spec, p)| (*spec, p.prod_code_no_attrs()))
-        .collect();
-    audit_error_and_c_err_coverage_codes(
-        &code_refs,
+    let parsed_refs: Vec<(&MonitoredErrorEnum, &ParsedRustFile)> =
+        parsed_owned.iter().map(|(spec, p)| (*spec, p)).collect();
+    audit_error_and_c_err_coverage_parsed(
+        &parsed_refs,
         exclusions,
         test_only_code,
         c_header_text,
@@ -397,8 +393,8 @@ pub fn audit_error_and_c_err_coverage_sources(
     )
 }
 
-fn audit_error_and_c_err_coverage_codes(
-    enum_codes: &[(&MonitoredErrorEnum, &str)],
+fn audit_error_and_c_err_coverage_parsed(
+    enum_parsed: &[(&MonitoredErrorEnum, &ParsedRustFile)],
     exclusions: &[MonitoredErrorExclusion],
     test_only_code: &str,
     c_header_text: &str,
@@ -408,8 +404,9 @@ fn audit_error_and_c_err_coverage_codes(
     let mut violations = Vec::new();
     let mut live_enum_variants: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for &(spec, code_no_attrs) in enum_codes {
-        let variants = match parse_rust_enum_variants_from_code(code_no_attrs, spec.enum_name) {
+    for &(spec, parsed) in enum_parsed {
+        let variants = match extract_rust_enum_variants(&parsed.source, &parsed.ir, spec.enum_name)
+        {
             Ok(v) => v,
             Err(e) => {
                 violations.push(format!(
@@ -537,12 +534,8 @@ pub fn audit_external_format_coverage(
             match tree.parsed_rust(repo_root, file) {
                 Ok(parsed) => {
                     let tag = format!("format {}", fmt.format_name);
-                    violations.extend(verify_rust_test_anchor_in_code(
-                        parsed.full_code(),
-                        file,
-                        fn_name,
-                        false,
-                        &tag,
+                    violations.extend(verify_rust_test_anchor_in_parsed(
+                        &parsed, file, fn_name, false, &tag,
                     ));
                 }
                 Err(e) => violations.push(format!(
@@ -663,13 +656,13 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
             )),
         }
     }
-    let enum_refs: Vec<(&MonitoredErrorEnum, &str)> = enum_parsed
+    let enum_refs: Vec<(&MonitoredErrorEnum, &ParsedRustFile)> = enum_parsed
         .iter()
-        .map(|(spec, p)| (*spec, p.prod_code_no_attrs()))
+        .map(|(spec, p)| (*spec, p.as_ref()))
         .collect();
     match fs::read_to_string(repo_root.join(C_TYPES_HEADER_REL_PATH)) {
         Ok(header_text) => {
-            violations.extend(audit_error_and_c_err_coverage_codes(
+            violations.extend(audit_error_and_c_err_coverage_parsed(
                 &enum_refs,
                 MONITORED_ERROR_EXCLUSIONS,
                 &all_test_only_code,

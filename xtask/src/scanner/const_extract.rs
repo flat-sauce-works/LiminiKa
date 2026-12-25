@@ -92,13 +92,13 @@ fn parse_rust_u64_lit(raw: &str) -> Result<u64, String> {
     }
 }
 
-/// Extracts the exact variant count of production `enum <enum_name> { ... }` via [`RustIr`]
+/// Extracts ordered variant names of production `enum <enum_name> { ... }` via [`RustIr`]
 /// token traversal (works for both private and `pub` enums, ignores comments/strings/attrs).
-pub fn extract_rust_enum_variant_count(
+pub fn extract_rust_enum_variants(
     source: &str,
     ir: &RustIr,
     enum_name: &str,
-) -> Result<usize, String> {
+) -> Result<Vec<String>, String> {
     let toks = prod_tokens_no_attrs(ir);
     let n = toks.len();
     let mut i = 0usize;
@@ -117,7 +117,7 @@ pub fn extract_rust_enum_variant_count(
             }
             let close = find_matching_delim_in_slice(&toks, j)
                 .ok_or_else(|| format!("`enum {enum_name}` has unbalanced braces"))?;
-            let mut count = 0usize;
+            let mut variants = Vec::new();
             let mut k = j + 1;
             let mut expect_variant = true;
             while k < close {
@@ -127,28 +127,33 @@ pub fn extract_rust_enum_variant_count(
                         expect_variant = false;
                         continue;
                     }
-                    TokKind::Punct(b',') => {
-                        expect_variant = true;
-                    }
-                    TokKind::Punct(b'=') => {
-                        expect_variant = false;
-                    }
+                    TokKind::Punct(b',') => expect_variant = true,
+                    TokKind::Punct(b'=') => expect_variant = false,
                     TokKind::Ident if expect_variant => {
-                        count += 1;
+                        variants.push(ir.ident_text(toks[k], source).to_string());
                         expect_variant = false;
                     }
                     _ => {}
                 }
                 k += 1;
             }
-            if count == 0 {
+            if variants.is_empty() {
                 return Err(format!("`enum {enum_name}` declared zero variants"));
             }
-            return Ok(count);
+            return Ok(variants);
         }
         i += 1;
     }
     Err(format!("missing production `enum {enum_name}` definition"))
+}
+
+/// Extracts the exact variant count of production `enum <enum_name> { ... }` via [`RustIr`].
+pub fn extract_rust_enum_variant_count(
+    source: &str,
+    ir: &RustIr,
+    enum_name: &str,
+) -> Result<usize, String> {
+    extract_rust_enum_variants(source, ir, enum_name).map(|v| v.len())
 }
 
 /// Extracts a production `const <const_name>: [<ty>; <N>] = [v0, v1, ...];` integer array via

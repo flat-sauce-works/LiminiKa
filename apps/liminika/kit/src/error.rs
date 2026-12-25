@@ -101,7 +101,7 @@ impl KitError {
                 IntegrityError::RngFailed
             }
             StorageError::AlreadyExists => IntegrityError::Io(std::io::ErrorKind::AlreadyExists),
-            StorageError::Acl(_) => IntegrityError::Io(std::io::ErrorKind::PermissionDenied),
+            StorageError::Acl(e) => IntegrityError::Acl(e),
             StorageError::TransientIo(kind) => IntegrityError::Io(kind),
             _ => IntegrityError::Io(std::io::ErrorKind::Other),
         }

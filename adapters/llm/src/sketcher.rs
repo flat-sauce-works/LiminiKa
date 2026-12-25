@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use liminika_liminal::{Lacuna, Q7_MAX};
+use liminika_liminal::{Lacuna, Q7_MAX, scrub_bytes_in_place};
 use liminika_projection::{NullCalibrationEnvelope, ScalarNullFloor};
 
 use crate::confinement::{BoundaryTextItem, PublicText};
@@ -244,6 +244,19 @@ impl Default for StreamSketcher {
     }
 }
 
+impl Drop for StreamSketcher {
+    fn drop(&mut self) {
+        scrub_bytes_in_place(&mut self.ascii_buf);
+        scrub_bytes_in_place(&mut self.script_run_buf);
+        self.ascii_len = 0;
+        self.script_run_len = 0;
+        self.script_run_chars = 0;
+        self.non_ascii_prev = [None, None];
+        self.sig_acc.fill(0.0);
+        self.features.clear();
+    }
+}
+
 impl StreamSketcher {
     /// Creates an empty incremental [`StreamSketcher`].
     #[must_use]
@@ -287,9 +300,10 @@ impl StreamSketcher {
     pub fn finish(mut self) -> TextSketch {
         self.flush_ascii_token();
         self.flush_script_run();
-        let locality_sig = compute_locality_sig(&self.features);
+        let features = core::mem::take(&mut self.features);
+        let locality_sig = compute_locality_sig(&features);
         TextSketch {
-            features: self.features,
+            features,
             ascii_alnum_chars: self.ascii_alnum_chars,
             non_ascii_alnum_chars: self.non_ascii_alnum_chars,
             primary_atoms: self.primary_atoms,
@@ -402,7 +416,9 @@ impl StreamSketcher {
         }
         let mut copy = [0u8; MAX_SCRIPT_RUN_CHARS * 4];
         copy[..len].copy_from_slice(&self.script_run_buf[..len]);
+        scrub_bytes_in_place(&mut self.script_run_buf[..len]);
         self.record_feature(FeatureKind::NonAsciiRun, &copy[..len], true);
+        scrub_bytes_in_place(&mut copy[..len]);
     }
 
     fn flush_ascii_token(&mut self) {
@@ -413,7 +429,9 @@ impl StreamSketcher {
         self.ascii_len = 0;
         let mut raw_buf = [0u8; MAX_ASCII_TOKEN_CHARS];
         raw_buf[..raw_len].copy_from_slice(&self.ascii_buf[..raw_len]);
+        scrub_bytes_in_place(&mut self.ascii_buf[..raw_len]);
         let Ok(raw) = core::str::from_utf8(&raw_buf[..raw_len]) else {
+            scrub_bytes_in_place(&mut raw_buf[..raw_len]);
             return;
         };
         let leading_dot = raw.starts_with('.')
@@ -425,6 +443,7 @@ impl StreamSketcher {
             raw.trim_matches(['.', '-', '/', '='])
         };
         if trimmed.is_empty() {
+            scrub_bytes_in_place(&mut raw_buf[..raw_len]);
             return;
         }
 
@@ -446,14 +465,17 @@ impl StreamSketcher {
         {
             *dst = src.to_ascii_lowercase();
         }
+        scrub_bytes_in_place(&mut raw_buf[..raw_len]);
         let Ok(lowered) = core::str::from_utf8(&lowered_buf[..lower_len]) else {
+            scrub_bytes_in_place(&mut lowered_buf[..lower_len]);
             return;
         };
 
         if has_digit || has_struct_sep || is_acronym {
             self.record_feature(FeatureKind::ExactSymbol, lowered.as_bytes(), true);
             // Also index sub-parts of compound identifiers (e.g. `beta_q7` -> `beta`, `q7`).
-            if trimmed_bytes
+            if lowered
+                .as_bytes()
                 .iter()
                 .any(|b| matches!(b, b'_' | b'-' | b'/' | b'=' | b'.'))
             {
@@ -469,10 +491,12 @@ impl StreamSketcher {
                     }
                 }
             }
+            scrub_bytes_in_place(&mut lowered_buf[..lower_len]);
             return;
         }
 
         if lowered.len() < 3 || is_ascii_stopword(lowered) {
+            scrub_bytes_in_place(&mut lowered_buf[..lower_len]);
             return;
         }
 
@@ -483,6 +507,7 @@ impl StreamSketcher {
                 self.record_feature(FeatureKind::Ascii4Gram, win, false);
             }
         }
+        scrub_bytes_in_place(&mut lowered_buf[..lower_len]);
     }
 
     fn record_feature(&mut self, kind: FeatureKind, bytes: &[u8], count_atom: bool) {

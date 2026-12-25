@@ -122,11 +122,24 @@ impl StreamTransport for TcpLoopbackTransport {
         auth: Option<&ConfinedAuthToken>,
         permit: LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
+        let cfg = self.connector.config();
         let target = loopback_endpoint_to_target(endpoint)?;
+        // Independent bounded deadline so erase still executes after an inference turn timeout
+        // while remaining immune to slow-drip control responses.
+        let stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
         let mut stream = self.connector.connect_confined_erase(endpoint, permit)?;
         let path = format!("/slots/{slot_id}?action=erase");
         write_http_post_empty_with_auth(&mut stream, target, &path, auth)?;
-        let status = read_http_control_status(&mut stream).map_err(LlamaClientError::from);
+        let mut deadline_reader =
+            LoopbackDeadlineReader::new(&mut stream, stopwatch, cfg.read_timeout_ms);
+        let status =
+            match read_http_control_status(&mut deadline_reader).map_err(LlamaClientError::from) {
+                Ok(code) => Ok(code),
+                Err(LlamaClientError::Io {
+                    kind: std::io::ErrorKind::Other,
+                }) if stopwatch.is_expired() => Err(LlamaClientError::TurnDeadlineExceeded),
+                Err(err) => Err(err),
+            };
         stream.shutdown_both();
         status
     }

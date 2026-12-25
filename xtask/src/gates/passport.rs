@@ -13,6 +13,7 @@ use crate::envelope::{
     CrateRole, CrateSpec, EnvelopeProfile, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES,
 };
 use crate::gates::axioms::check_single_crate_envelope_axioms;
+use crate::gates::constitution::check_single_crate_unsafe_constitution;
 use crate::gates::dag::{
     check_single_crate_capabilities_and_roles, check_single_crate_dag,
     check_single_crate_lockfile_policy, check_single_crate_relative_topology,
@@ -22,7 +23,6 @@ use crate::gates::purity::{
     check_single_crate_active_sources, check_single_crate_attributes_and_ledgers,
 };
 use crate::gates::tree_audit::passport_template_for_dir;
-use crate::gates::unsafe_constitution::check_single_crate_unsafe_constitution;
 use crate::scanner::{RepoTree, TomlValue, parse_manifest_deps, parse_toml_table_kv};
 
 /// Canonical TOML table path read from every workspace crate `Cargo.toml`.
@@ -107,98 +107,58 @@ fn check_profile_contract_against_spec(
         ));
     }
 
-    match passport.envelope_profile {
-        EnvelopeProfile::CoreNoStd => {
-            if !spec.no_std
-                || !spec.zero_float
-                || !spec.zero_external_deps_transitive
-                || !spec.wasm_compatible
-            {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `core_no_std` requires no_std, zero_float, \
-                     zero_external_deps_transitive, and wasm_compatible"
-                ));
-            }
-        }
-        EnvelopeProfile::CoreStdPure => {
-            if spec.no_std
-                || !spec.zero_fs
-                || !spec.zero_external_deps_transitive
-                || !spec.wasm_compatible
-            {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `core_std_pure` requires std, zero_fs, \
-                     zero_external_deps_transitive, and wasm_compatible"
-                ));
-            }
-        }
-        EnvelopeProfile::CoreFfiAudited => {
-            if !spec.zero_float
-                || !spec.zero_external_deps_transitive
-                || spec.unsafe_policy != UnsafePolicy::AuditedFfi
-            {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `core_ffi_audited` requires zero_float, \
-                     zero_external_deps_transitive, and audited_ffi"
-                ));
-            }
-        }
-        EnvelopeProfile::PortableAdapter => {
-            if !spec.zero_fs
-                || !spec.zero_external_deps_transitive
-                || !spec.wasm_compatible
-                || spec.vocab_policy != VocabPolicy::CoreDomainAgnostic
-            {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `portable_adapter` requires zero_fs, \
-                     zero_external_deps_transitive, wasm_compatible, and CoreDomainAgnostic vocab"
-                ));
-            }
-        }
-        EnvelopeProfile::WorkloadAdapter => {
-            if !spec.allowed_external_deps.is_empty()
-                || !spec.zero_fs
-                || !spec.wasm_compatible
-                || spec.unsafe_policy != UnsafePolicy::Forbid
-            {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `workload_adapter` requires 0 external deps, \
-                     zero_fs, wasm_compatible, and unsafe_policy = `forbid`"
-                ));
-            }
-        }
-        EnvelopeProfile::PlatformLayer => {
-            if spec.unsafe_policy != UnsafePolicy::Forbid {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `platform_layer` requires unsafe_policy = \
-                     `forbid`"
-                ));
-            }
-        }
-        EnvelopeProfile::AppCli => {
-            if !spec.has_bin || spec.unsafe_policy != UnsafePolicy::Forbid {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `app_cli` requires a binary target and \
-                     unsafe_policy = `forbid`"
-                ));
-            }
-        }
-        EnvelopeProfile::AppShell => {
-            if spec.unsafe_policy != UnsafePolicy::Forbid {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `app_shell` requires unsafe_policy = \
-                     `forbid`"
-                ));
-            }
-        }
-        EnvelopeProfile::VerificationEnvelope => {
-            if !spec.allowed_internal_deps.is_empty() || !spec.zero_external_deps_transitive {
-                violations.push(format!(
-                    "Passport gate ({rel_manifest}): `verification_envelope` requires 0 internal \
-                     and 0 external deps"
-                ));
-            }
-        }
+    let (ok, req) = match passport.envelope_profile {
+        EnvelopeProfile::CoreNoStd => (
+            spec.no_std
+                && spec.zero_float
+                && spec.zero_external_deps_transitive
+                && spec.wasm_compatible,
+            "`core_no_std` requires no_std, zero_float, zero_external_deps_transitive, and wasm_compatible",
+        ),
+        EnvelopeProfile::CoreStdPure => (
+            !spec.no_std
+                && spec.zero_fs
+                && spec.zero_external_deps_transitive
+                && spec.wasm_compatible,
+            "`core_std_pure` requires std, zero_fs, zero_external_deps_transitive, and wasm_compatible",
+        ),
+        EnvelopeProfile::CoreFfiAudited => (
+            spec.zero_float
+                && spec.zero_external_deps_transitive
+                && spec.unsafe_policy == UnsafePolicy::AuditedFfi,
+            "`core_ffi_audited` requires zero_float, zero_external_deps_transitive, and audited_ffi",
+        ),
+        EnvelopeProfile::PortableAdapter => (
+            spec.zero_fs
+                && spec.zero_external_deps_transitive
+                && spec.wasm_compatible
+                && spec.vocab_policy == VocabPolicy::CoreDomainAgnostic,
+            "`portable_adapter` requires zero_fs, zero_external_deps_transitive, wasm_compatible, \
+             and CoreDomainAgnostic vocab",
+        ),
+        EnvelopeProfile::WorkloadAdapter => (
+            spec.allowed_external_deps.is_empty()
+                && spec.zero_fs
+                && spec.wasm_compatible
+                && spec.unsafe_policy == UnsafePolicy::Forbid,
+            "`workload_adapter` requires 0 external deps, zero_fs, wasm_compatible, and \
+             unsafe_policy = `forbid`",
+        ),
+        EnvelopeProfile::PlatformLayer | EnvelopeProfile::AppShell => (
+            spec.unsafe_policy == UnsafePolicy::Forbid,
+            "`platform_layer`/`app_shell` requires unsafe_policy = `forbid`",
+        ),
+        EnvelopeProfile::AppCli => (
+            spec.has_bin && spec.unsafe_policy == UnsafePolicy::Forbid,
+            "`app_cli` requires a binary target and unsafe_policy = `forbid`",
+        ),
+        EnvelopeProfile::VerificationEnvelope => (
+            spec.allowed_internal_deps.is_empty() && spec.zero_external_deps_transitive,
+            "`verification_envelope` requires 0 internal and 0 external deps",
+        ),
+    };
+    if !ok {
+        violations.push(format!("Passport gate ({rel_manifest}): {req}"));
     }
     violations
 }
@@ -473,7 +433,7 @@ pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateRe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gates::unsafe_constitution::scan_ffi_unsafe_constitution;
+    use crate::gates::constitution::scan_ffi_unsafe_constitution;
 
     #[test]
     fn positive_and_negative_controls_for_passports_and_virtual_adapters() {
