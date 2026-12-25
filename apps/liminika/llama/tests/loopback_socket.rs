@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,8 @@ use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
     ArbiterConfig, ArbiterSession, HttpError, LlamaClientError, LlamaSidecarClient,
     LoopbackConfinedRequest, LoopbackTarget, LoopbackTransportConfig, PublicCompletionRequest,
-    SidecarClientConfig, StreamArbiter, TcpLoopbackTransport, WireDialect,
-    default_stream_arbiter_policy, default_stream_arbiter_topology,
+    SidecarClientConfig, StreamArbiter, StreamTransport, TcpLoopbackTransport, WireDialect,
+    default_stream_arbiter_policy, default_stream_arbiter_topology, loopback_target_to_endpoint,
 };
 use liminika_llm::confinement::{ConfinedText, PackScope, PublicText};
 use liminika_llm::diagnostics::CoalescingEventRing;
@@ -291,7 +291,7 @@ fn real_loopback_post_slot_erase_uses_independent_bounded_deadline() {
     // keeping kv_tainted_by_confined latched (since the inference stream did not succeed).
     // Scenario 2: Confined inference succeeds (id_slot = 4), then the erase response hangs ->
     // post_slot_erase terminates within its bounded deadline without hanging, keeping
-    // kv_tainted_by_confined latched.
+    // kv_tainted_by_confined latched, and direct post_slot_erase returns TurnDeadlineExceeded.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0 loopback socket");
     let port = listener.local_addr().expect("local addr").port();
     let ep = LoopbackTarget::ipv4_loopback(port).expect("loopback target");
@@ -299,26 +299,35 @@ fn real_loopback_post_slot_erase_uses_independent_bounded_deadline() {
     let (req_tx, req_rx) = mpsc::channel::<String>();
     let (release_infer_tx, release_infer_rx) = mpsc::channel::<()>();
     let (release_erase_tx, release_erase_rx) = mpsc::channel::<()>();
+    let (release_direct_tx, release_direct_rx) = mpsc::channel::<()>();
 
     let server = thread::spawn(move || {
-        // 1a. Slow-drip confined inference: drip chunks faster than read_timeout_ms until
-        // turn_deadline_ms fires or client closes the socket.
-        if let Ok((mut s, _)) = listener.accept() {
+        // 1a. Slow-drip confined inference: read request and spawn a dedicated drip worker so
+        // the acceptor returns immediately to listener.accept() for 1b (no head-of-line stall).
+        let drip_worker = if let Ok((mut s, _)) = listener.accept() {
             let req = read_http_request(&mut s);
             let _ = req_tx.send(req);
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
             let _ = s.flush();
-            while release_infer_rx.try_recv().is_err() {
-                thread::sleep(Duration::from_millis(40));
-                if s.write_all(b"data: {\"content\":\"drip\",\"stop\":false}\n\n")
-                    .is_err()
-                {
-                    break;
+            Some(thread::spawn(move || {
+                // Bounded failsafe cap (~4 s) plus immediate exit on release signal or peer close.
+                for _ in 0..80 {
+                    match release_infer_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    if s.write_all(b"data: {\"content\":\"drip\",\"stop\":false}\n\n")
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let _ = s.flush();
                 }
-                let _ = s.flush();
-            }
-        }
-        // 1b. Post-timeout erase: respond immediately with 200 OK.
+            }))
+        } else {
+            None
+        };
+        // 1b. Post-timeout erase: accepted immediately without waiting for 1a teardown.
         if let Ok((mut s, _)) = listener.accept() {
             let req = read_http_request(&mut s);
             let _ = req_tx.send(req);
@@ -334,19 +343,34 @@ fn real_loopback_post_slot_erase_uses_independent_bounded_deadline() {
             );
             let _ = s.flush();
         }
-        // 2b. Hung erase response: hold socket open until released after client deadline fires.
+        // 2b. Hung erase response under run_confined_turn: hold socket open beyond the 4 s test
+        // upper bound unless released by the test after the client deadline fires.
         if let Ok((mut s, _)) = listener.accept() {
             let req = read_http_request(&mut s);
             let _ = req_tx.send(req);
-            let _ = release_erase_rx.recv_timeout(Duration::from_secs(5));
+            let _ = release_erase_rx.recv_timeout(Duration::from_secs(6));
+        }
+        // 2c. Hung erase response for direct StreamTransport::post_slot_erase error assertion.
+        if let Ok((mut s, _)) = listener.accept() {
+            let req = read_http_request(&mut s);
+            let _ = req_tx.send(req);
+            let _ = release_direct_rx.recv_timeout(Duration::from_secs(6));
+        }
+        if let Some(worker) = drip_worker {
+            worker.join().expect("1a drip worker join");
         }
     });
 
-    let transport = TcpLoopbackTransport::new(LoopbackTransportConfig {
-        connect_timeout_ms: 1_000,
-        read_timeout_ms: 400,
-        turn_deadline_ms: 150,
-    });
+    // read_timeout_ms (1_500) > turn_deadline_ms (400) ensures:
+    // - 1a (50 ms drip) never trips per-read timeout and reliably hits TurnDeadlineExceeded,
+    // - 2a has ample margin under overloaded 3-OS CI runners,
+    // - 2b/2c clamp SO_RCVTIMEO to remaining turn_deadline_ms via LoopbackDeadlineReader.
+    let transport_cfg = LoopbackTransportConfig {
+        connect_timeout_ms: 2_000,
+        read_timeout_ms: 1_500,
+        turn_deadline_ms: 400,
+    };
+    let transport = TcpLoopbackTransport::new(transport_cfg);
     let axis = AxisId::new(0).expect("axis");
     let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
     let mut sink = CoalescingEventRing::<32>::new();
@@ -381,7 +405,7 @@ fn real_loopback_post_slot_erase_uses_independent_bounded_deadline() {
     let elapsed = started.elapsed();
     let _ = release_erase_tx.send(());
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(4),
         "hung post_slot_erase must respect bounded deadline (took {elapsed:?})"
     );
     assert!(res2.kv_tainted_by_confined);
@@ -390,6 +414,25 @@ fn real_loopback_post_slot_erase_uses_independent_bounded_deadline() {
     assert!(req_2a.starts_with("POST /completion HTTP/1.1\r\n"));
     let req_2b = req_rx.recv().expect("req 2b (hung erase)");
     assert!(req_2b.starts_with("POST /slots/4?action=erase HTTP/1.1\r\n"));
+
+    // Scenario 2c: Direct post_slot_erase against a hung server returns TurnDeadlineExceeded
+    // within the bounded deadline rather than hanging or surfacing a raw socket timeout.
+    let mut direct_transport = TcpLoopbackTransport::new(transport_cfg);
+    let direct_ep = loopback_target_to_endpoint(ep).expect("loopback endpoint");
+    let (_, direct_erase_permit) = mint_test_confined_permit().split_for_turn();
+    let direct_started = Instant::now();
+    let direct_err = direct_transport
+        .post_slot_erase(direct_ep, 4, None, direct_erase_permit)
+        .expect_err("hung direct post_slot_erase must hit TurnDeadlineExceeded");
+    let direct_elapsed = direct_started.elapsed();
+    let _ = release_direct_tx.send(());
+    assert_eq!(direct_err, LlamaClientError::TurnDeadlineExceeded);
+    assert!(
+        direct_elapsed < Duration::from_secs(4),
+        "direct hung post_slot_erase must respect bounded deadline (took {direct_elapsed:?})"
+    );
+    let req_2c = req_rx.recv().expect("req 2c (direct hung erase)");
+    assert!(req_2c.starts_with("POST /slots/4?action=erase HTTP/1.1\r\n"));
 
     server.join().expect("deadline server thread join");
 }
