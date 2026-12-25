@@ -18,6 +18,11 @@ pub use liminika_codec::path_policy::{
     validate_logical_state_locator, validate_path_segment,
 };
 
+#[inline]
+const fn is_allowed_disk_prefix(prefix: Prefix<'_>) -> bool {
+    matches!(prefix, Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+}
+
 /// **Track B**: Validates a local filesystem output file path via `Path::components()`.
 ///
 /// # Errors
@@ -44,19 +49,12 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
     for comp in path.components() {
         match comp {
             Component::Prefix(prefix_comp) => {
-                match prefix_comp.kind() {
-                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
-                        saw_disk_prefix = true;
-                    }
-                    Prefix::DeviceNS(_)
-                    | Prefix::Verbatim(_)
-                    | Prefix::VerbatimUNC(_, _)
-                    | Prefix::UNC(_, _) => {
-                        return Err(PathGuardError::DisallowedPathSyntax(
-                            PathSyntaxReason::DisallowedNamespacePrefix,
-                        ));
-                    }
+                if !is_allowed_disk_prefix(prefix_comp.kind()) {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix,
+                    ));
                 }
+                saw_disk_prefix = true;
                 last_was_normal = false;
             }
             Component::RootDir => {
@@ -140,19 +138,14 @@ pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGu
     let mut depth = 0usize;
     for comp in dir.components() {
         match comp {
-            Component::Prefix(prefix_comp) => match prefix_comp.kind() {
-                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
-                    cur.push(prefix_comp.as_os_str());
-                }
-                Prefix::DeviceNS(_)
-                | Prefix::Verbatim(_)
-                | Prefix::VerbatimUNC(_, _)
-                | Prefix::UNC(_, _) => {
+            Component::Prefix(prefix_comp) => {
+                if !is_allowed_disk_prefix(prefix_comp.kind()) {
                     return Err(PathGuardError::DisallowedPathSyntax(
                         PathSyntaxReason::DisallowedNamespacePrefix,
                     ));
                 }
-            },
+                cur.push(prefix_comp.as_os_str());
+            }
             Component::RootDir => {
                 cur.push(comp.as_os_str());
             }
@@ -242,19 +235,14 @@ fn validate_and_probe_confined_root(
     let mut normal_count = 0usize;
     for comp in root.components() {
         match comp {
-            Component::Prefix(prefix_comp) => match prefix_comp.kind() {
-                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
-                    saw_disk_prefix = true;
-                }
-                Prefix::DeviceNS(_)
-                | Prefix::Verbatim(_)
-                | Prefix::VerbatimUNC(_, _)
-                | Prefix::UNC(_, _) => {
+            Component::Prefix(prefix_comp) => {
+                if !is_allowed_disk_prefix(prefix_comp.kind()) {
                     return Err(PathGuardError::DisallowedPathSyntax(
                         PathSyntaxReason::DisallowedNamespacePrefix,
                     ));
                 }
-            },
+                saw_disk_prefix = true;
+            }
             Component::RootDir => {
                 if saw_disk_prefix {
                     saw_root_after_disk = true;
@@ -286,7 +274,15 @@ fn validate_and_probe_confined_root(
 
     for comp in root.components() {
         match comp {
-            Component::Prefix(_) | Component::RootDir => {
+            Component::Prefix(prefix_comp) => {
+                if !is_allowed_disk_prefix(prefix_comp.kind()) {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix,
+                    ));
+                }
+                cur.push(prefix_comp.as_os_str());
+            }
+            Component::RootDir => {
                 cur.push(comp.as_os_str());
             }
             Component::CurDir => {

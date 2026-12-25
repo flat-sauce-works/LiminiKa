@@ -763,6 +763,8 @@ impl Runtime {
         self.public_recall_index.remove(space_id);
         self.confined_recall_index.remove(space_id);
         self.record_residency_release_trace(space_id);
+        self.obs.observer_index.clear_space(space_id);
+        self.obs.telemetry_index.clear_space(space_id, space_public);
         self.session_lease_epoch = self.session_lease_epoch.saturating_add(1);
         if self.obs.pager.has_children(space_id) {
             self.base_local_epoch = self.base_local_epoch.saturating_add(1);

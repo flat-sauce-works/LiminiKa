@@ -105,9 +105,14 @@ pub fn render_allowlist_map_md(repo_root: &Path) -> String {
             ));
         }
     }
-    out.push_str(
-        "| All other 16 root workspace crates | Root workspace | `0` direct and transitive external deps |\n",
-    );
+    let zero_ext_crates = WORKSPACE_CRATES
+        .iter()
+        .filter(|s| s.allowed_external_deps.is_empty())
+        .count();
+    out.push_str(&format!(
+        "| All other {zero_ext_crates} root workspace crates | Root workspace | \
+         `0` direct and transitive external deps |\n"
+    ));
     for sub in SUB_MANIFESTS {
         let kind = match sub.kind {
             SubManifestKind::IsolatedWorkspace => {
@@ -225,6 +230,16 @@ pub fn render_design_rationale_allowlist_summary() -> String {
         .iter()
         .map(|s| s.allowed_external_deps.len())
         .sum();
+    let total_root_crates = WORKSPACE_CRATES.len();
+    let zero_ext_crates = WORKSPACE_CRATES
+        .iter()
+        .filter(|s| s.allowed_external_deps.is_empty())
+        .count();
+    let zero_float_crates = WORKSPACE_CRATES.iter().filter(|s| s.zero_float).count();
+    let float_permitted_system_crates = WORKSPACE_CRATES
+        .iter()
+        .filter(|s| !s.zero_float && s.tier != WorkspaceTier::Tooling)
+        .count();
     let std_fs_files: usize = WORKSPACE_CRATES
         .iter()
         .map(|s| s.allowed_std_fs_src_files.len())
@@ -247,15 +262,17 @@ pub fn render_design_rationale_allowlist_summary() -> String {
          by `cargo xtask --check`). Full ledger: [ALLOWLIST_MAP.md](../maps/ALLOWLIST_MAP.md).\n\n\
          | Allowlist Axis | Current Allocation | Enforcement |\n\
          | :--- | :--- | :--- |\n\
-         | Audited FFI `unsafe` | `{}` files / cap `<= {MAX_FFI_UNSAFE_BLOCKS}` blocks | \
-         `EA-03` + Static Zero-Use Ratchet |\n\
+         | Audited FFI `unsafe` | `{}` files / exact cap `{MAX_FFI_UNSAFE_BLOCKS}` blocks | \
+         `EA-03` + Exact-Cap & Zero-Use Ratchet |\n\
          | External dependencies (`platform/crypto` only) | `{total_ext}` audited crates \
-         (`16/17` crates at `0`) | `dag` + `cargo deny` + Zero-Use Ratchet |\n\
+         (`{zero_ext_crates}/{total_root_crates}` crates at `0`) | `dag` + `cargo deny` + Zero-Use Ratchet |\n\
+         | Zero-float policy | `{zero_float_crates}` strict zero-float / \
+         `{float_permitted_system_crates}` float-permitted System crates | `purity` (`zero_float`) |\n\
          | Default-Deny OS files (`fs`/`net`/`time`/`process`) | `{std_fs_files}` / \
          `{std_net_files}` / `{std_time_files}` / `{std_proc_files}` src files | \
          `EA-01` + Static Zero-Use Ratchet |\n\
-         | Declassification call cap | `{}` files / cap `<= {MAX_DECLASSIFY_CALLS}` calls | \
-         `declassify_constitution` + Zero-Use Ratchet |\n\
+         | Declassification call cap | `{}` files / exact cap `{MAX_DECLASSIFY_CALLS}` calls | \
+         `declassify_constitution` + Exact-Cap & Zero-Use Ratchet |\n\
          | Authorized manual `#[ignore]` probes | `{}` entries | `GLOBAL_IGNORE_ALLOWLIST` bidirectional |\n\
          | Layer 2 semantic exceptions | `{} / {MAX_SEMANTIC_EXCEPTIONS}` (`{verified}` Verified, \
          `{pending}` PendingR5Audit) | `allowlist_ratchet` FK-JOIN |",

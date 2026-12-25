@@ -4103,3 +4103,101 @@ fn commit_topology_mutation_unconditionally_clears_sidecar_memories_on_reused_sp
         "stale secret sidecar memory must never survive commit_topology_mutation on reused SpaceId(0)"
     );
 }
+
+#[test]
+fn paged_llm_runtime_release_persistent_purges_sidecar_memory_and_slot_cache() {
+    let origin = WallClockSec::new(1_700_000_000);
+    let bp = GraphBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "confined_release_target".to_string(),
+            parents: Vec::new(),
+            required_parent_mask: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: true,
+            locality_sig_hint: space_sig(0),
+            space_tag: 0,
+            topology: build_leaf_topology(),
+            bound_specs: default_runtime_bounds(),
+            residual: default_runtime_residual(),
+            page_locator: PageLocator {
+                blueprint_rel: "confined_rel.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: None,
+            absence_mode: None,
+            root_domain: None,
+        }],
+        cross_links: Vec::new(),
+    };
+    let runtime = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+    let mut rt = PagedLlmRuntime::new_sidecar(runtime);
+
+    let dep = rt
+        .process_sidecar_turn(
+            SpaceId(0),
+            &SidecarTurnInput {
+                prompt_text: "SECRET_RELEASE_CANARY_9911".to_string(),
+                explicit_locality_sig: Some(0xCAFE_4321),
+                anchor_sig: Some(0x1111_2222),
+                input_lacuna: liminika_liminal::Lacuna::Exterior,
+                coherence_excess_q7: 64,
+                novelty_excess_q7: 96,
+                guard_excess_q7: 0,
+                reads_secret: true,
+                requests_egress: false,
+                vram_load_q15: 0,
+                latency_load_q15: 0,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("deposit secret sidecar memory");
+    assert!(dep.trace_deposited);
+    assert!(rt.sidecar_memory(SpaceId(0)).is_some());
+
+    let witness = rt
+        .runtime()
+        .authorize_persistent_release(SpaceId(0))
+        .expect("authorize release");
+    let report = rt
+        .release_persistent(witness)
+        .expect("PagedLlmRuntime::release_persistent succeeds");
+    assert!(!report.disk_preserved);
+    assert!(
+        rt.sidecar_memory(SpaceId(0)).is_none(),
+        "release_persistent must remove and scrub per-space sidecar memory"
+    );
+
+    let probe = rt
+        .process_sidecar_turn(
+            SpaceId(0),
+            &SidecarTurnInput {
+                prompt_text: "post-release probe".to_string(),
+                explicit_locality_sig: Some(0xCAFE_4321),
+                anchor_sig: Some(0x1111_2222),
+                input_lacuna: liminika_liminal::Lacuna::Exterior,
+                coherence_excess_q7: 64,
+                novelty_excess_q7: 16,
+                guard_excess_q7: 0,
+                reads_secret: true,
+                requests_egress: false,
+                vram_load_q15: 0,
+                latency_load_q15: 0,
+                external_fault: false,
+            },
+            WallClockSec::new(1_700_000_020),
+        )
+        .expect("post-release probe");
+    assert!(
+        probe.recalled_memory.is_none(),
+        "deleted secret sidecar memory must never be recalled after release_persistent"
+    );
+}

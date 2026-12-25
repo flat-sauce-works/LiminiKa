@@ -2594,3 +2594,814 @@ fn category10_shadow_select_best_error_matrix_and_atomicity() {
     assert_eq!(st_sentinel, st_sentinel_before);
     assert_eq!(pulse_sentinel, pulse_sentinel_before);
 }
+
+/// Mechanical 7-stage canonical validation-precedence matrix covering ALL 18 C-ABI exports with
+/// `0xA5` sentinel atomicity verification and Miri Strict-Provenance-sound `+1` raw pointer
+/// misalignment (never constructing `&T` or `&mut T` to misaligned storage).
+#[test]
+fn category12_all_18_exports_7stage_canonical_precedence_matrix() {
+    let mut tested_exports = [false; 18];
+
+    // Exports 0..3: Pure scalar / static CStr handshakes (infallible, non-null static CStr).
+    assert_eq!(lmnk_abi_version_hex(), LMNK_ABI_VERSION_HEX);
+    tested_exports[0] = true;
+    // SAFETY: Static NUL-terminated version string.
+    let ver_cstr = unsafe { CStr::from_ptr(lmnk_abi_version_string()) };
+    assert!(!ver_cstr.to_bytes().is_empty());
+    tested_exports[1] = true;
+    assert_eq!(
+        // SAFETY: Static NUL-terminated status string.
+        unsafe { CStr::from_ptr(lmnk_status_to_string(LMNK_ERR_POINTER_OVERLAP)) }
+            .to_str()
+            .unwrap(),
+        "LMNK_ERR_POINTER_OVERLAP"
+    );
+    tested_exports[2] = true;
+
+    let mut mis_buf = Aligned64([0xA5u8; 512]);
+    let mut sentinel_bytes = [0xA5u8; 512];
+    let mis_mut_u8 = |b: &mut Aligned64<[u8; 512]>| -> *mut u8 {
+        // SAFETY: Offset `1` stays strictly inside `b.0` with preserved provenance.
+        unsafe { b.0.as_mut_ptr().add(1) }
+    };
+
+    // Export 3: lmnk_abi_info --Stage 1 (-2) > Stage 2 (-3) > Stage 3 (-4) > Stage 5 Case B (-1).
+    {
+        assert_eq!(
+            // SAFETY: Testing NULL rejection.
+            unsafe { lmnk_abi_info(ptr::null_mut()) },
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            // SAFETY: Testing misaligned +1 pointer with sentinel atomicity.
+            unsafe { lmnk_abi_info(mis_mut_u8(&mut mis_buf).cast()) },
+            LMNK_ERR_ALIGNMENT
+        );
+        assert_eq!(mis_buf.0, sentinel_bytes);
+
+        let mut bad_sz = Aligned64([0xA5u8; 128]);
+        bad_sz.0[..4].copy_from_slice(&0u32.to_le_bytes());
+        let before = bad_sz.0;
+        assert_eq!(
+            // SAFETY: Aligned 128B buffer with struct_size == 0 -> -4, untouched.
+            unsafe { lmnk_abi_info(bad_sz.0.as_mut_ptr().cast()) },
+            LMNK_ERR_STRUCT_SIZE
+        );
+        assert_eq!(bad_sz.0, before);
+
+        // Stage 3 upper-bound slack overflow (64 + 257 = 321) -> -4, untouched.
+        let mut over_sz = Aligned64([0xA5u8; 128]);
+        over_sz.0[..4].copy_from_slice(&((size_of::<LmnkAbiInfo>() + 257) as u32).to_le_bytes());
+        let before_over = over_sz.0;
+        assert_eq!(
+            // SAFETY: Aligned 128B buffer with struct_size == 321 -> -4, untouched.
+            unsafe { lmnk_abi_info(over_sz.0.as_mut_ptr().cast()) },
+            LMNK_ERR_STRUCT_SIZE
+        );
+        assert_eq!(over_sz.0, before_over);
+
+        // Output POD Case B (64 + 8 = 72): succeeds without reading uninit tail and zero-fills 64..72.
+        let mut case_b_out = Aligned64([0xA5u8; 128]);
+        case_b_out.0[..4].copy_from_slice(&((size_of::<LmnkAbiInfo>() + 8) as u32).to_le_bytes());
+        assert_eq!(
+            // SAFETY: Aligned 128B buffer carrying valid 72-byte Case B output slot.
+            unsafe { lmnk_abi_info(case_b_out.0.as_mut_ptr().cast()) },
+            LMNK_OK
+        );
+        assert!(
+            case_b_out.0[size_of::<LmnkAbiInfo>()..size_of::<LmnkAbiInfo>() + 8]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        tested_exports[3] = true;
+    }
+
+    // Export 4: lmnk_topology_validate --Stage 1 (-2) > Stage 2 (-3) > Stage 6 (-11).
+    {
+        assert_eq!(
+            // SAFETY: Testing NULL rejection.
+            unsafe { lmnk_topology_validate(ptr::null()) },
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            // SAFETY: Misaligned +1 pointer -> -3 before reading invalid topology bytes.
+            unsafe { lmnk_topology_validate(mis_mut_u8(&mut mis_buf).cast()) },
+            LMNK_ERR_ALIGNMENT
+        );
+        let mut invalid_topo = SpaceTopology::empty();
+        invalid_topo.reserved = 1;
+        assert_eq!(
+            // SAFETY: Aligned invalid topology (non-zero reserved byte) -> -11.
+            unsafe { lmnk_topology_validate(&invalid_topo) },
+            LMNK_ERR_TOPOLOGY_INVALID
+        );
+        tested_exports[4] = true;
+    }
+
+    // Export 5: lmnk_topology_finalize --Stage 1 (-2) > Stage 2 (-3) > Stage 6 (-11) + atomicity.
+    {
+        assert_eq!(
+            // SAFETY: Testing NULL rejection.
+            unsafe { lmnk_topology_finalize(ptr::null_mut()) },
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            // SAFETY: Misaligned +1 pointer -> -3, sentinel untouched.
+            unsafe { lmnk_topology_finalize(mis_mut_u8(&mut mis_buf).cast()) },
+            LMNK_ERR_ALIGNMENT
+        );
+        assert_eq!(mis_buf.0, sentinel_bytes);
+        let mut bad_topo = build_valid_topology();
+        bad_topo.valid_port_mask = 0xA5A5;
+        bad_topo.reserved = 0x5A;
+        let before = bad_topo;
+        assert_eq!(
+            // SAFETY: Aligned invalid topology -> -11 with 0-byte mutation (valid_port_mask preserved).
+            unsafe { lmnk_topology_finalize(&mut bad_topo) },
+            LMNK_ERR_TOPOLOGY_INVALID
+        );
+        assert_eq!(bad_topo, before);
+        tested_exports[5] = true;
+    }
+
+    // Export 6: lmnk_kernel_state_init --Stage 1 (-2) > Stage 2 (-3) > Stage 5 (-1) + atomicity.
+    {
+        // Invalid scalars + NULL -> Stage 1 (-2).
+        assert_eq!(
+            // SAFETY: Testing NULL precedence over invalid load/floor scalars.
+            unsafe { lmnk_kernel_state_init(u16::MAX, u8::MAX, ptr::null_mut()) },
+            LMNK_ERR_NULL_POINTER
+        );
+        // Invalid scalars + misaligned -> Stage 2 (-3).
+        assert_eq!(
+            // SAFETY: Testing alignment precedence over invalid load/floor scalars.
+            unsafe { lmnk_kernel_state_init(u16::MAX, u8::MAX, mis_mut_u8(&mut mis_buf).cast()) },
+            LMNK_ERR_ALIGNMENT
+        );
+        assert_eq!(mis_buf.0, sentinel_bytes);
+        let mut st_sent = Aligned64([0xA5u8; size_of::<KernelState>()]);
+        let before = st_sent.0;
+        assert_eq!(
+            // SAFETY: Aligned storage with invalid load -> Stage 5 (-1), sentinel untouched.
+            unsafe { lmnk_kernel_state_init(Q15_UNIT + 1, 0, st_sent.0.as_mut_ptr().cast()) },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(st_sent.0, before);
+        tested_exports[6] = true;
+    }
+
+    // Export 7: lmnk_kernel_step --Stage 1 (-2) > 2 (-3) > 3 (-4) > 4 (-7) > 5 (-1) > 6 (-14 > -11 > -10).
+    {
+        let valid_topo = build_valid_topology();
+        let valid_pol = build_valid_policy();
+        let valid_params = build_valid_step_params();
+        let mut st_sent = KernelState::new(0x1234, 7);
+        let st_before = st_sent;
+        let mut pulse_sent = Aligned64([0xA5u8; size_of::<LmnkBoundaryPulse>()]);
+        let pulse_before = pulse_sent.0;
+        let mut dec_sent = Aligned64([0xA5u8; size_of::<LmnkKernelStepDecision>()]);
+        dec_sent.0[..4]
+            .copy_from_slice(&(size_of::<LmnkKernelStepDecision>() as u32).to_le_bytes());
+        let dec_before = dec_sent.0;
+
+        // Stage 1 (-2) > Stage 2 (-3): topology == NULL + misaligned pulse_out -> -2.
+        assert_eq!(
+            // SAFETY: Testing Stage 1 precedence over Stage 2.
+            unsafe {
+                lmnk_kernel_step(
+                    ptr::null(),
+                    &valid_pol,
+                    &mut st_sent,
+                    &valid_params,
+                    mis_mut_u8(&mut mis_buf).cast(),
+                    ptr::null_mut(),
+                )
+            },
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(st_sent, st_before);
+        assert_eq!(mis_buf.0, sentinel_bytes);
+
+        // Stage 2 (-3) > Stage 3 (-4): misaligned optional decision_out + bad policy struct_size -> -3.
+        let mut bad_pol_sz = valid_pol;
+        bad_pol_sz.struct_size = 0;
+        assert_eq!(
+            // SAFETY: Testing Stage 2 alignment precedence over Stage 3 struct_size.
+            unsafe {
+                lmnk_kernel_step(
+                    &valid_topo,
+                    &bad_pol_sz,
+                    &mut st_sent,
+                    &valid_params,
+                    pulse_sent.0.as_mut_ptr().cast(),
+                    mis_mut_u8(&mut mis_buf).cast(),
+                )
+            },
+            LMNK_ERR_ALIGNMENT
+        );
+        assert_eq!(st_sent, st_before);
+        assert_eq!(pulse_sent.0, pulse_before);
+        assert_eq!(mis_buf.0, sentinel_bytes);
+
+        // Stage 3 (-4) > Stage 4 (-7): bad policy struct_size + pulse_out/decision_out overlap -> -4.
+        let mut ov_arena = Aligned64([0xA5u8; 256]);
+        ov_arena.0[..4]
+            .copy_from_slice(&(size_of::<LmnkKernelStepDecision>() as u32).to_le_bytes());
+        let ov_before = ov_arena.0;
+        let ov_base = ov_arena.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Testing Stage 3 struct_size precedence over Stage 4 overlap (shared base).
+            unsafe {
+                lmnk_kernel_step(
+                    &valid_topo,
+                    &bad_pol_sz,
+                    &mut st_sent,
+                    &valid_params,
+                    ov_base.cast(),
+                    ov_base.cast(),
+                )
+            },
+            LMNK_ERR_STRUCT_SIZE
+        );
+        assert_eq!(ov_arena.0, ov_before);
+
+        // Stage 4 (-7) > Stage 5 (-1): valid struct_sizes + overlap + invalid load_sample_q15 -> -7.
+        let mut bad_load_params = valid_params;
+        bad_load_params.load_sample_q15 = Q15_UNIT + 1;
+        let ov_base = ov_arena.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Testing Stage 4 overlap precedence over Stage 5 scalar error (shared base).
+            unsafe {
+                lmnk_kernel_step(
+                    &valid_topo,
+                    &valid_pol,
+                    &mut st_sent,
+                    &bad_load_params,
+                    ov_base.cast(),
+                    ov_base.cast(),
+                )
+            },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(ov_arena.0, ov_before);
+
+        // Stage 6 internal order: topology (-11) > state (-10).
+        let mut bad_topo = SpaceTopology::empty();
+        bad_topo.reserved = 1;
+        let mut bad_state = KernelState::new(0x1234, 0);
+        bad_state.reserved = [1; 4];
+        let bad_state_before = bad_state;
+        assert_eq!(
+            // SAFETY: Testing Stage 6 topology precedence over state validity.
+            unsafe {
+                lmnk_kernel_step(
+                    &bad_topo,
+                    &valid_pol,
+                    &mut bad_state,
+                    &valid_params,
+                    pulse_sent.0.as_mut_ptr().cast(),
+                    dec_sent.0.as_mut_ptr().cast(),
+                )
+            },
+            LMNK_ERR_TOPOLOGY_INVALID
+        );
+        assert_eq!(bad_state, bad_state_before);
+        assert_eq!(pulse_sent.0, pulse_before);
+        assert_eq!(dec_sent.0, dec_before);
+
+        // Stage 6 state (-10) once policy & topology are valid.
+        assert_eq!(
+            // SAFETY: Testing Stage 6 invalid state with sentinel atomicity.
+            unsafe {
+                lmnk_kernel_step(
+                    &valid_topo,
+                    &valid_pol,
+                    &mut bad_state,
+                    &valid_params,
+                    pulse_sent.0.as_mut_ptr().cast(),
+                    dec_sent.0.as_mut_ptr().cast(),
+                )
+            },
+            LMNK_ERR_INVALID_STATE
+        );
+        assert_eq!(bad_state, bad_state_before);
+        assert_eq!(pulse_sent.0, pulse_before);
+        assert_eq!(dec_sent.0, dec_before);
+        tested_exports[7] = true;
+    }
+
+    // Export 8: lmnk_eval_public_default --Stage 1 (-2) > 2 (-3) > 3 (-4) > 4 (-7) > 5 (-1) > 7 (-30).
+    {
+        let mut ov = Aligned64([0xA5u8; 128]);
+        ov.0[..4].copy_from_slice(&0u32.to_le_bytes());
+        let ov_before = ov.0;
+        let ov_base = ov.0.as_mut_ptr();
+        // Stage 3 (-4) > Stage 4 (-7).
+        assert_eq!(
+            // SAFETY: Overlapping aligned storage (shared base provenance) with struct_size == 0 -> -4.
+            unsafe { lmnk_eval_public_default(ov_base.cast_const().cast(), ov_base.cast()) },
+            LMNK_ERR_STRUCT_SIZE
+        );
+        assert_eq!(ov.0, ov_before);
+        // Stage 4 (-7) > Stage 5 (-1) > Stage 7 (-30).
+        ov.0[..4].copy_from_slice(&(size_of::<LmnkPublicEvalParams>() as u32).to_le_bytes());
+        let ov_before2 = ov.0;
+        let ov_base2 = ov.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Overlapping aligned storage (shared base provenance) with valid struct_size -> -7.
+            unsafe { lmnk_eval_public_default(ov_base2.cast_const().cast(), ov_base2.cast()) },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(ov.0, ov_before2);
+        // Input POD Case B non-zero tail (-1) precedes Stage 7 confinement (-30).
+        let mut bad_in = Aligned64([0u8; 64]);
+        let sz = size_of::<LmnkPublicEvalParams>();
+        bad_in.0[..4].copy_from_slice(&((sz + 8) as u32).to_le_bytes());
+        bad_in.0[13] = POLICY_TAG_SECRET; // Stage 7 confinement violation
+        bad_in.0[sz] = 0x01; // Stage 5 non-zero Case B unknown tail
+        let mut pulse_out = Aligned64([0xA5u8; size_of::<LmnkBoundaryPulse>()]);
+        let pulse_before = pulse_out.0;
+        assert_eq!(
+            // SAFETY: Disjoint aligned Case B input with non-zero tail -> Stage 5 (-1), untouched.
+            unsafe {
+                lmnk_eval_public_default(bad_in.0.as_ptr().cast(), pulse_out.0.as_mut_ptr().cast())
+            },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(pulse_out.0, pulse_before);
+        tested_exports[8] = true;
+    }
+
+    // Exports 9..11: lmnk_lacuna_table_{validate, eval, apply_reject}.
+    {
+        let valid_tbl = LmnkLacunaRuleTable {
+            packed: *LacunaRuleTable::lossless_join().as_bytes(),
+        };
+        let bad_tbl = LmnkLacunaRuleTable { packed: [0xFF; 64] };
+        let valid_flt = LmnkRejectFilter { packed: [0u8; 64] };
+        let mut out_u8 = 0xA5u8;
+
+        // Export 9: lmnk_lacuna_table_validate: Stage 1 (-2) > Stage 6 (-10).
+        assert_eq!(
+            // SAFETY: Testing NULL and invalid table.
+            unsafe { lmnk_lacuna_table_validate(ptr::null()) },
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            // SAFETY: Invalid 0xFF rule table -> Stage 6 (-10).
+            unsafe { lmnk_lacuna_table_validate(&bad_tbl) },
+            LMNK_ERR_INVALID_STATE
+        );
+        tested_exports[9] = true;
+
+        // Export 10: lmnk_lacuna_table_eval: Stage 1 (-2) > Stage 4 (-7) > Stage 5 (-1) + atomicity.
+        assert_eq!(
+            // SAFETY: NULL lacuna_out + invalid active_mask -> Stage 1 (-2).
+            unsafe { lmnk_lacuna_table_eval(&valid_tbl, 0xFF, 0xFF, ptr::null_mut()) },
+            LMNK_ERR_NULL_POINTER
+        );
+        let mut tbl_ov = valid_tbl;
+        let tbl_ov_before = tbl_ov;
+        let tbl_ptr = &raw mut tbl_ov;
+        // Stage 4 (-7) > Stage 5 (-1): lacuna_out overlaps table + invalid active_mask -> -7.
+        assert_eq!(
+            // SAFETY: Overlapping table and lacuna_out byte (shared provenance) -> -7, table untouched.
+            unsafe { lmnk_lacuna_table_eval(tbl_ptr.cast_const(), 0xFF, 0xFF, tbl_ptr.cast()) },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(tbl_ov, tbl_ov_before);
+        // Stage 5 (-1) precedes Stage 6 (-10) and leaves out_u8 == 0xA5.
+        assert_eq!(
+            // SAFETY: Disjoint valid pointers, bad table + invalid active_mask -> -1, untouched.
+            unsafe { lmnk_lacuna_table_eval(&bad_tbl, 0, 0x10, &mut out_u8) },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(out_u8, 0xA5);
+        // Stage 6 (-10) once Stage 5 active_mask is valid.
+        assert_eq!(
+            // SAFETY: Disjoint valid pointers, bad table + valid active_mask -> -10, untouched.
+            unsafe { lmnk_lacuna_table_eval(&bad_tbl, 0, 0x01, &mut out_u8) },
+            LMNK_ERR_INVALID_STATE
+        );
+        assert_eq!(out_u8, 0xA5);
+        tested_exports[10] = true;
+
+        // Export 11: lmnk_lacuna_table_apply_reject: Stage 1 (-2) > Stage 4 (-7) > Stage 6 (-10).
+        let mut out_tbl = LmnkLacunaRuleTable { packed: [0xA5; 64] };
+        let out_before = out_tbl;
+        let out_tbl_ptr = &raw mut out_tbl;
+        assert_eq!(
+            // SAFETY: Overlap (shared provenance) + bad table -> Stage 4 (-7), untouched.
+            unsafe {
+                lmnk_lacuna_table_apply_reject(out_tbl_ptr.cast_const(), &valid_flt, out_tbl_ptr)
+            },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(out_tbl, out_before);
+        assert_eq!(
+            // SAFETY: Disjoint bad table -> Stage 6 (-10), out_tbl untouched.
+            unsafe { lmnk_lacuna_table_apply_reject(&bad_tbl, &valid_flt, &mut out_tbl) },
+            LMNK_ERR_INVALID_STATE
+        );
+        assert_eq!(out_tbl, out_before);
+        tested_exports[11] = true;
+    }
+
+    // Export 12: lmnk_shadow_select_best --Stage 1 (-2) > 2 (-3) > 3 (-4) > 4 (-7) > 5 (-1) > 7 (-30).
+    {
+        let mut ov = Aligned64([0xA5u8; 128]);
+        ov.0[..4].copy_from_slice(&(size_of::<LmnkShadowSelectParams>() as u32).to_le_bytes());
+        let ov_before = ov.0;
+        // Stage 2 (-3) > Stage 3 (-4).
+        assert_eq!(
+            // SAFETY: Misaligned verdict_out + struct_size mismatch -> -3.
+            unsafe {
+                lmnk_shadow_select_best(ov.0.as_ptr().cast(), mis_mut_u8(&mut mis_buf).cast())
+            },
+            LMNK_ERR_ALIGNMENT
+        );
+        assert_eq!(mis_buf.0, sentinel_bytes);
+        // Stage 4 (-7) > Stage 5 (-1) > Stage 7 (-30): both pointers alias `ov` (with 80B valid for
+        // params and 80B valid Case B for verdict_out [24..=280]).
+        let sh_base = ov.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Overlapping aligned storage (shared base provenance) -> Stage 4 (-7), untouched.
+            unsafe { lmnk_shadow_select_best(sh_base.cast_const().cast(), sh_base.cast()) },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(ov.0, ov_before);
+        // Stage 5 (-1) > Stage 7 (-30): unknown zone_mode/reserved + CONFINED branch in public.
+        let mut bad_p = LmnkShadowSelectParams {
+            struct_size: size_of::<LmnkShadowSelectParams>() as u32,
+            active_mask: 0x01,
+            zone_mode: SHADOW_ZONE_PUBLIC_ONLY,
+            flags: 1,
+            ..Default::default()
+        };
+        bad_p.branches[0].flags = SHADOW_BRANCH_FLAG_CONFINED;
+        let mut verd = Aligned64([0xA5u8; size_of::<LmnkShadowVerdict>()]);
+        verd.0[..4].copy_from_slice(&(size_of::<LmnkShadowVerdict>() as u32).to_le_bytes());
+        let verd_before = verd.0;
+        assert_eq!(
+            // SAFETY: Stage 5 flags != 0 precedes Stage 7 zone contamination (-30).
+            unsafe { lmnk_shadow_select_best(&bad_p, verd.0.as_mut_ptr().cast()) },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(verd.0, verd_before);
+        bad_p.flags = 0;
+        assert_eq!(
+            // SAFETY: Stage 7 zone contamination (-30) leaves verdict sentinel untouched.
+            unsafe { lmnk_shadow_select_best(&bad_p, verd.0.as_mut_ptr().cast()) },
+            LMNK_ERR_LOCAL_CONTAMINATION
+        );
+        assert_eq!(verd.0, verd_before);
+        tested_exports[12] = true;
+    }
+
+    // Export 13: lmnk_trace_bank_step --Stage 1 (-2) > 2 (-3) > 3 (-4) > 4 (-7) > 5 (-1) > 6 (-10).
+    {
+        let mut bank = Aligned64([0xA5u8; size_of::<LmnkTraceBank>()]);
+        let bank_before = bank.0;
+        let mut p = LmnkTraceBankStepParams {
+            struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
+            op: 99, // invalid op (Stage 5)
+            ..Default::default()
+        };
+        let mut res = Aligned64([0xA5u8; size_of::<LmnkTraceBankStepResult>()]);
+        res.0[..4].copy_from_slice(&(size_of::<LmnkTraceBankStepResult>() as u32).to_le_bytes());
+        let res_before = res.0;
+
+        // Stage 1 (-2) > Stage 2 (-3).
+        assert_eq!(
+            // SAFETY: NULL bank + misaligned result_out -> -2.
+            unsafe { lmnk_trace_bank_step(ptr::null_mut(), &p, mis_mut_u8(&mut mis_buf).cast()) },
+            LMNK_ERR_NULL_POINTER
+        );
+        // Stage 2 (-3) > Stage 3 (-4).
+        let mut bad_p = p;
+        bad_p.struct_size = 0;
+        assert_eq!(
+            // SAFETY: Misaligned result_out + struct_size == 0 -> -3.
+            unsafe {
+                lmnk_trace_bank_step(
+                    bank.0.as_mut_ptr().cast(),
+                    &bad_p,
+                    mis_mut_u8(&mut mis_buf).cast(),
+                )
+            },
+            LMNK_ERR_ALIGNMENT
+        );
+        assert_eq!(bank.0, bank_before);
+        // Stage 4 (-7) > Stage 5 (-1).
+        let mut ov = Aligned64([0xA5u8; 512]);
+        ov.0[..4].copy_from_slice(&(size_of::<LmnkTraceBankStepResult>() as u32).to_le_bytes());
+        let ov_before = ov.0;
+        let tb_base = ov.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: bank_inout aliases result_out (shared base) + invalid op -> Stage 4 (-7).
+            unsafe { lmnk_trace_bank_step(tb_base.cast(), &p, tb_base.cast()) },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(ov.0, ov_before);
+        // Stage 5 (-1) > Stage 6 (-10): invalid op + corrupted bank -> -1.
+        assert_eq!(
+            // SAFETY: Disjoint pointers, invalid op + garbage bank -> -1, sentinels untouched.
+            unsafe {
+                lmnk_trace_bank_step(bank.0.as_mut_ptr().cast(), &p, res.0.as_mut_ptr().cast())
+            },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(bank.0, bank_before);
+        assert_eq!(res.0, res_before);
+        // Stage 6 (-10): valid RECALL op on corrupted bank -> -10, sentinels untouched.
+        p.op = LMNK_TRACE_OP_RECALL;
+        assert_eq!(
+            // SAFETY: Valid op on 0xA5 corrupted bank -> -10.
+            unsafe {
+                lmnk_trace_bank_step(bank.0.as_mut_ptr().cast(), &p, res.0.as_mut_ptr().cast())
+            },
+            LMNK_ERR_INVALID_STATE
+        );
+        assert_eq!(bank.0, bank_before);
+        assert_eq!(res.0, res_before);
+        tested_exports[13] = true;
+    }
+
+    // Export 14: lmnk_bound_bank_observe --Stage 1 (-2) > 2 (-3) > 3 (-4) > 4 (-7) > 5 (-1) > 6 (-10).
+    {
+        let mut bank = Aligned64([0xA5u8; size_of::<LmnkBoundBank>()]);
+        let bank_before = bank.0;
+        let mut p = LmnkBoundBankObserveParams {
+            struct_size: size_of::<LmnkBoundBankObserveParams>() as u32,
+            op: 99,
+            axis_count: 1,
+            reserved: [0; 3],
+            specs: [ZERO_BOUND_SPEC; 8],
+            samples_q15: [0; 8],
+            fault_mask: 0,
+            reserved_pad: [0; 3],
+            reserved_tail: 0,
+        };
+        let mut sum = Aligned64([0xA5u8; size_of::<BoundSummary>()]);
+        let sum_before = sum.0;
+
+        // Stage 1 (-2) > Stage 2 (-3).
+        assert_eq!(
+            // SAFETY: NULL summary_out + misaligned bank_inout -> -2.
+            unsafe {
+                lmnk_bound_bank_observe(mis_mut_u8(&mut mis_buf).cast(), &p, ptr::null_mut())
+            },
+            LMNK_ERR_NULL_POINTER
+        );
+        // Stage 4 (-7) > Stage 5 (-1): bank_inout aliases summary_out + bad op -> -7.
+        let bb_base = bank.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Overlapping bank and summary (shared base) + bad op -> -7.
+            unsafe { lmnk_bound_bank_observe(bb_base.cast(), &p, bb_base.cast()) },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(bank.0, bank_before);
+        // Stage 5 (-1) > Stage 6 (-10).
+        assert_eq!(
+            // SAFETY: Disjoint bad op + corrupted bank -> -1.
+            unsafe {
+                lmnk_bound_bank_observe(bank.0.as_mut_ptr().cast(), &p, sum.0.as_mut_ptr().cast())
+            },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(bank.0, bank_before);
+        assert_eq!(sum.0, sum_before);
+        // Stage 6 (-10): valid OBSERVE op on corrupted bank -> -10.
+        p.op = LMNK_BOUND_OP_OBSERVE;
+        p.axis_count = 0;
+        assert_eq!(
+            // SAFETY: Valid op on 0xA5 corrupted bank -> -10.
+            unsafe {
+                lmnk_bound_bank_observe(bank.0.as_mut_ptr().cast(), &p, sum.0.as_mut_ptr().cast())
+            },
+            LMNK_ERR_INVALID_STATE
+        );
+        assert_eq!(bank.0, bank_before);
+        assert_eq!(sum.0, sum_before);
+        tested_exports[14] = true;
+    }
+
+    // Export 15: lmnk_container_write --Stage 1..7 + nested section-payload sub-stage (-2 -> -1 -> -7).
+    {
+        let mut wp = LmnkContainerWriteParams {
+            struct_size: size_of::<LmnkContainerWriteParams>() as u32,
+            profile_kind: CONTAINER_PROFILE_STATE,
+            ..Default::default()
+        };
+        let mut out_buf = Aligned64([0xA5u8; 256]);
+        let out_before = out_buf.0;
+        let mut written = 0xA5A5_usize;
+
+        // Nested Stage 4 sub-stage: NULL payload (payload_len > 0) precedes huge payload_len
+        // and precedes Stage 6 format_minor != 0.
+        wp.format_minor = 1;
+        let bad_null_sec = LmnkSectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            reserved: 0,
+            payload: ptr::null(),
+            payload_len: MAX_CONTAINER_BYTES + 1,
+        };
+        assert_eq!(
+            // SAFETY: Nested payload == NULL (len > 0) -> -2 before span cap and before -20.
+            unsafe {
+                lmnk_container_write(
+                    &wp,
+                    &bad_null_sec,
+                    1,
+                    out_buf.0.as_mut_ptr(),
+                    out_buf.0.len(),
+                    &mut written,
+                )
+            },
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(out_buf.0, out_before);
+        assert_eq!(written, 0xA5A5_usize);
+
+        // Nested payload_len > MAX_CONTAINER_BYTES precedes payload overlap & Stage 6 (-20).
+        let out_base = out_buf.0.as_mut_ptr();
+        let huge_sec = LmnkSectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            reserved: 0,
+            payload: out_base.cast_const(),
+            payload_len: MAX_CONTAINER_BYTES + 1,
+        };
+        assert_eq!(
+            // SAFETY: Nested span cap (shared base provenance) -> -1 before overlap and before -20.
+            unsafe {
+                lmnk_container_write(&wp, &huge_sec, 1, out_base, out_buf.0.len(), &mut written)
+            },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(out_buf.0, out_before);
+        assert_eq!(written, 0xA5A5_usize);
+
+        // Nested payload overlap with buf_out precedes Stage 6 (-20) and Stage 7 (-30 / -5).
+        let out_base2 = out_buf.0.as_mut_ptr();
+        let ov_sec = LmnkSectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            reserved: 0,
+            payload: out_base2.cast_const(),
+            payload_len: 16,
+        };
+        assert_eq!(
+            // SAFETY: Nested payload aliases buf_out (shared base provenance) -> -7 before -20.
+            unsafe {
+                lmnk_container_write(&wp, &ov_sec, 1, out_base2, out_buf.0.len(), &mut written)
+            },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(out_buf.0, out_before);
+        assert_eq!(written, 0xA5A5_usize);
+
+        // Stage 6 (-20) precedes Stage 7 (-30 LOCAL_CONTAMINATION and -5 BUFFER_TOO_SMALL).
+        let ok_payload = [7u8; 16];
+        let ok_sec = LmnkSectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            reserved: 0,
+            payload: ok_payload.as_ptr(),
+            payload_len: ok_payload.len(),
+        };
+        wp.container_flags = CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE;
+        assert_eq!(
+            // SAFETY: format_minor == 1 (-20) precedes LOCAL+PORTABLE (-30) and small buffer (-5).
+            unsafe {
+                lmnk_container_write(&wp, &ok_sec, 1, out_buf.0.as_mut_ptr(), 16, &mut written)
+            },
+            LMNK_ERR_VERSION_MISMATCH
+        );
+        assert_eq!(out_buf.0, out_before);
+        assert_eq!(written, 0xA5A5_usize);
+        tested_exports[15] = true;
+    }
+
+    // Export 16: lmnk_container_verify --Stage 1 (-2) > 2 (-3) > 3 (-1 / -4) > 4 (-7) > 7 (-21).
+    {
+        let mut rep = Aligned64([0xA5u8; 128]);
+        rep.0[..4].copy_from_slice(&(size_of::<LmnkContainerVerifyReport>() as u32).to_le_bytes());
+        let rep_before = rep.0;
+
+        // Stage 1 (-2) > Stage 2 (-3).
+        assert_eq!(
+            // SAFETY: NULL bytes + misaligned report_out -> -2.
+            unsafe { lmnk_container_verify(ptr::null(), 64, mis_mut_u8(&mut mis_buf).cast()) },
+            LMNK_ERR_NULL_POINTER
+        );
+        // Stage 3 (-1 span cap) precedes Stage 4 (-7 overlap).
+        let rep_base = rep.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Oversized byte_len + overlapping report_out (shared base) -> -1.
+            unsafe {
+                lmnk_container_verify(
+                    rep_base.cast_const(),
+                    MAX_CONTAINER_BYTES + 1,
+                    rep_base.cast(),
+                )
+            },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(rep.0, rep_before);
+        // Stage 4 (-7 overlap) precedes Stage 7 (-21 corrupted bytes).
+        let rep_base2 = rep.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Valid span + overlapping report_out (shared base) + garbage bytes -> -7.
+            unsafe { lmnk_container_verify(rep_base2.cast_const(), 64, rep_base2.cast()) },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(rep.0, rep_before);
+        // Stage 7 (-21) leaves report sentinel untouched.
+        let garbage = [0xFFu8; 64];
+        assert_eq!(
+            // SAFETY: Disjoint garbage bytes -> -21, sentinel untouched.
+            unsafe {
+                lmnk_container_verify(garbage.as_ptr(), garbage.len(), rep.0.as_mut_ptr().cast())
+            },
+            LMNK_ERR_CONTAINER_CORRUPTED
+        );
+        assert_eq!(rep.0, rep_before);
+        tested_exports[16] = true;
+    }
+
+    // Export 17: lmnk_container_find_section --Stage 1 (-2) > 2 (-3) > 3 (-1 / -4) > 4 (-7) > 7 (-21).
+    {
+        let mut view = Aligned64([0xA5u8; 128]);
+        view.0[..4].copy_from_slice(&(size_of::<LmnkContainerSectionView>() as u32).to_le_bytes());
+        let view_before = view.0;
+
+        // Stage 1 (-2) > Stage 2 (-3).
+        assert_eq!(
+            // SAFETY: NULL bytes + misaligned view_out -> -2.
+            unsafe {
+                lmnk_container_find_section(
+                    ptr::null(),
+                    64,
+                    SECTION_KIND_KERNEL_STATE,
+                    mis_mut_u8(&mut mis_buf).cast(),
+                )
+            },
+            LMNK_ERR_NULL_POINTER
+        );
+        // Stage 3 (-1 span cap) precedes Stage 4 (-7 overlap).
+        let view_base = view.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Oversized byte_len + overlapping view_out (shared base) -> -1.
+            unsafe {
+                lmnk_container_find_section(
+                    view_base.cast_const(),
+                    MAX_CONTAINER_BYTES + 1,
+                    SECTION_KIND_KERNEL_STATE,
+                    view_base.cast(),
+                )
+            },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(view.0, view_before);
+        // Stage 4 (-7 overlap) precedes Stage 7 (-21).
+        let view_base2 = view.0.as_mut_ptr();
+        assert_eq!(
+            // SAFETY: Overlapping bytes and view_out (shared base) -> -7.
+            unsafe {
+                lmnk_container_find_section(
+                    view_base2.cast_const(),
+                    64,
+                    SECTION_KIND_KERNEL_STATE,
+                    view_base2.cast(),
+                )
+            },
+            LMNK_ERR_POINTER_OVERLAP
+        );
+        assert_eq!(view.0, view_before);
+        // Stage 7 (-21) leaves view sentinel untouched.
+        let garbage = [0xEEu8; 64];
+        assert_eq!(
+            // SAFETY: Disjoint garbage bytes -> -21, sentinel untouched.
+            unsafe {
+                lmnk_container_find_section(
+                    garbage.as_ptr(),
+                    garbage.len(),
+                    SECTION_KIND_KERNEL_STATE,
+                    view.0.as_mut_ptr().cast(),
+                )
+            },
+            LMNK_ERR_CONTAINER_CORRUPTED
+        );
+        assert_eq!(view.0, view_before);
+        tested_exports[17] = true;
+    }
+
+    // Confirm all 18 exports were exercised with zero skipped slots.
+    assert!(
+        tested_exports.iter().all(|&b| b),
+        "expected all 18 C-ABI exports to be covered: {tested_exports:?}"
+    );
+    let _ = &mut sentinel_bytes;
+}

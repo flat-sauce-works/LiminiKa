@@ -25,7 +25,7 @@ use crate::envelope::{
 use crate::scanner::ParsedRustFile;
 use crate::scanner::{
     RepoTree, contains_ascii_word_or_token, iter_idents, line_number_at, read_ident, skip_ws,
-    strip_comments_preserve_lines, strip_literals_preserve_lines,
+    split_ident_tokens_ordered, strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 
 /// Paths inherently self-referential or frozen that are exempt from tombstone scanning.
@@ -188,8 +188,27 @@ pub fn audit_path_tombstones(
     violations
 }
 
+fn ident_contains_ordered_word_seq(ident_words: &[String], target_words: &[&str]) -> bool {
+    if target_words.is_empty() || ident_words.len() < target_words.len() {
+        return false;
+    }
+    ident_words
+        .windows(target_words.len())
+        .any(|win| win.iter().zip(target_words.iter()).all(|(a, b)| a == b))
+}
+
+fn p04_vocab_matches_ident(ident: &str, vocab_tok: &str) -> bool {
+    if ident == vocab_tok {
+        return true;
+    }
+    let words = split_ident_tokens_ordered(ident);
+    let target: Vec<&str> = vocab_tok.split('_').filter(|s| !s.is_empty()).collect();
+    ident_contains_ordered_word_seq(&words, &target)
+}
+
 /// Checks Layer B (`ident_tombstones`) via exact identifier tokens (`iter_idents`) in comment- and
-/// literal-stripped source text.
+/// literal-stripped source text, plus CamelCase/snake_case consecutive word-token matching for
+/// constitutional `P-04` vocabulary across production and test Rust/C/spec files.
 pub fn scan_ident_tombstones_in_code(
     records: &[ExcisionRecord],
     stripped_code: &str,
@@ -198,6 +217,7 @@ pub fn scan_ident_tombstones_in_code(
     if is_tombstone_exempt(rel_path) {
         return Vec::new();
     }
+    let apply_p04_subtokens = !rel_path.starts_with("archive/eval/");
     let mut tomb_to_rec: Vec<(&str, &ExcisionRecord)> = Vec::new();
     for rec in records {
         for &tok in rec.ident_tombstones {
@@ -212,12 +232,17 @@ pub fn scan_ident_tombstones_in_code(
     let mut reported: BTreeSet<(&str, usize)> = BTreeSet::new();
     for (offset, ident) in iter_idents(stripped_code) {
         for &(tok, rec) in &tomb_to_rec {
-            if ident == tok {
+            let matched = if rec.id == "P-04" && apply_p04_subtokens {
+                p04_vocab_matches_ident(ident, tok)
+            } else {
+                ident == tok
+            };
+            if matched {
                 let lineno = line_number_at(stripped_code, offset);
                 if reported.insert((tok, lineno)) {
                     violations.push(format!(
                         "Tombstone gate ({} ident): {rel_path}:{lineno}: excised identifier \
-                         `{tok}` reappeared (replacement: {})",
+                         `{tok}` reappeared in `{ident}` (replacement: {})",
                         rec.id, rec.replacement
                     ));
                 }
@@ -338,6 +363,31 @@ fn line_matches_doc_tombstone(lower_line: &str, tombstone: &str) -> bool {
     }
 }
 
+fn line_matches_p04_doc_tombstone(raw_line: &str, tombstone: &str) -> bool {
+    let target: Vec<&str> = tombstone.split('_').filter(|s| !s.is_empty()).collect();
+    if target.is_empty() {
+        return false;
+    }
+    // Check CamelCase/snake_case tokens inside every identifier on the line.
+    for (_, ident) in iter_idents(raw_line) {
+        let words = split_ident_tokens_ordered(ident);
+        if ident_contains_ordered_word_seq(&words, &target) {
+            return true;
+        }
+    }
+    // Check multi-word hyphenated or space-separated forms (e.g., `Twin-World` for `twin_world`).
+    if target.len() > 1 {
+        let mut line_words: Vec<String> = Vec::new();
+        for (_, ident) in iter_idents(raw_line) {
+            line_words.extend(split_ident_tokens_ordered(ident));
+        }
+        if ident_contains_ordered_word_seq(&line_words, &target) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks Layer C (`doc_tombstones`) across `(1-based lineno, text)` lines extracted from Rust
 /// doc comments + test names, C header comments, or public Markdown documents.
 pub fn scan_doc_tombstones_in_lines(
@@ -348,13 +398,18 @@ pub fn scan_doc_tombstones_in_lines(
     if is_tombstone_exempt(rel_path) {
         return Vec::new();
     }
+    let apply_p04_subtokens = !rel_path.starts_with("archive/eval/");
     let mut violations = Vec::new();
     let mut reported: BTreeSet<(&str, usize)> = BTreeSet::new();
     for (lineno, text) in lines {
         let lower = text.to_ascii_lowercase();
         for rec in records {
             for &tok in rec.doc_tombstones {
-                if line_matches_doc_tombstone(&lower, tok) && reported.insert((tok, *lineno)) {
+                let matched = line_matches_doc_tombstone(&lower, tok)
+                    || (rec.id == "P-04"
+                        && apply_p04_subtokens
+                        && line_matches_p04_doc_tombstone(text, tok));
+                if matched && reported.insert((tok, *lineno)) {
                     violations.push(format!(
                         "Tombstone gate ({} doc): {rel_path}:{lineno}: obsolete excised phrase or \
                          token `{tok}` (replacement: {})",
@@ -653,6 +708,50 @@ mod tests {
             )
             .iter()
             .any(|h| h.contains("P-02"))
+        );
+
+        // Permanent `P-04` CamelCase/snake_case sub-token expansion across `tests/` and comments.
+        let bad_p04_test = concat!(
+            "enum Twin",
+            "WorldOp { A }\n",
+            "fn check_pairwise_",
+            "oracle_ref() {}\n",
+            "struct Flight",
+            "Recorder;\n",
+        );
+        let p04_hits = scan_ident_tombstones_in_code(
+            EXCISIONS,
+            bad_p04_test,
+            "substrate/interpretation/runtime/tests/demo_p04.rs",
+        );
+        assert!(p04_hits.iter().any(|h| h.contains("twin_world")));
+        assert!(p04_hits.iter().any(|h| h.contains("oracle")));
+        assert!(p04_hits.iter().any(|h| h.contains("flight_recorder")));
+
+        // Benign identifiers (`golden`, reversed `WorldTwin`) must NOT false-positive.
+        let safe_p04 = "fn golden_output() {}\nstruct WorldTwin;\n";
+        assert!(
+            scan_ident_tombstones_in_code(
+                EXCISIONS,
+                safe_p04,
+                "substrate/interpretation/runtime/tests/demo_p04.rs",
+            )
+            .is_empty()
+        );
+
+        let bad_p04_doc = concat!("// Checks Twin-", "World invariance.\n");
+        let p04_doc_lines = extract_rust_doc_and_test_fn_lines(
+            bad_p04_doc,
+            ParsedRustFile::from_source(bad_p04_doc.to_string()).full_code(),
+        );
+        assert!(
+            scan_doc_tombstones_in_lines(
+                EXCISIONS,
+                &p04_doc_lines,
+                "substrate/interpretation/runtime/tests/demo_p04.rs",
+            )
+            .iter()
+            .any(|h| h.contains("P-04") && h.contains("twin_world"))
         );
 
         // `--why-locus` reverse lookup works on structs, modules, and unknown queries.

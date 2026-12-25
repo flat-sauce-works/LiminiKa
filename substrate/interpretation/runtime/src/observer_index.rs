@@ -706,6 +706,23 @@ impl ObserverIndex {
         }
     }
 
+    /// Zero-scrubs Tier 1 header, macro-activity timestamp, and any Tier 2 warm observer slot
+    /// owned by `space_id` without perturbing any other space or cross-zone warm partition.
+    pub(crate) fn clear_space(&mut self, space_id: SpaceId) {
+        let idx = space_id.index();
+        let Some(prev) = self.headers.get(idx).copied() else {
+            return;
+        };
+        if let Some(slot_idx) = self.verified_warm_slot_index(space_id, prev) {
+            self.warm_pool[slot_idx] = WarmObserverSlot::zeroed();
+            self.owner_space_id[slot_idx] = OWNER_SPACE_NONE;
+        }
+        self.headers[idx] = SpaceEpochHeader::empty();
+        if let Some(m) = self.last_active_macro_epochs.get_mut(idx) {
+            *m = LogicalEpoch::ZERO;
+        }
+    }
+
     /// Records an observation of `space_id` by `channel` at clockless logical `epoch`.
     ///
     /// - Single-observer spaces stay strictly in Tier 1 (`0` Tier 2 slots consumed).

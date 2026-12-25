@@ -19,7 +19,12 @@ use crate::envelope::{
     ABI_MANIFEST_REL_PATH, C_ABI_HEADER_REL_PATH, C_ABI_SMOKE_TEST_REL_PATH,
     C_TYPES_HEADER_REL_PATH, MONITORED_WIRE_PODS, PodDirection,
 };
-use crate::scanner::{JsonValue, parse_json, strip_comments_preserve_lines};
+use crate::scanner::{
+    JsonValue, ParsedRustFile, PrefixMinSizeExpr, extract_prefix_pod_min_sizes, parse_json,
+    strip_comments_preserve_lines,
+};
+
+const FFI_TYPES_RS_REL_PATH: &str = "substrate/interpretation/ffi/src/types.rs";
 
 #[derive(Debug, Clone)]
 struct CapFlagEntry {
@@ -626,8 +631,30 @@ fn direction_label(dir: PodDirection) -> &'static str {
     }
 }
 
+/// Returns live `(exported_fn_count, total_pod_count, versioned_pod_count)` parsed strictly from
+/// the C headers (`lmnk_types.h` and `lmnk_abi.h`) so companion maps never hardcode ABI counts.
+pub fn inspect_live_abi_counts(repo_root: &Path) -> Result<(usize, usize, usize), String> {
+    let types_h = fs::read_to_string(repo_root.join(C_TYPES_HEADER_REL_PATH))
+        .map_err(|e| format!("ABI manifest: failed to read `{C_TYPES_HEADER_REL_PATH}`: {e}"))?;
+    let abi_h = fs::read_to_string(repo_root.join(C_ABI_HEADER_REL_PATH))
+        .map_err(|e| format!("ABI manifest: failed to read `{C_ABI_HEADER_REL_PATH}`: {e}"))?;
+    let defines = parse_header_defines(&types_h)?;
+    let (structs, _) = parse_c_structs_with_fields(&types_h, &defines.nums)?;
+    let functions = parse_exported_functions(&abi_h)?;
+    let versioned = structs
+        .iter()
+        .filter(|st| {
+            st.fields
+                .first()
+                .is_some_and(|f| f.name == "struct_size" && f.c_type == "uint32_t")
+        })
+        .count();
+    Ok((functions.len(), structs.len(), versioned))
+}
+
 /// Renders the deterministic, machine-readable `ffi/abi_manifest.json` static contract IR
-/// derived strictly from `lmnk_types.h`, `lmnk_abi.h`, `test_c_abi_smoke.cpp`, and
+/// derived strictly from `lmnk_types.h`, `lmnk_abi.h`, `test_c_abi_smoke.cpp`,
+/// `substrate/interpretation/ffi/src/types.rs` (`PrefixPod::MIN_PREFIX_SIZE`), and
 /// [`MONITORED_WIRE_PODS`].
 pub fn render_abi_manifest_json(repo_root: &Path) -> Result<String, String> {
     let types_h = fs::read_to_string(repo_root.join(C_TYPES_HEADER_REL_PATH))
@@ -636,14 +663,17 @@ pub fn render_abi_manifest_json(repo_root: &Path) -> Result<String, String> {
         .map_err(|e| format!("ABI manifest: failed to read `{C_ABI_HEADER_REL_PATH}`: {e}"))?;
     let smoke_cpp = fs::read_to_string(repo_root.join(C_ABI_SMOKE_TEST_REL_PATH))
         .map_err(|e| format!("ABI manifest: failed to read `{C_ABI_SMOKE_TEST_REL_PATH}`: {e}"))?;
+    let ffi_types_rs = fs::read_to_string(repo_root.join(FFI_TYPES_RS_REL_PATH))
+        .map_err(|e| format!("ABI manifest: failed to read `{FFI_TYPES_RS_REL_PATH}`: {e}"))?;
 
-    render_abi_manifest_from_sources(&types_h, &abi_h, &smoke_cpp)
+    render_abi_manifest_from_sources(&types_h, &abi_h, &smoke_cpp, &ffi_types_rs)
 }
 
 fn render_abi_manifest_from_sources(
     types_h: &str,
     abi_h: &str,
     smoke_cpp: &str,
+    ffi_types_rs: &str,
 ) -> Result<String, String> {
     let defines = parse_header_defines(types_h)?;
     let typedefs = parse_scalar_typedefs(types_h);
@@ -651,6 +681,9 @@ fn render_abi_manifest_from_sources(
     let (sizes, aligns) = parse_static_size_align(types_h)?;
     let offsets = parse_smoke_offsets(smoke_cpp)?;
     let functions = parse_exported_functions(abi_h)?;
+    let ffi_parsed = ParsedRustFile::from_source(ffi_types_rs.to_string());
+    let rust_min_prefixes = extract_prefix_pod_min_sizes(&ffi_parsed.source, &ffi_parsed.ir)
+        .map_err(|e| format!("ABI manifest (`{FFI_TYPES_RS_REL_PATH}`): {e}"))?;
 
     let major = *defines
         .nums
@@ -909,7 +942,32 @@ fn render_abi_manifest_from_sources(
             "      \"struct_size_versioned\": {struct_size_versioned},"
         );
         if struct_size_versioned {
-            let _ = writeln!(out, "      \"min_prefix_size\": {size_64},");
+            let Some((rust_name, _)) = wire_meta.get(st.alias.as_str()) else {
+                return Err(format!(
+                    "ABI manifest: versioned POD `{}` missing from MONITORED_WIRE_PODS",
+                    st.alias
+                ));
+            };
+            let min_expr = rust_min_prefixes.get(*rust_name).ok_or_else(|| {
+                format!(
+                    "ABI manifest: missing `impl PrefixPod for {rust_name}` in \
+                     `{FFI_TYPES_RS_REL_PATH}`"
+                )
+            })?;
+            let min_prefix = match *min_expr {
+                PrefixMinSizeExpr::SizeOfSelf => size_64,
+                PrefixMinSizeExpr::Explicit(v) => {
+                    if v == 0 || v > size_64 || !v.is_multiple_of(8) {
+                        return Err(format!(
+                            "ABI manifest: `{rust_name}::MIN_PREFIX_SIZE` ({v}) is invalid for \
+                             sizeof({}) == {size_64}",
+                            st.alias
+                        ));
+                    }
+                    v
+                }
+            };
+            let _ = writeln!(out, "      \"min_prefix_size\": {min_prefix},");
         }
         if let Some(helper) = init_helper {
             let _ = writeln!(
@@ -1182,5 +1240,39 @@ mod tests {
         let crlf = rendered.replace('\n', "\r\n");
         let cr_hits = check_manifest_content_freshness(&crlf, &rendered);
         assert!(cr_hits.iter().any(|h| h.contains("CR")));
+
+        // Mutation control: drifting `MIN_PREFIX_SIZE` in `ffi/src/types.rs` must immediately
+        // change the rendered manifest (making the previous JSON fail staleness) and invalid
+        // overrides must fail closed.
+        let types_h = fs::read_to_string(root.join(C_TYPES_HEADER_REL_PATH)).unwrap();
+        let abi_h = fs::read_to_string(root.join(C_ABI_HEADER_REL_PATH)).unwrap();
+        let smoke_cpp = fs::read_to_string(root.join(C_ABI_SMOKE_TEST_REL_PATH)).unwrap();
+        let ffi_types_rs = fs::read_to_string(root.join(FFI_TYPES_RS_REL_PATH)).unwrap();
+
+        let drifted_rs = ffi_types_rs.replacen(
+            "impl PrefixPod for LmnkShadowSelectParams {",
+            "impl PrefixPod for LmnkShadowSelectParams {\n    const MIN_PREFIX_SIZE: usize = 64;",
+            1,
+        );
+        assert_ne!(drifted_rs, ffi_types_rs);
+        let drifted_json =
+            render_abi_manifest_from_sources(&types_h, &abi_h, &smoke_cpp, &drifted_rs)
+                .expect("drifted valid override renders");
+        let drift_hits = check_manifest_content_freshness(&rendered, &drifted_json);
+        assert!(
+            drift_hits.iter().any(|h| h.contains("stale")),
+            "MIN_PREFIX_SIZE drift must trigger staleness"
+        );
+
+        let oversized_rs = ffi_types_rs.replacen(
+            "impl PrefixPod for LmnkShadowSelectParams {",
+            "impl PrefixPod for LmnkShadowSelectParams {\n    const MIN_PREFIX_SIZE: usize = 96;",
+            1,
+        );
+        assert!(
+            render_abi_manifest_from_sources(&types_h, &abi_h, &smoke_cpp, &oversized_rs)
+                .unwrap_err()
+                .contains("MIN_PREFIX_SIZE")
+        );
     }
 }

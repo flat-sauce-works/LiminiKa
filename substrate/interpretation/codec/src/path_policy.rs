@@ -891,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn path_collision_index_matches_pairwise_oracle_in_all_orders_and_dynamic_mutations() {
+    fn path_collision_index_matches_pairwise_reference_in_all_orders_and_dynamic_mutations() {
         let corpus = [
             "a/b",
             "a/b/c",
@@ -918,20 +918,20 @@ mod tests {
         //    static `insert_unique` and dynamic `check_allows_upsert` / `upsert`.
         for &existing in &corpus {
             for &candidate in &corpus {
-                let oracle_upsert = check_relative_path_pair_collision(existing, candidate);
-                let oracle_unique = if existing == candidate {
+                let ref_upsert = check_relative_path_pair_collision(existing, candidate);
+                let ref_unique = if existing == candidate {
                     Err(PathGuardError::DisallowedPathSyntax(
                         PathSyntaxReason::CaseFoldingCollision,
                     ))
                 } else {
-                    oracle_upsert
+                    ref_upsert
                 };
 
                 let mut static_idx = PathCollisionIndex::new();
                 static_idx.insert_unique(existing).unwrap();
                 assert_eq!(
                     static_idx.insert_unique(candidate),
-                    oracle_unique,
+                    ref_unique,
                     "insert_unique mismatch for existing={existing:?}, candidate={candidate:?}"
                 );
 
@@ -939,12 +939,12 @@ mod tests {
                 dyn_idx.upsert(existing).unwrap();
                 assert_eq!(
                     dyn_idx.check_allows_upsert(candidate),
-                    oracle_upsert,
+                    ref_upsert,
                     "check_allows_upsert mismatch for existing={existing:?}, candidate={candidate:?}"
                 );
                 assert_eq!(
                     dyn_idx.upsert(candidate),
-                    oracle_upsert,
+                    ref_upsert,
                     "upsert mismatch for existing={existing:?}, candidate={candidate:?}"
                 );
             }

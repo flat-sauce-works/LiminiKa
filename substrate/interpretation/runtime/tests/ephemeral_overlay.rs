@@ -871,7 +871,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
         saves_before_overlays
     );
 
-    // 6. Positive control (`LocalInclusive`) vs Twin-World 0-bit Non-Interference (`PublicOnly`).
+    // 6. Positive control (`LocalInclusive`) vs Paired-World 0-bit Non-Interference (`PublicOnly`).
     let local_view_b = rt_b.whole_view(TelemetryScope::LocalInclusive);
     let summary_b = local_view_b.overlay_summary().expect("local summary");
     assert_eq!(summary_b.active_count, 0);

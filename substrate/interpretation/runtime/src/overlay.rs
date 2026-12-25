@@ -522,11 +522,8 @@ impl fmt::Debug for OverlayPool {
     }
 }
 
-impl Drop for OverlayPool {
-    fn drop(&mut self) {
-        for slot in self.slots.iter_mut() {
-            let _ = slot.delete_state();
-        }
+impl OverlayPool {
+    fn scrub_promoted_records(&mut self) {
         for rec in &mut self.promoted {
             *rec = PromotedOverlayRecord {
                 anchor_space: SpaceId(0),
@@ -540,6 +537,17 @@ impl Drop for OverlayPool {
         }
         let _ = black_box(self.promoted.as_slice());
         self.promoted.clear();
+        let mut barrier = [0u8; 8];
+        scrub_bytes_in_place(&mut barrier);
+    }
+}
+
+impl Drop for OverlayPool {
+    fn drop(&mut self) {
+        for slot in self.slots.iter_mut() {
+            let _ = slot.delete_state();
+        }
+        self.scrub_promoted_records();
         let mut barrier = [0u8; 8];
         scrub_bytes_in_place(&mut barrier);
     }
@@ -892,7 +900,7 @@ impl OverlayPool {
                 self.deleted_count = self.deleted_count.saturating_add(1);
             }
         }
-        self.promoted.clear();
+        self.scrub_promoted_records();
     }
 
     /// Zero-scrubs and evicts all live transient overlays and promoted records anchored on

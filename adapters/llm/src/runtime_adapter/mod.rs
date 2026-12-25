@@ -32,9 +32,10 @@ use liminika_liminal::{
     Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q7_UNIT, Q15_UNIT, RESTRICT_NO_EGRESS,
 };
 use liminika_runtime::{
-    AxisTelemetrySnapshot, DecayUnitSec, EXT_CACHE, ExecutorSlotId, GraphBlueprint, PagerError,
-    PathGuardError, Runtime, RuntimeError, SpaceId, StepOutcome, StepRequest, TelemetryScope,
-    TopologyGraph, WallClockSec, WholeView,
+    AxisTelemetrySnapshot, DecayUnitSec, EXT_CACHE, ExecutorSlotId, GraphBlueprint,
+    HumanPersistentReleaseWitness, PagerError, PathGuardError, ResidencyReleaseReport, Runtime,
+    RuntimeError, SpaceId, StepOutcome, StepRequest, TelemetryScope, TopologyGraph, WallClockSec,
+    WholeView,
 };
 
 use crate::calibration::CalibrationError;
@@ -540,6 +541,34 @@ impl PagedLlmRuntime {
         // replacement so reused numeric `SpaceId(k)` values can never inherit prior secret text.
         self.sidecar_memories.clear();
         Ok(())
+    }
+
+    /// Persistently releases `witness.space_id()` across [`Runtime`], drops and zero-scrubs any
+    /// per-space sidecar text memory, and evicts any bound [`ExecutorSlotId`] from
+    /// [`LlmSlotCache`].
+    ///
+    /// Executes [`Runtime::release_persistent`] strictly first so any backing-store failure
+    /// preserves RAM residency, sidecar memory, and slot cache intact (`INV-11`).
+    ///
+    /// # Errors
+    /// Returns [`LlmRuntimeError`] if witness validation, broadcast lockout, or backing-store
+    /// deletion fails.
+    pub fn release_persistent(
+        &mut self,
+        witness: HumanPersistentReleaseWitness,
+    ) -> Result<ResidencyReleaseReport, LlmRuntimeError> {
+        let space_id = witness.space_id();
+        let bound_slot = self
+            .runtime
+            .graph()
+            .node(space_id)
+            .and_then(|n| n.executor_slot);
+        let report = self.runtime.release_persistent(witness)?;
+        self.sidecar_memories.remove(&space_id);
+        if let Some(slot) = bound_slot {
+            self.llm_cache.evict_slot(slot);
+        }
+        Ok(report)
     }
 
     /// Borrows the underlying [`LlmSlotCache`].

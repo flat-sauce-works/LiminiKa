@@ -19,12 +19,14 @@ use std::path::{Component, Path, PathBuf};
 use crate::envelope::{
     ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_DECLASSIFY_DEFINITIONS, ALLOWED_FFI_UNSAFE_FILES,
     BOUNDARY_CELLS, DESIGN_RATIONALE_REL_PATH, EA01_ALLOWED_STD_ENV_SRC_FILES,
-    EA01_ALLOWED_STD_OS_SRC_FILES, INVARIANT_OBLIGATIONS, MAX_SEMANTIC_EXCEPTIONS, NecessityProof,
-    SEMANTIC_EXCEPTIONS, SemanticExceptionSpec, WORKSPACE_CRATES, WorkspaceTier,
+    EA01_ALLOWED_STD_OS_SRC_FILES, INVARIANT_OBLIGATIONS, MAX_DECLASSIFY_CALLS,
+    MAX_FFI_UNSAFE_BLOCKS, MAX_SEMANTIC_EXCEPTIONS, NecessityProof, SEMANTIC_EXCEPTIONS,
+    SemanticExceptionSpec, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::gates::verification::verify_rust_test_anchor_in_code;
 use crate::scanner::{
-    RepoTree, RustIr, TokKind, contains_exact_ident, iter_idents, parse_manifest_deps,
+    RepoTree, RustIr, TokKind, contains_exact_ident, extract_rust_const_u64_array,
+    extract_rust_enum_variant_count, iter_idents, parse_manifest_deps,
 };
 
 /// Returns `true` when production code in `source`/`ir` actually references `std::<cap>`
@@ -496,6 +498,113 @@ pub fn audit_design_rationale_links_and_tokens(
     violations
 }
 
+/// Pure Constant-Bound Prose auditor verifying that declarative ledger strings stay locked to
+/// live `RustIr`-extracted source constants and SSOT envelope caps (`0` hardcoded prose drift).
+pub fn audit_constant_bound_prose_values(
+    slot_probe_variants: usize,
+    backoff_ms: &[u64],
+    cell04_mask: &str,
+    cell17_mask: &str,
+    cell35_mask: &str,
+    ex04_rationale: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let expected_declassify = format!("declassify == {MAX_DECLASSIFY_CALLS}");
+    if !cell04_mask.contains(&expected_declassify) {
+        violations.push(format!(
+            "Constant-bound prose gate (CELL-04): rule_mask `{cell04_mask}` must contain \
+             `{expected_declassify}`"
+        ));
+    }
+    let expected_states = format!("{}-state", slot_probe_variants * slot_probe_variants);
+    if !cell17_mask.contains(&expected_states) {
+        violations.push(format!(
+            "Constant-bound prose gate (CELL-17): rule_mask `{cell17_mask}` must match live \
+             SlotProbe^2 (`{expected_states}`)"
+        ));
+    }
+    let expected_unsafe = format!("{MAX_FFI_UNSAFE_BLOCKS} unsafe");
+    if !cell35_mask.contains(&expected_unsafe) {
+        violations.push(format!(
+            "Constant-bound prose gate (CELL-35): rule_mask `{cell35_mask}` must contain \
+             `{expected_unsafe}`"
+        ));
+    }
+    let backoff_list = backoff_ms
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let expected_backoff = format!("{}-attempt backoff ([{backoff_list}] ms)", backoff_ms.len());
+    if !ex04_rationale.contains(&expected_backoff) {
+        violations.push(format!(
+            "Constant-bound prose gate (EX-04): rationale `{ex04_rationale}` must contain live \
+             BACKOFF_MS schedule `{expected_backoff}`"
+        ));
+    }
+    violations
+}
+
+/// Verifies Constant-Bound Prose bindings across `BOUNDARY_CELLS` (`CELL-04`, `CELL-17`,
+/// `CELL-35`) and `SEMANTIC_EXCEPTIONS` (`EX-04`) directly against live `RustIr` tokens.
+pub fn check_constant_bound_prose(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+    let mut violations = Vec::new();
+    let slot_probe_variants = match tree.parsed_rust(
+        repo_root,
+        "substrate/interpretation/codec/src/seal/pipeline.rs",
+    ) {
+        Ok(parsed) => {
+            match extract_rust_enum_variant_count(&parsed.source, &parsed.ir, "SlotProbe") {
+                Ok(n) => n,
+                Err(e) => {
+                    violations.push(format!("Constant-bound prose gate (SlotProbe): {e}"));
+                    return violations;
+                }
+            }
+        }
+        Err(e) => {
+            violations.push(format!("Constant-bound prose gate (pipeline.rs): {e}"));
+            return violations;
+        }
+    };
+    let backoff_ms = match tree.parsed_rust(repo_root, "platform/fs/src/fs_io.rs") {
+        Ok(parsed) => {
+            match extract_rust_const_u64_array(&parsed.source, &parsed.ir, "BACKOFF_MS") {
+                Ok(arr) => arr,
+                Err(e) => {
+                    violations.push(format!("Constant-bound prose gate (BACKOFF_MS): {e}"));
+                    return violations;
+                }
+            }
+        }
+        Err(e) => {
+            violations.push(format!("Constant-bound prose gate (fs_io.rs): {e}"));
+            return violations;
+        }
+    };
+    let find_cell = |id: &str| {
+        BOUNDARY_CELLS
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.rule_mask)
+            .unwrap_or("")
+    };
+    let ex04 = SEMANTIC_EXCEPTIONS
+        .iter()
+        .find(|e| e.id == "EX-04")
+        .map(|e| e.rationale)
+        .unwrap_or("");
+    violations.extend(audit_constant_bound_prose_values(
+        slot_probe_variants,
+        &backoff_ms,
+        find_cell("CELL-04"),
+        find_cell("CELL-17"),
+        find_cell("CELL-35"),
+        ex04,
+    ));
+    violations
+}
+
 /// Runs all read-only allowlist ratchet and semantic exception checks across the workspace.
 pub fn check_allowlist_and_semantic_exceptions(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = check_static_zero_use_ratchet(repo_root, tree);
@@ -504,6 +613,7 @@ pub fn check_allowlist_and_semantic_exceptions(repo_root: &Path, tree: &RepoTree
         tree,
         SEMANTIC_EXCEPTIONS,
     ));
+    violations.extend(check_constant_bound_prose(repo_root, tree));
     violations
 }
 
@@ -691,5 +801,56 @@ mod tests {
         assert!(bad_hits.iter().any(|h| h.contains("broken relative link")));
         assert!(bad_hits.iter().any(|h| h.contains("CELL-99")));
         assert!(bad_hits.iter().any(|h| h.contains("INV-99")));
+    }
+
+    #[test]
+    fn constant_bound_prose_gate_catches_slot_probe_backoff_and_cap_drift() {
+        let ok = audit_constant_bound_prose_values(
+            6,
+            &[10, 20, 40, 80, 150],
+            "forbid(unsafe_code), declassify == 5, NoStringError",
+            "36-state A/B LMSL Slot Seal",
+            "18 exports, 36 PODs, 13 align(8), 18 unsafe",
+            "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms) strictly on Windows",
+        );
+        assert!(ok.is_empty(), "valid bindings failed: {ok:?}");
+
+        // Drift 1: SlotProbe grows to 7 variants (49-state) while CELL-17 still says 36-state.
+        let drift_slot = audit_constant_bound_prose_values(
+            7,
+            &[10, 20, 40, 80, 150],
+            "forbid(unsafe_code), declassify == 5, NoStringError",
+            "36-state A/B LMSL Slot Seal",
+            "18 exports, 36 PODs, 13 align(8), 18 unsafe",
+            "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms)",
+        );
+        assert!(drift_slot.iter().any(|h| h.contains("49-state")));
+
+        // Drift 2: BACKOFF_MS changes while EX-04 still mentions old schedule.
+        let drift_backoff = audit_constant_bound_prose_values(
+            6,
+            &[5, 10, 20],
+            "forbid(unsafe_code), declassify == 5, NoStringError",
+            "36-state A/B LMSL Slot Seal",
+            "18 exports, 36 PODs, 13 align(8), 18 unsafe",
+            "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms)",
+        );
+        assert!(
+            drift_backoff
+                .iter()
+                .any(|h| h.contains("3-attempt backoff ([5, 10, 20] ms)"))
+        );
+
+        // Drift 3: Stale CELL-04 declassify cap or CELL-35 unsafe cap.
+        let drift_caps = audit_constant_bound_prose_values(
+            6,
+            &[10, 20, 40, 80, 150],
+            "forbid(unsafe_code), declassify <= 1, NoStringError",
+            "36-state A/B LMSL Slot Seal",
+            "18 exports, 36 PODs, 13 align(8), 19 unsafe",
+            "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms)",
+        );
+        assert!(drift_caps.iter().any(|h| h.contains("CELL-04")));
+        assert!(drift_caps.iter().any(|h| h.contains("CELL-35")));
     }
 }

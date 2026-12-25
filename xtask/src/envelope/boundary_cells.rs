@@ -125,7 +125,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         axis_role: "Envelope",
         root_domain: "Envelope",
         owning_crate: "xtask",
-        rule_mask: "forbid(unsafe_code), declassify <= 1, NoStringError",
+        rule_mask: "forbid(unsafe_code), declassify == 5, NoStringError",
         duality: concat!(
             "Admits audited FFI thin shell and explicit declassify gate; ",
             "rejects unsafe leaks and string-bearing security errors"
@@ -424,7 +424,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         axis_role: "Interpret (R1)",
         root_domain: "State",
         owning_crate: "liminika-codec",
-        rule_mask: "25-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject",
+        rule_mask: "36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject",
         duality: concat!(
             "Admits authenticated A/B sealed slots and portable archives over abstract ports; ",
             "rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries"

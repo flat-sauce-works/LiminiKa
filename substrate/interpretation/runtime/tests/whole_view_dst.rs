@@ -608,11 +608,11 @@ fn make_confined_secret_input(sig: u32, conflict_q7: u8) -> KernelInput {
 }
 
 // ---------------------------------------------------------------------------
-// 1. NonInterferenceCheck (Twin-World PublicOnly Invariance + Leak Canary)
+// 1. NonInterferenceCheck (Paired-World PublicOnly Invariance + Leak Canary)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-enum TwinWorldOp {
+enum PairedWorldOp {
     PublicStep {
         space_idx: u32,
         sig: u32,
@@ -687,12 +687,12 @@ fn capture_public_digest(rt: &Runtime) -> PublicViewDigest {
     }
 }
 
-fn gen_paired_run_ops(seed: u64, len: usize) -> Vec<TwinWorldOp> {
+fn gen_paired_run_ops(seed: u64, len: usize) -> Vec<PairedWorldOp> {
     let mut rng = SplitMix64::new(seed);
     let mut ops = Vec::with_capacity(len);
     for _ in 0..len {
         if rng.chance(2, 5) {
-            ops.push(TwinWorldOp::ConfinedBurst {
+            ops.push(PairedWorldOp::ConfinedBurst {
                 steps: (rng.next_u32() % 3 + 1) as u8,
                 sig: SECRET_CANARY_SIG ^ (rng.next_u32() & 0x0000_00FF),
                 conflict_q7: (rng.next_u32() % 110 + 16) as u8,
@@ -700,7 +700,7 @@ fn gen_paired_run_ops(seed: u64, len: usize) -> Vec<TwinWorldOp> {
             });
         } else {
             let space_idx = rng.next_u32() % 4;
-            ops.push(TwinWorldOp::PublicStep {
+            ops.push(PairedWorldOp::PublicStep {
                 space_idx,
                 sig: 0x1000_0001 | (rng.next_u32() & 0x00FF_FF00),
                 exterior: rng.chance(1, 3),
@@ -717,7 +717,7 @@ fn gen_paired_run_ops(seed: u64, len: usize) -> Vec<TwinWorldOp> {
 }
 
 fn run_non_interference_check(
-    ops: &[TwinWorldOp],
+    ops: &[PairedWorldOp],
     inject_synthetic_leak: bool,
 ) -> Option<FailureReport> {
     let bp = build_mixed_blueprint();
@@ -744,7 +744,7 @@ fn run_non_interference_check(
     let mut public_clock_sec = origin.raw();
     for (idx, op) in ops.iter().enumerate() {
         match *op {
-            TwinWorldOp::PublicStep {
+            PairedWorldOp::PublicStep {
                 space_idx,
                 sig,
                 exterior,
@@ -794,7 +794,7 @@ fn run_non_interference_check(
                     });
                 }
             }
-            TwinWorldOp::ConfinedBurst {
+            PairedWorldOp::ConfinedBurst {
                 steps,
                 sig,
                 conflict_q7,
@@ -882,13 +882,13 @@ fn dst_non_interference_check() {
 #[test]
 fn dst_non_interference_positive_control() {
     let ops = vec![
-        TwinWorldOp::ConfinedBurst {
+        PairedWorldOp::ConfinedBurst {
             steps: 2,
             sig: SECRET_CANARY_SIG,
             conflict_q7: 96,
             extra_clock_sec: 45,
         },
-        TwinWorldOp::PublicStep {
+        PairedWorldOp::PublicStep {
             space_idx: 1,
             sig: 0x1122_3344,
             exterior: false,

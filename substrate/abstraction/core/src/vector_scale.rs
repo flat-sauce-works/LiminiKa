@@ -413,4 +413,97 @@ mod tests {
             .is_none()
         );
     }
+
+    #[test]
+    fn scale_authorized_all_16_ports_disjoint_domain_and_overlap_mask_sweep() {
+        use liminika_kernel::{
+            ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+            LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
+            step_kernel,
+        };
+        use liminika_liminal::{LACUNA_CODE_INTERIOR, PolicyTag, ScopeFrame};
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0xA55A_1234, 0),
+            junction_policy: JunctionPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+        };
+        let lane_vecs = [[20i8; VECTOR_LEN]; MAX_LANES];
+
+        // Four disjoint lane port masks covering all 16 physical ports (`0..MAX_PORTS`).
+        let all_lane_masks: &[(u16, u16)] = &[
+            (0b0000_0000_0000_0011, 0b0000_0000_0000_0001), // ports 0..=1
+            (0b0000_0000_0011_1100, 0b0000_0000_0000_0100), // ports 2..=5
+            (0b0000_1111_1100_0000, 0b0000_0000_0100_0000), // ports 6..=11
+            (0b1111_0000_0000_0000, 0b0001_0000_0000_0000), // ports 12..=15
+        ];
+        #[cfg(miri)]
+        let selected_lanes: &[(u16, u16)] = &[all_lane_masks[1], all_lane_masks[3]];
+        #[cfg(not(miri))]
+        let selected_lanes: &[(u16, u16)] = all_lane_masks;
+
+        let mut positive_hits = 0usize;
+        let mut negative_hits = 0usize;
+
+        for &(lane_mask, req_mask) in selected_lanes {
+            let mut topo = SpaceTopology::empty();
+            topo.port_count = MAX_PORTS as u8;
+            for (p, port) in topo.ports.iter_mut().enumerate().take(MAX_PORTS) {
+                let role = if p == 0 { PORT_ROLE_ANCHOR } else { 0 };
+                *port = PortSpec::new(PolicyTag::NONE, 0, role);
+            }
+            topo.recompute_masks();
+            topo.lane_count = 1;
+            topo.lanes[0] = LaneSpec::new(lane_mask, req_mask, 80, 0);
+
+            let mut state = KernelState::new(4_096, 0);
+            let mut input = KernelInput::empty();
+            input.scope = ScopeFrame::new(lane_mask, lane_mask, 0);
+            for (p, obs) in input.observations.iter_mut().enumerate().take(MAX_PORTS) {
+                if ((lane_mask >> p) & 1) != 0 {
+                    obs.lacuna_code = LACUNA_CODE_INTERIOR;
+                    obs.confidence_q7 = 100;
+                    obs.locality_sig = 0xA55A_1234;
+                }
+            }
+
+            let mut dec = step_kernel(&topo, &policy, &mut state, &input);
+            let info = *dec
+                .action_clearance()
+                .expect("clean disjoint 16-port lane must mint Action clearance")
+                .as_ref();
+            let resolved = dec.lane.drop_res.resolved_mask;
+            assert_eq!(resolved, lane_mask);
+
+            // Sweep every single port bit `0..16` independently as `egress_blocked_mask`.
+            for blocked_port in 0..MAX_PORTS {
+                dec.pulse.egress_blocked_mask = 1u16 << blocked_port;
+                let touches_lane = ((resolved >> blocked_port) & 1) != 0;
+                let touches_witness = usize::from(info.left_channel) == blocked_port
+                    || usize::from(info.right_channel) == blocked_port;
+                let res = scale_authorized(dec.action_clearance().unwrap(), &dec, &lane_vecs);
+                if touches_lane || touches_witness {
+                    assert!(
+                        res.is_none(),
+                        "blocked port {blocked_port} inside lane 0x{lane_mask:04X} must reject"
+                    );
+                    negative_hits += 1;
+                } else {
+                    let scaled = res.unwrap_or_else(|| {
+                        panic!(
+                            "unrelated blocked port {blocked_port} falsely rejected lane \
+                             0x{lane_mask:04X} (overlap_mask=0x{:04X})",
+                            info.overlap_mask
+                        )
+                    });
+                    assert_eq!(scaled.q7[0], 20);
+                    positive_hits += 1;
+                }
+            }
+        }
+
+        assert!(positive_hits > 0 && negative_hits > 0);
+    }
 }

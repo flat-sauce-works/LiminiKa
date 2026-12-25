@@ -29,9 +29,9 @@ pub fn line_number_at(text: &str, byte_offset: usize) -> usize {
         + 1
 }
 
-/// Splits a `snake_case` or `CamelCase` identifier into lowercase semantic words.
-pub fn split_ident_tokens(ident: &str) -> BTreeSet<String> {
-    let mut words = BTreeSet::new();
+/// Splits a `snake_case` or `CamelCase` identifier into ordered lowercase semantic word tokens.
+pub fn split_ident_tokens_ordered(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
     for seg in ident.split('_') {
         if seg.is_empty() {
             continue;
@@ -45,7 +45,7 @@ pub fn split_ident_tokens(ident: &str) -> BTreeSet<String> {
                 while i < n && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                words.insert(seg[start..i].to_ascii_lowercase());
+                words.push(seg[start..i].to_ascii_lowercase());
             } else if bytes[i].is_ascii_uppercase() {
                 let start = i;
                 if i + 1 < n && bytes[i + 1].is_ascii_uppercase() {
@@ -55,26 +55,31 @@ pub fn split_ident_tokens(ident: &str) -> BTreeSet<String> {
                         }
                         i += 1;
                     }
-                    words.insert(seg[start..i].to_ascii_lowercase());
+                    words.push(seg[start..i].to_ascii_lowercase());
                 } else {
                     i += 1;
                     while i < n && bytes[i].is_ascii_lowercase() {
                         i += 1;
                     }
-                    words.insert(seg[start..i].to_ascii_lowercase());
+                    words.push(seg[start..i].to_ascii_lowercase());
                 }
             } else if bytes[i].is_ascii_lowercase() {
                 let start = i;
                 while i < n && bytes[i].is_ascii_lowercase() {
                     i += 1;
                 }
-                words.insert(seg[start..i].to_ascii_lowercase());
+                words.push(seg[start..i].to_ascii_lowercase());
             } else {
                 i += 1;
             }
         }
     }
     words
+}
+
+/// Splits a `snake_case` or `CamelCase` identifier into lowercase semantic words.
+pub fn split_ident_tokens(ident: &str) -> BTreeSet<String> {
+    split_ident_tokens_ordered(ident).into_iter().collect()
 }
 
 /// Advances past a C/C++/`.lmnk` quoted string or character literal (`"..."`, `'...'`),

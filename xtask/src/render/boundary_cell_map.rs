@@ -4,19 +4,58 @@
 //! Write-only Markdown renderer and freshness verifier for `docs/maps/BOUNDARY_CELL_MAP.md`
 //! derived strictly from [`crate::envelope::BOUNDARY_CELLS`].
 
+use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
     ALLOWLIST_MAP_REL_PATH, ARCHITECTURE_MAP_REL_PATH, BOUNDARY_CELL_MAP_REL_PATH, BOUNDARY_CELLS,
     CircularSegment, EXCISION_MAP_REL_PATH, EnvelopeBranch, MAX_BOUNDARY_CELLS,
-    VERIFICATION_MAP_REL_PATH, WIRE_SSOT_REL_PATH,
+    MAX_DECLASSIFY_CALLS, MAX_FFI_UNSAFE_BLOCKS, VERIFICATION_MAP_REL_PATH, WIRE_SSOT_REL_PATH,
 };
-use crate::scanner::{read_abi_version_hex, read_workspace_version};
+use crate::render::abi_manifest::inspect_live_abi_counts;
+use crate::scanner::{
+    ParsedRustFile, extract_rust_enum_variant_count, read_abi_version_hex, read_workspace_version,
+};
+
+const SEAL_PIPELINE_REL_PATH: &str = "substrate/interpretation/codec/src/seal/pipeline.rs";
+
+fn resolve_constant_bound_rule_mask(
+    cell_id: &str,
+    base_mask: &str,
+    slot_states: usize,
+    abi_counts: Option<(usize, usize, usize)>,
+) -> String {
+    match cell_id {
+        "CELL-04" => {
+            format!("forbid(unsafe_code), declassify == {MAX_DECLASSIFY_CALLS}, NoStringError")
+        }
+        "CELL-17" => format!("{slot_states}-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject"),
+        "CELL-35" => {
+            if let Some((exports, pods, versioned)) = abi_counts {
+                format!(
+                    "{exports} exports, {pods} PODs, {versioned} align(8) %8==0, 24 B ptr-free \
+                     SectionView, {MAX_FFI_UNSAFE_BLOCKS} unsafe"
+                )
+            } else {
+                base_mask.to_string()
+            }
+        }
+        _ => base_mask.to_string(),
+    }
+}
 
 /// Renders the auto-generated `docs/maps/BOUNDARY_CELL_MAP.md` directly from [`BOUNDARY_CELLS`].
 pub fn render_boundary_cell_map_md(repo_root: &Path) -> String {
     let version = read_workspace_version(repo_root);
     let abi_hex = read_abi_version_hex(repo_root, WIRE_SSOT_REL_PATH);
+    let slot_states = fs::read_to_string(repo_root.join(SEAL_PIPELINE_REL_PATH))
+        .ok()
+        .and_then(|src| {
+            let parsed = ParsedRustFile::from_source(src);
+            extract_rust_enum_variant_count(&parsed.source, &parsed.ir, "SlotProbe").ok()
+        })
+        .map_or(0, |n| n * n);
+    let abi_counts = inspect_live_abi_counts(repo_root).ok();
     let total_cells = BOUNDARY_CELLS.len();
     let total_anchors = total_cells * 2;
     let covered_segments = CircularSegment::ALL
@@ -47,6 +86,8 @@ pub fn render_boundary_cell_map_md(repo_root: &Path) -> String {
     );
 
     for cell in BOUNDARY_CELLS {
+        let mask =
+            resolve_constant_bound_rule_mask(cell.id, cell.rule_mask, slot_states, abi_counts);
         out.push_str(&format!(
             "| [`{}`](#{}) | `{}. {}` | `{}` | `{}` | `{}` | `{}` | `{}` |\n",
             cell.id,
@@ -57,7 +98,7 @@ pub fn render_boundary_cell_map_md(repo_root: &Path) -> String {
             cell.axis_role,
             cell.root_domain,
             cell.owning_crate,
-            cell.rule_mask,
+            mask,
         ));
     }
 
@@ -65,6 +106,8 @@ pub fn render_boundary_cell_map_md(repo_root: &Path) -> String {
     for cell in BOUNDARY_CELLS {
         let (pos_file, pos_fn) = cell.positive_anchor;
         let (veto_file, veto_fn) = cell.veto_anchor;
+        let mask =
+            resolve_constant_bound_rule_mask(cell.id, cell.rule_mask, slot_states, abi_counts);
         out.push_str(&format!(
             "\n### <a id=\"{}\"></a>`{}` — {}\n\n\
              - **Position**: Ring `{}. {}` | Branch `{}` | Axis `{}` | Domain `{}` | Crate `{}`\n\
@@ -81,7 +124,7 @@ pub fn render_boundary_cell_map_md(repo_root: &Path) -> String {
             cell.axis_role,
             cell.root_domain,
             cell.owning_crate,
-            cell.rule_mask,
+            mask,
             cell.duality,
         ));
     }

@@ -13,7 +13,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 | [`CELL-01`](#cell-envelope-dag-axioms) | `2. Envelope <-> System` | `StaticEnvelope` | `Envelope` | `Envelope` | `xtask` | `Law R2/R3 = 0, ZeroExt(substrate+adapters)` |
 | [`CELL-02`](#cell-envelope-circular-tree) | `1. Human <-> Envelope` | `StaticEnvelope` | `Envelope` | `Envelope` | `xtask` | `Every path in CircularLayer, subdirs <= 4` |
 | [`CELL-03`](#cell-envelope-excision-guard) | `1. Human <-> Envelope` | `StaticEnvelope` | `Envelope` | `Envelope` | `xtask` | `Permanent <= 8, workspace_ver < prune_at` |
-| [`CELL-04`](#cell-envelope-unsafe-declassify) | `2. Envelope <-> System` | `StaticEnvelope` | `Envelope` | `Envelope` | `xtask` | `forbid(unsafe_code), declassify <= 1, NoStringError` |
+| [`CELL-04`](#cell-envelope-unsafe-declassify) | `2. Envelope <-> System` | `StaticEnvelope` | `Envelope` | `Envelope` | `xtask` | `forbid(unsafe_code), declassify == 5, NoStringError` |
 | [`CELL-05`](#cell-r0-lacuna-clearance) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `State` | `liminika-liminal` | `U < I < E < Undef (acyclic), mint_verified confined` |
 | [`CELL-06`](#cell-r0-width4-rule-table) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `State` | `liminika-liminal` | `ALLOWED[max_in] = [0b0001, 0b1011, 0b1101, 0b1000], active_mask <= 0x0F` |
 | [`CELL-07`](#cell-r0-reject-filter-pathless) | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Verify` | `liminika-liminal` | `Base o Filter >= Base, depth <= 4, strip_path()` |
@@ -26,7 +26,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 | [`CELL-14`](#cell-r1-frame-boundary-release) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Src != Dst, A::Undefined == B::Unobserved, HumanWitness` |
 | [`CELL-15`](#cell-r1-public-non-interference) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `PublicOnly cap Confined == empty (0-bit delta)` |
 | [`CELL-16`](#cell-r1-ephemeral-overlay-commit) | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `Unpromoted => 0 B in .lmnkp, Promote requires Commit` |
-| [`CELL-17`](#cell-r1-r2-port-codecs) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-codec` | `25-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject` |
+| [`CELL-17`](#cell-r1-r2-port-codecs) | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-codec` | `36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject` |
 | [`CELL-18`](#cell-ffi-prefix-compat-atomicity) | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `align <= 8, Case A/B Miri 0 UB, 0 B error delta` |
 | [`CELL-19`](#cell-ffi-public-eval-table) | `3. R0 <-> R1` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `0 alloc, 0 runtime dep, O(1) ALLOWED[max_in]` |
 | [`CELL-20`](#cell-adapter-llm-confinement) | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Contact` | `liminika-llm` | `Zero-touch(Public vs Confined), TraceBank egress veto` |
@@ -76,7 +76,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 ### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (16/17 forbid) & Declassify Constitution
 
 - **Position**: Ring `2. Envelope <-> System` | Branch `StaticEnvelope` | Axis `Envelope` | Domain `Envelope` | Crate `xtask`
-- **RuleMask**: `forbid(unsafe_code), declassify <= 1, NoStringError`
+- **RuleMask**: `forbid(unsafe_code), declassify == 5, NoStringError`
 - **Boundary Duality**: Admits audited FFI thin shell and explicit declassify gate; rejects unsafe leaks and string-bearing security errors
 - **Positive Witness**: [`positive_and_negative_controls_for_unsafe_constitution_and_allow_gate`](../../xtask/src/gates/unsafe_constitution.rs)
 - **Veto Witness**: [`positive_and_negative_controls_for_declassify_constitution_and_security_errors`](../../xtask/src/gates/confinement_constitution.rs)
@@ -180,7 +180,7 @@ Summary: **36 / 40** curated architectural boundary cells, **72** distinct machi
 ### <a id="cell-r1-r2-port-codecs"></a>`CELL-17` — R1 Per-File Slot Seal (.a/.b.lmnkl) & .lmnkp Codecs Over Copy 0-String Ports
 
 - **Position**: Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-codec`
-- **RuleMask**: `25-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject`
+- **RuleMask**: `36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject`
 - **Boundary Duality**: Admits authenticated A/B sealed slots and portable archives over abstract ports; rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries
 - **Positive Witness**: [`exhaustive_25_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense`](../../substrate/interpretation/codec/src/seal/pipeline.rs)
 - **Veto Witness**: [`canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts`](../../substrate/interpretation/codec/src/package.rs)

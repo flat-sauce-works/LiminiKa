@@ -10,10 +10,40 @@
 //! - Strict RFC 8259 number lexing plus `is_finite()` validation (rejects `NaN` / `Infinity`),
 //! - Full `\uXXXX` UTF-16 surrogate-pair decoding and fail-closed rejection of lone surrogates.
 
-use std::borrow::Cow;
-
 use crate::confinement::{push_str_scrubbing, scrub_string_capacity};
 use crate::wire_error::{JsonError, WireDialect};
+
+/// Zero-allocation borrowed JSON string slice with an RAII drop-scrubbing owned fallback strictly
+/// when backslash escapes require heap unescaping.
+enum ScrubbedStr<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+impl AsRef<str> for ScrubbedStr<'_> {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
+impl PartialEq<&str> for ScrubbedStr<'_> {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_ref() == *other
+    }
+}
+
+impl Drop for ScrubbedStr<'_> {
+    fn drop(&mut self) {
+        if let Self::Owned(s) = self {
+            scrub_string_capacity(s);
+        }
+    }
+}
 
 /// Hard JSON object/array nesting ceiling enforced on every streaming chunk.
 pub const MAX_JSON_DEPTH: usize = 32;
@@ -875,7 +905,7 @@ impl<'a> JsonCursor<'a> {
         Ok(())
     }
 
-    fn parse_string_cow(&mut self) -> Result<Cow<'a, str>, JsonError> {
+    fn parse_string_cow(&mut self) -> Result<ScrubbedStr<'a>, JsonError> {
         self.expect_byte(b'"')?;
         let start = self.pos;
         while self.pos < self.bytes.len() {
@@ -883,16 +913,18 @@ impl<'a> JsonCursor<'a> {
             if b == b'"' {
                 let slice = &self.src[start..self.pos];
                 self.pos += 1;
-                return Ok(Cow::Borrowed(slice));
+                return Ok(ScrubbedStr::Borrowed(slice));
             }
             if b < 0x20 {
                 return Err(JsonError::UnexpectedByte { offset: self.pos });
             }
             if b == b'\\' {
-                let mut out = String::with_capacity(self.pos - start + 16);
-                push_str_scrubbing(&mut out, &self.src[start..self.pos]);
-                self.parse_string_tail_into(&mut out)?;
-                return Ok(Cow::Owned(out));
+                let mut out = ScrubbedStr::Owned(String::with_capacity(self.pos - start + 16));
+                if let ScrubbedStr::Owned(ref mut buf) = out {
+                    push_str_scrubbing(buf, &self.src[start..self.pos]);
+                    self.parse_string_tail_into(buf)?;
+                }
+                return Ok(out);
             }
             self.pos += 1;
         }
@@ -1162,6 +1194,25 @@ mod tests {
             parse_sse_json_event(WireDialect::NativeCompletion, br#"{"content":"\uD83D"}"#),
             Err(JsonError::InvalidEscape { .. })
         ));
+
+        // Escaped object keys exercise the RAII drop-scrubbing Owned branch of `ScrubbedStr`,
+        // while plain keys remain strictly Borrowed (0 heap allocation).
+        let mut plain_cur = JsonCursor::new(r#""choices""#);
+        let plain_key = plain_cur.parse_string_cow().expect("plain key");
+        assert!(matches!(plain_key, ScrubbedStr::Borrowed("choices")));
+
+        let mut esc_cur = JsonCursor::new(r#""ch\u006fices""#);
+        let esc_key = esc_cur.parse_string_cow().expect("escaped key");
+        assert!(matches!(esc_key, ScrubbedStr::Owned(_)));
+        assert_eq!(esc_key.as_ref(), "choices");
+
+        let ev3 = parse_sse_json_event(
+            WireDialect::OpenAiChatCompletions,
+            br#"{"ch\u006fices":[{"delta":{"con\u0074ent":"secret-esc"},"finish_reason":"st\u006fp"}]}"#,
+        )
+        .expect("escaped keys parse");
+        assert_eq!(ev3.text, "secret-esc");
+        assert_eq!(ev3.finish_reason, Some(FinishReason::Stop));
         assert!(matches!(
             parse_sse_json_event(WireDialect::NativeCompletion, br#"{"content":"\uDE00"}"#),
             Err(JsonError::InvalidEscape { .. })

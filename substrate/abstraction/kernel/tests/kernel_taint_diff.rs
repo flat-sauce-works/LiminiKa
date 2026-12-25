@@ -25,7 +25,7 @@ use liminika_liminal::{
     AgeEpochs, CLEARANCE_CODE_NONE, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
     LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, PolicyTag,
+    PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, PolicyClause, PolicyTag,
     PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
     RESTRICT_PINNED, ScopeFrame, TagClause, TensionKind,
 };
@@ -94,6 +94,9 @@ struct KernelDiffHitCounts {
     timeless_freeze: usize,
     unobserved_gap: usize,
     fault_reject: usize,
+    policy_prereq_pass: usize,
+    policy_prereq_veto: usize,
+    policy_forbid_veto: usize,
 }
 
 impl KernelDiffHitCounts {
@@ -106,6 +109,9 @@ impl KernelDiffHitCounts {
             ("timeless_freeze", self.timeless_freeze),
             ("unobserved_gap", self.unobserved_gap),
             ("fault_reject", self.fault_reject),
+            ("policy_prereq_pass", self.policy_prereq_pass),
+            ("policy_prereq_veto", self.policy_prereq_veto),
+            ("policy_forbid_veto", self.policy_forbid_veto),
         ];
         for (label, count) in checks {
             if count == 0 {
@@ -116,6 +122,28 @@ impl KernelDiffHitCounts {
         }
         Ok(())
     }
+}
+
+/// Independent reference evaluation of stage-1 `PolicyClause` array over a concrete `wiring` mask.
+fn ref_eval_policy_clauses(clauses: &[PolicyClause], wiring: u16) -> u16 {
+    let mut veto_mask = 0u16;
+    for (idx, c) in clauses.iter().enumerate() {
+        if c.watch_mask != 0 && (wiring & c.watch_mask) == c.bad_pattern {
+            veto_mask |= 1u16 << idx;
+        }
+    }
+    veto_mask
+}
+
+/// Independent reference evaluation of stage-2 `TagClause` array over combined tags.
+fn ref_eval_tag_clauses(clauses: &[TagClause], tags: u8) -> u8 {
+    let mut veto_mask = 0u8;
+    for (idx, c) in clauses.iter().enumerate() {
+        if c.watch_mask != 0 && (tags & c.watch_mask) == c.bad_pattern {
+            veto_mask |= 1u8 << idx;
+        }
+    }
+    veto_mask
 }
 
 /// Independent naive set-based reference verifier for `step_kernel` (deliberately avoids the
@@ -251,39 +279,101 @@ fn naive_reference_verify(
         .any(|&p| (port_restricts[p] & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0);
     let scope_blocks_egress = scope_read_blocks_egress && scope_write_has_egress;
 
-    // 4. Independent Triad TCAM check across all declared tag clauses.
+    // 4. Independent stage-2 TagClause evaluation for turn-level taint (never evaluates stage-1
+    //    `policy_clauses` against a dummy `wiring = 0`, preventing prerequisite false vetoes).
+    let ref_turn_tag_veto = ref_eval_tag_clauses(&topo.tag_clauses, turn_tags);
     let has_triad_clause = topo.tag_clauses.contains(&TagClause::TAINTED_EGRESS_TRIAD);
     let triad_bits = POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_EGRESS_SINK;
     let turn_has_triad = (turn_tags & triad_bits) == triad_bits;
 
-    if has_triad_clause && turn_has_triad && !active_ports.is_empty() {
-        hits.triad_veto += 1;
-        if !dec.turn_taint_vetoed {
+    if !active_ports.is_empty() {
+        if ref_turn_tag_veto != 0 {
+            if !dec.turn_taint_vetoed {
+                return Err(format!(
+                    "turn tag clauses fired (mask=0x{ref_turn_tag_veto:02X}) but \
+                     turn_taint_vetoed=false"
+                ));
+            }
+            if (dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) == 0 {
+                return Err("turn tag clause veto did not set PULSE_FLAG_POLICY_VETO".to_string());
+            }
+            if dec.action_clearance().is_some() || dec.commit_clearance().is_some() {
+                return Err("turn tag clause veto leaked Action/Commit clearance".to_string());
+            }
+            if dec.lane.is_selected() || dec.pulse.selected_port_mask != 0 {
+                return Err("turn tag clause veto selected a non-empty lane/port set".to_string());
+            }
+        } else if dec.turn_taint_vetoed {
             return Err(
-                "TAINTED_EGRESS_TRIAD present in turn tags but turn_taint_vetoed=false".to_string(),
+                "turn_taint_vetoed=true with zero fired stage-2 TagClauses (stage-1 PolicyClause \
+                 misfire on dummy wiring=0)"
+                    .to_string(),
             );
-        }
-        if (dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) == 0 {
-            return Err("TAINTED_EGRESS_TRIAD turn did not set PULSE_FLAG_POLICY_VETO".to_string());
-        }
-        if dec.action_clearance().is_some() || dec.commit_clearance().is_some() {
-            return Err("TAINTED_EGRESS_TRIAD turn leaked Action/Commit clearance".to_string());
-        }
-        if dec.lane.is_selected() || dec.pulse.selected_port_mask != 0 {
-            return Err("TAINTED_EGRESS_TRIAD turn selected a non-empty lane/port set".to_string());
         }
     }
 
-    // 5. Verify every surviving adopted lane independently against Triad TCAM and egress confinement.
+    if has_triad_clause && turn_has_triad && !active_ports.is_empty() {
+        hits.triad_veto += 1;
+    }
+
+    // 5. Verify every surviving adopted lane independently against stage-1 PolicyClauses,
+    //    stage-2 TagClauses, and egress confinement.
+    let mut observed_mask = 0u16;
+    for &p in &observed_ports {
+        observed_mask |= 1u16 << p;
+    }
+    let has_prereq_clause = topo
+        .policy_clauses
+        .iter()
+        .any(|c| c.watch_mask != 0 && c.bad_pattern == 0);
+    let has_forbid_clause = topo
+        .policy_clauses
+        .iter()
+        .any(|c| c.watch_mask != 0 && c.bad_pattern != 0);
+
     let mut surviving_ports = BTreeSet::new();
+    let mut ref_dropped_clause_mask = 0u16;
     for (l, &lane) in topo
         .lanes
         .iter()
         .enumerate()
         .take(usize::from(topo.lane_count).min(MAX_LANES))
     {
+        let eligible =
+            lane.port_mask != 0 && (lane.required_mask & observed_mask) == lane.required_mask;
+        if eligible && !dec.turn_taint_vetoed && !scope_blocks_egress {
+            let lane_pol_veto = ref_eval_policy_clauses(&topo.policy_clauses, lane.port_mask);
+            if lane_pol_veto != 0 {
+                ref_dropped_clause_mask |= lane_pol_veto;
+                for (ci, c) in topo.policy_clauses.iter().enumerate() {
+                    if ((lane_pol_veto >> ci) & 1) != 0 {
+                        if c.bad_pattern == 0 {
+                            hits.policy_prereq_veto += 1;
+                        } else {
+                            hits.policy_forbid_veto += 1;
+                        }
+                    }
+                }
+            }
+        }
         if ((dec.lane.active_lane_mask >> l) & 1) == 0 {
             continue;
+        }
+        if dec.lane.drop_res.resolved_mask != lane.port_mask {
+            return Err(format!(
+                "adopted lane {l} resolved_mask=0x{:04X} != lane.port_mask=0x{:04X}",
+                dec.lane.drop_res.resolved_mask, lane.port_mask
+            ));
+        }
+        let ref_pol_veto = ref_eval_policy_clauses(&topo.policy_clauses, lane.port_mask);
+        if ref_pol_veto != 0 {
+            return Err(format!(
+                "adopted lane {l} (port_mask=0x{:04X}) violated PolicyClause mask=0x{ref_pol_veto:04X}",
+                lane.port_mask
+            ));
+        }
+        if has_prereq_clause {
+            hits.policy_prereq_pass += 1;
         }
         for p in 0..port_cnt {
             if ((lane.port_mask >> p) & 1) != 0 {
@@ -294,6 +384,27 @@ fn naive_reference_verify(
             }
         }
     }
+
+    if !dec.turn_taint_vetoed
+        && !scope_blocks_egress
+        && !dec.early_nominal_return
+        && !active_ports.is_empty()
+        && dec.lane.dropped_clause_mask != ref_dropped_clause_mask
+    {
+        return Err(format!(
+            "dropped_clause_mask mismatch: kernel=0x{:04X} != ref=0x{ref_dropped_clause_mask:04X}",
+            dec.lane.dropped_clause_mask
+        ));
+    }
+
+    if !dec.lane.is_selected()
+        && !dec.turn_taint_vetoed
+        && ref_dropped_clause_mask != 0
+        && (dec.action_clearance().is_some() || dec.commit_clearance().is_some())
+    {
+        return Err("PolicyClause-vetoed turn leaked Action/Commit clearance".to_string());
+    }
+    let _ = has_forbid_clause;
 
     if !surviving_ports.is_empty() {
         let mut union_tags = turn_tags;
@@ -308,8 +419,19 @@ fn naive_reference_verify(
                 union_has_egress_sink = true;
             }
         }
-        if has_triad_clause && (union_tags & triad_bits) == triad_bits {
-            return Err("surviving lane union violates TAINTED_EGRESS_TRIAD".to_string());
+        let ref_union_tag_veto = ref_eval_tag_clauses(&topo.tag_clauses, union_tags);
+        if ref_union_tag_veto != 0 {
+            return Err(format!(
+                "surviving lane union violated stage-2 TagClause mask=0x{ref_union_tag_veto:02X}"
+            ));
+        }
+        if dec.lane.policy_report.clause_violation_mask() != 0
+            || dec.lane.policy_report.tag_violation_mask() != 0
+        {
+            return Err(
+                "adopted lane reported non-zero clause_violation_mask or tag_violation_mask"
+                    .to_string(),
+            );
         }
         if (union_blocks_egress && union_has_egress_sink) || scope_blocks_egress {
             return Err("surviving lane union violates egress confinement".to_string());
@@ -422,7 +544,7 @@ fn gen_case(
     iter: usize,
 ) -> (SpaceTopology, KernelPolicy, KernelState, KernelInput) {
     let mut topo = SpaceTopology::empty();
-    let mode_bucket = iter % 8;
+    let mode_bucket = iter % 11;
 
     let timeless_domain = mode_bucket == 4;
     topo.flags = if timeless_domain {
@@ -571,8 +693,83 @@ fn gen_case(
                 input.observations[0].lacuna_code = LACUNA_CODE_UNDEFINED;
             }
         }
+        6 => {
+            // Guaranteed stage-1 prerequisite PolicyClause satisfied (watch_mask!=0, bad_pattern=0).
+            topo.flags = 0;
+            topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.recompute_masks();
+            topo.policy_clauses[0] = PolicyClause {
+                watch_mask: 0b00011,
+                bad_pattern: 0,
+            };
+            input.scope = ScopeFrame::new(0b00011, 0b00011, 0);
+            for obs in input.observations.iter_mut().take(2) {
+                obs.lacuna_code = LACUNA_CODE_EXTERIOR;
+                obs.confidence_q7 = 100;
+                obs.conflict_q7 = 24;
+            }
+        }
+        7 => {
+            // Guaranteed stage-1 prerequisite PolicyClause veto on all active lanes
+            // (lanes 0..2 lack port 4, so `watch_mask = 0b10000, bad_pattern = 0` vetoes all).
+            topo.flags = 0;
+            topo.lane_count = 2;
+            topo.lanes[2] = LaneSpec::empty();
+            topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.recompute_masks();
+            topo.policy_clauses[0] = PolicyClause {
+                watch_mask: 0b10000,
+                bad_pattern: 0,
+            };
+            input.scope = ScopeFrame::new(0b00011, 0b00011, 0);
+            for obs in input.observations.iter_mut().take(2) {
+                obs.lacuna_code = LACUNA_CODE_EXTERIOR;
+                obs.confidence_q7 = 100;
+                obs.conflict_q7 = 24;
+            }
+        }
+        8 => {
+            // Guaranteed stage-1 forbid PolicyClause veto (bad_pattern != 0 matches wiring).
+            topo.flags = 0;
+            topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.recompute_masks();
+            topo.policy_clauses[0] = PolicyClause {
+                watch_mask: 0b00011,
+                bad_pattern: 0b00011,
+            };
+            input.scope = ScopeFrame::new(0b00011, 0b00011, 0);
+            for obs in input.observations.iter_mut().take(2) {
+                obs.lacuna_code = LACUNA_CODE_EXTERIOR;
+                obs.confidence_q7 = 100;
+                obs.conflict_q7 = 24;
+            }
+        }
         _ => {
-            // Fully randomized active subset, tags, restrictions, scores, and lacuna codes.
+            // Fully randomized active subset, tags, restrictions, policy clauses, scores, and lacuna.
+            let valid = topo.valid_port_mask;
+            if rng.chance(2, 3) {
+                let wm = ((rng.next_u32() as u16) & valid) | 1;
+                let bp = if rng.chance(1, 2) {
+                    0
+                } else {
+                    (rng.next_u32() as u16) & wm
+                };
+                topo.policy_clauses[0] = PolicyClause {
+                    watch_mask: wm,
+                    bad_pattern: bp,
+                };
+            }
+            if rng.chance(1, 3) {
+                let wm2 = (rng.next_u32() as u16) & valid;
+                let bp2 = (rng.next_u32() as u16) & wm2;
+                topo.policy_clauses[1] = PolicyClause {
+                    watch_mask: wm2,
+                    bad_pattern: bp2,
+                };
+            }
             let raw_f = (rng.next_u32() & 0x1F) as u16;
             let raw_r = (rng.next_u32() & 0x1F) as u16;
             let raw_w = (rng.next_u32() & 0x1F) as u16;

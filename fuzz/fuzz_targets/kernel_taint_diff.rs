@@ -17,7 +17,7 @@ use liminika_liminal::{
     AgeEpochs, CLEARANCE_CODE_NONE, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
     LACUNA_CODE_UNDEFINED, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, PolicyTag,
+    PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, PolicyClause, PolicyTag,
     PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_KNOWN_MASK,
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
@@ -106,6 +106,26 @@ fuzz_target!(|data: &[u8]| {
         topo.lanes[l] = LaneSpec::new(raw_mask, req_mask, prio, lflags);
     }
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    if (mode_byte & 0x10) != 0 {
+        let wm = (cur.next_u16() & valid_mask) | 1;
+        let bp = if (mode_byte & 0x20) != 0 {
+            0
+        } else {
+            cur.next_u16() & wm
+        };
+        topo.policy_clauses[0] = PolicyClause {
+            watch_mask: wm,
+            bad_pattern: bp,
+        };
+    }
+    if (mode_byte & 0x40) != 0 {
+        let wm = cur.next_u16() & valid_mask;
+        let bp = cur.next_u16() & wm;
+        topo.policy_clauses[1] = PolicyClause {
+            watch_mask: wm,
+            bad_pattern: bp,
+        };
+    }
 
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
@@ -216,6 +236,9 @@ fuzz_target!(|data: &[u8]| {
         assert!(dec.action_clearance().is_none());
         assert!(dec.commit_clearance().is_none());
         assert_eq!(dec.lane.active_lane_mask, 0);
+    } else if !active_ports.is_empty() {
+        // Prerequisite stage-1 PolicyClause (bad_pattern == 0) must never cause turn_taint_vetoed.
+        assert!(!dec.turn_taint_vetoed);
     }
 
     if dec.early_nominal_return {
@@ -228,6 +251,12 @@ fuzz_target!(|data: &[u8]| {
     if dec.lane.active_lane_mask != 0 {
         let primary = usize::from(dec.lane.primary_lane);
         assert!(primary < lane_count);
+        let resolved = dec.lane.drop_res.resolved_mask;
+        for c in &topo.policy_clauses {
+            if c.watch_mask != 0 {
+                assert_ne!(resolved & c.watch_mask, c.bad_pattern);
+            }
+        }
         if turn_blocks_egress {
             assert_eq!(topo.lanes[primary].lane_flags & LANE_FLAG_EGRESS_PATH, 0);
         }

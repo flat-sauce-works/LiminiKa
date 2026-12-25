@@ -166,7 +166,7 @@ pub const SEMANTIC_EXCEPTIONS: &[SemanticExceptionSpec] = &[
         file: "platform/fs/src/fs_io.rs",
         symbol: "retry_windows_sharing_io",
         rationale: concat!(
-            "Applies bounded 5-attempt backoff (5..25 ms) strictly on Windows ",
+            "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms) strictly on Windows ",
             "ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), and transient post-icacls ",
             "PermissionDenied during atomic publish and share_mode(0) reads; non-retryable I/O ",
             "and ACL verification errors fail immediately."

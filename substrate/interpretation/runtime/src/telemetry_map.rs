@@ -937,6 +937,102 @@ impl TelemetryPlane {
         self.live.longest_frozen_delta = best.delta;
         self.live_second_frozen = second;
     }
+
+    fn purge_space_from_latch(
+        latch: &mut MapTelemetrySnapshot,
+        space_id: SpaceId,
+        prev: SpaceTelemetryRecord,
+        best_frozen: &mut FrozenPeakRecord,
+        second_frozen: &mut FrozenPeakRecord,
+    ) {
+        let len = (latch.active_tension_count as usize).min(TELEMETRY_TOP_TENSION_CAP);
+        let mut write = 0usize;
+        for read in 0..len {
+            let entry = latch.top_tensions[read];
+            if entry.space_id != space_id {
+                latch.top_tensions[write] = entry;
+                write += 1;
+            }
+        }
+        for slot in &mut latch.top_tensions[write..TELEMETRY_TOP_TENSION_CAP] {
+            *slot = TensionEntry::empty();
+        }
+        latch.active_tension_count = write as u8;
+
+        if best_frozen.space_id == Some(space_id) {
+            *best_frozen = *second_frozen;
+            *second_frozen = FrozenPeakRecord::EMPTY;
+        } else if second_frozen.space_id == Some(space_id) {
+            *second_frozen = FrozenPeakRecord::EMPTY;
+        }
+        if latch.longest_frozen_space == Some(space_id) {
+            latch.longest_frozen_space = best_frozen.space_id;
+            latch.longest_frozen_delta = best_frozen.delta;
+        }
+        if prev.ever_active {
+            latch.total_active_temporal = latch.total_active_temporal.saturating_sub(1);
+        }
+    }
+
+    fn clear_space(&mut self, space_id: SpaceId) {
+        let idx = space_id.index();
+        let Some(prev) = self.records.get(idx).copied() else {
+            return;
+        };
+        if !prev.ever_recorded {
+            return;
+        }
+        self.records[idx] = SpaceTelemetryRecord::empty();
+        self.recorded_ids.retain(|&id| id != space_id);
+        if prev.ever_active {
+            self.live.total_active_temporal = self.live.total_active_temporal.saturating_sub(1);
+        }
+        if prev.has_signal() {
+            self.total_active_tensions = self.total_active_tensions.saturating_sub(1);
+        }
+        self.rebuild_top_tensions();
+        self.rebuild_frozen_peaks();
+
+        // Update subtree summary for `prev.subtree_root` in `live`.
+        let st_len = (self.live.subtree_count as usize).min(TELEMETRY_SUBTREE_SUMMARY_CAP);
+        if let Some(pos) = self.live.subtrees[..st_len]
+            .iter()
+            .position(|s| s.subtree_root == prev.subtree_root)
+        {
+            let st = &mut self.live.subtrees[pos];
+            if prev.ever_active {
+                st.active_count = st.active_count.saturating_sub(1);
+            }
+            if prev.has_signal() {
+                st.tension_count = st.tension_count.saturating_sub(1);
+            }
+            let mut max_t = 0u8;
+            let mut max_s = 0u8;
+            for &id in &self.recorded_ids {
+                let rec = self.records[id.index()];
+                if rec.subtree_root == prev.subtree_root && rec.has_signal() {
+                    if rec.tension_q7 > max_t {
+                        max_t = rec.tension_q7;
+                    }
+                    if rec.spread_q7 > max_s {
+                        max_s = rec.spread_q7;
+                    }
+                }
+            }
+            st.max_tension_q7 = max_t;
+            st.max_spread_q7 = max_s;
+        }
+
+        // Purge `space_id` from `prior_epoch_latch` as well so released spaces leave zero
+        // residual signals in prior-epoch topology views.
+        Self::purge_space_from_latch(
+            &mut self.prior_epoch_latch,
+            space_id,
+            prev,
+            &mut self.prior_best_frozen,
+            &mut self.prior_second_frozen,
+        );
+    }
 }
 
 /// Visibility-partitioned, incrementally maintained domain telemetry SSOT with per-space exact
@@ -1088,6 +1184,16 @@ impl MapTelemetryIndex {
         match scope {
             TelemetryScope::PublicOnly => self.public_plane.project_observation(observer_id),
             TelemetryScope::LocalInclusive => self.local_plane.project_observation(observer_id),
+        }
+    }
+
+    /// Removes all live and prior-epoch telemetry entries for `space_id` after persistent
+    /// release. Touches `public_plane` strictly when `include_public_plane` is `true`, preserving
+    /// 0-bit non-interference on `PublicOnly` observations when releasing confined spaces.
+    pub(crate) fn clear_space(&mut self, space_id: SpaceId, include_public_plane: bool) {
+        self.local_plane.clear_space(space_id);
+        if include_public_plane {
+            self.public_plane.clear_space(space_id);
         }
     }
 }

@@ -225,6 +225,29 @@ fn scan_forbidden_unsafe_idents(code: &str, rel: &str, context: &str) -> Vec<Str
         .collect()
 }
 
+/// Exact-Cap Ratchet helper for numeric security exception ceilings (`actual == cap`).
+/// Fails closed both when `actual > cap` (cap exceeded) and when `actual < cap` (stale surplus
+/// slack must be tightened immediately).
+pub fn audit_numeric_security_exact_cap(
+    gate_label: &str,
+    metric_label: &str,
+    actual: usize,
+    cap: usize,
+) -> Option<String> {
+    if actual > cap {
+        Some(format!(
+            "{gate_label}: {metric_label} is {actual}, exceeding strict cap ({cap})"
+        ))
+    } else if actual < cap {
+        Some(format!(
+            "{gate_label} (Exact-Cap Ratchet): {metric_label} dropped to {actual} below cap \
+             ({cap}); tighten cap to {actual} with zero surplus slack"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Checks `unsafe` constitution for a single workspace crate using the shared [`RepoTree`] cache.
 pub fn check_single_crate_unsafe_constitution(
     repo_root: &Path,
@@ -252,12 +275,15 @@ pub fn check_single_crate_unsafe_constitution(
                 ));
             }
         }
-        if spec.dir == "substrate/interpretation/ffi" && total_blocks > MAX_FFI_UNSAFE_BLOCKS {
-            violations.push(format!(
-                "FFI unsafe constitution: total `unsafe` blocks in \
-                 substrate/interpretation/ffi/src/ is {total_blocks}, exceeding \
-                 MAX_FFI_UNSAFE_BLOCKS ({MAX_FFI_UNSAFE_BLOCKS})"
-            ));
+        if spec.dir == "substrate/interpretation/ffi"
+            && let Some(cap_err) = audit_numeric_security_exact_cap(
+                "FFI unsafe constitution",
+                "total `unsafe` blocks in substrate/interpretation/ffi/src/",
+                total_blocks,
+                MAX_FFI_UNSAFE_BLOCKS,
+            )
+        {
+            violations.push(cap_err);
         }
     }
     for sub in ["tests", "benches", "examples"] {

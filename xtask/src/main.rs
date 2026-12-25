@@ -26,7 +26,7 @@ use crate::cpp_check::CppCheckMode;
 use crate::envelope::{
     ABI_MANIFEST_REL_PATH, ALLOWLIST_MAP_REL_PATH, ARCHITECTURE_MAP_REL_PATH,
     BOUNDARY_CELL_MAP_REL_PATH, DESIGN_RATIONALE_REL_PATH, EXCISION_MAP_REL_PATH,
-    UNIX_CHECK_TARGET, VERIFICATION_MAP_REL_PATH,
+    UNIX_CHECK_TARGET, VERIFICATION_MAP_REL_PATH, WORKSPACE_CRATES,
 };
 use crate::fix::FixMode;
 
@@ -37,6 +37,8 @@ struct CliArgs {
     check_copyleft: bool,
     check_cpp: Option<CppCheckMode>,
     check_unix: bool,
+    check_toolchains: bool,
+    update_stable: bool,
     ci_local: bool,
     perf_radar: bool,
     avx2: bool,
@@ -89,6 +91,10 @@ fn print_help() {
            --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy & rustdoc for `x86_64-unknown-linux-gnu`.\n\
+           --check-toolchains   Print active `+stable` version and run 5-step locked MSRV checks\n\
+                                (MSRV read dynamically from root `Cargo.toml`; opt-in only).\n\
+           --update-stable      Only with `--check-toolchains`: run `rustup update stable` first\n\
+                                (never bare `rustup update`, preserving pinned MSRV/Miri).\n\
            --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
            --perf-radar         Run 1-warmup + 5-sample Release latency radar (`--avx2`, `--allow-approved-delta`).\n\
            --avx2               Use `-C target-feature=+avx2,+fma` in `target/perf-radar-avx2`.\n\
@@ -149,6 +155,8 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                 ));
             }
             "--check-unix" => args.check_unix = true,
+            "--check-toolchains" => args.check_toolchains = true,
+            "--update-stable" => args.update_stable = true,
             "--ci-local" => args.ci_local = true,
             "--perf-radar" => args.perf_radar = true,
             "--avx2" => args.avx2 = true,
@@ -215,6 +223,11 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             other => return Err(format!("unknown argument `{other}` (use `--help`)")),
         }
     }
+    if args.update_stable && !args.check_toolchains {
+        return Err(
+            "`--update-stable` requires `--check-toolchains` (explicit opt-in only)".to_string(),
+        );
+    }
     if !args.help
         && !(args.check
             || args.check_crate.is_some()
@@ -222,6 +235,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.fix
             || args.check_cpp.is_some()
             || args.check_unix
+            || args.check_toolchains
             || args.ci_local
             || args.perf_radar
             || args.fast
@@ -389,6 +403,179 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
     println!(
         "Linux cross-target clippy + rustdoc passed (`{UNIX_CHECK_TARGET}`, workspace + llm/kit minimal)."
     );
+    Ok(())
+}
+
+fn build_stable_update_cmd_args() -> &'static [&'static str] {
+    &["update", "stable"]
+}
+
+fn build_msrv_check_steps(msrv: &str) -> Vec<(&'static str, Vec<String>)> {
+    let tc = format!("+{msrv}");
+    let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+    let mut wasm_args = s(&[
+        &tc,
+        "check",
+        "--locked",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--target-dir",
+        "target/msrv-check",
+    ]);
+    for spec in WORKSPACE_CRATES {
+        if spec.wasm_compatible {
+            wasm_args.push("-p".to_string());
+            wasm_args.push(spec.pkg_name.to_string());
+        }
+    }
+    vec![
+        (
+            "workspace (excl. xtask)",
+            s(&[
+                &tc,
+                "check",
+                "--locked",
+                "--workspace",
+                "--exclude",
+                "xtask",
+                "--all-targets",
+                "--all-features",
+                "--target-dir",
+                "target/msrv-check",
+            ]),
+        ),
+        (
+            "xtask (isolated)",
+            s(&[
+                &tc,
+                "check",
+                "--locked",
+                "-p",
+                "xtask",
+                "--all-targets",
+                "--target-dir",
+                "target/msrv-check",
+            ]),
+        ),
+        (
+            "liminika-llm minimal",
+            s(&[
+                &tc,
+                "check",
+                "--locked",
+                "-p",
+                "liminika-llm",
+                "--no-default-features",
+                "--all-targets",
+                "--target-dir",
+                "target/msrv-check",
+            ]),
+        ),
+        (
+            "liminika-kit minimal",
+            s(&[
+                &tc,
+                "check",
+                "--locked",
+                "-p",
+                "liminika-kit",
+                "--no-default-features",
+                "--all-targets",
+                "--target-dir",
+                "target/msrv-check",
+            ]),
+        ),
+        ("wasm32-unknown-unknown crates", wasm_args),
+    ]
+}
+
+fn run_check_toolchains(root: &Path, update_stable: bool) -> Result<(), String> {
+    let msrv = scanner::read_workspace_msrv(root)?;
+    if update_stable {
+        println!("[toolchains] Updating stable toolchain (`rustup update stable`)...");
+        let status = Command::new("rustup")
+            .args(build_stable_update_cmd_args())
+            .current_dir(root)
+            .status()
+            .map_err(|e| format!("failed to execute `rustup update stable`: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "`rustup update stable` failed (exit {:?})",
+                status.code()
+            ));
+        }
+    }
+
+    let stable_out = Command::new("rustc")
+        .args(["+stable", "--version"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to execute `rustc +stable --version`: {e}"))?;
+    if !stable_out.status.success() {
+        return Err("active `+stable` toolchain is unavailable".to_string());
+    }
+    let stable_ver = String::from_utf8_lossy(&stable_out.stdout)
+        .trim()
+        .to_string();
+    println!("[toolchains] stable: {stable_ver}");
+
+    let msrv_tc = format!("+{msrv}");
+    let msrv_out = Command::new("rustc")
+        .args([msrv_tc.as_str(), "--version"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to execute `rustc +{msrv} --version`: {e}"))?;
+    if !msrv_out.status.success() {
+        return Err(format!(
+            "MSRV toolchain `{msrv}` (from root `Cargo.toml`) is not installed.\n  \
+             Install it with:\n    \
+             rustup toolchain install {msrv} --profile minimal\n    \
+             rustup target add wasm32-unknown-unknown --toolchain {msrv}"
+        ));
+    }
+    let msrv_ver = String::from_utf8_lossy(&msrv_out.stdout).trim().to_string();
+    println!("[toolchains] MSRV:   {msrv_ver}");
+
+    let wasm_targets = Command::new("rustup")
+        .args([
+            "target",
+            "list",
+            "--installed",
+            "--toolchain",
+            msrv.as_str(),
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to query installed targets for MSRV `{msrv}`: {e}"))?;
+    let wasm_ok = wasm_targets.status.success()
+        && String::from_utf8_lossy(&wasm_targets.stdout)
+            .lines()
+            .any(|l| l.trim() == "wasm32-unknown-unknown");
+    if !wasm_ok {
+        return Err(format!(
+            "MSRV `{msrv}` is missing target `wasm32-unknown-unknown`.\n  \
+             Add it with:\n    \
+             rustup target add wasm32-unknown-unknown --toolchain {msrv}"
+        ));
+    }
+
+    for (label, step_args) in build_msrv_check_steps(&msrv) {
+        println!("[toolchains] ==> MSRV +{msrv} check: {label}");
+        let status = Command::new("cargo")
+            .env_remove("RUSTFLAGS")
+            .args(&step_args)
+            .current_dir(root)
+            .status()
+            .map_err(|e| format!("failed to execute MSRV `+{msrv}` check ({label}): {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "MSRV `+{msrv}` check failed on `{label}` (exit {:?})",
+                status.code()
+            ));
+        }
+    }
+
+    println!("Toolchain check passed (`{stable_ver}` + MSRV `{msrv_ver}`, 5/5 locked checks).");
     Ok(())
 }
 
@@ -674,6 +861,17 @@ fn main() -> ExitCode {
             println!();
         }
         if let Err(err) = run_unix_clippy_check(&root) {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.check_toolchains {
+        if printed_any {
+            println!();
+        }
+        if let Err(err) = run_check_toolchains(&root, args.update_stable) {
             eprintln!("Error: {err}");
             exit_code = ExitCode::FAILURE;
         }
@@ -994,5 +1192,58 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let dead =
             parse_args(vec!["--audit-dead".to_string(), "--with-rustc".to_string()]).unwrap();
         assert!(dead.audit_dead && dead.with_rustc && !dead.check);
+
+        let tc = parse_args(vec!["--check-toolchains".to_string()]).unwrap();
+        assert!(tc.check_toolchains && !tc.update_stable && !tc.check);
+        let tc_up = parse_args(vec![
+            "--check-toolchains".to_string(),
+            "--update-stable".to_string(),
+        ])
+        .unwrap();
+        assert!(tc_up.check_toolchains && tc_up.update_stable && !tc_up.check);
+        assert!(
+            parse_args(vec!["--update-stable".to_string()]).is_err(),
+            "bare --update-stable without --check-toolchains must fail closed"
+        );
+    }
+
+    #[test]
+    fn check_toolchains_command_plans_preserve_pinned_msrv_and_selective_stable_update() {
+        // Selective update MUST pass `["update", "stable"]`, never bare `["update"]`.
+        let update_args = build_stable_update_cmd_args();
+        assert_eq!(update_args, &["update", "stable"]);
+
+        // Dynamic MSRV parsing from TOML works and fails closed on missing/malformed entries.
+        assert_eq!(
+            scanner::parse_workspace_msrv("[workspace.package]\nrust-version = \"1.100.0\"\n")
+                .as_deref(),
+            Some("1.100.0")
+        );
+        assert_eq!(
+            scanner::parse_workspace_msrv("[workspace.package]\nrust-version = \"1.100.0-bad\"\n"),
+            None
+        );
+
+        let steps = build_msrv_check_steps("1.100.0");
+        assert_eq!(steps.len(), 5);
+        for (label, argv) in &steps {
+            assert_eq!(argv[0], "+1.100.0", "step `{label}` must target +1.100.0");
+            assert!(
+                argv.iter().any(|a| a == "--locked"),
+                "step `{label}` must pass --locked"
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|w| w[0] == "--target-dir" && w[1] == "target/msrv-check"),
+                "step `{label}` must isolate target/msrv-check"
+            );
+        }
+        let wasm_argv = &steps[4].1;
+        let expected_wasm = WORKSPACE_CRATES
+            .iter()
+            .filter(|c| c.wasm_compatible)
+            .count();
+        let actual_wasm = wasm_argv.iter().filter(|a| a.as_str() == "-p").count();
+        assert_eq!(actual_wasm, expected_wasm);
     }
 }

@@ -16,6 +16,7 @@
 //!    - Verifies that every `MONITORED_ERROR_ENUMS` entry with `forbid_raw_string == true`
 //!      declares strictly zero `String`, `PathBuf`, `OsString`, or `Vec` payload fields.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::envelope::{
@@ -26,7 +27,9 @@ use crate::envelope::{
 use crate::envelope::{
     CONFINED_FORBIDDEN_DERIVES, CONFINED_SECRET_TYPE_SPECS, EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES,
 };
-use crate::gates::unsafe_constitution::check_preceding_rationale_comment;
+use crate::gates::unsafe_constitution::{
+    audit_numeric_security_exact_cap, check_preceding_rationale_comment,
+};
 use crate::scanner::{ParsedRustFile, RepoTree, iter_idents, line_number_at};
 
 fn is_declassify_method_name(ident: &str) -> bool {
@@ -48,7 +51,7 @@ pub fn scan_declassify_constitution_source(
     rel_path: &str,
 ) -> (Vec<String>, usize) {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
-    let (mut violations, calls) = scan_declassify_constitution_parsed(&parsed, rel_path);
+    let (mut violations, calls, _) = scan_declassify_constitution_parsed(&parsed, rel_path);
     for def in parsed.prod_type_defs() {
         let is_secret = def.name.starts_with("Confined")
             || CONFINED_SECRET_TYPE_SPECS
@@ -72,8 +75,9 @@ pub fn scan_declassify_constitution_source(
 fn scan_declassify_constitution_parsed(
     parsed: &ParsedRustFile,
     rel_path: &str,
-) -> (Vec<String>, usize) {
+) -> (Vec<String>, usize, Vec<String>) {
     let mut violations = Vec::new();
+    let mut observed_defs = Vec::new();
     let code_only = parsed.prod_code();
     let prod_lines: Vec<&str> = parsed.prod_text().lines().collect();
     let idents = iter_idents(code_only);
@@ -91,7 +95,9 @@ fn scan_declassify_constitution_parsed(
             let allowed = ALLOWED_DECLASSIFY_DEFINITIONS
                 .iter()
                 .any(|&(f, m)| f == rel_path && m == ident);
-            if !allowed {
+            if allowed {
+                observed_defs.push(ident.to_string());
+            } else {
                 violations.push(format!(
                     "Declassify constitution: {rel_path}:{lineno}: unauthorized declassification \
                      method definition `fn {ident}`"
@@ -135,7 +141,7 @@ fn scan_declassify_constitution_parsed(
         }
     }
 
-    (violations, declassify_calls)
+    (violations, declassify_calls, observed_defs)
 }
 
 /// Scans `enum <enum_name> { ... }` in `raw_source` for forbidden raw heap payload types
@@ -180,6 +186,7 @@ pub fn scan_no_raw_string_in_security_error(
 pub fn check_confinement_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     let mut total_calls = 0usize;
+    let mut observed_defs: BTreeSet<(String, String)> = BTreeSet::new();
 
     for spec in WORKSPACE_CRATES {
         if spec.tier == WorkspaceTier::Tooling {
@@ -190,17 +197,40 @@ pub fn check_confinement_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<
             let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 continue;
             };
-            let (file_v, calls) = scan_declassify_constitution_parsed(&parsed, rel);
+            let (file_v, calls, defs) = scan_declassify_constitution_parsed(&parsed, rel);
             violations.extend(file_v);
             total_calls += calls;
+            for def_name in defs {
+                observed_defs.insert((rel.to_string(), def_name));
+            }
         }
     }
 
-    if total_calls > MAX_DECLASSIFY_CALLS {
-        violations.push(format!(
-            "Declassify constitution: total production declassification calls is {total_calls}, \
-             exceeding MAX_DECLASSIFY_CALLS ({MAX_DECLASSIFY_CALLS})"
-        ));
+    if let Some(cap_err) = audit_numeric_security_exact_cap(
+        "Declassify constitution",
+        "total production declassification calls",
+        total_calls,
+        MAX_DECLASSIFY_CALLS,
+    ) {
+        violations.push(cap_err);
+    }
+
+    for &(allowed_file, allowed_fn) in ALLOWED_DECLASSIFY_DEFINITIONS {
+        if !observed_defs.contains(&(allowed_file.to_string(), allowed_fn.to_string())) {
+            violations.push(format!(
+                "Declassify constitution (Exact-Cap Ratchet): ALLOWED_DECLASSIFY_DEFINITIONS \
+                 entry `({allowed_file}, {allowed_fn})` has 0 production definitions; remove stale \
+                 allowlist entry"
+            ));
+        }
+    }
+    if let Some(def_cap_err) = audit_numeric_security_exact_cap(
+        "Declassify constitution",
+        "production declassification definitions",
+        observed_defs.len(),
+        ALLOWED_DECLASSIFY_DEFINITIONS.len(),
+    ) {
+        violations.push(def_cap_err);
     }
 
     violations
@@ -323,5 +353,17 @@ mod tests {
             LEGACY_R3_RANK_INVERSION_EXCEPTIONS.is_empty(),
             "Law R3 rank-inversion legacy ratchet must stay retired at 0 exceptions"
         );
+
+        // 7. Exact-Cap Ratchet catches both overflow (`actual > cap`) and slack (`actual < cap`).
+        assert!(
+            audit_numeric_security_exact_cap("Gate", "blocks", 18, 18).is_none(),
+            "exact match must pass"
+        );
+        let slack_err = audit_numeric_security_exact_cap("Gate", "blocks", 18, 19)
+            .expect("cap = actual + 1 must fail closed");
+        assert!(slack_err.contains("Exact-Cap Ratchet") && slack_err.contains("tighten cap to 18"));
+        let over_err = audit_numeric_security_exact_cap("Gate", "blocks", 19, 18)
+            .expect("actual > cap must fail closed");
+        assert!(over_err.contains("exceeding strict cap (18)"));
     }
 }

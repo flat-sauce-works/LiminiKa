@@ -75,10 +75,11 @@ To prevent allowlists from decaying into stale exemptions:
 
 | Allowlist Axis | Current Allocation | Enforcement |
 | :--- | :--- | :--- |
-| Audited FFI `unsafe` | `7` files / cap `<= 18` blocks | `EA-03` + Static Zero-Use Ratchet |
+| Audited FFI `unsafe` | `7` files / exact cap `18` blocks | `EA-03` + Exact-Cap & Zero-Use Ratchet |
 | External dependencies (`platform/crypto` only) | `6` audited crates (`16/17` crates at `0`) | `dag` + `cargo deny` + Zero-Use Ratchet |
+| Zero-float policy | `14` strict zero-float / `2` float-permitted System crates | `purity` (`zero_float`) |
 | Default-Deny OS files (`fs`/`net`/`time`/`process`) | `3` / `1` / `1` / `3` src files | `EA-01` + Static Zero-Use Ratchet |
-| Declassification call cap | `4` files / cap `<= 5` calls | `declassify_constitution` + Zero-Use Ratchet |
+| Declassification call cap | `4` files / exact cap `5` calls | `declassify_constitution` + Exact-Cap & Zero-Use Ratchet |
 | Authorized manual `#[ignore]` probes | `2` entries | `GLOBAL_IGNORE_ALLOWLIST` bidirectional |
 | Layer 2 semantic exceptions | `6 / 8` (`3` Verified, `3` PendingR5Audit) | `allowlist_ratchet` FK-JOIN |
 <!-- END:AUTO_ALLOWLIST_SUMMARY -->

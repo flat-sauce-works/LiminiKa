@@ -374,6 +374,21 @@ pub fn read_workspace_version(repo_root: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Parses `[workspace.package] rust-version = "..."` from a root `Cargo.toml` text.
+pub fn parse_workspace_msrv(manifest_text: &str) -> Option<String> {
+    parse_toml_section_value(manifest_text, "workspace.package", "rust-version")
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+/// Reads `[workspace.package].rust-version` from `Cargo.toml` under `repo_root`.
+pub fn read_workspace_msrv(repo_root: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(repo_root.join("Cargo.toml"))
+        .map_err(|e| format!("failed to read root `Cargo.toml`: {e}"))?;
+    parse_workspace_msrv(&raw).ok_or_else(|| {
+        "missing or malformed `[workspace.package].rust-version` in root `Cargo.toml`".to_string()
+    })
+}
+
 fn parse_rust_u32_const(source: &str, const_name: &str) -> Option<u32> {
     let needle = format!("pub const {const_name}: u32 =");
     for raw_line in source.lines() {
