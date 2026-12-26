@@ -12,15 +12,18 @@ pub mod common;
 
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    ConfinedAuthToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, MAX_HTTP_HEADER_BYTES,
-    MAX_SSE_LINE_BYTES, PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamControl,
+    ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedAuthToken, FinishReason,
+    HttpError, JsonError, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest,
+    LoopbackEndpoint, LoopbackTarget, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES,
+    PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamArbiter, StreamControl,
     StreamTransport, TokenEvent, TransportTurnTiming, WireDialect, WireProtocolError,
-    parse_sse_json_event, read_http_control_status, stream_http_sse,
-    write_http_post_empty_with_auth, write_http_post_request_with_auth,
+    default_stream_arbiter_policy, default_stream_arbiter_topology, parse_sse_json_event,
+    read_http_control_status, stream_http_sse, write_http_post_empty_with_auth,
+    write_http_post_request_with_auth,
 };
-use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
+use liminika_llm::confinement::{ConfinedText, PackScope, PublicText, REDACTED_LABEL};
 use liminika_llm::diagnostics::{CoalescingEventRing, DiagnosticEventCode};
+use liminika_llm::packer::{BudgetHint, PackCandidate, PackPriority};
 use liminika_runtime::AxisId;
 
 const SECRET_CANARY: &str = "LMNK_STEP3B_SECRET_CANARY_8E2B41";
@@ -1243,4 +1246,103 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     .expect("EINTR retries must succeed transparently");
     assert_eq!(got, "eintr-ok");
     assert!(eintr_summary.saw_terminal_marker);
+}
+
+#[test]
+fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_two_rewinds() {
+    let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
+    let axis = AxisId::new(0).expect("axis");
+
+    // Attempt 1: emits clean "SAFE_A " (Continue), then 2 distressed tokens ("HOLD_1 " Continue,
+    // "BAD_ABORT_1 " EarlyAbortAndRepack under conservative trigger_hold_tokens = 2).
+    // Attempt 2: emits "SAFE_B " (Continue while residual bound recovers), then offending
+    // "BAD_ABORT_2 " (2nd EarlyAbortAndRepack).
+    // Attempt 3: completes cleanly with "FINAL_OK".
+    let flat_probs = "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},\
+         {\"logprob\":-1.62},{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]";
+    let sharp_probs =
+        "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-0.01},{\"logprob\":-4.5}]}]";
+
+    let mut transport = MockScriptTransport::new();
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        format!(
+            "HTTP/1.1 200 OK\r\n\r\n\
+             data: {{\"content\":\"SAFE_A \",\"stop\":false,{sharp_probs}}}\n\n\
+             data: {{\"content\":\"HOLD_1 \",\"stop\":false,{flat_probs}}}\n\n\
+             data: {{\"content\":\"BAD_ABORT_1 \",\"stop\":false,{flat_probs}}}\n\n\
+             data: {{\"content\":\"NEVER_SEEN\",\"stop\":true}}\n\n"
+        )
+        .into_bytes(),
+    ));
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        format!(
+            "HTTP/1.1 200 OK\r\n\r\n\
+             data: {{\"content\":\"SAFE_B \",\"stop\":false,{sharp_probs}}}\n\n\
+             data: {{\"content\":\"BAD_ABORT_2 \",\"stop\":false,{flat_probs}}}\n\n\
+             data: {{\"content\":\"NEVER_SEEN_2\",\"stop\":true}}\n\n"
+        )
+        .into_bytes(),
+    ));
+    transport.responses.push_back(ScriptedResponse::RawHttp(
+        format!(
+            "HTTP/1.1 200 OK\r\n\r\n\
+             data: {{\"content\":\"FINAL_OK\",\"stop\":true,{sharp_probs}}}\n\n"
+        )
+        .into_bytes(),
+    ));
+
+    let mut cfg = SidecarClientConfig::new(axis);
+    cfg.resume_mode = CompletionResumeMode::AppendPartialPrefix;
+    let mut client = LlamaSidecarClient::new(transport, cfg);
+    let mut sink = CoalescingEventRing::<32>::new();
+
+    let mut arbiter = StreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        ArbiterSession {
+            config: ArbiterConfig::conservative(),
+            base_budget: BudgetHint::nominal(256, 256, 64),
+            scope: PackScope::PublicOnly,
+            anchor_locality_sig: 0,
+            confined_source_active: false,
+            requests_egress: true,
+        },
+    );
+
+    let base_req = PublicCompletionRequest::new(
+        ep,
+        WireDialect::NativeCompletion,
+        PublicText::new("model"),
+        PublicText::new("BASE_PROMPT"),
+    );
+    let cands = vec![PackCandidate::public(
+        1,
+        "Guard: preserve accepted prefix only.",
+        0.9,
+        PackPriority::GuardRequired,
+    )];
+
+    let res = client
+        .run_public_arbitrated_turn(
+            &base_req,
+            &cands,
+            &mut arbiter,
+            mint_test_public_permit(),
+            |s| s.split_whitespace().count().max(usize::from(!s.is_empty())),
+            &mut sink,
+        )
+        .expect("two-rewind turn must succeed on 3rd attempt");
+    assert_eq!(res.rewinds_performed, 2);
+    assert_eq!(res.text, "FINAL_OK");
+
+    let bodies = &client.transport().captured_bodies;
+    assert_eq!(bodies.len(), 3);
+    // Attempt 2 prompt carries SAFE_A + HOLD_1 and strictly omits offending BAD_ABORT_1.
+    assert!(bodies[1].contains("BASE_PROMPT\\nSAFE_A HOLD_1 "));
+    assert!(!bodies[1].contains("BAD_ABORT_1"));
+    // Attempt 3 prompt cumulatively retains Attempt 1 + Attempt 2 accepted prefixes and omits
+    // both offending abort tokens (BAD_ABORT_1 and BAD_ABORT_2).
+    assert!(bodies[2].contains("BASE_PROMPT\\nSAFE_A HOLD_1 SAFE_B "));
+    assert!(!bodies[2].contains("BAD_ABORT_1"));
+    assert!(!bodies[2].contains("BAD_ABORT_2"));
 }

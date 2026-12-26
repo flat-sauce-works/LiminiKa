@@ -40,6 +40,7 @@ pub(super) struct StagedSlotSummary {
     pub(super) pulse_public: bool,
     pub(super) early_nominal_return: bool,
     pub(super) vetoed: bool,
+    pub(super) faulted: bool,
 }
 
 /// Internal RAII transaction gate unifying `Reserved -> Active | Disabled` staging, 4-tuple CAS
@@ -96,6 +97,8 @@ impl<'a> ShadowTxGate<'a> {
                     early_nominal_return: exec.decision.early_nominal_return,
                     vetoed: exec.decision.turn_taint_vetoed
                         || (exec.decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0,
+                    faulted: exec.decision.pulse.is_fault()
+                        || matches!(exec.decision.pulse.lacuna(), Lacuna::Undefined),
                 };
                 slot.focus_exec = Some(exec);
                 Ok(summary)
@@ -311,12 +314,7 @@ impl Runtime {
         Some(rec)
     }
 
-    fn record_step_outcome_trace(
-        &mut self,
-        focus_id: SpaceId,
-        is_confined_turn: bool,
-        outcome: &StepOutcome,
-    ) {
+    pub(super) fn compute_outcome_trace_flags(outcome: &StepOutcome) -> u8 {
         let mut trace_flags = 0u8;
         if outcome.pulse.is_fault() || matches!(outcome.pulse.lacuna(), Lacuna::Undefined) {
             trace_flags |= TRACE_FLAG_FAULT_ISOLATED;
@@ -330,6 +328,16 @@ impl Runtime {
         if outcome.budget_remaining == 0 {
             trace_flags |= TRACE_FLAG_CUTOFF;
         }
+        trace_flags
+    }
+
+    fn record_step_outcome_trace(
+        &mut self,
+        focus_id: SpaceId,
+        is_confined_turn: bool,
+        outcome: &StepOutcome,
+    ) {
+        let trace_flags = Self::compute_outcome_trace_flags(outcome);
         let shadow_status = if (trace_flags & TRACE_FLAG_FAULT_ISOLATED) != 0 {
             ShadowStatus::Undefined
         } else {
@@ -392,7 +400,7 @@ impl Runtime {
         }
     }
 
-    fn record_step_error_trace(
+    pub(super) fn record_step_error_trace(
         &mut self,
         focus_id: SpaceId,
         is_confined_turn: bool,
@@ -754,7 +762,7 @@ pub(super) fn build_staged_ingress(
         query_sig,
         event_kind,
         conflict_q7: max_conflict_q7,
-        hop_budget: initial_budget.remaining().clamp(1, 16),
+        hop_budget: initial_budget.remaining().min(16),
         flags: 0,
         reserved_u32: 0,
     }

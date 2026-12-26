@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use liminika_codec::{
     IngressEventKind, IngressSkeletonEntry, ShadowBranchSkeleton, ShadowIngressSkeletonEntry,
-    ShadowTraceRecord, TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus,
+    ShadowTraceRecord, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
+    TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus,
 };
 use liminika_core::TraceBank;
 use liminika_kernel::{KernelInput, LANE_FLAG_EGRESS_PATH, SpaceTopology, StepBudget};
@@ -17,12 +18,12 @@ use liminika_liminal::{
     AgeEpochs, BoundaryFacet, BoundaryPulse, CLEARANCE_CODE_OBSERVED, ConfinedShadowFrame,
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch, MAX_PORTS,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS,
-    PortObservation, PublicShadowFrame, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, SHADOW_BRANCH_FLAG_BYPASS_OK,
-    SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
-    SHADOW_MAX_BRANCHES, ScopeFrame, ShadowBranch, ShadowError, ShadowStatus, TemporalKind,
-    pack_pulse_state, restrict_blocks_egress,
+    PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
+    PULSE_FLAG_TIMELESS, PortObservation, PublicShadowFrame, Q7_MAX, Q7_UNIT, Q15_UNIT,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
+    SHADOW_BRANCH_FLAG_BYPASS_OK, SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED,
+    SHADOW_BRANCH_FLAG_VETOED, SHADOW_MAX_BRANCHES, ScopeFrame, ScopeMasks, ShadowBranch,
+    ShadowError, ShadowStatus, TemporalKind, pack_pulse_state, restrict_blocks_egress,
 };
 
 use crate::clock::WallClockSec;
@@ -32,25 +33,80 @@ use crate::runtime::{
     ProbeStepReport, Runtime, RuntimeError, SimulationProbe, StepOutcome, StepRequest,
 };
 use crate::state_store::{MAX_ABSENCE_TICKS, RUNTIME_TRACE_CAP};
-use crate::telemetry::AxisTelemetrySource;
+use crate::telemetry::{AxisTelemetrySource, StaticTelemetrySource};
 use crate::telemetry_map::{TelemetryScope, is_space_public_eligible};
 use crate::topology_graph::{SpaceId, SpaceNode};
+use crate::trace::should_emit_trace_record;
 
 use super::arena::{ReservedTurnInit, TxLifecycleState};
 use super::cas::{
     ShadowTxGate, StageTurnParams, build_staged_ingress, input_has_confidential_observation,
 };
-use super::{ConfinedShadowTurnOutcome, PublicShadowTurnOutcome, ShadowStepRequest};
+use super::{
+    ConfinedShadowTurnOutcome, PublicShadowTurnOutcome, ShadowBranchRequest, ShadowStepRequest,
+};
 
 struct ShadowVerdictTrace {
     space_id: SpaceId,
+    epoch_delta: u32,
     status: ShadowStatus,
     outcome_lacuna: Lacuna,
     selected_slot: Option<u8>,
     why_rejected_mask: u8,
     selected_cost: u32,
     selected_branch_tag: u32,
+    trace_flags: u8,
+    clock_drift: bool,
     confined_zone: bool,
+}
+
+struct StagedShadowBranches {
+    branches: [ShadowBranch; SHADOW_MAX_BRANCHES],
+    focus_ids: [SpaceId; SHADOW_MAX_BRANCHES],
+    faulted: [bool; SHADOW_MAX_BRANCHES],
+}
+
+fn error_trace_focus_id(
+    req: &ShadowStepRequest<'_>,
+    fallback_focus: SpaceId,
+    err: &RuntimeError,
+) -> SpaceId {
+    match *err {
+        RuntimeError::RequiredParentUnavailable { space_id, .. }
+        | RuntimeError::SpaceFaultIsolated(space_id)
+        | RuntimeError::ConfidentialInputInPortableSpace(space_id)
+        | RuntimeError::BroadcastLockoutActive(space_id) => space_id,
+        _ => req
+            .branches
+            .iter()
+            .flatten()
+            .next()
+            .map_or(fallback_focus, |b| b.focus_id),
+    }
+}
+
+fn disabled_shadow_trace_flags(
+    status: ShadowStatus,
+    shadow_branches: &[ShadowBranch; SHADOW_MAX_BRANCHES],
+    branch_faulted: &[bool; SHADOW_MAX_BRANCHES],
+    active_mask: u8,
+) -> u8 {
+    let mut flags = 0u8;
+    for i in 0..SHADOW_MAX_BRANCHES {
+        if ((active_mask >> i) & 1) == 0 {
+            continue;
+        }
+        if branch_faulted[i] || matches!(shadow_branches[i].lacuna, Lacuna::Undefined) {
+            flags |= TRACE_FLAG_FAULT_ISOLATED;
+        }
+        if (shadow_branches[i].flags & SHADOW_BRANCH_FLAG_VETOED) != 0 {
+            flags |= TRACE_FLAG_EGRESS_BLOCKED;
+        }
+    }
+    if status == ShadowStatus::Undefined && flags == 0 {
+        flags |= TRACE_FLAG_FAULT_ISOLATED;
+    }
+    flags
 }
 
 impl Runtime {
@@ -124,15 +180,10 @@ impl Runtime {
         gate: &mut ShadowTxGate<'_>,
         req: &ShadowStepRequest<'_>,
         confined: bool,
-    ) -> Result<
-        (
-            [ShadowBranch; SHADOW_MAX_BRANCHES],
-            [SpaceId; SHADOW_MAX_BRANCHES],
-        ),
-        RuntimeError,
-    > {
+    ) -> Result<StagedShadowBranches, RuntimeError> {
         let mut shadow_branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
         let mut branch_focus_ids = [SpaceId(0); SHADOW_MAX_BRANCHES];
+        let mut branch_faulted = [false; SHADOW_MAX_BRANCHES];
         let mut staged_clock = gate.rt().obs.physical_clock;
         let (physical_sec_epoch, _) = staged_clock.observe(req.now_unix_sec);
         let turn_macro_epoch = gate.rt().obs.macro_epoch.next();
@@ -226,6 +277,7 @@ impl Runtime {
             if summary.vetoed {
                 flags |= SHADOW_BRANCH_FLAG_VETOED;
             }
+            branch_faulted[i] = summary.faulted;
             shadow_branches[i] = ShadowBranch {
                 lacuna: summary.lacuna,
                 flags,
@@ -233,7 +285,11 @@ impl Runtime {
                 branch_tag: branch.branch_tag,
             };
         }
-        Ok((shadow_branches, branch_focus_ids))
+        Ok(StagedShadowBranches {
+            branches: shadow_branches,
+            focus_ids: branch_focus_ids,
+            faulted: branch_faulted,
+        })
     }
 
     /// Evaluates up to `4` independent public-zone candidate branches against the current live
@@ -250,7 +306,14 @@ impl Runtime {
         req: ShadowStepRequest<'_>,
         hook: Option<&mut dyn ExecutorSlotHook>,
     ) -> Result<PublicShadowTurnOutcome, RuntimeError> {
-        let active_mask = self.validate_shadow_branches(&req, false)?;
+        let active_mask = match self.validate_shadow_branches(&req, false) {
+            Ok(mask) => mask,
+            Err(err) => {
+                let target = error_trace_focus_id(&req, SpaceId(0), &err);
+                self.record_step_error_trace(target, false, &err);
+                return Err(err);
+            }
+        };
         if active_mask == 0 {
             let frame =
                 PublicShadowFrame::try_new([ShadowBranch::inactive(); SHADOW_MAX_BRANCHES], 0, 0)
@@ -262,34 +325,141 @@ impl Runtime {
             });
         }
 
-        let initial_hop_budget = req.hop_budget.remaining().clamp(1, 16);
-        let (verdict, winner_focus, committed) = {
+        // Single-SSOT execution & recording: live `step_shadow_public` stages the exact canonical
+        // `0x0403` inputs, telemetry, and bounded `StepBudget` that Level-1 replay will execute,
+        // eliminating silent clamping drift between live runs and offline replay (0 B heap alloc).
+        let initial_hop_budget = req.hop_budget.remaining().min(16);
+        let (pub_ingress, shadow_ingress) =
+            build_public_shadow_ingress_pair(&req, active_mask, initial_hop_budget);
+        let mut canonical_inputs = [KernelInput::empty(); SHADOW_MAX_BRANCHES];
+        for (i, dst) in canonical_inputs.iter_mut().enumerate() {
+            if ((active_mask >> i) & 1) != 0 {
+                *dst = shadow_ingress.branches[i].to_kernel_input();
+            }
+        }
+        let mut canonical_branches: [Option<ShadowBranchRequest<'_>>; SHADOW_MAX_BRANCHES] =
+            [None, None, None, None];
+        for i in 0..SHADOW_MAX_BRANCHES {
+            if let Some(orig) = req.branches[i].as_ref() {
+                canonical_branches[i] = Some(ShadowBranchRequest {
+                    focus_id: orig.focus_id,
+                    base_input: &canonical_inputs[i],
+                    query_sig: orig.query_sig,
+                    cost: orig.cost,
+                    branch_tag: orig.branch_tag,
+                    masked: orig.masked,
+                });
+            }
+        }
+        let canonical_tel = StaticTelemetrySource::with_faults(
+            shadow_ingress.telemetry_loads_q15,
+            [
+                (shadow_ingress.telemetry_fault_mask & 0b01) != 0,
+                (shadow_ingress.telemetry_fault_mask & 0b10) != 0,
+            ],
+        );
+        let mut canonical_budget = StepBudget::new(initial_hop_budget);
+        let canonical_req = ShadowStepRequest {
+            branches: canonical_branches,
+            required_mask: req.required_mask,
+            telemetry: &canonical_tel,
+            hop_budget: &mut canonical_budget,
+            now_unix_sec: req.now_unix_sec,
+        };
+
+        let eval_res = {
             let mut gate = ShadowTxGate::new(self, false);
-            let (shadow_branches, branch_focus_ids) =
-                Self::stage_shadow_branches(&mut gate, &req, false)?;
-            let frame = PublicShadowFrame::try_new(shadow_branches, active_mask, req.required_mask)
-                .map_err(RuntimeError::Shadow)?;
-            let verdict = frame.select_best();
-            if let Some(winner_slot) = verdict.selected_slot() {
-                let w = winner_slot as usize;
-                let outcome =
-                    gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget, false)?;
-                (verdict, branch_focus_ids[w], Some(outcome))
-            } else {
-                let fallback_idx = active_mask.trailing_zeros() as usize;
-                (verdict, branch_focus_ids[fallback_idx], None)
+            match Self::stage_shadow_branches(&mut gate, &canonical_req, false) {
+                Ok(staged) => {
+                    let (shadow_branches, branch_focus_ids, branch_faulted) =
+                        (staged.branches, staged.focus_ids, staged.faulted);
+                    match PublicShadowFrame::try_new(
+                        shadow_branches,
+                        active_mask,
+                        canonical_req.required_mask,
+                    )
+                    .map_err(RuntimeError::Shadow)
+                    {
+                        Ok(frame) => {
+                            let verdict = frame.select_best();
+                            if let Some(winner_slot) = verdict.selected_slot() {
+                                let w = winner_slot as usize;
+                                gate.commit_slot(
+                                    w,
+                                    branch_focus_ids[w],
+                                    hook,
+                                    canonical_req.hop_budget,
+                                    false,
+                                )
+                                .map(|outcome| {
+                                    (
+                                        verdict,
+                                        branch_focus_ids[w],
+                                        Some(outcome),
+                                        shadow_branches,
+                                        branch_faulted,
+                                    )
+                                })
+                                .map_err(|err| (branch_focus_ids[w], err))
+                            } else {
+                                let fallback_idx = active_mask.trailing_zeros() as usize;
+                                Ok((
+                                    verdict,
+                                    branch_focus_ids[fallback_idx],
+                                    None,
+                                    shadow_branches,
+                                    branch_faulted,
+                                ))
+                            }
+                        }
+                        Err(err) => Err((SpaceId(0), err)),
+                    }
+                }
+                Err(err) => Err((SpaceId(0), err)),
             }
         };
 
-        let (pub_ingress, shadow_ingress) =
-            build_public_shadow_ingress_pair(&req, active_mask, initial_hop_budget);
+        let (verdict, winner_focus, committed, shadow_branches, branch_faulted) = match eval_res {
+            Ok(v) => v,
+            Err((fallback, err)) => {
+                let target = error_trace_focus_id(&req, fallback, &err);
+                self.record_step_error_trace(target, false, &err);
+                return Err(err);
+            }
+        };
+
+        let consumed = initial_hop_budget.saturating_sub(canonical_budget.remaining());
+        for _ in 0..consumed {
+            let _ = req.hop_budget.try_consume();
+        }
+
         let _ = self
             .obs
             .public_ingress_ring
             .record_shadow(pub_ingress, shadow_ingress);
 
+        let (trace_flags, epoch_delta, clock_drift) = if let Some(out) = committed.as_ref() {
+            (
+                Self::compute_outcome_trace_flags(out),
+                out.pulse.parent_delta_epochs,
+                (out.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT) != 0,
+            )
+        } else {
+            (
+                disabled_shadow_trace_flags(
+                    verdict.status(),
+                    &shadow_branches,
+                    &branch_faulted,
+                    active_mask,
+                ),
+                0,
+                false,
+            )
+        };
+
         self.record_shadow_verdict_trace(ShadowVerdictTrace {
             space_id: winner_focus,
+            epoch_delta,
             status: verdict.status(),
             outcome_lacuna: verdict.outcome_lacuna(),
             selected_slot: verdict.selected_slot(),
@@ -304,6 +474,8 @@ impl Runtime {
             } else {
                 0
             },
+            trace_flags,
+            clock_drift,
             confined_zone: false,
         });
         let lifecycle = if committed.is_some() {
@@ -342,7 +514,14 @@ impl Runtime {
             return Err(RuntimeError::BroadcastLockoutActive(first_focus));
         }
 
-        let active_mask = self.validate_shadow_branches(&req, true)?;
+        let active_mask = match self.validate_shadow_branches(&req, true) {
+            Ok(mask) => mask,
+            Err(err) => {
+                let target = error_trace_focus_id(&req, first_focus, &err);
+                self.record_step_error_trace(target, true, &err);
+                return Err(err);
+            }
+        };
         if active_mask == 0 {
             let frame =
                 ConfinedShadowFrame::try_new([ShadowBranch::inactive(); SHADOW_MAX_BRANCHES], 0, 0)
@@ -354,27 +533,83 @@ impl Runtime {
             ));
         }
 
-        let (verdict, winner_focus, committed) = {
+        let eval_res = {
             let mut gate = ShadowTxGate::new(self, true);
-            let (shadow_branches, branch_focus_ids) =
-                Self::stage_shadow_branches(&mut gate, &req, true)?;
-            let frame =
-                ConfinedShadowFrame::try_new(shadow_branches, active_mask, req.required_mask)
-                    .map_err(RuntimeError::Shadow)?;
-            let verdict = frame.select_best();
-            if let Some(winner_slot) = verdict.selected_slot() {
-                let w = winner_slot as usize;
-                let outcome =
-                    gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget, true)?;
-                (verdict, branch_focus_ids[w], Some(outcome))
-            } else {
-                let fallback_idx = active_mask.trailing_zeros() as usize;
-                (verdict, branch_focus_ids[fallback_idx], None)
+            match Self::stage_shadow_branches(&mut gate, &req, true) {
+                Ok(staged) => {
+                    let (shadow_branches, branch_focus_ids, branch_faulted) =
+                        (staged.branches, staged.focus_ids, staged.faulted);
+                    match ConfinedShadowFrame::try_new(
+                        shadow_branches,
+                        active_mask,
+                        req.required_mask,
+                    )
+                    .map_err(RuntimeError::Shadow)
+                    {
+                        Ok(frame) => {
+                            let verdict = frame.select_best();
+                            if let Some(winner_slot) = verdict.selected_slot() {
+                                let w = winner_slot as usize;
+                                gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget, true)
+                                    .map(|outcome| {
+                                        (
+                                            verdict,
+                                            branch_focus_ids[w],
+                                            Some(outcome),
+                                            shadow_branches,
+                                            branch_faulted,
+                                        )
+                                    })
+                                    .map_err(|err| (branch_focus_ids[w], err))
+                            } else {
+                                let fallback_idx = active_mask.trailing_zeros() as usize;
+                                Ok((
+                                    verdict,
+                                    branch_focus_ids[fallback_idx],
+                                    None,
+                                    shadow_branches,
+                                    branch_faulted,
+                                ))
+                            }
+                        }
+                        Err(err) => Err((first_focus, err)),
+                    }
+                }
+                Err(err) => Err((first_focus, err)),
             }
+        };
+
+        let (verdict, winner_focus, committed, shadow_branches, branch_faulted) = match eval_res {
+            Ok(v) => v,
+            Err((fallback, err)) => {
+                let target = error_trace_focus_id(&req, fallback, &err);
+                self.record_step_error_trace(target, true, &err);
+                return Err(err);
+            }
+        };
+
+        let (trace_flags, epoch_delta, clock_drift) = if let Some(out) = committed.as_ref() {
+            (
+                Self::compute_outcome_trace_flags(out),
+                out.pulse.parent_delta_epochs,
+                (out.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT) != 0,
+            )
+        } else {
+            (
+                disabled_shadow_trace_flags(
+                    verdict.status(),
+                    &shadow_branches,
+                    &branch_faulted,
+                    active_mask,
+                ),
+                0,
+                false,
+            )
         };
 
         self.record_shadow_verdict_trace(ShadowVerdictTrace {
             space_id: winner_focus,
+            epoch_delta,
             status: verdict.status(),
             outcome_lacuna: verdict.outcome_lacuna(),
             selected_slot: verdict.selected_slot(),
@@ -389,6 +624,8 @@ impl Runtime {
             } else {
                 0
             },
+            trace_flags,
+            clock_drift,
             confined_zone: true,
         });
         let lifecycle = if committed.is_some() {
@@ -402,7 +639,11 @@ impl Runtime {
     }
 
     fn record_shadow_verdict_trace(&mut self, trace: ShadowVerdictTrace) {
-        if matches!(trace.status, ShadowStatus::Skip | ShadowStatus::Nominal) {
+        if !should_emit_trace_record(
+            trace.status,
+            trace.trace_flags,
+            TraceProvenanceStatus::Valid,
+        ) {
             return;
         }
         let Some(node) = self.obs.pager.graph().node(trace.space_id).copied() else {
@@ -423,11 +664,16 @@ impl Runtime {
         let mut rec = ShadowTraceRecord::empty();
         rec.space_id = trace.space_id.0;
         rec.space_epoch = ep;
+        rec.epoch_delta = trace.epoch_delta;
         rec.selected_cost = trace.selected_cost;
         rec.selected_branch_tag = trace.selected_branch_tag;
         rec.domain = node.root_domain.code();
         rec.layer_depth = node.depth;
-        rec.channel = if trace.status == ShadowStatus::Undefined {
+        rec.channel = if trace.status == ShadowStatus::Undefined
+            || (trace.trace_flags
+                & (TRACE_FLAG_FAULT_ISOLATED | TRACE_FLAG_EGRESS_BLOCKED | TRACE_FLAG_CUTOFF))
+                != 0
+        {
             TraceChannel::Critical.code()
         } else {
             TraceChannel::Routine.code()
@@ -438,12 +684,40 @@ impl Runtime {
         rec.why_rejected_mask = trace.why_rejected_mask & 0x0F;
         rec.provenance_status = TraceProvenanceStatus::Valid.code();
         rec.diverged_parent_slot = TRACE_NO_SLOT;
-        let extra = if trace.confined_zone {
+        rec.trace_flags = trace.trace_flags;
+
+        let mut facet_mask = if trace.confined_zone {
             BoundaryFacet::CONFINEMENT.root_bit()
         } else {
             0
         };
-        rec.set_boundary_facet(BoundaryFacet::INTEGRITY, extra);
+        let mut primary = BoundaryFacet::NONE;
+        if (trace.trace_flags & TRACE_FLAG_EGRESS_BLOCKED) != 0 {
+            facet_mask |= BoundaryFacet::CONFINEMENT.root_bit();
+            primary = BoundaryFacet::CONFINEMENT;
+        }
+        if (trace.trace_flags & TRACE_FLAG_FAULT_ISOLATED) != 0 {
+            facet_mask |= BoundaryFacet::INTEGRITY.root_bit();
+            if primary.is_none() {
+                primary = BoundaryFacet::INTEGRITY;
+            }
+        }
+        if trace.clock_drift {
+            facet_mask |= BoundaryFacet::TEMPORAL.root_bit();
+            if primary.is_none() {
+                primary = BoundaryFacet::TEMPORAL;
+            }
+        }
+        if (trace.trace_flags & TRACE_FLAG_CUTOFF) != 0 {
+            facet_mask |= BoundaryFacet::RESOURCE.root_bit();
+            if primary.is_none() {
+                primary = BoundaryFacet::RESOURCE;
+            }
+        }
+        if primary.is_none() {
+            primary = BoundaryFacet::INTEGRITY;
+        }
+        rec.set_boundary_facet(primary, facet_mask);
         if trace.confined_zone {
             self.emit_confined_trace(rec);
         } else {
@@ -572,7 +846,7 @@ impl Runtime {
         let (input, eff_sig, write_mask, egress_port_mask) =
             build_probe_kernel_input(probe, &node, topo);
 
-        let mut hop_budget = StepBudget::new(probe.hop_budget.clamp(1, 16));
+        let mut hop_budget = StepBudget::new(probe.hop_budget.min(16));
         let outcome = self.step_space(
             StepRequest {
                 focus_id: probe.focus_id,
@@ -611,7 +885,11 @@ impl Runtime {
             0x00A1_B2C3,
         ))?;
         let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::new(1, 0, 0);
+        input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1,
+            read: 0,
+            write: 0,
+        });
         input.observations[0] = PortObservation {
             locality_sig: 0x00A1_B2C3,
             pressure_q15: 0,
@@ -764,7 +1042,11 @@ fn build_probe_kernel_input(
     };
 
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(read_mask, write_mask, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: read_mask,
+        read: read_mask,
+        write: write_mask,
+    });
     let conflict = probe.conflict_q7.min(Q7_MAX);
     let lacuna_code = if conflict > 0 {
         LACUNA_CODE_EXTERIOR
@@ -791,7 +1073,11 @@ fn build_probe_kernel_input(
         input.observations[0].restrict_mask |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
         if port_count >= 2 {
             input.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
-            input.scope = ScopeFrame::new(read_mask | 0b0010, write_mask, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: read_mask,
+                read: read_mask | 0b0010,
+                write: write_mask,
+            });
         }
     }
     (input, eff_sig, write_mask, egress_port_mask)

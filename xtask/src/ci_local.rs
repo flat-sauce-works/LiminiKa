@@ -485,16 +485,16 @@ fn run_cargo_line(root: &Path, line: &str, envs: &[(&str, &str)]) -> Result<(), 
     run_cargo_cmd(root, &args, envs)
 }
 
-fn run_workspace_clippy_core(root: &Path, include_kit_and_xtask: bool) -> Result<(), String> {
+fn run_workspace_clippy_core(root: &Path, include_xtask: bool) -> Result<(), String> {
     let mut lines = vec![
         "clippy --locked --workspace --exclude xtask --all-targets --all-features -- -D warnings",
         "clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings",
+        "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
     ];
-    if include_kit_and_xtask {
-        lines.extend([
-            "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
+    if include_xtask {
+        lines.push(
             "clippy --locked -p xtask --all-targets --target-dir target/xtask-self -- -D warnings",
-        ]);
+        );
     }
     for line in lines {
         run_cargo_line(root, line, &[])?;
@@ -502,17 +502,17 @@ fn run_workspace_clippy_core(root: &Path, include_kit_and_xtask: bool) -> Result
     Ok(())
 }
 
-fn run_workspace_tests_core(root: &Path, include_doc_kit_xtask: bool) -> Result<(), String> {
+fn run_workspace_tests_core(root: &Path, include_doc_and_xtask: bool) -> Result<(), String> {
     let mut lines = vec!["test --locked --workspace --exclude xtask --all-targets --all-features"];
-    if include_doc_kit_xtask {
+    if include_doc_and_xtask {
         lines.push("test --locked --workspace --exclude xtask --doc --all-features");
     }
-    lines.push("test --locked -p liminika-llm --no-default-features");
-    if include_doc_kit_xtask {
-        lines.extend([
-            "test --locked -p liminika-kit --no-default-features",
-            "test --locked -p xtask --target-dir target/xtask-self",
-        ]);
+    lines.extend([
+        "test --locked -p liminika-llm --no-default-features",
+        "test --locked -p liminika-kit --no-default-features",
+    ]);
+    if include_doc_and_xtask {
+        lines.push("test --locked -p xtask --target-dir target/xtask-self");
     }
     for line in lines {
         run_cargo_line(root, line, &[])?;
@@ -701,14 +701,14 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
     plan.push("cargo fmt --check");
     if impact.core_low {
         plan.push("no_std (3) + wasm32 (8)");
-        plan.push("clippy workspace (excl. xtask)");
-        plan.push("test workspace (excl. xtask)");
+        plan.push("clippy workspace (excl. xtask) + llm/kit minimal");
+        plan.push("test workspace (excl. xtask) + llm/kit minimal");
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
     } else {
         if impact.runtime_platform_apps || impact.adapters {
             plan.push("wasm32 (8)");
-            plan.push("clippy workspace (excl. xtask) + llm minimal");
-            plan.push("test workspace (excl. xtask) + llm minimal");
+            plan.push("clippy workspace (excl. xtask) + llm/kit minimal");
+            plan.push("test workspace (excl. xtask) + llm/kit minimal");
         }
         if impact.eval {
             plan.push("archive/eval/candle_eval clippy + offline tests (--lib --bins)");
@@ -772,12 +772,12 @@ pub fn run_verify_diff(
         });
         run_step(
             &mut results,
-            "clippy workspace (excl. xtask) + llm minimal",
+            "clippy workspace (excl. xtask) + llm/kit minimal",
             || run_workspace_clippy_core(root, false),
         );
         run_step(
             &mut results,
-            "test workspace (excl. xtask) + llm minimal",
+            "test workspace (excl. xtask) + llm/kit minimal",
             || run_workspace_tests_core(root, false),
         );
     }
@@ -832,10 +832,16 @@ mod tests {
         let core_change =
             DiffImpact::from_paths(&["substrate/abstraction/liminal/src/invariants.rs"]);
         assert!(core_change.core_low);
+        let core_plan = plan_steps_for_impact(core_change);
+        assert!(core_plan.iter().any(|s| s.contains("Miri")));
+        assert!(core_plan.iter().any(|s| s.contains("llm/kit minimal")));
+
+        let kit_change = DiffImpact::from_paths(&["apps/liminika/kit/src/lib.rs"]);
+        assert!(kit_change.runtime_platform_apps);
         assert!(
-            plan_steps_for_impact(core_change)
+            plan_steps_for_impact(kit_change)
                 .iter()
-                .any(|s| s.contains("Miri"))
+                .any(|s| s.contains("llm/kit minimal"))
         );
 
         let meta_change = DiffImpact::from_paths(&["xtask/src/main.rs"]);

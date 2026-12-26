@@ -16,7 +16,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     Lanes4, MAX_PORTS, MAX_RULES_PER_CELL, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_SECRET, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, TagClause,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, TagClause,
 };
 
 use crate::types::{
@@ -513,7 +513,11 @@ pub unsafe extern "C" fn lmnk_eval_public_default(
         }
 
         let input = KernelInput {
-            scope: ScopeFrame::new(active_mask, active_mask, 0),
+            scope: ScopeFrame::from_masks(ScopeMasks {
+                focal: active_mask,
+                read: active_mask,
+                write: 0,
+            }),
             observations,
             load_sample_q15: p.load_sample_q15,
             external_fault: p.external_fault != 0,

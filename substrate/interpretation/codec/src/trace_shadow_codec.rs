@@ -14,9 +14,9 @@ use core::mem::{align_of, offset_of, size_of};
 use liminika_kernel::KernelInput;
 use liminika_liminal::{
     AgeEpochs, LACUNA_CODE_UNDEFINED, MAX_LANES, MAX_PORTS, POLICY_TAG_KNOWN_MASK,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PORT_OBS_KNOWN_FLAGS, PortObservation, Q7_MAX,
-    Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK, SHADOW_MAX_BRANCHES, ScopeFrame,
-    restrict_blocks_egress,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PORT_OBS_FLAG_FAULT, PORT_OBS_KNOWN_FLAGS,
+    PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK, SHADOW_MAX_BRANCHES,
+    ScopeFrame, ScopeMasks, restrict_blocks_egress,
 };
 
 use crate::RUNTIME_BOUND_AXES;
@@ -99,8 +99,18 @@ const fn is_public_port_observation(obs: PortObservation) -> bool {
         && !restrict_blocks_egress(obs.restrict_mask)
 }
 
+/// Canonicalizes a public [`PortObservation`] onto wire-valid bounds while strictly preserving
+/// every live [`PortObservation::is_fault`] trigger and `lacuna().observed()` semantics.
+///
+/// Wire-valid observations are returned verbatim. Wire-invalid observations (which always satisfy
+/// [`PortObservation::is_fault`]) are promoted to wire-valid fault observations by latching
+/// [`PORT_OBS_FLAG_FAULT`] while clamping out-of-range fixed-point members and masking unknown bits.
 #[inline(always)]
-const fn sanitize_public_observation(obs: PortObservation) -> PortObservation {
+#[must_use]
+pub const fn canonicalize_public_observation(obs: PortObservation) -> PortObservation {
+    if obs.is_wire_valid() {
+        return obs;
+    }
     let lacuna = if obs.lacuna_code > LACUNA_CODE_UNDEFINED {
         LACUNA_CODE_UNDEFINED
     } else {
@@ -136,7 +146,7 @@ const fn sanitize_public_observation(obs: PortObservation) -> PortObservation {
         conflict_q7: conflict,
         deficit_q7: deficit,
         confidence_q7: confidence,
-        obs_flags: obs.obs_flags & PORT_OBS_KNOWN_FLAGS,
+        obs_flags: (obs.obs_flags & PORT_OBS_KNOWN_FLAGS) | PORT_OBS_FLAG_FAULT,
         age_epochs: obs.age_epochs,
     }
 }
@@ -215,7 +225,7 @@ impl ShadowBranchSkeleton {
         let mut p = 0usize;
         while p < MAX_PORTS {
             if ((active_ports >> p) & 1) != 0 {
-                observations[p] = sanitize_public_observation(input.observations[p]);
+                observations[p] = canonicalize_public_observation(input.observations[p]);
             }
             p += 1;
         }
@@ -234,7 +244,7 @@ impl ShadowBranchSkeleton {
             } else {
                 0
             },
-            external_fault: u8::from(input.external_fault),
+            external_fault: u8::from(input.external_fault || input.scope.reserved != 0),
             reserved: [0u8; 6],
             observations,
         }
@@ -251,7 +261,11 @@ impl ShadowBranchSkeleton {
     #[must_use]
     pub const fn to_kernel_input(&self) -> KernelInput {
         KernelInput {
-            scope: ScopeFrame::new(self.read_mask, self.write_mask, self.focal_mask),
+            scope: ScopeFrame::from_masks(ScopeMasks {
+                focal: self.focal_mask,
+                read: self.read_mask,
+                write: self.write_mask,
+            }),
             observations: self.observations,
             load_sample_q15: self.load_sample_q15,
             external_fault: self.external_fault != 0,
@@ -362,7 +376,7 @@ pub struct ShadowIngressSkeletonEntry {
     pub active_mask: u8,
     /// 4-bit required guard branch bitmask (must be a subset of `active_mask`, `@18`).
     pub required_mask: u8,
-    /// Initial recursive hop budget (`1..=16`, matching `0x0402`, `@19`).
+    /// Initial recursive hop budget (`0..=16`, matching `0x0402`, `@19`).
     pub hop_budget: u8,
     /// Physical telemetry Q0.15 load samples observed at turn entry (`0..=32768`, `@20..24`).
     pub telemetry_loads_q15: [u16; RUNTIME_BOUND_AXES],
@@ -426,7 +440,6 @@ impl ShadowIngressSkeletonEntry {
             || (self.active_mask & !0x0F) != 0
             || self.active_mask.count_ones() as u8 != self.branch_count
             || (self.required_mask & !self.active_mask) != 0
-            || self.hop_budget == 0
             || self.hop_budget > 16
             || self.telemetry_loads_q15[0] > Q15_UNIT
             || self.telemetry_loads_q15[1] > Q15_UNIT
@@ -624,19 +637,27 @@ mod tests {
 
     fn sample_valid_shadow_entry(step_index: u64) -> ShadowIngressSkeletonEntry {
         let mut inp0 = KernelInput::empty();
-        inp0.scope = ScopeFrame::new(0b01, 0, 0);
+        inp0.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b0001,
+            read: 0b0010,
+            write: 0b0100,
+        });
         inp0.observations[0].locality_sig = 0x1020_3040;
         inp0.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         inp0.observations[0].confidence_q7 = 100;
         inp0.load_sample_q15 = 1_024;
 
         let mut inp1 = KernelInput::empty();
-        inp1.scope = ScopeFrame::new(0b01, 0, 0);
-        inp1.observations[0].locality_sig = 0x5060_7080;
-        inp1.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
-        inp1.observations[0].conflict_q7 = 48;
-        inp1.observations[0].confidence_q7 = 120;
-        inp1.observations[0].obs_flags = PORT_OBS_FLAG_FAULT;
+        inp1.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b1000,
+            read: 0b0100,
+            write: 0b0010,
+        });
+        inp1.observations[1].locality_sig = 0x5060_7080;
+        inp1.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+        inp1.observations[1].conflict_q7 = 48;
+        inp1.observations[1].confidence_q7 = 120;
+        inp1.observations[1].obs_flags = PORT_OBS_FLAG_FAULT;
         inp1.external_fault = true;
         inp1.lane_scores_q7[0] = 64;
 
@@ -662,9 +683,90 @@ mod tests {
         let raw = valid.to_le_bytes().expect("encode valid shadow entry");
         let dec = ShadowIngressSkeletonEntry::from_le_bytes(&raw).expect("decode valid");
         assert_eq!(dec, valid);
-        assert_eq!(dec.branches[0].to_kernel_input().load_sample_q15, 1_024);
+        let dec_in0 = dec.branches[0].to_kernel_input();
+        assert_eq!(dec_in0.load_sample_q15, 1_024);
+        assert_eq!(
+            dec_in0.scope,
+            ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b0001,
+                read: 0b0010,
+                write: 0b0100,
+            })
+        );
+        let dec_in2 = dec.branches[2].to_kernel_input();
+        assert_eq!(
+            dec_in2.scope,
+            ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b1000,
+                read: 0b0100,
+                write: 0b0010,
+            })
+        );
         assert!(dec.branches[2].is_masked());
-        assert!(dec.branches[2].to_kernel_input().external_fault);
+        assert!(dec_in2.external_fault);
+
+        // hop_budget == 0 is valid (cutoff boundary); hop_budget == 17 fails closed.
+        let mut zero_hop = valid;
+        zero_hop.hop_budget = 0;
+        let zero_raw = zero_hop.to_le_bytes().expect("hop_budget=0 must encode");
+        assert_eq!(
+            ShadowIngressSkeletonEntry::from_le_bytes(&zero_raw).expect("hop_budget=0 decode"),
+            zero_hop
+        );
+        let mut bad_hop = valid;
+        bad_hop.hop_budget = 17;
+        assert_eq!(bad_hop.validate(), Err(TraceCodecError::MalformedRecord));
+
+        // Non-wire-valid fault observations preserve is_fault() after canonicalization and never
+        // degrade into healthy observations.
+        let mut base_ok = PortObservation::unobserved();
+        base_ok.lacuna_code = LACUNA_CODE_INTERIOR;
+        base_ok.confidence_q7 = 100;
+        let fault_variants = [
+            PortObservation {
+                reserved: 1,
+                ..base_ok
+            },
+            PortObservation {
+                pressure_q15: Q15_UNIT + 1,
+                ..base_ok
+            },
+            PortObservation {
+                conflict_q7: 0x80,
+                ..base_ok
+            },
+            PortObservation {
+                deficit_q7: Q7_UNIT + 1,
+                ..base_ok
+            },
+            PortObservation {
+                confidence_q7: Q7_UNIT + 1,
+                ..base_ok
+            },
+            PortObservation {
+                obs_flags: 0x80,
+                ..base_ok
+            },
+            PortObservation {
+                policy_tag: 1 << 4,
+                ..base_ok
+            },
+            PortObservation {
+                restrict_mask: 0x80,
+                ..base_ok
+            },
+            PortObservation {
+                lacuna_code: 4,
+                ..base_ok
+            },
+        ];
+        for raw_fault in fault_variants {
+            assert!(raw_fault.is_fault());
+            let canon = canonicalize_public_observation(raw_fault);
+            assert!(canon.is_wire_valid());
+            assert!(canon.is_fault());
+            assert_eq!(canon.lacuna().observed(), raw_fault.lacuna().observed());
+        }
 
         // Truncated or oversized slices fail closed.
         assert_eq!(

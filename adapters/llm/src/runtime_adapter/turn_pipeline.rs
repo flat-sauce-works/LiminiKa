@@ -14,7 +14,7 @@ use liminika_liminal::{
     LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, Lacuna, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, ScopeFrame, propagate_upward,
+    RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, propagate_upward,
 };
 use liminika_runtime::{
     AxisTelemetrySource, ExecutorSlotHook, ExecutorSlotId, RUNTIME_TRACE_CAP, SlotHookError,
@@ -475,7 +475,11 @@ pub(super) fn build_topology_turn_input(
         if has_residual_recall {
             read_mask |= 1u16 << PORT_RESIDUAL;
         }
-        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask);
+        k_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1u16 << PORT_USER_INPUT,
+            read: read_mask,
+            write: write_mask,
+        });
         k_in.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: prep.anchor_sig,
             pressure_q15: 0,
@@ -565,7 +569,11 @@ pub(super) fn build_topology_turn_input(
     };
     read_mask &= topology.valid_port_mask;
     let focal_mask = (1u16 << input_port) & topology.valid_port_mask;
-    k_in.scope = ScopeFrame::new(focal_mask, read_mask, write_mask & topology.valid_port_mask);
+    k_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: focal_mask,
+        read: read_mask,
+        write: write_mask & topology.valid_port_mask,
+    });
 
     if input_port != anchor_port {
         k_in.observations[anchor_port] = PortObservation {

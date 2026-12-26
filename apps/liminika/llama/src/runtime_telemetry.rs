@@ -4,7 +4,6 @@
 //! Thin interpretation helpers adapting `liminika-runtime` telemetry types with `--no-default-features`
 //! `liminika-llm` pure adapter types (`0 std::net`, `0 unsafe`, `0` external deps).
 
-use liminika_liminal::Q7_UNIT;
 use liminika_llm::confinement::PackScope;
 use liminika_llm::diagnostics::LatencyPressureSample;
 use liminika_llm::packer::BudgetHint;
@@ -20,20 +19,18 @@ pub const fn telemetry_scope_to_pack_scope(scope: TelemetryScope) -> PackScope {
     }
 }
 
-/// Tightens a pure-adapter [`BudgetHint`] from an observed runtime [`AxisTelemetrySnapshot`].
+/// Tightens a pure-adapter [`BudgetHint`] from an observed runtime [`AxisTelemetrySnapshot`]
+/// (`observed_mask == 0` leaves `hint` untouched).
 #[inline]
 #[must_use]
 pub const fn tighten_budget_with_axis_telemetry(
-    mut hint: BudgetHint,
+    hint: BudgetHint,
     snapshot: &AxisTelemetrySnapshot,
 ) -> BudgetHint {
-    if snapshot.tightest_headroom_q7 < hint.headroom_q7 {
-        hint.headroom_q7 = snapshot.tightest_headroom_q7;
-    }
-    if snapshot.pressured_mask != 0 || snapshot.tightest_headroom_q7 < Q7_UNIT {
-        hint.minimal_context = true;
-    }
-    hint
+    hint.with_observed_headroom(
+        snapshot.observed_tightest_headroom_q7(),
+        snapshot.any_observed_pressure(),
+    )
 }
 
 /// Converts a normalized [`LatencyPressureSample`] into an anonymous `BoundBank`-compatible
@@ -74,12 +71,35 @@ mod tests {
         assert_eq!(reading.headroom_q7, 32);
         assert!(!reading.ceiling_or_fault);
 
+        // Unobserved empty snapshot must NEVER crush nominal headroom or force minimal_context.
+        let base = BudgetHint::nominal(512, 256, 96);
+        let empty = AxisTelemetrySnapshot::empty();
+        assert_eq!(tighten_budget_with_axis_telemetry(base, &empty), base);
+
+        // Observed nominal headroom (Q7_UNIT, unpressured) preserves minimal_context == false.
+        let mut healthy = AxisTelemetrySnapshot::empty();
+        healthy.observed_mask = axis.bit();
+        healthy.tightest_axis = Some(axis);
+        healthy.tightest_headroom_q7 = liminika_liminal::Q7_UNIT;
+        assert_eq!(tighten_budget_with_axis_telemetry(base, &healthy), base);
+
+        // Observed low headroom / pressure tightens headroom and activates minimal_context.
         let mut snap = AxisTelemetrySnapshot::empty();
+        snap.observed_mask = axis.bit();
+        snap.tightest_axis = Some(axis);
         snap.tightest_headroom_q7 = 48;
         snap.pressured_mask = axis.bit();
-        let tightened =
-            tighten_budget_with_axis_telemetry(BudgetHint::nominal(512, 256, 96), &snap);
+        let tightened = tighten_budget_with_axis_telemetry(base, &snap);
         assert_eq!(tightened.headroom_q7, 48);
         assert!(tightened.minimal_context);
+
+        // Observed real zero headroom (0) MUST tighten to 0 (distinct from unobserved empty).
+        let mut zero_obs = AxisTelemetrySnapshot::empty();
+        zero_obs.observed_mask = axis.bit();
+        zero_obs.tightest_axis = Some(axis);
+        zero_obs.tightest_headroom_q7 = 0;
+        let crushed = tighten_budget_with_axis_telemetry(base, &zero_obs);
+        assert_eq!(crushed.headroom_q7, 0);
+        assert!(crushed.minimal_context);
     }
 }

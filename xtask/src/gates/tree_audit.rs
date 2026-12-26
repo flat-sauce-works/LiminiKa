@@ -1254,6 +1254,20 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
         }
     }
 
+    if let Some(weekly_block) = jobs.get("weekly-stable-rust-check") {
+        let active = strip_hash_comments(weekly_block);
+        let actual_wasm = extract_ci_flag_pkgs(&active, "--target wasm32-unknown-unknown -p ");
+        push_fmt_diff(
+            &actual_wasm,
+            &expected_wasm,
+            &mut violations,
+            "CI parity gate: `weekly-stable-rust-check` has ghost `wasm32` crate ",
+            " not marked `wasm_compatible` in WORKSPACE_CRATES",
+            "CI parity gate: `weekly-stable-rust-check` missing `wasm32` check for ",
+            "",
+        );
+    }
+
     if let Some(msrv_block) = jobs.get("msrv-check") {
         let actual_msrv =
             extract_ci_flag_pkgs(&strip_hash_comments(msrv_block), "cargo rustc --locked -p ");
@@ -1565,6 +1579,54 @@ mod tests {
         );
 
         let root = test_root();
+        let live_ci =
+            fs::read_to_string(root.join(CI_WORKFLOW_REL_PATH)).expect("read live ci.yml");
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&live_ci).is_empty(),
+            "live ci.yml must pass weekly-stable-rust-check wasm32 parity"
+        );
+        let llm_wasm_line = "cargo rustc --locked --target wasm32-unknown-unknown \
+            -p liminika-llm --lib --crate-type rlib -- -D warnings";
+        let weekly_clippy_tail = concat!(
+            "          cargo clippy --locked --workspace --all-targets --all-features ",
+            "-- -D warnings\n",
+            "          cargo clippy --locked -p liminika-llm --no-default-features ",
+            "--all-targets -- -D warnings\n",
+            "          cargo clippy --locked -p liminika-kit --no-default-features ",
+            "--all-targets -- -D warnings\n",
+            "          cargo doc --locked --workspace --no-deps --all-features",
+        );
+        let weekly_needle = format!("{llm_wasm_line}\n{weekly_clippy_tail}");
+        let missing_weekly_wasm = live_ci.replace(&weekly_needle, weekly_clippy_tail);
+        assert_ne!(
+            missing_weekly_wasm, live_ci,
+            "mutation must remove weekly-stable-rust-check liminika-llm wasm32 line"
+        );
+        let weekly_hits = audit_ci_yaml_pins_and_matrix(&missing_weekly_wasm);
+        assert!(
+            weekly_hits.iter().any(|v| {
+                v.contains("weekly-stable-rust-check")
+                    && v.contains("missing `wasm32`")
+                    && v.contains("liminika-llm")
+            }),
+            "missing weekly-stable-rust-check wasm32 crate must fail closed: {weekly_hits:?}"
+        );
+        let ghost_line = "          cargo rustc --locked --target wasm32-unknown-unknown \
+            -p ghost-weekly-wasm --lib --crate-type rlib -- -D warnings";
+        let ghost_weekly_wasm = live_ci.replace(
+            &weekly_needle,
+            &format!("{llm_wasm_line}\n{ghost_line}\n{weekly_clippy_tail}"),
+        );
+        let ghost_weekly_hits = audit_ci_yaml_pins_and_matrix(&ghost_weekly_wasm);
+        assert!(
+            ghost_weekly_hits.iter().any(|v| {
+                v.contains("weekly-stable-rust-check")
+                    && v.contains("ghost `wasm32`")
+                    && v.contains("ghost-weekly-wasm")
+            }),
+            "ghost weekly-stable-rust-check wasm32 crate must fail closed: {ghost_weekly_hits:?}"
+        );
+
         let mut tree = RepoTree::scan(root).expect("scan repo");
         tree.files.extend([
             rf("substrate/rogue/Cargo.toml", 64),

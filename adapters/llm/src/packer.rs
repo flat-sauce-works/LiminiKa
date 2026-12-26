@@ -96,6 +96,27 @@ impl BudgetHint {
         }
     }
 
+    /// Tightens headroom and minimal-context hints from an observed physical headroom reading
+    /// (`None` = unobserved, leaving `self` unchanged; `Some(hr)` = observed Q0.7 headroom).
+    #[inline]
+    #[must_use]
+    pub const fn with_observed_headroom(
+        mut self,
+        observed_headroom_q7: Option<u8>,
+        any_under_pressure: bool,
+    ) -> Self {
+        let Some(hr) = observed_headroom_q7 else {
+            return self;
+        };
+        if hr < self.headroom_q7 {
+            self.headroom_q7 = hr;
+        }
+        if any_under_pressure || hr < Q7_UNIT {
+            self.minimal_context = true;
+        }
+        self
+    }
+
     /// Returns the effective elastic byte ceiling scaled monotonically by [`Self::headroom_q7`].
     #[inline]
     #[must_use]

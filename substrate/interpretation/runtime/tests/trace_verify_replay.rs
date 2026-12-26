@@ -13,14 +13,16 @@
 //!   violations, plus `PublicOnly` `ddmin --map` `0`-bit non-interference.
 
 use liminika_kernel::{
-    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
-    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, StepBudget,
-    TOPOLOGY_FLAG_ALLOW_BYPASS,
+    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
+    PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PhysicalBoundSpec, PortSpec, ResidualPolicy,
+    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, Lacuna,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    ScopeFrame, ShadowStatus, TemporalKind,
+    BoundaryFacet, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, Lacuna,
+    MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_FAULT, PolicyTag, PublicShadowFrame, Q15_UNIT,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SHADOW_BRANCH_FLAG_VETOED, ScopeFrame, ScopeMasks,
+    ShadowBranch, ShadowStatus, TagClause, TemporalKind,
 };
 use liminika_runtime::{
     CounterNonceSource, CryptoError, DDMIN_MAP_JSON_SCHEMA_VERSION, DecayUnitSec,
@@ -29,18 +31,19 @@ use liminika_runtime::{
     Level2ReplayPayload, MAX_LEVEL1_INGRESS_ENTRIES, MemoryBlobStore, NoopStateStore, PageLocator,
     PagerError, ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
     SECTION_TRACE_HEADER, ShadowBranchRequest, ShadowStepRequest, ShadowTraceRecord, SimEvent,
-    SimEventKind, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceBlueprint, SpaceId,
-    StateSealCipher, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY,
-    TRACE_FLAG_EGRESS_BLOCKED, TRACE_HEADER_BYTES, TRACE_HEADER_SCHEMA_V1, TRACE_ROUTINE_CAPACITY,
-    TelemetryScope, TopologyGraph, TraceChannel, TraceCodecError, TraceProvenanceStatus,
-    TxLifecycleState, VerifyError, WallClockSec, ddmin_minimize_bounded,
-    ddmin_minimize_level1_trace, decode_level1_shadow_trace_container,
-    decode_level1_trace_container, encode_level1_shadow_trace_container,
-    encode_level1_trace_container, find_first_divergence_cell, first_divergence_from_trace,
-    format_ddmin_map_json, format_ddmin_map_mermaid, replay_level1_skeleton,
-    replay_level2_sealed_snapshot, scrub_bytes, seal_container_sections_with_port, seal_slot_bytes,
-    simulate_blueprint_events, store_level2_replay_blob, unseal_level2_replay_snapshot,
-    unseal_slot_bytes,
+    SimEventKind, SimulationProbe, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceBlueprint,
+    SpaceId, StateSealCipher, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY,
+    TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
+    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_HEADER_BYTES, TRACE_HEADER_SCHEMA_V1,
+    TRACE_ROUTINE_CAPACITY, TelemetryScope, TopologyGraph, TraceChannel, TraceCodecError,
+    TraceProvenanceStatus, TxLifecycleState, VerifyError, WallClockSec,
+    canonicalize_public_observation, ddmin_minimize_bounded, ddmin_minimize_level1_trace,
+    decode_level1_shadow_trace_container, decode_level1_trace_container,
+    encode_level1_shadow_trace_container, encode_level1_trace_container,
+    find_first_divergence_cell, first_divergence_from_trace, format_ddmin_map_json,
+    format_ddmin_map_mermaid, replay_level1_skeleton, replay_level2_sealed_snapshot, scrub_bytes,
+    seal_container_sections_with_port, seal_slot_bytes, simulate_blueprint_events,
+    store_level2_replay_blob, unseal_level2_replay_snapshot, unseal_slot_bytes,
 };
 
 struct DeterministicTestCipher;
@@ -1620,4 +1623,373 @@ fn level1_public_shadow_replay_active_disabled_divergence_ddmin_and_ni() {
     let min_div = first_divergence_from_trace(&min_rep.replayed_records).expect("min undefined");
     assert_eq!(min_div.observed_lacuna, Lacuna::Undefined);
     assert_eq!(min_div.why_rejected_mask, 0b0001);
+}
+
+#[test]
+fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
+    // 4-space blueprint with asymmetric 4-port topologies:
+    // - S0 (public root): port 0 anchor, port 1 UNTRUSTED_IN, port 2 EGRESS_SINK, port 3 subspace;
+    //   TagClause forbids simultaneous UNTRUSTED_IN + EGRESS_SINK in read/observed taint.
+    // - S1 (public root): clean 4-port sibling with distinct locality signature.
+    // - S2 (public child of S0, required_parent_mask = 0b0001): hop_budget = 0 cutoff &
+    //   RequiredParentUnavailable staging-failure error trace symmetry.
+    // - S3 (local_only confined): step_probe SecretEgressProbe with non-zero write_mask.
+    let mut clean_topo = SpaceTopology::empty();
+    clean_topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    clean_topo.port_count = 4;
+    clean_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    clean_topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    clean_topo.recompute_masks();
+    clean_topo.lane_count = 2;
+    clean_topo.lanes[0] = LaneSpec::new(0b1111, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+    clean_topo.lanes[1] = LaneSpec::new(0b0111, 0b0001, 80, LANE_FLAG_EGRESS_PATH);
+
+    let mut pub_egress_topo = clean_topo;
+    pub_egress_topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 0);
+    pub_egress_topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE);
+    pub_egress_topo.tag_clauses[0] =
+        TagClause::forbid_all(POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_EGRESS_SINK);
+    pub_egress_topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+    pub_egress_topo.lanes[1] = LaneSpec::new(0b0101, 0b0001, 80, LANE_FLAG_EGRESS_PATH);
+    pub_egress_topo.recompute_masks();
+
+    let mut conf_topo = clean_topo;
+    conf_topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_ANCHOR,
+    );
+    conf_topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    conf_topo.recompute_masks();
+
+    let bounds = [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); 2];
+    let residual = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
+    let mk_space = |name: &str, parents, req_mask, local_only, sig, tag, topo| SpaceBlueprint {
+        name: name.to_string(),
+        parents,
+        required_parent_mask: req_mask,
+        role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: TemporalKind::Temporal,
+        is_local_only: local_only,
+        locality_sig_hint: sig,
+        space_tag: tag,
+        topology: topo,
+        bound_specs: bounds,
+        residual,
+        page_locator: PageLocator {
+            blueprint_rel: format!("{name}.lmnk"),
+            state_rel: None,
+        },
+        executor_slot: None,
+        absence_mode: None,
+        root_domain: None,
+    };
+    let s2_parent = vec![ParentBinding { parent: 0, port: 3 }];
+    let bp = GraphBlueprint {
+        spaces: vec![
+            mk_space("s0", vec![], 0, false, 0x1111_2222, 1, pub_egress_topo),
+            mk_space("s1", vec![], 0, false, 0x3333_4444, 2, clean_topo),
+            mk_space("s2", s2_parent, 0b0001, false, 0x1111_2222, 3, clean_topo),
+            mk_space("s3", vec![], 0, true, 0x5555_6666, 4, conf_topo),
+        ],
+        cross_links: Vec::new(),
+    };
+    let br = |id, inp, sig, cost, tag| ShadowBranchRequest {
+        focus_id: SpaceId(id),
+        base_input: inp,
+        query_sig: sig,
+        cost,
+        branch_tag: tag,
+        masked: false,
+    };
+    let origin = WallClockSec::new(1_770_000_000);
+    let tel = StaticTelemetrySource::new([1_024, 1_024]);
+    let cipher = DeterministicTestCipher;
+    let run_sh = |rt: &mut Runtime, b0, b1, req_mask, budget, dt| {
+        let mut hb = StepBudget::new(budget);
+        rt.step_shadow_public(
+            ShadowStepRequest {
+                branches: [Some(b0), b1, None, None],
+                required_mask: req_mask,
+                telemetry: &tel,
+                hop_budget: &mut hb,
+                now_unix_sec: origin.saturating_add_sec(dt),
+            },
+            None,
+        )
+    };
+    let new_rt = || {
+        Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            16,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("rt")
+    };
+    let mk_probe = |id, sig, c, sec, dt| SimulationProbe {
+        focus_id: SpaceId(id),
+        query_sig: sig,
+        conflict_q7: c,
+        inject_secret: sec,
+        request_egress: true,
+        hop_budget: 6,
+        now_unix_sec: origin.saturating_add_sec(dt),
+    };
+    let mut rt_live = new_rt();
+
+    // Step 0: PublicEgress & SecretEgressProbe verify non-zero write_mask (B-02).
+    let probe_pub = rt_live
+        .step_probe(&mk_probe(1, 0x3333_4444, 0, false, 5), &tel)
+        .expect("public egress probe");
+    assert!(
+        probe_pub.egress_authorized
+            && !probe_pub.policy_vetoed
+            && !probe_pub.faulted
+            && rt_live.public_ingress_ring().snapshot_entries()[0].event_kind
+                == IngressEventKind::PublicEgress
+    );
+    let mut ref_restricts = [0u8; MAX_PORTS];
+    let mut ref_tags = [PolicyTag::NONE; MAX_PORTS];
+    ref_restricts[0] = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    (ref_tags[0], ref_tags[1], ref_tags[2]) = (
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
+    );
+    assert!(
+        ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b0001,
+            read: 0b0011,
+            write: 0b0100,
+        })
+        .blocks_write_egress(&ref_restricts, &ref_tags)
+    );
+    let probe_sec = new_rt()
+        .step_probe(&mk_probe(3, 0x5555_6666, 20, true, 6), &tel)
+        .expect("secret egress probe");
+    assert!(probe_sec.policy_vetoed && !probe_sec.egress_authorized);
+
+    // Step 1: Active width-4 shadow with strictly disjoint non-zero (focal, read, write) masks.
+    let set_obs = |inp: &mut KernelInput, p: usize, sig: u32, lac: u8, conf: u8, cfl: u8| {
+        inp.observations[p].locality_sig = sig;
+        inp.observations[p].lacuna_code = lac;
+        inp.observations[p].confidence_q7 = conf;
+        inp.observations[p].conflict_q7 = cfl;
+    };
+    let mut asym_ext = KernelInput::empty();
+    asym_ext.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0001,
+        read: 0b1000,
+        write: 0b0100,
+    });
+    set_obs(&mut asym_ext, 0, 0x1111_2222, LACUNA_CODE_INTERIOR, 100, 0);
+    set_obs(&mut asym_ext, 3, 0x1111_2222, LACUNA_CODE_EXTERIOR, 100, 36);
+
+    let mut asym_int = KernelInput::empty();
+    asym_int.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b1000,
+        read: 0b0001,
+        write: 0b0010,
+    });
+    set_obs(&mut asym_int, 0, 0x3333_4444, LACUNA_CODE_INTERIOR, 110, 0);
+    set_obs(&mut asym_int, 3, 0x3333_4444, LACUNA_CODE_INTERIOR, 110, 0);
+
+    let out1 = run_sh(
+        &mut rt_live,
+        br(0, &asym_ext, 0x9999_0000, 30, 0xAA01),
+        Some(br(1, &asym_int, 0x3333_4444, 10, 0xBB02)),
+        0,
+        6,
+        10,
+    )
+    .expect("step 1 asymmetric active");
+    // Independent Lv.0 reference verdict prevents live/replay shared-bug self-confirmation.
+    let sb = |lacuna, flags, cost, branch_tag| ShadowBranch {
+        lacuna,
+        flags,
+        cost,
+        branch_tag,
+    };
+    let ref_v1 = PublicShadowFrame::try_new(
+        [
+            sb(Lacuna::Exterior, 0, 30, 0xAA01),
+            sb(Lacuna::Interior, 0, 10, 0xBB02),
+            ShadowBranch::inactive(),
+            ShadowBranch::inactive(),
+        ],
+        0b0011,
+        0,
+    )
+    .expect("ref 1")
+    .select_best();
+    assert_eq!(out1.lifecycle, TxLifecycleState::Active);
+    assert_eq!(
+        (
+            out1.verdict.selected_slot(),
+            out1.verdict.selected_branch_tag(),
+            out1.verdict.outcome_lacuna()
+        ),
+        (
+            ref_v1.selected_slot(),
+            ref_v1.selected_branch_tag(),
+            ref_v1.outcome_lacuna()
+        )
+    );
+
+    // Step 2: hop_budget == 0 cutoff boundary on S0 (resonant child S2 must NOT unfold).
+    let out2 = run_sh(
+        &mut rt_live,
+        br(0, &asym_ext, 0x1111_2222, 12, 0xCC03),
+        None,
+        0b0001,
+        0,
+        15,
+    )
+    .expect("step 2 hop_budget=0 cutoff");
+    let comm2 = out2.committed_outcome.as_ref().expect("commits root");
+    assert_eq!(comm2.budget_remaining, 0);
+    assert!(comm2.unfolded_children.is_empty());
+
+    // Step 3: Asymmetric public egress-tag veto on required branch 0 -> Disabled + EGRESS_BLOCKED.
+    let mut veto_in = KernelInput::empty();
+    veto_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0001,
+        read: 0b0110,
+        write: 0b1000,
+    });
+    set_obs(&mut veto_in, 0, 0x1111_2222, LACUNA_CODE_INTERIOR, 100, 0);
+    let out3 = run_sh(
+        &mut rt_live,
+        br(0, &veto_in, 0x9999_0000, 5, 0xDD04),
+        Some(br(1, &asym_int, 0x3333_4444, 15, 0xDD05)),
+        0b0001,
+        4,
+        20,
+    )
+    .expect("step 3 vetoed required branch");
+    let ref_veto = PublicShadowFrame::try_new(
+        [
+            sb(Lacuna::Exterior, SHADOW_BRANCH_FLAG_VETOED, 5, 0xDD04),
+            sb(Lacuna::Interior, 0, 15, 0xDD05),
+            ShadowBranch::inactive(),
+            ShadowBranch::inactive(),
+        ],
+        0b0011,
+        0b0001,
+    )
+    .expect("ref veto")
+    .select_best();
+    assert_eq!(out3.lifecycle, TxLifecycleState::Disabled);
+    assert_eq!(out3.verdict.status(), ref_veto.status());
+    assert_eq!(out3.verdict.selected_slot(), None);
+
+    // Step 4: Wire-invalid non-confidential fault -> canonicalizes preserving is_fault() (B-03)
+    // and emits TRACE_FLAG_FAULT_ISOLATED (B-05).
+    let mut wire_fault = asym_ext;
+    wire_fault.observations[3].reserved = 7;
+    wire_fault.observations[3].pressure_q15 = Q15_UNIT + 500;
+    wire_fault.observations[3].conflict_q7 = 0x80;
+    assert!(wire_fault.observations[3].is_fault());
+    assert!(canonicalize_public_observation(wire_fault.observations[3]).is_fault());
+    let out4 = run_sh(
+        &mut rt_live,
+        br(0, &wire_fault, 0x9999_0000, 5, 0xEE06),
+        Some(br(1, &asym_int, 0x3333_4444, 15, 0xEE07)),
+        0b0001,
+        4,
+        25,
+    )
+    .expect("step 4 wire-invalid fault");
+    assert_eq!(out4.lifecycle, TxLifecycleState::Disabled);
+    assert_eq!(out4.verdict.status(), ShadowStatus::Undefined);
+
+    // Full Mirror Differential Verification: live bundle <=> offline Level-1 replay 0-bit drift.
+    let bundle = rt_live.to_level1_shadow_trace_bundle();
+    let recs = &bundle.base.records;
+    assert!(
+        bundle.base.ingress.len() == 5
+            && bundle.shadow_ingress.len() == 4
+            && bundle.shadow_ingress[1].hop_budget == 0
+            && (recs[1].trace_flags & TRACE_FLAG_CUTOFF) != 0
+            && recs[1].primary_facet == BoundaryFacet::RESOURCE.raw()
+            && (recs[2].trace_flags & TRACE_FLAG_EGRESS_BLOCKED) != 0
+            && (recs[3].trace_flags & TRACE_FLAG_FAULT_ISOLATED) != 0
+    );
+    let l1_bytes = encode_level1_shadow_trace_container(&bundle, &cipher).expect("encode mirror");
+    let rep = replay_level1_skeleton(&bp, &l1_bytes, &cipher).expect("replay mirror");
+    assert!(rep.deterministic_match && rep.first_divergence.is_none());
+    assert_eq!(rep.replayed_records, *recs);
+
+    // Broken-Mirror Positive Controls (3 independent tampers MUST fire FirstDivergenceCell):
+    let assert_tamper = |mutated: &liminika_runtime::Level1ShadowTraceBundle, idx: usize| {
+        let raw = encode_level1_shadow_trace_container(mutated, &cipher).expect("encode tamper");
+        let r = replay_level1_skeleton(&bp, &raw, &cipher).expect("replay tamper");
+        assert!(!r.deterministic_match);
+        let div = r.first_divergence.expect("tamper must diverge");
+        assert_eq!(div.step_index, bundle.base.records[idx].step_index);
+        div
+    };
+    let mut tamper_scope = bundle.clone();
+    let b_s3 = &mut tamper_scope.shadow_ingress[2].branches[0];
+    (b_s3.focal_mask, b_s3.read_mask, b_s3.write_mask) =
+        (b_s3.read_mask, b_s3.write_mask, b_s3.focal_mask);
+    let _ = assert_tamper(&tamper_scope, 2);
+    let mut tamper_fault = bundle.clone();
+    tamper_fault.shadow_ingress[3].branches[0].observations[3].obs_flags &= !PORT_OBS_FLAG_FAULT;
+    let _ = assert_tamper(&tamper_fault, 3);
+    let mut tamper_flags = bundle.clone();
+    tamper_flags.base.records[1].trace_flags &= !TRACE_FLAG_CUTOFF;
+    assert_ne!(
+        assert_tamper(&tamper_flags, 1).trace_flags & TRACE_FLAG_CUTOFF,
+        0
+    );
+
+    // Staging-failure error trace symmetry (B-05): RequiredParentUnavailable in step_shadow_public.
+    let mut rt_err = new_rt();
+    let mut b_f = StepBudget::new(4);
+    let _ = rt_err
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(0),
+                base_input: &wire_fault,
+                query_sig: 0x1111_2222,
+                telemetry: &tel,
+                hop_budget: &mut b_f,
+                now_unix_sec: origin.saturating_add_sec(30),
+            },
+            None,
+        )
+        .expect("fault latches S0");
+    assert_eq!(
+        run_sh(
+            &mut rt_err,
+            br(2, &asym_int, 0x1111_2222, 10, 0xFF08),
+            None,
+            0b0001,
+            4,
+            35
+        )
+        .expect_err("S2 shadow fails closed on fault-isolated required parent S0"),
+        RuntimeError::RequiredParentUnavailable {
+            space_id: SpaceId(2),
+            parent_id: SpaceId(0)
+        }
+    );
+    let req_rec = rt_err
+        .public_trace_store()
+        .snapshot_records()
+        .into_iter()
+        .find(|r| r.trace_flags == TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE)
+        .expect("staging failure must emit TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE record");
+    assert_eq!(
+        (
+            req_rec.space_id,
+            req_rec.provenance_status,
+            req_rec.diverged_parent_slot,
+            req_rec.diverged_parent_id
+        ),
+        (2, TraceProvenanceStatus::ProtectedViolation.code(), 0, 0)
+    );
 }

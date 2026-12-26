@@ -557,11 +557,11 @@ pub struct IngressSkeletonEntry {
     pub space_id: u32,
     /// Query 4x8-bit locality signature (`@20..24`).
     pub query_sig: u32,
-    /// Typed ingress event kind (`0..=5`, `@24`).
+    /// Typed ingress event kind (`0..=6`, `@24`).
     pub event_kind: IngressEventKind,
     /// Conflict intensity in Q0.7 (`0..=127`, `@25`).
     pub conflict_q7: u8,
-    /// Recursive hop budget (`1..=16`, `@26`).
+    /// Recursive hop budget (`0..=16`, `@26`).
     pub hop_budget: u8,
     /// Reserved flags byte (`0`, `@27`).
     pub flags: u8,
@@ -599,7 +599,6 @@ impl IngressSkeletonEntry {
     /// Returns [`TraceCodecError::MalformedRecord`] on out-of-range members or non-zero reserve.
     pub const fn validate(&self) -> Result<(), TraceCodecError> {
         if self.conflict_q7 > 127
-            || self.hop_budget == 0
             || self.hop_budget > 16
             || self.flags != 0
             || self.reserved_u32 != 0

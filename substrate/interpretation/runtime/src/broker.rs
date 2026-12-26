@@ -503,6 +503,32 @@ impl AxisTelemetrySnapshot {
         (self.observed_mask & axis.bit()) != 0
     }
 
+    /// Returns `true` if at least one physical axis has been observed.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_any_observed(&self) -> bool {
+        self.observed_mask != 0
+    }
+
+    /// Returns the tightest observed Q0.7 headroom (`None` when `observed_mask == 0`), preventing
+    /// callers from confusing an unobserved zeroed snapshot with `0` physical headroom.
+    #[inline(always)]
+    #[must_use]
+    pub const fn observed_tightest_headroom_q7(&self) -> Option<u8> {
+        if self.observed_mask == 0 {
+            None
+        } else {
+            Some(self.tightest_headroom_q7)
+        }
+    }
+
+    /// Returns `true` iff at least one observed axis is currently latched under pressure.
+    #[inline(always)]
+    #[must_use]
+    pub const fn any_observed_pressure(&self) -> bool {
+        (self.pressured_mask & self.observed_mask) != 0
+    }
+
     /// Returns `true` if `axis` is currently latched under pressure.
     #[inline(always)]
     #[must_use]

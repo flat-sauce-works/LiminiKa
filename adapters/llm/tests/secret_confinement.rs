@@ -862,12 +862,24 @@ space hub_with_view {
 
     #[test]
     fn runtime_telemetry_snapshot_and_scope_adapter_tighten_packer_budget() {
+        let base = super::BudgetHint::nominal(200, 200, 50);
+        let empty = liminika_runtime::AxisTelemetrySnapshot::empty();
+        assert_eq!(base.with_axis_telemetry(&empty), base);
+
         let mut snap = liminika_runtime::AxisTelemetrySnapshot::empty();
+        snap.observed_mask = 1;
         snap.tightest_headroom_q7 = 64;
         snap.pressured_mask = 1;
-        let hint = super::BudgetHint::nominal(200, 200, 50).with_axis_telemetry(&snap);
+        let hint = base.with_axis_telemetry(&snap);
         assert_eq!(hint.headroom_q7, 64);
         assert!(hint.minimal_context);
+
+        let mut zero_obs = liminika_runtime::AxisTelemetrySnapshot::empty();
+        zero_obs.observed_mask = 1;
+        zero_obs.tightest_headroom_q7 = 0;
+        let zero_hint = base.with_axis_telemetry(&zero_obs);
+        assert_eq!(zero_hint.headroom_q7, 0);
+        assert!(zero_hint.minimal_context);
         assert_eq!(
             super::PackScope::from(TelemetryScope::PublicOnly),
             super::PackScope::PublicOnly

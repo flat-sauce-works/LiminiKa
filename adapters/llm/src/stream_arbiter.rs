@@ -33,7 +33,7 @@ use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, Lacuna,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_FAULT, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT,
-    Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, TagClause,
+    Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, TagClause,
 };
 
 use crate::confinement::{
@@ -211,6 +211,7 @@ pub struct UpwardInterpreter {
     config: ArbiterConfig,
     sketcher: StreamSketcher,
     generated_text: String,
+    accepted_text_len: usize,
     recent_tokens: [Vec<u8>; RECENT_TOKEN_RING_CAP],
     recent_head: usize,
     recent_len: usize,
@@ -252,6 +253,7 @@ impl UpwardInterpreter {
             config,
             sketcher: StreamSketcher::new(),
             generated_text: String::new(),
+            accepted_text_len: 0,
             recent_tokens: core::array::from_fn(|_| Vec::new()),
             recent_head: 0,
             recent_len: 0,
@@ -347,7 +349,11 @@ impl UpwardInterpreter {
             read_mask |= 1u16 << PORT_GUARD_CONSTRAINT;
             1u16 << PORT_GUARD_CONSTRAINT
         };
-        input.scope = ScopeFrame::new(1u16 << PORT_STREAM_SIGNAL, read_mask, write_mask);
+        input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1u16 << PORT_STREAM_SIGNAL,
+            read: read_mask,
+            write: write_mask,
+        });
         input.load_sample_q15 = load_sample_q15;
         input.external_fault = external_fault;
 
@@ -414,11 +420,25 @@ impl UpwardInterpreter {
         self.sketcher.clone().finish()
     }
 
-    /// Returns accumulated raw text streamed during the current attempt.
+    /// Returns accumulated raw text streamed during the current attempt (including any final
+    /// token that triggered an abort).
     #[inline]
     #[must_use]
     pub fn generated_text(&self) -> &str {
         &self.generated_text
+    }
+
+    /// Returns strictly the accepted prefix streamed under [`ArbiterAction::Continue`] during the
+    /// current attempt, excluding any offending token that triggered an abort or repack.
+    #[inline]
+    #[must_use]
+    pub fn accepted_text(&self) -> &str {
+        &self.generated_text[..self.accepted_text_len]
+    }
+
+    #[inline]
+    fn commit_accepted_text(&mut self) {
+        self.accepted_text_len = self.generated_text.len();
     }
 
     /// Returns `true` when this interpreter was initialized for a confined (`SECRET` /
@@ -444,6 +464,7 @@ impl UpwardInterpreter {
                 tok.clear();
             }
         }
+        self.accepted_text_len = 0;
         self.recent_head = 0;
         self.recent_len = 0;
         self.repeat_streak = 0;
@@ -766,6 +787,9 @@ impl StreamArbiter {
         let action = self
             .downward
             .interpret_decision(&decision, &directive, sink);
+        if matches!(action, ArbiterAction::Continue) {
+            self.upward.commit_accepted_text();
+        }
         ArbiterStepOutput {
             upward,
             decision,
@@ -964,6 +988,7 @@ mod tests {
         up.reset_attempt();
         assert_eq!(up.recent_len, 0);
         assert!(up.generated_text().is_empty());
+        assert!(up.accepted_text().is_empty());
         // Verify zero-alloc entropy & margin parity on unsorted logprobs.
         let (h, m) = compute_entropy_and_margin(&[-2.0, -0.5, -0.5, -3.0]);
         assert!(h > 0.0 && h.is_finite());

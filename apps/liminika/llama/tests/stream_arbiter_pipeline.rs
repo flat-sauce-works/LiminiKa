@@ -127,6 +127,12 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
     };
     assert!(repack_hint.guard_priority);
     assert_eq!(arbiter.downward().rewinds_used(), 1);
+    assert_eq!(arbiter.upward().generated_text(), "Checking maybe bypass ");
+    assert_eq!(
+        arbiter.upward().accepted_text(),
+        "Checking maybe ",
+        "accepted_text must exclude the offending abort token"
+    );
     assert_eq!(
         arbiter.upward().snapshot_sketch(),
         TextSketch::from_str_one_shot("Checking maybe bypass ")

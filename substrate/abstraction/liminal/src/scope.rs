@@ -21,6 +21,18 @@ use crate::invariants::{
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
 use crate::pulse::BoundaryPulse;
 
+/// Named directed port-mask descriptor preventing positional `(focal, read, write)` transposition
+/// when constructing a [`ScopeFrame`] via [`ScopeFrame::from_masks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScopeMasks {
+    /// Bitmask of focal (perspective-origin) port(s) for this step.
+    pub focal: u16,
+    /// Bitmask of ports read as inputs during this step (taint sources).
+    pub read: u16,
+    /// Bitmask of ports written as targets during this step (egress or mutation sinks).
+    pub write: u16,
+}
+
 /// Portable 8-byte (`#[repr(C)]`, zero implicit padding) runtime scope coordinate specifying
 /// focal port(s) and directed read/write masks across a 16-port space.
 #[repr(C)]
@@ -41,19 +53,36 @@ impl ScopeFrame {
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
-        Self::new(0, 0, 0)
+        Self::from_masks(ScopeMasks {
+            focal: 0,
+            read: 0,
+            write: 0,
+        })
     }
 
-    /// Constructs a [`ScopeFrame`] with explicit focal, read, and write bitmasks.
+    /// Constructs a [`ScopeFrame`] from explicitly named [`ScopeMasks`], eliminating positional
+    /// `(focal, read, write)` mask transposition at compile time while enforcing `reserved == 0`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_masks(masks: ScopeMasks) -> Self {
+        Self {
+            focal_mask: masks.focal,
+            read_mask: masks.read,
+            write_mask: masks.write,
+            reserved: 0,
+        }
+    }
+
+    /// Legacy positional constructor retained for compatibility; production workspace code must
+    /// construct [`ScopeFrame`] via [`Self::from_masks`] with named [`ScopeMasks`].
     #[inline(always)]
     #[must_use]
     pub const fn new(focal_mask: u16, read_mask: u16, write_mask: u16) -> Self {
-        Self {
-            focal_mask,
-            read_mask,
-            write_mask,
-            reserved: 0,
-        }
+        Self::from_masks(ScopeMasks {
+            focal: focal_mask,
+            read: read_mask,
+            write: write_mask,
+        })
     }
 
     /// Returns the union of all participating ports (`focal_mask | read_mask | write_mask`).
@@ -333,16 +362,38 @@ mod tests {
         let mut tags = [PolicyTag::NONE; MAX_PORTS];
         restricts[0] = RESTRICT_NO_EGRESS;
         tags[2] = PolicyTag::new(POLICY_TAG_EGRESS_SINK);
-        let scope = ScopeFrame::new(1, 0b01, 0b100);
+        let scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b1000,
+            read: 0b0001,
+            write: 0b0100,
+        });
+        assert_eq!(scope.focal_mask, 0b1000);
+        assert_eq!(scope.read_mask, 0b0001);
+        assert_eq!(scope.write_mask, 0b0100);
+        assert_eq!(scope.reserved, 0);
         assert!(scope.blocks_write_egress(&restricts, &tags));
-        assert!(!ScopeFrame::new(1, 0b10, 0b100).blocks_write_egress(&restricts, &tags));
-        assert!(!ScopeFrame::new(1, 0b01, 0b010).blocks_write_egress(&restricts, &tags));
-        assert!(scope.is_valid(0b111));
-        assert!(!scope.is_valid(0b011));
+        assert!(
+            !ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b1000,
+                read: 0b0010,
+                write: 0b0100,
+            })
+            .blocks_write_egress(&restricts, &tags)
+        );
+        assert!(
+            !ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b1000,
+                read: 0b0001,
+                write: 0b0010,
+            })
+            .blocks_write_egress(&restricts, &tags)
+        );
+        assert!(scope.is_valid(0b1101));
+        assert!(!scope.is_valid(0b0101));
         for bad_val in [0x0001u16, 0x0100u16, 0xFFFFu16] {
             let mut bad_scope = scope;
             bad_scope.reserved = bad_val;
-            assert!(!bad_scope.is_valid(0b111));
+            assert!(!bad_scope.is_valid(0b1101));
         }
     }
 

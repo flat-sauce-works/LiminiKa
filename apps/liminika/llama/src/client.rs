@@ -556,6 +556,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         arbiter.reset_for_new_turn();
         let endpoint = loopback_target_to_endpoint(base_request.target)?;
         let mut active_req = base_request.clone();
+        let mut accepted_prefix = String::new();
         let mut permit_slot = Some(LoopbackAttemptPermit::Public(permit));
         let mut total_attempts = 0u8;
         let mut rewinds_performed = 0u8;
@@ -647,7 +648,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             }
             if let Some(repack_hint) = pending_repack {
                 rewinds_performed = rewinds_performed.saturating_add(1);
-                let partial_prefix = arbiter.upward().generated_text().to_string();
+                // Strictly use `accepted_text()` (tokens cleared by `ArbiterAction::Continue`) so
+                // the offending abort token is never re-injected, and accumulate across rewinds
+                // so a second rewind never drops accepted prefix from earlier attempts.
+                let clean_partial = arbiter.upward().accepted_text();
+                if !clean_partial.is_empty() {
+                    accepted_prefix.push_str(clean_partial);
+                }
                 let repacked = arbiter.repack_for_guard_recovery(
                     repack_hint,
                     candidates,
@@ -660,10 +667,10 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 active_req.packed_context = Some(context);
                 if self.config.resume_mode == CompletionResumeMode::AppendPartialPrefix
                     && active_req.dialect == WireDialect::NativeCompletion
-                    && !partial_prefix.is_empty()
+                    && !accepted_prefix.is_empty()
                 {
                     let combined =
-                        format!("{}\n{}", base_request.user_prompt.as_str(), partial_prefix);
+                        format!("{}\n{}", base_request.user_prompt.as_str(), accepted_prefix);
                     active_req.user_prompt = PublicText::new(combined);
                 }
                 continue;

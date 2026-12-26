@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use liminika_kernel::{JunctionMatchInfo, StepBudget};
 use liminika_liminal::{
-    Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q7_UNIT, Q15_UNIT, RESTRICT_NO_EGRESS,
+    Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q15_UNIT, RESTRICT_NO_EGRESS,
 };
 use liminika_runtime::{
     AxisTelemetrySnapshot, DecayUnitSec, EXT_CACHE, ExecutorSlotId, GraphBlueprint,
@@ -94,17 +94,15 @@ impl From<TelemetryScope> for PackScope {
 }
 
 impl BudgetHint {
-    /// Tightens headroom and minimal-context hints from a runtime [`AxisTelemetrySnapshot`].
+    /// Tightens headroom and minimal-context hints from an observed runtime
+    /// [`AxisTelemetrySnapshot`] (`observed_mask == 0` leaves `self` untouched).
     #[inline]
     #[must_use]
-    pub const fn with_axis_telemetry(mut self, snapshot: &AxisTelemetrySnapshot) -> Self {
-        if snapshot.tightest_headroom_q7 < self.headroom_q7 {
-            self.headroom_q7 = snapshot.tightest_headroom_q7;
-        }
-        if snapshot.pressured_mask != 0 || snapshot.tightest_headroom_q7 < Q7_UNIT {
-            self.minimal_context = true;
-        }
-        self
+    pub const fn with_axis_telemetry(self, snapshot: &AxisTelemetrySnapshot) -> Self {
+        self.with_observed_headroom(
+            snapshot.observed_tightest_headroom_q7(),
+            snapshot.any_observed_pressure(),
+        )
     }
 }
 

@@ -25,7 +25,7 @@ use liminika_liminal::{
     CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
     propagate_upward,
 };
 
@@ -754,7 +754,11 @@ impl LlmKernelAdapter {
         }
 
         let mut kernel_input = KernelInput::empty();
-        kernel_input.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask);
+        kernel_input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1u16 << PORT_USER_INPUT,
+            read: read_mask,
+            write: write_mask,
+        });
         kernel_input.load_sample_q15 = load_sample_q15;
         kernel_input.external_fault = input.external_fault;
 

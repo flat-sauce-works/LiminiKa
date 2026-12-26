@@ -696,29 +696,66 @@ pub fn scan_affine_permit_or_witness_borrow(
     violations
 }
 
-/// Runs Positive-Only `Component::Prefix` and Affine Permit/Witness Borrow static axiom gates
-/// across all `platform/` and `apps/` production `src/` files.
+/// Scans production (non-`#[cfg(test)]`, attribute-free) tokens across all System crates for
+/// positional `ScopeFrame::new(` calls; production code must use `ScopeFrame::from_masks(ScopeMasks
+/// { focal, read, write })` so `(focal, read, write)` bitmasks cannot be transposed.
+pub fn scan_positional_scope_frame_new(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
+    let toks = collect_prod_tokens_no_attrs(ir);
+    let mut violations = Vec::new();
+    let n = toks.len();
+
+    for i in 0..n {
+        if toks[i].kind != TokKind::Ident || ir.ident_text(toks[i], source) != "ScopeFrame" {
+            continue;
+        }
+        if i + 3 < n
+            && toks[i + 1].kind == TokKind::DoubleColon
+            && toks[i + 2].kind == TokKind::Ident
+            && ir.ident_text(toks[i + 2], source) == "new"
+            && toks[i + 3].kind == TokKind::OpenParen
+        {
+            violations.push(format!(
+                "Positional ScopeFrame gate: {rel_path}:{}: positional `ScopeFrame::new(...)` is \
+                 forbidden in production code; use `ScopeFrame::from_masks(ScopeMasks {{ focal, \
+                 read, write }})`",
+                toks[i].line
+            ));
+        }
+    }
+    violations
+}
+
+/// Runs Positive-Only `Component::Prefix`, Affine Permit/Witness Borrow, and Positional
+/// `ScopeFrame::new` static axiom gates across production `src/` files.
 pub fn check_platform_and_app_axiom_guards(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for spec in WORKSPACE_CRATES {
-        if !matches!(spec.tier, WorkspaceTier::Platform | WorkspaceTier::App) {
+        if spec.tier == WorkspaceTier::Tooling {
             continue;
         }
+        let is_platform_or_app = matches!(spec.tier, WorkspaceTier::Platform | WorkspaceTier::App);
         let src_prefix = format!("{}/src", spec.dir);
         for rel in tree.rs_files_under(&src_prefix) {
             let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
                 continue;
             };
-            violations.extend(scan_positive_only_component_prefix(
+            violations.extend(scan_positional_scope_frame_new(
                 &parsed.source,
                 &parsed.ir,
                 rel,
             ));
-            violations.extend(scan_affine_permit_or_witness_borrow(
-                &parsed.source,
-                &parsed.ir,
-                rel,
-            ));
+            if is_platform_or_app {
+                violations.extend(scan_positive_only_component_prefix(
+                    &parsed.source,
+                    &parsed.ir,
+                    rel,
+                ));
+                violations.extend(scan_affine_permit_or_witness_borrow(
+                    &parsed.source,
+                    &parsed.ir,
+                    rel,
+                ));
+            }
         }
     }
     violations
@@ -1299,6 +1336,43 @@ mod tests {
             ratchet_hits
                 .iter()
                 .any(|h| h.contains("stale NON_EXHAUSTIVE"))
+        );
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_positional_scope_frame_gate() {
+        let bad = concat!(
+            "pub fn bad() -> ScopeFrame {\n",
+            "    ScopeFrame::new(0b01, 0b10, 0b100)\n",
+            "}\n",
+        );
+        let parsed_bad = ParsedRustFile::from_source(bad.to_string());
+        let hits = scan_positional_scope_frame_new(
+            &parsed_bad.source,
+            &parsed_bad.ir,
+            "substrate/interpretation/codec/src/demo.rs",
+        );
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].contains("ScopeFrame::from_masks"));
+
+        let clean = concat!(
+            "/// Mention `ScopeFrame::new(1, 2, 3)` in docs is fine.\n",
+            "pub fn good() -> ScopeFrame {\n",
+            "    ScopeFrame::from_masks(ScopeMasks { focal: 1, read: 2, write: 4 })\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    fn legacy_test() -> ScopeFrame { ScopeFrame::new(1, 2, 4) }\n",
+            "}\n",
+        );
+        let parsed_clean = ParsedRustFile::from_source(clean.to_string());
+        assert!(
+            scan_positional_scope_frame_new(
+                &parsed_clean.source,
+                &parsed_clean.ir,
+                "substrate/interpretation/codec/src/demo.rs"
+            )
+            .is_empty()
         );
     }
 }

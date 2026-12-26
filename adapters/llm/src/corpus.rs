@@ -17,7 +17,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PortObservation, Q7_MAX,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks,
 };
 
 use liminika_projection::geometry::cosine_similarity;
@@ -683,7 +683,11 @@ impl GroundedCorpus {
         }
 
         let mut k_in = KernelInput::empty();
-        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, 0);
+        k_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1u16 << PORT_USER_INPUT,
+            read: read_mask,
+            write: 0,
+        });
         k_in.load_sample_q15 = vram_load_q15;
         k_in.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: self.anchor_sig,
