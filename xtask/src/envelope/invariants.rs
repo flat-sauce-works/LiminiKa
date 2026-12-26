@@ -26,16 +26,6 @@ impl EnvelopeBranch {
     /// Exhaustive list of the 4 deterministic Envelope branches.
     pub const ALL: [Self; 4] = [Self::Static, Self::Law, Self::Physical, Self::Gate];
 
-    /// Zero-based branch coordinate (`0..=3`) matching `CellFoldPath::coords[0]`.
-    pub const fn ordinal(self) -> u8 {
-        match self {
-            Self::Static => 0,
-            Self::Law => 1,
-            Self::Physical => 2,
-            Self::Gate => 3,
-        }
-    }
-
     /// Short canonical display label for generated maps.
     pub const fn label(self) -> &'static str {
         match self {

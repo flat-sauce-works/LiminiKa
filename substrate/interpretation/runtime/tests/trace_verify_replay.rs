@@ -1,7 +1,7 @@
 // name: substrate/interpretation/runtime/tests/trace_verify_replay.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Integration verification for `Trace` and `Verify` root domains (`CELL-31` & `CELL-32`):
+//! Integration verification for `Trace` and `Verify` root domains (`CELL-25` & `CELL-26`):
 //! - Zone-separated fixed-capacity `0`-alloc `PublicTraceStore` / `ConfinedTraceStore`
 //!   (`0`-bit paired-world non-interference, `Skip`/`Nominal` `0`-emit, `CriticalChannel` pinning +
 //!   saturation, `RoutineChannel` coalescing, `BroadcastProfile` scrub).

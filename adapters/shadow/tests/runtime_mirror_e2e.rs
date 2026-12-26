@@ -1,7 +1,7 @@
 // name: adapters/shadow/tests/runtime_mirror_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Three-point asymmetric `Shadow` mirror differential E2E (`CELL-37`):
+//! Three-point asymmetric `Shadow` mirror differential E2E (`CELL-31`):
 //! 1. Multi-depth `adapters/shadow` public tree with asymmetric non-zero masks, external context
 //!    injection, and single-commit `Runtime::step_shadow_public` -> `0x0403` Level-1 container
 //!    seal -> `replay_level1_skeleton` 0-bit match proof.

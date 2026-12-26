@@ -402,31 +402,34 @@ pub fn audit_design_rationale_links_and_tokens(
 pub fn audit_constant_bound_prose_values(
     slot_probe_variants: usize,
     backoff_ms: &[u64],
-    cell04_mask: &str,
-    cell17_mask: &str,
-    cell35_mask: &str,
+    declassify_cell: (&str, &str),
+    slot_seal_cell: (&str, &str),
+    abi_manifest_cell: (&str, &str),
     ex04_rationale: &str,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     let expected_declassify = format!("declassify == {MAX_DECLASSIFY_CALLS}");
-    if !cell04_mask.contains(&expected_declassify) {
+    if !declassify_cell.1.contains(&expected_declassify) {
         violations.push(format!(
-            "Constant-bound prose gate (CELL-04): rule_mask `{cell04_mask}` must contain \
-             `{expected_declassify}`"
+            "Constant-bound prose gate ({}): rule_mask `{}` must contain \
+             `{expected_declassify}`",
+            declassify_cell.0, declassify_cell.1
         ));
     }
     let expected_states = format!("{}-state", slot_probe_variants * slot_probe_variants);
-    if !cell17_mask.contains(&expected_states) {
+    if !slot_seal_cell.1.contains(&expected_states) {
         violations.push(format!(
-            "Constant-bound prose gate (CELL-17): rule_mask `{cell17_mask}` must match live \
-             SlotProbe^2 (`{expected_states}`)"
+            "Constant-bound prose gate ({}): rule_mask `{}` must match live \
+             SlotProbe^2 (`{expected_states}`)",
+            slot_seal_cell.0, slot_seal_cell.1
         ));
     }
     let expected_unsafe = format!("{MAX_FFI_UNSAFE_BLOCKS} unsafe");
-    if !cell35_mask.contains(&expected_unsafe) {
+    if !abi_manifest_cell.1.contains(&expected_unsafe) {
         violations.push(format!(
-            "Constant-bound prose gate (CELL-35): rule_mask `{cell35_mask}` must contain \
-             `{expected_unsafe}`"
+            "Constant-bound prose gate ({}): rule_mask `{}` must contain \
+             `{expected_unsafe}`",
+            abi_manifest_cell.0, abi_manifest_cell.1
         ));
     }
     let backoff_list = backoff_ms
@@ -444,8 +447,9 @@ pub fn audit_constant_bound_prose_values(
     violations
 }
 
-/// Verifies Constant-Bound Prose bindings across `BOUNDARY_CELLS` (`CELL-04`, `CELL-17`,
-/// `CELL-35`) and `SEMANTIC_EXCEPTIONS` (`EX-04`) directly against live `RustIr` tokens.
+/// Verifies Constant-Bound Prose bindings across `BOUNDARY_CELLS` (anchored by immutable
+/// `#cell-...` slugs: `CELL-04`, `CELL-17`, `CELL-29`) and `SEMANTIC_EXCEPTIONS` (`EX-04`)
+/// directly against live `RustIr` tokens.
 pub fn check_constant_bound_prose(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     let slot_probe_variants = match tree.parsed_rust(
@@ -481,12 +485,12 @@ pub fn check_constant_bound_prose(repo_root: &Path, tree: &RepoTree) -> Vec<Stri
             return violations;
         }
     };
-    let find_cell = |id: &str| {
+    let find_cell_by_anchor = |anchor_id: &'static str| {
         BOUNDARY_CELLS
             .iter()
-            .find(|c| c.id == id)
-            .map(|c| c.rule_mask)
-            .unwrap_or("")
+            .find(|c| c.anchor_id == anchor_id)
+            .map(|c| (c.id, c.rule_mask))
+            .unwrap_or((anchor_id, ""))
     };
     let ex04 = SEMANTIC_EXCEPTIONS
         .iter()
@@ -496,9 +500,9 @@ pub fn check_constant_bound_prose(repo_root: &Path, tree: &RepoTree) -> Vec<Stri
     violations.extend(audit_constant_bound_prose_values(
         slot_probe_variants,
         &backoff_ms,
-        find_cell("CELL-04"),
-        find_cell("CELL-17"),
-        find_cell("CELL-35"),
+        find_cell_by_anchor("cell-envelope-unsafe-declassify"),
+        find_cell_by_anchor("cell-r1-r2-port-codecs"),
+        find_cell_by_anchor("cell-ffi-single-ssot-abi-manifest-and-topology-finalize"),
         ex04,
     ));
     violations
@@ -707,9 +711,12 @@ mod tests {
         let ok = audit_constant_bound_prose_values(
             6,
             &[10, 20, 40, 80, 150],
-            "forbid(unsafe_code), declassify == 5, NoStringError",
-            "36-state A/B LMSL Slot Seal",
-            "18 exports, 36 PODs, 13 align(8), 18 unsafe",
+            (
+                "CELL-04",
+                "forbid(unsafe_code), declassify == 5, NoStringError",
+            ),
+            ("CELL-17", "36-state A/B LMSL Slot Seal"),
+            ("CELL-29", "18 exports, 36 PODs, 13 align(8), 18 unsafe"),
             "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms) strictly on Windows",
         );
         assert!(ok.is_empty(), "valid bindings failed: {ok:?}");
@@ -718,9 +725,12 @@ mod tests {
         let drift_slot = audit_constant_bound_prose_values(
             7,
             &[10, 20, 40, 80, 150],
-            "forbid(unsafe_code), declassify == 5, NoStringError",
-            "36-state A/B LMSL Slot Seal",
-            "18 exports, 36 PODs, 13 align(8), 18 unsafe",
+            (
+                "CELL-04",
+                "forbid(unsafe_code), declassify == 5, NoStringError",
+            ),
+            ("CELL-17", "36-state A/B LMSL Slot Seal"),
+            ("CELL-29", "18 exports, 36 PODs, 13 align(8), 18 unsafe"),
             "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms)",
         );
         assert!(drift_slot.iter().any(|h| h.contains("49-state")));
@@ -729,9 +739,12 @@ mod tests {
         let drift_backoff = audit_constant_bound_prose_values(
             6,
             &[5, 10, 20],
-            "forbid(unsafe_code), declassify == 5, NoStringError",
-            "36-state A/B LMSL Slot Seal",
-            "18 exports, 36 PODs, 13 align(8), 18 unsafe",
+            (
+                "CELL-04",
+                "forbid(unsafe_code), declassify == 5, NoStringError",
+            ),
+            ("CELL-17", "36-state A/B LMSL Slot Seal"),
+            ("CELL-29", "18 exports, 36 PODs, 13 align(8), 18 unsafe"),
             "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms)",
         );
         assert!(
@@ -740,16 +753,19 @@ mod tests {
                 .any(|h| h.contains("3-attempt backoff ([5, 10, 20] ms)"))
         );
 
-        // Drift 3: Stale CELL-04 declassify cap or CELL-35 unsafe cap.
+        // Drift 3: Stale CELL-04 declassify cap or CELL-29 unsafe cap.
         let drift_caps = audit_constant_bound_prose_values(
             6,
             &[10, 20, 40, 80, 150],
-            "forbid(unsafe_code), declassify <= 1, NoStringError",
-            "36-state A/B LMSL Slot Seal",
-            "18 exports, 36 PODs, 13 align(8), 19 unsafe",
+            (
+                "CELL-04",
+                "forbid(unsafe_code), declassify <= 1, NoStringError",
+            ),
+            ("CELL-17", "36-state A/B LMSL Slot Seal"),
+            ("CELL-29", "18 exports, 36 PODs, 13 align(8), 19 unsafe"),
             "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms)",
         );
         assert!(drift_caps.iter().any(|h| h.contains("CELL-04")));
-        assert!(drift_caps.iter().any(|h| h.contains("CELL-35")));
+        assert!(drift_caps.iter().any(|h| h.contains("CELL-29")));
     }
 }

@@ -40,6 +40,16 @@ impl BoundaryRole {
             Self::Envelope => None,
         }
     }
+
+    /// Canonical 4-layer circular ring classification for this boundary role.
+    pub const fn circular_layer(self) -> CircularLayer {
+        match self {
+            Self::Envelope => CircularLayer::Envelope,
+            Self::Abstraction => CircularLayer::SystemR0,
+            Self::Interpretation => CircularLayer::SystemR1,
+            Self::Realization => CircularLayer::SystemR2,
+        }
+    }
 }
 
 /// Orthogonal pure-abstraction family governing Relative Topology Law R1 (`Rank 0 -> Rank 0`
@@ -496,6 +506,11 @@ impl CrateSpec {
         self.boundary_role.rank()
     }
 
+    /// Returns the canonical 4-layer [`CircularLayer`] owning this workspace crate.
+    pub const fn circular_layer(&self) -> CircularLayer {
+        self.boundary_role.circular_layer()
+    }
+
     /// Returns the module-level auto-computed topology rank for `rel_path`.
     pub fn module_rank(&self, rel_path: &str) -> Option<u8> {
         match self.boundary_role {
@@ -727,7 +742,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
 /// Epistemic ring layer in the circular 4-layer model
 /// (`Human <-> Envelope <-> System(R0/R1/R2) <-> Physical`), where every tracked repository file
 /// belongs deterministically to a single path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CircularLayer {
     /// Outer deterministic verification, governance, documentation, and frozen archive shell.
     Envelope,
@@ -740,7 +755,25 @@ pub enum CircularLayer {
 }
 
 impl CircularLayer {
-    /// Human-readable label rendered in `docs/maps/ARCHITECTURE_MAP.md`.
+    /// Exhaustive ordered list of the 4 epistemic circular layers (`0..=3`).
+    pub const ALL: [Self; 4] = [
+        Self::Envelope,
+        Self::SystemR0,
+        Self::SystemR1,
+        Self::SystemR2,
+    ];
+
+    /// Zero-based layer coordinate (`0..=3`) matching `CellFoldPath::coords[0]`.
+    pub const fn ordinal(self) -> u8 {
+        match self {
+            Self::Envelope => 0,
+            Self::SystemR0 => 1,
+            Self::SystemR1 => 2,
+            Self::SystemR2 => 3,
+        }
+    }
+
+    /// Human-readable label rendered in generated architecture and boundary maps.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Envelope => "Envelope",
@@ -749,6 +782,14 @@ impl CircularLayer {
             Self::SystemR2 => "System R2 (Realization)",
         }
     }
+}
+
+/// Resolves the owning [`CircularLayer`] for a root workspace package name via [`WORKSPACE_CRATES`].
+pub fn circular_layer_for_crate(pkg_name: &str) -> Option<CircularLayer> {
+    WORKSPACE_CRATES
+        .iter()
+        .find(|spec| spec.pkg_name == pkg_name)
+        .map(CrateSpec::circular_layer)
 }
 
 /// Deterministically classifies a repository-relative POSIX path into `(CircularLayer, circular_path)`.

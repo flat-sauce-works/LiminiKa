@@ -84,5 +84,5 @@ pub use self::workspace::{
     CircularLayer, CrateRole, CrateSpec, EXCISION_MAP_REL_PATH, EnvelopeProfile,
     LEGACY_R3_RANK_INVERSION_EXCEPTIONS, RuntimeFeatureIsolation, SUB_MANIFESTS, SubManifestKind,
     SubManifestSpec, UnsafePolicy, VERIFICATION_MAP_REL_PATH, VocabPolicy, WIRE_SSOT_REL_PATH,
-    WORKSPACE_CRATES, WorkspaceTier, classify_circular_path,
+    WORKSPACE_CRATES, WorkspaceTier, circular_layer_for_crate, classify_circular_path,
 };
