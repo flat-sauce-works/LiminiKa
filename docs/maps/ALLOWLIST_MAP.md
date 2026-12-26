@@ -5,7 +5,7 @@
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [BOUNDARY_CELL_MAP.md](./BOUNDARY_CELL_MAP.md) (`docs/maps/BOUNDARY_CELL_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`).
 > Design rationale: [design_rationale.md](../guides/design_rationale.md).
 
-Summary: **Layer 1** static allowlists projected write-only from `xtask/src/envelope/` (**18** FFI `unsafe` cap, **6** audited external crypto deps in `platform/crypto`, **5** declassification call cap, **2** manual `#[ignore]` probes, **14** strict zero-float crates / **2** float-permitted System crates); **Layer 2** in-code semantic exceptions **6 / 8** (**6** Verified, **0** PendingAudit).
+Summary: **Layer 1** static allowlists projected write-only from `xtask/src/envelope/` (**18** FFI `unsafe` cap, **6** audited external crypto deps in `platform/crypto`, **5** declassification call cap, **2** manual `#[ignore]` probes, **15** strict zero-float crates / **2** float-permitted System crates); **Layer 2** in-code semantic exceptions **6 / 8** (**6** Verified, **0** PendingAudit).
 
 ## 1. Layer 1: Static Capability & Boundary Allowlists
 
@@ -22,7 +22,7 @@ Summary: **Layer 1** static allowlists projected write-only from `xtask/src/enve
 | Crate / Workspace | Kind | Authorized Direct External Deps |
 | :--- | :--- | :--- |
 | `liminika-platform-crypto` (`platform/crypto`) | Root workspace (`PlatformLayer`) | `blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize` |
-| All other 16 root workspace crates | Root workspace | `0` direct and transitive external deps |
+| All other 17 root workspace crates | Root workspace | `0` direct and transitive external deps |
 | [`archive/eval/candle_eval`](../../archive/eval/candle_eval/Cargo.toml) | IsolatedWorkspace (own `Cargo.lock` + `deny.toml`) | Decoupled from root `Cargo.lock` |
 | [`fuzz`](../../fuzz/Cargo.toml) | FuzzHarness (`0` tracked `Cargo.lock`) | Decoupled from root `Cargo.lock` |
 

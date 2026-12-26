@@ -90,7 +90,7 @@ pub struct MacroCellSpec {
     pub title: &'static str,
 }
 
-/// Active depth-2 `MacroCell` registry across all 4 deterministic Envelope branches (`10` active
+/// Active depth-2 `MacroCell` registry across all 4 deterministic Envelope branches (`11` active
 /// clusters, up to `16` depth-2 slots and `256` depth-4 leaves).
 pub const MACRO_CELLS: &[MacroCellSpec] = &[
     MacroCellSpec {
@@ -116,6 +116,12 @@ pub const MACRO_CELLS: &[MacroCellSpec] = &[
         branch: EnvelopeBranch::Law,
         slot: 2,
         title: "R1 Two-Zone Non-Interference, Recall & Trace Laws",
+    },
+    MacroCellSpec {
+        id: "MC-L3",
+        branch: EnvelopeBranch::Law,
+        slot: 3,
+        title: "R1 Autonomous Shadow Search, Zone-Monotonic Tree & Folding Laws",
     },
     MacroCellSpec {
         id: "MC-P0",
@@ -245,6 +251,7 @@ const F_FFI_PTR: &str = "substrate/interpretation/ffi/src/ffi_ptr.rs";
 const F_FFI_ERR: &str = "substrate/interpretation/ffi/tests/ffi_error_matrix.rs";
 const F_FFI_PAR: &str = "substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs";
 const F_LLM_CONF: &str = "adapters/llm/tests/secret_confinement.rs";
+const F_SH_MIR: &str = "adapters/shadow/tests/runtime_mirror_e2e.rs";
 const F_FS_SLOT: &str = "platform/fs/src/slot_store.rs";
 const F_FS_PG: &str = "platform/fs/src/path_guard.rs";
 const F_CRYPTO: &str = "platform/crypto/src/lib.rs";
@@ -259,7 +266,7 @@ const F_LLAMA_SA: &str = "apps/liminika/llama/tests/stream_arbiter_pipeline.rs";
 const F_LLAMA_FI: &str = "apps/liminika/llama/tests/fault_injection_and_confinement.rs";
 const F_LLAMA_WR: &str = "apps/liminika/llama/tests/wire_replay.rs";
 
-/// Curated true architectural boundary cells (`36` cells across all 5 ring segments and 4 branches).
+/// Curated true architectural boundary cells (`37` cells across all 5 ring segments and 4 branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     cell!(
         "CELL-01", "cell-envelope-dag-axioms",
@@ -290,7 +297,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     ),
     cell!(
         "CELL-04", "cell-envelope-unsafe-declassify",
-        "Unsafe Air-Gap (16/17 forbid) & Declassify Constitution",
+        "Unsafe Air-Gap (17/18 forbid) & Declassify Constitution",
         EnvelopeSystem / Static @ (0, 3), "Envelope", "Envelope", "xtask",
         "forbid(unsafe_code), declassify == 5, NoStringError",
         concat!(
@@ -677,5 +684,17 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         + (F_CODEC_FRAM, "crypto_envelope_gate_classifies_all_four_lacuna_states"),
         - (F_CODEC_FRAM, "seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade"),
+    ),
+    cell!(
+        "CELL-37", "cell-adapter-shadow-zone-tree-and-mirror-commit",
+        "Adapter Shadow Zone-Monotonic Width-4 Tree, Unobserved-Safe Budget & 0x0403 Single-Commit Mirror",
+        R0R1 / Law @ (3, 0), "Interpret (R1)", "Contact", "liminika-shadow",
+        "0 float/ext/fs, WASM, Public!=Confined EA-04 scrub, Option<u8> telemetry, 1-commit 0x0403 NI",
+        concat!(
+            "Admits pure-integer width-4 x depth-4 public/confined shadow trees with lossless 0x0403 mirror replay; ",
+            "rejects zone contamination, untrusted constraint handles, empty frontiers, and cross-zone commits"
+        ),
+        + (F_SH_MIR, "three_point_asymmetric_shadow_mirror_e2e_and_confined_zero_bit_ni"),
+        - (F_SH_MIR, "runtime_bridge_fail_closed_veto_and_all_bridge_error_variants"),
     ),
 ];

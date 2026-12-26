@@ -663,21 +663,26 @@ fn scan_invariants_ledger_parsed(parsed: &ParsedRustFile, rel_path: &str) -> Vec
     violations
 }
 
-/// Rejects any `crate::host` or `crate::runtime_adapter` import/reference inside non-runtime
-/// adapter core modules so `--no-default-features` math/calibration stays strictly isolated.
+/// Rejects any `crate::host` or `crate::<adapter_subdir>` import/reference inside non-runtime
+/// adapter core modules so `--no-default-features` pure cores stay strictly isolated.
 #[cfg(test)]
 pub fn scan_llm_runtime_isolation_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());
-    scan_llm_runtime_isolation_code(parsed.prod_code(), rel_path)
+    scan_adapter_runtime_isolation_code(parsed.prod_code(), rel_path, "runtime_adapter")
 }
 
-fn scan_llm_runtime_isolation_code(code_only: &str, rel_path: &str) -> Vec<String> {
+fn scan_adapter_runtime_isolation_code(
+    code_only: &str,
+    rel_path: &str,
+    adapter_subdir: &str,
+) -> Vec<String> {
+    let subdir_pat = format!("crate::{adapter_subdir}");
     let mut violations = Vec::new();
     for (idx, line) in code_only.lines().enumerate() {
-        if line.contains("crate::host") || line.contains("crate::runtime_adapter") {
+        if line.contains("crate::host") || line.contains(&subdir_pat) {
             violations.push(format!(
                 "Adapter isolation gate: {rel_path}:{}: runtime module reference is forbidden \
-                 outside runtime_adapter modules",
+                 outside {adapter_subdir} modules",
                 idx + 1
             ));
         }
@@ -899,7 +904,7 @@ fn format_pct_bp(actual: usize, system_prod_loc: usize) -> String {
     }
 }
 
-/// Computes the root workspace System 16-crate production LOC denominator (`boundary_role !=
+/// Computes the root workspace System production LOC denominator (`boundary_role !=
 /// Envelope`, strictly excluding `xtask`, `archive/eval/candle_eval`, and `fuzz`).
 pub fn compute_system_prod_loc(repo_root: &Path, tree: &RepoTree) -> usize {
     let mut total = 0usize;
@@ -928,7 +933,7 @@ pub fn check_xtask_prod_loc_budget(
 ) -> Option<String> {
     let Some(effective_cap) = effective_xtask_prod_loc_cap(system_prod_loc) else {
         return Some(format!(
-            "Envelope LOC budget gate: root System 16-crate prod LOC denominator is 0 \
+            "Envelope LOC budget gate: root System prod LOC denominator is 0 \
              (fail-closed; xtask prod LOC is {xtask_prod_loc})"
         ));
     };
@@ -953,7 +958,7 @@ pub fn check_integration_test_line_budget(
 ) -> Option<String> {
     let Some(effective_cap) = effective_integration_test_lines_cap(system_prod_loc) else {
         return Some(format!(
-            "Integration test LOC budget gate: root System 16-crate prod LOC denominator is 0 \
+            "Integration test LOC budget gate: root System prod LOC denominator is 0 \
              (fail-closed; workspace `*/tests/*.rs` total is {total_lines} lines)"
         ));
     };
@@ -1049,13 +1054,17 @@ pub fn check_single_crate_active_sources(
             VocabPolicy::ToolingExempt => {}
         }
 
-        if spec.runtime_feature_isolation.is_some() {
+        if let Some(iso) = spec.runtime_feature_isolation {
             let in_adapter = rel == lib_rel
                 || adapter_prefix
                     .as_deref()
                     .is_some_and(|prefix| rel.starts_with(prefix));
             if !in_adapter {
-                violations.extend(scan_llm_runtime_isolation_code(code_only, rel));
+                violations.extend(scan_adapter_runtime_isolation_code(
+                    code_only,
+                    rel,
+                    iso.adapter_subdir,
+                ));
             }
         }
     }
@@ -1291,7 +1300,7 @@ mod tests {
             .expect("workspace root");
         let tree = RepoTree::scan(root).expect("scan repo");
         let system_loc = compute_system_prod_loc(root, &tree);
-        assert!(system_loc > 0, "System 16-crate prod LOC must be non-zero");
+        assert!(system_loc > 0, "System crate prod LOC must be non-zero");
 
         let xtask_loc: usize = tree
             .rs_files_under("xtask/src")

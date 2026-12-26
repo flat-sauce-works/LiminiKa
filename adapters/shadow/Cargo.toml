@@ -1,0 +1,39 @@
+# name: adapters/shadow/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-shadow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Domain-agnostic pure-integer autonomous Shadow search engine (zone-monotonic width-4 tree, bounded budgets, WASM, optional runtime bridge)"
+
+[lib]
+name = "liminika_shadow"
+crate-type = ["rlib"]
+
+[features]
+default = ["runtime"]
+runtime = ["dep:liminika-kernel", "dep:liminika-runtime"]
+
+[dependencies]
+liminika-liminal = { version = "0.10.0", path = "../../substrate/abstraction/liminal" }
+liminika-core = { version = "0.10.0", path = "../../substrate/abstraction/core" }
+liminika-kernel = { version = "0.10.0", path = "../../substrate/abstraction/kernel", optional = true }
+liminika-runtime = { version = "0.10.0", path = "../../substrate/interpretation/runtime", optional = true }
+
+[[test]]
+name = "runtime_mirror_e2e"
+required-features = ["runtime"]
+
+[package.metadata.liminika]
+role = "workload_adapter"
+envelope_profile = "workload_adapter"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

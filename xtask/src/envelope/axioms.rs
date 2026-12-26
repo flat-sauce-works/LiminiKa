@@ -247,6 +247,9 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     wrap("ConfinedTurnResult", "apps/liminika/llama/src/client.rs");
     drop("UpwardInterpreter", "adapters/llm/src/stream_arbiter.rs");
     wrap("StreamArbiter", "adapters/llm/src/stream_arbiter.rs");
+    drop("ConfinedShadowTree", "adapters/shadow/src/tree.rs");
+    drop("ConfinedFrontier", "adapters/shadow/src/tree.rs");
+    custom("ConfinedContinuationPlan", true, true, SecretScrubDuty::None);
 };
 
 /// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty
@@ -266,6 +269,7 @@ pub const EA04_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
     "substrate/interpretation/codec/src/",
     "substrate/interpretation/runtime/src/",
     "adapters/llm/src/",
+    "adapters/shadow/src/",
     "apps/liminika/kit/src/",
     "apps/liminika/llama/src/",
 ];

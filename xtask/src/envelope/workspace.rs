@@ -558,6 +558,35 @@ pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolati
     ],
 };
 
+/// Runtime-bridge feature-isolation rule for `adapters/shadow`.
+pub const SHADOW_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolation {
+    feature_name: "runtime",
+    adapter_subdir: "runtime_bridge",
+    lib_guarded_idents: &[
+        "runtime_bridge",
+        "liminika_kernel",
+        "liminika_codec",
+        "liminika_runtime",
+        "liminika_spec",
+    ],
+    non_adapter_forbidden_idents: &[
+        "liminika_kernel",
+        "liminika_spec",
+        "liminika_codec",
+        "liminika_runtime",
+        "liminika_llm",
+        "liminika_projection",
+        "liminika_platform_fs",
+        "liminika_platform_crypto",
+        "liminika_platform_net",
+        "liminika_platform_process",
+        "liminika_cli",
+        "liminika_kit",
+        "liminika_llama",
+        "liminika_ffi",
+    ],
+};
+
 /// Retired Law R3 rank-inversion ratchet (`0` exceptions across the entire workspace).
 pub const LEGACY_R3_RANK_INVERSION_EXCEPTIONS: &[(&str, &str)] = &[];
 
@@ -574,7 +603,7 @@ macro_rules! crate_entry {
     };
 }
 
-/// Single-source-of-truth table of all active root workspace crates (`17` members).
+/// Single-source-of-truth table of all active root workspace crates (`18` members).
 ///
 /// Every entry inherits [`EnvelopeProfile::default_spec`] (layered over
 /// [`CrateSpec::STRICT_DEFAULT`]) so only explicit dependencies and opt-outs appear below.
@@ -622,6 +651,14 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         ],
         zero_float: false, vocab_policy: VocabPolicy::AdapterGlobalOnly,
         runtime_feature_isolation: Some(LLM_RUNTIME_ISOLATION),
+    },
+    crate_entry! {
+        "adapters/shadow", "liminika-shadow", "liminika_shadow", "AdapterShadow", "Adapter Shadow",
+        WorkloadAdapter,
+        allowed_internal_deps: &[
+            "liminika-liminal", "liminika-kernel", "liminika-core", "liminika-runtime",
+        ],
+        runtime_feature_isolation: Some(SHADOW_RUNTIME_ISOLATION),
     },
     crate_entry! {
         "platform/fs", "liminika-platform-fs", "liminika_platform_fs", "PlatformFs", "Platform FS", PlatformLayer,
@@ -696,7 +733,7 @@ pub enum CircularLayer {
     Envelope,
     /// System Rank 0 pure formal abstraction (`substrate/abstraction/*`, `adapters/projection`).
     SystemR0,
-    /// System Rank 1 pure interpretation (`substrate/interpretation/*`, `adapters/llm`, `ffi/`).
+    /// System Rank 1 pure interpretation (`substrate/interpretation/*`, `adapters/{llm,shadow}`, `ffi/`).
     SystemR1,
     /// System Rank 2 physical realization and application wiring (`platform/*`, `apps/*`).
     SystemR2,

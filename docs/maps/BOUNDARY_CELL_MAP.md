@@ -4,7 +4,7 @@
 > Verified automatically for staleness, Prefix-Free width-4 x depth-4 `MacroCell` 4-Tree (`15..=256` leaves), 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`) | [ALLOWLIST_MAP.md](./ALLOWLIST_MAP.md) (`docs/maps/ALLOWLIST_MAP.md`).
 
-Summary: **36 / 256** curated architectural boundary cells across **10** `MacroCell` clusters (width-4 x depth-4 Prefix-Free 4-Tree; immutable leaf IDs `CELL-01..CELL-36`), **72** distinct machine-checked test anchors (**36** positive + **36** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **37 / 256** curated architectural boundary cells across **11** `MacroCell` clusters (width-4 x depth-4 Prefix-Free 4-Tree; immutable leaf IDs `CELL-01..CELL-37`), **74** distinct machine-checked test anchors (**37** positive + **37** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. MacroCell 4-Tree Occupancy (Width 4 x Depth 4, Max 256 Leaves)
 
@@ -14,6 +14,7 @@ Summary: **36 / 256** curated architectural boundary cells across **10** `MacroC
 | `MC-L0` | `LawEnvelope` | `1.0` | R0 Lacuna Semilattice, Width-4 Frame & Folding Laws | `4` | [`CELL-05`](#cell-r0-lacuna-clearance), [`CELL-06`](#cell-r0-width4-rule-table), [`CELL-07`](#cell-r0-reject-filter-pathless), [`CELL-08`](#cell-r0-cross-space-folding) |
 | `MC-L1` | `LawEnvelope` | `1.1` | R0 Taint Triad, Affine Clearance & Width-4 Shadow Laws | `3` | [`CELL-10`](#cell-r0-taint-triad-kernel), [`CELL-27`](#cell-r0-ffi-width4-shadow), [`CELL-34`](#cell-r0-affine-verified-link-clearance-seal) |
 | `MC-L2` | `LawEnvelope` | `1.2` | R1 Two-Zone Non-Interference, Recall & Trace Laws | `4` | [`CELL-15`](#cell-r1-public-non-interference), [`CELL-20`](#cell-adapter-llm-confinement), [`CELL-30`](#cell-r1-window-frame-zone-recall), [`CELL-31`](#cell-r1-trace-zone-zero-alloc) |
+| `MC-L3` | `LawEnvelope` | `1.3` | R1 Autonomous Shadow Search, Zone-Monotonic Tree & Folding Laws | `1` | [`CELL-37`](#cell-adapter-shadow-zone-tree-and-mirror-commit) |
 | `MC-P0` | `PhysicalEnvelope` | `2.0` | R0/FFI Container Framing & C-ABI Physical Layouts | `4` | [`CELL-11`](#cell-r0-container-vector-scale), [`CELL-18`](#cell-ffi-prefix-compat-atomicity), [`CELL-19`](#cell-ffi-public-eval-table), [`CELL-35`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) |
 | `MC-P1` | `PhysicalEnvelope` | `2.1` | R2 Platform FS, Crypto & Process OS Realizations | `3` | [`CELL-21`](#cell-platform-fs-contract), [`CELL-22`](#cell-platform-crypto-sealing), [`CELL-24`](#cell-platform-process-acl-launcher) |
 | `MC-G0` | `GateEnvelope` | `3.0` | R0/R1 Spec, Topology & Cryptographic Framing Gates | `4` | [`CELL-09`](#cell-r0-validated-topology), [`CELL-12`](#cell-r1-four-root-domains), [`CELL-13`](#cell-r1-spec-detach-local), [`CELL-36`](#cell-r1-axiom-crypto-framing-gate-and-v1-envelopes) |
@@ -61,6 +62,7 @@ Summary: **36 / 256** curated architectural boundary cells across **10** `MacroC
 | [`CELL-34`](#cell-r0-affine-verified-link-clearance-seal) | `MC-L1` | `1.1.2` | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-kernel` | `VerifiedLink sealed, non-Copy/Clone JunctionLink, move-only mint(self)` |
 | [`CELL-35`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) | `MC-P0` | `2.0.3` | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `18 exports, 36 PODs, 13 align(8) %8==0, 24 B ptr-free SectionView, 18 unsafe` |
 | [`CELL-36`](#cell-r1-axiom-crypto-framing-gate-and-v1-envelopes) | `MC-G0` | `3.0.3` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-codec` | `8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first` |
+| [`CELL-37`](#cell-adapter-shadow-zone-tree-and-mirror-commit) | `MC-L3` | `1.3.0` | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Contact` | `liminika-shadow` | `0 float/ext/fs, WASM, Public!=Confined EA-04 scrub, Option<u8> telemetry, 1-commit 0x0403 NI` |
 
 ## 3. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -88,7 +90,7 @@ Summary: **36 / 256** curated architectural boundary cells across **10** `MacroC
 - **Positive Witness**: [`clause4_positive_control_checks_fire_for_every_permanent_excision_record`](../../xtask/src/gates/excisions.rs)
 - **Veto Witness**: [`clause2_and_clause3_controls_for_overdue_migrations_permanent_cap_and_ghost_paths`](../../xtask/src/gates/excisions.rs)
 
-### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (16/17 forbid) & Declassify Constitution
+### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (17/18 forbid) & Declassify Constitution
 
 - **Position**: MacroCell `MC-S0` (`0.0.3`) | Ring `2. Envelope <-> System` | Branch `StaticEnvelope` | Axis `Envelope` | Domain `Envelope` | Crate `xtask`
 - **RuleMask**: `forbid(unsafe_code), declassify == 5, NoStringError`
@@ -351,3 +353,11 @@ Summary: **36 / 256** curated architectural boundary cells across **10** `MacroC
 - **Boundary Duality**: Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMR2) through Clearance<Observed>; rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches
 - **Positive Witness**: [`crypto_envelope_gate_classifies_all_four_lacuna_states`](../../substrate/interpretation/codec/src/framing.rs)
 - **Veto Witness**: [`seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade`](../../substrate/interpretation/codec/src/framing.rs)
+
+### <a id="cell-adapter-shadow-zone-tree-and-mirror-commit"></a>`CELL-37` — Adapter Shadow Zone-Monotonic Width-4 Tree, Unobserved-Safe Budget & 0x0403 Single-Commit Mirror
+
+- **Position**: MacroCell `MC-L3` (`1.3.0`) | Ring `3. R0 <-> R1` | Branch `LawEnvelope` | Axis `Interpret (R1)` | Domain `Contact` | Crate `liminika-shadow`
+- **RuleMask**: `0 float/ext/fs, WASM, Public!=Confined EA-04 scrub, Option<u8> telemetry, 1-commit 0x0403 NI`
+- **Boundary Duality**: Admits pure-integer width-4 x depth-4 public/confined shadow trees with lossless 0x0403 mirror replay; rejects zone contamination, untrusted constraint handles, empty frontiers, and cross-zone commits
+- **Positive Witness**: [`three_point_asymmetric_shadow_mirror_e2e_and_confined_zero_bit_ni`](../../adapters/shadow/tests/runtime_mirror_e2e.rs)
+- **Veto Witness**: [`runtime_bridge_fail_closed_veto_and_all_bridge_error_variants`](../../adapters/shadow/tests/runtime_mirror_e2e.rs)

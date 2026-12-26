@@ -1585,23 +1585,18 @@ mod tests {
             audit_ci_yaml_pins_and_matrix(&live_ci).is_empty(),
             "live ci.yml must pass weekly-stable-rust-check wasm32 parity"
         );
-        let llm_wasm_line = "cargo rustc --locked --target wasm32-unknown-unknown \
-            -p liminika-llm --lib --crate-type rlib -- -D warnings";
-        let weekly_clippy_tail = concat!(
-            "          cargo clippy --locked --workspace --all-targets --all-features ",
-            "-- -D warnings\n",
-            "          cargo clippy --locked -p liminika-llm --no-default-features ",
-            "--all-targets -- -D warnings\n",
-            "          cargo clippy --locked -p liminika-kit --no-default-features ",
-            "--all-targets -- -D warnings\n",
-            "          cargo doc --locked --workspace --no-deps --all-features",
-        );
-        let weekly_needle = format!("{llm_wasm_line}\n{weekly_clippy_tail}");
-        let missing_weekly_wasm = live_ci.replace(&weekly_needle, weekly_clippy_tail);
+        let llm_wasm_line = "          cargo rustc --locked --target wasm32-unknown-unknown \
+            -p liminika-llm --lib --crate-type rlib -- -D warnings\n";
+        let (ci_prefix, weekly_rest) = live_ci
+            .split_once("  weekly-stable-rust-check:")
+            .expect("weekly-stable-rust-check job must exist");
+        let missing_weekly_rest = weekly_rest.replacen(llm_wasm_line, "", 1);
         assert_ne!(
-            missing_weekly_wasm, live_ci,
+            missing_weekly_rest, weekly_rest,
             "mutation must remove weekly-stable-rust-check liminika-llm wasm32 line"
         );
+        let missing_weekly_wasm =
+            format!("{ci_prefix}  weekly-stable-rust-check:{missing_weekly_rest}");
         let weekly_hits = audit_ci_yaml_pins_and_matrix(&missing_weekly_wasm);
         assert!(
             weekly_hits.iter().any(|v| {
@@ -1612,11 +1607,11 @@ mod tests {
             "missing weekly-stable-rust-check wasm32 crate must fail closed: {weekly_hits:?}"
         );
         let ghost_line = "          cargo rustc --locked --target wasm32-unknown-unknown \
-            -p ghost-weekly-wasm --lib --crate-type rlib -- -D warnings";
-        let ghost_weekly_wasm = live_ci.replace(
-            &weekly_needle,
-            &format!("{llm_wasm_line}\n{ghost_line}\n{weekly_clippy_tail}"),
-        );
+            -p ghost-weekly-wasm --lib --crate-type rlib -- -D warnings\n";
+        let ghost_weekly_rest =
+            weekly_rest.replacen(llm_wasm_line, &format!("{llm_wasm_line}{ghost_line}"), 1);
+        let ghost_weekly_wasm =
+            format!("{ci_prefix}  weekly-stable-rust-check:{ghost_weekly_rest}");
         let ghost_weekly_hits = audit_ci_yaml_pins_and_matrix(&ghost_weekly_wasm);
         assert!(
             ghost_weekly_hits.iter().any(|v| {

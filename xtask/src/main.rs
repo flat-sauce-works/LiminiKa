@@ -276,6 +276,11 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             "clippy --locked --workspace --all-targets --all-features -- -D warnings",
         ),
         (
+            "clippy (liminika-shadow minimal)",
+            false,
+            "clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings",
+        ),
+        (
             "clippy (liminika-llm minimal)",
             false,
             "clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings",
@@ -289,6 +294,11 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             "rustdoc (workspace)",
             true,
             "doc --locked --no-deps --workspace --all-features -j 1",
+        ),
+        (
+            "rustdoc (liminika-shadow minimal)",
+            true,
+            "doc --locked --no-deps -p liminika-shadow --no-default-features -j 1",
         ),
         (
             "rustdoc (liminika-llm minimal)",
@@ -325,7 +335,7 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
     }
 
     println!(
-        "Linux cross-target clippy + rustdoc passed (`{UNIX_CHECK_TARGET}`, workspace + llm/kit minimal)."
+        "Linux cross-target clippy + rustdoc passed (`{UNIX_CHECK_TARGET}`, workspace + shadow/llm/kit minimal)."
     );
     Ok(())
 }
@@ -352,6 +362,10 @@ fn build_msrv_check_steps(msrv: &str) -> Vec<(&'static str, Vec<String>)> {
             step("--workspace --exclude xtask --all-targets --all-features"),
         ),
         ("xtask (isolated)", step("-p xtask --all-targets")),
+        (
+            "liminika-shadow minimal",
+            step("-p liminika-shadow --no-default-features --all-targets"),
+        ),
         (
             "liminika-llm minimal",
             step("-p liminika-llm --no-default-features --all-targets"),
@@ -452,7 +466,7 @@ fn run_check_toolchains(root: &Path, update_stable: bool) -> Result<(), String> 
         }
     }
 
-    println!("Toolchain check passed (`{stable_ver}` + MSRV `{msrv_ver}`, 5/5 locked checks).");
+    println!("Toolchain check passed (`{stable_ver}` + MSRV `{msrv_ver}`, 6/6 locked checks).");
     Ok(())
 }
 
@@ -1041,7 +1055,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         );
 
         let steps = build_msrv_check_steps("1.100.0");
-        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.len(), 6);
         for (label, argv) in &steps {
             assert_eq!(argv[0], "+1.100.0", "step `{label}` must target +1.100.0");
             assert!(
@@ -1054,7 +1068,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
                 "step `{label}` must isolate target/msrv-check"
             );
         }
-        let wasm_argv = &steps[4].1;
+        let wasm_argv = &steps[5].1;
         let expected_wasm = WORKSPACE_CRATES
             .iter()
             .filter(|c| c.wasm_compatible)

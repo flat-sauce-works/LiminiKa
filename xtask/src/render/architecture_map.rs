@@ -89,10 +89,15 @@ pub fn format_hotspots(repo_root: &Path, tree: &RepoTree) -> String {
     }
     out.push_str(&format!("  {total:5}  TOTAL\n"));
 
+    let system_crate_count = WORKSPACE_CRATES
+        .iter()
+        .filter(|s| s.boundary_role != BoundaryRole::Envelope)
+        .count();
     let xtask_cap = effective_xtask_prod_loc_cap(system_prod_loc).unwrap_or(0);
     let xtask_pct = format_ratio_pct(xtask_prod_loc, system_prod_loc);
     out.push_str(&format!(
-        "\nFloored Ratio LOC Budgets (denominator = root System 16-crate prod LOC {system_prod_loc}):\n\
+        "\nFloored Ratio LOC Budgets (denominator = root System {system_crate_count}-crate \
+         prod LOC {system_prod_loc}):\n\
          \x20 xtask/src/: {xtask_prod_loc} / {xtask_cap} prod LOC ({xtask_pct}; \
          max(floor {MIN_XTASK_PROD_LOC_FLOOR}, {MAX_XTASK_PROD_LOC_PCT}%))\n"
     ));

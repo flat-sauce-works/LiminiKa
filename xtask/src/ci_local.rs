@@ -42,7 +42,7 @@ pub struct DiffImpact {
     pub core_low: bool,
     /// Touched `substrate/interpretation/{spec,codec,runtime}`, `platform/`, `apps/`, or `examples/`.
     pub runtime_platform_apps: bool,
-    /// Touched `adapters/{projection,llm}`.
+    /// Touched `adapters/{projection,llm,shadow}`.
     pub adapters: bool,
     /// Touched `archive/eval/candle_eval`.
     pub eval: bool,
@@ -99,7 +99,7 @@ impl DiffImpact {
         [
             (self.core_low, "core-low (liminal/kernel/core/ffi)"),
             (self.runtime_platform_apps, "runtime-platform-apps"),
-            (self.adapters, "adapters (projection/llm)"),
+            (self.adapters, "adapters (projection/llm/shadow)"),
             (self.eval, "eval (archive/eval/candle_eval)"),
             (self.fuzz, "fuzz"),
             (
@@ -488,6 +488,7 @@ fn run_cargo_line(root: &Path, line: &str, envs: &[(&str, &str)]) -> Result<(), 
 fn run_workspace_clippy_core(root: &Path, include_xtask: bool) -> Result<(), String> {
     let mut lines = vec![
         "clippy --locked --workspace --exclude xtask --all-targets --all-features -- -D warnings",
+        "clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings",
         "clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings",
         "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
     ];
@@ -508,6 +509,7 @@ fn run_workspace_tests_core(root: &Path, include_doc_and_xtask: bool) -> Result<
         lines.push("test --locked --workspace --exclude xtask --doc --all-features");
     }
     lines.extend([
+        "test --locked -p liminika-shadow --no-default-features",
         "test --locked -p liminika-llm --no-default-features",
         "test --locked -p liminika-kit --no-default-features",
     ]);
@@ -570,13 +572,13 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         println!("[ci-local] [SKIP] cargo deny (--skip-deny)");
     }
 
-    run_step(&mut results, "#![no_std] (3) + wasm32 (8) builds", || {
+    run_step(&mut results, "#![no_std] (3) + wasm32 (9) builds", || {
         run_no_std_and_wasm_checks(root)
     });
 
     run_step(
         &mut results,
-        "clippy workspace (excl. xtask), llm minimal, xtask-self",
+        "clippy workspace (excl. xtask), shadow/llm/kit minimal, xtask-self",
         || {
             run_workspace_clippy_core(root, true)?;
             for sub in SUB_MANIFESTS {
@@ -604,11 +606,12 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
 
     run_step(
         &mut results,
-        "rustdoc -D warnings (workspace + llm/kit minimal + xtask)",
+        "rustdoc -D warnings (workspace + shadow/llm/kit minimal + xtask)",
         || {
             let doc_env = &[("RUSTDOCFLAGS", "-D warnings")];
             for line in [
                 "doc --locked --no-deps --workspace --exclude xtask --all-features -j 1",
+                "doc --locked --no-deps -p liminika-shadow --no-default-features -j 1",
                 "doc --locked --no-deps -p liminika-llm --no-default-features -j 1",
                 "doc --locked --no-deps -p liminika-kit --no-default-features -j 1",
                 "doc --locked --no-deps -p xtask --target-dir target/xtask-self -j 1",
@@ -633,7 +636,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
 
     run_step(
         &mut results,
-        "cargo test workspace (excl. xtask), doc, llm minimal, xtask-self",
+        "cargo test workspace (excl. xtask), doc, shadow/llm/kit minimal, xtask-self",
         || {
             run_workspace_tests_core(root, true)?;
             for sub in SUB_MANIFESTS {
@@ -700,15 +703,15 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
     }
     plan.push("cargo fmt --check");
     if impact.core_low {
-        plan.push("no_std (3) + wasm32 (8)");
-        plan.push("clippy workspace (excl. xtask) + llm/kit minimal");
-        plan.push("test workspace (excl. xtask) + llm/kit minimal");
+        plan.push("no_std (3) + wasm32 (9)");
+        plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
+        plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
     } else {
         if impact.runtime_platform_apps || impact.adapters {
-            plan.push("wasm32 (8)");
-            plan.push("clippy workspace (excl. xtask) + llm/kit minimal");
-            plan.push("test workspace (excl. xtask) + llm/kit minimal");
+            plan.push("wasm32 (9)");
+            plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
+            plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
         }
         if impact.eval {
             plan.push("archive/eval/candle_eval clippy + offline tests (--lib --bins)");
@@ -767,17 +770,17 @@ pub fn run_verify_diff(
     });
 
     if impact.core_low || impact.runtime_platform_apps || impact.adapters {
-        run_step(&mut results, "#![no_std] (3) + wasm32 (8) builds", || {
+        run_step(&mut results, "#![no_std] (3) + wasm32 (9) builds", || {
             run_no_std_and_wasm_checks(root)
         });
         run_step(
             &mut results,
-            "clippy workspace (excl. xtask) + llm/kit minimal",
+            "clippy workspace (excl. xtask) + shadow/llm/kit minimal",
             || run_workspace_clippy_core(root, false),
         );
         run_step(
             &mut results,
-            "test workspace (excl. xtask) + llm/kit minimal",
+            "test workspace (excl. xtask) + shadow/llm/kit minimal",
             || run_workspace_tests_core(root, false),
         );
     }

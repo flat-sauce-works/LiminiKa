@@ -17,7 +17,7 @@ pub const MAX_FILE_TOTAL_LINES: usize = 2_000;
 /// from spurious test-budget failures.
 pub const MIN_INTEGRATION_TEST_LINES_FLOOR: usize = 35_500;
 
-/// Maximum percentage of root System 16-crate production LOC permitted for workspace integration
+/// Maximum percentage of root System production LOC permitted for workspace integration
 /// tests (`*/tests/*.rs`), floored by [`MIN_INTEGRATION_TEST_LINES_FLOOR`].
 pub const MAX_INTEGRATION_TEST_LINES_PCT: usize = 50;
 
@@ -25,7 +25,7 @@ pub const MAX_INTEGRATION_TEST_LINES_PCT: usize = 50;
 /// refactors from spurious envelope-budget failures.
 pub const MIN_XTASK_PROD_LOC_FLOOR: usize = 25_500;
 
-/// Maximum percentage of root System 16-crate production LOC permitted for `xtask/src/`,
+/// Maximum percentage of root System production LOC permitted for `xtask/src/`,
 /// floored by [`MIN_XTASK_PROD_LOC_FLOOR`].
 pub const MAX_XTASK_PROD_LOC_PCT: usize = 36;
 
@@ -366,7 +366,7 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         name: "Rustdoc + WASM + Fuzz compile",
         ci_job: "rust-check-matrix",
         required_tokens: &["wasm32-unknown-unknown", "cargo doc --locked", "fuzz"],
-        role: "WASM portability across 8 pure crates, clean rustdoc, and fuzz compilation.",
+        role: "WASM portability across 9 pure crates, clean rustdoc, and fuzz compilation.",
     },
     ExternalToolContract {
         name: "lychee offline link check",
@@ -705,6 +705,8 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("adapters/llm/src/wire_error.rs", "HttpError");
     strict("adapters/llm/src/wire_error.rs", "JsonError");
     strict("adapters/llm/src/wire_error.rs", "WireProtocolError");
+    strict("adapters/shadow/src/error.rs", "ShadowSearchError");
+    strict("adapters/shadow/src/runtime_bridge/mod.rs", "ShadowBridgeError");
     allow_str("apps/liminika/cli/src/commands.rs", "CliError");
     strict("apps/liminika/kit/src/error.rs", "KitError");
     strict("apps/liminika/llama/src/error.rs", "LlamaClientError");

@@ -399,7 +399,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     inv! {
         "INV-04", "no-std-zero-float-wasm",
-        "`#![no_std]`, Zero-Float, Zero-std::fs, and 8-Crate WASM Portability", "Lv.0..=Lv.3 + Adapters",
+        "`#![no_std]`, Zero-Float, Zero-std::fs, and 9-Crate WASM Portability", "Lv.0..=Lv.3 + Adapters",
         Static / EnvelopeSystem, EveryCi, [C, NA, NA, NA, NA, C],
         "Float literal/type, std::fs import, or non-WASM API leaks into substrate/ or adapters/ crates.",
         [
@@ -411,7 +411,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     inv! {
         "INV-05", "forbid-unsafe-ffi-miri",
-        "16/17 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance", "Workspace + FFI",
+        "17/18 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance", "Workspace + FFI",
         Physical / EnvelopeSystem, EveryCi, [C, NA, NA, C, C, C],
         "Unapproved unsafe block appears outside substrate/interpretation/ffi or FFI exhibits UB/aliasing under Miri.",
         [
