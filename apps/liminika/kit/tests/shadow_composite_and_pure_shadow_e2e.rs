@@ -933,3 +933,127 @@ fn pure_shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
         outcome.stats.accepted_connections
     );
 }
+
+#[test]
+fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
+    // 1. AUD-08: When anchor == None && deny == None (and no persistent mounts), no phantom Anchor
+    // is fabricated (`stable_prefix_digest == 0`).
+    let mut plain_board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FramePartition,
+    )
+    .expect("plain board");
+    let empty_lane_req = CompositeTurnRequest {
+        ablation: Some(ShadowAblationStage::FramePartition),
+        ..CompositeTurnRequest::default()
+    };
+    let empty_out = plain_board
+        .step_public(&empty_lane_req, &NullContextProvider)
+        .expect("empty lane turn");
+    assert_eq!(empty_out.event.stable_prefix_digest, 0);
+
+    // 2. AUD-13: HaltFailClosed suppresses Runtime commit (`runtime_committed == false`).
+    let (rt, focus_id) = make_test_runtime();
+    let mut rt_board =
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+            .expect("rt board")
+            .with_runtime(rt, focus_id);
+    let mut veto_branch = CompositeBranchInput::interior(10);
+    veto_branch.is_vetoed = true;
+    let halt_req = CompositeTurnRequest {
+        depth1_branches: [Some(veto_branch), None, None, None],
+        commit_runtime: true,
+        ..CompositeTurnRequest::default()
+    };
+    let halt_out = rt_board
+        .step_public(&halt_req, &NullContextProvider)
+        .expect("halt turn");
+    assert_eq!(
+        halt_out.event.decision_kind,
+        TelemetryDecisionKind::HaltFailClosed
+    );
+    assert!(!halt_out.runtime_committed);
+
+    // 3. AUD-33a: Failing cold_sink leaves telemetry_ring and next_step_seq atomically unchanged.
+    struct FailingColdSink;
+    impl ColdTelemetrySink for FailingColdSink {
+        fn emit_ndjson_line(&mut self, _line: &str) -> Result<(), KitError> {
+            Err(KitError::FileLimitExceeded)
+        }
+        fn flush(&mut self) -> Result<(), KitError> {
+            Ok(())
+        }
+    }
+    let mut atomic_board =
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+            .expect("atomic board")
+            .with_cold_sink(Box::new(FailingColdSink));
+    let err_sink = atomic_board
+        .step_public(&CompositeTurnRequest::default(), &NullContextProvider)
+        .expect_err("sink failure must fail closed");
+    assert_eq!(err_sink, KitError::FileLimitExceeded);
+    let snap_after = atomic_board.state_snapshot();
+    assert_eq!(snap_after.telemetry_total_recorded, 0);
+    assert_eq!(snap_after.latest_step_seq, None);
+    assert_eq!(snap_after.fold_log_len, 0);
+
+    // 4. AUD-19 & AUD-40: Python `json.dumps(..., ensure_ascii=True)` Japanese `\uXXXX` + UTF-16
+    // surrogate pair succeeds over POST /v1/shadow/step, while decoded NUL/BiDi/ZWSP/BOM, lone
+    // surrogates, and `"-0"` for unsigned fields fail closed with 400.
+    let expected = ExpectedLoopbackHost::ipv4_localhost(18082).expect("host");
+    let token = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("token");
+    let policy = InboundSecurityPolicy::new(expected, token, 64 * 1024).expect("policy");
+    let board =
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+            .expect("handler board");
+    let handler = PureShadowGatewayHandler::new(board, PureShadowHandlerConfig::conservative());
+    let host_hdr = expected.canonical_host_header();
+
+    let post_json = |body: &str| -> String {
+        let port = MemoryGatewayPort::new(expected);
+        let req = format!(
+            concat!(
+                "POST {} HTTP/1.1\r\n",
+                "Host: {}\r\n",
+                "Authorization: Bearer {}\r\n",
+                "Content-Length: {}\r\n",
+                "Connection: close\r\n\r\n{}"
+            ),
+            PURE_SHADOW_STEP_PATH,
+            host_hdr,
+            STEP4_BEARER,
+            body.len(),
+            body
+        );
+        let h = port.push_raw_connection(req.into_bytes());
+        let _ = serve_gateway_sequential(&port, &policy, Http1Config::conservative(), &handler)
+            .expect("serve");
+        h.response_text()
+    };
+
+    // Python ensure_ascii=True Japanese + surrogate-pair emoji succeeds with 200 OK.
+    let py_ok = post_json(
+        r#"{"anchor_fragment":"\u6771\u4eac\u306e\u5929\u6c17 \uD83D\uDE00","root_base_cost":20}"#,
+    );
+    assert!(
+        py_ok.starts_with("HTTP/1.1 200 OK\r\n"),
+        "expected 200 OK for Python ensure_ascii=True JSON, got: {py_ok}"
+    );
+
+    // Disallowed decoded scalars (\u0000, \u202E, \u200B, \uFEFF), lone surrogate, and "-0" u32.
+    for bad_body in [
+        r#"{"anchor_fragment":"ok\u0000bad"}"#,
+        r#"{"anchor_fragment":"ok\u202Ebad"}"#,
+        r#"{"anchor_fragment":"ok\u200Bbad"}"#,
+        r#"{"anchor_fragment":"ok\uFEFFbad"}"#,
+        r#"{"anchor_fragment":"ok\uD800bad"}"#,
+        r#"{"anchor_fragment":"ok\uDC00bad"}"#,
+        r#"{"root_base_cost":-0}"#,
+    ] {
+        let resp = post_json(bad_body);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "expected 400 Bad Request for `{bad_body}`, got: {resp}"
+        );
+    }
+}

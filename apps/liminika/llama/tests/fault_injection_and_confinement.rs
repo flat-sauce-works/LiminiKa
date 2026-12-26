@@ -1253,11 +1253,11 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
     let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
     let axis = AxisId::new(0).expect("axis");
 
-    // Attempt 1: emits clean "SAFE_A " (Continue), then 2 distressed tokens ("HOLD_1 " Continue,
+    // Attempt 1: emits clean "SAFE_A " (Continue), then 2 distressed tokens ("HOLD_1 " held,
     // "BAD_ABORT_1 " EarlyAbortAndRepack under conservative trigger_hold_tokens = 2).
-    // Attempt 2: emits "SAFE_B " (Continue while residual bound recovers), then offending
-    // "BAD_ABORT_2 " (2nd EarlyAbortAndRepack).
-    // Attempt 3: completes cleanly with "FINAL_OK".
+    // Attempt 2: emits clean "SAFE_B1 " + "SAFE_B2 " (recovers residual and commits), then 2
+    // distressed tokens ("HOLD_2 ", "BAD_ABORT_2 " -> 2nd EarlyAbortAndRepack).
+    // Attempt 3: completes cleanly with "FINAL_OK" and returns combined accepted prefix + tail.
     let flat_probs = "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},\
          {\"logprob\":-1.62},{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]";
     let sharp_probs =
@@ -1277,7 +1277,9 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
     transport.responses.push_back(ScriptedResponse::RawHttp(
         format!(
             "HTTP/1.1 200 OK\r\n\r\n\
-             data: {{\"content\":\"SAFE_B \",\"stop\":false,{sharp_probs}}}\n\n\
+             data: {{\"content\":\"SAFE_B1 \",\"stop\":false,{sharp_probs}}}\n\n\
+             data: {{\"content\":\"SAFE_B2 \",\"stop\":false,{sharp_probs}}}\n\n\
+             data: {{\"content\":\"HOLD_2 \",\"stop\":false,{flat_probs}}}\n\n\
              data: {{\"content\":\"BAD_ABORT_2 \",\"stop\":false,{flat_probs}}}\n\n\
              data: {{\"content\":\"NEVER_SEEN_2\",\"stop\":true}}\n\n"
         )
@@ -1313,7 +1315,7 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
         ep,
         WireDialect::NativeCompletion,
         PublicText::new("model"),
-        PublicText::new("BASE_PROMPT"),
+        PublicText::new("BASE_PROMPT:"),
     );
     let cands = vec![PackCandidate::public(
         1,
@@ -1333,16 +1335,44 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
         )
         .expect("two-rewind turn must succeed on 3rd attempt");
     assert_eq!(res.rewinds_performed, 2);
-    assert_eq!(res.text, "FINAL_OK");
+    // AUD-14: Final returned text joins accepted prefixes + final continuation cleanly.
+    assert_eq!(res.text, "SAFE_A SAFE_B1 SAFE_B2 FINAL_OK");
 
     let bodies = &client.transport().captured_bodies;
     assert_eq!(bodies.len(), 3);
-    // Attempt 2 prompt carries SAFE_A + HOLD_1 and strictly omits offending BAD_ABORT_1.
-    assert!(bodies[1].contains("BASE_PROMPT\\nSAFE_A HOLD_1 "));
+    // Attempt 2 prompt carries SAFE_A directly without spurious `\n`, omitting HOLD_1 & BAD_ABORT_1.
+    assert!(bodies[1].contains("BASE_PROMPT:SAFE_A "));
+    assert!(!bodies[1].contains("BASE_PROMPT:\\n"));
+    assert!(!bodies[1].contains("HOLD_1"));
     assert!(!bodies[1].contains("BAD_ABORT_1"));
-    // Attempt 3 prompt cumulatively retains Attempt 1 + Attempt 2 accepted prefixes and omits
-    // both offending abort tokens (BAD_ABORT_1 and BAD_ABORT_2).
-    assert!(bodies[2].contains("BASE_PROMPT\\nSAFE_A HOLD_1 SAFE_B "));
-    assert!(!bodies[2].contains("BAD_ABORT_1"));
+    // Attempt 3 prompt cumulatively retains SAFE_A + SAFE_B1 + SAFE_B2 and omits hold/abort tokens.
+    assert!(bodies[2].contains("BASE_PROMPT:SAFE_A SAFE_B1 SAFE_B2 "));
+    assert!(!bodies[2].contains("HOLD_2"));
     assert!(!bodies[2].contains("BAD_ABORT_2"));
+
+    // AUD-15: Confined turn without dedicated_slot_id that fails mid-stream after observing
+    // `id_slot: 2` must still issue best-effort erase on slot 2 while staying fail-closed tainted.
+    let mut mid_err_transport = MockScriptTransport::new();
+    mid_err_transport.responses.push_back(ScriptedResponse::RawHttp(
+        b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"secret-part\",\"stop\":false,\"id_slot\":2}\n\n"
+            .to_vec(),
+    ));
+    mid_err_transport.erase_statuses.push_back(Ok(200));
+    let mut mid_client = LlamaSidecarClient::new(mid_err_transport, SidecarClientConfig::new(axis));
+    let conf_no_pin = LoopbackConfinedRequest::new(
+        ep,
+        WireDialect::NativeCompletion,
+        PublicText::new("model"),
+        ConfinedText::new("CONF_MID_ERR_CANARY"),
+    );
+    let mid_err = mid_client
+        .run_confined_turn(&conf_no_pin, mint_test_confined_permit(), &mut sink)
+        .expect_err("truncated confined stream must fail closed");
+    assert_eq!(mid_err, LlamaClientError::Http(HttpError::IncompleteStream));
+    assert!(mid_client.is_kv_tainted());
+    assert_eq!(
+        mid_client.transport().erase_calls,
+        vec![2],
+        "mid-stream confined error must still best-effort erase last observed id_slot"
+    );
 }

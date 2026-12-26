@@ -281,16 +281,67 @@ fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
 
     let (graph, sim_report) =
         simulate_lmnk_source_with_graph(src, "wasm_min.lmnk", 2).expect("sim");
-    assert!(
-        !render_ddmin_map_json(
-            "wasm_min.lmnk",
-            &graph,
-            &sim_report,
-            TelemetryScope::PublicOnly
-        )
-        .is_empty()
+    let ddmin_json = render_ddmin_map_json(
+        "wasm_min.lmnk",
+        &graph,
+        &sim_report,
+        TelemetryScope::PublicOnly,
     );
-    assert!(!render_ddmin_map_mermaid(&graph, &sim_report, TelemetryScope::PublicOnly).is_empty());
+    assert!(ddmin_json.starts_with('{') && ddmin_json.trim_end().ends_with('}'));
+    assert!(ddmin_json.contains("\"target\": \"wasm_min.lmnk\""));
+    assert!(ddmin_json.contains("\"scope\": \"public_only\""));
+    assert!(ddmin_json.contains("\"steps_executed\": 2"));
+    assert!(ddmin_json.contains("\"passed\": true"));
+    let ddmin_mermaid = render_ddmin_map_mermaid(&graph, &sim_report, TelemetryScope::PublicOnly);
+    assert!(ddmin_mermaid.contains("flowchart") || ddmin_mermaid.contains("graph "));
+    assert!(ddmin_mermaid.contains("root"));
+
+    // AUD-39: Bodyless status codes (204/304) reject non-empty bodies fail-closed and omit
+    // Content-Length on 204.
+    struct BodylessCheckHandler(bool);
+    impl GatewayHandler for BodylessCheckHandler {
+        fn handle<S: liminika_kit::InboundStream>(
+            &self,
+            _req: &GatewayRequest<'_>,
+            responder: &mut GatewayResponder<'_, S>,
+        ) -> Result<(), GatewayError> {
+            if self.0 {
+                responder.send_response(204, "No Content", "", &[], b"forbidden-body")
+            } else {
+                responder.send_response(204, "No Content", "", &[], b"")
+            }
+        }
+    }
+    let raw_204 = format!(
+        concat!(
+            "GET /ping HTTP/1.1\r\n",
+            "Host: 127.0.0.1:18080\r\n",
+            "Authorization: Bearer {}\r\n",
+            "Connection: close\r\n\r\n",
+        ),
+        SHARED_BEARER
+    );
+    let (mut ok_204_s, ok_204_h) = MemoryInboundStream::new(raw_204.as_bytes().to_vec());
+    serve_http1_connection(
+        &mut ok_204_s,
+        &policy,
+        Http1Config::conservative(),
+        &BodylessCheckHandler(false),
+    )
+    .expect("204 empty body ok");
+    let ok_204_resp = ok_204_h.response_text();
+    assert!(ok_204_resp.starts_with("HTTP/1.1 204 No Content\r\n"));
+    assert!(!ok_204_resp.contains("Content-Length:"));
+
+    let (mut bad_204_s, _) = MemoryInboundStream::new(raw_204.as_bytes().to_vec());
+    let err_204 = serve_http1_connection(
+        &mut bad_204_s,
+        &policy,
+        Http1Config::conservative(),
+        &BodylessCheckHandler(true),
+    )
+    .expect_err("204 with non-empty body must fail closed");
+    assert_eq!(err_204, GatewayError::HeaderInjection);
 }
 
 #[cfg(feature = "serve")]

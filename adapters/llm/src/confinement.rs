@@ -345,11 +345,25 @@ impl Drop for ConfinedText {
 }
 
 impl ConfinedText {
+    /// Creates an empty [`ConfinedText`] buffer for direct drop-scrubbed streaming accumulation.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(String::new())
+    }
+
     /// Wraps confidential or `local_only` text inside the confined boundary type.
     #[inline]
     #[must_use]
     pub fn new(text: impl Into<String>) -> Self {
         Self(text.into())
+    }
+
+    /// Appends `fragment` directly into this confined buffer while scrubbing any superseded heap
+    /// allocation on growth (`0 unsafe`, zero bare `String` intermediate on caller side).
+    #[inline]
+    pub fn push_str_scrubbing(&mut self, fragment: &str) {
+        push_str_scrubbing(&mut self.0, fragment);
     }
 
     /// Explicitly audited local-only read accessor for confined text.

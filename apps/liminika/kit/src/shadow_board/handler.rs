@@ -358,14 +358,39 @@ impl GatewayHandler for PureShadowGatewayHandler {
     }
 }
 
+#[inline(always)]
+const fn is_disallowed_decoded_scalar(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x0000..=0x0007
+            | 0x000B
+            | 0x000E..=0x001F
+            | 0x007F..=0x009F
+            | 0x00AD
+            | 0x061C
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060
+            | 0x2066..=0x2069
+            | 0xFEFF
+            | 0xE0000..=0xE007F
+    )
+}
+
 struct FlatJsonCursor<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> FlatJsonCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -390,6 +415,51 @@ impl<'a> FlatJsonCursor<'a> {
         }
     }
 
+    fn parse_hex4(&mut self) -> Result<u16, ()> {
+        if self.pos.saturating_add(4) > self.bytes.len() {
+            return Err(());
+        }
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let d = match self.bytes[self.pos] {
+                b'0'..=b'9' => u16::from(self.bytes[self.pos] - b'0'),
+                b'a'..=b'f' => u16::from(self.bytes[self.pos] - b'a' + 10),
+                b'A'..=b'F' => u16::from(self.bytes[self.pos] - b'A' + 10),
+                _ => return Err(()),
+            };
+            val = (val << 4) | d;
+            self.pos += 1;
+        }
+        Ok(val)
+    }
+
+    fn decode_unicode_escape(&mut self) -> Result<char, ()> {
+        let code = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&code) {
+            if self.pos.saturating_add(2) > self.bytes.len()
+                || self.bytes[self.pos] != b'\\'
+                || self.bytes[self.pos + 1] != b'u'
+            {
+                return Err(());
+            }
+            self.pos += 2;
+            let low = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(());
+            }
+            let combined =
+                0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+            char::from_u32(combined).ok_or(())
+        } else if (0xDC00..=0xDFFF).contains(&code) {
+            Err(())
+        } else {
+            char::from_u32(u32::from(code)).ok_or(())
+        }
+    }
+
+    /// Strict `O(N)` RFC 8259 string decoder over pre-validated `&'a str`, supporting `\b`/`\f`
+    /// and `\uXXXX` (including UTF-16 surrogate pairs) while applying identical NUL, control,
+    /// invisible, BiDi, BOM, and lone-surrogate rejection to decoded scalars (`AUD-19`).
     fn parse_string(&mut self, max_bytes: usize) -> Result<String, ()> {
         self.skip_ws();
         if self.peek() != Some(b'"') {
@@ -399,10 +469,13 @@ impl<'a> FlatJsonCursor<'a> {
         let mut out = String::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    self.pos += 1;
                     if self.pos >= self.bytes.len() {
                         return Err(());
                     }
@@ -412,12 +485,19 @@ impl<'a> FlatJsonCursor<'a> {
                         b'"' => '"',
                         b'\\' => '\\',
                         b'/' => '/',
+                        b'b' => '\x08',
+                        b'f' => '\x0C',
                         b'n' => '\n',
                         b'r' => '\r',
                         b't' => '\t',
+                        b'u' => self.decode_unicode_escape()?,
                         _ => return Err(()),
                     };
-                    if out.len().saturating_add(1) > max_bytes {
+                    if is_disallowed_decoded_scalar(ch) {
+                        return Err(());
+                    }
+                    let clen = ch.len_utf8();
+                    if out.len().saturating_add(clen) > max_bytes {
                         return Err(());
                     }
                     out.push(ch);
@@ -428,18 +508,19 @@ impl<'a> FlatJsonCursor<'a> {
                         return Err(());
                     }
                     out.push(b as char);
+                    self.pos += 1;
                 }
                 _ => {
-                    let start = self.pos - 1;
-                    let tail = &self.bytes[start..];
-                    let text = core::str::from_utf8(tail).map_err(|_| ())?;
-                    let ch = text.chars().next().ok_or(())?;
+                    let ch = self.src[self.pos..].chars().next().ok_or(())?;
+                    if is_disallowed_decoded_scalar(ch) {
+                        return Err(());
+                    }
                     let clen = ch.len_utf8();
                     if out.len().saturating_add(clen) > max_bytes {
                         return Err(());
                     }
                     out.push(ch);
-                    self.pos = start + clen;
+                    self.pos += clen;
                 }
             }
         }
@@ -462,8 +543,8 @@ impl<'a> FlatJsonCursor<'a> {
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
             return Err(());
         }
-        let slice = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
-        if (slice.starts_with("0") && slice.len() > 1)
+        let slice = &self.src[start..self.pos];
+        if (slice.starts_with('0') && slice.len() > 1)
             || (slice.starts_with("-0") && slice.len() > 2)
         {
             return Err(());
@@ -472,7 +553,8 @@ impl<'a> FlatJsonCursor<'a> {
     }
 
     fn parse_u32(&mut self) -> Result<u32, ()> {
-        let v = self.parse_i64()?;
+        // AUD-40: Parse unsigned directly so `-0` is rejected uniformly alongside `parse_u64`.
+        let v = self.parse_u64()?;
         u32::try_from(v).map_err(|_| ())
     }
 
@@ -485,7 +567,7 @@ impl<'a> FlatJsonCursor<'a> {
         if self.pos == start || matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
             return Err(());
         }
-        let slice = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
+        let slice = &self.src[start..self.pos];
         if slice.starts_with('0') && slice.len() > 1 {
             return Err(());
         }
@@ -575,8 +657,8 @@ fn parse_public_step_json(raw: &[u8]) -> Result<CompositeTurnRequest, ()> {
     if raw.is_empty() || raw.contains(&0) {
         return Err(());
     }
-    let _ = core::str::from_utf8(raw).map_err(|_| ())?;
-    let mut cur = FlatJsonCursor::new(raw);
+    let src = core::str::from_utf8(raw).map_err(|_| ())?;
+    let mut cur = FlatJsonCursor::new(src);
     cur.expect_byte(b'{')?;
     cur.skip_ws();
 

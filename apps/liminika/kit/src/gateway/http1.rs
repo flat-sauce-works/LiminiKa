@@ -265,11 +265,17 @@ impl<'a, S: InboundStream> GatewayResponder<'a, S> {
         if !(100..=599).contains(&status) {
             return Err(GatewayError::HeaderInjection);
         }
-        validate_sse_label(reason)?;
-        if content_type.is_empty() {
+        let is_bodyless = matches!(status, 100..=199 | 204 | 304);
+        if is_bodyless && !body.is_empty() {
             return Err(GatewayError::HeaderInjection);
         }
-        validate_outbound_header_value(content_type)?;
+        validate_sse_label(reason)?;
+        if !is_bodyless && content_type.is_empty() {
+            return Err(GatewayError::HeaderInjection);
+        }
+        if !content_type.is_empty() {
+            validate_outbound_header_value(content_type)?;
+        }
         for &(name, value) in extra_headers {
             validate_outbound_header(name, value)?;
         }
@@ -279,19 +285,21 @@ impl<'a, S: InboundStream> GatewayResponder<'a, S> {
         } else {
             "close"
         };
-        let mut head = format!(
-            concat!(
-                "HTTP/1.1 {} {}\r\n",
-                "Content-Type: {}\r\n",
-                "Content-Length: {}\r\n",
-                "Connection: {}\r\n"
-            ),
-            status,
-            reason,
-            content_type,
-            body.len(),
-            conn_val
-        );
+        let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+        if !content_type.is_empty() {
+            head.push_str("Content-Type: ");
+            head.push_str(content_type);
+            head.push_str("\r\n");
+        }
+        // RFC 9110 §8.6: servers MUST NOT emit `Content-Length` on `1xx` or `204` responses.
+        if !matches!(status, 100..=199 | 204) {
+            head.push_str("Content-Length: ");
+            head.push_str(&body.len().to_string());
+            head.push_str("\r\n");
+        }
+        head.push_str("Connection: ");
+        head.push_str(conn_val);
+        head.push_str("\r\n");
         for &(k, v) in MANDATORY_SECURITY_HEADERS {
             head.push_str(k);
             head.push_str(": ");
@@ -308,7 +316,7 @@ impl<'a, S: InboundStream> GatewayResponder<'a, S> {
 
         self.committed = true;
         write_all_mapped(self.stream, head.as_bytes())?;
-        if self.method != HttpMethod::Head && !body.is_empty() {
+        if !is_bodyless && self.method != HttpMethod::Head && !body.is_empty() {
             write_all_mapped(self.stream, body)?;
         }
         flush_mapped(self.stream)
@@ -789,7 +797,7 @@ fn parse_http1_headers(raw: &[u8], config: Http1Config) -> Result<ParsedHeaders<
             content_length = Some(parsed_len);
         } else if name.eq_ignore_ascii_case("connection") {
             for tok in val.split(',') {
-                if tok.trim().eq_ignore_ascii_case("close") {
+                if tok.trim_matches([' ', '\t']).eq_ignore_ascii_case("close") {
                     client_wants_close = true;
                 }
             }

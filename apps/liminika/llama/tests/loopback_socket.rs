@@ -626,11 +626,12 @@ fn real_loopback_public_stable_prefix_kv_sharing_safe_rewind_and_confined_invali
         .expect("arbitrated rewind turn");
     assert_eq!(r_arb.rewinds_performed, 1);
     assert!(r_arb.kv_prefix_reused);
-    assert_eq!(r_arb.text, "REWIND_CLEAN");
+    assert_eq!(r_arb.text, "SAFE_HEAD REWIND_CLEAN");
     let wire8 = req_rx.recv().expect("wire 8");
     let wire9 = req_rx.recv().expect("wire 9");
     assert!(wire8.contains("Question: status\\nAnswer: "));
-    assert!(wire9.contains("Question: status\\nAnswer: SAFE_HEAD HOLD_TOK "));
+    assert!(wire9.contains("Question: status\\nAnswer: SAFE_HEAD "));
+    assert!(!wire9.contains("HOLD_TOK"));
     assert!(!wire9.contains("OFFENDING_BAD"));
     assert_eq!(
         wire9.matches("Answer: ").count(),

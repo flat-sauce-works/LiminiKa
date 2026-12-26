@@ -16,6 +16,8 @@ pub mod handler;
 /// Thin `Shadow` x `Llama` 6-stage composite bridge (`feature = "llama"`).
 #[cfg(feature = "llama")]
 pub mod llama_bridge;
+#[cfg(feature = "llama")]
+mod llama_projection;
 /// Physical bounded owner-only NDJSON [`ColdTelemetrySink`] (`feature = "native"`).
 #[cfg(feature = "native")]
 pub mod native_telemetry;
@@ -26,19 +28,21 @@ pub mod serve_runner;
 pub mod telemetry_format;
 
 use liminika_runtime::{
-    Runtime, ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget, TelemetryScope, WallClockSec,
+    LACUNA_CODE_EXTERIOR, Runtime, ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget,
+    TelemetryScope, TxLifecycleState, WallClockSec,
 };
 use liminika_shadow::{
     ConfinedContinuationPlan, ConfinedFoldLog, ConfinedSectorTree, ConfinedShadowTree,
-    ContextProvider, EffectiveLaneKind, ExpansionPolicy, ExternalScoreSlot, FoldRecord,
-    LaneMountBoard, LocalFrameSpec, MediationVerdict, MountLaneKind, NodeId, ObservationSignal,
-    PartitionBudget, PartitionItem, PartitionPlan, PublicContinuationPlan, PublicFoldLog,
-    PublicParetoCandidate, PublicParetoReport, PublicSectorTree, PublicShadowTelemetryEvent,
-    PublicShadowTelemetryRing, PublicShadowTree, PublicTelemetrySink, PublicTelemetryTurnInput,
-    SHADOW_TREE_MAX_WIDTH, SectorCoord, SectorEntry, SlotStrategy, TelemetryHeadroomInput,
-    UndirectedFragment, commit_confined_frontier, commit_public_frontier,
-    decide_confined_continuation, decide_public_continuation, derive_budget_from_whole_view,
-    derive_expansion_budget, evaluate_public_box_pareto, plan_partition,
+    ContextProvider, ContinuationAction, EffectiveLaneKind, ExpansionPolicy, ExternalScoreSlot,
+    FOLD_RING_CAPACITY, FoldRecord, LaneMountBoard, LocalFrameSpec, MAX_MOUNT_FRAGMENTS_PER_LANE,
+    MediationVerdict, MountLaneKind, NodeId, ObservationSignal, PartitionBudget, PartitionItem,
+    PartitionPlan, PublicContinuationPlan, PublicFoldLog, PublicParetoCandidate,
+    PublicParetoReport, PublicSectorTree, PublicShadowTelemetryEvent, PublicShadowTelemetryRing,
+    PublicShadowTree, PublicTelemetrySink, PublicTelemetryTurnInput, SHADOW_TREE_MAX_WIDTH,
+    SectorCoord, SectorEntry, SlotStrategy, TelemetryHeadroomInput, UndirectedFragment,
+    commit_confined_frontier, commit_public_frontier, decide_confined_continuation,
+    decide_public_continuation, derive_budget_from_whole_view, derive_expansion_budget,
+    evaluate_public_box_pareto, plan_partition,
 };
 
 use crate::error::KitError;
@@ -346,8 +350,22 @@ pub struct CompositeTurnOutcome {
     pub pareto: Option<PublicParetoReport>,
     /// Optional `StablePrefix`/`DynamicTail` partition plan (`Some` when partitioning was active).
     pub partition: Option<PartitionPlan>,
-    /// `true` iff the final surviving frontier committed into an attached [`Runtime`].
+    /// `true` iff the final surviving frontier committed into an attached [`Runtime`] with
+    /// `TxLifecycleState::Active`.
     pub runtime_committed: bool,
+    /// `true` iff Stage 4/5 `PublicSectorTree` / `PublicFoldLog` historical lookup matched the
+    /// current locality sector and folded a prior signal into the turn (`AUD-02`).
+    pub sector_prior_hit: bool,
+    /// Depth (`0`, `1`, or `2`) of the winning candidate branch (Box-Pareto winner when active,
+    /// otherwise `Lv.0` continuation winner).
+    pub selected_branch_depth: u8,
+    /// Slot index (`0..=3`) under its parent for the winning candidate branch (`None` on halt).
+    pub selected_branch_slot: Option<u8>,
+    /// Ranked surviving `(depth, slot_index)` coordinates (`0..ranked_branch_count`) ordered by
+    /// Box-Pareto rank when active or `Lv.0` continuation ranking otherwise.
+    pub ranked_branches: [(u8, u8); SHADOW_TREE_MAX_WIDTH as usize],
+    /// Number of valid entries in `ranked_branches` (`0..=4`).
+    pub ranked_branch_count: u8,
 }
 
 /// Fixed-width public state snapshot returned by [`ShadowCompositeBoard::state_snapshot`].
@@ -383,6 +401,7 @@ pub struct ShadowCompositeBoard {
     ablation: ShadowAblationProfile,
     partition_budget: PartitionBudget,
     lanes: LaneMountBoard,
+    mounted_fragments: [[Option<UndirectedFragment>; MAX_MOUNT_FRAGMENTS_PER_LANE]; 3],
     sector_tree: PublicSectorTree,
     fold_log: PublicFoldLog,
     telemetry_ring: PublicShadowTelemetryRing,
@@ -411,6 +430,7 @@ impl ShadowCompositeBoard {
                 slot_strategy: SlotStrategy::SharedSingleSlot,
             },
             lanes: LaneMountBoard::new(),
+            mounted_fragments: [[None; MAX_MOUNT_FRAGMENTS_PER_LANE]; 3],
             sector_tree: PublicSectorTree::new(),
             fold_log: PublicFoldLog::new(),
             telemetry_ring: PublicShadowTelemetryRing::new(),
@@ -459,12 +479,26 @@ impl ShadowCompositeBoard {
         fragment: UndirectedFragment,
     ) -> Result<(), KitError> {
         self.lanes.mount(lane, fragment)?;
+        let lane_idx = mount_lane_index(lane);
+        if let Some(slot) = self.mounted_fragments[lane_idx]
+            .iter_mut()
+            .find(|s| s.is_none())
+        {
+            *slot = Some(fragment);
+        }
         Ok(())
     }
 
     /// Clears all persistently mounted lane fragments.
     pub fn clear_mounted_lanes(&mut self) {
         self.lanes = LaneMountBoard::new();
+        self.mounted_fragments = [[None; MAX_MOUNT_FRAGMENTS_PER_LANE]; 3];
+    }
+
+    /// Clears the tracked public `StablePrefix` digest (called strictly on public-zone transport
+    /// failure; never called on confined turns to preserve `INV-09` 0-bit non-interference).
+    pub fn invalidate_prefix_digest(&mut self) {
+        self.prev_prefix_digest = None;
     }
 
     /// Borrows the zero-allocation hot-path public telemetry ring.
@@ -486,6 +520,14 @@ impl ShadowCompositeBoard {
     #[must_use]
     pub const fn public_fold_log(&self) -> &PublicFoldLog {
         &self.fold_log
+    }
+
+    /// Borrows the attached [`Runtime`], if any (for read-only `WholeView` or `0x0403` trace
+    /// inspection).
+    #[inline]
+    #[must_use]
+    pub fn runtime(&self) -> Option<&Runtime> {
+        self.runtime.as_ref().map(|(rt, _)| rt)
     }
 
     /// Removes and returns the attached cold-path telemetry sink, if any.
@@ -550,12 +592,7 @@ impl ShadowCompositeBoard {
             None
         };
 
-        let mut budget = if let Some((ref rt, _)) = self.runtime {
-            let view = rt.whole_view(TelemetryScope::PublicOnly);
-            derive_budget_from_whole_view(&self.policy, &view, None, false)?
-        } else {
-            derive_expansion_budget(&self.policy, TelemetryHeadroomInput::UNOBSERVED, false)?
-        };
+        let mut budget = derive_board_budget(&self.policy, self.runtime.as_ref(), req)?;
         if profile.max_expand_depth == 0 {
             budget.width = 1;
             budget.depth = 1;
@@ -564,17 +601,35 @@ impl ShadowCompositeBoard {
         }
 
         let partition = if profile.use_frame_partition {
-            let part_budget = PartitionBudget {
-                slot_strategy: budget.slot_strategy,
-                ..self.partition_budget
-            };
-            let items = build_partition_items(req, mediation.as_ref());
-            Some(plan_partition(&items, part_budget)?)
+            let items = build_partition_items(req, &self.mounted_fragments, mediation.as_ref());
+            if items.is_empty() {
+                None
+            } else {
+                let part_budget = PartitionBudget {
+                    slot_strategy: budget.slot_strategy,
+                    ..self.partition_budget
+                };
+                Some(plan_partition(&items, part_budget)?)
+            }
         } else {
             None
         };
 
-        let root_spec = build_root_spec(req, mediation.as_ref(), profile.use_external_score);
+        let (sector_prior_hit, sector_prior_friction) = if profile.use_sector_folding {
+            query_public_sector_prior(
+                &self.sector_tree,
+                &self.fold_log,
+                req.locality_sig,
+                mediation.as_ref(),
+            )
+        } else {
+            (false, 0)
+        };
+
+        let mut root_spec = build_root_spec(req, mediation.as_ref(), profile.use_external_score);
+        if sector_prior_friction > root_spec.signal.conflict_q7 {
+            root_spec.signal.conflict_q7 = sector_prior_friction;
+        }
         let mut tree = PublicShadowTree::try_new(budget, &root_spec, None)?;
 
         let mut d1_ids: [Option<NodeId>; SHADOW_TREE_MAX_WIDTH as usize] = [None; 4];
@@ -651,9 +706,13 @@ impl ShadowCompositeBoard {
         };
 
         let plan = decide_public_continuation(&frontier, &budget)?;
+        let (selected_branch_depth, selected_branch_slot, ranked_branches, ranked_branch_count) =
+            resolve_selected_branch_coords(&tree, &frontier, &plan, pareto.as_ref());
 
-        if profile.use_sector_folding
-            && let Some(lead_slot) = plan.verdict.selected_slot()
+        let pending_fold = if profile.use_sector_folding
+            && let Some(lead_slot) = pareto
+                .and_then(|rep| rep.best().map(|b| b.slot_index))
+                .or_else(|| plan.verdict.selected_slot())
             && let Some(cand) = frontier.slots()[usize::from(lead_slot)]
         {
             let coord = SectorCoord::from_lineage(cand.lineage);
@@ -665,12 +724,10 @@ impl ShadowCompositeBoard {
                 lacuna: cand.lacuna,
                 fold_epoch,
             };
-            let _ = self.sector_tree.insert_entry(entry);
-            let _ = self.sector_tree.rebalance_out_of_execution();
             let dom_count = pareto
                 .and_then(|rep| rep.best())
                 .map_or(0, |best| best.dominates_count);
-            self.fold_log.push(FoldRecord {
+            let fold = FoldRecord {
                 turn_seq: fold_epoch,
                 sector_coord: coord,
                 branch_tag: cand.branch_tag,
@@ -679,17 +736,29 @@ impl ShadowCompositeBoard {
                 friction_q7: mediation.map_or(cand.signal.conflict_q7, |m| m.friction_q7),
                 confidence_q7: cand.signal.confidence_q7,
                 dominated_count: dom_count,
-            });
-        }
+            };
+            Some((entry, fold))
+        } else {
+            None
+        };
 
+        // AUD-13: Suppress Runtime commit on HaltFailClosed, pass live request telemetry instead
+        // of hardcoded `[1_024, 1_024]`, and set `runtime_committed = true` strictly when
+        // `outcome.lifecycle == TxLifecycleState::Active`.
         let mut runtime_committed = false;
+        let halt_fail_closed = matches!(plan.action, ContinuationAction::HaltFailClosed { .. });
         if req.commit_runtime
+            && !halt_fail_closed
             && frontier.count() > 0
             && let Some((ref mut rt, focus_id)) = self.runtime
         {
-            let telemetry_src = StaticTelemetrySource::new([1_024, 1_024]);
+            let deficit_q15 = u16::from(req.root_deficit_q7.min(128))
+                .saturating_mul(256)
+                .min(32_768);
+            let telemetry_src =
+                StaticTelemetrySource::new([req.root_pressure_q15.min(32_768), deficit_q15]);
             let mut hop_budget = StepBudget::new(8);
-            let _ = commit_public_frontier(
+            let commit_out = commit_public_frontier(
                 rt,
                 &frontier,
                 &[focus_id],
@@ -698,7 +767,7 @@ impl ShadowCompositeBoard {
                 WallClockSec::new(req.now_unix_sec),
                 None,
             )?;
-            runtime_committed = true;
+            runtime_committed = matches!(commit_out.lifecycle, TxLifecycleState::Active);
         }
 
         let next_cost = plan
@@ -723,6 +792,21 @@ impl ShadowCompositeBoard {
             runtime_committed,
         });
 
+        // AUD-33a: Emit and flush the cold telemetry sink BEFORE mutating the hot ring, step
+        // sequence, prefix digest, sector tree, and fold log so sink ceiling errors leave board
+        // state atomically consistent.
+        if let Some(ref mut sink) = self.cold_sink {
+            let line = format_telemetry_event_ndjson(&event);
+            sink.emit_ndjson_line(&line)?;
+            sink.flush()?;
+        }
+
+        if let Some((entry, fold)) = pending_fold {
+            let _ = self.sector_tree.insert_or_evict_oldest(entry);
+            let _ = self.sector_tree.rebalance_out_of_execution();
+            self.fold_log.push(fold);
+        }
+
         self.telemetry_ring.record_public_event(event);
         self.next_step_seq = self.next_step_seq.saturating_add(1);
         if event.decision_kind != liminika_shadow::TelemetryDecisionKind::HaltFailClosed {
@@ -734,12 +818,6 @@ impl ShadowCompositeBoard {
             self.prev_prefix_digest = Some(part.stable_prefix_digest);
         }
 
-        if let Some(ref mut sink) = self.cold_sink {
-            let line = format_telemetry_event_ndjson(&event);
-            sink.emit_ndjson_line(&line)?;
-            sink.flush()?;
-        }
-
         Ok(CompositeTurnOutcome {
             ablation: profile,
             event,
@@ -748,6 +826,11 @@ impl ShadowCompositeBoard {
             pareto,
             partition,
             runtime_committed,
+            sector_prior_hit,
+            selected_branch_depth,
+            selected_branch_slot,
+            ranked_branches,
+            ranked_branch_count,
         })
     }
 
@@ -829,49 +912,225 @@ impl ShadowCompositeBoard {
     }
 }
 
+#[inline]
+const fn mount_lane_index(lane: MountLaneKind) -> usize {
+    match lane {
+        MountLaneKind::Anchor => 0,
+        MountLaneKind::Pull => 1,
+        MountLaneKind::Deny => 2,
+    }
+}
+
+fn derive_board_budget(
+    policy: &ExpansionPolicy,
+    runtime: Option<&(Runtime, SpaceId)>,
+    req: &CompositeTurnRequest,
+) -> Result<liminika_shadow::ExpansionBudget, KitError> {
+    let req_observed = req.root_pressure_q15 > 0 || req.root_deficit_q7 > 0;
+    let req_headroom = if req_observed {
+        let p_q7 = (req.root_pressure_q15.min(32_768) >> 8) as u8;
+        let worst_load = p_q7.max(req.root_deficit_q7.min(128));
+        Some(128u8.saturating_sub(worst_load))
+    } else {
+        None
+    };
+    let req_pressured = req.root_pressure_q15 >= 22_000
+        || req_headroom.is_some_and(|h| h <= policy.tight_headroom_q7);
+
+    if let Some((rt, _)) = runtime {
+        let view = rt.whole_view(TelemetryScope::PublicOnly);
+        let rt_budget = derive_budget_from_whole_view(policy, &view, None, false)?;
+        if !req_observed {
+            return Ok(rt_budget);
+        }
+        let merged_headroom = match (
+            view.axis_telemetry().observed_tightest_headroom_q7(),
+            req_headroom,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let tel = TelemetryHeadroomInput {
+            observed_headroom_q7: merged_headroom,
+            any_observed_pressure: view.axis_telemetry().any_observed_pressure() || req_pressured,
+            bound_summary: None,
+        };
+        return Ok(derive_expansion_budget(policy, tel, false)?);
+    }
+
+    let tel = TelemetryHeadroomInput {
+        observed_headroom_q7: req_headroom,
+        any_observed_pressure: req_pressured,
+        bound_summary: None,
+    };
+    Ok(derive_expansion_budget(policy, tel, false)?)
+}
+
+fn query_public_sector_prior(
+    sector_tree: &PublicSectorTree,
+    fold_log: &PublicFoldLog,
+    locality_sig: u32,
+    mediation: Option<&MediationVerdict>,
+) -> (bool, u8) {
+    let key = mediation.map_or(locality_sig, |m| locality_sig ^ m.locality_sig);
+    let Ok(coord) = SectorCoord::from_digest(key, 2) else {
+        return (false, 0);
+    };
+    let leaf = sector_tree.in_execution_view().lookup_leaf(coord);
+    let mut hit = false;
+    let mut max_friction = 0u8;
+    for entry in leaf.entries.iter().take(usize::from(leaf.entry_count)) {
+        if entry.key_digest != 0 {
+            hit = true;
+            if entry.lacuna.code() == LACUNA_CODE_EXTERIOR {
+                max_friction = max_friction.max(24);
+            }
+        }
+    }
+    let mut ring_buf = [FoldRecord::ZEROED; FOLD_RING_CAPACITY];
+    let n = fold_log.copy_chronological(&mut ring_buf);
+    for rec in ring_buf.iter().take(n) {
+        if rec.sector_coord.routing_bits() == coord.routing_bits() || rec.branch_tag == key {
+            hit = true;
+            max_friction = max_friction.max(rec.friction_q7);
+        }
+    }
+    (hit, max_friction)
+}
+
+fn resolve_selected_branch_coords(
+    tree: &PublicShadowTree,
+    frontier: &liminika_shadow::PublicFrontier,
+    plan: &PublicContinuationPlan,
+    pareto: Option<&PublicParetoReport>,
+) -> (
+    u8,
+    Option<u8>,
+    [(u8, u8); SHADOW_TREE_MAX_WIDTH as usize],
+    u8,
+) {
+    let mut ranked = [(0u8, 0u8); SHADOW_TREE_MAX_WIDTH as usize];
+    let mut ranked_count = 0u8;
+
+    let slot_to_coord = |frontier_slot: u8| -> Option<(u8, u8)> {
+        let cand = frontier.slots().get(usize::from(frontier_slot))?.as_ref()?;
+        let rec = tree.node(cand.node_id)?;
+        Some((rec.depth, rec.slot_index))
+    };
+
+    if matches!(plan.action, ContinuationAction::HaltFailClosed { .. }) {
+        return (0, None, ranked, 0);
+    }
+
+    if let Some(rep) = pareto {
+        for entry in rep.ranked() {
+            if usize::from(ranked_count) >= ranked.len() {
+                break;
+            }
+            if let Some(pair) = slot_to_coord(entry.slot_index) {
+                ranked[usize::from(ranked_count)] = pair;
+                ranked_count += 1;
+            }
+        }
+        if ranked_count > 0 {
+            let (d, s) = ranked[0];
+            return (d, Some(s), ranked, ranked_count);
+        }
+    }
+
+    match plan.action {
+        ContinuationAction::SpeculativeContinue { winner_slot, .. } => {
+            if let Some((d, s)) = slot_to_coord(winner_slot) {
+                ranked[0] = (d, s);
+                return (d, Some(s), ranked, 1);
+            }
+            (0, None, ranked, 0)
+        }
+        ContinuationAction::BoundedSynthesis {
+            input_slots,
+            input_count,
+            ..
+        } => {
+            for slot_opt in input_slots.iter().take(usize::from(input_count)) {
+                if let Some(fslot) = *slot_opt
+                    && usize::from(ranked_count) < ranked.len()
+                    && let Some(pair) = slot_to_coord(fslot)
+                {
+                    ranked[usize::from(ranked_count)] = pair;
+                    ranked_count += 1;
+                }
+            }
+            if ranked_count > 0 {
+                let (d, s) = ranked[0];
+                (d, Some(s), ranked, ranked_count)
+            } else {
+                (0, None, ranked, 0)
+            }
+        }
+        ContinuationAction::HaltFailClosed { .. } => (0, None, ranked, 0),
+    }
+}
+
 fn build_partition_items(
     req: &CompositeTurnRequest,
+    mounted_fragments: &[[Option<UndirectedFragment>; MAX_MOUNT_FRAGMENTS_PER_LANE]; 3],
     mediation: Option<&MediationVerdict>,
 ) -> Vec<PartitionItem> {
-    let mut items = Vec::with_capacity(4);
-    if let Some(frag) = req.deny_fragment {
+    let mut items = Vec::with_capacity(12);
+    let mut next_id = 1u32;
+
+    // Include persistently mounted Deny/Anchor/Pull fragments (`AUD-08`) alongside turn-scoped
+    // fragments, and NEVER fabricate a phantom Anchor (`cost: 16`) when none exists.
+    for frag in mounted_fragments[mount_lane_index(MountLaneKind::Deny)]
+        .iter()
+        .flatten()
+        .chain(req.deny_fragment.iter())
+    {
         items.push(PartitionItem {
-            item_id: 1,
+            item_id: next_id,
             lane: EffectiveLaneKind::Deny,
             cost: u32::from(frag.unit_count()).clamp(1, 48),
             content_digest64: frag.content_digest64(),
             cache_stable: true,
             priority_rank: 0,
         });
+        next_id += 1;
     }
-    let anchor_digest = req.anchor_fragment.map_or(
-        u64::from(req.locality_sig) | 1,
-        UndirectedFragment::content_digest64,
-    );
-    let anchor_cost = req
-        .anchor_fragment
-        .map_or(16, |f| u32::from(f.unit_count()).clamp(1, 128));
-    items.push(PartitionItem {
-        item_id: 2,
-        lane: EffectiveLaneKind::Anchor,
-        cost: anchor_cost,
-        content_digest64: anchor_digest,
-        cache_stable: true,
-        priority_rank: 1,
-    });
-    if let Some(frag) = req.pull_fragment {
+    for frag in mounted_fragments[mount_lane_index(MountLaneKind::Anchor)]
+        .iter()
+        .flatten()
+        .chain(req.anchor_fragment.iter())
+    {
         items.push(PartitionItem {
-            item_id: 3,
+            item_id: next_id,
+            lane: EffectiveLaneKind::Anchor,
+            cost: u32::from(frag.unit_count()).clamp(1, 128),
+            content_digest64: frag.content_digest64(),
+            cache_stable: true,
+            priority_rank: 1,
+        });
+        next_id += 1;
+    }
+    for frag in mounted_fragments[mount_lane_index(MountLaneKind::Pull)]
+        .iter()
+        .flatten()
+        .chain(req.pull_fragment.iter())
+    {
+        items.push(PartitionItem {
+            item_id: next_id,
             lane: EffectiveLaneKind::Pull,
             cost: u32::from(frag.unit_count()).clamp(1, 64),
             content_digest64: frag.content_digest64(),
             cache_stable: false,
             priority_rank: 2,
         });
+        next_id += 1;
     }
     if let Some(med) = mediation {
         items.push(PartitionItem {
-            item_id: 4,
+            item_id: next_id,
             lane: EffectiveLaneKind::Mediate,
             cost: u32::from(med.friction_q7).clamp(1, 32),
             content_digest64: u64::from(med.locality_sig),

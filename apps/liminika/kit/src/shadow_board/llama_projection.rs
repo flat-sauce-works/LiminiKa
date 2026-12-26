@@ -1,0 +1,553 @@
+// name: apps/liminika/kit/src/shadow_board/llama_projection.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Pure `feature = "llama"` projection from `ShadowCompositeBoard` outcomes (`PartitionPlan`,
+//! 3+1 lane mediation, width-4/depth-2 frontier winners, Box-Pareto ranking, and `Sector` prior)
+//! onto `PublicCompletionRequest` and `PublicStablePrefixHint` (`0` float, `0` direct OS I/O,
+//! `0` new `declassify`, UTF-8 char-boundary safe ASCII + Japanese `Deny` span excision).
+
+use liminika_llama::PublicStablePrefixHint;
+use liminika_llm::confinement::PublicText;
+use liminika_llm::packer::PublicPackedContext;
+use liminika_llm::wire::{GuidedPrefill, PublicCompletionRequest};
+use liminika_llm::wire_error::WireDialect;
+use liminika_runtime::LACUNA_CODE_EXTERIOR;
+use liminika_shadow::{
+    ContinuationAction, EffectiveLaneKind, MediationVerdict, PartitionPlan, SlotStrategy,
+};
+
+use crate::error::KitError;
+use crate::shadow_board::llama_bridge::{ShadowLaneFragment, ShadowLlamaTurnInput};
+use crate::shadow_board::{CompositeTurnOutcome, ShadowAblationStage};
+
+const FNV_OFFSET_64: u64 = 0xCBF2_9CE4_8422_2325;
+const FNV_PRIME_64: u64 = 0x0000_0100_0000_01B3;
+
+#[inline]
+const fn is_excision_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ',' | ';'
+                | ':'
+                | '.'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '!'
+                | '?'
+                | '"'
+                | '\''
+                | '/'
+                | '\\'
+                | '|'
+                | '='
+                | '+'
+                | '*'
+                | '<'
+                | '>'
+                | '\u{3000}'
+                | '\u{3001}'
+                | '\u{3002}'
+                | '\u{30FB}'
+                | '\u{300C}'
+                | '\u{300D}'
+                | '\u{300E}'
+                | '\u{300F}'
+                | '\u{FF08}'
+                | '\u{FF09}'
+                | '\u{FF0C}'
+                | '\u{FF0E}'
+                | '\u{FF1A}'
+                | '\u{FF1B}'
+                | '\u{FF01}'
+                | '\u{FF1F}'
+        )
+}
+
+#[inline]
+const fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// UTF-8 char-boundary-safe `Deny` excision over `pull_text` supporting both ASCII case-insensitive
+/// tokens and non-ASCII/Japanese substring spans (`AUD-09` / `AUD-25`).
+pub(crate) fn excise_denied_spans(pull_text: &str, deny_text: &str) -> (String, usize) {
+    if pull_text.is_empty() || deny_text.is_empty() {
+        return (pull_text.to_string(), 0);
+    }
+
+    let mut deny_terms: Vec<&str> = Vec::new();
+    for term in deny_text.split(is_excision_delimiter) {
+        let trimmed = term.trim();
+        if !trimmed.is_empty() && !deny_terms.contains(&trimmed) {
+            deny_terms.push(trimmed);
+        }
+    }
+    if deny_terms.is_empty() {
+        return (pull_text.to_string(), 0);
+    }
+    // Match longer spans first so composite denied terms excise cleanly in one pass.
+    deny_terms.sort_by_key(|t| core::cmp::Reverse(t.len()));
+
+    let mut out = String::with_capacity(pull_text.len());
+    let mut excised = 0usize;
+    let bytes = pull_text.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < pull_text.len() {
+        let rem = &pull_text[pos..];
+        let mut matched_len: Option<usize> = None;
+
+        for &term in &deny_terms {
+            if term.is_ascii() {
+                if rem.len() < term.len() {
+                    continue;
+                }
+                let prev_ok = pos == 0 || !is_ascii_word_byte(bytes[pos - 1]);
+                let next_pos = pos + term.len();
+                let next_ok = next_pos == bytes.len() || !is_ascii_word_byte(bytes[next_pos]);
+                if prev_ok
+                    && next_ok
+                    && rem.as_bytes()[..term.len()].eq_ignore_ascii_case(term.as_bytes())
+                {
+                    matched_len = Some(term.len());
+                    break;
+                }
+            } else if rem.starts_with(term) {
+                matched_len = Some(term.len());
+                break;
+            }
+        }
+
+        if let Some(mlen) = matched_len {
+            excised = excised.saturating_add(1);
+            pos += mlen;
+            // Consume at most one immediately following ASCII space when excising between words.
+            if pos < bytes.len()
+                && bytes[pos] == b' '
+                && (out.is_empty() || out.ends_with(' ') || out.ends_with('\n'))
+            {
+                pos += 1;
+            }
+            continue;
+        }
+
+        let Some(ch) = rem.chars().next() else {
+            break;
+        };
+        if !(ch == ' ' && (out.is_empty() || out.ends_with(' ') || out.ends_with('\n'))) {
+            out.push(ch);
+        }
+        pos += ch.len_utf8();
+    }
+
+    let trimmed = out.trim().to_string();
+    (trimmed, excised)
+}
+
+/// Conservative UTF-8 and CJK-aware prompt token estimator used to derive `n_keep` over the full
+/// assembled `system_prompt` when callers omit an explicit token count (`AUD-08`).
+#[must_use]
+pub(crate) fn estimate_prompt_tokens(text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut tokens: u64 = 0;
+    let mut in_ascii_word = false;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                if !in_ascii_word {
+                    tokens += 1;
+                    in_ascii_word = true;
+                }
+            } else {
+                in_ascii_word = false;
+                if !ch.is_ascii_whitespace() {
+                    tokens += 1;
+                }
+            }
+        } else {
+            in_ascii_word = false;
+            if !ch.is_whitespace() {
+                tokens += 1;
+            }
+        }
+    }
+    tokens.clamp(1, u64::from(u32::MAX)) as u32
+}
+
+#[inline]
+pub(crate) fn fold_prefix_digest(plan_digest: u64, full_system_prompt: &str) -> u64 {
+    if plan_digest == 0 && full_system_prompt.is_empty() {
+        return 0;
+    }
+    let mut h = FNV_OFFSET_64;
+    for b in plan_digest.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME_64);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(FNV_PRIME_64);
+    for &b in full_system_prompt.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME_64);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn append_section(dst: &mut String, part: &str) {
+    if part.is_empty() {
+        return;
+    }
+    if !dst.is_empty() {
+        dst.push('\n');
+    }
+    dst.push_str(part);
+}
+
+fn should_emit_mediation_note(med: MediationVerdict) -> bool {
+    med.friction_q7 > 0
+        || med.denied_overlap_units > 0
+        || med.mediate_lacuna.code() == LACUNA_CODE_EXTERIOR
+}
+
+fn lookup_branch_context(
+    input: &ShadowLlamaTurnInput,
+    depth: u8,
+    slot: u8,
+) -> Option<&ShadowLaneFragment> {
+    let idx = usize::from(slot);
+    match depth {
+        1 => input.depth1_branch_contexts.get(idx)?.as_ref(),
+        2 => input.depth2_branch_contexts.get(idx)?.as_ref(),
+        _ => None,
+    }
+}
+
+fn lookup_branch_prefill(
+    input: &ShadowLlamaTurnInput,
+    depth: u8,
+    slot: u8,
+) -> Option<&GuidedPrefill> {
+    let idx = usize::from(slot);
+    match depth {
+        1 => input.depth1_branch_prefills.get(idx)?.as_ref(),
+        2 => input.depth2_branch_prefills.get(idx)?.as_ref(),
+        _ => None,
+    }
+}
+
+fn assemble_partition_buffers(
+    input: &ShadowLlamaTurnInput,
+    plan: &PartitionPlan,
+    mediation: Option<MediationVerdict>,
+) -> (String, String) {
+    let mut prefix = String::new();
+    for placed in plan.stable_prefix() {
+        match placed.lane {
+            EffectiveLaneKind::Deny => {
+                if let Some(ref frag) = input.deny {
+                    append_section(&mut prefix, frag.as_str());
+                }
+            }
+            EffectiveLaneKind::Anchor => {
+                if let Some(ref frag) = input.anchor {
+                    append_section(&mut prefix, frag.as_str());
+                }
+            }
+            EffectiveLaneKind::Pull | EffectiveLaneKind::Mediate => {}
+        }
+    }
+
+    let mut tail = String::new();
+    for placed in plan.dynamic_tail() {
+        match placed.lane {
+            EffectiveLaneKind::Pull => {
+                if let Some(ref frag) = input.pull {
+                    let pull_body = if let Some(ref deny) = input.deny {
+                        let (cleaned, _) = excise_denied_spans(frag.as_str(), deny.as_str());
+                        cleaned
+                    } else {
+                        frag.as_str().to_string()
+                    };
+                    append_section(&mut tail, &pull_body);
+                }
+            }
+            EffectiveLaneKind::Mediate => {
+                if let Some(med) = mediation
+                    && (med.active_mask & 0b1000) != 0
+                    && should_emit_mediation_note(med)
+                {
+                    let marker = format!(
+                        "[MEDIATE friction_q7={} denied_overlap={}]",
+                        med.friction_q7, med.denied_overlap_units
+                    );
+                    append_section(&mut tail, &marker);
+                }
+            }
+            EffectiveLaneKind::Deny | EffectiveLaneKind::Anchor => {}
+        }
+    }
+    (prefix, tail)
+}
+
+fn project_selected_branches(
+    input: &ShadowLlamaTurnInput,
+    shadow: &CompositeTurnOutcome,
+    dynamic_tail: &mut String,
+    wire_req: &mut PublicCompletionRequest,
+) {
+    if shadow.ablation.max_expand_depth == 0 {
+        return;
+    }
+
+    let deny_str = input.deny.as_ref().map(ShadowLaneFragment::as_str);
+    let append_branch_text = |dst: &mut String, frag: &ShadowLaneFragment| {
+        if let Some(deny) = deny_str {
+            let (cleaned, _) = excise_denied_spans(frag.as_str(), deny);
+            append_section(dst, &cleaned);
+        } else {
+            append_section(dst, frag.as_str());
+        }
+    };
+
+    // For BoundedSynthesis (Stages 3..5), project all ranked surviving legal branches in order
+    // (strictly excluding pruned/vetoed/masked candidates); for SpeculativeContinue, project the
+    // winning branch (Box-Pareto winner in Stages 4..5, Lv.0 winner in Stage 3).
+    match shadow.plan.action {
+        ContinuationAction::BoundedSynthesis { .. } if shadow.ranked_branch_count > 0 => {
+            let count = usize::from(shadow.ranked_branch_count).min(shadow.ranked_branches.len());
+            for &(depth, slot) in shadow.ranked_branches.iter().take(count) {
+                if let Some(frag) = lookup_branch_context(input, depth, slot) {
+                    append_branch_text(dynamic_tail, frag);
+                }
+            }
+            let (lead_depth, lead_slot) = shadow.ranked_branches[0];
+            if wire_req.dialect == WireDialect::NativeCompletion
+                && let Some(pf) = lookup_branch_prefill(input, lead_depth, lead_slot)
+            {
+                wire_req.guided_prefill = Some(pf.clone());
+            }
+        }
+        ContinuationAction::SpeculativeContinue { .. } => {
+            if let Some(slot) = shadow.selected_branch_slot {
+                let depth = shadow.selected_branch_depth;
+                if let Some(frag) = lookup_branch_context(input, depth, slot) {
+                    append_branch_text(dynamic_tail, frag);
+                }
+                if wire_req.dialect == WireDialect::NativeCompletion
+                    && let Some(pf) = lookup_branch_prefill(input, depth, slot)
+                {
+                    wire_req.guided_prefill = Some(pf.clone());
+                }
+            }
+        }
+        ContinuationAction::BoundedSynthesis { .. } | ContinuationAction::HaltFailClosed { .. } => {
+        }
+    }
+}
+
+/// Projects `shadow` onto `input.request`, enforcing real stage-level wire differentiation across
+/// Stages `1..=5` while preserving existing `PublicPackedContext` metadata and computing `n_keep`
+/// over the full assembled `system_prompt`.
+pub(crate) fn project_shadow_plan_to_request(
+    input: &ShadowLlamaTurnInput,
+    shadow: &CompositeTurnOutcome,
+) -> Result<(PublicCompletionRequest, Option<PublicStablePrefixHint>), KitError> {
+    let mut wire_req = input.request.clone();
+
+    if shadow.ablation.stage == ShadowAblationStage::Passthrough
+        || !shadow.ablation.use_frame_partition
+    {
+        // Stage 1 (`Passthrough`): raw vanilla baseline with zero Shadow prefix/tail/KV-reuse
+        // injection (`cache_prompt: false`, `n_keep: None`).
+        wire_req.cache_prompt = false;
+        wire_req.n_keep = None;
+        return Ok((wire_req, None));
+    }
+
+    let Some(ref plan) = shadow.partition else {
+        return Ok((wire_req, None));
+    };
+
+    let (stable_prefix, mut dynamic_tail) =
+        assemble_partition_buffers(input, plan, shadow.mediation);
+    project_selected_branches(input, shadow, &mut dynamic_tail, &mut wire_req);
+
+    if !stable_prefix.is_empty() {
+        let mut combined_sys = String::new();
+        if let Some(ref existing) = wire_req.system_prompt {
+            append_section(&mut combined_sys, existing.as_str());
+        }
+        append_section(&mut combined_sys, &stable_prefix);
+        wire_req.system_prompt = Some(PublicText::new(combined_sys));
+    }
+
+    if !dynamic_tail.is_empty() {
+        let (mut combined_ctx, adopted, prev_dropped, prev_max_bytes) =
+            match wire_req.packed_context.take() {
+                Some(existing) => (
+                    existing.text.into_inner(),
+                    existing.adopted,
+                    existing.dropped_over_budget,
+                    existing.effective_max_bytes,
+                ),
+                None => (String::new(), Vec::new(), 0usize, 0usize),
+            };
+        append_section(&mut combined_ctx, &dynamic_tail);
+        let used_bytes = combined_ctx.len();
+        let used_chars = combined_ctx.chars().count();
+        let used_tokens = estimate_prompt_tokens(&combined_ctx) as usize;
+        wire_req.packed_context = Some(PublicPackedContext {
+            text: PublicText::new(combined_ctx),
+            adopted,
+            used_bytes,
+            used_chars,
+            used_tokens,
+            dropped_over_budget: prev_dropped.saturating_add(usize::from(plan.dropped_count)),
+            effective_max_bytes: prev_max_bytes.max(used_bytes),
+        });
+    }
+
+    let full_sys_str = wire_req
+        .system_prompt
+        .as_ref()
+        .map_or("", PublicText::as_str);
+    let effective_digest = fold_prefix_digest(plan.stable_prefix_digest, full_sys_str);
+
+    let derived_n_keep = wire_req
+        .n_keep
+        .or(input.system_prompt_token_estimate)
+        .or_else(|| {
+            if !full_sys_str.is_empty() {
+                Some(estimate_prompt_tokens(full_sys_str))
+            } else if plan.stable_prefix_digest != 0 {
+                Some(plan.stable_prefix_cost.max(1))
+            } else {
+                None
+            }
+        });
+
+    let prefix_hint = if wire_req.dialect == WireDialect::NativeCompletion
+        && effective_digest != 0
+        && matches!(plan.slot_strategy, SlotStrategy::SharedSingleSlot)
+        && let Some(n_keep) = derived_n_keep
+    {
+        Some(PublicStablePrefixHint::new(
+            effective_digest,
+            n_keep,
+            input.shared_kv_slot_id,
+        )?)
+    } else {
+        None
+    };
+
+    Ok((wire_req, prefix_hint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excise_denied_spans_handles_ascii_case_insensitive_and_japanese_utf8_safely() {
+        let (cleaned_en, n_en) = excise_denied_spans(
+            "concise_answer FORBIDDEN_SECRET summary leaked_key ok",
+            "forbidden_secret leaked_key",
+        );
+        assert_eq!(n_en, 2);
+        assert_eq!(cleaned_en, "concise_answer summary ok");
+
+        // Japanese UTF-8 multi-byte span excision without char-boundary panics.
+        let jp_pull = "\u{8981}\u{7D04}\u{3068}\u{79D8}\u{5BC6}\u{9375}\u{306E}\u{8AAC}\u{660E}";
+        let jp_deny = "\u{79D8}\u{5BC6}\u{9375}";
+        let (cleaned_jp, n_jp) = excise_denied_spans(jp_pull, jp_deny);
+        assert_eq!(n_jp, 1);
+        assert_eq!(
+            cleaned_jp,
+            "\u{8981}\u{7D04}\u{3068}\u{306E}\u{8AAC}\u{660E}"
+        );
+        assert!(!cleaned_jp.contains(jp_deny));
+    }
+
+    #[test]
+    fn estimate_prompt_tokens_and_prefix_digest_track_full_system_prompt() {
+        assert_eq!(estimate_prompt_tokens(""), 0);
+        assert_eq!(estimate_prompt_tokens("alpha beta gamma"), 3);
+        assert!(estimate_prompt_tokens("\u{6771}\u{4EAC}\u{306E}\u{5929}\u{6C17}") >= 5);
+        let d1 = fold_prefix_digest(0x1234, "sys-v1");
+        let d2 = fold_prefix_digest(0x1234, "sys-v2");
+        assert_ne!(d1, 0);
+        assert_ne!(d1, d2);
+        assert_eq!(fold_prefix_digest(0, ""), 0);
+    }
+
+    #[test]
+    fn projection_preserves_existing_packed_context_adopted_and_full_system_n_keep() {
+        use liminika_llm::packer::{PackPriority, PackedItemRef};
+        use liminika_llm::wire_error::LoopbackTarget;
+        use liminika_shadow::{ExpansionPolicy, NullContextProvider};
+
+        use crate::shadow_board::{CompositeTurnRequest, ShadowCompositeBoard};
+
+        let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+        let mut req = PublicCompletionRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            PublicText::new("question"),
+        );
+        req.system_prompt = Some(PublicText::new(
+            "long base system policy words one two three",
+        ));
+        req.packed_context = Some(PublicPackedContext {
+            text: PublicText::new("existing_guard"),
+            adopted: vec![PackedItemRef {
+                id: 99,
+                priority: PackPriority::GuardRequired,
+                score: 1.0,
+                byte_len: 14,
+                char_len: 14,
+                token_len: 1,
+            }],
+            used_bytes: 14,
+            used_chars: 14,
+            used_tokens: 1,
+            dropped_over_budget: 1,
+            effective_max_bytes: 256,
+        });
+        let anchor = ShadowLaneFragment::parse_public("anchor_extra").expect("anchor");
+        let pull = ShadowLaneFragment::parse_public("pull_tail").expect("pull");
+        let mut input = ShadowLlamaTurnInput::new(req);
+        input.anchor = Some(anchor.clone());
+        input.pull = Some(pull.clone());
+
+        let mut board = ShadowCompositeBoard::new(
+            ExpansionPolicy::DEFAULT,
+            ShadowAblationStage::FramePartition,
+        )
+        .expect("board");
+        let comp_req = CompositeTurnRequest {
+            ablation: Some(ShadowAblationStage::FramePartition),
+            anchor_fragment: Some(anchor.fragment()),
+            pull_fragment: Some(pull.fragment()),
+            ..CompositeTurnRequest::default()
+        };
+        let outcome = board
+            .step_public(&comp_req, &NullContextProvider)
+            .expect("step");
+        let (wire_req, hint) = project_shadow_plan_to_request(&input, &outcome).expect("project");
+        let packed = wire_req.packed_context.expect("packed");
+        assert_eq!(packed.adopted.len(), 1);
+        assert_eq!(packed.adopted[0].id, 99);
+        assert!(packed.effective_max_bytes >= 256);
+        let hint = hint.expect("prefix hint");
+        // Full system prompt has 7 base words + 1 anchor word = 8 tokens (> anchor alone = 1).
+        assert!(hint.n_keep >= 8);
+    }
+}

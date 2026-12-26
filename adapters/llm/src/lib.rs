@@ -36,6 +36,7 @@ pub mod corpus;
 pub mod diagnostics;
 /// Zero-external-dependency HTTP/1.1 (`Connection: close`) + Chunked + SSE framing engine.
 pub mod http;
+mod json_event;
 /// Zero-DOM RFC 8259 streaming JSON extractor for `/completion` and `/v1/chat/completions`.
 pub mod json_stream;
 /// End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> adapter` standalone LLM kernel adapter and lightweight
@@ -61,6 +62,7 @@ pub mod stream_arbiter;
 /// Type-safe request boundaries (`PublicCompletionRequest`, `LoopbackConfinedRequest`,
 /// `ConfinedWireBody`, `ConfinedAuthToken`) and RFC 8259 JSON request encoder.
 pub mod wire;
+mod wire_controls;
 /// Pure `R1` zero-secret protocol errors, wire dialects, and numeric loopback target validation.
 pub mod wire_error;
 

@@ -787,7 +787,13 @@ impl StreamArbiter {
         let action = self
             .downward
             .interpret_decision(&decision, &directive, sink);
-        if matches!(action, ArbiterAction::Continue) {
+        // Only commit accepted text once the token is clean and not inside a distress hold
+        // window (`trigger_hold_tokens > 1`), preventing unstable hold tokens from leaking into
+        // `AppendPartialPrefix` rewind prefixes (`AUD-14`).
+        if matches!(action, ArbiterAction::Continue)
+            && !upward.signal_distressed
+            && self.downward.distress_streak == 0
+        {
             self.upward.commit_accepted_text();
         }
         ArbiterStepOutput {
@@ -868,6 +874,12 @@ impl StreamArbiter {
             );
         }
         self.upward.reset_attempt();
+        // Reset per-attempt kernel pressure/bound contraction while preserving monotonic `epoch_id`
+        // so clean recovery tokens on the repacked attempt are not spuriously aborted by stale
+        // aborted-attempt EMA pressure.
+        let epoch = self.state.epoch_id;
+        self.state = KernelState::new(0, 0);
+        self.state.epoch_id = epoch;
         outcome
     }
 
@@ -877,6 +889,9 @@ impl StreamArbiter {
         self.upward.reset_attempt();
         self.downward.distress_streak = 0;
         self.downward.rewinds_used = 0;
+        let epoch = self.state.epoch_id;
+        self.state = KernelState::new(0, 0);
+        self.state.epoch_id = epoch;
     }
 
     /// Borrows the current incremental [`StreamSketcher`] state.

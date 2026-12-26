@@ -254,6 +254,65 @@ fn replay_six_real_llama_server_dialects_and_fail_closed_anomalies() {
     .expect("negative slot parses as inconsistent");
     assert!(!neg_sum.id_slot_consistent);
     assert_eq!(neg_sum.observed_id_slot, None);
+
+    // AUD-27(1): Intermediate `id_slot: -1` settling to `0` is consistent `Some(0)`, while
+    // regression `0 -> -1` fails closed as inconsistent `None`.
+    let settle_wire = concat!(
+        "HTTP/1.1 200 OK\r\n\r\n",
+        "data: {\"content\":\"\u{65E5}\",\"stop\":false,\"id_slot\":-1,\"timings\":{\"prompt_ms\":null},",
+        "\"completion_probabilities\":[{\"prob\":0.95,\"top_probs\":[{\"content\":\"\u{65E5}\",\"prob\":0.95}]}]}\n\n",
+        "data: {\"content\":\"\u{672C}\",\"stop\":true,\"id_slot\":0,\"tokens_cached\":12,\"tokens_predicted\":2}\n\n",
+    );
+    struct OneByteReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl std::io::Read for OneByteReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+    let mut split_reader = OneByteReader {
+        data: settle_wire.as_bytes(),
+        pos: 0,
+    };
+    let mut joined = String::new();
+    let mut saw_probs = 0usize;
+    let settle_sum = stream_http_sse::<_, WireProtocolError, _>(
+        &mut split_reader,
+        WireDialect::NativeCompletion,
+        64 * 1024,
+        |ev| {
+            joined.push_str(&ev.text);
+            saw_probs += ev.top_candidates.len();
+            Ok(StreamControl::Continue)
+        },
+    )
+    .expect("1-byte split golden wire with intermediate id_slot:-1 settles cleanly");
+    assert_eq!(joined, "\u{65E5}\u{672C}");
+    assert_eq!(saw_probs, 1);
+    assert!(settle_sum.id_slot_consistent);
+    assert_eq!(settle_sum.observed_id_slot, Some(0));
+
+    let regress_wire = concat!(
+        "HTTP/1.1 200 OK\r\n\r\n",
+        "data: {\"content\":\"a\",\"stop\":false,\"id_slot\":0}\n\n",
+        "data: {\"content\":\"b\",\"stop\":true,\"id_slot\":-1}\n\n",
+    );
+    let regress_sum = stream_http_sse::<_, WireProtocolError, _>(
+        &mut Cursor::new(regress_wire.as_bytes()),
+        WireDialect::NativeCompletion,
+        64 * 1024,
+        |_| Ok(StreamControl::Continue),
+    )
+    .expect("slot regression parses as inconsistent");
+    assert!(!regress_sum.id_slot_consistent);
+    assert_eq!(regress_sum.observed_id_slot, None);
 }
 
 #[test]

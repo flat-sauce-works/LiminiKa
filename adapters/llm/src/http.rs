@@ -149,10 +149,25 @@ fn read_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<
 }
 
 #[inline]
-fn observe_stream_id_slot(summary: &mut StreamCompletionSummary, raw_slot: Option<i64>) {
+fn observe_stream_id_slot(
+    summary: &mut StreamCompletionSummary,
+    saw_unassigned_slot: &mut bool,
+    raw_slot: Option<i64>,
+) {
     let Some(slot) = raw_slot else {
         return;
     };
+    if slot == -1 {
+        *saw_unassigned_slot = true;
+        // Real llama-server may emit `"id_slot": -1` on intermediate chunks before slot
+        // assignment settles; preserve `id_slot_consistent` unless a non-negative slot was
+        // already established and later regressed to `-1`.
+        if summary.observed_id_slot.is_some() {
+            summary.id_slot_consistent = false;
+            summary.observed_id_slot = None;
+        }
+        return;
+    }
     let Ok(slot_u32) = u32::try_from(slot) else {
         summary.id_slot_consistent = false;
         summary.observed_id_slot = None;
@@ -168,6 +183,13 @@ fn observe_stream_id_slot(summary: &mut StreamCompletionSummary, raw_slot: Optio
             summary.id_slot_consistent = false;
             summary.observed_id_slot = None;
         }
+    }
+}
+
+#[inline]
+fn finalize_stream_id_slot(summary: &mut StreamCompletionSummary, saw_unassigned_slot: bool) {
+    if saw_unassigned_slot && summary.observed_id_slot.is_none() {
+        summary.id_slot_consistent = false;
     }
 }
 
@@ -270,6 +292,7 @@ where
 
     let close_delimited = head.framing == BodyFraming::CloseDelimited;
     let mut stop_close_delimited = false;
+    let mut saw_unassigned_slot = false;
     let mut raw_buf = ScrubStack::<1024>::zeroed();
     loop {
         let n = body_reader
@@ -290,15 +313,17 @@ where
             {
                 stop_close_delimited = true;
             }
-            observe_stream_id_slot(&mut summary, ev.id_slot);
+            observe_stream_id_slot(&mut summary, &mut saw_unassigned_slot, ev.id_slot);
             summary.events_emitted = summary.events_emitted.saturating_add(1);
             on_event(ev)
         })?;
         if control == StreamControl::AbortEarly {
             summary.aborted_early = true;
+            finalize_stream_id_slot(&mut summary, saw_unassigned_slot);
             return Ok(summary);
         }
         if stop_close_delimited {
+            finalize_stream_id_slot(&mut summary, saw_unassigned_slot);
             return Ok(summary);
         }
     }
@@ -307,12 +332,13 @@ where
         if ev.finish_reason.is_some() || ev.is_done_marker {
             summary.saw_terminal_marker = true;
         }
-        observe_stream_id_slot(&mut summary, ev.id_slot);
+        observe_stream_id_slot(&mut summary, &mut saw_unassigned_slot, ev.id_slot);
         summary.events_emitted = summary.events_emitted.saturating_add(1);
         on_event(ev)
     })?;
     if final_control == StreamControl::AbortEarly {
         summary.aborted_early = true;
+        finalize_stream_id_slot(&mut summary, saw_unassigned_slot);
         return Ok(summary);
     }
 
@@ -321,6 +347,7 @@ where
             HttpError::IncompleteStream,
         )));
     }
+    finalize_stream_id_slot(&mut summary, saw_unassigned_slot);
     Ok(summary)
 }
 

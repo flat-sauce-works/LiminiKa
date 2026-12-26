@@ -12,15 +12,13 @@
 use core::fmt;
 
 use liminika_liminal::{Lacuna, LogicalEpoch, TensionKind};
-use liminika_llm::confinement::{
-    ConfinedText, PackScope, PublicText, REDACTED_LABEL, scrub_string_capacity,
-};
+use liminika_llm::confinement::{ConfinedText, PackScope, PublicText, REDACTED_LABEL};
 use liminika_llm::diagnostics::{
     DiagnosticEventCode, EventSink, LatencyPressureConfig, LatencyPressureFilter,
     LatencyPressureSample, SanitizedEvent,
 };
 use liminika_llm::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
-use liminika_llm::json_stream::TokenEvent;
+use liminika_llm::json_stream::{ServerTimings, TokenEvent};
 use liminika_llm::packer::{PackCandidate, ScopedPackOutcome};
 use liminika_llm::stream_arbiter::{ArbiterAction, StreamArbiter};
 use liminika_llm::wire::{
@@ -150,9 +148,10 @@ pub struct PublicArbitratedTurnInput<'a> {
 
 /// Outcome returned by [`LlamaSidecarClient`] after completing a strictly public turn
 /// (`run_public_turn` or `run_public_arbitrated_turn`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PublicTurnResult {
-    /// Final accumulated public response text from the completing attempt.
+    /// Final accumulated public response text from the completing attempt (including preserved
+    /// accepted prefixes when [`CompletionResumeMode::AppendPartialPrefix`] rewound).
     pub text: String,
     /// Number of HTTP attempts executed (including transient retries and stream-arbiter rewinds).
     pub attempts: u8,
@@ -168,6 +167,11 @@ pub struct PublicTurnResult {
     pub kv_prefix_reused: bool,
     /// Cumulative bounded candidate token alternatives decoded across the completing attempt.
     pub top_candidates_observed: u32,
+    /// Latest finite server-reported timing and cache metrics from the completing attempt.
+    pub server_timings: Option<ServerTimings>,
+    /// Last finite selected-token log-probability quantized in pure-integer milli-nats
+    /// (`round(logprob * 1000)`), keeping `liminika-llama` strictly `zero_float`.
+    pub last_token_logprob_milli: Option<i32>,
 }
 
 /// Move-only outcome returned by [`LlamaSidecarClient::run_confined_turn`].
@@ -446,34 +450,49 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         let force_no_cache = prepared.force_no_cache;
         let permit_slot = LoopbackAttemptPermit::Public(permit);
         let outcome = if self.auth_token.is_some() {
-            let wire_body = effective_req.encode_confined_wire_body(force_no_cache)?;
-            let res = self.execute_with_bounded_retry(
+            let wire_body = match effective_req.encode_confined_wire_body(force_no_cache) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.public_kv_prefix.invalidate();
+                    return Err(LlamaClientError::from(err));
+                }
+            };
+            let res = self.execute_with_bounded_retry_public(
                 endpoint,
                 OutboundPayload::Confined(&wire_body),
                 permit_slot,
                 effective_req.dialect,
-                PackScope::PublicOnly,
                 sink,
             );
             drop(wire_body);
             res
         } else {
-            let body = effective_req.encode_json_body(force_no_cache)?;
-            self.execute_with_bounded_retry(
+            let body = match effective_req.encode_json_body(force_no_cache) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.public_kv_prefix.invalidate();
+                    return Err(LlamaClientError::from(err));
+                }
+            };
+            self.execute_with_bounded_retry_public(
                 endpoint,
                 OutboundPayload::Plain(&body),
                 permit_slot,
                 effective_req.dialect,
-                PackScope::PublicOnly,
                 sink,
             )
         };
-        let (text, attempts, timing, top_candidates_observed) = match outcome {
+        let (
+            text,
+            attempts,
+            timing,
+            top_candidates_observed,
+            server_timings,
+            last_token_logprob_milli,
+        ) = match outcome {
             Ok(v) => v,
             Err(err) => {
-                if prefix_hint.is_some() {
-                    self.public_kv_prefix.invalidate();
-                }
+                self.public_kv_prefix.invalidate();
                 return Err(err);
             }
         };
@@ -499,6 +518,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             cache_prompt_forced_off: force_no_cache || !effective_req.cache_prompt,
             kv_prefix_reused: prepared.kv_prefix_reused,
             top_candidates_observed,
+            server_timings,
+            last_token_logprob_milli,
         })
     }
 
@@ -545,18 +566,19 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         ));
 
         let (inference_permit, mut erase_permit) = permit.split_for_turn();
-        let outcome = self.execute_with_bounded_retry(
+        let mut last_observed_slot: Option<u32> = None;
+        let outcome = self.execute_with_bounded_retry_confined(
             endpoint,
             OutboundPayload::Confined(&body),
             LoopbackAttemptPermit::ConfinedInference(inference_permit),
             request.dialect,
-            PackScope::LocalInclusive,
+            &mut last_observed_slot,
             sink,
         );
         drop(body);
 
         let observed_slot = match &outcome {
-            Ok((_, _, timing, _)) if timing.stream.id_slot_consistent => {
+            Ok((_, _, timing)) if timing.stream.id_slot_consistent => {
                 timing.stream.observed_id_slot
             }
             _ => None,
@@ -565,14 +587,17 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             && observed_slot == request.dedicated_slot_id
             && matches!(
                 &outcome,
-                Ok((_, _, timing, _)) if timing.stream.id_slot_consistent
+                Ok((_, _, timing)) if timing.stream.id_slot_consistent
             );
         let allow_clear = !self.kv_taint_permanent
             && request.dialect == WireDialect::NativeCompletion
             && slot_verified;
 
+        // Best-effort cleanup slot includes any server-reported non-negative slot observed prior
+        // to a mid-stream failure (`AUD-15`), while `allow_clear` stays strictly `false`.
+        let cleanup_slot = observed_slot.or(last_observed_slot);
         if let Some(slot_id) = request.dedicated_slot_id {
-            if let Some(actual_slot) = observed_slot
+            if let Some(actual_slot) = cleanup_slot
                 && actual_slot != slot_id
             {
                 let secondary = erase_permit.take_secondary_erase_permit();
@@ -585,13 +610,14 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             } else {
                 self.try_erase_kv_slot(endpoint, slot_id, allow_clear, erase_permit, sink);
             }
-        } else if let Some(actual_slot) = observed_slot {
-            // Even when no dedicated slot was pre-assigned, best-effort erase the server-assigned
-            // KV slot while preserving the fail-closed KV taint latch (`allow_clear = false`).
+        } else if let Some(actual_slot) = cleanup_slot {
+            // Even when no dedicated slot was pre-assigned (or the stream aborted mid-flight),
+            // best-effort erase the server-assigned KV slot while preserving the fail-closed KV
+            // taint latch (`allow_clear = false`).
             self.try_erase_kv_slot(endpoint, actual_slot, false, erase_permit, sink);
         }
 
-        let (text, attempts, timing, _) = outcome?;
+        let (text, attempts, timing) = outcome?;
         let sample = self.record_latency(
             timing.ttft_ms,
             timing.mean_itl_ms,
@@ -600,7 +626,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             sink,
         );
         Ok(ConfinedTurnResult {
-            text: ConfinedText::new(text),
+            text,
             attempts,
             rewinds_performed: 0,
             latency_sample: sample,
@@ -684,27 +710,61 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let plain_body = if self.auth_token.is_some() {
                 None
             } else {
-                Some(active_req.encode_json_body(force_no_cache)?)
+                match active_req.encode_json_body(force_no_cache) {
+                    Ok(b) => Some(b),
+                    Err(err) => {
+                        self.public_kv_prefix.invalidate();
+                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                        return Err(LlamaClientError::from(err));
+                    }
+                }
             };
             let confined_body = if self.auth_token.is_some() {
-                Some(active_req.encode_confined_wire_body(force_no_cache)?)
+                match active_req.encode_confined_wire_body(force_no_cache) {
+                    Ok(b) => Some(b),
+                    Err(err) => {
+                        self.public_kv_prefix.invalidate();
+                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                        return Err(LlamaClientError::from(err));
+                    }
+                }
             } else {
                 None
             };
             let payload = match (&plain_body, &confined_body) {
                 (Some(b), _) => OutboundPayload::Plain(b),
                 (_, Some(c)) => OutboundPayload::Confined(c),
-                (None, None) => return Err(LlamaClientError::InvalidRequest),
+                (None, None) => {
+                    self.public_kv_prefix.invalidate();
+                    return Err(LlamaClientError::InvalidRequest);
+                }
             };
             let mut retry_idx = 0u8;
             let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
-            let (accumulated, pending_repack, fail_closed, timing, top_candidates_observed) = loop {
+            let (
+                accumulated,
+                pending_repack,
+                fail_closed,
+                timing,
+                top_candidates_observed,
+                server_timings,
+                last_token_logprob_milli,
+            ) = loop {
                 total_attempts = total_attempts.saturating_add(1);
                 let mut accumulated = String::new();
                 let mut pending_repack = None;
                 let mut fail_closed = false;
                 let mut cand_count = 0u32;
-                let attempt_permit = take_next_attempt_permit(&mut permit_slot)?;
+                let mut latest_timings: Option<ServerTimings> = None;
+                let mut last_logprob_milli: Option<i32> = None;
+                let attempt_permit = match take_next_attempt_permit(&mut permit_slot) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.public_kv_prefix.invalidate();
+                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                        return Err(err);
+                    }
+                };
 
                 let res = self.send_sse_attempt(
                     endpoint,
@@ -712,15 +772,24 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     attempt_permit,
                     active_req.dialect,
                     &mut |ev| {
-                        if ev.is_done_marker {
+                        let ev_guard = ScrubTokenEventGuard(ev);
+                        let ev_ref = &ev_guard.0;
+                        if let Some(t) = ev_ref.timings {
+                            latest_timings = Some(t);
+                        }
+                        if let Some(lp) = ev_ref.logprob_milli_nats() {
+                            last_logprob_milli = Some(lp);
+                        }
+                        if ev_ref.is_done_marker {
                             return Ok(StreamControl::Continue);
                         }
-                        cand_count = cand_count
-                            .saturating_add(ev.top_candidates.len().min(u32::MAX as usize) as u32);
-                        let step = arbiter.step_token(&ev, false, sink);
+                        cand_count = cand_count.saturating_add(
+                            ev_ref.top_candidates.len().min(u32::MAX as usize) as u32,
+                        );
+                        let step = arbiter.step_token(ev_ref, false, sink);
                         match step.action {
                             ArbiterAction::Continue => {
-                                accumulated.push_str(&ev.text);
+                                accumulated.push_str(&ev_ref.text);
                                 Ok(StreamControl::Continue)
                             }
                             ArbiterAction::EarlyAbortAndRepack(hint) => {
@@ -735,14 +804,22 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     },
                 );
                 match res {
-                    Ok(t) => break (accumulated, pending_repack, fail_closed, t, cand_count),
+                    Ok(t) => {
+                        break (
+                            accumulated,
+                            pending_repack,
+                            fail_closed,
+                            t,
+                            cand_count,
+                            latest_timings,
+                            last_logprob_milli,
+                        );
+                    }
                     Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
                         if matches!(status, 429 | 503) =>
                     {
                         if retry_idx >= max_retries {
-                            if prefix_hint.is_some() {
-                                self.public_kv_prefix.invalidate();
-                            }
+                            self.public_kv_prefix.invalidate();
                             let _ =
                                 self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                             return Err(LlamaClientError::RetryBudgetExhausted {
@@ -752,9 +829,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                         retry_idx = retry_idx.saturating_add(1);
                     }
                     Err(err) => {
-                        if prefix_hint.is_some() {
-                            self.public_kv_prefix.invalidate();
-                        }
+                        self.public_kv_prefix.invalidate();
                         let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                         return Err(err);
                     }
@@ -771,16 +846,14 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             );
 
             if fail_closed {
-                if prefix_hint.is_some() {
-                    self.public_kv_prefix.invalidate();
-                }
+                self.public_kv_prefix.invalidate();
                 return Err(LlamaClientError::FailClosedAborted);
             }
             if let Some(repack_hint) = pending_repack {
                 rewinds_performed = rewinds_performed.saturating_add(1);
-                // Strictly use `accepted_text()` (tokens cleared by `ArbiterAction::Continue`) so
-                // the offending abort token is never re-injected, and accumulate across rewinds
-                // so a second rewind never drops accepted prefix from earlier attempts.
+                // Strictly use `accepted_text()` (tokens cleared by `ArbiterAction::Continue`
+                // outside distress hold windows) so neither unstable hold tokens nor offending
+                // abort tokens are re-injected (`AUD-14`).
                 let clean_partial = arbiter.upward().accepted_text();
                 if !clean_partial.is_empty() {
                     accepted_prefix.push_str(clean_partial);
@@ -792,6 +865,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     sink,
                 );
                 let ScopedPackOutcome::Public { context, .. } = repacked else {
+                    self.public_kv_prefix.invalidate();
                     return Err(LlamaClientError::InvalidRequest);
                 };
                 active_req.packed_context = Some(context);
@@ -810,7 +884,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                             )
                         }
                         None => {
-                            format!("{}\n{}", base_request.user_prompt.as_str(), accepted_prefix)
+                            format!("{}{}", base_request.user_prompt.as_str(), accepted_prefix)
                         }
                     };
                     active_req.user_prompt = PublicText::new(combined);
@@ -824,8 +898,16 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 timing.stream.id_slot_consistent,
                 self.kv_tainted_by_confined,
             );
+            let final_text = if self.config.resume_mode == CompletionResumeMode::AppendPartialPrefix
+                && active_req.dialect == WireDialect::NativeCompletion
+                && !accepted_prefix.is_empty()
+            {
+                format!("{accepted_prefix}{accumulated}")
+            } else {
+                accumulated
+            };
             return Ok(PublicTurnResult {
-                text: accumulated,
+                text: final_text,
                 attempts: total_attempts,
                 rewinds_performed,
                 latency_sample: sample,
@@ -833,6 +915,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 cache_prompt_forced_off: force_no_cache || !active_req.cache_prompt,
                 kv_prefix_reused: prepared.kv_prefix_reused,
                 top_candidates_observed,
+                server_timings,
+                last_token_logprob_milli,
             });
         }
     }
@@ -865,53 +949,128 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         )
     }
 
-    fn execute_with_bounded_retry<S: EventSink>(
+    fn execute_with_bounded_retry_public<S: EventSink>(
         &mut self,
         endpoint: LoopbackEndpoint,
         payload: OutboundPayload<'_>,
         permit: LoopbackAttemptPermit,
         dialect: WireDialect,
-        scope: PackScope,
         sink: &mut S,
-    ) -> Result<(String, u8, TransportTurnTiming, u32), LlamaClientError> {
+    ) -> Result<PublicRetryCapture, LlamaClientError> {
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
-        let scrub_on_err = scope == PackScope::LocalInclusive;
         let mut permit_slot = Some(permit);
         let mut attempt = 0u8;
         loop {
             attempt = attempt.saturating_add(1);
-            let mut text = PartialTextGuard::new(scrub_on_err);
+            let mut text = String::new();
             let mut cand_count = 0u32;
-            let attempt_permit = take_next_attempt_permit(&mut permit_slot)?;
+            let mut latest_timings: Option<ServerTimings> = None;
+            let mut last_logprob_milli: Option<i32> = None;
+            let attempt_permit = match take_next_attempt_permit(&mut permit_slot) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                    return Err(err);
+                }
+            };
             let res =
-                self.send_sse_attempt(endpoint, payload, attempt_permit, dialect, &mut |mut ev| {
-                    if !ev.is_done_marker {
-                        text.push_str(&ev.text);
-                        if !scrub_on_err {
-                            cand_count = cand_count.saturating_add(
-                                ev.top_candidates.len().min(u32::MAX as usize) as u32,
-                            );
-                        }
+                self.send_sse_attempt(endpoint, payload, attempt_permit, dialect, &mut |ev| {
+                    let ev_guard = ScrubTokenEventGuard(ev);
+                    let ev_ref = &ev_guard.0;
+                    if let Some(t) = ev_ref.timings {
+                        latest_timings = Some(t);
                     }
-                    if scrub_on_err {
-                        ev.scrub();
+                    if let Some(lp) = ev_ref.logprob_milli_nats() {
+                        last_logprob_milli = Some(lp);
+                    }
+                    if !ev_ref.is_done_marker {
+                        text.push_str(&ev_ref.text);
+                        cand_count = cand_count.saturating_add(
+                            ev_ref.top_candidates.len().min(u32::MAX as usize) as u32,
+                        );
                     }
                     Ok(StreamControl::Continue)
                 });
             match res {
-                Ok(timing) => return Ok((text.into_string(), attempt, timing, cand_count)),
+                Ok(timing) => {
+                    return Ok((
+                        text,
+                        attempt,
+                        timing,
+                        cand_count,
+                        latest_timings,
+                        last_logprob_milli,
+                    ));
+                }
                 Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
                     if matches!(status, 429 | 503) =>
                 {
                     if attempt > max_retries {
-                        let _ = self.record_latency(None, None, true, scope, sink);
+                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                         return Err(LlamaClientError::RetryBudgetExhausted {
                             last_status: status,
                         });
                     }
                 }
                 Err(err) => {
-                    let _ = self.record_latency(None, None, true, scope, sink);
+                    let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn execute_with_bounded_retry_confined<S: EventSink>(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        payload: OutboundPayload<'_>,
+        permit: LoopbackAttemptPermit,
+        dialect: WireDialect,
+        last_observed_slot: &mut Option<u32>,
+        sink: &mut S,
+    ) -> Result<(ConfinedText, u8, TransportTurnTiming), LlamaClientError> {
+        let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
+        let mut permit_slot = Some(permit);
+        let mut attempt = 0u8;
+        loop {
+            attempt = attempt.saturating_add(1);
+            let mut text = ConfinedText::empty();
+            let attempt_permit = match take_next_attempt_permit(&mut permit_slot) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = self.record_latency(None, None, true, PackScope::LocalInclusive, sink);
+                    return Err(err);
+                }
+            };
+            let res =
+                self.send_sse_attempt(endpoint, payload, attempt_permit, dialect, &mut |ev| {
+                    let ev_guard = ScrubTokenEventGuard(ev);
+                    let ev_ref = &ev_guard.0;
+                    if let Some(raw_slot) = ev_ref.id_slot
+                        && let Ok(slot_u32) = u32::try_from(raw_slot)
+                    {
+                        *last_observed_slot = Some(slot_u32);
+                    }
+                    if !ev_ref.is_done_marker {
+                        text.push_str_scrubbing(&ev_ref.text);
+                    }
+                    Ok(StreamControl::Continue)
+                });
+            match res {
+                Ok(timing) => return Ok((text, attempt, timing)),
+                Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
+                    if matches!(status, 429 | 503) =>
+                {
+                    if attempt > max_retries {
+                        let _ =
+                            self.record_latency(None, None, true, PackScope::LocalInclusive, sink);
+                        return Err(LlamaClientError::RetryBudgetExhausted {
+                            last_status: status,
+                        });
+                    }
+                }
+                Err(err) => {
+                    let _ = self.record_latency(None, None, true, PackScope::LocalInclusive, sink);
                     return Err(err);
                 }
             }
@@ -1057,48 +1216,25 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     }
 }
 
+type PublicRetryCapture = (
+    String,
+    u8,
+    TransportTurnTiming,
+    u32,
+    Option<ServerTimings>,
+    Option<i32>,
+);
+
 #[derive(Clone, Copy)]
 enum OutboundPayload<'a> {
     Plain(&'a [u8]),
     Confined(&'a ConfinedWireBody),
 }
 
-struct PartialTextGuard(String, bool);
+struct ScrubTokenEventGuard(TokenEvent);
 
-impl PartialTextGuard {
-    #[inline]
-    fn new(scrub_on_drop: bool) -> Self {
-        Self(String::new(), scrub_on_drop)
-    }
-
-    fn push_str(&mut self, fragment: &str) {
-        if self.1 && self.0.len().saturating_add(fragment.len()) > self.0.capacity() {
-            let next_cap = self
-                .0
-                .capacity()
-                .saturating_mul(2)
-                .max(self.0.len().saturating_add(fragment.len()));
-            let mut grown = String::with_capacity(next_cap);
-            grown.push_str(&self.0);
-            grown.push_str(fragment);
-            let mut old = core::mem::replace(&mut self.0, grown);
-            scrub_string_capacity(&mut old);
-        } else {
-            self.0.push_str(fragment);
-        }
-    }
-
-    #[inline]
-    fn into_string(mut self) -> String {
-        self.1 = false;
-        core::mem::take(&mut self.0)
-    }
-}
-
-impl Drop for PartialTextGuard {
+impl Drop for ScrubTokenEventGuard {
     fn drop(&mut self) {
-        if self.1 {
-            scrub_string_capacity(&mut self.0);
-        }
+        self.0.scrub();
     }
 }

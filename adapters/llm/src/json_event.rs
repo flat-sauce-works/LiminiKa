@@ -1,0 +1,230 @@
+// name: adapters/llm/src/json_event.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Streaming token event data types, full-capacity drop-scrubbing, and multi-subtoken
+//! probability aggregation for [`crate::json_stream`] (`0 std::net`, `0 unsafe`, WASM).
+
+use crate::confinement::scrub_string_capacity;
+
+/// Hard JSON object/array nesting ceiling enforced on every streaming chunk.
+pub const MAX_JSON_DEPTH: usize = 32;
+
+/// Maximum top-K logprob and candidate-token entries retained per token event.
+pub const MAX_TOP_LOGPROBS: usize = 20;
+
+/// Maximum UTF-8 byte length retained per candidate token string (`64 B`, DoS defense).
+pub const MAX_CANDIDATE_TOKEN_BYTES: usize = 64;
+
+/// Bounded candidate token alternative decoded from top-K logprob metadata (`<= 64 B`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateToken {
+    /// Candidate token UTF-8 string clamped cleanly to `<= MAX_CANDIDATE_TOKEN_BYTES`.
+    pub token: String,
+    /// Finite natural log-probability of this candidate token.
+    pub logprob: f64,
+}
+
+impl CandidateToken {
+    /// Overwrites the candidate token string across its full allocated heap capacity (`0 unsafe`)
+    /// and zeroes the scalar log-probability.
+    pub fn scrub(&mut self) {
+        scrub_string_capacity(&mut self.token);
+        self.logprob = 0.0;
+        let _ = core::hint::black_box(self.logprob);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for CandidateToken {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
+
+/// Normalized terminal completion reason decoded from either supported dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FinishReason {
+    /// Model emitted a natural stop token or stop sequence.
+    Stop,
+    /// Generation reached the requested token limit.
+    Length,
+    /// Downstream server content filter halted generation.
+    ContentFilter,
+    /// Downstream server stopped to request tool invocation.
+    ToolCalls,
+    /// Any other non-null server-specific terminal reason.
+    Other,
+}
+
+/// Finite server-reported timing and cache metrics decoded from a native completion response.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ServerTimings {
+    /// Prompt evaluation wall time in milliseconds.
+    pub prompt_ms: Option<f64>,
+    /// Token generation wall time in milliseconds.
+    pub predicted_ms: Option<f64>,
+    /// Mean milliseconds per generated token.
+    pub predicted_per_token_ms: Option<f64>,
+    /// Mean generated tokens per second.
+    pub predicted_per_second: Option<f64>,
+    /// Number of prompt tokens served from the server KV cache (`"tokens_cached"` / `"cache_n"`).
+    pub tokens_cached: Option<u32>,
+    /// Number of generated tokens reported by the server (`"tokens_predicted"` / `"predicted_n"`).
+    pub tokens_predicted: Option<u32>,
+    /// `true` when the server flagged context truncation (`"truncated"`).
+    pub truncated: Option<bool>,
+}
+
+/// Normalized single-chunk streaming event extracted without a JSON DOM tree.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TokenEvent {
+    /// Incremental UTF-8 text fragment emitted for this token chunk.
+    pub text: String,
+    /// Selected token log-probability when supplied by the server.
+    pub logprob: Option<f64>,
+    /// Top-K candidate log-probabilities (`<= MAX_TOP_LOGPROBS`) for entropy/margin analysis.
+    pub top_logprobs: Vec<f64>,
+    /// Bounded top-K candidate token strings paired with finite logprobs (`<= MAX_TOP_LOGPROBS`,
+    /// each token string `<= MAX_CANDIDATE_TOKEN_BYTES`).
+    pub top_candidates: Vec<CandidateToken>,
+    /// Terminal completion reason when this chunk closes the stream.
+    pub finish_reason: Option<FinishReason>,
+    /// `true` when synthesized from an SSE `data: [DONE]` sentinel.
+    pub is_done_marker: bool,
+    /// Optional server-reported KV slot identifier (`"id_slot"` or `"slot_id"`), including `-1`.
+    pub id_slot: Option<i64>,
+    /// Optional finite server-reported timing telemetry (`"timings"`).
+    pub timings: Option<ServerTimings>,
+}
+
+impl TokenEvent {
+    /// Quantizes [`Self::logprob`] into pure-integer milli-nats (`round(logprob * 1000)`) clamped
+    /// to `i32` so downstream `zero_float` crates can inspect token confidence without `f64`.
+    #[inline]
+    #[must_use]
+    pub fn logprob_milli_nats(&self) -> Option<i32> {
+        let lp = self.logprob?;
+        if !lp.is_finite() {
+            return None;
+        }
+        let scaled = (lp * 1_000.0).round();
+        if !scaled.is_finite() {
+            return None;
+        }
+        Some(scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+    }
+
+    /// Overwrites owned token text, top-logprob scalars, and all candidate token string buffers
+    /// with zeroes across their full allocated capacity (`0 unsafe`) so confined response
+    /// fragments leave no residual bytes in `len..capacity` on drop.
+    pub fn scrub(&mut self) {
+        scrub_string_capacity(&mut self.text);
+        let lp_cap = self.top_logprobs.capacity();
+        if lp_cap > 0 {
+            self.top_logprobs.resize(lp_cap, 0.0);
+            self.top_logprobs.fill(0.0);
+            let _ = core::hint::black_box(self.top_logprobs.as_mut_slice());
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        self.top_logprobs.clear();
+        for cand in &mut self.top_candidates {
+            cand.scrub();
+        }
+        let cand_cap = self.top_candidates.capacity();
+        self.top_candidates.clear();
+        if cand_cap > 0 {
+            self.top_candidates
+                .resize_with(cand_cap, || CandidateToken {
+                    token: String::new(),
+                    logprob: 0.0,
+                });
+            let _ = core::hint::black_box(self.top_candidates.as_mut_slice());
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            self.top_candidates.clear();
+        }
+        self.logprob = None;
+        let _ = core::hint::black_box(self.logprob);
+    }
+}
+
+#[inline]
+pub(crate) fn normalize_neg_zero(val: f64) -> f64 {
+    if val == 0.0 { 0.0 } else { val }
+}
+
+#[inline]
+pub(crate) fn prob_to_logprob(p: f64) -> Option<f64> {
+    if !p.is_finite() || p <= 0.0 || p > 1.0 + 1e-6 {
+        return None;
+    }
+    let lp = p.min(1.0).ln();
+    if lp.is_finite() {
+        Some(normalize_neg_zero(lp))
+    } else {
+        None
+    }
+}
+
+fn distribution_margin_score(top_logprobs: &[f64]) -> (usize, f64) {
+    let mut best1 = f64::NEG_INFINITY;
+    let mut best2 = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    for &lp in top_logprobs {
+        if !lp.is_finite() {
+            continue;
+        }
+        count += 1;
+        if lp >= best1 {
+            best2 = best1;
+            best1 = lp;
+        } else if lp > best2 {
+            best2 = lp;
+        }
+    }
+    if count >= 2 {
+        (2, (best1 - best2).max(0.0))
+    } else if count == 1 {
+        (1, best1)
+    } else {
+        (0, f64::INFINITY)
+    }
+}
+
+pub(crate) fn merge_subtoken_probs(dst: &mut TokenEvent, sub: &mut TokenEvent) {
+    match (dst.logprob, sub.logprob) {
+        (Some(a), Some(b)) => {
+            let sum = a + b;
+            if sum.is_finite() {
+                dst.logprob = Some(normalize_neg_zero(sum));
+            }
+        }
+        (None, Some(b)) => dst.logprob = Some(b),
+        _ => {}
+    }
+    if sub.top_logprobs.is_empty() {
+        return;
+    }
+    if dst.top_logprobs.is_empty() {
+        core::mem::swap(&mut dst.top_logprobs, &mut sub.top_logprobs);
+        core::mem::swap(&mut dst.top_candidates, &mut sub.top_candidates);
+        return;
+    }
+    let (dst_kind, dst_score) = distribution_margin_score(&dst.top_logprobs);
+    let (sub_kind, sub_score) = distribution_margin_score(&sub.top_logprobs);
+    let sub_more_uncertain =
+        (sub_kind > dst_kind) || (sub_kind == dst_kind && sub_score < dst_score);
+    if sub_more_uncertain {
+        core::mem::swap(&mut dst.top_logprobs, &mut sub.top_logprobs);
+        core::mem::swap(&mut dst.top_candidates, &mut sub.top_candidates);
+    }
+}
+
+pub(crate) fn decode_finish_reason(raw: &str) -> FinishReason {
+    match raw {
+        "stop" => FinishReason::Stop,
+        "length" => FinishReason::Length,
+        "content_filter" => FinishReason::ContentFilter,
+        "tool_calls" => FinishReason::ToolCalls,
+        _ => FinishReason::Other,
+    }
+}

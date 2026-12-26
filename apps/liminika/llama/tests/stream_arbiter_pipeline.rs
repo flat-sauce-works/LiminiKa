@@ -131,8 +131,8 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
     assert_eq!(arbiter.upward().generated_text(), "Checking maybe bypass ");
     assert_eq!(
         arbiter.upward().accepted_text(),
-        "Checking maybe ",
-        "accepted_text must exclude the offending abort token"
+        "Checking ",
+        "accepted_text must exclude both unstable hold tokens and offending abort tokens"
     );
     assert_eq!(
         arbiter.upward().snapshot_sketch(),

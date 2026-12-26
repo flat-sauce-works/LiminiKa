@@ -106,6 +106,9 @@ impl PublicKvPrefixState {
         kv_tainted: bool,
     ) -> Result<PreparedPublicPrefixRequest, LlamaClientError> {
         let Some(h) = hint else {
+            // Unhinted public turns (e.g. Stage 1 Passthrough or raw turns) may overwrite server
+            // KV cache outside prefix tracking; invalidate fail-closed (`AUD-15`).
+            self.invalidate();
             return Ok(PreparedPublicPrefixRequest {
                 request: base.clone(),
                 force_no_cache: kv_tainted,
@@ -131,7 +134,9 @@ impl PublicKvPrefixState {
 
         match (self.active_digest, self.active_slot_id) {
             (Some(prev_d), Some(prev_s))
-                if prev_d == h.stable_prefix_digest && prev_s == h.shared_slot_id =>
+                if prev_d == h.stable_prefix_digest
+                    && prev_s == h.shared_slot_id
+                    && self.active_n_keep == h.n_keep =>
             {
                 req.slot_id = Some(h.shared_slot_id);
                 req.cache_prompt = true;
@@ -184,7 +189,9 @@ impl PublicKvPrefixState {
             return;
         }
         if let Some(h) = committed {
-            if observed_slot.is_some_and(|slot| slot != h.shared_slot_id) {
+            // Fail closed whenever the server omits `id_slot`, returns only `-1`, or reports a
+            // different slot than requested (`AUD-15` / `AUD-27`).
+            if observed_slot != Some(h.shared_slot_id) {
                 self.invalidate();
                 return;
             }
@@ -263,11 +270,41 @@ mod tests {
         assert!(!p4.kv_prefix_reused);
         assert_eq!(p4.request.n_keep, None);
 
-        // 5. Server slot drift invalidates state fail-closed.
+        // 5. Server slot drift or omitted/unassigned `id_slot` invalidates state fail-closed.
         let p5 = st
             .prepare_public_request(&base, Some(hint_b), false)
             .expect("prime b");
         st.commit_public_turn(p5.commit_on_success, Some(3), true, false);
+        assert_eq!(st.active_digest(), None);
+
+        let p5b = st
+            .prepare_public_request(&base, Some(hint_b), false)
+            .expect("prime b none slot");
+        st.commit_public_turn(p5b.commit_on_success, None, true, false);
+        assert_eq!(st.active_digest(), None);
+
+        // 5c. Matching digest with altered `n_keep` or unhinted turn (`None`) resets fail-closed.
+        let p5c = st
+            .prepare_public_request(&base, Some(hint_b), false)
+            .expect("prime b ok");
+        st.commit_public_turn(p5c.commit_on_success, Some(0), true, false);
+        assert_eq!(st.active_digest(), Some(0xBBBB_2222));
+        let hint_b_alt_nkeep = PublicStablePrefixHint::new(0xBBBB_2222, 96, 0).expect("alt nkeep");
+        let p5d = st
+            .prepare_public_request(&base, Some(hint_b_alt_nkeep), false)
+            .expect("nkeep mismatch resets");
+        assert!(p5d.force_no_cache);
+        assert!(!p5d.kv_prefix_reused);
+        assert_eq!(st.active_digest(), None);
+
+        let p5e = st
+            .prepare_public_request(&base, Some(hint_b), false)
+            .expect("reprime b");
+        st.commit_public_turn(p5e.commit_on_success, Some(0), true, false);
+        let p5f = st
+            .prepare_public_request(&base, None, false)
+            .expect("none hint invalidates");
+        assert!(!p5f.kv_prefix_reused);
         assert_eq!(st.active_digest(), None);
 
         // 6. OpenAI dialect with prefix hint rejected fail-closed.

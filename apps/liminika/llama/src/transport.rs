@@ -54,14 +54,30 @@ impl StreamTransport for TcpLoopbackTransport {
                 .connector
                 .connect_confined_inference(params.endpoint, p)?,
         };
-        write_http_post_request_with_auth(
+        if let Err(err) = write_http_post_request_with_auth(
             &mut stream,
             target,
             params.path,
             "application/json",
             params.auth,
             params.body,
-        )?;
+        )
+        .map_err(LlamaClientError::from)
+        {
+            stream.shutdown_both();
+            if stopwatch.is_expired()
+                && matches!(
+                    err,
+                    LlamaClientError::ReadTimeout
+                        | LlamaClientError::Io {
+                            kind: std::io::ErrorKind::Other,
+                        }
+                )
+            {
+                return Err(LlamaClientError::TurnDeadlineExceeded);
+            }
+            return Err(err);
+        }
 
         let mut ttft_ms: Option<u32> = None;
         let mut itl_sum_ms: u64 = 0;
@@ -74,8 +90,9 @@ impl StreamTransport for TcpLoopbackTransport {
             &mut deadline_reader,
             params.dialect,
             params.max_response_bytes,
-            |ev| {
+            |mut ev| {
                 if stopwatch.is_expired() {
+                    ev.scrub();
                     return Err(LlamaClientError::TurnDeadlineExceeded);
                 }
                 if !ev.is_done_marker {
@@ -96,9 +113,12 @@ impl StreamTransport for TcpLoopbackTransport {
 
         let summary = match result {
             Ok(s) => s,
-            Err(LlamaClientError::Io {
-                kind: std::io::ErrorKind::Other,
-            }) if stopwatch.is_expired() => {
+            Err(
+                LlamaClientError::ReadTimeout
+                | LlamaClientError::Io {
+                    kind: std::io::ErrorKind::Other,
+                },
+            ) if stopwatch.is_expired() => {
                 return Err(LlamaClientError::TurnDeadlineExceeded);
             }
             Err(err) => return Err(err),
@@ -129,15 +149,34 @@ impl StreamTransport for TcpLoopbackTransport {
         let stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
         let mut stream = self.connector.connect_confined_erase(endpoint, permit)?;
         let path = format!("/slots/{slot_id}?action=erase");
-        write_http_post_empty_with_auth(&mut stream, target, &path, auth)?;
+        if let Err(err) = write_http_post_empty_with_auth(&mut stream, target, &path, auth)
+            .map_err(LlamaClientError::from)
+        {
+            stream.shutdown_both();
+            if stopwatch.is_expired()
+                && matches!(
+                    err,
+                    LlamaClientError::ReadTimeout
+                        | LlamaClientError::Io {
+                            kind: std::io::ErrorKind::Other,
+                        }
+                )
+            {
+                return Err(LlamaClientError::TurnDeadlineExceeded);
+            }
+            return Err(err);
+        }
         let mut deadline_reader =
             LoopbackDeadlineReader::new(&mut stream, stopwatch, cfg.read_timeout_ms);
         let status =
             match read_http_control_status(&mut deadline_reader).map_err(LlamaClientError::from) {
                 Ok(code) => Ok(code),
-                Err(LlamaClientError::Io {
-                    kind: std::io::ErrorKind::Other,
-                }) if stopwatch.is_expired() => Err(LlamaClientError::TurnDeadlineExceeded),
+                Err(
+                    LlamaClientError::ReadTimeout
+                    | LlamaClientError::Io {
+                        kind: std::io::ErrorKind::Other,
+                    },
+                ) if stopwatch.is_expired() => Err(LlamaClientError::TurnDeadlineExceeded),
                 Err(err) => Err(err),
             };
         stream.shutdown_both();

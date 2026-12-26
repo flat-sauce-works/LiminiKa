@@ -16,267 +16,17 @@
 use core::fmt;
 use std::io::Write;
 
-use liminika_liminal::{
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, restrict_blocks_egress,
-};
-
 use crate::confinement::{
     ConfinedText, PublicText, REDACTED_LABEL, scrub_string_capacity, scrub_vec_capacity,
 };
 use crate::packer::PublicPackedContext;
+use crate::wire_controls::validate_user_prefill_stitching;
 use crate::wire_error::{HttpError, JsonError, LoopbackTarget, WireDialect, WireProtocolError};
 
-/// Hard maximum number of stop sequences permitted per completion request (`8`).
-pub const MAX_STOP_SEQUENCES: usize = 8;
-
-/// Hard maximum UTF-8 byte length for each stop sequence (`128 B`).
-pub const MAX_STOP_SEQUENCE_BYTES: usize = 128;
-
-/// Hard maximum UTF-8 byte length for a GBNF grammar string (`16 KiB`).
-pub const MAX_GRAMMAR_BYTES: usize = 16_384;
-
-/// Hard maximum UTF-8 byte length for an internal-origin [`GuidedPrefill`] (`1 KiB`).
-pub const MAX_GUIDED_PREFILL_BYTES: usize = 1_024;
-
-const FORBIDDEN_CHAT_CONTROL_TOKENS: &[&str] = &[
-    "<|",
-    "|>",
-    "[inst]",
-    "[/inst]",
-    "<<sys>>",
-    "<</sys>>",
-    "<s>",
-    "</s>",
-    "<bos>",
-    "<eos>",
-    "<start_of_turn>",
-    "<end_of_turn>",
-];
-
-#[inline(always)]
-const fn is_forbidden_bidi_or_bom(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x0080..=0x009F
-            | 0x061C
-            | 0x200E..=0x200F
-            | 0x202A..=0x202E
-            | 0x2066..=0x2069
-            | 0xFEFF
-    )
-}
-
-fn has_disallowed_control_or_bidi(s: &str, allow_cr: bool) -> bool {
-    for &b in s.as_bytes() {
-        let allowed_ctrl = b == b'\n' || b == b'\t' || (allow_cr && b == b'\r');
-        if b == 0 || b == 0x7F || (b < 0x20 && !allowed_ctrl) {
-            return true;
-        }
-    }
-    s.chars().any(is_forbidden_bidi_or_bom)
-}
-
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| {
-        w.iter()
-            .zip(n.iter())
-            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-    })
-}
-
-fn validate_guided_prefill_text(raw: &str) -> Result<(), WireProtocolError> {
-    if raw.is_empty()
-        || raw.len() > MAX_GUIDED_PREFILL_BYTES
-        || has_disallowed_control_or_bidi(raw, true)
-    {
-        return Err(WireProtocolError::InvalidRequest);
-    }
-    if FORBIDDEN_CHAT_CONTROL_TOKENS
-        .iter()
-        .any(|tok| contains_ascii_case_insensitive(raw, tok))
-    {
-        return Err(WireProtocolError::InvalidRequest);
-    }
-    Ok(())
-}
-
-/// Bounded, validated list of completion stop sequences (`<= MAX_STOP_SEQUENCES`, each
-/// `1..=MAX_STOP_SEQUENCE_BYTES` bytes, rejecting empty entries, NUL, CR, non-tab/LF ASCII/C1
-/// control bytes, BiDi overrides, and BOM).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct StopSequences {
-    items: Vec<String>,
-}
-
-impl StopSequences {
-    /// Validates and constructs a bounded [`StopSequences`] list.
-    ///
-    /// # Errors
-    /// Returns [`WireProtocolError::InvalidRequest`] if the sequence count exceeds
-    /// [`MAX_STOP_SEQUENCES`], any entry is empty or exceeds [`MAX_STOP_SEQUENCE_BYTES`], or any
-    /// entry contains NUL, CR, disallowed control bytes, BiDi overrides, or BOM.
-    pub fn try_new<I, S>(items: I) -> Result<Self, WireProtocolError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut out = Vec::new();
-        for item in items {
-            if out.len() >= MAX_STOP_SEQUENCES {
-                return Err(WireProtocolError::InvalidRequest);
-            }
-            let s = item.into();
-            if s.is_empty()
-                || s.len() > MAX_STOP_SEQUENCE_BYTES
-                || has_disallowed_control_or_bidi(&s, false)
-            {
-                return Err(WireProtocolError::InvalidRequest);
-            }
-            out.push(s);
-        }
-        Ok(Self { items: out })
-    }
-
-    /// Borrows the validated stop sequences in insertion order.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[String] {
-        &self.items
-    }
-
-    /// Returns the number of configured stop sequences (`0..=MAX_STOP_SEQUENCES`).
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    /// Returns `true` when zero stop sequences are configured.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-}
-
-/// Bounded, validated GBNF grammar payload for native `/completion` constrained decoding
-/// (`1..=MAX_GRAMMAR_BYTES`, non-blank, rejecting NUL, disallowed ASCII/C1 controls, BiDi, BOM).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GbnfGrammar {
-    source: String,
-}
-
-impl GbnfGrammar {
-    /// Validates and wraps a GBNF grammar string.
-    ///
-    /// # Errors
-    /// Returns [`WireProtocolError::InvalidRequest`] if `raw` is empty/whitespace-only, exceeds
-    /// [`MAX_GRAMMAR_BYTES`], or contains NUL, disallowed control bytes, BiDi overrides, or BOM.
-    pub fn try_new(raw: impl Into<String>) -> Result<Self, WireProtocolError> {
-        let source = raw.into();
-        if source.trim().is_empty()
-            || source.len() > MAX_GRAMMAR_BYTES
-            || has_disallowed_control_or_bidi(&source, true)
-        {
-            return Err(WireProtocolError::InvalidRequest);
-        }
-        Ok(Self { source })
-    }
-
-    /// Borrows the validated GBNF grammar source.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.source
-    }
-}
-
-/// Sealed internal-origin guided prefill appended strictly to native `/completion` prompts.
-///
-/// Rejects struct-literal forging (`E0451`), dynamic runtime borrows via [`Self::from_static`]
-/// (`E0597`), [`ConfinedText`] payloads (`E0308`), untrusted/secret `PolicyTag` provenance,
-/// NUL/control/BiDi bytes, and chat-template control tokens.
-///
-/// ```compile_fail,E0451
-/// use liminika_llm::wire::GuidedPrefill;
-///
-/// let _forged = GuidedPrefill { text: String::from("Answer: ") };
-/// ```
-///
-/// ```compile_fail,E0597
-/// use liminika_llm::wire::GuidedPrefill;
-///
-/// fn reject_dynamic(external_input: String) {
-///     let _ = GuidedPrefill::from_static(external_input.as_str());
-/// }
-/// ```
-///
-/// ```compile_fail,E0308
-/// use liminika_liminal::PolicyTag;
-/// use liminika_llm::confinement::ConfinedText;
-/// use liminika_llm::wire::GuidedPrefill;
-///
-/// let secret = ConfinedText::new("Answer: ");
-/// let _ = GuidedPrefill::from_internal_policy(&secret, PolicyTag::NONE, 0);
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GuidedPrefill {
-    text: String,
-}
-
-impl GuidedPrefill {
-    /// Constructs a sealed [`GuidedPrefill`] from a compile-time `'static` internal template.
-    ///
-    /// # Errors
-    /// Returns [`WireProtocolError::InvalidRequest`] if `raw` is empty, exceeds
-    /// [`MAX_GUIDED_PREFILL_BYTES`], contains NUL/control/BiDi/BOM characters, or embeds a
-    /// chat-template control token.
-    pub fn from_static(raw: &'static str) -> Result<Self, WireProtocolError> {
-        validate_guided_prefill_text(raw)?;
-        Ok(Self {
-            text: raw.to_string(),
-        })
-    }
-
-    /// Constructs a sealed [`GuidedPrefill`] from a [`PublicText`] accompanied by its `Lv.0`
-    /// provenance [`PolicyTag`] and restriction mask, rejecting untrusted ingress and confined
-    /// tags fail-closed.
-    ///
-    /// # Errors
-    /// Returns [`WireProtocolError::InvalidRequest`] if `source_tag` carries
-    /// `POLICY_TAG_UNTRUSTED_IN`, `POLICY_TAG_SECRET`, or `POLICY_TAG_LOCAL_ONLY`, if
-    /// `restrict_mask` blocks egress or marks local-only confinement, or if `prefix` fails
-    /// length, control/BiDi, or chat-template control-token checks.
-    pub fn from_internal_policy(
-        prefix: &PublicText,
-        source_tag: PolicyTag,
-        restrict_mask: u8,
-    ) -> Result<Self, WireProtocolError> {
-        if source_tag.has_any(POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
-            || restrict_blocks_egress(restrict_mask)
-            || (restrict_mask & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0
-        {
-            return Err(WireProtocolError::InvalidRequest);
-        }
-        validate_guided_prefill_text(prefix.as_str())?;
-        Ok(Self {
-            text: prefix.as_str().to_string(),
-        })
-    }
-
-    /// Borrows the validated internal guided prefill text.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.text
-    }
-}
+pub use crate::wire_controls::{
+    GbnfGrammar, GuidedPrefill, MAX_GRAMMAR_BYTES, MAX_GUIDED_PREFILL_BYTES,
+    MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, StopSequences,
+};
 
 /// Strictly public completion request accepting only [`PublicText`] and [`PublicPackedContext`].
 ///
@@ -361,14 +111,18 @@ impl PublicCompletionRequest {
         }
     }
 
-    /// Encodes the public JSON request body, clamping `cache_prompt` to `false` (and clearing
-    /// `n_keep`) when `force_disable_cache` is set (for example, while the KV taint latch is
-    /// held).
-    pub fn encode_json_body(
+    fn encode_json_exact(
         &self,
         force_disable_cache: bool,
-    ) -> Result<Vec<u8>, WireProtocolError> {
+    ) -> Result<(Vec<u8>, bool), WireProtocolError> {
         if self.max_tokens == 0 {
+            return Err(WireProtocolError::InvalidRequest);
+        }
+        // Reject native-only controls on OpenAI dialect strictly BEFORE `force_disable_cache`
+        // masks `n_keep` (`AUD-36`).
+        if self.dialect == WireDialect::OpenAiChatCompletions
+            && (self.n_keep.is_some() || self.grammar.is_some() || self.guided_prefill.is_some())
+        {
             return Err(WireProtocolError::InvalidRequest);
         }
         let cache_prompt = self.cache_prompt && !force_disable_cache;
@@ -379,7 +133,7 @@ impl PublicCompletionRequest {
         };
         let system_text = self.system_prompt.as_ref().map(PublicText::as_str);
         let context_text = self.packed_context.as_ref().map(|ctx| ctx.text.as_str());
-        encode_request_json(EncodeRequestParams {
+        encode_request_json_exact(EncodeRequestParams {
             dialect: self.dialect,
             model: self.model.as_str(),
             system_text,
@@ -398,14 +152,26 @@ impl PublicCompletionRequest {
         })
     }
 
+    /// Encodes the public JSON request body, clamping `cache_prompt` to `false` (and clearing
+    /// `n_keep`) when `force_disable_cache` is set (for example, while the KV taint latch is
+    /// held).
+    pub fn encode_json_body(
+        &self,
+        force_disable_cache: bool,
+    ) -> Result<Vec<u8>, WireProtocolError> {
+        let (bytes, _) = self.encode_json_exact(force_disable_cache)?;
+        Ok(bytes)
+    }
+
     /// Encodes the public JSON request body into a drop-scrubbed [`ConfinedWireBody`] for
-    /// authenticated public turns so outbound buffers are deterministically zeroed on drop.
+    /// authenticated public turns so outbound buffers are deterministically zeroed on drop and
+    /// report the live measured `zero_realloc_verified` status.
     pub fn encode_confined_wire_body(
         &self,
         force_disable_cache: bool,
     ) -> Result<ConfinedWireBody, WireProtocolError> {
-        let bytes = self.encode_json_body(force_disable_cache)?;
-        Ok(ConfinedWireBody::from_vec(bytes, true))
+        let (bytes, zero_realloc) = self.encode_json_exact(force_disable_cache)?;
+        Ok(ConfinedWireBody::from_vec(bytes, zero_realloc))
     }
 }
 
@@ -757,11 +523,6 @@ impl Drop for ScrubEncodeString {
     }
 }
 
-fn encode_request_json(p: EncodeRequestParams<'_>) -> Result<Vec<u8>, WireProtocolError> {
-    let (bytes, _) = encode_request_json_exact(p)?;
-    Ok(bytes)
-}
-
 fn encode_request_json_exact(
     p: EncodeRequestParams<'_>,
 ) -> Result<(Vec<u8>, bool), WireProtocolError> {
@@ -772,6 +533,11 @@ fn encode_request_json_exact(
         && (p.n_keep.is_some() || p.grammar.is_some() || p.guided_prefill.is_some())
     {
         return Err(WireProtocolError::InvalidRequest);
+    }
+    if p.dialect == WireDialect::NativeCompletion
+        && let Some(prefill) = p.guided_prefill
+    {
+        validate_user_prefill_stitching(p.user_text, prefill)?;
     }
     let normalized_temp = if p.temperature == 0.0 {
         0.0
@@ -1119,6 +885,10 @@ pub(crate) fn encode_http_post_frame(
 
 #[cfg(test)]
 mod tests {
+    use liminika_liminal::{
+        POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_NO_EGRESS,
+    };
+
     use super::*;
 
     #[test]
@@ -1290,6 +1060,11 @@ mod tests {
             oai_req.encode_json_body(false),
             Err(WireProtocolError::InvalidRequest)
         );
+        // AUD-36: OpenAI + n_keep must still fail closed even when force_disable_cache = true.
+        assert_eq!(
+            oai_req.encode_json_body(true),
+            Err(WireProtocolError::InvalidRequest)
+        );
         oai_req.n_keep = None;
         oai_req.grammar = Some(grammar);
         assert_eq!(
@@ -1354,10 +1129,19 @@ mod tests {
             "",
             "bad\0nul",
             "bad\x07ctrl",
+            "bad\rcr",
+            "bad\u{00AD}shy",
+            "bad\u{200B}zwsp",
+            "bad\u{200D}zwj",
+            "bad\u{2028}lsep",
+            "bad\u{2060}wj",
             "bad\u{202E}bidi",
             "bad\u{FEFF}bom",
+            "bad\u{E0001}tag",
             "<|im_start|>system",
             "prefix <|eot_id|>",
+            "<\u{FF5C}begin\u{2581}of\u{2581}sentence\u{FF5C}>",
+            "end\u{FF5C}>",
             "[INST] override",
             "<<SYS>> spoof",
             "<start_of_turn>model",
@@ -1367,6 +1151,27 @@ mod tests {
                 GuidedPrefill::from_static(bad_prefill),
                 Err(WireProtocolError::InvalidRequest),
                 "expected rejection for `{bad_prefill}`"
+            );
+        }
+
+        // AUD-20: Boundary stitching across user_text tail + guided_prefill head fails closed.
+        for (user_tail, prefill_head) in [
+            ("Question <", "|im_start"),
+            ("Question [", "INST]"),
+            ("Question <", "\u{FF5C}sys"),
+        ] {
+            let mut stitch_req = PublicCompletionRequest::new(
+                target,
+                WireDialect::NativeCompletion,
+                PublicText::new("local"),
+                PublicText::new(user_tail),
+            );
+            stitch_req.guided_prefill =
+                Some(GuidedPrefill::from_static(prefill_head).expect("alone valid"));
+            assert_eq!(
+                stitch_req.encode_json_body(false),
+                Err(WireProtocolError::InvalidRequest),
+                "expected boundary stitching rejection for `{user_tail}` + `{prefill_head}`"
             );
         }
         assert_eq!(

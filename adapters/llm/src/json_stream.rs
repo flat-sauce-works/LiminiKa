@@ -13,7 +13,15 @@
 //! - Full `\uXXXX` UTF-16 surrogate-pair decoding and fail-closed rejection of lone surrogates.
 
 use crate::confinement::{push_str_scrubbing, scrub_string_capacity};
+use crate::json_event::{
+    decode_finish_reason, merge_subtoken_probs, normalize_neg_zero, prob_to_logprob,
+};
 use crate::wire_error::{JsonError, WireDialect};
+
+pub use crate::json_event::{
+    CandidateToken, FinishReason, MAX_CANDIDATE_TOKEN_BYTES, MAX_JSON_DEPTH, MAX_TOP_LOGPROBS,
+    ServerTimings, TokenEvent,
+};
 
 /// Zero-allocation borrowed JSON string slice with an RAII drop-scrubbing owned fallback strictly
 /// when backslash escapes require heap unescaping.
@@ -63,102 +71,6 @@ impl ScrubLocalString {
 impl Drop for ScrubLocalString {
     fn drop(&mut self) {
         scrub_string_capacity(&mut self.0);
-    }
-}
-
-/// Hard JSON object/array nesting ceiling enforced on every streaming chunk.
-pub const MAX_JSON_DEPTH: usize = 32;
-
-/// Maximum top-K logprob and candidate-token entries retained per token event.
-pub const MAX_TOP_LOGPROBS: usize = 20;
-
-/// Maximum UTF-8 byte length retained per candidate token string (`64 B`, DoS defense).
-pub const MAX_CANDIDATE_TOKEN_BYTES: usize = 64;
-
-/// Bounded candidate token alternative decoded from top-K logprob metadata (`<= 64 B`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct CandidateToken {
-    /// Candidate token UTF-8 string clamped cleanly to `<= MAX_CANDIDATE_TOKEN_BYTES`.
-    pub token: String,
-    /// Finite natural log-probability of this candidate token.
-    pub logprob: f64,
-}
-
-impl CandidateToken {
-    /// Overwrites the candidate token string across its full allocated heap capacity (`0 unsafe`)
-    /// and zeroes the scalar log-probability.
-    pub fn scrub(&mut self) {
-        scrub_string_capacity(&mut self.token);
-        self.logprob = 0.0;
-        let _ = core::hint::black_box(self.logprob);
-    }
-}
-
-/// Normalized terminal completion reason decoded from either supported dialect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FinishReason {
-    /// Model emitted a natural stop token or stop sequence.
-    Stop,
-    /// Generation reached the requested token limit.
-    Length,
-    /// Downstream server content filter halted generation.
-    ContentFilter,
-    /// Downstream server stopped to request tool invocation.
-    ToolCalls,
-    /// Any other non-null server-specific terminal reason.
-    Other,
-}
-
-/// Finite server-reported timing metrics decoded from a native completion `"timings"` object.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct ServerTimings {
-    /// Prompt evaluation wall time in milliseconds.
-    pub prompt_ms: Option<f64>,
-    /// Token generation wall time in milliseconds.
-    pub predicted_ms: Option<f64>,
-    /// Mean milliseconds per generated token.
-    pub predicted_per_token_ms: Option<f64>,
-    /// Mean generated tokens per second.
-    pub predicted_per_second: Option<f64>,
-}
-
-/// Normalized single-chunk streaming event extracted without a JSON DOM tree.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct TokenEvent {
-    /// Incremental UTF-8 text fragment emitted for this token chunk.
-    pub text: String,
-    /// Selected token log-probability when supplied by the server.
-    pub logprob: Option<f64>,
-    /// Top-K candidate log-probabilities (`<= MAX_TOP_LOGPROBS`) for entropy/margin analysis.
-    pub top_logprobs: Vec<f64>,
-    /// Bounded top-K candidate token strings paired with finite logprobs (`<= MAX_TOP_LOGPROBS`,
-    /// each token string `<= MAX_CANDIDATE_TOKEN_BYTES`).
-    pub top_candidates: Vec<CandidateToken>,
-    /// Terminal completion reason when this chunk closes the stream.
-    pub finish_reason: Option<FinishReason>,
-    /// `true` when synthesized from an SSE `data: [DONE]` sentinel.
-    pub is_done_marker: bool,
-    /// Optional server-reported KV slot identifier (`"id_slot"` or `"slot_id"`), including `-1`.
-    pub id_slot: Option<i64>,
-    /// Optional finite server-reported timing telemetry (`"timings"`).
-    pub timings: Option<ServerTimings>,
-}
-
-impl TokenEvent {
-    /// Overwrites owned token text, top-logprob scalars, and all candidate token string buffers
-    /// with zeroes across their allocated capacity (`0 unsafe`) so confined response fragments
-    /// leave no residual bytes on drop.
-    pub fn scrub(&mut self) {
-        scrub_string_capacity(&mut self.text);
-        self.top_logprobs.fill(0.0);
-        let _ = core::hint::black_box(&self.top_logprobs);
-        self.top_logprobs.clear();
-        for cand in &mut self.top_candidates {
-            cand.scrub();
-        }
-        let _ = core::hint::black_box(&self.top_candidates);
-        self.top_candidates.clear();
-        self.logprob = None;
     }
 }
 
@@ -391,8 +303,15 @@ impl<'a> JsonCursor<'a> {
             "logprobs" if cur.peek() == Some(b'{') => cur.parse_object(depth + 1, |c, lk| {
                 if lk == "content" && c.peek() == Some(b'[') {
                     c.parse_array(depth + 2, |ac, idx| {
-                        if idx == 0 && ac.peek() == Some(b'{') {
-                            ac.parse_openai_logprob_item(depth + 3, ev)
+                        if ac.peek() == Some(b'{') {
+                            if idx == 0 {
+                                ac.parse_openai_logprob_item(depth + 3, ev)
+                            } else {
+                                let mut sub = ScrubEventGuard::new();
+                                ac.parse_openai_logprob_item(depth + 3, sub.event_mut())?;
+                                merge_subtoken_probs(ev, sub.event_mut());
+                                Ok(())
+                            }
                         } else {
                             ac.skip_value(depth + 3)
                         }
@@ -413,12 +332,15 @@ impl<'a> JsonCursor<'a> {
     ) -> Result<(), JsonError> {
         self.parse_object(depth, |cur, key| match key {
             "logprob" => {
-                ev.logprob = Some(cur.parse_number()?);
+                if let Some(v) = cur.parse_optional_number()? {
+                    ev.logprob = Some(v);
+                }
                 Ok(())
             }
             "top_logprobs" if cur.peek() == Some(b'[') => {
                 cur.parse_top_logprobs_array(depth + 1, ev)
             }
+            "top_logprobs" if cur.peek() == Some(b'n') => cur.expect_literal(b"null"),
             _ => cur.skip_value(depth + 1),
         })
     }
@@ -450,14 +372,14 @@ impl<'a> JsonCursor<'a> {
 
         self.parse_object(depth, |cur, key| match key {
             "logprob" => {
-                lp = Some(cur.parse_number()?);
+                lp = cur.parse_optional_number()?;
                 Ok(())
             }
             "prob" => {
-                prob = Some(cur.parse_number()?);
+                prob = cur.parse_optional_number()?;
                 Ok(())
             }
-            "token" | "tok_str" => match cur.peek() {
+            "token" | "tok_str" | "content" => match cur.peek() {
                 Some(b'"') => {
                     if retain_candidate {
                         tok_guard.scrub_and_clear();
@@ -475,7 +397,7 @@ impl<'a> JsonCursor<'a> {
             _ => cur.skip_value(depth + 1),
         })?;
 
-        let resolved = lp.or_else(|| prob.filter(|&p| p > 0.0 && p <= 1.0).map(f64::ln));
+        let resolved = lp.or_else(|| prob.and_then(prob_to_logprob));
         if let Some(val) = resolved
             && val.is_finite()
             && ev.top_logprobs.len() < MAX_TOP_LOGPROBS
@@ -503,6 +425,9 @@ impl<'a> JsonCursor<'a> {
         let mut stopped_limit = false;
         let mut stop_type_reason: Option<FinishReason> = None;
         let mut saw_id_slot = false;
+        let mut root_tokens_cached: Option<u32> = None;
+        let mut root_tokens_predicted: Option<u32> = None;
+        let mut root_truncated: Option<bool> = None;
 
         self.parse_object(depth, |cur, key| match key {
             "content" => cur.parse_nullable_string_into(&mut ev.text),
@@ -512,6 +437,18 @@ impl<'a> JsonCursor<'a> {
             }
             "stopped_limit" => {
                 stopped_limit = cur.parse_bool()?;
+                Ok(())
+            }
+            "truncated" => {
+                root_truncated = cur.parse_optional_bool()?;
+                Ok(())
+            }
+            "tokens_cached" => {
+                root_tokens_cached = cur.parse_optional_u32()?;
+                Ok(())
+            }
+            "tokens_predicted" => {
+                root_tokens_predicted = cur.parse_optional_u32()?;
                 Ok(())
             }
             "stop_type" => match cur.peek() {
@@ -543,14 +480,41 @@ impl<'a> JsonCursor<'a> {
             }
             "completion_probabilities" | "probabilities" if cur.peek() == Some(b'[') => cur
                 .parse_array(depth + 1, |c, idx| {
-                    if idx == 0 && c.peek() == Some(b'{') {
-                        c.parse_native_prob_holder(depth + 2, ev)
+                    if c.peek() == Some(b'{') {
+                        if idx == 0 {
+                            c.parse_native_prob_holder(depth + 2, ev)
+                        } else {
+                            let mut sub = ScrubEventGuard::new();
+                            c.parse_native_prob_holder(depth + 2, sub.event_mut())?;
+                            merge_subtoken_probs(ev, sub.event_mut());
+                            Ok(())
+                        }
                     } else {
                         c.skip_value(depth + 2)
                     }
                 }),
+            "completion_probabilities" | "probabilities" if cur.peek() == Some(b'n') => {
+                cur.expect_literal(b"null")
+            }
             _ => cur.skip_value(depth + 1),
         })?;
+
+        if root_tokens_cached.is_some()
+            || root_tokens_predicted.is_some()
+            || root_truncated.is_some()
+        {
+            let mut t = ev.timings.unwrap_or_default();
+            if t.tokens_cached.is_none() {
+                t.tokens_cached = root_tokens_cached;
+            }
+            if t.tokens_predicted.is_none() {
+                t.tokens_predicted = root_tokens_predicted;
+            }
+            if t.truncated.is_none() {
+                t.truncated = root_truncated;
+            }
+            ev.timings = Some(t);
+        }
 
         if stop_flag {
             ev.finish_reason = Some(if stopped_limit {
@@ -570,19 +534,27 @@ impl<'a> JsonCursor<'a> {
         let mut timings = ServerTimings::default();
         self.parse_object(depth, |cur, key| match key {
             "prompt_ms" => {
-                timings.prompt_ms = Some(cur.parse_non_negative_finite_f64()?);
+                timings.prompt_ms = cur.parse_optional_non_negative_finite_f64()?;
                 Ok(())
             }
             "predicted_ms" => {
-                timings.predicted_ms = Some(cur.parse_non_negative_finite_f64()?);
+                timings.predicted_ms = cur.parse_optional_non_negative_finite_f64()?;
                 Ok(())
             }
             "predicted_per_token_ms" => {
-                timings.predicted_per_token_ms = Some(cur.parse_non_negative_finite_f64()?);
+                timings.predicted_per_token_ms = cur.parse_optional_non_negative_finite_f64()?;
                 Ok(())
             }
             "predicted_per_second" => {
-                timings.predicted_per_second = Some(cur.parse_non_negative_finite_f64()?);
+                timings.predicted_per_second = cur.parse_optional_non_negative_finite_f64()?;
+                Ok(())
+            }
+            "cache_n" | "tokens_cached" => {
+                timings.tokens_cached = cur.parse_optional_u32()?;
+                Ok(())
+            }
+            "predicted_n" | "tokens_predicted" => {
+                timings.tokens_predicted = cur.parse_optional_u32()?;
                 Ok(())
             }
             _ => cur.skip_value(depth + 1),
@@ -590,13 +562,42 @@ impl<'a> JsonCursor<'a> {
         Ok(Some(timings))
     }
 
-    fn parse_non_negative_finite_f64(&mut self) -> Result<f64, JsonError> {
+    fn parse_optional_non_negative_finite_f64(&mut self) -> Result<Option<f64>, JsonError> {
+        if self.peek() == Some(b'n') {
+            self.expect_literal(b"null")?;
+            return Ok(None);
+        }
         let start = self.pos;
         let val = self.parse_number()?;
         if !val.is_finite() || val < 0.0 {
             return Err(JsonError::InvalidNumber { offset: start });
         }
-        Ok(val)
+        Ok(Some(normalize_neg_zero(val)))
+    }
+
+    fn parse_optional_number(&mut self) -> Result<Option<f64>, JsonError> {
+        if self.peek() == Some(b'n') {
+            self.expect_literal(b"null")?;
+            return Ok(None);
+        }
+        Ok(Some(normalize_neg_zero(self.parse_number()?)))
+    }
+
+    fn parse_optional_bool(&mut self) -> Result<Option<bool>, JsonError> {
+        if self.peek() == Some(b'n') {
+            self.expect_literal(b"null")?;
+            return Ok(None);
+        }
+        Ok(Some(self.parse_bool()?))
+    }
+
+    fn parse_optional_u32(&mut self) -> Result<Option<u32>, JsonError> {
+        let start = self.pos;
+        let Some(raw) = self.parse_optional_i64()? else {
+            return Ok(None);
+        };
+        let val = u32::try_from(raw).map_err(|_| JsonError::InvalidNumber { offset: start })?;
+        Ok(Some(val))
     }
 
     fn parse_native_prob_holder(
@@ -604,16 +605,29 @@ impl<'a> JsonCursor<'a> {
         depth: usize,
         ev: &mut TokenEvent,
     ) -> Result<(), JsonError> {
+        let mut holder_lp: Option<f64> = None;
+        let mut holder_prob: Option<f64> = None;
         self.parse_object(depth, |cur, key| match key {
-            "probs" | "top_logprobs" if cur.peek() == Some(b'[') => {
+            "probs" | "top_logprobs" | "top_probs" if cur.peek() == Some(b'[') => {
                 cur.parse_top_logprobs_array(depth + 1, ev)
             }
+            "probs" | "top_logprobs" | "top_probs" if cur.peek() == Some(b'n') => {
+                cur.expect_literal(b"null")
+            }
             "logprob" => {
-                ev.logprob = Some(cur.parse_number()?);
+                holder_lp = cur.parse_optional_number()?;
+                Ok(())
+            }
+            "prob" => {
+                holder_prob = cur.parse_optional_number()?;
                 Ok(())
             }
             _ => cur.skip_value(depth + 1),
-        })
+        })?;
+        if let Some(lp) = holder_lp.or_else(|| holder_prob.and_then(prob_to_logprob)) {
+            ev.logprob = Some(lp);
+        }
+        Ok(())
     }
 
     fn skip_value(&mut self, depth: usize) -> Result<(), JsonError> {
@@ -703,7 +717,8 @@ impl<'a> JsonCursor<'a> {
                 let mut out = ScrubbedStr::Owned(String::with_capacity(self.pos - start + 16));
                 if let ScrubbedStr::Owned(ref mut buf) = out {
                     push_str_scrubbing(buf, &self.src[start..self.pos]);
-                    self.parse_string_tail_into(buf, usize::MAX)?;
+                    let mut truncated = false;
+                    self.parse_string_tail_into(buf, usize::MAX, &mut truncated)?;
                 }
                 return Ok(out);
             }
@@ -717,7 +732,9 @@ impl<'a> JsonCursor<'a> {
     }
 
     /// Decodes a full RFC 8259 JSON string, validating all escapes/surrogates to the closing
-    /// quote while retaining at most `max_bytes` UTF-8 bytes in `out` (never splitting a char).
+    /// quote while retaining at most `max_bytes` UTF-8 bytes in `out` (latching `truncated` once
+    /// a multi-byte char cannot fit so subsequent ASCII chars never splice past the truncation
+    /// boundary).
     fn parse_bounded_string_into(
         &mut self,
         out: &mut String,
@@ -725,10 +742,11 @@ impl<'a> JsonCursor<'a> {
     ) -> Result<(), JsonError> {
         self.expect_byte(b'"')?;
         let start = self.pos;
+        let mut truncated = false;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
-                push_bounded_utf8(out, &self.src[start..self.pos], max_bytes);
+                push_bounded_utf8(out, &self.src[start..self.pos], max_bytes, &mut truncated);
                 self.pos += 1;
                 return Ok(());
             }
@@ -736,8 +754,8 @@ impl<'a> JsonCursor<'a> {
                 return Err(JsonError::UnexpectedByte { offset: self.pos });
             }
             if b == b'\\' {
-                push_bounded_utf8(out, &self.src[start..self.pos], max_bytes);
-                return self.parse_string_tail_into(out, max_bytes);
+                push_bounded_utf8(out, &self.src[start..self.pos], max_bytes, &mut truncated);
+                return self.parse_string_tail_into(out, max_bytes, &mut truncated);
             }
             self.pos += 1;
         }
@@ -748,6 +766,7 @@ impl<'a> JsonCursor<'a> {
         &mut self,
         out: &mut String,
         max_bytes: usize,
+        truncated: &mut bool,
     ) -> Result<(), JsonError> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
@@ -761,7 +780,7 @@ impl<'a> JsonCursor<'a> {
             if b == b'\\' {
                 let ch = self.decode_escape_char()?;
                 let mut utf8_buf = [0u8; 4];
-                push_bounded_utf8(out, ch.encode_utf8(&mut utf8_buf), max_bytes);
+                push_bounded_utf8(out, ch.encode_utf8(&mut utf8_buf), max_bytes, truncated);
                 continue;
             }
             let chunk_start = self.pos;
@@ -772,7 +791,7 @@ impl<'a> JsonCursor<'a> {
                 }
                 self.pos += 1;
             }
-            push_bounded_utf8(out, &self.src[chunk_start..self.pos], max_bytes);
+            push_bounded_utf8(out, &self.src[chunk_start..self.pos], max_bytes, truncated);
         }
         Err(JsonError::UnexpectedEof { offset: self.pos })
     }
@@ -945,8 +964,11 @@ impl<'a> JsonCursor<'a> {
     }
 }
 
-fn push_bounded_utf8(out: &mut String, chunk: &str, max_bytes: usize) {
-    if chunk.is_empty() || out.len() >= max_bytes {
+fn push_bounded_utf8(out: &mut String, chunk: &str, max_bytes: usize, truncated: &mut bool) {
+    if chunk.is_empty() || *truncated || out.len() >= max_bytes {
+        if !chunk.is_empty() {
+            *truncated = true;
+        }
         return;
     }
     let remaining = max_bytes - out.len();
@@ -961,16 +983,7 @@ fn push_bounded_utf8(out: &mut String, chunk: &str, max_bytes: usize) {
     if end > 0 {
         push_str_scrubbing(out, &chunk[..end]);
     }
-}
-
-fn decode_finish_reason(raw: &str) -> FinishReason {
-    match raw {
-        "stop" => FinishReason::Stop,
-        "length" => FinishReason::Length,
-        "content_filter" => FinishReason::ContentFilter,
-        "tool_calls" => FinishReason::ToolCalls,
-        _ => FinishReason::Other,
-    }
+    *truncated = true;
 }
 
 #[cfg(test)]
@@ -1103,5 +1116,67 @@ mod tests {
         assert!(ev.top_logprobs.is_empty());
         assert!(ev.top_candidates.is_empty());
         assert_eq!(ev.logprob, None);
+    }
+
+    #[test]
+    fn real_llama_server_null_timings_post_sampling_probs_multi_subtoken_and_utf8_splice_guard() {
+        // AUD-03 / AUD-41: null timings fields, -0.0 normalization, tokens_cached/predicted,
+        // truncated flag, null logprob, and post_sampling_probs top_probs + prob > 1.0 tolerance.
+        let golden = concat!(
+            r#"{"content":"\u6771","stop":true,"id_slot":0,"truncated":false,"#,
+            r#""tokens_cached":24,"tokens_predicted":5,"#,
+            r#""timings":{"prompt_ms":null,"predicted_ms":18.5,"predicted_per_token_ms":null,"#,
+            r#""predicted_per_second":-0.0,"cache_n":24,"predicted_n":5},"#,
+            r#""completion_probabilities":[{"content":"\u6771","prob":1.0000001,"logprob":null,"#,
+            r#""top_probs":[{"content":"\u6771","prob":1.0000001},{"content":"\u897F","prob":0.25}]}, "#,
+            r#"{"content":"","logprob":-0.5,"top_logprobs":[{"token":"b1","logprob":-0.70},"#,
+            r#"{"token":"b2","logprob":-0.72}]}]}"#,
+        );
+        let ev = parse_sse_json_event(WireDialect::NativeCompletion, golden.as_bytes())
+            .expect("real llama-server golden chunk");
+        assert_eq!(ev.text, "\u{6771}");
+        assert_eq!(ev.id_slot, Some(0));
+        let t = ev.timings.expect("timings present");
+        assert_eq!(t.prompt_ms, None);
+        assert_eq!(t.predicted_ms, Some(18.5));
+        assert_eq!(t.predicted_per_token_ms, None);
+        assert_eq!(t.predicted_per_second, Some(0.0));
+        assert!(t.predicted_per_second.unwrap().is_sign_positive());
+        assert_eq!(t.tokens_cached, Some(24));
+        assert_eq!(t.tokens_predicted, Some(5));
+        assert_eq!(t.truncated, Some(false));
+        // AUD-25(1): Multi-subtoken joint logprob = 0.0 + (-0.5) = -0.5, and more-uncertain 2nd
+        // sub-token distribution (margin 0.02 vs 1.38) wins for StreamArbiter sensitivity.
+        assert_eq!(ev.logprob, Some(-0.5));
+        assert_eq!(ev.top_candidates.len(), 2);
+        assert_eq!(ev.top_candidates[0].token, "b1");
+        assert_eq!(ev.top_candidates[1].token, "b2");
+
+        // OpenAI null logprob & multi-subtoken content aggregation.
+        let oai_null = concat!(
+            r#"{"choices":[{"delta":{"content":"\u65E5"},"finish_reason":null,"#,
+            r#""logprobs":{"content":[{"logprob":null,"top_logprobs":null},"#,
+            r#"{"logprob":-0.25,"top_logprobs":[{"token":"sub","logprob":-0.25}]}]}}]}"#,
+        );
+        let oai_ev = parse_sse_json_event(WireDialect::OpenAiChatCompletions, oai_null.as_bytes())
+            .expect("openai null logprobs");
+        assert_eq!(oai_ev.logprob, Some(-0.25));
+        assert_eq!(oai_ev.top_candidates.len(), 1);
+        assert_eq!(oai_ev.top_candidates[0].token, "sub");
+
+        // AUD-35: UTF-8 splice guard — 63 bytes (21 x 3-byte kanji) + 1 more 3-byte kanji (exceeds
+        // 64 B) + trailing ASCII "XYZ" must NOT splice "XYZ" onto the 63-byte prefix.
+        let splice_tok = format!("{}XYZ", "\u{6771}".repeat(22));
+        let splice_wire = format!(
+            concat!(
+                r#"{{"content":"x","completion_probabilities":["#,
+                r#"{{"top_logprobs":[{{"token":"{tok}","logprob":-0.1}}]}}]}}"#,
+            ),
+            tok = splice_tok,
+        );
+        let splice_ev = parse_sse_json_event(WireDialect::NativeCompletion, splice_wire.as_bytes())
+            .expect("splice guard parse");
+        assert_eq!(splice_ev.top_candidates[0].token.len(), 63);
+        assert!(!splice_ev.top_candidates[0].token.contains('X'));
     }
 }
