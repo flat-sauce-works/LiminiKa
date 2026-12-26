@@ -33,6 +33,7 @@ pub mod sector;
 pub mod signal;
 pub mod telemetry;
 pub mod tree;
+pub mod verify_probe;
 
 pub use self::budget::{
     ExpansionBudget, ExpansionPolicy, SlotStrategy, TelemetryHeadroomInput, derive_expansion_budget,
@@ -86,6 +87,12 @@ pub use self::telemetry::{
 pub use self::tree::{
     ConfinedFrontier, ConfinedShadowTree, FrontierCandidate, NodeId, PruneReason, PublicFrontier,
     PublicShadowTree, TreeNodeRecord,
+};
+pub use self::verify_probe::{
+    ChaosOp, ChaosOpKind, DEFAULT_CHAOS_SCHEDULE_STEPS, MAX_CHAOS_SCHEDULE_STEPS,
+    SYNTHETIC_CONFINED_CANARY_ASCII, SYNTHETIC_CONFINED_CANARY_TAG, SplitMix64,
+    build_dense_deny_probe, build_invisible_control_probe, build_multilingual_crlf_pair,
+    build_zero_iqr_spike_series, generate_chaos_schedule,
 };
 
 #[cfg(test)]

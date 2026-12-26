@@ -45,6 +45,9 @@ pub mod shadow_board;
 /// Facade 2: Per-File Slot Seal (`LMSL`) physical pipeline operations (`feature = "native"`).
 #[cfg(feature = "native")]
 pub mod slot_seal;
+/// WASM-compatible seeded adversarial `Verify --chaos` engine, pluggable [`VerifyTargetPort`],
+/// automatic `ddmin` shrinking, and Schema v1 harmless failure dossier formatter.
+pub mod verify_chaos;
 /// Facade 4: Bounded simulation, Level-1/Level-2 Replay (`native`), and `ddmin --map` renderers.
 pub mod verify_replay;
 
@@ -60,4 +63,5 @@ pub use self::session::*;
 pub use self::shadow_board::*;
 #[cfg(feature = "native")]
 pub use self::slot_seal::*;
+pub use self::verify_chaos::*;
 pub use self::verify_replay::*;

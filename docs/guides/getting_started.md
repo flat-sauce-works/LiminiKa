@@ -32,8 +32,8 @@ The repository contains **18 unified root workspace crates** organized under **N
   - `platform/net`: permit-gated strict loopback (`127.x.y.z` / `[::1]`) TCP connector and zero-dep `TcpLoopbackListener` (`0` ext deps).
   - `platform/process`: `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` (`0` ext deps).
 - **Official Applications (`apps/liminika/{cli,kit,llama}`)**:
-  - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`kit` `default-features = false, features = ["native", "serve"]`, `0` LLM, `0 std::fs`/`env` in `commands.rs` and `serve.rs`).
-  - `apps/liminika/kit` (`liminika-kit`): orthogonal `R2` workflow facades & WASM-ready composite board (`default = ["native", "serve", "llama"]`; `--no-default-features` is the 10th `wasm32` crate with pluggable `InboundGatewayPort`, `InboundSecurityPolicy`, `ShadowCompositeBoard`, and `PureShadowGatewayHandler`; `native` adds `FsNdjsonTelemetrySink`, separated Bearer token file load/generate, `VerifiedChildGuard`, Slot Seal, and Replay; `serve` adds physical `LoopbackGatewayPort`; `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
+  - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`kit` `default-features = false, features = ["native", "serve"]`, `0` LLM, `0 std::fs`/`env` in `commands.rs`, `serve.rs`, and `verify_chaos.rs`).
+  - `apps/liminika/kit` (`liminika-kit`): orthogonal `R2` workflow facades & WASM-ready composite board (`default = ["native", "serve", "llama"]`; `--no-default-features` is the 10th `wasm32` crate with pluggable `InboundGatewayPort`, `InboundSecurityPolicy`, `ShadowCompositeBoard`, `PureShadowGatewayHandler`, and `verify_chaos` adversarial conformance engine; `native` adds `FsNdjsonTelemetrySink`, separated Bearer token file load/generate, `VerifiedChildGuard`, Slot Seal, and Replay; `serve` adds physical `LoopbackGatewayPort`; `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
   - `apps/liminika/llama` (`liminika-llama`): `#![forbid(unsafe_code)]`, `0` external crates, `0 platform/{fs,crypto,process}`, thin permit-gated loopback HTTP/1.1 + SSE client wired over `adapters/llm` + `platform/net` with fail-closed KV taint latch.
 - **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, Static Zero-Use Ratchet, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, `--ci-local`, `--check-toolchains`, `--perf-radar`, `--audit-dead`, `--why-locus`, `--allowlist-map`, and `--sync-maps`.
 
@@ -72,6 +72,7 @@ cargo run --locked -p liminika-cli -- init my_domain.lmnk
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
 cargo run --locked -p liminika-cli -- verify examples/spec/composite_demo.lmnk --simulate --steps 16
 cargo run --locked -p liminika-cli -- verify examples/spec/multi_parent_dag.lmnk --simulate --map --json
+cargo run --locked -p liminika-cli -- verify --chaos --target all --seeds 16 --steps 16 --json
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 cargo run --locked -p liminika-cli -- hash examples/spec/composite_demo.lmnk
 

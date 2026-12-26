@@ -63,13 +63,9 @@ fuzz_target!(|data: &[u8]| {
             .collect();
         let _ = compute_entropy_and_margin(&logprobs);
         let mut up = UpwardInterpreter::new(ArbiterConfig::conservative(), 0, false, true);
-        let _ = up.interpret_token(
-            &TokenEvent {
-                text: text.chars().take(64).collect(),
-                top_logprobs: logprobs,
-                ..TokenEvent::default()
-            },
-            false,
-        );
+        let mut ev = TokenEvent::default();
+        ev.text = text.chars().take(64).collect();
+        ev.top_logprobs = logprobs;
+        let _ = up.interpret_token(&ev, false);
     }
 });

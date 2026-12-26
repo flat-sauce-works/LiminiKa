@@ -934,10 +934,9 @@ impl SseDecoder {
                 .map_err(|_| E::from(WireProtocolError::Http(HttpError::InvalidUtf8)))?;
             let trimmed = payload_str.trim();
             if trimmed == "[DONE]" {
-                Ok(TokenEvent {
-                    is_done_marker: true,
-                    ..TokenEvent::default()
-                })
+                let mut done_ev = TokenEvent::default();
+                done_ev.is_done_marker = true;
+                Ok(done_ev)
             } else {
                 parse_sse_json_event(self.dialect, trimmed.as_bytes())
                     .map_err(|e| E::from(WireProtocolError::from(e)))

@@ -51,6 +51,8 @@ fn detect_json_flag(args: &[String]) -> bool {
                 | "--state-root"
                 | "--steps"
                 | "--seed"
+                | "--seeds"
+                | "--target"
                 | "--lru"
                 | "--base"
         ) {
@@ -69,7 +71,10 @@ fn main() -> ExitCode {
         Err(err) => {
             let code = err.exit_code();
             if json_mode {
-                if !matches!(err, CliError::SimulationFailed(_)) {
+                if !matches!(
+                    err,
+                    CliError::SimulationFailed(_) | CliError::ChaosDossierDetected
+                ) {
                     let _ = writeln!(stdout, "{}", format_cli_error_json(&err));
                 }
                 eprintln!("error: {} (exit={code})", err.error_code());

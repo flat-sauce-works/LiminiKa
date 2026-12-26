@@ -147,6 +147,12 @@ impl TokenEvent {
     }
 }
 
+impl Drop for TokenEvent {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
+
 #[inline]
 pub(crate) fn normalize_neg_zero(val: f64) -> f64 {
     if val == 0.0 { 0.0 } else { val }
@@ -226,5 +232,38 @@ pub(crate) fn decode_finish_reason(raw: &str) -> FinishReason {
         "content_filter" => FinishReason::ContentFilter,
         "tool_calls" => FinishReason::ToolCalls,
         _ => FinishReason::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_event_implements_drop_and_scrubs_full_capacity_without_unsafe() {
+        assert!(core::mem::needs_drop::<TokenEvent>());
+        assert!(core::mem::needs_drop::<CandidateToken>());
+
+        let mut ev = TokenEvent::default();
+        ev.text = String::with_capacity(64);
+        ev.text.push_str("CONFINED_FRAGMENT_ALPHA");
+        ev.logprob = Some(-0.25);
+        ev.top_logprobs = Vec::with_capacity(8);
+        ev.top_logprobs.extend_from_slice(&[-0.25, -1.5, -2.75]);
+        ev.top_candidates = Vec::with_capacity(4);
+        let mut cand_str = String::with_capacity(32);
+        cand_str.push_str("CANDIDATE_SECRET");
+        ev.top_candidates.push(CandidateToken {
+            token: cand_str,
+            logprob: -0.25,
+        });
+
+        ev.scrub();
+        assert!(ev.text.is_empty());
+        assert_eq!(ev.logprob, None);
+        assert!(ev.top_logprobs.is_empty());
+        assert!(ev.top_candidates.is_empty());
+        // Dropping `ev` invokes `impl Drop for TokenEvent` idempotently.
+        drop(ev);
     }
 }

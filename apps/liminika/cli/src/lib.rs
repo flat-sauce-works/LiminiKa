@@ -22,12 +22,15 @@ pub mod blueprint;
 pub mod commands;
 /// Domain-agnostic `PureShadow` local loopback gateway CLI subcommand (`serve`).
 pub mod serve;
+/// Seeded adversarial conformance verification CLI subcommand (`verify --chaos`).
+pub mod verify_chaos;
 
 pub use self::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
 pub use self::commands::{
     CliCommand, CliError, execute_command, format_cli_error_json, parse_cli_args, run_cli_args,
 };
 pub use self::serve::{ServeBearerSource, ServeOptions};
+pub use self::verify_chaos::VerifyChaosOptions;
 pub use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, MAX_DDMIN_EVALUATIONS, MAX_DDMIN_STEPS, MAX_SIMULATION_SPACES,
     MAX_SIMULATION_STEPS, PublicSealReport, SimEvent, SimEventKind, SimulationReport,

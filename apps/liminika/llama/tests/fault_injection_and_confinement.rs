@@ -178,7 +178,7 @@ fn ten_fault_injection_scenarios_and_hit_count_guards_fail_closed() {
         WireDialect::NativeCompletion,
         64 * 1024,
         |ev| {
-            seen_tokens.push(ev.text);
+            seen_tokens.push(ev.text.clone());
             Ok(StreamControl::Continue)
         },
     );
@@ -1151,14 +1151,10 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     assert_eq!(m_nan, 0.0);
 
     let mut up = UpwardInterpreter::new(ArbiterConfig::conservative(), 0, false, true);
-    let (metrics, _) = up.interpret_token(
-        &TokenEvent {
-            text: "tok".to_string(),
-            top_logprobs: vec![f64::NAN],
-            ..TokenEvent::default()
-        },
-        false,
-    );
+    let mut nan_ev = TokenEvent::default();
+    nan_ev.text = "tok".to_string();
+    nan_ev.top_logprobs = vec![f64::NAN];
+    let (metrics, _) = up.interpret_token(&nan_ev, false);
     assert!(metrics.signal_distressed);
 
     // 8. Confined turn with `dedicated_slot_id == None` STILL erases server-reported `id_slot`

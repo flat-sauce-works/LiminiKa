@@ -981,20 +981,16 @@ mod tests {
         let mut up = UpwardInterpreter::new(cfg, 0x1234, true, false);
         // Push 18 distinct tokens to force ring wrap-around past RECENT_TOKEN_RING_CAP (16).
         for i in 0..18u32 {
-            let ev = TokenEvent {
-                text: format!("tok{i}"),
-                ..TokenEvent::default()
-            };
+            let mut ev = TokenEvent::default();
+            ev.text = format!("tok{i}");
             let (m, _) = up.interpret_token(&ev, false);
             assert!(!m.repetition_detected);
         }
         // Trigger a 2-gram loop (A B A B A B) strictly across the wrapped ring boundary.
         let mut loop_hit = false;
         for tok in ["alpha", "beta", "alpha", "beta", "alpha", "beta"] {
-            let ev = TokenEvent {
-                text: tok.to_string(),
-                ..TokenEvent::default()
-            };
+            let mut ev = TokenEvent::default();
+            ev.text = tok.to_string();
             let (m, _) = up.interpret_token(&ev, false);
             loop_hit |= m.repetition_detected;
         }
