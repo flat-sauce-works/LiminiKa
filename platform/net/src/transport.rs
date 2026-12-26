@@ -30,6 +30,17 @@ pub const MAX_STOPWATCH_DEADLINE_MS: u64 = u32::MAX as u64;
 /// wakes idle worker threads promptly across all platforms.
 const IDLE_SHUTDOWN_POLL_SLICE_MS: u64 = 50;
 
+/// Maximum unread client bytes drained during graceful half-close on a server connection so
+/// Windows Winsock emits a clean `FIN` instead of `TCP RST` on pre-body rejections.
+const GRACEFUL_CLOSE_MAX_DRAIN_BYTES: usize = 65_536;
+
+/// Hard wall-clock ceiling (ms) for bounded post-`Shutdown::Write` drain on server drop.
+const GRACEFUL_CLOSE_DRAIN_WINDOW_MS: u64 = 25;
+
+/// Maximum unread client bytes drained in non-blocking mode on synchronous `503` rejection
+/// (zero blocking stall on the accept loop).
+const NONBLOCKING_CLOSE_MAX_DRAIN_BYTES: usize = 8_192;
+
 /// Configuration for [`TcpLoopbackConnector`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopbackTransportConfig {
@@ -124,10 +135,11 @@ impl LoopbackListenerConfig {
     }
 }
 
-/// Physical loopback TCP stream that guarantees `Shutdown::Both` on drop.
+/// Physical loopback TCP stream that guarantees clean socket teardown on drop.
 #[derive(Debug)]
 pub struct TcpLoopbackStream {
     stream: TcpStream,
+    graceful_write_closed: bool,
 }
 
 impl TcpLoopbackStream {
@@ -155,13 +167,96 @@ impl TcpLoopbackStream {
         self.stream.set_nodelay(nodelay)
     }
 
-    /// Performs a single non-blocking best-effort write (without stalling the accept loop) and
-    /// immediately shuts down both halves of the socket.
+    /// Performs a bounded non-blocking write (without stalling the accept loop), sends TCP `FIN`
+    /// via `Shutdown::Write`, and drains immediately-buffered unread peer bytes in non-blocking
+    /// mode so small-buffer clients receive the full response without Winsock `TCP RST` truncation.
     pub fn try_write_nonblocking_and_close(mut self, bytes: &[u8]) {
         if self.stream.set_nonblocking(true).is_ok() {
-            let _ = self.stream.write(bytes);
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                match self.stream.write(&bytes[offset..]) {
+                    Ok(0) => break,
+                    Ok(n) => offset += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = self.stream.flush();
+            let _ = self.stream.shutdown(Shutdown::Write);
+            let mut drain_buf = [0u8; 512];
+            let mut drained = 0usize;
+            while drained < NONBLOCKING_CLOSE_MAX_DRAIN_BYTES {
+                match self.stream.read(&mut drain_buf) {
+                    Ok(0) => {
+                        self.graceful_write_closed = true;
+                        break;
+                    }
+                    Ok(n) => drained += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        self.graceful_write_closed = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
         }
-        self.shutdown_both();
+        if !self.graceful_write_closed {
+            self.shutdown_both();
+        }
+    }
+
+    /// Flushes outbound bytes, sends TCP `FIN` via `Shutdown::Write`, and drains unread peer
+    /// bytes up to `max_drain_bytes` / `max_wait_ms` so peers reading in small chunks receive
+    /// the complete response before close without triggering Winsock `TCP RST`.
+    fn graceful_close_write_and_drain(&mut self, max_drain_bytes: usize, max_wait_ms: u64) {
+        let _ = self.stream.flush();
+        let _ = self.stream.shutdown(Shutdown::Write);
+        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(max_wait_ms.max(1)))
+        else {
+            self.shutdown_both();
+            return;
+        };
+        let mut drain_buf = [0u8; 512];
+        let mut drained = 0usize;
+        let mut peer_eof = false;
+        while drained < max_drain_bytes {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let slice = remaining
+                .min(Duration::from_millis(5))
+                .max(Duration::from_millis(1));
+            if self.stream.set_read_timeout(Some(slice)).is_err() {
+                break;
+            }
+            match self.stream.read(&mut drain_buf) {
+                Ok(0) => {
+                    peer_eof = true;
+                    break;
+                }
+                Ok(n) => drained += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if peer_eof {
+            self.graceful_write_closed = true;
+        } else {
+            self.shutdown_both();
+        }
     }
 
     /// Explicitly shuts down both halves of the TCP socket.
@@ -188,7 +283,9 @@ impl Write for TcpLoopbackStream {
 
 impl Drop for TcpLoopbackStream {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        if !self.graceful_write_closed {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -391,6 +488,7 @@ pub struct LoopbackAcceptedConnection {
     idle_deadline: Instant,
     request_deadline: Instant,
     received_any_byte: bool,
+    has_written: bool,
     streaming_mode: bool,
     shutdown: Arc<AtomicBool>,
 }
@@ -548,7 +646,12 @@ impl Write for LoopbackAcceptedConnection {
             let effective = remaining.min(per_write).max(Duration::from_millis(1));
             self.stream.set_write_timeout(Some(effective))?;
             match self.stream.write(buf) {
-                Ok(n) => return Ok(n),
+                Ok(n) => {
+                    if n > 0 {
+                        self.has_written = true;
+                    }
+                    return Ok(n);
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err)
                     if matches!(
@@ -573,6 +676,17 @@ impl Write for LoopbackAcceptedConnection {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
+        }
+    }
+}
+
+impl Drop for LoopbackAcceptedConnection {
+    fn drop(&mut self) {
+        if self.has_written && !self.stream.graceful_write_closed {
+            self.stream.graceful_close_write_and_drain(
+                GRACEFUL_CLOSE_MAX_DRAIN_BYTES,
+                GRACEFUL_CLOSE_DRAIN_WINDOW_MS,
+            );
         }
     }
 }
@@ -701,7 +815,10 @@ impl TcpLoopbackListener {
                 }
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
-                let wrapped = TcpLoopbackStream { stream };
+                let wrapped = TcpLoopbackStream {
+                    stream,
+                    graceful_write_closed: false,
+                };
                 let Some(permit) = self.slots.try_acquire() else {
                     return Ok(LoopbackAcceptEvent::Saturated(wrapped));
                 };
@@ -727,6 +844,7 @@ impl TcpLoopbackListener {
                     idle_deadline,
                     request_deadline,
                     received_any_byte: false,
+                    has_written: false,
                     streaming_mode: false,
                     shutdown: Arc::clone(&self.shutdown),
                 }))
@@ -842,7 +960,10 @@ impl TcpLoopbackConnector {
             .set_write_timeout(io_to)
             .map_err(|e| NetError::Io(e.kind()))?;
         let _ = stream.set_nodelay(true);
-        Ok(TcpLoopbackStream { stream })
+        Ok(TcpLoopbackStream {
+            stream,
+            graceful_write_closed: false,
+        })
     }
 
     /// Opens one configured loopback TCP connection by consuming a Clearance-minted
@@ -1063,5 +1184,117 @@ mod tests {
             .expect("idle read must wake cleanly with Ok(0) on shutdown");
         assert_eq!(n, 0);
         waker.join().expect("join waker");
+    }
+
+    #[test]
+    fn graceful_close_delivers_full_response_to_32b_reader_with_unread_post_body() {
+        let cfg = LoopbackListenerConfig {
+            max_concurrent_connections: 1,
+            accept_poll_ms: 5,
+            ..LoopbackListenerConfig::conservative()
+        };
+        let listener = TcpLoopbackListener::bind(LoopbackBindSpec::ephemeral_ipv4_localhost(), cfg)
+            .expect("bind");
+        let addr = endpoint_to_socket_addr(listener.local_endpoint());
+
+        let expected_reject = concat!(
+            "HTTP/1.1 401 Unauthorized\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n",
+            "X-Content-Type-Options: nosniff\r\n",
+            "Cache-Control: no-store\r\n\r\n",
+        );
+
+        // 1. Pre-body rejection on an accepted connection with a 4 KiB unread POST body sitting in
+        //    the server receive buffer: a strict 32-byte chunked reader must receive every header
+        //    byte cleanly up to EOF without hitting Windows Winsock WSAECONNRESET truncation.
+        let mut client = TcpStream::connect(addr).expect("connect client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let mut req =
+            b"POST /v1/shadow/step HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\n"
+                .to_vec();
+        req.extend_from_slice(&[b'X'; 4096]);
+        client.write_all(&req).expect("write headers + unread body");
+        client.flush().expect("flush client");
+
+        let mut accepted = match accept_until_event(&listener) {
+            LoopbackAcceptEvent::Accepted(c) => c,
+            other => panic!("expected Accepted, got {other:?}"),
+        };
+        assert!(accepted.begin_request().expect("begin_request"));
+        // Read strictly the header block (leaving all 4,096 body bytes unread in kernel buffer).
+        let mut hdr = [0u8; 74];
+        accepted.read_exact(&mut hdr).expect("read headers only");
+        accepted
+            .write_all(expected_reject.as_bytes())
+            .expect("write 401 reject");
+        accepted.flush().expect("flush 401 reject");
+
+        let closer = thread::spawn(move || {
+            drop(accepted);
+        });
+
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 32];
+        loop {
+            match client.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&chunk[..n]),
+                Err(err) => panic!(
+                    "32-byte reader hit unexpected I/O error before EOF after {} bytes: {err}",
+                    received.len()
+                ),
+            }
+        }
+        drop(client);
+        closer.join().expect("join closer");
+        assert_eq!(received, expected_reject.as_bytes());
+
+        // 2. Non-blocking 503 saturation response with an unread client request body also delivers
+        //    complete headers cleanly to a 32-byte reader without blocking the accept loop.
+        let _holder = TcpStream::connect(addr).expect("connect holder");
+        let held = match accept_until_event(&listener) {
+            LoopbackAcceptEvent::Accepted(c) => c,
+            other => panic!("expected Accepted holder, got {other:?}"),
+        };
+        let mut sat_client = TcpStream::connect(addr).expect("connect saturated");
+        sat_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("sat read timeout");
+        sat_client
+            .write_all(b"POST /busy HTTP/1.1\r\nContent-Length: 256\r\n\r\n")
+            .expect("write sat header");
+        sat_client.write_all(&[b'B'; 256]).expect("write sat body");
+        sat_client.flush().expect("flush sat");
+
+        let sat_stream = match accept_until_event(&listener) {
+            LoopbackAcceptEvent::Saturated(s) => s,
+            other => panic!("expected Saturated, got {other:?}"),
+        };
+        let expected_503 = concat!(
+            "HTTP/1.1 503 Service Unavailable\r\n",
+            "X-Content-Type-Options: nosniff\r\n",
+            "Cache-Control: no-store\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n\r\n",
+        );
+        sat_stream.try_write_nonblocking_and_close(expected_503.as_bytes());
+
+        let mut sat_received = Vec::new();
+        loop {
+            match sat_client.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => sat_received.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => break,
+                Err(err) => panic!("unexpected sat read error: {err}"),
+            }
+        }
+        assert_eq!(sat_received, expected_503.as_bytes());
+
+        drop(held);
+        listener.request_shutdown();
     }
 }

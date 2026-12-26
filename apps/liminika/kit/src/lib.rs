@@ -33,6 +33,9 @@ pub mod gateway;
 /// Facade 5: Local loopback inference and verified non-shell process launching (`feature = "llama"`).
 #[cfg(feature = "llama")]
 pub mod local_llama;
+/// Three-OS Drop-safe `VerifiedChildGuard` lifecycle facade (`feature = "native"`).
+#[cfg(feature = "native")]
+pub mod process_guard;
 /// Facade 1: Blueprint/package/keygen/hash workflows and persistent runtime bootstrap (`feature = "native"`).
 #[cfg(feature = "native")]
 pub mod session;
@@ -50,6 +53,8 @@ pub use self::error::KitError;
 pub use self::gateway::*;
 #[cfg(feature = "llama")]
 pub use self::local_llama::*;
+#[cfg(feature = "native")]
+pub use self::process_guard::*;
 #[cfg(feature = "native")]
 pub use self::session::*;
 pub use self::shadow_board::*;

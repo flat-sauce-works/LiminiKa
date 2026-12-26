@@ -18,13 +18,16 @@
 /// Pure in-memory starter `.lmnk` blueprint generator (`init`).
 pub mod blueprint;
 /// Command-line argument parser and thin subcommand dispatcher (`check`, `pack`, `verify`,
-/// `inspect`, `keygen`, `init`, `hash`).
+/// `inspect`, `keygen`, `init`, `hash`, `serve`).
 pub mod commands;
+/// Domain-agnostic `PureShadow` local loopback gateway CLI subcommand (`serve`).
+pub mod serve;
 
 pub use self::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
 pub use self::commands::{
     CliCommand, CliError, execute_command, format_cli_error_json, parse_cli_args, run_cli_args,
 };
+pub use self::serve::{ServeBearerSource, ServeOptions};
 pub use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, MAX_DDMIN_EVALUATIONS, MAX_DDMIN_STEPS, MAX_SIMULATION_SPACES,
     MAX_SIMULATION_STEPS, PublicSealReport, SimEvent, SimEventKind, SimulationReport,

@@ -17,19 +17,23 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use liminika_kit::{
-    KitError, PackBlueprintOptions, attach_locked_broadcast_profile, check_blueprint_file,
-    emit_broadcast_frame, enter_broadcast_mode, generate_signing_keypair_files,
-    hash_bounded_file_blake3, open_fs_slot_store, open_persistent_runtime_session,
+    ColdTelemetrySink, DEFAULT_TELEMETRY_LOG_MAX_BYTES, FsNdjsonTelemetrySink,
+    GENERATED_BEARER_SECRET_BYTES, HARD_MAX_TELEMETRY_LOG_BYTES, KitError, MAX_BEARER_FILE_BYTES,
+    PackBlueprintOptions, attach_locked_broadcast_profile, check_blueprint_file,
+    emit_broadcast_frame, ensure_distinct_service_paths, enter_broadcast_mode,
+    generate_owner_only_bearer_file, generate_signing_keypair_files, hash_bounded_file_blake3,
+    load_owner_only_bearer_file, open_fs_slot_store, open_persistent_runtime_session,
     open_sealed_pipeline, pack_blueprint_file, render_ddmin_map_json, render_ddmin_map_mermaid,
     replay_level1_container, replay_level2_snapshot, seal_level1_trace_from_runtime,
-    simulate_blueprint_file, simulate_package_file, store_level2_snapshot, verify_package_file,
-    verify_package_public_seal_bytes, write_starter_blueprint_file,
+    simulate_blueprint_file, simulate_package_file, spawn_guarded_verified_process,
+    store_level2_snapshot, verify_package_file, verify_package_public_seal_bytes,
+    write_starter_blueprint_file,
 };
 #[cfg(feature = "llama")]
 use liminika_kit::{
-    execute_confined_loopback_turn, execute_public_loopback_turn, mint_verified_egress_permit,
-    mint_verified_launch_permit, open_loopback_llama_client, probe_verified_loopback_target,
-    spawn_verified_local_process,
+    VerifiedChildGuard, execute_confined_loopback_turn, execute_public_loopback_turn,
+    mint_verified_egress_permit, mint_verified_launch_permit, open_loopback_llama_client,
+    probe_verified_loopback_target, spawn_verified_local_process,
 };
 #[cfg(feature = "llama")]
 use liminika_llama::SidecarClientConfig;
@@ -45,9 +49,10 @@ use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
 #[cfg(feature = "llama")]
 use liminika_platform_net::LoopbackTransportConfig;
 #[cfg(feature = "llama")]
+use liminika_runtime::{Action, AxisId, NetError};
 use liminika_runtime::{
-    Action, AgeEpochs, AxisId, Clearance, Commit, JunctionMatchInfo, LACUNA_CODE_EXTERIOR,
-    NetError, PortObservation, Q7_MAX, Runtime, StepRequest,
+    AgeEpochs, Clearance, Commit, JunctionMatchInfo, LACUNA_CODE_EXTERIOR, PortObservation, Q7_MAX,
+    Runtime, StepRequest,
 };
 use liminika_runtime::{
     DecayUnitSec, HashAlgorithm, HumanExportWitness, IntegrityPolicy, KernelInput,
@@ -154,14 +159,13 @@ fn unique_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
-#[cfg(feature = "llama")]
 struct SteppedClearances {
+    #[cfg(feature = "llama")]
     action: Option<Clearance<Action, JunctionMatchInfo>>,
     commit: Option<Clearance<Commit, JunctionMatchInfo>>,
     epoch: u32,
 }
 
-#[cfg(feature = "llama")]
 fn step_runtime_for_clearances(
     rt: &mut Runtime,
     focus_id: SpaceId,
@@ -212,16 +216,18 @@ fn step_runtime_for_clearances(
         )
         .expect("step_space must succeed");
     let epoch = outcome.pulse.epoch_id.raw();
+    #[cfg(feature = "llama")]
     let action = outcome.decision.junctions.primary_action_clearance.take();
     let commit = outcome.decision.take_commit_clearance();
     SteppedClearances {
+        #[cfg(feature = "llama")]
         action,
         commit,
         epoch,
     }
 }
 
-#[cfg(all(feature = "llama", windows))]
+#[cfg(windows)]
 fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
     let sysroot = std::env::var_os("SystemRoot").expect("SystemRoot must exist on Windows");
     let path = PathBuf::from(sysroot).join("System32").join("where.exe");
@@ -229,7 +235,7 @@ fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
     (path, &["/?"] as &[&str])
 }
 
-#[cfg(all(feature = "llama", not(windows)))]
+#[cfg(not(windows))]
 fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
     const CANDIDATES: &[(&str, &[&str])] = &[
         ("/usr/bin/true", &[]),
@@ -1044,6 +1050,21 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
     let exit_code = child.wait_code().expect("wait verified child");
     assert_eq!(exit_code, 0);
 
+    // Verify that `VerifiedChildGuard::from_child` wraps and cleans up a `VerifiedChild`.
+    let guard_step = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_045);
+    let child_for_guard = spawn_verified_local_process(
+        guard_step.commit.expect("commit for guard"),
+        crc,
+        guard_step.epoch,
+        &bin_path,
+        bin_args,
+    )
+    .expect("spawn child for guard");
+    let mut wrapped = VerifiedChildGuard::from_child(child_for_guard);
+    assert!(wrapped.id().is_some());
+    wrapped.terminate_and_wait().expect("terminate wrapped");
+    assert_eq!(wrapped.id(), None);
+
     // 4. Reject zero topology_crc32 on mint_verified_launch_permit.
     let zero_step = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_050);
     assert!(matches!(
@@ -1251,6 +1272,124 @@ fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
     for err in extra_variants {
         assert!(!err.to_string().is_empty());
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_telemetry_sink_token_file_and_verified_child_guard_e2e() {
+    let dir = unique_test_dir("native_step4b");
+    let log_path = dir.join("telemetry.ndjson");
+    let tok_path = dir.join("gateway.token");
+
+    const {
+        assert!(DEFAULT_TELEMETRY_LOG_MAX_BYTES <= HARD_MAX_TELEMETRY_LOG_BYTES);
+        assert!(GENERATED_BEARER_SECRET_BYTES == 64);
+        assert!(MAX_BEARER_FILE_BYTES >= GENERATED_BEARER_SECRET_BYTES as u64);
+    }
+
+    // 1. Bounded owner-only NDJSON telemetry sink (positive + ceiling + invalid input).
+    assert_eq!(
+        FsNdjsonTelemetrySink::open(&log_path, 0).unwrap_err(),
+        KitError::FileLimitExceeded
+    );
+    assert_eq!(
+        FsNdjsonTelemetrySink::open(&log_path, HARD_MAX_TELEMETRY_LOG_BYTES + 1).unwrap_err(),
+        KitError::FileLimitExceeded
+    );
+    let mut sink = FsNdjsonTelemetrySink::open(&log_path, 40).expect("open telemetry sink");
+    assert_eq!(sink.bytes_written(), 0);
+    assert_eq!(sink.max_bytes(), 40);
+    sink.emit_ndjson_line(r#"{"step_seq":0}"#)
+        .expect("emit line 1");
+    sink.flush().expect("flush line 1");
+    assert_eq!(sink.bytes_written(), 15);
+    assert_eq!(
+        sink.emit_ndjson_line("bad\nline").unwrap_err(),
+        KitError::Io(std::io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        sink.emit_ndjson_line(r#"{"step_seq":1,"overflow_padding":"1234567890"}"#)
+            .unwrap_err(),
+        KitError::FileLimitExceeded
+    );
+    drop(sink);
+    assert_eq!(
+        fs::read_to_string(&log_path).expect("read telemetry log"),
+        "{\"step_seq\":0}\n"
+    );
+
+    // 2. Separated Bearer credential generation (refuses overwrite without force) vs loading.
+    assert_eq!(
+        load_owner_only_bearer_file(&tok_path).unwrap_err(),
+        KitError::Io(std::io::ErrorKind::NotFound)
+    );
+    let gen_tok = generate_owner_only_bearer_file(&tok_path, false).expect("generate bearer");
+    let raw_tok_text = fs::read_to_string(&tok_path).expect("read generated bearer");
+    assert_eq!(raw_tok_text.len(), GENERATED_BEARER_SECRET_BYTES);
+    assert!(gen_tok.verify_raw_token(raw_tok_text.as_bytes()));
+    assert_eq!(
+        generate_owner_only_bearer_file(&tok_path, false).unwrap_err(),
+        KitError::AlreadyExists
+    );
+    let loaded_tok = load_owner_only_bearer_file(&tok_path).expect("load existing bearer");
+    assert!(loaded_tok.verify_raw_token(raw_tok_text.as_bytes()));
+
+    let regenerated = generate_owner_only_bearer_file(&tok_path, true).expect("force regenerate");
+    let raw_tok_2 = fs::read_to_string(&tok_path).expect("read regenerated token");
+    assert_ne!(raw_tok_2, raw_tok_text);
+    assert!(regenerated.verify_raw_token(raw_tok_2.as_bytes()));
+
+    // Distinct service paths guard rejects aliased paths and accepts distinct ones.
+    ensure_distinct_service_paths(&tok_path, &log_path).expect("distinct paths");
+    assert_eq!(
+        ensure_distinct_service_paths(&tok_path, &tok_path).unwrap_err(),
+        KitError::DistinctPathsRequired
+    );
+
+    // 3. Three-OS Drop-safe `VerifiedChildGuard` works strictly under `feature = "native"` (0 LLM).
+    let bp_path = dir.join("guard_bp.lmnk");
+    fs::write(&bp_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
+    let checked = check_blueprint_file(&bp_path, false).expect("check blueprint");
+    let mut rt = Runtime::new(
+        &checked.blueprint,
+        Box::new(liminika_runtime::NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(1_770_000_500),
+    )
+    .expect("runtime");
+    let crc = checked.graph.node(SpaceId(0)).unwrap().topology_crc32;
+    let (bin_path, bin_args) = resolve_verified_os_binary();
+
+    let step1 = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 1_770_000_501);
+    let mut guard1 = spawn_guarded_verified_process(
+        step1.commit.expect("commit 1"),
+        crc,
+        step1.epoch,
+        &bin_path,
+        bin_args,
+    )
+    .expect("spawn guarded child 1");
+    assert!(guard1.id().is_some());
+    let _ = guard1.try_wait_code().expect("try_wait_code");
+    let _ = guard1.wait_code();
+    // Idempotent terminate_and_wait after reap succeeds cleanly.
+    guard1.terminate_and_wait().expect("idempotent terminate");
+    assert_eq!(guard1.id(), None);
+
+    // Explicit terminate_and_wait + Drop guard on second child.
+    let step2 = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 1_770_000_502);
+    let mut guard2 = spawn_guarded_verified_process(
+        step2.commit.expect("commit 2"),
+        crc,
+        step2.epoch,
+        &bin_path,
+        bin_args,
+    )
+    .expect("spawn guarded child 2");
+    guard2.terminate_and_wait().expect("terminate child 2");
+    drop(guard2);
 
     let _ = fs::remove_dir_all(&dir);
 }

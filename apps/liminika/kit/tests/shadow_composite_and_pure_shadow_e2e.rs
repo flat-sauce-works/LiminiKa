@@ -26,7 +26,11 @@ use liminika_kit::{
     format_telemetry_event_ndjson, format_telemetry_event_summary, serve_gateway_sequential,
 };
 #[cfg(feature = "serve")]
-use liminika_kit::{LoopbackGatewayPort, serve_gateway_threaded};
+use liminika_kit::{
+    DEFAULT_PURE_SHADOW_BIND_ADDR, LoopbackGatewayPort, MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS,
+    PureShadowServeConfig, serve_gateway_threaded, serve_pure_shadow_loopback,
+    validate_loopback_bind_addr,
+};
 #[cfg(feature = "serve")]
 use liminika_platform_net::{LoopbackBindSpec, LoopbackListenerConfig};
 use liminika_runtime::{
@@ -851,4 +855,81 @@ fn pure_shadow_real_loopback_tcp_parity_sse_and_clean_shutdown_e2e() {
     for line in lines {
         assert_strict_single_line_ndjson_object(line);
     }
+}
+
+#[cfg(feature = "serve")]
+#[test]
+fn pure_shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
+    const {
+        assert!(MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS >= 16);
+    }
+    validate_loopback_bind_addr(DEFAULT_PURE_SHADOW_BIND_ADDR).expect("default bind valid");
+    validate_loopback_bind_addr("127.0.0.1:0").expect("ephemeral v4 valid");
+    validate_loopback_bind_addr("[::1]:0").expect("ephemeral v6 valid");
+    for bad in ["0.0.0.0:8080", "localhost:8080", "192.168.1.1:8080"] {
+        assert_eq!(
+            validate_loopback_bind_addr(bad).unwrap_err(),
+            KitError::Gateway(liminika_kit::GatewayError::InvalidEndpoint)
+        );
+    }
+
+    // max_requests == Some(0) fails closed before binding.
+    let zero_cfg = PureShadowServeConfig {
+        max_requests: Some(0),
+        ..PureShadowServeConfig::default()
+    };
+    let tok_zero = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("tok");
+    assert_eq!(
+        serve_pure_shadow_loopback("127.0.0.1:0", tok_zero, zero_cfg, None, |_| Ok(()))
+            .unwrap_err(),
+        KitError::Gateway(liminika_kit::GatewayError::InvalidConfig)
+    );
+
+    // Bounded real-TCP serve run: bind :0 -> on_ready channel -> 2 requests -> automatic clean exit.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<ExpectedLoopbackHost>();
+    let tok = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("tok");
+    let cfg = PureShadowServeConfig {
+        max_requests: Some(2),
+        max_concurrent_connections: 2,
+        ..PureShadowServeConfig::conservative()
+    };
+    let server = thread::spawn(move || {
+        serve_pure_shadow_loopback("127.0.0.1:0", tok, cfg, None, |host| {
+            ready_tx
+                .send(host)
+                .map_err(|_| KitError::Io(std::io::ErrorKind::BrokenPipe))
+        })
+    });
+
+    let bound_host = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receive bound host from on_ready");
+    let host_hdr = bound_host.canonical_host_header();
+
+    let health_resp = send_tcp_and_read_all(
+        bound_host.port(),
+        &http_get_req(PURE_SHADOW_HEALTH_PATH, &host_hdr, true),
+    );
+    assert!(health_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
+    let step_resp = send_tcp_and_read_all(
+        bound_host.port(),
+        &http_post_step_req(
+            &host_hdr,
+            r#"{"root_base_cost":20,"branch_costs":[10,30]}"#,
+            true,
+        ),
+    );
+    assert!(step_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
+    let outcome = server
+        .join()
+        .expect("runner thread joined")
+        .expect("serve_pure_shadow_loopback clean exit");
+    assert_eq!(outcome.bound_host, bound_host);
+    assert_eq!(outcome.stats.requests_handled, 2);
+    assert_eq!(
+        outcome.stats.workers_joined,
+        outcome.stats.accepted_connections
+    );
 }

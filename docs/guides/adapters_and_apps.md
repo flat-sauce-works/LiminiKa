@@ -5,8 +5,9 @@ LiminiKa separates its domain-agnostic pure substrate (`substrate/`), pure offic
 ```text
 [Your External App Repo]
         |
-        +--> apps/liminika/kit (`liminika-kit`)            # 5 minimal R2 workflow facades (default=["llama"]; --no-default-features non-LLM; 0 direct OS I/O, Law R2 = 0)
+        +--> apps/liminika/kit (`liminika-kit`)            # WASM-ready composite board, pluggable gateway & orthogonal R2 facades (default=["native","serve","llama"]; --no-default-features 10th WASM; 0 direct OS I/O, Law R2 = 0)
         +--> apps/liminika/llama (`liminika-llama`)        # 0-ext permit-gated loopback HTTP/SSE client wired over adapters/llm + platform/net (`0 platform/{fs,crypto,process}`)
+        +--> adapters/shadow (`liminika-shadow`)           # Pure 0-ext, 0-float, 0-OS-I/O, WASM autonomous Shadow search core (width-4x4 tree, Sector 4-Tree, Box-Pareto, 3+1 lanes, 56 B telemetry)
         +--> adapters/llm (`liminika-llm`)                 # Pure 0-ext, 0-OS-I/O, WASM LLM adapter (ConfinedText, StreamSketcher, BoundaryBudgetPacker, EventSink, pure wire + StreamArbiter)
         +--> adapters/projection (`liminika-projection`)   # 0-dep WASM continuous geometry, PCA, null calibration, SimHash, Procrustes, Gram alignment
         +--> substrate/{abstraction,interpretation}/*      # Domain-agnostic pure substrate (0 LLM, 0 ext deps, 0 OS I/O, WASM-ready)
@@ -28,7 +29,7 @@ liminika-llm = { path = "../LiminiKa/adapters/llm" }
 ```
 
 **Two-layer hybrid inference boundary & two-zone confinement**:
-- **Surface contour & pure sidecar micro-components (`--no-default-features` compatible, `0 std::fs`)**: `LlmContourProjector` (`contour.rs`, `.lmnkc`-free), type-level `ConfinedText` (`confinement.rs`), calibrated `StreamSketcher` (`sketcher.rs`), deterministic 0-bit non-interfering `BoundaryBudgetPacker` (`packer.rs`), string-free `EventSink` (`diagnostics.rs`), zero-per-token-alloc pure `R1` wire framing (`wire_error::LoopbackTarget`, `json_stream`, `wire`, `http`), and the 3-stage `StreamArbiter` project `BoundaryPulse`, `CrossKindTension`, `KernelDecision`, or `StepOutcome` without requiring `.lmnkc` calibration caches or OS network sockets. Thin `apps/liminika/llama` pairs these primitives with `platform/net` permit-gated loopback TCP (`EgressPermit` / `LoopbackConfinedPermit`) and a fail-closed KV taint latch (`0 platform/{fs,crypto,process}`), while `apps/liminika/kit` (`default = ["llama"]`; `--no-default-features` for non-LLM hosts) bundles five minimal `R2` facades (Session/Blueprint, Per-File Slot Seal with `SlotRecoveryAction` & `replace_keys`, Broadcast Confinement, Level-1/Level-2 Replay over automatic 2-zone `IngressRing` + `ddmin --map`, and authentic-`Clearance`-gated Loopback Inference & Verified Process Launch) for out-of-tree apps.
+- **Surface contour & pure sidecar micro-components (`--no-default-features` compatible, `0 std::fs`)**: `LlmContourProjector` (`contour.rs`, `.lmnkc`-free), type-level `ConfinedText` (`confinement.rs`), calibrated `StreamSketcher` (`sketcher.rs`), deterministic 0-bit non-interfering `BoundaryBudgetPacker` (`packer.rs`), string-free `EventSink` (`diagnostics.rs`), zero-per-token-alloc pure `R1` wire framing (`wire_error::LoopbackTarget`, `json_stream`, `wire`, `http`), and the 3-stage `StreamArbiter` project `BoundaryPulse`, `CrossKindTension`, `KernelDecision`, or `StepOutcome` without requiring `.lmnkc` calibration caches or OS network sockets. Thin `apps/liminika/llama` pairs these primitives with `platform/net` permit-gated loopback TCP (`EgressPermit` / `LoopbackConfinedPermit`) and a fail-closed KV taint latch (`0 platform/{fs,crypto,process}`), while `apps/liminika/kit` (`default = ["native", "serve", "llama"]`; `--no-default-features` builds the 10th `wasm32` crate with pluggable `InboundGatewayPort`, `InboundSecurityPolicy`, `ShadowCompositeBoard`, and `PureShadowGatewayHandler`) bundles orthogonal `R2` facades (`native` for Session/Blueprint, Per-File Slot Seal with `SlotRecoveryAction` & `replace_keys`, Replay, `FsNdjsonTelemetrySink`, separated Bearer token file load/generate, and 3-OS `VerifiedChildGuard`; `serve` for physical `LoopbackGatewayPort`; `llama` for authentic-`Clearance`-gated Loopback Inference) for out-of-tree apps.
 - **Deep RoPE steering layer (`steerer.rs`, `Clearance<Action>`-gated)**: `DeepRopeSteerer` strictly requires a borrowed `Lv.1`-minted `&Clearance<Action, JunctionMatchInfo>` witness into `liminika_core::scale_authorized(...)` before computing norm-preserving per-head RoPE phase deltas over a verified `.lmnkc` `CalibrationProfile`.
 
 **Single-space adapter flow (`--no-default-features` compatible)**:
@@ -65,7 +66,8 @@ Non-LLM applications—such as game AI agents, real-time control loops, browser/
 | Minimal `#![no_std]` kernel arbitration | `liminika-liminal`, `liminika-kernel`, `liminika-core` | `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, `0 alloc`, WASM |
 | Declarative `.lmnk` parsing & detachment | `+ liminika-spec` | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `0 ext`, WASM |
 | Multi-space paging, observers, broker & pure codecs | `+ liminika-codec`, `+ liminika-runtime` | `std`, `0 unsafe`, `0 std::fs`, `0 ext`, WASM |
-| Atomic `.lmnkl` persistence & `.lmnkp` signing | `+ liminika-platform-{fs,crypto,process}` | `std`, `0 unsafe`, 6 audited Ed2024 crypto crates confined to `platform/crypto` |
+| Domain-agnostic autonomous `Shadow` search & composite board | `+ liminika-shadow`, `+ liminika-kit` (`--no-default-features`) | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `0 ext`, WASM |
+| Atomic `.lmnkl` persistence, `.lmnkp` signing & loopback serving | `+ liminika-platform-{fs,crypto,net,process}` | `std`, `0 unsafe`, 6 audited Ed2024 crypto crates confined to `platform/crypto` |
 
 ### Extension Traits in `substrate/interpretation/runtime`
 

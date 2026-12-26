@@ -16,7 +16,7 @@ This guide covers building LiminiKa locally, running `liminika-cli`, `cargo xtas
 
 ## 2. Workspace Layout & First Build
 
-The repository contains **17 unified root workspace crates** organized under **Non-Definition of Realization** plus the external Verification Envelope (`xtask/`, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md)):
+The repository contains **18 unified root workspace crates** organized under **Non-Definition of Realization** plus the external Verification Envelope (`xtask/`, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md)):
 
 - **Pure Substrate (`substrate/`, 100% domain-agnostic, `0` external deps, `0` OS I/O, zero LLM code)**:
   - `substrate/abstraction/{liminal,kernel,core}` (`Lv.0..=Lv.2`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
@@ -24,15 +24,16 @@ The repository contains **17 unified root workspace crates** organized under **N
   - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 18-function `0x0000_0A00` C-ABI (`cdylib` + `staticlib` + `rlib`, `36` natural-aligned `<= 8 B` PODs, umbrella `liminika.h`, single-SSOT `ffi/abi_manifest.json`, `0 ext`, `0` codec/runtime dep, `0 alloc`, `0 float`, `0 void*`).
 - **Official Pure Adapters (`adapters/`, `0` ext deps, `0` OS I/O, WASM)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
+  - `adapters/shadow` (`liminika-shadow`): `0` ext deps, `0` float, `0` OS I/O, WASM (`default = ["runtime"]`, pure standalone core under `--no-default-features`), domain-agnostic width-4 x depth-4 zone-monotonic tree search, `Sector` 4-Tree folding, pure-integer Tukey & 1-vs-Rest Box-Pareto ranking, 3+1 lane mediation, `StablePrefix`/`DynamicTail` partitioning, and `56 B` zero-alloc hot-path telemetry.
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure `Lv.0..=Lv.2` core plus pure `R1` wire framing and 3-stage `StreamArbiter`; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
 - **Environment-Isolation Capability Layers (`platform/{fs,crypto,net,process}`, `0 runtime`, `0` cross-platform or adapter deps, `Law R2 = 0`)**:
-  - `platform/fs`: `FsSlotStore`, atomic I/O, owner-only ACL reads, symlink/reparse `path_guard` (`0` ext deps, mandatory Windows `FileAclEnforcer`).
+  - `platform/fs`: `FsSlotStore`, `OwnerOnlyAppendFile`, atomic I/O, owner-only ACL reads, symlink/reparse `path_guard` (`0` ext deps, mandatory Windows `FileAclEnforcer`).
   - `platform/crypto`: sole crate permitted the 6 audited Ed2024 crypto crates (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`).
-  - `platform/net`: permit-gated strict loopback (`127.x.y.z` / `[::1]`) TCP transport (`0` ext deps).
+  - `platform/net`: permit-gated strict loopback (`127.x.y.z` / `[::1]`) TCP connector and zero-dep `TcpLoopbackListener` (`0` ext deps).
   - `platform/process`: `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` (`0` ext deps).
 - **Official Applications (`apps/liminika/{cli,kit,llama}`)**:
-  - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`kit` `default-features = false`, `0` LLM, `0 std::fs`/`env` in `commands.rs`).
-  - `apps/liminika/kit` (`liminika-kit`): 5 minimal `R2` workflow facades (`default = ["llama"]`; `--no-default-features` non-LLM mode; `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
+  - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`kit` `default-features = false, features = ["native", "serve"]`, `0` LLM, `0 std::fs`/`env` in `commands.rs` and `serve.rs`).
+  - `apps/liminika/kit` (`liminika-kit`): orthogonal `R2` workflow facades & WASM-ready composite board (`default = ["native", "serve", "llama"]`; `--no-default-features` is the 10th `wasm32` crate with pluggable `InboundGatewayPort`, `InboundSecurityPolicy`, `ShadowCompositeBoard`, and `PureShadowGatewayHandler`; `native` adds `FsNdjsonTelemetrySink`, separated Bearer token file load/generate, `VerifiedChildGuard`, Slot Seal, and Replay; `serve` adds physical `LoopbackGatewayPort`; `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
   - `apps/liminika/llama` (`liminika-llama`): `#![forbid(unsafe_code)]`, `0` external crates, `0 platform/{fs,crypto,process}`, thin permit-gated loopback HTTP/1.1 + SSE client wired over `adapters/llm` + `platform/net` with fail-closed KV taint latch.
 - **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, Static Zero-Use Ratchet, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, `--ci-local`, `--check-toolchains`, `--perf-radar`, `--audit-dead`, `--why-locus`, `--allowlist-map`, and `--sync-maps`.
 
@@ -40,6 +41,7 @@ The repository contains **17 unified root workspace crates** organized under **N
 # Run all unified workspace and minimal non-LLM / adapter unit, integration, and doc tests
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
+cargo test --locked -p liminika-shadow --no-default-features
 cargo test --locked -p liminika-llm --no-default-features
 cargo test --locked -p liminika-kit --no-default-features
 
@@ -48,7 +50,7 @@ cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-typ
 cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# Verify 17-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
+# Verify 18-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
 cargo xtask --fast
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
@@ -62,7 +64,7 @@ cargo xtask --fix
 
 ## 3. Using `liminika-cli`
 
-The `liminika` binary (`apps/liminika/cli`) scaffolds starter `.lmnk 1.0` blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyGraph` (`inspect`), computes bounded BLAKE3 digests (`hash`), packs `.lmnkp` archives (`pack`, BLAKE3), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate` and single-run `ddmin` causal map output via `--simulate --map`). Every subcommand supports deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation), and all subcommands except raw `hash` support host-path-free `--json` output:
+The `liminika` binary (`apps/liminika/cli`) scaffolds starter `.lmnk 1.0` blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyGraph` (`inspect`), computes bounded BLAKE3 digests (`hash`), packs `.lmnkp` archives (`pack`, BLAKE3), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate` and single-run `ddmin` causal map output via `--simulate --map`), and serves the non-LLM `PureShadow` HTTP/1.1 + finite SSE gateway strictly on numeric loopback (`serve`, with separated `--bearer-file` load vs. `--generate-bearer-file` OS-CSPRNG creation and optional bounded owner-only `--telemetry-log`). Every subcommand supports deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation), and all subcommands except raw `hash` support host-path-free `--json` output:
 
 ```bash
 # Scaffold a starter public + confined blueprint and validate it with deterministic simulation
@@ -86,9 +88,12 @@ cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.p
 cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \
   --out hierarchy.lmnkp
 cargo run --locked -p liminika-cli -- verify hierarchy.lmnkp
+# Serve the non-LLM PureShadow gateway strictly on numeric loopback with an owner-only CSPRNG bearer file
+cargo run --locked -p liminika-cli -- serve --pure-shadow --bind 127.0.0.1:0 \
+  --generate-bearer-file dev.token --telemetry-log shadow.ndjson --max-requests 4 --json
 ```
 
-Run `cargo run --locked -p liminika-cli -- --help` for full option details (`init`, `check`, `pack`, `verify`, `inspect`, `hash`, `keygen`).
+Run `cargo run --locked -p liminika-cli -- --help` for full option details (`init`, `check`, `pack`, `verify`, `inspect`, `hash`, `keygen`, `serve`).
 
 ---
 

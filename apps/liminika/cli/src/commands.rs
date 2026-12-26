@@ -13,26 +13,31 @@
 //! - `keygen --secret <secret.key> --public <public.pub> [--force] [--json]`
 //! - `init <out.lmnk> [--force] [--json]`
 //! - `hash <file>`
+//! - `serve [--pure-shadow] [--bind <127.x.y.z:port|[::1]:port>]`
+//!   `(--bearer-file <path> | --generate-bearer-file <path> [--force])`
+//!   `[--ablation <stage>] [--telemetry-log <path>] [--max-requests <N>] [--json]`
 
 use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use liminika_kit::{
-    KitError, PackBlueprintOptions, blueprint_rel_label, check_blueprint_file,
+    GatewayError, KitError, PackBlueprintOptions, blueprint_rel_label, check_blueprint_file,
     generate_signing_keypair_files, hash_bounded_file_blake3, pack_blueprint_file,
     render_ddmin_map_json, render_ddmin_map_mermaid, simulate_blueprint_file,
     simulate_package_file, verify_package_file, write_starter_blueprint_file,
 };
 use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError,
-    LmnkPackageError, MAX_SIMULATION_STEPS, PagerError, PathGuardError, RuleTablePartitionSummary,
-    RuntimeError, SlotHookErrorKind, SlotRecoveryAction, SlotSealError, SpecCompileFailure,
-    StateStoreError, StorageError, TelemetryScope, canonical_lossless_rule_table_summary,
-    digest_to_hex, escape_json, format_simulation_report_json, format_simulation_report_text,
+    LmnkPackageError, MAX_SIMULATION_STEPS, NetError, PagerError, PathGuardError,
+    RuleTablePartitionSummary, RuntimeError, SlotHookErrorKind, SlotRecoveryAction, SlotSealError,
+    SpecCompileFailure, StateStoreError, StorageError, TelemetryScope,
+    canonical_lossless_rule_table_summary, digest_to_hex, escape_json,
+    format_simulation_report_json, format_simulation_report_text,
 };
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
+use crate::serve::{ServeOptions, cmd_serve, parse_serve_args};
 
 /// Parsed top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +129,8 @@ pub enum CliCommand {
         /// Path to the regular file to hash (`<= LMNKP_MAX_PACKAGE_BYTES`).
         input: PathBuf,
     },
+    /// Serve the domain-agnostic `PureShadow` local loopback gateway.
+    Serve(ServeOptions),
 }
 
 /// Structured fail-closed error returned by `liminika-cli`.
@@ -146,6 +153,8 @@ pub enum CliError {
     Storage(StorageError),
     /// Runtime confinement, integrity, residency, or state-store failure.
     Runtime(RuntimeError),
+    /// Loopback gateway endpoint, Bearer credential, security boundary, or transport error.
+    Gateway(GatewayError),
     /// Bounded in-memory simulation or `.lmnkp` public-seal audit detected a violation.
     SimulationFailed(String),
     /// Bounded filesystem or output-stream I/O error.
@@ -186,6 +195,13 @@ impl CliError {
                 1
             }
             Self::Runtime(_) => 3,
+            Self::Gateway(GatewayError::InvalidConfig) => 2,
+            Self::Gateway(
+                GatewayError::Io(_)
+                | GatewayError::TimedOut
+                | GatewayError::Net(NetError::Io(_) | NetError::ConnectFailed(_)),
+            ) => 1,
+            Self::Gateway(_) => 3,
         }
     }
 
@@ -219,6 +235,13 @@ impl CliError {
                 "runtime_io_error"
             }
             Self::Runtime(_) => "runtime_integrity_error",
+            Self::Gateway(GatewayError::InvalidConfig) => "gateway_invalid_config",
+            Self::Gateway(
+                GatewayError::Io(_)
+                | GatewayError::TimedOut
+                | GatewayError::Net(NetError::Io(_) | NetError::ConnectFailed(_)),
+            ) => "gateway_io_error",
+            Self::Gateway(_) => "gateway_policy_rejected",
             Self::SimulationFailed(_) => "simulation_failed",
             Self::Io(_) => "io_error",
         }
@@ -246,6 +269,7 @@ impl fmt::Display for CliError {
             Self::SlotSeal(e) => write!(f, "{e}"),
             Self::Storage(e) => write!(f, "{e}"),
             Self::Runtime(e) => write!(f, "{e}"),
+            Self::Gateway(e) => write!(f, "{e}"),
             Self::SimulationFailed(msg) => write!(f, "simulation verification failed: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
@@ -276,11 +300,13 @@ impl From<KitError> for CliError {
             KitError::SlotSeal(e) => Self::SlotSeal(e),
             KitError::Storage(e) => Self::Storage(e),
             KitError::Runtime(e) => Self::Runtime(e),
+            KitError::Gateway(e) => Self::Gateway(e),
+            KitError::Net(e) => Self::Gateway(GatewayError::Net(e)),
             KitError::Broadcast(e) => Self::SimulationFailed(e.to_string()),
             KitError::Verify(e) => Self::SimulationFailed(e.to_string()),
             KitError::TraceCodec(e) => Self::SimulationFailed(e.to_string()),
             KitError::DistinctPathsRequired => {
-                Self::Usage("`--secret` and `--public` must refer to distinct paths".to_string())
+                Self::Usage("target paths must refer to distinct files".to_string())
             }
             KitError::InvalidBlueprintExtension => Self::Usage(format!(
                 "`init` output path must use `.{EXT_BLUEPRINT}` extension"
@@ -330,6 +356,7 @@ where
         "keygen" => parse_keygen_args(&mut it),
         "init" => parse_init_args(&mut it),
         "hash" => parse_hash_args(&mut it),
+        "serve" => parse_serve_args(&mut it),
         other => Err(CliError::Usage(format!(
             "unknown subcommand '{other}' (run `liminika --help`)"
         ))),
@@ -780,6 +807,7 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             json,
         } => cmd_init(output, *force, *json, out),
         CliCommand::Hash { input } => cmd_hash(input, out),
+        CliCommand::Serve(opts) => cmd_serve(opts, out),
     }
 }
 
@@ -799,6 +827,9 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
                liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]\n\
                liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]\n\
                liminika hash <file>\n\
+               liminika serve [--pure-shadow] [--bind <127.x.y.z:port|[::1]:port>] \
+             (--bearer-file <path> | --generate-bearer-file <path> [--force]) \
+             [--ablation <stage>] [--telemetry-log <path>] [--max-requests <N>] [--json]\n\
                liminika --version | --help",
             env!("CARGO_PKG_VERSION")
         ),

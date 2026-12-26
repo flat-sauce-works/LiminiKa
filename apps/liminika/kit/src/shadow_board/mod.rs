@@ -13,6 +13,12 @@
 
 /// Non-LLM `PureShadow` HTTP/1.1 and finite safe SSE [`crate::GatewayHandler`] implementation.
 pub mod handler;
+/// Physical bounded owner-only NDJSON [`ColdTelemetrySink`] (`feature = "native"`).
+#[cfg(feature = "native")]
+pub mod native_telemetry;
+/// Physical loopback `PureShadow` serve runner facade (`feature = "serve"`).
+#[cfg(feature = "serve")]
+pub mod serve_runner;
 /// Cold-path pure NDJSON/summary formatters and pluggable [`ColdTelemetrySink`] port.
 pub mod telemetry_format;
 
@@ -35,6 +41,10 @@ use liminika_shadow::{
 use crate::error::KitError;
 
 pub use self::handler::*;
+#[cfg(feature = "native")]
+pub use self::native_telemetry::*;
+#[cfg(feature = "serve")]
+pub use self::serve_runner::*;
 pub use self::telemetry_format::*;
 
 /// Default total abstract budget for the composite board's `StablePrefix`/`DynamicTail`

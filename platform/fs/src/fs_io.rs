@@ -301,14 +301,40 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn verify_regular_fd_meta(
+    file: &File,
+    require_owner_only_unix: bool,
+) -> Result<fs::Metadata, StorageError> {
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
+    if is_symlink_or_reparse_point(&fd_meta) {
+        return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
+    }
+    if !fd_meta.file_type().is_file() {
+        return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
+    }
+    #[cfg(unix)]
+    if require_owner_only_unix {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (fd_meta.permissions().mode() & 0o077) != 0 {
+            return Err(StorageError::Acl(
+                liminika_codec::AclEnforceError::VerificationFailed,
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_owner_only_unix;
+    Ok(fd_meta)
+}
+
 fn open_regular_file_nofollow(
     path: &Path,
     require_owner_only_unix: bool,
 ) -> Result<File, StorageError> {
-    let pre_meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) => return Err(StorageError::TransientIo(e.kind())),
-    };
+    let pre_meta = fs::symlink_metadata(path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     if is_symlink_or_reparse_point(&pre_meta) {
         return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
             depth: 0,
@@ -343,30 +369,7 @@ fn open_regular_file_nofollow(
     let open_res = File::open(path);
 
     let file = open_res.map_err(|e| StorageError::TransientIo(e.kind()))?;
-
-    let fd_meta = file
-        .metadata()
-        .map_err(|e| StorageError::TransientIo(e.kind()))?;
-    if is_symlink_or_reparse_point(&fd_meta) {
-        return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-            depth: 0,
-        }));
-    }
-    if !fd_meta.file_type().is_file() {
-        return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
-    }
-    #[cfg(unix)]
-    if require_owner_only_unix {
-        use std::os::unix::fs::PermissionsExt as _;
-        if (fd_meta.permissions().mode() & 0o077) != 0 {
-            return Err(StorageError::Acl(
-                liminika_codec::AclEnforceError::VerificationFailed,
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = require_owner_only_unix;
-
+    let _ = verify_regular_fd_meta(&file, require_owner_only_unix)?;
     Ok(file)
 }
 
@@ -644,6 +647,9 @@ fn prepare_secret_seed_target(path: &Path, overwrite: bool) -> Result<&Path, Sto
                     depth: 0,
                 }));
             }
+            if meta.is_dir() {
+                return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
+            }
             if !overwrite {
                 return Err(StorageError::AlreadyExists);
             }
@@ -758,6 +764,260 @@ fn write_secret_seed_windows(
     guard.disarm();
     Ok(())
 }
+
+/// Verified, bounded, owner-only append-only file handle (`0` per-line ACL re-invocation, `0`
+/// post-open path TOCTOU, fail-closed on symlink/reparse points, non-owner-only existing files,
+/// or byte-ceiling overflow).
+#[derive(Debug)]
+pub struct OwnerOnlyAppendFile {
+    file: File,
+    bytes_written: u64,
+    max_bytes: u64,
+}
+
+impl OwnerOnlyAppendFile {
+    /// Opens an existing owner-only regular file or atomically creates a new owner-only file at
+    /// `path` for bounded single-line appending up to `max_bytes` total bytes.
+    ///
+    /// On Windows, `acl_enforcer` is a mandatory non-`Option` [`liminika_codec::FileAclEnforcer`]
+    /// enforcing owner-only ACLs before publishing new files and verifying existing files before
+    /// opening.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on `max_bytes == 0`, path guard/symlink rejection, non-regular
+    /// target, overly permissive existing ACL, size ceiling overflow, or OS I/O error.
+    #[cfg(windows)]
+    pub fn open_or_create(
+        path: &Path,
+        max_bytes: u64,
+        nonce_source: &dyn TempNonceSource,
+        acl_enforcer: &dyn FileAclEnforcer,
+    ) -> Result<Self, StorageError> {
+        Self::open_or_create_inner(path, max_bytes, nonce_source, acl_enforcer)
+    }
+
+    /// Opens an existing owner-only (`0o600`) regular file or atomically creates a new `0o600`
+    /// file at `path` for bounded single-line appending up to `max_bytes` total bytes.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on `max_bytes == 0`, path guard/symlink rejection, non-regular
+    /// target, overly permissive existing mode, size ceiling overflow, or OS I/O error.
+    #[cfg(not(windows))]
+    pub fn open_or_create(
+        path: &Path,
+        max_bytes: u64,
+        nonce_source: &dyn TempNonceSource,
+    ) -> Result<Self, StorageError> {
+        let _ = nonce_source;
+        Self::open_or_create_inner(path, max_bytes)
+    }
+
+    #[cfg(windows)]
+    fn open_or_create_inner(
+        path: &Path,
+        max_bytes: u64,
+        nonce_source: &dyn TempNonceSource,
+        acl_enforcer: &dyn FileAclEnforcer,
+    ) -> Result<Self, StorageError> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        if max_bytes == 0 {
+            return Err(StorageError::LimitExceeded);
+        }
+        validate_local_output_path(path)?;
+        reject_symlink_or_reparse_at(path, 0)?;
+        let parent_dir = parent_dir_for_save(path);
+        ensure_safe_dir_all(parent_dir)?;
+
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
+                }
+                if meta.len() > max_bytes {
+                    return Err(StorageError::LimitExceeded);
+                }
+                acl_enforcer.verify_owner_only(path)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (tmp_path, empty_file) =
+                    create_nonce_temp_file(parent_dir, path, true, nonce_source)?;
+                drop(empty_file);
+                let mut guard = TempFileGuard::armed(tmp_path.clone());
+                reject_symlink_or_reparse_at(&tmp_path, 0)?;
+                acl_enforcer.enforce_owner_only(&tmp_path)?;
+                reject_symlink_or_reparse_at(&tmp_path, 0)?;
+                hard_link_create_new(&tmp_path, path)?;
+                let _ = fs::remove_file(&tmp_path);
+                guard.disarm();
+                acl_enforcer.verify_owner_only(path)?;
+            }
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
+        }
+
+        let file = retry_windows_sharing_io(true, || {
+            OpenOptions::new()
+                .append(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        })
+        .map_err(|e| StorageError::TransientIo(e.kind()))?;
+        let fd_meta = verify_regular_fd_meta(&file, false)?;
+        let existing_len = fd_meta.len();
+        if existing_len > max_bytes {
+            return Err(StorageError::LimitExceeded);
+        }
+        Ok(Self {
+            file,
+            bytes_written: existing_len,
+            max_bytes,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn open_or_create_inner(path: &Path, max_bytes: u64) -> Result<Self, StorageError> {
+        if max_bytes == 0 {
+            return Err(StorageError::LimitExceeded);
+        }
+        validate_local_output_path(path)?;
+        reject_symlink_or_reparse_at(path, 0)?;
+        let parent_dir = parent_dir_for_save(path);
+        ensure_safe_dir_all(parent_dir)?;
+
+        let file = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
+                }
+                if meta.len() > max_bytes {
+                    return Err(StorageError::LimitExceeded);
+                }
+                let mut opts = OpenOptions::new();
+                opts.append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    if UNIX_O_NOFOLLOW != 0 {
+                        opts.custom_flags(UNIX_O_NOFOLLOW);
+                    }
+                }
+                opts.open(path)
+                    .map_err(|e| StorageError::TransientIo(e.kind()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.mode(0o600);
+                    if UNIX_O_NOFOLLOW != 0 {
+                        opts.custom_flags(UNIX_O_NOFOLLOW);
+                    }
+                }
+                let created = opts
+                    .open(path)
+                    .map_err(|err| StorageError::TransientIo(err.kind()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    created
+                        .set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|err| StorageError::TransientIo(err.kind()))?;
+                }
+                sync_parent_dir(parent_dir)?;
+                created
+            }
+            Err(e) => return Err(StorageError::TransientIo(e.kind())),
+        };
+
+        let fd_meta = verify_regular_fd_meta(&file, true)?;
+        let existing_len = fd_meta.len();
+        if existing_len > max_bytes {
+            return Err(StorageError::LimitExceeded);
+        }
+        Ok(Self {
+            file,
+            bytes_written: existing_len,
+            max_bytes,
+        })
+    }
+
+    /// Appends one single-line record plus `\n` strictly if `bytes_written + line.len() + 1 <= max_bytes`.
+    ///
+    /// Rejects empty lines, control bytes (`< 0x20`, `0x7F`, including `\r`/`\n`/`\0`), and byte
+    /// ceiling overflow fail-closed without writing partial bytes.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::LimitExceeded`] or [`StorageError::TransientIo`].
+    pub fn append_line(&mut self, line: &[u8]) -> Result<(), StorageError> {
+        if line.is_empty() || line.iter().any(|&b| b < 0x20 || b == 0x7F) {
+            return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
+        }
+        let add_len = (line.len() as u64)
+            .checked_add(1)
+            .ok_or(StorageError::LimitExceeded)?;
+        let next_total = self
+            .bytes_written
+            .checked_add(add_len)
+            .ok_or(StorageError::LimitExceeded)?;
+        if next_total > self.max_bytes {
+            return Err(StorageError::LimitExceeded);
+        }
+        self.file
+            .write_all(line)
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
+        self.file
+            .write_all(b"\n")
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
+        self.bytes_written = next_total;
+        Ok(())
+    }
+
+    /// Flushes and syncs appended records to the backing filesystem.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::TransientIo`] on flush/sync failure.
+    pub fn flush(&mut self) -> Result<(), StorageError> {
+        self.file
+            .flush()
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
+        self.file
+            .sync_data()
+            .map_err(|e| StorageError::TransientIo(e.kind()))
+    }
+
+    /// Returns the total byte count currently accounted for in the backing file.
+    #[inline]
+    #[must_use]
+    pub const fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Returns the hard maximum byte ceiling enforced by this append handle.
+    #[inline]
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<OwnerOnlyAppendFile>();
+};
 
 // ---------------------------------------------------------------------------
 // Internal helpers consumed by `crate::slot_store::FsSlotStore` so `std::fs`
@@ -1179,5 +1439,106 @@ mod tests {
                 StorageError::TransientIo(std::io::ErrorKind::NotFound)
             );
         }
+    }
+
+    #[test]
+    fn owner_only_append_file_enforces_acl_symlink_and_byte_ceiling() {
+        let dir =
+            std::env::temp_dir().join(format!("liminika_append_file_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let nonce = CounterNonceSource::new(41);
+        let log_path = dir.join("telemetry.ndjson");
+
+        #[cfg(windows)]
+        let open_ok = |p: &Path, cap: u64| {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let ok_acl = CountingAclEnforcer { calls };
+            OwnerOnlyAppendFile::open_or_create(p, cap, &nonce, &ok_acl)
+        };
+        #[cfg(not(windows))]
+        let open_ok = |p: &Path, cap: u64| OwnerOnlyAppendFile::open_or_create(p, cap, &nonce);
+
+        // Zero ceiling and directory targets fail closed immediately.
+        assert_eq!(
+            open_ok(&log_path, 0).unwrap_err(),
+            StorageError::LimitExceeded
+        );
+        assert_eq!(
+            open_ok(&dir, 128).unwrap_err(),
+            StorageError::TransientIo(std::io::ErrorKind::InvalidInput)
+        );
+
+        // Create new file, append bounded line, reject control bytes and ceiling overflow.
+        let mut handle = open_ok(&log_path, 24).expect("create owner-only append file");
+        assert_eq!(handle.bytes_written(), 0);
+        assert_eq!(handle.max_bytes(), 24);
+        handle.append_line(br#"{"step":0}"#).expect("append line 1");
+        assert_eq!(handle.bytes_written(), 11);
+        assert_eq!(
+            handle.append_line(b"").unwrap_err(),
+            StorageError::TransientIo(std::io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            handle.append_line(b"line\nbreak").unwrap_err(),
+            StorageError::TransientIo(std::io::ErrorKind::InvalidInput)
+        );
+        // 11 + 14 (13 + '\n') = 25 > 24 -> fail closed without writing partial bytes.
+        assert_eq!(
+            handle.append_line(b"0123456789abc").unwrap_err(),
+            StorageError::LimitExceeded
+        );
+        assert_eq!(handle.bytes_written(), 11);
+        handle.flush().expect("flush");
+        drop(handle);
+
+        // Reopen existing owner-only file and append a second line up to exact 24 B ceiling.
+        let mut reopened = open_ok(&log_path, 24).expect("reopen existing owner-only file");
+        assert_eq!(reopened.bytes_written(), 11);
+        reopened
+            .append_line(br#"{"step":100}"#)
+            .expect("append line 2 hitting exact 24 B");
+        assert_eq!(reopened.bytes_written(), 24);
+        reopened.flush().expect("flush 2");
+        drop(reopened);
+
+        let content = fs::read_to_string(&log_path).expect("read back log");
+        assert_eq!(content, "{\"step\":0}\n{\"step\":100}\n");
+
+        // Non-owner-only existing file must be rejected fail-closed.
+        #[cfg(windows)]
+        {
+            let err = OwnerOnlyAppendFile::open_or_create(
+                &log_path,
+                64,
+                &nonce,
+                &RejectingVerifyAclEnforcer,
+            )
+            .unwrap_err();
+            assert_eq!(err, StorageError::Acl(AclEnforceError::VerificationFailed));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let perm_path = dir.join("world_readable.ndjson");
+            fs::write(&perm_path, b"seed\n").expect("write world readable");
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            let err = OwnerOnlyAppendFile::open_or_create(&perm_path, 64, &nonce).unwrap_err();
+            assert_eq!(
+                err,
+                StorageError::Acl(liminika_codec::AclEnforceError::VerificationFailed)
+            );
+
+            let link_path = dir.join("link.ndjson");
+            std::os::unix::fs::symlink(&log_path, &link_path).expect("symlink");
+            assert!(matches!(
+                OwnerOnlyAppendFile::open_or_create(&link_path, 64, &nonce),
+                Err(StorageError::PathGuard(
+                    PathGuardError::SymlinkComponent { .. }
+                ))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

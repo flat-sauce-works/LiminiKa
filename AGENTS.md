@@ -29,9 +29,9 @@ Consult generated SSOT maps rather than hardcoding counts.
 
 ### Adapters, Platform Layers, Apps, Archive & Envelope
 
-- `adapters/{projection,llm}` (`0 unsafe/ext/fs/net`, WASM): `projection` (PCA, SimHash, Procrustes); `llm` (`default = ["runtime"]`, `PagedLlmRuntime`, `ConfinedText`, `StreamSketcher`, `LlmSlotCache`, zero-per-token-alloc `R1` wire, `StreamArbiter`).
-- `platform/{fs,crypto,net,process}` (4 environment-isolation `R2` capability layers over `liminika-codec` only, per-crate ext allowlists, `0 runtime`/cross-layer deps, `Law R2 = 0`): `fs` (`FsSlotStore`, `path_guard`, owner-only ACL), `crypto` (sole 6 audited crypto crates), `net` (permit-gated loopback, sole `std::net`/`Instant`), `process` (`VerifiedProcessLauncher`).
-- `apps/liminika/{cli,kit,llama}`: `cli` (`0 std::fs/env` in `commands.rs`), `kit` (`default = ["llama"]`, 5 `R2` facades, `0` direct OS I/O, `Copy` `KitError`), `llama` (loopback client, `0 platform/{fs,crypto,process}`). Models stay gitignored in `apps/liminika/models/`.
+- `adapters/{projection,shadow,llm}` (`0 unsafe/ext/fs/net`, WASM): `projection` (PCA, SimHash, Procrustes); `shadow` (`zero_float`, width-4x4 tree, `Sector`, Box-Pareto, 3+1 lanes, `56 B` telemetry); `llm` (`default = ["runtime"]`, `PagedLlmRuntime`, `ConfinedText`, `StreamSketcher`, `LlmSlotCache`, `R1` wire, `StreamArbiter`).
+- `platform/{fs,crypto,net,process}` (4 `R2` capability layers over `liminika-codec` only, `0 runtime`/cross-layer deps, `Law R2 = 0`): `fs` (`FsSlotStore`, `OwnerOnlyAppendFile`, `path_guard`, ACL), `crypto` (6 audited crypto crates), `net` (loopback client & `TcpLoopbackListener`, sole `std::net`/`Instant`), `process` (`VerifiedProcessLauncher`).
+- `apps/liminika/{cli,kit,llama}`: `cli` (`0 std::fs/env` in `commands.rs`/`serve.rs`, incl. `liminika serve`), `kit` (`default = ["native","serve","llama"]`, 10th WASM `--no-default-features`, `InboundGatewayPort`, `ShadowCompositeBoard`, `R2` facades, `0` direct OS I/O, `Copy` `KitError`), `llama` (`0 platform/{fs,crypto,process}`). Models stay gitignored in `apps/liminika/models/`.
 - `xtask/` (`Envelope`, `0 unsafe/ext/ws deps`): [`envelope/`](./xtask/src/envelope/mod.rs) (`EA-01..EA-05`), 1-pass [`RustIr`](./xtask/src/scanner/rust_ir.rs), `gates/`, `render/`, `perf_radar.rs`.
 - `archive/`: frozen fixtures/benchmarks & GPU lab. `ffi/`: C11/C++20 + zero-`pip` Python `>= 3.10` `ctypes` (`ffi/bindings/python/`) + `6/6` CTest. `examples/spec/`: `.lmnk`. `fuzz/`: libFuzzer (never track `fuzz/Cargo.lock`).
 

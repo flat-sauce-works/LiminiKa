@@ -13,6 +13,9 @@
 //! 3. [`http1`]: Pure `Read`/`Write` HTTP/1.1 Keep-Alive + SSE reference engine delegating all
 //!    authorization strictly to [`InboundSecurityPolicy`].
 
+/// Separated owner-only Bearer credential file load and OS-CSPRNG generation (`feature = "native"`).
+#[cfg(feature = "native")]
+pub mod bearer_file;
 /// Pure `Read`/`Write` HTTP/1.1 Keep-Alive and SSE reference engine.
 pub mod http1;
 /// Physical loopback TCP [`InboundGatewayPort`] realization (`feature = "serve"`).
@@ -31,6 +34,8 @@ use std::thread;
 
 use liminika_runtime::NetError;
 
+#[cfg(feature = "native")]
+pub use self::bearer_file::*;
 pub use self::http1::*;
 #[cfg(feature = "serve")]
 pub use self::loopback_port::*;
