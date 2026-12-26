@@ -548,10 +548,12 @@ pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const RETRY_DELAYS_MS: [u64; 4] = [5, 10, 20, 40];
 
         let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
             return false;
@@ -560,7 +562,9 @@ pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
             || is_symlink_or_reparse_point(&mb)
             || !ma.file_type().is_file()
             || !mb.file_type().is_file()
-            || ma.len() != mb.len()
+            || ma.file_size() != mb.file_size()
+            || ma.creation_time() != mb.creation_time()
+            || ma.file_attributes() != mb.file_attributes()
         {
             return false;
         }
@@ -571,19 +575,51 @@ pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(p)
         };
-        let Ok(hold_a) = open_exclusive_read(a) else {
-            return false;
+        let is_sharing_or_lock = |e: &std::io::Error| {
+            matches!(
+                e.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            )
         };
-        let blocked_while_held = matches!(
-            open_exclusive_read(b),
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
-        );
-        drop(hold_a);
-        if !blocked_while_held {
-            return false;
+        let open_exclusive_with_retry = |p: &Path| -> std::io::Result<fs::File> {
+            for &delay_ms in &RETRY_DELAYS_MS {
+                match open_exclusive_read(p) {
+                    Ok(f) => return Ok(f),
+                    Err(e) if is_sharing_or_lock(&e) => {
+                        std::thread::sleep(core::time::Duration::from_millis(delay_ms));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            open_exclusive_read(p)
+        };
+
+        match open_exclusive_with_retry(a) {
+            Ok(hold_a) => match open_exclusive_read(b) {
+                Ok(_) => false,
+                Err(e) if is_sharing_or_lock(&e) => {
+                    drop(hold_a);
+                    match open_exclusive_with_retry(b) {
+                        Ok(_) => true,
+                        Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(_) => true,
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => {
+                // `a` is held open externally (for example by a reader with `FILE_SHARE_READ`).
+                // If `b` opens exclusively, `a` and `b` cannot share an FCB (distinct files);
+                // otherwise fail closed on a metadata-identical contended pair.
+                match open_exclusive_read(b) {
+                    Ok(_) => false,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                }
+            }
         }
-        // Confirm `b` opens cleanly once `hold_a` is released to rule out unrelated external locks.
-        open_exclusive_read(b).is_ok()
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1045,6 +1081,22 @@ mod tests {
         if fs::hard_link(&file_a, &hard_a).is_ok() {
             assert!(same_existing_file_identity(&file_a, &hard_a));
             assert!(!are_distinct_output_paths(&file_a, &hard_a).expect("aliased"));
+
+            // Even while another handle holds `file_a` open with FILE_SHARE_READ, hardlink
+            // aliasing MUST fail closed (`true`), while an unrelated distinct file stays `false`.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                let _reader_hold = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&file_a)
+                    .expect("hold file_a with FILE_SHARE_READ");
+                assert!(same_existing_file_identity(&file_a, &hard_a));
+                assert!(!are_distinct_output_paths(&file_a, &hard_a).expect("held hardlink"));
+                assert!(!same_existing_file_identity(&file_a, &file_b));
+                assert!(are_distinct_output_paths(&file_a, &file_b).expect("held distinct"));
+            }
         }
         let _ = fs::remove_dir_all(&base);
     }

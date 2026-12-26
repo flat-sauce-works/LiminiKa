@@ -15,21 +15,24 @@
 pub mod format;
 /// Built-in WASM `MemoryGatewayPort` conformance target (`VerifyTargetPort`).
 pub mod gateway_target;
-/// Built-in `Runtime` and `ShadowCompositeBoard` conformance targets (`VerifyTargetPort`).
+/// Built-in `ShadowCompositeBoard` conformance target (`VerifyTargetPort`).
+pub mod shadow_target;
+/// Built-in `Runtime` conformance target and shared helpers (`VerifyTargetPort`).
 pub mod targets;
 
 use liminika_runtime::{
     FirstDivergenceCell, MAX_DDMIN_EVALUATIONS, RootDomain, TRACE_NO_SLOT, TraceProvenanceStatus,
     ddmin_minimize_bounded, find_host_path_fragment,
 };
-use liminika_shadow::{
-    DEFAULT_CHAOS_SCHEDULE_STEPS, MAX_CHAOS_SCHEDULE_STEPS, generate_chaos_schedule,
-};
+use liminika_shadow::generate_chaos_schedule;
 
-pub use liminika_shadow::{ChaosOp, ChaosOpKind};
+pub use liminika_shadow::{
+    ChaosOp, ChaosOpKind, DEFAULT_CHAOS_SCHEDULE_STEPS, MAX_CHAOS_SCHEDULE_STEPS,
+};
 
 pub use self::format::*;
 pub use self::gateway_target::*;
+pub use self::shadow_target::*;
 pub use self::targets::*;
 
 /// Current Schema version emitted in `Verify --chaos` failure dossier JSON (`1`).
@@ -268,6 +271,23 @@ pub struct ChaosViolation {
     pub divergence: ChaosDivergenceCell,
 }
 
+/// Non-vacuous execution counters proving built-in conformance targets actually exercised
+/// shared confined interventions, non-empty `0x0403` mirror replays, pre-body `0 B` rejections,
+/// independent `Lv.0` reference evaluations, and fail-closed veto boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChaosHitCounts {
+    /// Real paired-world `Confined` interventions executed on shared boards or runtimes.
+    pub shared_confined_interventions: u64,
+    /// Non-empty `0x0403` `replay_level1_skeleton` verifications executed.
+    pub non_empty_level1_replays: u64,
+    /// Pre-body `0 B` rejections verified across auth/Host/Origin/Sec-Fetch/body caps.
+    pub pre_body_zero_byte_rejects: u64,
+    /// Independent `Lv.0` evaluation cross-checks executed.
+    pub lv0_reference_checks: u64,
+    /// Fail-closed veto, empty-scope, and unsatisfiable-mediation rejections verified.
+    pub fail_closed_veto_checks: u64,
+}
+
 /// Pluggable conformance target port allowing both built-in LiminiKa engines and external custom
 /// adapters to be verified, shrunk via `ddmin`, and reported as Schema v1 failure dossiers.
 pub trait VerifyTargetPort {
@@ -279,6 +299,21 @@ pub trait VerifyTargetPort {
     /// # Errors
     /// Returns [`ChaosViolation`] on the first detected invariant failure.
     fn evaluate_schedule(&self, seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation>;
+
+    /// Evaluates `ops` while recording non-vacuous execution counts into `hits`.
+    ///
+    /// Defaults to forwarding to [`Self::evaluate_schedule`] for external target implementations.
+    ///
+    /// # Errors
+    /// Returns [`ChaosViolation`] on the first detected invariant failure.
+    fn evaluate_schedule_with_hits(
+        &self,
+        seed: u64,
+        ops: &[ChaosOp],
+        _hits: &mut ChaosHitCounts,
+    ) -> Result<(), ChaosViolation> {
+        self.evaluate_schedule(seed, ops)
+    }
 }
 
 /// Bounded `ddmin` shrinking summary embedded inside [`ChaosFailureDossier`].
@@ -357,16 +392,23 @@ pub struct ChaosSuiteReport {
     pub steps_per_seed: usize,
     /// Total schedule operations evaluated across targets and seeds prior to any shrinking.
     pub total_ops_executed: u64,
+    /// Aggregate non-vacuous execution counts proving critical checks actually ran.
+    pub hit_counts: ChaosHitCounts,
     /// First minimized Schema v1 failure dossier (`None` when `passed == true`).
     pub failure_dossier: Option<ChaosFailureDossier>,
 }
 
 fn build_verified_repro_command(target: ChaosTargetKind, seed: u64, steps: usize) -> String {
-    let cmd = format!(
-        "liminika verify --chaos --target {} --seed {seed} --steps {steps} --json",
-        target.as_ascii_label()
-    );
-    debug_assert!(find_host_path_fragment(&cmd).is_none());
+    let cmd = match target {
+        ChaosTargetKind::Custom => format!("custom_target(seed={seed}, steps={steps})"),
+        _ => format!(
+            "liminika verify --chaos --target {} --seed {seed} --steps {steps} --json",
+            target.as_ascii_label()
+        ),
+    };
+    if find_host_path_fragment(&cmd).is_some() {
+        return "[redacted_host_path]".to_string();
+    }
     cmd
 }
 
@@ -380,9 +422,24 @@ pub fn run_chaos_for_target<T: VerifyTargetPort + ?Sized>(
     steps: usize,
     ddmin_max_evals: usize,
 ) -> Option<ChaosFailureDossier> {
+    let mut unused_hits = ChaosHitCounts::default();
+    run_chaos_for_target_with_hits(target, seed, steps, ddmin_max_evals, &mut unused_hits)
+}
+
+/// Runs a seeded adversarial schedule against any [`VerifyTargetPort`], accumulating non-vacuous
+/// execution counts into `hits`, and returns a `ddmin`-shrunk Schema v1 [`ChaosFailureDossier`]
+/// if any invariant fails.
+#[must_use]
+pub fn run_chaos_for_target_with_hits<T: VerifyTargetPort + ?Sized>(
+    target: &T,
+    seed: u64,
+    steps: usize,
+    ddmin_max_evals: usize,
+    hits: &mut ChaosHitCounts,
+) -> Option<ChaosFailureDossier> {
     let clamped_steps = steps.clamp(1, MAX_CHAOS_SCHEDULE_STEPS);
     let schedule = generate_chaos_schedule(seed, clamped_steps);
-    let initial_err = match target.evaluate_schedule(seed, &schedule) {
+    let initial_err = match target.evaluate_schedule_with_hits(seed, &schedule, hits) {
         Ok(()) => return None,
         Err(violation) => violation,
     };
@@ -395,15 +452,23 @@ pub fn run_chaos_for_target<T: VerifyTargetPort + ?Sized>(
             MAX_CHAOS_SCHEDULE_STEPS,
             eval_cap,
             |sub| match target.evaluate_schedule(seed, sub) {
-                Err(v) => v.invariant == initial_err.invariant,
+                Err(v) => {
+                    v.invariant == initial_err.invariant
+                        && v.divergence.failure_code == initial_err.divergence.failure_code
+                }
                 Ok(()) => false,
             },
         );
 
-    let (minimal_ops, minimal_violation) =
+    let (minimal_ops, minimal_violation, truncated) =
         match target.evaluate_schedule(seed, &ddmin_rep.minimal_events) {
-            Err(v) => (ddmin_rep.minimal_events, v),
-            Ok(()) => (schedule, initial_err),
+            Err(v)
+                if v.invariant == initial_err.invariant
+                    && v.divergence.failure_code == initial_err.divergence.failure_code =>
+            {
+                (ddmin_rep.minimal_events, v, ddmin_rep.truncated)
+            }
+            _ => (schedule, initial_err, true),
         };
 
     let repro_command = build_verified_repro_command(target_kind, seed, clamped_steps);
@@ -418,7 +483,7 @@ pub fn run_chaos_for_target<T: VerifyTargetPort + ?Sized>(
             original_len: ddmin_rep.original_len,
             minimal_len: minimal_ops.len(),
             probes_executed: ddmin_rep.probes_executed,
-            truncated: ddmin_rep.truncated,
+            truncated,
         },
         minimal_ops,
         repro_command,
@@ -443,6 +508,7 @@ pub fn run_builtin_chaos_suite(
 
     let mut seeds_done = 0u64;
     let mut total_ops = 0u64;
+    let mut hit_counts = ChaosHitCounts::default();
 
     for offset in 0..seed_count {
         let seed = cfg.start_seed.wrapping_add(offset);
@@ -450,15 +516,27 @@ pub fn run_builtin_chaos_suite(
         for &kind in target_kinds {
             total_ops = total_ops.saturating_add(steps as u64);
             let dossier = match kind {
-                ChaosTargetKind::Runtime => {
-                    run_chaos_for_target(&runtime_target, seed, steps, cfg.ddmin_max_evals)
-                }
-                ChaosTargetKind::ShadowBoard => {
-                    run_chaos_for_target(&shadow_target, seed, steps, cfg.ddmin_max_evals)
-                }
-                ChaosTargetKind::Gateway => {
-                    run_chaos_for_target(&gateway_target, seed, steps, cfg.ddmin_max_evals)
-                }
+                ChaosTargetKind::Runtime => run_chaos_for_target_with_hits(
+                    &runtime_target,
+                    seed,
+                    steps,
+                    cfg.ddmin_max_evals,
+                    &mut hit_counts,
+                ),
+                ChaosTargetKind::ShadowBoard => run_chaos_for_target_with_hits(
+                    &shadow_target,
+                    seed,
+                    steps,
+                    cfg.ddmin_max_evals,
+                    &mut hit_counts,
+                ),
+                ChaosTargetKind::Gateway => run_chaos_for_target_with_hits(
+                    &gateway_target,
+                    seed,
+                    steps,
+                    cfg.ddmin_max_evals,
+                    &mut hit_counts,
+                ),
                 ChaosTargetKind::Custom => None,
             };
             if let Some(failure) = dossier {
@@ -470,6 +548,7 @@ pub fn run_builtin_chaos_suite(
                     seeds_evaluated: seeds_done,
                     steps_per_seed: steps,
                     total_ops_executed: total_ops,
+                    hit_counts,
                     failure_dossier: Some(failure),
                 };
             }
@@ -484,6 +563,7 @@ pub fn run_builtin_chaos_suite(
         seeds_evaluated: seeds_done,
         steps_per_seed: steps,
         total_ops_executed: total_ops,
+        hit_counts,
         failure_dossier: None,
     }
 }

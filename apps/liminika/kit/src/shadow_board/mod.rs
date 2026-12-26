@@ -742,9 +742,46 @@ impl ShadowCompositeBoard {
             None
         };
 
-        // AUD-13: Suppress Runtime commit on HaltFailClosed, pass live request telemetry instead
-        // of hardcoded `[1_024, 1_024]`, and set `runtime_committed = true` strictly when
-        // `outcome.lifecycle == TxLifecycleState::Active`.
+        let next_cost = plan
+            .verdict
+            .selected_slot()
+            .and_then(|s| frontier.slots()[usize::from(s)])
+            .map_or(0, |c| c.effective_cost);
+        let tukey_class = self.telemetry_ring.classify_next_cost_spike(next_cost);
+
+        let build_event =
+            |committed: bool, next_seq: u64, prev_cost: Option<u32>, prev_dig: Option<u64>| {
+                PublicShadowTelemetryEvent::from_public_turn(&PublicTelemetryTurnInput {
+                    step_seq: next_seq,
+                    ablation_code: profile.stage.code(),
+                    tree: &tree,
+                    frontier: &frontier,
+                    plan: &plan,
+                    mediation: mediation.as_ref(),
+                    pareto: pareto.as_ref(),
+                    partition: partition.as_ref(),
+                    prev_effective_cost: prev_cost,
+                    prev_prefix_digest: prev_dig,
+                    tukey_class,
+                    runtime_committed: committed,
+                })
+            };
+
+        // Preflight cold telemetry sink capacity BEFORE committing irreversible runtime state
+        // (`INV-11` atomicity: `runtime_committed: false` is 1 byte longer than `true` in JSON,
+        // so checking with `false` conservatively upper-bounds both committed and uncommitted).
+        if let Some(ref sink) = self.cold_sink {
+            let probe_event = build_event(
+                false,
+                self.next_step_seq,
+                self.prev_effective_cost,
+                self.prev_prefix_digest,
+            );
+            sink.check_capacity(format_telemetry_event_ndjson(&probe_event).len())?;
+        }
+
+        // Suppress Runtime commit on HaltFailClosed, pass live request telemetry instead of
+        // hardcoded loads, and set `runtime_committed = true` strictly when `TxLifecycleState::Active`.
         let mut runtime_committed = false;
         let halt_fail_closed = matches!(plan.action, ContinuationAction::HaltFailClosed { .. });
         if req.commit_runtime
@@ -770,35 +807,28 @@ impl ShadowCompositeBoard {
             runtime_committed = matches!(commit_out.lifecycle, TxLifecycleState::Active);
         }
 
-        let next_cost = plan
-            .verdict
-            .selected_slot()
-            .and_then(|s| frontier.slots()[usize::from(s)])
-            .map_or(0, |c| c.effective_cost);
-        let tukey_class = self.telemetry_ring.classify_next_cost_spike(next_cost);
-
-        let event = PublicShadowTelemetryEvent::from_public_turn(&PublicTelemetryTurnInput {
-            step_seq: self.next_step_seq,
-            ablation_code: profile.stage.code(),
-            tree: &tree,
-            frontier: &frontier,
-            plan: &plan,
-            mediation: mediation.as_ref(),
-            pareto: pareto.as_ref(),
-            partition: partition.as_ref(),
-            prev_effective_cost: self.prev_effective_cost,
-            prev_prefix_digest: self.prev_prefix_digest,
-            tukey_class,
+        let event = build_event(
             runtime_committed,
-        });
+            self.next_step_seq,
+            self.prev_effective_cost,
+            self.prev_prefix_digest,
+        );
 
-        // AUD-33a: Emit and flush the cold telemetry sink BEFORE mutating the hot ring, step
-        // sequence, prefix digest, sector tree, and fold log so sink ceiling errors leave board
-        // state atomically consistent.
-        if let Some(ref mut sink) = self.cold_sink {
+        let sink_res = if let Some(ref mut sink) = self.cold_sink {
             let line = format_telemetry_event_ndjson(&event);
-            sink.emit_ndjson_line(&line)?;
-            sink.flush()?;
+            sink.emit_ndjson_line(&line).and_then(|()| sink.flush())
+        } else {
+            Ok(())
+        };
+
+        // If runtime was NOT mutated and cold emission failed, abort atomically with zero board
+        // state mutation. If runtime WAS already committed and an unexpected post-commit I/O
+        // error occurred, complete board state synchronization before propagating the error so
+        // board telemetry and attached runtime never desynchronize.
+        if let Err(err) = sink_res
+            && !runtime_committed
+        {
+            return Err(err);
         }
 
         if let Some((entry, fold)) = pending_fold {
@@ -817,6 +847,8 @@ impl ShadowCompositeBoard {
         {
             self.prev_prefix_digest = Some(part.stable_prefix_digest);
         }
+
+        sink_res?;
 
         Ok(CompositeTurnOutcome {
             ablation: profile,
@@ -891,7 +923,9 @@ impl ShadowCompositeBoard {
             });
         }
 
+        let halt_fail_closed = matches!(plan.action(), ContinuationAction::HaltFailClosed { .. });
         if let Some(target_space) = commit_target
+            && !halt_fail_closed
             && frontier.count() > 0
             && let Some((ref mut rt, _)) = self.runtime
         {

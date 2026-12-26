@@ -231,6 +231,8 @@ pub(crate) struct LaneSelectContext<'a> {
     pub scope_blocks_egress: bool,
     /// Precomputed write-egress sink bitmask when `scope_blocks_egress` is `true`.
     pub scope_egress_mask: u16,
+    /// `true` when any active port observation carries `PORT_OBS_FLAG_VETOED`.
+    pub any_obs_vetoed: bool,
 }
 
 /// Selects at most one (`k <= 1`) highest-scoring legal lane satisfying BOTH 3-Way Turn-Taint
@@ -259,6 +261,13 @@ pub(crate) const fn select_best_lane(
         sel.drop_res.egress_blocked_mask = ctx.scope_egress_mask;
         sel.drop_res.dropped_mask = ctx.scope_egress_mask;
         sel.any_lane_egress_vetoed = true;
+        sel.policy_report = last_report;
+        return sel;
+    }
+
+    // Fail-closed: any active observation veto prevents adopting any routing lane, matching
+    // turn-level taint veto symmetry (`active_lane_mask == 0`, `selected_port_mask == 0`).
+    if ctx.any_obs_vetoed {
         sel.policy_report = last_report;
         return sel;
     }
@@ -392,6 +401,7 @@ mod tests {
             turn_read_taint_blocks_egress,
             scope_blocks_egress,
             scope_egress_mask,
+            any_obs_vetoed: false,
         }
     }
 

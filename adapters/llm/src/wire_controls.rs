@@ -103,6 +103,30 @@ fn validate_guided_prefill_text(raw: &str) -> Result<(), WireProtocolError> {
     Ok(())
 }
 
+fn contains_boundary_crossing_control_token(combined: &str, boundary: usize) -> bool {
+    let h = combined.as_bytes();
+    for &tok in FORBIDDEN_CHAT_CONTROL_TOKENS {
+        let n = tok.as_bytes();
+        if n.len() < 2 || h.len() < n.len() {
+            continue;
+        }
+        let min_start = boundary.saturating_sub(n.len() - 1);
+        let max_start = boundary.saturating_sub(1).min(h.len() - n.len());
+        if min_start > max_start {
+            continue;
+        }
+        for start in min_start..=max_start {
+            if start < boundary
+                && start + n.len() > boundary
+                && h[start..start + n.len()].eq_ignore_ascii_case(n)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Validates that concatenating `user_text` immediately before `prefill` cannot stitch a
 /// chat-template control token across the `<= 32 B` boundary window (stack-allocated, zero heap
 /// allocations, scrubbed before return so confined user tails leave no stack residue).
@@ -125,16 +149,11 @@ pub(crate) fn validate_user_prefill_stitching(
     let head = &prefill.as_bytes()[..head_end];
     let mut window = [0u8; STITCH_WINDOW_HALF_BYTES * 2];
     let total = tail.len() + head.len();
-    window[..tail.len()].copy_from_slice(tail);
-    window[tail.len()..total].copy_from_slice(head);
+    let boundary = tail.len();
+    window[..boundary].copy_from_slice(tail);
+    window[boundary..total].copy_from_slice(head);
     let stitched = core::str::from_utf8(&window[..total])
-        .map(|s| {
-            // Reject strictly if a forbidden token spans across the boundary (or enters via the
-            // combined window while not exclusively inside user_text alone).
-            let tail_only = core::str::from_utf8(tail).unwrap_or("");
-            contains_forbidden_chat_control_token(s)
-                && !contains_forbidden_chat_control_token(tail_only)
-        })
+        .map(|s| contains_boundary_crossing_control_token(s, boundary))
         .unwrap_or(true);
     scrub_bytes_in_place(&mut window);
     if stitched {
@@ -316,5 +335,29 @@ impl GuidedPrefill {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stitching_check_blocks_boundary_crossing_even_with_decoy_token_in_user_tail() {
+        // Decoy `<s>` earlier inside the 32-byte user tail MUST NOT mask `<` + `|im_start`.
+        assert_eq!(
+            validate_user_prefill_stitching("<s> hello <", "|im_start"),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        // Fullwidth DeepSeek delimiter split across boundary with decoy in tail.
+        assert_eq!(
+            validate_user_prefill_stitching("<s> tail <", "\u{FF5C}begin"),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        // Non-crossing decoy inside user text alone remains permitted.
+        assert_eq!(
+            validate_user_prefill_stitching("<s> hello ", "Answer: "),
+            Ok(())
+        );
     }
 }

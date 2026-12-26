@@ -25,13 +25,19 @@ pub struct CandidateToken {
 }
 
 impl CandidateToken {
-    /// Overwrites the candidate token string across its full allocated heap capacity (`0 unsafe`)
-    /// and zeroes the scalar log-probability.
+    /// Overwrites the candidate token string across its full allocated heap capacity (`0 unsafe`),
+    /// releases the backing buffer, and zeroes the scalar log-probability so subsequent [`Drop`]
+    /// calls execute in `O(1)`.
     pub fn scrub(&mut self) {
-        scrub_string_capacity(&mut self.token);
-        self.logprob = 0.0;
-        let _ = core::hint::black_box(self.logprob);
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let mut tok = core::mem::take(&mut self.token);
+        if tok.capacity() > 0 {
+            scrub_string_capacity(&mut tok);
+        }
+        if self.logprob != 0.0 || self.logprob.is_sign_negative() {
+            self.logprob = 0.0;
+            let _ = core::hint::black_box(self.logprob);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -114,36 +120,42 @@ impl TokenEvent {
         Some(scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
     }
 
-    /// Overwrites owned token text, top-logprob scalars, and all candidate token string buffers
-    /// with zeroes across their full allocated capacity (`0 unsafe`) so confined response
-    /// fragments leave no residual bytes in `len..capacity` on drop.
+    /// Overwrites owned token text, top-logprob scalars, and all candidate token buffers with
+    /// zeroes across their full allocated capacity (`0 unsafe`) and releases the heap buffers so
+    /// subsequent [`Drop`] invocations are `O(1)` idempotent.
     pub fn scrub(&mut self) {
-        scrub_string_capacity(&mut self.text);
-        let lp_cap = self.top_logprobs.capacity();
+        let mut text = core::mem::take(&mut self.text);
+        if text.capacity() > 0 {
+            scrub_string_capacity(&mut text);
+        }
+        let mut lps = core::mem::take(&mut self.top_logprobs);
+        let lp_cap = lps.capacity();
         if lp_cap > 0 {
-            self.top_logprobs.resize(lp_cap, 0.0);
-            self.top_logprobs.fill(0.0);
-            let _ = core::hint::black_box(self.top_logprobs.as_mut_slice());
+            lps.resize(lp_cap, 0.0);
+            lps.fill(0.0);
+            let _ = core::hint::black_box(lps.as_mut_slice());
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         }
-        self.top_logprobs.clear();
-        for cand in &mut self.top_candidates {
-            cand.scrub();
-        }
-        let cand_cap = self.top_candidates.capacity();
-        self.top_candidates.clear();
+        let mut cands = core::mem::take(&mut self.top_candidates);
+        let cand_cap = cands.capacity();
         if cand_cap > 0 {
-            self.top_candidates
-                .resize_with(cand_cap, || CandidateToken {
-                    token: String::new(),
-                    logprob: 0.0,
-                });
-            let _ = core::hint::black_box(self.top_candidates.as_mut_slice());
+            for cand in &mut cands {
+                cand.scrub();
+            }
+            cands.clear();
+            cands.resize_with(cand_cap, || CandidateToken {
+                token: String::new(),
+                logprob: 0.0,
+            });
+            let _ = core::hint::black_box(cands.as_mut_slice());
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-            self.top_candidates.clear();
+            cands.clear();
         }
-        self.logprob = None;
-        let _ = core::hint::black_box(self.logprob);
+        if self.logprob.is_some() {
+            self.logprob = None;
+            let _ = core::hint::black_box(self.logprob);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -260,10 +272,13 @@ mod tests {
 
         ev.scrub();
         assert!(ev.text.is_empty());
+        assert_eq!(ev.text.capacity(), 0);
         assert_eq!(ev.logprob, None);
         assert!(ev.top_logprobs.is_empty());
+        assert_eq!(ev.top_logprobs.capacity(), 0);
         assert!(ev.top_candidates.is_empty());
-        // Dropping `ev` invokes `impl Drop for TokenEvent` idempotently.
+        assert_eq!(ev.top_candidates.capacity(), 0);
+        // Dropping `ev` invokes `impl Drop for TokenEvent` in O(1) idempotently.
         drop(ev);
     }
 }

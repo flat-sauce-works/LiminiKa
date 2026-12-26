@@ -74,56 +74,23 @@ impl Drop for ScrubLocalString {
     }
 }
 
-struct ScrubEventGuard {
-    ev: TokenEvent,
-    armed: bool,
-}
-
-impl ScrubEventGuard {
-    fn new() -> Self {
-        Self {
-            ev: TokenEvent::default(),
-            armed: true,
-        }
-    }
-
-    fn event_mut(&mut self) -> &mut TokenEvent {
-        &mut self.ev
-    }
-
-    fn into_inner(mut self) -> TokenEvent {
-        self.armed = false;
-        core::mem::take(&mut self.ev)
-    }
-}
-
-impl Drop for ScrubEventGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.ev.scrub();
-        }
-    }
-}
-
 /// Parses one SSE JSON data payload directly into a normalized [`TokenEvent`] for `dialect`.
 pub fn parse_sse_json_event(dialect: WireDialect, payload: &[u8]) -> Result<TokenEvent, JsonError> {
     let text = core::str::from_utf8(payload).map_err(|e| JsonError::InvalidUtf8 {
         offset: e.valid_up_to(),
     })?;
     let mut cursor = JsonCursor::new(text);
-    let mut guard = ScrubEventGuard::new();
+    let mut ev = TokenEvent::default();
     cursor.skip_ws();
     match dialect {
-        WireDialect::OpenAiChatCompletions => cursor.parse_openai_root(0, guard.event_mut())?,
-        WireDialect::NativeCompletion => {
-            cursor.parse_native_completion_root(0, guard.event_mut())?
-        }
+        WireDialect::OpenAiChatCompletions => cursor.parse_openai_root(0, &mut ev)?,
+        WireDialect::NativeCompletion => cursor.parse_native_completion_root(0, &mut ev)?,
     }
     cursor.skip_ws();
     if !cursor.is_eof() {
         return Err(JsonError::UnexpectedByte { offset: cursor.pos });
     }
-    Ok(guard.into_inner())
+    Ok(ev)
 }
 
 struct JsonCursor<'a> {
@@ -307,9 +274,9 @@ impl<'a> JsonCursor<'a> {
                             if idx == 0 {
                                 ac.parse_openai_logprob_item(depth + 3, ev)
                             } else {
-                                let mut sub = ScrubEventGuard::new();
-                                ac.parse_openai_logprob_item(depth + 3, sub.event_mut())?;
-                                merge_subtoken_probs(ev, sub.event_mut());
+                                let mut sub = TokenEvent::default();
+                                ac.parse_openai_logprob_item(depth + 3, &mut sub)?;
+                                merge_subtoken_probs(ev, &mut sub);
                                 Ok(())
                             }
                         } else {
@@ -484,9 +451,9 @@ impl<'a> JsonCursor<'a> {
                         if idx == 0 {
                             c.parse_native_prob_holder(depth + 2, ev)
                         } else {
-                            let mut sub = ScrubEventGuard::new();
-                            c.parse_native_prob_holder(depth + 2, sub.event_mut())?;
-                            merge_subtoken_probs(ev, sub.event_mut());
+                            let mut sub = TokenEvent::default();
+                            c.parse_native_prob_holder(depth + 2, &mut sub)?;
+                            merge_subtoken_probs(ev, &mut sub);
                             Ok(())
                         }
                     } else {

@@ -29,7 +29,7 @@ use liminika_kit::{ColdTelemetrySink as _, FsNdjsonTelemetrySink, open_fs_slot_s
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 #[cfg(windows)]
 use liminika_runtime::FileAclEnforcer as _;
-use liminika_runtime::{RawSlotStore as _, find_host_path_fragment};
+use liminika_runtime::{RawSlotStore as _, escape_json, find_host_path_fragment};
 
 static ENV_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -373,6 +373,61 @@ fn crlf_and_lf_mixed_lmnk_and_txt_produce_identical_check_inspect_and_simulate_o
         extract_crc(&run_sim(&lf_path), "public_base_crc32"),
         extract_crc(&run_sim(&crlf_path), "public_base_crc32")
     );
+
+    // On-disk `.txt` CRLF vs LF fragments sent through `liminika serve` must yield identical
+    // `stable_prefix_digest`, `mediate_friction_q7`, and `lanes4_raw`.
+    let lf_txt_src = "alpha baseline\n\u{6771}\u{4EAC}\u{306E}\u{8981}\u{7D04}\ngamma rule\n";
+    let crlf_txt_src = lf_txt_src.replace('\n', "\r\n");
+    let lf_txt_path = tmp.path().join("frag_lf.txt");
+    let crlf_txt_path = tmp.path().join("frag_crlf.txt");
+    fs::write(&lf_txt_path, lf_txt_src.as_bytes()).expect("write lf txt");
+    fs::write(&crlf_txt_path, crlf_txt_src.as_bytes()).expect("write crlf txt");
+
+    let run_serve_txt_digest = |txt_path: &Path, label: &str| -> String {
+        let raw_txt = fs::read_to_string(txt_path).expect("read on-disk txt");
+        let bearer_path = tmp.path().join(format!("{label}.bearer"));
+        let bearer_str = bearer_path.to_str().expect("utf8 bearer");
+        let mut cmd = Command::new(bin_path());
+        cmd.args([
+            "serve",
+            "--pure-shadow",
+            "--bind",
+            "127.0.0.1:0",
+            "--generate-bearer-file",
+            bearer_str,
+            "--max-requests",
+            "1",
+            "--json",
+        ]);
+        let mut proc_guard = ChildProcessGuard::from_command(cmd);
+        let mut reader = BufReader::new(proc_guard.take_stdout());
+        let mut ready_line = String::new();
+        let n = reader.read_line(&mut ready_line).expect("read ready");
+        assert!(n > 0);
+        let addr = extract_json_string_value(ready_line.trim_end(), "bind").to_string();
+        let secret = fs::read_to_string(&bearer_path).expect("read bearer");
+        let esc = escape_json(&raw_txt);
+        let body = format!(
+            "{{\"ablation_stage\":2,\"anchor_fragment\":\"{esc}\",\"pull_fragment\":\"{esc}\"}}"
+        );
+        let resp = send_http_request(
+            &addr,
+            format!(
+                "POST /v1/shadow/step HTTP/1.1\r\nHost: {addr}\r\n\
+                 Authorization: Bearer {secret}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(proc_guard.wait().success());
+        let (_, json_body) = resp.split_once("\r\n\r\n").expect("http body");
+        json_body.to_string()
+    };
+    let txt_lf_body = run_serve_txt_digest(&lf_txt_path, "txt_lf");
+    let txt_crlf_body = run_serve_txt_digest(&crlf_txt_path, "txt_crlf");
+    assert_eq!(txt_lf_body, txt_crlf_body);
 }
 
 #[test]
@@ -383,12 +438,15 @@ fn non_utc_timezones_preserve_byte_identical_verify_chaos_and_serve_outputs() {
     ];
     let utc = run_bin_with_env(&args, &[("TZ", "UTC")]);
     let tokyo = run_bin_with_env(&args, &[("TZ", "Asia/Tokyo")]);
+    let jst_posix = run_bin_with_env(&args, &[("TZ", "JST-9")]);
     let ny = run_bin_with_env(&args, &[("TZ", "America/New_York")]);
 
     assert_eq!(utc.status.code(), Some(0));
     assert_eq!(tokyo.status.code(), Some(0));
+    assert_eq!(jst_posix.status.code(), Some(0));
     assert_eq!(ny.status.code(), Some(0));
     assert_eq!(utc.stdout, tokyo.stdout);
+    assert_eq!(utc.stdout, jst_posix.stdout);
     assert_eq!(utc.stdout, ny.stdout);
 
     let json = String::from_utf8(utc.stdout).expect("utf8 json");

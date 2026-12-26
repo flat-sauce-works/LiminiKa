@@ -24,9 +24,9 @@ use liminika_kernel::{
 use liminika_liminal::{
     CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
-    propagate_upward,
+    POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_POLICY_VETO, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
+    ScopeMasks, TagClause, propagate_upward,
 };
 
 use liminika_projection::base_prior::BasePriorProfile;
@@ -882,9 +882,13 @@ impl LlmKernelAdapter {
                     .scope
                     .blocks_write_egress(&port_restricts, &port_tags));
 
-        // Revoke clearances fail-closed if `step_kernel` vetoed, faulted, blocked egress, or
-        // stayed on the zero-perturbation bypass pass-through lane.
-        let live_action_clearance = if decision.turn_taint_vetoed
+        // Revoke clearances fail-closed if `step_kernel` issued a turn-wide veto (including
+        // `PORT_OBS_FLAG_VETOED` where `PULSE_FLAG_POLICY_VETO` fires with zero adopted lane),
+        // faulted, blocked egress, or stayed on the zero-perturbation bypass pass-through lane.
+        let policy_vetoed = decision.turn_taint_vetoed
+            || ((decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
+                && !decision.lane.is_selected());
+        let live_action_clearance = if policy_vetoed
             || decision.pulse.is_fault()
             || egress_blocked
             || decision.lane.bypass_ok
@@ -915,7 +919,7 @@ impl LlmKernelAdapter {
         // Deposit weak Exterior signal into `TraceBank` when not vetoed or already recalled.
         let mut trace_deposited = false;
         let mut deposited_id: Option<u32> = None;
-        if !decision.turn_taint_vetoed
+        if !policy_vetoed
             && !decision.pulse.is_fault()
             && !egress_blocked
             && matches!(input_lacuna, Lacuna::Exterior)

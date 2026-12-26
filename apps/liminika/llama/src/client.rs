@@ -772,24 +772,21 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     attempt_permit,
                     active_req.dialect,
                     &mut |ev| {
-                        let ev_guard = ScrubTokenEventGuard(ev);
-                        let ev_ref = &ev_guard.0;
-                        if let Some(t) = ev_ref.timings {
+                        if let Some(t) = ev.timings {
                             latest_timings = Some(t);
                         }
-                        if let Some(lp) = ev_ref.logprob_milli_nats() {
+                        if let Some(lp) = ev.logprob_milli_nats() {
                             last_logprob_milli = Some(lp);
                         }
-                        if ev_ref.is_done_marker {
+                        if ev.is_done_marker {
                             return Ok(StreamControl::Continue);
                         }
-                        cand_count = cand_count.saturating_add(
-                            ev_ref.top_candidates.len().min(u32::MAX as usize) as u32,
-                        );
-                        let step = arbiter.step_token(ev_ref, false, sink);
+                        cand_count = cand_count
+                            .saturating_add(ev.top_candidates.len().min(u32::MAX as usize) as u32);
+                        let step = arbiter.step_token(&ev, false, sink);
                         match step.action {
                             ArbiterAction::Continue => {
-                                accumulated.push_str(&ev_ref.text);
+                                accumulated.push_str(&ev.text);
                                 Ok(StreamControl::Continue)
                             }
                             ArbiterAction::EarlyAbortAndRepack(hint) => {
@@ -975,19 +972,16 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             };
             let res =
                 self.send_sse_attempt(endpoint, payload, attempt_permit, dialect, &mut |ev| {
-                    let ev_guard = ScrubTokenEventGuard(ev);
-                    let ev_ref = &ev_guard.0;
-                    if let Some(t) = ev_ref.timings {
+                    if let Some(t) = ev.timings {
                         latest_timings = Some(t);
                     }
-                    if let Some(lp) = ev_ref.logprob_milli_nats() {
+                    if let Some(lp) = ev.logprob_milli_nats() {
                         last_logprob_milli = Some(lp);
                     }
-                    if !ev_ref.is_done_marker {
-                        text.push_str(&ev_ref.text);
-                        cand_count = cand_count.saturating_add(
-                            ev_ref.top_candidates.len().min(u32::MAX as usize) as u32,
-                        );
+                    if !ev.is_done_marker {
+                        text.push_str(&ev.text);
+                        cand_count = cand_count
+                            .saturating_add(ev.top_candidates.len().min(u32::MAX as usize) as u32);
                     }
                     Ok(StreamControl::Continue)
                 });
@@ -1044,15 +1038,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             };
             let res =
                 self.send_sse_attempt(endpoint, payload, attempt_permit, dialect, &mut |ev| {
-                    let ev_guard = ScrubTokenEventGuard(ev);
-                    let ev_ref = &ev_guard.0;
-                    if let Some(raw_slot) = ev_ref.id_slot
+                    if let Some(raw_slot) = ev.id_slot
                         && let Ok(slot_u32) = u32::try_from(raw_slot)
                     {
                         *last_observed_slot = Some(slot_u32);
                     }
-                    if !ev_ref.is_done_marker {
-                        text.push_str_scrubbing(&ev_ref.text);
+                    if !ev.is_done_marker {
+                        text.push_str_scrubbing(&ev.text);
                     }
                     Ok(StreamControl::Continue)
                 });
@@ -1229,12 +1221,4 @@ type PublicRetryCapture = (
 enum OutboundPayload<'a> {
     Plain(&'a [u8]),
     Confined(&'a ConfinedWireBody),
-}
-
-struct ScrubTokenEventGuard(TokenEvent);
-
-impl Drop for ScrubTokenEventGuard {
-    fn drop(&mut self) {
-        self.0.scrub();
-    }
 }

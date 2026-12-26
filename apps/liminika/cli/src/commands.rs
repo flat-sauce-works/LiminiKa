@@ -172,7 +172,7 @@ pub enum CliError {
 
 impl CliError {
     /// Returns the deterministic process exit code for this error:
-    /// - `1`: runtime, I/O, or specification parse error
+    /// - `1`: runtime, I/O, specification parse error, or `verify --chaos` invariant violation dossier
     /// - `2`: CLI argument or flag misuse
     /// - `3`: policy, path-confinement, integrity, package-verification, or simulation violation
     #[must_use]

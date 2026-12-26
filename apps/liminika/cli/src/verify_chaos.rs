@@ -8,10 +8,10 @@
 use std::io::Write;
 
 use liminika_kit::{
-    ChaosSuiteConfig, ChaosTargetSelector, DEFAULT_CHAOS_DDMIN_EVALS, MAX_CHAOS_SEEDS,
-    format_chaos_suite_json, format_chaos_suite_text, run_builtin_chaos_suite,
+    ChaosSuiteConfig, ChaosTargetSelector, DEFAULT_CHAOS_DDMIN_EVALS, DEFAULT_CHAOS_SCHEDULE_STEPS,
+    MAX_CHAOS_SCHEDULE_STEPS, MAX_CHAOS_SEEDS, format_chaos_suite_json, format_chaos_suite_text,
+    run_builtin_chaos_suite,
 };
-use liminika_runtime::{DEFAULT_SIMULATION_STEPS, MAX_DDMIN_STEPS};
 
 use crate::commands::{CliCommand, CliError};
 
@@ -24,7 +24,7 @@ pub struct VerifyChaosOptions {
     pub seed: u64,
     /// Consecutive seed count to evaluate (`1..=MAX_CHAOS_SEEDS`, default `1`).
     pub seeds: u64,
-    /// Operations per seed (`1..=MAX_DDMIN_STEPS`, default `16`).
+    /// Operations per seed (`1..=MAX_CHAOS_SCHEDULE_STEPS`, default `16`).
     pub steps: usize,
     /// Emit canonical Schema v1 JSON report/dossier (`0` host paths, `0` secrets).
     pub json: bool,
@@ -127,18 +127,20 @@ pub fn parse_verify_chaos_args(raw_args: &[String]) -> Result<CliCommand, CliErr
                 }
                 let val = raw_args.get(idx).ok_or_else(|| {
                     CliError::Usage(format!(
-                        "missing value for `--steps <1..={MAX_DDMIN_STEPS}>`"
+                        "missing value for `--steps <1..={MAX_CHAOS_SCHEDULE_STEPS}>`"
                     ))
                 })?;
                 idx += 1;
                 let parsed = val.parse::<usize>().map_err(|_| {
                     CliError::Usage(format!(
-                        "invalid `--steps` value '{val}' (expected integer 1..={MAX_DDMIN_STEPS})"
+                        "invalid `--steps` value '{val}' \
+                         (expected integer 1..={MAX_CHAOS_SCHEDULE_STEPS})"
                     ))
                 })?;
-                if parsed == 0 || parsed > MAX_DDMIN_STEPS {
+                if parsed == 0 || parsed > MAX_CHAOS_SCHEDULE_STEPS {
                     return Err(CliError::Usage(format!(
-                        "`--steps` value {parsed} out of range (expected 1..={MAX_DDMIN_STEPS})"
+                        "`--steps` value {parsed} out of range \
+                         (expected 1..={MAX_CHAOS_SCHEDULE_STEPS})"
                     )));
                 }
                 steps = Some(parsed);
@@ -167,7 +169,7 @@ pub fn parse_verify_chaos_args(raw_args: &[String]) -> Result<CliCommand, CliErr
         target: target.unwrap_or(ChaosTargetSelector::All),
         seed: seed.unwrap_or(0),
         seeds: seeds.unwrap_or(1),
-        steps: steps.unwrap_or(DEFAULT_SIMULATION_STEPS),
+        steps: steps.unwrap_or(DEFAULT_CHAOS_SCHEDULE_STEPS),
         json,
     }))
 }
@@ -237,7 +239,7 @@ mod tests {
                 target: ChaosTargetSelector::All,
                 seed: 0,
                 seeds: 1,
-                steps: DEFAULT_SIMULATION_STEPS,
+                steps: DEFAULT_CHAOS_SCHEDULE_STEPS,
                 json: false,
             })
         );
@@ -319,6 +321,7 @@ mod tests {
             seeds_evaluated: 1,
             steps_per_seed: 12,
             total_ops_executed: 12,
+            hit_counts: liminika_kit::ChaosHitCounts::default(),
             failure_dossier: Some(dossier),
         };
         let mut fail_out = Vec::new();

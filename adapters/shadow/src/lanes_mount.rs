@@ -249,6 +249,17 @@ fn insert_sorted_unique<const N: usize>(
                 }
                 arr[pos] = val;
                 *len += 1;
+            } else if pos < N {
+                // Canonically retain the smallest `N` keys and evict the largest key to
+                // `overflow` so exact sets and digests stay invariant under mount permutation.
+                let evicted = arr[N - 1];
+                set_overflow_bit(overflow, evicted);
+                let mut idx = N - 1;
+                while idx > pos {
+                    arr[idx] = arr[idx - 1];
+                    idx -= 1;
+                }
+                arr[pos] = val;
             } else {
                 set_overflow_bit(overflow, val);
             }
@@ -937,3 +948,38 @@ const _: () = {
     assert_send_sync::<LaneMountBoard>();
     assert_send_sync::<MediationVerdict>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_order_is_commutative_above_64_unit_exact_capacity() {
+        let frags: [UndirectedFragment; 4] = core::array::from_fn(|g| {
+            let mut s = String::new();
+            for i in 0..24usize {
+                if i > 0 {
+                    s.push(' ');
+                }
+                s.push_str(&format!("u{g}x{i}"));
+            }
+            UndirectedFragment::parse_bytes(s.as_bytes()).expect("parse")
+        });
+        let build = |ord: [usize; 4]| {
+            let mut b = LaneMountBoard::new();
+            for idx in ord {
+                b.mount(MountLaneKind::Anchor, frags[idx]).expect("mount");
+            }
+            let pull = UndirectedFragment::parse_bytes(b"u0x0 u3x23").expect("pull");
+            b.mount(MountLaneKind::Pull, pull).expect("mount pull");
+            (b, b.derive_mediation(0).expect("mediate"))
+        };
+        let (b1, v1) = build([0, 1, 2, 3]);
+        let (b2, v2) = build([3, 2, 1, 0]);
+        let (b3, v3) = build([1, 3, 0, 2]);
+        assert_eq!(b1, b2);
+        assert_eq!(b1, b3);
+        assert_eq!(v1, v2);
+        assert_eq!(v1, v3);
+    }
+}

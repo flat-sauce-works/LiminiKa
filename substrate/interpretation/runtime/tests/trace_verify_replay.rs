@@ -1613,9 +1613,11 @@ fn level1_public_shadow_replay_active_disabled_divergence_ddmin_and_ni() {
     // Re-encode the minimized subset into a valid 0x0400..=0x0403 container and verify replay.
     let min_bundle = Level1ReplayStep::to_shadow_bundle(
         decoded_dd.base.public_base_crc32,
+        DecayUnitSec::new(decoded_dd.decay_unit_sec),
         Vec::new(),
         &shrunk.minimal_events,
     );
+    assert_eq!(min_bundle.decay_unit_sec, decoded_dd.decay_unit_sec);
     let min_l1 = encode_level1_shadow_trace_container(&min_bundle, &cipher).expect("encode min L1");
     let min_rep = replay_level1_skeleton(&bp, &min_l1, &cipher).expect("replay min L1");
     assert_eq!(min_rep.steps_replayed, 1);

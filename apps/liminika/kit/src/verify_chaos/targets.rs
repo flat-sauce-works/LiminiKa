@@ -1,14 +1,15 @@
 // name: apps/liminika/kit/src/verify_chaos/targets.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Built-in WASM-compatible [`VerifyTargetPort`] implementations for `Verify --chaos`:
-//! 1. [`RuntimeMirrorTarget`]: Dual-zone `Runtime` paired-world 0-bit NI, `0x0403` Level-1
-//!    mirror replay, independent `Lv.0` evaluation cross-check, and fail-closed veto/empty-scope
-//!    boundaries.
-//! 2. [`ShadowBoardTarget`]: `ShadowCompositeBoard` 6-stage ablation, 3+1 lane overflow/CRLF/
-//!    invisible-control guards, `IQR == 0` Tukey outlier spikes, `PublicSectorTree` rebalance
-//!    cycles, paired-world confined isolation, NDJSON host-path audit, and `0x0403` replay.
-//! (See sibling [`crate::verify_chaos::GatewayMemoryTarget`] for Target 3.)
+//! Built-in WASM-compatible Target 1 ([`RuntimeMirrorTarget`]) and shared conformance helpers for
+//! `Verify --chaos`:
+//! - Dual-zone `Runtime` paired-world 0-bit NI, `0x0403` Level-1 mirror replay, independent `Lv.0`
+//!   evaluation cross-check, and fail-closed veto/empty-scope boundaries.
+//! - Shared chunk-invariant WASM digest cipher, multi-radix canary detector, and `SharedMemorySink`
+//!   used by [`crate::verify_chaos::ShadowBoardTarget`] and
+//!   [`crate::verify_chaos::GatewayMemoryTarget`].
+
+use std::sync::{Arc, Mutex};
 
 #[cfg(not(feature = "native"))]
 use liminika_runtime::{CryptoError, HashAlgorithm};
@@ -21,23 +22,18 @@ use liminika_runtime::{
 };
 use liminika_shadow::{
     ChaosOp, ChaosOpKind, ConfinedFoldLog, ConfinedSectorTree, ConfinedShadowTree, ExpansionPolicy,
-    ExternalScoreSlot, FoldRecord, LaneMountBoard, LocalFrameSpec, MountLaneKind, NodeId,
-    NullContextProvider, ObservationSignal, PublicFoldLog, PublicSectorTree, PublicShadowTree,
-    SYNTHETIC_CONFINED_CANARY_ASCII, SYNTHETIC_CONFINED_CANARY_TAG, SectorCoord, SectorEntry,
-    ShadowBridgeError, ShadowSearchError, TelemetryHeadroomInput, TukeyClassification,
-    UndirectedFragment, build_dense_deny_probe, build_invisible_control_probe,
-    build_multilingual_crlf_pair, build_zero_iqr_spike_series, commit_confined_frontier,
-    commit_public_frontier, compute_tukey_summary, derive_expansion_budget,
+    ExternalScoreSlot, FoldRecord, LocalFrameSpec, NodeId, NullContextProvider, ObservationSignal,
+    PublicShadowTree, SYNTHETIC_CONFINED_CANARY_ASCII, SYNTHETIC_CONFINED_CANARY_TAG, SectorCoord,
+    SectorEntry, ShadowBridgeError, TelemetryHeadroomInput, commit_confined_frontier,
+    commit_public_frontier, derive_expansion_budget,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
 use crate::error::KitError;
-use crate::shadow_board::{
-    CompositeBranchInput, CompositeTurnRequest, MemoryTelemetrySink, ShadowAblationStage,
-    ShadowCompositeBoard,
-};
+use crate::shadow_board::{ColdTelemetrySink, MemoryTelemetrySink};
 use crate::verify_chaos::{
-    ChaosDivergenceCell, ChaosTargetKind, ChaosViolation, InvariantCheckKind, VerifyTargetPort,
+    ChaosDivergenceCell, ChaosHitCounts, ChaosTargetKind, ChaosViolation, InvariantCheckKind,
+    VerifyTargetPort,
 };
 
 const CHAOS_DUAL_ZONE_BLUEPRINT: &str = r#"// name: verify_chaos_dual_zone.lmnk
@@ -114,6 +110,47 @@ space confined_branch {
 const PUBLIC_BRANCH_ID: SpaceId = SpaceId(1);
 const CONFINED_BRANCH_ID: SpaceId = SpaceId(2);
 
+/// Shared WASM-compatible [`ColdTelemetrySink`] wrapper allowing paired-world verification targets
+/// to inspect every NDJSON line emitted to a board's cold sink.
+#[derive(Clone)]
+pub(super) struct SharedMemorySink(Arc<Mutex<MemoryTelemetrySink>>);
+
+impl SharedMemorySink {
+    pub(super) fn new(cap: usize) -> Self {
+        Self(Arc::new(Mutex::new(MemoryTelemetrySink::new(cap))))
+    }
+
+    pub(super) fn snapshot_lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|guard| guard.snapshot_lines())
+            .unwrap_or_default()
+    }
+}
+
+impl ColdTelemetrySink for SharedMemorySink {
+    fn check_capacity(&self, line_bytes: usize) -> Result<(), KitError> {
+        self.0
+            .lock()
+            .map_err(|_| KitError::Io(std::io::ErrorKind::Other))?
+            .check_capacity(line_bytes)
+    }
+
+    fn emit_ndjson_line(&mut self, line: &str) -> Result<(), KitError> {
+        self.0
+            .lock()
+            .map_err(|_| KitError::Io(std::io::ErrorKind::Other))?
+            .emit_ndjson_line(line)
+    }
+
+    fn flush(&mut self) -> Result<(), KitError> {
+        self.0
+            .lock()
+            .map_err(|_| KitError::Io(std::io::ErrorKind::Other))?
+            .flush()
+    }
+}
+
 #[cfg(not(feature = "native"))]
 struct WasmInMemoryDigestCipher;
 
@@ -124,15 +161,13 @@ impl StateSealCipher for WasmInMemoryDigestCipher {
     }
 
     fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+        // Pure streaming byte-fold over the concatenated chunk stream so `digest_chunks(&[a, b])`
+        // matches `digest(&[a, b].concat())` identically to BLAKE3.
         let mut out = [0u8; 32];
         for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let mut h = 0x517C_C1B7_2722_0A95u64.wrapping_add((lane as u64).wrapping_mul(0x9E37));
             for c in chunks {
                 for &b in *c {
-                    h ^= u64::from(b);
-                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
-                }
-                for &b in &(c.len() as u64).to_le_bytes() {
                     h ^= u64::from(b);
                     h = h.wrapping_mul(0x0000_0100_0000_01B3);
                 }
@@ -164,7 +199,7 @@ impl StateSealCipher for WasmInMemoryDigestCipher {
     }
 }
 
-pub(crate) fn level1_cipher() -> &'static dyn StateSealCipher {
+pub(super) fn level1_cipher() -> &'static dyn StateSealCipher {
     #[cfg(feature = "native")]
     {
         &liminika_platform_crypto::AuditedCryptoProvider
@@ -175,7 +210,7 @@ pub(crate) fn level1_cipher() -> &'static dyn StateSealCipher {
     }
 }
 
-pub(crate) fn compile_chaos_blueprint() -> Option<GraphBlueprint> {
+pub(super) fn compile_chaos_blueprint() -> Option<GraphBlueprint> {
     let ast = parse_and_validate_lmnk(CHAOS_DUAL_ZONE_BLUEPRINT).ok()?;
     compile_spec_to_blueprint(
         &ast,
@@ -186,7 +221,7 @@ pub(crate) fn compile_chaos_blueprint() -> Option<GraphBlueprint> {
     .ok()
 }
 
-pub(crate) fn new_chaos_runtime(bp: &GraphBlueprint) -> Option<Runtime> {
+pub(super) fn new_chaos_runtime(bp: &GraphBlueprint) -> Option<Runtime> {
     Runtime::new(
         bp,
         Box::new(NoopStateStore::new()),
@@ -197,7 +232,7 @@ pub(crate) fn new_chaos_runtime(bp: &GraphBlueprint) -> Option<Runtime> {
     .ok()
 }
 
-pub(crate) fn violation(
+pub(super) fn violation(
     invariant: InvariantCheckKind,
     step_index: u64,
     space_id: u32,
@@ -209,27 +244,34 @@ pub(crate) fn violation(
     }
 }
 
-pub(crate) fn contains_synthetic_canary(text: &str) -> bool {
-    text.contains(SYNTHETIC_CONFINED_CANARY_ASCII) || text.contains("5a3c91e7")
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    if needle_lower.is_empty() || hb.len() < needle_lower.len() {
+        return false;
+    }
+    hb.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
 }
 
-pub(crate) fn run_synthetic_confined_intervention(
-    rt: Option<&mut Runtime>,
-    op: &ChaosOp,
-    now_sec: u64,
-) -> Result<(), ChaosViolation> {
-    let step = u64::from(op.step_index);
-    let conf_budget = derive_expansion_budget(
-        &ExpansionPolicy::DEFAULT,
-        TelemetryHeadroomInput::UNOBSERVED,
-        true,
-    )
-    .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 2, 310))?;
+/// Detects synthetic canary leakage across ASCII marker, decimal tag (`1513918951`), and
+/// case-insensitive hexadecimal tag representations (`5a3c91e7` / `5a3c_91e7`).
+pub(crate) fn contains_synthetic_canary(text: &str) -> bool {
+    text.contains(SYNTHETIC_CONFINED_CANARY_ASCII)
+        || text.contains("1513918951")
+        || contains_ascii_ci(text, b"5a3c91e7")
+        || contains_ascii_ci(text, b"5a3c_91e7")
+}
 
-    let root = LocalFrameSpec {
+/// Constructs a valid `Confined` root [`LocalFrameSpec`] targeting `CONFINED_BRANCH_ID`'s active
+/// port mask (`0b0001`) tagged with [`SYNTHETIC_CONFINED_CANARY_TAG`].
+pub(super) fn synthetic_confined_root_spec(op: &ChaosOp) -> LocalFrameSpec {
+    LocalFrameSpec {
         scope_masks: ScopeMasks {
             focal: 0b0001,
-            read: 0b0011,
+            read: 0b0001,
             write: 0b0001,
         },
         signal: ObservationSignal {
@@ -242,7 +284,24 @@ pub(crate) fn run_synthetic_confined_intervention(
         is_vetoed: false,
         is_masked: false,
         weak_evidence: false,
-    };
+    }
+}
+
+pub(super) fn run_synthetic_confined_intervention(
+    rt: &mut Runtime,
+    op: &ChaosOp,
+    now_sec: u64,
+    hits: &mut ChaosHitCounts,
+) -> Result<(), ChaosViolation> {
+    let step = u64::from(op.step_index);
+    let conf_budget = derive_expansion_budget(
+        &ExpansionPolicy::DEFAULT,
+        TelemetryHeadroomInput::UNOBSERVED,
+        true,
+    )
+    .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 2, 310))?;
+
+    let root = synthetic_confined_root_spec(op);
     let tree = ConfinedShadowTree::try_new(conf_budget, &root, None)
         .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 2, 311))?;
     let frontier = tree.extract_frontier();
@@ -270,26 +329,35 @@ pub(crate) fn run_synthetic_confined_intervention(
         dominated_count: 0,
     });
 
-    if let Some(runtime) = rt {
-        let tel = StaticTelemetrySource::new([2_048, 2_048]);
-        let mut hop = StepBudget::new(op.hop_budget.max(1));
-        let _ = commit_confined_frontier(
-            runtime,
-            &frontier,
-            &[CONFINED_BRANCH_ID],
-            &tel,
-            &mut hop,
-            WallClockSec::new(now_sec),
-            None,
-        );
+    let tel = StaticTelemetrySource::new([2_048, 2_048]);
+    let mut hop = StepBudget::new(op.hop_budget.max(1));
+    let out = commit_confined_frontier(
+        rt,
+        &frontier,
+        &[CONFINED_BRANCH_ID],
+        &tel,
+        &mut hop,
+        WallClockSec::new(now_sec),
+        None,
+    )
+    .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 2, 313))?;
+    if out.lifecycle() != TxLifecycleState::Active {
+        return Err(violation(
+            InvariantCheckKind::FailClosedConfinement,
+            step,
+            2,
+            316,
+        ));
     }
+    hits.shared_confined_interventions = hits.shared_confined_interventions.saturating_add(1);
     Ok(())
 }
 
-fn check_empty_scope_fail_closed(
+pub(super) fn check_empty_scope_fail_closed(
     rt: &mut Runtime,
     op: &ChaosOp,
     now_sec: u64,
+    hits: &mut ChaosHitCounts,
 ) -> Result<(), ChaosViolation> {
     let step = u64::from(op.step_index);
     let budget = derive_expansion_budget(
@@ -325,7 +393,10 @@ fn check_empty_scope_fail_closed(
         WallClockSec::new(now_sec),
         None,
     ) {
-        Err(ShadowBridgeError::EmptyCandidateScope) => Ok(()),
+        Err(ShadowBridgeError::EmptyCandidateScope) => {
+            hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
+            Ok(())
+        }
         _ => Err(violation(
             InvariantCheckKind::FailClosedConfinement,
             step,
@@ -339,6 +410,7 @@ fn check_required_guard_veto_fail_closed(
     rt: &mut Runtime,
     op: &ChaosOp,
     now_sec: u64,
+    hits: &mut ChaosHitCounts,
 ) -> Result<(), ChaosViolation> {
     let step = u64::from(op.step_index);
     let budget = derive_expansion_budget(
@@ -381,7 +453,7 @@ fn check_required_guard_veto_fail_closed(
     let frontier = tree.extract_frontier();
     let tel = StaticTelemetrySource::new([2_048, 2_048]);
     let mut hop = StepBudget::new(op.hop_budget.max(1));
-    match commit_public_frontier(
+    let out = commit_public_frontier(
         rt,
         &frontier,
         &[PUBLIC_BRANCH_ID],
@@ -389,26 +461,30 @@ fn check_required_guard_veto_fail_closed(
         &mut hop,
         WallClockSec::new(now_sec),
         None,
-    ) {
-        Ok(out) => {
-            if out.lifecycle == TxLifecycleState::Active || out.verdict.selected_slot().is_some() {
-                return Err(violation(
-                    InvariantCheckKind::FailClosedConfinement,
-                    step,
-                    1,
-                    301,
-                ));
-            }
-            Ok(())
-        }
-        Err(_) => Ok(()),
+    )
+    .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 1, 334))?;
+    if out.lifecycle != TxLifecycleState::Disabled
+        || out.verdict.selected_slot().is_some()
+        || out.verdict.status().code() != 3
+        || out.verdict.outcome_lacuna().code() != 3
+        || out.verdict.why_rejected_mask() == 0
+    {
+        return Err(violation(
+            InvariantCheckKind::FailClosedConfinement,
+            step,
+            1,
+            301,
+        ));
     }
+    hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
+    Ok(())
 }
 
 fn run_public_shadow_commit_with_lv0_check(
     rt: &mut Runtime,
     op: &ChaosOp,
     now_sec: u64,
+    hits: &mut ChaosHitCounts,
 ) -> Result<(), ChaosViolation> {
     let step = u64::from(op.step_index);
     let budget = derive_expansion_budget(
@@ -490,13 +566,15 @@ fn run_public_shadow_commit_with_lv0_check(
             202,
         ));
     }
+    hits.lv0_reference_checks = hits.lv0_reference_checks.saturating_add(1);
     Ok(())
 }
 
-fn verify_paired_runtime_mirror_and_ni(
+pub(super) fn verify_paired_runtime_mirror_and_ni(
     bp: &GraphBlueprint,
     rt_a: &Runtime,
     rt_b: &Runtime,
+    hits: &mut ChaosHitCounts,
 ) -> Result<(), ChaosViolation> {
     let view_a = rt_a.public_whole_view();
     let view_b = rt_b.public_whole_view();
@@ -540,7 +618,20 @@ fn verify_paired_runtime_mirror_and_ni(
 
     let bundle_a = rt_a.to_level1_shadow_trace_bundle();
     let bundle_b = rt_b.to_level1_shadow_trace_bundle();
-    if bundle_a.base.ingress.is_empty() {
+    // Compare both Worlds' raw trace bundles BEFORE checking emptiness so a confined-only leak
+    // into World B's public ingress/records is never masked by World A being empty.
+    if bundle_a.base.records != bundle_b.base.records
+        || bundle_a.base.ingress != bundle_b.base.ingress
+        || bundle_a.shadow_ingress != bundle_b.shadow_ingress
+    {
+        return Err(violation(
+            InvariantCheckKind::ZeroBitNonInterference,
+            0,
+            1,
+            104,
+        ));
+    }
+    if bundle_a.base.ingress.is_empty() && bundle_b.base.ingress.is_empty() {
         return Ok(());
     }
     let cipher = level1_cipher();
@@ -569,6 +660,7 @@ fn verify_paired_runtime_mirror_and_ni(
             divergence: cell,
         });
     }
+    hits.non_empty_level1_replays = hits.non_empty_level1_replays.saturating_add(1);
     Ok(())
 }
 
@@ -601,13 +693,28 @@ impl VerifyTargetPort for RuntimeMirrorTarget {
         ChaosTargetKind::Runtime
     }
 
-    fn evaluate_schedule(&self, _seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
+    fn evaluate_schedule(&self, seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
+        let mut local_hits = ChaosHitCounts::default();
+        self.evaluate_schedule_with_hits(seed, ops, &mut local_hits)
+    }
+
+    fn evaluate_schedule_with_hits(
+        &self,
+        _seed: u64,
+        ops: &[ChaosOp],
+        hits: &mut ChaosHitCounts,
+    ) -> Result<(), ChaosViolation> {
         let mut rt_a = new_chaos_runtime(&self.blueprint)
             .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 200))?;
         let mut rt_b = new_chaos_runtime(&self.blueprint)
             .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 200))?;
 
         let mut now_sec = 1_700_000_060u64;
+        let mut saw_public_commit = false;
+        let mut saw_confined_op = false;
+        let before_confined = hits.shared_confined_interventions;
+        let before_replays = hits.non_empty_level1_replays;
+
         for op in ops {
             now_sec = now_sec.saturating_add(15);
             match op.kind {
@@ -617,343 +724,73 @@ impl VerifyTargetPort for RuntimeMirrorTarget {
                 | ChaosOpKind::ZeroIqrSpike
                 | ChaosOpKind::SectorRebalanceCycle
                 | ChaosOpKind::PreBodyRejectProbe => {
-                    run_public_shadow_commit_with_lv0_check(&mut rt_a, op, now_sec)?;
-                    run_public_shadow_commit_with_lv0_check(&mut rt_b, op, now_sec)?;
+                    saw_public_commit = true;
+                    run_public_shadow_commit_with_lv0_check(&mut rt_a, op, now_sec, hits)?;
+                    let mut scratch = ChaosHitCounts::default();
+                    run_public_shadow_commit_with_lv0_check(&mut rt_b, op, now_sec, &mut scratch)?;
                 }
                 ChaosOpKind::RequiredGuardVeto => {
-                    check_required_guard_veto_fail_closed(&mut rt_a, op, now_sec)?;
-                    check_required_guard_veto_fail_closed(&mut rt_b, op, now_sec)?;
+                    check_required_guard_veto_fail_closed(&mut rt_a, op, now_sec, hits)?;
+                    let mut scratch = ChaosHitCounts::default();
+                    check_required_guard_veto_fail_closed(&mut rt_b, op, now_sec, &mut scratch)?;
                 }
                 ChaosOpKind::EmptyScopeReject => {
-                    check_empty_scope_fail_closed(&mut rt_a, op, now_sec)?;
-                    check_empty_scope_fail_closed(&mut rt_b, op, now_sec)?;
+                    check_empty_scope_fail_closed(&mut rt_a, op, now_sec, hits)?;
+                    let mut scratch = ChaosHitCounts::default();
+                    check_empty_scope_fail_closed(&mut rt_b, op, now_sec, &mut scratch)?;
                 }
                 ChaosOpKind::SyntheticConfinedIntervention => {
-                    run_synthetic_confined_intervention(Some(&mut rt_b), op, now_sec)?;
+                    saw_confined_op = true;
+                    run_synthetic_confined_intervention(&mut rt_b, op, now_sec, hits)?;
                 }
                 _ => {}
             }
         }
 
-        verify_paired_runtime_mirror_and_ni(&self.blueprint, &rt_a, &rt_b)
-    }
-}
-
-fn check_pure_shadow_helpers(op: &ChaosOp) -> Result<(), ChaosViolation> {
-    let step = u64::from(op.step_index);
-    match op.kind {
-        ChaosOpKind::DenseDenyOverflow => {
-            let (deny_txt, hit_word) = build_dense_deny_probe(op.seed_mix);
-            let f_deny = UndirectedFragment::parse_bytes(deny_txt.as_bytes())
-                .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 1, 340))?;
-            let f_hit = UndirectedFragment::parse_bytes(hit_word.as_bytes())
-                .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 1, 341))?;
-            let mut lanes = LaneMountBoard::new();
-            lanes
-                .mount(MountLaneKind::Deny, f_deny)
-                .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 1, 342))?;
-            lanes
-                .mount(MountLaneKind::Pull, f_hit)
-                .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 1, 343))?;
-            if lanes.derive_mediation(0) != Err(ShadowSearchError::MediationUnsatisfiable) {
-                return Err(violation(
-                    InvariantCheckKind::FailClosedConfinement,
-                    step,
-                    1,
-                    344,
-                ));
-            }
-        }
-        ChaosOpKind::MultilingualCrlfFragment => {
-            let (lf, crlf) = build_multilingual_crlf_pair(op.seed_mix);
-            let f_lf = UndirectedFragment::parse_bytes(lf.as_bytes()).map_err(|_| {
-                violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 240)
-            })?;
-            let f_crlf = UndirectedFragment::parse_bytes(crlf.as_bytes()).map_err(|_| {
-                violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 241)
-            })?;
-            if f_lf != f_crlf {
-                return Err(violation(
-                    InvariantCheckKind::MirrorReplayDeterminism,
-                    step,
-                    1,
-                    242,
-                ));
-            }
-            let bad = build_invisible_control_probe(op.seed_mix);
-            if UndirectedFragment::parse_bytes(bad.as_bytes())
-                != Err(ShadowSearchError::InvalidFragmentInput)
-            {
-                return Err(violation(
-                    InvariantCheckKind::FailClosedConfinement,
-                    step,
-                    1,
-                    345,
-                ));
-            }
-        }
-        ChaosOpKind::ZeroIqrSpike => {
-            let (series, spike) = build_zero_iqr_spike_series(op.seed_mix);
-            let summary = compute_tukey_summary(&series);
-            if summary.classify(series[0]) != TukeyClassification::InFence
-                || summary.classify(series[0].saturating_add(1))
-                    != TukeyClassification::ZeroIqrGuarded
-                || summary.classify(spike) != TukeyClassification::HighOutlier
-            {
-                return Err(violation(
-                    InvariantCheckKind::MirrorReplayDeterminism,
-                    step,
-                    1,
-                    243,
-                ));
-            }
-        }
-        ChaosOpKind::SectorRebalanceCycle => {
-            let interior_lacuna = ObservationSignal::interior(1, 112)
-                .classify(ExpansionPolicy::DEFAULT.eps_interior_q7)
-                .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 244))?
-                .0;
-            let mut stree = PublicSectorTree::new();
-            let mut flog = PublicFoldLog::new();
-            for i in 0..10u32 {
-                let dig = ((op.seed_mix as u32) ^ i.wrapping_mul(0x9E37_79B9)) | 1;
-                let (coord, _) = stree.insert_or_evict_oldest(SectorEntry::from_digest(
-                    dig,
-                    u32::from(op.cost_a) + i,
-                    interior_lacuna,
-                    i + 1,
-                ));
-                flog.push(FoldRecord {
-                    turn_seq: i + 1,
-                    sector_coord: coord,
-                    branch_tag: dig,
-                    lacuna: interior_lacuna,
-                    effective_cost: u32::from(op.cost_a) + i,
-                    friction_q7: 0,
-                    confidence_q7: 112,
-                    dominated_count: 0,
-                });
-            }
-            let _ = stree.rebalance_out_of_execution();
-            if stree.in_execution_view().active_leaves() == 0 || flog.len() != 10 {
-                return Err(violation(
-                    InvariantCheckKind::MirrorReplayDeterminism,
-                    step,
-                    1,
-                    244,
-                ));
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn build_board_request(op: &ChaosOp, now_sec: u64) -> CompositeTurnRequest {
-    let stage =
-        ShadowAblationStage::from_code(op.ablation_code).unwrap_or(ShadowAblationStage::PureShadow);
-    let mut b0 = CompositeBranchInput::interior(u32::from(op.cost_a));
-    b0.conflict_q7 = op.conflict_q7;
-    b0.external_score = ExternalScoreSlot {
-        delta_cost: i32::from(op.external_delta),
-        confidence_q7: 112,
-        signal_tag: 1,
-    };
-    let b1 = CompositeBranchInput::interior(u32::from(op.cost_b));
-    let mut req = CompositeTurnRequest {
-        ablation: Some(stage),
-        locality_sig: ((op.seed_mix as u32) | 1) ^ 0x4455,
-        root_base_cost: u32::from(op.cost_a),
-        root_conflict_q7: op.conflict_q7 / 2,
-        depth1_branches: [Some(b0), Some(b1), None, None],
-        depth2_branches: [
-            Some(CompositeBranchInput::interior(u32::from(op.cost_a) / 2 + 1)),
-            None,
-            None,
-            None,
-        ],
-        commit_runtime: true,
-        now_unix_sec: now_sec,
-        ..CompositeTurnRequest::default()
-    };
-    if op.kind == ChaosOpKind::MultilingualCrlfFragment {
-        let (lf, _) = build_multilingual_crlf_pair(op.seed_mix);
-        req.anchor_fragment = UndirectedFragment::parse_bytes(lf.as_bytes()).ok();
-        req.pull_fragment = UndirectedFragment::parse_bytes(lf.as_bytes()).ok();
-    }
-    if op.kind == ChaosOpKind::RequiredGuardVeto {
-        req.ablation = Some(ShadowAblationStage::SingleStepExpand);
-        let mut vetoed = CompositeBranchInput::interior(8);
-        vetoed.is_vetoed = true;
-        req.depth1_branches = [Some(vetoed), Some(vetoed), None, None];
-        req.depth2_branches = [None; 4];
-    }
-    req
-}
-
-/// Built-in Target 2: `ShadowCompositeBoard` 6-stage ablation, lane mediation, `Sector` folding,
-/// Box-Pareto, NDJSON audit, `0x0403` mirror replay, and paired-world `Confined` 0-bit NI.
-pub struct ShadowBoardTarget {
-    blueprint: GraphBlueprint,
-}
-
-impl ShadowBoardTarget {
-    /// Compiles the built-in dual-zone `.lmnk` blueprint once for repeated seeded runs.
-    #[must_use]
-    pub fn new() -> Self {
-        let blueprint = compile_chaos_blueprint().unwrap_or(GraphBlueprint {
-            spaces: Vec::new(),
-            cross_links: Vec::new(),
-        });
-        Self { blueprint }
-    }
-}
-
-impl Default for ShadowBoardTarget {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl VerifyTargetPort for ShadowBoardTarget {
-    fn target_kind(&self) -> ChaosTargetKind {
-        ChaosTargetKind::ShadowBoard
-    }
-
-    fn evaluate_schedule(&self, _seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
-        let rt_a = new_chaos_runtime(&self.blueprint)
-            .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 250))?;
-        let rt_b = new_chaos_runtime(&self.blueprint)
-            .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 250))?;
-        let mut conf_rt_b = new_chaos_runtime(&self.blueprint)
-            .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 250))?;
-
-        let mut board_a =
-            ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
-                .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 251))?
-                .with_runtime(rt_a, PUBLIC_BRANCH_ID)
-                .with_cold_sink(Box::new(MemoryTelemetrySink::new(256)));
-        let mut board_b =
-            ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
-                .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 251))?
-                .with_runtime(rt_b, PUBLIC_BRANCH_ID)
-                .with_cold_sink(Box::new(MemoryTelemetrySink::new(256)));
-
-        let mut now_sec = 1_700_000_060u64;
-        for op in ops {
-            now_sec = now_sec.saturating_add(15);
-            let step = u64::from(op.step_index);
-            check_pure_shadow_helpers(op)?;
-            match op.kind {
-                ChaosOpKind::SyntheticConfinedIntervention => {
-                    run_synthetic_confined_intervention(Some(&mut conf_rt_b), op, now_sec)?;
-                }
-                ChaosOpKind::EmptyScopeReject => {
-                    if let Some(mut check_rt) = new_chaos_runtime(&self.blueprint) {
-                        check_empty_scope_fail_closed(&mut check_rt, op, now_sec)?;
-                    }
-                }
-                ChaosOpKind::DenseDenyOverflow => {
-                    let (deny_txt, hit_word) = build_dense_deny_probe(op.seed_mix);
-                    let req = CompositeTurnRequest {
-                        ablation: Some(ShadowAblationStage::FramePartition),
-                        deny_fragment: UndirectedFragment::parse_bytes(deny_txt.as_bytes()).ok(),
-                        pull_fragment: UndirectedFragment::parse_bytes(hit_word.as_bytes()).ok(),
-                        commit_runtime: true,
-                        now_unix_sec: now_sec,
-                        ..CompositeTurnRequest::default()
-                    };
-                    let snap_before = board_a.state_snapshot();
-                    let ra = board_a.step_public(&req, &NullContextProvider);
-                    let rb = board_b.step_public(&req, &NullContextProvider);
-                    if ra != Err(KitError::Shadow(ShadowSearchError::MediationUnsatisfiable))
-                        || rb != Err(KitError::Shadow(ShadowSearchError::MediationUnsatisfiable))
-                        || board_a.state_snapshot() != snap_before
-                    {
-                        return Err(violation(
-                            InvariantCheckKind::FailClosedConfinement,
-                            step,
-                            1,
-                            346,
-                        ));
-                    }
-                }
-                _ => {
-                    let req = build_board_request(op, now_sec);
-                    let out_a = board_a
-                        .step_public(&req, &NullContextProvider)
-                        .map_err(|_| {
-                            violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 252)
-                        })?;
-                    let out_b = board_b
-                        .step_public(&req, &NullContextProvider)
-                        .map_err(|_| {
-                            violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 252)
-                        })?;
-                    if out_a != out_b {
-                        return Err(violation(
-                            InvariantCheckKind::ZeroBitNonInterference,
-                            step,
-                            1,
-                            105,
-                        ));
-                    }
-                    if op.kind == ChaosOpKind::RequiredGuardVeto && out_a.runtime_committed {
-                        return Err(violation(
-                            InvariantCheckKind::FailClosedConfinement,
-                            step,
-                            1,
-                            301,
-                        ));
-                    }
-                }
-            }
-        }
-
-        if board_a.state_snapshot() != board_b.state_snapshot() {
+        if saw_confined_op && hits.shared_confined_interventions == before_confined {
             return Err(violation(
                 InvariantCheckKind::ZeroBitNonInterference,
                 0,
-                1,
-                106,
+                2,
+                109,
             ));
         }
 
-        let mut buf_a = vec![liminika_shadow::PublicShadowTelemetryEvent::zeroed(); 64];
-        let mut buf_b = vec![liminika_shadow::PublicShadowTelemetryEvent::zeroed(); 64];
-        let len_a = board_a.telemetry_ring().copy_ordered_snapshot(&mut buf_a);
-        let len_b = board_b.telemetry_ring().copy_ordered_snapshot(&mut buf_b);
-        if len_a != len_b || buf_a[..len_a] != buf_b[..len_b] {
+        verify_paired_runtime_mirror_and_ni(&self.blueprint, &rt_a, &rt_b, hits)?;
+        if saw_public_commit && hits.non_empty_level1_replays == before_replays {
             return Err(violation(
-                InvariantCheckKind::ZeroBitNonInterference,
+                InvariantCheckKind::MirrorReplayDeterminism,
                 0,
                 1,
-                107,
+                223,
             ));
-        }
-        for ev in &buf_a[..len_a] {
-            let line = crate::shadow_board::format_telemetry_event_ndjson(ev);
-            if contains_synthetic_canary(&line) {
-                return Err(violation(
-                    InvariantCheckKind::ZeroBitNonInterference,
-                    ev.step_seq,
-                    1,
-                    101,
-                ));
-            }
-            if find_host_path_fragment(&line).is_some() {
-                return Err(violation(
-                    InvariantCheckKind::FailClosedConfinement,
-                    ev.step_seq,
-                    1,
-                    303,
-                ));
-            }
-        }
-
-        if let (Some(rt_a), Some(rt_b)) = (board_a.runtime(), board_b.runtime()) {
-            verify_paired_runtime_mirror_and_ni(&self.blueprint, rt_a, rt_b)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_canary_detector_matches_ascii_decimal_and_case_insensitive_hex() {
+        assert!(contains_synthetic_canary(SYNTHETIC_CONFINED_CANARY_ASCII));
+        assert!(contains_synthetic_canary(
+            "{\"winner_branch_tag\":1513918951}"
+        ));
+        assert!(contains_synthetic_canary("tag=0x5A3C91E7"));
+        assert!(contains_synthetic_canary("tag=0x5a3c_91e7"));
+        assert!(!contains_synthetic_canary("{\"winner_branch_tag\":42}"));
+    }
+
+    #[cfg(not(feature = "native"))]
+    #[test]
+    fn wasm_digest_cipher_is_chunk_boundary_invariant() {
+        let cipher = WasmInMemoryDigestCipher;
+        let full = b"abcdef0123456789";
+        let d_one = cipher.digest(HashAlgorithm::Blake3, full);
+        let d_split = cipher.digest_chunks(HashAlgorithm::Blake3, &[b"abc", b"def0123", b"456789"]);
+        assert_eq!(d_one, d_split);
     }
 }

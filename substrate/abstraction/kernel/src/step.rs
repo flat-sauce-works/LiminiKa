@@ -814,6 +814,7 @@ pub fn step_kernel_validated(
             turn_read_taint_blocks_egress: turn_blocks_egress,
             scope_blocks_egress,
             scope_egress_mask,
+            any_obs_vetoed,
         };
         let lane = select_best_lane(topology, &nominal_ctx, clauses);
         let nominal_veto_free = lane.drop_res.dropped_mask == 0
@@ -899,6 +900,7 @@ pub fn step_kernel_validated(
         turn_read_taint_blocks_egress: turn_blocks_egress,
         scope_blocks_egress,
         scope_egress_mask,
+        any_obs_vetoed,
     };
     let lane = select_best_lane(topology, &full_ctx, clauses);
 
@@ -907,7 +909,7 @@ pub fn step_kernel_validated(
         let req_temp =
             topology.lanes[lane.primary_lane as usize].required_mask & temporal_port_mask;
         unobserved_gap_mask |= req_temp & !observed_temporal_mask;
-    } else if !turn_taint_vetoed && lane.drop_res.dropped_mask == 0 {
+    } else if !turn_taint_vetoed && !any_obs_vetoed && lane.drop_res.dropped_mask == 0 {
         let lane_cnt = (topology.lane_count as usize).min(MAX_LANES);
         let mut l = 0usize;
         while l < lane_cnt {

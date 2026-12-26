@@ -5,7 +5,7 @@
 //!
 //! Exit code contract:
 //! - `0`: command succeeded
-//! - `1`: runtime, I/O, or specification parse error
+//! - `1`: runtime, I/O, specification parse error, or `verify --chaos` invariant violation dossier
 //! - `2`: CLI argument or flag misuse
 //! - `3`: policy, path-confinement, integrity, package-verification, or simulation violation
 
@@ -43,18 +43,16 @@ fn detect_json_flag(args: &[String]) -> bool {
                 | "--max-requests"
                 | "--max-connections"
                 | "--max-body-bytes"
-                | "--key"
+                | "--hash"
+                | "--sign-key"
+                | "--asset-root"
                 | "--pubkey"
-                | "--sig"
                 | "--secret"
                 | "--public"
-                | "--state-root"
                 | "--steps"
                 | "--seed"
                 | "--seeds"
                 | "--target"
-                | "--lru"
-                | "--base"
         ) {
             skip_next = true;
         }

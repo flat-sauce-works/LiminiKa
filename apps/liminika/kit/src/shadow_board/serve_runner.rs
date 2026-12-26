@@ -152,7 +152,7 @@ impl GatewayHandler for BoundedPureShadowHandler {
         if let Some(limit) = self.max_requests {
             let slot = self.handled_requests.fetch_add(1, Ordering::AcqRel);
             if slot >= limit {
-                self.shutdown.request_shutdown();
+                self.shutdown.request_drain_shutdown();
                 return responder.send_rejection_and_close(
                     503,
                     "Service Unavailable",
@@ -163,13 +163,14 @@ impl GatewayHandler for BoundedPureShadowHandler {
             }
             let is_final_turn = slot.saturating_add(1) >= limit;
             if is_final_turn {
-                // AUD-30: Advertise `Connection: close` on the final permitted turn before
-                // triggering shutdown after the response (including SSE) finishes writing.
+                // Advertise `Connection: close` on the final permitted turn and use graceful
+                // drain-shutdown so sibling already-authorized finite SSE responses finish
+                // cleanly while new accepts and idle keep-alive sockets stop immediately.
                 responder.force_connection_close();
             }
             let res = self.inner.handle(req, responder);
             if is_final_turn {
-                self.shutdown.request_shutdown();
+                self.shutdown.request_drain_shutdown();
             }
             return res;
         }

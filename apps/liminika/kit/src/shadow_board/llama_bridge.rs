@@ -205,11 +205,31 @@ where
     }
 
     let permit = mint_verified_egress_permit(clearance, topology_crc32, true)?;
-    // Pre-validate base request wire parameters fail-closed before touching public board state.
-    let _ = input
-        .request
+    // Pre-validate base request wire parameters and any candidate branch prefills fail-closed
+    // before touching public board state (`INV-11` atomicity).
+    let mut base_probe = input.request.clone();
+    if effective_stage == ShadowAblationStage::Passthrough {
+        base_probe.cache_prompt = false;
+        base_probe.n_keep = None;
+    }
+    let _ = base_probe
         .encode_json_body(false)
         .map_err(LlamaClientError::from)?;
+    if effective_stage != ShadowAblationStage::Passthrough
+        && input.request.dialect == liminika_llm::wire_error::WireDialect::NativeCompletion
+    {
+        for pf in input
+            .depth1_branch_prefills
+            .iter()
+            .chain(input.depth2_branch_prefills.iter())
+            .flatten()
+        {
+            base_probe.guided_prefill = Some(pf.clone());
+            let _ = base_probe
+                .encode_json_body(false)
+                .map_err(LlamaClientError::from)?;
+        }
+    }
 
     let prev_sample = client.latest_latency_sample();
     let comp_req = CompositeTurnRequest {

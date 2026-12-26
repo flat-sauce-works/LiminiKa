@@ -11,7 +11,7 @@
 //! delegates all `std::fs` operations here so `std::fs` stays confined to two files.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -905,11 +905,12 @@ impl OwnerOnlyAppendFile {
             Err(e) => return Err(StorageError::TransientIo(e.kind())),
         }
 
-        // AUD-28: `share_mode(1)` (FILE_SHARE_READ) permits read-only inspection while blocking
-        // concurrent writers or deletes on Windows.
-        let file = retry_windows_sharing_io(true, || {
+        // Open with `write(true)` + `share_mode(1)` (`FILE_SHARE_READ`) and seek to EOF instead of
+        // bare `FILE_APPEND_DATA`: `share_mode(1)` excludes concurrent writers/deletes on Windows
+        // while keeping `FILE_WRITE_DATA` so `set_len` rollback can truncate partial lines cleanly.
+        let mut file = retry_windows_sharing_io(true, || {
             OpenOptions::new()
-                .append(true)
+                .write(true)
                 .share_mode(1)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(path)
@@ -920,6 +921,8 @@ impl OwnerOnlyAppendFile {
         if existing_len > max_bytes {
             return Err(StorageError::LimitExceeded);
         }
+        file.seek(SeekFrom::End(0))
+            .map_err(|e| StorageError::TransientIo(e.kind()))?;
         Ok(Self {
             file,
             bytes_written: existing_len,
@@ -1037,6 +1040,7 @@ impl OwnerOnlyAppendFile {
         framed.push(b'\n');
         if let Err(e) = self.file.write_all(&framed) {
             let _ = self.file.set_len(self.bytes_written);
+            let _ = self.file.seek(SeekFrom::End(0));
             if let Ok(meta) = self.file.metadata() {
                 self.bytes_written = meta.len();
             }
@@ -1071,6 +1075,30 @@ impl OwnerOnlyAppendFile {
     #[must_use]
     pub const fn max_bytes(&self) -> u64 {
         self.max_bytes
+    }
+
+    /// Returns remaining byte capacity before `max_bytes` is reached.
+    #[inline]
+    #[must_use]
+    pub const fn remaining_bytes(&self) -> u64 {
+        self.max_bytes.saturating_sub(self.bytes_written)
+    }
+
+    /// Returns `true` iff a single line of `line_len` bytes (plus its trailing `\n`) fits within
+    /// `max_bytes` without arithmetic overflow.
+    #[inline]
+    #[must_use]
+    pub const fn can_append_line(&self, line_len: usize) -> bool {
+        if line_len == 0 {
+            return false;
+        }
+        match (line_len as u64).checked_add(1) {
+            Some(add_len) => match self.bytes_written.checked_add(add_len) {
+                Some(next_total) => next_total <= self.max_bytes,
+                None => false,
+            },
+            None => false,
+        }
     }
 }
 
@@ -1555,10 +1583,21 @@ mod tests {
         // Reopen existing owner-only file and append a second line up to exact 24 B ceiling.
         let mut reopened = open_ok(&log_path, 24).expect("reopen existing owner-only file");
         assert_eq!(reopened.bytes_written(), 11);
+        assert_eq!(reopened.remaining_bytes(), 13);
+        assert!(reopened.can_append_line(12));
+        assert!(!reopened.can_append_line(13));
+        assert!(!reopened.can_append_line(0));
         reopened
             .append_line(br#"{"step":100}"#)
             .expect("append line 2 hitting exact 24 B");
         assert_eq!(reopened.bytes_written(), 24);
+        assert_eq!(reopened.remaining_bytes(), 0);
+        // Verify rollback truncation (`set_len`) succeeds on the open handle across all OSes
+        // (including Windows, where `FILE_WRITE_DATA` + `share_mode(1)` replaces bare append).
+        reopened
+            .file
+            .set_len(24)
+            .expect("set_len must succeed on open OwnerOnlyAppendFile handle");
         reopened.flush().expect("flush 2");
         drop(reopened);
 

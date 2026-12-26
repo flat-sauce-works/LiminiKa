@@ -162,6 +162,7 @@ const fn scale_selected_lane_vector(
     if decision.early_nominal_return
         || decision.turn_taint_vetoed
         || decision.pulse.is_fault()
+        || decision.pulse.selected_port_mask == 0
         || !decision.lane.policy_report.is_clear()
         || !decision.lane.drop_res.feasible
         || !decision.lane.is_selected()
@@ -505,5 +506,62 @@ mod tests {
         }
 
         assert!(positive_hits > 0 && negative_hits > 0);
+    }
+
+    #[test]
+    fn scale_authorized_rejects_obs_vetoed_turn_and_cross_decision_replay() {
+        use liminika_kernel::{
+            ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+            LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
+            step_kernel,
+        };
+        use liminika_liminal::{
+            LACUNA_CODE_INTERIOR, PORT_OBS_FLAG_VETOED, PULSE_FLAG_POLICY_VETO, PolicyTag,
+            ScopeFrame,
+        };
+
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 80, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x1234_5678, 0),
+            junction_policy: JunctionPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(0b0011, 0b0011, 0);
+        input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        input.observations[0].confidence_q7 = 100;
+        input.observations[0].locality_sig = 0x1234_5678;
+        input.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+        input.observations[1].confidence_q7 = 100;
+        input.observations[1].locality_sig = 0x1234_5678;
+
+        let clean_dec = step_kernel(&topo, &policy, &mut state, &input);
+        let lane_vecs = [[20i8; VECTOR_LEN]; MAX_LANES];
+        let clean_clearance = clean_dec
+            .action_clearance()
+            .expect("clean action clearance");
+        assert!(scale_authorized(clean_clearance, &clean_dec, &lane_vecs).is_some());
+
+        // Real PORT_OBS_FLAG_VETOED turn: lane excluded (`!is_selected`, `selected_port_mask == 0`),
+        // `PULSE_FLAG_POLICY_VETO` set, zero clearance minted, and cross-decision replay rejected.
+        let mut veto_state = KernelState::new(4_096, 0);
+        let mut veto_in = input;
+        veto_in.observations[1].obs_flags = PORT_OBS_FLAG_VETOED;
+        let veto_dec = step_kernel(&topo, &policy, &mut veto_state, &veto_in);
+        assert_ne!(veto_dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert!(!veto_dec.lane.is_selected());
+        assert_eq!(veto_dec.pulse.selected_port_mask, 0);
+        assert!(veto_dec.action_clearance().is_none());
+        assert!(scale_authorized(clean_clearance, &veto_dec, &lane_vecs).is_none());
     }
 }

@@ -836,7 +836,10 @@ fn parse_public_step_json(raw: &[u8]) -> Result<CompositeTurnRequest, ()> {
     }
     if let Some(deltas) = branch_ext_deltas {
         for (slot, delta_opt) in deltas.iter().enumerate() {
-            if let (Some(branch), Some(delta)) = (&mut req.depth1_branches[slot], *delta_opt) {
+            if let Some(delta) = *delta_opt {
+                let Some(branch) = &mut req.depth1_branches[slot] else {
+                    return Err(());
+                };
                 branch.external_score = ExternalScoreSlot {
                     delta_cost: delta,
                     confidence_q7: default_conf,

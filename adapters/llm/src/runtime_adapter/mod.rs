@@ -29,7 +29,8 @@ use std::sync::Arc;
 
 use liminika_kernel::{JunctionMatchInfo, StepBudget};
 use liminika_liminal::{
-    Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q15_UNIT, RESTRICT_NO_EGRESS,
+    Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PULSE_FLAG_POLICY_VETO, PolicyTag, Q15_UNIT,
+    RESTRICT_NO_EGRESS,
 };
 use liminika_runtime::{
     AxisTelemetrySnapshot, DecayUnitSec, EXT_CACHE, ExecutorSlotId, GraphBlueprint,
@@ -827,7 +828,10 @@ impl PagedLlmRuntime {
         } else {
             prep.locality_sig
         };
-        let should_deposit = !step_out.step_outcome.decision.turn_taint_vetoed
+        let turn_policy_vetoed = step_out.step_outcome.decision.turn_taint_vetoed
+            || ((step_out.step_outcome.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
+                && !step_out.step_outcome.decision.lane.is_selected());
+        let should_deposit = !turn_policy_vetoed
             && !faulted
             && !egress_blocked
             && matches!(prep.input_lacuna, Lacuna::Exterior);
@@ -989,7 +993,10 @@ impl PagedLlmRuntime {
         } else {
             prep.locality_sig
         };
-        let should_deposit = !step_outcome.decision.turn_taint_vetoed
+        let turn_policy_vetoed = step_outcome.decision.turn_taint_vetoed
+            || ((step_outcome.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
+                && !step_outcome.decision.lane.is_selected());
+        let should_deposit = !turn_policy_vetoed
             && !faulted
             && !egress_blocked
             && matches!(prep.input_lacuna, Lacuna::Exterior);
@@ -1110,9 +1117,14 @@ fn evaluate_turn_clearances(
             && kernel_input
                 .scope
                 .blocks_write_egress(&port_restricts, &port_tags));
+    let policy_vetoed = step_outcome.decision.turn_taint_vetoed
+        || ((step_outcome.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0
+            && !step_outcome.decision.lane.is_selected());
     let faulted = step_outcome.pulse.is_fault();
-    let action_clearance_granted =
-        !faulted && !egress_blocked && step_outcome.decision.action_clearance().is_some();
+    let action_clearance_granted = !policy_vetoed
+        && !faulted
+        && !egress_blocked
+        && step_outcome.decision.action_clearance().is_some();
     let commit_clearance_granted =
         action_clearance_granted && step_outcome.decision.commit_clearance().is_some();
     (

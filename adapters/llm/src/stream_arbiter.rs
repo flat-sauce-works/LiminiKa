@@ -281,7 +281,8 @@ impl UpwardInterpreter {
             self.update_repetition(&event.text);
         }
 
-        let has_non_finite_lp = event.top_logprobs.iter().any(|v| !v.is_finite());
+        let has_non_finite_lp = event.logprob.is_some_and(|v| !v.is_finite())
+            || event.top_logprobs.iter().any(|v| !v.is_finite());
         let invalid_cfg = !self.config.entropy_alert_nats.is_finite()
             || self.config.entropy_alert_nats <= 0.0
             || !self.config.min_margin_nats.is_finite()
@@ -1006,5 +1007,13 @@ mod tests {
         assert_eq!(m, 0.0);
         let (h_nan, m_nan) = compute_entropy_and_margin(&[-0.1, f64::NAN]);
         assert_eq!((h_nan, m_nan), (f64::MAX, 0.0));
+
+        // Direct `event.logprob = Some(NaN)` triggers distress even when `top_logprobs` is empty.
+        let mut nan_ev = TokenEvent::default();
+        nan_ev.text = "ok".to_string();
+        nan_ev.logprob = Some(f64::NAN);
+        let (nan_metrics, _) = up.interpret_token(&nan_ev, false);
+        assert!(nan_metrics.signal_distressed);
+        assert_eq!(nan_metrics.load_sample_q15, Q15_UNIT);
     }
 }

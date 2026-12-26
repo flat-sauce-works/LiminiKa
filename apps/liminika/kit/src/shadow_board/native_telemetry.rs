@@ -69,6 +69,13 @@ impl FsNdjsonTelemetrySink {
 }
 
 impl ColdTelemetrySink for FsNdjsonTelemetrySink {
+    fn check_capacity(&self, line_bytes: usize) -> Result<(), KitError> {
+        if line_bytes == 0 || !self.file.can_append_line(line_bytes) {
+            return Err(KitError::FileLimitExceeded);
+        }
+        Ok(())
+    }
+
     fn emit_ndjson_line(&mut self, line: &str) -> Result<(), KitError> {
         if line.is_empty() || line.bytes().any(|b| b < 0x20 || b == 0x7F) {
             return Err(KitError::Io(std::io::ErrorKind::InvalidInput));

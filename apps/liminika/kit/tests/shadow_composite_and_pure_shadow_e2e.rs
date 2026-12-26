@@ -1040,7 +1040,8 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
         "expected 200 OK for Python ensure_ascii=True JSON, got: {py_ok}"
     );
 
-    // Disallowed decoded scalars (\u0000, \u202E, \u200B, \uFEFF), lone surrogate, and "-0" u32.
+    // Disallowed decoded scalars (\u0000, \u202E, \u200B, \uFEFF), lone surrogate, "-0" u32,
+    // and excess `branch_external_deltas` without matching `branch_costs` entries.
     for bad_body in [
         r#"{"anchor_fragment":"ok\u0000bad"}"#,
         r#"{"anchor_fragment":"ok\u202Ebad"}"#,
@@ -1049,6 +1050,8 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
         r#"{"anchor_fragment":"ok\uD800bad"}"#,
         r#"{"anchor_fragment":"ok\uDC00bad"}"#,
         r#"{"root_base_cost":-0}"#,
+        r#"{"branch_costs":[10],"branch_external_deltas":[5,-3]}"#,
+        r#"{"branch_external_deltas":[5]}"#,
     ] {
         let resp = post_json(bad_body);
         assert!(
@@ -1056,4 +1059,138 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
             "expected 400 Bad Request for `{bad_body}`, got: {resp}"
         );
     }
+
+    // 5. Preflight cold-sink capacity check prevents irreversible Runtime commit split-brain.
+    struct PreflightLimitSink;
+    impl ColdTelemetrySink for PreflightLimitSink {
+        fn check_capacity(&self, _line_bytes: usize) -> Result<(), KitError> {
+            Err(KitError::FileLimitExceeded)
+        }
+        fn emit_ndjson_line(&mut self, _line: &str) -> Result<(), KitError> {
+            Err(KitError::FileLimitExceeded)
+        }
+        fn flush(&mut self) -> Result<(), KitError> {
+            Ok(())
+        }
+    }
+    let (rt_preflight, root_id) = make_test_runtime();
+    let mut preflight_board =
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+            .expect("preflight board")
+            .with_runtime(rt_preflight, root_id)
+            .with_cold_sink(Box::new(PreflightLimitSink));
+    let commit_req = CompositeTurnRequest {
+        ablation: Some(ShadowAblationStage::PureShadow),
+        commit_runtime: true,
+        now_unix_sec: 1_700_000_060,
+        ..CompositeTurnRequest::default()
+    };
+    let preflight_err = preflight_board
+        .step_public(&commit_req, &NullContextProvider)
+        .expect_err("preflight capacity rejection must fail closed");
+    assert_eq!(preflight_err, KitError::FileLimitExceeded);
+    let rt_after = preflight_board.runtime().expect("runtime still attached");
+    assert!(
+        rt_after
+            .to_level1_shadow_trace_bundle()
+            .base
+            .ingress
+            .is_empty(),
+        "runtime must remain completely untouched when cold-sink capacity preflight fails"
+    );
+    assert_eq!(preflight_board.state_snapshot().telemetry_total_recorded, 0);
+}
+
+#[cfg(feature = "serve")]
+#[test]
+fn concurrent_max_requests_drain_shutdown_preserves_inflight_finite_sse_stream() {
+    use std::sync::mpsc;
+
+    let token = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("token");
+    let cfg = PureShadowServeConfig {
+        max_requests: Some(3),
+        ..PureShadowServeConfig::conservative()
+    };
+    let (tx, rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        serve_pure_shadow_loopback("127.0.0.1:0", token, cfg, None, move |bound| {
+            let _ = tx.send(bound.canonical_host_header());
+            Ok(())
+        })
+        .expect("serve drain")
+    });
+    let host_hdr = rx.recv_timeout(Duration::from_secs(5)).expect("ready host");
+
+    // 1. Seed one telemetry event so SSE has real payload frames to emit.
+    let step_body = r#"{"root_base_cost":15}"#;
+    let step_req = format!(
+        "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: {host_hdr}\r\n\
+         Authorization: Bearer {STEP4_BEARER}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{step_body}",
+        step_body.len()
+    );
+    let mut s1 = TcpStream::connect(&host_hdr).expect("connect step");
+    s1.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("to");
+    s1.write_all(step_req.as_bytes()).expect("write step");
+    let _ = s1.shutdown(Shutdown::Write);
+    let mut r1 = String::new();
+    s1.read_to_string(&mut r1).expect("read step");
+    assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"));
+
+    // 2. Fire finite SSE and final-turn health concurrently so `max_requests == 3` triggers
+    //    drain-shutdown while SSE is streaming; SSE MUST complete cleanly without BrokenPipe.
+    let sse_host = host_hdr.clone();
+    let health_host = host_hdr.clone();
+    let t_sse = thread::spawn(move || {
+        let mut s = TcpStream::connect(&sse_host).expect("connect sse");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("to");
+        let req = format!(
+            "GET {PURE_SHADOW_TELEMETRY_SSE_PATH} HTTP/1.1\r\nHost: {sse_host}\r\n\
+             Authorization: Bearer {STEP4_BEARER}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).expect("write sse");
+        let _ = s.shutdown(Shutdown::Write);
+        let mut out = String::new();
+        s.read_to_string(&mut out).expect("read sse");
+        out
+    });
+    let t_health = thread::spawn(move || {
+        let mut s = TcpStream::connect(&health_host).expect("connect health");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("to");
+        let req = format!(
+            "GET {PURE_SHADOW_HEALTH_PATH} HTTP/1.1\r\nHost: {health_host}\r\n\
+             Authorization: Bearer {STEP4_BEARER}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).expect("write health");
+        let _ = s.shutdown(Shutdown::Write);
+        let mut out = String::new();
+        s.read_to_string(&mut out).expect("read health");
+        out
+    });
+
+    let sse_resp = t_sse.join().expect("join sse");
+    let health_resp = t_health.join().expect("join health");
+    assert!(
+        sse_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+        "sse: {sse_resp}"
+    );
+    assert!(
+        sse_resp.contains("event: shadow_telemetry\n")
+            && sse_resp.contains("event: snapshot_end\n"),
+        "finite SSE stream was truncated under concurrent max_requests: {sse_resp}"
+    );
+    assert!(
+        health_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+        "health: {health_resp}"
+    );
+
+    let outcome = server.join().expect("join server");
+    assert_eq!(outcome.stats.requests_handled, 3);
+    assert_eq!(
+        outcome.stats.workers_joined,
+        outcome.stats.accepted_connections
+    );
 }

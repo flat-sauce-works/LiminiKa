@@ -407,20 +407,29 @@ impl Read for LoopbackDeadlineReader<'_> {
 /// keep-alive worker connections without hanging.
 #[derive(Debug, Clone)]
 pub struct LoopbackShutdownHandle {
+    accept_stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl LoopbackShutdownHandle {
-    /// Signals the associated listener and its accepted connections to shut down cleanly.
+    /// Signals immediate shutdown across the listener, idle connections, and active streams.
     pub fn request_shutdown(&self) {
+        self.accept_stop.store(true, Ordering::Release);
         self.shutdown.store(true, Ordering::Release);
     }
 
-    /// Returns `true` once shutdown has been requested.
+    /// Stops accepting new connections and wakes idle keep-alive connections while permitting
+    /// already-authorized in-flight responses and finite SSE snapshots to finish within their
+    /// configured write and connection deadlines.
+    pub fn request_drain_shutdown(&self) {
+        self.accept_stop.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once shutdown or drain-shutdown has been requested.
     #[inline]
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire)
+        self.shutdown.load(Ordering::Acquire) || self.accept_stop.load(Ordering::Acquire)
     }
 }
 
@@ -490,6 +499,7 @@ pub struct LoopbackAcceptedConnection {
     received_any_byte: bool,
     has_written: bool,
     streaming_mode: bool,
+    accept_stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -501,7 +511,7 @@ impl LoopbackAcceptedConnection {
     /// # Errors
     /// Returns [`NetError::DeadlineExceeded`] if configured millisecond bounds overflow the OS clock.
     pub fn begin_request(&mut self) -> Result<bool, NetError> {
-        if self.shutdown.load(Ordering::Acquire) {
+        if self.shutdown.load(Ordering::Acquire) || self.accept_stop.load(Ordering::Acquire) {
             return Ok(false);
         }
         let now = Instant::now();
@@ -539,7 +549,8 @@ impl Read for LoopbackAcceptedConnection {
         loop {
             let now = Instant::now();
             if !self.received_any_byte {
-                if self.shutdown.load(Ordering::Acquire) {
+                if self.shutdown.load(Ordering::Acquire) || self.accept_stop.load(Ordering::Acquire)
+                {
                     return Ok(0);
                 }
                 if now >= self.idle_deadline {
@@ -573,7 +584,9 @@ impl Read for LoopbackAcceptedConnection {
                             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                         ) =>
                     {
-                        if self.shutdown.load(Ordering::Acquire) {
+                        if self.shutdown.load(Ordering::Acquire)
+                            || self.accept_stop.load(Ordering::Acquire)
+                        {
                             return Ok(0);
                         }
                         if Instant::now() >= self.idle_deadline {
@@ -715,6 +728,7 @@ pub struct TcpLoopbackListener {
     local_endpoint: LoopbackEndpoint,
     config: LoopbackListenerConfig,
     slots: Arc<ConnectionSlotPool>,
+    accept_stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -748,6 +762,7 @@ impl TcpLoopbackListener {
             local_endpoint,
             config,
             slots: Arc::new(ConnectionSlotPool::new(max_conn)),
+            accept_stop: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -764,20 +779,28 @@ impl TcpLoopbackListener {
     #[must_use]
     pub fn shutdown_handle(&self) -> LoopbackShutdownHandle {
         LoopbackShutdownHandle {
+            accept_stop: Arc::clone(&self.accept_stop),
             shutdown: Arc::clone(&self.shutdown),
         }
     }
 
     /// Requests immediate clean shutdown of this listener and its accepted connections.
     pub fn request_shutdown(&self) {
+        self.accept_stop.store(true, Ordering::Release);
         self.shutdown.store(true, Ordering::Release);
     }
 
-    /// Returns `true` when shutdown has been requested.
+    /// Stops accepting new connections and wakes idle connections while allowing in-flight
+    /// authorized responses to complete within configured deadlines.
+    pub fn request_drain_shutdown(&self) {
+        self.accept_stop.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when shutdown or drain-shutdown has been requested.
     #[inline]
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire)
+        self.shutdown.load(Ordering::Acquire) || self.accept_stop.load(Ordering::Acquire)
     }
 
     /// Returns the current number of active accepted connections holding RAII permits.
@@ -851,6 +874,7 @@ impl TcpLoopbackListener {
                     received_any_byte: false,
                     has_written: false,
                     streaming_mode: false,
+                    accept_stop: Arc::clone(&self.accept_stop),
                     shutdown: Arc::clone(&self.shutdown),
                 }))
             }

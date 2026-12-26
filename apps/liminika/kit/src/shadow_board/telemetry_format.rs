@@ -123,6 +123,18 @@ pub fn format_telemetry_event_summary(ev: &PublicShadowTelemetryEvent) -> String
 /// Pluggable colorless cold-path sink receiving single-line NDJSON telemetry records (`0 std::fs`
 /// in `kit/src/`; physical file-backed implementations plug in cleanly from `platform/fs`).
 pub trait ColdTelemetrySink: Send + Sync {
+    /// Preflights whether a single-line NDJSON record of `line_bytes` bytes fits within configured
+    /// sink ceilings before irreversible runtime state is committed (`INV-11`).
+    ///
+    /// Defaults to `Ok(())` for external sink implementations that have no hard byte ceiling.
+    ///
+    /// # Errors
+    /// Returns [`KitError`] (such as [`KitError::FileLimitExceeded`]) fail-closed when the record
+    /// cannot fit.
+    fn check_capacity(&self, _line_bytes: usize) -> Result<(), KitError> {
+        Ok(())
+    }
+
     /// Appends one validated single-line NDJSON record (without trailing newline).
     ///
     /// # Errors
@@ -208,6 +220,13 @@ impl Default for MemoryTelemetrySink {
 }
 
 impl ColdTelemetrySink for MemoryTelemetrySink {
+    fn check_capacity(&self, line_bytes: usize) -> Result<(), KitError> {
+        if line_bytes == 0 {
+            return Err(KitError::Io(std::io::ErrorKind::InvalidInput));
+        }
+        Ok(())
+    }
+
     fn emit_ndjson_line(&mut self, line: &str) -> Result<(), KitError> {
         if line.is_empty() || line.bytes().any(|b| b < 0x20 || b == 0x7F) {
             return Err(KitError::Io(std::io::ErrorKind::InvalidInput));

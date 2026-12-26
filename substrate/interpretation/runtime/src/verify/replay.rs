@@ -248,10 +248,12 @@ impl Level1ReplayStep {
     }
 
     /// Reassembles a sealable [`Level1ShadowTraceBundle`] from an arbitrary ordered subset of
-    /// [`Level1ReplayStep`]s (preserving strict `0x0402`<->`0x0403` `step_index` linkage).
+    /// [`Level1ReplayStep`]s (preserving strict `0x0402`<->`0x0403` `step_index` linkage and
+    /// `decay_unit_sec`).
     #[must_use]
     pub fn to_shadow_bundle(
         public_base_crc32: u32,
+        decay_unit_sec: DecayUnitSec,
         records: Vec<ShadowTraceRecord>,
         steps: &[Self],
     ) -> Level1ShadowTraceBundle {
@@ -272,7 +274,7 @@ impl Level1ReplayStep {
                 ingress,
             },
             shadow_ingress,
-            decay_unit_sec: 0,
+            decay_unit_sec: decay_unit_sec.raw(),
             header_flags: 0,
         }
     }

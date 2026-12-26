@@ -331,6 +331,12 @@ fn naive_reference_verify(
                     "PORT_OBS_FLAG_VETOED observation leaked Action/Commit clearance".to_string(),
                 );
             }
+            if dec.lane.is_selected() || dec.pulse.selected_port_mask != 0 {
+                return Err(
+                    "PORT_OBS_FLAG_VETOED observation selected a non-empty lane/port set"
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -363,7 +369,7 @@ fn naive_reference_verify(
     {
         let eligible =
             lane.port_mask != 0 && (lane.required_mask & observed_mask) == lane.required_mask;
-        if eligible && !dec.turn_taint_vetoed && !scope_blocks_egress {
+        if eligible && !dec.turn_taint_vetoed && !scope_blocks_egress && !any_obs_vetoed {
             let lane_pol_veto = ref_eval_policy_clauses(&topo.policy_clauses, lane.port_mask);
             if lane_pol_veto != 0 {
                 ref_dropped_clause_mask |= lane_pol_veto;
@@ -409,6 +415,7 @@ fn naive_reference_verify(
 
     if !dec.turn_taint_vetoed
         && !scope_blocks_egress
+        && !any_obs_vetoed
         && !dec.early_nominal_return
         && !active_ports.is_empty()
         && dec.lane.dropped_clause_mask != ref_dropped_clause_mask

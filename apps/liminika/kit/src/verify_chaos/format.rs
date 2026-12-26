@@ -7,7 +7,31 @@
 
 use core::fmt::Write as _;
 
+use liminika_runtime::{escape_json, find_host_path_fragment};
+
 use crate::verify_chaos::{ChaosFailureDossier, ChaosSuiteReport};
+
+fn sanitize_repro_for_json(raw: &str) -> String {
+    if find_host_path_fragment(raw).is_some() {
+        return "[redacted_host_path]".to_string();
+    }
+    escape_json(raw)
+}
+
+fn sanitize_repro_for_text(raw: &str) -> String {
+    if find_host_path_fragment(raw).is_some() {
+        return "[redacted_host_path]".to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() || ch == '"' || ch == '\\' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 /// Renders one [`ChaosFailureDossier`] as canonical RFC 8259 Schema v1 JSON composed exclusively
 /// of fixed-width integers, booleans, static ASCII enum labels, and a validated ASCII reproduction
@@ -88,7 +112,8 @@ pub fn format_chaos_dossier_json(dossier: &ChaosFailureDossier) -> String {
     } else {
         out.push_str("],\n");
     }
-    let _ = writeln!(out, "  \"repro_command\": \"{}\"", dossier.repro_command);
+    let safe_repro = sanitize_repro_for_json(&dossier.repro_command);
+    let _ = writeln!(out, "  \"repro_command\": \"{safe_repro}\"");
     out.push('}');
     out
 }
@@ -102,6 +127,7 @@ pub fn format_chaos_suite_json(report: &ChaosSuiteReport) -> String {
     if let Some(dossier) = &report.failure_dossier {
         return format_chaos_dossier_json(dossier);
     }
+    let hits = report.hit_counts;
     format!(
         concat!(
             "{{\n",
@@ -113,7 +139,14 @@ pub fn format_chaos_suite_json(report: &ChaosSuiteReport) -> String {
             "  \"start_seed\": {},\n",
             "  \"seeds_evaluated\": {},\n",
             "  \"steps_per_seed\": {},\n",
-            "  \"total_ops_executed\": {}\n",
+            "  \"total_ops_executed\": {},\n",
+            "  \"hit_counts\": {{\n",
+            "    \"shared_confined_interventions\": {},\n",
+            "    \"non_empty_level1_replays\": {},\n",
+            "    \"pre_body_zero_byte_rejects\": {},\n",
+            "    \"lv0_reference_checks\": {},\n",
+            "    \"fail_closed_veto_checks\": {}\n",
+            "  }}\n",
             "}}"
         ),
         crate::verify_chaos::CHAOS_DOSSIER_SCHEMA_VERSION,
@@ -123,6 +156,11 @@ pub fn format_chaos_suite_json(report: &ChaosSuiteReport) -> String {
         report.seeds_evaluated,
         report.steps_per_seed,
         report.total_ops_executed,
+        hits.shared_confined_interventions,
+        hits.non_empty_level1_replays,
+        hits.pre_body_zero_byte_rejects,
+        hits.lv0_reference_checks,
+        hits.fail_closed_veto_checks,
     )
 }
 
@@ -131,6 +169,7 @@ pub fn format_chaos_suite_json(report: &ChaosSuiteReport) -> String {
 pub fn format_chaos_suite_text(report: &ChaosSuiteReport) -> String {
     if let Some(dossier) = &report.failure_dossier {
         let cell = dossier.first_divergence_cell;
+        let safe_repro = sanitize_repro_for_text(&dossier.repro_command);
         return format!(
             concat!(
                 "CHAOS_FAIL target={} seed={} invariant={} failure_code={} ",
@@ -146,16 +185,25 @@ pub fn format_chaos_suite_text(report: &ChaosSuiteReport) -> String {
             dossier.ddmin.original_len,
             dossier.ddmin.probes_executed,
             dossier.ddmin.truncated,
-            dossier.repro_command,
+            safe_repro,
         );
     }
+    let hits = report.hit_counts;
     format!(
-        "CHAOS_OK target={} targets={} start_seed={} seeds={} steps_per_seed={} total_ops={}",
+        concat!(
+            "CHAOS_OK target={} targets={} start_seed={} seeds={} steps_per_seed={} ",
+            "total_ops={} hits(confined={},replays={},prebody={},lv0={},veto={})"
+        ),
         report.selector.as_ascii_label(),
         report.targets_evaluated,
         report.start_seed,
         report.seeds_evaluated,
         report.steps_per_seed,
         report.total_ops_executed,
+        hits.shared_confined_interventions,
+        hits.non_empty_level1_replays,
+        hits.pre_body_zero_byte_rejects,
+        hits.lv0_reference_checks,
+        hits.fail_closed_veto_checks,
     )
 }
