@@ -26,11 +26,14 @@ use liminika_runtime::{
     encode_level1_shadow_trace_container, replay_level1_skeleton,
 };
 use liminika_shadow::{
-    ConfinedShadowTree, ContextInjectionQuery, ContextProvider, ExpansionPolicy,
-    InjectedContextFrame, LocalFrameSpec, NodeId, NullContextProvider, ObservationSignal,
-    PublicShadowTree, RouteLineage, SealedConstraintHandle, ShadowBridgeError, ShadowSearchError,
-    SlotStrategy, commit_confined_frontier, commit_public_frontier, derive_budget_from_whole_view,
-    telemetry_from_whole_view,
+    ConfinedFoldLog, ConfinedSectorTree, ConfinedShadowTree, ContextInjectionQuery,
+    ContextProvider, EffectiveLaneKind, ExpansionPolicy, FoldRecord, InjectedContextFrame,
+    LaneMountBoard, LocalFrameSpec, MountLaneKind, NodeId, NullContextProvider, ObservationSignal,
+    PartitionBudget, PartitionItem, PublicFoldLog, PublicParetoCandidate, PublicSectorTree,
+    PublicShadowTree, RouteLineage, SealedConstraintHandle, SectorCoord, SectorEntry,
+    ShadowBridgeError, ShadowSearchError, SlotStrategy, UndirectedFragment,
+    commit_confined_frontier, commit_public_frontier, derive_budget_from_whole_view,
+    evaluate_public_box_pareto, plan_partition, telemetry_from_whole_view,
 };
 
 struct MirrorTestCipher;
@@ -572,4 +575,285 @@ fn runtime_bridge_fail_closed_veto_and_all_bridge_error_variants() {
     )
     .unwrap_err();
     assert!(matches!(err, ShadowBridgeError::Runtime(_)));
+}
+
+#[test]
+fn autonomous_step2b_lanes_pareto_partition_sector_mirrors_zero_bit_0x0403_and_ni() {
+    let bp = make_blueprint();
+    let tel = StaticTelemetrySource::new([8_000, 8_000]);
+
+    // Derive 3+1 lane mediation verdict from directionless UTF-8 fragments.
+    let f_anchor = UndirectedFragment::parse_bytes(b"grid steady anchor route").expect("anchor");
+    let f_pull_clean = UndirectedFragment::parse_bytes(b"grid steady").expect("pull clean");
+    let f_pull_fric = UndirectedFragment::parse_bytes(b"grid edge drift").expect("pull friction");
+    let f_deny = UndirectedFragment::parse_bytes(b"forbidden").expect("deny");
+
+    let mut board_clean = LaneMountBoard::new();
+    board_clean
+        .mount(MountLaneKind::Anchor, f_anchor)
+        .expect("a");
+    board_clean
+        .mount(MountLaneKind::Pull, f_pull_clean)
+        .expect("p");
+    board_clean.mount(MountLaneKind::Deny, f_deny).expect("d");
+    let verdict_clean = board_clean.derive_mediation(0).expect("clean mediation");
+
+    let mut board_fric = LaneMountBoard::new();
+    board_fric
+        .mount(MountLaneKind::Anchor, f_anchor)
+        .expect("a2");
+    board_fric
+        .mount(MountLaneKind::Pull, f_pull_fric)
+        .expect("p2");
+    board_fric.mount(MountLaneKind::Deny, f_deny).expect("d2");
+    let verdict_fric = board_fric.derive_mediation(0).expect("fric mediation");
+
+    // Partition 4 lanes into StablePrefix / DynamicTail under SharedSingleSlot.
+    let part_items = [
+        PartitionItem {
+            item_id: 1,
+            lane: EffectiveLaneKind::Deny,
+            cost: 16,
+            content_digest64: f_deny.content_digest64(),
+            cache_stable: true,
+            priority_rank: 0,
+        },
+        PartitionItem {
+            item_id: 2,
+            lane: EffectiveLaneKind::Anchor,
+            cost: 24,
+            content_digest64: f_anchor.content_digest64(),
+            cache_stable: true,
+            priority_rank: 0,
+        },
+        PartitionItem {
+            item_id: 3,
+            lane: EffectiveLaneKind::Pull,
+            cost: 20,
+            content_digest64: f_pull_clean.content_digest64(),
+            cache_stable: false,
+            priority_rank: 0,
+        },
+    ];
+    let part_plan = plan_partition(
+        &part_items,
+        PartitionBudget {
+            total_budget: 80,
+            deny_reserved: 16,
+            pull_reserved: 20,
+            mediate_reserved: 8,
+            slot_strategy: SlotStrategy::SharedSingleSlot,
+        },
+    )
+    .expect("partition");
+    assert_eq!(part_plan.stable_prefix().len(), 2);
+
+    // Rank candidates via 1-vs-Rest Box-Pareto -> ExternalScoreSlot.
+    let sig_a = verdict_clean.to_observation_signal(120);
+    let sig_b = verdict_fric.to_observation_signal(96);
+    let cand_a = PublicParetoCandidate::try_from_signal(
+        1,
+        0,
+        part_plan.total_cost(),
+        &sig_a,
+        verdict_clean.mediate_lacuna,
+        false,
+    )
+    .expect("cand a");
+    let cand_b = PublicParetoCandidate::try_from_signal(
+        2,
+        1,
+        part_plan.total_cost() + 10,
+        &sig_b,
+        verdict_fric.mediate_lacuna,
+        false,
+    )
+    .expect("cand b");
+    let pareto = evaluate_public_box_pareto(&[cand_b, cand_a]).expect("pareto");
+    assert_eq!(pareto.best().expect("best").candidate_id, 1);
+
+    let mut score_a = liminika_shadow::ExternalScoreSlot::NEUTRAL;
+    let mut score_b = liminika_shadow::ExternalScoreSlot::NEUTRAL;
+    for entry in pareto.ranked() {
+        let slot = entry.to_external_score_slot(12, pareto.admitted_count);
+        if entry.candidate_id == 1 {
+            score_a = slot;
+        } else {
+            score_b = slot;
+        }
+    }
+
+    let run_integrated = |rt: &mut Runtime| -> Vec<u8> {
+        let view = rt.whole_view(TelemetryScope::PublicOnly);
+        let budget = derive_budget_from_whole_view(&ExpansionPolicy::DEFAULT, &view, None, false)
+            .expect("budget");
+        let root_spec = LocalFrameSpec {
+            scope_masks: ScopeMasks {
+                focal: 0b0001,
+                read: 0b0001,
+                write: 0b1000,
+            },
+            signal: ObservationSignal::interior(part_plan.stable_prefix_digest as u32, 112),
+            base_cost: 20,
+            is_required_guard: false,
+            is_vetoed: false,
+            is_masked: false,
+            weak_evidence: false,
+        };
+        let mut tree = PublicShadowTree::try_new(budget, &root_spec, None).expect("tree");
+        let spec_a = LocalFrameSpec {
+            scope_masks: ScopeMasks {
+                focal: 0b0001,
+                read: 0b0010,
+                write: 0b1000,
+            },
+            signal: ObservationSignal {
+                external_score: score_a,
+                ..sig_a
+            },
+            base_cost: 18,
+            is_required_guard: false,
+            is_vetoed: false,
+            is_masked: false,
+            weak_evidence: false,
+        };
+        let spec_b = LocalFrameSpec {
+            scope_masks: ScopeMasks {
+                focal: 0b0001,
+                read: 0b0010,
+                write: 0b0100,
+            },
+            signal: ObservationSignal {
+                external_score: score_b,
+                ..sig_b
+            },
+            base_cost: 18,
+            is_required_guard: false,
+            is_vetoed: false,
+            is_masked: false,
+            weak_evidence: false,
+        };
+        let _ = tree
+            .expand_child(NodeId::ROOT, 0, &spec_a, &NullContextProvider)
+            .expect("expand a");
+        let _ = tree
+            .expand_child(NodeId::ROOT, 1, &spec_b, &NullContextProvider)
+            .expect("expand b");
+        let frontier = tree.extract_frontier();
+        let mut hop = StepBudget::new(8);
+        let out = commit_public_frontier(
+            rt,
+            &frontier,
+            &[SpaceId(0), SpaceId(1)],
+            &tel,
+            &mut hop,
+            WallClockSec::new(1_700_000_120),
+            None,
+        )
+        .expect("commit");
+        assert_eq!(out.lifecycle, TxLifecycleState::Active);
+        assert_eq!(out.verdict.status(), ShadowStatus::Evaluated);
+
+        // Record fold outcome into PublicSectorTree & PublicFoldLog.
+        let mut sector_tree = PublicSectorTree::new();
+        let win_slot = out.verdict.selected_slot().expect("winner");
+        let win_cand = frontier.slots()[win_slot as usize].expect("win cand");
+        let coord = SectorCoord::from_lineage(win_cand.lineage);
+        let _ = sector_tree
+            .insert_entry(SectorEntry::from_digest(
+                win_cand.branch_tag,
+                win_cand.effective_cost,
+                win_cand.lacuna,
+                1,
+            ))
+            .expect("sector entry");
+        let mut fold_log = PublicFoldLog::new();
+        fold_log.push(FoldRecord {
+            turn_seq: 1,
+            sector_coord: coord,
+            branch_tag: win_cand.branch_tag,
+            lacuna: win_cand.lacuna,
+            effective_cost: win_cand.effective_cost,
+            friction_q7: verdict_clean.friction_q7,
+            confidence_q7: win_cand.signal.confidence_q7,
+            dominated_count: 1,
+        });
+        assert_eq!(fold_log.len(), 1);
+
+        let bundle = rt
+            .whole_view(TelemetryScope::PublicOnly)
+            .to_level1_shadow_trace_bundle();
+        encode_level1_shadow_trace_container(&bundle, &MirrorTestCipher).expect("encode 0x0403")
+    };
+
+    // World A: Public integrated run + 0x0403 Level-1 replay 0-bit match.
+    let mut rt_a = make_runtime(&bp);
+    let wire_a = run_integrated(&mut rt_a);
+    let rep = replay_level1_skeleton(&bp, &wire_a, &MirrorTestCipher).expect("replay");
+    assert!(rep.deterministic_match);
+    assert!(rep.first_divergence.is_none());
+    assert_eq!(rep.steps_replayed, 1);
+
+    // World B: Parallel ConfinedSectorTree + ConfinedFoldLog + ConfinedShadowTree commit -> 0-bit NI.
+    let mut rt_b = make_runtime(&bp);
+    let mut conf_sector = ConfinedSectorTree::new();
+    let _ = conf_sector
+        .insert_entry(SectorEntry::from_digest(
+            0xCAFE_0001,
+            42,
+            liminika_liminal::Lacuna::Interior,
+            1,
+        ))
+        .expect("conf sector");
+    let mut conf_log = ConfinedFoldLog::new();
+    conf_log.push(FoldRecord {
+        turn_seq: 1,
+        sector_coord: SectorCoord::ROOT,
+        branch_tag: 0xDEAD_BEEF,
+        lacuna: liminika_liminal::Lacuna::Interior,
+        effective_cost: 42,
+        friction_q7: 0,
+        confidence_q7: 120,
+        dominated_count: 0,
+    });
+    let conf_view = rt_b.whole_view(TelemetryScope::LocalInclusive);
+    let conf_budget =
+        derive_budget_from_whole_view(&ExpansionPolicy::DEFAULT, &conf_view, None, true)
+            .expect("conf budget");
+    let conf_root = LocalFrameSpec {
+        scope_masks: ScopeMasks {
+            focal: 0b0001,
+            read: 0b0001,
+            write: 0b1000,
+        },
+        signal: ObservationSignal {
+            policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
+            restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            ..ObservationSignal::interior(0xBEEF_0001, 100)
+        },
+        base_cost: 15,
+        is_required_guard: false,
+        is_vetoed: false,
+        is_masked: false,
+        weak_evidence: false,
+    };
+    let conf_tree = ConfinedShadowTree::try_new(conf_budget, &conf_root, None).expect("conf tree");
+    let conf_frontier = conf_tree.extract_frontier();
+    let mut conf_hop = StepBudget::new(8);
+    let _ = commit_confined_frontier(
+        &mut rt_b,
+        &conf_frontier,
+        &[SpaceId(2)],
+        &tel,
+        &mut conf_hop,
+        WallClockSec::new(1_700_000_110),
+        None,
+    )
+    .expect("conf commit");
+
+    let wire_b = run_integrated(&mut rt_b);
+    assert_eq!(
+        wire_a, wire_b,
+        "confined sector/fold/tree activity must have 0-bit impact on public 0x0403 wire"
+    );
 }

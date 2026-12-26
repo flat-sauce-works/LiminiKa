@@ -23,9 +23,13 @@
 pub mod budget;
 pub mod decision;
 pub mod error;
+pub mod lanes_mount;
 pub mod lineage;
+pub mod pareto;
+pub mod partition;
 #[cfg(feature = "runtime")]
 pub mod runtime_bridge;
+pub mod sector;
 pub mod signal;
 pub mod tree;
 
@@ -37,14 +41,34 @@ pub use self::decision::{
     SynthesisReason, decide_confined_continuation, decide_public_continuation,
 };
 pub use self::error::ShadowSearchError;
+pub use self::lanes_mount::{
+    EffectiveLaneKind, FRAGMENT_EXACT_UNIT_CAP, LANE_EXACT_UNIT_CAP, LaneMountBoard,
+    MAX_FRAGMENT_BYTES, MAX_MEDIATION_RECURSION, MAX_MOUNT_FRAGMENTS_PER_LANE, MediationVerdict,
+    MountLaneKind, UndirectedFragment,
+};
 pub use self::lineage::{
     RouteLineage, SHADOW_TREE_MAX_DEPTH, SHADOW_TREE_MAX_NODES, SHADOW_TREE_MAX_WIDTH,
     SealedConstraintHandle,
+};
+pub use self::pareto::{
+    PARETO_AXES, PARETO_MAX_CANDIDATES, PublicParetoCandidate, PublicParetoEntry,
+    PublicParetoReport, TUKEY_MAX_SAMPLES, TUKEY_WARMUP_MIN_SAMPLES, TukeyClassification,
+    TukeySummary, compute_tukey_summary, evaluate_public_box_pareto,
+};
+pub use self::partition::{
+    MAX_PARTITION_ITEMS, PartitionBudget, PartitionItem, PartitionPlan, PartitionRegion,
+    PlacedPartitionItem, plan_partition,
 };
 #[cfg(feature = "runtime")]
 pub use self::runtime_bridge::{
     ShadowBridgeError, commit_confined_frontier, commit_public_frontier,
     derive_budget_from_whole_view, telemetry_from_whole_view,
+};
+pub use self::sector::{
+    ConfinedFoldLog, ConfinedSectorTree, ConfinedSectorView, FOLD_RING_CAPACITY, FoldRecord,
+    PublicFoldLog, PublicSectorTree, PublicSectorView, SECTOR_LEAF_CAP, SECTOR_MAX_DEPTH,
+    SECTOR_MAX_NODES, SECTOR_MAX_WIDTH, SECTOR_MERGE_THRESHOLD, SECTOR_SPLIT_THRESHOLD,
+    SectorCoord, SectorEntry, SectorLeafSnapshot, SectorRebalanceReport,
 };
 pub use self::signal::{
     ComposedLocalFrame, ContextInjectionQuery, ContextProvider, ExternalScoreSlot,
@@ -89,5 +113,32 @@ mod tests {
         assert_eq!(format!("{tree:?}"), "ConfinedShadowTree([REDACTED])");
         assert!(tree.scrub_and_inspect_zeroed());
         assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn confined_sector_tree_and_fold_log_internal_scrub_zeroes_full_buffers() {
+        let mut stree = ConfinedSectorTree::new();
+        let entry =
+            SectorEntry::from_digest(0xDEAD_BEEF, 77, liminika_liminal::Lacuna::Interior, 3);
+        let _ = stree.insert_entry(entry).expect("insert confined sector");
+        assert_eq!(format!("{stree:?}"), "ConfinedSectorTree([REDACTED])");
+        let view = stree.in_execution_view();
+        assert_eq!(format!("{view:?}"), "ConfinedSectorView([REDACTED])");
+        assert!(stree.scrub_and_inspect_zeroed());
+
+        let mut flog = ConfinedFoldLog::new();
+        flog.push(FoldRecord {
+            turn_seq: 9,
+            sector_coord: SectorCoord::ROOT,
+            branch_tag: 0x1234_5678,
+            lacuna: liminika_liminal::Lacuna::Interior,
+            effective_cost: 55,
+            friction_q7: 4,
+            confidence_q7: 112,
+            dominated_count: 2,
+        });
+        assert_eq!(format!("{flog:?}"), "ConfinedFoldLog([REDACTED])");
+        assert!(flog.scrub_and_inspect_zeroed());
+        assert!(flog.is_empty());
     }
 }

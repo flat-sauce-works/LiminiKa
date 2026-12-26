@@ -250,6 +250,9 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     drop("ConfinedShadowTree", "adapters/shadow/src/tree.rs");
     drop("ConfinedFrontier", "adapters/shadow/src/tree.rs");
     custom("ConfinedContinuationPlan", true, true, SecretScrubDuty::None);
+    drop("ConfinedSectorTree", "adapters/shadow/src/sector.rs");
+    custom("ConfinedSectorView", true, true, SecretScrubDuty::None);
+    drop("ConfinedFoldLog", "adapters/shadow/src/sector.rs");
 };
 
 /// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty
