@@ -18,10 +18,12 @@ pub mod common;
 
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, HttpError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedRequest, LoopbackTarget, LoopbackTransportConfig, PublicCompletionRequest,
-    SidecarClientConfig, StreamArbiter, StreamTransport, TcpLoopbackTransport, WireDialect,
-    default_stream_arbiter_policy, default_stream_arbiter_topology, loopback_target_to_endpoint,
+    ArbiterConfig, ArbiterSession, CompletionResumeMode, GuidedPrefill, HttpError,
+    LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackTarget,
+    LoopbackTransportConfig, PublicArbitratedTurnInput, PublicCompletionRequest,
+    PublicStablePrefixHint, SidecarClientConfig, StreamArbiter, StreamTransport,
+    TcpLoopbackTransport, WireDialect, default_stream_arbiter_policy,
+    default_stream_arbiter_topology, loopback_target_to_endpoint,
 };
 use liminika_llm::confinement::{ConfinedText, PackScope, PublicText};
 use liminika_llm::diagnostics::CoalescingEventRing;
@@ -435,4 +437,208 @@ fn real_loopback_post_slot_erase_uses_independent_bounded_deadline() {
     assert!(req_2c.starts_with("POST /slots/4?action=erase HTTP/1.1\r\n"));
 
     server.join().expect("deadline server thread join");
+}
+
+#[test]
+fn real_loopback_public_stable_prefix_kv_sharing_safe_rewind_and_confined_invalidation() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let port = listener.local_addr().expect("local addr").port();
+    let ep = LoopbackTarget::ipv4_loopback(port).expect("loopback target");
+
+    let (req_tx, req_rx) = mpsc::channel::<String>();
+    let server = thread::spawn(move || {
+        // 1. Public Turn 1 (cold prime digest A) with candidate tokens.
+        // 2. Public Turn 2 (matching digest A -> KV hit).
+        // 3. Public Turn 3 (mismatched digest B -> safe reset, cache_prompt:false).
+        // 4. Public Turn 4 (cold prime digest B).
+        // 5. Confined Turn (cache_prompt:false, slot 1) + 6. POST /slots/1?action=erase -> 200.
+        // 7. Public Turn 5 (digest B after confined -> must NOT reuse pre-confined KV state).
+        // 8. Arbitrated rewind attempt 1 (safe token + offending abort token) + 9. attempt 2 ok.
+        let responses: &[&str] = &[
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {\"content\":\"prime-ok\",\"stop\":true,\"id_slot\":0,",
+                "\"completion_probabilities\":[{\"probs\":[{\"tok_str\":\"prime\",\"logprob\":-0.1},",
+                "{\"tok_str\":\"alt\",\"logprob\":-2.3}]}]}\n\n",
+            ),
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"hit-ok\",\"stop\":true,\"id_slot\":0}\n\n",
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"reset-ok\",\"stop\":true,\"id_slot\":0}\n\n",
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"reprime-b\",\"stop\":true,\"id_slot\":0}\n\n",
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"confined-ok\",\"stop\":true,\"id_slot\":1}\n\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"post-confined\",\"stop\":true,\"id_slot\":0}\n\n",
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {\"content\":\"SAFE_HEAD \",\"stop\":false,\"id_slot\":0,",
+                "\"completion_probabilities\":[{\"probs\":[{\"tok_str\":\"SAFE_HEAD\",\"logprob\":-0.05},",
+                "{\"tok_str\":\"X\",\"logprob\":-4.5}]}]}\n\n",
+                "data: {\"content\":\"HOLD_TOK \",\"stop\":false,\"id_slot\":0,",
+                "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
+                "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
+                "data: {\"content\":\"OFFENDING_BAD\",\"stop\":false,\"id_slot\":0,",
+                "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
+                "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
+            ),
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"REWIND_CLEAN\",\"stop\":true,\"id_slot\":0}\n\n",
+        ];
+        for body in responses {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let raw_req = read_http_request(&mut stream);
+                let _ = req_tx.send(raw_req);
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let axis = AxisId::new(0).expect("axis");
+    let mut cfg = SidecarClientConfig::new(axis);
+    cfg.resume_mode = CompletionResumeMode::AppendPartialPrefix;
+    let mut client = LlamaSidecarClient::new(
+        TcpLoopbackTransport::new(LoopbackTransportConfig::default()),
+        cfg,
+    );
+    let mut sink = CoalescingEventRing::<32>::new();
+
+    let hint_a = PublicStablePrefixHint::new(0x1111_AAAA_2222_BBBB, 40, 0).expect("hint a");
+    let hint_b = PublicStablePrefixHint::new(0x3333_CCCC_4444_DDDD, 56, 0).expect("hint b");
+
+    let mut req = PublicCompletionRequest::new(
+        ep,
+        WireDialect::NativeCompletion,
+        PublicText::new("local"),
+        PublicText::new("Question: status\n"),
+    );
+    req.guided_prefill = Some(GuidedPrefill::from_static("Answer: ").expect("prefill"));
+
+    // 1. Cold prime digest A.
+    let r1 = client
+        .run_public_turn_with_prefix(&req, Some(hint_a), mint_test_public_permit(), &mut sink)
+        .expect("turn 1");
+    assert_eq!(r1.text, "prime-ok");
+    assert!(!r1.kv_prefix_reused);
+    assert!(!r1.cache_prompt_forced_off);
+    assert_eq!(r1.top_candidates_observed, 2);
+    assert_eq!(
+        client.active_public_prefix_digest(),
+        Some(hint_a.stable_prefix_digest)
+    );
+    assert_eq!(client.active_public_kv_slot(), Some(0));
+    let wire1 = req_rx.recv().expect("wire 1");
+    assert!(wire1.contains("\"cache_prompt\":true"));
+    assert!(wire1.contains("\"id_slot\":0"));
+    assert!(wire1.contains("\"n_keep\":40"));
+
+    // 2. Matching digest A -> KV reuse HIT.
+    let r2 = client
+        .run_public_turn_with_prefix(&req, Some(hint_a), mint_test_public_permit(), &mut sink)
+        .expect("turn 2");
+    assert!(r2.kv_prefix_reused);
+    assert!(!r2.cache_prompt_forced_off);
+    let wire2 = req_rx.recv().expect("wire 2");
+    assert!(wire2.contains("\"cache_prompt\":true"));
+    assert!(wire2.contains("\"n_keep\":40"));
+
+    // 3. Mismatched digest B -> safe reset (`cache_prompt:false`, no `n_keep`, state cleared).
+    let r3 = client
+        .run_public_turn_with_prefix(&req, Some(hint_b), mint_test_public_permit(), &mut sink)
+        .expect("turn 3");
+    assert!(!r3.kv_prefix_reused);
+    assert!(r3.cache_prompt_forced_off);
+    assert_eq!(client.active_public_prefix_digest(), None);
+    let wire3 = req_rx.recv().expect("wire 3");
+    assert!(wire3.contains("\"cache_prompt\":false"));
+    assert!(!wire3.contains("\"n_keep\""));
+
+    // 4. Cold prime digest B -> state latched to B.
+    let r4 = client
+        .run_public_turn_with_prefix(&req, Some(hint_b), mint_test_public_permit(), &mut sink)
+        .expect("turn 4");
+    assert!(!r4.kv_prefix_reused);
+    assert_eq!(
+        client.active_public_prefix_digest(),
+        Some(hint_b.stable_prefix_digest)
+    );
+    let _wire4 = req_rx.recv().expect("wire 4");
+
+    // 5-6. Confined turn on slot 1 + erase 200 OK: must invalidate Public prefix state immediately.
+    let mut conf = LoopbackConfinedRequest::new(
+        ep,
+        WireDialect::NativeCompletion,
+        PublicText::new("local"),
+        ConfinedText::new("CONF_SECRET_CANARY_STEP5"),
+    );
+    conf.dedicated_slot_id = Some(1);
+    let rc = client
+        .run_confined_turn(&conf, mint_test_confined_permit(), &mut sink)
+        .expect("confined turn");
+    assert!(!rc.kv_tainted_by_confined, "erase 200 clears taint latch");
+    assert_eq!(
+        client.active_public_prefix_digest(),
+        None,
+        "Confined intervention must immediately invalidate Public prefix tracking"
+    );
+    let wire5 = req_rx.recv().expect("wire 5");
+    assert!(wire5.contains("\"cache_prompt\":false"));
+    assert!(!wire5.contains("\"n_keep\""));
+    let wire6 = req_rx.recv().expect("wire 6");
+    assert!(wire6.starts_with("POST /slots/1?action=erase HTTP/1.1\r\n"));
+
+    // 7. Public turn with digest B after Confined -> MUST NOT reuse pre-confined KV state.
+    let r5 = client
+        .run_public_turn_with_prefix(&req, Some(hint_b), mint_test_public_permit(), &mut sink)
+        .expect("turn 5");
+    assert!(!r5.kv_prefix_reused);
+    let _wire7 = req_rx.recv().expect("wire 7");
+
+    // 8-9. Arbitrated rewind with GuidedPrefill + StablePrefix: preserves approved prefix,
+    // never re-injects OFFENDING_BAD, and does not duplicate GuidedPrefill.
+    let mut arbiter = StreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        ArbiterSession {
+            config: ArbiterConfig::conservative(),
+            base_budget: BudgetHint::nominal(256, 256, 64),
+            scope: PackScope::PublicOnly,
+            anchor_locality_sig: 0,
+            confined_source_active: false,
+            requests_egress: true,
+        },
+    );
+    let cands = vec![PackCandidate::public(
+        1,
+        "Guard: safe continuation only.",
+        0.9,
+        PackPriority::GuardRequired,
+    )];
+    let r_arb = client
+        .run_public_arbitrated_turn_with_prefix(
+            PublicArbitratedTurnInput {
+                request: &req,
+                prefix_hint: Some(hint_b),
+                candidates: &cands,
+            },
+            &mut arbiter,
+            mint_test_public_permit(),
+            |s| s.split_whitespace().count().max(usize::from(!s.is_empty())),
+            &mut sink,
+        )
+        .expect("arbitrated rewind turn");
+    assert_eq!(r_arb.rewinds_performed, 1);
+    assert!(r_arb.kv_prefix_reused);
+    assert_eq!(r_arb.text, "REWIND_CLEAN");
+    let wire8 = req_rx.recv().expect("wire 8");
+    let wire9 = req_rx.recv().expect("wire 9");
+    assert!(wire8.contains("Question: status\\nAnswer: "));
+    assert!(wire9.contains("Question: status\\nAnswer: SAFE_HEAD HOLD_TOK "));
+    assert!(!wire9.contains("OFFENDING_BAD"));
+    assert_eq!(
+        wire9.matches("Answer: ").count(),
+        1,
+        "GuidedPrefill must not duplicate across rewinds"
+    );
+
+    client.invalidate_public_prefix_cache();
+    assert_eq!(client.active_public_prefix_digest(), None);
+    server.join().expect("prefix server join");
 }

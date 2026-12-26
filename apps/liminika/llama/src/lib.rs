@@ -17,6 +17,8 @@
 pub mod client;
 /// Sanitized zero-secret error types (`LlamaClientError`, `WireProtocolError`, `HttpError`, `JsonError`).
 pub mod error;
+/// Public-only 1-slot `StablePrefix` KV-cache sharing state machine.
+pub mod kv_prefix;
 /// Thin `liminika-runtime` <-> `liminika-llm` telemetry adapter helpers.
 pub mod runtime_telemetry;
 /// Loopback HTTP/SSE [`StreamTransport`] adapter wired over `liminika-platform-net`.
@@ -26,10 +28,11 @@ pub use liminika_llm::{http, json_stream, stream_arbiter, wire, wire_error};
 
 pub use self::client::{
     CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, LoopbackAttemptPermit,
-    MAX_TRANSIENT_RETRIES, PublicTurnResult, SidecarClientConfig, SsePostParams, StreamTransport,
-    TransportTurnTiming,
+    MAX_TRANSIENT_RETRIES, PublicArbitratedTurnInput, PublicTurnResult, SidecarClientConfig,
+    SsePostParams, StreamTransport, TransportTurnTiming,
 };
 pub use self::error::{HttpError, JsonError, LlamaClientError, WireProtocolError};
+pub use self::kv_prefix::PublicStablePrefixHint;
 pub use self::runtime_telemetry::{
     latency_sample_to_axis_reading, telemetry_scope_to_pack_scope,
     tighten_budget_with_axis_telemetry,
@@ -41,7 +44,8 @@ pub use liminika_llm::http::{
     write_http_post_request_with_auth,
 };
 pub use liminika_llm::json_stream::{
-    FinishReason, MAX_JSON_DEPTH, MAX_TOP_LOGPROBS, ServerTimings, TokenEvent, parse_sse_json_event,
+    CandidateToken, FinishReason, MAX_CANDIDATE_TOKEN_BYTES, MAX_JSON_DEPTH, MAX_TOP_LOGPROBS,
+    ServerTimings, TokenEvent, parse_sse_json_event,
 };
 pub use liminika_llm::stream_arbiter::{
     ArbiterAction, ArbiterConfig, ArbiterSession, ArbiterStepOutput, DownwardInterpreter,
@@ -50,7 +54,9 @@ pub use liminika_llm::stream_arbiter::{
     compute_entropy_and_margin, default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
 pub use liminika_llm::wire::{
-    ConfinedAuthToken, ConfinedWireBody, LoopbackConfinedRequest, PublicCompletionRequest,
+    ConfinedAuthToken, ConfinedWireBody, GbnfGrammar, GuidedPrefill, LoopbackConfinedRequest,
+    MAX_GRAMMAR_BYTES, MAX_GUIDED_PREFILL_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES,
+    PublicCompletionRequest, StopSequences,
 };
 pub use liminika_llm::wire_error::{LoopbackHostAddr, LoopbackTarget, WireDialect};
 pub use liminika_platform_net::{LoopbackEndpoint, LoopbackHost, LoopbackTransportConfig};

@@ -13,6 +13,9 @@
 
 /// Non-LLM `PureShadow` HTTP/1.1 and finite safe SSE [`crate::GatewayHandler`] implementation.
 pub mod handler;
+/// Thin `Shadow` x `Llama` 6-stage composite bridge (`feature = "llama"`).
+#[cfg(feature = "llama")]
+pub mod llama_bridge;
 /// Physical bounded owner-only NDJSON [`ColdTelemetrySink`] (`feature = "native"`).
 #[cfg(feature = "native")]
 pub mod native_telemetry;
@@ -41,6 +44,8 @@ use liminika_shadow::{
 use crate::error::KitError;
 
 pub use self::handler::*;
+#[cfg(feature = "llama")]
+pub use self::llama_bridge::*;
 #[cfg(feature = "native")]
 pub use self::native_telemetry::*;
 #[cfg(feature = "serve")]

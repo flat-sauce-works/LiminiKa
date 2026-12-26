@@ -34,6 +34,7 @@ use liminika_runtime::{
 };
 
 use crate::error::{HttpError, LlamaClientError};
+use crate::kv_prefix::{PublicKvPrefixState, PublicStablePrefixHint};
 use crate::loopback_target_to_endpoint;
 use crate::runtime_telemetry::latency_sample_to_axis_reading;
 
@@ -137,6 +138,16 @@ pub trait StreamTransport: Send {
     ) -> Result<u16, LlamaClientError>;
 }
 
+/// Borrowed input bundle for [`LlamaSidecarClient::run_public_arbitrated_turn_with_prefix`].
+pub struct PublicArbitratedTurnInput<'a> {
+    /// Base public completion request template.
+    pub request: &'a PublicCompletionRequest,
+    /// Optional Public-only 1-slot `StablePrefix` KV sharing hint.
+    pub prefix_hint: Option<PublicStablePrefixHint>,
+    /// Public context candidates available for guard-priority repacking on rewind.
+    pub candidates: &'a [PackCandidate],
+}
+
 /// Outcome returned by [`LlamaSidecarClient`] after completing a strictly public turn
 /// (`run_public_turn` or `run_public_arbitrated_turn`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +164,10 @@ pub struct PublicTurnResult {
     pub kv_tainted_by_confined: bool,
     /// `true` when `cache_prompt: false` was enforced on the outgoing request.
     pub cache_prompt_forced_off: bool,
+    /// `true` when this turn reused a matching public 1-slot `StablePrefix` KV boundary.
+    pub kv_prefix_reused: bool,
+    /// Cumulative bounded candidate token alternatives decoded across the completing attempt.
+    pub top_candidates_observed: u32,
 }
 
 /// Move-only outcome returned by [`LlamaSidecarClient::run_confined_turn`].
@@ -277,6 +292,7 @@ pub struct LlamaSidecarClient<T: StreamTransport> {
     confined_latency_filter: LatencyPressureFilter,
     kv_tainted_by_confined: bool,
     kv_taint_permanent: bool,
+    public_kv_prefix: PublicKvPrefixState,
     public_turn_epoch: u32,
     confined_turn_epoch: u32,
 }
@@ -293,6 +309,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             confined_latency_filter: LatencyPressureFilter::new(config.latency_config),
             kv_tainted_by_confined: false,
             kv_taint_permanent: false,
+            public_kv_prefix: PublicKvPrefixState::new(),
             public_turn_epoch: 0,
             confined_turn_epoch: 0,
         }
@@ -332,6 +349,27 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     #[must_use]
     pub const fn is_kv_taint_permanent(&self) -> bool {
         self.kv_taint_permanent
+    }
+
+    /// Returns the currently tracked public 1-slot `StablePrefix` digest (`None` when cold,
+    /// reset after mismatch, or invalidated by any confined turn).
+    #[inline]
+    #[must_use]
+    pub const fn active_public_prefix_digest(&self) -> Option<u64> {
+        self.public_kv_prefix.active_digest()
+    }
+
+    /// Returns the currently tracked shared public KV slot identifier, if any.
+    #[inline]
+    #[must_use]
+    pub const fn active_public_kv_slot(&self) -> Option<u32> {
+        self.public_kv_prefix.active_slot_id()
+    }
+
+    /// Explicitly invalidates tracked public 1-slot `StablePrefix` KV reuse state.
+    #[inline]
+    pub fn invalidate_public_prefix_cache(&mut self) {
+        self.public_kv_prefix.invalidate();
     }
 
     /// Returns the latest strictly public-partition normalized latency pressure sample (0-bit
@@ -377,35 +415,74 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         permit: EgressPermit,
         sink: &mut S,
     ) -> Result<PublicTurnResult, LlamaClientError> {
+        self.run_public_turn_with_prefix(request, None, permit, sink)
+    }
+
+    /// Executes a strictly public streaming turn with optional Public-only 1-slot `StablePrefix`
+    /// KV-cache sharing ([`PublicStablePrefixHint`]).
+    ///
+    /// When `prefix_hint` is `Some` on native `/completion`:
+    /// - Matching `(stable_prefix_digest, shared_slot_id)` reuses the slot with
+    ///   `cache_prompt: true` and `n_keep`,
+    /// - Mismatched digest resets slot reuse fail-closed (`cache_prompt: false`, `n_keep: None`),
+    /// - Any active `kv_tainted_by_confined` latch forces `cache_prompt: false` and clears state.
+    pub fn run_public_turn_with_prefix<S: EventSink>(
+        &mut self,
+        request: &PublicCompletionRequest,
+        prefix_hint: Option<PublicStablePrefixHint>,
+        permit: EgressPermit,
+        sink: &mut S,
+    ) -> Result<PublicTurnResult, LlamaClientError> {
         if !permit.is_public_only() {
             return Err(LlamaClientError::FailClosedAborted);
         }
         let endpoint = loopback_target_to_endpoint(request.target)?;
-        let force_no_cache = self.kv_tainted_by_confined;
+        let prepared = self.public_kv_prefix.prepare_public_request(
+            request,
+            prefix_hint,
+            self.kv_tainted_by_confined,
+        )?;
+        let effective_req = prepared.request;
+        let force_no_cache = prepared.force_no_cache;
         let permit_slot = LoopbackAttemptPermit::Public(permit);
-        let (text, attempts, timing) = if self.auth_token.is_some() {
-            let wire_body = request.encode_confined_wire_body(force_no_cache)?;
-            let outcome = self.execute_with_bounded_retry(
+        let outcome = if self.auth_token.is_some() {
+            let wire_body = effective_req.encode_confined_wire_body(force_no_cache)?;
+            let res = self.execute_with_bounded_retry(
                 endpoint,
                 OutboundPayload::Confined(&wire_body),
                 permit_slot,
-                request.dialect,
+                effective_req.dialect,
                 PackScope::PublicOnly,
                 sink,
             );
             drop(wire_body);
-            outcome?
+            res
         } else {
-            let body = request.encode_json_body(force_no_cache)?;
+            let body = effective_req.encode_json_body(force_no_cache)?;
             self.execute_with_bounded_retry(
                 endpoint,
                 OutboundPayload::Plain(&body),
                 permit_slot,
-                request.dialect,
+                effective_req.dialect,
                 PackScope::PublicOnly,
                 sink,
-            )?
+            )
         };
+        let (text, attempts, timing, top_candidates_observed) = match outcome {
+            Ok(v) => v,
+            Err(err) => {
+                if prefix_hint.is_some() {
+                    self.public_kv_prefix.invalidate();
+                }
+                return Err(err);
+            }
+        };
+        self.public_kv_prefix.commit_public_turn(
+            prepared.commit_on_success,
+            timing.stream.observed_id_slot,
+            timing.stream.id_slot_consistent,
+            self.kv_tainted_by_confined,
+        );
         let sample = self.record_latency(
             timing.ttft_ms,
             timing.mean_itl_ms,
@@ -419,7 +496,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             rewinds_performed: 0,
             latency_sample: sample,
             kv_tainted_by_confined: self.kv_tainted_by_confined,
-            cache_prompt_forced_off: force_no_cache || !request.cache_prompt,
+            cache_prompt_forced_off: force_no_cache || !effective_req.cache_prompt,
+            kv_prefix_reused: prepared.kv_prefix_reused,
+            top_candidates_observed,
         })
     }
 
@@ -448,6 +527,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         let endpoint = loopback_target_to_endpoint(request.target)?;
         let body = request.encode_confined_body()?;
 
+        // Invalidate any tracked Public `StablePrefix` KV reuse state immediately before I/O so
+        // `Confined -> Public` prefix reuse is structurally impossible even after slot erasure.
+        self.public_kv_prefix.invalidate();
         self.kv_tainted_by_confined = true;
         if request.dialect == WireDialect::OpenAiChatCompletions {
             self.kv_taint_permanent = true;
@@ -474,7 +556,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         drop(body);
 
         let observed_slot = match &outcome {
-            Ok((_, _, timing)) if timing.stream.id_slot_consistent => {
+            Ok((_, _, timing, _)) if timing.stream.id_slot_consistent => {
                 timing.stream.observed_id_slot
             }
             _ => None,
@@ -483,7 +565,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             && observed_slot == request.dedicated_slot_id
             && matches!(
                 &outcome,
-                Ok((_, _, timing)) if timing.stream.id_slot_consistent
+                Ok((_, _, timing, _)) if timing.stream.id_slot_consistent
             );
         let allow_clear = !self.kv_taint_permanent
             && request.dialect == WireDialect::NativeCompletion
@@ -509,7 +591,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             self.try_erase_kv_slot(endpoint, actual_slot, false, erase_permit, sink);
         }
 
-        let (text, attempts, timing) = outcome?;
+        let (text, attempts, timing, _) = outcome?;
         let sample = self.record_latency(
             timing.ttft_ms,
             timing.mean_itl_ms,
@@ -545,6 +627,37 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         F: Fn(&str) -> usize,
         S: EventSink,
     {
+        self.run_public_arbitrated_turn_with_prefix(
+            PublicArbitratedTurnInput {
+                request: base_request,
+                prefix_hint: None,
+                candidates,
+            },
+            arbiter,
+            permit,
+            token_counter,
+            sink,
+        )
+    }
+
+    /// Executes an arbitrated public turn with optional Public-only 1-slot `StablePrefix` KV
+    /// sharing ([`PublicStablePrefixHint`]) and safe rewind (offending abort tokens are never
+    /// re-injected and approved partial prefixes are preserved across bounded rewinds).
+    pub fn run_public_arbitrated_turn_with_prefix<F, S>(
+        &mut self,
+        input: PublicArbitratedTurnInput<'_>,
+        arbiter: &mut StreamArbiter,
+        permit: EgressPermit,
+        token_counter: F,
+        sink: &mut S,
+    ) -> Result<PublicTurnResult, LlamaClientError>
+    where
+        F: Fn(&str) -> usize,
+        S: EventSink,
+    {
+        let base_request = input.request;
+        let prefix_hint = input.prefix_hint;
+        let candidates = input.candidates;
         if !permit.is_public_only() {
             return Err(LlamaClientError::FailClosedAborted);
         }
@@ -555,14 +668,19 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         }
         arbiter.reset_for_new_turn();
         let endpoint = loopback_target_to_endpoint(base_request.target)?;
-        let mut active_req = base_request.clone();
+        let prepared = self.public_kv_prefix.prepare_public_request(
+            base_request,
+            prefix_hint,
+            self.kv_tainted_by_confined,
+        )?;
+        let mut active_req = prepared.request;
+        let force_no_cache = prepared.force_no_cache;
         let mut accepted_prefix = String::new();
         let mut permit_slot = Some(LoopbackAttemptPermit::Public(permit));
         let mut total_attempts = 0u8;
         let mut rewinds_performed = 0u8;
 
         loop {
-            let force_no_cache = self.kv_tainted_by_confined;
             let plain_body = if self.auth_token.is_some() {
                 None
             } else {
@@ -580,11 +698,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             };
             let mut retry_idx = 0u8;
             let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
-            let (accumulated, pending_repack, fail_closed, timing) = loop {
+            let (accumulated, pending_repack, fail_closed, timing, top_candidates_observed) = loop {
                 total_attempts = total_attempts.saturating_add(1);
                 let mut accumulated = String::new();
                 let mut pending_repack = None;
                 let mut fail_closed = false;
+                let mut cand_count = 0u32;
                 let attempt_permit = take_next_attempt_permit(&mut permit_slot)?;
 
                 let res = self.send_sse_attempt(
@@ -596,6 +715,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                         if ev.is_done_marker {
                             return Ok(StreamControl::Continue);
                         }
+                        cand_count = cand_count
+                            .saturating_add(ev.top_candidates.len().min(u32::MAX as usize) as u32);
                         let step = arbiter.step_token(&ev, false, sink);
                         match step.action {
                             ArbiterAction::Continue => {
@@ -614,11 +735,14 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     },
                 );
                 match res {
-                    Ok(t) => break (accumulated, pending_repack, fail_closed, t),
+                    Ok(t) => break (accumulated, pending_repack, fail_closed, t, cand_count),
                     Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
                         if matches!(status, 429 | 503) =>
                     {
                         if retry_idx >= max_retries {
+                            if prefix_hint.is_some() {
+                                self.public_kv_prefix.invalidate();
+                            }
                             let _ =
                                 self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                             return Err(LlamaClientError::RetryBudgetExhausted {
@@ -628,6 +752,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                         retry_idx = retry_idx.saturating_add(1);
                     }
                     Err(err) => {
+                        if prefix_hint.is_some() {
+                            self.public_kv_prefix.invalidate();
+                        }
                         let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                         return Err(err);
                     }
@@ -644,6 +771,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             );
 
             if fail_closed {
+                if prefix_hint.is_some() {
+                    self.public_kv_prefix.invalidate();
+                }
                 return Err(LlamaClientError::FailClosedAborted);
             }
             if let Some(repack_hint) = pending_repack {
@@ -669,13 +799,31 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     && active_req.dialect == WireDialect::NativeCompletion
                     && !accepted_prefix.is_empty()
                 {
-                    let combined =
-                        format!("{}\n{}", base_request.user_prompt.as_str(), accepted_prefix);
+                    let combined = match base_request.guided_prefill.as_ref() {
+                        Some(gp) => {
+                            active_req.guided_prefill = None;
+                            format!(
+                                "{}{}{}",
+                                base_request.user_prompt.as_str(),
+                                gp.as_str(),
+                                accepted_prefix
+                            )
+                        }
+                        None => {
+                            format!("{}\n{}", base_request.user_prompt.as_str(), accepted_prefix)
+                        }
+                    };
                     active_req.user_prompt = PublicText::new(combined);
                 }
                 continue;
             }
 
+            self.public_kv_prefix.commit_public_turn(
+                prepared.commit_on_success,
+                timing.stream.observed_id_slot,
+                timing.stream.id_slot_consistent,
+                self.kv_tainted_by_confined,
+            );
             return Ok(PublicTurnResult {
                 text: accumulated,
                 attempts: total_attempts,
@@ -683,6 +831,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 latency_sample: sample,
                 kv_tainted_by_confined: self.kv_tainted_by_confined,
                 cache_prompt_forced_off: force_no_cache || !active_req.cache_prompt,
+                kv_prefix_reused: prepared.kv_prefix_reused,
+                top_candidates_observed,
             });
         }
     }
@@ -723,7 +873,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         dialect: WireDialect,
         scope: PackScope,
         sink: &mut S,
-    ) -> Result<(String, u8, TransportTurnTiming), LlamaClientError> {
+    ) -> Result<(String, u8, TransportTurnTiming, u32), LlamaClientError> {
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
         let scrub_on_err = scope == PackScope::LocalInclusive;
         let mut permit_slot = Some(permit);
@@ -731,11 +881,17 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         loop {
             attempt = attempt.saturating_add(1);
             let mut text = PartialTextGuard::new(scrub_on_err);
+            let mut cand_count = 0u32;
             let attempt_permit = take_next_attempt_permit(&mut permit_slot)?;
             let res =
                 self.send_sse_attempt(endpoint, payload, attempt_permit, dialect, &mut |mut ev| {
                     if !ev.is_done_marker {
                         text.push_str(&ev.text);
+                        if !scrub_on_err {
+                            cand_count = cand_count.saturating_add(
+                                ev.top_candidates.len().min(u32::MAX as usize) as u32,
+                            );
+                        }
                     }
                     if scrub_on_err {
                         ev.scrub();
@@ -743,7 +899,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     Ok(StreamControl::Continue)
                 });
             match res {
-                Ok(timing) => return Ok((text.into_string(), attempt, timing)),
+                Ok(timing) => return Ok((text.into_string(), attempt, timing, cand_count)),
                 Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
                     if matches!(status, 429 | 503) =>
                 {

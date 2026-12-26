@@ -7,6 +7,8 @@
 //! Extracts [`TokenEvent`] directly in a single recursive-descent pass without constructing an
 //! intermediate JSON DOM tree, while enforcing:
 //! - Hard nesting depth ceiling (`MAX_JSON_DEPTH = 32`),
+//! - Bounded top-K logprob and candidate-token retention (`<= MAX_TOP_LOGPROBS`,
+//!   `<= MAX_CANDIDATE_TOKEN_BYTES` per candidate token string) with full-capacity zero-scrubbing,
 //! - Strict RFC 8259 number lexing plus `is_finite()` validation (rejects `NaN` / `Infinity`),
 //! - Full `\uXXXX` UTF-16 surrogate-pair decoding and fail-closed rejection of lone surrogates.
 
@@ -30,13 +32,6 @@ impl AsRef<str> for ScrubbedStr<'_> {
     }
 }
 
-impl PartialEq<&str> for ScrubbedStr<'_> {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_ref() == *other
-    }
-}
-
 impl Drop for ScrubbedStr<'_> {
     fn drop(&mut self) {
         if let Self::Owned(s) = self {
@@ -45,11 +40,59 @@ impl Drop for ScrubbedStr<'_> {
     }
 }
 
+/// Safe RAII guard scrubbing a temporary owned string across its full heap capacity on [`Drop`].
+struct ScrubLocalString(String);
+
+impl ScrubLocalString {
+    #[inline]
+    fn new() -> Self {
+        Self(String::new())
+    }
+
+    #[inline]
+    fn take(&mut self) -> String {
+        core::mem::take(&mut self.0)
+    }
+
+    #[inline]
+    fn scrub_and_clear(&mut self) {
+        scrub_string_capacity(&mut self.0);
+    }
+}
+
+impl Drop for ScrubLocalString {
+    fn drop(&mut self) {
+        scrub_string_capacity(&mut self.0);
+    }
+}
+
 /// Hard JSON object/array nesting ceiling enforced on every streaming chunk.
 pub const MAX_JSON_DEPTH: usize = 32;
 
-/// Maximum top-K logprob entries retained per token event.
+/// Maximum top-K logprob and candidate-token entries retained per token event.
 pub const MAX_TOP_LOGPROBS: usize = 20;
+
+/// Maximum UTF-8 byte length retained per candidate token string (`64 B`, DoS defense).
+pub const MAX_CANDIDATE_TOKEN_BYTES: usize = 64;
+
+/// Bounded candidate token alternative decoded from top-K logprob metadata (`<= 64 B`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateToken {
+    /// Candidate token UTF-8 string clamped cleanly to `<= MAX_CANDIDATE_TOKEN_BYTES`.
+    pub token: String,
+    /// Finite natural log-probability of this candidate token.
+    pub logprob: f64,
+}
+
+impl CandidateToken {
+    /// Overwrites the candidate token string across its full allocated heap capacity (`0 unsafe`)
+    /// and zeroes the scalar log-probability.
+    pub fn scrub(&mut self) {
+        scrub_string_capacity(&mut self.token);
+        self.logprob = 0.0;
+        let _ = core::hint::black_box(self.logprob);
+    }
+}
 
 /// Normalized terminal completion reason decoded from either supported dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,6 +131,9 @@ pub struct TokenEvent {
     pub logprob: Option<f64>,
     /// Top-K candidate log-probabilities (`<= MAX_TOP_LOGPROBS`) for entropy/margin analysis.
     pub top_logprobs: Vec<f64>,
+    /// Bounded top-K candidate token strings paired with finite logprobs (`<= MAX_TOP_LOGPROBS`,
+    /// each token string `<= MAX_CANDIDATE_TOKEN_BYTES`).
+    pub top_candidates: Vec<CandidateToken>,
     /// Terminal completion reason when this chunk closes the stream.
     pub finish_reason: Option<FinishReason>,
     /// `true` when synthesized from an SSE `data: [DONE]` sentinel.
@@ -99,13 +145,19 @@ pub struct TokenEvent {
 }
 
 impl TokenEvent {
-    /// Overwrites owned token text and top-logprob buffers with zeroes across their allocated
-    /// capacity (`0 unsafe`) so confined response fragments leave no residual bytes on drop.
+    /// Overwrites owned token text, top-logprob scalars, and all candidate token string buffers
+    /// with zeroes across their allocated capacity (`0 unsafe`) so confined response fragments
+    /// leave no residual bytes on drop.
     pub fn scrub(&mut self) {
         scrub_string_capacity(&mut self.text);
         self.top_logprobs.fill(0.0);
         let _ = core::hint::black_box(&self.top_logprobs);
         self.top_logprobs.clear();
+        for cand in &mut self.top_candidates {
+            cand.scrub();
+        }
+        let _ = core::hint::black_box(&self.top_candidates);
+        self.top_candidates.clear();
         self.logprob = None;
     }
 }
@@ -218,10 +270,12 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn parse_openai_root(&mut self, depth: usize, ev: &mut TokenEvent) -> Result<(), JsonError> {
+    fn parse_object<F>(&mut self, depth: usize, mut on_member: F) -> Result<(), JsonError>
+    where
+        F: FnMut(&mut Self, &str) -> Result<(), JsonError>,
+    {
         self.check_depth(depth + 1)?;
         self.expect_byte(b'{')?;
-        let mut saw_id_slot = false;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -233,34 +287,24 @@ impl<'a> JsonCursor<'a> {
             self.skip_ws();
             self.expect_byte(b':')?;
             self.skip_ws();
-            if key.as_ref() == "choices" {
-                self.parse_openai_choices(depth + 1, ev)?;
-            } else if key.as_ref() == "id_slot" || key.as_ref() == "slot_id" {
-                if saw_id_slot {
-                    return Err(JsonError::UnexpectedByte { offset: self.pos });
-                }
-                saw_id_slot = true;
-                ev.id_slot = self.parse_optional_i64()?;
-            } else if key == "timings" {
-                ev.timings = self.parse_optional_timings(depth + 1)?;
-            } else {
-                self.skip_value(depth + 1)?;
-            }
+            on_member(self, key.as_ref())?;
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    break;
+                    return Ok(());
                 }
                 Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
                 None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
             }
         }
-        Ok(())
     }
 
-    fn parse_openai_choices(&mut self, depth: usize, ev: &mut TokenEvent) -> Result<(), JsonError> {
+    fn parse_array<F>(&mut self, depth: usize, mut on_elem: F) -> Result<(), JsonError>
+    where
+        F: FnMut(&mut Self, usize) -> Result<(), JsonError>,
+    {
         self.check_depth(depth + 1)?;
         self.expect_byte(b'[')?;
         self.skip_ws();
@@ -271,24 +315,54 @@ impl<'a> JsonCursor<'a> {
         let mut idx = 0usize;
         loop {
             self.skip_ws();
-            if idx == 0 && self.peek() == Some(b'{') {
-                self.parse_openai_choice_obj(depth + 1, ev)?;
-            } else {
-                self.skip_value(depth + 1)?;
-            }
+            on_elem(self, idx)?;
             idx += 1;
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    break;
+                    return Ok(());
                 }
                 Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
                 None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
             }
         }
-        Ok(())
+    }
+
+    fn parse_nullable_string_into(&mut self, out: &mut String) -> Result<(), JsonError> {
+        match self.peek() {
+            Some(b'"') => self.parse_string_into(out),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(_) => Err(JsonError::UnexpectedByte { offset: self.pos }),
+            None => Err(JsonError::UnexpectedEof { offset: self.pos }),
+        }
+    }
+
+    fn parse_openai_root(&mut self, depth: usize, ev: &mut TokenEvent) -> Result<(), JsonError> {
+        let mut saw_id_slot = false;
+        self.parse_object(depth, |cur, key| match key {
+            "choices" => cur.parse_array(depth + 1, |c, idx| {
+                if idx == 0 && c.peek() == Some(b'{') {
+                    c.parse_openai_choice_obj(depth + 2, ev)
+                } else {
+                    c.skip_value(depth + 2)
+                }
+            }),
+            "id_slot" | "slot_id" => {
+                if saw_id_slot {
+                    return Err(JsonError::UnexpectedByte { offset: cur.pos });
+                }
+                saw_id_slot = true;
+                ev.id_slot = cur.parse_optional_i64()?;
+                Ok(())
+            }
+            "timings" => {
+                ev.timings = cur.parse_optional_timings(depth + 1)?;
+                Ok(())
+            }
+            _ => cur.skip_value(depth + 1),
+        })
     }
 
     fn parse_openai_choice_obj(
@@ -296,175 +370,40 @@ impl<'a> JsonCursor<'a> {
         depth: usize,
         ev: &mut TokenEvent,
     ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string_cow()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            match key.as_ref() {
-                "delta" => {
-                    if self.peek() == Some(b'{') {
-                        self.parse_openai_delta_obj(depth + 1, ev)?;
-                    } else {
-                        self.skip_value(depth + 1)?;
-                    }
+        self.parse_object(depth, |cur, key| match key {
+            "delta" if cur.peek() == Some(b'{') => cur.parse_object(depth + 1, |c, dk| {
+                if dk == "content" {
+                    c.parse_nullable_string_into(&mut ev.text)
+                } else {
+                    c.skip_value(depth + 2)
                 }
-                "finish_reason" => match self.peek() {
-                    Some(b'n') => self.expect_literal(b"null")?,
-                    Some(b'"') => {
-                        let reason = self.parse_string_cow()?;
-                        ev.finish_reason = Some(decode_finish_reason(reason.as_ref()));
-                    }
-                    Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                    None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-                },
-                "logprobs" => {
-                    if self.peek() == Some(b'{') {
-                        self.parse_openai_logprobs_obj(depth + 1, ev)?;
-                    } else if self.peek() == Some(b'n') {
-                        self.expect_literal(b"null")?;
-                    } else {
-                        self.skip_value(depth + 1)?;
-                    }
+            }),
+            "finish_reason" => match cur.peek() {
+                Some(b'n') => cur.expect_literal(b"null"),
+                Some(b'"') => {
+                    let reason = cur.parse_string_cow()?;
+                    ev.finish_reason = Some(decode_finish_reason(reason.as_ref()));
+                    Ok(())
                 }
-                _ => self.skip_value(depth + 1)?,
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
+                Some(_) => Err(JsonError::UnexpectedByte { offset: cur.pos }),
+                None => Err(JsonError::UnexpectedEof { offset: cur.pos }),
+            },
+            "logprobs" if cur.peek() == Some(b'{') => cur.parse_object(depth + 1, |c, lk| {
+                if lk == "content" && c.peek() == Some(b'[') {
+                    c.parse_array(depth + 2, |ac, idx| {
+                        if idx == 0 && ac.peek() == Some(b'{') {
+                            ac.parse_openai_logprob_item(depth + 3, ev)
+                        } else {
+                            ac.skip_value(depth + 3)
+                        }
+                    })
+                } else {
+                    c.skip_value(depth + 2)
                 }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_openai_delta_obj(
-        &mut self,
-        depth: usize,
-        ev: &mut TokenEvent,
-    ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string_cow()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            if key.as_ref() == "content" {
-                match self.peek() {
-                    Some(b'"') => {
-                        self.parse_string_into(&mut ev.text)?;
-                    }
-                    Some(b'n') => self.expect_literal(b"null")?,
-                    Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                    None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-                }
-            } else {
-                self.skip_value(depth + 1)?;
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_openai_logprobs_obj(
-        &mut self,
-        depth: usize,
-        ev: &mut TokenEvent,
-    ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string_cow()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            if key.as_ref() == "content" && self.peek() == Some(b'[') {
-                self.parse_openai_logprobs_content_array(depth + 1, ev)?;
-            } else {
-                self.skip_value(depth + 1)?;
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_openai_logprobs_content_array(
-        &mut self,
-        depth: usize,
-        ev: &mut TokenEvent,
-    ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(());
-        }
-        let mut idx = 0usize;
-        loop {
-            self.skip_ws();
-            if idx == 0 && self.peek() == Some(b'{') {
-                self.parse_openai_logprob_item(depth + 1, ev)?;
-            } else {
-                self.skip_value(depth + 1)?;
-            }
-            idx += 1;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-            }
-        }
-        Ok(())
+            }),
+            "logprobs" if cur.peek() == Some(b'n') => cur.expect_literal(b"null"),
+            _ => cur.skip_value(depth + 1),
+        })
     }
 
     fn parse_openai_logprob_item(
@@ -472,40 +411,16 @@ impl<'a> JsonCursor<'a> {
         depth: usize,
         ev: &mut TokenEvent,
     ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string_cow()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            match key.as_ref() {
-                "logprob" => {
-                    ev.logprob = Some(self.parse_number()?);
-                }
-                "top_logprobs" if self.peek() == Some(b'[') => {
-                    self.parse_top_logprobs_array(depth + 1, ev)?;
-                }
-                _ => self.skip_value(depth + 1)?,
+        self.parse_object(depth, |cur, key| match key {
+            "logprob" => {
+                ev.logprob = Some(cur.parse_number()?);
+                Ok(())
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
+            "top_logprobs" if cur.peek() == Some(b'[') => {
+                cur.parse_top_logprobs_array(depth + 1, ev)
             }
-        }
-        Ok(())
+            _ => cur.skip_value(depth + 1),
+        })
     }
 
     fn parse_top_logprobs_array(
@@ -513,32 +428,13 @@ impl<'a> JsonCursor<'a> {
         depth: usize,
         ev: &mut TokenEvent,
     ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() == Some(b'{') {
-                self.parse_single_prob_entry(depth + 1, ev)?;
+        self.parse_array(depth, |cur, _| {
+            if cur.peek() == Some(b'{') {
+                cur.parse_single_prob_entry(depth + 1, ev)
             } else {
-                self.skip_value(depth + 1)?;
+                cur.skip_value(depth + 1)
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-            }
-        }
-        Ok(())
+        })
     }
 
     fn parse_single_prob_entry(
@@ -546,45 +442,51 @@ impl<'a> JsonCursor<'a> {
         depth: usize,
         ev: &mut TokenEvent,
     ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
         let mut lp: Option<f64> = None;
         let mut prob: Option<f64> = None;
-        loop {
-            self.skip_ws();
-            let key = self.parse_string_cow()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            if key.as_ref() == "logprob" {
-                lp = Some(self.parse_number()?);
-            } else if key.as_ref() == "prob" {
-                prob = Some(self.parse_number()?);
-            } else {
-                self.skip_value(depth + 1)?;
+        let mut tok_guard = ScrubLocalString::new();
+        let mut saw_tok = false;
+        let retain_candidate = ev.top_logprobs.len() < MAX_TOP_LOGPROBS;
+
+        self.parse_object(depth, |cur, key| match key {
+            "logprob" => {
+                lp = Some(cur.parse_number()?);
+                Ok(())
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
+            "prob" => {
+                prob = Some(cur.parse_number()?);
+                Ok(())
+            }
+            "token" | "tok_str" => match cur.peek() {
+                Some(b'"') => {
+                    if retain_candidate {
+                        tok_guard.scrub_and_clear();
+                        cur.parse_bounded_string_into(&mut tok_guard.0, MAX_CANDIDATE_TOKEN_BYTES)?;
+                        saw_tok = true;
+                        Ok(())
+                    } else {
+                        cur.skip_string()
+                    }
                 }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-            }
-        }
+                Some(b'n') => cur.expect_literal(b"null"),
+                Some(_) => Err(JsonError::UnexpectedByte { offset: cur.pos }),
+                None => Err(JsonError::UnexpectedEof { offset: cur.pos }),
+            },
+            _ => cur.skip_value(depth + 1),
+        })?;
+
         let resolved = lp.or_else(|| prob.filter(|&p| p > 0.0 && p <= 1.0).map(f64::ln));
         if let Some(val) = resolved
             && val.is_finite()
             && ev.top_logprobs.len() < MAX_TOP_LOGPROBS
         {
             ev.top_logprobs.push(val);
+            if saw_tok {
+                ev.top_candidates.push(CandidateToken {
+                    token: tok_guard.take(),
+                    logprob: val,
+                });
+            }
             if ev.logprob.is_none() {
                 ev.logprob = Some(val);
             }
@@ -597,78 +499,59 @@ impl<'a> JsonCursor<'a> {
         depth: usize,
         ev: &mut TokenEvent,
     ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'{')?;
         let mut stop_flag = false;
         let mut stopped_limit = false;
         let mut stop_type_reason: Option<FinishReason> = None;
         let mut saw_id_slot = false;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string_cow()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            match key.as_ref() {
-                "content" => match self.peek() {
-                    Some(b'"') => {
-                        self.parse_string_into(&mut ev.text)?;
-                    }
-                    Some(b'n') => self.expect_literal(b"null")?,
-                    Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                    None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-                },
-                "stop" => {
-                    stop_flag = self.parse_bool()?;
-                }
-                "stopped_limit" => {
-                    stopped_limit = self.parse_bool()?;
-                }
-                "stop_type" => match self.peek() {
-                    Some(b'n') => self.expect_literal(b"null")?,
-                    Some(b'"') => {
-                        let kind = self.parse_string_cow()?;
-                        stop_type_reason = match kind.as_ref() {
-                            "limit" => Some(FinishReason::Length),
-                            "eos" | "word" => Some(FinishReason::Stop),
-                            "none" | "" => None,
-                            _ => Some(FinishReason::Other),
-                        };
-                    }
-                    Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                    None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-                },
-                "id_slot" | "slot_id" => {
-                    if saw_id_slot {
-                        return Err(JsonError::UnexpectedByte { offset: self.pos });
-                    }
-                    saw_id_slot = true;
-                    ev.id_slot = self.parse_optional_i64()?;
-                }
-                "timings" => {
-                    ev.timings = self.parse_optional_timings(depth + 1)?;
-                }
-                "completion_probabilities" | "probabilities" if self.peek() == Some(b'[') => {
-                    self.parse_native_probs_array(depth + 1, ev)?;
-                }
-                _ => self.skip_value(depth + 1)?,
+
+        self.parse_object(depth, |cur, key| match key {
+            "content" => cur.parse_nullable_string_into(&mut ev.text),
+            "stop" => {
+                stop_flag = cur.parse_bool()?;
+                Ok(())
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
+            "stopped_limit" => {
+                stopped_limit = cur.parse_bool()?;
+                Ok(())
             }
-        }
+            "stop_type" => match cur.peek() {
+                Some(b'n') => cur.expect_literal(b"null"),
+                Some(b'"') => {
+                    let kind = cur.parse_string_cow()?;
+                    stop_type_reason = match kind.as_ref() {
+                        "limit" => Some(FinishReason::Length),
+                        "eos" | "word" => Some(FinishReason::Stop),
+                        "none" | "" => None,
+                        _ => Some(FinishReason::Other),
+                    };
+                    Ok(())
+                }
+                Some(_) => Err(JsonError::UnexpectedByte { offset: cur.pos }),
+                None => Err(JsonError::UnexpectedEof { offset: cur.pos }),
+            },
+            "id_slot" | "slot_id" => {
+                if saw_id_slot {
+                    return Err(JsonError::UnexpectedByte { offset: cur.pos });
+                }
+                saw_id_slot = true;
+                ev.id_slot = cur.parse_optional_i64()?;
+                Ok(())
+            }
+            "timings" => {
+                ev.timings = cur.parse_optional_timings(depth + 1)?;
+                Ok(())
+            }
+            "completion_probabilities" | "probabilities" if cur.peek() == Some(b'[') => cur
+                .parse_array(depth + 1, |c, idx| {
+                    if idx == 0 && c.peek() == Some(b'{') {
+                        c.parse_native_prob_holder(depth + 2, ev)
+                    } else {
+                        c.skip_value(depth + 2)
+                    }
+                }),
+            _ => cur.skip_value(depth + 1),
+        })?;
+
         if stop_flag {
             ev.finish_reason = Some(if stopped_limit {
                 FinishReason::Length
@@ -684,46 +567,26 @@ impl<'a> JsonCursor<'a> {
             self.expect_literal(b"null")?;
             return Ok(None);
         }
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'{')?;
         let mut timings = ServerTimings::default();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(Some(timings));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string_cow()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            match key.as_ref() {
-                "prompt_ms" => {
-                    timings.prompt_ms = Some(self.parse_non_negative_finite_f64()?);
-                }
-                "predicted_ms" => {
-                    timings.predicted_ms = Some(self.parse_non_negative_finite_f64()?);
-                }
-                "predicted_per_token_ms" => {
-                    timings.predicted_per_token_ms = Some(self.parse_non_negative_finite_f64()?);
-                }
-                "predicted_per_second" => {
-                    timings.predicted_per_second = Some(self.parse_non_negative_finite_f64()?);
-                }
-                _ => self.skip_value(depth + 1)?,
+        self.parse_object(depth, |cur, key| match key {
+            "prompt_ms" => {
+                timings.prompt_ms = Some(cur.parse_non_negative_finite_f64()?);
+                Ok(())
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
+            "predicted_ms" => {
+                timings.predicted_ms = Some(cur.parse_non_negative_finite_f64()?);
+                Ok(())
             }
-        }
+            "predicted_per_token_ms" => {
+                timings.predicted_per_token_ms = Some(cur.parse_non_negative_finite_f64()?);
+                Ok(())
+            }
+            "predicted_per_second" => {
+                timings.predicted_per_second = Some(cur.parse_non_negative_finite_f64()?);
+                Ok(())
+            }
+            _ => cur.skip_value(depth + 1),
+        })?;
         Ok(Some(timings))
     }
 
@@ -736,80 +599,21 @@ impl<'a> JsonCursor<'a> {
         Ok(val)
     }
 
-    fn parse_native_probs_array(
-        &mut self,
-        depth: usize,
-        ev: &mut TokenEvent,
-    ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(());
-        }
-        let mut idx = 0usize;
-        loop {
-            self.skip_ws();
-            if idx == 0 && self.peek() == Some(b'{') {
-                self.parse_native_prob_holder(depth + 1, ev)?;
-            } else {
-                self.skip_value(depth + 1)?;
-            }
-            idx += 1;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-            }
-        }
-        Ok(())
-    }
-
     fn parse_native_prob_holder(
         &mut self,
         depth: usize,
         ev: &mut TokenEvent,
     ) -> Result<(), JsonError> {
-        self.check_depth(depth + 1)?;
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string_cow()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            if (key.as_ref() == "probs" || key.as_ref() == "top_logprobs")
-                && self.peek() == Some(b'[')
-            {
-                self.parse_top_logprobs_array(depth + 1, ev)?;
-            } else if key.as_ref() == "logprob" {
-                ev.logprob = Some(self.parse_number()?);
-            } else {
-                self.skip_value(depth + 1)?;
+        self.parse_object(depth, |cur, key| match key {
+            "probs" | "top_logprobs" if cur.peek() == Some(b'[') => {
+                cur.parse_top_logprobs_array(depth + 1, ev)
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
+            "logprob" => {
+                ev.logprob = Some(cur.parse_number()?);
+                Ok(())
             }
-        }
-        Ok(())
+            _ => cur.skip_value(depth + 1),
+        })
     }
 
     fn skip_value(&mut self, depth: usize) -> Result<(), JsonError> {
@@ -834,37 +638,14 @@ impl<'a> JsonCursor<'a> {
                         Some(b',') => self.pos += 1,
                         Some(b'}') => {
                             self.pos += 1;
-                            break;
+                            return Ok(());
                         }
                         Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
                         None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
                     }
                 }
-                Ok(())
             }
-            Some(b'[') => {
-                self.check_depth(depth + 1)?;
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            break;
-                        }
-                        Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
-                        None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
-                    }
-                }
-                Ok(())
-            }
+            Some(b'[') => self.parse_array(depth, |cur, _| cur.skip_value(depth + 1)),
             Some(b'"') => self.skip_string(),
             Some(b't') => self.expect_literal(b"true"),
             Some(b'f') => self.expect_literal(b"false"),
@@ -922,7 +703,7 @@ impl<'a> JsonCursor<'a> {
                 let mut out = ScrubbedStr::Owned(String::with_capacity(self.pos - start + 16));
                 if let ScrubbedStr::Owned(ref mut buf) = out {
                     push_str_scrubbing(buf, &self.src[start..self.pos]);
-                    self.parse_string_tail_into(buf)?;
+                    self.parse_string_tail_into(buf, usize::MAX)?;
                 }
                 return Ok(out);
             }
@@ -932,12 +713,22 @@ impl<'a> JsonCursor<'a> {
     }
 
     fn parse_string_into(&mut self, out: &mut String) -> Result<(), JsonError> {
+        self.parse_bounded_string_into(out, usize::MAX)
+    }
+
+    /// Decodes a full RFC 8259 JSON string, validating all escapes/surrogates to the closing
+    /// quote while retaining at most `max_bytes` UTF-8 bytes in `out` (never splitting a char).
+    fn parse_bounded_string_into(
+        &mut self,
+        out: &mut String,
+        max_bytes: usize,
+    ) -> Result<(), JsonError> {
         self.expect_byte(b'"')?;
         let start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
-                push_str_scrubbing(out, &self.src[start..self.pos]);
+                push_bounded_utf8(out, &self.src[start..self.pos], max_bytes);
                 self.pos += 1;
                 return Ok(());
             }
@@ -945,15 +736,19 @@ impl<'a> JsonCursor<'a> {
                 return Err(JsonError::UnexpectedByte { offset: self.pos });
             }
             if b == b'\\' {
-                push_str_scrubbing(out, &self.src[start..self.pos]);
-                return self.parse_string_tail_into(out);
+                push_bounded_utf8(out, &self.src[start..self.pos], max_bytes);
+                return self.parse_string_tail_into(out, max_bytes);
             }
             self.pos += 1;
         }
         Err(JsonError::UnexpectedEof { offset: self.pos })
     }
 
-    fn parse_string_tail_into(&mut self, out: &mut String) -> Result<(), JsonError> {
+    fn parse_string_tail_into(
+        &mut self,
+        out: &mut String,
+        max_bytes: usize,
+    ) -> Result<(), JsonError> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
@@ -966,7 +761,7 @@ impl<'a> JsonCursor<'a> {
             if b == b'\\' {
                 let ch = self.decode_escape_char()?;
                 let mut utf8_buf = [0u8; 4];
-                push_str_scrubbing(out, ch.encode_utf8(&mut utf8_buf));
+                push_bounded_utf8(out, ch.encode_utf8(&mut utf8_buf), max_bytes);
                 continue;
             }
             let chunk_start = self.pos;
@@ -977,7 +772,7 @@ impl<'a> JsonCursor<'a> {
                 }
                 self.pos += 1;
             }
-            push_str_scrubbing(out, &self.src[chunk_start..self.pos]);
+            push_bounded_utf8(out, &self.src[chunk_start..self.pos], max_bytes);
         }
         Err(JsonError::UnexpectedEof { offset: self.pos })
     }
@@ -1150,6 +945,24 @@ impl<'a> JsonCursor<'a> {
     }
 }
 
+fn push_bounded_utf8(out: &mut String, chunk: &str, max_bytes: usize) {
+    if chunk.is_empty() || out.len() >= max_bytes {
+        return;
+    }
+    let remaining = max_bytes - out.len();
+    if chunk.len() <= remaining {
+        push_str_scrubbing(out, chunk);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end > 0 {
+        push_str_scrubbing(out, &chunk[..end]);
+    }
+}
+
 fn decode_finish_reason(raw: &str) -> FinishReason {
     match raw {
         "stop" => FinishReason::Stop,
@@ -1168,8 +981,8 @@ mod tests {
     fn decodes_both_dialects_surrogate_pairs_and_rejects_malformed_json() {
         let openai = concat!(
             r#"{"choices":[{"delta":{"content":"Hi \uD83D\uDE00"},"finish_reason":null,"#,
-            r#""logprobs":{"content":[{"logprob":-0.12,"top_logprobs":[{"logprob":-0.12},"#,
-            r#"{"logprob":-2.5}]}]}}]}"#,
+            r#""logprobs":{"content":[{"logprob":-0.12,"top_logprobs":[{"token":"Hi","logprob":-0.12},"#,
+            r#"{"token":"Yo","logprob":-2.5}]}]}}]}"#,
         )
         .as_bytes();
         let ev =
@@ -1178,10 +991,14 @@ mod tests {
         assert_eq!(ev.finish_reason, None);
         assert_eq!(ev.logprob, Some(-0.12));
         assert_eq!(ev.top_logprobs, vec![-0.12, -2.5]);
+        assert_eq!(ev.top_candidates.len(), 2);
+        assert_eq!(ev.top_candidates[0].token, "Hi");
+        assert_eq!(ev.top_candidates[1].token, "Yo");
 
         let native = concat!(
             r#"{"content":"ok","stop":true,"stopped_limit":true,"#,
-            r#""completion_probabilities":[{"probs":[{"logprob":-0.3},{"logprob":-1.8}]}]}"#,
+            r#""completion_probabilities":[{"probs":[{"tok_str":"ok","logprob":-0.3},"#,
+            r#"{"tok_str":"no","logprob":-1.8}]}]}"#,
         )
         .as_bytes();
         let ev2 =
@@ -1189,14 +1006,15 @@ mod tests {
         assert_eq!(ev2.text, "ok");
         assert_eq!(ev2.finish_reason, Some(FinishReason::Length));
         assert_eq!(ev2.top_logprobs, vec![-0.3, -1.8]);
+        assert_eq!(ev2.top_candidates.len(), 2);
+        assert_eq!(ev2.top_candidates[0].token, "ok");
+        assert_eq!(ev2.top_candidates[1].token, "no");
 
         assert!(matches!(
             parse_sse_json_event(WireDialect::NativeCompletion, br#"{"content":"\uD83D"}"#),
             Err(JsonError::InvalidEscape { .. })
         ));
 
-        // Escaped object keys exercise the RAII drop-scrubbing Owned branch of `ScrubbedStr`,
-        // while plain keys remain strictly Borrowed (0 heap allocation).
         let mut plain_cur = JsonCursor::new(r#""choices""#);
         let plain_key = plain_cur.parse_string_cow().expect("plain key");
         assert!(matches!(plain_key, ScrubbedStr::Borrowed("choices")));
@@ -1242,5 +1060,48 @@ mod tests {
             parse_sse_json_event(WireDialect::NativeCompletion, deep.as_bytes()),
             Err(JsonError::DepthExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn candidate_tokens_enforce_bounds_validate_tail_and_scrub_full_capacity() {
+        let long_tok = "\u{6771}".repeat(40); // 120 UTF-8 bytes > MAX_CANDIDATE_TOKEN_BYTES (64)
+        let mut entries = String::new();
+        for idx in 0..(MAX_TOP_LOGPROBS + 5) {
+            if idx > 0 {
+                entries.push(',');
+            }
+            if idx == 0 {
+                entries.push_str(&format!(r#"{{"tok_str":"{long_tok}","logprob":-0.1}}"#));
+            } else {
+                entries.push_str(&format!(r#"{{"token":"c{idx}","logprob":-1.{idx}}}"#));
+            }
+        }
+        let payload = format!(
+            r#"{{"content":"x","stop":false,"completion_probabilities":[{{"probs":[{entries}]}}]}}"#
+        );
+        let mut ev = parse_sse_json_event(WireDialect::NativeCompletion, payload.as_bytes())
+            .expect("bounded parse");
+        assert_eq!(ev.top_logprobs.len(), MAX_TOP_LOGPROBS);
+        assert_eq!(ev.top_candidates.len(), MAX_TOP_LOGPROBS);
+        assert!(ev.top_candidates[0].token.len() <= MAX_CANDIDATE_TOKEN_BYTES);
+        assert_eq!(ev.top_candidates[0].token.len(), 63); // 21 x 3-byte UTF-8 chars, no split
+        assert_eq!(ev.top_candidates[1].token, "c1");
+
+        // Invalid escape AFTER the 64-byte truncation point must still fail closed.
+        let bad_tail = format!(
+            r#"{{"content":"x","completion_probabilities":[{{"probs":[{{"tok_str":"{}\uD83D","logprob":-0.2}}]}}]}}"#,
+            "a".repeat(80)
+        );
+        assert!(matches!(
+            parse_sse_json_event(WireDialect::NativeCompletion, bad_tail.as_bytes()),
+            Err(JsonError::InvalidEscape { .. })
+        ));
+
+        // Full-capacity scrub clears text, logprobs, and every candidate token.
+        ev.scrub();
+        assert!(ev.text.is_empty());
+        assert!(ev.top_logprobs.is_empty());
+        assert!(ev.top_candidates.is_empty());
+        assert_eq!(ev.logprob, None);
     }
 }

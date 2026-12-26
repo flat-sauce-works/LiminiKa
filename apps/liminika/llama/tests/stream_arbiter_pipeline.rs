@@ -31,6 +31,7 @@ fn token_event(text: &str, top_logprobs: &[f64]) -> TokenEvent {
         text: text.to_string(),
         logprob: top_logprobs.first().copied(),
         top_logprobs: top_logprobs.to_vec(),
+        top_candidates: Vec::new(),
         finish_reason: None,
         is_done_marker: false,
         id_slot: None,
