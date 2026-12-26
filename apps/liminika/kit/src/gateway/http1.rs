@@ -285,6 +285,25 @@ impl<'a, S: InboundStream> GatewayResponder<'a, S> {
         flush_mapped(self.stream)
     }
 
+    /// Writes one fixed-length HTTP/1.1 response with mandatory security headers and forces
+    /// `Connection: close` (used by handlers rejecting malformed or forbidden payloads).
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::ResponseAlreadyCommitted`], [`GatewayError::HeaderInjection`],
+    /// [`GatewayError::TimedOut`], or [`GatewayError::Io`].
+    pub fn send_response_and_close(
+        &mut self,
+        status: u16,
+        reason: &str,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<(), GatewayError> {
+        self.allow_keepalive = false;
+        self.force_close = true;
+        self.send_response(status, reason, content_type, extra_headers, body)
+    }
+
     /// Commits a `200 OK` `text/event-stream; charset=utf-8` SSE response (`Connection: close`
     /// with mandatory security headers) and switches the underlying stream into streaming mode.
     ///

@@ -13,6 +13,7 @@ use liminika_runtime::{
     PathGuardError, ProcessError, RuntimeError, SlotRecoveryAction, SlotSealError,
     SpecCompileError, SpecCompileFailure, StorageError, TraceCodecError, VerifyError,
 };
+use liminika_shadow::{ShadowBridgeError, ShadowSearchError};
 
 use crate::gateway::GatewayError;
 
@@ -62,6 +63,10 @@ pub enum KitError {
     Process(ProcessError),
     /// Pluggable inbound gateway security policy, protocol framing, or port error.
     Gateway(GatewayError),
+    /// Autonomous `Shadow` search, lane mediation, partition, or budget error.
+    Shadow(ShadowSearchError),
+    /// Autonomous `Shadow` single-commit runtime bridge error.
+    ShadowBridge(ShadowBridgeError),
     /// Local loopback inference client operation failed (`feature = "llama"`).
     #[cfg(feature = "llama")]
     Llama(LlamaClientError),
@@ -140,6 +145,8 @@ impl fmt::Display for KitError {
             Self::Net(e) => write!(f, "{e}"),
             Self::Process(e) => write!(f, "{e}"),
             Self::Gateway(e) => write!(f, "{e}"),
+            Self::Shadow(e) => write!(f, "{e}"),
+            Self::ShadowBridge(e) => write!(f, "{e}"),
             #[cfg(feature = "llama")]
             Self::Llama(e) => write!(f, "{e}"),
         }
@@ -229,6 +236,18 @@ impl From<ProcessError> for KitError {
 impl From<GatewayError> for KitError {
     fn from(e: GatewayError) -> Self {
         Self::Gateway(e)
+    }
+}
+
+impl From<ShadowSearchError> for KitError {
+    fn from(e: ShadowSearchError) -> Self {
+        Self::Shadow(e)
+    }
+}
+
+impl From<ShadowBridgeError> for KitError {
+    fn from(e: ShadowBridgeError) -> Self {
+        Self::ShadowBridge(e)
     }
 }
 

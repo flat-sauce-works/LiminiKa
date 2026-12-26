@@ -31,6 +31,7 @@ pub mod partition;
 pub mod runtime_bridge;
 pub mod sector;
 pub mod signal;
+pub mod telemetry;
 pub mod tree;
 
 pub use self::budget::{
@@ -73,6 +74,14 @@ pub use self::sector::{
 pub use self::signal::{
     ComposedLocalFrame, ContextInjectionQuery, ContextProvider, ExternalScoreSlot,
     InjectedContextFrame, LocalFrameSpec, NullContextProvider, ObservationSignal, RouteDirective,
+};
+pub use self::telemetry::{
+    NullPublicTelemetrySink, PublicShadowTelemetryEvent, PublicShadowTelemetryRing,
+    PublicTelemetrySink, PublicTelemetryTurnInput, SHADOW_TELEMETRY_EVENT_MAX_BYTES,
+    SHADOW_TELEMETRY_RING_CAPACITY, TELEMETRY_FLAG_CONTEXT_INJECTED, TELEMETRY_FLAG_DENY_PRUNED,
+    TELEMETRY_FLAG_EXTERNAL_SCORE_ACTIVE, TELEMETRY_FLAG_MEDIATE_FIRED,
+    TELEMETRY_FLAG_PARETO_ACTIVE, TELEMETRY_FLAG_PREFIX_REUSED, TELEMETRY_FLAG_RUNTIME_COMMITTED,
+    TELEMETRY_FLAG_SPIKE_OUTLIER, TELEMETRY_FLAG_UNTRUSTED_INGRESS, TelemetryDecisionKind,
 };
 pub use self::tree::{
     ConfinedFrontier, ConfinedShadowTree, FrontierCandidate, NodeId, PruneReason, PublicFrontier,

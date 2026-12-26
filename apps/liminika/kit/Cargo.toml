@@ -39,6 +39,7 @@ liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs", opti
 liminika-platform-net = { version = "0.10.0", path = "../../../platform/net", optional = true }
 liminika-platform-process = { version = "0.10.0", path = "../../../platform/process", optional = true }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
+liminika-shadow = { version = "0.10.0", path = "../../../adapters/shadow" }
 liminika-spec = { version = "0.10.0", path = "../../../substrate/interpretation/spec" }
 
 [package.metadata.liminika]

@@ -302,8 +302,16 @@ fn send_and_read_all(addr: &str, raw: &[u8]) -> String {
         .expect("set_write_timeout");
     sock.write_all(raw).expect("write request");
     let _ = sock.flush();
-    let mut out = Vec::new();
-    let _ = sock.read_to_end(&mut out);
+    let mut out = Vec::with_capacity(4_096);
+    let mut chunk = [0u8; 4_096];
+    loop {
+        match sock.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -477,14 +485,15 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
         );
     }
 
-    // 2. Bind real loopback gateway with max_concurrent_connections=1 and tight Slowloris deadline.
+    // 2. Bind real loopback gateway with tight Slowloris deadline and headroom for sequential
+    //    worker teardown during the pre-body veto matrix and Slowloris checks.
     let listener_cfg = LoopbackListenerConfig {
         read_timeout_ms: 120,
         write_timeout_ms: 1_000,
         idle_timeout_ms: 2_000,
         request_deadline_ms: 180,
         connection_lifetime_ms: 15_000,
-        max_concurrent_connections: 1,
+        max_concurrent_connections: 4,
         accept_poll_ms: 5,
     };
     let port =
@@ -637,14 +646,49 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     assert!(slow_text.contains("Connection: close\r\n"));
     drop(slow);
 
-    // 5. Concurrency saturation (cap = 1): hold slot 1 with an active Keep-Alive socket, then
-    //    connect a 2nd peer -> MUST receive immediate 503 with zero worker thread spawned.
-    let mut holder = TcpStream::connect(&host_str).expect("connect holder");
+    shutdown.request_shutdown();
+    let stats = server.join().expect("veto server must join cleanly");
+    assert_eq!(stats.workers_joined, stats.accepted_connections);
+    assert_eq!(stats.saturated_rejections, 0);
+    assert_eq!(stats.rejections_emitted, veto_cases.len() + 1);
+    assert_eq!(stats.requests_handled, 0);
+
+    // 5. Concurrency saturation (cap = 1) on a fresh listener so zero prior teardown can race
+    //    slot 1: hold slot 1 with an active Keep-Alive socket, then connect a 2nd peer -> MUST
+    //    receive immediate 503 with zero worker thread spawned.
+    let sat_cfg = LoopbackListenerConfig {
+        read_timeout_ms: 500,
+        write_timeout_ms: 1_000,
+        idle_timeout_ms: 2_000,
+        request_deadline_ms: 1_000,
+        connection_lifetime_ms: 15_000,
+        max_concurrent_connections: 1,
+        accept_poll_ms: 5,
+    };
+    let sat_port = LoopbackGatewayPort::bind(LoopbackBindSpec::ephemeral_ipv4_localhost(), sat_cfg)
+        .expect("bind saturation gateway");
+    let sat_host = sat_port.local_endpoint().host_header_value();
+    let sat_expected = sat_port.expected_host();
+    let sat_shutdown = sat_port.shutdown_handle();
+    let sat_token = ConfinedBearerToken::from_str_checked(SHARED_BEARER).expect("sat token");
+    let sat_policy =
+        Arc::new(InboundSecurityPolicy::new(sat_expected, sat_token, 32).expect("sat policy"));
+    let sat_server = thread::spawn(move || {
+        serve_gateway_threaded(
+            &sat_port,
+            sat_policy,
+            Http1Config::conservative(),
+            Arc::new(ContractGatewayHandler),
+        )
+        .expect("saturation server exit")
+    });
+
+    let mut holder = TcpStream::connect(&sat_host).expect("connect holder");
     holder
         .set_read_timeout(Some(Duration::from_secs(3)))
         .expect("holder timeout");
     let keepalive_req = format!(
-        "GET /status HTTP/1.1\r\nHost: {host_str}\r\nAuthorization: Bearer {SHARED_BEARER}\r\n\r\n"
+        "GET /status HTTP/1.1\r\nHost: {sat_host}\r\nAuthorization: Bearer {SHARED_BEARER}\r\n\r\n"
     );
     holder
         .write_all(keepalive_req.as_bytes())
@@ -653,14 +697,23 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     let hn = holder.read(&mut hold_buf).expect("holder read 200");
     assert!(String::from_utf8_lossy(&hold_buf[..hn]).contains("HTTP/1.1 200 OK"));
 
-    // While holder keeps the single slot open, a 2nd connection hits Saturated -> 503!
-    let sat_resp = send_and_read_all(&host_str, keepalive_req.as_bytes());
+    // While holder keeps the single slot open, a 2nd connection hits Saturated -> immediate 503
+    // emitted on accept with zero worker thread spawned (read directly without sending unread
+    // bytes into a closing socket so Windows Winsock delivers a clean FIN instead of RST).
+    let mut sat_sock = TcpStream::connect(&sat_host).expect("connect saturated peer");
+    sat_sock
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("sat read timeout");
+    let mut sat_buf = Vec::new();
+    let _ = sat_sock.read_to_end(&mut sat_buf);
+    let sat_resp = String::from_utf8_lossy(&sat_buf).into_owned();
     assert!(
         sat_resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
         "expected immediate 503 when saturated, got `{sat_resp:?}`"
     );
     assert!(sat_resp.contains("Connection: close\r\n"));
     assert!(sat_resp.contains("X-Content-Type-Options: nosniff\r\n"));
+    drop(sat_sock);
 
     // Close holder to free the RAII slot and prove immediate recovery.
     let _ = holder.shutdown(Shutdown::Both);
@@ -674,10 +727,10 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
                 "GET /status HTTP/1.1\r\nHost: {h}\r\n",
                 "Authorization: Bearer {t}\r\nConnection: close\r\n\r\n"
             ),
-            h = host_str,
+            h = sat_host,
             t = SHARED_BEARER
         );
-        let resp = send_and_read_all(&host_str, req_close.as_bytes());
+        let resp = send_and_read_all(&sat_host, req_close.as_bytes());
         if resp.starts_with("HTTP/1.1 200 OK\r\n") {
             recovered = true;
             break;
@@ -686,10 +739,9 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     }
     assert!(recovered, "gateway must recover cleanly after slot release");
 
-    shutdown.request_shutdown();
-    let stats = server.join().expect("veto server must join cleanly");
-    assert_eq!(stats.workers_joined, stats.accepted_connections);
-    assert!(stats.saturated_rejections >= 1);
-    assert_eq!(stats.rejections_emitted, veto_cases.len() + 1);
-    assert_eq!(stats.requests_handled, 2);
+    sat_shutdown.request_shutdown();
+    let sat_stats = sat_server.join().expect("sat server must join cleanly");
+    assert_eq!(sat_stats.workers_joined, sat_stats.accepted_connections);
+    assert!(sat_stats.saturated_rejections >= 1);
+    assert_eq!(sat_stats.requests_handled, 2);
 }

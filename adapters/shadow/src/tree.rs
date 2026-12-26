@@ -852,6 +852,38 @@ impl PublicShadowTree {
         }
     }
 
+    /// Scans recorded public nodes without allocation to summarize expansion, pruning, depth,
+    /// external context injection, and hard veto counts for hot-path public telemetry.
+    #[inline]
+    #[must_use]
+    pub(crate) fn scan_public_telemetry_stats(&self) -> (u16, u16, u8, bool, bool) {
+        let mut pruned_nodes = 0u16;
+        let mut max_depth = 0u8;
+        let mut any_context_injected = false;
+        let mut any_security_veto = false;
+        for rec in self.nodes.iter().take(self.len as usize) {
+            if !rec.prune_reason.is_active() {
+                pruned_nodes = pruned_nodes.saturating_add(1);
+            }
+            if rec.depth > max_depth {
+                max_depth = rec.depth;
+            }
+            if rec.context_injected {
+                any_context_injected = true;
+            }
+            if rec.is_vetoed || rec.prune_reason == PruneReason::SecurityVeto {
+                any_security_veto = true;
+            }
+        }
+        (
+            self.len,
+            pruned_nodes,
+            max_depth,
+            any_context_injected,
+            any_security_veto,
+        )
+    }
+
     /// Irreversibly escalates this public tree into a [`ConfinedShadowTree`] by value:
     /// - Consumes `self` so the public handle cannot be reused after escalation.
     /// - Downgrades the active [`ExpansionBudget`] to conservative non-cached `Confined` bounds.

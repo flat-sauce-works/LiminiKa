@@ -53,8 +53,8 @@ use liminika_runtime::{
     DecayUnitSec, HashAlgorithm, HumanExportWitness, IntegrityPolicy, KernelInput,
     LACUNA_CODE_INTERIOR, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore,
     MapFilter, PersistenceMode, RawSlotStore, RootDomain, SEAL_SCHEME_XCHACHA20_POLY1305,
-    ScopeFrame, ShadowBranchRequest, ShadowStepRequest, SimulationProbe, SlotHealth, SlotId,
-    SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceId, StateLoadExpectation,
+    ScopeFrame, ScopeMasks, ShadowBranchRequest, ShadowStepRequest, SimulationProbe, SlotHealth,
+    SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceId, StateLoadExpectation,
     StateSealCipher, StaticTelemetrySource, StepBudget, TelemetryScope, TraceCodecError,
     VerifyError, WallClockSec, compute_space_binding_blake3, seal_slot_bytes,
     unseal_level2_replay_snapshot, unseal_slot_bytes,
@@ -176,12 +176,11 @@ fn step_runtime_for_clearances(
     } else {
         0b0001
     };
-    input.scope = ScopeFrame {
-        focal_mask: read_mask,
-        read_mask,
-        write_mask: request_write_mask,
-        reserved: 0,
-    };
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: read_mask,
+        read: read_mask,
+        write: request_write_mask,
+    });
     for obs in input.observations.iter_mut().take(3) {
         *obs = PortObservation {
             locality_sig: sig,
@@ -389,12 +388,11 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         )
         .expect("public tension probe 2");
     let mut sh_in = KernelInput::empty();
-    sh_in.scope = ScopeFrame {
-        focal_mask: 0b01,
-        read_mask: 0b01,
-        write_mask: 0,
-        reserved: 0,
-    };
+    sh_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     sh_in.observations[0].locality_sig = 0x11_22_33_44;
     sh_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     sh_in.observations[0].confidence_q7 = 100;

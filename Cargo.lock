@@ -300,6 +300,7 @@ dependencies = [
  "liminika-platform-net",
  "liminika-platform-process",
  "liminika-runtime",
+ "liminika-shadow",
  "liminika-spec",
 ]
 

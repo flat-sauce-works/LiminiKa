@@ -6,9 +6,9 @@
 //! (`0 float`, `0` OS I/O, `0 unsafe`).
 
 use liminika_liminal::{
-    Lacuna, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, Q7_FAULT_BIT, Q7_MAX,
-    Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK, ScopeFrame, ScopeMasks, Unclassified,
-    restrict_blocks_egress,
+    Lacuna, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, Q7_FAULT_BIT, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK,
+    ScopeFrame, ScopeMasks, Unclassified, restrict_blocks_egress,
 };
 
 use crate::error::ShadowSearchError;
@@ -184,6 +184,22 @@ impl ObservationSignal {
     pub const fn is_confidential(&self) -> bool {
         (self.policy_tag & (POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)) != 0
             || restrict_blocks_egress(self.restrict_mask)
+    }
+
+    /// Stamps `POLICY_TAG_UNTRUSTED_IN` onto this public signal so downstream `Lv.1` junctions and
+    /// `SealedConstraintHandle` guards treat external ingress as untrusted fail-closed.
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_untrusted_in(mut self) -> Self {
+        self.policy_tag |= POLICY_TAG_UNTRUSTED_IN;
+        self
+    }
+
+    /// Returns `true` when `POLICY_TAG_UNTRUSTED_IN` is set on this signal.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_untrusted_in(&self) -> bool {
+        (self.policy_tag & POLICY_TAG_UNTRUSTED_IN) != 0
     }
 
     /// Classifies this signal through `Lv.0` [`Unclassified`] into `(Lacuna, RouteDirective)`.

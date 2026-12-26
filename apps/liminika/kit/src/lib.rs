@@ -7,9 +7,11 @@
 //! Organized into orthogonal feature profiles so WASM-compatible portable workflows stay cleanly
 //! decoupled from OS platform layers and optional inference clients:
 //! - `--no-default-features` (`wasm32-unknown-unknown` compatible, `0` external deps, `0`
-//!   `platform/*`, `0` LLM): [`broadcast`], pure [`verify_replay`] map renderers, [`error`], and
+//!   `platform/*`, `0` LLM): [`broadcast`], pure [`verify_replay`] map renderers, [`error`],
 //!   [`gateway`] (colorless inbound port, independent security boundary, and pure `Read`/`Write`
-//!   HTTP/1.1 Keep-Alive/SSE reference engine with [`gateway::MemoryGatewayPort`]).
+//!   HTTP/1.1 Keep-Alive/SSE reference engine with [`gateway::MemoryGatewayPort`]), and
+//!   [`shadow_board`] (6-stage colorless ablation composite board, pure NDJSON telemetry
+//!   formatter/sink port, and non-LLM `PureShadow` gateway handler).
 //! - `native`: adds `platform/{fs,crypto,process}` for `session`, `slot_seal`, and disk/AEAD
 //!   [`verify_replay`] workflows (`0` LLM, `0` net).
 //! - `serve`: adds `platform/net` for `gateway::LoopbackGatewayPort` physical loopback serving
@@ -34,6 +36,9 @@ pub mod local_llama;
 /// Facade 1: Blueprint/package/keygen/hash workflows and persistent runtime bootstrap (`feature = "native"`).
 #[cfg(feature = "native")]
 pub mod session;
+/// Colorless WASM-compatible `Shadow` composite board, 6-stage ablation profile, pure NDJSON
+/// telemetry formatter/sink port, and non-LLM `PureShadow` gateway handler.
+pub mod shadow_board;
 /// Facade 2: Per-File Slot Seal (`LMSL`) physical pipeline operations (`feature = "native"`).
 #[cfg(feature = "native")]
 pub mod slot_seal;
@@ -47,6 +52,7 @@ pub use self::gateway::*;
 pub use self::local_llama::*;
 #[cfg(feature = "native")]
 pub use self::session::*;
+pub use self::shadow_board::*;
 #[cfg(feature = "native")]
 pub use self::slot_seal::*;
 pub use self::verify_replay::*;

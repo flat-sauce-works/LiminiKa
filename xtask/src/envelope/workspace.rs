@@ -723,9 +723,9 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     crate_entry! {
         "apps/liminika/kit", "liminika-kit", "liminika_kit", "AppKit", "App Kit", AppShell,
         allowed_internal_deps: &[
-            "liminika-spec", "liminika-runtime", "liminika-llm", "liminika-platform-fs",
-            "liminika-platform-crypto", "liminika-platform-net", "liminika-platform-process",
-            "liminika-llama",
+            "liminika-spec", "liminika-runtime", "liminika-shadow", "liminika-llm",
+            "liminika-platform-fs", "liminika-platform-crypto", "liminika-platform-net",
+            "liminika-platform-process", "liminika-llama",
         ],
         zero_external_deps_transitive: false, zero_fs: false,
         wasm_compatible: true, wasm_no_default_features: true,

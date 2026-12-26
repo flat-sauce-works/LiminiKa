@@ -83,7 +83,7 @@ pub use liminika_kernel::{KernelInput, StepBudget};
 pub use liminika_liminal::{
     AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_SECRET, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    ScopeFrame,
+    ScopeFrame, ScopeMasks,
 };
 
 pub use self::broker::*;
