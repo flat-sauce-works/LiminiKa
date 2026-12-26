@@ -6,9 +6,9 @@
 //! [`CircularLayer`] rings (`0 = Envelope`, `1 = System R0`, `2 = System R1`, `3 = System R2`).
 //!
 //! Tracks strictly true architectural boundaries (`BOUNDARY_CELL_MIN_LEAVES..=MACRO_CELL_MAX_LEAVES`),
-//! never per-function noise. Leaf IDs (`CELL-01..CELL-37`) and `#cell-...` anchor slugs are
+//! never per-function noise. Leaf IDs (`CELL-01..CELL-39`) and `#cell-...` anchor slugs are
 //! permanently immutable audit coordinates orthogonal to their spatial [`CellFoldPath`], so future
-//! cells (`CELL-38+`) fold cleanly into any branch without renumbering existing cells.
+//! cells (`CELL-40+`) fold cleanly into any branch without renumbering existing cells.
 
 use crate::envelope::invariants::{CircularSegment, EnvelopeBranch};
 use crate::envelope::workspace::CircularLayer;
@@ -280,12 +280,13 @@ const F_CLI_SP: &str = "apps/liminika/cli/tests/spec_and_package.rs";
 const F_CLI_PERM: &str = "apps/liminika/cli/tests/permit_enforcement_e2e.rs";
 const F_KIT_E2E: &str = "apps/liminika/kit/tests/kit_five_facades_e2e.rs";
 const F_KIT_GW: &str = "apps/liminika/kit/tests/gateway_contract_and_tcp_e2e.rs";
+const F_KIT_VC: &str = "apps/liminika/kit/tests/verify_conformance_controls.rs";
 const F_LLAMA_PE: &str = "apps/liminika/llama/tests/permit_egress_e2e.rs";
 const F_LLAMA_SA: &str = "apps/liminika/llama/tests/stream_arbiter_pipeline.rs";
 const F_LLAMA_FI: &str = "apps/liminika/llama/tests/fault_injection_and_confinement.rs";
 const F_LLAMA_WR: &str = "apps/liminika/llama/tests/wire_replay.rs";
 
-/// Curated true architectural boundary cells (`38` cells across all 4 circular layers,
+/// Curated true architectural boundary cells (`39` cells across all 4 circular layers,
 /// 5 ring segments, and 4 deterministic Envelope branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     // --- Layer 0: Envelope (MC-ENV-0 @ 0.0) ---
@@ -732,5 +733,17 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         + (F_KIT_GW, "gateway_real_loopback_tcp_keepalive_sse_parity_and_clean_shutdown_e2e"),
         - (F_KIT_GW, "gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_saturation_e2e"),
+    ),
+    cell!(
+        "CELL-39", "cell-app-kit-shadow-three-mode-conformance",
+        "App Kit Shadow Three-Mode Composition & Dynamic Conformance Engine",
+        R2Physical / Law @ (SystemR2, 1, 3), "Realize (R2)", "Verify", "liminika-kit",
+        "3 modes (control/telemetry/verify), 3+1 targets, 0-bit NI, ddmin 1-minimal, 0 host path",
+        concat!(
+            "Admits deterministic WASM/native conformance suites across downward and upward targets; ",
+            "shrinks and reports broken invariants fail-closed with zero canary or host-path leakage"
+        ),
+        + (F_KIT_VC, "pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution"),
+        - (F_KIT_VC, "pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_reports"),
     ),
 ];

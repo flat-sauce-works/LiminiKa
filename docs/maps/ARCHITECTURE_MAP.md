@@ -32,10 +32,10 @@ flowchart TD
   end
   subgraph Apps["apps/liminika/ (Official Application Shells)"]
     AppCli["App CLI liminika-cli<br/>(std, 0 unsafe, 0 float, 0 ext deps, 2284 prod LOC)"]
-    AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, 0 ext deps, 10157 prod LOC)"]
+    AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, 0 ext deps, 11148 prod LOC)"]
     AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 1900 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 26604 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 26851 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -108,10 +108,10 @@ flowchart TD
 | Platform Layer (`platform/`) | `Realization` | Platform Net | `liminika-platform-net` | `platform/net` | 1488 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
 | Platform Layer (`platform/`) | `Realization` | Platform Process | `liminika-platform-process` | `platform/process` | 1224 | 0 | `std`, `0 unsafe`, `0 float` |
 | Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 2284 | 0 | `std`, `0 unsafe`, `0 float` |
-| Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 10157 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
+| Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 11148 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 1900 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
-| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 26604 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **18 crates** | — | **119377** | — | Unidirectional 3-tier DAG verified |
+| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 26851 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **18 crates** | — | **120615** | — | Unidirectional 3-tier DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
@@ -148,7 +148,7 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | :--- | :--- | ---: |
 | `Envelope` | `archive/eval` | 25 |
 | `Envelope` | `archive/fixtures` | 5 |
-| `Envelope` | `docs/guides` | 5 |
+| `Envelope` | `docs/guides` | 6 |
 | `Envelope` | `docs/maps` | 5 |
 | `Envelope` | `docs/paper` | 3 |
 | `Envelope` | `docs/specs` | 3 |
@@ -170,11 +170,11 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R1 (Interpretation)` | `r1/shadow` | 18 |
 | `System R1 (Interpretation)` | `r1/spec` | 6 |
 | `System R2 (Realization)` | `app/cli` | 16 |
-| `System R2 (Realization)` | `app/kit` | 36 |
+| `System R2 (Realization)` | `app/kit` | 37 |
 | `System R2 (Realization)` | `app/llama` | 15 |
 | `System R2 (Realization)` | `app/models` | 1 |
 | `System R2 (Realization)` | `r2/crypto` | 2 |
 | `System R2 (Realization)` | `r2/fs` | 5 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 4 |
-| **Total** | **31 circular paths** | **401** |
+| **Total** | **31 circular paths** | **403** |

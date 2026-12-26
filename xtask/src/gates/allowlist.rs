@@ -20,12 +20,13 @@ use crate::envelope::{
     ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_FFI_UNSAFE_FILES, BOUNDARY_CELLS,
     DESIGN_RATIONALE_REL_PATH, EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES,
     INVARIANT_OBLIGATIONS, MAX_DECLASSIFY_CALLS, MAX_FFI_UNSAFE_BLOCKS, MAX_SEMANTIC_EXCEPTIONS,
-    NecessityProof, SEMANTIC_EXCEPTIONS, SemanticExceptionSpec, WORKSPACE_CRATES, WorkspaceTier,
+    NecessityProof, SEMANTIC_EXCEPTIONS, SHADOW_GUIDE_REL_PATH, SemanticExceptionSpec,
+    WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::gates::constitution::prod_source_has_declassify_call;
 use crate::gates::verification::verify_rust_test_anchor_in_parsed;
 use crate::scanner::{
-    RepoTree, RustIr, contains_exact_ident, extract_rust_const_u64_array,
+    ParsedRustFile, RepoTree, RustIr, contains_exact_ident, extract_rust_const_u64_array,
     extract_rust_enum_variant_count, parse_manifest_deps,
 };
 
@@ -520,6 +521,139 @@ pub fn check_allowlist_and_semantic_exceptions(repo_root: &Path, tree: &RepoTree
     violations
 }
 
+/// Pure FK-JOIN verifier coupling static `INV-NN` obligations with the dynamic conformance engine
+/// (`InvariantCheckKind`), CLI target labels (`runtime`/`shadow`/`gateway`), and
+/// `docs/guides/shadow.md` documentation.
+pub fn audit_dynamic_conformance_fk_join(
+    verify_mod: &ParsedRustFile,
+    verify_cli_src: &str,
+    shadow_guide_md: &str,
+    valid_invs: &BTreeSet<&str>,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let variant_count = match extract_rust_enum_variant_count(
+        &verify_mod.source,
+        &verify_mod.ir,
+        "InvariantCheckKind",
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            violations.push(format!("Dynamic conformance FK-JOIN gate: {e}"));
+            return violations;
+        }
+    };
+
+    let mut mapped_invs: BTreeSet<&str> = BTreeSet::new();
+    for line in verify_mod.source.lines() {
+        for inv_id in extract_prefixed_id_tokens(line, "INV-") {
+            if !valid_invs.contains(inv_id) {
+                violations.push(format!(
+                    "Dynamic conformance FK-JOIN gate: unknown invariant `{inv_id}` in \
+                     apps/liminika/kit/src/shadow/verify/mod.rs (not in INVARIANT_OBLIGATIONS)"
+                ));
+            } else if line.contains(&format!("\"{inv_id}\"")) {
+                mapped_invs.insert(inv_id);
+            }
+        }
+    }
+    if mapped_invs.len() < variant_count {
+        violations.push(format!(
+            "Dynamic conformance FK-JOIN gate: InvariantCheckKind has {variant_count} variants \
+             but only {} distinct quoted `INV-NN` mappings were found in verify/mod.rs",
+            mapped_invs.len()
+        ));
+    }
+
+    for target_label in ["runtime", "shadow", "gateway"] {
+        let quoted = format!("\"{target_label}\"");
+        if !verify_mod.source.contains(&quoted) {
+            violations.push(format!(
+                "Dynamic conformance FK-JOIN gate: built-in target `{target_label}` missing from \
+                 verify/mod.rs"
+            ));
+        }
+        if !verify_cli_src.contains(target_label) {
+            violations.push(format!(
+                "Dynamic conformance FK-JOIN gate: built-in target `{target_label}` missing from \
+                 apps/liminika/cli/src/verify_conformance.rs"
+            ));
+        }
+        if !shadow_guide_md.contains(target_label) {
+            violations.push(format!(
+                "Dynamic conformance FK-JOIN gate: built-in target `{target_label}` missing from \
+                 {SHADOW_GUIDE_REL_PATH}"
+            ));
+        }
+    }
+    for required_doc_sym in [
+        "VerifyTargetPort",
+        "ShadowLlamaBridgeTarget",
+        "verify --conformance",
+    ] {
+        if !shadow_guide_md.contains(required_doc_sym) {
+            violations.push(format!(
+                "Dynamic conformance FK-JOIN gate: `{SHADOW_GUIDE_REL_PATH}` missing required \
+                 conformance reference `{required_doc_sym}`"
+            ));
+        }
+    }
+    violations
+}
+
+/// Runs read-only FK-JOIN anchor freshness checks on `docs/guides/shadow.md` (relative links,
+/// `CELL-NN`, `INV-NN`, pure LF) and cross-checks static `INV-NN` <-> dynamic
+/// `InvariantCheckKind` and target labels across `kit`, `cli`, and `docs/guides/shadow.md`.
+pub fn check_shadow_guide_and_conformance_fk_join(
+    repo_root: &Path,
+    tree: &RepoTree,
+) -> Vec<String> {
+    let path = repo_root.join(SHADOW_GUIDE_REL_PATH);
+    let Ok(raw_guide) = fs::read_to_string(&path) else {
+        return vec![format!(
+            "Shadow guide FK-JOIN gate: missing `{SHADOW_GUIDE_REL_PATH}`"
+        )];
+    };
+    let mut violations = Vec::new();
+    if raw_guide.contains('\r') {
+        violations.push(format!(
+            "Shadow guide FK-JOIN gate: `{SHADOW_GUIDE_REL_PATH}` contains CR (`\\r`)"
+        ));
+    }
+    let valid_cells: BTreeSet<&str> = BOUNDARY_CELLS.iter().map(|c| c.id).collect();
+    let valid_invs: BTreeSet<&str> = INVARIANT_OBLIGATIONS.iter().map(|i| i.id).collect();
+    let base_dir = path.parent().unwrap_or(repo_root);
+    violations.extend(audit_design_rationale_links_and_tokens(
+        &raw_guide,
+        SHADOW_GUIDE_REL_PATH,
+        base_dir,
+        &valid_cells,
+        &valid_invs,
+    ));
+
+    let verify_mod_rel = "apps/liminika/kit/src/shadow/verify/mod.rs";
+    let verify_cli_rel = "apps/liminika/cli/src/verify_conformance.rs";
+    match (
+        tree.parsed_rust(repo_root, verify_mod_rel),
+        tree.parsed_rust(repo_root, verify_cli_rel),
+    ) {
+        (Ok(verify_mod), Ok(verify_cli)) => {
+            violations.extend(audit_dynamic_conformance_fk_join(
+                &verify_mod,
+                &verify_cli.source,
+                &raw_guide,
+                &valid_invs,
+            ));
+        }
+        (Err(e), _) => violations.push(format!(
+            "Dynamic conformance FK-JOIN gate: failed to read `{verify_mod_rel}`: {e}"
+        )),
+        (_, Err(e)) => violations.push(format!(
+            "Dynamic conformance FK-JOIN gate: failed to read `{verify_cli_rel}`: {e}"
+        )),
+    }
+    violations
+}
+
 /// Runs read-only FK-JOIN anchor freshness checks on `docs/guides/design_rationale.md`
 /// (relative links, `CELL-NN` tokens, `INV-NN` tokens, and LF check; sentinel freshness runs
 /// alongside generated map freshness).
@@ -552,7 +686,6 @@ pub fn check_design_rationale_fk_join(repo_root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::ParsedRustFile;
 
     #[test]
     fn static_zero_use_ratchet_detects_unused_capabilities_and_deps_and_accepts_live_uses() {
@@ -767,5 +900,52 @@ mod tests {
         );
         assert!(drift_caps.iter().any(|h| h.contains("CELL-04")));
         assert!(drift_caps.iter().any(|h| h.contains("CELL-29")));
+    }
+
+    #[test]
+    fn shadow_conformance_fk_join_catches_unknown_inv_target_and_doc_drift() {
+        let valid_invs: BTreeSet<&str> = INVARIANT_OBLIGATIONS.iter().map(|i| i.id).collect();
+        let good_mod = ParsedRustFile::from_source(
+            concat!(
+                "pub enum InvariantCheckKind { A, B, C }\n",
+                "impl InvariantCheckKind {\n",
+                "  pub const fn invariant_id(self) -> &'static str {\n",
+                "    match self { Self::A => \"INV-09\", Self::B => \"INV-10\", Self::C => \"INV-08\" }\n",
+                "  }\n",
+                "}\n",
+                "const T: [&str; 3] = [\"runtime\", \"shadow\", \"gateway\"];\n",
+            )
+            .to_string(),
+        );
+        let good_cli = "expected runtime|shadow|gateway|all";
+        let good_doc = "VerifyTargetPort runtime shadow gateway ShadowLlamaBridgeTarget \
+                        verify --conformance";
+        assert!(
+            audit_dynamic_conformance_fk_join(&good_mod, good_cli, good_doc, &valid_invs)
+                .is_empty()
+        );
+
+        let bad_mod = ParsedRustFile::from_source(
+            concat!(
+                "pub enum InvariantCheckKind { A, B, C }\n",
+                "const BAD: &str = \"INV-99\";\n",
+                "const T: [&str; 2] = [\"runtime\", \"shadow\"];\n",
+            )
+            .to_string(),
+        );
+        let bad_hits =
+            audit_dynamic_conformance_fk_join(&bad_mod, "runtime|shadow", "short doc", &valid_invs);
+        assert!(bad_hits.iter().any(|h| h.contains("INV-99")));
+        assert!(
+            bad_hits
+                .iter()
+                .any(|h| h.contains("distinct quoted `INV-NN`"))
+        );
+        assert!(bad_hits.iter().any(|h| h.contains("`gateway` missing")));
+        assert!(
+            bad_hits
+                .iter()
+                .any(|h| h.contains("ShadowLlamaBridgeTarget"))
+        );
     }
 }

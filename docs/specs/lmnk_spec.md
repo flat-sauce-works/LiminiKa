@@ -175,4 +175,8 @@ cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.p
 cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \
   --out hierarchy.lmnkp
 cargo run --locked -p liminika-cli -- verify hierarchy.lmnkp
+
+# 5. Serve the non-LLM Shadow gateway on loopback or run dynamic conformance checks
+cargo run --locked -p liminika-cli -- serve --shadow --bind 127.0.0.1:0 --generate-bearer-file dev.token --max-requests 4 --json
+cargo run --locked -p liminika-cli -- verify --conformance --target all --seeds 16 --steps 16 --json
 ```

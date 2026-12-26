@@ -15,6 +15,10 @@
 pub mod format;
 /// Built-in WASM `MemoryGatewayPort` conformance target (`VerifyTargetPort`).
 pub mod gateway_target;
+/// Upward `feature = "llama"` `Shadow` x `LlamaSidecarClient` conformance target
+/// (`VerifyTargetPort`, `0` float, `0` OS I/O, deterministic mock `StreamTransport`).
+#[cfg(feature = "llama")]
+pub mod llama_target;
 /// Built-in `ShadowCompositeBoard` conformance target (`VerifyTargetPort`).
 pub mod shadow_target;
 /// Built-in `Runtime` conformance target and shared helpers (`VerifyTargetPort`).
@@ -32,6 +36,8 @@ pub use liminika_shadow::{
 
 pub use self::format::*;
 pub use self::gateway_target::*;
+#[cfg(feature = "llama")]
+pub use self::llama_target::*;
 pub use self::shadow_target::*;
 pub use self::targets::*;
 
@@ -152,6 +158,13 @@ pub enum InvariantCheckKind {
 }
 
 impl InvariantCheckKind {
+    /// Exhaustive ordered list of all three conformance invariant check classes.
+    pub const ALL: [Self; 3] = [
+        Self::ZeroBitNonInterference,
+        Self::MirrorReplayDeterminism,
+        Self::FailClosedConfinement,
+    ];
+
     /// Static lowercase ASCII identifier emitted in Schema v1 failure reports.
     #[inline(always)]
     #[must_use]
@@ -160,6 +173,17 @@ impl InvariantCheckKind {
             Self::ZeroBitNonInterference => "zero_bit_non_interference",
             Self::MirrorReplayDeterminism => "mirror_replay_determinism",
             Self::FailClosedConfinement => "fail_closed_confinement",
+        }
+    }
+
+    /// Primary static envelope invariant identifier (`INV-NN`) governed by this check class.
+    #[inline(always)]
+    #[must_use]
+    pub const fn invariant_id(self) -> &'static str {
+        match self {
+            Self::ZeroBitNonInterference => "INV-09",
+            Self::MirrorReplayDeterminism => "INV-10",
+            Self::FailClosedConfinement => "INV-08",
         }
     }
 }

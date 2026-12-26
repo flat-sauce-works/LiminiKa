@@ -168,13 +168,13 @@ where
     }
 }
 
-fn run_cmd_checked(
+fn run_cmd_capture_stdout(
     bin: &std::ffi::OsStr,
     args: &[&str],
     cwd: &Path,
     envs: &[(&str, &str)],
     remove_rustflags: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let mut cmd = Command::new(bin);
     cmd.args(args).current_dir(cwd);
     if remove_rustflags {
@@ -186,8 +186,8 @@ fn run_cmd_checked(
     let output = cmd
         .output()
         .map_err(|e| format!("failed to launch `{}`: {e}", bin.to_string_lossy()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: String = format!("{stdout}{stderr}")
             .lines()
@@ -199,6 +199,36 @@ fn run_cmd_checked(
             .collect::<Vec<_>>()
             .join("\n");
         return Err(format!("exit {:?}\n{tail}", output.status.code()));
+    }
+    Ok(stdout)
+}
+
+fn run_cmd_checked(
+    bin: &std::ffi::OsStr,
+    args: &[&str],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    remove_rustflags: bool,
+) -> Result<(), String> {
+    run_cmd_capture_stdout(bin, args, cwd, envs, remove_rustflags).map(|_| ())
+}
+
+fn verify_conformance_json_output(stdout: &str) -> Result<(), String> {
+    let compact: String = stdout
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    if !compact.contains("\"ok\":true") {
+        return Err(format!(
+            "conformance JSON did not report `\"ok\":true`: {}",
+            stdout.trim()
+        ));
+    }
+    if !compact.contains("\"command\":\"verify_conformance\"") {
+        return Err(format!(
+            "conformance JSON missing `\"command\":\"verify_conformance\"`: {}",
+            stdout.trim()
+        ));
     }
     Ok(())
 }
@@ -663,6 +693,37 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         },
     );
 
+    run_step(
+        &mut results,
+        "dynamic Shadow conformance (liminika verify --conformance)",
+        || {
+            let cargo = cargo_bin();
+            let stdout = run_cmd_capture_stdout(
+                &cargo,
+                &[
+                    "run",
+                    "--locked",
+                    "-p",
+                    "liminika-cli",
+                    "--",
+                    "verify",
+                    "--conformance",
+                    "--target",
+                    "all",
+                    "--seeds",
+                    "8",
+                    "--steps",
+                    "16",
+                    "--json",
+                ],
+                root,
+                &[],
+                false,
+            )?;
+            verify_conformance_json_output(&stdout)
+        },
+    );
+
     if opts.full {
         run_full_deep_checks(root, &mut results);
     }
@@ -860,5 +921,18 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("--ci-local"))
         );
+    }
+
+    #[test]
+    fn conformance_json_output_validator_accepts_ok_and_rejects_failures() {
+        let good = "{\n  \"schema_version\": 1,\n  \"ok\": true,\n  \
+                    \"command\": \"verify_conformance\"\n}\n";
+        assert!(verify_conformance_json_output(good).is_ok());
+
+        let fail_json = "{\"schema_version\":1,\"ok\":false,\"command\":\"verify_conformance\"}";
+        assert!(verify_conformance_json_output(fail_json).is_err());
+
+        let wrong_cmd = "{\"schema_version\":1,\"ok\":true,\"command\":\"verify_package\"}";
+        assert!(verify_conformance_json_output(wrong_cmd).is_err());
     }
 }

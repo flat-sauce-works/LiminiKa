@@ -26,7 +26,10 @@ mod wire_audit;
 
 use std::path::Path;
 
-use self::allowlist::{check_allowlist_and_semantic_exceptions, check_design_rationale_fk_join};
+use self::allowlist::{
+    check_allowlist_and_semantic_exceptions, check_design_rationale_fk_join,
+    check_shadow_guide_and_conformance_fk_join,
+};
 use self::axioms::check_envelope_axioms;
 use self::boundary_coverage::check_external_boundary_coverage;
 pub use self::c_header_parity::check_c_header_constant_parity;
@@ -92,6 +95,7 @@ pub fn run_checks_with_tree(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     violations.extend(check_allowlist_and_semantic_exceptions(repo_root, tree));
     violations.extend(check_platform_and_app_axiom_guards(repo_root, tree));
     violations.extend(check_design_rationale_fk_join(repo_root));
+    violations.extend(check_shadow_guide_and_conformance_fk_join(repo_root, tree));
     violations
 }
 

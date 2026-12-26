@@ -1252,7 +1252,7 @@ jobs:
             .iter()
             .find(|c| c.owning_crate == "liminika-runtime")
             .expect("runtime cell");
-        rt_shallow.id = "CELL-38";
+        rt_shallow.id = next_id;
         rt_shallow.anchor_id = "cell-runtime-prefix-collision";
         rt_shallow.fold_path = CellFoldPath::d3(CircularLayer::SystemR1, 1, 0);
         d4_prefix_bad.push(rt_shallow);
@@ -1303,7 +1303,7 @@ jobs:
 
         let mut dup_leaf = BOUNDARY_CELLS.to_vec();
         let mut fifth = dup_leaf[0];
-        fifth.id = "CELL-38";
+        fifth.id = next_id;
         dup_leaf.push(fifth);
         assert!(
             audit_macro_cell_tree(MACRO_CELLS, &dup_leaf)

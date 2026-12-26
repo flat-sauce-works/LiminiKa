@@ -708,11 +708,21 @@ jobs:
           cargo test --locked -p liminika-kit --no-default-features --features native
           cargo nextest run --locked --workspace --all-targets --all-features
 
+      - name: Run focused --release soak, env-resilience & verify --conformance checks (weekly stable)
+        run: |
+          ulimit -s 16384 || true
+          cargo test --locked --release -p liminika-llm --lib json_event
+          cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
+          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
+          cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
+          cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
+
       - name: Run focused --release soak, env-resilience & verify --conformance checks (Linux)
         if: runner.os == 'Linux'
         run: |
           ulimit -s 16384 || true
           cargo test --locked --release -p liminika-llm --lib json_event
+          cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
           cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
           cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
@@ -745,6 +755,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --release -p liminika-llm --lib json_event
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -820,10 +832,20 @@ jobs:
           cargo test --locked -p liminika-kit --no-default-features --features native
           cargo nextest run --locked --workspace --all-targets --all-features
 
+      - name: Run focused --release soak, env-resilience & verify --conformance checks (weekly stable)
+        run: |
+          ulimit -s 16384 || true
+          cargo test --locked --release -p liminika-llm --lib json_event
+          cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
+          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
+          cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
+          cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
+
       - name: Run focused --release soak, env-resilience & verify --conformance checks (macOS)
         run: |
           ulimit -s 16384 || true
           cargo test --locked --release -p liminika-llm --lib json_event
+          cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
           cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
           cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
@@ -1010,6 +1032,15 @@ jobs:
           cargo test --locked -p liminika-kit --no-default-features --features serve
           cargo test --locked -p liminika-kit --no-default-features --features native
           cargo nextest run --locked --workspace --all-targets --all-features
+
+      - name: Run focused --release soak, env-resilience & verify --conformance checks (weekly stable)
+        run: |
+          ulimit -s 16384 || true
+          cargo test --locked --release -p liminika-llm --lib json_event
+          cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
+          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
+          cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
+          cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
 
   # =========================================================================
   # 5. SPEC, EXAMPLES & PACKAGE E2E VALIDATION

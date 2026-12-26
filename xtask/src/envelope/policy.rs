@@ -375,6 +375,33 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         required_tokens: &["lychee-action", "--offline"],
         role: "Offline relative Markdown link verification across docs and security policy.",
     },
+    ExternalToolContract {
+        name: "Dynamic Shadow conformance (rust-check-matrix)",
+        ci_job: "rust-check-matrix",
+        required_tokens: &[
+            "verify --conformance --target all",
+            "verify_conformance_controls",
+        ],
+        role: "Seeded dynamic Shadow conformance and 4-pillar controls on Linux and Windows.",
+    },
+    ExternalToolContract {
+        name: "Dynamic Shadow conformance (macos-unified-check)",
+        ci_job: "macos-unified-check",
+        required_tokens: &[
+            "verify --conformance --target all",
+            "verify_conformance_controls",
+        ],
+        role: "Seeded dynamic Shadow conformance and 4-pillar controls on macOS.",
+    },
+    ExternalToolContract {
+        name: "Dynamic Shadow conformance (weekly-stable-rust-check)",
+        ci_job: "weekly-stable-rust-check",
+        required_tokens: &[
+            "verify --conformance --target all",
+            "verify_conformance_controls",
+        ],
+        role: "Weekly latest-stable regression watch for dynamic Shadow conformance.",
+    },
 ];
 
 macro_rules! pairs {

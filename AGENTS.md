@@ -6,7 +6,7 @@
 | :--- | :--- |
 | First orientation / why X exists | [`design_rationale.md`](./docs/guides/design_rationale.md) -> [`ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md) |
 | `R0`/`R1` (`substrate/`, `adapters/`) | [`design_rationale.md`](./docs/guides/design_rationale.md) -> [`lmnk_spec.md`](./docs/specs/lmnk_spec.md) / [`container_spec.md`](./docs/specs/container_spec.md) -> [`BOUNDARY_CELL_MAP.md`](./docs/maps/BOUNDARY_CELL_MAP.md) |
-| `R2` OS/crypto (`platform/`, `apps/`) | [`ALLOWLIST_MAP.md`](./docs/maps/ALLOWLIST_MAP.md) -> [`ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md) |
+| `R2` OS/crypto (`platform/`, `apps/`) | [`ALLOWLIST_MAP.md`](./docs/maps/ALLOWLIST_MAP.md) -> [`shadow.md`](./docs/guides/shadow.md) -> [`ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md) |
 | C-ABI (`substrate/interpretation/ffi/`, `ffi/`) | [`c_abi_spec.md`](./docs/specs/c_abi_spec.md) -> [`ffi/abi_manifest.json`](./ffi/abi_manifest.json) |
 | Tests, CI, `xtask/`, excisions | [`testing.md`](./docs/guides/testing.md) -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md) -> [`EXCISION_MAP.md`](./docs/maps/EXCISION_MAP.md) |
 | Public documentation | [`design_rationale.md`](./docs/guides/design_rationale.md) -> `xtask/src/gates/integrity_audit.rs` -> `cargo xtask --sync-maps` |

@@ -14,6 +14,9 @@ pub const ALLOWLIST_MAP_REL_PATH: &str = "docs/maps/ALLOWLIST_MAP.md";
 /// Canonical path of the shared human + AI design rationale guide (`docs/guides/design_rationale.md`).
 pub const DESIGN_RATIONALE_REL_PATH: &str = "docs/guides/design_rationale.md";
 
+/// Canonical path of the three-mode Shadow guide (`docs/guides/shadow.md`).
+pub const SHADOW_GUIDE_REL_PATH: &str = "docs/guides/shadow.md";
+
 /// Sentinel markers bounding the write-only auto-synced allowlist summary inside
 /// [`DESIGN_RATIONALE_REL_PATH`].
 pub const DESIGN_RATIONALE_SENTINEL_BEGIN: &str = "<!-- BEGIN:AUTO_ALLOWLIST_SUMMARY -->";

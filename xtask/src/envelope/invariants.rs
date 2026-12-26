@@ -338,6 +338,7 @@ const F_CLI_PE: &str = "apps/liminika/cli/tests/state_persistence_e2e.rs";
 const F_CLI_FI: &str = "apps/liminika/cli/tests/state_fault_injection.rs";
 const F_CLI_E2E: &str = "apps/liminika/cli/tests/cli_e2e.rs";
 const F_CLI_OV: &str = "apps/liminika/cli/tests/overlay_package_isolation.rs";
+const F_KIT_VC: &str = "apps/liminika/kit/tests/verify_conformance_controls.rs";
 const F_LLA_FI: &str = "apps/liminika/llama/tests/fault_injection_and_confinement.rs";
 const F_LLA_E2E: &str = "apps/liminika/llama/tests/e2e_adversarial_confinement.rs";
 const F_LLA_SA: &str = "apps/liminika/llama/tests/stream_arbiter_pipeline.rs";
@@ -465,6 +466,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(F_LLM_SC, "slot_cache_partition_isolation_and_path_sanitized_errors"),
             t(F_RT_NI, "public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only"),
             t(F_LLM_SC, "public_sketch_index_and_packer_zero_touch_0_vs_256_confined_items"),
+            t(F_KIT_VC, "pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution"),
+            t(F_KIT_VC, "upward_llama_bridge_target_positive_control_hit_counts_and_suite_determinism"),
             g("declassify_constitution", G_CON),
             t(G_CON, "positive_and_negative_controls_for_declassify_constitution_and_security_errors"),
         ]
@@ -630,12 +633,14 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(G_ALW, "static_zero_use_ratchet_detects_unused_capabilities_and_deps_and_accepts_live_uses"),
             t(G_ALW, "semantic_exception_fk_join_rejects_ghost_symbol_and_cap_overflow"),
             t(G_ALW, "design_rationale_fk_join_catches_broken_links_and_unknown_ids_with_zero_false_positives"),
+            t(G_ALW, "shadow_conformance_fk_join_catches_unknown_inv_target_and_doc_drift"),
             t(G_EXC, "positive_and_negative_controls_for_three_layer_tombstone_gate_and_why_locus"),
             t(G_WIRE, "positive_and_negative_controls_for_wire_contract1_flags_c_errs_and_pod_direction"),
             t(G_DEAD, "positive_and_negative_controls_for_three_bucket_dead_audit"),
             t(G_BC, "positive_and_negative_controls_for_error_variants_and_c_err_macros"),
             t(G_TREE, "positive_and_negative_controls_for_tree_size_ext_git_and_root_audits"),
             t(F_RT_DST, "dst_shrinker_positive_control_reduces_synthetic_failure"),
+            t(F_KIT_VC, "pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_reports"),
             ci("hygiene-and-arch-check"), ci("docs-check"),
         ]
     },

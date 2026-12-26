@@ -96,6 +96,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-featur
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-shadow --no-default-features -j 1
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-llm --no-default-features -j 1
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-default-features -j 1
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-default-features --features serve -j 1
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-default-features --features native -j 1
 ```
 
 ---
@@ -106,8 +108,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-def
 # Full unified workspace and minimal non-LLM / adapter unit, integration, and doc tests
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
+cargo test --locked -p liminika-shadow --no-default-features
 cargo test --locked -p liminika-llm --no-default-features
 cargo test --locked -p liminika-kit --no-default-features
+cargo test --locked -p liminika-kit --no-default-features --features serve
+cargo test --locked -p liminika-kit --no-default-features --features native
 
 # Zero-heap-allocation proofs (0 calls / 0 B on kernel, core, ffi, and runtime nominal turns)
 cargo test --locked -p liminika-kernel --test zero_alloc
@@ -128,9 +133,11 @@ cargo test --locked -p liminika-runtime --test whole_view_dst
 cargo xtask --perf-radar
 cargo xtask --perf-radar --avx2
 
-# Seeded adversarial conformance (`verify --conformance` with automatic ddmin shrinking and Schema v1 report)
-cargo test --locked --release -p liminika-kit --test verify_conformance_controls
-cargo test --locked --release -p liminika-cli --test env_resilience_e2e
+# Seeded dynamic conformance (`verify --conformance`, automatic ddmin shrinking, Schema v1 report; see `docs/guides/shadow.md`)
+cargo test --locked --release -p liminika-llm --lib json_event
+cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
+cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
+cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
 cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
 
 # AVX2 + FMA SIMD auto-vectorization check (x86_64; unset RUSTFLAGS immediately after)
@@ -216,6 +223,6 @@ cd fuzz && cargo +nightly fuzz run lmnkc_container
 ### Three-Layer GitHub Actions CI (`.github/workflows/`)
 
 - **Layer 1 (`ci.yml` — `license-ip-gate` + decoupled `eval-supply-chain-gate`)**: `license-ip-gate` is mandatory on every PR, push, and weekly `schedule:` run (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `archive/fixtures/` / `archive/eval/benchmarks.md` / `adapters/llm/src/pooling/startup_prior_probes.txt`, offline `xtask --check` frozen SHA-256 + envelope audit on scheduled runs, fail-closed `cargo deny --locked` across root `deny.toml`, and `cargo run --locked -p xtask -- --check-copyleft`). `eval-supply-chain-gate` audits `archive/eval/candle_eval/deny.toml` on eval-path changes and scheduled runs without blocking unrelated core PRs.
-- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`, `persist-credentials: false`)**: `hygiene-and-arch-check` (`xtask --fix --check`, dynamic workspace + `archive/eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check` including offline `CITATION.cff` v1.2.0 schema validation and Static Zero-Use Ratchet, and `cargo test --locked -p xtask`), `cpp-build-matrix` (Linux/Windows with `-DLMNK_TEST_SHARED=ON` running C11/C++20/Python CTest, Windows `-G "NMake Makefiles"`, and Linux ASan/UBSan), `rust-check-matrix` (Linux/Windows + 10-crate `wasm32` + `liminika-shadow`/`liminika-llm`/`liminika-kit` `--no-default-features` + AVX2/FMA + rustdoc + Linux `fuzz/` compile check + focused `--release` env-resilience/soak/`verify --conformance` checks), `macos-unified-check` (consolidated macOS Rust incl. 10-crate `wasm32`, `liminika-kit --no-default-features`, focused `--release` env-resilience/`verify --conformance` checks + C11/C++20/Python static & shared CTest), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-shadow`/`liminika-llm`/`liminika-kit` `--no-default-features`), `weekly-stable-rust-check` (`schedule:`-only latest-`stable` fmt/10-crate wasm32/clippy/rustdoc/nextest regression watch), `spec-validation` (`examples/spec/`, BLAKE3 + Ed25519), and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`).
+- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`, `persist-credentials: false`)**: `hygiene-and-arch-check` (`xtask --fix --check`, dynamic workspace + `archive/eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check` including offline `CITATION.cff` v1.2.0 schema validation and Static Zero-Use Ratchet, and `cargo test --locked -p xtask`), `cpp-build-matrix` (Linux/Windows with `-DLMNK_TEST_SHARED=ON` running C11/C++20/Python CTest, Windows `-G "NMake Makefiles"`, and Linux ASan/UBSan), `rust-check-matrix` (Linux/Windows + 10-crate `wasm32` + `liminika-shadow`/`liminika-llm`/`liminika-kit` `--no-default-features` + AVX2/FMA + rustdoc + Linux `fuzz/` compile check + focused `--release` env-resilience/soak/`verify --conformance` checks), `macos-unified-check` (consolidated macOS Rust incl. 10-crate `wasm32`, `liminika-kit --no-default-features`, focused `--release` env-resilience/`verify --conformance` checks + C11/C++20/Python static & shared CTest), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-shadow`/`liminika-llm`/`liminika-kit` `--no-default-features`), `weekly-stable-rust-check` (`schedule:`-only latest-`stable` fmt/10-crate wasm32/clippy/rustdoc/nextest + symmetric focused `--release` soak, `fault_injection_and_confinement`, env-resilience & `verify --conformance` regression watch), `spec-validation` (`examples/spec/`, BLAKE3 + Ed25519), and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`). See also the [Shadow Guide](./shadow.md).
 - **Layer 3 (`autofix.yml` — standalone workflow)**: On-demand `cargo xtask --fix` + `--sync-maps` refresh committing directly for same-repo branches (with `persist-credentials: false` across all workflows and scoped push header) or uploading an `autofix.patch` artifact for external forks.
 - **Supply-Chain Pinning**: Every third-party GitHub Action across `.github/workflows/` is pinned to an immutable 40-character commit SHA (with version tag comments); when upgrading an action, update it to a verified full commit SHA rather than a mutable tag.

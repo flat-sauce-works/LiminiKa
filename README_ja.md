@@ -199,7 +199,7 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
 
 - **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/guides/architecture.md) | [設計根拠・原則 (EN)](./docs/guides/design_rationale.md) | [自動生成ワークスペースマップ](./docs/maps/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/maps/VERIFICATION_MAP.md) | [境界セルマップ](./docs/maps/BOUNDARY_CELL_MAP.md) | [切除履歴マップ](./docs/maps/EXCISION_MAP.md) | [許可リスト・例外マップ](./docs/maps/ALLOWLIST_MAP.md) | [CPU ＆ RTX 4070 実測結果](./archive/eval/benchmarks.md)
 - **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0A00`)](./docs/specs/c_abi_spec.md) | [ABI 契約 IR (`ffi/abi_manifest.json`)](./ffi/abi_manifest.json)
-- **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
+- **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [Shadow ガイド (EN)](./docs/guides/shadow.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)
 
 ---

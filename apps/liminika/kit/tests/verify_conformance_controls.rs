@@ -325,6 +325,19 @@ fn pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_repo
 
 #[test]
 fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
+    assert_eq!(InvariantCheckKind::ALL.len(), 3);
+    assert_eq!(
+        InvariantCheckKind::ZeroBitNonInterference.invariant_id(),
+        "INV-09"
+    );
+    assert_eq!(
+        InvariantCheckKind::MirrorReplayDeterminism.invariant_id(),
+        "INV-10"
+    );
+    assert_eq!(
+        InvariantCheckKind::FailClosedConfinement.invariant_id(),
+        "INV-08"
+    );
     assert_eq!(
         VerifyTargetKind::from_ascii_label("runtime"),
         Some(VerifyTargetKind::Runtime)
@@ -520,4 +533,110 @@ fn pillar3_metamorphic_crlf_over_64_mount_commutativity_and_same_seed_determinis
     assert_eq!(converted.domain_label(), "trace");
     assert_eq!(converted.provenance_label(), "base_drift");
     assert_eq!(converted.why_rejected_mask, 0x03);
+}
+
+#[cfg(feature = "llama")]
+mod upward_llama_bridge_conformance {
+    use super::*;
+    use liminika_kit::{ShadowLlamaBridgeTarget, run_llama_bridge_conformance_suite};
+
+    /// Broken upward target simulating a leaked confined canary or uninvalidated prefix across
+    /// `SyntheticConfinedIntervention` -> `PublicShadowCommit`.
+    struct BrokenUpwardLlamaBridgeTarget;
+
+    impl VerifyTargetPort for BrokenUpwardLlamaBridgeTarget {
+        fn target_kind(&self) -> VerifyTargetKind {
+            VerifyTargetKind::Custom
+        }
+
+        fn evaluate_schedule(&self, _seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
+            let mut saw_confined = false;
+            for op in ops {
+                if op.kind == ProbeOpKind::SyntheticConfinedIntervention {
+                    saw_confined = true;
+                } else if saw_confined && op.kind == ProbeOpKind::PublicShadowCommit {
+                    return Err(VerifyViolation {
+                        invariant: InvariantCheckKind::ZeroBitNonInterference,
+                        divergence: VerifyDivergenceCell::synthetic(
+                            u64::from(op.step_index),
+                            2,
+                            149,
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn upward_llama_bridge_target_positive_control_hit_counts_and_suite_determinism() {
+        let mut hits = VerifyHitCounts::default();
+        let target = ShadowLlamaBridgeTarget::default();
+        assert_eq!(target.target_kind(), VerifyTargetKind::Custom);
+        assert!(
+            run_conformance_for_target_with_hits(
+                &target,
+                0,
+                20,
+                DEFAULT_CONFORMANCE_DDMIN_EVALS,
+                &mut hits,
+            )
+            .is_none()
+        );
+        assert!(hits.shared_confined_interventions > 0);
+        assert!(hits.non_empty_level1_replays > 0);
+        assert!(hits.lv0_reference_checks > 0);
+        assert!(hits.fail_closed_veto_checks >= 3);
+
+        let cfg = VerifySuiteConfig {
+            start_seed: 5,
+            seed_count: 3,
+            steps_per_seed: 16,
+            ddmin_max_evals: DEFAULT_CONFORMANCE_DDMIN_EVALS,
+        };
+        let rep_a = run_llama_bridge_conformance_suite(cfg);
+        let rep_b = run_llama_bridge_conformance_suite(cfg);
+        assert!(rep_a.passed, "upward llama target failed: {rep_a:?}");
+        assert_eq!(rep_a, rep_b);
+        assert_eq!(rep_a.targets_evaluated, 1);
+        assert_eq!(rep_a.seeds_evaluated, 3);
+        assert!(rep_a.hit_counts.shared_confined_interventions >= 3);
+        assert!(rep_a.hit_counts.non_empty_level1_replays >= 3);
+        assert!(rep_a.hit_counts.lv0_reference_checks >= 3);
+        assert!(rep_a.hit_counts.fail_closed_veto_checks >= 9);
+    }
+
+    #[test]
+    fn upward_llama_bridge_broken_control_shrinks_with_strict_1_minimality() {
+        let report = run_conformance_for_target(
+            &BrokenUpwardLlamaBridgeTarget,
+            19,
+            24,
+            DEFAULT_CONFORMANCE_DDMIN_EVALS,
+        )
+        .expect("broken upward llama target must fail closed");
+        assert_eq!(report.target_kind, VerifyTargetKind::Custom);
+        assert_eq!(
+            report.violated_invariant,
+            InvariantCheckKind::ZeroBitNonInterference
+        );
+        assert_eq!(report.first_divergence_cell.failure_code, 149);
+        assert_eq!(report.ddmin.minimal_len, 2);
+        assert_eq!(
+            report.minimal_ops[0].kind,
+            ProbeOpKind::SyntheticConfinedIntervention
+        );
+        assert_eq!(report.minimal_ops[1].kind, ProbeOpKind::PublicShadowCommit);
+        assert_exact_reproduction_and_1_minimality(&BrokenUpwardLlamaBridgeTarget, 19, &report);
+
+        let json = format_conformance_report_json(&report);
+        assert_harmless_schema_v1_report(
+            &json,
+            "zero_bit_non_interference",
+            "custom",
+            19,
+            "custom_target(seed=19, steps=24)",
+        );
+    }
 }

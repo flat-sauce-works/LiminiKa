@@ -29,6 +29,8 @@ pub use self::telemetry::format::*;
 pub use self::telemetry::native::*;
 pub use self::verify::format::*;
 pub use self::verify::gateway_target::*;
+#[cfg(feature = "llama")]
+pub use self::verify::llama_target::*;
 pub use self::verify::shadow_target::*;
 pub use self::verify::targets::*;
 pub use self::verify::{

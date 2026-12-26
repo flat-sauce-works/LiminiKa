@@ -44,6 +44,8 @@ cargo test --locked --workspace --doc --all-features
 cargo test --locked -p liminika-shadow --no-default-features
 cargo test --locked -p liminika-llm --no-default-features
 cargo test --locked -p liminika-kit --no-default-features
+cargo test --locked -p liminika-kit --no-default-features --features serve
+cargo test --locked -p liminika-kit --no-default-features --features native
 
 # Verify strict #![no_std] builds of Lv.0..=Lv.2
 cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
@@ -140,6 +142,7 @@ cargo run --locked --release --manifest-path archive/eval/candle_eval/Cargo.toml
 ```
 
 Next steps:
+- [Shadow Guide](./shadow.md) — three-mode `Control`/`Telemetry`/`Verify` architecture, 6-stage ablation, and dynamic conformance
 - [Design Rationale](./design_rationale.md) — durable architectural principles, allowlist discipline, and cross-OS traps
 - [Adapters & External Apps](./adapters_and_apps.md) — integrating `liminika-llm` or building custom non-LLM adapters
 - [Maps](../maps/ARCHITECTURE_MAP.md) — [Verification](../maps/VERIFICATION_MAP.md), [Boundary Cells](../maps/BOUNDARY_CELL_MAP.md), [Excisions](../maps/EXCISION_MAP.md), and [Allowlists](../maps/ALLOWLIST_MAP.md)
