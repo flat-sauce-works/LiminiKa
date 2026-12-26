@@ -1,7 +1,7 @@
 // name: apps/liminika/kit/src/broadcast.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Facade 3: Irreversible `PublicOnly` broadcast lockout and type-checked public frame projection
+//! Irreversible `PublicOnly` broadcast lockout and type-checked public frame projection
 //! (`0 std::fs`, `0 std::net`, `0 unsafe`).
 
 use liminika_runtime::{BroadcastFrame, BroadcastProfile, MapFilter, Runtime};

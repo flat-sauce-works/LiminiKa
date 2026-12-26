@@ -12,7 +12,7 @@ pub mod common;
 
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedAuthToken, FinishReason,
+    ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedBearerToken, FinishReason,
     HttpError, JsonError, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest,
     LoopbackEndpoint, LoopbackTarget, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES,
     PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamArbiter, StreamControl,
@@ -26,7 +26,7 @@ use liminika_llm::diagnostics::{CoalescingEventRing, DiagnosticEventCode};
 use liminika_llm::packer::{BudgetHint, PackCandidate, PackPriority};
 use liminika_runtime::AxisId;
 
-const SECRET_CANARY: &str = "LMNK_STEP3B_SECRET_CANARY_8E2B41";
+const SECRET_CANARY: &str = "LMNK_CONF_SECRET_CANARY_8E2B41";
 
 /// Deterministic reader delivering at most `max_chunk` bytes per `read` call and optional trailing
 /// I/O error injection.
@@ -135,7 +135,7 @@ impl StreamTransport for MockScriptTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
-        _auth: Option<&ConfinedAuthToken>,
+        _auth: Option<&ConfinedBearerToken>,
         _permit: liminika_runtime::LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         self.erase_calls.push(slot_id);
@@ -1013,7 +1013,7 @@ fn slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() 
         assert_eq!(sa.public_events(), sb.public_events());
         assert_eq!(sa.public_dropped(), sb.public_dropped());
 
-        // Trigger a public fault on both worlds -> PublicOnly event epoch MUST match bit-exact!
+        // Trigger a public fault on both worlds -> PublicOnly event epoch MUST match bit-exact.
         assert_eq!(
             ca.run_public_turn(&pub_req, mint_test_public_permit(), &mut sa),
             Err(LlamaClientError::ReadTimeout)
@@ -1331,7 +1331,7 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
         )
         .expect("two-rewind turn must succeed on 3rd attempt");
     assert_eq!(res.rewinds_performed, 2);
-    // AUD-14: Final returned text joins accepted prefixes + final continuation cleanly.
+    // Final returned text joins accepted prefixes + final continuation cleanly.
     assert_eq!(res.text, "SAFE_A SAFE_B1 SAFE_B2 FINAL_OK");
 
     let bodies = &client.transport().captured_bodies;
@@ -1346,7 +1346,7 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
     assert!(!bodies[2].contains("HOLD_2"));
     assert!(!bodies[2].contains("BAD_ABORT_2"));
 
-    // AUD-15: Confined turn without dedicated_slot_id that fails mid-stream after observing
+    // Confined turn without dedicated_slot_id that fails mid-stream after observing
     // `id_slot: 2` must still issue best-effort erase on slot 2 while staying fail-closed tainted.
     let mut mid_err_transport = MockScriptTransport::new();
     mid_err_transport.responses.push_back(ScriptedResponse::RawHttp(

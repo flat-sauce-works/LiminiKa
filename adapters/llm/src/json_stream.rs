@@ -1087,7 +1087,7 @@ mod tests {
 
     #[test]
     fn real_llama_server_null_timings_post_sampling_probs_multi_subtoken_and_utf8_splice_guard() {
-        // AUD-03 / AUD-41: null timings fields, -0.0 normalization, tokens_cached/predicted,
+        // Null timings fields, -0.0 normalization, tokens_cached/predicted,
         // truncated flag, null logprob, and post_sampling_probs top_probs + prob > 1.0 tolerance.
         let golden = concat!(
             r#"{"content":"\u6771","stop":true,"id_slot":0,"truncated":false,"#,
@@ -1112,7 +1112,7 @@ mod tests {
         assert_eq!(t.tokens_cached, Some(24));
         assert_eq!(t.tokens_predicted, Some(5));
         assert_eq!(t.truncated, Some(false));
-        // AUD-25(1): Multi-subtoken joint logprob = 0.0 + (-0.5) = -0.5, and more-uncertain 2nd
+        // Multi-subtoken joint logprob = 0.0 + (-0.5) = -0.5, and more-uncertain 2nd
         // sub-token distribution (margin 0.02 vs 1.38) wins for StreamArbiter sensitivity.
         assert_eq!(ev.logprob, Some(-0.5));
         assert_eq!(ev.top_candidates.len(), 2);
@@ -1131,7 +1131,7 @@ mod tests {
         assert_eq!(oai_ev.top_candidates.len(), 1);
         assert_eq!(oai_ev.top_candidates[0].token, "sub");
 
-        // AUD-35: UTF-8 splice guard — 63 bytes (21 x 3-byte kanji) + 1 more 3-byte kanji (exceeds
+        // UTF-8 splice guard: 63 bytes (21 x 3-byte kanji) + 1 more 3-byte kanji (exceeds
         // 64 B) + trailing ASCII "XYZ" must NOT splice "XYZ" onto the 63-byte prefix.
         let splice_tok = format!("{}XYZ", "\u{6771}".repeat(22));
         let splice_wire = format!(

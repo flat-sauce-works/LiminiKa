@@ -22,7 +22,7 @@ use liminika_llm::json_stream::{ServerTimings, TokenEvent};
 use liminika_llm::packer::{PackCandidate, ScopedPackOutcome};
 use liminika_llm::stream_arbiter::{ArbiterAction, StreamArbiter};
 use liminika_llm::wire::{
-    ConfinedAuthToken, ConfinedWireBody, LoopbackConfinedRequest, PublicCompletionRequest,
+    ConfinedBearerToken, ConfinedWireBody, LoopbackConfinedRequest, PublicCompletionRequest,
 };
 use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::LoopbackEndpoint;
@@ -103,7 +103,7 @@ pub struct SsePostParams<'a> {
     /// Serialized JSON request payload bytes.
     pub body: &'a [u8],
     /// Optional validated Move-only bearer authentication token.
-    pub auth: Option<&'a ConfinedAuthToken>,
+    pub auth: Option<&'a ConfinedBearerToken>,
     /// Move-only zone-typed Clearance-minted permit authorizing this loopback socket connection.
     pub permit: LoopbackAttemptPermit,
     /// Target inference streaming dialect.
@@ -116,7 +116,7 @@ pub struct SsePostParams<'a> {
 /// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
 pub trait StreamTransport: Send {
     /// Sends a `POST` request described by `params` (consuming a Clearance-minted
-    /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedAuthToken`]) and streams decoded
+    /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedBearerToken`]) and streams decoded
     /// [`TokenEvent`] chunks to `on_event`.
     fn execute_sse_post(
         &mut self,
@@ -125,13 +125,13 @@ pub trait StreamTransport: Send {
     ) -> Result<TransportTurnTiming, LlamaClientError>;
 
     /// Sends a `POST /slots/{slot_id}?action=erase` control call by consuming a move-only
-    /// [`LoopbackErasePermit`] with optional [`ConfinedAuthToken`] bearer header, returning the
+    /// [`LoopbackErasePermit`] with optional [`ConfinedBearerToken`] bearer header, returning the
     /// raw HTTP status.
     fn post_slot_erase(
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-        auth: Option<&ConfinedAuthToken>,
+        auth: Option<&ConfinedBearerToken>,
         permit: LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError>;
 }
@@ -291,7 +291,7 @@ impl SidecarClientConfig {
 pub struct LlamaSidecarClient<T: StreamTransport> {
     transport: T,
     config: SidecarClientConfig,
-    auth_token: Option<ConfinedAuthToken>,
+    auth_token: Option<ConfinedBearerToken>,
     public_latency_filter: LatencyPressureFilter,
     confined_latency_filter: LatencyPressureFilter,
     kv_tainted_by_confined: bool,
@@ -319,17 +319,17 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         }
     }
 
-    /// Attaches a validated, Move-only [`ConfinedAuthToken`] used to emit
+    /// Attaches a validated, Move-only [`ConfinedBearerToken`] used to emit
     /// `Authorization: Bearer <token>` inside drop-scrubbed [`ConfinedWireBody`] frames.
     #[must_use]
-    pub fn with_auth_token(mut self, token: ConfinedAuthToken) -> Self {
+    pub fn with_auth_token(mut self, token: ConfinedBearerToken) -> Self {
         self.auth_token = Some(token);
         self
     }
 
-    /// Replaces or clears the client's [`ConfinedAuthToken`] (immediately drop-scrubbing any prior
+    /// Replaces or clears the client's [`ConfinedBearerToken`] (immediately drop-scrubbing any prior
     /// token).
-    pub fn set_auth_token(&mut self, token: Option<ConfinedAuthToken>) {
+    pub fn set_auth_token(&mut self, token: Option<ConfinedBearerToken>) {
         self.auth_token = token;
     }
 
@@ -594,7 +594,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             && slot_verified;
 
         // Best-effort cleanup slot includes any server-reported non-negative slot observed prior
-        // to a mid-stream failure (`AUD-15`), while `allow_clear` stays strictly `false`.
+        // to a mid-stream failure, while `allow_clear` stays strictly `false`.
         let cleanup_slot = observed_slot.or(last_observed_slot);
         if let Some(slot_id) = request.dedicated_slot_id {
             if let Some(actual_slot) = cleanup_slot
@@ -850,7 +850,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 rewinds_performed = rewinds_performed.saturating_add(1);
                 // Strictly use `accepted_text()` (tokens cleared by `ArbiterAction::Continue`
                 // outside distress hold windows) so neither unstable hold tokens nor offending
-                // abort tokens are re-injected (`AUD-14`).
+                // abort tokens are re-injected.
                 let clean_partial = arbiter.upward().accepted_text();
                 if !clean_partial.is_empty() {
                     accepted_prefix.push_str(clean_partial);

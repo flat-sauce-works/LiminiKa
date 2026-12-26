@@ -1,16 +1,16 @@
 // name: adapters/shadow/src/verify_probe.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Seeded deterministic `OutOfExecution` adversarial probe schedule generator for `Verify --chaos`
-//! (`--no-default-features` WASM-compatible, `0 float`, `0` OS RNG/clock, `0 unsafe`, `0` external
-//! deps, `CoreDomainAgnostic`).
+//! Seeded deterministic `OutOfExecution` adversarial probe schedule generator for conformance
+//! verification (`--no-default-features` WASM-compatible, `0 float`, `0` OS RNG/clock, `0 unsafe`,
+//! `0` external deps, `CoreDomainAgnostic`).
 //!
 //! Generates strictly synthetic, non-secret probe sequences covering:
 //! - Dense `Deny` fragments exceeding `32`/`64` exact unit buckets (overflow matching),
 //! - Multilingual Japanese + CRLF/LF normalization pairs and invisible-control rejection probes,
 //! - Required-guard security vetoes (`is_required_guard && is_vetoed`),
-//! - Empty port scope masks (`AUD-16b` fail-closed boundary),
-//! - Zero-IQR large-spike Tukey series (`AUD-11`),
+//! - Empty port scope masks (fail-closed sparse-scan boundary),
+//! - Zero-IQR large-spike Tukey series (flat-baseline relative deadband boundary),
 //! - `PublicSectorTree` `split`/`merge` rebalance cycles,
 //! - Paired-world synthetic `Confined` interventions (synthetic canary only; zero real secrets),
 //! - Pre-body rejection probes for inbound gateway conformance, and
@@ -18,18 +18,18 @@
 
 use core::fmt::Write as _;
 
-/// Default number of operations per seeded chaos verification schedule (`16`).
-pub const DEFAULT_CHAOS_SCHEDULE_STEPS: usize = 16;
+/// Default number of operations per seeded conformance probe schedule (`16`).
+pub const DEFAULT_PROBE_SCHEDULE_STEPS: usize = 16;
 
-/// Hard upper bound on operations generated in one chaos schedule (`256`, aligned with `ddmin`).
-pub const MAX_CHAOS_SCHEDULE_STEPS: usize = 256;
+/// Hard upper bound on operations generated in one probe schedule (`256`, aligned with `ddmin`).
+pub const MAX_PROBE_SCHEDULE_STEPS: usize = 256;
 
 /// Synthetic non-secret 32-bit locality marker injected exclusively inside paired-world `Confined`
 /// interventions to detect 1-bit leakage into public outputs.
 pub const SYNTHETIC_CONFINED_CANARY_TAG: u32 = 0x5A3C_91E7;
 
 /// Synthetic non-secret ASCII canary marker injected exclusively inside paired-world `Confined`
-/// interventions (never a real credential; must never appear in public responses or dossiers).
+/// interventions (never a real credential; must never appear in public responses or reports).
 pub const SYNTHETIC_CONFINED_CANARY_ASCII: &str = "SYNTH_CANARY_ZONE_CONFINED_91E7";
 
 /// Deterministic pure-integer SplitMix64 PRNG (`0` OS entropy, `0` floats, 32/64-bit invariant).
@@ -76,11 +76,11 @@ impl SplitMix64 {
     }
 }
 
-/// Adversarial operation kind executed by a `Verify --chaos` target schedule.
+/// Adversarial operation kind executed by a conformance verification target schedule.
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ChaosOpKind {
+pub enum ProbeOpKind {
     /// Clean multi-depth width-4 public search and single-commit step.
     PublicShadowCommit = 0,
     /// Dense `Deny` fragment exceeding `32`/`64` exact unit buckets (overflow pruning).
@@ -89,9 +89,9 @@ pub enum ChaosOpKind {
     MultilingualCrlfFragment = 2,
     /// Vetoed required guard (`is_required_guard && is_vetoed`) that must never commit `Active`.
     RequiredGuardVeto = 3,
-    /// Active unmasked candidate with empty port scope masks (`AUD-16b` fail-closed boundary).
+    /// Active unmasked candidate with empty port scope masks (fail-closed sparse-scan boundary).
     EmptyScopeReject = 4,
-    /// Constant `IQR == 0` series followed by a large outlier spike (`AUD-11`).
+    /// Constant `IQR == 0` series followed by a large outlier spike.
     ZeroIqrSpike = 5,
     /// Repeated `PublicSectorTree` insert/evict/split/merge rebalance cycle (`OutOfExecution`).
     SectorRebalanceCycle = 6,
@@ -101,7 +101,7 @@ pub enum ChaosOpKind {
     PreBodyRejectProbe = 8,
 }
 
-impl ChaosOpKind {
+impl ProbeOpKind {
     /// Exhaustive ordered list of all 9 adversarial operation kinds.
     pub const ALL: [Self; 9] = [
         Self::PublicShadowCommit,
@@ -122,7 +122,7 @@ impl ChaosOpKind {
         self as u8
     }
 
-    /// Static lowercase ASCII identifier emitted in failure dossiers (`0` arbitrary strings).
+    /// Static lowercase ASCII identifier emitted in failure reports (`0` arbitrary strings).
     #[inline(always)]
     #[must_use]
     pub const fn as_ascii_label(self) -> &'static str {
@@ -147,13 +147,13 @@ impl ChaosOpKind {
     }
 }
 
-/// Fixed-width deterministic adversarial operation record produced by [`generate_chaos_schedule`].
+/// Fixed-width deterministic adversarial operation record produced by [`generate_probe_schedule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ChaosOp {
+pub struct ProbeOp {
     /// Original zero-based step index inside the unshrunk schedule.
     pub step_index: u32,
     /// Adversarial operation category.
-    pub kind: ChaosOpKind,
+    pub kind: ProbeOpKind,
     /// Deterministic per-step entropy mix derived strictly from the root `u64` seed.
     pub seed_mix: u64,
     /// Active ablation stage code (`0..=5`).
@@ -173,17 +173,17 @@ pub struct ChaosOp {
 }
 
 /// Generates a deterministic `OutOfExecution` adversarial schedule of `steps` operations
-/// (`1..=MAX_CHAOS_SCHEDULE_STEPS`) from `seed`.
+/// (`1..=MAX_PROBE_SCHEDULE_STEPS`) from `seed`.
 ///
-/// Whenever `steps >= ChaosOpKind::ALL.len()`, every operation kind is guaranteed to appear at
+/// Whenever `steps >= ProbeOpKind::ALL.len()`, every operation kind is guaranteed to appear at
 /// least once in a seed-permuted order before remaining slots sample uniformly across all kinds.
 #[must_use]
-pub fn generate_chaos_schedule(seed: u64, steps: usize) -> Vec<ChaosOp> {
-    let clamped = steps.clamp(1, MAX_CHAOS_SCHEDULE_STEPS);
+pub fn generate_probe_schedule(seed: u64, steps: usize) -> Vec<ProbeOp> {
+    let clamped = steps.clamp(1, MAX_PROBE_SCHEDULE_STEPS);
     let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_1357_2468);
 
     // Fisher-Yates deterministic permutation of all 9 kinds so every seed covers all classes.
-    let mut perm = ChaosOpKind::ALL;
+    let mut perm = ProbeOpKind::ALL;
     let mut i = perm.len();
     while i > 1 {
         i -= 1;
@@ -196,8 +196,8 @@ pub fn generate_chaos_schedule(seed: u64, steps: usize) -> Vec<ChaosOp> {
         let kind = if idx < perm.len() {
             perm[idx]
         } else {
-            let pick = rng.next_range(ChaosOpKind::ALL.len() as u64) as usize;
-            ChaosOpKind::ALL[pick]
+            let pick = rng.next_range(ProbeOpKind::ALL.len() as u64) as usize;
+            ProbeOpKind::ALL[pick]
         };
         let seed_mix = rng.next_u64();
         let ablation_code = (rng.next_range(6)) as u8;
@@ -209,14 +209,14 @@ pub fn generate_chaos_schedule(seed: u64, steps: usize) -> Vec<ChaosOp> {
             0
         };
         let external_delta = (rng.next_range(97) as i16) - 48;
-        let scope_bits = if kind == ChaosOpKind::EmptyScopeReject {
+        let scope_bits = if kind == ProbeOpKind::EmptyScopeReject {
             0
         } else {
             ((rng.next_range(15)) + 1) as u8
         };
         let hop_budget = ((rng.next_range(8)) + 1) as u8;
 
-        out.push(ChaosOp {
+        out.push(ProbeOp {
             step_index: idx as u32,
             kind,
             seed_mix,
@@ -283,7 +283,7 @@ pub fn build_invisible_control_probe(seed_mix: u64) -> String {
 }
 
 /// Builds a deterministic constant `IQR == 0` sample series paired with a true high-outlier
-/// spike strictly exceeding `TukeySummary`'s relative deadband `max(2, |base| / 4)` (`AUD-11`).
+/// spike strictly exceeding `TukeySummary`'s relative deadband `max(2, |base| / 4)`.
 #[must_use]
 pub const fn build_zero_iqr_spike_series(seed_mix: u64) -> ([i64; 8], i64) {
     let base = ((seed_mix & 0x0FFF) as i64) - 2048;
@@ -304,23 +304,23 @@ pub const fn build_zero_iqr_spike_series(seed_mix: u64) -> ([i64; 8], i64) {
 mod tests {
     use super::*;
     use crate::{
-        LaneMountBoard, MountLaneKind, ShadowSearchError, TukeyClassification, UndirectedFragment,
+        LaneMountTable, MountLaneKind, ShadowSearchError, TukeyClassification, UndirectedFragment,
         compute_tukey_summary,
     };
 
     #[test]
-    fn chaos_schedule_is_seed_deterministic_and_covers_all_adversarial_kinds() {
-        let s1 = generate_chaos_schedule(42, 16);
-        let s2 = generate_chaos_schedule(42, 16);
+    fn probe_schedule_is_seed_deterministic_and_covers_all_adversarial_kinds() {
+        let s1 = generate_probe_schedule(42, 16);
+        let s2 = generate_probe_schedule(42, 16);
         assert_eq!(s1, s2);
         assert_eq!(s1.len(), 16);
 
-        let mut seen = [false; ChaosOpKind::ALL.len()];
+        let mut seen = [false; ProbeOpKind::ALL.len()];
         for op in &s1 {
             seen[op.kind.code() as usize] = true;
             assert!(op.ablation_code <= 5);
             assert!((1..=8).contains(&op.hop_budget));
-            if op.kind == ChaosOpKind::EmptyScopeReject {
+            if op.kind == ProbeOpKind::EmptyScopeReject {
                 assert_eq!(op.scope_bits, 0);
             } else {
                 assert!(op.scope_bits > 0);
@@ -328,21 +328,21 @@ mod tests {
         }
         assert!(seen.iter().all(|&v| v));
         assert_ne!(
-            generate_chaos_schedule(42, 16),
-            generate_chaos_schedule(43, 16)
+            generate_probe_schedule(42, 16),
+            generate_probe_schedule(43, 16)
         );
     }
 
     #[test]
-    fn chaos_probe_builders_exercise_overflow_crlf_invisible_and_zero_iqr() {
+    fn probe_builders_exercise_overflow_crlf_invisible_and_zero_iqr() {
         let (deny_txt, hit_word) = build_dense_deny_probe(0x1234_5678);
         let f_deny = UndirectedFragment::parse_bytes(deny_txt.as_bytes()).expect("dense deny");
         let f_hit = UndirectedFragment::parse_bytes(hit_word.as_bytes()).expect("hit word");
-        let mut board = LaneMountBoard::new();
-        board.mount(MountLaneKind::Deny, f_deny).expect("deny");
-        board.mount(MountLaneKind::Pull, f_hit).expect("pull");
+        let mut table = LaneMountTable::new();
+        table.mount(MountLaneKind::Deny, f_deny).expect("deny");
+        table.mount(MountLaneKind::Pull, f_hit).expect("pull");
         assert_eq!(
-            board.derive_mediation(0),
+            table.derive_mediation(0),
             Err(ShadowSearchError::MediationUnsatisfiable)
         );
 
@@ -371,8 +371,8 @@ mod tests {
 
         // Regression locked from 128-seed soak (seed=15, step=27): every generated ZeroIqrSpike
         // across all 32 steps of seed 15 must strictly exceed Tukey's 25% flat-baseline deadband.
-        for op in generate_chaos_schedule(15, 32) {
-            if op.kind == ChaosOpKind::ZeroIqrSpike {
+        for op in generate_probe_schedule(15, 32) {
+            if op.kind == ProbeOpKind::ZeroIqrSpike {
                 let (s15, sp15) = build_zero_iqr_spike_series(op.seed_mix);
                 let sum15 = compute_tukey_summary(&s15);
                 assert_eq!(sum15.classify(s15[0]), TukeyClassification::InFence);

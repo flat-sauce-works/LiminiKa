@@ -907,7 +907,7 @@ mod tests {
         );
 
         // When guard_reserve > max_bytes / 2 (e.g. 30 out of 40), non-guard ceiling must be
-        // strictly 40 - 30 = 10 bytes (NOT max(10, 30) = 30!).
+        // strictly 40 - 30 = 10 bytes (NOT max(10, 30) = 30).
         let mut majority_reserve = BudgetHint::nominal(40, 40, 16);
         majority_reserve.guard_priority = true;
         majority_reserve.min_guard_bytes = 30;

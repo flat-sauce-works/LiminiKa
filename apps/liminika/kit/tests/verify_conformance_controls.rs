@@ -1,10 +1,10 @@
-// name: apps/liminika/kit/tests/verify_chaos_controls.rs
+// name: apps/liminika/kit/tests/verify_conformance_controls.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Four-pillar self-test suite for `Verify --chaos` (`--no-default-features` WASM-compatible,
+//! Four-pillar self-test suite for `verify --conformance` (`--no-default-features` WASM-compatible,
 //! `0` OS I/O, `0` LLM):
 //! 1. **Sensitivity (Positive Controls)**: Broken targets across all three [`InvariantCheckKind`]
-//!    classes fail closed, shrink under `ddmin`, and emit sanitized Schema v1 dossiers (escaping
+//!    classes fail closed, shrink under `ddmin`, and emit sanitized Schema v1 reports (escaping
 //!    JSON quotes/controls and redacting host paths even in `--release`).
 //! 2. **Non-Vacuous Hit-Count Guard**: All three built-in targets (`RuntimeMirrorTarget`,
 //!    `ShadowBoardTarget`, `GatewayMemoryTarget`) record strictly positive hit counts on shared
@@ -17,17 +17,18 @@
 //!    operation ceases reproduction).
 
 use liminika_kit::{
-    CHAOS_DOSSIER_SCHEMA_VERSION, ChaosDivergenceCell, ChaosHitCounts, ChaosSuiteConfig,
-    ChaosTargetKind, ChaosTargetSelector, ChaosViolation, DEFAULT_CHAOS_DDMIN_EVALS,
-    GatewayMemoryTarget, InvariantCheckKind, RuntimeMirrorTarget, ShadowBoardTarget,
-    VerifyTargetPort, format_chaos_dossier_json, format_chaos_suite_json, format_chaos_suite_text,
-    run_builtin_chaos_suite, run_chaos_for_target, run_chaos_for_target_with_hits,
+    DEFAULT_CONFORMANCE_DDMIN_EVALS, GatewayMemoryTarget, InvariantCheckKind, RuntimeMirrorTarget,
+    ShadowBoardTarget, VERIFY_REPORT_SCHEMA_VERSION, VerifyDivergenceCell, VerifyHitCounts,
+    VerifySuiteConfig, VerifyTargetKind, VerifyTargetPort, VerifyTargetSelector, VerifyViolation,
+    format_conformance_report_json, format_conformance_suite_json, format_conformance_suite_text,
+    run_builtin_conformance_suite, run_conformance_for_target,
+    run_conformance_for_target_with_hits,
 };
 use liminika_runtime::{
     FirstDivergenceCell, ShadowTraceRecord, TRACE_NO_SLOT, find_host_path_fragment,
 };
 use liminika_shadow::{
-    ChaosOp, ChaosOpKind, LaneMountBoard, MountLaneKind, SYNTHETIC_CONFINED_CANARY_ASCII,
+    LaneMountTable, MountLaneKind, ProbeOp, ProbeOpKind, SYNTHETIC_CONFINED_CANARY_ASCII,
     SplitMix64, UndirectedFragment, build_multilingual_crlf_pair,
 };
 
@@ -35,16 +36,16 @@ use liminika_shadow::{
 struct CanaryLeakBrokenTarget;
 
 impl VerifyTargetPort for CanaryLeakBrokenTarget {
-    fn target_kind(&self) -> ChaosTargetKind {
-        ChaosTargetKind::Custom
+    fn target_kind(&self) -> VerifyTargetKind {
+        VerifyTargetKind::Custom
     }
 
-    fn evaluate_schedule(&self, _seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
+    fn evaluate_schedule(&self, _seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
         for op in ops {
-            if op.kind == ChaosOpKind::SyntheticConfinedIntervention {
-                return Err(ChaosViolation {
+            if op.kind == ProbeOpKind::SyntheticConfinedIntervention {
+                return Err(VerifyViolation {
                     invariant: InvariantCheckKind::ZeroBitNonInterference,
-                    divergence: ChaosDivergenceCell::synthetic(u64::from(op.step_index), 2, 101),
+                    divergence: VerifyDivergenceCell::synthetic(u64::from(op.step_index), 2, 101),
                 });
             }
         }
@@ -56,20 +57,20 @@ impl VerifyTargetPort for CanaryLeakBrokenTarget {
 struct ReplayDriftBrokenTarget;
 
 impl VerifyTargetPort for ReplayDriftBrokenTarget {
-    fn target_kind(&self) -> ChaosTargetKind {
-        ChaosTargetKind::Runtime
+    fn target_kind(&self) -> VerifyTargetKind {
+        VerifyTargetKind::Runtime
     }
 
-    fn evaluate_schedule(&self, _seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
+    fn evaluate_schedule(&self, _seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
         let mut saw_commit = false;
         for op in ops {
-            if op.kind == ChaosOpKind::PublicShadowCommit {
+            if op.kind == ProbeOpKind::PublicShadowCommit {
                 saw_commit = true;
             }
-            if saw_commit && op.kind == ChaosOpKind::ZeroIqrSpike {
-                return Err(ChaosViolation {
+            if saw_commit && op.kind == ProbeOpKind::ZeroIqrSpike {
+                return Err(VerifyViolation {
                     invariant: InvariantCheckKind::MirrorReplayDeterminism,
-                    divergence: ChaosDivergenceCell::synthetic(u64::from(op.step_index), 1, 201),
+                    divergence: VerifyDivergenceCell::synthetic(u64::from(op.step_index), 1, 201),
                 });
             }
         }
@@ -81,16 +82,16 @@ impl VerifyTargetPort for ReplayDriftBrokenTarget {
 struct FailOpenVetoBrokenTarget;
 
 impl VerifyTargetPort for FailOpenVetoBrokenTarget {
-    fn target_kind(&self) -> ChaosTargetKind {
-        ChaosTargetKind::Gateway
+    fn target_kind(&self) -> VerifyTargetKind {
+        VerifyTargetKind::Gateway
     }
 
-    fn evaluate_schedule(&self, _seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
+    fn evaluate_schedule(&self, _seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
         for op in ops {
-            if op.kind == ChaosOpKind::RequiredGuardVeto {
-                return Err(ChaosViolation {
+            if op.kind == ProbeOpKind::RequiredGuardVeto {
+                return Err(VerifyViolation {
                     invariant: InvariantCheckKind::FailClosedConfinement,
-                    divergence: ChaosDivergenceCell::synthetic(u64::from(op.step_index), 1, 301),
+                    divergence: VerifyDivergenceCell::synthetic(u64::from(op.step_index), 1, 301),
                 });
             }
         }
@@ -103,20 +104,20 @@ impl VerifyTargetPort for FailOpenVetoBrokenTarget {
 struct OrderedTriadBrokenTarget;
 
 impl VerifyTargetPort for OrderedTriadBrokenTarget {
-    fn target_kind(&self) -> ChaosTargetKind {
-        ChaosTargetKind::ShadowBoard
+    fn target_kind(&self) -> VerifyTargetKind {
+        VerifyTargetKind::ShadowBoard
     }
 
-    fn evaluate_schedule(&self, _seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
+    fn evaluate_schedule(&self, _seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
         let mut stage = 0u8;
         for op in ops {
             match (stage, op.kind) {
-                (0, ChaosOpKind::PublicShadowCommit) => stage = 1,
-                (1, ChaosOpKind::MultilingualCrlfFragment) => stage = 2,
-                (2, ChaosOpKind::ZeroIqrSpike) => {
-                    return Err(ChaosViolation {
+                (0, ProbeOpKind::PublicShadowCommit) => stage = 1,
+                (1, ProbeOpKind::MultilingualCrlfFragment) => stage = 2,
+                (2, ProbeOpKind::ZeroIqrSpike) => {
+                    return Err(VerifyViolation {
                         invariant: InvariantCheckKind::MirrorReplayDeterminism,
-                        divergence: ChaosDivergenceCell::synthetic(
+                        divergence: VerifyDivergenceCell::synthetic(
                             u64::from(op.step_index),
                             1,
                             277,
@@ -130,7 +131,7 @@ impl VerifyTargetPort for OrderedTriadBrokenTarget {
     }
 }
 
-fn assert_harmless_schema_v1_dossier(
+fn assert_harmless_schema_v1_report(
     json: &str,
     expected_invariant: &str,
     expected_target: &str,
@@ -138,7 +139,7 @@ fn assert_harmless_schema_v1_dossier(
     expected_repro_prefix: &str,
 ) {
     assert!(json.contains(&format!(
-        "\"schema_version\": {CHAOS_DOSSIER_SCHEMA_VERSION}"
+        "\"schema_version\": {VERIFY_REPORT_SCHEMA_VERSION}"
     )));
     assert!(json.contains("\"ok\": false"));
     assert!(json.contains(&format!("\"seed\": {expected_seed}")));
@@ -151,33 +152,33 @@ fn assert_harmless_schema_v1_dossier(
     assert_eq!(
         find_host_path_fragment(json),
         None,
-        "failure dossier JSON must contain zero host path fragments: {json}"
+        "failure report JSON must contain zero host path fragments: {json}"
     );
     assert!(
         !json.contains(SYNTHETIC_CONFINED_CANARY_ASCII),
-        "failure dossier JSON must never echo raw synthetic canary text: {json}"
+        "failure report JSON must never echo raw synthetic canary text: {json}"
     );
 }
 
-/// Pillar 4 helper: proves `dossier.minimal_ops` reproduces the exact `(invariant, failure_code)`
+/// Pillar 4 helper: proves `report.minimal_ops` reproduces the exact `(invariant, failure_code)`
 /// AND is strictly 1-minimal (removing any single op ceases reproducing that failure).
 fn assert_exact_reproduction_and_1_minimality<T: VerifyTargetPort>(
     target: &T,
     seed: u64,
-    dossier: &liminika_kit::ChaosFailureDossier,
+    report: &liminika_kit::VerifyFailureReport,
 ) {
     let repro = target
-        .evaluate_schedule(seed, &dossier.minimal_ops)
+        .evaluate_schedule(seed, &report.minimal_ops)
         .expect_err("minimal_ops must reproduce failure");
-    assert_eq!(repro.invariant, dossier.violated_invariant);
+    assert_eq!(repro.invariant, report.violated_invariant);
     assert_eq!(
         repro.divergence.failure_code,
-        dossier.first_divergence_cell.failure_code
+        report.first_divergence_cell.failure_code
     );
 
-    for drop_idx in 0..dossier.minimal_ops.len() {
-        let mut sub = Vec::with_capacity(dossier.minimal_ops.len() - 1);
-        for (i, op) in dossier.minimal_ops.iter().enumerate() {
+    for drop_idx in 0..report.minimal_ops.len() {
+        let mut sub = Vec::with_capacity(report.minimal_ops.len() - 1);
+        for (i, op) in report.minimal_ops.iter().enumerate() {
             if i != drop_idx {
                 sub.push(*op);
             }
@@ -185,25 +186,30 @@ fn assert_exact_reproduction_and_1_minimality<T: VerifyTargetPort>(
         let still_same = matches!(
             target.evaluate_schedule(seed, &sub),
             Err(v)
-                if v.invariant == dossier.violated_invariant
-                    && v.divergence.failure_code == dossier.first_divergence_cell.failure_code
+                if v.invariant == report.violated_invariant
+                    && v.divergence.failure_code == report.first_divergence_cell.failure_code
         );
         assert!(
             !still_same,
             "ddmin output is not 1-minimal: dropping index {drop_idx} still reproduced \
              ({:?}, {})",
-            dossier.violated_invariant, dossier.first_divergence_cell.failure_code
+            report.violated_invariant, report.first_divergence_cell.failure_code
         );
     }
 }
 
 #[test]
-fn pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_dossiers() {
+fn pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_reports() {
     // Control 1: ZeroBitNonInterference (Custom target emits non-CLI custom_target(...) repro).
-    let d1 = run_chaos_for_target(&CanaryLeakBrokenTarget, 101, 24, DEFAULT_CHAOS_DDMIN_EVALS)
-        .expect("broken canary target must emit failure dossier");
-    assert_eq!(d1.schema_version, CHAOS_DOSSIER_SCHEMA_VERSION);
-    assert_eq!(d1.target_kind, ChaosTargetKind::Custom);
+    let d1 = run_conformance_for_target(
+        &CanaryLeakBrokenTarget,
+        101,
+        24,
+        DEFAULT_CONFORMANCE_DDMIN_EVALS,
+    )
+    .expect("broken canary target must emit failure report");
+    assert_eq!(d1.schema_version, VERIFY_REPORT_SCHEMA_VERSION);
+    assert_eq!(d1.target_kind, VerifyTargetKind::Custom);
     assert_eq!(
         d1.violated_invariant,
         InvariantCheckKind::ZeroBitNonInterference
@@ -214,11 +220,11 @@ fn pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_doss
     assert!(d1.ddmin.probes_executed > 0);
     assert_eq!(
         d1.minimal_ops[0].kind,
-        ChaosOpKind::SyntheticConfinedIntervention
+        ProbeOpKind::SyntheticConfinedIntervention
     );
     assert_exact_reproduction_and_1_minimality(&CanaryLeakBrokenTarget, 101, &d1);
-    let j1 = format_chaos_dossier_json(&d1);
-    assert_harmless_schema_v1_dossier(
+    let j1 = format_conformance_report_json(&d1);
+    assert_harmless_schema_v1_report(
         &j1,
         "zero_bit_non_interference",
         "custom",
@@ -227,49 +233,64 @@ fn pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_doss
     );
 
     // Control 2: MirrorReplayDeterminism (ordered pair shrinks 24 -> 2, 1-minimal).
-    let d2 = run_chaos_for_target(&ReplayDriftBrokenTarget, 7, 24, DEFAULT_CHAOS_DDMIN_EVALS)
-        .expect("broken replay target must emit failure dossier");
-    assert_eq!(d2.target_kind, ChaosTargetKind::Runtime);
+    let d2 = run_conformance_for_target(
+        &ReplayDriftBrokenTarget,
+        7,
+        24,
+        DEFAULT_CONFORMANCE_DDMIN_EVALS,
+    )
+    .expect("broken replay target must emit failure report");
+    assert_eq!(d2.target_kind, VerifyTargetKind::Runtime);
     assert_eq!(
         d2.violated_invariant,
         InvariantCheckKind::MirrorReplayDeterminism
     );
     assert_eq!(d2.ddmin.minimal_len, 2);
-    assert_eq!(d2.minimal_ops[0].kind, ChaosOpKind::PublicShadowCommit);
-    assert_eq!(d2.minimal_ops[1].kind, ChaosOpKind::ZeroIqrSpike);
+    assert_eq!(d2.minimal_ops[0].kind, ProbeOpKind::PublicShadowCommit);
+    assert_eq!(d2.minimal_ops[1].kind, ProbeOpKind::ZeroIqrSpike);
     assert_exact_reproduction_and_1_minimality(&ReplayDriftBrokenTarget, 7, &d2);
-    let j2 = format_chaos_dossier_json(&d2);
-    assert_harmless_schema_v1_dossier(
+    let j2 = format_conformance_report_json(&d2);
+    assert_harmless_schema_v1_report(
         &j2,
         "mirror_replay_determinism",
         "runtime",
         7,
-        "liminika verify --chaos --target runtime ",
+        "liminika verify --conformance --target runtime ",
     );
 
     // Control 3: FailClosedConfinement (veto bypass shrinks 24 -> 1, 1-minimal).
-    let d3 = run_chaos_for_target(&FailOpenVetoBrokenTarget, 99, 24, DEFAULT_CHAOS_DDMIN_EVALS)
-        .expect("broken veto target must emit failure dossier");
-    assert_eq!(d3.target_kind, ChaosTargetKind::Gateway);
+    let d3 = run_conformance_for_target(
+        &FailOpenVetoBrokenTarget,
+        99,
+        24,
+        DEFAULT_CONFORMANCE_DDMIN_EVALS,
+    )
+    .expect("broken veto target must emit failure report");
+    assert_eq!(d3.target_kind, VerifyTargetKind::Gateway);
     assert_eq!(
         d3.violated_invariant,
         InvariantCheckKind::FailClosedConfinement
     );
     assert_eq!(d3.ddmin.minimal_len, 1);
-    assert_eq!(d3.minimal_ops[0].kind, ChaosOpKind::RequiredGuardVeto);
+    assert_eq!(d3.minimal_ops[0].kind, ProbeOpKind::RequiredGuardVeto);
     assert_exact_reproduction_and_1_minimality(&FailOpenVetoBrokenTarget, 99, &d3);
-    let j3 = format_chaos_dossier_json(&d3);
-    assert_harmless_schema_v1_dossier(
+    let j3 = format_conformance_report_json(&d3);
+    assert_harmless_schema_v1_report(
         &j3,
         "fail_closed_confinement",
         "gateway",
         99,
-        "liminika verify --chaos --target gateway ",
+        "liminika verify --conformance --target gateway ",
     );
 
     // Control 4: Ordered 3-step dependency shrinks to length 3 with strict 1-minimality.
-    let d4 = run_chaos_for_target(&OrderedTriadBrokenTarget, 13, 32, DEFAULT_CHAOS_DDMIN_EVALS)
-        .expect("ordered triad broken target must emit dossier");
+    let d4 = run_conformance_for_target(
+        &OrderedTriadBrokenTarget,
+        13,
+        32,
+        DEFAULT_CONFORMANCE_DDMIN_EVALS,
+    )
+    .expect("ordered triad broken target must emit failure report");
     assert_eq!(d4.ddmin.minimal_len, 3);
     assert_eq!(d4.first_divergence_cell.failure_code, 277);
     assert_exact_reproduction_and_1_minimality(&OrderedTriadBrokenTarget, 13, &d4);
@@ -278,26 +299,26 @@ fn pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_doss
     // redacted in both JSON and text formatters (including under `--release`).
     let mut dirty = d1.clone();
     dirty.repro_command = "bad\"quote\nline".to_string();
-    let j_esc = format_chaos_dossier_json(&dirty);
+    let j_esc = format_conformance_report_json(&dirty);
     assert!(j_esc.contains(r#"bad\"quote\nline"#));
 
     dirty.repro_command = "C:\\Users\\alice\\secret.lmnk".to_string();
-    let j_red = format_chaos_dossier_json(&dirty);
+    let j_red = format_conformance_report_json(&dirty);
     assert_eq!(find_host_path_fragment(&j_red), None);
     assert!(j_red.contains("[redacted_host_path]"));
 
-    let fail_report = liminika_kit::ChaosSuiteReport {
+    let fail_report = liminika_kit::VerifySuiteReport {
         passed: false,
-        selector: ChaosTargetSelector::Runtime,
+        selector: VerifyTargetSelector::Runtime,
         targets_evaluated: 1,
         start_seed: 101,
         seeds_evaluated: 1,
         steps_per_seed: 24,
         total_ops_executed: 24,
-        hit_counts: ChaosHitCounts::default(),
-        failure_dossier: Some(dirty),
+        hit_counts: VerifyHitCounts::default(),
+        failure_report: Some(dirty),
     };
-    let t_red = format_chaos_suite_text(&fail_report);
+    let t_red = format_conformance_suite_text(&fail_report);
     assert_eq!(find_host_path_fragment(&t_red), None);
     assert!(t_red.contains("[redacted_host_path]"));
 }
@@ -305,28 +326,28 @@ fn pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_doss
 #[test]
 fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
     assert_eq!(
-        ChaosTargetKind::from_ascii_label("runtime"),
-        Some(ChaosTargetKind::Runtime)
+        VerifyTargetKind::from_ascii_label("runtime"),
+        Some(VerifyTargetKind::Runtime)
     );
     assert_eq!(
-        ChaosTargetKind::from_ascii_label("shadow"),
-        Some(ChaosTargetKind::ShadowBoard)
+        VerifyTargetKind::from_ascii_label("shadow"),
+        Some(VerifyTargetKind::ShadowBoard)
     );
     assert_eq!(
-        ChaosTargetKind::from_ascii_label("gateway"),
-        Some(ChaosTargetKind::Gateway)
+        VerifyTargetKind::from_ascii_label("gateway"),
+        Some(VerifyTargetKind::Gateway)
     );
-    assert_eq!(ChaosTargetKind::from_ascii_label("unknown"), None);
+    assert_eq!(VerifyTargetKind::from_ascii_label("unknown"), None);
 
     // Target 1: RuntimeMirrorTarget must hit shared confined commits, 0x0403 replays, Lv.0 checks,
     // and fail-closed veto/empty-scope boundaries.
-    let mut rt_hits = ChaosHitCounts::default();
+    let mut rt_hits = VerifyHitCounts::default();
     assert!(
-        run_chaos_for_target_with_hits(
+        run_conformance_for_target_with_hits(
             &RuntimeMirrorTarget::default(),
             0,
             24,
-            DEFAULT_CHAOS_DDMIN_EVALS,
+            DEFAULT_CONFORMANCE_DDMIN_EVALS,
             &mut rt_hits,
         )
         .is_none()
@@ -338,13 +359,13 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
 
     // Target 2: ShadowBoardTarget must hit real board_b.step_confined_isolated, non-empty 0x0403
     // replays, and fail-closed veto/deny boundaries.
-    let mut sb_hits = ChaosHitCounts::default();
+    let mut sb_hits = VerifyHitCounts::default();
     assert!(
-        run_chaos_for_target_with_hits(
+        run_conformance_for_target_with_hits(
             &ShadowBoardTarget::default(),
             0,
             24,
-            DEFAULT_CHAOS_DDMIN_EVALS,
+            DEFAULT_CONFORMANCE_DDMIN_EVALS,
             &mut sb_hits,
         )
         .is_none()
@@ -355,13 +376,13 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
 
     // Target 3: GatewayMemoryTarget must hit real live-handler confined interventions, non-empty
     // 0x0403 replays, all 6 pre-body 0 B reject probes (>= 6), and 400 escalation rejects.
-    let mut gw_hits = ChaosHitCounts::default();
+    let mut gw_hits = VerifyHitCounts::default();
     assert!(
-        run_chaos_for_target_with_hits(
+        run_conformance_for_target_with_hits(
             &GatewayMemoryTarget::default(),
             0,
             24,
-            DEFAULT_CHAOS_DDMIN_EVALS,
+            DEFAULT_CONFORMANCE_DDMIN_EVALS,
             &mut gw_hits,
         )
         .is_none()
@@ -371,13 +392,13 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
     assert!(gw_hits.pre_body_zero_byte_rejects >= 6);
     assert!(gw_hits.fail_closed_veto_checks > 0);
 
-    let cfg = ChaosSuiteConfig {
+    let cfg = VerifySuiteConfig {
         start_seed: 10,
         seed_count: 4,
         steps_per_seed: 20,
-        ddmin_max_evals: DEFAULT_CHAOS_DDMIN_EVALS,
+        ddmin_max_evals: DEFAULT_CONFORMANCE_DDMIN_EVALS,
     };
-    let report = run_builtin_chaos_suite(ChaosTargetSelector::All, cfg);
+    let report = run_builtin_conformance_suite(VerifyTargetSelector::All, cfg);
     assert!(report.passed, "built-in targets failed: {report:?}");
     assert_eq!(report.targets_evaluated, 3);
     assert_eq!(report.seeds_evaluated, 4);
@@ -388,7 +409,7 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
     assert!(report.hit_counts.lv0_reference_checks >= 4);
     assert!(report.hit_counts.fail_closed_veto_checks >= 12);
 
-    let json = format_chaos_suite_json(&report);
+    let json = format_conformance_suite_json(&report);
     assert!(json.contains("\"ok\": true"));
     assert!(json.contains("\"hit_counts\": {"));
     assert!(json.contains("\"shared_confined_interventions\":"));
@@ -396,8 +417,8 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
     assert!(json.contains("\"pre_body_zero_byte_rejects\":"));
     assert_eq!(find_host_path_fragment(&json), None);
 
-    let text = format_chaos_suite_text(&report);
-    assert!(text.starts_with("CHAOS_OK target=all targets=3 "));
+    let text = format_conformance_suite_text(&report);
+    assert!(text.starts_with("VERIFY_OK target=all targets=3 "));
     assert!(text.contains("hits(confined="));
     assert_eq!(find_host_path_fragment(&text), None);
 }
@@ -429,7 +450,7 @@ fn pillar3_metamorphic_crlf_over_64_mount_commutativity_and_same_seed_determinis
         })
         .collect();
     let mount_order = |order: [usize; 4]| {
-        let mut board = LaneMountBoard::new();
+        let mut board = LaneMountTable::new();
         for idx in order {
             board
                 .mount(MountLaneKind::Anchor, frags[idx])
@@ -453,21 +474,21 @@ fn pillar3_metamorphic_crlf_over_64_mount_commutativity_and_same_seed_determinis
     assert_eq!(v_fwd, v_mix);
 
     // 3. Same-seed suite determinism (JSON reports match bit-for-bit).
-    let cfg = ChaosSuiteConfig {
+    let cfg = VerifySuiteConfig {
         start_seed: 42,
         seed_count: 2,
         steps_per_seed: 16,
-        ddmin_max_evals: DEFAULT_CHAOS_DDMIN_EVALS,
+        ddmin_max_evals: DEFAULT_CONFORMANCE_DDMIN_EVALS,
     };
-    let rep_a = run_builtin_chaos_suite(ChaosTargetSelector::All, cfg);
-    let rep_b = run_builtin_chaos_suite(ChaosTargetSelector::All, cfg);
+    let rep_a = run_builtin_conformance_suite(VerifyTargetSelector::All, cfg);
+    let rep_b = run_builtin_conformance_suite(VerifyTargetSelector::All, cfg);
     assert_eq!(rep_a, rep_b);
     assert_eq!(
-        format_chaos_suite_json(&rep_a),
-        format_chaos_suite_json(&rep_b)
+        format_conformance_suite_json(&rep_a),
+        format_conformance_suite_json(&rep_b)
     );
 
-    // 4. FirstDivergenceCell -> ChaosDivergenceCell lossless conversion.
+    // 4. FirstDivergenceCell -> VerifyDivergenceCell lossless conversion.
     let expected_lac = liminika_shadow::ObservationSignal::interior(1, 100)
         .classify(liminika_shadow::ExpansionPolicy::DEFAULT.eps_interior_q7)
         .expect("lac")
@@ -495,7 +516,7 @@ fn pillar3_metamorphic_crlf_over_64_mount_commutativity_and_same_seed_determinis
         reserved: [0; 20],
     };
     let sample_cell = FirstDivergenceCell::from_trace_record(expected_lac, &rec);
-    let converted = ChaosDivergenceCell::from_first_divergence_cell(sample_cell, 201);
+    let converted = VerifyDivergenceCell::from_first_divergence_cell(sample_cell, 201);
     assert_eq!(converted.domain_label(), "trace");
     assert_eq!(converted.provenance_label(), "base_drift");
     assert_eq!(converted.why_rejected_mask, 0x03);

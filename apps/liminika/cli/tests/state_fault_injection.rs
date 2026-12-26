@@ -732,7 +732,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     b2.add_entry("a.bin", vec![1u8; 8], false).unwrap();
     b2.add_entry("b.bin", vec![2u8; 8], false).unwrap();
     let mut two_zip = b2.build().unwrap();
-    // Make second entry's CD local_header_offset point to entry 0's offset (0) -> exact overlap SpanViolation!
+    // Make second entry's CD local_header_offset point to entry 0's offset (0) -> exact overlap SpanViolation.
     let first_cd = two_zip.windows(4).position(|w| w == cd_sig).unwrap();
     let second_cd = first_cd + 46 + "a.bin".len();
     assert_eq!(&two_zip[second_cd..second_cd + 4], &cd_sig);

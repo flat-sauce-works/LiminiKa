@@ -10,12 +10,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use liminika_kit::{
-    ColdTelemetrySink, DEFAULT_MAX_BODY_BYTES, DEFAULT_PURE_SHADOW_BIND_ADDR,
+    ColdTelemetrySink, DEFAULT_MAX_BODY_BYTES, DEFAULT_SHADOW_BIND_ADDR,
     DEFAULT_TELEMETRY_LOG_MAX_BYTES, ExpectedLoopbackHost, FsNdjsonTelemetrySink,
-    HARD_MAX_BODY_BYTES, HARD_MAX_TELEMETRY_LOG_BYTES, MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS,
-    PureShadowServeConfig, PureShadowServeOutcome, ShadowAblationStage,
-    ensure_distinct_service_paths, generate_owner_only_bearer_file, load_owner_only_bearer_file,
-    serve_pure_shadow_loopback, validate_loopback_bind_addr,
+    HARD_MAX_BODY_BYTES, HARD_MAX_TELEMETRY_LOG_BYTES, MAX_SHADOW_CONCURRENT_CONNECTIONS,
+    ShadowAblationStage, ShadowServeConfig, ShadowServeOutcome, ensure_distinct_service_paths,
+    generate_owner_only_bearer_file, load_owner_only_bearer_file, serve_shadow_loopback,
+    validate_loopback_bind_addr,
 };
 
 use crate::commands::{CliCommand, CliError};
@@ -55,15 +55,15 @@ impl ServeBearerSource {
     }
 }
 
-/// Parsed options for `liminika serve` (`PureShadow` domain-agnostic local loopback gateway).
+/// Parsed options for `liminika serve` (`Shadow` domain-agnostic local loopback gateway).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeOptions {
     /// Numeric loopback bind address (`127.x.y.z:<port>` or `[::1]:<port>`, allowing `:0`).
     pub bind: String,
     /// Separated Bearer credential source (load existing vs. CSPRNG generate).
     pub bearer_source: ServeBearerSource,
-    /// Active colorless 6-stage ablation stage (`0..=5`, default `PureShadow`).
-    pub ablation: ShadowAblationStage,
+    /// Active colorless 6-stage ablation stage (`0..=5`, default `Autonomous`).
+    pub ablation_stage: ShadowAblationStage,
     /// Optional owner-only bounded NDJSON telemetry log file path.
     pub telemetry_log: Option<PathBuf>,
     /// Hard total byte ceiling enforced on `telemetry_log` (`1..=HARD_MAX_TELEMETRY_LOG_BYTES`).
@@ -71,7 +71,7 @@ pub struct ServeOptions {
     /// Optional bounded authenticated request count before clean automatic exit (`>= 1`).
     pub max_requests: Option<u64>,
     /// Maximum simultaneous accepted loopback connections (`1..=256`).
-    pub max_connections: usize,
+    pub max_concurrent_connections: usize,
     /// Maximum authenticated request body bytes (`<= HARD_MAX_BODY_BYTES`).
     pub max_body_bytes: usize,
     /// Emit single-line machine-readable JSON lifecycle events (`0` host paths, `0` secrets).
@@ -84,22 +84,22 @@ pub struct ServeOptions {
 /// Returns [`CliError::Usage`] on unknown flags (including raw secret flags), missing or
 /// conflicting credential-file options, or out-of-range numeric bounds.
 pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
-    let defaults = PureShadowServeConfig::conservative();
+    let defaults = ShadowServeConfig::conservative();
     let mut bind: Option<String> = None;
     let mut bearer_file: Option<PathBuf> = None;
     let mut generate_bearer_file: Option<PathBuf> = None;
     let mut force = false;
-    let mut ablation: Option<ShadowAblationStage> = None;
+    let mut ablation_stage: Option<ShadowAblationStage> = None;
     let mut telemetry_log: Option<PathBuf> = None;
     let mut telemetry_max_bytes: Option<u64> = None;
     let mut max_requests: Option<u64> = None;
-    let mut max_connections: Option<usize> = None;
+    let mut max_concurrent_connections: Option<usize> = None;
     let mut max_body_bytes: Option<usize> = None;
     let mut json = false;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--pure-shadow" => {}
+            "--shadow" => {}
             "--bind" => {
                 if bind.is_some() {
                     return Err(CliError::Usage(
@@ -137,17 +137,17 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
             }
             "--force" => force = true,
             "--ablation" => {
-                if ablation.is_some() {
+                if ablation_stage.is_some() {
                     return Err(CliError::Usage(
                         "duplicate `--ablation` flag on `serve`".to_string(),
                     ));
                 }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage(
-                        "missing value for `--ablation <0..=5|pure_shadow|...>`".to_string(),
+                        "missing value for `--ablation <0..=5|autonomous|...>`".to_string(),
                     )
                 })?;
-                ablation = Some(parse_ablation_stage(&val)?);
+                ablation_stage = Some(parse_ablation_stage(&val)?);
             }
             "--telemetry-log" => {
                 if telemetry_log.is_some() {
@@ -203,7 +203,7 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
                 max_requests = Some(parsed);
             }
             "--max-connections" => {
-                if max_connections.is_some() {
+                if max_concurrent_connections.is_some() {
                     return Err(CliError::Usage(
                         "duplicate `--max-connections` flag on `serve`".to_string(),
                     ));
@@ -214,16 +214,16 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
                 let parsed = val.parse::<usize>().map_err(|_| {
                     CliError::Usage(format!(
                         "invalid `--max-connections` value '{val}' \
-                         (expected integer 1..={MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS})"
+                         (expected integer 1..={MAX_SHADOW_CONCURRENT_CONNECTIONS})"
                     ))
                 })?;
-                if parsed == 0 || parsed > MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS {
+                if parsed == 0 || parsed > MAX_SHADOW_CONCURRENT_CONNECTIONS {
                     return Err(CliError::Usage(format!(
                         "`--max-connections` value {parsed} out of range \
-                         (expected 1..={MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS})"
+                         (expected 1..={MAX_SHADOW_CONCURRENT_CONNECTIONS})"
                     )));
                 }
-                max_connections = Some(parsed);
+                max_concurrent_connections = Some(parsed);
             }
             "--max-body-bytes" => {
                 if max_body_bytes.is_some() {
@@ -291,13 +291,14 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
     }
 
     Ok(CliCommand::Serve(ServeOptions {
-        bind: bind.unwrap_or_else(|| DEFAULT_PURE_SHADOW_BIND_ADDR.to_string()),
+        bind: bind.unwrap_or_else(|| DEFAULT_SHADOW_BIND_ADDR.to_string()),
         bearer_source,
-        ablation: ablation.unwrap_or(ShadowAblationStage::PureShadow),
+        ablation_stage: ablation_stage.unwrap_or(ShadowAblationStage::Autonomous),
         telemetry_log,
         telemetry_max_bytes: telemetry_max_bytes.unwrap_or(DEFAULT_TELEMETRY_LOG_MAX_BYTES),
         max_requests,
-        max_connections: max_connections.unwrap_or(defaults.max_concurrent_connections),
+        max_concurrent_connections: max_concurrent_connections
+            .unwrap_or(defaults.max_concurrent_connections),
         max_body_bytes: max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES),
         json,
     }))
@@ -312,13 +313,13 @@ fn parse_ablation_stage(raw: &str) -> Result<ShadowAblationStage, CliError> {
     ShadowAblationStage::from_ascii_label(raw).ok_or_else(|| {
         CliError::Usage(format!(
             "invalid `--ablation` value '{raw}' (expected 0..=5 or \
-             pure_shadow|passthrough|frame_partition|single_step_expand|\
+             autonomous|passthrough|frame_partition|single_step_expand|\
              full_tree_search|external_score_fusion)"
         ))
     })
 }
 
-/// Executes `liminika serve` (`PureShadow` domain-agnostic local loopback gateway).
+/// Executes `liminika serve` (`Shadow` domain-agnostic local loopback gateway).
 ///
 /// Validates numeric loopback bind syntax BEFORE performing any filesystem I/O, prepares the
 /// Move-only `EA-04` Bearer credential without emitting secrets or host paths, emits one flushed
@@ -353,24 +354,24 @@ pub fn cmd_serve<W: Write>(opts: &ServeOptions, out: &mut W) -> Result<(), CliEr
         None => None,
     };
 
-    let cfg = PureShadowServeConfig {
-        ablation_stage: opts.ablation,
+    let cfg = ShadowServeConfig {
+        ablation_stage: opts.ablation_stage,
         max_body_bytes: opts.max_body_bytes,
         max_requests: opts.max_requests,
-        max_concurrent_connections: opts.max_connections,
-        ..PureShadowServeConfig::conservative()
+        max_concurrent_connections: opts.max_concurrent_connections,
+        ..ShadowServeConfig::conservative()
     };
 
     let json = opts.json;
     let bearer_source_label = opts.bearer_source.label();
     let telemetry_enabled = opts.telemetry_log.is_some();
-    let ablation = opts.ablation;
+    let ablation_stage = opts.ablation_stage;
 
-    let outcome = serve_pure_shadow_loopback(&opts.bind, bearer_secret, cfg, cold_sink, |bound| {
+    let outcome = serve_shadow_loopback(&opts.bind, bearer_secret, cfg, cold_sink, |bound| {
         write_ready_line(
             out,
             bound,
-            ablation,
+            ablation_stage,
             bearer_source_label,
             telemetry_enabled,
             json,
@@ -384,7 +385,7 @@ pub fn cmd_serve<W: Write>(opts: &ServeOptions, out: &mut W) -> Result<(), CliEr
 fn write_ready_line<W: Write>(
     out: &mut W,
     bound: ExpectedLoopbackHost,
-    ablation: ShadowAblationStage,
+    ablation_stage: ShadowAblationStage,
     bearer_source: &str,
     telemetry_enabled: bool,
     json: bool,
@@ -394,13 +395,13 @@ fn write_ready_line<W: Write>(
         writeln!(
             out,
             concat!(
-                "{{\"event\":\"ready\",\"ok\":true,\"command\":\"serve\",\"mode\":\"pure_shadow\",",
+                "{{\"event\":\"ready\",\"ok\":true,\"command\":\"serve\",\"mode\":\"shadow\",",
                 "\"bind\":\"{}\",\"ablation_code\":{},\"ablation_stage\":\"{}\",",
                 "\"bearer_source\":\"{}\",\"telemetry_log_enabled\":{}}}"
             ),
             bind_str,
-            ablation.code(),
-            ablation.as_ascii_label(),
+            ablation_stage.code(),
+            ablation_stage.as_ascii_label(),
             bearer_source,
             telemetry_enabled,
         )
@@ -413,9 +414,9 @@ fn write_ready_line<W: Write>(
         };
         writeln!(
             out,
-            "READY mode=pure_shadow bind={bind_str} ablation={} bearer_source={bearer_source} \
+            "READY mode=shadow bind={bind_str} ablation_stage={} bearer_source={bearer_source} \
              telemetry_log={log_state}",
-            ablation.as_ascii_label(),
+            ablation_stage.as_ascii_label(),
         )
         .map_err(|e| CliError::Io(e.to_string()))?;
     }
@@ -424,7 +425,7 @@ fn write_ready_line<W: Write>(
 
 fn write_stopped_line<W: Write>(
     out: &mut W,
-    outcome: PureShadowServeOutcome,
+    outcome: ShadowServeOutcome,
     json: bool,
 ) -> Result<(), CliError> {
     let bind_str = outcome.bound_host.canonical_host_header();
@@ -468,7 +469,7 @@ mod tests {
     fn parse_serve_args_validates_flags_and_rejects_raw_secret_or_invalid_bounds() {
         let parsed = parse_cli_args([
             "serve",
-            "--pure-shadow",
+            "--shadow",
             "--bind",
             "127.0.0.1:0",
             "--generate-bearer-file",
@@ -497,11 +498,11 @@ mod tests {
                     path: PathBuf::from("srv.bearer"),
                     force: true,
                 },
-                ablation: ShadowAblationStage::FramePartition,
+                ablation_stage: ShadowAblationStage::FramePartition,
                 telemetry_log: Some(PathBuf::from("srv.ndjson")),
                 telemetry_max_bytes: 4_096,
                 max_requests: Some(5),
-                max_connections: 4,
+                max_concurrent_connections: 4,
                 max_body_bytes: 2_048,
                 json: true,
             })
@@ -518,7 +519,7 @@ mod tests {
         assert!(matches!(
             by_num,
             CliCommand::Serve(ServeOptions {
-                ablation: ShadowAblationStage::ExternalScoreFusion,
+                ablation_stage: ShadowAblationStage::ExternalScoreFusion,
                 bearer_source: ServeBearerSource::LoadExisting(_),
                 ..
             })
@@ -556,7 +557,7 @@ mod tests {
                 "0",
             ][..],
             &["serve", "--bearer-file", "a.sec", "extra_positional"][..],
-            // AUD-32: Reject duplicate numeric flags cleanly with exit 2.
+            // Reject duplicate numeric flags cleanly with exit 2.
             &[
                 "serve",
                 "--bearer-file",

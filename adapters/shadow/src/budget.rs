@@ -156,7 +156,7 @@ impl ExpansionBudget {
         {
             return Err(ShadowSearchError::InvalidBudget);
         }
-        // AUD-16a: Enforce confined_degraded invariant fail-closed so manual struct literals
+        // Enforce confined_degraded invariant fail-closed so manual struct literals
         // cannot bypass non-cached Confined bounds (`width <= 2`, `depth <= 2`, SharedSingleSlot).
         if self.confined_degraded
             && (self.width > 2

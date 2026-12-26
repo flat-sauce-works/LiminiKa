@@ -113,7 +113,7 @@ impl ExpectedLoopbackHost {
     /// # Errors
     /// Returns [`GatewayError::InvalidEndpoint`] when `port == 0`.
     #[inline]
-    pub const fn ipv4_localhost(port: u16) -> Result<Self, GatewayError> {
+    pub const fn ipv4_loopback(port: u16) -> Result<Self, GatewayError> {
         Self::from_ipv4_octets([127, 0, 0, 1], port)
     }
 
@@ -320,7 +320,7 @@ impl ConfinedBearerToken {
     }
 
     /// Compares `candidate` against the stored secret in fixed-iteration constant time without
-    /// short-circuiting or secret-length branching (`AUD-34`).
+    /// short-circuiting or secret-length branching.
     #[must_use]
     pub fn verify_raw_token(&self, candidate: &[u8]) -> bool {
         let expected_len = self.len;
@@ -646,7 +646,7 @@ pub(crate) fn validate_outbound_header_value(value: &str) -> Result<(), GatewayE
 
 /// Validates an application-supplied outbound HTTP header name and value against CR/LF/NUL
 /// injection, invalid `tchar` names, forbidden control bytes, and security/framing header
-/// overrides (including `Content-Type`, `AUD-31`).
+/// overrides (including `Content-Type`).
 ///
 /// # Errors
 /// Returns [`GatewayError::HeaderInjection`] if validation fails.

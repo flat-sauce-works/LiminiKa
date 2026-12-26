@@ -9,11 +9,13 @@
 //! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3]`
 //!   `[--sign-key <key>] [--asset-root <dir>] [--json]`
 //! - `verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] [--map] [--steps N] [--json]`
+//! - `verify --conformance [--target runtime|shadow|gateway|all] [--seed N] [--seeds N]`
+//!   `[--steps N] [--json]`
 //! - `inspect <file.lmnk> [--mermaid] [--detach-local] [--json]`
 //! - `keygen --secret <secret.key> --public <public.pub> [--force] [--json]`
 //! - `init <out.lmnk> [--force] [--json]`
 //! - `hash <file>`
-//! - `serve [--pure-shadow] [--bind <127.x.y.z:port|[::1]:port>]`
+//! - `serve [--shadow] [--bind <127.x.y.z:port|[::1]:port>]`
 //!   `(--bearer-file <path> | --generate-bearer-file <path> [--force])`
 //!   `[--ablation <stage>] [--telemetry-log <path>] [--max-requests <N>] [--json]`
 
@@ -38,7 +40,9 @@ use liminika_runtime::{
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
 use crate::serve::{ServeOptions, cmd_serve, parse_serve_args};
-use crate::verify_chaos::{VerifyChaosOptions, cmd_verify_chaos, parse_verify_chaos_args};
+use crate::verify_conformance::{
+    VerifyConformanceOptions, cmd_verify_conformance, parse_verify_conformance_args,
+};
 
 /// Parsed top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,11 +134,11 @@ pub enum CliCommand {
         /// Path to the regular file to hash (`<= LMNKP_MAX_PACKAGE_BYTES`).
         input: PathBuf,
     },
-    /// Serve the domain-agnostic `PureShadow` local loopback gateway.
+    /// Serve the domain-agnostic `Shadow` local loopback gateway.
     Serve(ServeOptions),
-    /// Run seeded adversarial conformance checks (`verify --chaos`) with automatic `ddmin`
-    /// shrinking and Schema v1 harmless failure dossier emission.
-    VerifyChaos(VerifyChaosOptions),
+    /// Run seeded adversarial conformance checks (`verify --conformance`) with automatic `ddmin`
+    /// shrinking and Schema v1 harmless failure report emission.
+    VerifyConformance(VerifyConformanceOptions),
 }
 
 /// Structured fail-closed error returned by `liminika-cli`.
@@ -161,9 +165,9 @@ pub enum CliError {
     Gateway(GatewayError),
     /// Bounded in-memory simulation or `.lmnkp` public-seal audit detected a violation.
     SimulationFailed(String),
-    /// Seeded `verify --chaos` conformance suite detected an invariant violation and emitted a
-    /// minimized Schema v1 failure dossier (exit code `1`).
-    ChaosDossierDetected,
+    /// Seeded `verify --conformance` suite detected an invariant violation and emitted a
+    /// minimized Schema v1 failure report (exit code `1`).
+    ConformanceViolationDetected,
     /// Non-I/O policy, process-launch, shadow, or future facade rejection (exit code `3`).
     PolicyRejected(String),
     /// Bounded filesystem or output-stream I/O error.
@@ -172,14 +176,14 @@ pub enum CliError {
 
 impl CliError {
     /// Returns the deterministic process exit code for this error:
-    /// - `1`: runtime, I/O, specification parse error, or `verify --chaos` invariant violation dossier
+    /// - `1`: runtime, I/O, specification parse error, or `verify --conformance` invariant violation report
     /// - `2`: CLI argument or flag misuse
     /// - `3`: policy, path-confinement, integrity, package-verification, or simulation violation
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Usage(_) => 2,
-            Self::Io(_) | Self::ChaosDossierDetected => 1,
+            Self::Io(_) | Self::ConformanceViolationDetected => 1,
             Self::PathGuard(_) | Self::SimulationFailed(_) | Self::PolicyRejected(_) => 3,
             Self::Compile(SpecCompileFailure::Spec { .. }) => 1,
             Self::Compile(_) => 3,
@@ -256,7 +260,7 @@ impl CliError {
             ) => "gateway_io_error",
             Self::Gateway(_) => "gateway_policy_rejected",
             Self::SimulationFailed(_) => "simulation_failed",
-            Self::ChaosDossierDetected => "chaos_dossier_detected",
+            Self::ConformanceViolationDetected => "conformance_violation_detected",
             Self::PolicyRejected(_) => "policy_rejected",
             Self::Io(_) => "io_error",
         }
@@ -286,8 +290,8 @@ impl fmt::Display for CliError {
             Self::Runtime(e) => write!(f, "{e}"),
             Self::Gateway(e) => write!(f, "{e}"),
             Self::SimulationFailed(msg) => write!(f, "simulation verification failed: {msg}"),
-            Self::ChaosDossierDetected => {
-                f.write_str("chaos verification detected an invariant violation dossier")
+            Self::ConformanceViolationDetected => {
+                f.write_str("conformance verification detected an invariant violation")
             }
             Self::PolicyRejected(msg) => write!(f, "policy rejected: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
@@ -502,8 +506,8 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
 
 fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let raw_args: Vec<String> = it.collect();
-    if raw_args.iter().any(|a| a == "--chaos") {
-        return parse_verify_chaos_args(&raw_args);
+    if raw_args.iter().any(|a| a == "--conformance") {
+        return parse_verify_conformance_args(&raw_args);
     }
     let mut it = raw_args.into_iter();
     let mut input: Option<PathBuf> = None;
@@ -845,7 +849,7 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
         } => cmd_init(output, *force, *json, out),
         CliCommand::Hash { input } => cmd_hash(input, out),
         CliCommand::Serve(opts) => cmd_serve(opts, out),
-        CliCommand::VerifyChaos(opts) => cmd_verify_chaos(opts, out),
+        CliCommand::VerifyConformance(opts) => cmd_verify_conformance(opts, out),
     }
 }
 
@@ -861,13 +865,13 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
              [--hash blake3] [--sign-key <key>] [--asset-root <dir>] [--json]\n\
                liminika verify <file.{EXT_PACKAGE}|file.{EXT_BLUEPRINT}> [--pubkey <pub>] \
              [--simulate] [--map] [--steps N] [--json]\n\
-               liminika verify --chaos [--target runtime|shadow|gateway|all] [--seed N] \
+               liminika verify --conformance [--target runtime|shadow|gateway|all] [--seed N] \
              [--seeds N] [--steps N] [--json]\n\
                liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local] [--json]\n\
                liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]\n\
                liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]\n\
                liminika hash <file>\n\
-               liminika serve [--pure-shadow] [--bind <127.x.y.z:port|[::1]:port>] \
+               liminika serve [--shadow] [--bind <127.x.y.z:port|[::1]:port>] \
              (--bearer-file <path> | --generate-bearer-file <path> [--force]) \
              [--ablation <stage>] [--telemetry-log <path>] [--max-requests <N>] [--json]\n\
                liminika --version | --help",
@@ -1688,7 +1692,7 @@ mod tests {
         assert_eq!(runtime_io.exit_code(), 1);
         assert_eq!(runtime_io.error_code(), "runtime_io_error");
 
-        // AUD-17: Policy/limit/process/shadow KitError variants stay exit 3 (never downgraded to 1),
+        // Policy/limit/process/shadow KitError variants stay exit 3 (never downgraded to 1),
         // while NetError::DeadlineExceeded maps to transient exit 1.
         let file_limit = CliError::from(KitError::FileLimitExceeded);
         assert_eq!(file_limit.exit_code(), 3);

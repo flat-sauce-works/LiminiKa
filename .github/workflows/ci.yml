@@ -708,14 +708,14 @@ jobs:
           cargo test --locked -p liminika-kit --no-default-features --features native
           cargo nextest run --locked --workspace --all-targets --all-features
 
-      - name: Run focused --release soak, env-resilience & verify --chaos checks (Linux)
+      - name: Run focused --release soak, env-resilience & verify --conformance checks (Linux)
         if: runner.os == 'Linux'
         run: |
           ulimit -s 16384 || true
           cargo test --locked --release -p liminika-llm --lib json_event
-          cargo test --locked --release -p liminika-kit --test verify_chaos_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
+          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
-          cargo run --locked --release -p liminika-cli -- verify --chaos --target all --seeds 32 --steps 16 --json
+          cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
 
       - name: Run Rust workspace unit, integration, & zero-alloc tests via nextest (Windows)
         if: runner.os == 'Windows'
@@ -738,7 +738,7 @@ jobs:
           cargo nextest run --locked --workspace --all-targets --all-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run focused --release soak, env-resilience & verify --chaos checks (Windows)
+      - name: Run focused --release soak, env-resilience & verify --conformance checks (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -746,11 +746,11 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --release -p liminika-llm --lib json_event
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --release -p liminika-kit --test verify_chaos_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
+          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo run --locked --release -p liminika-cli -- verify --chaos --target all --seeds 32 --steps 16 --json
+          cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # =========================================================================
@@ -820,13 +820,13 @@ jobs:
           cargo test --locked -p liminika-kit --no-default-features --features native
           cargo nextest run --locked --workspace --all-targets --all-features
 
-      - name: Run focused --release soak, env-resilience & verify --chaos checks (macOS)
+      - name: Run focused --release soak, env-resilience & verify --conformance checks (macOS)
         run: |
           ulimit -s 16384 || true
           cargo test --locked --release -p liminika-llm --lib json_event
-          cargo test --locked --release -p liminika-kit --test verify_chaos_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
+          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
-          cargo run --locked --release -p liminika-cli -- verify --chaos --target all --seeds 32 --steps 16 --json
+          cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
 
       - name: Verify C11/C++20 Headers & CMake Static + Shared FFI CTest (macOS)
         run: |

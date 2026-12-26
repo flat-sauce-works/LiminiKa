@@ -20,7 +20,7 @@ pub const MAX_MOUNT_FRAGMENTS_PER_LANE: usize = 8;
 /// Maximum exact 64-bit unit digests retained per undirected fragment (`32`).
 pub const FRAGMENT_EXACT_UNIT_CAP: usize = 32;
 
-/// Maximum exact 64-bit unit digests aggregated per lane on a [`LaneMountBoard`] (`64`).
+/// Maximum exact 64-bit unit digests aggregated per lane on a [`LaneMountTable`] (`64`).
 pub const LANE_EXACT_UNIT_CAP: usize = 64;
 
 /// Hard recursion ceiling for automatic lane mediation (`<= 1`).
@@ -325,7 +325,7 @@ fn hash_normalized_lf(raw: &[u8]) -> (u64, u16) {
 /// Directionless, raw-byte-free projection of a validated UTF-8 fragment (`&[u8]`).
 ///
 /// Carries zero inherent `Anchor`, `Pull`, or `Deny` label; its behavioral orientation is
-/// determined strictly when mounted into a [`MountLaneKind`] slot on [`LaneMountBoard`].
+/// determined strictly when mounted into a [`MountLaneKind`] slot on [`LaneMountTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UndirectedFragment {
     content_digest64: u64,
@@ -569,7 +569,7 @@ impl LaneFeatureSet {
 
     fn mount(&mut self, frag: UndirectedFragment) -> Result<(), ShadowSearchError> {
         if usize::from(self.fragment_count) >= MAX_MOUNT_FRAGMENTS_PER_LANE {
-            return Err(ShadowSearchError::NodeBudgetExhausted);
+            return Err(ShadowSearchError::CapacityExceeded);
         }
         self.fragment_count += 1;
         for &h in frag.exact_units.iter().take(frag.exact_len as usize) {
@@ -724,13 +724,13 @@ impl MediationVerdict {
 /// Three-lane mounting board (`Anchor`, `Pull`, `Deny`) with automatic 4th-lane (`Mediate`)
 /// derivation (`0` raw text, `0` OS I/O, `Send + Sync`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LaneMountBoard {
+pub struct LaneMountTable {
     anchor: LaneFeatureSet,
     pull: LaneFeatureSet,
     deny: LaneFeatureSet,
 }
 
-impl LaneMountBoard {
+impl LaneMountTable {
     /// Creates an empty mounting board with zero fragments across all three lanes.
     #[inline(always)]
     #[must_use]
@@ -746,7 +746,7 @@ impl LaneMountBoard {
     /// `Deny`).
     ///
     /// # Errors
-    /// Returns [`ShadowSearchError::NodeBudgetExhausted`] when `lane` already holds
+    /// Returns [`ShadowSearchError::CapacityExceeded`] when `lane` already holds
     /// [`MAX_MOUNT_FRAGMENTS_PER_LANE`] (`8`) fragments.
     pub fn mount(
         &mut self,
@@ -935,7 +935,7 @@ impl LaneMountBoard {
     }
 }
 
-impl Default for LaneMountBoard {
+impl Default for LaneMountTable {
     #[inline(always)]
     fn default() -> Self {
         Self::new()
@@ -945,7 +945,7 @@ impl Default for LaneMountBoard {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<UndirectedFragment>();
-    assert_send_sync::<LaneMountBoard>();
+    assert_send_sync::<LaneMountTable>();
     assert_send_sync::<MediationVerdict>();
 };
 
@@ -966,7 +966,7 @@ mod tests {
             UndirectedFragment::parse_bytes(s.as_bytes()).expect("parse")
         });
         let build = |ord: [usize; 4]| {
-            let mut b = LaneMountBoard::new();
+            let mut b = LaneMountTable::new();
             for idx in ord {
                 b.mount(MountLaneKind::Anchor, frags[idx]).expect("mount");
             }

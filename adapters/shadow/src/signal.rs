@@ -340,7 +340,7 @@ impl LocalFrameSpec {
                     write: self.scope_masks.write | ctx.scope_overlay.write,
                 };
                 let scope = ScopeFrame::from_masks(merged_masks);
-                // Monotonic upward taint propagation (AUD-05): ContextProvider injection can
+                // Monotonic upward taint propagation: ContextProvider injection can
                 // never strip base UNTRUSTED_IN, SECRET, LOCAL_ONLY, NO_EGRESS, EPHEMERAL, or
                 // external_fault markers from `self.signal`.
                 let mut merged_signal = ctx.resolved_signal;

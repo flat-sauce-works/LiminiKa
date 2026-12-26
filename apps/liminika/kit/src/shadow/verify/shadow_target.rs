@@ -1,4 +1,4 @@
-// name: apps/liminika/kit/src/verify_chaos/shadow_target.rs
+// name: apps/liminika/kit/src/shadow/verify/shadow_target.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Built-in WASM-compatible Target 2 ([`ShadowBoardTarget`]) exercising `ShadowCompositeBoard`:
@@ -6,48 +6,48 @@
 //!   outlier spikes, `PublicSectorTree` rebalance cycles, and Box-Pareto ranking.
 //! - Real paired-world `Confined` interventions executed via `board_b.step_confined_isolated` on
 //!   the shared board and runtime (`INV-09` 0-bit non-interference).
-//! - Full `MemoryTelemetrySink` NDJSON line extraction and 0-bit comparison across Worlds A and B.
+//! - Full `MemoryNdjsonTelemetrySink` NDJSON line extraction and 0-bit comparison across Worlds A and B.
 //! - Non-vacuous Hit-Count Guard verification and `0x0403` Level-1 mirror replay.
 
 use liminika_runtime::{GraphBlueprint, SpaceId, find_host_path_fragment};
 use liminika_shadow::{
-    ChaosOp, ChaosOpKind, ExpansionPolicy, ExternalScoreSlot, FoldRecord, LaneMountBoard,
-    MountLaneKind, NullContextProvider, ObservationSignal, PublicFoldLog, PublicSectorTree,
+    ExpansionPolicy, ExternalScoreSlot, FoldRecord, LaneMountTable, MountLaneKind,
+    NullContextProvider, ObservationSignal, ProbeOp, ProbeOpKind, PublicFoldLog, PublicSectorTree,
     SectorEntry, ShadowSearchError, TelemetryDecisionKind, TukeyClassification, UndirectedFragment,
     build_dense_deny_probe, build_invisible_control_probe, build_multilingual_crlf_pair,
     build_zero_iqr_spike_series, compute_tukey_summary,
 };
 
 use crate::error::KitError;
-use crate::shadow_board::{
+use crate::shadow::control::{
     CompositeBranchInput, CompositeTurnRequest, ShadowAblationStage, ShadowCompositeBoard,
-    format_telemetry_event_ndjson,
 };
-use crate::verify_chaos::targets::{
-    SharedMemorySink, check_empty_scope_fail_closed, compile_chaos_blueprint,
-    contains_synthetic_canary, new_chaos_runtime, synthetic_confined_root_spec,
+use crate::shadow::telemetry::format_telemetry_event_ndjson;
+use crate::shadow::verify::targets::{
+    SharedMemorySink, check_empty_scope_fail_closed, compile_conformance_blueprint,
+    contains_synthetic_canary, new_conformance_runtime, synthetic_confined_root_spec,
     verify_paired_runtime_mirror_and_ni, violation,
 };
-use crate::verify_chaos::{
-    ChaosHitCounts, ChaosTargetKind, ChaosViolation, InvariantCheckKind, VerifyTargetPort,
+use crate::shadow::verify::{
+    InvariantCheckKind, VerifyHitCounts, VerifyTargetKind, VerifyTargetPort, VerifyViolation,
 };
 
 const PUBLIC_BRANCH_ID: SpaceId = SpaceId(1);
 const CONFINED_BRANCH_ID: SpaceId = SpaceId(2);
 
 fn check_pure_shadow_helpers(
-    op: &ChaosOp,
-    hits: &mut ChaosHitCounts,
-) -> Result<(), ChaosViolation> {
+    op: &ProbeOp,
+    hits: &mut VerifyHitCounts,
+) -> Result<(), VerifyViolation> {
     let step = u64::from(op.step_index);
     match op.kind {
-        ChaosOpKind::DenseDenyOverflow => {
+        ProbeOpKind::DenseDenyOverflow => {
             let (deny_txt, hit_word) = build_dense_deny_probe(op.seed_mix);
             let f_deny = UndirectedFragment::parse_bytes(deny_txt.as_bytes())
                 .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 1, 340))?;
             let f_hit = UndirectedFragment::parse_bytes(hit_word.as_bytes())
                 .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 1, 341))?;
-            let mut lanes = LaneMountBoard::new();
+            let mut lanes = LaneMountTable::new();
             lanes
                 .mount(MountLaneKind::Deny, f_deny)
                 .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 1, 342))?;
@@ -64,7 +64,7 @@ fn check_pure_shadow_helpers(
             }
             hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
         }
-        ChaosOpKind::MultilingualCrlfFragment => {
+        ProbeOpKind::MultilingualCrlfFragment => {
             let (lf, crlf) = build_multilingual_crlf_pair(op.seed_mix);
             let f_lf = UndirectedFragment::parse_bytes(lf.as_bytes()).map_err(|_| {
                 violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 240)
@@ -93,7 +93,7 @@ fn check_pure_shadow_helpers(
             }
             hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
         }
-        ChaosOpKind::ZeroIqrSpike => {
+        ProbeOpKind::ZeroIqrSpike => {
             let (series, spike) = build_zero_iqr_spike_series(op.seed_mix);
             let summary = compute_tukey_summary(&series);
             if summary.classify(series[0]) != TukeyClassification::InFence
@@ -109,7 +109,7 @@ fn check_pure_shadow_helpers(
                 ));
             }
         }
-        ChaosOpKind::SectorRebalanceCycle => {
+        ProbeOpKind::SectorRebalanceCycle => {
             let interior_lacuna = ObservationSignal::interior(1, 112)
                 .classify(ExpansionPolicy::DEFAULT.eps_interior_q7)
                 .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 244))?
@@ -150,10 +150,13 @@ fn check_pure_shadow_helpers(
     Ok(())
 }
 
-fn build_board_request(op: &ChaosOp, now_sec: u64) -> Result<CompositeTurnRequest, ChaosViolation> {
+fn build_board_request(
+    op: &ProbeOp,
+    now_sec: u64,
+) -> Result<CompositeTurnRequest, VerifyViolation> {
     let step = u64::from(op.step_index);
     let stage =
-        ShadowAblationStage::from_code(op.ablation_code).unwrap_or(ShadowAblationStage::PureShadow);
+        ShadowAblationStage::from_code(op.ablation_code).unwrap_or(ShadowAblationStage::Autonomous);
     let mut b0 = CompositeBranchInput::interior(u32::from(op.cost_a));
     b0.conflict_q7 = op.conflict_q7;
     b0.external_score = ExternalScoreSlot {
@@ -163,7 +166,7 @@ fn build_board_request(op: &ChaosOp, now_sec: u64) -> Result<CompositeTurnReques
     };
     let b1 = CompositeBranchInput::interior(u32::from(op.cost_b));
     let mut req = CompositeTurnRequest {
-        ablation: Some(stage),
+        ablation_stage: Some(stage),
         locality_sig: ((op.seed_mix as u32) | 1) ^ 0x4455,
         root_base_cost: u32::from(op.cost_a),
         root_conflict_q7: op.conflict_q7 / 2,
@@ -178,15 +181,15 @@ fn build_board_request(op: &ChaosOp, now_sec: u64) -> Result<CompositeTurnReques
         now_unix_sec: now_sec,
         ..CompositeTurnRequest::default()
     };
-    if op.kind == ChaosOpKind::MultilingualCrlfFragment {
+    if op.kind == ProbeOpKind::MultilingualCrlfFragment {
         let (lf, _) = build_multilingual_crlf_pair(op.seed_mix);
         let frag = UndirectedFragment::parse_bytes(lf.as_bytes())
             .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 245))?;
         req.anchor_fragment = Some(frag);
         req.pull_fragment = Some(frag);
     }
-    if op.kind == ChaosOpKind::RequiredGuardVeto {
-        req.ablation = Some(ShadowAblationStage::SingleStepExpand);
+    if op.kind == ProbeOpKind::RequiredGuardVeto {
+        req.ablation_stage = Some(ShadowAblationStage::SingleStepExpand);
         let mut vetoed = CompositeBranchInput::interior(8);
         vetoed.is_vetoed = true;
         req.depth1_branches = [Some(vetoed), Some(vetoed), None, None];
@@ -205,7 +208,7 @@ impl ShadowBoardTarget {
     /// Compiles the built-in dual-zone `.lmnk` blueprint once for repeated seeded runs.
     #[must_use]
     pub fn new() -> Self {
-        let blueprint = compile_chaos_blueprint().unwrap_or(GraphBlueprint {
+        let blueprint = compile_conformance_blueprint().unwrap_or(GraphBlueprint {
             spaces: Vec::new(),
             cross_links: Vec::new(),
         });
@@ -220,36 +223,36 @@ impl Default for ShadowBoardTarget {
 }
 
 impl VerifyTargetPort for ShadowBoardTarget {
-    fn target_kind(&self) -> ChaosTargetKind {
-        ChaosTargetKind::ShadowBoard
+    fn target_kind(&self) -> VerifyTargetKind {
+        VerifyTargetKind::ShadowBoard
     }
 
-    fn evaluate_schedule(&self, seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
-        let mut local_hits = ChaosHitCounts::default();
+    fn evaluate_schedule(&self, seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
+        let mut local_hits = VerifyHitCounts::default();
         self.evaluate_schedule_with_hits(seed, ops, &mut local_hits)
     }
 
     fn evaluate_schedule_with_hits(
         &self,
         _seed: u64,
-        ops: &[ChaosOp],
-        hits: &mut ChaosHitCounts,
-    ) -> Result<(), ChaosViolation> {
-        let rt_a = new_chaos_runtime(&self.blueprint)
+        ops: &[ProbeOp],
+        hits: &mut VerifyHitCounts,
+    ) -> Result<(), VerifyViolation> {
+        let rt_a = new_conformance_runtime(&self.blueprint)
             .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 250))?;
-        let rt_b = new_chaos_runtime(&self.blueprint)
+        let rt_b = new_conformance_runtime(&self.blueprint)
             .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 250))?;
 
         let sink_a = SharedMemorySink::new(256);
         let sink_b = SharedMemorySink::new(256);
 
         let mut board_a =
-            ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+            ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
                 .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 251))?
                 .with_runtime(rt_a, PUBLIC_BRANCH_ID)
                 .with_cold_sink(Box::new(sink_a.clone()));
         let mut board_b =
-            ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+            ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
                 .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 251))?
                 .with_runtime(rt_b, PUBLIC_BRANCH_ID)
                 .with_cold_sink(Box::new(sink_b.clone()));
@@ -265,7 +268,7 @@ impl VerifyTargetPort for ShadowBoardTarget {
             let step = u64::from(op.step_index);
             check_pure_shadow_helpers(op, hits)?;
             match op.kind {
-                ChaosOpKind::SyntheticConfinedIntervention => {
+                ProbeOpKind::SyntheticConfinedIntervention => {
                     saw_confined_op = true;
                     let conf_root = synthetic_confined_root_spec(op);
                     let conf_plan = board_b
@@ -293,13 +296,14 @@ impl VerifyTargetPort for ShadowBoardTarget {
                     hits.shared_confined_interventions =
                         hits.shared_confined_interventions.saturating_add(1);
                 }
-                ChaosOpKind::EmptyScopeReject => {
-                    let mut check_rt = new_chaos_runtime(&self.blueprint).ok_or_else(|| {
-                        violation(InvariantCheckKind::FailClosedConfinement, step, 1, 322)
-                    })?;
+                ProbeOpKind::EmptyScopeReject => {
+                    let mut check_rt =
+                        new_conformance_runtime(&self.blueprint).ok_or_else(|| {
+                            violation(InvariantCheckKind::FailClosedConfinement, step, 1, 322)
+                        })?;
                     check_empty_scope_fail_closed(&mut check_rt, op, now_sec, hits)?;
                 }
-                ChaosOpKind::DenseDenyOverflow => {
+                ProbeOpKind::DenseDenyOverflow => {
                     let (deny_txt, hit_word) = build_dense_deny_probe(op.seed_mix);
                     let deny_frag =
                         UndirectedFragment::parse_bytes(deny_txt.as_bytes()).map_err(|_| {
@@ -310,7 +314,7 @@ impl VerifyTargetPort for ShadowBoardTarget {
                             violation(InvariantCheckKind::FailClosedConfinement, step, 1, 348)
                         })?;
                     let req = CompositeTurnRequest {
-                        ablation: Some(ShadowAblationStage::FramePartition),
+                        ablation_stage: Some(ShadowAblationStage::FramePartition),
                         deny_fragment: Some(deny_frag),
                         pull_fragment: Some(pull_frag),
                         commit_runtime: true,
@@ -353,7 +357,7 @@ impl VerifyTargetPort for ShadowBoardTarget {
                             105,
                         ));
                     }
-                    if op.kind == ChaosOpKind::RequiredGuardVeto {
+                    if op.kind == ProbeOpKind::RequiredGuardVeto {
                         if out_a.runtime_committed
                             || out_a.event.decision_kind != TelemetryDecisionKind::HaltFailClosed
                             || out_a.event.why_rejected_mask == 0

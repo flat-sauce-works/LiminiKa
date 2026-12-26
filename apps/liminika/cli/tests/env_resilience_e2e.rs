@@ -8,11 +8,11 @@
 //!    `liminika serve` with Windows NTFS ACL / Unix `0o600` verification.
 //! 2. CRLF (`\r\n`) vs LF (`\n`) mixed `.lmnk` and `.txt` payload normalization determinism.
 //! 3. Non-UTC child-process timezones (`TZ=UTC`, `TZ=Asia/Tokyo`, `TZ=America/New_York`) producing
-//!    byte-identical `liminika verify --chaos` and deterministic `liminika serve` outputs.
+//!    byte-identical `liminika verify --conformance` and deterministic `liminika serve` outputs.
 //! 4. `#[cfg(unix)]` isolated `umask 0000` subprocess (`sh -c 'umask 0000 && exec "$@"'`) proving
 //!    generated bearer and telemetry log files remain strictly `0o600` without mutating test-runner
 //!    process umask.
-//! 5. Real-process `liminika verify --chaos` CLI exit-code and host-path-free JSON verification.
+//! 5. Real-process `liminika verify --conformance` CLI exit-code and host-path-free JSON verification.
 
 use std::collections::hash_map::RandomState;
 use std::fs;
@@ -220,7 +220,7 @@ fn japanese_and_space_path_works_across_slot_store_append_log_and_serve_e2e() {
     let mut cmd = Command::new(bin_path());
     cmd.args([
         "serve",
-        "--pure-shadow",
+        "--shadow",
         "--bind",
         "127.0.0.1:0",
         "--generate-bearer-file",
@@ -390,7 +390,7 @@ fn crlf_and_lf_mixed_lmnk_and_txt_produce_identical_check_inspect_and_simulate_o
         let mut cmd = Command::new(bin_path());
         cmd.args([
             "serve",
-            "--pure-shadow",
+            "--shadow",
             "--bind",
             "127.0.0.1:0",
             "--generate-bearer-file",
@@ -431,9 +431,18 @@ fn crlf_and_lf_mixed_lmnk_and_txt_produce_identical_check_inspect_and_simulate_o
 }
 
 #[test]
-fn non_utc_timezones_preserve_byte_identical_verify_chaos_and_serve_outputs() {
+fn non_utc_timezones_preserve_byte_identical_verify_conformance_and_serve_outputs() {
     let args = [
-        "verify", "--chaos", "--target", "all", "--seed", "7", "--seeds", "2", "--steps", "16",
+        "verify",
+        "--conformance",
+        "--target",
+        "all",
+        "--seed",
+        "7",
+        "--seeds",
+        "2",
+        "--steps",
+        "16",
         "--json",
     ];
     let utc = run_bin_with_env(&args, &[("TZ", "UTC")]);
@@ -461,7 +470,7 @@ fn non_utc_timezones_preserve_byte_identical_verify_chaos_and_serve_outputs() {
     let mut cmd = Command::new(bin_path());
     cmd.env("TZ", "Asia/Tokyo").args([
         "serve",
-        "--pure-shadow",
+        "--shadow",
         "--bind",
         "127.0.0.1:0",
         "--generate-bearer-file",
@@ -507,7 +516,7 @@ fn unix_umask_0000_isolated_subprocess_still_enforces_strict_0600_files() {
         "sh",
         bin_path(),
         "serve",
-        "--pure-shadow",
+        "--shadow",
         "--bind",
         "127.0.0.1:0",
         "--generate-bearer-file",
@@ -557,12 +566,21 @@ fn unix_umask_0000_isolated_subprocess_still_enforces_strict_0600_files() {
 }
 
 #[test]
-fn verify_chaos_cli_real_process_covers_all_targets_text_json_and_usage_errors() {
+fn verify_conformance_cli_real_process_covers_all_targets_text_json_and_usage_errors() {
     for target in ["runtime", "shadow", "gateway", "all"] {
         let out = run_bin_with_env(
             &[
-                "verify", "--chaos", "--target", target, "--seed", "3", "--seeds", "2", "--steps",
-                "12", "--json",
+                "verify",
+                "--conformance",
+                "--target",
+                target,
+                "--seed",
+                "3",
+                "--seeds",
+                "2",
+                "--steps",
+                "12",
+                "--json",
             ],
             &[],
         );
@@ -575,17 +593,30 @@ fn verify_chaos_cli_real_process_covers_all_targets_text_json_and_usage_errors()
 
     let text_out = run_bin_with_env(
         &[
-            "verify", "--chaos", "--target", "all", "--seed", "0", "--steps", "10",
+            "verify",
+            "--conformance",
+            "--target",
+            "all",
+            "--seed",
+            "0",
+            "--steps",
+            "10",
         ],
         &[],
     );
     assert_eq!(text_out.status.code(), Some(0));
     let text_stdout = String::from_utf8(text_out.stdout).expect("utf8");
-    assert!(text_stdout.starts_with("CHAOS_OK target=all "));
+    assert!(text_stdout.starts_with("VERIFY_OK target=all "));
 
     // Misuse returns exit code 2 and clean error JSON under --json.
     let bad = run_bin_with_env(
-        &["verify", "--chaos", "--target", "invalid_target", "--json"],
+        &[
+            "verify",
+            "--conformance",
+            "--target",
+            "invalid_target",
+            "--json",
+        ],
         &[],
     );
     assert_eq!(bad.status.code(), Some(2));

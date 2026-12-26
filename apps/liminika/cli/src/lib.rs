@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Thin domain-agnostic CLI dispatcher (`liminika-cli`, `#![forbid(unsafe_code)]`,
-//! `0` direct external dependencies, `0 std::fs` / `0 std::env` in `commands.rs`).
+//! `0` direct external dependencies, `0 std::fs` / `0 std::env` in `commands.rs`, `serve.rs`,
+//! and `verify_conformance.rs`).
 //!
 //! Dispatches `R2` workflows strictly through [`liminika_kit`] over [`liminika_runtime`]:
 //! - [`blueprint`]: Pure in-memory starter `.lmnk` blueprint generator (`init`).
 //! - [`commands`]: Zero-external-dependency argument parser and thin subcommand dispatcher
-//!   (`check`, `pack`, `verify`, `inspect`, `keygen`, `init`, `hash`).
+//!   (`check`, `pack`, `verify`, `inspect`, `keygen`, `init`, `hash`, `serve`).
+//! - [`serve`]: Domain-agnostic `Shadow` local loopback gateway subcommand (`serve`).
+//! - [`verify_conformance`]: Seeded adversarial conformance verification subcommand
+//!   (`verify --conformance`).
 //!
 //! Pure in-memory simulation, `.lmnkp` public-seal auditing, and bounded `ddmin --map` shrinking
 //! live strictly in [`liminika_runtime::verify`] and are re-exported here.
@@ -20,17 +24,17 @@ pub mod blueprint;
 /// Command-line argument parser and thin subcommand dispatcher (`check`, `pack`, `verify`,
 /// `inspect`, `keygen`, `init`, `hash`, `serve`).
 pub mod commands;
-/// Domain-agnostic `PureShadow` local loopback gateway CLI subcommand (`serve`).
+/// Domain-agnostic `Shadow` local loopback gateway CLI subcommand (`serve`).
 pub mod serve;
-/// Seeded adversarial conformance verification CLI subcommand (`verify --chaos`).
-pub mod verify_chaos;
+/// Seeded adversarial conformance verification CLI subcommand (`verify --conformance`).
+pub mod verify_conformance;
 
 pub use self::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
 pub use self::commands::{
     CliCommand, CliError, execute_command, format_cli_error_json, parse_cli_args, run_cli_args,
 };
 pub use self::serve::{ServeBearerSource, ServeOptions};
-pub use self::verify_chaos::VerifyChaosOptions;
+pub use self::verify_conformance::VerifyConformanceOptions;
 pub use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, MAX_DDMIN_EVALUATIONS, MAX_DDMIN_STEPS, MAX_SIMULATION_SPACES,
     MAX_SIMULATION_STEPS, PublicSealReport, SimEvent, SimEventKind, SimulationReport,

@@ -1062,9 +1062,9 @@ mod tests {
     }
 
     #[test]
-    fn aud28_same_existing_file_identity_detects_hardlink_aliasing_and_separates_distinct_files() {
+    fn same_existing_file_identity_detects_hardlink_aliasing_and_separates_distinct_files() {
         let base =
-            std::env::temp_dir().join(format!("liminika_pg_aud28_hl_{}", std::process::id()));
+            std::env::temp_dir().join(format!("liminika_pg_hardlink_id_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).expect("create dir");
         let file_a = base.join("a.bin");

@@ -276,7 +276,7 @@ fn sort_placed(buf: &mut [PlacedPartitionItem], len: usize) {
 ///    displace `Deny` or reserved `Pull` items.
 ///
 /// # Errors
-/// Returns [`ShadowSearchError::NodeBudgetExhausted`] when `items.len() > 32`, or
+/// Returns [`ShadowSearchError::CapacityExceeded`] when `items.len() > 32`, or
 /// [`ShadowSearchError::InsufficientPartitionBudget`] on invalid budget or overflowing mandatory
 /// `Deny` cost.
 pub fn plan_partition(
@@ -285,7 +285,7 @@ pub fn plan_partition(
 ) -> Result<PartitionPlan, ShadowSearchError> {
     budget.validate()?;
     if items.len() > MAX_PARTITION_ITEMS {
-        return Err(ShadowSearchError::NodeBudgetExhausted);
+        return Err(ShadowSearchError::CapacityExceeded);
     }
 
     let mut by_lane = [[PartitionItem::ZEROED; MAX_PARTITION_ITEMS]; 4];
@@ -307,7 +307,7 @@ pub fn plan_partition(
 
     // Phase A: Mandatory Deny admission (never silently truncated).
     // If Deny exceeds `budget.deny_reserved`, the overrun consumes general slack first,
-    // preserving `Pull > Mediate` floor priority (`AUD-21`).
+    // preserving `Pull > Mediate` floor priority.
     let deny_idx = EffectiveLaneKind::Deny as usize;
     for &item in by_lane[deny_idx].iter().take(lane_lens[deny_idx]) {
         if item.cost > remaining {
@@ -322,7 +322,7 @@ pub fn plan_partition(
     // Reserve floor for Pull first (`budget.pull_reserved`), then hold back strictly the
     // *placeable* Mediate cost within `min(budget.mediate_reserved, remaining - pull_floor)` so
     // neither a Deny overrun nor an unplaceable oversized Mediate item can starve Pull or leak
-    // holdback to lowest-priority Anchor (`AUD-21`).
+    // holdback to lowest-priority Anchor.
     let pull_idx = EffectiveLaneKind::Pull as usize;
     let pull_demand: u32 = by_lane[pull_idx][..lane_lens[pull_idx]]
         .iter()

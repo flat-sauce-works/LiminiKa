@@ -3,7 +3,7 @@
 
 //! Real loopback TCP (`127.0.0.1:0`, zero fixed `sleep`, explicit thread `join()`) Anti-Goodhart
 //! E2E tests verifying the thin `feature = "llama"` Shadow x Llama 6-stage composite bridge:
-//! - Stage `0` (`PureShadow`) fail-closed rejection with `0 B` TCP I/O and `0` telemetry mutation.
+//! - Stage `0` (`Autonomous`) fail-closed rejection with `0 B` TCP I/O and `0` telemetry mutation.
 //! - Stage `1..=5` real wire JSON differential matrix on symmetric inputs (`Passthrough` vanilla
 //!   vs `FramePartition` StablePrefix/n_keep/UTF-8 Japanese+ASCII Deny excision/clean zero-MEDIATE
 //!   vs `SingleStepExpand` depth-1 branch context+prefill vs `FullTreeSearch` depth-2+Box-Pareto
@@ -24,9 +24,9 @@ use std::thread;
 use std::time::Duration;
 
 use liminika_kit::{
-    ColdTelemetrySink, CompositeBranchInput, KitError, MemoryTelemetrySink, ShadowAblationStage,
-    ShadowCompositeBoard, ShadowLaneFragment, ShadowLlamaConfinedInput, ShadowLlamaTurnInput,
-    execute_shadow_llama_confined_turn, execute_shadow_llama_public_turn,
+    ColdTelemetrySink, CompositeBranchInput, KitError, MemoryNdjsonTelemetrySink,
+    ShadowAblationStage, ShadowCompositeBoard, ShadowLaneFragment, ShadowLlamaConfinedInput,
+    ShadowLlamaTurnInput, execute_shadow_llama_confined_turn, execute_shadow_llama_public_turn,
     open_loopback_llama_client,
 };
 use liminika_llama::{
@@ -53,7 +53,7 @@ use liminika_shadow::{
 };
 use liminika_spec::parse_and_validate_lmnk;
 
-const STEP5_BRIDGE_BLUEPRINT: &str = r#"// name: step5_bridge.lmnk
+const SHADOW_LLAMA_BRIDGE_BLUEPRINT: &str = r#"// name: shadow_llama_bridge.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 lmnk 1.0
@@ -151,11 +151,11 @@ space confined_branch {
 "#;
 
 #[derive(Clone)]
-struct SharedNdjsonSink(Arc<Mutex<MemoryTelemetrySink>>);
+struct SharedNdjsonSink(Arc<Mutex<MemoryNdjsonTelemetrySink>>);
 
 impl SharedNdjsonSink {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(MemoryTelemetrySink::new(64))))
+        Self(Arc::new(Mutex::new(MemoryNdjsonTelemetrySink::new(64))))
     }
 
     fn snapshot(&self) -> Vec<String> {
@@ -213,10 +213,10 @@ fn extract_json_body(raw_http: &str) -> &str {
 }
 
 fn build_bridge_runtime() -> Runtime {
-    let ast = parse_and_validate_lmnk(STEP5_BRIDGE_BLUEPRINT).expect("parse blueprint");
+    let ast = parse_and_validate_lmnk(SHADOW_LLAMA_BRIDGE_BLUEPRINT).expect("parse blueprint");
     let bp = compile_spec_to_blueprint(
         &ast,
-        "step5_bridge.lmnk",
+        "shadow_llama_bridge.lmnk",
         default_runtime_bounds(),
         default_runtime_residual(),
     )
@@ -384,7 +384,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     let mut minter = ClearanceMintContext::new();
     let ndjson_sink = SharedNdjsonSink::new();
     let mut board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("board")
             .with_runtime(build_bridge_runtime(), SpaceId(1))
             .with_cold_sink(Box::new(ndjson_sink.clone()));
@@ -476,17 +476,17 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     template.depth2_branch_prefills[1] =
         Some(GuidedPrefill::from_static("PARETO: ").expect("d2 pf 1"));
 
-    // 0. AUD-02: Stage 0 (`PureShadow`) MUST fail closed with 0 bytes TCP I/O & 0 telemetry events.
+    // 0. Stage 0 (`Autonomous`) MUST fail closed with 0 bytes TCP I/O & 0 telemetry events.
     let err_stage0 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
-        &template, // board default is PureShadow, input.ablation is None
+        &template, // board default is Autonomous, input.ablation_stage is None
         &NullContextProvider,
         minter.mint_public(),
         minter.topology_crc32,
         &mut llm_sink,
     )
-    .expect_err("Stage 0 PureShadow must not invoke LLM I/O");
+    .expect_err("Stage 0 Autonomous must not invoke LLM I/O");
     assert_eq!(
         err_stage0,
         KitError::Llama(LlamaClientError::InvalidRequest)
@@ -499,7 +499,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
 
     // 1. Stage 1 (`Passthrough`): vanilla request, cache_prompt:false, no n_keep, no Shadow text.
     let mut in_st1 = template.clone();
-    in_st1.ablation = Some(ShadowAblationStage::Passthrough);
+    in_st1.ablation_stage = Some(ShadowAblationStage::Passthrough);
     let out_st1 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
@@ -532,7 +532,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     // 2. Stage 2 (`FramePartition` with conflict Pull): StablePrefix + n_keep over FULL
     // system_prompt + UTF-8 Japanese & ASCII Deny excision from Pull + Mediate marker.
     let mut in_st2 = template.clone();
-    in_st2.ablation = Some(ShadowAblationStage::FramePartition);
+    in_st2.ablation_stage = Some(ShadowAblationStage::FramePartition);
     let out_st2 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
@@ -588,7 +588,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
 
     // 4. Stage 3 (`SingleStepExpand`): expands depth-1 -> emits d1[0] context & "D1: " prefill.
     let mut in_st3 = in_st2_clean.clone();
-    in_st3.ablation = Some(ShadowAblationStage::SingleStepExpand);
+    in_st3.ablation_stage = Some(ShadowAblationStage::SingleStepExpand);
     let out_st3 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
@@ -610,7 +610,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     // 5. Stage 4 (`FullTreeSearch`): expands depth-2, Box-Pareto selects clean d2[1] ("PARETO: ")
     // while neutralizing external score deltas.
     let mut in_st4 = in_st2_clean.clone();
-    in_st4.ablation = Some(ShadowAblationStage::FullTreeSearch);
+    in_st4.ablation_stage = Some(ShadowAblationStage::FullTreeSearch);
     let out_st4 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
@@ -655,7 +655,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     // 7. Stage 5 (`ExternalScoreFusion` + `commit_runtime: true`): external score flips winner to
     // d2[0] ("FUSION: ") and commits surviving frontier once into Runtime.
     let mut in_st5 = in_st2_clean.clone();
-    in_st5.ablation = Some(ShadowAblationStage::ExternalScoreFusion);
+    in_st5.ablation_stage = Some(ShadowAblationStage::ExternalScoreFusion);
     in_st5.commit_runtime = true;
     let out_st5 = execute_shadow_llama_public_turn(
         &mut board,
@@ -699,7 +699,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         }
     }
 
-    // 8. AUD-13: Public HTTP 500 failure invalidates both client KV prefix AND board prefix digest.
+    // 8. Public HTTP 500 failure invalidates both client KV prefix AND board prefix digest.
     let err_500 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
@@ -731,7 +731,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
 
 #[test]
 fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_closed_controls() {
-    let canary = "STEP5_CONFINED_CANARY_98F2A1";
+    let canary = "SHADOW_CONFINED_CANARY_98F2A1";
     let anchor =
         ShadowLaneFragment::parse_public("public_stable_anchor baseline_rules").expect("anchor");
     let deny = ShadowLaneFragment::parse_public("blocked_token_alpha").expect("deny");

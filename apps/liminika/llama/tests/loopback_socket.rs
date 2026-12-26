@@ -566,7 +566,7 @@ fn real_loopback_public_stable_prefix_kv_sharing_safe_rewind_and_confined_invali
         ep,
         WireDialect::NativeCompletion,
         PublicText::new("local"),
-        ConfinedText::new("CONF_SECRET_CANARY_STEP5"),
+        ConfinedText::new("CONF_SECRET_CANARY_LOOPBACK"),
     );
     conf.dedicated_slot_id = Some(1);
     let rc = client

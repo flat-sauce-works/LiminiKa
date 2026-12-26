@@ -1,4 +1,4 @@
-// name: apps/liminika/kit/src/shadow_board/llama_bridge.rs
+// name: apps/liminika/kit/src/shadow/control/llama_bridge.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Thin `feature = "llama"` composition wiring the domain-agnostic [`ShadowCompositeBoard`]
@@ -22,11 +22,11 @@ use liminika_shadow::{
 
 use crate::error::KitError;
 use crate::local_llama::{mint_verified_confined_loopback_permit, mint_verified_egress_permit};
-use crate::shadow_board::llama_projection::project_shadow_plan_to_request;
-use crate::shadow_board::{
+use crate::shadow::control::ablation::{
     CompositeBranchInput, CompositeTurnOutcome, CompositeTurnRequest, ShadowAblationStage,
-    ShadowCompositeBoard,
 };
+use crate::shadow::control::board::ShadowCompositeBoard;
+use crate::shadow::control::llama_projection::project_shadow_plan_to_request;
 
 /// Validated directionless UTF-8 public text fragment paired with its raw-byte-free
 /// [`UndirectedFragment`] projection (`0` inherent lane bias until mounted onto `Anchor`, `Pull`,
@@ -74,8 +74,8 @@ pub struct ShadowLlamaTurnInput {
     /// Base public completion request template (`target`, `dialect`, `model`, `user_prompt`,
     /// `max_tokens`, `stop`, `seed`, `grammar`, `guided_prefill`, etc.).
     pub request: PublicCompletionRequest,
-    /// Optional per-turn 6-stage ablation override (`None` uses the board's active stage).
-    pub ablation: Option<ShadowAblationStage>,
+    /// Optional per-turn 6-stage ablation stage override (`None` uses the board's active stage).
+    pub ablation_stage: Option<ShadowAblationStage>,
     /// Optional directionless fragment mounted onto `Anchor` (`StablePrefix`-eligible).
     pub anchor: Option<ShadowLaneFragment>,
     /// Optional directionless fragment mounted onto `Pull` (`DynamicTail`-placed).
@@ -100,7 +100,7 @@ pub struct ShadowLlamaTurnInput {
     pub depth2_branch_prefills: [Option<GuidedPrefill>; SHADOW_TREE_MAX_WIDTH as usize],
     /// Optional explicit token count estimate for the assembled `system_prompt` (`n_keep`); when
     /// `None` and `request.n_keep` is `None`, derived via UTF-8/CJK-aware estimation over the full
-    /// assembled `system_prompt` (`AUD-08`).
+    /// assembled `system_prompt`.
     pub system_prompt_token_estimate: Option<u32>,
     /// Colorless external integer score slot active under `ExternalScoreFusion`.
     pub root_external_score: ExternalScoreSlot,
@@ -120,7 +120,7 @@ impl ShadowLlamaTurnInput {
     pub fn new(request: PublicCompletionRequest) -> Self {
         Self {
             request,
-            ablation: None,
+            ablation_stage: None,
             anchor: None,
             pull: None,
             deny: None,
@@ -195,12 +195,12 @@ where
     T: StreamTransport,
     S: EventSink,
 {
-    // AUD-02: Stage 0 (`PureShadow`) is strictly non-LLM; reject fail-closed BEFORE mutating
-    // board telemetry or initiating any loopback network I/O.
+    // Stage 0 (`Autonomous`) is strictly non-LLM; reject fail-closed before mutating board
+    // telemetry or initiating any loopback network I/O.
     let effective_stage = input
-        .ablation
-        .unwrap_or_else(|| board.ablation_profile().stage);
-    if effective_stage == ShadowAblationStage::PureShadow {
+        .ablation_stage
+        .unwrap_or_else(|| board.ablation_stage());
+    if effective_stage == ShadowAblationStage::Autonomous {
         return Err(KitError::Llama(LlamaClientError::InvalidRequest));
     }
 
@@ -233,7 +233,7 @@ where
 
     let prev_sample = client.latest_latency_sample();
     let comp_req = CompositeTurnRequest {
-        ablation: Some(effective_stage),
+        ablation_stage: Some(effective_stage),
         locality_sig: derive_public_locality_sig(input),
         root_pressure_q15: prev_sample.pressure_q15,
         root_deficit_q7: 128u8.saturating_sub(prev_sample.headroom_q7),
@@ -259,7 +259,7 @@ where
         match client.run_public_turn_with_prefix(&wire_req, prefix_hint, permit, llm_sink) {
             Ok(res) => res,
             Err(err) => {
-                // AUD-13: Invalidate public board prefix tracking on public HTTP failure so the next
+                // Invalidate public board prefix tracking on public HTTP failure so the next
                 // turn never claims false prefix reuse.
                 board.invalidate_prefix_digest();
                 return Err(KitError::Llama(err));

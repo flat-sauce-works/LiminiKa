@@ -236,7 +236,7 @@ where
             }
             Ok(InboundAccept::Shutdown) => break,
             Err(err) => {
-                // AUD-12: Always request shutdown and join every live worker before returning Err.
+                // Always request shutdown and join every live worker before returning Err.
                 port.request_shutdown();
                 accept_err = Some(err);
                 break;
@@ -319,7 +319,7 @@ mod tests {
     }
 
     fn sample_policy(port: u16) -> InboundSecurityPolicy {
-        let host = ExpectedLoopbackHost::ipv4_localhost(port).expect("valid host");
+        let host = ExpectedLoopbackHost::ipv4_loopback(port).expect("valid host");
         let token = ConfinedBearerToken::from_str_checked("tok-alpha-9911").expect("valid token");
         InboundSecurityPolicy::new(host, token, 64).expect("valid policy")
     }
@@ -398,7 +398,7 @@ mod tests {
             GatewayError::InvalidBearerToken
         );
         assert_eq!(
-            ExpectedLoopbackHost::ipv4_localhost(0),
+            ExpectedLoopbackHost::ipv4_loopback(0),
             Err(GatewayError::InvalidEndpoint)
         );
         let tok2 = ConfinedBearerToken::from_str_checked("ok-tok").expect("ok");
@@ -478,7 +478,7 @@ mod tests {
         assert!(sse_resp.contains("event: step\nid: 1\ndata: alpha\ndata: beta\n\n"));
         assert!(sse_resp.contains("data: done\n\n"));
 
-        // Strictly ZERO body bytes were read from stream on 401 and 413!
+        // Strictly ZERO body bytes were read from stream on 401 and 413.
         assert_eq!(unauth_handle.client_bytes_consumed(), unauth_head.len());
         assert!(
             unauth_handle
@@ -635,7 +635,7 @@ mod tests {
                 .starts_with("HTTP/1.1 408 Request Timeout\r\n")
         );
 
-        // AUD-29: Idle Keep-Alive timeout on turn 2 (0 bytes read) closes cleanly with NO 408.
+        // Idle Keep-Alive timeout on turn 2 (0 bytes read) closes cleanly with NO 408.
         let one_req = concat!(
             "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n",
             "Authorization: Bearer tok-alpha-9911\r\n\r\n",
@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(ka_sum.rejections_emitted, 0);
         assert!(!idle_handle.response_text().contains("408 Request Timeout"));
 
-        // AUD-30: Keep-Alive error on turn 2 preserves turn 1 completed count.
+        // Keep-Alive error on turn 2 preserves turn 1 completed count.
         let good_then_bad = concat!(
             "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n",
             "Authorization: Bearer tok-alpha-9911\r\n\r\n",

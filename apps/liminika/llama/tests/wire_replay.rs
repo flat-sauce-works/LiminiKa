@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Deterministic 100% offline (`0 std::net`, `0` secrets) replay tests covering all 6 real
-//! `llama-server` protocol compatibility dialects plus fail-closed fault and `ConfinedAuthToken`
+//! `llama-server` protocol compatibility dialects plus fail-closed fault and `ConfinedBearerToken`
 //! zero-leak invariants.
 
 use std::collections::VecDeque;
@@ -12,7 +12,7 @@ pub mod common;
 
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    ConfinedAuthToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
+    ConfinedBearerToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
     LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, PublicCompletionRequest,
     SidecarClientConfig, SsePostParams, StreamControl, StreamTransport, TokenEvent,
     TransportTurnTiming, WireDialect, WireProtocolError, loopback_endpoint_to_target,
@@ -78,7 +78,7 @@ impl StreamTransport for ReplayTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-        auth: Option<&ConfinedAuthToken>,
+        auth: Option<&ConfinedBearerToken>,
         _permit: liminika_runtime::LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         let target = loopback_endpoint_to_target(endpoint)?;
@@ -255,7 +255,7 @@ fn replay_six_real_llama_server_dialects_and_fail_closed_anomalies() {
     assert!(!neg_sum.id_slot_consistent);
     assert_eq!(neg_sum.observed_id_slot, None);
 
-    // AUD-27(1): Intermediate `id_slot: -1` settling to `0` is consistent `Some(0)`, while
+    // Intermediate `id_slot: -1` settling to `0` is consistent `Some(0)`, while
     // regression `0 -> -1` fails closed as inconsistent `None`.
     let settle_wire = concat!(
         "HTTP/1.1 200 OK\r\n\r\n",
@@ -330,7 +330,7 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
         "abc\tdef",
         "tok-\u{00E9}",
     ] {
-        let err = ConfinedAuthToken::new(bad).expect_err("invalid auth token must fail closed");
+        let err = ConfinedBearerToken::new(bad).expect_err("invalid auth token must fail closed");
         assert_eq!(err, WireProtocolError::Http(HttpError::HeaderInjection));
         assert!(!format!("{err:?}").contains(bad) || bad.is_empty());
     }
@@ -338,7 +338,7 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
     // 2. Valid token redacts Debug/Display completely and attaches Authorization header on both
     //    public turns, confined turns, and /slots/{id}?action=erase without leaking into outputs,
     //    EventSink, or errors.
-    let token = ConfinedAuthToken::new(token_canary).expect("valid visible ASCII bearer token");
+    let token = ConfinedBearerToken::new(token_canary).expect("valid visible ASCII bearer token");
     assert_eq!(format!("{token:?}"), REDACTED_LABEL);
     assert_eq!(format!("{token}"), REDACTED_LABEL);
     assert!(!format!("{token:?}").contains(token_canary));

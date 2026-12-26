@@ -1033,7 +1033,7 @@ impl OwnerOnlyAppendFile {
         if next_total > self.max_bytes {
             return Err(StorageError::LimitExceeded);
         }
-        // AUD-18: Single contiguous write_all + rollback & metadata resync on partial I/O error
+        // Single contiguous write_all + rollback & metadata resync on partial I/O error
         // so NDJSON lines are never split across writes and `bytes_written` never under-accounts.
         let mut framed = Vec::with_capacity(line.len() + 1);
         framed.extend_from_slice(line);

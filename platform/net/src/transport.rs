@@ -836,7 +836,7 @@ impl TcpLoopbackListener {
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(LoopbackAcceptEvent::Idle);
                 }
-                // AUD-12: Never ignore set_nonblocking(false) failure (inherited non-blocking
+                // Never ignore set_nonblocking(false) failure (inherited non-blocking
                 // sockets on Win/macOS would otherwise busy-spin); discard the single socket
                 // cleanly if peer already reset before options apply.
                 if stream.set_nonblocking(false).is_err() {
@@ -1337,7 +1337,7 @@ mod tests {
     }
 
     #[test]
-    fn aud12_listener_survives_immediate_client_disconnect_without_aborting_loop() {
+    fn listener_survives_immediate_client_disconnect_without_aborting_loop() {
         let cfg = LoopbackListenerConfig {
             max_concurrent_connections: 2,
             accept_poll_ms: 5,

@@ -218,7 +218,7 @@ fn decide_action_from_verdict(
         };
     }
 
-    // Sort surviving runner-up slots `1..legal_count` in ranked order (`AUD-23b`) so
+    // Sort surviving runner-up slots `1..legal_count` in ranked order so
     // `BoundedSynthesis::input_slots` matches its documented total-order contract.
     let mut a = 2usize;
     while a < legal_count {
@@ -276,7 +276,7 @@ fn decide_action_from_verdict(
             reason: SynthesisReason::ExteriorFriction,
         };
     }
-    // AUD-23b: Both tied/close Interior and tied/close Unobserved candidates enter bounded
+    // Both tied/close Interior and tied/close Unobserved candidates enter bounded
     // synthesis instead of silently guessing slot 0 via SpeculativeContinue.
     if ((winner.lacuna == Lacuna::Interior && runner_up.lacuna == Lacuna::Interior)
         || (winner.lacuna == Lacuna::Unobserved && runner_up.lacuna == Lacuna::Unobserved))

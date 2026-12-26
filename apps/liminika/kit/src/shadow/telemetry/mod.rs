@@ -1,0 +1,16 @@
+// name: apps/liminika/kit/src/shadow/telemetry/mod.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Telemetry-mode colorless `Shadow` cold-path formatting and pluggable sink layer (`0` direct OS
+//! I/O in `kit/src/`, `0` external deps, `0 unsafe`, WASM-compatible under
+//! `--no-default-features`).
+
+/// Cold-path pure NDJSON/summary formatters and pluggable [`ColdTelemetrySink`] port.
+pub mod format;
+/// Physical bounded owner-only NDJSON [`ColdTelemetrySink`] (`feature = "native"`).
+#[cfg(feature = "native")]
+pub mod native;
+
+pub use self::format::*;
+#[cfg(feature = "native")]
+pub use self::native::*;

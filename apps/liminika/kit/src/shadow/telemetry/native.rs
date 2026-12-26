@@ -1,4 +1,4 @@
-// name: apps/liminika/kit/src/shadow_board/native_telemetry.rs
+// name: apps/liminika/kit/src/shadow/telemetry/native.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Physical bounded owner-only NDJSON [`ColdTelemetrySink`] backed by `liminika-platform-fs`
@@ -12,7 +12,7 @@ use liminika_platform_fs::OwnerOnlyAppendFile;
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 
 use crate::error::KitError;
-use crate::shadow_board::telemetry_format::ColdTelemetrySink;
+use crate::shadow::telemetry::format::ColdTelemetrySink;
 
 /// Default maximum total byte ceiling for [`FsNdjsonTelemetrySink`] (`16 MiB`).
 pub const DEFAULT_TELEMETRY_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;

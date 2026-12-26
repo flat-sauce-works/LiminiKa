@@ -119,7 +119,7 @@ impl PublicCompletionRequest {
             return Err(WireProtocolError::InvalidRequest);
         }
         // Reject native-only controls on OpenAI dialect strictly BEFORE `force_disable_cache`
-        // masks `n_keep` (`AUD-36`).
+        // masks `n_keep`.
         if self.dialect == WireDialect::OpenAiChatCompletions
             && (self.n_keep.is_some() || self.grammar.is_some() || self.guided_prefill.is_some())
         {
@@ -187,27 +187,27 @@ impl PublicCompletionRequest {
 /// - [`Drop`] overwrites full heap capacity with zeroes via safe Rust (`scrub_string_capacity`).
 ///
 /// ```compile_fail,E0277
-/// use liminika_llm::wire::ConfinedAuthToken;
+/// use liminika_llm::wire::ConfinedBearerToken;
 ///
 /// fn assert_clone<T: Clone>() {}
 /// fn reject_clone() {
-///     assert_clone::<ConfinedAuthToken>();
+///     assert_clone::<ConfinedBearerToken>();
 /// }
 /// ```
 ///
 /// ```compile_fail,E0308
-/// use liminika_llm::wire::ConfinedAuthToken;
+/// use liminika_llm::wire::ConfinedBearerToken;
 ///
 /// fn log_token(_s: &str) {}
-/// fn reject_borrow(tok: ConfinedAuthToken) {
+/// fn reject_borrow(tok: ConfinedBearerToken) {
 ///     log_token(&tok);
 /// }
 /// ```
-pub struct ConfinedAuthToken {
+pub struct ConfinedBearerToken {
     token: String,
 }
 
-impl ConfinedAuthToken {
+impl ConfinedBearerToken {
     /// Validates and seals a bearer authentication token.
     ///
     /// # Errors
@@ -224,19 +224,19 @@ impl ConfinedAuthToken {
     }
 }
 
-impl Drop for ConfinedAuthToken {
+impl Drop for ConfinedBearerToken {
     fn drop(&mut self) {
         scrub_string_capacity(&mut self.token);
     }
 }
 
-impl fmt::Debug for ConfinedAuthToken {
+impl fmt::Debug for ConfinedBearerToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(REDACTED_LABEL)
     }
 }
 
-impl fmt::Display for ConfinedAuthToken {
+impl fmt::Display for ConfinedBearerToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(REDACTED_LABEL)
     }
@@ -829,7 +829,7 @@ pub(crate) fn encode_http_post_frame(
     target: LoopbackTarget,
     path: &str,
     content_type: &str,
-    auth: Option<&ConfinedAuthToken>,
+    auth: Option<&ConfinedBearerToken>,
     body: &[u8],
 ) -> Result<ConfinedWireBody, WireProtocolError> {
     if path.is_empty()
@@ -1060,7 +1060,7 @@ mod tests {
             oai_req.encode_json_body(false),
             Err(WireProtocolError::InvalidRequest)
         );
-        // AUD-36: OpenAI + n_keep must still fail closed even when force_disable_cache = true.
+        // OpenAI + n_keep must still fail closed even when force_disable_cache = true.
         assert_eq!(
             oai_req.encode_json_body(true),
             Err(WireProtocolError::InvalidRequest)
@@ -1154,7 +1154,7 @@ mod tests {
             );
         }
 
-        // AUD-20: Boundary stitching across user_text tail + guided_prefill head fails closed.
+        // Boundary stitching across user_text tail + guided_prefill head fails closed.
         for (user_tail, prefill_head) in [
             ("Question <", "|im_start"),
             ("Question [", "INST]"),

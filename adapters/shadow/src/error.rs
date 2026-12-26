@@ -29,6 +29,9 @@ pub enum ShadowSearchError {
     DepthLimitReached,
     /// Tree reached its active bounded node capacity (`<= 85`).
     NodeBudgetExhausted,
+    /// Non-tree fixed-capacity container (lane mount slot, Pareto candidate batch, or partition
+    /// item slice) exceeded its hard upper bound.
+    CapacityExceeded,
     /// Supplied observation signal violated fixed-point wire bounds or reserved-bit invariants.
     InvalidSignal,
     /// Underlying `Lv.0` width-4 [`ShadowError`] rejected frame construction.
@@ -63,6 +66,9 @@ impl fmt::Display for ShadowSearchError {
             Self::DepthLimitReached => f.write_str("shadow search tree reached maximum depth"),
             Self::NodeBudgetExhausted => {
                 f.write_str("shadow search tree exhausted bounded node capacity")
+            }
+            Self::CapacityExceeded => {
+                f.write_str("bounded shadow container or batch capacity exceeded")
             }
             Self::InvalidSignal => {
                 f.write_str("observation signal violated fixed-point or reserved-bit bounds")

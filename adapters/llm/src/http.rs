@@ -24,7 +24,7 @@ use liminika_liminal::scrub_bytes_in_place;
 
 use crate::confinement::{extend_vec_scrubbing, scrub_vec_capacity};
 use crate::json_stream::{TokenEvent, parse_sse_json_event};
-use crate::wire::{ConfinedAuthToken, encode_http_post_frame};
+use crate::wire::{ConfinedBearerToken, encode_http_post_frame};
 use crate::wire_error::{HttpError, LoopbackTarget, WireDialect, WireProtocolError};
 
 /// Hard ceiling for incoming HTTP response header blocks (`16 KiB`).
@@ -200,7 +200,7 @@ pub fn write_http_post_request_with_auth<W: Write>(
     target: LoopbackTarget,
     path: &str,
     content_type: &str,
-    auth: Option<&ConfinedAuthToken>,
+    auth: Option<&ConfinedBearerToken>,
     body: &[u8],
 ) -> Result<(), WireProtocolError> {
     let frame = encode_http_post_frame(target, path, content_type, auth, body)?;
@@ -216,7 +216,7 @@ pub fn write_http_post_empty_with_auth<W: Write>(
     writer: &mut W,
     target: LoopbackTarget,
     path: &str,
-    auth: Option<&ConfinedAuthToken>,
+    auth: Option<&ConfinedBearerToken>,
 ) -> Result<(), WireProtocolError> {
     write_http_post_request_with_auth(writer, target, path, "application/json", auth, &[])
 }

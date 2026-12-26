@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn aud01_port_obs_flag_vetoed_fails_closed_across_live_replay_and_lv0() {
+    fn port_obs_flag_vetoed_fails_closed_across_live_replay_and_lv0() {
         let bp = minimal_public_blueprint();
         let origin = WallClockSec::new(1_770_000_000);
         let tel = StaticTelemetrySource::new([1_024, 1_024]);
@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn aud16c_decay_unit_sec_and_ingress_wrap_flag_roundtrip_and_replay() {
+    fn decay_unit_sec_and_ingress_wrap_flag_roundtrip_and_replay() {
         let bp = minimal_public_blueprint();
         let origin = WallClockSec::new(1_770_000_000);
         let tel = StaticTelemetrySource::new([1_024, 1_024]);

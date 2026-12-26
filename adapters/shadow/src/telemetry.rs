@@ -696,7 +696,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ExpansionPolicy, ExternalScoreSlot, LaneMountBoard, LocalFrameSpec, MountLaneKind,
+        ExpansionPolicy, ExternalScoreSlot, LaneMountTable, LocalFrameSpec, MountLaneKind,
         NullContextProvider, ObservationSignal, PartitionBudget, PartitionItem,
         PublicParetoCandidate, SlotStrategy, TelemetryHeadroomInput, UndirectedFragment,
         decide_public_continuation, derive_expansion_budget, evaluate_public_box_pareto,
@@ -758,26 +758,26 @@ mod tests {
         let frontier = tree.extract_frontier();
         let plan = decide_public_continuation(&frontier, &budget).expect("public plan");
 
-        let mut board = LaneMountBoard::new();
-        board
+        let mut table = LaneMountTable::new();
+        table
             .mount(
                 MountLaneKind::Anchor,
                 UndirectedFragment::parse_bytes(b"alpha beta gamma").expect("anchor"),
             )
             .expect("mount anchor");
-        board
+        table
             .mount(
                 MountLaneKind::Pull,
                 UndirectedFragment::parse_bytes(b"alpha blocked_term").expect("pull"),
             )
             .expect("mount pull");
-        board
+        table
             .mount(
                 MountLaneKind::Deny,
                 UndirectedFragment::parse_bytes(b"blocked_term").expect("deny"),
             )
             .expect("mount deny");
-        let mediation = board.derive_mediation(0).expect("mediation");
+        let mediation = table.derive_mediation(0).expect("mediation");
 
         let pareto_candidates = [PublicParetoCandidate::new_public(
             1,
@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(snap[0].step_seq, 6);
         assert_eq!(snap[7].step_seq, 13);
 
-        // Step 10 spiked to 500 against a flat baseline of 16 -> HighOutlier + SPIKE_OUTLIER (AUD-11).
+        // Step 10 spiked to 500 against a flat baseline of 16 -> HighOutlier + SPIKE_OUTLIER.
         let step10 = snap[4];
         assert_eq!(step10.step_seq, 10);
         assert_eq!(step10.tukey_label(), "high_outlier");

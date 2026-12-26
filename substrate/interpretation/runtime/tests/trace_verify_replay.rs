@@ -392,7 +392,7 @@ fn trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub() {
     }
 
     // 4. Bit-exact 0-bit NI on PublicTraceStore, PublicIngressRing, AND Level-1 LMNK (profile = 3)
-    //    bytes!
+    //    bytes.
     assert_eq!(
         w0.public_trace_store().total_emitted(),
         wn.public_trace_store().total_emitted()
@@ -534,7 +534,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     let nonces = CounterNonceSource::new(77);
     let origin = WallClockSec::new(1_770_000_000);
 
-    // 1. Trigger a real FaultIsolated on parent S0 (SpaceId(0)!) via an Undefined pulse,
+    // 1. Trigger a real FaultIsolated on parent S0 (SpaceId(0)) via an Undefined pulse,
     //    then step S2 (`required_parents = S0 [slot 0]`) so `RequiredParentUnavailable` fires
     //    and records `diverged_parent_slot = 0, diverged_parent_id = 0`.
     let mut rt = Runtime::new(
@@ -1741,7 +1741,7 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
     };
     let mut rt_live = new_rt();
 
-    // Step 0: PublicEgress & SecretEgressProbe verify non-zero write_mask (B-02).
+    // Case 0: PublicEgress & SecretEgressProbe verify non-zero write_mask.
     let probe_pub = rt_live
         .step_probe(&mk_probe(1, 0x3333_4444, 0, false, 5), &tel)
         .expect("public egress probe");
@@ -1887,8 +1887,8 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
     assert_eq!(out3.verdict.status(), ref_veto.status());
     assert_eq!(out3.verdict.selected_slot(), None);
 
-    // Step 4: Wire-invalid non-confidential fault -> canonicalizes preserving is_fault() (B-03)
-    // and emits TRACE_FLAG_FAULT_ISOLATED (B-05).
+    // Case 4: Wire-invalid non-confidential fault -> canonicalizes preserving is_fault()
+    // and emits TRACE_FLAG_FAULT_ISOLATED.
     let mut wire_fault = asym_ext;
     wire_fault.observations[3].reserved = 7;
     wire_fault.observations[3].pressure_q15 = Q15_UNIT + 500;
@@ -1948,7 +1948,7 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
         0
     );
 
-    // Staging-failure error trace symmetry (B-05): RequiredParentUnavailable in step_shadow_public.
+    // Staging-failure error trace symmetry: RequiredParentUnavailable in step_shadow_public.
     let mut rt_err = new_rt();
     let mut b_f = StepBudget::new(4);
     let _ = rt_err

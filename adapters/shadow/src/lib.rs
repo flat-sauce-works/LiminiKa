@@ -12,6 +12,10 @@
 //!   `Unobserved`-safe [`ExpansionBudget`] controller, type-separated [`PublicShadowTree`] /
 //!   [`ConfinedShadowTree`] (`EA-04` full-buffer `Drop` scrub + irreversible escalation), and
 //!   pure-integer speculative continuation vs. bounded single-pass synthesis planning.
+//! - Three-mode structured facades: [`control`] (budget, tree, decision, sector, Box-Pareto,
+//!   lane mediation, partition, and optional `runtime` bridge), [`telemetry`] (`56 B` zero-alloc
+//!   hot-path public telemetry ring), and [`verify`] (seeded deterministic adversarial probe
+//!   schedule generator).
 //! - Optional `runtime` bridge (`default = ["runtime"]`): derives budgets from
 //!   `liminika_runtime::WholeView` (`observed_tightest_headroom_q7() -> Option<u8>`) and commits
 //!   only the final surviving width-4 frontier once per turn through
@@ -35,6 +39,28 @@ pub mod telemetry;
 pub mod tree;
 pub mod verify_probe;
 
+/// Control-mode facade re-exporting autonomous search, budget, sector folding, Box-Pareto,
+/// lane mediation, partitioning, and optional `runtime` single-commit bridging.
+pub mod control {
+    pub use crate::budget::*;
+    pub use crate::decision::*;
+    pub use crate::error::*;
+    pub use crate::lanes_mount::*;
+    pub use crate::lineage::*;
+    pub use crate::pareto::*;
+    pub use crate::partition::*;
+    #[cfg(feature = "runtime")]
+    pub use crate::runtime_bridge::*;
+    pub use crate::sector::*;
+    pub use crate::signal::*;
+    pub use crate::tree::*;
+}
+
+/// Verification-mode facade re-exporting seeded deterministic adversarial probe builders.
+pub mod verify {
+    pub use crate::verify_probe::*;
+}
+
 pub use self::budget::{
     ExpansionBudget, ExpansionPolicy, SlotStrategy, TelemetryHeadroomInput, derive_expansion_budget,
 };
@@ -44,7 +70,7 @@ pub use self::decision::{
 };
 pub use self::error::ShadowSearchError;
 pub use self::lanes_mount::{
-    EffectiveLaneKind, FRAGMENT_EXACT_UNIT_CAP, LANE_EXACT_UNIT_CAP, LaneMountBoard,
+    EffectiveLaneKind, FRAGMENT_EXACT_UNIT_CAP, LANE_EXACT_UNIT_CAP, LaneMountTable,
     MAX_FRAGMENT_BYTES, MAX_MEDIATION_RECURSION, MAX_MOUNT_FRAGMENTS_PER_LANE, MediationVerdict,
     MountLaneKind, UndirectedFragment,
 };
@@ -89,10 +115,10 @@ pub use self::tree::{
     PublicShadowTree, TreeNodeRecord,
 };
 pub use self::verify_probe::{
-    ChaosOp, ChaosOpKind, DEFAULT_CHAOS_SCHEDULE_STEPS, MAX_CHAOS_SCHEDULE_STEPS,
+    DEFAULT_PROBE_SCHEDULE_STEPS, MAX_PROBE_SCHEDULE_STEPS, ProbeOp, ProbeOpKind,
     SYNTHETIC_CONFINED_CANARY_ASCII, SYNTHETIC_CONFINED_CANARY_TAG, SplitMix64,
     build_dense_deny_probe, build_invisible_control_probe, build_multilingual_crlf_pair,
-    build_zero_iqr_spike_series, generate_chaos_schedule,
+    build_zero_iqr_spike_series, generate_probe_schedule,
 };
 
 #[cfg(test)]
@@ -159,8 +185,8 @@ mod tests {
     }
 
     #[test]
-    fn aud04_aud10_aud24_aud38_lanes_mount_overflow_japanese_crlf_commutative_and_partial_anchor() {
-        // AUD-04: Deny with > 32/64 units in overflow_bits MUST still prune Pull exact units
+    fn lanes_mount_overflow_japanese_crlf_commutative_and_partial_anchor() {
+        // Deny with > 32/64 units in overflow_bits MUST still prune Pull exact units
         // and enforce MediationUnsatisfiable (exact <-> overflow bidirectional matching).
         let mut big_deny = String::new();
         for i in 0..80 {
@@ -171,30 +197,30 @@ mod tests {
         }
         let f_big_deny = UndirectedFragment::parse_bytes(big_deny.as_bytes()).expect("big deny");
         let f_pull_hit = UndirectedFragment::parse_bytes(b"dtoken075").expect("pull hit");
-        let mut board_ov = LaneMountBoard::new();
-        board_ov
+        let mut table_ov = LaneMountTable::new();
+        table_ov
             .mount(MountLaneKind::Deny, f_big_deny)
             .expect("mount big deny");
-        board_ov
+        table_ov
             .mount(MountLaneKind::Pull, f_pull_hit)
             .expect("mount pull hit");
         assert_eq!(
-            board_ov.derive_mediation(0),
+            table_ov.derive_mediation(0),
             Err(ShadowSearchError::MediationUnsatisfiable)
         );
         // Reverse direction: Pull has > 64 units (overflow), Deny has 1 exact unit hitting Pull overflow.
-        let mut board_rev = LaneMountBoard::new();
-        board_rev
+        let mut table_rev = LaneMountTable::new();
+        table_rev
             .mount(MountLaneKind::Pull, f_big_deny)
             .expect("mount big pull");
-        board_rev
+        table_rev
             .mount(MountLaneKind::Deny, f_pull_hit)
             .expect("mount small deny");
-        let rev_v = board_rev.derive_mediation(0).expect("rev mediation");
+        let rev_v = table_rev.derive_mediation(0).expect("rev mediation");
         assert!(rev_v.denied_overlap_units >= 1);
         assert!(rev_v.friction_q7 > 0);
 
-        // AUD-10: Reject zero-width / soft-hyphen / line-separator invisible controls.
+        // Reject zero-width / soft-hyphen / line-separator invisible controls.
         for bad in [
             "alpha\u{200B}beta",
             "alpha\u{200C}beta",
@@ -210,7 +236,7 @@ mod tests {
             );
         }
 
-        // AUD-10: Japanese script-class segmentation + bounded Han bigrams catch compound Deny
+        // Japanese script-class segmentation + bounded Han bigrams catch compound Deny
         // without causing overflow-collision false positives on natural 45-char Japanese prose.
         let jp_deny_str = "\u{79D8}\u{5BC6}\u{9375}"; // 3 Han chars
         let jp_pull_hit_str = concat!(
@@ -229,40 +255,40 @@ mod tests {
             UndirectedFragment::parse_bytes(jp_natural_prose.as_bytes()).expect("jp clean");
         assert!(f_jp_clean.unit_count() > 5 && f_jp_clean.unit_count() < 32);
 
-        let mut jp_hit_board = LaneMountBoard::new();
-        jp_hit_board
+        let mut jp_hit_table = LaneMountTable::new();
+        jp_hit_table
             .mount(MountLaneKind::Deny, f_jp_deny)
             .expect("d");
-        jp_hit_board
+        jp_hit_table
             .mount(MountLaneKind::Pull, f_jp_hit)
             .expect("p");
-        let jp_v_hit = jp_hit_board.derive_mediation(0).expect("jp hit med");
+        let jp_v_hit = jp_hit_table.derive_mediation(0).expect("jp hit med");
         assert!(jp_v_hit.denied_overlap_units >= 1);
         assert_eq!(jp_v_hit.mediate_lacuna, liminika_liminal::Lacuna::Exterior);
 
-        let mut jp_clean_board = LaneMountBoard::new();
-        jp_clean_board
+        let mut jp_clean_table = LaneMountTable::new();
+        jp_clean_table
             .mount(MountLaneKind::Deny, f_jp_deny)
             .expect("d");
-        jp_clean_board
+        jp_clean_table
             .mount(MountLaneKind::Pull, f_jp_clean)
             .expect("p");
-        let jp_v_clean = jp_clean_board.derive_mediation(0).expect("jp clean med");
+        let jp_v_clean = jp_clean_table.derive_mediation(0).expect("jp clean med");
         assert_eq!(jp_v_clean.denied_overlap_units, 0);
         assert_eq!(jp_v_clean.friction_q7, 0);
 
-        // AUD-24: CRLF == LF normalization, commutative mount order, and refine_once stability.
+        // CRLF == LF normalization, commutative mount order, and refine_once stability.
         let f_lf = UndirectedFragment::parse_bytes(b"alpha\nbeta").expect("lf");
         let f_crlf = UndirectedFragment::parse_bytes(b"alpha\r\nbeta").expect("crlf");
         assert_eq!(f_lf, f_crlf);
 
         let f1 = UndirectedFragment::parse_bytes(b"north steady").expect("f1");
-        let f2 = UndirectedFragment::parse_bytes(b"south calm").expect("f2");
-        let mut b_ab = LaneMountBoard::new();
+        let f2 = UndirectedFragment::parse_bytes(b"south steady").expect("f2");
+        let mut b_ab = LaneMountTable::new();
         b_ab.mount(MountLaneKind::Anchor, f1).expect("a1");
         b_ab.mount(MountLaneKind::Anchor, f2).expect("a2");
         b_ab.mount(MountLaneKind::Pull, f1).expect("p");
-        let mut b_ba = LaneMountBoard::new();
+        let mut b_ba = LaneMountTable::new();
         b_ba.mount(MountLaneKind::Anchor, f2).expect("a2");
         b_ba.mount(MountLaneKind::Anchor, f1).expect("a1");
         b_ba.mount(MountLaneKind::Pull, f1).expect("p");
@@ -276,10 +302,10 @@ mod tests {
         assert_eq!(v_pre.surviving_pull_units, v_ref.surviving_pull_units);
         assert_eq!(v_ref.recursion_depth, 1);
 
-        // AUD-24 + AUD-23(c): Partial Anchor∩Deny overlap surfaces Exterior & clears default deadband.
+        // Partial Anchor∩Deny overlap surfaces Exterior & clears default deadband.
         let f_anc_mix = UndirectedFragment::parse_bytes(b"alpha beta gamma").expect("anc");
         let f_den_part = UndirectedFragment::parse_bytes(b"beta").expect("den");
-        let mut b_ad = LaneMountBoard::new();
+        let mut b_ad = LaneMountTable::new();
         b_ad.mount(MountLaneKind::Anchor, f_anc_mix).expect("a");
         b_ad.mount(MountLaneKind::Deny, f_den_part).expect("d");
         let v_ad = b_ad.derive_mediation(0).expect("ad");
@@ -290,10 +316,10 @@ mod tests {
             .expect("classify ad");
         assert_eq!(lac_ad, liminika_liminal::Lacuna::Exterior);
 
-        // AUD-38(2): Non-ASCII Unicode casefolding matches uppercase/lowercase accented letters.
+        // Non-ASCII Unicode casefolding matches uppercase/lowercase accented letters.
         let f_upper = UndirectedFragment::parse_bytes("\u{00C9}COLE".as_bytes()).expect("upper");
         let f_lower = UndirectedFragment::parse_bytes("\u{00E9}cole".as_bytes()).expect("lower");
-        let mut b_case = LaneMountBoard::new();
+        let mut b_case = LaneMountTable::new();
         b_case.mount(MountLaneKind::Deny, f_upper).expect("d");
         b_case.mount(MountLaneKind::Pull, f_lower).expect("p");
         assert_eq!(
@@ -303,8 +329,8 @@ mod tests {
     }
 
     #[test]
-    fn aud05_aud11_aud16a_aud21_aud22_aud23_aud33b_aud37_regressions() {
-        // AUD-05: ContextProvider injection cannot strip UNTRUSTED_IN / SECRET / RESTRICT_NO_EGRESS.
+    fn monotonic_taint_tukey_budget_partition_frontier_and_sector_regressions() {
+        // ContextProvider injection cannot strip UNTRUSTED_IN / SECRET / RESTRICT_NO_EGRESS.
         struct CleanWashingProvider;
         impl ContextProvider for CleanWashingProvider {
             fn provide_context(&self, _q: &ContextInjectionQuery) -> Option<InjectedContextFrame> {
@@ -349,7 +375,7 @@ mod tests {
             .expect("expand");
         assert!(ptree.node(cid).expect("node").signal.is_untrusted_in());
 
-        // AUD-16a: Forged confined_degraded=true with width=4 / MultiSlotParallel fails closed.
+        // Forged confined_degraded=true with width=4 / MultiSlotParallel fails closed.
         let mut forged = pub_budget;
         forged.confined_degraded = true;
         forged.width = 4;
@@ -357,7 +383,7 @@ mod tests {
         assert_eq!(forged.validate(), Err(ShadowSearchError::InvalidBudget));
         assert!(ConfinedShadowTree::try_new(forged, &root_ok, None).is_err());
 
-        // AUD-23(d): BoundSummary with min_headroom_q7 > 128 fails closed.
+        // BoundSummary with min_headroom_q7 > 128 fails closed.
         let bad_bound = liminika_core::BoundSummary {
             min_headroom_q7: 129,
             max_deficit_q7: 0,
@@ -379,7 +405,7 @@ mod tests {
             Err(ShadowSearchError::InvalidBudget)
         );
 
-        // AUD-11: IQR == 0 catches genuine spikes (incl. Q2 == 0 and i64::MIN/MAX) while guarding 1-LSB.
+        // IQR == 0 catches genuine spikes (incl. Q2 == 0 and i64::MIN/MAX) while guarding 1-LSB.
         let zero_flat = compute_tukey_summary(&[0, 0, 0, 0, 0]);
         assert_eq!(zero_flat.classify(0), TukeyClassification::InFence);
         assert_eq!(zero_flat.classify(1), TukeyClassification::ZeroIqrGuarded);
@@ -392,7 +418,7 @@ mod tests {
             TukeyClassification::HighOutlier
         );
 
-        // AUD-23(a): Unobserved signal does NOT dominate observed Interior in Box-Pareto.
+        // Unobserved signal does NOT dominate observed Interior in Box-Pareto.
         let c_obs = PublicParetoCandidate::try_from_signal(
             1,
             0,
@@ -414,7 +440,7 @@ mod tests {
         let prep = evaluate_public_box_pareto(&[c_unobs, c_obs]).expect("pareto");
         assert_eq!(prep.best().expect("best").candidate_id, 1);
 
-        // AUD-21: Unplaceable Mediate does not starve Pull or leak holdback to Anchor; Deny overrun
+        // Unplaceable Mediate does not starve Pull or leak holdback to Anchor; Deny overrun
         // preserves Pull > Mediate priority.
         let p_items = [
             PartitionItem {
@@ -463,7 +489,7 @@ mod tests {
         assert_eq!(p_plan.lane_costs[EffectiveLaneKind::Mediate as usize], 0);
         assert_eq!(p_plan.lane_costs[EffectiveLaneKind::Anchor as usize], 0);
 
-        // AUD-22: All-rejected leaves preserve Undefined/why_rejected_mask instead of Skip;
+        // All-rejected leaves preserve Undefined/why_rejected_mask instead of Skip;
         // BudgetCutoff children are not resurrected by evaluate_children_lv0.
         let mut rej_tree = PublicShadowTree::try_new(pub_budget, &root_ok, None).expect("rej");
         let veto_child = LocalFrameSpec {
@@ -488,7 +514,7 @@ mod tests {
             .expect("eval cut");
         assert_eq!(cut_v.status(), liminika_liminal::ShadowStatus::Skip);
 
-        // AUD-23(b): Tied Unobserved candidates select BoundedSynthesis with ranked input_slots.
+        // Tied Unobserved candidates select BoundedSynthesis with ranked input_slots.
         let mut unobs_tree = PublicShadowTree::try_new(pub_budget, &root_ok, None).expect("ut");
         let u_slow = LocalFrameSpec {
             signal: ObservationSignal::unobserved(0x10),
@@ -517,7 +543,7 @@ mod tests {
             }
         ));
 
-        // AUD-33b: SectorTree insert_or_evict_oldest evicts lowest fold_epoch when leaf full.
+        // SectorTree insert_or_evict_oldest evicts lowest fold_epoch when leaf full.
         let mut st = PublicSectorTree::new();
         for ep in 1..=(SECTOR_LEAF_CAP as u32) {
             let (_, ev) = st.insert_or_evict_oldest(SectorEntry::from_digest(
@@ -536,7 +562,7 @@ mod tests {
         ));
         assert_eq!(evicted.expect("evicted oldest").fold_epoch, 1);
 
-        // AUD-37(1): Empty partition prefix does not set PREFIX_REUSED; Skip halt reports Unobserved.
+        // Empty partition prefix does not set PREFIX_REUSED; Skip halt reports Unobserved.
         let empty_front = cut_tree.extract_frontier();
         let skip_plan = decide_public_continuation(&empty_front, &pub_budget).expect("skip");
         let empty_part = plan_partition(&[], p_budget).expect("empty part");

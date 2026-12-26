@@ -878,7 +878,7 @@ space leaf {
             .unwrap();
 
         // 2. Step branch 6 more times (advancing branch epoch from 1 -> 7, delta = 6 -> 3
-        //    ParentTurns(2) absence decay ticks on leaf; with lru_cap=1, leaf is evicted to SSD!).
+        //    ParentTurns(2) absence decay ticks on leaf; with lru_cap=1, leaf is evicted to SSD).
         for step_i in 1..=6u64 {
             let mut b = StepBudget::new(4);
             let _ = rt

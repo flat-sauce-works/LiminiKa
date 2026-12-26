@@ -1,4 +1,4 @@
-// name: apps/liminika/kit/src/shadow_board/llama_projection.rs
+// name: apps/liminika/kit/src/shadow/control/llama_projection.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure `feature = "llama"` projection from `ShadowCompositeBoard` outcomes (`PartitionPlan`,
@@ -17,8 +17,8 @@ use liminika_shadow::{
 };
 
 use crate::error::KitError;
-use crate::shadow_board::llama_bridge::{ShadowLaneFragment, ShadowLlamaTurnInput};
-use crate::shadow_board::{CompositeTurnOutcome, ShadowAblationStage};
+use crate::shadow::control::ablation::{CompositeTurnOutcome, ShadowAblationStage};
+use crate::shadow::control::llama_bridge::{ShadowLaneFragment, ShadowLlamaTurnInput};
 
 const FNV_OFFSET_64: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME_64: u64 = 0x0000_0100_0000_01B3;
@@ -256,7 +256,7 @@ pub(crate) fn excise_denied_spans(pull_text: &str, deny_text: &str) -> (String, 
 }
 
 /// Conservative UTF-8 and CJK-aware prompt token estimator used to derive `n_keep` over the full
-/// assembled `system_prompt` when callers omit an explicit token count (`AUD-08`).
+/// assembled `system_prompt` when callers omit an explicit token count.
 #[must_use]
 pub(crate) fn estimate_prompt_tokens(text: &str) -> u32 {
     if text.is_empty() {
@@ -408,7 +408,7 @@ fn project_selected_branches(
     dynamic_tail: &mut String,
     wire_req: &mut PublicCompletionRequest,
 ) {
-    if shadow.ablation.max_expand_depth == 0 {
+    if shadow.ablation_profile.max_expand_depth == 0 {
         return;
     }
 
@@ -467,8 +467,8 @@ pub(crate) fn project_shadow_plan_to_request(
 ) -> Result<(PublicCompletionRequest, Option<PublicStablePrefixHint>), KitError> {
     let mut wire_req = input.request.clone();
 
-    if shadow.ablation.stage == ShadowAblationStage::Passthrough
-        || !shadow.ablation.use_frame_partition
+    if shadow.ablation_profile.stage == ShadowAblationStage::Passthrough
+        || !shadow.ablation_profile.use_frame_partition
     {
         // Stage 1 (`Passthrough`): raw vanilla baseline with zero Shadow prefix/tail/KV-reuse
         // injection (`cache_prompt: false`, `n_keep: None`).
@@ -617,7 +617,7 @@ mod tests {
         use liminika_llm::wire_error::LoopbackTarget;
         use liminika_shadow::{ExpansionPolicy, NullContextProvider};
 
-        use crate::shadow_board::{CompositeTurnRequest, ShadowCompositeBoard};
+        use crate::shadow::control::{CompositeTurnRequest, ShadowCompositeBoard};
 
         let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
         let mut req = PublicCompletionRequest::new(
@@ -657,7 +657,7 @@ mod tests {
         )
         .expect("board");
         let comp_req = CompositeTurnRequest {
-            ablation: Some(ShadowAblationStage::FramePartition),
+            ablation_stage: Some(ShadowAblationStage::FramePartition),
             anchor_fragment: Some(anchor.fragment()),
             pull_fragment: Some(pull.fragment()),
             ..CompositeTurnRequest::default()
@@ -680,7 +680,7 @@ mod tests {
         use liminika_llm::wire_error::LoopbackTarget;
         use liminika_shadow::{ExpansionPolicy, NullContextProvider};
 
-        use crate::shadow_board::{
+        use crate::shadow::control::{
             CompositeBranchInput, CompositeTurnRequest, ShadowCompositeBoard,
         };
 
@@ -708,7 +708,7 @@ mod tests {
         )
         .expect("board");
         let comp_req = CompositeTurnRequest {
-            ablation: Some(ShadowAblationStage::SingleStepExpand),
+            ablation_stage: Some(ShadowAblationStage::SingleStepExpand),
             depth1_branches: input.depth1_branches,
             ..CompositeTurnRequest::default()
         };

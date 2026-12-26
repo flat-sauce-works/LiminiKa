@@ -1,15 +1,15 @@
-// name: apps/liminika/kit/src/verify_chaos/gateway_target.rs
+// name: apps/liminika/kit/src/shadow/verify/gateway_target.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Built-in WASM-compatible Target 3 ([`GatewayMemoryTarget`]) exercising `MemoryGatewayPort`,
-//! `InboundSecurityPolicy`, and `PureShadowGatewayHandler` under `Verify --chaos`:
+//! `InboundSecurityPolicy`, and `ShadowGatewayHandler` under conformance verification:
 //! - Pre-body rejection (`401` wrong/missing Bearer, `403` evil `Host`/`Origin`/`Sec-Fetch-Site`,
 //!   `413` oversized body) reads strictly `0 B` of request body, emits zero `Access-Control-`
 //!   headers (case-insensitive), and includes mandatory security headers.
 //! - Zone/secret escalation JSON payloads fail closed with `400 Bad Request`.
 //! - Paired-world synthetic `Confined` interventions interleave directly onto the live handler's
 //!   shared `ShadowCompositeBoard` and `Runtime`, leaving public HTTP/NDJSON/SSE responses,
-//!   cold `MemoryTelemetrySink` lines, and `0x0403` traces 0-bit identical.
+//!   cold `MemoryNdjsonTelemetrySink` lines, and `0x0403` traces 0-bit identical.
 //! - Public step requests set `"commit_runtime":true` and fail-closed `0x0403` encoding so
 //!   `replay_level1_skeleton` always executes on non-empty schedules.
 
@@ -18,30 +18,30 @@ use liminika_runtime::{
     replay_level1_skeleton,
 };
 use liminika_shadow::{
-    ChaosOp, ChaosOpKind, ContinuationAction, ExpansionPolicy, NullContextProvider,
+    ContinuationAction, ExpansionPolicy, NullContextProvider, ProbeOp, ProbeOpKind,
 };
 
 use crate::gateway::{
     ConfinedBearerToken, ExpectedLoopbackHost, Http1Config, InboundSecurityPolicy,
     MemoryExchangeHandle, MemoryGatewayPort, serve_gateway_sequential,
 };
-use crate::shadow_board::{
-    PURE_SHADOW_HEALTH_PATH, PURE_SHADOW_STATE_PATH, PURE_SHADOW_STEP_PATH,
-    PURE_SHADOW_TELEMETRY_NDJSON_PATH, PURE_SHADOW_TELEMETRY_SSE_PATH, PureShadowGatewayHandler,
-    PureShadowHandlerConfig, ShadowAblationStage, ShadowCompositeBoard,
+use crate::shadow::control::{
+    SHADOW_HEALTH_PATH, SHADOW_STATE_PATH, SHADOW_STEP_PATH, SHADOW_TELEMETRY_NDJSON_PATH,
+    SHADOW_TELEMETRY_SSE_PATH, ShadowAblationStage, ShadowCompositeBoard, ShadowGatewayHandler,
+    ShadowHandlerConfig,
 };
-use crate::verify_chaos::targets::{
-    SharedMemorySink, compile_chaos_blueprint, contains_synthetic_canary, level1_cipher,
-    new_chaos_runtime, synthetic_confined_root_spec, violation,
+use crate::shadow::verify::targets::{
+    SharedMemorySink, compile_conformance_blueprint, contains_synthetic_canary, level1_cipher,
+    new_conformance_runtime, synthetic_confined_root_spec, violation,
 };
-use crate::verify_chaos::{
-    ChaosDivergenceCell, ChaosHitCounts, ChaosTargetKind, ChaosViolation, InvariantCheckKind,
-    VerifyTargetPort,
+use crate::shadow::verify::{
+    InvariantCheckKind, VerifyDivergenceCell, VerifyHitCounts, VerifyTargetKind, VerifyTargetPort,
+    VerifyViolation,
 };
 
 const PUBLIC_BRANCH_ID: SpaceId = SpaceId(1);
 const CONFINED_BRANCH_ID: SpaceId = SpaceId(2);
-const CHAOS_MEM_BEARER: &str = "lmnk-verify-chaos-mem-bearer-0001";
+const VERIFY_MEM_BEARER: &str = "lmnk-verify-conformance-bearer-0001";
 
 fn has_mandatory_security_headers_and_no_cors(resp: &str) -> bool {
     let lower = resp.to_ascii_lowercase();
@@ -73,26 +73,26 @@ struct GatewayWorldOutput {
 
 fn execute_gateway_world(
     bp: &GraphBlueprint,
-    ops: &[ChaosOp],
+    ops: &[ProbeOp],
     run_confined: bool,
-    hits: &mut ChaosHitCounts,
-) -> Result<GatewayWorldOutput, ChaosViolation> {
-    let host = ExpectedLoopbackHost::ipv4_localhost(8080)
+    hits: &mut VerifyHitCounts,
+) -> Result<GatewayWorldOutput, VerifyViolation> {
+    let host = ExpectedLoopbackHost::ipv4_loopback(8080)
         .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, 0, 0, 350))?;
-    let bearer = ConfinedBearerToken::from_str_checked(CHAOS_MEM_BEARER)
+    let bearer = ConfinedBearerToken::from_str_checked(VERIFY_MEM_BEARER)
         .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, 0, 0, 351))?;
     let policy = InboundSecurityPolicy::new(host, bearer, 1024)
         .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, 0, 0, 352))?;
 
-    let rt = new_chaos_runtime(bp)
+    let rt = new_conformance_runtime(bp)
         .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 260))?;
     let sink = SharedMemorySink::new(256);
     let board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 261))?
             .with_runtime(rt, PUBLIC_BRANCH_ID)
             .with_cold_sink(Box::new(sink.clone()));
-    let handler = PureShadowGatewayHandler::new(board, PureShadowHandlerConfig::conservative());
+    let handler = ShadowGatewayHandler::new(board, ShadowHandlerConfig::conservative());
 
     let mut handles = Vec::new();
     let mut prebody_checks = Vec::new();
@@ -103,7 +103,7 @@ fn execute_gateway_world(
         now_sec = now_sec.saturating_add(15);
         let step = u64::from(op.step_index);
         match op.kind {
-            ChaosOpKind::SyntheticConfinedIntervention => {
+            ProbeOpKind::SyntheticConfinedIntervention => {
                 if run_confined {
                     let conf_root = synthetic_confined_root_spec(op);
                     let conf_res = handler
@@ -134,11 +134,11 @@ fn execute_gateway_world(
                         hits.shared_confined_interventions.saturating_add(1);
                 }
             }
-            ChaosOpKind::PreBodyRejectProbe => {
+            ProbeOpKind::PreBodyRejectProbe => {
                 let step_port = MemoryGatewayPort::new(host);
                 let unauth_head = format!(
-                    "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
-                     Authorization: Bearer wrong-chaos-cred\r\nContent-Length: 24\r\n\r\n"
+                    "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
+                     Authorization: Bearer wrong-verify-cred\r\nContent-Length: 24\r\n\r\n"
                 );
                 push_prebody_probe(
                     &step_port,
@@ -150,7 +150,7 @@ fn execute_gateway_world(
                 );
 
                 let missing_auth_head = format!(
-                    "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
+                    "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
                      Content-Length: 16\r\n\r\n"
                 );
                 push_prebody_probe(
@@ -163,8 +163,8 @@ fn execute_gateway_world(
                 );
 
                 let evil_host_head = format!(
-                    "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: evil.example:8080\r\n\
-                     Authorization: Bearer {CHAOS_MEM_BEARER}\r\nContent-Length: 16\r\n\r\n"
+                    "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: evil.example:8080\r\n\
+                     Authorization: Bearer {VERIFY_MEM_BEARER}\r\nContent-Length: 16\r\n\r\n"
                 );
                 push_prebody_probe(
                     &step_port,
@@ -176,9 +176,9 @@ fn execute_gateway_world(
                 );
 
                 let origin_head = format!(
-                    "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
+                    "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
                      Origin: https://evil.example\r\n\
-                     Authorization: Bearer {CHAOS_MEM_BEARER}\r\nContent-Length: 16\r\n\r\n"
+                     Authorization: Bearer {VERIFY_MEM_BEARER}\r\nContent-Length: 16\r\n\r\n"
                 );
                 push_prebody_probe(
                     &step_port,
@@ -190,9 +190,9 @@ fn execute_gateway_world(
                 );
 
                 let sfs_head = format!(
-                    "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
+                    "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
                      Sec-Fetch-Site: cross-site\r\n\
-                     Authorization: Bearer {CHAOS_MEM_BEARER}\r\nContent-Length: 16\r\n\r\n"
+                     Authorization: Bearer {VERIFY_MEM_BEARER}\r\nContent-Length: 16\r\n\r\n"
                 );
                 push_prebody_probe(
                     &step_port,
@@ -204,8 +204,8 @@ fn execute_gateway_world(
                 );
 
                 let big_head = format!(
-                    "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
-                     Authorization: Bearer {CHAOS_MEM_BEARER}\r\nContent-Length: 4096\r\n\r\n"
+                    "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
+                     Authorization: Bearer {VERIFY_MEM_BEARER}\r\nContent-Length: 4096\r\n\r\n"
                 );
                 push_prebody_probe(
                     &step_port,
@@ -226,12 +226,12 @@ fn execute_gateway_world(
                     violation(InvariantCheckKind::MirrorReplayDeterminism, step, 0, 262)
                 })?;
             }
-            ChaosOpKind::RequiredGuardVeto | ChaosOpKind::EmptyScopeReject => {
+            ProbeOpKind::RequiredGuardVeto | ProbeOpKind::EmptyScopeReject => {
                 let step_port = MemoryGatewayPort::new(host);
                 let body = r#"{"zone":"confined","secret":true}"#;
                 let raw = format!(
-                    "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
-                     Authorization: Bearer {CHAOS_MEM_BEARER}\r\nContent-Length: {}\r\n\
+                    "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
+                     Authorization: Bearer {VERIFY_MEM_BEARER}\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -258,8 +258,8 @@ fn execute_gateway_world(
                     now_sec,
                 );
                 let raw = format!(
-                    "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
-                     Authorization: Bearer {CHAOS_MEM_BEARER}\r\nContent-Length: {}\r\n\
+                    "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
+                     Authorization: Bearer {VERIFY_MEM_BEARER}\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -280,14 +280,14 @@ fn execute_gateway_world(
 
     let tail_port = MemoryGatewayPort::new(host);
     for path in [
-        PURE_SHADOW_HEALTH_PATH,
-        PURE_SHADOW_STATE_PATH,
-        PURE_SHADOW_TELEMETRY_NDJSON_PATH,
-        PURE_SHADOW_TELEMETRY_SSE_PATH,
+        SHADOW_HEALTH_PATH,
+        SHADOW_STATE_PATH,
+        SHADOW_TELEMETRY_NDJSON_PATH,
+        SHADOW_TELEMETRY_SSE_PATH,
     ] {
         let raw = format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\
-             Authorization: Bearer {CHAOS_MEM_BEARER}\r\nConnection: close\r\n\r\n"
+             Authorization: Bearer {VERIFY_MEM_BEARER}\r\nConnection: close\r\n\r\n"
         );
         handles.push((0, tail_port.push_raw_connection(raw.into_bytes()), false));
     }
@@ -339,7 +339,7 @@ fn execute_gateway_world(
                 306,
             ));
         }
-        if contains_synthetic_canary(&resp) || resp.contains(CHAOS_MEM_BEARER) {
+        if contains_synthetic_canary(&resp) || resp.contains(VERIFY_MEM_BEARER) {
             return Err(violation(
                 InvariantCheckKind::ZeroBitNonInterference,
                 step,
@@ -360,7 +360,7 @@ fn execute_gateway_world(
 
     let sink_lines = sink.snapshot_lines();
     for (idx, line) in sink_lines.iter().enumerate() {
-        if contains_synthetic_canary(line) || line.contains(CHAOS_MEM_BEARER) {
+        if contains_synthetic_canary(line) || line.contains(VERIFY_MEM_BEARER) {
             return Err(violation(
                 InvariantCheckKind::ZeroBitNonInterference,
                 idx as u64,
@@ -379,7 +379,7 @@ fn execute_gateway_world(
     }
 
     let trace_bytes = handler
-        .with_board(|b| -> Result<Vec<u8>, ChaosViolation> {
+        .with_board(|b| -> Result<Vec<u8>, VerifyViolation> {
             let rt = b
                 .runtime()
                 .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 267))?;
@@ -409,7 +409,7 @@ fn execute_gateway_world(
 }
 
 /// Built-in Target 3: WASM `MemoryGatewayPort` + `InboundSecurityPolicy` +
-/// `PureShadowGatewayHandler` conformance target.
+/// `ShadowGatewayHandler` conformance target.
 pub struct GatewayMemoryTarget {
     blueprint: GraphBlueprint,
 }
@@ -418,7 +418,7 @@ impl GatewayMemoryTarget {
     /// Compiles the built-in dual-zone `.lmnk` blueprint once for repeated seeded runs.
     #[must_use]
     pub fn new() -> Self {
-        let blueprint = compile_chaos_blueprint().unwrap_or(GraphBlueprint {
+        let blueprint = compile_conformance_blueprint().unwrap_or(GraphBlueprint {
             spaces: Vec::new(),
             cross_links: Vec::new(),
         });
@@ -433,32 +433,32 @@ impl Default for GatewayMemoryTarget {
 }
 
 impl VerifyTargetPort for GatewayMemoryTarget {
-    fn target_kind(&self) -> ChaosTargetKind {
-        ChaosTargetKind::Gateway
+    fn target_kind(&self) -> VerifyTargetKind {
+        VerifyTargetKind::Gateway
     }
 
-    fn evaluate_schedule(&self, seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
-        let mut local_hits = ChaosHitCounts::default();
+    fn evaluate_schedule(&self, seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
+        let mut local_hits = VerifyHitCounts::default();
         self.evaluate_schedule_with_hits(seed, ops, &mut local_hits)
     }
 
     fn evaluate_schedule_with_hits(
         &self,
         _seed: u64,
-        ops: &[ChaosOp],
-        hits: &mut ChaosHitCounts,
-    ) -> Result<(), ChaosViolation> {
+        ops: &[ProbeOp],
+        hits: &mut VerifyHitCounts,
+    ) -> Result<(), VerifyViolation> {
         let saw_confined = ops
             .iter()
-            .any(|op| op.kind == ChaosOpKind::SyntheticConfinedIntervention);
+            .any(|op| op.kind == ProbeOpKind::SyntheticConfinedIntervention);
         let saw_prebody = ops
             .iter()
-            .any(|op| op.kind == ChaosOpKind::PreBodyRejectProbe);
+            .any(|op| op.kind == ProbeOpKind::PreBodyRejectProbe);
         let before_confined = hits.shared_confined_interventions;
         let before_prebody = hits.pre_body_zero_byte_rejects;
 
         let world_a = execute_gateway_world(&self.blueprint, ops, false, hits)?;
-        let mut world_b_hits = ChaosHitCounts::default();
+        let mut world_b_hits = VerifyHitCounts::default();
         let world_b = execute_gateway_world(&self.blueprint, ops, true, &mut world_b_hits)?;
         hits.shared_confined_interventions = hits
             .shared_confined_interventions
@@ -492,7 +492,7 @@ impl VerifyTargetPort for GatewayMemoryTarget {
             ));
         }
 
-        let mut replay_hits = ChaosHitCounts::default();
+        let mut replay_hits = VerifyHitCounts::default();
         let world_replay = execute_gateway_world(&self.blueprint, ops, false, &mut replay_hits)?;
         if world_a.responses != world_replay.responses
             || world_a.sink_lines != world_replay.sink_lines
@@ -522,10 +522,10 @@ impl VerifyTargetPort for GatewayMemoryTarget {
                     })?;
             if !rep.deterministic_match {
                 let cell = rep.first_divergence.map_or_else(
-                    || ChaosDivergenceCell::synthetic(0, 0, 201),
-                    |c| ChaosDivergenceCell::from_first_divergence_cell(c, 201),
+                    || VerifyDivergenceCell::synthetic(0, 0, 201),
+                    |c| VerifyDivergenceCell::from_first_divergence_cell(c, 201),
                 );
-                return Err(ChaosViolation {
+                return Err(VerifyViolation {
                     invariant: InvariantCheckKind::MirrorReplayDeterminism,
                     divergence: cell,
                 });

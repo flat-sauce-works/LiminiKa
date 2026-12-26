@@ -18,7 +18,7 @@
 use liminika_liminal::{Lacuna, POLICY_TAG_SECRET, Q7_UNIT};
 use liminika_shadow::{
     ConfinedFoldLog, ConfinedSectorTree, EffectiveLaneKind, FOLD_RING_CAPACITY,
-    FRAGMENT_EXACT_UNIT_CAP, FoldRecord, LANE_EXACT_UNIT_CAP, LaneMountBoard, MAX_FRAGMENT_BYTES,
+    FRAGMENT_EXACT_UNIT_CAP, FoldRecord, LANE_EXACT_UNIT_CAP, LaneMountTable, MAX_FRAGMENT_BYTES,
     MAX_MEDIATION_RECURSION, MAX_MOUNT_FRAGMENTS_PER_LANE, MAX_PARTITION_ITEMS, MountLaneKind,
     ObservationSignal, PARETO_AXES, PARETO_MAX_CANDIDATES, PartitionBudget, PartitionItem,
     PartitionRegion, PublicFoldLog, PublicParetoCandidate, PublicSectorTree, RouteLineage,
@@ -298,8 +298,8 @@ fn integer_tukey_exact_fences_zero_iqr_and_box_pareto_total_order() {
         Err(ShadowSearchError::InvalidSignal)
     );
 
-    // 6. 1-vs-Rest Box-Pareto: hard-excluded candidate stripped BEFORE dominance/Tukey!
-    // Candidate 99 has [0, 0, 0, 0] (would dominate everyone if not pre-filtered!) but is denied.
+    // 6. 1-vs-Rest Box-Pareto: hard-excluded candidate stripped BEFORE dominance/Tukey.
+    // Candidate 99 has [0, 0, 0, 0] (would dominate everyone if not pre-filtered) but is denied.
     let denied_best = PublicParetoCandidate::new_public(99, 0, [0, 0, 0, 0], true);
     let strong = PublicParetoCandidate::new_public(10, 1, [10, 2, 1, 10], false);
     let trade_a = PublicParetoCandidate::new_public(20, 2, [8, 8, 2, 12], false);
@@ -363,11 +363,11 @@ fn integer_tukey_exact_fences_zero_iqr_and_box_pareto_total_order() {
         [3, 5, 7]
     );
 
-    // 8. Exceeding PARETO_MAX_CANDIDATES (16) fails closed.
+    // 8. Exceeding PARETO_MAX_CANDIDATES (16) fails closed with CapacityExceeded.
     let too_many = [PublicParetoCandidate::new_public(1, 0, [1, 1, 1, 1], false); 17];
     assert_eq!(
         evaluate_public_box_pareto(&too_many),
-        Err(ShadowSearchError::NodeBudgetExhausted)
+        Err(ShadowSearchError::CapacityExceeded)
     );
 }
 
@@ -423,17 +423,17 @@ fn undirected_three_lane_mount_auto_mediate_recursion_and_unsatisfiable_breaker(
     assert_ne!(frag_shared.locality_sig(), 0);
 
     // Mount frag_shared as Anchor + frag_target as Pull => aligned Interior (0 friction).
-    let mut aligned_board = LaneMountBoard::default();
-    aligned_board
+    let mut aligned_table = LaneMountTable::default();
+    aligned_table
         .mount(MountLaneKind::Anchor, frag_shared)
         .expect("mount anchor");
-    aligned_board
+    aligned_table
         .mount(MountLaneKind::Pull, frag_target)
         .expect("mount pull");
-    assert_eq!(aligned_board.mounted_count(MountLaneKind::Anchor), 1);
-    assert_eq!(aligned_board.mounted_count(MountLaneKind::Pull), 1);
-    assert_eq!(aligned_board.mounted_count(MountLaneKind::Deny), 0);
-    let v_aligned = aligned_board.derive_mediation(0).expect("aligned");
+    assert_eq!(aligned_table.mounted_count(MountLaneKind::Anchor), 1);
+    assert_eq!(aligned_table.mounted_count(MountLaneKind::Pull), 1);
+    assert_eq!(aligned_table.mounted_count(MountLaneKind::Deny), 0);
+    let v_aligned = aligned_table.derive_mediation(0).expect("aligned");
     assert_eq!(v_aligned.mediate_lacuna, Lacuna::Interior);
     assert_eq!(v_aligned.friction_q7, 0);
     assert_eq!(v_aligned.denied_overlap_units, 0);
@@ -443,16 +443,16 @@ fn undirected_three_lane_mount_auto_mediate_recursion_and_unsatisfiable_breaker(
     assert_eq!(v_aligned.lanes4.lanes()[2], Lacuna::Unobserved);
     assert_eq!(v_aligned.lanes4.lanes()[3], Lacuna::Interior);
 
-    // Mount the EXACT SAME frag_shared as Deny + frag_target as Pull => Unsatisfiable breaker!
-    let mut blocked_board = LaneMountBoard::new();
-    blocked_board
+    // Mount the EXACT SAME frag_shared as Deny + frag_target as Pull => Unsatisfiable breaker.
+    let mut blocked_table = LaneMountTable::new();
+    blocked_table
         .mount(MountLaneKind::Deny, frag_shared)
         .expect("mount deny");
-    blocked_board
+    blocked_table
         .mount(MountLaneKind::Pull, frag_target)
         .expect("mount pull");
     assert_eq!(
-        blocked_board.derive_mediation(0),
+        blocked_table.derive_mediation(0),
         Err(ShadowSearchError::MediationUnsatisfiable)
     );
 
@@ -461,18 +461,18 @@ fn undirected_three_lane_mount_auto_mediate_recursion_and_unsatisfiable_breaker(
     let frag_anchor = UndirectedFragment::parse_bytes(b"core north south").expect("anchor");
     let frag_pull = UndirectedFragment::parse_bytes(b"core forbidden drift").expect("pull");
     let frag_deny = UndirectedFragment::parse_bytes(b"forbidden").expect("deny");
-    let mut friction_board = LaneMountBoard::new();
-    friction_board
+    let mut friction_table = LaneMountTable::new();
+    friction_table
         .mount(MountLaneKind::Anchor, frag_anchor)
         .expect("anchor");
-    friction_board
+    friction_table
         .mount(MountLaneKind::Pull, frag_pull)
         .expect("pull");
-    friction_board
+    friction_table
         .mount(MountLaneKind::Deny, frag_deny)
         .expect("deny");
 
-    let v0 = friction_board.derive_mediation(0).expect("friction v0");
+    let v0 = friction_table.derive_mediation(0).expect("friction v0");
     assert_eq!(v0.mediate_lacuna, Lacuna::Exterior);
     assert_eq!(v0.denied_overlap_units, 1);
     assert_eq!(v0.outside_anchor_units, 1);
@@ -481,7 +481,7 @@ fn undirected_three_lane_mount_auto_mediate_recursion_and_unsatisfiable_breaker(
     assert_eq!(v0.active_mask, 0b1111);
     assert_eq!(v0.lanes4.lanes()[3], Lacuna::Exterior);
 
-    let v1 = friction_board.refine_once().expect("refine once");
+    let v1 = friction_table.refine_once().expect("refine once");
     assert_eq!(v1.recursion_depth, 1);
     assert_eq!(v1.denied_overlap_units, 0);
     assert_eq!(v1.outside_anchor_units, 1);
@@ -490,8 +490,20 @@ fn undirected_three_lane_mount_auto_mediate_recursion_and_unsatisfiable_breaker(
 
     // Recursion > 1 fails closed.
     assert_eq!(
-        friction_board.derive_mediation(2),
+        friction_table.derive_mediation(2),
         Err(ShadowSearchError::MediationRecursionExceeded)
+    );
+
+    // Exceeding MAX_MOUNT_FRAGMENTS_PER_LANE (8) fails closed with CapacityExceeded.
+    let mut cap_table = LaneMountTable::new();
+    for _ in 0..MAX_MOUNT_FRAGMENTS_PER_LANE {
+        cap_table
+            .mount(MountLaneKind::Anchor, frag_anchor)
+            .expect("within mount cap");
+    }
+    assert_eq!(
+        cap_table.mount(MountLaneKind::Anchor, frag_anchor),
+        Err(ShadowSearchError::CapacityExceeded)
     );
 
     // Signal projection bridges cleanly into Lv.0..2 ObservationSignal.
@@ -610,7 +622,7 @@ fn stable_prefix_dynamic_tail_partitioner_guarantees_deny_pull_and_prefix_digest
     assert_eq!(plan_a.dynamic_tail()[1].lane, EffectiveLaneKind::Mediate);
 
     // 3. Turn B replaces DynamicTail (Pull + Mediate) while keeping Deny + Anchor unchanged:
-    // StablePrefix digest MUST remain bit-identical and SharedSingleSlot reusable!
+    // StablePrefix digest MUST remain bit-identical and SharedSingleSlot reusable.
     let mut turn_b_items = turn_a_items;
     turn_b_items[4].content_digest64 = 0xBBBB_9999;
     turn_b_items[4].item_id = 21;

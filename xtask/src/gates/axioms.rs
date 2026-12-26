@@ -906,7 +906,7 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
                             }
                         }
                         let ret_end = where_pos.unwrap_or(fn_body_open);
-                        // AUD-26: Reject `pub fn` closure escapes (`FnOnce(&[u8])` / `Fn(&str)`)
+                        // Reject `pub fn` closure escapes (`FnOnce(&[u8])` / `Fn(&str)`)
                         // on `Confined*` types (params, inline generics, or `where` bounds)
                         // outside ALLOWED_DECLASSIFY_DEFINITIONS.
                         if is_unrestricted_pub_fn && !allowed {
@@ -1260,7 +1260,7 @@ fn build_workspace_type_index(
             if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
                 for def in parsed.prod_type_defs() {
                     let refs = extract_field_type_refs(&parsed.ir, &parsed.source, def);
-                    // AUD-38(3): Auto-discover every `pub struct *Error` outside allow_str parser
+                    // Auto-discover every `pub struct *Error` outside allow_str parser
                     // diagnostic structs so new error structs cannot silently carry raw Strings.
                     if !def.is_enum
                         && def.is_unrestricted_pub
@@ -1305,7 +1305,7 @@ fn run_ea04_for_scope(
     violations: &mut Vec<String>,
 ) {
     // EA-04-1: Transitive security error payload closure across System workspace types
-    // (explicit roots + auto-discovered `pub struct *Error`, AUD-38(3)).
+    // (explicit roots + auto-discovered `pub struct *Error`).
     let (type_index, auto_structs) = build_workspace_type_index(repo_root, tree);
     let mut owned_roots: Vec<(String, String)> = collect_ea04_error_roots(filter_src_prefix)
         .into_iter()
@@ -1889,7 +1889,7 @@ mod tests {
             );
         }
 
-        // EA-04-4: Rejects confined identifiers in `PublicOnly` arm and Step 1..5 public fn bodies.
+        // EA-04-4: Rejects confined identifiers in `PublicOnly` arm and public fn bodies.
         let good_pub = "fn read(s: TelemetryScope) -> usize {\n\
              match s { TelemetryScope::PublicOnly => self.public_plane.len(),\n\
              TelemetryScope::LocalInclusive => self.local_plane.len() }\n}\n\

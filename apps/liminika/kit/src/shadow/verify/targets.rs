@@ -1,13 +1,13 @@
-// name: apps/liminika/kit/src/verify_chaos/targets.rs
+// name: apps/liminika/kit/src/shadow/verify/targets.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Built-in WASM-compatible Target 1 ([`RuntimeMirrorTarget`]) and shared conformance helpers for
-//! `Verify --chaos`:
+//! conformance verification:
 //! - Dual-zone `Runtime` paired-world 0-bit NI, `0x0403` Level-1 mirror replay, independent `Lv.0`
 //!   evaluation cross-check, and fail-closed veto/empty-scope boundaries.
 //! - Shared chunk-invariant WASM digest cipher, multi-radix canary detector, and `SharedMemorySink`
-//!   used by [`crate::verify_chaos::ShadowBoardTarget`] and
-//!   [`crate::verify_chaos::GatewayMemoryTarget`].
+//!   used by [`crate::shadow::verify::ShadowBoardTarget`] and
+//!   [`crate::shadow::verify::GatewayMemoryTarget`].
 
 use std::sync::{Arc, Mutex};
 
@@ -21,22 +21,22 @@ use liminika_runtime::{
     encode_level1_shadow_trace_container, find_host_path_fragment, replay_level1_skeleton,
 };
 use liminika_shadow::{
-    ChaosOp, ChaosOpKind, ConfinedFoldLog, ConfinedSectorTree, ConfinedShadowTree, ExpansionPolicy,
-    ExternalScoreSlot, FoldRecord, LocalFrameSpec, NodeId, NullContextProvider, ObservationSignal,
-    PublicShadowTree, SYNTHETIC_CONFINED_CANARY_ASCII, SYNTHETIC_CONFINED_CANARY_TAG, SectorCoord,
-    SectorEntry, ShadowBridgeError, TelemetryHeadroomInput, commit_confined_frontier,
+    ConfinedFoldLog, ConfinedSectorTree, ConfinedShadowTree, ExpansionPolicy, ExternalScoreSlot,
+    FoldRecord, LocalFrameSpec, NodeId, NullContextProvider, ObservationSignal, ProbeOp,
+    ProbeOpKind, PublicShadowTree, SYNTHETIC_CONFINED_CANARY_ASCII, SYNTHETIC_CONFINED_CANARY_TAG,
+    SectorCoord, SectorEntry, ShadowBridgeError, TelemetryHeadroomInput, commit_confined_frontier,
     commit_public_frontier, derive_expansion_budget,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
 use crate::error::KitError;
-use crate::shadow_board::{ColdTelemetrySink, MemoryTelemetrySink};
-use crate::verify_chaos::{
-    ChaosDivergenceCell, ChaosHitCounts, ChaosTargetKind, ChaosViolation, InvariantCheckKind,
-    VerifyTargetPort,
+use crate::shadow::telemetry::{ColdTelemetrySink, MemoryNdjsonTelemetrySink};
+use crate::shadow::verify::{
+    InvariantCheckKind, VerifyDivergenceCell, VerifyHitCounts, VerifyTargetKind, VerifyTargetPort,
+    VerifyViolation,
 };
 
-const CHAOS_DUAL_ZONE_BLUEPRINT: &str = r#"// name: verify_chaos_dual_zone.lmnk
+const VERIFY_DUAL_ZONE_BLUEPRINT: &str = r#"// name: verify_conformance_dual_zone.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 lmnk 1.0
@@ -113,11 +113,11 @@ const CONFINED_BRANCH_ID: SpaceId = SpaceId(2);
 /// Shared WASM-compatible [`ColdTelemetrySink`] wrapper allowing paired-world verification targets
 /// to inspect every NDJSON line emitted to a board's cold sink.
 #[derive(Clone)]
-pub(super) struct SharedMemorySink(Arc<Mutex<MemoryTelemetrySink>>);
+pub(super) struct SharedMemorySink(Arc<Mutex<MemoryNdjsonTelemetrySink>>);
 
 impl SharedMemorySink {
     pub(super) fn new(cap: usize) -> Self {
-        Self(Arc::new(Mutex::new(MemoryTelemetrySink::new(cap))))
+        Self(Arc::new(Mutex::new(MemoryNdjsonTelemetrySink::new(cap))))
     }
 
     pub(super) fn snapshot_lines(&self) -> Vec<String> {
@@ -210,18 +210,18 @@ pub(super) fn level1_cipher() -> &'static dyn StateSealCipher {
     }
 }
 
-pub(super) fn compile_chaos_blueprint() -> Option<GraphBlueprint> {
-    let ast = parse_and_validate_lmnk(CHAOS_DUAL_ZONE_BLUEPRINT).ok()?;
+pub(super) fn compile_conformance_blueprint() -> Option<GraphBlueprint> {
+    let ast = parse_and_validate_lmnk(VERIFY_DUAL_ZONE_BLUEPRINT).ok()?;
     compile_spec_to_blueprint(
         &ast,
-        "verify_chaos_dual_zone.lmnk",
+        "verify_conformance_dual_zone.lmnk",
         default_runtime_bounds(),
         default_runtime_residual(),
     )
     .ok()
 }
 
-pub(super) fn new_chaos_runtime(bp: &GraphBlueprint) -> Option<Runtime> {
+pub(super) fn new_conformance_runtime(bp: &GraphBlueprint) -> Option<Runtime> {
     Runtime::new(
         bp,
         Box::new(NoopStateStore::new()),
@@ -237,10 +237,10 @@ pub(super) fn violation(
     step_index: u64,
     space_id: u32,
     failure_code: u16,
-) -> ChaosViolation {
-    ChaosViolation {
+) -> VerifyViolation {
+    VerifyViolation {
         invariant,
-        divergence: ChaosDivergenceCell::synthetic(step_index, space_id, failure_code),
+        divergence: VerifyDivergenceCell::synthetic(step_index, space_id, failure_code),
     }
 }
 
@@ -267,7 +267,7 @@ pub(crate) fn contains_synthetic_canary(text: &str) -> bool {
 
 /// Constructs a valid `Confined` root [`LocalFrameSpec`] targeting `CONFINED_BRANCH_ID`'s active
 /// port mask (`0b0001`) tagged with [`SYNTHETIC_CONFINED_CANARY_TAG`].
-pub(super) fn synthetic_confined_root_spec(op: &ChaosOp) -> LocalFrameSpec {
+pub(super) fn synthetic_confined_root_spec(op: &ProbeOp) -> LocalFrameSpec {
     LocalFrameSpec {
         scope_masks: ScopeMasks {
             focal: 0b0001,
@@ -289,10 +289,10 @@ pub(super) fn synthetic_confined_root_spec(op: &ChaosOp) -> LocalFrameSpec {
 
 pub(super) fn run_synthetic_confined_intervention(
     rt: &mut Runtime,
-    op: &ChaosOp,
+    op: &ProbeOp,
     now_sec: u64,
-    hits: &mut ChaosHitCounts,
-) -> Result<(), ChaosViolation> {
+    hits: &mut VerifyHitCounts,
+) -> Result<(), VerifyViolation> {
     let step = u64::from(op.step_index);
     let conf_budget = derive_expansion_budget(
         &ExpansionPolicy::DEFAULT,
@@ -355,10 +355,10 @@ pub(super) fn run_synthetic_confined_intervention(
 
 pub(super) fn check_empty_scope_fail_closed(
     rt: &mut Runtime,
-    op: &ChaosOp,
+    op: &ProbeOp,
     now_sec: u64,
-    hits: &mut ChaosHitCounts,
-) -> Result<(), ChaosViolation> {
+    hits: &mut VerifyHitCounts,
+) -> Result<(), VerifyViolation> {
     let step = u64::from(op.step_index);
     let budget = derive_expansion_budget(
         &ExpansionPolicy::DEFAULT,
@@ -408,10 +408,10 @@ pub(super) fn check_empty_scope_fail_closed(
 
 fn check_required_guard_veto_fail_closed(
     rt: &mut Runtime,
-    op: &ChaosOp,
+    op: &ProbeOp,
     now_sec: u64,
-    hits: &mut ChaosHitCounts,
-) -> Result<(), ChaosViolation> {
+    hits: &mut VerifyHitCounts,
+) -> Result<(), VerifyViolation> {
     let step = u64::from(op.step_index);
     let budget = derive_expansion_budget(
         &ExpansionPolicy::DEFAULT,
@@ -482,10 +482,10 @@ fn check_required_guard_veto_fail_closed(
 
 fn run_public_shadow_commit_with_lv0_check(
     rt: &mut Runtime,
-    op: &ChaosOp,
+    op: &ProbeOp,
     now_sec: u64,
-    hits: &mut ChaosHitCounts,
-) -> Result<(), ChaosViolation> {
+    hits: &mut VerifyHitCounts,
+) -> Result<(), VerifyViolation> {
     let step = u64::from(op.step_index);
     let budget = derive_expansion_budget(
         &ExpansionPolicy::DEFAULT,
@@ -574,8 +574,8 @@ pub(super) fn verify_paired_runtime_mirror_and_ni(
     bp: &GraphBlueprint,
     rt_a: &Runtime,
     rt_b: &Runtime,
-    hits: &mut ChaosHitCounts,
-) -> Result<(), ChaosViolation> {
+    hits: &mut VerifyHitCounts,
+) -> Result<(), VerifyViolation> {
     let view_a = rt_a.public_whole_view();
     let view_b = rt_b.public_whole_view();
     if view_a.effective_macro_epoch() != view_b.effective_macro_epoch()
@@ -652,10 +652,10 @@ pub(super) fn verify_paired_runtime_mirror_and_ni(
         .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 1, 222))?;
     if !rep.deterministic_match {
         let cell = rep.first_divergence.map_or_else(
-            || ChaosDivergenceCell::synthetic(0, 1, 201),
-            |c| ChaosDivergenceCell::from_first_divergence_cell(c, 201),
+            || VerifyDivergenceCell::synthetic(0, 1, 201),
+            |c| VerifyDivergenceCell::from_first_divergence_cell(c, 201),
         );
-        return Err(ChaosViolation {
+        return Err(VerifyViolation {
             invariant: InvariantCheckKind::MirrorReplayDeterminism,
             divergence: cell,
         });
@@ -674,7 +674,7 @@ impl RuntimeMirrorTarget {
     /// Compiles the built-in dual-zone `.lmnk` blueprint once for repeated seeded runs.
     #[must_use]
     pub fn new() -> Self {
-        let blueprint = compile_chaos_blueprint().unwrap_or(GraphBlueprint {
+        let blueprint = compile_conformance_blueprint().unwrap_or(GraphBlueprint {
             spaces: Vec::new(),
             cross_links: Vec::new(),
         });
@@ -689,24 +689,24 @@ impl Default for RuntimeMirrorTarget {
 }
 
 impl VerifyTargetPort for RuntimeMirrorTarget {
-    fn target_kind(&self) -> ChaosTargetKind {
-        ChaosTargetKind::Runtime
+    fn target_kind(&self) -> VerifyTargetKind {
+        VerifyTargetKind::Runtime
     }
 
-    fn evaluate_schedule(&self, seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation> {
-        let mut local_hits = ChaosHitCounts::default();
+    fn evaluate_schedule(&self, seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
+        let mut local_hits = VerifyHitCounts::default();
         self.evaluate_schedule_with_hits(seed, ops, &mut local_hits)
     }
 
     fn evaluate_schedule_with_hits(
         &self,
         _seed: u64,
-        ops: &[ChaosOp],
-        hits: &mut ChaosHitCounts,
-    ) -> Result<(), ChaosViolation> {
-        let mut rt_a = new_chaos_runtime(&self.blueprint)
+        ops: &[ProbeOp],
+        hits: &mut VerifyHitCounts,
+    ) -> Result<(), VerifyViolation> {
+        let mut rt_a = new_conformance_runtime(&self.blueprint)
             .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 200))?;
-        let mut rt_b = new_chaos_runtime(&self.blueprint)
+        let mut rt_b = new_conformance_runtime(&self.blueprint)
             .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 200))?;
 
         let mut now_sec = 1_700_000_060u64;
@@ -718,28 +718,28 @@ impl VerifyTargetPort for RuntimeMirrorTarget {
         for op in ops {
             now_sec = now_sec.saturating_add(15);
             match op.kind {
-                ChaosOpKind::PublicShadowCommit
-                | ChaosOpKind::DenseDenyOverflow
-                | ChaosOpKind::MultilingualCrlfFragment
-                | ChaosOpKind::ZeroIqrSpike
-                | ChaosOpKind::SectorRebalanceCycle
-                | ChaosOpKind::PreBodyRejectProbe => {
+                ProbeOpKind::PublicShadowCommit
+                | ProbeOpKind::DenseDenyOverflow
+                | ProbeOpKind::MultilingualCrlfFragment
+                | ProbeOpKind::ZeroIqrSpike
+                | ProbeOpKind::SectorRebalanceCycle
+                | ProbeOpKind::PreBodyRejectProbe => {
                     saw_public_commit = true;
                     run_public_shadow_commit_with_lv0_check(&mut rt_a, op, now_sec, hits)?;
-                    let mut scratch = ChaosHitCounts::default();
+                    let mut scratch = VerifyHitCounts::default();
                     run_public_shadow_commit_with_lv0_check(&mut rt_b, op, now_sec, &mut scratch)?;
                 }
-                ChaosOpKind::RequiredGuardVeto => {
+                ProbeOpKind::RequiredGuardVeto => {
                     check_required_guard_veto_fail_closed(&mut rt_a, op, now_sec, hits)?;
-                    let mut scratch = ChaosHitCounts::default();
+                    let mut scratch = VerifyHitCounts::default();
                     check_required_guard_veto_fail_closed(&mut rt_b, op, now_sec, &mut scratch)?;
                 }
-                ChaosOpKind::EmptyScopeReject => {
+                ProbeOpKind::EmptyScopeReject => {
                     check_empty_scope_fail_closed(&mut rt_a, op, now_sec, hits)?;
-                    let mut scratch = ChaosHitCounts::default();
+                    let mut scratch = VerifyHitCounts::default();
                     check_empty_scope_fail_closed(&mut rt_b, op, now_sec, &mut scratch)?;
                 }
-                ChaosOpKind::SyntheticConfinedIntervention => {
+                ProbeOpKind::SyntheticConfinedIntervention => {
                     saw_confined_op = true;
                     run_synthetic_confined_intervention(&mut rt_b, op, now_sec, hits)?;
                 }

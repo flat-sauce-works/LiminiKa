@@ -54,7 +54,7 @@ pub use liminika_llm::stream_arbiter::{
     compute_entropy_and_margin, default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
 pub use liminika_llm::wire::{
-    ConfinedAuthToken, ConfinedWireBody, GbnfGrammar, GuidedPrefill, LoopbackConfinedRequest,
+    ConfinedBearerToken, ConfinedWireBody, GbnfGrammar, GuidedPrefill, LoopbackConfinedRequest,
     MAX_GRAMMAR_BYTES, MAX_GUIDED_PREFILL_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES,
     PublicCompletionRequest, StopSequences,
 };

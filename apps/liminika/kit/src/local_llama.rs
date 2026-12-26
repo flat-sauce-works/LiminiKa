@@ -1,7 +1,7 @@
 // name: apps/liminika/kit/src/local_llama.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Facade 5: Local loopback inference and verified non-shell process launching strictly gated by
+//! Local loopback inference and verified non-shell process launching strictly gated by
 //! authentic caller-supplied `Lv.1` affine [`liminika_runtime::Clearance`] witnesses (`0`
 //! synthetic clearance forging, `0 std::net`, `0 std::process`, `0 std::fs`, `0 unsafe`).
 
@@ -12,7 +12,7 @@ use liminika_llama::{
     TcpLoopbackTransport, loopback_target_to_endpoint,
 };
 use liminika_llm::diagnostics::EventSink;
-use liminika_llm::wire::{ConfinedAuthToken, LoopbackConfinedRequest, PublicCompletionRequest};
+use liminika_llm::wire::{ConfinedBearerToken, LoopbackConfinedRequest, PublicCompletionRequest};
 use liminika_llm::wire_error::LoopbackTarget;
 use liminika_platform_net::{LoopbackTransportConfig, TcpLoopbackConnector};
 use liminika_platform_process::{VerifiedChild, VerifiedProcessLauncher};
@@ -99,12 +99,12 @@ pub fn probe_verified_loopback_target(
 }
 
 /// Constructs a loopback [`LlamaSidecarClient`] configured with `transport_config`,
-/// `client_config`, and optional Move-only [`ConfinedAuthToken`].
+/// `client_config`, and optional Move-only [`ConfinedBearerToken`].
 #[must_use]
 pub fn open_loopback_llama_client(
     transport_config: LoopbackTransportConfig,
     client_config: SidecarClientConfig,
-    auth_token: Option<ConfinedAuthToken>,
+    auth_token: Option<ConfinedBearerToken>,
 ) -> LlamaSidecarClient<TcpLoopbackTransport> {
     let client =
         LlamaSidecarClient::new(TcpLoopbackTransport::new(transport_config), client_config);

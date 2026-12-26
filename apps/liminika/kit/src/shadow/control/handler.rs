@@ -1,8 +1,8 @@
-// name: apps/liminika/kit/src/shadow_board/handler.rs
+// name: apps/liminika/kit/src/shadow/control/handler.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Non-LLM `PureShadow` [`GatewayHandler`] (`0` external deps, `0 std::net/fs/time`, `0` LLM
-//! deps, `0 unsafe`, WASM-compatible) wiring Step 3's pre-body [`crate::InboundSecurityPolicy`]
+//! Non-LLM `Shadow` [`GatewayHandler`] (`0` external deps, `0 std::net/fs/time`, `0` LLM
+//! deps, `0 unsafe`, WASM-compatible) wiring the pre-body [`crate::InboundSecurityPolicy`]
 //! onto [`ShadowCompositeBoard`].
 //!
 //! Security invariants enforced fail-closed:
@@ -28,44 +28,44 @@ use crate::error::KitError;
 use crate::gateway::{
     GatewayError, GatewayHandler, GatewayRequest, GatewayResponder, HttpMethod, InboundStream,
 };
-use crate::shadow_board::telemetry_format::format_telemetry_event_ndjson;
-use crate::shadow_board::{
+use crate::shadow::control::ablation::{
     BoardStateSnapshot, CompositeBranchInput, CompositeTurnRequest, ShadowAblationStage,
-    ShadowCompositeBoard,
 };
+use crate::shadow::control::board::ShadowCompositeBoard;
+use crate::shadow::telemetry::format_telemetry_event_ndjson;
 
-/// Canonical health endpoint path for [`PureShadowGatewayHandler`].
-pub const PURE_SHADOW_HEALTH_PATH: &str = "/v1/health";
+/// Canonical health endpoint path for [`ShadowGatewayHandler`].
+pub const SHADOW_HEALTH_PATH: &str = "/v1/health";
 
-/// Canonical public board state endpoint path for [`PureShadowGatewayHandler`].
-pub const PURE_SHADOW_STATE_PATH: &str = "/v1/state";
+/// Canonical public board state endpoint path for [`ShadowGatewayHandler`].
+pub const SHADOW_STATE_PATH: &str = "/v1/state";
 
-/// Canonical public `Shadow` step endpoint path for [`PureShadowGatewayHandler`].
-pub const PURE_SHADOW_STEP_PATH: &str = "/v1/shadow/step";
+/// Canonical public `Shadow` step endpoint path for [`ShadowGatewayHandler`].
+pub const SHADOW_STEP_PATH: &str = "/v1/shadow/step";
 
-/// Canonical finite NDJSON telemetry snapshot path for [`PureShadowGatewayHandler`].
-pub const PURE_SHADOW_TELEMETRY_NDJSON_PATH: &str = "/v1/telemetry/ndjson";
+/// Canonical finite NDJSON telemetry snapshot path for [`ShadowGatewayHandler`].
+pub const SHADOW_TELEMETRY_NDJSON_PATH: &str = "/v1/telemetry/ndjson";
 
-/// Canonical finite safe SSE telemetry snapshot path for [`PureShadowGatewayHandler`].
-pub const PURE_SHADOW_TELEMETRY_SSE_PATH: &str = "/v1/telemetry/sse";
+/// Canonical finite safe SSE telemetry snapshot path for [`ShadowGatewayHandler`].
+pub const SHADOW_TELEMETRY_SSE_PATH: &str = "/v1/telemetry/sse";
 
 const MAX_STEP_JSON_KEYS: usize = 24;
 
-/// Configuration governing [`PureShadowGatewayHandler`] finite telemetry snapshots.
+/// Configuration governing [`ShadowGatewayHandler`] finite telemetry snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PureShadowHandlerConfig {
+pub struct ShadowHandlerConfig {
     /// Maximum buffered public telemetry events emitted in one `/v1/telemetry/sse` or
     /// `/v1/telemetry/ndjson` snapshot (`1..=64`).
     pub max_snapshot_events: usize,
 }
 
-impl Default for PureShadowHandlerConfig {
+impl Default for ShadowHandlerConfig {
     fn default() -> Self {
         Self::conservative()
     }
 }
 
-impl PureShadowHandlerConfig {
+impl ShadowHandlerConfig {
     /// Conservative bounded snapshot configuration (`64` events max).
     #[inline]
     #[must_use]
@@ -87,17 +87,17 @@ impl PureShadowHandlerConfig {
     }
 }
 
-/// Non-LLM `PureShadow` HTTP/1.1 and finite safe SSE [`GatewayHandler`] backed by a
+/// Non-LLM `Shadow` HTTP/1.1 and finite safe SSE [`GatewayHandler`] backed by a
 /// [`ShadowCompositeBoard`] (`Send + Sync`, WASM-compatible).
-pub struct PureShadowGatewayHandler {
+pub struct ShadowGatewayHandler {
     board: Mutex<ShadowCompositeBoard>,
-    config: PureShadowHandlerConfig,
+    config: ShadowHandlerConfig,
 }
 
-impl PureShadowGatewayHandler {
+impl ShadowGatewayHandler {
     /// Creates a new handler owning `board` under `config`.
     #[must_use]
-    pub fn new(board: ShadowCompositeBoard, config: PureShadowHandlerConfig) -> Self {
+    pub fn new(board: ShadowCompositeBoard, config: ShadowHandlerConfig) -> Self {
         Self {
             board: Mutex::new(board),
             config,
@@ -148,7 +148,7 @@ impl PureShadowGatewayHandler {
     }
 }
 
-impl GatewayHandler for PureShadowGatewayHandler {
+impl GatewayHandler for ShadowGatewayHandler {
     fn handle<S: InboundStream>(
         &self,
         req: &GatewayRequest<'_>,
@@ -156,14 +156,14 @@ impl GatewayHandler for PureShadowGatewayHandler {
     ) -> Result<(), GatewayError> {
         let _auth_guard = req.auth_guard();
         match req.target() {
-            PURE_SHADOW_HEALTH_PATH => match req.method() {
+            SHADOW_HEALTH_PATH => match req.method() {
                 HttpMethod::Get | HttpMethod::Head => {
                     let snap = self
                         .board_snapshot()
                         .map_err(|_| GatewayError::Io(std::io::ErrorKind::Other))?;
                     let body = format!(
                         concat!(
-                            "{{\"ok\":true,\"mode\":\"pure_shadow\",\"ablation_code\":{},",
+                            "{{\"ok\":true,\"mode\":\"shadow\",\"ablation_code\":{},",
                             "\"ablation_stage\":\"{}\",\"telemetry_total\":{},",
                             "\"telemetry_buffered\":{},\"runtime_attached\":{}}}"
                         ),
@@ -177,7 +177,7 @@ impl GatewayHandler for PureShadowGatewayHandler {
                         200,
                         "OK",
                         "application/json",
-                        &[("X-Gateway-Mode", "pure_shadow")],
+                        &[("X-Gateway-Mode", "shadow")],
                         body.as_bytes(),
                     )
                 }
@@ -189,7 +189,7 @@ impl GatewayHandler for PureShadowGatewayHandler {
                     br#"{"error":"method_not_allowed"}"#,
                 ),
             },
-            PURE_SHADOW_STATE_PATH => match req.method() {
+            SHADOW_STATE_PATH => match req.method() {
                 HttpMethod::Get | HttpMethod::Head => {
                     let snap = self
                         .board_snapshot()
@@ -231,7 +231,7 @@ impl GatewayHandler for PureShadowGatewayHandler {
                     br#"{"error":"method_not_allowed"}"#,
                 ),
             },
-            PURE_SHADOW_STEP_PATH => match req.method() {
+            SHADOW_STEP_PATH => match req.method() {
                 HttpMethod::Post => {
                     let parsed = match parse_public_step_json(req.body()) {
                         Ok(step_req) => step_req,
@@ -296,7 +296,7 @@ impl GatewayHandler for PureShadowGatewayHandler {
                     br#"{"error":"method_not_allowed"}"#,
                 ),
             },
-            PURE_SHADOW_TELEMETRY_NDJSON_PATH => match req.method() {
+            SHADOW_TELEMETRY_NDJSON_PATH => match req.method() {
                 HttpMethod::Get | HttpMethod::Head => {
                     let (events, _, _) = self.snapshot_events_and_totals()?;
                     let mut out = String::new();
@@ -320,7 +320,7 @@ impl GatewayHandler for PureShadowGatewayHandler {
                     br#"{"error":"method_not_allowed"}"#,
                 ),
             },
-            PURE_SHADOW_TELEMETRY_SSE_PATH => match req.method() {
+            SHADOW_TELEMETRY_SSE_PATH => match req.method() {
                 HttpMethod::Get => {
                     let (events, total_recorded, dropped) = self.snapshot_events_and_totals()?;
                     let mut sse =
@@ -459,7 +459,7 @@ impl<'a> FlatJsonCursor<'a> {
 
     /// Strict `O(N)` RFC 8259 string decoder over pre-validated `&'a str`, supporting `\b`/`\f`
     /// and `\uXXXX` (including UTF-16 surrogate pairs) while applying identical NUL, control,
-    /// invisible, BiDi, BOM, and lone-surrogate rejection to decoded scalars (`AUD-19`).
+    /// invisible, BiDi, BOM, and lone-surrogate rejection to decoded scalars.
     fn parse_string(&mut self, max_bytes: usize) -> Result<String, ()> {
         self.skip_ws();
         if self.peek() != Some(b'"') {
@@ -553,7 +553,7 @@ impl<'a> FlatJsonCursor<'a> {
     }
 
     fn parse_u32(&mut self) -> Result<u32, ()> {
-        // AUD-40: Parse unsigned directly so `-0` is rejected uniformly alongside `parse_u64`.
+        // Parse unsigned directly so `-0` is rejected uniformly alongside `parse_u64`.
         let v = self.parse_u64()?;
         u32::try_from(v).map_err(|_| ())
     }
@@ -700,7 +700,7 @@ fn parse_public_step_json(raw: &[u8]) -> Result<CompositeTurnRequest, ()> {
                     let code = u8::try_from(cur.parse_u32()?).map_err(|_| ())?;
                     ShadowAblationStage::from_code(code).ok_or(())?
                 };
-                req.ablation = Some(stage);
+                req.ablation_stage = Some(stage);
                 1 << 0
             }
             "locality_sig" => {
@@ -854,6 +854,6 @@ fn parse_public_step_json(raw: &[u8]) -> Result<CompositeTurnRequest, ()> {
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<PureShadowHandlerConfig>();
-    assert_send_sync::<PureShadowGatewayHandler>();
+    assert_send_sync::<ShadowHandlerConfig>();
+    assert_send_sync::<ShadowGatewayHandler>();
 };

@@ -1,9 +1,9 @@
-// name: apps/liminika/kit/tests/shadow_composite_and_pure_shadow_e2e.rs
+// name: apps/liminika/kit/tests/shadow_composite_gateway_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! WASM-compatible (`--no-default-features`) composite board, 6-stage colorless ablation,
 //! pure NDJSON telemetry sink, paired-world `Confined` 0-bit non-interference (`INV-09`), and
-//! non-LLM real loopback TCP (`feature = "serve"`) `PureShadow` HTTP/SSE parity tests.
+//! non-LLM real loopback TCP (`feature = "serve"`) `Shadow` HTTP/SSE parity tests.
 
 #[cfg(feature = "serve")]
 use std::io::{Read, Write};
@@ -20,16 +20,15 @@ use liminika_kit::{
     ColdTelemetrySink, CompositeBranchInput, CompositeTurnRequest, ConfinedBearerToken,
     DEFAULT_COMPOSITE_PARTITION_BUDGET, DEFAULT_MEMORY_TELEMETRY_SINK_CAP, ExpectedLoopbackHost,
     Http1Config, InboundSecurityPolicy, KitError, MAX_MEMORY_TELEMETRY_SINK_CAP, MemoryGatewayPort,
-    MemoryTelemetrySink, PURE_SHADOW_HEALTH_PATH, PURE_SHADOW_STATE_PATH, PURE_SHADOW_STEP_PATH,
-    PURE_SHADOW_TELEMETRY_NDJSON_PATH, PURE_SHADOW_TELEMETRY_SSE_PATH, PureShadowGatewayHandler,
-    PureShadowHandlerConfig, ShadowAblationProfile, ShadowAblationStage, ShadowCompositeBoard,
+    MemoryNdjsonTelemetrySink, SHADOW_HEALTH_PATH, SHADOW_STATE_PATH, SHADOW_STEP_PATH,
+    SHADOW_TELEMETRY_NDJSON_PATH, SHADOW_TELEMETRY_SSE_PATH, ShadowAblationProfile,
+    ShadowAblationStage, ShadowCompositeBoard, ShadowGatewayHandler, ShadowHandlerConfig,
     format_telemetry_event_ndjson, format_telemetry_event_summary, serve_gateway_sequential,
 };
 #[cfg(feature = "serve")]
 use liminika_kit::{
-    DEFAULT_PURE_SHADOW_BIND_ADDR, LoopbackGatewayPort, MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS,
-    PureShadowServeConfig, serve_gateway_threaded, serve_pure_shadow_loopback,
-    validate_loopback_bind_addr,
+    DEFAULT_SHADOW_BIND_ADDR, LoopbackGatewayPort, MAX_SHADOW_CONCURRENT_CONNECTIONS,
+    ShadowServeConfig, serve_gateway_threaded, serve_shadow_loopback, validate_loopback_bind_addr,
 };
 #[cfg(feature = "serve")]
 use liminika_platform_net::{LoopbackBindSpec, LoopbackListenerConfig};
@@ -47,9 +46,9 @@ use liminika_shadow::{
 };
 use liminika_spec::parse_and_validate_lmnk;
 
-const STEP4_BEARER: &str = "lmnk-step4a-pureshadow-token-9021";
+const SHADOW_TEST_BEARER: &str = "lmnk-shadow-gateway-token-9021";
 
-const COMPOSITE_TEST_BLUEPRINT: &str = r#"// name: composite_step4a.lmnk
+const COMPOSITE_TEST_BLUEPRINT: &str = r#"// name: composite_shadow_test.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 lmnk 1.0
@@ -77,7 +76,7 @@ space root_public {
 }
 "#;
 
-const DUAL_ZONE_TEST_BLUEPRINT: &str = r#"// name: dual_zone_step4a.lmnk
+const DUAL_ZONE_TEST_BLUEPRINT: &str = r#"// name: dual_zone_shadow_test.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 lmnk 1.0
@@ -116,7 +115,7 @@ fn make_dual_zone_runtime() -> (Runtime, SpaceId, SpaceId) {
     let ast = parse_and_validate_lmnk(DUAL_ZONE_TEST_BLUEPRINT).expect("parse dual blueprint");
     let bp = compile_spec_to_blueprint(
         &ast,
-        "dual_zone_step4a.lmnk",
+        "dual_zone_shadow_test.lmnk",
         default_runtime_bounds(),
         default_runtime_residual(),
     )
@@ -135,7 +134,7 @@ fn make_test_runtime() -> (Runtime, SpaceId) {
     let ast = parse_and_validate_lmnk(COMPOSITE_TEST_BLUEPRINT).expect("parse blueprint");
     let bp = compile_spec_to_blueprint(
         &ast,
-        "composite_step4a.lmnk",
+        "composite_shadow_test.lmnk",
         default_runtime_bounds(),
         default_runtime_residual(),
     )
@@ -158,7 +157,7 @@ fn rich_ablation_request(stage: ShadowAblationStage) -> CompositeTurnRequest {
         signal_tag: 2,
     };
     CompositeTurnRequest {
-        ablation: Some(stage),
+        ablation_stage: Some(stage),
         locality_sig: 0x0A1B_2C3D,
         root_base_cost: 50,
         root_conflict_q7: 4,
@@ -255,7 +254,7 @@ fn composite_board_six_ablation_stages_and_ndjson_sink_contract() {
     assert_eq!(ShadowAblationStage::from_ascii_label("unknown"), None);
     assert_eq!(
         ShadowAblationProfile::default().stage,
-        ShadowAblationStage::PureShadow
+        ShadowAblationStage::Autonomous
     );
 
     // Exercise KitError::Shadow and KitError::ShadowBridge Display + From conversions.
@@ -278,12 +277,12 @@ fn composite_board_six_ablation_stages_and_ndjson_sink_contract() {
         ..ExpansionPolicy::DEFAULT
     };
     assert!(matches!(
-        ShadowCompositeBoard::new(bad_policy, ShadowAblationStage::PureShadow),
+        ShadowCompositeBoard::new(bad_policy, ShadowAblationStage::Autonomous),
         Err(KitError::Shadow(ShadowSearchError::InvalidBudget))
     ));
 
-    // Verify bounded MemoryTelemetrySink FIFO eviction + control-byte rejection.
-    let mut small_sink = MemoryTelemetrySink::new(2);
+    // Verify bounded MemoryNdjsonTelemetrySink FIFO eviction + control-byte rejection.
+    let mut small_sink = MemoryNdjsonTelemetrySink::new(2);
     assert!(small_sink.is_empty());
     assert!(matches!(
         small_sink.emit_ndjson_line("bad\nline"),
@@ -306,10 +305,10 @@ fn composite_board_six_ablation_stages_and_ndjson_sink_contract() {
     // Execute all 6 ablation stages on the same rich input and verify distinct behaviors.
     let (rt, focus_space) = make_test_runtime();
     let mut board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("board")
             .with_runtime(rt, focus_space)
-            .with_cold_sink(Box::new(MemoryTelemetrySink::default()));
+            .with_cold_sink(Box::new(MemoryNdjsonTelemetrySink::default()));
     board.set_ablation_stage(ShadowAblationStage::Passthrough);
     assert_eq!(
         board.ablation_profile().stage,
@@ -392,9 +391,9 @@ fn composite_board_six_ablation_stages_and_ndjson_sink_contract() {
     // neutralized; depth-2 child 0 (cost=24) under slot 0 won.
     assert_eq!(out_tree.event.winner_effective_cost, 24);
 
-    // Stage 5: ExternalScoreFusion (external score flips depth-1 winner to slot 1: 45-30=15 < 30+40=70!).
+    // Stage 5: ExternalScoreFusion (external score flips depth-1 winner to slot 1: 45-30=15 < 30+40=70).
     let mut req_ext = rich_ablation_request(ShadowAblationStage::ExternalScoreFusion);
-    // Keep depth2 empty so the flipped depth-1 slot 1 (effective_cost 15, delta -30) is the leaf winner!
+    // Keep depth2 empty so the flipped depth-1 slot 1 (effective_cost 15, delta -30) is the leaf winner.
     req_ext.depth2_branches = [None; 4];
     let out_ext = board
         .step_public(&req_ext, &NullContextProvider)
@@ -408,19 +407,19 @@ fn composite_board_six_ablation_stages_and_ndjson_sink_contract() {
         TelemetryDecisionKind::SpeculativeContinue
     );
 
-    // Stage 0: PureShadow with persistent lane mounts + single-commit Runtime execution.
+    // Stage 0: Autonomous with persistent lane mounts + single-commit Runtime execution.
     board
         .mount_fragment(
             MountLaneKind::Anchor,
             UndirectedFragment::parse_bytes(b"persistent anchor").expect("anchor"),
         )
         .expect("mount");
-    let mut req_pure = rich_ablation_request(ShadowAblationStage::PureShadow);
+    let mut req_pure = rich_ablation_request(ShadowAblationStage::Autonomous);
     req_pure.commit_runtime = true;
     req_pure.untrusted_ingress = true;
     let out_pure = board
         .step_public(&req_pure, &NullContextProvider)
-        .expect("pure_shadow");
+        .expect("autonomous");
     assert!(out_pure.runtime_committed);
     assert!(out_pure.event.has_flag(TELEMETRY_FLAG_RUNTIME_COMMITTED));
     assert!(out_pure.event.has_flag(TELEMETRY_FLAG_UNTRUSTED_INGRESS));
@@ -440,16 +439,16 @@ fn composite_board_six_ablation_stages_and_ndjson_sink_contract() {
     assert!(board.take_cold_sink().is_some());
 }
 
-fn build_pure_shadow_policy(port_num: u16) -> InboundSecurityPolicy {
-    let host = ExpectedLoopbackHost::ipv4_localhost(port_num).expect("host");
-    let token = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("token");
+fn build_shadow_gateway_policy(port_num: u16) -> InboundSecurityPolicy {
+    let host = ExpectedLoopbackHost::ipv4_loopback(port_num).expect("host");
+    let token = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
     InboundSecurityPolicy::new(host, token, 16 * 1024).expect("policy")
 }
 
 fn http_get_req(path: &str, host_hdr: &str, close: bool) -> Vec<u8> {
     let conn = if close { "Connection: close\r\n" } else { "" };
     format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {STEP4_BEARER}\r\n{conn}\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {SHADOW_TEST_BEARER}\r\n{conn}\r\n"
     )
     .into_bytes()
 }
@@ -461,9 +460,9 @@ fn http_post_step_req(host_hdr: &str, body: &str, close: bool) -> Vec<u8> {
             "POST {p} HTTP/1.1\r\nHost: {h}\r\nAuthorization: Bearer {t}\r\n",
             "Content-Length: {len}\r\n{conn}\r\n{b}"
         ),
-        p = PURE_SHADOW_STEP_PATH,
+        p = SHADOW_STEP_PATH,
         h = host_hdr,
-        t = STEP4_BEARER,
+        t = SHADOW_TEST_BEARER,
         len = body.len(),
         conn = conn,
         b = body,
@@ -474,13 +473,13 @@ fn http_post_step_req(host_hdr: &str, body: &str, close: bool) -> Vec<u8> {
 fn run_paired_world_sequence(interleave_confined: bool) -> (Vec<String>, String, String, String) {
     let (rt, public_space, confined_space) = make_dual_zone_runtime();
     let board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("board")
             .with_runtime(rt, public_space);
-    let handler = PureShadowGatewayHandler::new(board, PureShadowHandlerConfig::default());
+    let handler = ShadowGatewayHandler::new(board, ShadowHandlerConfig::default());
 
     let host_hdr = "127.0.0.1:19191";
-    let policy = build_pure_shadow_policy(19_191);
+    let policy = build_shadow_gateway_policy(19_191);
     let port = MemoryGatewayPort::new(policy.expected_host());
 
     let step1_body = concat!(
@@ -537,17 +536,10 @@ fn run_paired_world_sequence(interleave_confined: bool) -> (Vec<String>, String,
 
     let port2 = MemoryGatewayPort::new(policy.expected_host());
     let h2 = port2.push_raw_connection(http_post_step_req(host_hdr, step2_body, true));
-    let h_state = port2.push_raw_connection(http_get_req(PURE_SHADOW_STATE_PATH, host_hdr, true));
-    let h_ndjson = port2.push_raw_connection(http_get_req(
-        PURE_SHADOW_TELEMETRY_NDJSON_PATH,
-        host_hdr,
-        true,
-    ));
-    let h_sse = port2.push_raw_connection(http_get_req(
-        PURE_SHADOW_TELEMETRY_SSE_PATH,
-        host_hdr,
-        false,
-    ));
+    let h_state = port2.push_raw_connection(http_get_req(SHADOW_STATE_PATH, host_hdr, true));
+    let h_ndjson =
+        port2.push_raw_connection(http_get_req(SHADOW_TELEMETRY_NDJSON_PATH, host_hdr, true));
+    let h_sse = port2.push_raw_connection(http_get_req(SHADOW_TELEMETRY_SSE_PATH, host_hdr, false));
     let _ =
         serve_gateway_sequential(&port2, &policy, Http1Config::default(), &handler).expect("w2");
 
@@ -570,12 +562,12 @@ fn composite_board_confined_paired_world_zero_bit_non_interference() {
 }
 
 #[test]
-fn pure_shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
+fn shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
     let board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("board");
-    let handler = PureShadowGatewayHandler::new(board, PureShadowHandlerConfig::default());
-    let policy = build_pure_shadow_policy(19_200);
+    let handler = ShadowGatewayHandler::new(board, ShadowHandlerConfig::default());
+    let policy = build_shadow_gateway_policy(19_200);
     let host_hdr = "127.0.0.1:19200";
     let port = MemoryGatewayPort::new(policy.expected_host());
 
@@ -586,9 +578,9 @@ fn pure_shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
             "POST {p} HTTP/1.1\r\nHost: {h}\r\nOrigin: https://evil.example\r\n",
             "Authorization: Bearer {t}\r\nContent-Length: {len}\r\n\r\n{b}"
         ),
-        p = PURE_SHADOW_STEP_PATH,
+        p = SHADOW_STEP_PATH,
         h = host_hdr,
-        t = STEP4_BEARER,
+        t = SHADOW_TEST_BEARER,
         len = bad_origin_body.len(),
         b = bad_origin_body,
     );
@@ -599,7 +591,7 @@ fn pure_shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
             "POST {p} HTTP/1.1\r\nHost: {h}\r\nAuthorization: Bearer wrong-token\r\n",
             "Content-Length: {len}\r\n\r\n{b}"
         ),
-        p = PURE_SHADOW_STEP_PATH,
+        p = SHADOW_STEP_PATH,
         h = host_hdr,
         len = bad_origin_body.len(),
         b = bad_origin_body,
@@ -628,7 +620,7 @@ fn pure_shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
     let h_unsat = port.push_raw_connection(http_post_step_req(host_hdr, unsat_body, false));
 
     // 4. Wrong method (405) and unknown path (404, zero path echo).
-    let h_405 = port.push_raw_connection(http_get_req(PURE_SHADOW_STEP_PATH, host_hdr, false));
+    let h_405 = port.push_raw_connection(http_get_req(SHADOW_STEP_PATH, host_hdr, false));
     let h_404 = port.push_raw_connection(http_get_req(
         "/v1/nonexistent-secret-path-8831",
         host_hdr,
@@ -637,9 +629,9 @@ fn pure_shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
 
     // 5. Valid authenticated health probe and step -> 200 OK with untrusted_ingress:true and
     //    strictly 1-line NDJSON.
-    let h_health = port.push_raw_connection(http_get_req(PURE_SHADOW_HEALTH_PATH, host_hdr, true));
+    let h_health = port.push_raw_connection(http_get_req(SHADOW_HEALTH_PATH, host_hdr, true));
     let valid_body = concat!(
-        r#"{"ablation_stage":"pure_shadow","root_base_cost":25,"#,
+        r#"{"ablation_stage":"autonomous","root_base_cost":25,"#,
         r#""anchor_fragment":"clean alpha","pull_fragment":"clean alpha"}"#
     );
     let h_ok = port.push_raw_connection(http_post_step_req(host_hdr, valid_body, true));
@@ -672,7 +664,7 @@ fn pure_shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
         assert!(resp.contains("Connection: close\r\n"));
         assert!(resp.contains(r#"{"error":"invalid_request"}"#));
         assert!(!resp.contains("confined"));
-        assert!(!resp.contains(STEP4_BEARER));
+        assert!(!resp.contains(SHADOW_TEST_BEARER));
     }
 
     let unsat_resp = h_unsat.response_text();
@@ -692,7 +684,7 @@ fn pure_shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
 
     let health_resp = h_health.response_text();
     assert!(health_resp.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(health_resp.contains(r#""mode":"pure_shadow""#));
+    assert!(health_resp.contains(r#""mode":"shadow""#));
 
     let ok_resp = h_ok.response_text();
     assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -704,8 +696,7 @@ fn pure_shadow_handler_memory_gateway_wasm_security_and_untrusted_isolation() {
 
 #[cfg(feature = "serve")]
 fn send_tcp_and_read_all(port_num: u16, raw: &[u8]) -> String {
-    let mut stream =
-        TcpStream::connect(("127.0.0.1", port_num)).expect("connect loopback pure_shadow");
+    let mut stream = TcpStream::connect(("127.0.0.1", port_num)).expect("connect loopback shadow");
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .expect("set_read_timeout");
@@ -745,11 +736,11 @@ fn build_shared_pureshadow_keepalive(host_hdr: &str) -> Vec<u8> {
             "POST {step} HTTP/1.1\r\nHost: {h}\r\nAuthorization: Bearer {t}\r\nContent-Length: {l2}\r\n\r\n{b2}",
             "GET {state} HTTP/1.1\r\nHost: {h}\r\nAuthorization: Bearer {t}\r\nConnection: close\r\n\r\n",
         ),
-        health = PURE_SHADOW_HEALTH_PATH,
-        step = PURE_SHADOW_STEP_PATH,
-        state = PURE_SHADOW_STATE_PATH,
+        health = SHADOW_HEALTH_PATH,
+        step = SHADOW_STEP_PATH,
+        state = SHADOW_STATE_PATH,
         h = host_hdr,
-        t = STEP4_BEARER,
+        t = SHADOW_TEST_BEARER,
         l1 = step1.len(),
         b1 = step1,
         l2 = step2.len(),
@@ -760,7 +751,7 @@ fn build_shared_pureshadow_keepalive(host_hdr: &str) -> Vec<u8> {
 
 #[cfg(feature = "serve")]
 #[test]
-fn pure_shadow_real_loopback_tcp_parity_sse_and_clean_shutdown_e2e() {
+fn shadow_real_loopback_tcp_parity_sse_and_clean_shutdown_e2e() {
     let cfg = LoopbackListenerConfig {
         max_concurrent_connections: 2,
         idle_timeout_ms: 1_500,
@@ -774,18 +765,18 @@ fn pure_shadow_real_loopback_tcp_parity_sse_and_clean_shutdown_e2e() {
         .expect("bind 127.0.0.1:0");
     let bound_port = tcp_port.local_endpoint().port();
     let host_hdr = format!("127.0.0.1:{bound_port}");
-    let policy = Arc::new(build_pure_shadow_policy(bound_port));
+    let policy = Arc::new(build_shadow_gateway_policy(bound_port));
 
     let ka_bytes = build_shared_pureshadow_keepalive(&host_hdr);
-    let ndjson_req = http_get_req(PURE_SHADOW_TELEMETRY_NDJSON_PATH, &host_hdr, true);
-    let sse_req = http_get_req(PURE_SHADOW_TELEMETRY_SSE_PATH, &host_hdr, false);
+    let ndjson_req = http_get_req(SHADOW_TELEMETRY_NDJSON_PATH, &host_hdr, true);
+    let sse_req = http_get_req(SHADOW_TELEMETRY_SSE_PATH, &host_hdr, false);
     let bad_zone_req = http_post_step_req(&host_hdr, r#"{"zone":"confined"}"#, false);
 
     // 1. Run exact sequence on MemoryGatewayPort (WASM reference).
     let mem_board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("mem board");
-    let mem_handler = PureShadowGatewayHandler::new(mem_board, PureShadowHandlerConfig::default());
+    let mem_handler = ShadowGatewayHandler::new(mem_board, ShadowHandlerConfig::default());
     let mem_port = MemoryGatewayPort::new(policy.expected_host());
     let mem_ka = mem_port.push_raw_connection(ka_bytes.clone());
     let mem_ndjson = mem_port.push_raw_connection(ndjson_req.clone());
@@ -798,11 +789,11 @@ fn pure_shadow_real_loopback_tcp_parity_sse_and_clean_shutdown_e2e() {
 
     // 2. Run identical sequence over real OS Loopback TCP (0 LLM deps).
     let tcp_board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("tcp board");
-    let tcp_handler = Arc::new(PureShadowGatewayHandler::new(
+    let tcp_handler = Arc::new(ShadowGatewayHandler::new(
         tcp_board,
-        PureShadowHandlerConfig::default(),
+        ShadowHandlerConfig::default(),
     ));
     let shutdown = tcp_port.shutdown_handle();
     let srv_policy = Arc::clone(&policy);
@@ -819,7 +810,7 @@ fn pure_shadow_real_loopback_tcp_parity_sse_and_clean_shutdown_e2e() {
     // Verify finite SSE did not pin any concurrency slot: health check succeeds immediately after.
     let post_sse_health = send_tcp_and_read_all(
         bound_port,
-        &http_get_req(PURE_SHADOW_HEALTH_PATH, &host_hdr, true),
+        &http_get_req(SHADOW_HEALTH_PATH, &host_hdr, true),
     );
     assert!(post_sse_health.starts_with("HTTP/1.1 200 OK\r\n"));
 
@@ -859,11 +850,11 @@ fn pure_shadow_real_loopback_tcp_parity_sse_and_clean_shutdown_e2e() {
 
 #[cfg(feature = "serve")]
 #[test]
-fn pure_shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
+fn shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
     const {
-        assert!(MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS >= 16);
+        assert!(MAX_SHADOW_CONCURRENT_CONNECTIONS >= 16);
     }
-    validate_loopback_bind_addr(DEFAULT_PURE_SHADOW_BIND_ADDR).expect("default bind valid");
+    validate_loopback_bind_addr(DEFAULT_SHADOW_BIND_ADDR).expect("default bind valid");
     validate_loopback_bind_addr("127.0.0.1:0").expect("ephemeral v4 valid");
     validate_loopback_bind_addr("[::1]:0").expect("ephemeral v6 valid");
     for bad in ["0.0.0.0:8080", "localhost:8080", "192.168.1.1:8080"] {
@@ -874,27 +865,26 @@ fn pure_shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
     }
 
     // max_requests == Some(0) fails closed before binding.
-    let zero_cfg = PureShadowServeConfig {
+    let zero_cfg = ShadowServeConfig {
         max_requests: Some(0),
-        ..PureShadowServeConfig::default()
+        ..ShadowServeConfig::default()
     };
-    let tok_zero = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("tok");
+    let tok_zero = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("tok");
     assert_eq!(
-        serve_pure_shadow_loopback("127.0.0.1:0", tok_zero, zero_cfg, None, |_| Ok(()))
-            .unwrap_err(),
+        serve_shadow_loopback("127.0.0.1:0", tok_zero, zero_cfg, None, |_| Ok(())).unwrap_err(),
         KitError::Gateway(liminika_kit::GatewayError::InvalidConfig)
     );
 
     // Bounded real-TCP serve run: bind :0 -> on_ready channel -> 2 requests -> automatic clean exit.
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<ExpectedLoopbackHost>();
-    let tok = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("tok");
-    let cfg = PureShadowServeConfig {
+    let tok = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("tok");
+    let cfg = ShadowServeConfig {
         max_requests: Some(2),
         max_concurrent_connections: 2,
-        ..PureShadowServeConfig::conservative()
+        ..ShadowServeConfig::conservative()
     };
     let server = thread::spawn(move || {
-        serve_pure_shadow_loopback("127.0.0.1:0", tok, cfg, None, |host| {
+        serve_shadow_loopback("127.0.0.1:0", tok, cfg, None, |host| {
             ready_tx
                 .send(host)
                 .map_err(|_| KitError::Io(std::io::ErrorKind::BrokenPipe))
@@ -908,7 +898,7 @@ fn pure_shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
 
     let health_resp = send_tcp_and_read_all(
         bound_host.port(),
-        &http_get_req(PURE_SHADOW_HEALTH_PATH, &host_hdr, true),
+        &http_get_req(SHADOW_HEALTH_PATH, &host_hdr, true),
     );
     assert!(health_resp.starts_with("HTTP/1.1 200 OK\r\n"));
 
@@ -925,7 +915,7 @@ fn pure_shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
     let outcome = server
         .join()
         .expect("runner thread joined")
-        .expect("serve_pure_shadow_loopback clean exit");
+        .expect("serve_shadow_loopback clean exit");
     assert_eq!(outcome.bound_host, bound_host);
     assert_eq!(outcome.stats.requests_handled, 2);
     assert_eq!(
@@ -936,7 +926,7 @@ fn pure_shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
 
 #[test]
 fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
-    // 1. AUD-08: When anchor == None && deny == None (and no persistent mounts), no phantom Anchor
+    // 1. When anchor == None && deny == None (and no persistent mounts), no phantom Anchor
     // is fabricated (`stable_prefix_digest == 0`).
     let mut plain_board = ShadowCompositeBoard::new(
         ExpansionPolicy::DEFAULT,
@@ -944,7 +934,7 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
     )
     .expect("plain board");
     let empty_lane_req = CompositeTurnRequest {
-        ablation: Some(ShadowAblationStage::FramePartition),
+        ablation_stage: Some(ShadowAblationStage::FramePartition),
         ..CompositeTurnRequest::default()
     };
     let empty_out = plain_board
@@ -952,10 +942,10 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
         .expect("empty lane turn");
     assert_eq!(empty_out.event.stable_prefix_digest, 0);
 
-    // 2. AUD-13: HaltFailClosed suppresses Runtime commit (`runtime_committed == false`).
+    // 2. HaltFailClosed suppresses Runtime commit (`runtime_committed == false`).
     let (rt, focus_id) = make_test_runtime();
     let mut rt_board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("rt board")
             .with_runtime(rt, focus_id);
     let mut veto_branch = CompositeBranchInput::interior(10);
@@ -974,7 +964,7 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
     );
     assert!(!halt_out.runtime_committed);
 
-    // 3. AUD-33a: Failing cold_sink leaves telemetry_ring and next_step_seq atomically unchanged.
+    // 3. Failing cold_sink leaves telemetry_ring and next_step_seq atomically unchanged.
     struct FailingColdSink;
     impl ColdTelemetrySink for FailingColdSink {
         fn emit_ndjson_line(&mut self, _line: &str) -> Result<(), KitError> {
@@ -985,7 +975,7 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
         }
     }
     let mut atomic_board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("atomic board")
             .with_cold_sink(Box::new(FailingColdSink));
     let err_sink = atomic_board
@@ -997,16 +987,16 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
     assert_eq!(snap_after.latest_step_seq, None);
     assert_eq!(snap_after.fold_log_len, 0);
 
-    // 4. AUD-19 & AUD-40: Python `json.dumps(..., ensure_ascii=True)` Japanese `\uXXXX` + UTF-16
+    // 4. Python `json.dumps(..., ensure_ascii=True)` Japanese `\uXXXX` + UTF-16
     // surrogate pair succeeds over POST /v1/shadow/step, while decoded NUL/BiDi/ZWSP/BOM, lone
     // surrogates, and `"-0"` for unsigned fields fail closed with 400.
-    let expected = ExpectedLoopbackHost::ipv4_localhost(18082).expect("host");
-    let token = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("token");
+    let expected = ExpectedLoopbackHost::ipv4_loopback(18082).expect("host");
+    let token = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
     let policy = InboundSecurityPolicy::new(expected, token, 64 * 1024).expect("policy");
     let board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("handler board");
-    let handler = PureShadowGatewayHandler::new(board, PureShadowHandlerConfig::conservative());
+    let handler = ShadowGatewayHandler::new(board, ShadowHandlerConfig::conservative());
     let host_hdr = expected.canonical_host_header();
 
     let post_json = |body: &str| -> String {
@@ -1019,9 +1009,9 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
                 "Content-Length: {}\r\n",
                 "Connection: close\r\n\r\n{}"
             ),
-            PURE_SHADOW_STEP_PATH,
+            SHADOW_STEP_PATH,
             host_hdr,
-            STEP4_BEARER,
+            SHADOW_TEST_BEARER,
             body.len(),
             body
         );
@@ -1075,12 +1065,12 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
     }
     let (rt_preflight, root_id) = make_test_runtime();
     let mut preflight_board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::PureShadow)
+        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("preflight board")
             .with_runtime(rt_preflight, root_id)
             .with_cold_sink(Box::new(PreflightLimitSink));
     let commit_req = CompositeTurnRequest {
-        ablation: Some(ShadowAblationStage::PureShadow),
+        ablation_stage: Some(ShadowAblationStage::Autonomous),
         commit_runtime: true,
         now_unix_sec: 1_700_000_060,
         ..CompositeTurnRequest::default()
@@ -1106,14 +1096,14 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
 fn concurrent_max_requests_drain_shutdown_preserves_inflight_finite_sse_stream() {
     use std::sync::mpsc;
 
-    let token = ConfinedBearerToken::from_str_checked(STEP4_BEARER).expect("token");
-    let cfg = PureShadowServeConfig {
+    let token = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
+    let cfg = ShadowServeConfig {
         max_requests: Some(3),
-        ..PureShadowServeConfig::conservative()
+        ..ShadowServeConfig::conservative()
     };
     let (tx, rx) = mpsc::channel();
     let server = thread::spawn(move || {
-        serve_pure_shadow_loopback("127.0.0.1:0", token, cfg, None, move |bound| {
+        serve_shadow_loopback("127.0.0.1:0", token, cfg, None, move |bound| {
             let _ = tx.send(bound.canonical_host_header());
             Ok(())
         })
@@ -1124,8 +1114,8 @@ fn concurrent_max_requests_drain_shutdown_preserves_inflight_finite_sse_stream()
     // 1. Seed one telemetry event so SSE has real payload frames to emit.
     let step_body = r#"{"root_base_cost":15}"#;
     let step_req = format!(
-        "POST {PURE_SHADOW_STEP_PATH} HTTP/1.1\r\nHost: {host_hdr}\r\n\
-         Authorization: Bearer {STEP4_BEARER}\r\nContent-Length: {}\r\n\
+        "POST {SHADOW_STEP_PATH} HTTP/1.1\r\nHost: {host_hdr}\r\n\
+         Authorization: Bearer {SHADOW_TEST_BEARER}\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{step_body}",
         step_body.len()
     );
@@ -1147,8 +1137,8 @@ fn concurrent_max_requests_drain_shutdown_preserves_inflight_finite_sse_stream()
         s.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("to");
         let req = format!(
-            "GET {PURE_SHADOW_TELEMETRY_SSE_PATH} HTTP/1.1\r\nHost: {sse_host}\r\n\
-             Authorization: Bearer {STEP4_BEARER}\r\nConnection: close\r\n\r\n"
+            "GET {SHADOW_TELEMETRY_SSE_PATH} HTTP/1.1\r\nHost: {sse_host}\r\n\
+             Authorization: Bearer {SHADOW_TEST_BEARER}\r\nConnection: close\r\n\r\n"
         );
         s.write_all(req.as_bytes()).expect("write sse");
         let _ = s.shutdown(Shutdown::Write);
@@ -1161,8 +1151,8 @@ fn concurrent_max_requests_drain_shutdown_preserves_inflight_finite_sse_stream()
         s.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("to");
         let req = format!(
-            "GET {PURE_SHADOW_HEALTH_PATH} HTTP/1.1\r\nHost: {health_host}\r\n\
-             Authorization: Bearer {STEP4_BEARER}\r\nConnection: close\r\n\r\n"
+            "GET {SHADOW_HEALTH_PATH} HTTP/1.1\r\nHost: {health_host}\r\n\
+             Authorization: Bearer {SHADOW_TEST_BEARER}\r\nConnection: close\r\n\r\n"
         );
         s.write_all(req.as_bytes()).expect("write health");
         let _ = s.shutdown(Shutdown::Write);

@@ -5,7 +5,7 @@
 //!
 //! Exit code contract:
 //! - `0`: command succeeded
-//! - `1`: runtime, I/O, specification parse error, or `verify --chaos` invariant violation dossier
+//! - `1`: runtime, I/O, specification parse error, or `verify --conformance` invariant violation report
 //! - `2`: CLI argument or flag misuse
 //! - `3`: policy, path-confinement, integrity, package-verification, or simulation violation
 
@@ -71,7 +71,7 @@ fn main() -> ExitCode {
             if json_mode {
                 if !matches!(
                     err,
-                    CliError::SimulationFailed(_) | CliError::ChaosDossierDetected
+                    CliError::SimulationFailed(_) | CliError::ConformanceViolationDetected
                 ) {
                     let _ = writeln!(stdout, "{}", format_cli_error_json(&err));
                 }

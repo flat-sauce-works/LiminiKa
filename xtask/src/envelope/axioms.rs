@@ -149,7 +149,7 @@ pub const EA04_MONITORED_ERROR_STRUCTS: &[(&str, &str)] = &[(
 
 /// Public parser/CLI error structs explicitly permitted to carry raw diagnostic string payloads
 /// (symmetric with `allow_str` in [`crate::envelope::MONITORED_ERROR_ENUMS`]); every other
-/// auto-discovered `pub struct *Error` across System crates is audited by Axiom EA-04-1 (`AUD-38`).
+/// auto-discovered `pub struct *Error` across System crates is audited by Axiom EA-04-1.
 pub const EA04_ALLOW_STR_ERROR_STRUCTS: &[(&str, &str)] =
     &[("substrate/interpretation/spec/src/parser.rs", "SpecError")];
 
@@ -247,7 +247,7 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     custom("SidecarTurnInput", true, false,
         SecretScrubDuty::DropScrub("adapters/llm/src/runtime_adapter/mod.rs"));
     wrap("SigningKeyPair", "platform/crypto/src/lib.rs");
-    drop("ConfinedAuthToken", "adapters/llm/src/wire.rs");
+    drop("ConfinedBearerToken", "adapters/llm/src/wire.rs");
     drop("ConfinedWireBody", "adapters/llm/src/wire.rs");
     wrap("LoopbackConfinedRequest", "adapters/llm/src/wire.rs");
     wrap("ConfinedTurnResult", "apps/liminika/llama/src/client.rs");
@@ -286,7 +286,7 @@ pub const EA04_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
 ];
 
 /// Function name prefixes audited for strict `PublicOnly` isolation under Axiom EA-04-4
-/// (`AUD-26`: covers Step 1..5 public entrypoints alongside legacy `public_*` prefixes).
+/// (covering composite, shadow, and gateway public entrypoints alongside `public_*` prefixes).
 pub const EA04_PUBLIC_FN_PREFIXES: &[&str] = &[
     "public_",
     "pack_public_",
@@ -309,5 +309,5 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = words! {
     "confined_fold_log", "confined_shadow_tree", "confined_frontier",
     "confined_bearer_token", "confined_byte_buffer", "ConfinedShadowTree", "ConfinedFrontier",
     "ConfinedSectorTree", "ConfinedFoldLog", "ConfinedContinuationPlan", "ConfinedTurnResult",
-    "ConfinedWireBody", "ConfinedAuthToken",
+    "ConfinedWireBody", "ConfinedBearerToken",
 };

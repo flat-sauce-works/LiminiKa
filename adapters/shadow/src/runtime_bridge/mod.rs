@@ -45,7 +45,7 @@ pub enum ShadowBridgeError {
     TargetSlotCountMismatch,
     /// An active unmasked frontier candidate carried an empty [`ScopeFrame`] (`active_mask == 0`),
     /// which would silently drop its port observations (`PORT_OBS_FLAG_VETOED` / `FAULT` / `SECRET`)
-    /// during `Lv.1` sparse scanning (`AUD-16b`).
+    /// during `Lv.1` sparse scanning.
     EmptyCandidateScope,
 }
 
@@ -124,7 +124,7 @@ fn candidate_to_kernel_input(cand: &FrontierCandidate) -> Result<KernelInput, Sh
         write: cand.scope.write_mask,
     });
     let active_ports = scope.active_mask();
-    // AUD-16b: Fail closed on active unmasked candidates with an empty scope mask so observations
+    // Fail closed on active unmasked candidates with an empty scope mask so observations
     // (including PORT_OBS_FLAG_VETOED / FAULT / SECRET) can never be silently dropped by Lv.1.
     if !cand.is_masked && active_ports == 0 {
         return Err(ShadowBridgeError::EmptyCandidateScope);

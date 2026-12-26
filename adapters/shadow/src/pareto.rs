@@ -124,7 +124,7 @@ impl TukeySummary {
     ///   - `|2 * value - q2_x2| <= max(4, |q2_x2| / 4)` => [`TukeyClassification::ZeroIqrGuarded`]
     ///     (suppresses 1-LSB/small jitter on flat baselines)
     ///   - otherwise => [`TukeyClassification::HighOutlier`] / [`TukeyClassification::LowOutlier`]
-    ///     (detects genuine spikes even on constant `IQR == 0` windows, AUD-11)
+    ///     (detects genuine spikes even on constant `IQR == 0` windows)
     /// - `2 * (2 * value - q3_x2) > 3 * iqr_x2` => [`TukeyClassification::HighOutlier`]
     /// - `2 * (q1_x2 - 2 * value) > 3 * iqr_x2` => [`TukeyClassification::LowOutlier`]
     /// - Otherwise => [`TukeyClassification::InFence`]
@@ -284,7 +284,7 @@ impl PublicParetoCandidate {
         }
         let hard_excluded =
             is_vetoed_or_denied || signal.external_fault || lacuna == Lacuna::Undefined;
-        // AUD-23(a): Project Unobserved / !observed signals conservatively to worst-case friction,
+        // Project Unobserved / !observed signals conservatively to worst-case friction,
         // deficit, and uncertainty so missing observations can never dominate observed Interior
         // peers in lower-is-better Box-Pareto ranking.
         let axes = if !signal.observed || lacuna == Lacuna::Unobserved {
@@ -483,12 +483,12 @@ const fn entry_outranks(a: &PublicParetoEntry, b: &PublicParetoEntry) -> bool {
 ///    or tied on every axis.
 ///
 /// # Errors
-/// Returns [`ShadowSearchError::NodeBudgetExhausted`] if `candidates.len() > 16`.
+/// Returns [`ShadowSearchError::CapacityExceeded`] if `candidates.len() > 16`.
 pub fn evaluate_public_box_pareto(
     candidates: &[PublicParetoCandidate],
 ) -> Result<PublicParetoReport, ShadowSearchError> {
     if candidates.len() > PARETO_MAX_CANDIDATES {
-        return Err(ShadowSearchError::NodeBudgetExhausted);
+        return Err(ShadowSearchError::CapacityExceeded);
     }
     let mut admitted =
         [PublicParetoCandidate::new_public(0, 0, [0; PARETO_AXES], false); PARETO_MAX_CANDIDATES];

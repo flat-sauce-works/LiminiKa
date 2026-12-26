@@ -40,7 +40,7 @@ use liminika_runtime::{
 };
 use liminika_spec::parse_and_validate_lmnk;
 
-const SHARED_BEARER: &str = "lmnk-step3-contract-token-7741";
+const SHARED_BEARER: &str = "lmnk-gateway-contract-token-7741";
 
 struct ContractGatewayHandler;
 
@@ -146,7 +146,7 @@ impl Read for FailingReader {
 
 #[test]
 fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
-    let host = ExpectedLoopbackHost::ipv4_localhost(18_080).expect("valid host");
+    let host = ExpectedLoopbackHost::ipv4_loopback(18_080).expect("valid host");
     let token = ConfinedBearerToken::from_str_checked(SHARED_BEARER).expect("valid bearer");
     let policy = InboundSecurityPolicy::new(host, token, 64).expect("valid policy");
     assert_eq!(MANDATORY_SECURITY_HEADERS.len(), 2);
@@ -196,7 +196,7 @@ fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
     }
 
     // 3. Genuine KitError::Gateway + GatewayError + SecurityReject error paths (0 manual faking).
-    let err_ep: KitError = ExpectedLoopbackHost::ipv4_localhost(0).unwrap_err().into();
+    let err_ep: KitError = ExpectedLoopbackHost::ipv4_loopback(0).unwrap_err().into();
     assert_eq!(err_ep, KitError::Gateway(GatewayError::InvalidEndpoint));
     assert!(!err_ep.to_string().is_empty());
 
@@ -214,7 +214,7 @@ fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
             host: Some("evil.example:18080"),
             has_origin: false,
             sec_fetch_site: None,
-            authorization: Some("Bearer lmnk-step3-contract-token-7741"),
+            authorization: Some("Bearer lmnk-gateway-contract-token-7741"),
             content_length: 0,
         })
         .unwrap_err();
@@ -296,7 +296,7 @@ fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
     assert!(ddmin_mermaid.contains("flowchart") || ddmin_mermaid.contains("graph "));
     assert!(ddmin_mermaid.contains("root"));
 
-    // AUD-39: Bodyless status codes (204/304) reject non-empty bodies fail-closed and omit
+    // Bodyless status codes (204/304) reject non-empty bodies fail-closed and omit
     // Content-Length on 204.
     struct BodylessCheckHandler(bool);
     impl GatewayHandler for BodylessCheckHandler {

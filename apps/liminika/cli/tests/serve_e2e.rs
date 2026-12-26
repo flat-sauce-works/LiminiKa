@@ -1,7 +1,7 @@
 // name: apps/liminika/cli/tests/serve_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic 3-OS real-process E2E tests for `liminika serve` (`PureShadow` non-LLM local
+//! Deterministic 3-OS real-process E2E tests for `liminika serve` (`Shadow` non-LLM local
 //! loopback gateway): zero fixed `sleep` waiting (synchronous ready-line handshake), RAII child
 //! process cleanup guard on unwind/panic, real owner-only ACL verification, real TCP HTTP/SSE
 //! exchange, bounded NDJSON log validation, and fail-closed veto matrix.
@@ -174,7 +174,7 @@ fn send_http_request(addr: &str, raw_req: &[u8]) -> String {
 }
 
 #[test]
-fn serve_pure_shadow_real_process_generate_token_http_sse_telemetry_and_reload_e2e() {
+fn serve_shadow_real_process_generate_token_http_sse_telemetry_and_reload_e2e() {
     let dir = fresh_temp_dir("positive");
     let tok_path = dir.join("gateway.token");
     let log_path = dir.join("telemetry.ndjson");
@@ -184,7 +184,7 @@ fn serve_pure_shadow_real_process_generate_token_http_sse_telemetry_and_reload_e
     // 1. Spawn real binary in `--generate-bearer-file` + `--telemetry-log` + `--json` mode.
     let mut proc_guard = ChildProcessGuard::spawn(&[
         "serve",
-        "--pure-shadow",
+        "--shadow",
         "--bind",
         "127.0.0.1:0",
         "--generate-bearer-file",
@@ -201,7 +201,7 @@ fn serve_pure_shadow_real_process_generate_token_http_sse_telemetry_and_reload_e
     let mut stdout_reader = BufReader::new(proc_guard.take_stdout());
     let mut stderr_pipe = proc_guard.take_stderr();
 
-    // Synchronously wait on 1-line flushed ready event (0 fixed sleep!).
+    // Synchronously wait on 1-line flushed ready event (0 fixed sleep).
     let mut ready_line = String::new();
     let read_n = stdout_reader
         .read_line(&mut ready_line)
@@ -211,7 +211,7 @@ fn serve_pure_shadow_real_process_generate_token_http_sse_telemetry_and_reload_e
     assert!(
         ready_trimmed.contains("\"event\":\"ready\"")
             && ready_trimmed.contains("\"ok\":true")
-            && ready_trimmed.contains("\"mode\":\"pure_shadow\"")
+            && ready_trimmed.contains("\"mode\":\"shadow\"")
             && ready_trimmed.contains("\"bearer_source\":\"generated\"")
             && ready_trimmed.contains("\"telemetry_log_enabled\":true"),
         "unexpected ready JSON: {ready_trimmed}"
@@ -258,8 +258,8 @@ fn serve_pure_shadow_real_process_generate_token_http_sse_telemetry_and_reload_e
         .as_bytes(),
     );
     assert!(health_resp.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(health_resp.contains("\"mode\":\"pure_shadow\""));
-    assert!(health_resp.contains("\"ablation_stage\":\"pure_shadow\""));
+    assert!(health_resp.contains("\"mode\":\"shadow\""));
+    assert!(health_resp.contains("\"ablation_stage\":\"autonomous\""));
 
     // 3. Request 2: POST /v1/shadow/step (authenticated, untrusted_ingress stamped true).
     let step_body = r#"{"root_base_cost":24,"branch_costs":[10,35],"depth2_costs":[8,18]}"#;
@@ -343,8 +343,8 @@ fn serve_pure_shadow_real_process_generate_token_http_sse_telemetry_and_reload_e
     let mut reload_stdout = BufReader::new(reload_guard.take_stdout());
     let mut reload_ready = String::new();
     assert!(reload_stdout.read_line(&mut reload_ready).unwrap() > 0);
-    assert!(reload_ready.starts_with("READY mode=pure_shadow "));
-    assert!(reload_ready.contains("ablation=frame_partition"));
+    assert!(reload_ready.starts_with("READY mode=shadow "));
+    assert!(reload_ready.contains("ablation_stage=frame_partition"));
     assert!(reload_ready.contains("bearer_source=loaded"));
     assert!(reload_ready.contains("telemetry_log=disabled"));
     assert!(!reload_ready.contains(&token));
@@ -367,7 +367,7 @@ fn serve_pure_shadow_real_process_generate_token_http_sse_telemetry_and_reload_e
 }
 
 #[test]
-fn serve_pure_shadow_real_process_veto_matrix_enforces_fail_closed_exit_codes() {
+fn serve_shadow_real_process_veto_matrix_enforces_fail_closed_exit_codes() {
     let dir = fresh_temp_dir("veto");
     let tok_path = dir.join("existing.token");
     let fresh_tok = dir.join("never_created.token");

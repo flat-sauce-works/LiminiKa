@@ -710,7 +710,8 @@ mod tests {
             .any(|h| h.contains("P-02"))
         );
 
-        // Permanent `P-04` CamelCase/snake_case sub-token expansion across `tests/` and comments.
+        // Permanent `P-04` CamelCase/snake_case sub-token expansion across `tests/` and comments
+        // (including retired `"chaos"` and `"dossier"` terms).
         let bad_p04_test = concat!(
             "enum Twin",
             "WorldOp { A }\n",
@@ -718,6 +719,10 @@ mod tests {
             "oracle_ref() {}\n",
             "struct Flight",
             "Recorder;\n",
+            "struct Fake",
+            "ChaosRunner;\n",
+            "fn emit_failure_",
+            "dossier() {}\n",
         );
         let p04_hits = scan_ident_tombstones_in_code(
             EXCISIONS,
@@ -727,6 +732,49 @@ mod tests {
         assert!(p04_hits.iter().any(|h| h.contains("twin_world")));
         assert!(p04_hits.iter().any(|h| h.contains("oracle")));
         assert!(p04_hits.iter().any(|h| h.contains("flight_recorder")));
+        assert!(p04_hits.iter().any(|h| h.contains("chaos")));
+        assert!(p04_hits.iter().any(|h| h.contains("dossier")));
+
+        // Migration `MIG-V11-SHADOW` ident & doc positive controls (and `--why-locus` reverse lookup).
+        let bad_v11 = concat!(
+            "use liminika_shadow::",
+            "LaneMount",
+            "Board;\n",
+            "type T = ",
+            "PureShadow",
+            "GatewayHandler;\n",
+        );
+        let v11_hits = scan_ident_tombstones_in_code(
+            EXCISIONS,
+            bad_v11,
+            "apps/liminika/kit/src/shadow/demo_v11.rs",
+        );
+        assert!(
+            v11_hits
+                .iter()
+                .any(|h| h.contains("MIG-V11-SHADOW") && h.contains("LaneMountBoard"))
+        );
+        assert!(
+            v11_hits
+                .iter()
+                .any(|h| h.contains("MIG-V11-SHADOW") && h.contains("PureShadowGatewayHandler"))
+        );
+        let bad_v11_doc = concat!("/// Uses ", "verify_", "chaos_controls.\n");
+        let v11_doc_lines = extract_rust_doc_and_test_fn_lines(
+            bad_v11_doc,
+            ParsedRustFile::from_source(bad_v11_doc.to_string()).full_code(),
+        );
+        assert!(
+            scan_doc_tombstones_in_lines(
+                EXCISIONS,
+                &v11_doc_lines,
+                "apps/liminika/kit/src/shadow/demo_v11.rs",
+            )
+            .iter()
+            .any(|h| h.contains("MIG-V11-SHADOW"))
+        );
+        let q3 = query_why_locus("LaneMountBoard");
+        assert!(q3.contains("MIG-V11-SHADOW"));
 
         // Benign identifiers (`golden`, reversed `WorldTwin`) must NOT false-positive.
         let safe_p04 = "fn golden_output() {}\nstruct WorldTwin;\n";
@@ -816,6 +864,7 @@ mod tests {
         assert!(audit_excision_lifecycle(EXCISIONS, "0.11.0-alpha.1").is_empty());
         let overdue_100 = audit_excision_lifecycle(EXCISIONS, "1.0.0");
         assert!(overdue_100.iter().any(|v| v.contains("MIG-V10-REORG")));
+        assert!(overdue_100.iter().any(|v| v.contains("MIG-V11-SHADOW")));
 
         // Synthetic overdue Migration fails closed even on prerelease (EA-05).
         let synthetic_mig = [ExcisionRecord {

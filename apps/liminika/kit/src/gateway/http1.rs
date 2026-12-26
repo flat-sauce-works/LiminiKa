@@ -221,7 +221,7 @@ pub struct GatewayResponder<'a, S: InboundStream> {
 
 impl<'a, S: InboundStream> GatewayResponder<'a, S> {
     /// Forces `Connection: close` on the response committed by this responder without emitting a
-    /// response yet (used e.g. on the final turn before bounded `--max-requests` shutdown, AUD-30).
+    /// response yet (used e.g. on the final turn before bounded `--max-requests` shutdown).
     #[inline]
     pub fn force_connection_close(&mut self) {
         self.allow_keepalive = false;
@@ -229,7 +229,7 @@ impl<'a, S: InboundStream> GatewayResponder<'a, S> {
     }
 
     /// Writes a fail-closed rejection response with `Connection: close` and accounts it under
-    /// `rejections_emitted` rather than `requests_handled` (`AUD-30`).
+    /// `rejections_emitted` rather than `requests_handled`.
     ///
     /// # Errors
     /// Returns [`GatewayError`] on double commit, header injection, timeout, or I/O error.
@@ -434,7 +434,7 @@ pub fn serve_http1_connection<S: InboundStream, H: GatewayHandler>(
 }
 
 /// Runs [`serve_http1_connection`] while always preserving completed Keep-Alive counts even when a
-/// subsequent turn terminates with a handler or transport error (`AUD-30`).
+/// subsequent turn terminates with a handler or transport error.
 pub(crate) fn serve_http1_connection_keep_stats<S: InboundStream, H: GatewayHandler>(
     stream: &mut S,
     policy: &InboundSecurityPolicy,
@@ -480,7 +480,7 @@ fn serve_http1_connection_inner<S: InboundStream, H: GatewayHandler>(
                 break;
             }
             Err(GatewayError::TimedOut) => {
-                // AUD-29: Idle Keep-Alive connections (turn_idx > 0 with 0 bytes received) close
+                // Idle Keep-Alive connections (turn_idx > 0 with 0 bytes received) close
                 // cleanly without emitting a spurious `408 Request Timeout`.
                 if turn_idx > 0 && header_buf.is_empty() {
                     break;

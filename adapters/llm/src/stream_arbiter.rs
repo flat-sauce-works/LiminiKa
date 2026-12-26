@@ -790,7 +790,7 @@ impl StreamArbiter {
             .interpret_decision(&decision, &directive, sink);
         // Only commit accepted text once the token is clean and not inside a distress hold
         // window (`trigger_hold_tokens > 1`), preventing unstable hold tokens from leaking into
-        // `AppendPartialPrefix` rewind prefixes (`AUD-14`).
+        // `AppendPartialPrefix` rewind prefixes.
         if matches!(action, ArbiterAction::Continue)
             && !upward.signal_distressed
             && self.downward.distress_streak == 0

@@ -588,8 +588,7 @@ impl PublicSectorTree {
 
     /// Inserts a public [`SectorEntry`] into its owning leaf, deterministically evicting the
     /// oldest (`lowest fold_epoch`, tie-broken by lowest slot index) entry when the leaf buffer
-    /// (`8`) is full so continuous streaming callers never silently drop fresh observations
-    /// (`AUD-33b`).
+    /// (`8`) is full so continuous streaming callers never silently drop fresh observations.
     #[must_use]
     pub fn insert_or_evict_oldest(
         &mut self,
@@ -684,7 +683,7 @@ impl ConfinedSectorTree {
     }
 
     /// Inserts an opaque confined [`SectorEntry`] into its owning leaf, evicting the oldest
-    /// (`lowest fold_epoch`) entry when full (`AUD-33b`, returning only `bool` evicted indicator
+    /// (`lowest fold_epoch`) entry when full (returning only a `bool` evicted indicator
     /// to keep entry payloads confined).
     #[must_use]
     pub fn insert_or_evict_oldest(&mut self, entry: SectorEntry) -> (SectorCoord, bool) {

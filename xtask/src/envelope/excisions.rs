@@ -303,4 +303,66 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         guarding_anchor: "xtask:excisions + xtask:dag + xtask:tree_audit + xtask:envelope_axioms",
         reconstruction_trigger: "None; speculative delta tracking enters via v0.11 ShadowDelta.",
     },
+    // =========================================================================
+    // Time-Bounded Migration Guard: v0.11.0 Shadow Three-Mode Reorg & Naming Unification
+    // =========================================================================
+    ExcisionRecord {
+        id: "MIG-V11-SHADOW",
+        tier: ExcisionTier::Migration {
+            prune_at: (1, 0, 0),
+        },
+        locus: "Adapters / Apps / Shadow Three-Mode Unification & Colorless Conformance Naming",
+        offset_or_scope: concat!(
+            "kit/src/{shadow_board,verify_chaos} -> kit/src/shadow/{control,telemetry,verify}, ",
+            "cli/src/verify_chaos.rs -> verify_conformance.rs, colorless ProbeOp/VerifyFailureReport/",
+            "LaneMountTable/ShadowGatewayHandler/ConfinedBearerToken/MemoryNdjsonTelemetrySink"
+        ),
+        excised_in: "v0.11.0-dev (Shadow Three-Mode & Colorless Naming Unification)",
+        disposition: ExcisionDisposition::Renamed,
+        path_tombstones: &[
+            "apps/liminika/kit/src/verify_chaos",
+            "apps/liminika/kit/src/shadow_board",
+            "apps/liminika/cli/src/verify_chaos.rs",
+            "apps/liminika/kit/tests/verify_chaos_controls.rs",
+            "apps/liminika/kit/tests/shadow_composite_and_pure_shadow_e2e.rs",
+        ],
+        ident_tombstones: words! {
+            "ChaosOp", "ChaosOpKind", "DEFAULT_CHAOS_SCHEDULE_STEPS", "MAX_CHAOS_SCHEDULE_STEPS",
+            "generate_chaos_schedule", "CHAOS_DOSSIER_SCHEMA_VERSION", "MAX_CHAOS_SEEDS",
+            "DEFAULT_CHAOS_DDMIN_EVALS", "ChaosTargetKind", "ChaosTargetSelector",
+            "ChaosDivergenceCell", "ChaosViolation", "ChaosHitCounts", "ChaosDdminSummary",
+            "ChaosFailureDossier", "ChaosSuiteConfig", "ChaosSuiteReport",
+            "run_chaos_for_target", "run_chaos_for_target_with_hits", "run_builtin_chaos_suite",
+            "format_chaos_dossier_json", "format_chaos_suite_json", "format_chaos_suite_text",
+            "VerifyChaos", "VerifyChaosOptions", "ChaosDossierDetected",
+            "parse_verify_chaos_args", "cmd_verify_chaos", "verify_chaos", "shadow_board",
+            "LaneMountBoard", "ConfinedAuthToken", "MemoryTelemetrySink",
+            "PureShadowServeConfig", "PureShadowServeOutcome", "PureShadowGatewayHandler",
+            "PureShadowHandlerConfig", "serve_pure_shadow_loopback",
+            "DEFAULT_PURE_SHADOW_BIND_ADDR", "MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS",
+            "PURE_SHADOW_HEALTH_PATH", "PURE_SHADOW_STATE_PATH", "PURE_SHADOW_STEP_PATH",
+            "PURE_SHADOW_TELEMETRY_NDJSON_PATH", "PURE_SHADOW_TELEMETRY_SSE_PATH",
+        },
+        doc_tombstones: words! {
+            "verify_chaos", "shadow_board", "verify_chaos_controls",
+            "shadow_composite_and_pure_shadow_e2e", "--chaos", "--pure-shadow",
+            "PureShadowGatewayHandler", "PureShadowServeConfig", "serve_pure_shadow_loopback",
+            "LaneMountBoard", "ConfinedAuthToken", "MemoryTelemetrySink",
+            "ExpectedLoopbackHost::ipv4_localhost", "CHAOS_OK", "CHAOS_FAIL", "verify_chaos.rs",
+        },
+        replacement: concat!(
+            "apps/liminika/kit/src/shadow/{control,telemetry,verify}, ",
+            "apps/liminika/cli/src/verify_conformance.rs (--conformance), ",
+            "ProbeOp/VerifyFailureReport/LaneMountTable/ShadowGatewayHandler/ShadowServeConfig/",
+            "serve_shadow_loopback/ConfinedBearerToken/MemoryNdjsonTelemetrySink/",
+            "ExpectedLoopbackHost::ipv4_loopback"
+        ),
+        rationale: concat!(
+            "Unified Shadow into three symmetric modes (control/telemetry/verify) and replaced ",
+            "metaphorical or duplicated identifiers without retaining compatibility aliases; ",
+            "auto-pruned at v1.0.0."
+        ),
+        guarding_anchor: "xtask:excisions + xtask:purity + apps/liminika/kit/tests/verify_conformance_controls.rs",
+        reconstruction_trigger: "None; colorless one-concept-one-word naming is mandatory.",
+    },
 ];

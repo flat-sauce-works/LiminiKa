@@ -1,11 +1,11 @@
-// name: apps/liminika/kit/src/shadow_board/serve_runner.rs
+// name: apps/liminika/kit/src/shadow/control/serve_runner.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Physical loopback `PureShadow` serve runner facade (`feature = "serve"`, `0` LLM deps, `0`
-//! direct `std::net`/`std::fs`/`std::time` in `liminika-kit`, `0 unsafe`).
+//! Physical loopback `Shadow` serve runner facade (`feature = "serve"`, `0` LLM deps, `0` direct
+//! `std::net`/`std::fs`/`std::time` in `liminika-kit`, `0 unsafe`).
 //!
 //! Wires [`LoopbackGatewayPort`], [`InboundSecurityPolicy`], [`ShadowCompositeBoard`],
-//! [`PureShadowGatewayHandler`], an optional pluggable [`ColdTelemetrySink`], a post-bind ready
+//! [`ShadowGatewayHandler`], an optional pluggable [`ColdTelemetrySink`], a post-bind ready
 //! callback, and an optional bounded request ceiling (`max_requests`) for deterministic 3-OS
 //! batch execution and E2E testing.
 
@@ -25,21 +25,22 @@ use crate::gateway::{
     Http1Config, InboundGatewayPort as _, InboundSecurityPolicy, InboundStream,
     LoopbackGatewayPort, serve_gateway_threaded,
 };
-use crate::shadow_board::handler::{PureShadowGatewayHandler, PureShadowHandlerConfig};
-use crate::shadow_board::telemetry_format::ColdTelemetrySink;
-use crate::shadow_board::{ShadowAblationStage, ShadowCompositeBoard};
+use crate::shadow::control::ablation::ShadowAblationStage;
+use crate::shadow::control::board::ShadowCompositeBoard;
+use crate::shadow::control::handler::{ShadowGatewayHandler, ShadowHandlerConfig};
+use crate::shadow::telemetry::ColdTelemetrySink;
 
-/// Default numeric loopback bind address for `PureShadow` local serving.
-pub const DEFAULT_PURE_SHADOW_BIND_ADDR: &str = "127.0.0.1:8787";
+/// Default numeric loopback bind address for `Shadow` local serving.
+pub const DEFAULT_SHADOW_BIND_ADDR: &str = "127.0.0.1:8787";
 
-/// Maximum concurrent connections allowed on the `PureShadow` loopback server.
-pub const MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS: usize = MAX_LOOPBACK_CONCURRENT_CONNECTIONS;
+/// Maximum concurrent connections allowed on the `Shadow` loopback server.
+pub const MAX_SHADOW_CONCURRENT_CONNECTIONS: usize = MAX_LOOPBACK_CONCURRENT_CONNECTIONS;
 
-/// Configuration for [`serve_pure_shadow_loopback`] expressed strictly in primitive and
+/// Configuration for [`serve_shadow_loopback`] expressed strictly in primitive and
 /// `liminika-kit` types so CLI shells need zero direct `platform/net` or `adapters/shadow` deps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PureShadowServeConfig {
-    /// Active colorless 6-stage ablation profile (`0..=5`, default `PureShadow`).
+pub struct ShadowServeConfig {
+    /// Active colorless 6-stage ablation stage (`0..=5`, default `Autonomous`).
     pub ablation_stage: ShadowAblationStage,
     /// Maximum authenticated HTTP request body size (`<= HARD_MAX_BODY_BYTES`).
     pub max_body_bytes: usize,
@@ -61,23 +62,23 @@ pub struct PureShadowServeConfig {
     /// HTTP/1.1 framing and Keep-Alive ceilings.
     pub http1_config: Http1Config,
     /// Finite telemetry snapshot limits for `/v1/telemetry/{ndjson,sse}`.
-    pub handler_config: PureShadowHandlerConfig,
+    pub handler_config: ShadowHandlerConfig,
 }
 
-impl Default for PureShadowServeConfig {
+impl Default for ShadowServeConfig {
     fn default() -> Self {
         Self::conservative()
     }
 }
 
-impl PureShadowServeConfig {
+impl ShadowServeConfig {
     /// Conservative local loopback serving defaults protecting against Slowloris and thread DoS.
     #[inline]
     #[must_use]
     pub const fn conservative() -> Self {
         let listener = LoopbackListenerConfig::conservative();
         Self {
-            ablation_stage: ShadowAblationStage::PureShadow,
+            ablation_stage: ShadowAblationStage::Autonomous,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_requests: None,
             max_concurrent_connections: listener.max_concurrent_connections,
@@ -87,14 +88,14 @@ impl PureShadowServeConfig {
             request_deadline_ms: listener.request_deadline_ms,
             connection_lifetime_ms: listener.connection_lifetime_ms,
             http1_config: Http1Config::conservative(),
-            handler_config: PureShadowHandlerConfig::conservative(),
+            handler_config: ShadowHandlerConfig::conservative(),
         }
     }
 
     fn validate(self) -> Result<(), GatewayError> {
         if self.max_body_bytes > HARD_MAX_BODY_BYTES
             || self.max_concurrent_connections == 0
-            || self.max_concurrent_connections > MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS
+            || self.max_concurrent_connections > MAX_SHADOW_CONCURRENT_CONNECTIONS
             || matches!(self.max_requests, Some(0))
         {
             return Err(GatewayError::InvalidConfig);
@@ -115,9 +116,9 @@ impl PureShadowServeConfig {
     }
 }
 
-/// Deterministic summary returned once [`serve_pure_shadow_loopback`] exits cleanly.
+/// Deterministic summary returned once [`serve_shadow_loopback`] exits cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PureShadowServeOutcome {
+pub struct ShadowServeOutcome {
     /// Resolved non-zero numeric loopback host bound by the listener.
     pub bound_host: ExpectedLoopbackHost,
     /// Aggregate accepted, handled, rejected, saturated, and joined-worker counters.
@@ -136,14 +137,14 @@ pub fn validate_loopback_bind_addr(raw: &str) -> Result<(), KitError> {
         .map_err(|_| KitError::Gateway(GatewayError::InvalidEndpoint))
 }
 
-struct BoundedPureShadowHandler {
-    inner: PureShadowGatewayHandler,
+struct BoundedShadowHandler {
+    inner: ShadowGatewayHandler,
     max_requests: Option<u64>,
     handled_requests: AtomicU64,
     shutdown: LoopbackShutdownHandle,
 }
 
-impl GatewayHandler for BoundedPureShadowHandler {
+impl GatewayHandler for BoundedShadowHandler {
     fn handle<S: InboundStream>(
         &self,
         req: &GatewayRequest<'_>,
@@ -178,7 +179,7 @@ impl GatewayHandler for BoundedPureShadowHandler {
     }
 }
 
-/// Binds a strict numeric loopback `PureShadow` HTTP/1.1 + finite SSE server, invokes `on_ready`
+/// Binds a strict numeric loopback `Shadow` HTTP/1.1 + finite SSE server, invokes `on_ready`
 /// strictly AFTER the OS socket is bound and listening, serves requests until shutdown or
 /// `config.max_requests` is reached, joins all worker threads, and flushes any attached
 /// [`ColdTelemetrySink`] before returning.
@@ -186,13 +187,13 @@ impl GatewayHandler for BoundedPureShadowHandler {
 /// # Errors
 /// Returns [`KitError`] fail-closed on invalid config/bind address, OS bind failure, ready
 /// callback failure, or sink flush failure.
-pub fn serve_pure_shadow_loopback<F>(
+pub fn serve_shadow_loopback<F>(
     bind_addr: &str,
     bearer_token: ConfinedBearerToken,
-    config: PureShadowServeConfig,
+    config: ShadowServeConfig,
     cold_sink: Option<Box<dyn ColdTelemetrySink>>,
     on_ready: F,
-) -> Result<PureShadowServeOutcome, KitError>
+) -> Result<ShadowServeOutcome, KitError>
 where
     F: FnOnce(ExpectedLoopbackHost) -> Result<(), KitError>,
 {
@@ -219,8 +220,8 @@ where
         return Err(err);
     }
 
-    let handler = Arc::new(BoundedPureShadowHandler {
-        inner: PureShadowGatewayHandler::new(board, config.handler_config),
+    let handler = Arc::new(BoundedShadowHandler {
+        inner: ShadowGatewayHandler::new(board, config.handler_config),
         max_requests: config.max_requests,
         handled_requests: AtomicU64::new(0),
         shutdown,
@@ -229,8 +230,8 @@ where
     let serve_res =
         serve_gateway_threaded(&port, policy, config.http1_config, Arc::clone(&handler));
 
-    // AUD-12: Always flush any attached cold telemetry sink after all workers joined, even on
-    // abnormal gateway loop exit.
+    // Always flush any attached cold telemetry sink after all workers joined, even on abnormal
+    // gateway loop exit.
     let flush_res = handler.inner.with_board(|b| {
         if let Some(mut sink) = b.take_cold_sink() {
             sink.flush()
@@ -242,5 +243,5 @@ where
     let stats = serve_res?;
     flush_res??;
 
-    Ok(PureShadowServeOutcome { bound_host, stats })
+    Ok(ShadowServeOutcome { bound_host, stats })
 }

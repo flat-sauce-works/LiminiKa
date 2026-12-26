@@ -138,7 +138,7 @@ pub fn ensure_distinct_service_paths(a: &Path, b: &Path) -> Result<(), KitError>
     validate_local_output_path(b)?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(a))?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(b))?;
-    // AUD-17: Reject leaf symlinks/reparse points BEFORE canonicalization/distinctness checks so
+    // Reject leaf symlinks/reparse points before canonicalization/distinctness checks so
     // symlink targets always surface `KitError::PathGuard` (exit 3) rather than `DistinctPathsRequired` (exit 2).
     reject_symlink_or_reparse_at(a, 0)?;
     reject_symlink_or_reparse_at(b, 0)?;

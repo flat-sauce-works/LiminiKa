@@ -1,4 +1,4 @@
-// name: apps/liminika/kit/src/shadow_board/telemetry_format.rs
+// name: apps/liminika/kit/src/shadow/telemetry/format.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Cold-path pure telemetry formatters (strictly 1-line RFC 8259 NDJSON and single-line human
@@ -16,12 +16,12 @@ use liminika_shadow::{
 };
 
 use crate::error::KitError;
-use crate::shadow_board::ShadowAblationStage;
+use crate::shadow::control::ShadowAblationStage;
 
-/// Default bounded line capacity of [`MemoryTelemetrySink`] (`256` lines).
+/// Default bounded line capacity of [`MemoryNdjsonTelemetrySink`] (`256` lines).
 pub const DEFAULT_MEMORY_TELEMETRY_SINK_CAP: usize = 256;
 
-/// Hard upper line capacity permitted for [`MemoryTelemetrySink`] (`4,096` lines).
+/// Hard upper line capacity permitted for [`MemoryNdjsonTelemetrySink`] (`4,096` lines).
 pub const MAX_MEMORY_TELEMETRY_SINK_CAP: usize = 4_096;
 
 /// Formats one fixed-width [`PublicShadowTelemetryEvent`] into a single-line RFC 8259 valid JSON
@@ -151,14 +151,14 @@ pub trait ColdTelemetrySink: Send + Sync {
 /// Bounded in-memory reference implementation of [`ColdTelemetrySink`] (`0 std::fs`,
 /// WASM-compatible, FIFO eviction when capacity is reached).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryTelemetrySink {
+pub struct MemoryNdjsonTelemetrySink {
     max_lines: usize,
     lines: VecDeque<String>,
     dropped_lines: u64,
     flushed_count: u64,
 }
 
-impl MemoryTelemetrySink {
+impl MemoryNdjsonTelemetrySink {
     /// Creates an empty bounded in-memory NDJSON sink (`capacity` clamped to `1..=4,096`).
     #[must_use]
     pub fn new(capacity: usize) -> Self {
@@ -213,13 +213,13 @@ impl MemoryTelemetrySink {
     }
 }
 
-impl Default for MemoryTelemetrySink {
+impl Default for MemoryNdjsonTelemetrySink {
     fn default() -> Self {
         Self::new(DEFAULT_MEMORY_TELEMETRY_SINK_CAP)
     }
 }
 
-impl ColdTelemetrySink for MemoryTelemetrySink {
+impl ColdTelemetrySink for MemoryNdjsonTelemetrySink {
     fn check_capacity(&self, line_bytes: usize) -> Result<(), KitError> {
         if line_bytes == 0 {
             return Err(KitError::Io(std::io::ErrorKind::InvalidInput));
@@ -247,5 +247,5 @@ impl ColdTelemetrySink for MemoryTelemetrySink {
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<MemoryTelemetrySink>();
+    assert_send_sync::<MemoryNdjsonTelemetrySink>();
 };

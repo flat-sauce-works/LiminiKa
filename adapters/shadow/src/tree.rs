@@ -429,7 +429,7 @@ impl ConfinedFrontier {
 
 impl Drop for ConfinedFrontier {
     fn drop(&mut self) {
-        // AUD-07: Overwrite the full `Some(FrontierCandidate)` payload memory first so release
+        // Overwrite the full `Some(FrontierCandidate)` payload memory first so release
         // builds cannot skip payload zeroization by clearing only the `Option` discriminant.
         zero_scrub(&mut self.slots, Some(FrontierCandidate::zeroed()));
         zero_scrub(&mut self.slots, None);
@@ -621,7 +621,7 @@ fn extract_frontier_slots(
         }
     }
 
-    // AUD-22: If every leaf was rejected by UndefinedFault/SecurityVeto (zero active/masked
+    // If every leaf was rejected by UndefinedFault/SecurityVeto (zero active/masked
     // leaves), surface those rejected leaves rather than collapsing to an empty Skip frontier
     // with `why_rejected_mask == 0`.
     if leaf_count == 0 && rejected_leaf_count > 0 {
@@ -630,7 +630,7 @@ fn extract_frontier_slots(
     }
 
     // Insertion-sort leaf indices deterministically: required faulted/vetoed guards first (never
-    // masked guards, AUD-22), then active leaves by total order, then masked leaves last.
+    // masked guards), then active leaves by total order, then masked leaves last.
     let mut a = 1usize;
     while a < leaf_count {
         let key = leaves[a];
@@ -847,7 +847,7 @@ impl PublicShadowTree {
             let cid = child_slots[s];
             if cid != EMPTY_CHILD_SLOT {
                 let child = &self.nodes[cid as usize];
-                // AUD-22: Never resurrect nodes already pruned by BudgetCutoff or OutrankedByLv0.
+                // Never resurrect nodes already pruned by BudgetCutoff or OutrankedByLv0.
                 if matches!(
                     child.prune_reason,
                     PruneReason::BudgetCutoff | PruneReason::OutrankedByLv0
@@ -947,7 +947,7 @@ impl PublicShadowTree {
         confined_nodes[..(self.len as usize)].copy_from_slice(&self.nodes[..(self.len as usize)]);
         let len = self.len;
         let mut budget = self.budget.downgrade_for_confined();
-        // AUD-37(2): Keep `len <= budget.max_nodes` invariant intact while blocking further
+        // Keep `len <= budget.max_nodes` invariant intact while blocking further
         // expansion beyond the downgraded cap (`*len >= budget.max_nodes`).
         if len > budget.max_nodes {
             budget.max_nodes = len.min(SHADOW_TREE_MAX_NODES as u16);
@@ -1170,7 +1170,7 @@ impl Drop for ConfinedShadowTree {
     fn drop(&mut self) {
         zero_scrub(&mut self.nodes, TreeNodeRecord::zeroed());
         self.len = 0;
-        // AUD-07: Overwrite `Option<SealedConstraintHandle>` payload before clearing tag.
+        // Overwrite `Option<SealedConstraintHandle>` payload before clearing tag.
         self.constraint = Some(SealedConstraintHandle::zeroed_for_scrub());
         let _ = core::hint::black_box(&mut self.constraint);
         self.constraint = None;

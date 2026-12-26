@@ -1,7 +1,7 @@
 // name: apps/liminika/kit/src/session.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Facade 1: Blueprint compilation, `.lmnkp` package workflows, Ed25519 keygen, bounded BLAKE3
+//! Blueprint compilation, `.lmnkp` package workflows, Ed25519 keygen, bounded BLAKE3
 //! hashing, and persistent [`liminika_runtime::Runtime`] session bootstrap (`0 std::fs`,
 //! `0 std::env`, `0 unsafe`).
 

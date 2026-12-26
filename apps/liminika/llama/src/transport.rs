@@ -9,7 +9,7 @@ use liminika_llm::http::{
     write_http_post_request_with_auth,
 };
 use liminika_llm::json_stream::TokenEvent;
-use liminika_llm::wire::ConfinedAuthToken;
+use liminika_llm::wire::ConfinedBearerToken;
 use liminika_platform_net::{
     LoopbackDeadlineReader, LoopbackEndpoint, LoopbackTransportConfig, MonotonicStopwatch,
     TcpLoopbackConnector,
@@ -139,7 +139,7 @@ impl StreamTransport for TcpLoopbackTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-        auth: Option<&ConfinedAuthToken>,
+        auth: Option<&ConfinedBearerToken>,
         permit: LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         let cfg = self.connector.config();

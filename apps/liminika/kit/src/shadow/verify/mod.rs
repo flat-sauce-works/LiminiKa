@@ -1,17 +1,17 @@
-// name: apps/liminika/kit/src/verify_chaos/mod.rs
+// name: apps/liminika/kit/src/shadow/verify/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! WASM-compatible (`--no-default-features`) `Verify --chaos` adversarial conformance engine
-//! (`0` external deps, `0` OS I/O, `0` LLM, `0 unsafe`, `0 float`):
+//! WASM-compatible (`--no-default-features`) seeded conformance verification engine (`0` external
+//! deps, `0` OS I/O, `0` LLM, `0 unsafe`, `0 float`):
 //! - Pluggable [`VerifyTargetPort`] trait covering built-in `Runtime`, `ShadowCompositeBoard`,
 //!   and `InboundGatewayPort` (`MemoryGatewayPort`) targets plus external user-defined targets.
 //! - Three automated [`InvariantCheckKind`] classes (`ZeroBitNonInterference`,
 //!   `MirrorReplayDeterminism`, `FailClosedConfinement`).
 //! - Automatic bounded `ddmin` shrinking via `liminika_runtime::ddmin_minimize_bounded`.
-//! - Harmless AI-consumable Schema v1 failure dossier JSON (`0` host paths, `0` real secrets,
+//! - Harmless AI-consumable Schema v1 failure report JSON (`0` host paths, `0` real secrets,
 //!   `0` raw confined payloads).
 
-/// Pure Schema v1 JSON and text formatters for `Verify --chaos` reports and failure dossiers.
+/// Pure Schema v1 JSON and text formatters for conformance reports and suite summaries.
 pub mod format;
 /// Built-in WASM `MemoryGatewayPort` conformance target (`VerifyTargetPort`).
 pub mod gateway_target;
@@ -24,10 +24,10 @@ use liminika_runtime::{
     FirstDivergenceCell, MAX_DDMIN_EVALUATIONS, RootDomain, TRACE_NO_SLOT, TraceProvenanceStatus,
     ddmin_minimize_bounded, find_host_path_fragment,
 };
-use liminika_shadow::generate_chaos_schedule;
+use liminika_shadow::generate_probe_schedule;
 
 pub use liminika_shadow::{
-    ChaosOp, ChaosOpKind, DEFAULT_CHAOS_SCHEDULE_STEPS, MAX_CHAOS_SCHEDULE_STEPS,
+    DEFAULT_PROBE_SCHEDULE_STEPS, MAX_PROBE_SCHEDULE_STEPS, ProbeOp, ProbeOpKind,
 };
 
 pub use self::format::*;
@@ -35,34 +35,34 @@ pub use self::gateway_target::*;
 pub use self::shadow_target::*;
 pub use self::targets::*;
 
-/// Current Schema version emitted in `Verify --chaos` failure dossier JSON (`1`).
-pub const CHAOS_DOSSIER_SCHEMA_VERSION: u32 = 1;
+/// Current Schema version emitted in conformance failure report JSON (`1`).
+pub const VERIFY_REPORT_SCHEMA_VERSION: u32 = 1;
 
-/// Maximum seed count permitted in one bounded CLI/API chaos suite invocation (`1,024`).
-pub const MAX_CHAOS_SEEDS: u64 = 1_024;
+/// Maximum seed count permitted in one bounded CLI/API conformance suite invocation (`1,024`).
+pub const MAX_CONFORMANCE_SEEDS: u64 = 1_024;
 
 /// Default bounded `ddmin` predicate evaluation ceiling per discovered violation (`256`).
-pub const DEFAULT_CHAOS_DDMIN_EVALS: usize = MAX_DDMIN_EVALUATIONS;
+pub const DEFAULT_CONFORMANCE_DDMIN_EVALS: usize = MAX_DDMIN_EVALUATIONS;
 
 /// Target category verified by [`VerifyTargetPort`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ChaosTargetKind {
+pub enum VerifyTargetKind {
     /// Dual-zone `Runtime` with `0x0403` Level-1 mirror replay and `Lv.0` cross-check.
     Runtime = 0,
     /// `ShadowCompositeBoard` (6-stage ablation, 3+1 lanes, `Sector`, Box-Pareto, NDJSON).
     ShadowBoard = 1,
-    /// WASM `MemoryGatewayPort` + `InboundSecurityPolicy` + `PureShadowGatewayHandler`.
+    /// WASM `MemoryGatewayPort` + `InboundSecurityPolicy` + `ShadowGatewayHandler`.
     Gateway = 2,
     /// External caller-supplied [`VerifyTargetPort`] implementation.
     Custom = 3,
 }
 
-impl ChaosTargetKind {
+impl VerifyTargetKind {
     /// All three built-in targets evaluated by `--target all`.
     pub const BUILTIN_ALL: [Self; 3] = [Self::Runtime, Self::ShadowBoard, Self::Gateway];
 
-    /// Static lowercase ASCII identifier emitted in failure dossiers and reproduction commands.
+    /// Static lowercase ASCII identifier emitted in failure reports and reproduction commands.
     #[inline(always)]
     #[must_use]
     pub const fn as_ascii_label(self) -> &'static str {
@@ -89,7 +89,7 @@ impl ChaosTargetKind {
 /// CLI/API target selector admitting one built-in target or all three built-in targets.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ChaosTargetSelector {
+pub enum VerifyTargetSelector {
     /// Run `Runtime` mirror conformance only.
     Runtime = 0,
     /// Run `ShadowCompositeBoard` conformance only.
@@ -101,7 +101,7 @@ pub enum ChaosTargetSelector {
     All = 3,
 }
 
-impl ChaosTargetSelector {
+impl VerifyTargetSelector {
     /// Parses `runtime | shadow | gateway | all` fail-closed.
     #[must_use]
     pub fn from_ascii_label(raw: &str) -> Option<Self> {
@@ -126,20 +126,20 @@ impl ChaosTargetSelector {
         }
     }
 
-    /// Expands this selector into the ordered slice of built-in [`ChaosTargetKind`] values.
+    /// Expands this selector into the ordered slice of built-in [`VerifyTargetKind`] values.
     #[inline(always)]
     #[must_use]
-    pub const fn targets(self) -> &'static [ChaosTargetKind] {
+    pub const fn targets(self) -> &'static [VerifyTargetKind] {
         match self {
-            Self::Runtime => &[ChaosTargetKind::Runtime],
-            Self::ShadowBoard => &[ChaosTargetKind::ShadowBoard],
-            Self::Gateway => &[ChaosTargetKind::Gateway],
-            Self::All => &ChaosTargetKind::BUILTIN_ALL,
+            Self::Runtime => &[VerifyTargetKind::Runtime],
+            Self::ShadowBoard => &[VerifyTargetKind::ShadowBoard],
+            Self::Gateway => &[VerifyTargetKind::Gateway],
+            Self::All => &VerifyTargetKind::BUILTIN_ALL,
         }
     }
 }
 
-/// Three automated invariant check classes enforced by `Verify --chaos`.
+/// Three automated invariant check classes enforced by conformance verification.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InvariantCheckKind {
@@ -152,7 +152,7 @@ pub enum InvariantCheckKind {
 }
 
 impl InvariantCheckKind {
-    /// Static lowercase ASCII identifier emitted in Schema v1 failure dossiers.
+    /// Static lowercase ASCII identifier emitted in Schema v1 failure reports.
     #[inline(always)]
     #[must_use]
     pub const fn as_ascii_label(self) -> &'static str {
@@ -164,9 +164,9 @@ impl InvariantCheckKind {
     }
 }
 
-/// Fixed-width, zero-`String` first-divergence coordinate carried inside a failure dossier.
+/// Fixed-width, zero-`String` first-divergence coordinate carried inside a failure report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ChaosDivergenceCell {
+pub struct VerifyDivergenceCell {
     /// Step index where the invariant failed.
     pub step_index: u64,
     /// Space identifier involved (`0` when target-wide).
@@ -189,7 +189,7 @@ pub struct ChaosDivergenceCell {
     pub failure_code: u16,
 }
 
-impl ChaosDivergenceCell {
+impl VerifyDivergenceCell {
     /// Converts a runtime [`FirstDivergenceCell`] plus numeric `failure_code`.
     #[must_use]
     pub fn from_first_divergence_cell(cell: FirstDivergenceCell, failure_code: u16) -> Self {
@@ -264,18 +264,18 @@ impl ChaosDivergenceCell {
 
 /// Violation reported by a [`VerifyTargetPort`] when an invariant fails on a schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ChaosViolation {
+pub struct VerifyViolation {
     /// Invariant class that failed.
     pub invariant: InvariantCheckKind,
     /// Fixed-width divergence coordinate.
-    pub divergence: ChaosDivergenceCell,
+    pub divergence: VerifyDivergenceCell,
 }
 
 /// Non-vacuous execution counters proving built-in conformance targets actually exercised
 /// shared confined interventions, non-empty `0x0403` mirror replays, pre-body `0 B` rejections,
 /// independent `Lv.0` reference evaluations, and fail-closed veto boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ChaosHitCounts {
+pub struct VerifyHitCounts {
     /// Real paired-world `Confined` interventions executed on shared boards or runtimes.
     pub shared_confined_interventions: u64,
     /// Non-empty `0x0403` `replay_level1_skeleton` verifications executed.
@@ -289,36 +289,36 @@ pub struct ChaosHitCounts {
 }
 
 /// Pluggable conformance target port allowing both built-in LiminiKa engines and external custom
-/// adapters to be verified, shrunk via `ddmin`, and reported as Schema v1 failure dossiers.
+/// adapters to be verified, shrunk via `ddmin`, and reported as Schema v1 failure reports.
 pub trait VerifyTargetPort {
-    /// Returns the static target category label for dossiers and reproduction commands.
-    fn target_kind(&self) -> ChaosTargetKind;
+    /// Returns the static target category label for reports and reproduction commands.
+    fn target_kind(&self) -> VerifyTargetKind;
 
     /// Evaluates `ops` deterministically from a clean initial state under `seed`.
     ///
     /// # Errors
-    /// Returns [`ChaosViolation`] on the first detected invariant failure.
-    fn evaluate_schedule(&self, seed: u64, ops: &[ChaosOp]) -> Result<(), ChaosViolation>;
+    /// Returns [`VerifyViolation`] on the first detected invariant failure.
+    fn evaluate_schedule(&self, seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation>;
 
     /// Evaluates `ops` while recording non-vacuous execution counts into `hits`.
     ///
     /// Defaults to forwarding to [`Self::evaluate_schedule`] for external target implementations.
     ///
     /// # Errors
-    /// Returns [`ChaosViolation`] on the first detected invariant failure.
+    /// Returns [`VerifyViolation`] on the first detected invariant failure.
     fn evaluate_schedule_with_hits(
         &self,
         seed: u64,
-        ops: &[ChaosOp],
-        _hits: &mut ChaosHitCounts,
-    ) -> Result<(), ChaosViolation> {
+        ops: &[ProbeOp],
+        _hits: &mut VerifyHitCounts,
+    ) -> Result<(), VerifyViolation> {
         self.evaluate_schedule(seed, ops)
     }
 }
 
-/// Bounded `ddmin` shrinking summary embedded inside [`ChaosFailureDossier`].
+/// Bounded `ddmin` shrinking summary embedded inside [`VerifyFailureReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ChaosDdminSummary {
+pub struct VerifyDdminSummary {
     /// Schedule length before shrinking.
     pub original_len: usize,
     /// Minimized reproducing schedule length.
@@ -329,59 +329,59 @@ pub struct ChaosDdminSummary {
     pub truncated: bool,
 }
 
-/// Harmless, AI-consumable Schema v1 failure dossier emitted when an invariant fails (`0` host
+/// Harmless, AI-consumable Schema v1 failure report emitted when an invariant fails (`0` host
 /// paths, `0` real secrets, `0` raw confined text).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChaosFailureDossier {
-    /// Fixed schema version (`CHAOS_DOSSIER_SCHEMA_VERSION == 1`).
+pub struct VerifyFailureReport {
+    /// Fixed schema version (`VERIFY_REPORT_SCHEMA_VERSION == 1`).
     pub schema_version: u32,
     /// Root `u64` seed that triggered the violation.
     pub seed: u64,
     /// Target category where the violation occurred.
-    pub target_kind: ChaosTargetKind,
+    pub target_kind: VerifyTargetKind,
     /// Violated invariant category.
     pub violated_invariant: InvariantCheckKind,
     /// First divergence coordinate of the minimized schedule.
-    pub first_divergence_cell: ChaosDivergenceCell,
+    pub first_divergence_cell: VerifyDivergenceCell,
     /// Bounded `ddmin` shrinking telemetry.
-    pub ddmin: ChaosDdminSummary,
+    pub ddmin: VerifyDdminSummary,
     /// Minimized reproducing operation subsequence.
-    pub minimal_ops: Vec<ChaosOp>,
+    pub minimal_ops: Vec<ProbeOp>,
     /// Verified host-path-free ASCII CLI reproduction command.
     pub repro_command: String,
 }
 
-/// Bounded multi-seed chaos verification configuration.
+/// Bounded multi-seed conformance verification configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChaosSuiteConfig {
+pub struct VerifySuiteConfig {
     /// Initial `u64` seed value.
     pub start_seed: u64,
-    /// Number of consecutive seeds to evaluate (`1..=MAX_CHAOS_SEEDS`).
+    /// Number of consecutive seeds to evaluate (`1..=MAX_CONFORMANCE_SEEDS`).
     pub seed_count: u64,
-    /// Operations per seed (`1..=MAX_CHAOS_SCHEDULE_STEPS`).
+    /// Operations per seed (`1..=MAX_PROBE_SCHEDULE_STEPS`).
     pub steps_per_seed: usize,
     /// Maximum `ddmin` predicate evaluations when shrinking a failure.
     pub ddmin_max_evals: usize,
 }
 
-impl Default for ChaosSuiteConfig {
+impl Default for VerifySuiteConfig {
     fn default() -> Self {
         Self {
             start_seed: 0,
             seed_count: 1,
-            steps_per_seed: DEFAULT_CHAOS_SCHEDULE_STEPS,
-            ddmin_max_evals: DEFAULT_CHAOS_DDMIN_EVALS,
+            steps_per_seed: DEFAULT_PROBE_SCHEDULE_STEPS,
+            ddmin_max_evals: DEFAULT_CONFORMANCE_DDMIN_EVALS,
         }
     }
 }
 
-/// Complete deterministic summary produced by [`run_builtin_chaos_suite`].
+/// Complete deterministic summary produced by [`run_builtin_conformance_suite`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChaosSuiteReport {
+pub struct VerifySuiteReport {
     /// `true` iff all selected targets passed all seeds with zero invariant violations.
     pub passed: bool,
     /// Target selector used for this run.
-    pub selector: ChaosTargetSelector,
+    pub selector: VerifyTargetSelector,
     /// Number of distinct targets configured for this run.
     pub targets_evaluated: usize,
     /// Initial seed configured for this run.
@@ -393,16 +393,16 @@ pub struct ChaosSuiteReport {
     /// Total schedule operations evaluated across targets and seeds prior to any shrinking.
     pub total_ops_executed: u64,
     /// Aggregate non-vacuous execution counts proving critical checks actually ran.
-    pub hit_counts: ChaosHitCounts,
-    /// First minimized Schema v1 failure dossier (`None` when `passed == true`).
-    pub failure_dossier: Option<ChaosFailureDossier>,
+    pub hit_counts: VerifyHitCounts,
+    /// First minimized Schema v1 failure report (`None` when `passed == true`).
+    pub failure_report: Option<VerifyFailureReport>,
 }
 
-fn build_verified_repro_command(target: ChaosTargetKind, seed: u64, steps: usize) -> String {
+fn build_verified_repro_command(target: VerifyTargetKind, seed: u64, steps: usize) -> String {
     let cmd = match target {
-        ChaosTargetKind::Custom => format!("custom_target(seed={seed}, steps={steps})"),
+        VerifyTargetKind::Custom => format!("custom_target(seed={seed}, steps={steps})"),
         _ => format!(
-            "liminika verify --chaos --target {} --seed {seed} --steps {steps} --json",
+            "liminika verify --conformance --target {} --seed {seed} --steps {steps} --json",
             target.as_ascii_label()
         ),
     };
@@ -414,31 +414,31 @@ fn build_verified_repro_command(target: ChaosTargetKind, seed: u64, steps: usize
 
 /// Runs a seeded adversarial schedule against any [`VerifyTargetPort`] and, upon detecting any
 /// violation, automatically shrinks the failing operation sequence via [`ddmin_minimize_bounded`]
-/// and returns a harmless Schema v1 [`ChaosFailureDossier`].
+/// and returns a harmless Schema v1 [`VerifyFailureReport`].
 #[must_use]
-pub fn run_chaos_for_target<T: VerifyTargetPort + ?Sized>(
+pub fn run_conformance_for_target<T: VerifyTargetPort + ?Sized>(
     target: &T,
     seed: u64,
     steps: usize,
     ddmin_max_evals: usize,
-) -> Option<ChaosFailureDossier> {
-    let mut unused_hits = ChaosHitCounts::default();
-    run_chaos_for_target_with_hits(target, seed, steps, ddmin_max_evals, &mut unused_hits)
+) -> Option<VerifyFailureReport> {
+    let mut unused_hits = VerifyHitCounts::default();
+    run_conformance_for_target_with_hits(target, seed, steps, ddmin_max_evals, &mut unused_hits)
 }
 
 /// Runs a seeded adversarial schedule against any [`VerifyTargetPort`], accumulating non-vacuous
-/// execution counts into `hits`, and returns a `ddmin`-shrunk Schema v1 [`ChaosFailureDossier`]
+/// execution counts into `hits`, and returns a `ddmin`-shrunk Schema v1 [`VerifyFailureReport`]
 /// if any invariant fails.
 #[must_use]
-pub fn run_chaos_for_target_with_hits<T: VerifyTargetPort + ?Sized>(
+pub fn run_conformance_for_target_with_hits<T: VerifyTargetPort + ?Sized>(
     target: &T,
     seed: u64,
     steps: usize,
     ddmin_max_evals: usize,
-    hits: &mut ChaosHitCounts,
-) -> Option<ChaosFailureDossier> {
-    let clamped_steps = steps.clamp(1, MAX_CHAOS_SCHEDULE_STEPS);
-    let schedule = generate_chaos_schedule(seed, clamped_steps);
+    hits: &mut VerifyHitCounts,
+) -> Option<VerifyFailureReport> {
+    let clamped_steps = steps.clamp(1, MAX_PROBE_SCHEDULE_STEPS);
+    let schedule = generate_probe_schedule(seed, clamped_steps);
     let initial_err = match target.evaluate_schedule_with_hits(seed, &schedule, hits) {
         Ok(()) => return None,
         Err(violation) => violation,
@@ -449,7 +449,7 @@ pub fn run_chaos_for_target_with_hits<T: VerifyTargetPort + ?Sized>(
     let ddmin_rep =
         ddmin_minimize_bounded(
             &schedule,
-            MAX_CHAOS_SCHEDULE_STEPS,
+            MAX_PROBE_SCHEDULE_STEPS,
             eval_cap,
             |sub| match target.evaluate_schedule(seed, sub) {
                 Err(v) => {
@@ -473,13 +473,13 @@ pub fn run_chaos_for_target_with_hits<T: VerifyTargetPort + ?Sized>(
 
     let repro_command = build_verified_repro_command(target_kind, seed, clamped_steps);
 
-    Some(ChaosFailureDossier {
-        schema_version: CHAOS_DOSSIER_SCHEMA_VERSION,
+    Some(VerifyFailureReport {
+        schema_version: VERIFY_REPORT_SCHEMA_VERSION,
         seed,
         target_kind,
         violated_invariant: minimal_violation.invariant,
         first_divergence_cell: minimal_violation.divergence,
-        ddmin: ChaosDdminSummary {
+        ddmin: VerifyDdminSummary {
             original_len: ddmin_rep.original_len,
             minimal_len: minimal_ops.len(),
             probes_executed: ddmin_rep.probes_executed,
@@ -490,16 +490,16 @@ pub fn run_chaos_for_target_with_hits<T: VerifyTargetPort + ?Sized>(
     })
 }
 
-/// Executes the built-in `Verify --chaos` conformance suite over the selected target(s) across
+/// Executes the built-in `verify --conformance` suite over the selected target(s) across
 /// `cfg.seed_count` consecutive deterministic seeds, halting fail-closed with a `ddmin`-shrunk
-/// Schema v1 dossier upon the first violation.
+/// Schema v1 failure report upon the first violation.
 #[must_use]
-pub fn run_builtin_chaos_suite(
-    selector: ChaosTargetSelector,
-    cfg: ChaosSuiteConfig,
-) -> ChaosSuiteReport {
-    let seed_count = cfg.seed_count.clamp(1, MAX_CHAOS_SEEDS);
-    let steps = cfg.steps_per_seed.clamp(1, MAX_CHAOS_SCHEDULE_STEPS);
+pub fn run_builtin_conformance_suite(
+    selector: VerifyTargetSelector,
+    cfg: VerifySuiteConfig,
+) -> VerifySuiteReport {
+    let seed_count = cfg.seed_count.clamp(1, MAX_CONFORMANCE_SEEDS);
+    let steps = cfg.steps_per_seed.clamp(1, MAX_PROBE_SCHEDULE_STEPS);
     let target_kinds = selector.targets();
 
     let runtime_target = RuntimeMirrorTarget::new();
@@ -508,39 +508,39 @@ pub fn run_builtin_chaos_suite(
 
     let mut seeds_done = 0u64;
     let mut total_ops = 0u64;
-    let mut hit_counts = ChaosHitCounts::default();
+    let mut hit_counts = VerifyHitCounts::default();
 
     for offset in 0..seed_count {
         let seed = cfg.start_seed.wrapping_add(offset);
         seeds_done += 1;
         for &kind in target_kinds {
             total_ops = total_ops.saturating_add(steps as u64);
-            let dossier = match kind {
-                ChaosTargetKind::Runtime => run_chaos_for_target_with_hits(
+            let failure = match kind {
+                VerifyTargetKind::Runtime => run_conformance_for_target_with_hits(
                     &runtime_target,
                     seed,
                     steps,
                     cfg.ddmin_max_evals,
                     &mut hit_counts,
                 ),
-                ChaosTargetKind::ShadowBoard => run_chaos_for_target_with_hits(
+                VerifyTargetKind::ShadowBoard => run_conformance_for_target_with_hits(
                     &shadow_target,
                     seed,
                     steps,
                     cfg.ddmin_max_evals,
                     &mut hit_counts,
                 ),
-                ChaosTargetKind::Gateway => run_chaos_for_target_with_hits(
+                VerifyTargetKind::Gateway => run_conformance_for_target_with_hits(
                     &gateway_target,
                     seed,
                     steps,
                     cfg.ddmin_max_evals,
                     &mut hit_counts,
                 ),
-                ChaosTargetKind::Custom => None,
+                VerifyTargetKind::Custom => None,
             };
-            if let Some(failure) = dossier {
-                return ChaosSuiteReport {
+            if let Some(report) = failure {
+                return VerifySuiteReport {
                     passed: false,
                     selector,
                     targets_evaluated: target_kinds.len(),
@@ -549,13 +549,13 @@ pub fn run_builtin_chaos_suite(
                     steps_per_seed: steps,
                     total_ops_executed: total_ops,
                     hit_counts,
-                    failure_dossier: Some(failure),
+                    failure_report: Some(report),
                 };
             }
         }
     }
 
-    ChaosSuiteReport {
+    VerifySuiteReport {
         passed: true,
         selector,
         targets_evaluated: target_kinds.len(),
@@ -564,6 +564,6 @@ pub fn run_builtin_chaos_suite(
         steps_per_seed: steps,
         total_ops_executed: total_ops,
         hit_counts,
-        failure_dossier: None,
+        failure_report: None,
     }
 }

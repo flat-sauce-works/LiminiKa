@@ -28,7 +28,7 @@ use liminika_runtime::{
 use liminika_shadow::{
     ConfinedFoldLog, ConfinedSectorTree, ConfinedShadowTree, ContextInjectionQuery,
     ContextProvider, EffectiveLaneKind, ExpansionPolicy, FoldRecord, InjectedContextFrame,
-    LaneMountBoard, LocalFrameSpec, MountLaneKind, NodeId, NullContextProvider, ObservationSignal,
+    LaneMountTable, LocalFrameSpec, MountLaneKind, NodeId, NullContextProvider, ObservationSignal,
     PartitionBudget, PartitionItem, PublicFoldLog, PublicParetoCandidate, PublicSectorTree,
     PublicShadowTree, RouteLineage, SealedConstraintHandle, SectorCoord, SectorEntry,
     ShadowBridgeError, ShadowSearchError, SlotStrategy, UndirectedFragment,
@@ -576,7 +576,7 @@ fn runtime_bridge_fail_closed_veto_and_all_bridge_error_variants() {
     .unwrap_err();
     assert!(matches!(err, ShadowBridgeError::Runtime(_)));
 
-    // 5. ShadowBridgeError::EmptyCandidateScope (AUD-16b): active unmasked candidate with empty
+    // 5. ShadowBridgeError::EmptyCandidateScope: active unmasked candidate with empty
     //    scope mask fails closed before reaching Lv.1 sparse scan.
     let empty_scope_root = LocalFrameSpec {
         scope_masks: ScopeMasks {
@@ -603,7 +603,7 @@ fn runtime_bridge_fail_closed_veto_and_all_bridge_error_variants() {
         ShadowBridgeError::EmptyCandidateScope
     );
 
-    // 6. AUD-01: Vetoed required_guard candidate propagates PORT_OBS_FLAG_VETOED through Lv.1 ->
+    // 6. Vetoed required_guard candidate propagates PORT_OBS_FLAG_VETOED through Lv.1 ->
     //    Runtime::stage_slot -> Lv.0 ShadowFrame (Disabled, zero Active commit, matching Lv.0 &
     //    0x0403 offline replay bit-for-bit).
     let mut rt_veto = Runtime::new(
@@ -662,7 +662,7 @@ fn runtime_bridge_fail_closed_veto_and_all_bridge_error_variants() {
 }
 
 #[test]
-fn autonomous_step2b_lanes_pareto_partition_sector_mirrors_zero_bit_0x0403_and_ni() {
+fn autonomous_lanes_pareto_partition_sector_mirrors_zero_bit_0x0403_and_ni() {
     let bp = make_blueprint();
     let tel = StaticTelemetrySource::new([8_000, 8_000]);
 
@@ -672,25 +672,25 @@ fn autonomous_step2b_lanes_pareto_partition_sector_mirrors_zero_bit_0x0403_and_n
     let f_pull_fric = UndirectedFragment::parse_bytes(b"grid edge drift").expect("pull friction");
     let f_deny = UndirectedFragment::parse_bytes(b"forbidden").expect("deny");
 
-    let mut board_clean = LaneMountBoard::new();
-    board_clean
+    let mut table_clean = LaneMountTable::new();
+    table_clean
         .mount(MountLaneKind::Anchor, f_anchor)
         .expect("a");
-    board_clean
+    table_clean
         .mount(MountLaneKind::Pull, f_pull_clean)
         .expect("p");
-    board_clean.mount(MountLaneKind::Deny, f_deny).expect("d");
-    let verdict_clean = board_clean.derive_mediation(0).expect("clean mediation");
+    table_clean.mount(MountLaneKind::Deny, f_deny).expect("d");
+    let verdict_clean = table_clean.derive_mediation(0).expect("clean mediation");
 
-    let mut board_fric = LaneMountBoard::new();
-    board_fric
+    let mut table_fric = LaneMountTable::new();
+    table_fric
         .mount(MountLaneKind::Anchor, f_anchor)
         .expect("a2");
-    board_fric
+    table_fric
         .mount(MountLaneKind::Pull, f_pull_fric)
         .expect("p2");
-    board_fric.mount(MountLaneKind::Deny, f_deny).expect("d2");
-    let verdict_fric = board_fric.derive_mediation(0).expect("fric mediation");
+    table_fric.mount(MountLaneKind::Deny, f_deny).expect("d2");
+    let verdict_fric = table_fric.derive_mediation(0).expect("fric mediation");
 
     // Partition 4 lanes into StablePrefix / DynamicTail under SharedSingleSlot.
     let part_items = [

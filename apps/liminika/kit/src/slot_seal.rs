@@ -1,7 +1,7 @@
 // name: apps/liminika/kit/src/slot_seal.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Facade 2: Per-File Slot Seal (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) physical pipeline wiring
+//! Per-File Slot Seal (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) physical pipeline wiring
 //! (`open_fs_slot_store`, `open_sealed_pipeline`) over `platform/{fs,crypto,process}` with
 //! `0 std::fs` and `0 unsafe`. Callers invoke health inspection, `N + 1` heal, quarantine, KEK
 //! rotation, in-place key replacement, Recovery-only export/import, and 4-file persistent release

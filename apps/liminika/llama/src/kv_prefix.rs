@@ -107,7 +107,7 @@ impl PublicKvPrefixState {
     ) -> Result<PreparedPublicPrefixRequest, LlamaClientError> {
         let Some(h) = hint else {
             // Unhinted public turns (e.g. Stage 1 Passthrough or raw turns) may overwrite server
-            // KV cache outside prefix tracking; invalidate fail-closed (`AUD-15`).
+            // KV cache outside prefix tracking; invalidate fail-closed.
             self.invalidate();
             return Ok(PreparedPublicPrefixRequest {
                 request: base.clone(),
@@ -190,7 +190,7 @@ impl PublicKvPrefixState {
         }
         if let Some(h) = committed {
             // Fail closed whenever the server omits `id_slot`, returns only `-1`, or reports a
-            // different slot than requested (`AUD-15` / `AUD-27`).
+            // different slot than requested.
             if observed_slot != Some(h.shared_slot_id) {
                 self.invalidate();
                 return;

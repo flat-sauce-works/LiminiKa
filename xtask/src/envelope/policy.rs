@@ -173,7 +173,7 @@ pub const CONSTITUTIONAL_BANNED_VOCAB: &[&str] = words! {
     "gold", "moe", "hallucination", "hallucinations", "paranoia", "pheromone", "pheromones",
     "atlas", "seam", "oracle", "calm", "airlock", "bulkhead", "swarm", "hourglass", "waist",
     "gear", "fossil", "terrain", "airbag", "breathing", "flightrecorder", "flight_recorder",
-    "bulwark", "sediment", "twin_world",
+    "bulwark", "sediment", "twin_world", "chaos", "dossier",
 };
 
 /// Globally prohibited compound tokens across all non-tooling workspace crates.

@@ -1,7 +1,7 @@
 // name: apps/liminika/kit/src/verify_replay.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Facade 4: Bounded in-memory simulation, Level-1 `LMNK` (`profile = 3`) and opt-in Level-2
+//! Bounded in-memory simulation, Level-1 `LMNK` (`profile = 3`) and opt-in Level-2
 //! `LMR2` AEAD Replay (`feature = "native"`), and single-run `ddmin --map` diagnostics
 //! (`0 std::fs`, `0 unsafe`, renderers WASM-compatible).
 

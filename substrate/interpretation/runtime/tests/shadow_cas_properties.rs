@@ -533,7 +533,7 @@ fn width4_shadow_independent_speculation_required_guard_and_zone_isolation() {
     // 2. Public width-4 Shadow: slot 0 (`Exterior`, cost 5), slot 1 (`Interior`, cost 50, bypass),
     //    slot 2 (`Interior`, cost 50, non-bypass -> `child_b` has `allow_bypass = false`), slot 3
     //    masked. Slot 2 MUST win (Interior > Exterior, tied cost 50 -> non-bypass beats bypass),
-    //    and ONLY `child_b` (SpaceId(2)) commits (`child_a` stays unstepped epoch 0!).
+    //    and ONLY `child_b` (SpaceId(2)) commits (`child_a` stays unstepped epoch 0).
     for (rt, label) in [(&mut rt_a, "world_a"), (&mut rt_b, "world_b")] {
         let mut hook = RecordingFailHook::new(None);
         let mut b_pub = StepBudget::new(6);
@@ -587,10 +587,10 @@ fn width4_shadow_independent_speculation_required_guard_and_zone_isolation() {
         assert_eq!(out.verdict.selected_slot(), Some(2));
         assert_eq!(out.verdict.why_rejected_mask(), 0b1000);
         assert_eq!(out.verdict.selected_branch_tag(), 30);
-        // Only winning branch slot 2 (SpaceId(2), ExecutorSlotId(2)) activated its hook!
+        // Only winning branch slot 2 (SpaceId(2), ExecutorSlotId(2)) activated its hook.
         assert_eq!(hook.activated, vec![(SpaceId(2), ExecutorSlotId(2))]);
         assert!(hook.evicted.is_empty());
-        // Loser branch SpaceId(1) must remain completely untouched (epoch 0)!
+        // Loser branch SpaceId(1) must remain completely untouched (epoch 0).
         let pv = rt.public_whole_view();
         assert_eq!(
             pv.space_epoch_header(SpaceId(1)).unwrap().local_epoch,
@@ -602,7 +602,7 @@ fn width4_shadow_independent_speculation_required_guard_and_zone_isolation() {
         );
     }
 
-    // Paired-world 0-bit non-interference assertion across PublicOnly views!
+    // Paired-world 0-bit non-interference assertion across PublicOnly views.
     let va = rt_a.public_whole_view();
     let vb = rt_b.public_whole_view();
     assert_eq!(va.effective_macro_epoch(), vb.effective_macro_epoch());
