@@ -29,11 +29,11 @@ use liminika_liminal::{
     AgeEpochs, BoundaryPulse, ConfinedShadowFrame, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
     LACUNA_CODE_UNOBSERVED, LANES4_ACTIVE_MASK_ALL, Lacuna, LacunaRuleTable, Lanes4,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PolicyTag, PortObservation, PublicShadowFrame, Q7_MAX, Q15_UNIT, REJECT_CODE_VETO_UNDEFINED,
-    RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, RejectFilter, SHADOW_BRANCH_FLAG_CONFINED,
-    SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED, SHADOW_BRANCH_KNOWN_FLAGS,
-    SHADOW_NO_SELECTION, SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, ShadowBranch,
-    TagClause,
+    PORT_OBS_FLAG_VETOED, PolicyTag, PortObservation, PublicShadowFrame, Q7_MAX, Q15_UNIT,
+    REJECT_CODE_VETO_UNDEFINED, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, RejectFilter,
+    SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
+    SHADOW_BRANCH_KNOWN_FLAGS, SHADOW_NO_SELECTION, SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY,
+    ScopeFrame, ShadowBranch, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -303,6 +303,11 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
             },
             conflict_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
             confidence_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
+            obs_flags: if rng.next_u32().is_multiple_of(7) {
+                PORT_OBS_FLAG_VETOED
+            } else {
+                0
+            },
             age_epochs: AgeEpochs::new((rng.next_u32() % 3) as u8),
             ..PortObservation::unobserved()
         };

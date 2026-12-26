@@ -251,11 +251,12 @@ where
         });
     }
     let steps = Level1ReplayStep::from_bundle(bundle)?;
+    let decay_unit = crate::clock::DecayUnitSec::new(bundle.decay_unit_sec);
     Ok(ddmin_minimize_bounded(
         &steps,
         MAX_DDMIN_STEPS,
         max_evals.min(MAX_DDMIN_EVALUATIONS),
-        |sub| match replay_level1_steps_internal(bp, sub) {
+        |sub| match replay_level1_steps_internal(bp, sub, decay_unit) {
             Ok((records, derivations)) => predicate(&records, &derivations),
             Err(_) => false,
         },

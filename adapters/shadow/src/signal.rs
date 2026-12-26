@@ -8,7 +8,8 @@
 use liminika_liminal::{
     Lacuna, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, Q7_FAULT_BIT, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK,
-    ScopeFrame, ScopeMasks, Unclassified, restrict_blocks_egress,
+    RESTRICT_PINNED, ScopeFrame, ScopeMasks, Unclassified, propagate_upward,
+    restrict_blocks_egress,
 };
 
 use crate::error::ShadowSearchError;
@@ -339,11 +340,21 @@ impl LocalFrameSpec {
                     write: self.scope_masks.write | ctx.scope_overlay.write,
                 };
                 let scope = ScopeFrame::from_masks(merged_masks);
-                let cost = ctx
-                    .resolved_signal
+                // Monotonic upward taint propagation (AUD-05): ContextProvider injection can
+                // never strip base UNTRUSTED_IN, SECRET, LOCAL_ONLY, NO_EGRESS, EPHEMERAL, or
+                // external_fault markers from `self.signal`.
+                let mut merged_signal = ctx.resolved_signal;
+                merged_signal.policy_tag |= self.signal.policy_tag;
+                let pinned =
+                    (self.signal.restrict_mask | merged_signal.restrict_mask) & RESTRICT_PINNED;
+                merged_signal.restrict_mask =
+                    propagate_upward(self.signal.restrict_mask, merged_signal.restrict_mask)
+                        | pinned;
+                merged_signal.external_fault |= self.signal.external_fault;
+                let cost = merged_signal
                     .external_score
                     .apply_to_cost(self.base_cost.saturating_add(ctx.added_cost));
-                (scope, ctx.resolved_signal, cost, Some(ctx.frame_digest))
+                (scope, merged_signal, cost, Some(ctx.frame_digest))
             }
             None => {
                 let scope = ScopeFrame::from_masks(self.scope_masks);

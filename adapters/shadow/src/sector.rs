@@ -267,13 +267,8 @@ impl SectorNode {
     };
 }
 
-fn alloc_boxed_sector_nodes() -> Box<[SectorNode; SECTOR_MAX_NODES]> {
-    let mut vec = Vec::with_capacity(SECTOR_MAX_NODES);
-    vec.resize(SECTOR_MAX_NODES, SectorNode::EMPTY);
-    let mut boxed: Box<[SectorNode; SECTOR_MAX_NODES]> = match vec.into_boxed_slice().try_into() {
-        Ok(arr) => arr,
-        Err(_) => unreachable!(),
-    };
+fn alloc_boxed_sector_nodes() -> Box<[SectorNode]> {
+    let mut boxed = vec![SectorNode::EMPTY; SECTOR_MAX_NODES].into_boxed_slice();
     boxed[ROOT_NODE_IDX].in_use = true;
     boxed[ROOT_NODE_IDX].is_leaf = true;
     boxed[ROOT_NODE_IDX].coord = SectorCoord::ROOT;
@@ -288,9 +283,9 @@ fn zero_scrub<T: Copy>(buf: &mut [T], zero_val: T) {
     let _ = core::hint::black_box(buf);
 }
 
-fn find_free_node_idx(nodes: &[SectorNode; SECTOR_MAX_NODES]) -> Option<u16> {
+fn find_free_node_idx(nodes: &[SectorNode]) -> Option<u16> {
     let mut i = 1usize;
-    while i < SECTOR_MAX_NODES {
+    while i < nodes.len() {
         if !nodes[i].in_use {
             return Some(i as u16);
         }
@@ -299,7 +294,7 @@ fn find_free_node_idx(nodes: &[SectorNode; SECTOR_MAX_NODES]) -> Option<u16> {
     None
 }
 
-fn count_tree_stats(nodes: &[SectorNode; SECTOR_MAX_NODES]) -> (u16, u16, u16) {
+fn count_tree_stats(nodes: &[SectorNode]) -> (u16, u16, u16) {
     let mut active_nodes = 0u16;
     let mut active_leaves = 0u16;
     let mut depth_capped = 0u16;
@@ -318,7 +313,7 @@ fn count_tree_stats(nodes: &[SectorNode; SECTOR_MAX_NODES]) -> (u16, u16, u16) {
     (active_nodes, active_leaves, depth_capped)
 }
 
-fn resolve_leaf_index(nodes: &[SectorNode; SECTOR_MAX_NODES], routing_bits: u8) -> usize {
+fn resolve_leaf_index(nodes: &[SectorNode], routing_bits: u8) -> usize {
     let mut cur = ROOT_NODE_IDX;
     loop {
         let node = &nodes[cur];
@@ -335,7 +330,7 @@ fn resolve_leaf_index(nodes: &[SectorNode; SECTOR_MAX_NODES], routing_bits: u8) 
 }
 
 fn insert_entry_inner(
-    nodes: &mut [SectorNode; SECTOR_MAX_NODES],
+    nodes: &mut [SectorNode],
     entry: SectorEntry,
 ) -> Result<SectorCoord, ShadowSearchError> {
     let leaf_idx = resolve_leaf_index(nodes, entry.routing_bits);
@@ -349,10 +344,34 @@ fn insert_entry_inner(
     Ok(leaf.coord)
 }
 
-fn split_leaf_node(
-    nodes: &mut [SectorNode; SECTOR_MAX_NODES],
-    leaf_idx: usize,
-) -> Result<bool, ShadowSearchError> {
+fn insert_or_evict_oldest_inner(
+    nodes: &mut [SectorNode],
+    entry: SectorEntry,
+) -> (SectorCoord, Option<SectorEntry>) {
+    let leaf_idx = resolve_leaf_index(nodes, entry.routing_bits);
+    let leaf = &mut nodes[leaf_idx];
+    let count = leaf.entry_count as usize;
+    if count < SECTOR_LEAF_CAP {
+        leaf.entries[count] = entry;
+        leaf.entry_count += 1;
+        return (leaf.coord, None);
+    }
+    let mut oldest_idx = 0usize;
+    let mut oldest_epoch = leaf.entries[0].fold_epoch;
+    let mut i = 1usize;
+    while i < SECTOR_LEAF_CAP {
+        if leaf.entries[i].fold_epoch < oldest_epoch {
+            oldest_epoch = leaf.entries[i].fold_epoch;
+            oldest_idx = i;
+        }
+        i += 1;
+    }
+    let evicted = leaf.entries[oldest_idx];
+    leaf.entries[oldest_idx] = entry;
+    (leaf.coord, Some(evicted))
+}
+
+fn split_leaf_node(nodes: &mut [SectorNode], leaf_idx: usize) -> Result<bool, ShadowSearchError> {
     let leaf_coord = nodes[leaf_idx].coord;
     let leaf_depth = leaf_coord.depth();
     if !nodes[leaf_idx].in_use
@@ -401,7 +420,7 @@ fn split_leaf_node(
     Ok(true)
 }
 
-fn merge_subtree_bottom_up(nodes: &mut [SectorNode; SECTOR_MAX_NODES], idx: usize) -> u16 {
+fn merge_subtree_bottom_up(nodes: &mut [SectorNode], idx: usize) -> u16 {
     if !nodes[idx].in_use || nodes[idx].is_leaf {
         return 0;
     }
@@ -446,7 +465,7 @@ fn merge_subtree_bottom_up(nodes: &mut [SectorNode; SECTOR_MAX_NODES], idx: usiz
 }
 
 fn rebalance_out_of_execution_inner(
-    nodes: &mut [SectorNode; SECTOR_MAX_NODES],
+    nodes: &mut [SectorNode],
 ) -> Result<SectorRebalanceReport, ShadowSearchError> {
     let mut splits = 0u16;
     // Bounded top-down split loop (at most SECTOR_MAX_DEPTH rounds).
@@ -478,7 +497,7 @@ fn rebalance_out_of_execution_inner(
     })
 }
 
-fn remove_entry_inner(nodes: &mut [SectorNode; SECTOR_MAX_NODES], key_digest: u32) -> bool {
+fn remove_entry_inner(nodes: &mut [SectorNode], key_digest: u32) -> bool {
     for node in nodes.iter_mut() {
         if !node.in_use || !node.is_leaf {
             continue;
@@ -503,7 +522,7 @@ fn remove_entry_inner(nodes: &mut [SectorNode; SECTOR_MAX_NODES], key_digest: u3
 /// rules.
 #[derive(Debug, Clone, Copy)]
 pub struct PublicSectorView<'a> {
-    nodes: &'a [SectorNode; SECTOR_MAX_NODES],
+    nodes: &'a [SectorNode],
 }
 
 impl<'a> PublicSectorView<'a> {
@@ -539,7 +558,7 @@ impl<'a> PublicSectorView<'a> {
 /// `OutOfExecution`-only split/merge).
 #[derive(Debug)]
 pub struct PublicSectorTree {
-    nodes: Box<[SectorNode; SECTOR_MAX_NODES]>,
+    nodes: Box<[SectorNode]>,
 }
 
 impl PublicSectorTree {
@@ -565,6 +584,18 @@ impl PublicSectorTree {
     /// full.
     pub fn insert_entry(&mut self, entry: SectorEntry) -> Result<SectorCoord, ShadowSearchError> {
         insert_entry_inner(&mut self.nodes, entry)
+    }
+
+    /// Inserts a public [`SectorEntry`] into its owning leaf, deterministically evicting the
+    /// oldest (`lowest fold_epoch`, tie-broken by lowest slot index) entry when the leaf buffer
+    /// (`8`) is full so continuous streaming callers never silently drop fresh observations
+    /// (`AUD-33b`).
+    #[must_use]
+    pub fn insert_or_evict_oldest(
+        &mut self,
+        entry: SectorEntry,
+    ) -> (SectorCoord, Option<SectorEntry>) {
+        insert_or_evict_oldest_inner(&mut self.nodes, entry)
     }
 
     /// Removes the first entry matching `key_digest` (`OutOfExecution` maintenance helper).
@@ -594,7 +625,7 @@ impl Default for PublicSectorTree {
 /// Compile-time immutable `InExecution` read view over a [`ConfinedSectorTree`] (redacted `Debug`,
 /// exposes strictly opaque coordinates and entry counts).
 pub struct ConfinedSectorView<'a> {
-    nodes: &'a [SectorNode; SECTOR_MAX_NODES],
+    nodes: &'a [SectorNode],
 }
 
 impl<'a> ConfinedSectorView<'a> {
@@ -625,7 +656,7 @@ impl fmt::Debug for ConfinedSectorView<'_> {
 /// Confined-zone width-4 x depth-4 `Sector` 4-Tree (`Send + Sync`, Move-only, redacted `Debug`,
 /// `EA-04` full-buffer `Drop` scrubbing, opaque numeric slot coordinates `0..=3` only).
 pub struct ConfinedSectorTree {
-    nodes: Box<[SectorNode; SECTOR_MAX_NODES]>,
+    nodes: Box<[SectorNode]>,
 }
 
 impl ConfinedSectorTree {
@@ -650,6 +681,15 @@ impl ConfinedSectorTree {
     /// Returns [`ShadowSearchError::SectorCapacityExceeded`] when the target leaf buffer is full.
     pub fn insert_entry(&mut self, entry: SectorEntry) -> Result<SectorCoord, ShadowSearchError> {
         insert_entry_inner(&mut self.nodes, entry)
+    }
+
+    /// Inserts an opaque confined [`SectorEntry`] into its owning leaf, evicting the oldest
+    /// (`lowest fold_epoch`) entry when full (`AUD-33b`, returning only `bool` evicted indicator
+    /// to keep entry payloads confined).
+    #[must_use]
+    pub fn insert_or_evict_oldest(&mut self, entry: SectorEntry) -> (SectorCoord, bool) {
+        let (coord, evicted) = insert_or_evict_oldest_inner(&mut self.nodes, entry);
+        (coord, evicted.is_some())
     }
 
     /// Removes the first confined entry matching `key_digest` and zeroes its slot.
@@ -732,19 +772,14 @@ impl FoldRecord {
     };
 }
 
-fn alloc_boxed_fold_ring() -> Box<[FoldRecord; FOLD_RING_CAPACITY]> {
-    let mut vec = Vec::with_capacity(FOLD_RING_CAPACITY);
-    vec.resize(FOLD_RING_CAPACITY, FoldRecord::ZEROED);
-    match vec.into_boxed_slice().try_into() {
-        Ok(arr) => arr,
-        Err(_) => unreachable!(),
-    }
+fn alloc_boxed_fold_ring() -> Box<[FoldRecord]> {
+    vec![FoldRecord::ZEROED; FOLD_RING_CAPACITY].into_boxed_slice()
 }
 
 /// Public-zone fixed-capacity (`32`) ring buffer of [`FoldRecord`] entries (`Send + Sync`).
 #[derive(Debug)]
 pub struct PublicFoldLog {
-    ring: Box<[FoldRecord; FOLD_RING_CAPACITY]>,
+    ring: Box<[FoldRecord]>,
     write_pos: u8,
     len: u8,
     total_recorded: u64,
@@ -850,7 +885,7 @@ impl Default for PublicFoldLog {
 /// Move-only, redacted `Debug`, `EA-04` full-buffer `Drop` scrubbing, zero conversion to
 /// [`PublicFoldLog`]).
 pub struct ConfinedFoldLog {
-    ring: Box<[FoldRecord; FOLD_RING_CAPACITY]>,
+    ring: Box<[FoldRecord]>,
     write_pos: u8,
     len: u8,
     total_recorded: u64,

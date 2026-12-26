@@ -28,6 +28,10 @@ pub const MAX_MEDIATION_RECURSION: u8 = 1;
 
 const FNV_OFFSET_64: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME_64: u64 = 0x0000_0100_0000_01B3;
+const OVERFLOW_WORDS: usize = 8;
+const OVERFLOW_BIT_MASK: usize = (OVERFLOW_WORDS * 64) - 1;
+const MAX_HAN_BIGRAMS_PER_RUN: usize = 16;
+const MAX_KATAKANA_BIGRAMS_PER_RUN: usize = 12;
 
 #[inline]
 fn fnv1a_64_bytes(seed: u64, bytes: &[u8]) -> u64 {
@@ -40,24 +44,36 @@ fn fnv1a_64_bytes(seed: u64, bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn fnv1a_64_casefold_ascii(bytes: &[u8]) -> u64 {
+fn fnv1a_64_casefold_unicode(text: &str) -> u64 {
     let mut h = FNV_OFFSET_64;
-    for &b in bytes {
-        let folded = b.to_ascii_lowercase();
-        h ^= u64::from(folded);
-        h = h.wrapping_mul(FNV_PRIME_64);
+    let mut utf8_buf = [0u8; 4];
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            h ^= u64::from((ch as u8).to_ascii_lowercase());
+            h = h.wrapping_mul(FNV_PRIME_64);
+        } else {
+            for lower in ch.to_lowercase() {
+                let encoded = lower.encode_utf8(&mut utf8_buf);
+                for &b in encoded.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(FNV_PRIME_64);
+                }
+            }
+        }
     }
     h
 }
 
 #[inline(always)]
-const fn is_forbidden_bidi_or_bom(ch: char) -> bool {
+const fn is_forbidden_control_or_invisible(ch: char) -> bool {
     matches!(
         ch as u32,
         0x0080..=0x009F
+            | 0x00AD
             | 0x061C
-            | 0x200E..=0x200F
-            | 0x202A..=0x202E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060
             | 0x2066..=0x2069
             | 0xFEFF
     )
@@ -69,36 +85,155 @@ const fn is_ascii_del_or_disallowed_ctrl(b: u8) -> bool {
 }
 
 #[inline(always)]
-fn set_overflow_bit(bits: &mut [u64; 4], digest: u64) {
-    let idx = (digest as usize) & 0xFF;
+const fn is_unit_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ',' | ';'
+                | ':'
+                | '.'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '!'
+                | '?'
+                | '"'
+                | '\''
+                | '/'
+                | '\\'
+                | '|'
+                | '='
+                | '+'
+                | '*'
+                | '<'
+                | '>'
+                | '~'
+                | '^'
+                | '`'
+                | '#'
+                | '@'
+                | '&'
+                | '%'
+                | '$'
+                | '-'
+                | '_'
+                | '\u{3000}'
+                | '\u{3001}'
+                | '\u{3002}'
+                | '\u{3008}'..='\u{3011}'
+                | '\u{3014}'..='\u{301B}'
+                | '\u{301C}'
+                | '\u{30FB}'
+                | '\u{2026}'
+                | '\u{FF01}'
+                | '\u{FF08}'
+                | '\u{FF09}'
+                | '\u{FF0C}'
+                | '\u{FF0E}'
+                | '\u{FF1A}'
+                | '\u{FF1B}'
+                | '\u{FF1F}'
+        )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptClass {
+    AsciiAlnum,
+    Hiragana,
+    Katakana,
+    Han,
+    Other,
+}
+
+#[inline(always)]
+const fn classify_script(ch: char) -> ScriptClass {
+    let cp = ch as u32;
+    if ch.is_ascii_alphanumeric() {
+        ScriptClass::AsciiAlnum
+    } else if matches!(cp, 0x3040..=0x309F) {
+        ScriptClass::Hiragana
+    } else if matches!(cp, 0x30A0..=0x30FF | 0xFF66..=0xFF9F) {
+        ScriptClass::Katakana
+    } else if matches!(cp, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
+    {
+        ScriptClass::Han
+    } else {
+        ScriptClass::Other
+    }
+}
+
+#[inline(always)]
+fn set_overflow_bit(bits: &mut [u64; OVERFLOW_WORDS], digest: u64) {
+    let idx = (digest as usize) & OVERFLOW_BIT_MASK;
     bits[idx >> 6] |= 1u64 << (idx & 63);
 }
 
 #[inline(always)]
-const fn popcount_256(bits: [u64; 4]) -> u16 {
-    (bits[0].count_ones() + bits[1].count_ones() + bits[2].count_ones() + bits[3].count_ones())
-        as u16
+const fn has_overflow_bit(bits: [u64; OVERFLOW_WORDS], digest: u64) -> bool {
+    let idx = (digest as usize) & OVERFLOW_BIT_MASK;
+    (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
 }
 
 #[inline(always)]
-const fn bits_and(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
+const fn popcount_overflow(bits: [u64; OVERFLOW_WORDS]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while i < OVERFLOW_WORDS {
+        sum += bits[i].count_ones();
+        i += 1;
+    }
+    sum as u16
 }
 
 #[inline(always)]
-const fn bits_and_not(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [a[0] & !b[0], a[1] & !b[1], a[2] & !b[2], a[3] & !b[3]]
+const fn bits_and(a: [u64; OVERFLOW_WORDS], b: [u64; OVERFLOW_WORDS]) -> [u64; OVERFLOW_WORDS] {
+    let mut out = [0u64; OVERFLOW_WORDS];
+    let mut i = 0usize;
+    while i < OVERFLOW_WORDS {
+        out[i] = a[i] & b[i];
+        i += 1;
+    }
+    out
 }
 
 #[inline(always)]
-const fn bits_or(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+const fn bits_and_not(a: [u64; OVERFLOW_WORDS], b: [u64; OVERFLOW_WORDS]) -> [u64; OVERFLOW_WORDS] {
+    let mut out = [0u64; OVERFLOW_WORDS];
+    let mut i = 0usize;
+    while i < OVERFLOW_WORDS {
+        out[i] = a[i] & !b[i];
+        i += 1;
+    }
+    out
+}
+
+#[inline(always)]
+const fn bits_or(a: [u64; OVERFLOW_WORDS], b: [u64; OVERFLOW_WORDS]) -> [u64; OVERFLOW_WORDS] {
+    let mut out = [0u64; OVERFLOW_WORDS];
+    let mut i = 0usize;
+    while i < OVERFLOW_WORDS {
+        out[i] = a[i] | b[i];
+        i += 1;
+    }
+    out
+}
+
+#[inline]
+fn project_exact_bits<const N: usize>(arr: &[u64; N], len: u8) -> [u64; OVERFLOW_WORDS] {
+    let mut bits = [0u64; OVERFLOW_WORDS];
+    for &h in arr.iter().take(len as usize) {
+        set_overflow_bit(&mut bits, h);
+    }
+    bits
 }
 
 fn insert_sorted_unique<const N: usize>(
     arr: &mut [u64; N],
     len: &mut u8,
-    overflow: &mut [u64; 4],
+    overflow: &mut [u64; OVERFLOW_WORDS],
     val: u64,
 ) {
     let cur = *len as usize;
@@ -121,6 +256,61 @@ fn insert_sorted_unique<const N: usize>(
     }
 }
 
+fn emit_bounded_bigrams<const N: usize>(
+    seg: &str,
+    max_bigrams: usize,
+    exact_units: &mut [u64; N],
+    exact_len: &mut u8,
+    overflow_bits: &mut [u64; OVERFLOW_WORDS],
+) {
+    let char_count = seg.chars().count();
+    if char_count < 3 {
+        return;
+    }
+    let total_pairs = char_count - 1;
+    let stride = if total_pairs > max_bigrams {
+        total_pairs.div_ceil(max_bigrams)
+    } else {
+        1
+    };
+    let mut iter = seg.char_indices();
+    let Some((mut prev_start, _)) = iter.next() else {
+        return;
+    };
+    let mut emitted = 0usize;
+    for (pair_idx, (cur_start, cur_ch)) in iter.enumerate() {
+        let pair_end = cur_start + cur_ch.len_utf8();
+        if pair_idx.is_multiple_of(stride) && emitted < max_bigrams {
+            let bigram = &seg[prev_start..pair_end];
+            let h = fnv1a_64_casefold_unicode(bigram);
+            insert_sorted_unique(exact_units, exact_len, overflow_bits, h);
+            emitted += 1;
+        }
+        prev_start = cur_start;
+    }
+}
+
+fn hash_normalized_lf(raw: &[u8]) -> (u64, u16) {
+    let mut h = FNV_OFFSET_64;
+    let mut norm_len = 0u16;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = if raw[i] == b'\r' {
+            if i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                i += 1;
+            }
+            b'\n'
+        } else {
+            raw[i]
+        };
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME_64);
+        norm_len = norm_len.saturating_add(1);
+        i += 1;
+    }
+    (h, norm_len)
+}
+
 /// Directionless, raw-byte-free projection of a validated UTF-8 fragment (`&[u8]`).
 ///
 /// Carries zero inherent `Anchor`, `Pull`, or `Deny` label; its behavioral orientation is
@@ -133,7 +323,7 @@ pub struct UndirectedFragment {
     unit_count: u16,
     exact_len: u8,
     exact_units: [u64; FRAGMENT_EXACT_UNIT_CAP],
-    overflow_bits: [u64; 4],
+    overflow_bits: [u64; OVERFLOW_WORDS],
 }
 
 impl UndirectedFragment {
@@ -141,8 +331,9 @@ impl UndirectedFragment {
     /// digest and unit-set fingerprint without retaining raw bytes.
     ///
     /// Rejects empty/whitespace-only inputs, inputs exceeding [`MAX_FRAGMENT_BYTES`] (`4,096 B`),
-    /// invalid UTF-8, NUL bytes, disallowed ASCII/C1 control characters, Unicode BiDi override
-    /// controls, and BOM codepoints.
+    /// invalid UTF-8, NUL bytes, disallowed ASCII/C1 control characters, zero-width/invisible
+    /// format controls, Unicode BiDi override controls, and BOM codepoints. Normalizes CRLF/CR
+    /// line endings to LF so Windows and Unix `.txt` inputs hash identically.
     ///
     /// # Errors
     /// Returns [`ShadowSearchError::InvalidFragmentInput`] on any ingress violation.
@@ -159,36 +350,89 @@ impl UndirectedFragment {
             return Err(ShadowSearchError::InvalidFragmentInput);
         };
         for ch in text.chars() {
-            if is_forbidden_bidi_or_bom(ch) {
+            if is_forbidden_control_or_invisible(ch) {
                 return Err(ShadowSearchError::InvalidFragmentInput);
             }
         }
 
         let mut exact_units = [0u64; FRAGMENT_EXACT_UNIT_CAP];
         let mut exact_len = 0u8;
-        let mut overflow_bits = [0u64; 4];
+        let mut overflow_bits = [0u64; OVERFLOW_WORDS];
         let mut unit_count = 0u16;
 
-        for span in text.split(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ';' | ':' | '.' | '(' | ')' | '[' | ']')
-        }) {
+        for span in text.split(is_unit_delimiter) {
             if span.is_empty() {
                 continue;
             }
-            unit_count = unit_count.saturating_add(1);
-            let h = fnv1a_64_casefold_ascii(span.as_bytes());
-            insert_sorted_unique(&mut exact_units, &mut exact_len, &mut overflow_bits, h);
+            // Split each non-delimiter span at script-class transitions (ASCII/Hiragana/Katakana/
+            // Han/Other) to avoid unit explosion on natural Japanese/multilingual prose, then add
+            // bounded bigrams on long continuous Han (>=3) or Katakana (>=5) runs.
+            let mut seg_start = 0usize;
+            let mut cur_class: Option<ScriptClass> = None;
+            for (byte_idx, ch) in span.char_indices() {
+                let next_class = classify_script(ch);
+                if let Some(prev_class) = cur_class
+                    && prev_class != next_class
+                {
+                    let seg = &span[seg_start..byte_idx];
+                    unit_count = unit_count.saturating_add(1);
+                    let h = fnv1a_64_casefold_unicode(seg);
+                    insert_sorted_unique(&mut exact_units, &mut exact_len, &mut overflow_bits, h);
+                    match prev_class {
+                        ScriptClass::Han => emit_bounded_bigrams(
+                            seg,
+                            MAX_HAN_BIGRAMS_PER_RUN,
+                            &mut exact_units,
+                            &mut exact_len,
+                            &mut overflow_bits,
+                        ),
+                        ScriptClass::Katakana if seg.chars().count() >= 5 => emit_bounded_bigrams(
+                            seg,
+                            MAX_KATAKANA_BIGRAMS_PER_RUN,
+                            &mut exact_units,
+                            &mut exact_len,
+                            &mut overflow_bits,
+                        ),
+                        _ => {}
+                    }
+                    seg_start = byte_idx;
+                }
+                cur_class = Some(next_class);
+            }
+            if let Some(last_class) = cur_class {
+                let seg = &span[seg_start..];
+                unit_count = unit_count.saturating_add(1);
+                let h = fnv1a_64_casefold_unicode(seg);
+                insert_sorted_unique(&mut exact_units, &mut exact_len, &mut overflow_bits, h);
+                match last_class {
+                    ScriptClass::Han => emit_bounded_bigrams(
+                        seg,
+                        MAX_HAN_BIGRAMS_PER_RUN,
+                        &mut exact_units,
+                        &mut exact_len,
+                        &mut overflow_bits,
+                    ),
+                    ScriptClass::Katakana if seg.chars().count() >= 5 => emit_bounded_bigrams(
+                        seg,
+                        MAX_KATAKANA_BIGRAMS_PER_RUN,
+                        &mut exact_units,
+                        &mut exact_len,
+                        &mut overflow_bits,
+                    ),
+                    _ => {}
+                }
+            }
         }
         if unit_count == 0 {
             return Err(ShadowSearchError::InvalidFragmentInput);
         }
 
-        let content_digest64 = fnv1a_64_bytes(FNV_OFFSET_64, raw);
+        let (content_digest64, byte_len) = hash_normalized_lf(raw);
         let locality_sig = ((content_digest64 >> 32) ^ (content_digest64 & 0xFFFF_FFFF)) as u32;
         Ok(Self {
             content_digest64,
             locality_sig,
-            byte_len: raw.len() as u16,
+            byte_len,
             unit_count,
             exact_len,
             exact_units,
@@ -259,8 +503,7 @@ struct LaneFeatureSet {
     fragment_count: u8,
     exact_len: u8,
     exact_units: [u64; LANE_EXACT_UNIT_CAP],
-    overflow_bits: [u64; 4],
-    combined_digest64: u64,
+    overflow_bits: [u64; OVERFLOW_WORDS],
 }
 
 impl LaneFeatureSet {
@@ -268,16 +511,24 @@ impl LaneFeatureSet {
         fragment_count: 0,
         exact_len: 0,
         exact_units: [0u64; LANE_EXACT_UNIT_CAP],
-        overflow_bits: [0u64; 4],
-        combined_digest64: FNV_OFFSET_64,
+        overflow_bits: [0u64; OVERFLOW_WORDS],
     };
 
     fn is_mounted(&self) -> bool {
         self.fragment_count > 0
     }
 
+    fn exact_projected_bits(&self) -> [u64; OVERFLOW_WORDS] {
+        project_exact_bits(&self.exact_units, self.exact_len)
+    }
+
+    fn all_projected_bits(&self) -> [u64; OVERFLOW_WORDS] {
+        bits_or(self.overflow_bits, self.exact_projected_bits())
+    }
+
     fn total_feature_mass(&self) -> u16 {
-        u16::from(self.exact_len) + popcount_256(self.overflow_bits)
+        let dedup_overflow = bits_and_not(self.overflow_bits, self.exact_projected_bits());
+        u16::from(self.exact_len) + popcount_overflow(dedup_overflow)
     }
 
     fn contains_exact(&self, h: u64) -> bool {
@@ -286,13 +537,30 @@ impl LaneFeatureSet {
             .is_ok()
     }
 
+    fn contains_exact_or_overflow(&self, h: u64) -> bool {
+        self.contains_exact(h) || has_overflow_bit(self.overflow_bits, h)
+    }
+
+    /// Commutative, mount-order-independent digest derived strictly from the canonical sorted
+    /// feature set and overflow projection (never wiped by `difference()` / `refine_once()`).
+    fn canonical_digest64(&self) -> u64 {
+        let mut h = FNV_OFFSET_64;
+        h = fnv1a_64_bytes(h, &[u8::from(self.is_mounted()), self.exact_len]);
+        for &u in self.exact_units.iter().take(self.exact_len as usize) {
+            h = fnv1a_64_bytes(h, &u.to_le_bytes());
+        }
+        let dedup_overflow = bits_and_not(self.overflow_bits, self.exact_projected_bits());
+        for word in dedup_overflow {
+            h = fnv1a_64_bytes(h, &word.to_le_bytes());
+        }
+        h
+    }
+
     fn mount(&mut self, frag: UndirectedFragment) -> Result<(), ShadowSearchError> {
         if usize::from(self.fragment_count) >= MAX_MOUNT_FRAGMENTS_PER_LANE {
             return Err(ShadowSearchError::NodeBudgetExhausted);
         }
         self.fragment_count += 1;
-        self.combined_digest64 =
-            fnv1a_64_bytes(self.combined_digest64, &frag.content_digest64.to_le_bytes());
         for &h in frag.exact_units.iter().take(frag.exact_len as usize) {
             insert_sorted_unique(
                 &mut self.exact_units,
@@ -309,7 +577,7 @@ impl LaneFeatureSet {
         let mut out = Self::EMPTY;
         out.fragment_count = self.fragment_count;
         for &h in self.exact_units.iter().take(self.exact_len as usize) {
-            if !sub.contains_exact(h) {
+            if !sub.contains_exact_or_overflow(h) {
                 insert_sorted_unique(
                     &mut out.exact_units,
                     &mut out.exact_len,
@@ -318,9 +586,11 @@ impl LaneFeatureSet {
                 );
             }
         }
-        out.overflow_bits = bits_or(
-            out.overflow_bits,
-            bits_and_not(self.overflow_bits, sub.overflow_bits),
+        let sub_all = sub.all_projected_bits();
+        let rem_overflow = bits_and_not(self.overflow_bits, sub_all);
+        out.overflow_bits = bits_and_not(
+            bits_or(out.overflow_bits, rem_overflow),
+            out.exact_projected_bits(),
         );
         out
     }
@@ -328,7 +598,7 @@ impl LaneFeatureSet {
     fn intersection(&self, other: &Self) -> Self {
         let mut out = Self::EMPTY;
         for &h in self.exact_units.iter().take(self.exact_len as usize) {
-            if other.contains_exact(h) {
+            if other.contains_exact_or_overflow(h) {
                 insert_sorted_unique(
                     &mut out.exact_units,
                     &mut out.exact_len,
@@ -337,9 +607,11 @@ impl LaneFeatureSet {
                 );
             }
         }
-        out.overflow_bits = bits_or(
-            out.overflow_bits,
-            bits_and(self.overflow_bits, other.overflow_bits),
+        let other_all = other.all_projected_bits();
+        let ov_hit = bits_and(self.overflow_bits, other_all);
+        out.overflow_bits = bits_and_not(
+            bits_or(out.overflow_bits, ov_hit),
+            out.exact_projected_bits(),
         );
         out
     }
@@ -354,7 +626,10 @@ impl LaneFeatureSet {
                 h,
             );
         }
-        out.overflow_bits = bits_or(out.overflow_bits, other.overflow_bits);
+        out.overflow_bits = bits_and_not(
+            bits_or(out.overflow_bits, other.overflow_bits),
+            out.exact_projected_bits(),
+        );
         out
     }
 }
@@ -387,6 +662,10 @@ pub struct MediationVerdict {
 impl MediationVerdict {
     /// Projects this 3+1 lane mediation verdict into a public [`ObservationSignal`] suitable for
     /// [`crate::PublicShadowTree`] admission and `0x0403` replay.
+    ///
+    /// Guarantees that any non-zero mediation friction or `Anchor ∩ Deny` partial overlap clears
+    /// the default interior deadband (`ExpansionPolicy::DEFAULT.eps_interior_q7`) so hard-deny
+    /// friction is never silently absorbed into `Lacuna::Interior`.
     #[inline]
     #[must_use]
     pub const fn to_observation_signal(self, confidence_q7: u8) -> ObservationSignal {
@@ -395,11 +674,31 @@ impl MediationVerdict {
         } else {
             confidence_q7
         };
-        let observed = self.active_mask != 0 && !matches!(self.mediate_lacuna, Lacuna::Unobserved);
+        let lanes = self.lanes4.lanes();
+        let any_lane_exterior = matches!(lanes[0], Lacuna::Exterior)
+            || matches!(lanes[1], Lacuna::Exterior)
+            || matches!(lanes[2], Lacuna::Exterior)
+            || matches!(lanes[3], Lacuna::Exterior);
+        let observed = self.active_mask != 0
+            && (!matches!(self.mediate_lacuna, Lacuna::Unobserved) || any_lane_exterior);
+        let default_exterior_floor = crate::budget::ExpansionPolicy::DEFAULT.eps_interior_q7 + 1;
+        let conflict_q7 = if self.friction_q7 > 0
+            || matches!(self.mediate_lacuna, Lacuna::Exterior)
+            || any_lane_exterior
+        {
+            let raised = if self.friction_q7 < default_exterior_floor {
+                default_exterior_floor
+            } else {
+                self.friction_q7
+            };
+            if raised > Q7_MAX { Q7_MAX } else { raised }
+        } else {
+            0
+        };
         ObservationSignal {
             locality_sig: self.locality_sig,
             pressure_q15: 0,
-            conflict_q7: self.friction_q7,
+            conflict_q7,
             deficit_q7: 0,
             confidence_q7: conf,
             observed,
@@ -499,6 +798,7 @@ impl LaneMountBoard {
         };
         let mediate_friction_set = pull_denied_overlap.union(&pull_outside_anchor);
 
+        let anchor_denied_mass = anchor_denied_overlap.total_feature_mass();
         let denied_overlap_units = pull_denied_overlap.total_feature_mass();
         let outside_anchor_units = pull_outside_anchor.total_feature_mass();
         let surviving_pull_units = surviving_pull.total_feature_mass();
@@ -507,7 +807,7 @@ impl LaneMountBoard {
         let friction_q7 = if self.pull.is_mounted() {
             let pull_total = self.pull.total_feature_mass();
             if pull_total == 0 {
-                0
+                if anchor_denied_mass > 0 { 1 } else { 0 }
             } else {
                 let scaled = (u32::from(mediate_mass) * u32::from(Q7_MAX)) / u32::from(pull_total);
                 let clamped = if scaled > u32::from(Q7_MAX) {
@@ -515,20 +815,25 @@ impl LaneMountBoard {
                 } else {
                     scaled
                 };
-                // Any non-zero misalignment reports friction >= 1 so Exterior is never rounded to 0.
-                if mediate_mass > 0 && clamped == 0 {
+                // Any non-zero misalignment or Anchor∩Deny overlap reports friction >= 1.
+                if (mediate_mass > 0 || anchor_denied_mass > 0) && clamped == 0 {
                     1
                 } else {
                     clamped as u8
                 }
             }
+        } else if anchor_denied_mass > 0 {
+            let anchor_total = self.anchor.total_feature_mass().max(1);
+            let scaled =
+                (u32::from(anchor_denied_mass) * u32::from(Q7_MAX)) / u32::from(anchor_total);
+            scaled.clamp(1, u32::from(Q7_MAX)) as u8
         } else {
             0
         };
 
         let anchor_lacuna = if !self.anchor.is_mounted() {
             Lacuna::Unobserved
-        } else if anchor_denied_overlap.total_feature_mass() > 0 {
+        } else if anchor_denied_mass > 0 {
             Lacuna::Exterior
         } else {
             Lacuna::Interior
@@ -544,15 +849,19 @@ impl LaneMountBoard {
 
         let deny_lacuna = if !self.deny.is_mounted() {
             Lacuna::Unobserved
-        } else if anchor_denied_overlap.total_feature_mass() > 0 || denied_overlap_units > 0 {
+        } else if anchor_denied_mass > 0 || denied_overlap_units > 0 {
             Lacuna::Exterior
         } else {
             Lacuna::Interior
         };
 
         let mediate_lacuna = if !self.pull.is_mounted() {
-            Lacuna::Unobserved
-        } else if mediate_mass > 0 {
+            if anchor_denied_mass > 0 {
+                Lacuna::Exterior
+            } else {
+                Lacuna::Unobserved
+            }
+        } else if mediate_mass > 0 || anchor_denied_mass > 0 {
             Lacuna::Exterior
         } else if self.anchor.is_mounted() || self.deny.is_mounted() {
             Lacuna::Interior
@@ -583,9 +892,9 @@ impl LaneMountBoard {
         };
 
         let mut sig_h = FNV_OFFSET_64;
-        sig_h = fnv1a_64_bytes(sig_h, &self.anchor.combined_digest64.to_le_bytes());
-        sig_h = fnv1a_64_bytes(sig_h, &self.pull.combined_digest64.to_le_bytes());
-        sig_h = fnv1a_64_bytes(sig_h, &self.deny.combined_digest64.to_le_bytes());
+        sig_h = fnv1a_64_bytes(sig_h, &self.anchor.canonical_digest64().to_le_bytes());
+        sig_h = fnv1a_64_bytes(sig_h, &self.pull.canonical_digest64().to_le_bytes());
+        sig_h = fnv1a_64_bytes(sig_h, &self.deny.canonical_digest64().to_le_bytes());
         sig_h = fnv1a_64_bytes(sig_h, &[lanes4.raw(), recursion_depth]);
         let locality_sig = ((sig_h >> 32) ^ (sig_h & 0xFFFF_FFFF)) as u32;
 

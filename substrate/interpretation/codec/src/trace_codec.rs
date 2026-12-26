@@ -52,6 +52,11 @@ pub const TRACE_NO_SLOT: u8 = 0xFF;
 
 /// Current Level-1 `TraceHeader` schema version (`1`).
 pub const TRACE_HEADER_SCHEMA_V1: u16 = 1;
+/// `TraceHeader` header flag bit `0` (`@40`): public ingress ring wrapped around (`dropped_count > 0`),
+/// indicating retained ingress entries no longer cover step `0` from genesis.
+pub const TRACE_HEADER_FLAG_INGRESS_WRAPPED: u8 = 1 << 0;
+/// Bitmask of all defined `TraceHeader` `@40` flags (`0x01`).
+pub const TRACE_HEADER_KNOWN_FLAGS: u8 = TRACE_HEADER_FLAG_INGRESS_WRAPPED;
 /// Hard ceiling on records carried in one Level-1 trace bundle (`4,096`).
 pub const MAX_LEVEL1_TRACE_RECORDS: usize = 4_096;
 /// Hard ceiling on ingress skeleton entries carried in one Level-1 trace bundle (`4,096`).
@@ -684,7 +689,7 @@ pub fn encode_level1_trace_container(
     bundle: &Level1TraceBundle,
     cipher: &dyn StateSealCipher,
 ) -> Result<Vec<u8>, TraceCodecError> {
-    encode_level1_sections(bundle, &[], cipher)
+    encode_level1_sections(bundle, &[], 0, 0, cipher)
 }
 
 /// Encodes a complete [`Level1ShadowTraceBundle`] (`0x0400..=0x0402` plus optional `0x0403`
@@ -692,23 +697,34 @@ pub fn encode_level1_trace_container(
 /// container.
 ///
 /// Omits `0x0403` when `bundle.shadow_ingress` is empty, producing byte-identical output to
-/// [`encode_level1_trace_container`].
+/// [`encode_level1_trace_container`] when `decay_unit_sec == 0` and `header_flags == 0`.
 ///
 /// # Errors
-/// Returns [`TraceCodecError`] on ceiling overflow, invalid records, broken `0x0402`<->`0x0403`
-/// bijection, or sealing error.
+/// Returns [`TraceCodecError`] on ceiling overflow, invalid header flags, invalid records, broken
+/// `0x0402`<->`0x0403` bijection, or sealing error.
 pub fn encode_level1_shadow_trace_container(
     bundle: &Level1ShadowTraceBundle,
     cipher: &dyn StateSealCipher,
 ) -> Result<Vec<u8>, TraceCodecError> {
-    encode_level1_sections(&bundle.base, &bundle.shadow_ingress, cipher)
+    encode_level1_sections(
+        &bundle.base,
+        &bundle.shadow_ingress,
+        bundle.decay_unit_sec,
+        bundle.header_flags,
+        cipher,
+    )
 }
 
 fn encode_level1_sections(
     bundle: &Level1TraceBundle,
     shadow_ingress: &[ShadowIngressSkeletonEntry],
+    decay_unit_sec: u32,
+    header_flags: u8,
     cipher: &dyn StateSealCipher,
 ) -> Result<Vec<u8>, TraceCodecError> {
+    if (header_flags & !TRACE_HEADER_KNOWN_FLAGS) != 0 {
+        return Err(TraceCodecError::InvalidContainer);
+    }
     if bundle.records.len() > MAX_LEVEL1_TRACE_RECORDS
         || bundle.ingress.len() > MAX_LEVEL1_INGRESS_ENTRIES
         || shadow_ingress.len() > MAX_LEVEL1_INGRESS_ENTRIES
@@ -727,6 +743,8 @@ fn encode_level1_sections(
     hdr[16..24].copy_from_slice(&bundle.critical_overflow_count.to_le_bytes());
     hdr[24..32].copy_from_slice(&bundle.routine_coalesced_count.to_le_bytes());
     hdr[32..36].copy_from_slice(&(shadow_ingress.len() as u32).to_le_bytes());
+    hdr[36..40].copy_from_slice(&decay_unit_sec.to_le_bytes());
+    hdr[40] = header_flags;
 
     let mut rec_bytes = Vec::with_capacity(bundle.records.len() * SHADOW_TRACE_RECORD_BYTES);
     for rec in &bundle.records {
@@ -851,10 +869,13 @@ pub fn decode_level1_shadow_trace_container(
     let schema = u16::from_le_bytes([hdr[0], hdr[1]]);
     let zone_kind = hdr[2];
     let reserved_u8 = hdr[3];
+    let decay_unit_sec = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
+    let header_flags = hdr[40];
     if schema != TRACE_HEADER_SCHEMA_V1
         || zone_kind != 0
         || reserved_u8 != 0
-        || hdr[36..64] != [0u8; 28]
+        || (header_flags & !TRACE_HEADER_KNOWN_FLAGS) != 0
+        || hdr[41..64] != [0u8; 23]
     {
         return Err(TraceCodecError::InvalidContainer);
     }
@@ -928,6 +949,8 @@ pub fn decode_level1_shadow_trace_container(
                 ingress,
             },
             shadow_ingress,
+            decay_unit_sec,
+            header_flags,
         },
         report.computed_hash,
     ))

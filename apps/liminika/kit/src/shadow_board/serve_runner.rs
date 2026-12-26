@@ -153,7 +153,7 @@ impl GatewayHandler for BoundedPureShadowHandler {
             let slot = self.handled_requests.fetch_add(1, Ordering::AcqRel);
             if slot >= limit {
                 self.shutdown.request_shutdown();
-                return responder.send_response_and_close(
+                return responder.send_rejection_and_close(
                     503,
                     "Service Unavailable",
                     "application/json",
@@ -161,8 +161,14 @@ impl GatewayHandler for BoundedPureShadowHandler {
                     br#"{"error":"request_limit_reached"}"#,
                 );
             }
+            let is_final_turn = slot.saturating_add(1) >= limit;
+            if is_final_turn {
+                // AUD-30: Advertise `Connection: close` on the final permitted turn before
+                // triggering shutdown after the response (including SSE) finishes writing.
+                responder.force_connection_close();
+            }
             let res = self.inner.handle(req, responder);
-            if slot.saturating_add(1) >= limit {
+            if is_final_turn {
                 self.shutdown.request_shutdown();
             }
             return res;
@@ -219,16 +225,21 @@ where
         shutdown,
     });
 
-    let stats = serve_gateway_threaded(&port, policy, config.http1_config, Arc::clone(&handler))?;
+    let serve_res =
+        serve_gateway_threaded(&port, policy, config.http1_config, Arc::clone(&handler));
 
-    // Flush any attached cold telemetry sink deterministically after all worker threads joined.
-    handler.inner.with_board(|b| {
+    // AUD-12: Always flush any attached cold telemetry sink after all workers joined, even on
+    // abnormal gateway loop exit.
+    let flush_res = handler.inner.with_board(|b| {
         if let Some(mut sink) = b.take_cold_sink() {
             sink.flush()
         } else {
             Ok(())
         }
-    })??;
+    });
+
+    let stats = serve_res?;
+    flush_res??;
 
     Ok(PureShadowServeOutcome { bound_host, stats })
 }

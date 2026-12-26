@@ -20,8 +20,9 @@ use liminika_codec::{
     Level1ShadowTraceBundle, Level1TraceBundle, LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES,
     RootDomain, ShadowIngressSkeletonEntry, ShadowTraceRecord, SlotKek, StateSealCipher,
     TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
-    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_NO_SLOT, TraceCodecError, TraceProvenanceStatus,
-    decode_level1_shadow_trace_container, load_level2_replay_blob,
+    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT,
+    TraceCodecError, TraceProvenanceStatus, decode_level1_shadow_trace_container,
+    load_level2_replay_blob,
 };
 use liminika_kernel::{KernelInput, StepBudget};
 use liminika_liminal::{Lacuna, SHADOW_MAX_BRANCHES, ShadowStatus};
@@ -39,8 +40,12 @@ const REPLAY_LRU_CAPACITY: usize = 32;
 /// Outcome of a deterministic Level-1 skeleton replay run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Level1ReplayReport {
-    /// `true` iff every replayed [`ShadowTraceRecord`] matched the baseline container bit-for-bit.
+    /// `true` iff every replayed [`ShadowTraceRecord`] matched the baseline container bit-for-bit
+    /// and the recorded ingress history was complete from genesis (`!ingress_history_wrapped`).
     pub deterministic_match: bool,
+    /// `true` iff the source `TraceHeader` signaled `TRACE_HEADER_FLAG_INGRESS_WRAPPED`, meaning
+    /// earliest ingress steps were evicted by ring wrap-around before export.
+    pub ingress_history_wrapped: bool,
     /// Verified structural `public_base_crc32` of the replayed topology.
     pub public_base_crc32: u32,
     /// Authenticated BLAKE3 digest of the Level-1 `LMNK` trace container.
@@ -267,6 +272,8 @@ impl Level1ReplayStep {
                 ingress,
             },
             shadow_ingress,
+            decay_unit_sec: 0,
+            header_flags: 0,
         }
     }
 }
@@ -402,6 +409,7 @@ fn execute_replay_step(
 pub(crate) fn replay_level1_steps_internal(
     bp: &GraphBlueprint,
     steps: &[Level1ReplayStep],
+    decay_unit_sec: DecayUnitSec,
 ) -> Result<(Vec<ShadowTraceRecord>, Vec<DerivationStep>), VerifyError> {
     if steps.is_empty() {
         return Err(VerifyError::EmptyIngress);
@@ -414,7 +422,7 @@ pub(crate) fn replay_level1_steps_internal(
         bp,
         Box::new(NoopStateStore::new()),
         REPLAY_LRU_CAPACITY,
-        DecayUnitSec::DISABLED,
+        decay_unit_sec,
         origin,
     )?;
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
@@ -459,12 +467,15 @@ pub fn replay_level1_skeleton(
     }
 
     let steps = Level1ReplayStep::from_bundle(&bundle)?;
-    let (replayed_records, derivations) = replay_level1_steps_internal(bp, &steps)?;
+    let decay_unit = DecayUnitSec::new(bundle.decay_unit_sec);
+    let ingress_history_wrapped = (bundle.header_flags & TRACE_HEADER_FLAG_INGRESS_WRAPPED) != 0;
+    let (replayed_records, derivations) = replay_level1_steps_internal(bp, &steps, decay_unit)?;
     let first_divergence = find_first_divergence_cell(&bundle.base.records, &replayed_records);
-    let deterministic_match = first_divergence.is_none();
+    let deterministic_match = first_divergence.is_none() && !ingress_history_wrapped;
 
     Ok(Level1ReplayReport {
         deterministic_match,
+        ingress_history_wrapped,
         public_base_crc32: observed_crc,
         level1_blake3: l1_digest,
         steps_replayed: steps.len(),
@@ -505,4 +516,309 @@ pub fn replay_level2_sealed_snapshot(
         other => VerifyError::TraceCodec(other),
     })?;
     Ok((l1_report, snap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liminika_codec::{
+        CryptoError, HashAlgorithm, PageLocator, SpaceBlueprint,
+        encode_level1_shadow_trace_container,
+    };
+    use liminika_kernel::{
+        KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
+        ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    };
+    use liminika_liminal::{
+        LACUNA_CODE_INTERIOR, PORT_OBS_FLAG_VETOED, PolicyTag, PublicShadowFrame,
+        SHADOW_BRANCH_FLAG_VETOED, ScopeFrame, ScopeMasks, ShadowBranch, TemporalKind,
+    };
+
+    struct UnitReplayCipher;
+
+    impl StateSealCipher for UnitReplayCipher {
+        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
+            self.digest_chunks(algo, &[data])
+        }
+
+        fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for chunk in chunks {
+                for &b in *chunk {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+            let mut out = [0u8; 32];
+            for (i, w) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                w.copy_from_slice(&h.wrapping_add(i as u64).to_le_bytes());
+            }
+            out
+        }
+
+        fn seal_aead_in_place(
+            &self,
+            _key: &[u8; 32],
+            _nonce: &[u8; 24],
+            _aad: &[u8],
+            _buffer: &mut [u8],
+        ) -> Result<[u8; 16], CryptoError> {
+            Err(CryptoError::AeadAuthFailed)
+        }
+
+        fn open_aead_in_place(
+            &self,
+            _key: &[u8; 32],
+            _nonce: &[u8; 24],
+            _aad: &[u8],
+            _buffer: &mut [u8],
+            _tag: &[u8; 16],
+        ) -> Result<(), CryptoError> {
+            Err(CryptoError::AeadAuthFailed)
+        }
+    }
+
+    fn minimal_public_blueprint() -> GraphBlueprint {
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+        GraphBlueprint {
+            spaces: vec![SpaceBlueprint {
+                name: "pub_root".to_string(),
+                parents: Vec::new(),
+                required_parent_mask: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x1111_2222,
+                space_tag: 1,
+                topology: topo,
+                bound_specs: [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); 2],
+                residual: ResidualPolicy::new(KernelMode::Residual, 1, 8, 0),
+                page_locator: PageLocator {
+                    blueprint_rel: "pub_root.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: None,
+                absence_mode: None,
+                root_domain: None,
+            }],
+            cross_links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn aud01_port_obs_flag_vetoed_fails_closed_across_live_replay_and_lv0() {
+        let bp = minimal_public_blueprint();
+        let origin = WallClockSec::new(1_770_000_000);
+        let tel = StaticTelemetrySource::new([1_024, 1_024]);
+        let cipher = UnitReplayCipher;
+        let mut rt = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            16,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("rt");
+        let mut veto_in = KernelInput::empty();
+        veto_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b0001,
+            read: 0b0001,
+            write: 0,
+        });
+        veto_in.observations[0].locality_sig = 0x1111_2222;
+        veto_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        veto_in.observations[0].confidence_q7 = 100;
+        veto_in.observations[0].obs_flags = PORT_OBS_FLAG_VETOED;
+
+        let mut clean_in = veto_in;
+        clean_in.observations[0].obs_flags = 0;
+
+        let mut hb = StepBudget::new(6);
+        let out = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &veto_in,
+                            query_sig: 0x1111_2222,
+                            cost: 5,
+                            branch_tag: 0xA001,
+                            masked: false,
+                        }),
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &clean_in,
+                            query_sig: 0x1111_2222,
+                            cost: 10,
+                            branch_tag: 0xA002,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                    ],
+                    required_mask: 0b0001,
+                    telemetry: &tel,
+                    hop_budget: &mut hb,
+                    now_unix_sec: origin.saturating_add_sec(10),
+                },
+                None,
+            )
+            .expect("vetoed required branch step");
+        let lv0_ref = PublicShadowFrame::try_new(
+            [
+                ShadowBranch {
+                    lacuna: Lacuna::Interior,
+                    flags: SHADOW_BRANCH_FLAG_VETOED,
+                    cost: 5,
+                    branch_tag: 0xA001,
+                },
+                ShadowBranch {
+                    lacuna: Lacuna::Interior,
+                    flags: 0,
+                    cost: 10,
+                    branch_tag: 0xA002,
+                },
+                ShadowBranch::inactive(),
+                ShadowBranch::inactive(),
+            ],
+            0b0011,
+            0b0001,
+        )
+        .expect("lv0 ref")
+        .select_best();
+        assert_eq!(out.lifecycle, crate::TxLifecycleState::Disabled);
+        assert!(out.committed_outcome.is_none());
+        assert_eq!(out.verdict.status(), ShadowStatus::Undefined);
+        assert_eq!(out.verdict.status(), lv0_ref.status());
+        assert_eq!(out.verdict.selected_slot(), None);
+        assert_eq!(out.verdict.why_rejected_mask(), lv0_ref.why_rejected_mask());
+
+        let bundle = rt.to_level1_shadow_trace_bundle();
+        let raw = encode_level1_shadow_trace_container(&bundle, &cipher).expect("encode");
+        let rep = replay_level1_skeleton(&bp, &raw, &cipher).expect("replay");
+        assert!(rep.deterministic_match);
+        assert!(!rep.ingress_history_wrapped);
+        assert_eq!(rep.replayed_records, bundle.base.records);
+    }
+
+    #[test]
+    fn aud16c_decay_unit_sec_and_ingress_wrap_flag_roundtrip_and_replay() {
+        let bp = minimal_public_blueprint();
+        let origin = WallClockSec::new(1_770_000_000);
+        let tel = StaticTelemetrySource::new([1_024, 1_024]);
+        let cipher = UnitReplayCipher;
+
+        // 1. Non-zero DecayUnitSec(60) across multi-step absence gap replays bit-for-bit.
+        let mut rt = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            16,
+            DecayUnitSec::new(60),
+            origin,
+        )
+        .expect("rt decay");
+        let mut ext_in = KernelInput::empty();
+        ext_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b0001,
+            read: 0b0001,
+            write: 0,
+        });
+        ext_in.observations[0].locality_sig = 0x1111_2222;
+        ext_in.observations[0].lacuna_code = liminika_liminal::LACUNA_CODE_EXTERIOR;
+        ext_in.observations[0].conflict_q7 = 48;
+        ext_in.observations[0].confidence_q7 = 100;
+
+        for dt in [10u64, 600, 1_800] {
+            let mut hb = StepBudget::new(6);
+            let _ = rt
+                .step_shadow_public(
+                    ShadowStepRequest {
+                        branches: [
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(0),
+                                base_input: &ext_in,
+                                query_sig: 0x1111_2222,
+                                cost: 8,
+                                branch_tag: dt as u32,
+                                masked: false,
+                            }),
+                            None,
+                            None,
+                            None,
+                        ],
+                        required_mask: 0,
+                        telemetry: &tel,
+                        hop_budget: &mut hb,
+                        now_unix_sec: origin.saturating_add_sec(dt),
+                    },
+                    None,
+                )
+                .expect("decay shadow step");
+        }
+        let bundle = rt.to_level1_shadow_trace_bundle();
+        assert_eq!(bundle.decay_unit_sec, 60);
+        assert_eq!(bundle.header_flags, 0);
+        let raw = encode_level1_shadow_trace_container(&bundle, &cipher).expect("encode decay");
+        let rep = replay_level1_skeleton(&bp, &raw, &cipher).expect("replay decay");
+        assert!(rep.deterministic_match);
+        assert!(!rep.ingress_history_wrapped);
+        assert_eq!(rep.replayed_records, bundle.base.records);
+
+        // 2. Ring wrap-around (> 256 steps) latches TRACE_HEADER_FLAG_INGRESS_WRAPPED and prevents
+        //    false deterministic_match claims during genesis replay.
+        let mut rt_wrap = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            16,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("rt wrap");
+        let total_steps = crate::trace::INGRESS_RING_DEFAULT_CAPACITY + 5;
+        for i in 0..total_steps {
+            let mut hb = StepBudget::new(4);
+            let _ = rt_wrap
+                .step_shadow_public(
+                    ShadowStepRequest {
+                        branches: [
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(0),
+                                base_input: &ext_in,
+                                query_sig: 0x1111_2222,
+                                cost: 8,
+                                branch_tag: i as u32,
+                                masked: false,
+                            }),
+                            None,
+                            None,
+                            None,
+                        ],
+                        required_mask: 0,
+                        telemetry: &tel,
+                        hop_budget: &mut hb,
+                        now_unix_sec: origin.saturating_add_sec(5 + i as u64),
+                    },
+                    None,
+                )
+                .expect("wrap step");
+        }
+        let wrap_bundle = rt_wrap.to_level1_shadow_trace_bundle();
+        assert_ne!(
+            wrap_bundle.header_flags & TRACE_HEADER_FLAG_INGRESS_WRAPPED,
+            0
+        );
+        let wrap_raw =
+            encode_level1_shadow_trace_container(&wrap_bundle, &cipher).expect("encode wrap");
+        let wrap_rep = replay_level1_skeleton(&bp, &wrap_raw, &cipher).expect("replay wrap");
+        assert!(wrap_rep.ingress_history_wrapped);
+        assert!(!wrap_rep.deterministic_match);
+    }
 }

@@ -156,6 +156,15 @@ impl ExpansionBudget {
         {
             return Err(ShadowSearchError::InvalidBudget);
         }
+        // AUD-16a: Enforce confined_degraded invariant fail-closed so manual struct literals
+        // cannot bypass non-cached Confined bounds (`width <= 2`, `depth <= 2`, SharedSingleSlot).
+        if self.confined_degraded
+            && (self.width > 2
+                || self.depth > 2
+                || !matches!(self.slot_strategy, SlotStrategy::SharedSingleSlot))
+        {
+            return Err(ShadowSearchError::InvalidBudget);
+        }
         Ok(())
     }
 
@@ -213,6 +222,11 @@ pub const fn derive_expansion_budget(
     {
         return Err(ShadowSearchError::InvalidBudget);
     }
+    if let Some(s) = telemetry.bound_summary
+        && s.min_headroom_q7 > Q7_UNIT
+    {
+        return Err(ShadowSearchError::InvalidBudget);
+    }
 
     let bound_ceiling = match telemetry.bound_summary {
         Some(s) => s.has_ceiling_or_fault(),
@@ -227,19 +241,11 @@ pub const fn derive_expansion_budget(
     // ever fabricating a 0 reading when both are absent.
     let effective_hr: Option<u8> = match (telemetry.observed_headroom_q7, telemetry.bound_summary) {
         (Some(a), Some(s)) => {
-            let b = if s.min_headroom_q7 > Q7_UNIT {
-                Q7_UNIT
-            } else {
-                s.min_headroom_q7
-            };
+            let b = s.min_headroom_q7;
             Some(if a <= b { a } else { b })
         }
         (Some(a), None) => Some(a),
-        (None, Some(s)) => Some(if s.min_headroom_q7 > Q7_UNIT {
-            Q7_UNIT
-        } else {
-            s.min_headroom_q7
-        }),
+        (None, Some(s)) => Some(s.min_headroom_q7),
         (None, None) => None,
     };
 

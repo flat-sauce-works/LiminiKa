@@ -43,6 +43,10 @@ pub enum ShadowBridgeError {
     /// Supplied `target_spaces` slice did not provide a [`SpaceId`] for every active frontier slot
     /// (requires `target_spaces.len() == 1` broadcast or `>= highest_active_slot + 1`).
     TargetSlotCountMismatch,
+    /// An active unmasked frontier candidate carried an empty [`ScopeFrame`] (`active_mask == 0`),
+    /// which would silently drop its port observations (`PORT_OBS_FLAG_VETOED` / `FAULT` / `SECRET`)
+    /// during `Lv.1` sparse scanning (`AUD-16b`).
+    EmptyCandidateScope,
 }
 
 impl fmt::Display for ShadowBridgeError {
@@ -53,6 +57,9 @@ impl fmt::Display for ShadowBridgeError {
             Self::EmptyFrontier => f.write_str("cannot commit an empty shadow frontier"),
             Self::TargetSlotCountMismatch => {
                 f.write_str("target space list does not cover all active frontier slots")
+            }
+            Self::EmptyCandidateScope => {
+                f.write_str("active shadow frontier candidate has an empty port scope mask")
             }
         }
     }
@@ -110,12 +117,18 @@ pub const fn derive_budget_from_whole_view(
     }
 }
 
-fn candidate_to_kernel_input(cand: &FrontierCandidate) -> KernelInput {
+fn candidate_to_kernel_input(cand: &FrontierCandidate) -> Result<KernelInput, ShadowBridgeError> {
     let scope = ScopeFrame::from_masks(ScopeMasks {
         focal: cand.scope.focal_mask,
         read: cand.scope.read_mask,
         write: cand.scope.write_mask,
     });
+    let active_ports = scope.active_mask();
+    // AUD-16b: Fail closed on active unmasked candidates with an empty scope mask so observations
+    // (including PORT_OBS_FLAG_VETOED / FAULT / SECRET) can never be silently dropped by Lv.1.
+    if !cand.is_masked && active_ports == 0 {
+        return Err(ShadowBridgeError::EmptyCandidateScope);
+    }
     let mut obs_flags = 0u8;
     if cand.signal.external_fault {
         obs_flags |= PORT_OBS_FLAG_FAULT;
@@ -137,7 +150,6 @@ fn candidate_to_kernel_input(cand: &FrontierCandidate) -> KernelInput {
         age_epochs: AgeEpochs::ZERO,
     };
     let mut observations = [PortObservation::unobserved(); MAX_PORTS];
-    let active_ports = scope.active_mask();
     let mut p = 0usize;
     while p < MAX_PORTS {
         if ((active_ports >> p) & 1) != 0 {
@@ -145,14 +157,16 @@ fn candidate_to_kernel_input(cand: &FrontierCandidate) -> KernelInput {
         }
         p += 1;
     }
+    // `ObservationSignal` is lane-neutral; supply a uniform base score so `Lv.1` lane selection
+    // differentiates strictly via `LaneSpec::priority_q7`, policy/egress guards, and junctions.
     let lane_score = cand.signal.confidence_q7.min(Q7_MAX);
-    KernelInput {
+    Ok(KernelInput {
         scope,
         observations,
         load_sample_q15: cand.signal.pressure_q15.min(Q15_UNIT),
         lane_scores_q7: [lane_score; MAX_LANES],
         external_fault: cand.signal.external_fault,
-    }
+    })
 }
 
 fn resolve_target_spaces(
@@ -206,7 +220,7 @@ pub fn commit_public_frontier(
     let mut inputs = [KernelInput::empty(); SHADOW_MAX_BRANCHES];
     for (i, slot) in slots.iter().enumerate() {
         if let Some(cand) = slot {
-            inputs[i] = candidate_to_kernel_input(cand);
+            inputs[i] = candidate_to_kernel_input(cand)?;
         }
     }
     let mut branches: [Option<ShadowBranchRequest<'_>>; SHADOW_MAX_BRANCHES] =
@@ -258,7 +272,7 @@ pub fn commit_confined_frontier(
     let mut inputs = [KernelInput::empty(); SHADOW_MAX_BRANCHES];
     for (i, slot) in slots.iter().enumerate() {
         if let Some(cand) = slot {
-            inputs[i] = candidate_to_kernel_input(cand);
+            inputs[i] = candidate_to_kernel_input(cand)?;
         }
     }
     let mut branches: [Option<ShadowBranchRequest<'_>>; SHADOW_MAX_BRANCHES] =

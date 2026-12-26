@@ -29,7 +29,7 @@ use liminika_kit::{
 };
 use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError,
-    LmnkPackageError, MAX_SIMULATION_STEPS, NetError, PagerError, PathGuardError,
+    LmnkPackageError, MAX_SIMULATION_STEPS, NetError, PagerError, PathGuardError, ProcessError,
     RuleTablePartitionSummary, RuntimeError, SlotHookErrorKind, SlotRecoveryAction, SlotSealError,
     SpecCompileFailure, StateStoreError, StorageError, TelemetryScope,
     canonical_lossless_rule_table_summary, digest_to_hex, escape_json,
@@ -157,6 +157,8 @@ pub enum CliError {
     Gateway(GatewayError),
     /// Bounded in-memory simulation or `.lmnkp` public-seal audit detected a violation.
     SimulationFailed(String),
+    /// Non-I/O policy, process-launch, shadow, or future facade rejection (exit code `3`).
+    PolicyRejected(String),
     /// Bounded filesystem or output-stream I/O error.
     Io(String),
 }
@@ -171,7 +173,7 @@ impl CliError {
         match self {
             Self::Usage(_) => 2,
             Self::Io(_) => 1,
-            Self::PathGuard(_) | Self::SimulationFailed(_) => 3,
+            Self::PathGuard(_) | Self::SimulationFailed(_) | Self::PolicyRejected(_) => 3,
             Self::Compile(SpecCompileFailure::Spec { .. }) => 1,
             Self::Compile(_) => 3,
             Self::Integrity(IntegrityError::Io(_) | IntegrityError::RngFailed) => 1,
@@ -199,7 +201,9 @@ impl CliError {
             Self::Gateway(
                 GatewayError::Io(_)
                 | GatewayError::TimedOut
-                | GatewayError::Net(NetError::Io(_) | NetError::ConnectFailed(_)),
+                | GatewayError::Net(
+                    NetError::Io(_) | NetError::ConnectFailed(_) | NetError::DeadlineExceeded,
+                ),
             ) => 1,
             Self::Gateway(_) => 3,
         }
@@ -239,10 +243,13 @@ impl CliError {
             Self::Gateway(
                 GatewayError::Io(_)
                 | GatewayError::TimedOut
-                | GatewayError::Net(NetError::Io(_) | NetError::ConnectFailed(_)),
+                | GatewayError::Net(
+                    NetError::Io(_) | NetError::ConnectFailed(_) | NetError::DeadlineExceeded,
+                ),
             ) => "gateway_io_error",
             Self::Gateway(_) => "gateway_policy_rejected",
             Self::SimulationFailed(_) => "simulation_failed",
+            Self::PolicyRejected(_) => "policy_rejected",
             Self::Io(_) => "io_error",
         }
     }
@@ -271,6 +278,7 @@ impl fmt::Display for CliError {
             Self::Runtime(e) => write!(f, "{e}"),
             Self::Gateway(e) => write!(f, "{e}"),
             Self::SimulationFailed(msg) => write!(f, "simulation verification failed: {msg}"),
+            Self::PolicyRejected(msg) => write!(f, "policy rejected: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }
@@ -299,23 +307,36 @@ impl From<KitError> for CliError {
             KitError::Integrity(e) => Self::Integrity(e),
             KitError::SlotSeal(e) => Self::SlotSeal(e),
             KitError::Storage(e) => Self::Storage(e),
+            KitError::FileLimitExceeded => Self::Storage(StorageError::LimitExceeded),
             KitError::Runtime(e) => Self::Runtime(e),
             KitError::Gateway(e) => Self::Gateway(e),
             KitError::Net(e) => Self::Gateway(GatewayError::Net(e)),
-            KitError::Broadcast(e) => Self::SimulationFailed(e.to_string()),
-            KitError::Verify(e) => Self::SimulationFailed(e.to_string()),
-            KitError::TraceCodec(e) => Self::SimulationFailed(e.to_string()),
+            KitError::Process(ProcessError::SpawnFailed(kind)) => {
+                Self::Io(format!("process spawn failed ({kind:?})"))
+            }
+            KitError::Process(ProcessError::ExitFailed) => {
+                Self::Io("child process exited with non-zero status".to_string())
+            }
+            KitError::Process(e) => Self::PolicyRejected(e.to_string()),
+            KitError::Shadow(e) => Self::PolicyRejected(e.to_string()),
+            KitError::ShadowBridge(e) => Self::PolicyRejected(e.to_string()),
+            KitError::Broadcast(e) => Self::PolicyRejected(e.to_string()),
+            KitError::Verify(e) => Self::PolicyRejected(e.to_string()),
+            KitError::TraceCodec(e) => Self::PolicyRejected(e.to_string()),
             KitError::DistinctPathsRequired => {
                 Self::Usage("target paths must refer to distinct files".to_string())
             }
             KitError::InvalidBlueprintExtension => Self::Usage(format!(
                 "`init` output path must use `.{EXT_BLUEPRINT}` extension"
             )),
+            KitError::Io(kind) => Self::Io(format!("I/O error ({kind:?})")),
+            KitError::InvalidUtf8 => Self::Io(err.to_string()),
             KitError::AlreadyExists => Self::Io(
                 "refusing to overwrite existing target file (pass `--force` to replace)"
                     .to_string(),
             ),
-            other => Self::Io(other.to_string()),
+            // Fail closed on any future `#[non_exhaustive]` KitError variant (never downgrade to 1).
+            other => Self::PolicyRejected(other.to_string()),
         }
     }
 }
@@ -1647,6 +1668,22 @@ mod tests {
         )));
         assert_eq!(runtime_io.exit_code(), 1);
         assert_eq!(runtime_io.error_code(), "runtime_io_error");
+
+        // AUD-17: Policy/limit/process/shadow KitError variants stay exit 3 (never downgraded to 1),
+        // while NetError::DeadlineExceeded maps to transient exit 1.
+        let file_limit = CliError::from(KitError::FileLimitExceeded);
+        assert_eq!(file_limit.exit_code(), 3);
+        let proc_policy = CliError::from(KitError::Process(ProcessError::InvalidPermit));
+        assert!(matches!(proc_policy, CliError::PolicyRejected(_)));
+        assert_eq!(proc_policy.exit_code(), 3);
+        assert_eq!(proc_policy.error_code(), "policy_rejected");
+        let proc_io = CliError::from(KitError::Process(ProcessError::SpawnFailed(
+            std::io::ErrorKind::NotFound,
+        )));
+        assert_eq!(proc_io.exit_code(), 1);
+        let net_deadline = CliError::from(KitError::Net(NetError::DeadlineExceeded));
+        assert_eq!(net_deadline.exit_code(), 1);
+        assert_eq!(net_deadline.error_code(), "gateway_io_error");
 
         let _ = fs::remove_dir_all(&tmp);
     }

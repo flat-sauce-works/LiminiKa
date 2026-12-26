@@ -306,6 +306,8 @@ pub fn plan_partition(
     let mut dropped_count = 0u8;
 
     // Phase A: Mandatory Deny admission (never silently truncated).
+    // If Deny exceeds `budget.deny_reserved`, the overrun consumes general slack first,
+    // preserving `Pull > Mediate` floor priority (`AUD-21`).
     let deny_idx = EffectiveLaneKind::Deny as usize;
     for &item in by_lane[deny_idx].iter().take(lane_lens[deny_idx]) {
         if item.cost > remaining {
@@ -317,19 +319,30 @@ pub fn plan_partition(
         admitted_len += 1;
     }
 
-    // Reserve floor for Mediate if Mediate items are present.
-    let mediate_idx = EffectiveLaneKind::Mediate as usize;
-    let mediate_demand: u32 = by_lane[mediate_idx][..lane_lens[mediate_idx]]
+    // Reserve floor for Pull first (`budget.pull_reserved`), then hold back strictly the
+    // *placeable* Mediate cost within `min(budget.mediate_reserved, remaining - pull_floor)` so
+    // neither a Deny overrun nor an unplaceable oversized Mediate item can starve Pull or leak
+    // holdback to lowest-priority Anchor (`AUD-21`).
+    let pull_idx = EffectiveLaneKind::Pull as usize;
+    let pull_demand: u32 = by_lane[pull_idx][..lane_lens[pull_idx]]
         .iter()
         .fold(0u32, |acc, it| acc.saturating_add(it.cost));
-    let mediate_holdback = if mediate_demand == 0 {
-        0
-    } else {
-        budget.mediate_reserved.min(mediate_demand).min(remaining)
-    };
+    let pull_floor = budget.pull_reserved.min(pull_demand).min(remaining);
 
-    // Phase B: Guaranteed Pull admission (cannot be crowded out by Anchor).
-    let pull_idx = EffectiveLaneKind::Pull as usize;
+    let mediate_idx = EffectiveLaneKind::Mediate as usize;
+    let mediate_floor_cap = budget
+        .mediate_reserved
+        .min(remaining.saturating_sub(pull_floor));
+    let mut mediate_holdback = 0u32;
+    let mut sim_rem = mediate_floor_cap;
+    for &item in by_lane[mediate_idx].iter().take(lane_lens[mediate_idx]) {
+        if item.cost <= sim_rem {
+            sim_rem -= item.cost;
+            mediate_holdback = mediate_holdback.saturating_add(item.cost);
+        }
+    }
+
+    // Phase B: Guaranteed Pull admission (cannot be crowded out by Anchor or unplaceable Mediate).
     let mut pull_cap = remaining.saturating_sub(mediate_holdback);
     for &item in by_lane[pull_idx].iter().take(lane_lens[pull_idx]) {
         if item.cost <= pull_cap {

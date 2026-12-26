@@ -79,6 +79,40 @@ const UNIX_O_NOFOLLOW: i32 = 0x0100;
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0;
 
+#[cfg(target_os = "linux")]
+const UNIX_ELOOP: i32 = 40;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_ELOOP: i32 = 62;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_ELOOP: i32 = 0;
+
+#[cfg(unix)]
+#[inline]
+fn map_unix_open_err(e: std::io::Error) -> StorageError {
+    if UNIX_O_NOFOLLOW != 0 && UNIX_ELOOP != 0 && e.raw_os_error() == Some(UNIX_ELOOP) {
+        return StorageError::PathGuard(PathGuardError::SymlinkComponent { depth: 0 });
+    }
+    StorageError::TransientIo(e.kind())
+}
+
 struct TempFileGuard {
     path: PathBuf,
     armed: bool,
@@ -368,6 +402,9 @@ fn open_regular_file_nofollow(
     #[cfg(not(any(unix, windows)))]
     let open_res = File::open(path);
 
+    #[cfg(unix)]
+    let file = open_res.map_err(map_unix_open_err)?;
+    #[cfg(not(unix))]
     let file = open_res.map_err(|e| StorageError::TransientIo(e.kind()))?;
     let _ = verify_regular_fd_meta(&file, require_owner_only_unix)?;
     Ok(file)
@@ -554,6 +591,9 @@ fn write_temp_and_publish(
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
         hard_link_create_new(&tmp_path, path)?;
+        #[cfg(windows)]
+        let _ = retry_windows_sharing_io(true, || fs::remove_file(&tmp_path));
+        #[cfg(not(windows))]
         let _ = fs::remove_file(&tmp_path);
     } else {
         rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
@@ -757,6 +797,9 @@ fn write_secret_seed_windows(
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
         hard_link_create_new(&tmp_path, path)?;
+        #[cfg(windows)]
+        let _ = retry_windows_sharing_io(true, || fs::remove_file(&tmp_path));
+        #[cfg(not(windows))]
         let _ = fs::remove_file(&tmp_path);
     } else {
         rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
@@ -855,16 +898,19 @@ impl OwnerOnlyAppendFile {
                 acl_enforcer.enforce_owner_only(&tmp_path)?;
                 reject_symlink_or_reparse_at(&tmp_path, 0)?;
                 hard_link_create_new(&tmp_path, path)?;
-                let _ = fs::remove_file(&tmp_path);
+                let _ = retry_windows_sharing_io(true, || fs::remove_file(&tmp_path));
                 guard.disarm();
                 acl_enforcer.verify_owner_only(path)?;
             }
             Err(e) => return Err(StorageError::TransientIo(e.kind())),
         }
 
+        // AUD-28: `share_mode(1)` (FILE_SHARE_READ) permits read-only inspection while blocking
+        // concurrent writers or deletes on Windows.
         let file = retry_windows_sharing_io(true, || {
             OpenOptions::new()
                 .append(true)
+                .share_mode(1)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(path)
         })
@@ -913,8 +959,13 @@ impl OwnerOnlyAppendFile {
                         opts.custom_flags(UNIX_O_NOFOLLOW);
                     }
                 }
-                opts.open(path)
-                    .map_err(|e| StorageError::TransientIo(e.kind()))?
+                #[cfg(unix)]
+                let opened = opts.open(path).map_err(map_unix_open_err)?;
+                #[cfg(not(unix))]
+                let opened = opts
+                    .open(path)
+                    .map_err(|e| StorageError::TransientIo(e.kind()))?;
+                opened
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut opts = OpenOptions::new();
@@ -927,6 +978,9 @@ impl OwnerOnlyAppendFile {
                         opts.custom_flags(UNIX_O_NOFOLLOW);
                     }
                 }
+                #[cfg(unix)]
+                let created = opts.open(path).map_err(map_unix_open_err)?;
+                #[cfg(not(unix))]
                 let created = opts
                     .open(path)
                     .map_err(|err| StorageError::TransientIo(err.kind()))?;
@@ -976,12 +1030,18 @@ impl OwnerOnlyAppendFile {
         if next_total > self.max_bytes {
             return Err(StorageError::LimitExceeded);
         }
-        self.file
-            .write_all(line)
-            .map_err(|e| StorageError::TransientIo(e.kind()))?;
-        self.file
-            .write_all(b"\n")
-            .map_err(|e| StorageError::TransientIo(e.kind()))?;
+        // AUD-18: Single contiguous write_all + rollback & metadata resync on partial I/O error
+        // so NDJSON lines are never split across writes and `bytes_written` never under-accounts.
+        let mut framed = Vec::with_capacity(line.len() + 1);
+        framed.extend_from_slice(line);
+        framed.push(b'\n');
+        if let Err(e) = self.file.write_all(&framed) {
+            let _ = self.file.set_len(self.bytes_written);
+            if let Ok(meta) = self.file.metadata() {
+                self.bytes_written = meta.len();
+            }
+            return Err(StorageError::TransientIo(e.kind()));
+        }
         self.bytes_written = next_total;
         Ok(())
     }

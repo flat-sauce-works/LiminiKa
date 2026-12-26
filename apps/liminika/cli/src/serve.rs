@@ -161,6 +161,11 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
                 telemetry_log = Some(PathBuf::from(val));
             }
             "--telemetry-max-bytes" => {
+                if telemetry_max_bytes.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--telemetry-max-bytes` flag on `serve`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--telemetry-max-bytes <N>`".to_string())
                 })?;
@@ -179,6 +184,11 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
                 telemetry_max_bytes = Some(parsed);
             }
             "--max-requests" => {
+                if max_requests.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--max-requests` flag on `serve`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--max-requests <N>`".to_string())
                 })?;
@@ -193,6 +203,11 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
                 max_requests = Some(parsed);
             }
             "--max-connections" => {
+                if max_connections.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--max-connections` flag on `serve`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--max-connections <N>`".to_string())
                 })?;
@@ -211,6 +226,11 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
                 max_connections = Some(parsed);
             }
             "--max-body-bytes" => {
+                if max_body_bytes.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--max-body-bytes` flag on `serve`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--max-body-bytes <N>`".to_string())
                 })?;
@@ -536,6 +556,45 @@ mod tests {
                 "0",
             ][..],
             &["serve", "--bearer-file", "a.sec", "extra_positional"][..],
+            // AUD-32: Reject duplicate numeric flags cleanly with exit 2.
+            &[
+                "serve",
+                "--bearer-file",
+                "a.sec",
+                "--max-requests",
+                "1",
+                "--max-requests",
+                "2",
+            ][..],
+            &[
+                "serve",
+                "--bearer-file",
+                "a.sec",
+                "--max-connections",
+                "2",
+                "--max-connections",
+                "4",
+            ][..],
+            &[
+                "serve",
+                "--bearer-file",
+                "a.sec",
+                "--max-body-bytes",
+                "1024",
+                "--max-body-bytes",
+                "2048",
+            ][..],
+            &[
+                "serve",
+                "--bearer-file",
+                "a.sec",
+                "--telemetry-log",
+                "t.ndjson",
+                "--telemetry-max-bytes",
+                "1024",
+                "--telemetry-max-bytes",
+                "2048",
+            ][..],
         ] {
             let err =
                 parse_cli_args(bad.iter().copied()).expect_err("must reject invalid serve args");

@@ -117,8 +117,14 @@ pub fn format_hotspots(repo_root: &Path, tree: &RepoTree) -> String {
     let test_pct = format_ratio_pct(test_total, system_prod_loc);
     out.push_str(&format!(
         "  */tests/*.rs: {test_total} / {test_cap} lines ({test_pct}; \
-         max(floor {MIN_INTEGRATION_TEST_LINES_FLOOR}, {MAX_INTEGRATION_TEST_LINES_PCT}%))\n"
+         advisory reference max(floor {MIN_INTEGRATION_TEST_LINES_FLOOR}, \
+         {MAX_INTEGRATION_TEST_LINES_PCT}%), never fails --check)\n"
     ));
+    if let Some(advisory) =
+        crate::gates::format_integration_test_line_advisory(test_total, system_prod_loc)
+    {
+        out.push_str(&format!("  Note: {advisory}\n"));
+    }
 
     let mut folding_advisories: Vec<(usize, usize, &str)> = rows
         .iter()

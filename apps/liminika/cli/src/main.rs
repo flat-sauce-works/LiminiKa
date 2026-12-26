@@ -17,9 +17,52 @@ use std::process::ExitCode;
 
 use liminika_cli::{CliError, format_cli_error_json, run_cli_args};
 
+fn detect_json_flag(args: &[String]) -> bool {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+        if matches!(
+            arg.as_str(),
+            "--out"
+                | "-o"
+                | "--bind"
+                | "--bearer-file"
+                | "--generate-bearer-file"
+                | "--ablation"
+                | "--telemetry-log"
+                | "--telemetry-max-bytes"
+                | "--max-requests"
+                | "--max-connections"
+                | "--max-body-bytes"
+                | "--key"
+                | "--pubkey"
+                | "--sig"
+                | "--secret"
+                | "--public"
+                | "--state-root"
+                | "--steps"
+                | "--seed"
+                | "--lru"
+                | "--base"
+        ) {
+            skip_next = true;
+        }
+    }
+    false
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let json_mode = args.iter().any(|a| a == "--json");
+    let json_mode = detect_json_flag(&args);
     let mut stdout = io::stdout().lock();
     match run_cli_args(&args, &mut stdout) {
         Ok(()) => ExitCode::SUCCESS,

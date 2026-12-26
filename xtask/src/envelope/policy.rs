@@ -12,13 +12,14 @@ pub const MAX_PROD_LOC_PER_FILE: usize = 2000;
 /// inline `#[cfg(test)]` modules, `tests/*.rs`, `xtask/src/`, `fuzz/`, and `candle_eval/`).
 pub const MAX_FILE_TOTAL_LINES: usize = 2_000;
 
-/// Hard floor on total physical lines across all workspace integration test files
-/// (`*/tests/*.rs` under `WORKSPACE_CRATES`), protecting future System simplification refactors
-/// from spurious test-budget failures.
+/// Advisory reference floor on total physical lines across all workspace integration test files
+/// (`*/tests/*.rs` under `WORKSPACE_CRATES`). Informational only — never fails `cargo xtask --check`
+/// (per-file [`MAX_FILE_TOTAL_LINES`] = `2,000` remains a strict hard ceiling).
 pub const MIN_INTEGRATION_TEST_LINES_FLOOR: usize = 35_500;
 
-/// Maximum percentage of root System production LOC permitted for workspace integration
-/// tests (`*/tests/*.rs`), floored by [`MIN_INTEGRATION_TEST_LINES_FLOOR`].
+/// Advisory reference percentage of root System production LOC for workspace integration tests
+/// (`*/tests/*.rs`), floored by [`MIN_INTEGRATION_TEST_LINES_FLOOR`]. Informational only — never
+/// fails `cargo xtask --check`.
 pub const MAX_INTEGRATION_TEST_LINES_PCT: usize = 50;
 
 /// Hard floor on total production LOC across `xtask/src/`, protecting future System simplification

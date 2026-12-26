@@ -16,8 +16,8 @@ use crate::gateway::GatewayError;
 use crate::gateway::port::InboundStream;
 use crate::gateway::security::{
     AuthorizedRequestGuard, ConfinedByteBuffer, InboundRequestMeta, InboundSecurityPolicy,
-    MANDATORY_SECURITY_HEADERS, is_rfc9110_tchar, validate_outbound_header, validate_sse_data,
-    validate_sse_label,
+    MANDATORY_SECURITY_HEADERS, is_rfc9110_tchar, validate_outbound_header,
+    validate_outbound_header_value, validate_sse_data, validate_sse_label,
 };
 
 /// Default maximum request-line length in bytes (`2 KiB`).
@@ -216,9 +216,35 @@ pub struct GatewayResponder<'a, S: InboundStream> {
     method: HttpMethod,
     committed: bool,
     force_close: bool,
+    marked_rejection: bool,
 }
 
 impl<'a, S: InboundStream> GatewayResponder<'a, S> {
+    /// Forces `Connection: close` on the response committed by this responder without emitting a
+    /// response yet (used e.g. on the final turn before bounded `--max-requests` shutdown, AUD-30).
+    #[inline]
+    pub fn force_connection_close(&mut self) {
+        self.allow_keepalive = false;
+        self.force_close = true;
+    }
+
+    /// Writes a fail-closed rejection response with `Connection: close` and accounts it under
+    /// `rejections_emitted` rather than `requests_handled` (`AUD-30`).
+    ///
+    /// # Errors
+    /// Returns [`GatewayError`] on double commit, header injection, timeout, or I/O error.
+    pub fn send_rejection_and_close(
+        &mut self,
+        status: u16,
+        reason: &str,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<(), GatewayError> {
+        self.marked_rejection = true;
+        self.send_response_and_close(status, reason, content_type, extra_headers, body)
+    }
+
     /// Writes one fixed-length HTTP/1.1 response with mandatory security headers and exact
     /// `Content-Length` framing.
     ///
@@ -240,7 +266,10 @@ impl<'a, S: InboundStream> GatewayResponder<'a, S> {
             return Err(GatewayError::HeaderInjection);
         }
         validate_sse_label(reason)?;
-        validate_outbound_header("Content-Type", content_type)?;
+        if content_type.is_empty() {
+            return Err(GatewayError::HeaderInjection);
+        }
+        validate_outbound_header_value(content_type)?;
         for &(name, value) in extra_headers {
             validate_outbound_header(name, value)?;
         }
@@ -388,16 +417,43 @@ pub fn serve_http1_connection<S: InboundStream, H: GatewayHandler>(
     config: Http1Config,
     handler: &H,
 ) -> Result<ConnectionSummary, GatewayError> {
+    let mut summary = ConnectionSummary {
+        requests_handled: 0,
+        rejections_emitted: 0,
+    };
+    serve_http1_connection_inner(stream, policy, config, handler, &mut summary)?;
+    Ok(summary)
+}
+
+/// Runs [`serve_http1_connection`] while always preserving completed Keep-Alive counts even when a
+/// subsequent turn terminates with a handler or transport error (`AUD-30`).
+pub(crate) fn serve_http1_connection_keep_stats<S: InboundStream, H: GatewayHandler>(
+    stream: &mut S,
+    policy: &InboundSecurityPolicy,
+    config: Http1Config,
+    handler: &H,
+) -> ConnectionSummary {
+    let mut summary = ConnectionSummary {
+        requests_handled: 0,
+        rejections_emitted: 0,
+    };
+    let _ = serve_http1_connection_inner(stream, policy, config, handler, &mut summary);
+    summary
+}
+
+fn serve_http1_connection_inner<S: InboundStream, H: GatewayHandler>(
+    stream: &mut S,
+    policy: &InboundSecurityPolicy,
+    config: Http1Config,
+    handler: &H,
+    summary: &mut ConnectionSummary,
+) -> Result<(), GatewayError> {
     let keepalive_cap = config.clamped_keepalive_cap();
     let header_cap = config
         .max_header_block_bytes
         .clamp(256, DEFAULT_MAX_HEADER_BLOCK_BYTES * 4);
     let mut header_buf = ConfinedByteBuffer::with_capacity(header_cap.min(2_048));
     let mut body_buf = ConfinedByteBuffer::with_capacity(0);
-    let mut summary = ConnectionSummary {
-        requests_handled: 0,
-        rejections_emitted: 0,
-    };
 
     for turn_idx in 0..keepalive_cap {
         header_buf.scrub_and_reset();
@@ -416,6 +472,11 @@ pub fn serve_http1_connection<S: InboundStream, H: GatewayHandler>(
                 break;
             }
             Err(GatewayError::TimedOut) => {
+                // AUD-29: Idle Keep-Alive connections (turn_idx > 0 with 0 bytes received) close
+                // cleanly without emitting a spurious `408 Request Timeout`.
+                if turn_idx > 0 && header_buf.is_empty() {
+                    break;
+                }
                 let _ = write_error_and_close(stream, 408, "Request Timeout");
                 summary.rejections_emitted += 1;
                 break;
@@ -473,29 +534,39 @@ pub fn serve_http1_connection<S: InboundStream, H: GatewayHandler>(
             let is_last_allowed_turn = turn_idx + 1 >= keepalive_cap;
             let allow_keepalive = !parsed.client_wants_close && !is_last_allowed_turn;
 
-            let (handler_res, committed, force_close) = body_buf.with_bytes(|body_slice| {
-                let req = GatewayRequest {
-                    method: parsed.method,
-                    target: parsed.target,
-                    body: body_slice,
-                    auth_guard,
-                };
-                let mut responder = GatewayResponder {
-                    stream,
-                    allow_keepalive,
-                    method: parsed.method,
-                    committed: false,
-                    force_close: false,
-                };
-                let res = handler.handle(&req, &mut responder);
-                (res, responder.committed, responder.force_close)
-            });
+            let (handler_res, committed, force_close, marked_rejection) =
+                body_buf.with_bytes(|body_slice| {
+                    let req = GatewayRequest {
+                        method: parsed.method,
+                        target: parsed.target,
+                        body: body_slice,
+                        auth_guard,
+                    };
+                    let mut responder = GatewayResponder {
+                        stream,
+                        allow_keepalive,
+                        method: parsed.method,
+                        committed: false,
+                        force_close: false,
+                        marked_rejection: false,
+                    };
+                    let res = handler.handle(&req, &mut responder);
+                    (
+                        res,
+                        responder.committed,
+                        responder.force_close,
+                        responder.marked_rejection,
+                    )
+                });
 
             match handler_res {
                 Ok(()) => {
                     if !committed {
                         let _ = write_error_and_close(stream, 500, "Internal Server Error");
                         return Ok(TurnStep::ClosedUncommitted);
+                    }
+                    if marked_rejection {
+                        return Ok(TurnStep::Rejected);
                     }
                     let should_close = !allow_keepalive || force_close;
                     Ok(TurnStep::Handled { should_close })
@@ -531,7 +602,7 @@ pub fn serve_http1_connection<S: InboundStream, H: GatewayHandler>(
 
     header_buf.scrub_and_reset();
     body_buf.scrub_and_reset();
-    Ok(summary)
+    Ok(())
 }
 
 enum TurnStep {
@@ -706,7 +777,10 @@ fn parse_http1_headers(raw: &[u8], config: Http1Config) -> Result<ParsedHeaders<
             if content_length.is_some() {
                 return Err(GatewayError::MalformedRequest);
             }
-            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+            if val.is_empty()
+                || !val.bytes().all(|b| b.is_ascii_digit())
+                || (val.len() > 1 && val.starts_with('0'))
+            {
                 return Err(GatewayError::MalformedRequest);
             }
             let parsed_len = val
@@ -757,6 +831,11 @@ fn write_error_and_close<W: Write>(
 ) -> Result<(), GatewayError> {
     let mut head =
         format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n");
+    if status == 401 {
+        head.push_str("WWW-Authenticate: Bearer\r\n");
+    } else if status == 405 {
+        head.push_str("Allow: GET, POST, HEAD\r\n");
+    }
     for &(k, v) in MANDATORY_SECURITY_HEADERS {
         head.push_str(k);
         head.push_str(": ");

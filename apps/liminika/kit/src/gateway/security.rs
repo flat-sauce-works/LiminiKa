@@ -282,14 +282,16 @@ impl fmt::Display for ExpectedLoopbackHost {
 /// }
 /// ```
 pub struct ConfinedBearerToken {
-    bytes: Vec<u8>,
+    bytes: [u8; MAX_BEARER_TOKEN_BYTES],
+    len: usize,
 }
 
 impl ConfinedBearerToken {
     /// Constructs a validated [`ConfinedBearerToken`] from owned UTF-8/ASCII token bytes
     /// (`1..=MAX_BEARER_TOKEN_BYTES`, visible ASCII `0x21..=0x7E` only).
     ///
-    /// On rejection, scrubs `bytes` across its full allocation capacity before returning.
+    /// Copies the validated secret into a fixed-length stack/struct buffer and immediately scrubs
+    /// the caller's `Vec<u8>` across its full allocation capacity on both success and failure.
     ///
     /// # Errors
     /// Returns [`GatewayError::InvalidBearerToken`] on empty, oversized, whitespace, CR/LF, NUL,
@@ -302,7 +304,11 @@ impl ConfinedBearerToken {
             scrub_vec_capacity(&mut bytes);
             return Err(GatewayError::InvalidBearerToken);
         }
-        Ok(Self { bytes })
+        let mut fixed = [0u8; MAX_BEARER_TOKEN_BYTES];
+        let len = bytes.len();
+        fixed[..len].copy_from_slice(&bytes);
+        scrub_vec_capacity(&mut bytes);
+        Ok(Self { bytes: fixed, len })
     }
 
     /// Constructs a validated [`ConfinedBearerToken`] from a `&str` slice.
@@ -314,18 +320,18 @@ impl ConfinedBearerToken {
     }
 
     /// Compares `candidate` against the stored secret in fixed-iteration constant time without
-    /// short-circuiting on length mismatch or byte divergence.
+    /// short-circuiting or secret-length branching (`AUD-34`).
     #[must_use]
     pub fn verify_raw_token(&self, candidate: &[u8]) -> bool {
-        let expected = self.bytes.as_slice();
-        let expected_len = expected.len();
+        let expected_len = self.len;
         let cand_len = candidate.len();
         let mut diff: usize = expected_len ^ cand_len;
 
-        // Always scan MAX_BEARER_TOKEN_BYTES iterations so branch/loop count never leaks length.
+        // Always scan MAX_BEARER_TOKEN_BYTES iterations reading `self.bytes[i]` unconditionally
+        // (zero-padded past `self.len`) so secret length never controls a branch.
         let mut i = 0usize;
         while i < MAX_BEARER_TOKEN_BYTES {
-            let e = if i < expected_len { expected[i] } else { 0 };
+            let e = self.bytes[i];
             let c = if i < cand_len { candidate[i] } else { 0 };
             diff |= usize::from(e ^ c);
             i += 1;
@@ -360,7 +366,9 @@ impl fmt::Debug for ConfinedBearerToken {
 
 impl Drop for ConfinedBearerToken {
     fn drop(&mut self) {
-        scrub_vec_capacity(&mut self.bytes);
+        scrub_bytes(&mut self.bytes);
+        self.len = 0;
+        let _ = black_box(self.len);
     }
 }
 
@@ -622,8 +630,23 @@ pub const fn is_rfc9110_tchar(b: u8) -> bool {
     )
 }
 
+/// Validates an outbound HTTP header value against CR, LF, NUL, and forbidden control bytes.
+///
+/// # Errors
+/// Returns [`GatewayError::HeaderInjection`] if `value` contains disallowed control bytes.
+pub(crate) fn validate_outbound_header_value(value: &str) -> Result<(), GatewayError> {
+    if value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F)
+    {
+        return Err(GatewayError::HeaderInjection);
+    }
+    Ok(())
+}
+
 /// Validates an application-supplied outbound HTTP header name and value against CR/LF/NUL
-/// injection, invalid `tchar` names, forbidden control bytes, and security-header overrides.
+/// injection, invalid `tchar` names, forbidden control bytes, and security/framing header
+/// overrides (including `Content-Type`, `AUD-31`).
 ///
 /// # Errors
 /// Returns [`GatewayError::HeaderInjection`] if validation fails.
@@ -631,14 +654,10 @@ pub fn validate_outbound_header(name: &str, value: &str) -> Result<(), GatewayEr
     if name.is_empty() || !name.bytes().all(is_rfc9110_tchar) {
         return Err(GatewayError::HeaderInjection);
     }
-    if value
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F)
-    {
-        return Err(GatewayError::HeaderInjection);
-    }
-    // Forbid handlers from overriding security, framing, or CORS headers.
+    validate_outbound_header_value(value)?;
+    // Forbid handlers from overriding security, framing, Content-Type, or CORS headers.
     let reserved = name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("content-type")
         || name.eq_ignore_ascii_case("transfer-encoding")
         || name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("x-content-type-options")
@@ -738,7 +757,12 @@ mod tests {
         assert!(tok.verify_authorization_header(Some("Bearer canary-bearer-xyz")));
         assert!(!tok.verify_authorization_header(None));
         assert!(!tok.verify_authorization_header(Some("Basic Zm9vOmJhcg==")));
-        scrub_vec_capacity(&mut tok.bytes);
-        assert!(tok.bytes.is_empty());
+        assert_eq!(
+            validate_outbound_header("Content-Type", "text/html"),
+            Err(GatewayError::HeaderInjection)
+        );
+        scrub_bytes(&mut tok.bytes);
+        tok.len = 0;
+        assert!(tok.bytes.iter().all(|&b| b == 0));
     }
 }

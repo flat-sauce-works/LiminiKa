@@ -17,7 +17,7 @@ use liminika_liminal::{
     Action, BoundaryPulse, CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_NONE,
     CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
     LACUNA_CODE_UNOBSERVED, Lacuna, LogicalEpoch, MAX_PORTS, MAX_TAG_CLAUSES,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_BOUND_CEILING,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_VETOED, PULSE_FLAG_BOUND_CEILING,
     PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT,
     PULSE_FLAG_FAULT, PULSE_FLAG_JUNCTION_ACTIVE, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
     PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED, PULSE_FLAG_TIMELESS,
@@ -538,6 +538,7 @@ pub fn step_kernel_validated(
     let mut turn_restrict_bits = 0u8;
     let mut folded_lacuna = Lacuna::Unobserved;
     let mut any_fault = false;
+    let mut any_obs_vetoed = false;
     let mut peak_conflict_q7 = 0u8;
     let mut peak_confidence_q7 = 0u8;
     let mut peak_pressure_q15 = input.load_sample_q15;
@@ -577,6 +578,9 @@ pub fn step_kernel_validated(
         if ((input.scope.read_mask >> p) & 1) != 0 || lac.observed() {
             turn_taint_tags = turn_taint_tags.union(merged_tag);
             turn_restrict_bits |= merged_res;
+        }
+        if (obs.obs_flags & PORT_OBS_FLAG_VETOED) != 0 {
+            any_obs_vetoed = true;
         }
         if obs.is_fault() {
             any_fault = true;
@@ -793,6 +797,7 @@ pub fn step_kernel_validated(
         && emitted_residual_q7 == 0
         && !turn_taint_vetoed
         && !scope_blocks_egress
+        && !any_obs_vetoed
         && (turn_taint_tags.raw() == 0 || !policy.junction_policy.is_vetoed(turn_taint_tags))
         && !has_clock_drift
         && (topology.flags & TOPOLOGY_FLAG_ALLOW_BYPASS) != 0
@@ -917,6 +922,7 @@ pub fn step_kernel_validated(
 
     let any_veto = turn_taint_vetoed
         || scope_blocks_egress
+        || any_obs_vetoed
         || lane.policy_report.is_vetoed()
         || lane.dropped_clause_mask != 0
         || lane.dropped_tag_violation_mask != 0
@@ -931,6 +937,7 @@ pub fn step_kernel_validated(
     // additionally revoked unconditionally on untrusted or ephemeral turn provenance.
     let turn_revoked = turn_taint_vetoed
         || scope_blocks_egress
+        || any_obs_vetoed
         || lane.policy_report.is_vetoed()
         || !lane.drop_res.feasible;
     let blocked_ports = lane.drop_res.egress_blocked_mask;
@@ -1930,5 +1937,17 @@ mod tests {
         assert_ne!(d_taint.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
         assert!(!d_taint.lane.is_selected() && d_taint.action_clearance().is_none());
         assert!(d_taint.commit_clearance().is_none());
+
+        // AUD-01: PORT_OBS_FLAG_VETOED propagates PULSE_FLAG_POLICY_VETO, blocks nominal bypass,
+        // and revokes all clearances without misclassifying as stage-2 TagClause turn_taint_vetoed.
+        let mut in_obs_veto = in_ok;
+        in_obs_veto.observations[0].obs_flags |= PORT_OBS_FLAG_VETOED;
+        let d_obs_veto = step_fresh(&topo, &policy, &in_obs_veto);
+        assert!(!d_obs_veto.turn_taint_vetoed);
+        assert!(!d_obs_veto.early_nominal_return);
+        assert_ne!(d_obs_veto.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert_eq!(d_obs_veto.pulse.trigger_code, PULSE_TRIGGER_POLICY_VETO);
+        assert!(d_obs_veto.action_clearance().is_none());
+        assert!(d_obs_veto.commit_clearance().is_none());
     }
 }

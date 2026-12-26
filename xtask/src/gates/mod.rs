@@ -48,6 +48,7 @@ use self::integrity_audit::{
 };
 pub use self::passport::check_single_crate;
 use self::passport::check_workspace_passports;
+pub use self::purity::format_integration_test_line_advisory;
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
 use self::tree_audit::{
     check_bidirectional_tree_envelope_parity, check_workspace_metadata_and_ci_parity,

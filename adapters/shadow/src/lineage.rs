@@ -246,6 +246,18 @@ pub struct SealedConstraintHandle {
 }
 
 impl SealedConstraintHandle {
+    /// Zeroed inert handle used strictly for deterministic `EA-04` `Option` payload scrubbing on
+    /// [`crate::ConfinedShadowTree::drop`].
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn zeroed_for_scrub() -> Self {
+        Self {
+            handle_id: 0,
+            scope_digest: 0,
+            policy_tag: 0,
+        }
+    }
+
     /// Mints an opaque initial constraint handle strictly from a trusted internal origin.
     ///
     /// # Errors

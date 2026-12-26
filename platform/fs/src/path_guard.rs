@@ -534,7 +534,8 @@ pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardErro
 }
 
 /// Returns `true` when `a` and `b` refer to the same existing filesystem object (Unix `(dev, ino)`
-/// identity check; `false` on platforms without inode identity or when either path does not exist).
+/// identity check; Windows zero-`unsafe` MSRV-compatible `share_mode(0)` FCB exclusivity probe for
+/// NTFS hardlink aliasing; `false` when either path does not exist or is non-regular).
 #[must_use]
 pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
@@ -545,7 +546,46 @@ pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+            return false;
+        };
+        if is_symlink_or_reparse_point(&ma)
+            || is_symlink_or_reparse_point(&mb)
+            || !ma.file_type().is_file()
+            || !mb.file_type().is_file()
+            || ma.len() != mb.len()
+        {
+            return false;
+        }
+        let open_exclusive_read = |p: &Path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(p)
+        };
+        let Ok(hold_a) = open_exclusive_read(a) else {
+            return false;
+        };
+        let blocked_while_held = matches!(
+            open_exclusive_read(b),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+        );
+        drop(hold_a);
+        if !blocked_while_held {
+            return false;
+        }
+        // Confirm `b` opens cleanly once `hold_a` is released to rule out unrelated external locks.
+        open_exclusive_read(b).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (a, b);
         false
@@ -983,5 +1023,29 @@ mod tests {
             ));
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn aud28_same_existing_file_identity_detects_hardlink_aliasing_and_separates_distinct_files() {
+        let base =
+            std::env::temp_dir().join(format!("liminika_pg_aud28_hl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create dir");
+        let file_a = base.join("a.bin");
+        let file_b = base.join("b.bin");
+        let hard_a = base.join("a_hardlink.bin");
+        fs::write(&file_a, b"identical-content-1234").expect("write a");
+        fs::write(&file_b, b"identical-content-1234").expect("write b");
+
+        // Distinct files with identical length & bytes MUST NOT alias.
+        assert!(!same_existing_file_identity(&file_a, &file_b));
+        assert!(are_distinct_output_paths(&file_a, &file_b).expect("distinct"));
+
+        // Hardlink alias MUST be detected on both Unix (dev, ino) and Windows (share_mode(0) FCB).
+        if fs::hard_link(&file_a, &hard_a).is_ok() {
+            assert!(same_existing_file_identity(&file_a, &hard_a));
+            assert!(!are_distinct_output_paths(&file_a, &hard_a).expect("aliased"));
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

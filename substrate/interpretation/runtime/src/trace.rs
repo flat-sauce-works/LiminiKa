@@ -258,18 +258,23 @@ impl PublicTraceStore {
         }
     }
 
-    /// Packages retained public trace records, `0x0402` ingress skeleton entries, and paired
-    /// `0x0403` width-4 public shadow ingress entries into a complete [`Level1ShadowTraceBundle`].
+    /// Packages retained public trace records, `0x0402` ingress skeleton entries, paired `0x0403`
+    /// width-4 public shadow ingress entries, and `TraceHeader` replay metadata into a complete
+    /// [`Level1ShadowTraceBundle`].
     #[must_use]
     pub fn to_level1_shadow_bundle(
         &self,
         public_base_crc32: u32,
         ingress: Vec<IngressSkeletonEntry>,
         shadow_ingress: Vec<ShadowIngressSkeletonEntry>,
+        decay_unit_sec: u32,
+        header_flags: u8,
     ) -> Level1ShadowTraceBundle {
         Level1ShadowTraceBundle {
             base: self.to_level1_bundle(public_base_crc32, ingress),
             shadow_ingress,
+            decay_unit_sec,
+            header_flags,
         }
     }
 }

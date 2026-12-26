@@ -6,7 +6,7 @@
 //! (`0` scalar weight coefficients, `0` floats, `0` `Confined` mixing, deterministic total-order
 //! tie-break, direct bridge to [`ExternalScoreSlot`]).
 
-use liminika_liminal::{Lacuna, Q7_UNIT};
+use liminika_liminal::{Lacuna, Q7_MAX, Q7_UNIT};
 
 use crate::error::ShadowSearchError;
 use crate::signal::{ExternalScoreSlot, ObservationSignal};
@@ -119,8 +119,12 @@ impl TukeySummary {
     /// Classifies `value` against exact Tukey `1.5 * IQR` fences using widened `i128` arithmetic
     /// (`0` floats, `0` division, `0` rounding loss):
     /// - `sample_count < 4` => [`TukeyClassification::Warmup`]
-    /// - `iqr_x2 == 0`: `2 * value == q2_x2` => [`TukeyClassification::InFence`], else
-    ///   [`TukeyClassification::ZeroIqrGuarded`]
+    /// - `iqr_x2 == 0`:
+    ///   - `2 * value == q2_x2` => [`TukeyClassification::InFence`]
+    ///   - `|2 * value - q2_x2| <= max(4, |q2_x2| / 4)` => [`TukeyClassification::ZeroIqrGuarded`]
+    ///     (suppresses 1-LSB/small jitter on flat baselines)
+    ///   - otherwise => [`TukeyClassification::HighOutlier`] / [`TukeyClassification::LowOutlier`]
+    ///     (detects genuine spikes even on constant `IQR == 0` windows, AUD-11)
     /// - `2 * (2 * value - q3_x2) > 3 * iqr_x2` => [`TukeyClassification::HighOutlier`]
     /// - `2 * (q1_x2 - 2 * value) > 3 * iqr_x2` => [`TukeyClassification::LowOutlier`]
     /// - Otherwise => [`TukeyClassification::InFence`]
@@ -135,7 +139,17 @@ impl TukeySummary {
             if x2 == self.q2_x2 {
                 return TukeyClassification::InFence;
             }
-            return TukeyClassification::ZeroIqrGuarded;
+            let diff_x2 = x2.abs_diff(self.q2_x2);
+            let rel_guard = self.q2_x2.unsigned_abs() / 4;
+            let guard_x2 = if rel_guard > 4 { rel_guard } else { 4 };
+            if diff_x2 <= guard_x2 {
+                return TukeyClassification::ZeroIqrGuarded;
+            }
+            return if x2 > self.q2_x2 {
+                TukeyClassification::HighOutlier
+            } else {
+                TukeyClassification::LowOutlier
+            };
         }
         let three_iqr_x2 = self.iqr_x2 * 3;
         if x2 > self.q3_x2 && (x2 - self.q3_x2) * 2 > three_iqr_x2 {
@@ -268,24 +282,37 @@ impl PublicParetoCandidate {
         if !signal.is_structurally_valid() {
             return Err(ShadowSearchError::InvalidSignal);
         }
-        let pressure_q7 = (signal.pressure_q15 >> 8) as u8;
-        let friction_q7 = if signal.conflict_q7 >= pressure_q7 {
-            signal.conflict_q7
-        } else {
-            pressure_q7
-        };
-        let uncertainty_q7 = Q7_UNIT.saturating_sub(signal.confidence_q7);
         let hard_excluded =
             is_vetoed_or_denied || signal.external_fault || lacuna == Lacuna::Undefined;
-        Ok(Self {
-            candidate_id,
-            slot_index,
-            axes: [
+        // AUD-23(a): Project Unobserved / !observed signals conservatively to worst-case friction,
+        // deficit, and uncertainty so missing observations can never dominate observed Interior
+        // peers in lower-is-better Box-Pareto ranking.
+        let axes = if !signal.observed || lacuna == Lacuna::Unobserved {
+            [
+                i64::from(effective_cost),
+                i64::from(Q7_MAX),
+                i64::from(Q7_UNIT),
+                i64::from(Q7_UNIT),
+            ]
+        } else {
+            let pressure_q7 = (signal.pressure_q15 >> 8) as u8;
+            let friction_q7 = if signal.conflict_q7 >= pressure_q7 {
+                signal.conflict_q7
+            } else {
+                pressure_q7
+            };
+            let uncertainty_q7 = Q7_UNIT.saturating_sub(signal.confidence_q7);
+            [
                 i64::from(effective_cost),
                 i64::from(friction_q7),
                 i64::from(signal.deficit_q7),
                 i64::from(uncertainty_q7),
-            ],
+            ]
+        };
+        Ok(Self {
+            candidate_id,
+            slot_index,
+            axes,
             hard_excluded,
         })
     }
@@ -448,7 +475,10 @@ const fn entry_outranks(a: &PublicParetoEntry, b: &PublicParetoEntry) -> bool {
 /// `0` floats, `0` heap allocations):
 /// 1. Rejects `> 16` candidates or any confidential candidate fail-closed.
 /// 2. Removes all `hard_excluded` (`Deny` / `Undefined` / `VETOED`) candidates before evaluation.
-/// 3. Computes Pareto dominance and 1-vs-Rest Tukey box standings against `U_admitted \ {S}`.
+/// 3. Computes Pareto dominance and 1-vs-Rest Tukey box standings against `U_admitted \ {S}`
+///    (Tukey outlier fences activate once `admitted_count >= 5`, i.e., `|Rest| >= 4`; for `2..=4`
+///    admitted candidates, Pareto dominance and `rest_below_median_axes` supply the full total
+///    order during Tukey warmup).
 /// 4. Produces a 100% deterministic total-order ranking even when all candidates are non-dominated
 ///    or tied on every axis.
 ///

@@ -531,7 +531,8 @@ impl ShadowIngressSkeletonEntry {
 }
 
 /// Complete public Level-1 trace bundle pairing the base `0x0400..=0x0402` [`Level1TraceBundle`]
-/// with its optional `0x0403` width-4 public shadow ingress entries.
+/// with its optional `0x0403` width-4 public shadow ingress entries and zero-backward-compatible
+/// `TraceHeader` metadata (`@36..40` `decay_unit_sec`, `@40` `header_flags`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Level1ShadowTraceBundle {
     /// Base Level-1 trace bundle (`0x0400` header, `0x0401` records, `0x0402` ingress).
@@ -539,6 +540,11 @@ pub struct Level1ShadowTraceBundle {
     /// Ordered `0x0403` width-4 public shadow ingress entries in strict 1:1 `step_index`
     /// correspondence with `IngressEventKind::PublicShadow` entries in `base.ingress`.
     pub shadow_ingress: Vec<ShadowIngressSkeletonEntry>,
+    /// Runtime wall-clock absence decay unit in seconds (`0` = `DecayUnitSec::DISABLED`).
+    pub decay_unit_sec: u32,
+    /// `TraceHeader` `@40` bitmask (`TRACE_HEADER_FLAG_INGRESS_WRAPPED` when ring wrapped; `0`
+    /// when history is complete from genesis).
+    pub header_flags: u8,
 }
 
 /// Enforces strict 1:1 ordered `(step_index, now_unix_sec, hop_budget)` bijection between
@@ -868,6 +874,8 @@ mod tests {
             &Level1ShadowTraceBundle {
                 base: legacy_base.clone(),
                 shadow_ingress: Vec::new(),
+                decay_unit_sec: 0,
+                header_flags: 0,
             },
             &cipher,
         )
@@ -879,8 +887,11 @@ mod tests {
             decode_level1_shadow_trace_container(&legacy_bytes, &cipher).expect("dec full");
         assert_eq!(dec_full.base, legacy_base);
         assert!(dec_full.shadow_ingress.is_empty());
+        assert_eq!(dec_full.decay_unit_sec, 0);
+        assert_eq!(dec_full.header_flags, 0);
 
-        // 2. Full 0x0400..=0x0403 shadow bundle round-trip + legacy decoder fail-closed rejection.
+        // 2. Full 0x0400..=0x0403 shadow bundle round-trip (with decay_unit_sec & wrap flag) +
+        //    legacy decoder fail-closed rejection.
         let sh = sample_valid_shadow_entry(1);
         let sh_ing = IngressSkeletonEntry {
             step_index: 1,
@@ -902,6 +913,8 @@ mod tests {
                 ingress: vec![nom, sh_ing],
             },
             shadow_ingress: vec![sh],
+            decay_unit_sec: 60,
+            header_flags: crate::trace_codec::TRACE_HEADER_FLAG_INGRESS_WRAPPED,
         };
         let encoded = encode_level1_shadow_trace_container(&full_bundle, &cipher).expect("enc");
         let (decoded, _) =
@@ -912,7 +925,13 @@ mod tests {
             TraceCodecError::InvalidContainer
         );
 
-        // 3. Missing 0x0403, orphan 0x0403, and mismatched step_index all fail closed.
+        // 3. Unknown header_flags, missing 0x0403, orphan 0x0403, and mismatched step_index fail.
+        let mut bad_flags = full_bundle.clone();
+        bad_flags.header_flags = 0x02;
+        assert_eq!(
+            encode_level1_shadow_trace_container(&bad_flags, &cipher).unwrap_err(),
+            TraceCodecError::InvalidContainer
+        );
         assert_eq!(
             encode_level1_trace_container(&full_bundle.base, &cipher).unwrap_err(),
             TraceCodecError::MalformedRecord
@@ -920,6 +939,8 @@ mod tests {
         let orphan_bundle = Level1ShadowTraceBundle {
             base: legacy_base,
             shadow_ingress: vec![sh],
+            decay_unit_sec: 0,
+            header_flags: 0,
         };
         assert_eq!(
             encode_level1_shadow_trace_container(&orphan_bundle, &cipher).unwrap_err(),

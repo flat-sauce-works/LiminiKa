@@ -152,10 +152,10 @@ pub fn serve_gateway_sequential<P: InboundGatewayPort, H: GatewayHandler>(
         match port.accept_next()? {
             InboundAccept::Connection(mut stream) => {
                 stats.accepted_connections += 1;
-                if let Ok(conn) = serve_http1_connection(&mut stream, policy, config, handler) {
-                    stats.requests_handled += conn.requests_handled;
-                    stats.rejections_emitted += conn.rejections_emitted;
-                }
+                let conn =
+                    http1::serve_http1_connection_keep_stats(&mut stream, policy, config, handler);
+                stats.requests_handled += conn.requests_handled;
+                stats.rejections_emitted += conn.rejections_emitted;
             }
             InboundAccept::Idle => continue,
             InboundAccept::Saturated => {
@@ -205,21 +205,22 @@ where
         }
     };
 
+    let mut accept_err: Option<GatewayError> = None;
     loop {
         reap_finished(&mut workers, &mut stats);
-        match port.accept_next()? {
-            InboundAccept::Connection(mut stream) => {
+        match port.accept_next() {
+            Ok(InboundAccept::Connection(mut stream)) => {
                 stats.accepted_connections += 1;
                 let pol = Arc::clone(&policy);
                 let h = Arc::clone(&handler);
                 match thread::Builder::new()
                     .name("lmnk-gw-worker".to_string())
                     .spawn(move || {
-                        serve_http1_connection(&mut stream, &pol, config, h.as_ref()).unwrap_or(
-                            ConnectionSummary {
-                                requests_handled: 0,
-                                rejections_emitted: 0,
-                            },
+                        http1::serve_http1_connection_keep_stats(
+                            &mut stream,
+                            &pol,
+                            config,
+                            h.as_ref(),
                         )
                     }) {
                     Ok(handle) => workers.push(handle),
@@ -229,11 +230,17 @@ where
                     }
                 }
             }
-            InboundAccept::Idle => continue,
-            InboundAccept::Saturated => {
+            Ok(InboundAccept::Idle) => continue,
+            Ok(InboundAccept::Saturated) => {
                 stats.saturated_rejections += 1;
             }
-            InboundAccept::Shutdown => break,
+            Ok(InboundAccept::Shutdown) => break,
+            Err(err) => {
+                // AUD-12: Always request shutdown and join every live worker before returning Err.
+                port.request_shutdown();
+                accept_err = Some(err);
+                break;
+            }
         }
     }
 
@@ -245,6 +252,9 @@ where
         stats.workers_joined += 1;
     }
 
+    if let Some(err) = accept_err {
+        return Err(err);
+    }
     Ok(stats)
 }
 
@@ -607,7 +617,7 @@ mod tests {
             );
         }
 
-        // Simulated read timeout triggers 408 Request Timeout.
+        // Simulated read timeout triggers 408 Request Timeout on turn 0.
         let partial = b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n".to_vec();
         let (mut slow_stream, slow_handle) = MemoryInboundStream::new(partial);
         slow_stream = slow_stream.with_timeout_after_bytes(4);
@@ -624,6 +634,40 @@ mod tests {
                 .response_text()
                 .starts_with("HTTP/1.1 408 Request Timeout\r\n")
         );
+
+        // AUD-29: Idle Keep-Alive timeout on turn 2 (0 bytes read) closes cleanly with NO 408.
+        let one_req = concat!(
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n",
+            "Authorization: Bearer tok-alpha-9911\r\n\r\n",
+        );
+        let (mut idle_ka, idle_handle) = MemoryInboundStream::new(one_req.as_bytes().to_vec());
+        idle_ka = idle_ka.with_timeout_after_bytes(one_req.len());
+        let ka_sum = serve_http1_connection(
+            &mut idle_ka,
+            &policy,
+            Http1Config::conservative(),
+            &EchoAndSseHandler,
+        )
+        .expect("idle keepalive closes cleanly");
+        assert_eq!(ka_sum.requests_handled, 1);
+        assert_eq!(ka_sum.rejections_emitted, 0);
+        assert!(!idle_handle.response_text().contains("408 Request Timeout"));
+
+        // AUD-30: Keep-Alive error on turn 2 preserves turn 1 completed count.
+        let good_then_bad = concat!(
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n",
+            "Authorization: Bearer tok-alpha-9911\r\n\r\n",
+            "GET /bad-header HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n",
+            "Authorization: Bearer tok-alpha-9911\r\n\r\n"
+        );
+        let (mut ka_err_stream, _) = MemoryInboundStream::new(good_then_bad.as_bytes().to_vec());
+        let kept = http1::serve_http1_connection_keep_stats(
+            &mut ka_err_stream,
+            &policy,
+            Http1Config::conservative(),
+            &EchoAndSseHandler,
+        );
+        assert_eq!(kept.requests_handled, 1);
 
         // ConfinedByteBuffer full-capacity reset leaves buffer empty and redacted in Debug.
         let mut cbuf = ConfinedByteBuffer::with_capacity(64);

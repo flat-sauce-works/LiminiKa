@@ -147,6 +147,12 @@ pub const EA04_MONITORED_ERROR_STRUCTS: &[(&str, &str)] = &[(
     "SlotHookError",
 )];
 
+/// Public parser/CLI error structs explicitly permitted to carry raw diagnostic string payloads
+/// (symmetric with `allow_str` in [`crate::envelope::MONITORED_ERROR_ENUMS`]); every other
+/// auto-discovered `pub struct *Error` across System crates is audited by Axiom EA-04-1 (`AUD-38`).
+pub const EA04_ALLOW_STR_ERROR_STRUCTS: &[(&str, &str)] =
+    &[("substrate/interpretation/spec/src/parser.rs", "SpecError")];
+
 /// Raw string, path, character, and heap byte-buffer type names forbidden anywhere in the
 /// transitive field/variant closure of security boundary error types (Axiom EA-04-1).
 pub const EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES: &[&str] = &[
@@ -249,7 +255,7 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     wrap("StreamArbiter", "adapters/llm/src/stream_arbiter.rs");
     drop("ConfinedShadowTree", "adapters/shadow/src/tree.rs");
     drop("ConfinedFrontier", "adapters/shadow/src/tree.rs");
-    custom("ConfinedContinuationPlan", true, true, SecretScrubDuty::None);
+    drop("ConfinedContinuationPlan", "adapters/shadow/src/decision.rs");
     drop("ConfinedSectorTree", "adapters/shadow/src/sector.rs");
     custom("ConfinedSectorView", true, true, SecretScrubDuty::None);
     drop("ConfinedFoldLog", "adapters/shadow/src/sector.rs");
@@ -279,8 +285,19 @@ pub const EA04_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
     "apps/liminika/llama/src/",
 ];
 
-/// Function name prefixes audited for strict `PublicOnly` isolation under Axiom EA-04-4.
-pub const EA04_PUBLIC_FN_PREFIXES: &[&str] = &["public_", "pack_public_", "run_public_"];
+/// Function name prefixes audited for strict `PublicOnly` isolation under Axiom EA-04-4
+/// (`AUD-26`: covers Step 1..5 public entrypoints alongside legacy `public_*` prefixes).
+pub const EA04_PUBLIC_FN_PREFIXES: &[&str] = &[
+    "public_",
+    "pack_public_",
+    "run_public_",
+    "step_shadow_public",
+    "step_public",
+    "commit_public_",
+    "decide_public_",
+    "execute_shadow_llama_public_",
+    "from_public_",
+];
 
 /// Confined/local-plane state identifiers strictly forbidden inside `PublicOnly` match-arm RHS
 /// expressions and [`EA04_PUBLIC_FN_PREFIXES`] function bodies (Axiom EA-04-4).
@@ -288,5 +305,9 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = words! {
     "local_plane", "confined_resident", "confined_warm", "overlay_pool", "full_map_crc32",
     "inclusive_deviation_epoch", "expose_confined_str", "expose_for_local_scope",
     "confined_latency_filter", "confined_shadow_arena", "confined_recall_index",
-    "confined_trace_store", "confined_ingress_ring",
+    "confined_trace_store", "confined_ingress_ring", "confined_sector_tree",
+    "confined_fold_log", "confined_shadow_tree", "confined_frontier",
+    "confined_bearer_token", "confined_byte_buffer", "ConfinedShadowTree", "ConfinedFrontier",
+    "ConfinedSectorTree", "ConfinedFoldLog", "ConfinedContinuationPlan", "ConfinedTurnResult",
+    "ConfinedWireBody", "ConfinedAuthToken",
 };

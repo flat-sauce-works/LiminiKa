@@ -27,14 +27,14 @@ use std::path::Path;
 use crate::envelope::{
     ALLOWED_DECLASSIFY_DEFINITIONS, ALLOWED_FFI_UNSAFE_FILES, BANNED_STD_ALIAS_OR_WILDCARD_ROOTS,
     BoundaryRole, CONFINED_FORBIDDEN_DERIVES, CONFINED_SECRET_TYPE_SPECS, CrateSpec,
-    EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES, EA04_ALLOWED_SCALAR_LEAF_TYPES,
-    EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES, EA04_MONITORED_ERROR_STRUCTS, EA04_PUBLIC_FN_PREFIXES,
-    EA04_PUBLIC_ISOLATION_SRC_PREFIXES, EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS, EA04_SCRUB_CALLEE_NAMES,
-    EA05_ALLOWED_IGNORED_DOCTEST_FILES, EA05_COMPILE_FAIL_SCAN_PREFIXES, ENVELOPE_AXIOMS,
-    EnvelopeAxiomId, FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS,
-    FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS, FFI_PTR_THIN_SHELL_FILE,
-    FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL, FFI_REQUIRED_GUARD_CALLEES, MONITORED_ERROR_ENUMS,
-    SecretScrubDuty, WORKSPACE_CRATES,
+    EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES, EA04_ALLOW_STR_ERROR_STRUCTS,
+    EA04_ALLOWED_SCALAR_LEAF_TYPES, EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES,
+    EA04_MONITORED_ERROR_STRUCTS, EA04_PUBLIC_FN_PREFIXES, EA04_PUBLIC_ISOLATION_SRC_PREFIXES,
+    EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS, EA04_SCRUB_CALLEE_NAMES, EA05_ALLOWED_IGNORED_DOCTEST_FILES,
+    EA05_COMPILE_FAIL_SCAN_PREFIXES, ENVELOPE_AXIOMS, EnvelopeAxiomId,
+    FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS, FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS,
+    FFI_PTR_THIN_SHELL_FILE, FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL, FFI_REQUIRED_GUARD_CALLEES,
+    MONITORED_ERROR_ENUMS, SecretScrubDuty, WORKSPACE_CRATES,
 };
 use crate::scanner::rust_ir::TypeDefSpan;
 use crate::scanner::{RepoTree, RustIr, TokKind};
@@ -843,6 +843,22 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
                 {
                     let fn_name = ir.ident_text(ir.tokens[k + 1], source);
                     let fn_line = tok.line;
+                    // Strictly unrestricted `pub fn` (excludes `pub(crate)` / `pub(super)` / private).
+                    let is_unrestricted_pub_fn = {
+                        let mut q = k;
+                        while q > imp.body_open + 1
+                            && ir.tokens[q - 1].kind == TokKind::Ident
+                            && matches!(
+                                &source[ir.tokens[q - 1].start..ir.tokens[q - 1].end],
+                                "const" | "async" | "unsafe"
+                            )
+                        {
+                            q -= 1;
+                        }
+                        q > imp.body_open + 1
+                            && ir.tokens[q - 1].kind == TokKind::Ident
+                            && &source[ir.tokens[q - 1].start..ir.tokens[q - 1].end] == "pub"
+                    };
                     let mut p = k + 2;
                     while p < imp.body_close && ir.tokens[p].kind != TokKind::OpenParen {
                         p += 1;
@@ -850,17 +866,100 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
                     if p < imp.body_close
                         && let Some(close_p) = ir.tokens[p].pair
                     {
-                        let mut ret_start = close_p + 1;
-                        let mut fn_body_open = ret_start;
+                        let allowed = ALLOWED_DECLASSIFY_DEFINITIONS
+                            .iter()
+                            .any(|&(f, m)| f == rel_path && m == fn_name);
+                        let has_byte_slice_or_array_in = |start: usize, end: usize| {
+                            (start..end.saturating_sub(2)).any(|idx| {
+                                ir.tokens[idx].kind == TokKind::OpenBracket
+                                    && ir.tokens[idx + 1].kind == TokKind::Ident
+                                    && ir.ident_text(ir.tokens[idx + 1], source) == "u8"
+                                    && matches!(
+                                        ir.tokens[idx + 2].kind,
+                                        TokKind::CloseBracket | TokKind::Punct(b';')
+                                    )
+                            })
+                        };
+                        let mut fn_body_open = close_p + 1;
+                        let mut where_pos = None;
                         while fn_body_open < imp.body_close
                             && ir.tokens[fn_body_open].kind != TokKind::OpenBrace
                             && ir.tokens[fn_body_open].kind != TokKind::Punct(b';')
                         {
-                            fn_body_open += 1;
+                            if where_pos.is_none()
+                                && ir.tokens[fn_body_open].kind == TokKind::Ident
+                                && &source
+                                    [ir.tokens[fn_body_open].start..ir.tokens[fn_body_open].end]
+                                    == "where"
+                            {
+                                where_pos = Some(fn_body_open);
+                            }
+                            if matches!(
+                                ir.tokens[fn_body_open].kind,
+                                TokKind::OpenParen | TokKind::OpenBracket
+                            ) {
+                                fn_body_open = ir.tokens[fn_body_open]
+                                    .pair
+                                    .map_or(fn_body_open + 1, |c| c + 1);
+                            } else {
+                                fn_body_open += 1;
+                            }
                         }
+                        let ret_end = where_pos.unwrap_or(fn_body_open);
+                        // AUD-26: Reject `pub fn` closure escapes (`FnOnce(&[u8])` / `Fn(&str)`)
+                        // on `Confined*` types (params, inline generics, or `where` bounds)
+                        // outside ALLOWED_DECLASSIFY_DEFINITIONS.
+                        if is_unrestricted_pub_fn && !allowed {
+                            let mut sig_idents = Vec::new();
+                            collect_type_idents_in_range(
+                                ir,
+                                source,
+                                k + 2,
+                                close_p,
+                                &mut sig_idents,
+                            );
+                            if let Some(wp) = where_pos {
+                                collect_type_idents_in_range(
+                                    ir,
+                                    source,
+                                    wp + 1,
+                                    fn_body_open,
+                                    &mut sig_idents,
+                                );
+                            }
+                            let has_fn_trait = sig_idents
+                                .iter()
+                                .any(|(_, t)| matches!(t.as_str(), "Fn" | "FnOnce" | "FnMut"));
+                            let has_raw_param_slice = has_byte_slice_or_array_in(k + 2, close_p)
+                                || where_pos.is_some_and(|wp| {
+                                    has_byte_slice_or_array_in(wp + 1, fn_body_open)
+                                });
+                            let has_raw_param_ident = sig_idents.iter().any(|(_, t)| {
+                                matches!(
+                                    t.as_str(),
+                                    "str"
+                                        | "String"
+                                        | "Vec"
+                                        | "OsStr"
+                                        | "OsString"
+                                        | "Path"
+                                        | "PathBuf"
+                                )
+                            });
+                            if has_fn_trait && (has_raw_param_slice || has_raw_param_ident) {
+                                violations.push(format!(
+                                    "Envelope Axiom EA-04-2 (Confined closure-escape ban): \
+                                     {rel_path}:{fn_line}: `pub fn {}::{fn_name}` exposes raw \
+                                     confined bytes via callback outside \
+                                     ALLOWED_DECLASSIFY_DEFINITIONS",
+                                    imp.target_type
+                                ));
+                            }
+                        }
+                        let mut ret_start = close_p + 1;
                         // Check if signature has `-> RetType`.
                         let mut has_arrow = false;
-                        while ret_start + 1 < fn_body_open {
+                        while ret_start + 1 < ret_end {
                             if ir.tokens[ret_start].kind == TokKind::Punct(b'-')
                                 && ir.tokens[ret_start + 1].kind == TokKind::Punct(b'>')
                             {
@@ -870,47 +969,38 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
                             }
                             ret_start += 1;
                         }
-                        if has_arrow {
-                            let allowed = ALLOWED_DECLASSIFY_DEFINITIONS
-                                .iter()
-                                .any(|&(f, m)| f == rel_path && m == fn_name);
-                            if !allowed {
-                                let mut ret_idents = Vec::new();
-                                collect_type_idents_in_range(
-                                    ir,
-                                    source,
-                                    ret_start,
-                                    fn_body_open,
-                                    &mut ret_idents,
-                                );
-                                let has_byte_slice = (ret_start..fn_body_open.saturating_sub(2))
-                                    .any(|idx| {
-                                        ir.tokens[idx].kind == TokKind::OpenBracket
-                                            && ir.tokens[idx + 1].kind == TokKind::Ident
-                                            && ir.ident_text(ir.tokens[idx + 1], source) == "u8"
-                                            && ir.tokens[idx + 2].kind == TokKind::CloseBracket
-                                    });
-                                let bad_ret = ret_idents.iter().find(|(_, t)| {
-                                    matches!(
-                                        t.as_str(),
-                                        "str"
-                                            | "String"
-                                            | "Vec"
-                                            | "OsStr"
-                                            | "OsString"
-                                            | "Path"
-                                            | "PathBuf"
-                                    )
-                                });
-                                if bad_ret.is_some() || has_byte_slice {
-                                    let what = bad_ret.map(|(_, t)| t.as_str()).unwrap_or("[u8]");
-                                    violations.push(format!(
-                                        "Envelope Axiom EA-04-2 (Confined raw-return ban): \
-                                         {rel_path}:{fn_line}: `{}::{fn_name}` returns raw \
-                                         `{what}` outside ALLOWED_DECLASSIFY_DEFINITIONS",
-                                        imp.target_type
-                                    ));
-                                }
+                        if has_arrow && !allowed {
+                            let mut ret_idents = Vec::new();
+                            collect_type_idents_in_range(
+                                ir,
+                                source,
+                                ret_start,
+                                ret_end,
+                                &mut ret_idents,
+                            );
+                            let has_byte_slice_or_array =
+                                has_byte_slice_or_array_in(ret_start, ret_end);
+                            let bad_ret = ret_idents.iter().find(|(_, t)| {
+                                matches!(
+                                    t.as_str(),
+                                    "str"
+                                        | "String"
+                                        | "Vec"
+                                        | "Cow"
+                                        | "OsStr"
+                                        | "OsString"
+                                        | "Path"
+                                        | "PathBuf"
+                                )
+                            });
+                            if bad_ret.is_some() || has_byte_slice_or_array {
+                                let what = bad_ret.map(|(_, t)| t.as_str()).unwrap_or("[u8]");
+                                violations.push(format!(
+                                    "Envelope Axiom EA-04-2 (Confined raw-return ban): \
+                                     {rel_path}:{fn_line}: `{}::{fn_name}` returns raw \
+                                     `{what}` outside ALLOWED_DECLASSIFY_DEFINITIONS",
+                                    imp.target_type
+                                ));
                             }
                         }
                         if fn_body_open < imp.body_close
@@ -1151,8 +1241,12 @@ pub fn audit_axiom_ea04_4_public_isolation(
     violations
 }
 
-fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceTypeIndex {
+fn build_workspace_type_index(
+    repo_root: &Path,
+    tree: &RepoTree,
+) -> (WorkspaceTypeIndex, Vec<(String, String)>) {
     let mut index: WorkspaceTypeIndex = BTreeMap::new();
+    let mut auto_error_structs: Vec<(String, String)> = Vec::new();
     for spec in WORKSPACE_CRATES {
         if spec.boundary_role == BoundaryRole::Envelope {
             continue;
@@ -1166,6 +1260,17 @@ fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceTyp
             if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
                 for def in parsed.prod_type_defs() {
                     let refs = extract_field_type_refs(&parsed.ir, &parsed.source, def);
+                    // AUD-38(3): Auto-discover every `pub struct *Error` outside allow_str parser
+                    // diagnostic structs so new error structs cannot silently carry raw Strings.
+                    if !def.is_enum
+                        && def.is_unrestricted_pub
+                        && def.name.ends_with("Error")
+                        && !EA04_ALLOW_STR_ERROR_STRUCTS
+                            .iter()
+                            .any(|&(f, n)| f == rel && n == def.name)
+                    {
+                        auto_error_structs.push((rel.to_string(), def.name.clone()));
+                    }
                     index.entry(def.name.clone()).or_default().push((
                         rel.to_string(),
                         def.line,
@@ -1175,7 +1280,7 @@ fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceTyp
             }
         }
     }
-    index
+    (index, auto_error_structs)
 }
 
 fn collect_ea04_error_roots(filter_prefix: Option<&str>) -> Vec<(&'static str, &'static str)> {
@@ -1199,11 +1304,26 @@ fn run_ea04_for_scope(
     filter_src_prefix: Option<&str>,
     violations: &mut Vec<String>,
 ) {
-    // EA-04-1: Transitive security error payload closure across System workspace types.
-    let roots = collect_ea04_error_roots(filter_src_prefix);
-    if !roots.is_empty() {
-        let type_index = build_workspace_type_index(repo_root, tree);
-        violations.extend(audit_axiom_ea04_1_error_closure(&type_index, &roots));
+    // EA-04-1: Transitive security error payload closure across System workspace types
+    // (explicit roots + auto-discovered `pub struct *Error`, AUD-38(3)).
+    let (type_index, auto_structs) = build_workspace_type_index(repo_root, tree);
+    let mut owned_roots: Vec<(String, String)> = collect_ea04_error_roots(filter_src_prefix)
+        .into_iter()
+        .map(|(f, n)| (f.to_string(), n.to_string()))
+        .collect();
+    for (f, n) in auto_structs {
+        if filter_src_prefix.is_none_or(|p| f.starts_with(p))
+            && !owned_roots.iter().any(|(ef, en)| ef == &f && en == &n)
+        {
+            owned_roots.push((f, n));
+        }
+    }
+    if !owned_roots.is_empty() {
+        let root_refs: Vec<(&str, &str)> = owned_roots
+            .iter()
+            .map(|(f, n)| (f.as_str(), n.as_str()))
+            .collect();
+        violations.extend(audit_axiom_ea04_1_error_closure(&type_index, &root_refs));
     }
 
     // EA-04-2 & EA-04-4 across production `src/` files in scope.
@@ -1682,9 +1802,13 @@ mod tests {
                 && bad_hits.iter().any(|h| h.contains("CharLeakErr -> char"))
         );
 
-        // EA-04-2: Rejects Clone/Debug/Deref/raw-slice leaks on confined types; accepts clean box.
-        let clean_sec = "pub struct ConfinedBox { inner: String }\n\
-             impl ConfinedBox { pub fn is_empty(&self) -> bool { self.inner.is_empty() } }\n";
+        // EA-04-2: Rejects Clone/Debug/Deref/raw-slice/array/Box/Cow/pub-closure leaks on confined
+        // types; accepts clean box and crate-internal `pub(crate) fn with_bytes`.
+        let clean_sec = "pub struct ConfinedBox { inner: Vec<u8> }\n\
+             impl ConfinedBox {\n\
+                 pub fn is_empty(&self) -> bool { self.inner.is_empty() }\n\
+                 pub(crate) fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R { f(&self.inner) }\n\
+             }\n";
         assert!(
             audit_axiom_ea04_2_secret_types(
                 clean_sec,
@@ -1699,7 +1823,12 @@ mod tests {
                  type Target = str; fn deref(&self) -> &str { &self.raw }\n}\n\
              impl ConfinedText {\n\
                  pub fn leak_str(&self) -> &str { &self.raw }\n\
-                 pub fn leak_bytes(&self) -> &[u8] { self.raw.as_bytes() }\n}\n";
+                 pub fn leak_bytes(&self) -> &[u8] { self.raw.as_bytes() }\n\
+                 pub fn leak_arr(&self) -> [u8; 32] { [0; 32] }\n\
+                 pub fn leak_box(&self) -> Box<[u8]> { Box::new([]) }\n\
+                 pub fn leak_cow(&self) -> std::borrow::Cow<'_, str> { std::borrow::Cow::Borrowed(&self.raw) }\n\
+                 pub fn leak_cb<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R { f(self.raw.as_bytes()) }\n\
+                 pub fn leak_where<F, R>(&self, f: F) -> R where F: FnOnce(&str) -> R { f(&self.raw) }\n}\n";
         let sec_hits = audit_axiom_ea04_2_secret_types(
             bad_sec,
             &RustIr::parse(bad_sec),
@@ -1712,6 +1841,11 @@ mod tests {
             "impl Deref for ConfinedText",
             "leak_str",
             "leak_bytes",
+            "leak_arr",
+            "leak_box",
+            "leak_cow",
+            "leak_cb",
+            "leak_where",
         ] {
             assert!(
                 sec_hits.iter().any(|h| h.contains(needle)),
@@ -1755,11 +1889,12 @@ mod tests {
             );
         }
 
-        // EA-04-4: Rejects confined identifiers in `PublicOnly` arm and `public_*` fn body.
+        // EA-04-4: Rejects confined identifiers in `PublicOnly` arm and Step 1..5 public fn bodies.
         let good_pub = "fn read(s: TelemetryScope) -> usize {\n\
              match s { TelemetryScope::PublicOnly => self.public_plane.len(),\n\
              TelemetryScope::LocalInclusive => self.local_plane.len() }\n}\n\
-             pub fn public_summary(&self) -> usize { self.public_resident.len() }\n";
+             pub fn public_summary(&self) -> usize { self.public_resident.len() }\n\
+             pub fn step_public(&mut self) -> usize { self.public_sector_tree.len() }\n";
         assert!(
             audit_axiom_ea04_4_public_isolation(
                 good_pub,
@@ -1771,7 +1906,9 @@ mod tests {
         let bad_pub = "fn read_bad(s: TelemetryScope) -> usize {\n\
              match s { TelemetryScope::PublicOnly => self.local_plane.len(),\n\
              TelemetryScope::LocalInclusive => self.local_plane.len() }\n}\n\
-             pub fn public_leak(&self) -> usize { self.confined_resident.len() }\n";
+             pub fn public_leak(&self) -> usize { self.confined_resident.len() }\n\
+             pub fn step_public(&mut self) -> usize { self.confined_sector_tree.len() }\n\
+             pub fn commit_public_leak(&mut self) { let _ = ConfinedShadowTree::new(); }\n";
         let pub_hits = audit_axiom_ea04_4_public_isolation(
             bad_pub,
             &RustIr::parse(bad_pub),
@@ -1780,6 +1917,8 @@ mod tests {
         assert!(
             pub_hits.iter().any(|h| h.contains("local_plane"))
                 && pub_hits.iter().any(|h| h.contains("confined_resident"))
+                && pub_hits.iter().any(|h| h.contains("confined_sector_tree"))
+                && pub_hits.iter().any(|h| h.contains("ConfinedShadowTree"))
         );
     }
 }

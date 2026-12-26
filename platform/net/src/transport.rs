@@ -813,7 +813,13 @@ impl TcpLoopbackListener {
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(LoopbackAcceptEvent::Idle);
                 }
-                let _ = stream.set_nonblocking(false);
+                // AUD-12: Never ignore set_nonblocking(false) failure (inherited non-blocking
+                // sockets on Win/macOS would otherwise busy-spin); discard the single socket
+                // cleanly if peer already reset before options apply.
+                if stream.set_nonblocking(false).is_err() {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(LoopbackAcceptEvent::Idle);
+                }
                 let _ = stream.set_nodelay(true);
                 let wrapped = TcpLoopbackStream {
                     stream,
@@ -824,12 +830,11 @@ impl TcpLoopbackListener {
                 };
                 let read_to = Some(Duration::from_millis(self.config.read_timeout_ms.max(1)));
                 let write_to = Some(Duration::from_millis(self.config.write_timeout_ms.max(1)));
-                wrapped
-                    .set_read_timeout(read_to)
-                    .map_err(|e| NetError::Io(e.kind()))?;
-                wrapped
-                    .set_write_timeout(write_to)
-                    .map_err(|e| NetError::Io(e.kind()))?;
+                if wrapped.set_read_timeout(read_to).is_err()
+                    || wrapped.set_write_timeout(write_to).is_err()
+                {
+                    return Ok(LoopbackAcceptEvent::Idle);
+                }
                 let now = Instant::now();
                 let conn_deadline = checked_deadline_from(now, self.config.connection_lifetime_ms)?;
                 let idle_deadline =
@@ -857,7 +862,16 @@ impl TcpLoopbackListener {
                     Ok(LoopbackAcceptEvent::Idle)
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(LoopbackAcceptEvent::Idle),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                Ok(LoopbackAcceptEvent::Idle)
+            }
             Err(err) => Err(NetError::Io(err.kind())),
         }
     }
@@ -1295,6 +1309,47 @@ mod tests {
         assert_eq!(sat_received, expected_503.as_bytes());
 
         drop(held);
+        listener.request_shutdown();
+    }
+
+    #[test]
+    fn aud12_listener_survives_immediate_client_disconnect_without_aborting_loop() {
+        let cfg = LoopbackListenerConfig {
+            max_concurrent_connections: 2,
+            accept_poll_ms: 5,
+            ..LoopbackListenerConfig::conservative()
+        };
+        let listener = TcpLoopbackListener::bind(LoopbackBindSpec::ephemeral_ipv4_localhost(), cfg)
+            .expect("bind");
+        let ep = listener.local_endpoint();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ep.port());
+
+        // Connect and immediately drop to trigger quick peer close/RST before follow-up healthy peer.
+        let fleeting = TcpStream::connect(addr).expect("connect fleeting");
+        drop(fleeting);
+        let mut healthy = TcpStream::connect(addr).expect("connect healthy");
+        healthy.write_all(b"PING").expect("write healthy");
+        healthy.flush().expect("flush healthy");
+
+        let mut saw_ping = false;
+        for _ in 0..80 {
+            match listener
+                .accept_next()
+                .expect("accept_next must stay healthy")
+            {
+                LoopbackAcceptEvent::Accepted(mut conn) => {
+                    let mut buf = [0u8; 4];
+                    if conn.begin_request().unwrap_or(false) && conn.read_exact(&mut buf).is_ok() {
+                        assert_eq!(&buf, b"PING");
+                        saw_ping = true;
+                        break;
+                    }
+                }
+                LoopbackAcceptEvent::Idle => continue,
+                other => panic!("unexpected accept event: {other:?}"),
+            }
+        }
+        assert!(saw_ping);
         listener.request_shutdown();
     }
 }

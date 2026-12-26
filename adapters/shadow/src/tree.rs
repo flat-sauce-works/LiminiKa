@@ -207,13 +207,19 @@ impl TreeNodeRecord {
     }
 }
 
-/// Deterministic `EA-04` in-place scrubber clearing every fixed slot in a boxed node array.
+/// Allocates the fixed 85-node pool directly on the heap (`0` stack array staging, `0` panic).
 #[inline]
-fn zero_scrub(nodes: &mut [TreeNodeRecord; SHADOW_TREE_MAX_NODES]) {
-    for slot in nodes.iter_mut() {
-        *slot = TreeNodeRecord::zeroed();
+fn alloc_boxed_tree_nodes() -> Box<[TreeNodeRecord]> {
+    vec![TreeNodeRecord::zeroed(); SHADOW_TREE_MAX_NODES].into_boxed_slice()
+}
+
+/// Deterministic `EA-04` in-place scrubber clearing every element of a slice.
+#[inline]
+fn zero_scrub<T: Copy>(buf: &mut [T], zero_val: T) {
+    for slot in buf.iter_mut() {
+        *slot = zero_val;
     }
-    let _ = core::hint::black_box(nodes);
+    let _ = core::hint::black_box(buf);
 }
 
 /// One candidate promoted into the final width-4 surviving frontier for continuation planning or
@@ -243,6 +249,22 @@ pub struct FrontierCandidate {
 }
 
 impl FrontierCandidate {
+    #[inline(always)]
+    const fn zeroed() -> Self {
+        Self {
+            node_id: NodeId::ROOT,
+            lineage: RouteLineage::root(0, None),
+            branch_tag: 0,
+            scope: ScopeFrame::empty(),
+            signal: ObservationSignal::unobserved(0),
+            lacuna: Lacuna::Unobserved,
+            effective_cost: 0,
+            is_required_guard: false,
+            is_vetoed: false,
+            is_masked: false,
+        }
+    }
+
     #[inline(always)]
     const fn from_node(node: &TreeNodeRecord) -> Self {
         Self {
@@ -407,11 +429,12 @@ impl ConfinedFrontier {
 
 impl Drop for ConfinedFrontier {
     fn drop(&mut self) {
-        self.slots = [None; SHADOW_MAX_BRANCHES];
+        // AUD-07: Overwrite the full `Some(FrontierCandidate)` payload memory first so release
+        // builds cannot skip payload zeroization by clearing only the `Option` discriminant.
+        zero_scrub(&mut self.slots, Some(FrontierCandidate::zeroed()));
+        zero_scrub(&mut self.slots, None);
         self.required_mask = 0;
-        let mut scratch = [0u8; 8];
-        liminika_liminal::scrub_bytes_in_place(&mut scratch);
-        let _ = core::hint::black_box(&mut self.slots);
+        let _ = core::hint::black_box(self.required_mask);
     }
 }
 
@@ -451,7 +474,7 @@ struct ExpandZoneCfg {
 }
 
 fn expand_child_inner(
-    nodes: &mut [TreeNodeRecord; SHADOW_TREE_MAX_NODES],
+    nodes: &mut [TreeNodeRecord],
     len: &mut u16,
     cfg: ExpandZoneCfg,
     parent: NodeId,
@@ -516,6 +539,9 @@ fn expand_child_inner(
     }
 
     let (scope, eff_signal, effective_cost, ctx_digest) = spec.compose_with(injected);
+    if !confined_zone && eff_signal.is_confidential() {
+        return Err(ShadowSearchError::ZoneContamination);
+    }
     let (mut lacuna, _) = eff_signal.classify(budget.eps_interior_q7)?;
     if spec.weak_evidence && lacuna.observed() {
         // Weak/ungrounded evidence demotes cleanly to Unobserved (never abuses VETOED).
@@ -563,22 +589,24 @@ fn expand_child_inner(
 }
 
 fn extract_frontier_slots(
-    nodes: &[TreeNodeRecord; SHADOW_TREE_MAX_NODES],
+    nodes: &[TreeNodeRecord],
     len: u16,
     max_width: u8,
 ) -> ([Option<FrontierCandidate>; SHADOW_MAX_BRANCHES], u8) {
     let mut leaves: [Option<usize>; SHADOW_TREE_MAX_NODES] = [None; SHADOW_TREE_MAX_NODES];
     let mut leaf_count = 0usize;
+    let mut rejected_leaves: [Option<usize>; SHADOW_TREE_MAX_NODES] = [None; SHADOW_TREE_MAX_NODES];
+    let mut rejected_leaf_count = 0usize;
 
-    // Collect terminal nodes: active leaves, plus any required guard node that faulted/vetoed
-    // so Lv.0 required_mask non-fallback enforcement remains strictly airtight at frontier commit.
+    // Collect terminal nodes: active/masked leaves, plus any required guard node that
+    // faulted/vetoed so Lv.0 required_mask non-fallback enforcement remains airtight.
     for (i, n) in nodes.iter().enumerate().take(len as usize) {
         let is_leaf = n.child_count == 0;
-        let is_required_rejected = n.is_required_guard
-            && matches!(
-                n.prune_reason,
-                PruneReason::UndefinedFault | PruneReason::SecurityVeto
-            );
+        let is_rejected = matches!(
+            n.prune_reason,
+            PruneReason::UndefinedFault | PruneReason::SecurityVeto
+        );
+        let is_required_rejected = n.is_required_guard && is_rejected;
         let is_eligible_leaf = is_leaf
             && matches!(
                 n.prune_reason,
@@ -587,12 +615,22 @@ fn extract_frontier_slots(
         if is_eligible_leaf || is_required_rejected {
             leaves[leaf_count] = Some(i);
             leaf_count += 1;
+        } else if is_leaf && is_rejected {
+            rejected_leaves[rejected_leaf_count] = Some(i);
+            rejected_leaf_count += 1;
         }
     }
 
-    // Insertion-sort leaf indices deterministically: required rejected guards first (so they can
-    // never be truncated out of a width-4 frontier), then active leaves by total order, then
-    // masked leaves last.
+    // AUD-22: If every leaf was rejected by UndefinedFault/SecurityVeto (zero active/masked
+    // leaves), surface those rejected leaves rather than collapsing to an empty Skip frontier
+    // with `why_rejected_mask == 0`.
+    if leaf_count == 0 && rejected_leaf_count > 0 {
+        leaves[..rejected_leaf_count].copy_from_slice(&rejected_leaves[..rejected_leaf_count]);
+        leaf_count = rejected_leaf_count;
+    }
+
+    // Insertion-sort leaf indices deterministically: required faulted/vetoed guards first (never
+    // masked guards, AUD-22), then active leaves by total order, then masked leaves last.
     let mut a = 1usize;
     while a < leaf_count {
         let key = leaves[a];
@@ -604,8 +642,16 @@ fn extract_frontier_slots(
             let prev = &nodes[prev_idx];
             let curr = &nodes[key_idx];
             let curr_better = {
-                let c_req_fail = curr.is_required_guard && !curr.prune_reason.is_active();
-                let p_req_fail = prev.is_required_guard && !prev.prune_reason.is_active();
+                let c_req_fail = curr.is_required_guard
+                    && matches!(
+                        curr.prune_reason,
+                        PruneReason::UndefinedFault | PruneReason::SecurityVeto
+                    );
+                let p_req_fail = prev.is_required_guard
+                    && matches!(
+                        prev.prune_reason,
+                        PruneReason::UndefinedFault | PruneReason::SecurityVeto
+                    );
                 if c_req_fail != p_req_fail {
                     c_req_fail
                 } else if curr.is_masked != prev.is_masked {
@@ -650,7 +696,7 @@ fn extract_frontier_slots(
 /// before returning.
 #[derive(Debug)]
 pub struct PublicShadowTree {
-    nodes: Box<[TreeNodeRecord; SHADOW_TREE_MAX_NODES]>,
+    nodes: Box<[TreeNodeRecord]>,
     len: u16,
     budget: ExpansionBudget,
     constraint: Option<SealedConstraintHandle>,
@@ -690,7 +736,7 @@ impl PublicShadowTree {
         } else {
             PruneReason::Active
         };
-        let mut nodes = Box::new([TreeNodeRecord::zeroed(); SHADOW_TREE_MAX_NODES]);
+        let mut nodes = alloc_boxed_tree_nodes();
         nodes[0] = TreeNodeRecord {
             id: NodeId::ROOT,
             parent: None,
@@ -801,6 +847,13 @@ impl PublicShadowTree {
             let cid = child_slots[s];
             if cid != EMPTY_CHILD_SLOT {
                 let child = &self.nodes[cid as usize];
+                // AUD-22: Never resurrect nodes already pruned by BudgetCutoff or OutrankedByLv0.
+                if matches!(
+                    child.prune_reason,
+                    PruneReason::BudgetCutoff | PruneReason::OutrankedByLv0
+                ) {
+                    continue;
+                }
                 branches[s] = child.as_lv0_branch(0);
                 active_mask |= 1u8 << s;
                 if child.is_required_guard {
@@ -890,12 +943,17 @@ impl PublicShadowTree {
     /// - Scrubs the consumed public buffer immediately after transfer.
     #[must_use]
     pub fn promote_to_confined(mut self) -> ConfinedShadowTree {
-        let mut confined_nodes = Box::new([TreeNodeRecord::zeroed(); SHADOW_TREE_MAX_NODES]);
+        let mut confined_nodes = alloc_boxed_tree_nodes();
         confined_nodes[..(self.len as usize)].copy_from_slice(&self.nodes[..(self.len as usize)]);
         let len = self.len;
-        let budget = self.budget.downgrade_for_confined();
+        let mut budget = self.budget.downgrade_for_confined();
+        // AUD-37(2): Keep `len <= budget.max_nodes` invariant intact while blocking further
+        // expansion beyond the downgraded cap (`*len >= budget.max_nodes`).
+        if len > budget.max_nodes {
+            budget.max_nodes = len.min(SHADOW_TREE_MAX_NODES as u16);
+        }
         let constraint = self.constraint;
-        zero_scrub(&mut self.nodes);
+        zero_scrub(&mut self.nodes, TreeNodeRecord::zeroed());
         self.len = 0;
         ConfinedShadowTree {
             nodes: confined_nodes,
@@ -909,7 +967,7 @@ impl PublicShadowTree {
 /// Confined-zone bounded autonomous `Shadow` search tree (`Send + Sync`, Move-only, redacted
 /// `Debug`, `EA-04` full-buffer `Drop` scrubbing, zero downgrade path to [`PublicShadowTree`]).
 pub struct ConfinedShadowTree {
-    nodes: Box<[TreeNodeRecord; SHADOW_TREE_MAX_NODES]>,
+    nodes: Box<[TreeNodeRecord]>,
     len: u16,
     budget: ExpansionBudget,
     constraint: Option<SealedConstraintHandle>,
@@ -938,6 +996,7 @@ impl ConfinedShadowTree {
         } else {
             budget.downgrade_for_confined()
         };
+        conf_budget.validate()?;
         let composed =
             ComposedLocalFrame::compose_root(root_spec, constraint, conf_budget.eps_interior_q7)?;
         let prune_reason = if composed.lacuna == Lacuna::Undefined {
@@ -949,7 +1008,7 @@ impl ConfinedShadowTree {
         } else {
             PruneReason::Active
         };
-        let mut nodes = Box::new([TreeNodeRecord::zeroed(); SHADOW_TREE_MAX_NODES]);
+        let mut nodes = alloc_boxed_tree_nodes();
         nodes[0] = TreeNodeRecord {
             id: NodeId::ROOT,
             parent: None,
@@ -1046,6 +1105,12 @@ impl ConfinedShadowTree {
             let cid = child_slots[s];
             if cid != EMPTY_CHILD_SLOT {
                 let child = &self.nodes[cid as usize];
+                if matches!(
+                    child.prune_reason,
+                    PruneReason::BudgetCutoff | PruneReason::OutrankedByLv0
+                ) {
+                    continue;
+                }
                 let cflag = if child.signal.is_confidential() {
                     SHADOW_BRANCH_FLAG_CONFINED
                 } else {
@@ -1090,8 +1155,11 @@ impl ConfinedShadowTree {
     /// Explicitly scrubs every slot in this confined tree's backing storage in place.
     #[cfg(test)]
     pub(crate) fn scrub_and_inspect_zeroed(&mut self) -> bool {
-        zero_scrub(&mut self.nodes);
+        zero_scrub(&mut self.nodes, TreeNodeRecord::zeroed());
         self.len = 0;
+        self.constraint = Some(SealedConstraintHandle::zeroed_for_scrub());
+        let _ = core::hint::black_box(&mut self.constraint);
+        self.constraint = None;
         self.nodes.iter().all(|n| {
             n.signal.locality_sig == 0 && n.effective_cost == 0 && n.signal.policy_tag == 0
         })
@@ -1100,9 +1168,13 @@ impl ConfinedShadowTree {
 
 impl Drop for ConfinedShadowTree {
     fn drop(&mut self) {
-        zero_scrub(&mut self.nodes);
+        zero_scrub(&mut self.nodes, TreeNodeRecord::zeroed());
         self.len = 0;
+        // AUD-07: Overwrite `Option<SealedConstraintHandle>` payload before clearing tag.
+        self.constraint = Some(SealedConstraintHandle::zeroed_for_scrub());
+        let _ = core::hint::black_box(&mut self.constraint);
         self.constraint = None;
+        let _ = core::hint::black_box(&mut self.constraint);
     }
 }
 

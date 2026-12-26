@@ -17,7 +17,8 @@
 use core::fmt;
 
 use liminika_liminal::{
-    ConfinedShadowVerdict, Lacuna, PublicShadowVerdict, SHADOW_MAX_BRANCHES, ShadowStatus,
+    ConfinedShadowFrame, ConfinedShadowVerdict, Lacuna, PublicShadowVerdict, SHADOW_MAX_BRANCHES,
+    ShadowBranch, ShadowStatus,
 };
 
 use crate::budget::ExpansionBudget;
@@ -109,6 +110,28 @@ impl ConfinedContinuationPlan {
     }
 }
 
+#[inline]
+fn zero_scrub<T: Copy>(slot: &mut T, zero_val: T) {
+    *slot = zero_val;
+    let _ = core::hint::black_box(slot);
+}
+
+impl Drop for ConfinedContinuationPlan {
+    fn drop(&mut self) {
+        if let Ok(frame) =
+            ConfinedShadowFrame::try_new([ShadowBranch::inactive(); SHADOW_MAX_BRANCHES], 0, 0)
+        {
+            zero_scrub(&mut self.verdict, frame.select_best());
+        }
+        zero_scrub(
+            &mut self.action,
+            ContinuationAction::HaltFailClosed {
+                reason: HaltReason::NoSurvivingCandidates,
+            },
+        );
+    }
+}
+
 impl fmt::Debug for ConfinedContinuationPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ConfinedContinuationPlan([REDACTED])")
@@ -195,6 +218,35 @@ fn decide_action_from_verdict(
         };
     }
 
+    // Sort surviving runner-up slots `1..legal_count` in ranked order (`AUD-23b`) so
+    // `BoundedSynthesis::input_slots` matches its documented total-order contract.
+    let mut a = 2usize;
+    while a < legal_count {
+        let key_slot = legal_slots[a];
+        let mut b = a;
+        while b > 1 {
+            let (Some(prev_s), Some(curr_s)) = (legal_slots[b - 1], key_slot) else {
+                break;
+            };
+            let (Some(prev_c), Some(curr_c)) = (
+                slots[prev_s as usize].as_ref(),
+                slots[curr_s as usize].as_ref(),
+            ) else {
+                break;
+            };
+            let curr_before = is_stronger_runner_up(curr_c, prev_c)
+                || (!is_stronger_runner_up(prev_c, curr_c) && curr_s < prev_s);
+            if curr_before {
+                legal_slots[b] = legal_slots[b - 1];
+                b -= 1;
+            } else {
+                break;
+            }
+        }
+        legal_slots[b] = key_slot;
+        a += 1;
+    }
+
     let synthesis_allowed = budget.width >= 2 && budget.max_chunks >= 2 && legal_count >= 2;
     let Some(runner_up) = closest_runner_up else {
         return ContinuationAction::SpeculativeContinue {
@@ -224,8 +276,10 @@ fn decide_action_from_verdict(
             reason: SynthesisReason::ExteriorFriction,
         };
     }
-    if winner.lacuna == Lacuna::Interior
-        && runner_up.lacuna == Lacuna::Interior
+    // AUD-23b: Both tied/close Interior and tied/close Unobserved candidates enter bounded
+    // synthesis instead of silently guessing slot 0 via SpeculativeContinue.
+    if ((winner.lacuna == Lacuna::Interior && runner_up.lacuna == Lacuna::Interior)
+        || (winner.lacuna == Lacuna::Unobserved && runner_up.lacuna == Lacuna::Unobserved))
         && cost_margin < budget.early_stop_margin
     {
         return ContinuationAction::BoundedSynthesis {

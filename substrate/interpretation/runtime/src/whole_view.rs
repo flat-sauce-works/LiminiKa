@@ -16,7 +16,9 @@
 
 use std::fmt;
 
-use liminika_codec::{Level1ShadowTraceBundle, Level1TraceBundle};
+use liminika_codec::{
+    Level1ShadowTraceBundle, Level1TraceBundle, TRACE_HEADER_FLAG_INGRESS_WRAPPED,
+};
 use liminika_liminal::{BoundaryPulse, Lacuna, LogicalEpoch, Q7_UNIT};
 
 use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
@@ -117,10 +119,17 @@ impl<'a> WholeView<'a> {
     /// both scopes).
     #[must_use]
     pub fn to_level1_shadow_trace_bundle(&self) -> Level1ShadowTraceBundle {
+        let header_flags = if self.obs.public_ingress_ring.is_complete_from_genesis() {
+            0
+        } else {
+            TRACE_HEADER_FLAG_INGRESS_WRAPPED
+        };
         self.obs.public_trace_store.to_level1_shadow_bundle(
             self.obs.pager.graph().public_base_crc32(),
             self.obs.public_ingress_ring.snapshot_entries(),
             self.obs.public_ingress_ring.snapshot_shadow_entries(),
+            self.obs.pager.decay_unit_sec().raw(),
+            header_flags,
         )
     }
 

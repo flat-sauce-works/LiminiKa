@@ -288,7 +288,14 @@ impl PublicShadowTelemetryEvent {
                 } => {
                     let lead = input_slots[0];
                     let tag = lead
-                        .and_then(|s| input.frontier.slots()[usize::from(s)])
+                        .and_then(|s| {
+                            input
+                                .frontier
+                                .slots()
+                                .get(usize::from(s))
+                                .copied()
+                                .flatten()
+                        })
                         .map_or(0, |c| c.branch_tag);
                     (
                         TelemetryDecisionKind::BoundedSynthesis,
@@ -307,7 +314,14 @@ impl PublicShadowTelemetryEvent {
                 ),
             };
 
-        let winner_cand = winner_slot_opt.and_then(|s| input.frontier.slots()[usize::from(s)]);
+        let winner_cand = winner_slot_opt.and_then(|s| {
+            input
+                .frontier
+                .slots()
+                .get(usize::from(s))
+                .copied()
+                .flatten()
+        });
         let (
             winner_effective_cost,
             lacuna_code,
@@ -319,10 +333,17 @@ impl PublicShadowTelemetryEvent {
                 cand.effective_cost,
                 cand.lacuna.code(),
                 cand.signal.external_score.delta_cost,
-                cand.signal.external_score.confidence_q7 > 0,
+                cand.signal.external_score.confidence_q7 > 0
+                    && cand.signal.external_score.delta_cost != 0,
                 cand.signal.is_untrusted_in(),
             ),
-            None => (0, Lacuna::Undefined.code(), 0, false, false),
+            None => (
+                0,
+                input.plan.verdict.outcome_lacuna().code(),
+                0,
+                false,
+                false,
+            ),
         };
 
         let score_spike_delta = match (winner_cand, input.prev_effective_cost) {
@@ -353,7 +374,8 @@ impl PublicShadowTelemetryEvent {
         let (stable_prefix_digest, prefix_reused) = match input.partition {
             Some(part) => (
                 part.stable_prefix_digest,
-                part.stable_prefix_digest != 0
+                part.prefix_len > 0
+                    && part.stable_prefix_digest != 0
                     && input.prev_prefix_digest == Some(part.stable_prefix_digest),
             ),
             None => (0, false),
@@ -448,11 +470,13 @@ impl PublicShadowTelemetryEvent {
         }
     }
 
-    /// Unpacks `winner_branch_tag` into its [`RouteLineage`] when non-zero and structurally valid.
+    /// Unpacks `winner_branch_tag` into its [`RouteLineage`] for non-halted turns (`None` strictly
+    /// on `HaltFailClosed` or structurally invalid tag bits; preserves valid depth-0 tags that
+    /// pack to `0`).
     #[inline(always)]
     #[must_use]
     pub const fn route_lineage(self) -> Option<RouteLineage> {
-        if self.winner_branch_tag == 0 {
+        if matches!(self.decision_kind, TelemetryDecisionKind::HaltFailClosed) {
             return None;
         }
         RouteLineage::unpack_branch_tag(self.winner_branch_tag)
@@ -831,10 +855,11 @@ mod tests {
         assert_eq!(snap[0].step_seq, 6);
         assert_eq!(snap[7].step_seq, 13);
 
-        // Step 10 spiked to 500 against a baseline of 16 -> ZeroIqrGuarded or HighOutlier.
+        // Step 10 spiked to 500 against a flat baseline of 16 -> HighOutlier + SPIKE_OUTLIER (AUD-11).
         let step10 = snap[4];
         assert_eq!(step10.step_seq, 10);
-        assert_ne!(step10.tukey_label(), "warmup");
+        assert_eq!(step10.tukey_label(), "high_outlier");
+        assert!(step10.has_flag(TELEMETRY_FLAG_SPIKE_OUTLIER));
 
         ring.clear();
         assert!(ring.is_empty());

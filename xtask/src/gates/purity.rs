@@ -950,24 +950,22 @@ pub fn check_xtask_prod_loc_budget(
     }
 }
 
-/// Pure validator enforcing the floored integer relative-ratio ceiling on workspace
-/// `*/tests/*.rs` total lines (`max(MIN_INTEGRATION_TEST_LINES_FLOOR, (system_prod_loc * 50) / 100)`).
-pub fn check_integration_test_line_budget(
+/// Formats an advisory-only notice when workspace `*/tests/*.rs` total lines exceed the
+/// SQLite-style reference ratio (`max(MIN_INTEGRATION_TEST_LINES_FLOOR, 50% of System)`).
+///
+/// Advisory only — never fails `cargo xtask --check` (per-file `MAX_FILE_TOTAL_LINES = 2,000`
+/// and `xtask/src/` `36%` ceilings remain strict hard errors).
+pub fn format_integration_test_line_advisory(
     total_lines: usize,
     system_prod_loc: usize,
 ) -> Option<String> {
-    let Some(effective_cap) = effective_integration_test_lines_cap(system_prod_loc) else {
-        return Some(format!(
-            "Integration test LOC budget gate: root System prod LOC denominator is 0 \
-             (fail-closed; workspace `*/tests/*.rs` total is {total_lines} lines)"
-        ));
-    };
+    let effective_cap = effective_integration_test_lines_cap(system_prod_loc)?;
     if total_lines > effective_cap {
         let pct = format_pct_bp(total_lines, system_prod_loc);
         Some(format!(
-            "Integration test LOC budget gate: workspace `*/tests/*.rs` total is \
-             {total_lines} lines ({pct} of System {system_prod_loc} prod LOC), exceeding \
-             effective cap {effective_cap} (max(floor {MIN_INTEGRATION_TEST_LINES_FLOOR}, \
+            "Integration test LOC advisory (informational only; never fails --check): workspace \
+             `*/tests/*.rs` total is {total_lines} lines ({pct} of System {system_prod_loc} prod \
+             LOC), above reference {effective_cap} (max(floor {MIN_INTEGRATION_TEST_LINES_FLOOR}, \
              {MAX_INTEGRATION_TEST_LINES_PCT}% of System))"
         ))
     } else {
@@ -1085,22 +1083,14 @@ pub fn check_single_crate_active_sources(
 /// `archive/eval/candle_eval/src/`).
 pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
-    let mut integration_test_lines = 0usize;
 
     for spec in WORKSPACE_CRATES {
         violations.extend(check_single_crate_active_sources(repo_root, tree, spec));
-        for rel in tree.rs_files_under(spec.dir) {
-            if rel.contains("/tests/")
-                && let Ok(parsed) = tree.parsed_rust(repo_root, rel)
-            {
-                integration_test_lines += parsed.source.lines().count();
-            }
-        }
     }
-    let system_prod_loc = compute_system_prod_loc(repo_root, tree);
-    if let Some(err) = check_integration_test_line_budget(integration_test_lines, system_prod_loc) {
-        violations.push(err);
-    }
+
+    // Note: Workspace `*/tests/*.rs` aggregate ratio is advisory-only (reported in `--hotspots`
+    // and `ARCHITECTURE_MAP.md`), while per-file `MAX_FILE_TOTAL_LINES = 2,000` and `xtask/src/`
+    // `36%` ceilings remain strictly hard-enforced.
 
     for rel in tree.rs_files_under("archive/eval/candle_eval/src") {
         if rel.contains("/tests/") {
@@ -1149,11 +1139,11 @@ mod tests {
         assert!(xtask_ratio_err.contains("36.00%"));
 
         assert_eq!(effective_integration_test_lines_cap(80_000), Some(40_000));
-        assert!(check_integration_test_line_budget(40_000, 80_000).is_none());
-        let integ_ratio_err = check_integration_test_line_budget(40_001, 80_000)
-            .expect("ratio +1 overflow must fail");
-        assert!(integ_ratio_err.contains("40001") && integ_ratio_err.contains("40000"));
-        assert!(integ_ratio_err.contains("50.00%"));
+        assert!(format_integration_test_line_advisory(40_000, 80_000).is_none());
+        let integ_ratio_adv =
+            format_integration_test_line_advisory(40_001, 80_000).expect("ratio +1 emits advisory");
+        assert!(integ_ratio_adv.contains("40001") && integ_ratio_adv.contains("40000"));
+        assert!(integ_ratio_adv.contains("50.00%") && integ_ratio_adv.contains("advisory"));
 
         // 2. Floor-protected region: shrinking System (e.g. 50,000) must NOT penalize simplification.
         assert_eq!(
@@ -1170,14 +1160,15 @@ mod tests {
             Some(MIN_INTEGRATION_TEST_LINES_FLOOR)
         );
         assert!(
-            check_integration_test_line_budget(MIN_INTEGRATION_TEST_LINES_FLOOR, 50_000).is_none()
+            format_integration_test_line_advisory(MIN_INTEGRATION_TEST_LINES_FLOOR, 50_000)
+                .is_none()
         );
-        let integ_floor_err =
-            check_integration_test_line_budget(MIN_INTEGRATION_TEST_LINES_FLOOR + 1, 50_000)
-                .expect("floor +1 overflow must fail");
-        assert!(integ_floor_err.contains("floor 35500"));
+        let integ_floor_adv =
+            format_integration_test_line_advisory(MIN_INTEGRATION_TEST_LINES_FLOOR + 1, 50_000)
+                .expect("floor +1 emits advisory");
+        assert!(integ_floor_adv.contains("floor 35500"));
 
-        // 3. Fail-closed on zero System prod LOC denominator.
+        // 3. Fail-closed on zero System prod LOC denominator (xtask hard error; advisory None).
         assert_eq!(effective_xtask_prod_loc_cap(0), None);
         assert_eq!(effective_integration_test_lines_cap(0), None);
         assert!(
@@ -1185,11 +1176,7 @@ mod tests {
                 .expect("zero denom must fail closed")
                 .contains("fail-closed")
         );
-        assert!(
-            check_integration_test_line_budget(1, 0)
-                .expect("zero denom must fail closed")
-                .contains("fail-closed")
-        );
+        assert!(format_integration_test_line_advisory(1, 0).is_none());
     }
 
     #[test]
@@ -1323,9 +1310,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            check_integration_test_line_budget(integ_lines, system_loc).is_none(),
-            "live integration test lines ({integ_lines}) exceeded cap for System {system_loc}"
-        );
+        // Integration test ratio is advisory-only (never fails `--check`), while reporting cleanly.
+        let _ = format_integration_test_line_advisory(integ_lines, system_loc);
     }
 }

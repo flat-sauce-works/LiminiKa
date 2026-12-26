@@ -25,9 +25,9 @@ use liminika_liminal::{
     AgeEpochs, CLEARANCE_CODE_NONE, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
     LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, PolicyClause, PolicyTag,
-    PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    RESTRICT_PINNED, ScopeFrame, TagClause, TensionKind,
+    PORT_OBS_FLAG_VETOED, PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO,
+    PolicyClause, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TensionKind,
 };
 
 #[cfg(miri)]
@@ -248,8 +248,12 @@ fn naive_reference_verify(
     let mut any_exterior = false;
     let mut any_conflict = false;
     let mut any_clock_drift = false;
+    let mut any_obs_vetoed = false;
     for &p in &active_ports {
         let obs = input.observations[p];
+        if (obs.obs_flags & PORT_OBS_FLAG_VETOED) != 0 {
+            any_obs_vetoed = true;
+        }
         let is_obs = matches!(obs.lacuna_code, LACUNA_CODE_INTERIOR | LACUNA_CODE_EXTERIOR);
         if is_obs {
             observed_ports.insert(p);
@@ -309,6 +313,24 @@ fn naive_reference_verify(
                  misfire on dummy wiring=0)"
                     .to_string(),
             );
+        }
+        if any_obs_vetoed {
+            if (dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) == 0 {
+                return Err(
+                    "PORT_OBS_FLAG_VETOED observation did not set PULSE_FLAG_POLICY_VETO"
+                        .to_string(),
+                );
+            }
+            if dec.early_nominal_return {
+                return Err(
+                    "PORT_OBS_FLAG_VETOED observation took early_nominal_return".to_string()
+                );
+            }
+            if dec.action_clearance().is_some() || dec.commit_clearance().is_some() {
+                return Err(
+                    "PORT_OBS_FLAG_VETOED observation leaked Action/Commit clearance".to_string(),
+                );
+            }
         }
     }
 
@@ -746,6 +768,23 @@ fn gen_case(
                 obs.confidence_q7 = 100;
                 obs.conflict_q7 = 24;
             }
+        }
+        9 => {
+            // Guaranteed PORT_OBS_FLAG_VETOED propagation (AUD-01): blocks nominal bypass,
+            // raises PULSE_FLAG_POLICY_VETO, and revokes all clearances.
+            topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.recompute_masks();
+            input.scope = ScopeFrame::new(0b00001, 0b00001, 0);
+            input.observations[0] = PortObservation {
+                locality_sig: 0x2222_0001 ^ rng.next_u32(),
+                pressure_q15: 4_096,
+                lacuna_code: LACUNA_CODE_INTERIOR,
+                confidence_q7: 100,
+                obs_flags: PORT_OBS_FLAG_VETOED,
+                age_epochs: AgeEpochs::ZERO,
+                ..PortObservation::unobserved()
+            };
         }
         _ => {
             // Fully randomized active subset, tags, restrictions, policy clauses, scores, and lacuna.

@@ -308,6 +308,7 @@ pub struct PageManager {
     graph: Arc<TopologyGraph>,
     dynamic: DynamicSpaceTable,
     cold_specs: Vec<ColdSpaceSpec>,
+    default_decay_unit_sec: DecayUnitSec,
     store: Box<dyn SpaceStateStore>,
     lru_capacity: usize,
     max_unfolds_per_parent: usize,
@@ -349,6 +350,7 @@ impl PageManager {
             graph,
             dynamic,
             cold_specs,
+            default_decay_unit_sec: decay_unit_sec,
             store,
             lru_capacity: cap,
             max_unfolds_per_parent: DEFAULT_MAX_UNFOLDS_PER_PARENT,
@@ -364,6 +366,13 @@ impl PageManager {
     #[must_use]
     pub fn graph(&self) -> &Arc<TopologyGraph> {
         &self.graph
+    }
+
+    /// Returns the runtime-wide default absence decay unit (`0` = `DecayUnitSec::DISABLED`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn decay_unit_sec(&self) -> DecayUnitSec {
+        self.default_decay_unit_sec
     }
 
     /// Borrows the separated mutable [`DynamicSpaceTable`].
@@ -752,6 +761,7 @@ impl PageManager {
         self.confined_resident.clear();
         self.dynamic = DynamicSpaceTable::for_graph(&next_graph);
         self.cold_specs = build_cold_specs(&next_graph, next_blueprint, decay_unit_sec);
+        self.default_decay_unit_sec = decay_unit_sec;
         self.graph = next_graph;
         Ok(())
     }

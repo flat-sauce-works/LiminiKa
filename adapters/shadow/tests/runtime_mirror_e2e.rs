@@ -575,6 +575,90 @@ fn runtime_bridge_fail_closed_veto_and_all_bridge_error_variants() {
     )
     .unwrap_err();
     assert!(matches!(err, ShadowBridgeError::Runtime(_)));
+
+    // 5. ShadowBridgeError::EmptyCandidateScope (AUD-16b): active unmasked candidate with empty
+    //    scope mask fails closed before reaching Lv.1 sparse scan.
+    let empty_scope_root = LocalFrameSpec {
+        scope_masks: ScopeMasks {
+            focal: 0,
+            read: 0,
+            write: 0,
+        },
+        ..root
+    };
+    let empty_scope_tree =
+        PublicShadowTree::try_new(budget, &empty_scope_root, None).expect("empty scope tree");
+    let empty_scope_frontier = empty_scope_tree.extract_frontier();
+    assert_eq!(
+        commit_public_frontier(
+            &mut rt,
+            &empty_scope_frontier,
+            &[SpaceId(0)],
+            &tel,
+            &mut hop,
+            WallClockSec::new(1_700_000_035),
+            None,
+        )
+        .unwrap_err(),
+        ShadowBridgeError::EmptyCandidateScope
+    );
+
+    // 6. AUD-01: Vetoed required_guard candidate propagates PORT_OBS_FLAG_VETOED through Lv.1 ->
+    //    Runtime::stage_slot -> Lv.0 ShadowFrame (Disabled, zero Active commit, matching Lv.0 &
+    //    0x0403 offline replay bit-for-bit).
+    let mut rt_veto = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(1_700_000_000),
+    )
+    .expect("rt_veto");
+    let mut vtree = PublicShadowTree::try_new(budget, &root, None).expect("vtree");
+    let veto_req = LocalFrameSpec {
+        is_required_guard: true,
+        is_vetoed: true,
+        base_cost: 3,
+        ..root
+    };
+    let clean_peer = LocalFrameSpec {
+        base_cost: 8,
+        ..root
+    };
+    let _ = vtree
+        .expand_child(NodeId::ROOT, 0, &veto_req, &NullContextProvider)
+        .expect("veto child");
+    let _ = vtree
+        .expand_child(NodeId::ROOT, 1, &clean_peer, &NullContextProvider)
+        .expect("clean child");
+    let vfront = vtree.extract_frontier();
+    let lv0_verdict = vfront.evaluate_lv0().expect("lv0 veto verdict");
+    assert_eq!(lv0_verdict.status(), ShadowStatus::Undefined);
+    let mut vhop = StepBudget::new(6);
+    let vout = commit_public_frontier(
+        &mut rt_veto,
+        &vfront,
+        &[SpaceId(0)],
+        &tel,
+        &mut vhop,
+        WallClockSec::new(1_700_000_040),
+        None,
+    )
+    .expect("vetoed required frontier returns Disabled outcome");
+    assert_eq!(vout.lifecycle, TxLifecycleState::Disabled);
+    assert!(vout.committed_outcome.is_none());
+    assert_eq!(vout.verdict.status(), lv0_verdict.status());
+    assert_eq!(vout.verdict.selected_slot(), None);
+    assert_eq!(
+        vout.verdict.why_rejected_mask(),
+        lv0_verdict.why_rejected_mask()
+    );
+    let vbundle = rt_veto.to_level1_shadow_trace_bundle();
+    let vcipher = MirrorTestCipher;
+    let vl1 = encode_level1_shadow_trace_container(&vbundle, &vcipher).expect("encode veto L1");
+    let vrep = replay_level1_skeleton(&bp, &vl1, &vcipher).expect("replay veto L1");
+    assert!(vrep.deterministic_match);
+    assert_eq!(vrep.replayed_records, vbundle.base.records);
 }
 
 #[test]

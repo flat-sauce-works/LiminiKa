@@ -249,11 +249,12 @@ impl ConfinedReplaySnapshot {
         self.public_base_crc32
     }
 
-    /// Returns the authenticated Level-1 trace container BLAKE3 digest.
+    /// Constant-time verification of the authenticated Level-1 trace container BLAKE3 digest
+    /// without returning a raw byte array out of the confined snapshot.
     #[inline(always)]
     #[must_use]
-    pub const fn level1_blake3(&self) -> [u8; 32] {
-        self.level1_blake3
+    pub fn verify_level1_blake3(&self, expected: &[u8; 32]) -> bool {
+        ct_eq_32(&self.level1_blake3, expected)
     }
 
     /// Returns the number of decrypted confined [`ShadowTraceRecord`] entries.
@@ -817,7 +818,8 @@ mod tests {
         .expect("unseal LMR2");
         assert_eq!(format!("{snap:?}"), "ConfinedReplaySnapshot([REDACTED])");
         assert_eq!(snap.public_base_crc32(), 0xCAFE_BABE);
-        assert_eq!(snap.level1_blake3(), l1_digest);
+        assert!(snap.verify_level1_blake3(&l1_digest));
+        assert!(!snap.verify_level1_blake3(&[0u8; 32]));
         assert_eq!(snap.confined_record_count(), 1);
         assert_eq!(snap.confined_record_at(0), Some(rec));
         assert_eq!(snap.opaque_payload_len(), secret_payload.len());
