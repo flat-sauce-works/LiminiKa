@@ -227,6 +227,11 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Enable Rust caching (xtask)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: xtask-linux
+
       - name: Install cargo-deny
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
@@ -600,6 +605,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
+          key: rust-workspace-${{ runner.os }}
 
       - name: Verify Rust formatting (Linux)
         if: runner.os == 'Linux'
@@ -708,19 +714,11 @@ jobs:
           cargo test --locked -p liminika-kit --no-default-features --features native
           cargo nextest run --locked --workspace --all-targets --all-features
 
-      - name: Run focused --release soak, env-resilience & verify --conformance checks (weekly stable)
-        run: |
-          ulimit -s 16384 || true
-          cargo test --locked --release -p liminika-llm --lib json_event
-          cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
-          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
-          cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
-          cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
-
       - name: Run focused --release soak, env-resilience & verify --conformance checks (Linux)
         if: runner.os == 'Linux'
         run: |
           ulimit -s 16384 || true
+          cargo test --locked --release -p liminika-platform-fs --lib
           cargo test --locked --release -p liminika-llm --lib json_event
           cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
           cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
@@ -754,6 +752,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --release -p liminika-platform-fs --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release -p liminika-llm --lib json_event
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
@@ -832,18 +832,10 @@ jobs:
           cargo test --locked -p liminika-kit --no-default-features --features native
           cargo nextest run --locked --workspace --all-targets --all-features
 
-      - name: Run focused --release soak, env-resilience & verify --conformance checks (weekly stable)
-        run: |
-          ulimit -s 16384 || true
-          cargo test --locked --release -p liminika-llm --lib json_event
-          cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
-          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
-          cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
-          cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
-
       - name: Run focused --release soak, env-resilience & verify --conformance checks (macOS)
         run: |
           ulimit -s 16384 || true
+          cargo test --locked --release -p liminika-platform-fs --lib
           cargo test --locked --release -p liminika-llm --lib json_event
           cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
           cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
@@ -1036,6 +1028,7 @@ jobs:
       - name: Run focused --release soak, env-resilience & verify --conformance checks (weekly stable)
         run: |
           ulimit -s 16384 || true
+          cargo test --locked --release -p liminika-platform-fs --lib
           cargo test --locked --release -p liminika-llm --lib json_event
           cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
           cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
@@ -1073,6 +1066,12 @@ jobs:
       - name: Test Spec, Codec, Runtime, Platform, Kit & CLI crates, Validate Example .lmnk Files & Run .lmnkp E2E
         run: |
           cargo test --locked -p liminika-spec -p liminika-codec -p liminika-runtime -p liminika-platform-fs -p liminika-platform-crypto -p liminika-platform-process -p liminika-kit -p liminika-cli
+          cargo build --locked -p liminika-cli --bin liminika
+          LIMINIKA_BIN="target/debug/liminika"
+          if [ ! -x "$LIMINIKA_BIN" ]; then
+            echo "Error: Built liminika binary not found at $LIMINIKA_BIN."
+            exit 1
+          fi
           mapfile -t SPEC_FILES < <(git ls-files '*.lmnk')
           if [ "${#SPEC_FILES[@]}" -eq 0 ]; then
             echo "Error: No .lmnk spec files found to validate."
@@ -1080,44 +1079,44 @@ jobs:
           fi
           for file in "${SPEC_FILES[@]}"; do
             echo "Checking & inspecting $file..."
-            cargo run --locked -p liminika-cli -- check "$file"
-            cargo run --locked -p liminika-cli -- inspect "$file" --mermaid | grep -q '^flowchart TD$'
+            "$LIMINIKA_BIN" check "$file"
+            "$LIMINIKA_BIN" inspect "$file" --mermaid | grep -q '^flowchart TD$'
           done
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           KEY_SK="$TMP_DIR/ci.key"
           KEY_PK="$TMP_DIR/ci.pub"
-          cargo run --locked -p liminika-cli -- keygen --secret "$KEY_SK" --public "$KEY_PK"
+          "$LIMINIKA_BIN" keygen --secret "$KEY_SK" --public "$KEY_PK"
 
           TMP_PACK_COMP="$TMP_DIR/composite_demo_blake3.lmnkp"
-          if cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_COMP" 2>/dev/null; then
+          if "$LIMINIKA_BIN" pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_COMP" 2>/dev/null; then
             echo "Error: pack without --detach-local unexpectedly accepted composite_demo.lmnk."
             exit 1
           fi
-          cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_COMP" --detach-local --hash blake3
-          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_COMP" | grep -q 'hash=blake3'
+          "$LIMINIKA_BIN" pack examples/spec/composite_demo.lmnk --out "$TMP_PACK_COMP" --detach-local --hash blake3
+          "$LIMINIKA_BIN" verify "$TMP_PACK_COMP" | grep -q 'hash=blake3'
 
           TMP_PACK_B3="$TMP_DIR/dialogue_space_blake3.lmnkp"
-          if cargo run --locked -p liminika-cli -- pack examples/spec/dialogue_space.lmnk --out "$TMP_PACK_B3" 2>/dev/null; then
+          if "$LIMINIKA_BIN" pack examples/spec/dialogue_space.lmnk --out "$TMP_PACK_B3" 2>/dev/null; then
             echo "Error: pack without --detach-local unexpectedly accepted dialogue_space.lmnk."
             exit 1
           fi
-          cargo run --locked -p liminika-cli -- pack examples/spec/dialogue_space.lmnk --out "$TMP_PACK_B3" --detach-local --hash blake3 --sign-key "$KEY_SK"
-          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_B3" --pubkey "$KEY_PK"
+          "$LIMINIKA_BIN" pack examples/spec/dialogue_space.lmnk --out "$TMP_PACK_B3" --detach-local --hash blake3 --sign-key "$KEY_SK"
+          "$LIMINIKA_BIN" verify "$TMP_PACK_B3" --pubkey "$KEY_PK"
 
           TMP_PACK_HIER="$TMP_DIR/hierarchy_timescale_default_blake3.lmnkp"
-          cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk --out "$TMP_PACK_HIER"
-          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_HIER" | grep -q 'hash=blake3'
-          cargo run --locked -p liminika-cli -- hash examples/spec/hierarchy_timescale.lmnk | grep -Eq '^[0-9a-f]{64}$'
+          "$LIMINIKA_BIN" pack examples/spec/hierarchy_timescale.lmnk --out "$TMP_PACK_HIER"
+          "$LIMINIKA_BIN" verify "$TMP_PACK_HIER" | grep -q 'hash=blake3'
+          "$LIMINIKA_BIN" hash examples/spec/hierarchy_timescale.lmnk | grep -Eq '^[0-9a-f]{64}$'
 
           TMP_PACK_DAG="$TMP_DIR/multi_parent_dag_blake3.lmnkp"
-          if cargo run --locked -p liminika-cli -- pack examples/spec/multi_parent_dag.lmnk --out "$TMP_PACK_DAG" 2>/dev/null; then
+          if "$LIMINIKA_BIN" pack examples/spec/multi_parent_dag.lmnk --out "$TMP_PACK_DAG" 2>/dev/null; then
             echo "Error: pack without --detach-local unexpectedly accepted multi_parent_dag.lmnk."
             exit 1
           fi
-          cargo run --locked -p liminika-cli -- pack examples/spec/multi_parent_dag.lmnk --out "$TMP_PACK_DAG" --detach-local --hash blake3
-          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_DAG" --simulate | grep -q 'hash=blake3'
+          "$LIMINIKA_BIN" pack examples/spec/multi_parent_dag.lmnk --out "$TMP_PACK_DAG" --detach-local --hash blake3
+          "$LIMINIKA_BIN" verify "$TMP_PACK_DAG" --simulate | grep -q 'hash=blake3'
 
   # =========================================================================
   # 6. DOCUMENTATION INTEGRITY & LINK CHECK

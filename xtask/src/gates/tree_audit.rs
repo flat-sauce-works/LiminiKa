@@ -23,9 +23,10 @@ use crate::envelope::{
 };
 use crate::gates::purity::has_crate_top_inner_attr;
 use crate::scanner::{
-    RepoTree, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
-    parse_manifest_deps, parse_toml_section_value, parse_toml_string_array, read_workspace_version,
-    strip_hash_comments,
+    RepoTree, gh_expr_guarantees, is_yaml_block_scalar_header, parse_ci_job_blocks,
+    parse_deny_toml_policy, parse_manifest_bin_paths, parse_manifest_deps,
+    parse_toml_section_value, parse_toml_string_array, parse_workflow_yaml, read_workspace_version,
+    split_yaml_mapping_entry, strip_hash_comments, strip_yaml_inline_comment,
 };
 
 fn has_forbidden_extension(file_name: &str) -> Option<String> {
@@ -835,31 +836,6 @@ fn extract_ci_flag_pkgs(active_block: &str, prefix: &str) -> BTreeSet<String> {
     pkgs
 }
 
-fn is_yaml_block_scalar_header(val_part: &str) -> bool {
-    let before_comment = match val_part.find(" #").or_else(|| val_part.find("\t#")) {
-        Some(idx) => val_part[..idx].trim_end(),
-        None => val_part.trim_end(),
-    };
-    let Some(rest) = before_comment
-        .strip_prefix('|')
-        .or_else(|| before_comment.strip_prefix('>'))
-    else {
-        return false;
-    };
-    let mut saw_chomp = false;
-    let mut saw_indent = false;
-    for b in rest.bytes() {
-        if (b == b'-' || b == b'+') && !saw_chomp {
-            saw_chomp = true;
-        } else if (b'1'..=b'9').contains(&b) && !saw_indent {
-            saw_indent = true;
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
 fn check_quoted_yaml_scalar_closed(val_part: &str, quote: u8) -> bool {
     let bytes = val_part.as_bytes();
     let mut i = 1usize;
@@ -892,44 +868,6 @@ fn check_quoted_yaml_scalar_closed(val_part: &str, quote: u8) -> bool {
     tail.is_empty() || tail.starts_with('#')
 }
 
-fn strip_yaml_inline_comment(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
-                    return s[..i].trim_end();
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    s.trim_end()
-}
-
 fn check_gh_expr_balance_on_line(
     rel_path: &str,
     lineno: usize,
@@ -940,11 +878,8 @@ fn check_gh_expr_balance_on_line(
     let mut i = 0usize;
     while i + 2 < bytes.len() {
         if &bytes[i..i + 3] == b"${{" {
-            let expr_start = i + 3;
-            let mut j = expr_start;
-            let mut in_single = false;
-            let mut paren_depth: i32 = 0;
-            let mut closed = false;
+            let mut j = i + 3;
+            let (mut in_single, mut paren_depth, mut closed) = (false, 0i32, false);
             while j < bytes.len() {
                 let b = bytes[j];
                 if in_single {
@@ -1004,22 +939,6 @@ fn check_gh_expr_balance_on_line(
         }
         i += 1;
     }
-}
-
-fn split_yaml_mapping_entry(content: &str) -> Option<(&str, &str)> {
-    let bytes = content.as_bytes();
-    if bytes.is_empty() || matches!(bytes[0], b'\'' | b'"' | b'[' | b'{') {
-        return None;
-    }
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b':' {
-            let next_is_sep = idx + 1 == bytes.len() || matches!(bytes[idx + 1], b' ' | b'\t');
-            if next_is_sep {
-                return Some((&content[..idx], content[idx + 1..].trim_start()));
-            }
-        }
-    }
-    None
 }
 
 /// Zero-dependency structural YAML syntax trap guard for `.github/workflows/*.{yml,yaml}` and
@@ -1122,14 +1041,110 @@ pub fn audit_yaml_syntax_traps(rel_path: &str, yaml: &str) -> Vec<String> {
     violations
 }
 
+fn expr_excludes_windows(if_expr: &str) -> bool {
+    gh_expr_guarantees(if_expr, |norm| {
+        matches!(
+            norm,
+            "runner.os=='linux'"
+                | "runner.os=='macos'"
+                | "runner.os!='windows'"
+                | "matrix.os=='ubuntu-latest'"
+                | "matrix.os=='macos-latest'"
+                | "matrix.os!='windows-latest'"
+        )
+    })
+}
+
+fn expr_requires_schedule_only(if_expr: &str) -> bool {
+    gh_expr_guarantees(if_expr, |norm| norm == "github.event_name=='schedule'")
+}
+
+/// Audits GitHub Actions workflow jobs and steps for structural misconfigurations:
+/// - duplicate step `name:` values within the same job,
+/// - Windows-reachable `run:` steps inheriting `defaults.run.shell: bash` without `shell: pwsh`
+///   (or `cmd`) or a Windows-excluding `if:` guard (preventing Git Bash `/usr/bin/link.exe` from
+///   shadowing MSVC `link.exe`), and
+/// - schedule-only step labels (e.g., `(weekly stable)` / `(schedule)`) inside non-schedule jobs
+///   lacking a `github.event_name == 'schedule'` guard.
+pub fn audit_workflow_step_hygiene(workflow_rel: &str, yaml: &str) -> Vec<String> {
+    let wf = parse_workflow_yaml(yaml);
+    let mut violations = Vec::new();
+    for job in &wf.jobs {
+        let effective_shell = job
+            .job_default_shell
+            .as_deref()
+            .or(wf.default_shell.as_deref());
+        let windows_reachable =
+            job.runs_on_has_windows || (job.runs_on_uses_matrix && job.matrix_has_windows);
+        let job_is_schedule = job
+            .if_expr
+            .as_deref()
+            .is_some_and(expr_requires_schedule_only);
+        let mut seen_names: BTreeMap<&str, usize> = BTreeMap::new();
+
+        for (idx, step) in job.steps.iter().enumerate() {
+            let label = step
+                .name
+                .as_deref()
+                .map(|n| format!("`{n}`"))
+                .unwrap_or_else(|| format!("#{}", idx + 1));
+
+            if let Some(name) = step.name.as_deref() {
+                if let Some(&first_line) = seen_names.get(name) {
+                    violations.push(format!(
+                        "CI workflow gate ({workflow_rel}:{}): job `{}` has duplicate step name \
+                         `{name}` (first defined at line {first_line})",
+                        step.line, job.id
+                    ));
+                } else {
+                    seen_names.insert(name, step.line);
+                }
+                let lower = name.to_ascii_lowercase();
+                if (lower.contains("(weekly") || lower.contains("(schedule)"))
+                    && !job_is_schedule
+                    && !step
+                        .if_expr
+                        .as_deref()
+                        .is_some_and(expr_requires_schedule_only)
+                {
+                    violations.push(format!(
+                        "CI workflow gate ({workflow_rel}:{}): job `{}` step `{name}` carries a \
+                         schedule-only label without a `github.event_name == 'schedule'` guard",
+                        step.line, job.id
+                    ));
+                }
+            }
+
+            if windows_reachable && effective_shell == Some("bash") && step.has_run {
+                let excludes_win = step.if_expr.as_deref().is_some_and(expr_excludes_windows);
+                let safe_win_shell = step
+                    .shell
+                    .as_deref()
+                    .is_some_and(|s| matches!(s, "pwsh" | "cmd"));
+                if !excludes_win && !safe_win_shell {
+                    violations.push(format!(
+                        "CI workflow gate ({workflow_rel}:{}): job `{}` step {label} is \
+                         Windows-reachable under `defaults.run.shell: bash` and must set \
+                         `shell: pwsh` (or `cmd`) or exclude Windows in `if:`",
+                        step.line, job.id
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
 /// Audits a single GitHub Actions workflow YAML file for:
 /// - YAML syntax traps ([`audit_yaml_syntax_traps`]),
+/// - job/step hygiene and Windows `shell: pwsh`/`cmd` safety ([`audit_workflow_step_hygiene`]),
 /// - 40-char lowercase hex SHA pinning on every non-local `uses:`,
 /// - `persist-credentials: false` on every `actions/checkout@` step (scanning until the next step
 ///   boundary rather than a fixed line window, with zero exceptions), and
 /// - explicit `permissions:` declaration.
 pub fn audit_workflow_security_yaml(workflow_rel: &str, yaml: &str) -> Vec<String> {
     let mut violations = audit_yaml_syntax_traps(workflow_rel, yaml);
+    violations.extend(audit_workflow_step_hygiene(workflow_rel, yaml));
     let lines: Vec<&str> = yaml.lines().collect();
     let mut saw_permissions = false;
 
@@ -1206,7 +1221,7 @@ pub fn audit_workflow_security_yaml(workflow_rel: &str, yaml: &str) -> Vec<Strin
 }
 
 /// Audits `.github/workflows/ci.yml` for SHA pinning, `persist-credentials: false`,
-/// `permissions:`, and **bidirectional** `no_std` / `wasm32` crate list parity with
+/// `permissions:`, step hygiene, and **bidirectional** `no_std` / `wasm32` crate list parity with
 /// [`WORKSPACE_CRATES`].
 pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
     let mut violations = audit_workflow_security_yaml(CI_WORKFLOW_REL_PATH, ci_yaml);
@@ -1814,10 +1829,7 @@ mod tests {
             "          github.event_name == 'pull_request' &&\n",
             "          github.event.label.name == 'autofix'\n        run: echo ok\n",
         );
-        assert!(
-            audit_yaml_syntax_traps(".github/workflows/valid.yml", valid_yaml).is_empty(),
-            "valid YAML triggered false positive"
-        );
+        assert!(audit_yaml_syntax_traps(".github/workflows/valid.yml", valid_yaml).is_empty());
 
         let broken_yaml = concat!(
             "jobs:\n\tbad_indent:\n    if: !cancelled()\n    steps:\n",
@@ -1843,10 +1855,91 @@ mod tests {
         ] {
             assert_eq!(
                 bad_hits.iter().filter(|v| v.contains(needle)).count(),
-                expected,
-                "expected {expected} `{needle}` hits, got: {bad_hits:?}"
+                expected
             );
         }
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_workflow_step_hygiene_and_windows_shell() {
+        let root = test_root();
+        for rel in [
+            ".github/workflows/ci.yml",
+            ".github/workflows/autofix.yml",
+            ".github/workflows/main-source-guard.yml",
+        ] {
+            let text = fs::read_to_string(root.join(rel)).expect("read live workflow");
+            let hits = audit_workflow_step_hygiene(rel, &text);
+            assert!(
+                hits.is_empty(),
+                "live `{rel}` failed step hygiene: {hits:?}"
+            );
+        }
+
+        let valid_wf = concat!(
+            "permissions:\n  contents: read\ndefaults:\n  run:\n    shell: bash\njobs:\n",
+            "  matrix-ok:\n    strategy:\n      matrix:\n",
+            "        os: [ubuntu-latest, windows-latest]\n",
+            "    runs-on: ${{ matrix.os }}\n    steps:\n",
+            "      - name: Build (Linux)\n        if: runner.os == 'Linux'\n        run: |\n",
+            "          echo \"- name: Build (Linux)\"\n",
+            "      - name: Build (Windows pwsh)\n        if: runner.os == 'Windows'\n",
+            "        shell: pwsh\n        run: echo ok\n",
+            "      - name: Build (Windows cmd)\n        if: runner.os == 'Windows'\n",
+            "        shell: cmd\n        run: echo ok\n",
+            "  win-pwsh-default:\n    runs-on: windows-latest\n",
+            "    defaults:\n      run:\n        shell: pwsh\n    steps:\n",
+            "      - name: Build (Linux)\n        run: echo ok\n",
+            "  weekly-ok:\n    if: ${{ github.event_name == 'schedule' }}\n",
+            "    runs-on: ubuntu-latest\n    steps:\n",
+            "      - name: Run focused checks (weekly stable)\n        run: echo ok\n",
+        );
+        assert!(audit_workflow_step_hygiene(".github/workflows/ok.yml", valid_wf).is_empty());
+
+        let broken_wf = concat!(
+            "permissions:\n  contents: read\ndefaults:\n  run:\n    shell: bash\njobs:\n",
+            "  rust-matrix:\n    strategy:\n      matrix:\n",
+            "        os: [ubuntu-latest, windows-latest]\n",
+            "    runs-on: ${{ matrix.os }}\n    steps:\n",
+            "      - name: Unscoped leak (weekly stable)\n",
+            "        run: cargo test --release\n",
+            "      - name: OR reaches Windows\n",
+            "        if: runner.os == 'Linux' || github.event_name == 'workflow_dispatch'\n",
+            "        run: cargo test\n",
+            "      - name: Duplicate step\n        if: runner.os == 'Linux'\n",
+            "        run: echo 1\n",
+            "      - name: Duplicate step\n        if: runner.os == 'Linux'\n",
+            "        run: echo 2\n",
+            "  win-direct:\n    runs-on: windows-latest\n    steps:\n",
+            "      - name: Direct win bash\n        if: runner.os == 'Windows'\n",
+            "        run: cargo test\n",
+            "  macos-leak:\n    runs-on: macos-latest\n    steps:\n",
+            "      - name: Run focused checks (weekly stable)\n",
+            "        run: cargo test --release\n",
+        );
+        let hits = audit_workflow_step_hygiene(".github/workflows/bad.yml", broken_wf);
+        assert_hits_contain(
+            &hits,
+            &[
+                "Unscoped leak (weekly stable)",
+                "OR reaches Windows",
+                "Direct win bash",
+                "duplicate step name `Duplicate step`",
+                "job `macos-leak` step `Run focused checks (weekly stable)`",
+            ],
+        );
+        assert_eq!(
+            hits.iter()
+                .filter(|v| v.contains("Windows-reachable"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            hits.iter()
+                .filter(|v| v.contains("schedule-only label"))
+                .count(),
+            2
+        );
     }
 
     #[test]

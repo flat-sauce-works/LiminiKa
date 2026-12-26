@@ -31,10 +31,12 @@ pub use self::const_extract::{
 pub use self::crypto::sha256_hex;
 pub use self::json::{JsonValue, parse_json};
 pub use self::manifest::{
-    TomlValue, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
-    parse_manifest_deps, parse_manifest_deps_classified, parse_toml_section_value,
-    parse_toml_string_array, parse_toml_table_kv, read_abi_version_hex, read_workspace_msrv,
-    read_workspace_version, strip_hash_comments,
+    TomlValue, gh_expr_guarantees, is_yaml_block_scalar_header, parse_ci_job_blocks,
+    parse_deny_toml_policy, parse_manifest_bin_paths, parse_manifest_deps,
+    parse_manifest_deps_classified, parse_toml_section_value, parse_toml_string_array,
+    parse_toml_table_kv, parse_workflow_yaml, read_abi_version_hex, read_workspace_msrv,
+    read_workspace_version, split_yaml_mapping_entry, strip_hash_comments,
+    strip_yaml_inline_comment,
 };
 #[cfg(test)]
 pub use self::manifest::{parse_workspace_msrv, parse_workspace_version};
