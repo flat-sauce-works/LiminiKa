@@ -1251,6 +1251,20 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
                 &format!("CI parity gate: `{job_name}` missing `wasm32` check for "),
                 "",
             );
+            for spec in WORKSPACE_CRATES
+                .iter()
+                .filter(|c| c.wasm_compatible && c.wasm_no_default_features)
+            {
+                let needle = format!(
+                    "--target wasm32-unknown-unknown -p {} --no-default-features",
+                    spec.pkg_name
+                );
+                if !active.contains(&needle) {
+                    violations.push(format!(
+                        "CI parity gate: `{job_name}` missing minimal `wasm32` check `{needle}`"
+                    ));
+                }
+            }
         }
     }
 

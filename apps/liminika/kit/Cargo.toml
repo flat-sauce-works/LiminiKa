@@ -10,33 +10,36 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "Official R2 workflow facade kit wiring LiminiKa runtime, Slot Seal, broadcast confinement, Replay verification, and local loopback sessions"
+description = "Official R2 workflow facade kit wiring LiminiKa runtime, Slot Seal, broadcast confinement, Replay verification, pluggable loopback gateway, and local sessions"
 
 [lib]
 name = "liminika_kit"
 path = "src/lib.rs"
 
 [features]
-default = ["llama"]
+default = ["native", "serve", "llama"]
+native = [
+    "dep:liminika-platform-crypto",
+    "dep:liminika-platform-fs",
+    "dep:liminika-platform-process",
+]
+serve = ["dep:liminika-platform-net"]
 llama = [
+    "native",
     "dep:liminika-llama",
     "dep:liminika-llm",
     "dep:liminika-platform-net",
-    "dep:liminika-platform-process",
 ]
 
 [dependencies]
 liminika-llama = { version = "0.10.0", path = "../llama", optional = true }
 liminika-llm = { version = "0.10.0", path = "../../../adapters/llm", optional = true }
-liminika-platform-crypto = { version = "0.10.0", path = "../../../platform/crypto" }
-liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs" }
+liminika-platform-crypto = { version = "0.10.0", path = "../../../platform/crypto", optional = true }
+liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs", optional = true }
 liminika-platform-net = { version = "0.10.0", path = "../../../platform/net", optional = true }
 liminika-platform-process = { version = "0.10.0", path = "../../../platform/process", optional = true }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
 liminika-spec = { version = "0.10.0", path = "../../../substrate/interpretation/spec" }
-
-[target.'cfg(windows)'.dependencies]
-liminika-platform-process = { version = "0.10.0", path = "../../../platform/process" }
 
 [package.metadata.liminika]
 role = "app_shell"

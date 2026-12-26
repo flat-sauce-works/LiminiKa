@@ -5,6 +5,8 @@
 //! `liminika-kit` facades with `0` direct `Rank 0` crate dependencies and `0` synthetic
 //! `Clearance` forging.
 
+#![cfg(feature = "native")]
+
 use std::fs;
 #[cfg(feature = "llama")]
 use std::io::{Read, Write};
@@ -174,7 +176,12 @@ fn step_runtime_for_clearances(
     } else {
         0b0001
     };
-    input.scope = ScopeFrame::new(read_mask, request_write_mask, 0);
+    input.scope = ScopeFrame {
+        focal_mask: read_mask,
+        read_mask,
+        write_mask: request_write_mask,
+        reserved: 0,
+    };
     for obs in input.observations.iter_mut().take(3) {
         *obs = PortObservation {
             locality_sig: sig,
@@ -382,7 +389,12 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         )
         .expect("public tension probe 2");
     let mut sh_in = KernelInput::empty();
-    sh_in.scope = ScopeFrame::new(0b01, 0, 0);
+    sh_in.scope = ScopeFrame {
+        focal_mask: 0b01,
+        read_mask: 0b01,
+        write_mask: 0,
+        reserved: 0,
+    };
     sh_in.observations[0].locality_sig = 0x11_22_33_44;
     sh_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     sh_in.observations[0].confidence_q7 = 100;

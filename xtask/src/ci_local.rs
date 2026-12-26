@@ -313,7 +313,7 @@ fn run_no_std_and_wasm_checks(root: &Path) -> Result<(), String> {
         run_cmd_checked(&cargo, &args, root, &[], true)?;
     }
     for spec in WORKSPACE_CRATES.iter().filter(|c| c.wasm_compatible) {
-        let feat = if spec.no_std {
+        let feat = if spec.no_std || spec.wasm_no_default_features {
             " --no-default-features"
         } else {
             ""
@@ -491,6 +491,8 @@ fn run_workspace_clippy_core(root: &Path, include_xtask: bool) -> Result<(), Str
         "clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings",
         "clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings",
         "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
+        "clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings",
+        "clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings",
     ];
     if include_xtask {
         lines.push(
@@ -512,6 +514,8 @@ fn run_workspace_tests_core(root: &Path, include_doc_and_xtask: bool) -> Result<
         "test --locked -p liminika-shadow --no-default-features",
         "test --locked -p liminika-llm --no-default-features",
         "test --locked -p liminika-kit --no-default-features",
+        "test --locked -p liminika-kit --no-default-features --features serve",
+        "test --locked -p liminika-kit --no-default-features --features native",
     ]);
     if include_doc_and_xtask {
         lines.push("test --locked -p xtask --target-dir target/xtask-self");
@@ -572,7 +576,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         println!("[ci-local] [SKIP] cargo deny (--skip-deny)");
     }
 
-    run_step(&mut results, "#![no_std] (3) + wasm32 (9) builds", || {
+    run_step(&mut results, "#![no_std] (3) + wasm32 (10) builds", || {
         run_no_std_and_wasm_checks(root)
     });
 
@@ -614,6 +618,8 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 "doc --locked --no-deps -p liminika-shadow --no-default-features -j 1",
                 "doc --locked --no-deps -p liminika-llm --no-default-features -j 1",
                 "doc --locked --no-deps -p liminika-kit --no-default-features -j 1",
+                "doc --locked --no-deps -p liminika-kit --no-default-features --features serve -j 1",
+                "doc --locked --no-deps -p liminika-kit --no-default-features --features native -j 1",
                 "doc --locked --no-deps -p xtask --target-dir target/xtask-self -j 1",
             ] {
                 run_cargo_line(root, line, doc_env)?;
@@ -703,13 +709,13 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
     }
     plan.push("cargo fmt --check");
     if impact.core_low {
-        plan.push("no_std (3) + wasm32 (9)");
+        plan.push("no_std (3) + wasm32 (10)");
         plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
         plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
     } else {
         if impact.runtime_platform_apps || impact.adapters {
-            plan.push("wasm32 (9)");
+            plan.push("wasm32 (10)");
             plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
             plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
         }
@@ -770,7 +776,7 @@ pub fn run_verify_diff(
     });
 
     if impact.core_low || impact.runtime_platform_apps || impact.adapters {
-        run_step(&mut results, "#![no_std] (3) + wasm32 (9) builds", || {
+        run_step(&mut results, "#![no_std] (3) + wasm32 (10) builds", || {
             run_no_std_and_wasm_checks(root)
         });
         run_step(

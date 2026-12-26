@@ -27,15 +27,15 @@ flowchart TD
   subgraph Platform["platform/ (Environment-Isolation Capability Realization)"]
     PlatformFs["Platform FS liminika-platform-fs<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1781 prod LOC)"]
     PlatformCrypto["Platform Crypto liminika-platform-crypto<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 6 audited ext deps, 411 prod LOC)"]
-    PlatformNet["Platform Net liminika-platform-net<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 577 prod LOC)"]
+    PlatformNet["Platform Net liminika-platform-net<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 1329 prod LOC)"]
     PlatformProcess["Platform Process liminika-platform-process<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1224 prod LOC)"]
   end
   subgraph Apps["apps/liminika/ (Official Application Shells)"]
     AppCli["App CLI liminika-cli<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1474 prod LOC)"]
-    AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1223 prod LOC)"]
+    AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, 0 ext deps, 3443 prod LOC)"]
     AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 1375 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 26321 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 26403 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -104,13 +104,13 @@ flowchart TD
 | Pure Adapter (`adapters/`) | `Interpretation` | Adapter Shadow | `liminika-shadow` | `adapters/shadow` | 5427 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Platform Layer (`platform/`) | `Realization` | Platform FS | `liminika-platform-fs` | `platform/fs` | 1781 | 0 | `std`, `0 unsafe`, `0 float` |
 | Platform Layer (`platform/`) | `Realization` | Platform Crypto | `liminika-platform-crypto` | `platform/crypto` | 411 | 6 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
-| Platform Layer (`platform/`) | `Realization` | Platform Net | `liminika-platform-net` | `platform/net` | 577 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
+| Platform Layer (`platform/`) | `Realization` | Platform Net | `liminika-platform-net` | `platform/net` | 1329 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
 | Platform Layer (`platform/`) | `Realization` | Platform Process | `liminika-platform-process` | `platform/process` | 1224 | 0 | `std`, `0 unsafe`, `0 float` |
 | Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 1474 | 0 | `std`, `0 unsafe`, `0 float` |
-| Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 1223 | 0 | `std`, `0 unsafe`, `0 float` |
+| Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 3443 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 1375 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
-| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 26321 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **18 crates** | — | **105152** | — | Unidirectional 3-tier DAG verified |
+| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 26403 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **18 crates** | — | **108206** | — | Unidirectional 3-tier DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
@@ -169,11 +169,11 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R1 (Interpretation)` | `r1/shadow` | 16 |
 | `System R1 (Interpretation)` | `r1/spec` | 6 |
 | `System R2 (Realization)` | `app/cli` | 12 |
-| `System R2 (Realization)` | `app/kit` | 9 |
+| `System R2 (Realization)` | `app/kit` | 15 |
 | `System R2 (Realization)` | `app/llama` | 14 |
 | `System R2 (Realization)` | `app/models` | 1 |
 | `System R2 (Realization)` | `r2/crypto` | 2 |
 | `System R2 (Realization)` | `r2/fs` | 5 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 4 |
-| **Total** | **31 circular paths** | **365** |
+| **Total** | **31 circular paths** | **371** |

@@ -366,7 +366,7 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         name: "Rustdoc + WASM + Fuzz compile",
         ci_job: "rust-check-matrix",
         required_tokens: &["wasm32-unknown-unknown", "cargo doc --locked", "fuzz"],
-        role: "WASM portability across 9 pure crates, clean rustdoc, and fuzz compilation.",
+        role: "WASM portability across 10 crates, clean rustdoc, and fuzz compilation.",
     },
     ExternalToolContract {
         name: "lychee offline link check",
@@ -709,6 +709,8 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("adapters/shadow/src/runtime_bridge/mod.rs", "ShadowBridgeError");
     allow_str("apps/liminika/cli/src/commands.rs", "CliError");
     strict("apps/liminika/kit/src/error.rs", "KitError");
+    strict("apps/liminika/kit/src/gateway/security.rs", "SecurityReject");
+    strict("apps/liminika/kit/src/gateway/mod.rs", "GatewayError");
     strict("apps/liminika/llama/src/error.rs", "LlamaClientError");
 };
 

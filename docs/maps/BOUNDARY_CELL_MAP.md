@@ -4,7 +4,7 @@
 > Verified automatically for staleness, 4-layer `CircularLayer` FK-JOIN, Prefix-Free width-4 x depth-4 `MacroCell` 4-Tree (`15..=256` leaves), orthogonal contiguous IDs, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`) | [ALLOWLIST_MAP.md](./ALLOWLIST_MAP.md) (`docs/maps/ALLOWLIST_MAP.md`).
 
-Summary: **37 / 256** curated architectural boundary cells across **10** `MacroCell` clusters rooted 1:1 on **4 / 4** `CircularLayer` rings (width-4 x depth-4 Prefix-Free 4-Tree projected in `FoldPath` lexicographic order; immutable orthogonal leaf IDs `CELL-01..CELL-37`), **74** distinct machine-checked test anchors (**37** positive + **37** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **38 / 256** curated architectural boundary cells across **10** `MacroCell` clusters rooted 1:1 on **4 / 4** `CircularLayer` rings (width-4 x depth-4 Prefix-Free 4-Tree projected in `FoldPath` lexicographic order; immutable orthogonal leaf IDs `CELL-01..CELL-38`), **76** distinct machine-checked test anchors (**38** positive + **38** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. MacroCell 4-Tree Occupancy (4 Circular Layers x Width 4 x Depth 4, Max 256 Leaves)
 
@@ -19,7 +19,7 @@ Summary: **37 / 256** curated architectural boundary cells across **10** `MacroC
 | `MC-R1-2` | `2. System R1 (Interpretation)` | `2.2` | `3` | R1 C-ABI Boundary Gate, Prefix-Compat & Manifest IR | `3` | [`CELL-27`](#cell-ffi-prefix-compat-atomicity), [`CELL-28`](#cell-ffi-public-eval-table), [`CELL-29`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) |
 | `MC-R1-3` | `2. System R1 (Interpretation)` | `2.3` | `3` | R1 Workload & Autonomous Search Adapters | `2` | [`CELL-30`](#cell-adapter-llm-confinement), [`CELL-31`](#cell-adapter-shadow-zone-tree-and-mirror-commit) |
 | `MC-R2-0` | `3. System R2 (Realization)` | `3.0` | `3` | R2 Platform Capability Layers (FS, Crypto, Net, Process) | `4` | [`CELL-32`](#cell-platform-fs-contract), [`CELL-33`](#cell-platform-crypto-sealing), [`CELL-34`](#cell-platform-net-loopback), [`CELL-35`](#cell-platform-process-acl-launcher) |
-| `MC-R2-1` | `3. System R2 (Realization)` | `3.1` | `3` | R2 Application Shells & Composite Facades | `2` | [`CELL-36`](#cell-app-kit-facades-and-llm-wire-split), [`CELL-37`](#cell-app-llama-wire-arbiter) |
+| `MC-R2-1` | `3. System R2 (Realization)` | `3.1` | `3` | R2 Application Shells & Composite Facades | `3` | [`CELL-36`](#cell-app-kit-facades-and-llm-wire-split), [`CELL-37`](#cell-app-llama-wire-arbiter), [`CELL-38`](#cell-app-kit-pluggable-gateway-boundary) |
 
 ## 2. Boundary Cell Index (FoldPath Lexicographic x 2-Axis Position x RuleMask)
 
@@ -62,6 +62,7 @@ Summary: **37 / 256** curated architectural boundary cells across **10** `MacroC
 | [`CELL-35`](#cell-platform-process-acl-launcher) | `MC-R2-0` | `3.0.3` | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Realize (R2)` | `Verify` | `liminika-platform-process` | `System32 absolute path, strict SID, Clearance<Commit> + clean JunctionMatchInfo` |
 | [`CELL-36`](#cell-app-kit-facades-and-llm-wire-split) | `MC-R2-1` | `3.1.0` | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-kit` | `0 OS-I/O in kit/src, Law R2=0, Copy KitError, 0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint` |
 | [`CELL-37`](#cell-app-llama-wire-arbiter) | `MC-R2-1` | `3.1.1` | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-llama` | `cache_prompt=false (confined), 0 canary leak` |
+| [`CELL-38`](#cell-app-kit-pluggable-gateway-boundary) | `MC-R2-1` | `3.1.2` | `5. R2 <-> Physical` | `GateEnvelope` | `Realize (R2)` | `Contact` | `liminika-kit` | `WASM --no-default-features, 0 std::net in kit, Host/Origin/SFS/CT-Bearer pre-body, 0-thread 503` |
 
 ## 3. Boundary Cell Anchor Cards (Boundary Duality & Paired Witnesses)
 
@@ -360,3 +361,11 @@ Summary: **37 / 256** curated architectural boundary cells across **10** `MacroC
 - **Boundary Duality**: Admits Lv.1-arbitrated guard elevation over loopback streams; rejects secret canary leakage into wire errors, EventSink, or KV latches
 - **Positive Witness**: [`three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_facts`](../../apps/liminika/llama/tests/stream_arbiter_pipeline.rs)
 - **Veto Witness**: [`secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch`](../../apps/liminika/llama/tests/fault_injection_and_confinement.rs)
+
+### <a id="cell-app-kit-pluggable-gateway-boundary"></a>`CELL-38` — App Kit Pluggable Inbound Gateway, Independent Security Boundary & Loopback Listener
+
+- **Position**: MacroCell `MC-R2-1` (`3.1.2`) | Ring `5. R2 <-> Physical` | Branch `GateEnvelope` | Axis `Realize (R2)` | Domain `Contact` | Crate `liminika-kit`
+- **RuleMask**: `WASM --no-default-features, 0 std::net in kit, Host/Origin/SFS/CT-Bearer pre-body, 0-thread 503`
+- **Boundary Duality**: Admits numeric-loopback Bearer-authenticated Keep-Alive/SSE across memory & TCP ports; rejects smuggling, DNS/cross-site, Slowloris, and concurrency saturation pre-body
+- **Positive Witness**: [`gateway_real_loopback_tcp_keepalive_sse_parity_and_clean_shutdown_e2e`](../../apps/liminika/kit/tests/gateway_contract_and_tcp_e2e.rs)
+- **Veto Witness**: [`gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_saturation_e2e`](../../apps/liminika/kit/tests/gateway_contract_and_tcp_e2e.rs)

@@ -67,9 +67,9 @@ pub use liminika_runtime::{
 pub const fn loopback_endpoint_to_target(
     endpoint: LoopbackEndpoint,
 ) -> Result<LoopbackTarget, LlamaClientError> {
-    let res = match endpoint.host() {
-        LoopbackHost::V4(octets) => LoopbackTarget::from_ipv4_octets(octets, endpoint.port()),
-        LoopbackHost::V6(_) => LoopbackTarget::ipv6_loopback(endpoint.port()),
+    let res = match endpoint.host().ipv4_octets() {
+        Some(octets) => LoopbackTarget::from_ipv4_octets(octets, endpoint.port()),
+        None => LoopbackTarget::ipv6_loopback(endpoint.port()),
     };
     match res {
         Ok(target) => Ok(target),

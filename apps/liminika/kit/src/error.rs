@@ -14,7 +14,9 @@ use liminika_runtime::{
     SpecCompileError, SpecCompileFailure, StorageError, TraceCodecError, VerifyError,
 };
 
-/// Sanitized, strictly `Copy`, zero-`String` error returned across all five `liminika-kit`
+use crate::gateway::GatewayError;
+
+/// Sanitized, strictly `Copy`, zero-`String` error returned across all `liminika-kit`
 /// workflow facades (`EA-04` monitored; zero host paths, secrets, or raw text payloads).
 ///
 /// Marked `#[non_exhaustive]` so optional feature-gated variants such as `#[cfg(feature = "llama")]`
@@ -58,6 +60,8 @@ pub enum KitError {
     Net(NetError),
     /// Verified child-process launch permit validation or spawn failed.
     Process(ProcessError),
+    /// Pluggable inbound gateway security policy, protocol framing, or port error.
+    Gateway(GatewayError),
     /// Local loopback inference client operation failed (`feature = "llama"`).
     #[cfg(feature = "llama")]
     Llama(LlamaClientError),
@@ -135,6 +139,7 @@ impl fmt::Display for KitError {
             Self::Verify(e) => write!(f, "{e}"),
             Self::Net(e) => write!(f, "{e}"),
             Self::Process(e) => write!(f, "{e}"),
+            Self::Gateway(e) => write!(f, "{e}"),
             #[cfg(feature = "llama")]
             Self::Llama(e) => write!(f, "{e}"),
         }
@@ -218,6 +223,12 @@ impl From<NetError> for KitError {
 impl From<ProcessError> for KitError {
     fn from(e: ProcessError) -> Self {
         Self::Process(e)
+    }
+}
+
+impl From<GatewayError> for KitError {
+    fn from(e: GatewayError) -> Self {
+        Self::Gateway(e)
     }
 }
 

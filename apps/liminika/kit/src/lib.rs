@@ -4,46 +4,49 @@
 //! Official `R2` workflow facade kit (`liminika-kit`, `#![forbid(unsafe_code)]`, `0` direct OS
 //! I/O in `src/`, `0` direct `Rank 0` dependencies, `Law R2 = 0`).
 //!
-//! Wires `liminika-spec`, `liminika-runtime` (re-exporting `liminika-codec`), `liminika-llm`,
-//! `liminika-platform-{fs,crypto,net,process}`, and `liminika-llama` into five minimal,
-//! fail-closed facades suitable for CLI tools and out-of-tree application shells:
-//! 1. [`session`]: Blueprint check/pack/verify/init, Ed25519 keygen, bounded BLAKE3 hashing, and
-//!    persistent [`liminika_runtime::Runtime`] session bootstrap.
-//! 2. [`slot_seal`]: Per-File Slot Seal (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) physical store and
-//!    [`slot_seal::PhysicalSlotSealPipeline`] constructors over `platform/{fs,crypto,process}`.
-//! 3. [`broadcast`]: Irreversible `PublicOnly` broadcast lockout and type-checked `BroadcastFrame`
-//!    projection.
-//! 4. [`verify_replay`]: Bounded simulation, Level-1 `LMNK` (`profile = 3`) & Level-2 `LMR2` AEAD
-//!    Replay, and single-run `ddmin --map` rendering.
-//! 5. `local_llama` *(gated by default feature `llama`)*: Local loopback inference and verified
-//!    non-shell process launch requiring authentic caller-supplied `Lv.1` affine
-//!    [`liminika_runtime::Clearance`] witnesses (`0` synthetic clearance forging).
-//!
-//! Disable default features (`--no-default-features`) for pure domain-agnostic non-LLM workflows
-//! (`session`, `slot_seal`, `broadcast`, `verify_replay`) with zero `liminika-llm`,
-//! `liminika-llama`, or `liminika-platform-net` dependencies.
+//! Organized into orthogonal feature profiles so WASM-compatible portable workflows stay cleanly
+//! decoupled from OS platform layers and optional inference clients:
+//! - `--no-default-features` (`wasm32-unknown-unknown` compatible, `0` external deps, `0`
+//!   `platform/*`, `0` LLM): [`broadcast`], pure [`verify_replay`] map renderers, [`error`], and
+//!   [`gateway`] (colorless inbound port, independent security boundary, and pure `Read`/`Write`
+//!   HTTP/1.1 Keep-Alive/SSE reference engine with [`gateway::MemoryGatewayPort`]).
+//! - `native`: adds `platform/{fs,crypto,process}` for `session`, `slot_seal`, and disk/AEAD
+//!   [`verify_replay`] workflows (`0` LLM, `0` net).
+//! - `serve`: adds `platform/net` for `gateway::LoopbackGatewayPort` physical loopback serving
+//!   (`0` LLM, `0` fs/crypto/process).
+//! - `llama` (included in `default = ["native", "serve", "llama"]`): adds `local_llama`
+//!   loopback inference and verified non-shell process launching gated by authentic caller-supplied
+//!   `Lv.1` affine [`liminika_runtime::Clearance`] witnesses (`0` synthetic clearance forging).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Facade 3: Irreversible `PublicOnly` broadcast lockout and frame projection.
+/// Facade 3: Irreversible `PublicOnly` broadcast lockout and frame projection (WASM-compatible).
 pub mod broadcast;
-/// Strictly `Copy`, zero-`String` security-boundary error enum (`EA-04`).
+/// Strictly `Copy`, zero-`String` security-boundary error enum (`EA-04`, WASM-compatible).
 pub mod error;
+/// Pluggable colorless inbound gateway port, independent security boundary, and pure HTTP/1.1
+/// Keep-Alive/SSE reference engine (WASM-compatible; physical loopback adapter under `serve`).
+pub mod gateway;
 /// Facade 5: Local loopback inference and verified non-shell process launching (`feature = "llama"`).
 #[cfg(feature = "llama")]
 pub mod local_llama;
-/// Facade 1: Blueprint/package/keygen/hash workflows and persistent runtime bootstrap.
+/// Facade 1: Blueprint/package/keygen/hash workflows and persistent runtime bootstrap (`feature = "native"`).
+#[cfg(feature = "native")]
 pub mod session;
-/// Facade 2: Per-File Slot Seal (`LMSL`) physical pipeline operations.
+/// Facade 2: Per-File Slot Seal (`LMSL`) physical pipeline operations (`feature = "native"`).
+#[cfg(feature = "native")]
 pub mod slot_seal;
-/// Facade 4: Bounded simulation, Level-1/Level-2 Replay, and `ddmin --map` diagnostics.
+/// Facade 4: Bounded simulation, Level-1/Level-2 Replay (`native`), and `ddmin --map` renderers.
 pub mod verify_replay;
 
 pub use self::broadcast::*;
 pub use self::error::KitError;
+pub use self::gateway::*;
 #[cfg(feature = "llama")]
 pub use self::local_llama::*;
+#[cfg(feature = "native")]
 pub use self::session::*;
+#[cfg(feature = "native")]
 pub use self::slot_seal::*;
 pub use self::verify_replay::*;

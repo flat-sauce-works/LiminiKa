@@ -253,6 +253,8 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     drop("ConfinedSectorTree", "adapters/shadow/src/sector.rs");
     custom("ConfinedSectorView", true, true, SecretScrubDuty::None);
     drop("ConfinedFoldLog", "adapters/shadow/src/sector.rs");
+    drop("ConfinedBearerToken", "apps/liminika/kit/src/gateway/security.rs");
+    drop("ConfinedByteBuffer", "apps/liminika/kit/src/gateway/security.rs");
 };
 
 /// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty

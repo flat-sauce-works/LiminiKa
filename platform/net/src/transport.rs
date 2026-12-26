@@ -3,17 +3,32 @@
 
 //! Physical loopback TCP transport primitives (`std::net` and `std::time::Instant` confined).
 //!
-//! Connects strictly to verified [`LoopbackEndpoint`] addresses, enforces both per-read socket
-//! timeouts and cumulative deadlines (`turn_deadline_ms`), and physically tears down the socket
+//! Connects and listens strictly on verified numeric loopback addresses (`127.0.0.0/8` / `[::1]`),
+//! enforces per-read/per-write socket timeouts, idle timeouts, cumulative per-request and
+//! connection-lifetime deadlines, pre-spawn RAII concurrency limits, and physical socket teardown
 //! (`Shutdown::Both`) on drop.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use liminika_codec::{EgressPermit, LoopbackErasePermit, LoopbackInferencePermit, NetError};
 
-use crate::endpoint::{LoopbackEndpoint, LoopbackHost};
+use crate::endpoint::{LoopbackBindSpec, LoopbackEndpoint, LoopbackHost};
+
+/// Maximum permitted concurrent loopback listener connections (hard ceiling against thread exhaustion).
+pub const MAX_LOOPBACK_CONCURRENT_CONNECTIONS: usize = 256;
+
+/// Upper bound on cumulative turn deadline milliseconds (`u32::MAX` ms, ~49.7 days), matching
+/// [`MonotonicStopwatch::elapsed_ms`] saturation and preventing cross-OS `Instant` overflow.
+pub const MAX_STOPWATCH_DEADLINE_MS: u64 = u32::MAX as u64;
+
+/// Maximum idle poll slice when waiting for the first byte of a keep-alive request so shutdown
+/// wakes idle worker threads promptly across all platforms.
+const IDLE_SHUTDOWN_POLL_SLICE_MS: u64 = 50;
 
 /// Configuration for [`TcpLoopbackConnector`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +60,70 @@ impl LoopbackTransportConfig {
     }
 }
 
+/// Configuration for [`TcpLoopbackListener`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopbackListenerConfig {
+    /// Per-read socket timeout in milliseconds while receiving a request.
+    pub read_timeout_ms: u64,
+    /// Per-write socket timeout in milliseconds while sending a response or event stream.
+    pub write_timeout_ms: u64,
+    /// Maximum idle wait between keep-alive requests on one connection in milliseconds.
+    pub idle_timeout_ms: u64,
+    /// Hard cumulative deadline per request in milliseconds (Slowloris protection).
+    pub request_deadline_ms: u64,
+    /// Hard wall-clock lifetime for one TCP connection across keep-alive turns in milliseconds.
+    pub connection_lifetime_ms: u64,
+    /// Maximum simultaneous accepted connections (`1..=MAX_LOOPBACK_CONCURRENT_CONNECTIONS`).
+    pub max_concurrent_connections: usize,
+    /// Bounded non-blocking accept poll sleep interval in milliseconds (`1..=100`).
+    pub accept_poll_ms: u64,
+}
+
+impl Default for LoopbackListenerConfig {
+    fn default() -> Self {
+        Self::conservative()
+    }
+}
+
+impl LoopbackListenerConfig {
+    /// Conservative local loopback listener limits protecting against Slowloris and thread DoS.
+    #[inline]
+    #[must_use]
+    pub const fn conservative() -> Self {
+        Self {
+            read_timeout_ms: 2_000,
+            write_timeout_ms: 2_000,
+            idle_timeout_ms: 15_000,
+            request_deadline_ms: 10_000,
+            connection_lifetime_ms: 60_000,
+            max_concurrent_connections: 16,
+            accept_poll_ms: 10,
+        }
+    }
+
+    #[inline]
+    const fn clamped_concurrency(self) -> usize {
+        if self.max_concurrent_connections == 0 {
+            1
+        } else if self.max_concurrent_connections > MAX_LOOPBACK_CONCURRENT_CONNECTIONS {
+            MAX_LOOPBACK_CONCURRENT_CONNECTIONS
+        } else {
+            self.max_concurrent_connections
+        }
+    }
+
+    #[inline]
+    const fn clamped_accept_poll_ms(self) -> u64 {
+        if self.accept_poll_ms == 0 {
+            1
+        } else if self.accept_poll_ms > 100 {
+            100
+        } else {
+            self.accept_poll_ms
+        }
+    }
+}
+
 /// Physical loopback TCP stream that guarantees `Shutdown::Both` on drop.
 #[derive(Debug)]
 pub struct TcpLoopbackStream {
@@ -58,6 +137,31 @@ impl TcpLoopbackStream {
     /// Propagates OS socket option errors.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.stream.set_read_timeout(timeout)
+    }
+
+    /// Sets the per-write socket timeout.
+    ///
+    /// # Errors
+    /// Propagates OS socket option errors.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(timeout)
+    }
+
+    /// Sets `TCP_NODELAY` on the underlying loopback socket.
+    ///
+    /// # Errors
+    /// Propagates OS socket option errors.
+    pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        self.stream.set_nodelay(nodelay)
+    }
+
+    /// Performs a single non-blocking best-effort write (without stalling the accept loop) and
+    /// immediately shuts down both halves of the socket.
+    pub fn try_write_nonblocking_and_close(mut self, bytes: &[u8]) {
+        if self.stream.set_nonblocking(true).is_ok() {
+            let _ = self.stream.write(bytes);
+        }
+        self.shutdown_both();
     }
 
     /// Explicitly shuts down both halves of the TCP socket.
@@ -96,10 +200,6 @@ pub struct MonotonicStopwatch {
     last_mark: Option<Instant>,
 }
 
-/// Upper bound on cumulative turn deadline milliseconds (`u32::MAX` ms, ~49.7 days), matching
-/// [`MonotonicStopwatch::elapsed_ms`] saturation and preventing cross-OS `Instant` overflow.
-pub const MAX_STOPWATCH_DEADLINE_MS: u64 = u32::MAX as u64;
-
 impl MonotonicStopwatch {
     /// Starts a stopwatch with a cumulative deadline of `deadline_ms` milliseconds.
     ///
@@ -108,12 +208,8 @@ impl MonotonicStopwatch {
     /// or adding `deadline_ms` to `Instant::now()` would overflow the OS monotonic clock
     /// representation (fail-closed, never panics).
     pub fn start_with_deadline_ms(deadline_ms: u64) -> Result<Self, NetError> {
-        if deadline_ms > MAX_STOPWATCH_DEADLINE_MS {
-            return Err(NetError::DeadlineExceeded);
-        }
         let start = Instant::now();
-        let dur = Duration::from_millis(deadline_ms.max(1));
-        let deadline = start.checked_add(dur).ok_or(NetError::DeadlineExceeded)?;
+        let deadline = checked_deadline_from(start, deadline_ms)?;
         Ok(Self {
             start,
             deadline,
@@ -206,6 +302,445 @@ impl Read for LoopbackDeadlineReader<'_> {
                 }
                 Err(err) => return Err(err),
             }
+        }
+    }
+}
+
+/// Cloneable shutdown handle for cleanly stopping a [`TcpLoopbackListener`] and waking idle
+/// keep-alive worker connections without hanging.
+#[derive(Debug, Clone)]
+pub struct LoopbackShutdownHandle {
+    shutdown: Arc<AtomicBool>,
+}
+
+impl LoopbackShutdownHandle {
+    /// Signals the associated listener and its accepted connections to shut down cleanly.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once shutdown has been requested.
+    #[inline]
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+struct ConnectionSlotPool {
+    active: AtomicUsize,
+    max: usize,
+}
+
+impl ConnectionSlotPool {
+    fn new(max: usize) -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<LoopbackConnectionPermit> {
+        let mut current = self.active.load(Ordering::Acquire);
+        while current < self.max {
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(LoopbackConnectionPermit {
+                        pool: Arc::clone(self),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+        None
+    }
+
+    fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+/// RAII concurrency slot acquired before spawning a connection worker thread.
+///
+/// Releasing or dropping this permit deterministically decrements the listener's active slot count.
+#[derive(Debug)]
+pub struct LoopbackConnectionPermit {
+    pool: Arc<ConnectionSlotPool>,
+}
+
+impl Drop for LoopbackConnectionPermit {
+    fn drop(&mut self) {
+        self.pool.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Accepted loopback TCP connection holding its RAII concurrency permit and monotonic wall-clock
+/// budgets (idle timeout, per-request Slowloris deadline, and overall connection lifetime).
+#[derive(Debug)]
+pub struct LoopbackAcceptedConnection {
+    stream: TcpLoopbackStream,
+    _permit: LoopbackConnectionPermit,
+    config: LoopbackListenerConfig,
+    conn_deadline: Instant,
+    idle_deadline: Instant,
+    request_deadline: Instant,
+    received_any_byte: bool,
+    streaming_mode: bool,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl LoopbackAcceptedConnection {
+    /// Prepares the connection for the next keep-alive request cycle.
+    ///
+    /// Returns `Ok(false)` when shutdown has been requested or the connection lifetime expired.
+    ///
+    /// # Errors
+    /// Returns [`NetError::DeadlineExceeded`] if configured millisecond bounds overflow the OS clock.
+    pub fn begin_request(&mut self) -> Result<bool, NetError> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if now >= self.conn_deadline {
+            return Ok(false);
+        }
+        let idle = checked_deadline_from(now, self.config.idle_timeout_ms)?;
+        let req = checked_deadline_from(now, self.config.request_deadline_ms)?;
+        self.idle_deadline = idle.min(self.conn_deadline);
+        self.request_deadline = req.min(self.conn_deadline);
+        self.received_any_byte = false;
+        self.streaming_mode = false;
+        Ok(true)
+    }
+
+    /// Switches outbound writes to streaming mode bounded by `write_timeout_ms`, overall
+    /// connection lifetime, and shutdown signals.
+    pub fn enter_streaming_mode(&mut self) {
+        self.streaming_mode = true;
+    }
+
+    /// Explicitly shuts down both halves of the underlying loopback socket.
+    pub fn shutdown_both(&self) {
+        self.stream.shutdown_both();
+    }
+}
+
+impl Read for LoopbackAcceptedConnection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let per_read = Duration::from_millis(self.config.read_timeout_ms.max(1));
+        let poll_slice = Duration::from_millis(IDLE_SHUTDOWN_POLL_SLICE_MS);
+        loop {
+            let now = Instant::now();
+            if !self.received_any_byte {
+                if self.shutdown.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                if now >= self.idle_deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "loopback idle timeout exceeded",
+                    ));
+                }
+                let remaining = self.idle_deadline.saturating_duration_since(now);
+                let effective = remaining
+                    .min(per_read)
+                    .min(poll_slice)
+                    .max(Duration::from_millis(1));
+                self.stream.set_read_timeout(Some(effective))?;
+                match self.stream.read(buf) {
+                    Ok(0) => return Ok(0),
+                    Ok(n) => {
+                        self.received_any_byte = true;
+                        let req_now = Instant::now();
+                        if let Ok(req_dl) =
+                            checked_deadline_from(req_now, self.config.request_deadline_ms)
+                        {
+                            self.request_deadline = req_dl.min(self.conn_deadline);
+                        }
+                        return Ok(n);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        if self.shutdown.load(Ordering::Acquire) {
+                            return Ok(0);
+                        }
+                        if Instant::now() >= self.idle_deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "loopback idle timeout exceeded",
+                            ));
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            if now >= self.request_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "loopback request deadline exceeded",
+                ));
+            }
+            let remaining = self.request_deadline.saturating_duration_since(now);
+            let effective = remaining.min(per_read).max(Duration::from_millis(1));
+            self.stream.set_read_timeout(Some(effective))?;
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "loopback read timeout exceeded",
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Write for LoopbackAcceptedConnection {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let per_write = Duration::from_millis(self.config.write_timeout_ms.max(1));
+        let deadline = if self.streaming_mode {
+            self.conn_deadline
+        } else {
+            self.request_deadline
+        };
+        loop {
+            if self.streaming_mode && self.shutdown.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "loopback listener shutting down",
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "loopback write deadline exceeded",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let effective = remaining.min(per_write).max(Duration::from_millis(1));
+            self.stream.set_write_timeout(Some(effective))?;
+            match self.stream.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "loopback write timeout exceeded",
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        loop {
+            match self.stream.flush() {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// Outcome returned by one non-blocking bounded poll step of [`TcpLoopbackListener::accept_next`].
+#[derive(Debug)]
+pub enum LoopbackAcceptEvent {
+    /// Accepted numeric-loopback connection carrying a pre-acquired RAII concurrency permit.
+    Accepted(LoopbackAcceptedConnection),
+    /// No pending peer connection arrived during this poll interval.
+    Idle,
+    /// Concurrency ceiling reached; caller must NOT spawn a worker thread for this stream.
+    Saturated(TcpLoopbackStream),
+    /// Shutdown has been requested; accept loop should exit and join active workers.
+    Shutdown,
+}
+
+/// Zero-dependency strict numeric-loopback TCP listener (`127.0.0.0/8` / `[::1]` only).
+///
+/// Uses standard `TcpListener::bind` without address-reuse overrides (preventing Windows port
+/// hijacking), resolves OS-assigned ephemeral `:0` ports into a validated non-zero
+/// [`LoopbackEndpoint`], enforces pre-spawn RAII concurrency limits, and wakes cleanly on shutdown.
+#[derive(Debug)]
+pub struct TcpLoopbackListener {
+    listener: TcpListener,
+    local_endpoint: LoopbackEndpoint,
+    config: LoopbackListenerConfig,
+    slots: Arc<ConnectionSlotPool>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl TcpLoopbackListener {
+    /// Binds strictly to the numeric loopback address in `spec` with bounded timeouts and
+    /// concurrency limits from `config`.
+    ///
+    /// # Errors
+    /// Returns [`NetError::InvalidEndpoint`] if OS resolution yields a non-loopback or zero port,
+    /// [`NetError::DeadlineExceeded`] if timeout config overflows the monotonic clock, or
+    /// [`NetError::Io`] on OS bind/socket failure.
+    pub fn bind(spec: LoopbackBindSpec, config: LoopbackListenerConfig) -> Result<Self, NetError> {
+        let now = Instant::now();
+        let _ = checked_deadline_from(now, config.read_timeout_ms)?;
+        let _ = checked_deadline_from(now, config.write_timeout_ms)?;
+        let _ = checked_deadline_from(now, config.idle_timeout_ms)?;
+        let _ = checked_deadline_from(now, config.request_deadline_ms)?;
+        let _ = checked_deadline_from(now, config.connection_lifetime_ms)?;
+
+        let bind_addr = host_port_to_socket_addr(spec.host(), spec.port());
+        let listener = TcpListener::bind(bind_addr).map_err(|e| NetError::Io(e.kind()))?;
+        let bound_addr = listener.local_addr().map_err(|e| NetError::Io(e.kind()))?;
+        let local_endpoint = socket_addr_to_loopback_endpoint(bound_addr)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| NetError::Io(e.kind()))?;
+
+        let max_conn = config.clamped_concurrency();
+        Ok(Self {
+            listener,
+            local_endpoint,
+            config,
+            slots: Arc::new(ConnectionSlotPool::new(max_conn)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Returns the resolved non-zero numeric [`LoopbackEndpoint`] bound by this listener.
+    #[inline]
+    #[must_use]
+    pub const fn local_endpoint(&self) -> LoopbackEndpoint {
+        self.local_endpoint
+    }
+
+    /// Returns a cloneable [`LoopbackShutdownHandle`] that stops this listener and wakes idle
+    /// accepted connections cleanly.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> LoopbackShutdownHandle {
+        LoopbackShutdownHandle {
+            shutdown: Arc::clone(&self.shutdown),
+        }
+    }
+
+    /// Requests immediate clean shutdown of this listener and its accepted connections.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when shutdown has been requested.
+    #[inline]
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Returns the current number of active accepted connections holding RAII permits.
+    #[inline]
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.slots.active_count()
+    }
+
+    /// Returns the effective concurrency ceiling for this listener.
+    #[inline]
+    #[must_use]
+    pub const fn max_concurrent_connections(&self) -> usize {
+        self.config.clamped_concurrency()
+    }
+
+    /// Polls once for an incoming numeric-loopback connection without hanging past shutdown.
+    ///
+    /// Acquires a [`LoopbackConnectionPermit`] strictly BEFORE returning
+    /// [`LoopbackAcceptEvent::Accepted`]; when saturated, returns
+    /// [`LoopbackAcceptEvent::Saturated`] so callers reject immediately without spawning a thread.
+    ///
+    /// # Errors
+    /// Returns [`NetError::Io`] on non-transient OS accept failure or [`NetError::DeadlineExceeded`]
+    /// on clock overflow.
+    pub fn accept_next(&self) -> Result<LoopbackAcceptEvent, NetError> {
+        if self.is_shutdown() {
+            return Ok(LoopbackAcceptEvent::Shutdown);
+        }
+        match self.listener.accept() {
+            Ok((stream, peer_addr)) => {
+                if !peer_addr.ip().is_loopback() {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(LoopbackAcceptEvent::Idle);
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let wrapped = TcpLoopbackStream { stream };
+                let Some(permit) = self.slots.try_acquire() else {
+                    return Ok(LoopbackAcceptEvent::Saturated(wrapped));
+                };
+                let read_to = Some(Duration::from_millis(self.config.read_timeout_ms.max(1)));
+                let write_to = Some(Duration::from_millis(self.config.write_timeout_ms.max(1)));
+                wrapped
+                    .set_read_timeout(read_to)
+                    .map_err(|e| NetError::Io(e.kind()))?;
+                wrapped
+                    .set_write_timeout(write_to)
+                    .map_err(|e| NetError::Io(e.kind()))?;
+                let now = Instant::now();
+                let conn_deadline = checked_deadline_from(now, self.config.connection_lifetime_ms)?;
+                let idle_deadline =
+                    checked_deadline_from(now, self.config.idle_timeout_ms)?.min(conn_deadline);
+                let request_deadline =
+                    checked_deadline_from(now, self.config.request_deadline_ms)?.min(conn_deadline);
+                Ok(LoopbackAcceptEvent::Accepted(LoopbackAcceptedConnection {
+                    stream: wrapped,
+                    _permit: permit,
+                    config: self.config,
+                    conn_deadline,
+                    idle_deadline,
+                    request_deadline,
+                    received_any_byte: false,
+                    streaming_mode: false,
+                    shutdown: Arc::clone(&self.shutdown),
+                }))
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(self.config.clamped_accept_poll_ms()));
+                if self.is_shutdown() {
+                    Ok(LoopbackAcceptEvent::Shutdown)
+                } else {
+                    Ok(LoopbackAcceptEvent::Idle)
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(LoopbackAcceptEvent::Idle),
+            Err(err) => Err(NetError::Io(err.kind())),
         }
     }
 }
@@ -362,17 +897,47 @@ impl TcpLoopbackConnector {
     }
 }
 
-fn endpoint_to_socket_addr(endpoint: LoopbackEndpoint) -> SocketAddr {
-    let ip = match endpoint.host() {
-        LoopbackHost::V4([a, b, c, d]) => IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
-        LoopbackHost::V6(octets) => IpAddr::V6(Ipv6Addr::from(octets)),
+fn checked_deadline_from(start: Instant, deadline_ms: u64) -> Result<Instant, NetError> {
+    if deadline_ms > MAX_STOPWATCH_DEADLINE_MS {
+        return Err(NetError::DeadlineExceeded);
+    }
+    let dur = Duration::from_millis(deadline_ms.max(1));
+    start.checked_add(dur).ok_or(NetError::DeadlineExceeded)
+}
+
+fn host_port_to_socket_addr(host: LoopbackHost, port: u16) -> SocketAddr {
+    let ip = match host.ipv4_octets() {
+        Some([a, b, c, d]) => IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+        None => IpAddr::V6(Ipv6Addr::LOCALHOST),
     };
-    SocketAddr::new(ip, endpoint.port())
+    SocketAddr::new(ip, port)
+}
+
+fn endpoint_to_socket_addr(endpoint: LoopbackEndpoint) -> SocketAddr {
+    host_port_to_socket_addr(endpoint.host(), endpoint.port())
+}
+
+fn socket_addr_to_loopback_endpoint(addr: SocketAddr) -> Result<LoopbackEndpoint, NetError> {
+    let host = match addr.ip() {
+        IpAddr::V4(v4) => LoopbackHost::from_ipv4_octets(v4.octets())?,
+        IpAddr::V6(v6) => LoopbackHost::from_ipv6_octets(v6.octets())?,
+    };
+    LoopbackEndpoint::from_host_and_port(host, addr.port())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn accept_until_event(listener: &TcpLoopbackListener) -> LoopbackAcceptEvent {
+        for _ in 0..200 {
+            match listener.accept_next().expect("accept_next") {
+                LoopbackAcceptEvent::Idle => continue,
+                ev => return ev,
+            }
+        }
+        panic!("timed out waiting for loopback accept event");
+    }
 
     #[test]
     fn monotonic_stopwatch_rejects_u64_max_deadline_without_panicking() {
@@ -382,5 +947,121 @@ mod tests {
             MonotonicStopwatch::start_with_deadline_ms(u64::MAX).unwrap_err(),
             NetError::DeadlineExceeded
         );
+    }
+
+    #[test]
+    fn tcp_loopback_listener_ephemeral_bind_concurrency_saturation_and_recovery() {
+        let cfg = LoopbackListenerConfig {
+            max_concurrent_connections: 1,
+            accept_poll_ms: 5,
+            ..LoopbackListenerConfig::conservative()
+        };
+        let listener = TcpLoopbackListener::bind(LoopbackBindSpec::ephemeral_ipv4_localhost(), cfg)
+            .expect("bind ephemeral 127.0.0.1:0");
+        let ep = listener.local_endpoint();
+        assert_eq!(ep.host(), LoopbackHost::ipv4_localhost());
+        assert_ne!(ep.port(), 0);
+        assert_eq!(listener.max_concurrent_connections(), 1);
+        assert_eq!(listener.active_connections(), 0);
+
+        let addr = endpoint_to_socket_addr(ep);
+        let _c1 = TcpStream::connect(addr).expect("connect c1");
+        let accepted1 = match accept_until_event(&listener) {
+            LoopbackAcceptEvent::Accepted(conn) => conn,
+            other => panic!("expected Accepted, got {other:?}"),
+        };
+        assert_eq!(listener.active_connections(), 1);
+
+        // Second concurrent connection MUST hit Saturated (no permit, no worker spawn).
+        let mut c2 = TcpStream::connect(addr).expect("connect c2");
+        let sat = match accept_until_event(&listener) {
+            LoopbackAcceptEvent::Saturated(stream) => stream,
+            other => panic!("expected Saturated, got {other:?}"),
+        };
+        assert_eq!(listener.active_connections(), 1);
+        sat.try_write_nonblocking_and_close(b"BUSY");
+        let mut reply = [0u8; 16];
+        let n = c2.read(&mut reply).expect("read saturated reply");
+        assert_eq!(&reply[..n], b"BUSY");
+
+        // Dropping accepted1 releases its RAII slot so a third connection is admitted cleanly.
+        drop(accepted1);
+        assert_eq!(listener.active_connections(), 0);
+
+        let _c3 = TcpStream::connect(addr).expect("connect c3");
+        let accepted3 = match accept_until_event(&listener) {
+            LoopbackAcceptEvent::Accepted(conn) => conn,
+            other => panic!("expected Accepted after recovery, got {other:?}"),
+        };
+        assert_eq!(listener.active_connections(), 1);
+        drop(accepted3);
+        assert_eq!(listener.active_connections(), 0);
+
+        listener.request_shutdown();
+        assert!(listener.is_shutdown());
+        assert!(matches!(
+            listener.accept_next().expect("shutdown accept"),
+            LoopbackAcceptEvent::Shutdown
+        ));
+    }
+
+    #[test]
+    fn tcp_loopback_listener_enforces_slowloris_deadline_write_timeout_and_idle_shutdown() {
+        let cfg = LoopbackListenerConfig {
+            read_timeout_ms: 80,
+            write_timeout_ms: 100,
+            idle_timeout_ms: 2_000,
+            request_deadline_ms: 140,
+            connection_lifetime_ms: 5_000,
+            max_concurrent_connections: 2,
+            accept_poll_ms: 5,
+        };
+        let listener = TcpLoopbackListener::bind(LoopbackBindSpec::ephemeral_ipv4_localhost(), cfg)
+            .expect("bind");
+        let addr = endpoint_to_socket_addr(listener.local_endpoint());
+
+        // 1. Slowloris: send 1 byte then stall -> read MUST fail with TimedOut past request_deadline_ms.
+        let mut slow_client = TcpStream::connect(addr).expect("slow client");
+        let mut server_conn = match accept_until_event(&listener) {
+            LoopbackAcceptEvent::Accepted(c) => c,
+            other => panic!("expected Accepted, got {other:?}"),
+        };
+        assert!(server_conn.begin_request().expect("begin_request"));
+        slow_client.write_all(b"G").expect("send partial byte");
+        let mut one = [0u8; 1];
+        assert_eq!(server_conn.read(&mut one).expect("read first byte"), 1);
+        assert_eq!(one[0], b'G');
+        let err = server_conn
+            .read(&mut one)
+            .expect_err("stalled second read must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        server_conn.shutdown_both();
+        drop(server_conn);
+        drop(slow_client);
+
+        // 2. Write timeout option works cleanly on TcpLoopbackStream + idle worker wakes on shutdown.
+        let _idle_client = TcpStream::connect(addr).expect("idle client");
+        let mut idle_conn = match accept_until_event(&listener) {
+            LoopbackAcceptEvent::Accepted(c) => c,
+            other => panic!("expected Accepted, got {other:?}"),
+        };
+        idle_conn
+            .stream
+            .set_write_timeout(Some(Duration::from_millis(120)))
+            .expect("set_write_timeout");
+        idle_conn.stream.set_nodelay(true).expect("set_nodelay");
+        assert!(idle_conn.begin_request().expect("begin idle request"));
+
+        let shutdown_handle = listener.shutdown_handle();
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            shutdown_handle.request_shutdown();
+        });
+        let mut buf = [0u8; 8];
+        let n = idle_conn
+            .read(&mut buf)
+            .expect("idle read must wake cleanly with Ok(0) on shutdown");
+        assert_eq!(n, 0);
+        waker.join().expect("join waker");
     }
 }

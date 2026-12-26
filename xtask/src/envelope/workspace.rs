@@ -452,6 +452,9 @@ pub struct CrateSpec {
     pub allowed_std_process_src_files: &'static [&'static str],
     /// When `true`, crate targets `wasm32-unknown-unknown` cleanly.
     pub wasm_compatible: bool,
+    /// When `true`, `wasm32-unknown-unknown` build passes `--no-default-features` (e.g., `kit`,
+    /// whose portable minimal profile is WASM-clean while default features enable OS platforms).
+    pub wasm_no_default_features: bool,
     /// When `true`, requires single `src/invariants.rs` ledger and forbids raw literals `>= 2`.
     pub single_invariants_ledger: bool,
     /// Enforced vocabulary gate policy.
@@ -494,6 +497,7 @@ impl CrateSpec {
         allowed_std_time_src_files: &[],
         allowed_std_process_src_files: &[],
         wasm_compatible: true,
+        wasm_no_default_features: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
         has_lib: true,
@@ -723,7 +727,9 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
             "liminika-platform-crypto", "liminika-platform-net", "liminika-platform-process",
             "liminika-llama",
         ],
-        zero_external_deps_transitive: false, zero_fs: false, vocab_policy: VocabPolicy::AdapterGlobalOnly,
+        zero_external_deps_transitive: false, zero_fs: false,
+        wasm_compatible: true, wasm_no_default_features: true,
+        vocab_policy: VocabPolicy::AdapterGlobalOnly,
     },
     crate_entry! {
         "apps/liminika/llama", "liminika-llama", "liminika_llama", "AppLlama", "App Llama", AppShell,

@@ -21,7 +21,7 @@ name = "liminika"
 path = "src/main.rs"
 
 [dependencies]
-liminika-kit = { version = "0.10.0", path = "../kit", default-features = false }
+liminika-kit = { version = "0.10.0", path = "../kit", default-features = false, features = ["native"] }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
 
 [dev-dependencies]

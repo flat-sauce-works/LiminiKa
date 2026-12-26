@@ -2,28 +2,40 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Facade 4: Bounded in-memory simulation, Level-1 `LMNK` (`profile = 3`) and opt-in Level-2
-//! `LMR2` AEAD Replay, and single-run `ddmin --map` diagnostics (`0 std::fs`, `0 unsafe`).
+//! `LMR2` AEAD Replay (`feature = "native"`), and single-run `ddmin --map` diagnostics
+//! (`0 std::fs`, `0 unsafe`, renderers WASM-compatible).
 
+#[cfg(feature = "native")]
 use std::path::Path;
+#[cfg(feature = "native")]
 use std::sync::Arc;
 
+#[cfg(feature = "native")]
 use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource, verify_lmnkp_bytes};
+#[cfg(feature = "native")]
 use liminika_platform_fs::FsSlotStore;
+#[cfg(feature = "native")]
 use liminika_runtime::{
     ConfinedReplaySnapshot, GraphBlueprint, IntegrityPolicy, Level1ReplayReport,
-    Level2ReplayPayload, Runtime, SimulationReport, SlotKek, TelemetryScope, TopologyGraph,
-    VerifiedPackage, encode_level1_shadow_trace_container, format_ddmin_map_json,
-    format_ddmin_map_mermaid, replay_level1_skeleton, replay_level2_sealed_snapshot,
-    simulate_lmnk_source_with_graph, simulate_verified_package, store_level2_replay_blob,
+    Level2ReplayPayload, Runtime, SlotKek, VerifiedPackage, encode_level1_shadow_trace_container,
+    replay_level1_skeleton, replay_level2_sealed_snapshot, simulate_lmnk_source_with_graph,
+    simulate_verified_package, store_level2_replay_blob,
+};
+use liminika_runtime::{
+    SimulationReport, TelemetryScope, TopologyGraph, format_ddmin_map_json,
+    format_ddmin_map_mermaid,
 };
 
+#[cfg(feature = "native")]
 use crate::error::KitError;
+#[cfg(feature = "native")]
 use crate::session::{
     blueprint_rel_label, load_verifying_key_file, read_lmnk_file, read_lmnkp_file,
     sanitized_logical_name,
 };
 
 /// Result of running bounded in-memory simulation on a `.lmnk 1.0` blueprint file.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct SimulatedBlueprintOutcome {
     /// Sanitized host-path-free blueprint label.
@@ -35,6 +47,7 @@ pub struct SimulatedBlueprintOutcome {
 }
 
 /// Result of running bounded in-memory simulation on an authenticated `.lmnkp` package file.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct SimulatedPackageOutcome {
     /// Sanitized host-path-free package label.
@@ -51,6 +64,7 @@ pub struct SimulatedPackageOutcome {
 ///
 /// # Errors
 /// Returns [`KitError`] on path guard, file I/O, UTF-8, compilation, or simulation setup failure.
+#[cfg(feature = "native")]
 pub fn simulate_blueprint_file(
     input: &Path,
     steps: usize,
@@ -70,6 +84,7 @@ pub fn simulate_blueprint_file(
 ///
 /// # Errors
 /// Returns [`KitError`] on path guard, key loading, package verification, or simulation failure.
+#[cfg(feature = "native")]
 pub fn simulate_package_file(
     input: &Path,
     pubkey_path: Option<&Path>,
@@ -97,6 +112,7 @@ pub fn simulate_package_file(
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] if record ceilings or wire validation fail.
+#[cfg(feature = "native")]
 pub fn seal_level1_trace_from_runtime(runtime: &Runtime) -> Result<Vec<u8>, KitError> {
     let bundle = runtime.to_level1_shadow_trace_bundle();
     Ok(encode_level1_shadow_trace_container(
@@ -111,6 +127,7 @@ pub fn seal_level1_trace_from_runtime(runtime: &Runtime) -> Result<Vec<u8>, KitE
 /// # Errors
 /// Returns [`KitError::Verify`] on container corruption, `public_base_crc32` mismatch, or replay
 /// failure.
+#[cfg(feature = "native")]
 pub fn replay_level1_container(
     blueprint: &GraphBlueprint,
     l1_bytes: &[u8],
@@ -127,6 +144,7 @@ pub fn replay_level1_container(
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] on sealing, `PathGuard`, ACL, or storage failure.
+#[cfg(feature = "native")]
 pub fn store_level2_snapshot(
     store: &FsSlotStore,
     blob_key: &str,
@@ -149,6 +167,7 @@ pub fn store_level2_snapshot(
 /// # Errors
 /// Returns [`KitError::Verify`] on Level-1 failure, missing/corrupt Level-2 blob, wrong `SlotKek`,
 /// cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` mismatch.
+#[cfg(feature = "native")]
 pub fn replay_level2_snapshot(
     blueprint: &GraphBlueprint,
     l1_bytes: &[u8],

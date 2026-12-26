@@ -291,6 +291,16 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
         ),
         (
+            "clippy (liminika-kit serve)",
+            false,
+            "clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings",
+        ),
+        (
+            "clippy (liminika-kit native)",
+            false,
+            "clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings",
+        ),
+        (
             "rustdoc (workspace)",
             true,
             "doc --locked --no-deps --workspace --all-features -j 1",
@@ -309,6 +319,16 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             "rustdoc (liminika-kit minimal)",
             true,
             "doc --locked --no-deps -p liminika-kit --no-default-features -j 1",
+        ),
+        (
+            "rustdoc (liminika-kit serve)",
+            true,
+            "doc --locked --no-deps -p liminika-kit --no-default-features --features serve -j 1",
+        ),
+        (
+            "rustdoc (liminika-kit native)",
+            true,
+            "doc --locked --no-deps -p liminika-kit --no-default-features --features native -j 1",
         ),
     ];
     for &(label, set_rustdocflags, cmd_line) in steps {
@@ -353,8 +373,18 @@ fn build_msrv_check_steps(msrv: &str) -> Vec<(&'static str, Vec<String>)> {
         out
     };
     let mut wasm_args = step("--target wasm32-unknown-unknown");
-    for spec in WORKSPACE_CRATES.iter().filter(|c| c.wasm_compatible) {
+    for spec in WORKSPACE_CRATES
+        .iter()
+        .filter(|c| c.wasm_compatible && !c.wasm_no_default_features)
+    {
         wasm_args.extend(["-p".to_string(), spec.pkg_name.to_string()]);
+    }
+    let mut wasm_min_args = step("--target wasm32-unknown-unknown --no-default-features");
+    for spec in WORKSPACE_CRATES
+        .iter()
+        .filter(|c| c.wasm_compatible && c.wasm_no_default_features)
+    {
+        wasm_min_args.extend(["-p".to_string(), spec.pkg_name.to_string()]);
     }
     vec![
         (
@@ -374,7 +404,12 @@ fn build_msrv_check_steps(msrv: &str) -> Vec<(&'static str, Vec<String>)> {
             "liminika-kit minimal",
             step("-p liminika-kit --no-default-features --all-targets"),
         ),
-        ("wasm32-unknown-unknown crates", wasm_args),
+        (
+            "liminika-kit serve (0 LLM)",
+            step("-p liminika-kit --no-default-features --features serve --all-targets"),
+        ),
+        ("wasm32-unknown-unknown crates (default)", wasm_args),
+        ("wasm32-unknown-unknown crates (minimal)", wasm_min_args),
     ]
 }
 
@@ -450,7 +485,9 @@ fn run_check_toolchains(root: &Path, update_stable: bool) -> Result<(), String> 
         ));
     }
 
-    for (label, step_args) in build_msrv_check_steps(&msrv) {
+    let steps = build_msrv_check_steps(&msrv);
+    let step_count = steps.len();
+    for (label, step_args) in steps {
         println!("[toolchains] ==> MSRV +{msrv} check: {label}");
         let status = Command::new("cargo")
             .env_remove("RUSTFLAGS")
@@ -466,7 +503,9 @@ fn run_check_toolchains(root: &Path, update_stable: bool) -> Result<(), String> 
         }
     }
 
-    println!("Toolchain check passed (`{stable_ver}` + MSRV `{msrv_ver}`, 6/6 locked checks).");
+    println!(
+        "Toolchain check passed (`{stable_ver}` + MSRV `{msrv_ver}`, {step_count}/{step_count} locked checks)."
+    );
     Ok(())
 }
 
@@ -1055,7 +1094,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         );
 
         let steps = build_msrv_check_steps("1.100.0");
-        assert_eq!(steps.len(), 6);
+        assert_eq!(steps.len(), 8);
         for (label, argv) in &steps {
             assert_eq!(argv[0], "+1.100.0", "step `{label}` must target +1.100.0");
             assert!(
@@ -1068,12 +1107,14 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
                 "step `{label}` must isolate target/msrv-check"
             );
         }
-        let wasm_argv = &steps[5].1;
         let expected_wasm = WORKSPACE_CRATES
             .iter()
             .filter(|c| c.wasm_compatible)
             .count();
-        let actual_wasm = wasm_argv.iter().filter(|a| a.as_str() == "-p").count();
+        let actual_wasm: usize = steps[6..8]
+            .iter()
+            .map(|(_, argv)| argv.iter().filter(|a| a.as_str() == "-p").count())
+            .sum();
         assert_eq!(actual_wasm, expected_wasm);
     }
 }

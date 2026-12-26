@@ -389,7 +389,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     inv! {
         "INV-04", "no-std-zero-float-wasm",
-        "`#![no_std]`, Zero-Float, Zero-std::fs, and 9-Crate WASM Portability", "Lv.0..=Lv.3 + Adapters",
+        "`#![no_std]`, Zero-Float, Zero-std::fs, and 10-Crate WASM Portability", "Lv.0..=Lv.3 + Adapters",
         Static / EnvelopeSystem, EveryCi, [C, NA, NA, NA, NA, C],
         "Float literal/type, std::fs import, or non-WASM API leaks into substrate/ or adapters/ crates.",
         [

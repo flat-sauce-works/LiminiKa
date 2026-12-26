@@ -1185,11 +1185,15 @@ jobs:
             assert_eq!(classified, spec.circular_layer());
         }
 
+        let next_num = BOUNDARY_CELLS.len() + 1;
+        let next_id: &'static str = Box::leak(format!("CELL-{next_num:02}").into_boxed_str());
+        let gap_id: &'static str = Box::leak(format!("CELL-{:02}", next_num + 1).into_boxed_str());
+
         // 2. Valid depth-4 folding expansion (split 0.0.3 into 0.0.3.0 and 0.0.3.1) PASSES.
         let mut folded: Vec<BoundaryCellSpec> = BOUNDARY_CELLS.to_vec();
         folded[3].fold_path = CellFoldPath::d4(CircularLayer::Envelope, 0, 3, 0);
         let mut extra = folded[3];
-        extra.id = "CELL-38";
+        extra.id = next_id;
         extra.anchor_id = "cell-depth4-fold-extra";
         extra.fold_path = CellFoldPath::d4(CircularLayer::Envelope, 0, 3, 1);
         folded.push(extra);
@@ -1199,14 +1203,14 @@ jobs:
             "valid depth-4 fold expansion must pass: {fold_hits:?}"
         );
 
-        // 3. Future non-renumbering insertion: inserting CELL-38 into an intermediate branch
-        //    (2.3.2 under SystemR1 MC-R1-3) without renumbering CELL-01..37 PASSES both when
-        //    appended and when spliced into the middle of the slice.
+        // 3. Future non-renumbering insertion: inserting the next contiguous CELL into an
+        //    intermediate branch (2.3.2 under SystemR1 MC-R1-3) without renumbering existing
+        //    cells PASSES both when appended and when spliced into the middle of the slice.
         let mut future_cell = *BOUNDARY_CELLS
             .iter()
             .find(|c| c.owning_crate == "liminika-shadow")
             .expect("shadow cell");
-        future_cell.id = "CELL-38";
+        future_cell.id = next_id;
         future_cell.anchor_id = "cell-future-intermediate-branch-insertion";
         future_cell.fold_path = CellFoldPath::d3(CircularLayer::SystemR1, 3, 2);
 
@@ -1214,24 +1218,24 @@ jobs:
         appended.push(future_cell);
         assert!(
             check_boundary_cells_with_macros(root, &tree, MACRO_CELLS, &appended).is_empty(),
-            "appending CELL-38 at intermediate branch 2.3.2 must pass without renumbering"
+            "appending {next_id} at intermediate branch 2.3.2 must pass without renumbering"
         );
         let mut spliced = BOUNDARY_CELLS.to_vec();
         spliced.insert(31, future_cell);
         assert!(
             check_boundary_cells_with_macros(root, &tree, MACRO_CELLS, &spliced).is_empty(),
-            "splicing CELL-38 at intermediate branch 2.3.2 must pass without renumbering"
+            "splicing {next_id} at intermediate branch 2.3.2 must pass without renumbering"
         );
 
-        // 4. Orthogonal ID gap (CELL-39 skipping CELL-38) FAILS CLOSED.
+        // 4. Orthogonal ID gap (skipping next_id) FAILS CLOSED.
         let mut id_gap = BOUNDARY_CELLS.to_vec();
         let mut gapped = future_cell;
-        gapped.id = "CELL-39";
+        gapped.id = gap_id;
         id_gap.push(gapped);
         let gap_hits = check_boundary_cells_with_macros(root, &tree, MACRO_CELLS, &id_gap);
         assert!(
-            gap_hits.iter().any(|m| m.contains("CELL-38")),
-            "expected missing contiguous ID violation: {gap_hits:?}"
+            gap_hits.iter().any(|m| m.contains(next_id)),
+            "expected missing contiguous ID violation ({next_id}): {gap_hits:?}"
         );
 
         // 5. Prefix collision across depth-3 and depth-4 (2.1.0 coexisting with 2.1.0.0, and

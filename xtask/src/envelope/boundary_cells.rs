@@ -279,12 +279,13 @@ const F_CLI_OV: &str = "apps/liminika/cli/tests/overlay_package_isolation.rs";
 const F_CLI_SP: &str = "apps/liminika/cli/tests/spec_and_package.rs";
 const F_CLI_PERM: &str = "apps/liminika/cli/tests/permit_enforcement_e2e.rs";
 const F_KIT_E2E: &str = "apps/liminika/kit/tests/kit_five_facades_e2e.rs";
+const F_KIT_GW: &str = "apps/liminika/kit/tests/gateway_contract_and_tcp_e2e.rs";
 const F_LLAMA_PE: &str = "apps/liminika/llama/tests/permit_egress_e2e.rs";
 const F_LLAMA_SA: &str = "apps/liminika/llama/tests/stream_arbiter_pipeline.rs";
 const F_LLAMA_FI: &str = "apps/liminika/llama/tests/fault_injection_and_confinement.rs";
 const F_LLAMA_WR: &str = "apps/liminika/llama/tests/wire_replay.rs";
 
-/// Curated true architectural boundary cells (`37` cells across all 4 circular layers,
+/// Curated true architectural boundary cells (`38` cells across all 4 circular layers,
 /// 5 ring segments, and 4 deterministic Envelope branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     // --- Layer 0: Envelope (MC-ENV-0 @ 0.0) ---
@@ -719,5 +720,17 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         + (F_LLAMA_SA, "three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_facts"),
         - (F_LLAMA_FI, "secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch"),
+    ),
+    cell!(
+        "CELL-38", "cell-app-kit-pluggable-gateway-boundary",
+        "App Kit Pluggable Inbound Gateway, Independent Security Boundary & Loopback Listener",
+        R2Physical / Gate @ (SystemR2, 1, 2), "Realize (R2)", "Contact", "liminika-kit",
+        "WASM --no-default-features, 0 std::net in kit, Host/Origin/SFS/CT-Bearer pre-body, 0-thread 503",
+        concat!(
+            "Admits numeric-loopback Bearer-authenticated Keep-Alive/SSE across memory & TCP ports; ",
+            "rejects smuggling, DNS/cross-site, Slowloris, and concurrency saturation pre-body"
+        ),
+        + (F_KIT_GW, "gateway_real_loopback_tcp_keepalive_sse_parity_and_clean_shutdown_e2e"),
+        - (F_KIT_GW, "gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_saturation_e2e"),
     ),
 ];

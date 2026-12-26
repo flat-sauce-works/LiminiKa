@@ -42,7 +42,7 @@ Summary: **23** load-bearing invariants, **162** machine-checked anchors, **0** 
 | `INV-01` `[dag-zero-dep]` | Unidirectional 3-Tier Workspace DAG & Core Zero-Ext Purity | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-02` `[permissive-no-copyleft]` | Strict Permissive Licensing & Copyleft Prohibition | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-03` `[frozen-archives]` | Frozen Archive Immutability (11 files across 5 paths) | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
-| `INV-04` `[no-std-zero-float-wasm]` | `#![no_std]`, Zero-Float, Zero-std::fs, and 9-Crate WASM Portability | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
+| `INV-04` `[no-std-zero-float-wasm]` | `#![no_std]`, Zero-Float, Zero-std::fs, and 10-Crate WASM Portability | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-05` `[forbid-unsafe-ffi-miri]` | 17/18 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `COVERED` | `COVERED` |
 | `INV-06` `[wire-pod-zero-alloc]` | Power-of-Four Wire POD Layout & Zero-Heap-Allocation Hot Path | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `COVERED` | `COVERED` |
 | `INV-07` `[lacuna-clearance-mint]` | Lossless Lacuna Semilattice & Affine Clearance Mint Confinement | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `N/A` | `COVERED` |
@@ -74,7 +74,7 @@ invariants and paired positive+veto boundary cells in [BOUNDARY_CELL_MAP.md](./B
 | `2` | `Envelope <-> System` | Workspace DAG, Law R2/R3 = 0, EA-01..05, unsafe/declassify guards | `INV-01, INV-04, INV-05, INV-20` | `2` |
 | `3` | `R0 <-> R1` | Lacuna/kernel/container laws, 4 root domains, non-interference, C-ABI, adapters | `INV-06, INV-07, INV-08, INV-09, INV-12, INV-13, INV-18, INV-23` | `19` |
 | `4` | `R1 <-> R2` | Abstract capability ports (RawSlotStore/Cipher/ACL/Blob), release, paged parity | `INV-10, INV-11, INV-16` | `6` |
-| `5` | `R2 <-> Physical` | Atomic FS, OS crypto, numeric loopback, System32 ACL, CTest, hardware budgets | `INV-15, INV-17, INV-19, INV-21, INV-22` | `6` |
+| `5` | `R2 <-> Physical` | Atomic FS, OS crypto, numeric loopback, System32 ACL, CTest, hardware budgets | `INV-15, INV-17, INV-19, INV-21, INV-22` | `7` |
 
 ## 4-Branch Deterministic Envelope (`Static` / `Law` / `Physical` / `Gate`)
 
@@ -83,7 +83,7 @@ invariants and paired positive+veto boundary cells in [BOUNDARY_CELL_MAP.md](./B
 | `StaticEnvelope` | Static repository constitution, DAG, axioms, and generated maps | `INV-01, INV-02, INV-03, INV-04, INV-18, INV-20` | `4` |
 | `LawEnvelope` | Algebraic semilattice, taint differential, DST, and fuzzing laws | `INV-07, INV-08, INV-09, INV-10, INV-12` | `12` |
 | `PhysicalEnvelope` | Miri provenance, zero-alloc, C-ABI/CTest, OS I/O, and memory budgets | `INV-05, INV-06, INV-15, INV-17, INV-19` | `7` |
-| `GateEnvelope` | Fail-closed spec, topology, package, overlay, and transport gates | `INV-11, INV-13, INV-14, INV-16, INV-21, INV-22, INV-23` | `14` |
+| `GateEnvelope` | Fail-closed spec, topology, package, overlay, and transport gates | `INV-11, INV-13, INV-14, INV-16, INV-21, INV-22, INV-23` | `15` |
 
 ## Failure-Symptom Reverse-Lookup & Verified Anchors
 
@@ -145,5 +145,5 @@ Verified in `.github/workflows/ci.yml` so specialized checks cannot be silently 
 | CMake + CTest C11/C++20 | [`cpp-build-matrix`](../../.github/workflows/ci.yml) | Native C11/C++20 static and shared ABI compilation, sanitizers, and smoke tests. |
 | macOS unified Rust + C/C++ check | [`macos-unified-check`](../../.github/workflows/ci.yml) | Single serialized macOS job preventing dual-runner contention and timeout hangs. |
 | Miri Strict Provenance | [`miri`](../../.github/workflows/ci.yml) | Undefined-behavior and strict-provenance verification for Lv.0..Lv.2 and FFI. |
-| Rustdoc + WASM + Fuzz compile | [`rust-check-matrix`](../../.github/workflows/ci.yml) | WASM portability across 9 pure crates, clean rustdoc, and fuzz compilation. |
+| Rustdoc + WASM + Fuzz compile | [`rust-check-matrix`](../../.github/workflows/ci.yml) | WASM portability across 10 crates, clean rustdoc, and fuzz compilation. |
 | lychee offline link check | [`docs-check`](../../.github/workflows/ci.yml) | Offline relative Markdown link verification across docs and security policy. |
