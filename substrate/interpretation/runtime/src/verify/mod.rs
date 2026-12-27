@@ -101,8 +101,12 @@ pub struct FirstDivergenceCell {
 }
 
 impl FirstDivergenceCell {
-    /// Builds a [`FirstDivergenceCell`] directly from a validated [`ShadowTraceRecord`] and an
-    /// expected `Lacuna` value.
+    /// Builds a [`FirstDivergenceCell`] directly from a [`ShadowTraceRecord`] and an expected
+    /// `Lacuna` value.
+    ///
+    /// Unknown raw codes fail closed (`Lacuna::Undefined`, `ShadowStatus::Undefined`, and
+    /// `TraceProvenanceStatus::ProtectedViolation`) so unvalidated records never collapse into
+    /// `Valid`.
     #[must_use]
     pub fn from_trace_record(expected_lacuna: Lacuna, observed: &ShadowTraceRecord) -> Self {
         let domain = root_domain_from_code(observed.domain).unwrap_or(RootDomain::State);
@@ -110,7 +114,7 @@ impl FirstDivergenceCell {
         let shadow_status =
             shadow_status_from_code(observed.shadow_status).unwrap_or(ShadowStatus::Undefined);
         let provenance_status = TraceProvenanceStatus::from_code(observed.provenance_status)
-            .unwrap_or(TraceProvenanceStatus::Valid);
+            .unwrap_or(TraceProvenanceStatus::ProtectedViolation);
         let (slot, pid) = if observed.diverged_parent_slot <= 3 {
             (observed.diverged_parent_slot, observed.diverged_parent_id)
         } else {
@@ -196,5 +200,87 @@ impl From<TraceCodecError> for VerifyError {
 impl From<RuntimeError> for VerifyError {
     fn from(e: RuntimeError) -> Self {
         Self::Runtime(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nominal_trace_record() -> ShadowTraceRecord {
+        ShadowTraceRecord {
+            step_index: 7,
+            space_id: 2,
+            space_epoch: 1,
+            epoch_delta: 0,
+            selected_cost: 0,
+            selected_branch_tag: 0,
+            diverged_parent_id: 0,
+            domain: RootDomain::State.code(),
+            layer_depth: 1,
+            channel: 0,
+            shadow_status: ShadowStatus::Nominal.code(),
+            outcome_lacuna: Lacuna::Interior.code(),
+            selected_slot: TRACE_NO_SLOT,
+            why_rejected_mask: 0,
+            provenance_status: TraceProvenanceStatus::Valid.code(),
+            diverged_parent_slot: TRACE_NO_SLOT,
+            trace_flags: 0,
+            primary_facet: BoundaryFacet::NONE.raw(),
+            facet_mask: 0,
+            reserved: [0u8; 20],
+        }
+    }
+
+    #[test]
+    fn from_trace_record_and_scan_fail_closed_on_unknown_raw_codes() {
+        for (raw, expected) in [
+            (0u8, TraceProvenanceStatus::Valid),
+            (1u8, TraceProvenanceStatus::Disabled),
+            (2u8, TraceProvenanceStatus::ProtectedViolation),
+            (3u8, TraceProvenanceStatus::BaseDrift),
+        ] {
+            let mut rec = nominal_trace_record();
+            rec.provenance_status = raw;
+            let cell = FirstDivergenceCell::from_trace_record(Lacuna::Interior, &rec);
+            assert_eq!(cell.provenance_status, expected);
+        }
+
+        // Unknown provenance codes must never collapse to `Valid`.
+        for raw in [4u8, 99u8, u8::MAX] {
+            let mut rec = nominal_trace_record();
+            rec.provenance_status = raw;
+            let cell = FirstDivergenceCell::from_trace_record(Lacuna::Interior, &rec);
+            assert_eq!(
+                cell.provenance_status,
+                TraceProvenanceStatus::ProtectedViolation
+            );
+            let scanned = first_divergence_from_trace(&[rec])
+                .expect("unknown provenance_status must be flagged as anomalous");
+            assert_eq!(
+                scanned.provenance_status,
+                TraceProvenanceStatus::ProtectedViolation
+            );
+        }
+
+        // Unknown outcome_lacuna, shadow_status, and domain codes fail closed in scan & decode.
+        let mut bad_lac = nominal_trace_record();
+        bad_lac.outcome_lacuna = 4;
+        let lac_cell = first_divergence_from_trace(&[bad_lac])
+            .expect("unknown outcome_lacuna must be flagged as anomalous");
+        assert_eq!(lac_cell.observed_lacuna, Lacuna::Undefined);
+
+        let mut bad_shadow = nominal_trace_record();
+        bad_shadow.shadow_status = 4;
+        let sh_cell = first_divergence_from_trace(&[bad_shadow])
+            .expect("unknown shadow_status must be flagged as anomalous");
+        assert_eq!(sh_cell.shadow_status, ShadowStatus::Undefined);
+
+        let mut bad_domain = nominal_trace_record();
+        bad_domain.domain = 9;
+        assert!(
+            first_divergence_from_trace(&[bad_domain]).is_some(),
+            "unknown domain code must be flagged as anomalous"
+        );
     }
 }

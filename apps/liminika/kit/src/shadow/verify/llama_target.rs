@@ -899,7 +899,7 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
                             .map_err(|_| det_err(step, 1, 298))?;
                         let f_crlf = ShadowLaneFragment::parse_public(crlf)
                             .map_err(|_| det_err(step, 1, 298))?;
-                        if f_lf.fragment() != f_crlf.fragment() {
+                        if f_lf != f_crlf {
                             return Err(det_err(step, 1, 298));
                         }
                         pub_in.anchor = Some(f_lf);

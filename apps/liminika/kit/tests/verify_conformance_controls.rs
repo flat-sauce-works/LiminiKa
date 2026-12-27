@@ -533,6 +533,14 @@ fn pillar3_metamorphic_crlf_over_64_mount_commutativity_and_same_seed_determinis
     assert_eq!(converted.domain_label(), "trace");
     assert_eq!(converted.provenance_label(), "base_drift");
     assert_eq!(converted.why_rejected_mask, 0x03);
+
+    // Unknown raw provenance_status must fail closed (never map to code 0 / "valid").
+    let mut bad_prov_rec = rec;
+    bad_prov_rec.provenance_status = 0xFE;
+    let bad_cell = FirstDivergenceCell::from_trace_record(expected_lac, &bad_prov_rec);
+    let bad_converted = VerifyDivergenceCell::from_first_divergence_cell(bad_cell, 202);
+    assert_eq!(bad_converted.provenance_code, 2);
+    assert_eq!(bad_converted.provenance_label(), "protected_violation");
 }
 
 #[cfg(feature = "llama")]

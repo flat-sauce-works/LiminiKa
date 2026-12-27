@@ -22,7 +22,7 @@ use liminika_codec::{
     TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
     TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT,
     TraceCodecError, TraceProvenanceStatus, decode_level1_shadow_trace_container,
-    load_level2_replay_blob,
+    load_level2_replay_blob, root_domain_from_code, shadow_status_from_code,
 };
 use liminika_kernel::{KernelInput, StepBudget};
 use liminika_liminal::{Lacuna, SHADOW_MAX_BRANCHES, ShadowStatus};
@@ -103,9 +103,13 @@ pub fn first_divergence_from_trace(records: &[ShadowTraceRecord]) -> Option<Firs
         | TRACE_FLAG_EGRESS_BLOCKED
         | TRACE_FLAG_CUTOFF;
     for rec in records {
-        let is_anomalous = rec.shadow_status == ShadowStatus::Undefined.code()
-            || rec.outcome_lacuna == Lacuna::Undefined.code()
-            || rec.provenance_status != TraceProvenanceStatus::Valid.code()
+        let is_anomalous = shadow_status_from_code(rec.shadow_status)
+            .unwrap_or(ShadowStatus::Undefined)
+            == ShadowStatus::Undefined
+            || Lacuna::from_code(rec.outcome_lacuna) == Lacuna::Undefined
+            || TraceProvenanceStatus::from_code(rec.provenance_status)
+                != Some(TraceProvenanceStatus::Valid)
+            || root_domain_from_code(rec.domain).is_none()
             || (rec.trace_flags & CRITICAL_FLAGS) != 0;
         if is_anomalous {
             return Some(FirstDivergenceCell::from_trace_record(

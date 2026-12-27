@@ -748,4 +748,102 @@ mod tests {
         assert!(wire_mounted.system_prompt.is_none());
         assert!(mounted_hint.is_none());
     }
+
+    #[test]
+    fn crlf_cr_and_lf_fragments_produce_identical_text_digests_excision_and_wire_json() {
+        use liminika_llm::wire_error::LoopbackTarget;
+        use liminika_shadow::{ExpansionPolicy, NullContextProvider};
+
+        use crate::shadow::control::{CompositeTurnRequest, ShadowCompositeBoard};
+
+        let jp_anchor_lf = "\u{57FA}\u{6E96}\u{30EB}\u{30FC}\u{30EB}\nanchor_line_two\n";
+        let jp_anchor_crlf = "\u{57FA}\u{6E96}\u{30EB}\u{30FC}\u{30EB}\r\nanchor_line_two\r\n";
+        let jp_anchor_cr = "\u{57FA}\u{6E96}\u{30EB}\u{30FC}\u{30EB}\ranchor_line_two\r";
+
+        let jp_deny_lf = "forbidden_secret\n\u{79D8}\u{5BC6}\u{9375}";
+        let jp_deny_crlf = "forbidden_secret\r\n\u{79D8}\u{5BC6}\u{9375}";
+        let jp_deny_cr = "forbidden_secret\r\u{79D8}\u{5BC6}\u{9375}";
+
+        let jp_pull_lf = "keep_alpha\nFORBIDDEN_SECRET \u{79D8}\u{5BC6}\u{9375}\nkeep_beta";
+        let jp_pull_crlf = "keep_alpha\r\nFORBIDDEN_SECRET \u{79D8}\u{5BC6}\u{9375}\r\nkeep_beta";
+        let jp_pull_cr = "keep_alpha\rFORBIDDEN_SECRET \u{79D8}\u{5BC6}\u{9375}\rkeep_beta";
+
+        let run_case = |anc: &str, den: &str, pul: &str| {
+            let f_anc = ShadowLaneFragment::parse_public(anc).expect("anchor");
+            let f_den = ShadowLaneFragment::parse_public(den).expect("deny");
+            let f_pul = ShadowLaneFragment::parse_public(pul).expect("pull");
+            assert!(!f_anc.as_str().contains('\r'));
+            assert!(!f_den.as_str().contains('\r'));
+            assert!(!f_pul.as_str().contains('\r'));
+            assert_eq!(
+                f_anc.as_str().len(),
+                usize::from(f_anc.fragment().byte_len())
+            );
+
+            let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+            let req = PublicCompletionRequest::new(
+                target,
+                WireDialect::NativeCompletion,
+                PublicText::new("local"),
+                PublicText::new("Summarize status\n"),
+            );
+            let mut input = ShadowLlamaTurnInput::new(req);
+            input.anchor = Some(f_anc.clone());
+            input.deny = Some(f_den.clone());
+            input.pull = Some(f_pul.clone());
+
+            let mut board = ShadowCompositeBoard::new(
+                ExpansionPolicy::DEFAULT,
+                ShadowAblationStage::FramePartition,
+            )
+            .expect("board");
+            let comp_req = CompositeTurnRequest {
+                ablation_stage: Some(ShadowAblationStage::FramePartition),
+                anchor_fragment: Some(f_anc.fragment()),
+                deny_fragment: Some(f_den.fragment()),
+                pull_fragment: Some(f_pul.fragment()),
+                ..CompositeTurnRequest::default()
+            };
+            let outcome = board
+                .step_public(&comp_req, &NullContextProvider)
+                .expect("step");
+            let (wire_req, hint) =
+                project_shadow_plan_to_request(&input, &outcome).expect("project");
+            let body = wire_req.encode_json_body(false).expect("encode json");
+            (f_anc, f_den, f_pul, outcome, wire_req, hint, body)
+        };
+
+        let (anc_lf, den_lf, pul_lf, out_lf, req_lf, hint_lf, body_lf) =
+            run_case(jp_anchor_lf, jp_deny_lf, jp_pull_lf);
+        let (anc_crlf, den_crlf, pul_crlf, out_crlf, req_crlf, hint_crlf, body_crlf) =
+            run_case(jp_anchor_crlf, jp_deny_crlf, jp_pull_crlf);
+        let (anc_cr, den_cr, pul_cr, out_cr, req_cr, hint_cr, body_cr) =
+            run_case(jp_anchor_cr, jp_deny_cr, jp_pull_cr);
+
+        assert_eq!(anc_lf, anc_crlf);
+        assert_eq!(anc_lf, anc_cr);
+        assert_eq!(den_lf, den_crlf);
+        assert_eq!(den_lf, den_cr);
+        assert_eq!(pul_lf, pul_crlf);
+        assert_eq!(pul_lf, pul_cr);
+        assert_eq!(out_lf, out_crlf);
+        assert_eq!(out_lf, out_cr);
+        assert_eq!(req_lf, req_crlf);
+        assert_eq!(req_lf, req_cr);
+        assert_eq!(hint_lf, hint_crlf);
+        assert_eq!(hint_lf, hint_cr);
+        assert_eq!(body_lf, body_crlf);
+        assert_eq!(body_lf, body_cr);
+
+        let packed_str = req_crlf
+            .packed_context
+            .as_ref()
+            .expect("packed context")
+            .text
+            .as_str();
+        assert!(packed_str.contains("keep_alpha"));
+        assert!(packed_str.contains("keep_beta"));
+        assert!(!packed_str.to_ascii_lowercase().contains("forbidden_secret"));
+        assert!(!packed_str.contains("\u{79D8}\u{5BC6}\u{9375}"));
+    }
 }

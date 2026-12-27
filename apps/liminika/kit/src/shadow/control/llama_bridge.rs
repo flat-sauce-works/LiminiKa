@@ -40,15 +40,18 @@ pub struct ShadowLaneFragment {
 impl ShadowLaneFragment {
     /// Validates raw public UTF-8 text fail-closed through [`UndirectedFragment::parse_bytes`]
     /// (rejecting empty/whitespace-only inputs, `> 4,096 B`, NUL, disallowed control bytes,
-    /// BiDi overrides, and BOM).
+    /// BiDi overrides, and BOM) and normalizes CRLF (`\r\n`) and lone CR (`\r`) line endings to
+    /// LF (`\n`) so Windows and Unix inputs yield identical `PublicText`, digests, `Deny`
+    /// excision, and wire JSON.
     ///
     /// # Errors
     /// Returns [`KitError::Shadow`] (`InvalidFragmentInput`) on any validation failure.
     pub fn parse_public(raw: impl Into<String>) -> Result<Self, KitError> {
         let s = raw.into();
         let projected = UndirectedFragment::parse_bytes(s.as_bytes())?;
+        let normalized = normalize_crlf_to_lf(s);
         Ok(Self {
-            text: PublicText::new(s),
+            text: PublicText::new(normalized),
             projected,
         })
     }
@@ -307,6 +310,34 @@ where
     )?;
     let turn_res = client.run_confined_turn(input.request, permit, llm_sink)?;
     Ok((shadow_plan, turn_res))
+}
+
+fn normalize_crlf_to_lf(raw: String) -> String {
+    if !raw.as_bytes().contains(&b'\r') {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&raw[seg_start..i]);
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start < bytes.len() {
+        out.push_str(&raw[seg_start..]);
+    }
+    out
 }
 
 fn derive_public_locality_sig(input: &ShadowLlamaTurnInput) -> u32 {
