@@ -1,0 +1,1 @@
+Automated sensor monitoring and environmental data management systems. Core workflows include continuous field telemetry, threshold anomaly alerts, microclimate logging, automated enclosure controls, and long-term observation archives.

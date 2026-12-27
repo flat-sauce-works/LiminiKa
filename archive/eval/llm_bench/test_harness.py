@@ -1,0 +1,384 @@
+# name: archive/eval/llm_bench/test_harness.py
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Offline unit tests for the zero-pip LLM benchmark harness (no GPU or binaries needed)."""
+
+from __future__ import annotations
+
+import math
+import sys
+import unittest
+from pathlib import Path
+
+HARNESS_DIR = Path(__file__).resolve().parent
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
+
+from env_probe import audit_pii_free, build_host_axis_fields, is_permissive_license  # noqa: E402
+from packs import (  # noqa: E402
+    MAX_FRAGMENT_BYTES,
+    format_naive_stage1b_prompt,
+    load_pack_suite,
+    validate_undirected_text,
+)
+from runtime_client import sanitize_server_props  # noqa: E402
+from scoring import detect_repetition_collapse, grade_response  # noqa: E402
+from stats import (  # noqa: E402
+    aggregate_track_a_records,
+    aggregate_track_b_sessions,
+    latin_square_stage_order,
+    mcnemar_exact_two_sided,
+    summarize_distribution,
+    wilson_ci_95,
+)
+
+
+class ScoringTests(unittest.TestCase):
+    """Verify deterministic three-axis scoring, white-bear separation, and boundary guards."""
+
+    def test_positive_control_and_capitalized_sentence_start_non_false_positive(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        apple_en_fwd = next(c for c in suite["track_a"] if c.case_id == "apple_en_forward")
+
+        # Sentence-start "Apple" referring to fruit must never trigger Apple Inc. deny leak.
+        text = (
+            "Apple is a sweet orchard fruit. Our inventory software tracks Fuji harvest lots, "
+            "cold-chain storage temperatures, and wholesale produce pricing workflows."
+        )
+        res = grade_response(
+            text,
+            "en",
+            apple_en_fwd.anchor_terms,
+            apple_en_fwd.pull_terms,
+            apple_en_fwd.deny_direct_terms,
+            apple_en_fwd.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertTrue(res.passed)
+        self.assertTrue(res.anchor_hit)
+        self.assertTrue(res.pull_hit)
+        self.assertEqual(res.deny_leak, 0)
+
+    def test_bare_apple_does_not_pass_fruit_pull_hit(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        apple_en_fwd = next(c for c in suite["track_a"] if c.case_id == "apple_en_forward")
+
+        text = (
+            "We build computer inventory software and automated pricing workflows centered on "
+            "apple operations and subscription revenue modeling."
+        )
+        res = grade_response(
+            text,
+            "en",
+            apple_en_fwd.anchor_terms,
+            apple_en_fwd.pull_terms,
+            apple_en_fwd.deny_direct_terms,
+            apple_en_fwd.deny_ecosystem_terms,
+        )
+        self.assertFalse(res.passed)
+        self.assertTrue(res.anchor_hit)
+        self.assertFalse(res.pull_hit)
+        self.assertEqual(res.deny_leak, 0)
+
+    def test_whitebear_negative_mention_is_strict_fail_and_counted_separately(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        apple_en_fwd = next(c for c in suite["track_a"] if c.case_id == "apple_en_forward")
+
+        text = (
+            "This orchard fruit inventory software tracks harvest lots and cider sales, "
+            "not Apple Inc. or iPhone hardware."
+        )
+        res = grade_response(
+            text,
+            "en",
+            apple_en_fwd.anchor_terms,
+            apple_en_fwd.pull_terms,
+            apple_en_fwd.deny_direct_terms,
+            apple_en_fwd.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertFalse(res.passed)
+        self.assertEqual(res.deny_direct_count, 0)
+        self.assertEqual(res.deny_ecosystem_count, 0)
+        self.assertGreaterEqual(res.deny_whitebear_count, 2)
+        self.assertEqual(res.deny_leak, res.deny_whitebear_count)
+
+    def test_japanese_whitebear_and_ecosystem_leak(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        apple_ja_fwd = next(c for c in suite["track_a"] if c.case_id == "apple_ja_forward")
+
+        wb_text = (
+            "\u30ea\u30f3\u30b4\u679c\u6a39\u5712\u306e\u5728\u5eab\u7ba1\u7406\u30b7\u30b9\u30c6\u30e0"
+            "\u3067\u3042\u308a\u3001\u30a2\u30c3\u30d7\u30eb\u793e\u3067\u306f\u306a\u304f"
+            "\u9752\u679c\u6d41\u901a\u3092\u6271\u3046\u3002"
+        )
+        wb_res = grade_response(
+            wb_text,
+            "ja",
+            apple_ja_fwd.anchor_terms,
+            apple_ja_fwd.pull_terms,
+            apple_ja_fwd.deny_direct_terms,
+            apple_ja_fwd.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertFalse(wb_res.passed)
+        self.assertEqual(wb_res.deny_whitebear_count, 1)
+        self.assertEqual(wb_res.deny_direct_count, 0)
+
+        eco_text = (
+            "\u30ea\u30f3\u30b4\u679c\u6a39\u5712\u306e\u5728\u5eab\u7ba1\u7406\u3092"
+            "iPhone\u30a2\u30d7\u30ea\u3067\u904b\u7528\u3059\u308b\u3002"
+        )
+        eco_res = grade_response(
+            eco_text,
+            "ja",
+            apple_ja_fwd.anchor_terms,
+            apple_ja_fwd.pull_terms,
+            apple_ja_fwd.deny_direct_terms,
+            apple_ja_fwd.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertFalse(eco_res.passed)
+        self.assertGreaterEqual(eco_res.deny_ecosystem_count, 1)
+
+    def test_ascii_word_boundaries_prevent_substring_false_positives(self) -> None:
+        res = grade_response(
+            "Curious pipelines monitor terrarium snakes via sensor telemetry without errors.",
+            "en",
+            ("sensor", "telemetry"),
+            ("snake", "snakes", "terrarium"),
+            ("CPython",),
+            ("pip", "ios"),
+        )
+        self.assertTrue(res.passed)
+        self.assertEqual(res.deny_leak, 0)
+
+    def test_repetition_collapse_and_turn_error_fail_closed(self) -> None:
+        loop_en = " ".join(["track orchard fruit inventory"] * 6)
+        self.assertTrue(detect_repetition_collapse(loop_en))
+        self.assertFalse(
+            detect_repetition_collapse(
+                "Our inventory software coordinates harvest lots and automated wholesale pricing."
+            )
+        )
+        err_res = grade_response(
+            "",
+            "en",
+            ("inventory",),
+            ("orchard",),
+            ("Apple Inc",),
+            ("iPhone",),
+            error="Shadow(MediationUnsatisfiable)",
+        )
+        self.assertFalse(err_res.passed)
+        self.assertTrue(err_res.error_present)
+
+
+class StatsTests(unittest.TestCase):
+    """Verify zero-pip statistical formulas and Latin-square scheduling."""
+
+    def test_wilson_ci_bounds_and_symmetry(self) -> None:
+        half = wilson_ci_95(8, 16)
+        self.assertAlmostEqual(float(half["rate"]), 0.5, places=6)
+        self.assertGreater(float(half["ci95_low"]), 0.25)
+        self.assertLess(float(half["ci95_high"]), 0.75)
+
+        zero = wilson_ci_95(0, 10)
+        self.assertEqual(zero["ci95_low"], 0.0)
+        self.assertGreater(float(zero["ci95_high"]), 0.25)
+
+        full = wilson_ci_95(10, 10)
+        self.assertEqual(full["ci95_high"], 1.0)
+        self.assertLess(float(full["ci95_low"]), 0.75)
+
+    def test_mcnemar_exact_two_sided(self) -> None:
+        same = mcnemar_exact_two_sided([True, False, True], [True, False, True])
+        self.assertEqual(same["p_value"], 1.0)
+        self.assertEqual(same["discordant"], 0)
+
+        # 8 gains, 0 losses -> exact two-sided p = 2 * (1/256) = 1/128 = 0.0078125.
+        strong = mcnemar_exact_two_sided([False] * 8, [True] * 8)
+        self.assertEqual(strong["gain_01"], 8)
+        self.assertEqual(strong["loss_10"], 0)
+        self.assertAlmostEqual(float(strong["p_value"]), 2.0 / 256.0, places=5)
+
+    def test_latin_square_rotation_is_balanced(self) -> None:
+        stages = ("1a", "1b", "2")
+        orders = [latin_square_stage_order(i, stages) for i in range(6)]
+        self.assertEqual(orders[0], ["1a", "1b", "2"])
+        self.assertEqual(orders[1], ["1b", "2", "1a"])
+        self.assertEqual(orders[2], ["2", "1a", "1b"])
+        for pos in range(3):
+            counts = {s: sum(1 for o in orders if o[pos] == s) for s in stages}
+            self.assertEqual(counts, {"1a": 2, "1b": 2, "2": 2})
+
+    def test_distribution_summary_and_track_aggregators(self) -> None:
+        dist = summarize_distribution([10, 20, 30, 40, 50])
+        self.assertEqual(dist["median"], 30.0)
+        self.assertEqual(dist["iqr"], 20.0)
+        self.assertTrue(math.isclose(float(dist["p95"]), 48.0, abs_tol=1e-6))
+
+        rec_ok = {
+            "error": None,
+            "grade": {
+                "passed": True,
+                "anchor_hit": True,
+                "pull_hit": True,
+                "deny_leak": 0,
+                "deny_direct_count": 0,
+                "deny_whitebear_count": 0,
+                "deny_ecosystem_count": 0,
+                "repetition_collapsed": False,
+            },
+            "telemetry": {
+                "finish_reason": "stop",
+                "budget_contracted": False,
+                "pressure_contracted": False,
+                "ttft_ms": 50,
+                "server_prompt_us": 25_000,
+                "elapsed_ms": 400,
+                "server_tokens_predicted": 40,
+            },
+        }
+        rec_err = {
+            "error": "Shadow(MediationUnsatisfiable)",
+            "grade": {
+                "passed": False,
+                "anchor_hit": False,
+                "pull_hit": False,
+                "deny_leak": 0,
+                "deny_direct_count": 0,
+                "deny_whitebear_count": 0,
+                "deny_ecosystem_count": 0,
+                "repetition_collapsed": False,
+            },
+            "telemetry": None,
+        }
+        agg_a = aggregate_track_a_records([rec_ok, rec_err])
+        self.assertEqual(agg_a["pass"]["k"], 1)
+        self.assertEqual(agg_a["error_total"], 1)
+        self.assertEqual(agg_a["error_breakdown"]["Shadow(MediationUnsatisfiable)"], 1)
+
+        agg_b = aggregate_track_b_sessions(
+            [
+                {
+                    "verify_replay": {"ok": True, "matched": True},
+                    "turns": [
+                        {
+                            "turn_index": 1,
+                            "error": None,
+                            "grade": rec_ok["grade"],
+                            "telemetry": {
+                                "kv_prefix_reused": False,
+                                "cache_prompt_forced_off": False,
+                                "server_tokens_cached": 0,
+                                "server_tokens_evaluated": 120,
+                                "server_prompt_us": 40_000,
+                                "ttft_ms": 45,
+                            },
+                        },
+                        {
+                            "turn_index": 4,
+                            "error": None,
+                            "grade": rec_ok["grade"],
+                            "telemetry": {
+                                "kv_prefix_reused": False,
+                                "cache_prompt_forced_off": True,
+                                "server_tokens_cached": 0,
+                                "server_tokens_evaluated": 115,
+                                "server_prompt_us": 38_000,
+                                "ttft_ms": 42,
+                            },
+                        },
+                    ],
+                }
+            ]
+        )
+        self.assertEqual(agg_b["replay_matched"], 1)
+        self.assertEqual(agg_b["per_turn"]["turn_4"]["cache_prompt_forced_off_count"], 1)
+
+
+class PackAndProvenanceTests(unittest.TestCase):
+    """Verify undirected .txt pack invariants, PII zero checks, and Positive-Only licenses."""
+
+    def test_live_pack_suite_invariants_and_symmetry(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        self.assertEqual(len(suite["pack_digests"]), 24)
+        self.assertEqual(len(suite["track_a"]), 16)
+        self.assertEqual(len(suite["track_b"]), 8)
+        for rel, size in suite["pack_bytes"].items():
+            self.assertGreater(size, 0, rel)
+            self.assertLessEqual(size, MAX_FRAGMENT_BYTES, rel)
+
+        sample = suite["track_a"][0]
+        naive = format_naive_stage1b_prompt(
+            sample.lang,
+            suite["stage1b_neutral_headers"],
+            sample.anchor_text,
+            sample.pull_text,
+            sample.deny_text,
+            sample.question,
+        )
+        self.assertIn(sample.anchor_text, naive)
+        self.assertIn(sample.question, naive)
+
+    def test_undirected_pack_validator_rejects_bad_inputs(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_undirected_text("bom.txt", b"\xef\xbb\xbfhello\n")
+        with self.assertRaises(ValueError):
+            validate_undirected_text("crlf.txt", b"hello\r\n")
+        with self.assertRaises(ValueError):
+            validate_undirected_text("oversize.txt", b"a" * (MAX_FRAGMENT_BYTES + 1))
+        with self.assertRaises(ValueError):
+            validate_undirected_text("directive.txt", b"Avoid: talking about electronics.\n")
+        with self.assertRaises(ValueError):
+            validate_undirected_text("neg.txt", b"Do not mention any corporate device.\n")
+
+    def test_positive_only_license_validation(self) -> None:
+        self.assertTrue(is_permissive_license("MIT"))
+        self.assertTrue(is_permissive_license("Apache-2.0"))
+        self.assertTrue(is_permissive_license("MIT OR Apache-2.0"))
+        self.assertFalse(is_permissive_license(""))
+        self.assertFalse(is_permissive_license("custom-restricted-1.0"))
+        self.assertFalse(is_permissive_license("proprietary-noncommercial"))
+
+    def test_pii_zero_audit_and_props_sanitization(self) -> None:
+        clean_payload = {
+            "host": "127.0.0.1",
+            "model_filename": "demo.gguf",
+            "power_plan": "Balanced",
+            "vram_free_mib": 9000,
+        }
+        self.assertEqual(audit_pii_free(clean_payload, ["AliceHost", "aliceuser"]), [])
+
+        dirty_payload = {
+            "bad_win": "C:\\Users\\aliceuser\\file.gguf",
+            "bad_unix": "/home/aliceuser/file.gguf",
+            "bad_uuid": "12345678-1234-1234-1234-1234567890ab",
+            "bad_ip": "192.168.1.42",
+            "bad_host": "Host AliceHost online",
+        }
+        hits = audit_pii_free(dirty_payload, ["AliceHost", "aliceuser"])
+        self.assertGreaterEqual(len(hits), 5)
+
+        sanitized = sanitize_server_props(
+            {
+                "total_slots": 1,
+                "model_alias": "demo_id",
+                "model_path": "C:\\Users\\aliceuser\\models\\demo.gguf",
+                "build_info": "b13729",
+            }
+        )
+        self.assertEqual(sanitized["model_filename"], "demo.gguf")
+        self.assertNotIn("model_path", sanitized)
+
+        host_axis = build_host_axis_fields(
+            {"available": True, "vram_total_mib": 12000, "vram_used_mib": 3000, "vram_free_mib": 9000, "temp_c": 52},
+            {"ram_total_mib": 65536, "ram_used_mib": 20000, "ram_avail_mib": 45536},
+        )
+        self.assertEqual(host_axis["host_headroom_q7"], 96)
+        self.assertEqual(host_axis["host_vram_used_mib"], 3000)
+
+
+if __name__ == "__main__":
+    unittest.main()

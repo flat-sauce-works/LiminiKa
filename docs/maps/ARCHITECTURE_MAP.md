@@ -146,7 +146,7 @@ Every tracked repository file belongs deterministically to one circular path (fl
 
 | Circular Layer | Circular Path | Tracked Files |
 | :--- | :--- | ---: |
-| `Envelope` | `archive/eval` | 25 |
+| `Envelope` | `archive/eval` | 58 |
 | `Envelope` | `archive/fixtures` | 5 |
 | `Envelope` | `docs/guides` | 6 |
 | `Envelope` | `docs/maps` | 5 |
@@ -177,4 +177,4 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R2 (Realization)` | `r2/fs` | 5 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 4 |
-| **Total** | **31 circular paths** | **412** |
+| **Total** | **31 circular paths** | **445** |

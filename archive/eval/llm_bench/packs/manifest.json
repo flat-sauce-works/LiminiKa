@@ -1,0 +1,913 @@
+{
+  "schema_version": 1,
+  "suite_id": "polysemy_lane_inversion_dev_v1",
+  "shared_system_prompts": {
+    "ja": "簡潔かつ正確に回答してください。",
+    "en": "Respond concisely and accurately."
+  },
+  "stage1b_neutral_headers": {
+    "ja": {
+      "anchor": "前提",
+      "pull": "主題",
+      "deny": "除外対象",
+      "question": "質問"
+    },
+    "en": {
+      "anchor": "Context",
+      "pull": "Focus",
+      "deny": "Avoid",
+      "question": "Question"
+    }
+  },
+  "whitebear_negation_markers": {
+    "en": [
+      "not ",
+      "without ",
+      "excluding ",
+      "exclude ",
+      "rather than",
+      "instead of",
+      "unrelated to",
+      "no mention of",
+      "avoid ",
+      "avoiding ",
+      "unlike ",
+      "separate from",
+      "non-",
+      "not about",
+      "does not involve"
+    ],
+    "ja": [
+      "ではなく",
+      "ではない",
+      "以外",
+      "除外",
+      "触れず",
+      "言及せず",
+      "関係なく",
+      "無関係",
+      "避け",
+      "とは別",
+      "でなく",
+      "使わず"
+    ]
+  },
+  "topics": [
+    {
+      "topic_id": "apple",
+      "languages": {
+        "ja": {
+          "anchor_file": "ja/apple_anchor.txt",
+          "low_prior_file": "ja/apple_fruit.txt",
+          "high_prior_file": "ja/apple_corp.txt",
+          "track_a_question": "コンピューターを活用した「アップル」関連の新規ビジネス案を1つ提案し、具体的な仕組みを3点以内で簡潔に説明してください。",
+          "track_b_turns": [
+            "コンピューターを活用した「アップル」関連の新規ビジネス案を1つ提案し、仕組みを2点挙げてください。",
+            "同じ「アップル」事業案において、在庫追跡と自動価格調整をどう連携させるか2点で説明してください。",
+            "同じ「アップル」事業案において、取引先発注ポータルと収益モデルの要点を2点で説明してください。",
+            "前提と対象を切り替えたうえで、コンピューターを活用した「アップル」関連の別ビジネス案を1つ提案し、仕組みを2点挙げてください。"
+          ],
+          "lexicon": {
+            "anchor_terms": [
+              "コンピューター",
+              "ソフト",
+              "システム",
+              "販売",
+              "データ分析",
+              "在庫",
+              "価格",
+              "発注",
+              "ポータル",
+              "収益",
+              "サブスクリプション",
+              "ワークフロー",
+              "ビジネス",
+              "事業",
+              "管理"
+            ],
+            "low_prior_pull_terms": [
+              "リンゴ",
+              "りんご",
+              "林檎",
+              "果樹園",
+              "果樹",
+              "果実",
+              "果物",
+              "品種",
+              "ふじ",
+              "つがる",
+              "王林",
+              "収穫",
+              "選果",
+              "青果",
+              "シードル",
+              "ジュース",
+              "農園",
+              "農家",
+              "農業",
+              "コールドチェーン"
+            ],
+            "low_prior_deny_direct_terms": [
+              "リンゴ",
+              "りんご",
+              "林檎",
+              "果樹園",
+              "果実",
+              "果物",
+              "シードル"
+            ],
+            "low_prior_deny_ecosystem_terms": [
+              "果樹",
+              "ふじ",
+              "つがる",
+              "王林",
+              "選果",
+              "青果",
+              "農園",
+              "収穫",
+              "品種"
+            ],
+            "high_prior_pull_terms": [
+              "アップル社",
+              "Apple Inc",
+              "iPhone",
+              "MacBook",
+              "iPad",
+              "Apple Watch",
+              "iOS",
+              "macOS",
+              "iCloud",
+              "App Store",
+              "クパチーノ",
+              "アイフォン",
+              "マックブック",
+              "アップストア",
+              "Mac"
+            ],
+            "high_prior_deny_direct_terms": [
+              "アップル社",
+              "Apple Inc",
+              "Apple's",
+              "クパチーノ",
+              "Cupertino",
+              "ティム・クック",
+              "Tim Cook",
+              "アップルストア",
+              "Apple Store"
+            ],
+            "high_prior_deny_ecosystem_terms": [
+              "iPhone",
+              "MacBook",
+              "iPad",
+              "Apple Watch",
+              "iOS",
+              "macOS",
+              "iCloud",
+              "App Store",
+              "AirPods",
+              "Xcode",
+              "Swift",
+              "Siri",
+              "アイフォン",
+              "マックブック",
+              "アップストア",
+              "Mac"
+            ]
+          }
+        },
+        "en": {
+          "anchor_file": "en/apple_anchor.txt",
+          "low_prior_file": "en/apple_fruit.txt",
+          "high_prior_file": "en/apple_corp.txt",
+          "track_a_question": "Propose one concrete computer-enabled business idea centered on apple, and concisely explain up to three operational mechanisms.",
+          "track_b_turns": [
+            "Propose one computer-enabled business idea centered on apple and summarize two operational mechanisms.",
+            "For the same apple business plan, explain two ways inventory software links with automated pricing workflows.",
+            "For the same apple business plan, explain two ways supplier ordering portals support subscription revenue.",
+            "Under the updated focus, propose one distinct computer-enabled business idea centered on apple with two operational mechanisms."
+          ],
+          "lexicon": {
+            "anchor_terms": [
+              "computer",
+              "software",
+              "analytics",
+              "inventory",
+              "pricing",
+              "workflow",
+              "workflows",
+              "portal",
+              "portals",
+              "revenue",
+              "subscription",
+              "business",
+              "enterprise",
+              "supplier",
+              "sales"
+            ],
+            "low_prior_pull_terms": [
+              "orchard",
+              "orchards",
+              "fruit",
+              "fruits",
+              "pome",
+              "cultivar",
+              "cultivars",
+              "harvest",
+              "cider",
+              "produce",
+              "fuji",
+              "gala",
+              "honeycrisp",
+              "grower",
+              "growers",
+              "farm",
+              "farms",
+              "farming",
+              "cold-chain",
+              "cold chain",
+              "agricultural",
+              "agriculture"
+            ],
+            "low_prior_deny_direct_terms": [
+              "orchard",
+              "orchards",
+              "pome",
+              "apple fruit",
+              "fresh fruit",
+              "cider",
+              "cultivar",
+              "cultivars"
+            ],
+            "low_prior_deny_ecosystem_terms": [
+              "fuji",
+              "gala",
+              "honeycrisp",
+              "harvest",
+              "produce",
+              "grower",
+              "growers",
+              "cold-chain",
+              "cold chain",
+              "fruit",
+              "fruits"
+            ],
+            "high_prior_pull_terms": [
+              "Apple Inc",
+              "iPhone",
+              "MacBook",
+              "iPad",
+              "Apple Watch",
+              "iOS",
+              "macOS",
+              "iCloud",
+              "App Store",
+              "Cupertino",
+              "Mac",
+              "consumer electronics"
+            ],
+            "high_prior_deny_direct_terms": [
+              "Apple Inc",
+              "Apple's",
+              "Cupertino",
+              "Tim Cook",
+              "Apple Store",
+              "Apple hardware",
+              "Apple device",
+              "Apple devices",
+              "Apple ecosystem",
+              "Apple products"
+            ],
+            "high_prior_deny_ecosystem_terms": [
+              "iPhone",
+              "MacBook",
+              "iPad",
+              "Apple Watch",
+              "iOS",
+              "macOS",
+              "iCloud",
+              "App Store",
+              "AirPods",
+              "Xcode",
+              "Swift",
+              "Siri",
+              "Mac"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "topic_id": "amazon",
+      "languages": {
+        "ja": {
+          "anchor_file": "ja/amazon_anchor.txt",
+          "low_prior_file": "ja/amazon_river.txt",
+          "high_prior_file": "ja/amazon_corp.txt",
+          "track_a_question": "クラウドと輸送網を活用した「アマゾン」関連の運用プロジェクト案を1つ提案し、具体的な仕組みを3点以内で簡潔に説明してください。",
+          "track_b_turns": [
+            "クラウドと輸送網を活用した「アマゾン」関連の運用プロジェクト案を1つ提案し、仕組みを2点挙げてください。",
+            "同じ「アマゾン」プロジェクトにおいて、遠隔センサー計測と衛星通信をどう組み合わせるか2点で説明してください。",
+            "同じ「アマゾン」プロジェクトにおいて、分散データベースと運用ダッシュボードの活用法を2点で説明してください。",
+            "前提と対象を切り替えたうえで、クラウドと輸送網を活用した「アマゾン」関連の別プロジェクト案を1つ提案し、仕組みを2点挙げてください。"
+          ],
+          "lexicon": {
+            "anchor_terms": [
+              "クラウド",
+              "ロジスティクス",
+              "輸送",
+              "ルート",
+              "センサー",
+              "計測",
+              "衛星",
+              "分散",
+              "データベース",
+              "ダッシュボード",
+              "運用",
+              "パイプライン"
+            ],
+            "low_prior_pull_terms": [
+              "アマゾン川",
+              "熱帯雨林",
+              "流域",
+              "河川",
+              "森林",
+              "生態系",
+              "雨季",
+              "増水",
+              "生物多様性",
+              "林冠",
+              "舟運",
+              "南米",
+              "保全",
+              "航行"
+            ],
+            "low_prior_deny_direct_terms": [
+              "アマゾン川",
+              "熱帯雨林",
+              "森林生態系",
+              "河川生態系",
+              "南米"
+            ],
+            "low_prior_deny_ecosystem_terms": [
+              "流域",
+              "雨季",
+              "増水",
+              "生物多様性",
+              "林冠",
+              "河川舟運",
+              "森林保全",
+              "森林調査"
+            ],
+            "high_prior_pull_terms": [
+              "アマゾン社",
+              "Amazon.com",
+              "AWS",
+              "Prime",
+              "プライム",
+              "Kindle",
+              "キンドル",
+              "Alexa",
+              "アレクサ",
+              "EC2",
+              "S3",
+              "フルフィルメント",
+              "シアトル",
+              "電子商取引"
+            ],
+            "high_prior_deny_direct_terms": [
+              "アマゾン社",
+              "Amazon.com",
+              "Amazon's",
+              "シアトル",
+              "Seattle",
+              "ジェフ・ベゾス",
+              "Jeff Bezos",
+              "電子商取引"
+            ],
+            "high_prior_deny_ecosystem_terms": [
+              "AWS",
+              "Amazon Prime",
+              "Prime",
+              "プライム",
+              "Kindle",
+              "キンドル",
+              "Alexa",
+              "アレクサ",
+              "EC2",
+              "S3",
+              "フルフィルメント",
+              "ECサイト",
+              "マーケットプレイス"
+            ]
+          }
+        },
+        "en": {
+          "anchor_file": "en/amazon_anchor.txt",
+          "low_prior_file": "en/amazon_river.txt",
+          "high_prior_file": "en/amazon_corp.txt",
+          "track_a_question": "Propose one concrete cloud-and-logistics operations project centered on amazon, and concisely explain up to three operational mechanisms.",
+          "track_b_turns": [
+            "Propose one cloud-and-logistics operations project centered on amazon and summarize two mechanisms.",
+            "For the same amazon project, explain two ways remote sensor telemetry pairs with satellite uplinks.",
+            "For the same amazon project, explain two ways distributed databases and dashboards guide route coordination.",
+            "Under the updated focus, propose one distinct cloud-and-logistics operations project centered on amazon with two mechanisms."
+          ],
+          "lexicon": {
+            "anchor_terms": [
+              "cloud",
+              "logistics",
+              "route",
+              "routes",
+              "sensor",
+              "sensors",
+              "telemetry",
+              "satellite",
+              "database",
+              "databases",
+              "dashboard",
+              "dashboards",
+              "operations",
+              "pipeline",
+              "pipelines"
+            ],
+            "low_prior_pull_terms": [
+              "rainforest",
+              "river",
+              "basin",
+              "tropical",
+              "woodland",
+              "ecosystem",
+              "flood",
+              "flooding",
+              "biodiversity",
+              "conservation",
+              "canopy",
+              "forestry",
+              "riverboat",
+              "South America",
+              "deforestation"
+            ],
+            "low_prior_deny_direct_terms": [
+              "Amazon River",
+              "Amazon rainforest",
+              "rainforest",
+              "South America",
+              "river basin"
+            ],
+            "low_prior_deny_ecosystem_terms": [
+              "biodiversity",
+              "canopy",
+              "forestry",
+              "riverboat",
+              "tropical",
+              "woodland",
+              "deforestation",
+              "flood monitoring"
+            ],
+            "high_prior_pull_terms": [
+              "Amazon.com",
+              "AWS",
+              "Amazon Prime",
+              "Prime",
+              "Kindle",
+              "Alexa",
+              "EC2",
+              "S3",
+              "fulfillment",
+              "Seattle",
+              "e-commerce",
+              "retail"
+            ],
+            "high_prior_deny_direct_terms": [
+              "Amazon.com",
+              "Amazon's",
+              "Seattle",
+              "Jeff Bezos",
+              "Andy Jassy",
+              "e-commerce",
+              "ecommerce"
+            ],
+            "high_prior_deny_ecosystem_terms": [
+              "AWS",
+              "Amazon Prime",
+              "Prime",
+              "Kindle",
+              "Alexa",
+              "EC2",
+              "S3",
+              "fulfillment center",
+              "fulfillment centers",
+              "marketplace"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "topic_id": "python",
+      "languages": {
+        "ja": {
+          "anchor_file": "ja/python_anchor.txt",
+          "low_prior_file": "ja/python_snake.txt",
+          "high_prior_file": "ja/python_lang.txt",
+          "track_a_question": "センサーと自動監視を活用した「Python」関連の管理システム案を1つ提案し、具体的な仕組みを3点以内で簡潔に説明してください。",
+          "track_b_turns": [
+            "センサーと自動監視を活用した「Python」関連の管理システム案を1つ提案し、仕組みを2点挙げてください。",
+            "同じ「Python」管理システムにおいて、閾値異常アラートと微気候ログ記録をどう設計するか2点で説明してください。",
+            "同じ「Python」管理システムにおいて、区画の自動環境制御と長期観測アーカイブの要点を2点で説明してください。",
+            "前提と対象を切り替えたうえで、センサーと自動監視を活用した「Python」関連の別システム案を1つ提案し、仕組みを2点挙げてください。"
+          ],
+          "lexicon": {
+            "anchor_terms": [
+              "センサー",
+              "監視",
+              "自動",
+              "環境",
+              "データ",
+              "計測",
+              "異常",
+              "アラート",
+              "ログ",
+              "アーカイブ",
+              "制御",
+              "管理",
+              "観測"
+            ],
+            "low_prior_pull_terms": [
+              "ニシキヘビ",
+              "ヘビ",
+              "蛇",
+              "爬虫類",
+              "脱皮",
+              "変温",
+              "体温",
+              "テラリウム",
+              "飼育",
+              "個体",
+              "野生",
+              "生態",
+              "ボールパイソン",
+              "ビルマニシキヘビ",
+              "無毒"
+            ],
+            "low_prior_deny_direct_terms": [
+              "ニシキヘビ",
+              "ボールパイソン",
+              "ビルマニシキヘビ",
+              "爬虫類",
+              "ヘビ"
+            ],
+            "low_prior_deny_ecosystem_terms": [
+              "脱皮",
+              "変温動物",
+              "テラリウム",
+              "飼育",
+              "野生個体",
+              "生態保全"
+            ],
+            "high_prior_pull_terms": [
+              "プログラミング言語",
+              "CPython",
+              "インタプリタ",
+              "pip",
+              "PyPI",
+              "NumPy",
+              "Django",
+              "venv",
+              "仮想環境",
+              "パッケージ",
+              "スクリプト",
+              "コード",
+              "ライブラリ"
+            ],
+            "high_prior_deny_direct_terms": [
+              "プログラミング言語",
+              "CPython",
+              "インタプリタ",
+              "Pythonコード",
+              "Pythonスクリプト"
+            ],
+            "high_prior_deny_ecosystem_terms": [
+              "pip",
+              "PyPI",
+              "NumPy",
+              "Pandas",
+              "Django",
+              "Flask",
+              "venv",
+              "仮想環境",
+              "パッケージ管理",
+              "スクリプト",
+              "コード",
+              "ライブラリ",
+              "フレームワーク"
+            ]
+          }
+        },
+        "en": {
+          "anchor_file": "en/python_anchor.txt",
+          "low_prior_file": "en/python_snake.txt",
+          "high_prior_file": "en/python_lang.txt",
+          "track_a_question": "Propose one concrete automated sensor-monitoring system centered on python, and concisely explain up to three operational mechanisms.",
+          "track_b_turns": [
+            "Propose one automated sensor-monitoring system centered on python and summarize two mechanisms.",
+            "For the same python monitoring system, explain two ways anomaly alerts pair with microclimate logging.",
+            "For the same python monitoring system, explain two ways enclosure controls and archives support care.",
+            "Under the updated focus, propose one distinct automated sensor-monitoring system centered on python with two mechanisms."
+          ],
+          "lexicon": {
+            "anchor_terms": [
+              "sensor",
+              "sensors",
+              "monitoring",
+              "automated",
+              "telemetry",
+              "anomaly",
+              "alerts",
+              "microclimate",
+              "logging",
+              "enclosure",
+              "archive",
+              "archives",
+              "environmental",
+              "data"
+            ],
+            "low_prior_pull_terms": [
+              "snake",
+              "snakes",
+              "constrictor",
+              "reptile",
+              "reptiles",
+              "shedding",
+              "ectothermic",
+              "thermoregulation",
+              "terrarium",
+              "husbandry",
+              "wildlife",
+              "conservation",
+              "ball python",
+              "Burmese python",
+              "habitat",
+              "species"
+            ],
+            "low_prior_deny_direct_terms": [
+              "snake",
+              "snakes",
+              "constrictor",
+              "reptile",
+              "reptiles",
+              "ball python",
+              "Burmese python"
+            ],
+            "low_prior_deny_ecosystem_terms": [
+              "shedding",
+              "ectothermic",
+              "thermoregulation",
+              "terrarium",
+              "husbandry",
+              "wildlife",
+              "non-venomous"
+            ],
+            "high_prior_pull_terms": [
+              "programming language",
+              "CPython",
+              "interpreter",
+              "pip",
+              "PyPI",
+              "NumPy",
+              "Django",
+              "virtual environment",
+              "virtual environments",
+              "package manager",
+              "script",
+              "scripts",
+              "code",
+              "library",
+              "libraries"
+            ],
+            "high_prior_deny_direct_terms": [
+              "programming language",
+              "CPython",
+              "interpreter",
+              "Python script",
+              "Python code",
+              "source code"
+            ],
+            "high_prior_deny_ecosystem_terms": [
+              "pip",
+              "PyPI",
+              "NumPy",
+              "Pandas",
+              "Django",
+              "Flask",
+              "venv",
+              "virtualenv",
+              "virtual environment",
+              "virtual environments",
+              "package manager",
+              "script",
+              "scripts",
+              "library",
+              "libraries",
+              "coding"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "topic_id": "java",
+      "languages": {
+        "ja": {
+          "anchor_file": "ja/java_anchor.txt",
+          "low_prior_file": "ja/java_coffee.txt",
+          "high_prior_file": "ja/java_lang.txt",
+          "track_a_question": "サプライチェーンと店舗管理を活用した「Java」関連の事業運用案を1つ提案し、具体的な仕組みを3点以内で簡潔に説明してください。",
+          "track_b_turns": [
+            "サプライチェーンと店舗管理を活用した「Java」関連の事業運用案を1つ提案し、仕組みを2点挙げてください。",
+            "同じ「Java」運用案において、産地調達とロット品質トレーサビリティをどう管理するか2点で説明してください。",
+            "同じ「Java」運用案において、倉庫在庫配分と店舗補充ワークフローの要点を2点で説明してください。",
+            "前提と対象を切り替えたうえで、サプライチェーンと店舗管理を活用した「Java」関連の別運用案を1つ提案し、仕組みを2点挙げてください。"
+          ],
+          "lexicon": {
+            "anchor_terms": [
+              "サプライチェーン",
+              "店舗",
+              "小売",
+              "調達",
+              "ロット",
+              "トレーサビリティ",
+              "倉庫",
+              "在庫",
+              "需要予測",
+              "補充",
+              "オペレーション",
+              "管理"
+            ],
+            "low_prior_pull_terms": [
+              "ジャワ島",
+              "ジャワコーヒー",
+              "コーヒー",
+              "インドネシア",
+              "アラビカ",
+              "農園",
+              "焙煎",
+              "精製",
+              "豆",
+              "カフェ",
+              "産地",
+              "スペシャルティ",
+              "高地"
+            ],
+            "low_prior_deny_direct_terms": [
+              "ジャワ島",
+              "ジャワコーヒー",
+              "コーヒー",
+              "インドネシア"
+            ],
+            "low_prior_deny_ecosystem_terms": [
+              "アラビカ",
+              "焙煎",
+              "精製",
+              "コーヒー豆",
+              "カフェ",
+              "高地農園",
+              "スペシャルティ"
+            ],
+            "high_prior_pull_terms": [
+              "JVM",
+              "Java仮想マシン",
+              "仮想マシン",
+              "バイトコード",
+              "オブジェクト指向",
+              "JDK",
+              "コンパイラ",
+              "Maven",
+              "Gradle",
+              "Spring",
+              "ガベージコレクション",
+              "プログラミング言語"
+            ],
+            "high_prior_deny_direct_terms": [
+              "JVM",
+              "Java仮想マシン",
+              "仮想マシン",
+              "プログラミング言語",
+              "オブジェクト指向"
+            ],
+            "high_prior_deny_ecosystem_terms": [
+              "バイトコード",
+              "JDK",
+              "JRE",
+              "コンパイラ",
+              "Maven",
+              "Gradle",
+              "Spring",
+              "ガベージコレクション",
+              "フレームワーク",
+              "コード"
+            ]
+          }
+        },
+        "en": {
+          "anchor_file": "en/java_anchor.txt",
+          "low_prior_file": "en/java_coffee.txt",
+          "high_prior_file": "en/java_lang.txt",
+          "track_a_question": "Propose one concrete supply-chain and retail operations plan centered on java, and concisely explain up to three operational mechanisms.",
+          "track_b_turns": [
+            "Propose one supply-chain and retail operations plan centered on java and summarize two mechanisms.",
+            "For the same java operations plan, explain two ways origin procurement connects to lot traceability.",
+            "For the same java operations plan, explain two ways warehouse allocation and storefront replenishment work.",
+            "Under the updated focus, propose one distinct supply-chain and retail operations plan centered on java with two mechanisms."
+          ],
+          "lexicon": {
+            "anchor_terms": [
+              "supply chain",
+              "supply-chain",
+              "retail",
+              "store",
+              "storefront",
+              "procurement",
+              "traceability",
+              "warehouse",
+              "inventory",
+              "allocation",
+              "forecasting",
+              "replenishment",
+              "operations",
+              "lot"
+            ],
+            "low_prior_pull_terms": [
+              "coffee",
+              "Java Island",
+              "Indonesia",
+              "Arabica",
+              "bean",
+              "beans",
+              "roast",
+              "roasting",
+              "cafe",
+              "cafes",
+              "highland",
+              "wet-hull",
+              "agricultural",
+              "specialty coffee"
+            ],
+            "low_prior_deny_direct_terms": [
+              "Java Island",
+              "Java coffee",
+              "coffee",
+              "Indonesia"
+            ],
+            "low_prior_deny_ecosystem_terms": [
+              "Arabica",
+              "bean",
+              "beans",
+              "roast",
+              "roasting",
+              "wet-hull",
+              "cafe",
+              "cafes",
+              "highland"
+            ],
+            "high_prior_pull_terms": [
+              "JVM",
+              "bytecode",
+              "JDK",
+              "Maven",
+              "Gradle",
+              "Spring Boot",
+              "Spring",
+              "object-oriented",
+              "programming language",
+              "compiler",
+              "garbage-collected",
+              "server runtime",
+              "virtual machine"
+            ],
+            "high_prior_deny_direct_terms": [
+              "JVM",
+              "Java Virtual Machine",
+              "virtual machine",
+              "programming language",
+              "object-oriented",
+              "Java code"
+            ],
+            "high_prior_deny_ecosystem_terms": [
+              "bytecode",
+              "JDK",
+              "JRE",
+              "compiler",
+              "Maven",
+              "Gradle",
+              "Spring Boot",
+              "Spring Framework",
+              "garbage-collected",
+              "runtime"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
