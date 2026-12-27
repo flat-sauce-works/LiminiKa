@@ -21,6 +21,17 @@
 //!   `Clearance<Commit>` promotion, zero-residue `delete_state`).
 //! - [`runtime`]: Single authoritative [`Runtime`] execution gateway.
 //! - [`broker`]: Domain-agnostic telemetry pressure gradient and single-broker contention arbiter.
+//! - [`confinement`]: Biba provenance pinning, irreversible [`BroadcastProfile`], and debug
+//!   inspector.
+//! - [`frame_boundary`]: Release lifecycle, dynamic 4-lane overflow folding, and cross-frame
+//!   `FrameBoundary` handoff.
+//! - [`shadow_tx`]: Tree-Borrows `Reserved -> Active | Disabled` staging and zone-separated shadow
+//!   arenas.
+//! - [`window_frame`]: Active/Staging double-buffered `+-4` window frame.
+//! - [`recall`]: Zone-separated disposable recall indices (`EA-04`).
+//! - [`trace`]: Zone-separated `PublicTraceStore`/`ConfinedTraceStore` and two-zone ingress rings.
+//! - [`verify`]: Offline Level-1/chained-segment/Level-2 replay, `FirstDivergenceCell`, bounded
+//!   `ddmin`, and `.lmnkp` public-seal verification.
 //! - [`whole_view`]: Visibility-scoped, zero-copy read-only whole-view projection
 //!   ([`WholeView`]).
 
@@ -61,11 +72,13 @@ pub mod whole_view;
 pub mod window_frame;
 
 pub use liminika_codec::{
-    EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE, EXT_PACKAGE, RUNTIME_BOUND_AXES, blueprint, clock,
-    framing, integrity_codec, package, path_policy, ports, seal, spec_compiler, state_io,
-    state_store, trace_codec,
+    EXT_BASE, EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE, EXT_PACKAGE, RUNTIME_BOUND_AXES,
+    base_artifact, blueprint, clock, framing, integrity_codec, package, path_policy, ports,
+    provenance, seal, spec_compiler, state_io, state_store, trace_codec,
 };
 
+pub use liminika_codec::LMNK_SPEC_MAX_IDENT_LEN;
+pub use liminika_codec::base_artifact::*;
 pub use liminika_codec::blueprint::*;
 pub use liminika_codec::clock::*;
 pub use liminika_codec::framing::*;
@@ -73,17 +86,26 @@ pub use liminika_codec::integrity_codec::*;
 pub use liminika_codec::package::*;
 pub use liminika_codec::path_policy::*;
 pub use liminika_codec::ports::*;
+pub use liminika_codec::provenance::*;
 pub use liminika_codec::seal::*;
 pub use liminika_codec::spec_compiler::*;
 pub use liminika_codec::state_io::*;
 pub use liminika_codec::state_store::*;
 pub use liminika_codec::trace_codec::*;
 
+pub use liminika_core::{
+    CONTAINER_DOMAIN_TAG_CORE, CONTAINER_DOMAIN_TAG_FORK_MIN, CONTAINER_FLAG_LOCAL,
+    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_BASE,
+    CONTAINER_PROFILE_CACHE, CONTAINER_PROFILE_STATE, CONTAINER_PROFILE_TRACE, ContainerError,
+    ContainerView, SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
+    SECTION_KIND_PROVENANCE, SECTION_KIND_SIGNATURE, SectionInput, encode_container,
+    required_container_len,
+};
 pub use liminika_kernel::{KernelInput, StepBudget};
 pub use liminika_liminal::{
-    AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_SECRET, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    ScopeFrame, ScopeMasks,
+    AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY,
+    RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, Unclassified,
 };
 
 pub use self::broker::*;

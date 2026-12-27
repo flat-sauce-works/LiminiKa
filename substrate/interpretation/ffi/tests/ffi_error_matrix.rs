@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_error_matrix.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Exhaustive fail-closed error-path matrix covering all 18 `0x0000_0A00` C-ABI exports under
+//! Exhaustive fail-closed error-path matrix covering all 18 `0x0000_0B00` C-ABI exports under
 //! Strict Provenance Miri (`-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance`):
 //! - Individual `NULL` rejection on every required pointer + optional `decision_out == NULL` pass
 //! - Provenance-preserving `+1` / sub-aligned raw byte-buffer misalignment (`LMNK_ERR_ALIGNMENT`)
@@ -30,7 +30,7 @@ use liminika_liminal::{
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT,
     Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED,
     SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
-    SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, TagClause,
+    SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, ScopeMasks, TagClause,
 };
 
 type MutFn<T> = fn(&mut T);
@@ -262,7 +262,11 @@ fn valid_step_params() -> LmnkKernelStepParams {
     obs[0].confidence_q7 = 100;
     LmnkKernelStepParams {
         struct_size: size_of::<LmnkKernelStepParams>() as u32,
-        scope: ScopeFrame::new(0b01, 0b01, 0b10),
+        scope: ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0b10,
+        }),
         observations: obs,
         load_sample_q15: 8_192,
         external_fault: 0,
@@ -310,7 +314,7 @@ fn write_params() -> LmnkContainerWriteParams {
         topology_crc32: 0x1122_3344,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
-        timestamp_epoch_sec: 1_700_000_000,
+        domain_tag: 1_700_000_000,
         reserved_tail: 0,
     }
 }
@@ -333,7 +337,7 @@ fn category1_handshake_and_abi_info_error_matrix() {
     assert_eq!(lmnk_abi_version_hex(), LMNK_ABI_VERSION_HEX);
     // SAFETY: Static NUL-terminated ASCII version string.
     let ver = unsafe { CStr::from_ptr(lmnk_abi_version_string()) };
-    assert_eq!(ver.to_str().unwrap(), "0.10.0");
+    assert_eq!(ver.to_str().unwrap(), "0.11.0");
 
     for (code, expected_name) in [
         (LMNK_OK, "LMNK_OK"),
@@ -569,7 +573,7 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
     // Malformed wire encodings & reserved bytes on observations[0|15] rejected atomically.
     let malformed_obs: [(&str, MutFn<PortObservation>); 10] = [
         ("lacuna_code=4", |o| o.lacuna_code = 4),
-        ("policy_tag_unknown", |o| o.policy_tag = 0x10),
+        ("policy_tag_unknown", |o| o.policy_tag = 0x40),
         ("restrict_mask_unknown", |o| o.restrict_mask = 0x80),
         ("obs_flags_unknown", |o| o.obs_flags = 0x80),
         ("pressure_q15_oob", |o| o.pressure_q15 = Q15_UNIT + 1),
@@ -879,7 +883,7 @@ fn category5_container_exports_error_matrix() {
     );
     let wp_cases: [(MutFn<LmnkContainerWriteParams>, i32); 6] = [
         (|p| p.profile_kind = 0, E_ARG),
-        (|p| p.profile_kind = 4, E_ARG),
+        (|p| p.profile_kind = 5, E_ARG),
         (|p| p.format_minor = 1, E_VER),
         (|p| p.reserved_tail = 1, E_ARG),
         (|p| p.container_flags = 1u32 << 31, E_ARG),
@@ -990,7 +994,11 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         ..sized_def!(LmnkKernelStepDecision)
     };
     let mut bad_par = valid_step_params();
-    bad_par.scope = ScopeFrame::new(0x0001, 0x0000, 0x8000);
+    bad_par.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0x0001,
+        read: 0x0000,
+        write: 0x8000,
+    });
     rc!(
         kstep(&t, &pol, &mut st, &bad_par, &mut pu, &mut dec),
         LMNK_ERR_INVALID_ARGUMENT,
@@ -1156,7 +1164,7 @@ fn category9_public_eval_lacuna_table_and_prefix_compat_error_matrix() {
             |p| p.conflict_q7 = Q7_MAX + 1,
             |p| p.deficit_q7 = Q7_UNIT + 1,
             |p| p.confidence_q7 = Q7_UNIT + 1,
-            |p| p.policy_tag = 0x10,
+            |p| p.policy_tag = 0x40,
             |p| p.restrict_mask = 0x80,
             |p| p.external_fault = 2,
             |p| p.active_mask = 0x00,

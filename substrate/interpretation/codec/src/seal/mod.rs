@@ -21,10 +21,13 @@ use std::fmt;
 use liminika_core::MAX_CONTAINER_BYTES;
 
 use crate::blueprint::RootDomain;
+use crate::framing::{DigestPort, HashScheme};
 use crate::path_policy::PathGuardError;
-use crate::ports::{AclEnforceError, CryptoError, HashAlgorithm, StateSealCipher, StorageError};
+use crate::ports::{AclEnforceError, CryptoError, StorageError, ct_eq_32, ct_is_zero_32};
 use crate::state_io::StateIoError;
-use crate::state_store::{StateStoreError, StateVerificationFailure, scrub_vec_capacity};
+use crate::state_store::{
+    StateStoreError, StateVerificationFailure, scrub_bytes, scrub_vec_capacity,
+};
 
 /// Low-level `LMSL` `224 B` envelope framing, 4 KiB bucket padding, and double-AAD seal/unseal.
 pub mod envelope;
@@ -73,22 +76,24 @@ pub const DOMAIN_SEAL_PAYLOAD_AAD: &[u8] = b"LMNK-V1-SEAL-AAD\0";
 /// Computes the deterministic Pathless 256-bit `space_binding_blake3` over
 /// `("LMNK-V1-SPACE-BIND\0", blueprint_scope, space_name, domain, zone)`.
 ///
-/// Strictly excludes host paths, `state_rel`, `topology_crc32`, and wall-clock timestamps so
-/// moving state directories or editing unrelated public blueprint nodes never invalidates sealed
-/// long-term memory.
+/// Uses fixed `u64` little-endian length prefixes (`0` unchecked truncation) and strictly excludes
+/// host paths, `state_rel`, `topology_crc32`, and wall-clock timestamps so moving state
+/// directories or editing unrelated public blueprint nodes never invalidates sealed long-term
+/// memory.
 #[must_use]
 pub fn compute_space_binding_blake3(
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
     blueprint_scope: &str,
     space_name: &str,
     domain: RootDomain,
     is_local_only: bool,
 ) -> [u8; 32] {
-    let scope_len = (blueprint_scope.len() as u32).to_le_bytes();
-    let name_len = (space_name.len() as u32).to_le_bytes();
+    let scope_len = (blueprint_scope.len() as u64).to_le_bytes();
+    let name_len = (space_name.len() as u64).to_le_bytes();
     let dom_zone = [domain.code(), u8::from(is_local_only)];
-    cipher.digest_chunks(
-        HashAlgorithm::Blake3,
+    let mut out = [0u8; 32];
+    let _ = digest_port.digest_chunks(
+        HashScheme::Blake3,
         &[
             DOMAIN_SPACE_BIND,
             &scope_len,
@@ -97,10 +102,12 @@ pub fn compute_space_binding_blake3(
             space_name.as_bytes(),
             &dom_zone,
         ],
-    )
+        &mut out,
+    );
+    out
 }
 
-/// Physical slot role bound into `LMSL` header byte `@8` and both AEAD AADs.
+/// Physical slot role bound into `LMSL` header byte `@10` and both AEAD AADs.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlotId {
@@ -171,6 +178,7 @@ pub enum SlotHealth {
 }
 
 /// Receipt returned after an atomic sealed slot write (`save`, `heal`, `rotate_kek`, or `import`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SaveReceipt {
     /// Physical slot written (`SlotA` or `SlotB`).
@@ -179,8 +187,11 @@ pub struct SaveReceipt {
     pub save_seq: u64,
 }
 
-/// Affine (`!Copy`, `!Clone`) human-authorization witness required to mint one
+/// Affine (`!Copy`, `!Clone`) space-bound human-authorization witness required to mint one
 /// [`SealedExportLease`] via [`SealedSlotPipeline::export_sealed_capsule`].
+///
+/// Bound at creation to a non-zero target `space_binding_blake3` so an export witness minted for
+/// one space can never be substituted to export another space.
 ///
 /// ```compile_fail,E0382
 /// use liminika_codec::HumanExportWitness;
@@ -193,14 +204,32 @@ pub struct SaveReceipt {
 /// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct HumanExportWitness {
-    _private: (),
+    space_binding_blake3: [u8; 32],
 }
 
 impl HumanExportWitness {
-    /// Mints a one-shot human export witness for an explicit user-initiated backup export.
-    #[must_use]
-    pub const fn for_human_export() -> Self {
-        Self { _private: () }
+    /// Mints a one-shot human export witness bound to a specific non-zero `space_binding_blake3`.
+    ///
+    /// # Errors
+    /// Returns [`SlotSealError::SpaceBindingMismatch`] if `space_binding_blake3` is all zeroes.
+    pub fn for_human_export(space_binding_blake3: [u8; 32]) -> Result<Self, SlotSealError> {
+        if ct_is_zero_32(&space_binding_blake3) {
+            return Err(SlotSealError::SpaceBindingMismatch);
+        }
+        Ok(Self {
+            space_binding_blake3,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn matches_binding(&self, expected: &[u8; 32]) -> bool {
+        ct_eq_32(&self.space_binding_blake3, expected)
+    }
+}
+
+impl Drop for HumanExportWitness {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.space_binding_blake3);
     }
 }
 
@@ -321,9 +350,11 @@ pub enum SlotSealError {
     Crypto(CryptoError),
     /// Inner `LMNK` container verification or semantic check failed after outer decryption.
     StateIo(StateIoError),
-    /// Outer `LMSL` envelope was truncated, oversized, misaligned, had non-zero reserved/padding
-    /// bytes, invalid flags, or failed payload AEAD authentication.
+    /// Outer `LMSL` envelope was truncated, oversized, misaligned, or had invalid framing flags.
     MalformedEnvelope,
+    /// Payload AEAD authentication tag verification failed, or decrypted inner length / zero
+    /// bucket padding was tampered.
+    AuthenticationFailed,
     /// Outer `LMSL` `format_version` was unsupported (`!= 1`).
     UnsupportedFormatVersion(u16),
     /// Outer `LMSL` `seal_scheme_id` was unsupported (`!= 1`).
@@ -394,6 +425,7 @@ impl SlotSealError {
             }
             Self::Acl(_)
             | Self::MalformedEnvelope
+            | Self::AuthenticationFailed
             | Self::SealSchemeDowngrade { .. }
             | Self::SlotIdMismatch { .. }
             | Self::SpaceBindingMismatch
@@ -426,6 +458,9 @@ impl fmt::Display for SlotSealError {
             Self::Crypto(e) => write!(f, "slot seal crypto error: {e}"),
             Self::StateIo(e) => write!(f, "slot seal inner state error: {e}"),
             Self::MalformedEnvelope => f.write_str("malformed LMSL slot seal envelope"),
+            Self::AuthenticationFailed => {
+                f.write_str("LMSL payload AEAD authentication or bucket padding check failed")
+            }
             Self::UnsupportedFormatVersion(v) => {
                 write!(f, "unsupported LMSL format version {v}")
             }
@@ -521,6 +556,7 @@ impl From<SlotSealError> for StateStoreError {
             SlotSealError::Acl(_)
             | SlotSealError::Crypto(_)
             | SlotSealError::MalformedEnvelope
+            | SlotSealError::AuthenticationFailed
             | SlotSealError::UnsupportedFormatVersion(_)
             | SlotSealError::UnsupportedSealScheme(_)
             | SlotSealError::SealSchemeDowngrade { .. }

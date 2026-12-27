@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 18 `0x0000_0A00` C-ABI
+//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 18 `0x0000_0B00` C-ABI
 //! exports (`NULL`, unaligned raw byte-array `+1` pointers without creating invalid references,
 //! bad `struct_size`, bidirectional Prefix-Compat, invalid discriminants, corrupt states, small
 //! buffers, and 1-bit tamper).
@@ -32,7 +32,7 @@ use liminika_liminal::{
     RejectFilter, SHADOW_BRANCH_FLAG_BYPASS_OK, SHADOW_BRANCH_FLAG_CONFINED,
     SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED, SHADOW_NO_SELECTION,
     SHADOW_STATUS_EVALUATED, SHADOW_STATUS_NOMINAL, SHADOW_STATUS_SKIP, SHADOW_STATUS_UNDEFINED,
-    SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, ShadowBranch, TagClause,
+    SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, ScopeMasks, ShadowBranch, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -97,7 +97,7 @@ fn handshake_exports_and_adversarial_checks() {
     assert_eq!(lmnk_abi_version_hex(), LMNK_ABI_VERSION_HEX);
     // SAFETY: `lmnk_abi_version_string` returns a static NUL-terminated ASCII C string.
     let ver = unsafe { CStr::from_ptr(lmnk_abi_version_string()) };
-    assert_eq!(ver.to_str().unwrap(), "0.10.0");
+    assert_eq!(ver.to_str().unwrap(), "0.11.0");
 
     let mut info = LmnkAbiInfo {
         struct_size: size_of::<LmnkAbiInfo>() as u32,
@@ -149,7 +149,11 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
 
     // Step 1: nominal interior early return — bit-exact parity with Rust `step_kernel`.
     let mut rust_input = KernelInput::empty();
-    rust_input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010);
+    rust_input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0001,
+        read: 0b0001,
+        write: 0b0010,
+    });
     rust_input.load_sample_q15 = 8_192;
     rust_input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     rust_input.observations[0].confidence_q7 = 100;
@@ -196,7 +200,11 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
     assert_ne!(ffi_pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN, 0);
 
     // Step 2: TAINTED_EGRESS_TRIAD veto parity (even when lane 1 has higher dynamic score).
-    rust_input.scope = ScopeFrame::new(0b0001, 0b0011, 0b0100);
+    rust_input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0001,
+        read: 0b0011,
+        write: 0b0100,
+    });
     rust_input.lane_scores_q7[1] = 120;
     rust_input.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     rust_input.observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
@@ -271,7 +279,11 @@ fn category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision() {
     let mut st = KernelState::new(4_096, 0);
     let mut par = LmnkKernelStepParams {
         struct_size: size_of::<LmnkKernelStepParams>() as u32,
-        scope: ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 1),
+        scope: ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 0,
+            read: (1 << 0) | (1 << 1),
+            write: 1 << 1,
+        }),
         observations: [liminika_liminal::PortObservation::unobserved(); 16],
         load_sample_q15: 0,
         external_fault: 0,
@@ -492,6 +504,13 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
             reserved: 0,
         },
         LmnkSectionInput {
+            payload: sec_custom.as_ptr(),
+            payload_len: sec_custom.len(),
+            kind: 0x0400,
+            flags: 0,
+            reserved: 0,
+        },
+        LmnkSectionInput {
             payload: sec_b3.as_ptr(),
             payload_len: sec_b3.len(),
             kind: SECTION_KIND_CONTENT_HASH,
@@ -505,13 +524,6 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
             flags: 0,
             reserved: 0,
         },
-        LmnkSectionInput {
-            payload: sec_custom.as_ptr(),
-            payload_len: sec_custom.len(),
-            kind: 0x0400,
-            flags: 0,
-            reserved: 0,
-        },
     ];
 
     let mut wp = LmnkContainerWriteParams {
@@ -520,7 +532,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         topology_crc32: 0xCAFE_BABE,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
-        timestamp_epoch_sec: 1_700_000_000,
+        domain_tag: 1_700_000_000,
         reserved_tail: 0,
     };
 
@@ -594,7 +606,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     assert_eq!(rep.section_count, 4);
     assert_eq!(rep.profile_kind, CONTAINER_PROFILE_STATE);
     assert_eq!(rep.format_minor, 0);
-    assert_eq!(rep.header_reserved, 0);
+    assert_eq!(rep.domain_tag, 1_700_000_000);
     assert_eq!(rep.topology_crc32, 0xCAFE_BABE);
     assert_ne!(rep.section_table_crc32, 0);
 
@@ -722,7 +734,11 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
     let mut kstate = unsafe { kstate_uninit.assume_init() };
 
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b0011, 0b0001, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0011,
+        read: 0b0001,
+        write: 0,
+    });
     input.load_sample_q15 = 6_000;
     input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     input.observations[0].confidence_q7 = 100;
@@ -922,7 +938,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         topology_crc32: 0xDEAD_BEEF,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
-        timestamp_epoch_sec: 1_700_000_000,
+        domain_tag: 1_700_000_000,
         reserved_tail: 0,
     };
     let mut raw_uninit = [MaybeUninit::<u8>::uninit(); 256];
@@ -1021,7 +1037,11 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
     };
     let valid_step_params = LmnkKernelStepParams {
         struct_size: size_of::<LmnkKernelStepParams>() as u32,
-        scope: ScopeFrame::new(1, 1, 0),
+        scope: ScopeFrame::from_masks(ScopeMasks {
+            focal: 1,
+            read: 1,
+            write: 0,
+        }),
         observations: [PortObservation::unobserved(); MAX_PORTS],
         load_sample_q15: 0,
         external_fault: 0,

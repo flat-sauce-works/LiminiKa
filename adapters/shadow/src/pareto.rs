@@ -473,12 +473,11 @@ const fn entry_outranks(a: &PublicParetoEntry, b: &PublicParetoEntry) -> bool {
 
 /// Evaluates `candidates` via pure-integer 1-vs-Rest Box-Pareto (`0` scalar weight coefficients,
 /// `0` floats, `0` heap allocations):
-/// 1. Rejects `> 16` candidates or any confidential candidate fail-closed.
+/// 1. Rejects `> 16` candidates fail-closed.
 /// 2. Removes all `hard_excluded` (`Deny` / `Undefined` / `VETOED`) candidates before evaluation.
 /// 3. Computes Pareto dominance and 1-vs-Rest Tukey box standings against `U_admitted \ {S}`
-///    (Tukey outlier fences activate once `admitted_count >= 5`, i.e., `|Rest| >= 4`; for `2..=4`
-///    admitted candidates, Pareto dominance and `rest_below_median_axes` supply the full total
-///    order during Tukey warmup).
+///    (Tukey outlier fences activate once `|Rest| >= 4`; for smaller peer sets, Pareto dominance
+///    and `rest_below_median_axes` supply the full total order during Tukey warmup).
 /// 4. Produces a 100% deterministic total-order ranking even when all candidates are non-dominated
 ///    or tied on every axis.
 ///
@@ -487,7 +486,30 @@ const fn entry_outranks(a: &PublicParetoEntry, b: &PublicParetoEntry) -> bool {
 pub fn evaluate_public_box_pareto(
     candidates: &[PublicParetoCandidate],
 ) -> Result<PublicParetoReport, ShadowSearchError> {
-    if candidates.len() > PARETO_MAX_CANDIDATES {
+    evaluate_public_box_pareto_with_peers(candidates, &[])
+}
+
+/// Evaluates `candidates` via pure-integer 1-vs-Rest Box-Pareto while augmenting each candidate's
+/// Tukey `Rest` reference distribution with admitted `reference_peers` (for example, non-frontier
+/// active sibling leaves from a width-4 multi-depth search tree).
+///
+/// - Only admitted entries from `candidates` are Pareto-ranked and returned in
+///   [`PublicParetoReport::entries`], preserving width-4 frontier slot indices (`0..4`).
+/// - `hard_excluded` entries in both `candidates` and `reference_peers` are stripped before any
+///   comparison.
+/// - For each admitted candidate `S`, Tukey fences are computed over
+///   `(U_admitted \ {S}) U P_admitted` (up to `31 <= TUKEY_MAX_SAMPLES` samples, zero allocation),
+///   enabling exact `TUKEY_WARMUP_MIN_SAMPLES` (`4`) outlier detection on width-4 frontiers once
+///   at least one non-frontier sibling peer is present.
+///
+/// # Errors
+/// Returns [`ShadowSearchError::CapacityExceeded`] if `candidates.len() > 16` or
+/// `reference_peers.len() > 16`.
+pub fn evaluate_public_box_pareto_with_peers(
+    candidates: &[PublicParetoCandidate],
+    reference_peers: &[PublicParetoCandidate],
+) -> Result<PublicParetoReport, ShadowSearchError> {
+    if candidates.len() > PARETO_MAX_CANDIDATES || reference_peers.len() > PARETO_MAX_CANDIDATES {
         return Err(ShadowSearchError::CapacityExceeded);
     }
     let mut admitted =
@@ -502,6 +524,17 @@ pub fn evaluate_public_box_pareto(
         }
         admitted[admitted_count] = cand;
         admitted_count += 1;
+    }
+
+    let mut peers =
+        [PublicParetoCandidate::new_public(0, 0, [0; PARETO_AXES], false); PARETO_MAX_CANDIDATES];
+    let mut peer_count = 0usize;
+    for &peer in reference_peers {
+        if peer.hard_excluded {
+            continue;
+        }
+        peers[peer_count] = peer;
+        peer_count += 1;
     }
 
     let mut entries = [PublicParetoEntry::ZEROED; PARETO_MAX_CANDIDATES];
@@ -529,12 +562,19 @@ pub fn evaluate_public_box_pareto(
         let mut high_outliers = 0u8;
         let mut low_outliers = 0u8;
         let mut below_median = 0u8;
-        if admitted_count >= 2 {
-            let mut rest_buf = [0i64; PARETO_MAX_CANDIDATES];
+        let total_rest = admitted_count.saturating_sub(1) + peer_count;
+        if total_rest >= 1 {
+            let mut rest_buf = [0i64; TUKEY_MAX_SAMPLES];
             for k in 0..PARETO_AXES {
                 let mut rlen = 0usize;
                 for (j, peer) in admitted.iter().enumerate().take(admitted_count) {
-                    if i != j {
+                    if i != j && rlen < TUKEY_MAX_SAMPLES {
+                        rest_buf[rlen] = peer.axes[k];
+                        rlen += 1;
+                    }
+                }
+                for peer in peers.iter().take(peer_count) {
+                    if rlen < TUKEY_MAX_SAMPLES {
                         rest_buf[rlen] = peer.axes[k];
                         rlen += 1;
                     }

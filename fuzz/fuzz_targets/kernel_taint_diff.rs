@@ -19,7 +19,7 @@ use liminika_liminal::{
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, PolicyClause, PolicyTag,
     PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_KNOWN_MASK,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
 };
 
 struct ByteCursor<'a> {
@@ -148,11 +148,11 @@ fuzz_target!(|data: &[u8]| {
     let mut state_after = state_before;
 
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(
-        cur.next_u16() & valid_mask,
-        cur.next_u16() & valid_mask,
-        cur.next_u16() & valid_mask,
-    );
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: cur.next_u16() & valid_mask,
+        read: cur.next_u16() & valid_mask,
+        write: cur.next_u16() & valid_mask,
+    });
     input.load_sample_q15 = cur.next_u16() % (Q15_UNIT + 1);
     input.external_fault = (mode_byte & 0x08) != 0;
 

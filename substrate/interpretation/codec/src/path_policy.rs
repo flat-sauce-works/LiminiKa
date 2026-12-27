@@ -564,13 +564,17 @@ pub fn validate_logical_state_locator(path: &str) -> Result<(), PathGuardError> 
             max: MAX_ARCHIVE_PATH_BYTES,
         });
     }
-    let Some(ext_start) = path.len().checked_sub(6) else {
+    let dot_ext_len = 1 + crate::EXT_LOCAL_STATE.len();
+    let Some(ext_start) = path.len().checked_sub(dot_ext_len) else {
         return Err(PathGuardError::DisallowedPathSyntax(
             PathSyntaxReason::ReservedSlotSuffix,
         ));
     };
     let (stem, ext) = path.split_at(ext_start);
-    if !ext.eq_ignore_ascii_case(".lmnkl") || stem.is_empty() || stem.ends_with('/') {
+    let matches_local_ext = ext
+        .strip_prefix('.')
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(crate::EXT_LOCAL_STATE));
+    if !matches_local_ext || stem.is_empty() || stem.ends_with('/') {
         return Err(PathGuardError::DisallowedPathSyntax(
             PathSyntaxReason::ReservedSlotSuffix,
         ));
@@ -599,9 +603,11 @@ pub fn validate_logical_state_locator(path: &str) -> Result<(), PathGuardError> 
 /// derived physical path fails [`validate_archive_relative_path`].
 pub fn derive_physical_slot_paths(logical_rel: &str) -> Result<(String, String), PathGuardError> {
     validate_logical_state_locator(logical_rel)?;
-    let stem = &logical_rel[..logical_rel.len() - 6];
-    let slot_a = format!("{stem}.a.lmnkl");
-    let slot_b = format!("{stem}.b.lmnkl");
+    let dot_ext_len = 1 + crate::EXT_LOCAL_STATE.len();
+    let stem = &logical_rel[..logical_rel.len() - dot_ext_len];
+    let ext = crate::EXT_LOCAL_STATE;
+    let slot_a = format!("{stem}.a.{ext}");
+    let slot_b = format!("{stem}.b.{ext}");
     validate_archive_relative_path(&slot_a)?;
     validate_archive_relative_path(&slot_b)?;
     Ok((slot_a, slot_b))
@@ -633,6 +639,90 @@ pub fn is_orphan_temp_for_target(candidate_name: &str, target_file_name: &str) -
     candidate_name
         .strip_prefix(&prefix)
         .is_some_and(|rest| !rest.is_empty())
+}
+
+/// Scans `text` for host absolute path or UNC fragments (`0 std::fs`, WASM-compatible).
+#[must_use]
+pub fn find_host_path_fragment(text: &str) -> Option<&'static str> {
+    const LITERAL_LOWER_FRAGMENTS: &[&str] = &[
+        "/users/",
+        "/home/",
+        "/etc/",
+        "/var/",
+        "/tmp/",
+        "/root/",
+        "/opt/",
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/proc/",
+        "/mnt/",
+        "/dev/",
+        "/sys/",
+        "/applications/",
+        "/volumes/",
+        "/library/",
+        "/private/",
+        "/workspace/",
+        "~/",
+        "\\\\?\\",
+        "\\\\.\\",
+        "//?/",
+        "//./",
+        "file://",
+        "\\windows\\",
+        "\\users\\",
+        "\\program files",
+        "\\programdata\\",
+        "c:\\users\\",
+        "c:/users/",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for &frag in LITERAL_LOWER_FRAGMENTS {
+        if lower.contains(frag) {
+            return Some(frag);
+        }
+    }
+    let bytes = lower.as_bytes();
+    for idx in 0..bytes.len().saturating_sub(2) {
+        let drive = bytes[idx];
+        let colon = bytes[idx + 1];
+        let sep = bytes[idx + 2];
+        if drive.is_ascii_alphabetic() && colon == b':' && (sep == b'\\' || sep == b'/') {
+            let preceded_by_ident =
+                idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            // Backslash drive specs (`C:\`, `build_D:\`) never appear in URLs or `.lmnk` syntax.
+            if sep == b'\\' || !preceded_by_ident {
+                return Some("<drive>:/");
+            }
+        }
+        if (bytes[idx] == b'\\'
+            && bytes[idx + 1] == b'\\'
+            && (bytes[idx + 2].is_ascii_alphanumeric()
+                || matches!(bytes[idx + 2], b'_' | b'-' | b'[')))
+            || (bytes[idx] == b'/'
+                && bytes[idx + 1] == b'/'
+                && (bytes[idx + 2].is_ascii_alphanumeric() || bytes[idx + 2] == b'[')
+                && (idx == 0 || bytes[idx - 1] != b':'))
+        {
+            return Some("<unc>://");
+        }
+        if bytes[idx] == b'~'
+            && (idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_'))
+        {
+            let mut end = idx + 1;
+            let limit = bytes.len().min(idx + 1 + 32);
+            while end < limit
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'_' | b'-'))
+            {
+                end += 1;
+            }
+            if end > idx + 1 && end < bytes.len() && bytes[end] == b'/' {
+                return Some("~<user>/");
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1014,5 +1104,60 @@ mod tests {
                 PathSyntaxReason::FileDirectoryCollision
             ))
         );
+    }
+
+    #[test]
+    fn host_path_fragment_blocks_unix_unc_file_uri_tilde_and_preserves_portable_syntax() {
+        for leak in [
+            "/usr/local/bin/tool",
+            "/bin/sh",
+            "/sbin/init",
+            "/proc/self/environ",
+            "/mnt/c/secret",
+            "/dev/null",
+            "/sys/class/net",
+            "/Applications/Tool.app",
+            "/Volumes/Data/blob",
+            "/Library/Caches/x",
+            "/private/tmp/x",
+            "/workspace/secret",
+            "file://host/share/key",
+            "file:///tmp/x",
+            "//?/C:foo",
+            "//./pipe/secret",
+            "\\\\_server\\share",
+            "\\\\-host\\share",
+            "\\\\[fe80::1]\\share",
+            "//[fe80::1]/share",
+            "build_D:\\secret\\key",
+            "\\Windows\\System32\\cmd.exe",
+            "\\Users\\alice\\key",
+            "~alice/repo",
+            "~/secrets",
+        ] {
+            assert!(
+                find_host_path_fragment(leak).is_some(),
+                "expected host path detection for '{leak}'"
+            );
+        }
+
+        for clean in [
+            "MIT OR Apache-2.0",
+            "liminika/producer-v1",
+            "resources/weights_0.bin",
+            "https://example.com/path/to/spec",
+            "parents = a:p0 | b:2",
+            "//--- section divider",
+            "application/json",
+            "/v1/health",
+            "/v1/shadow/step",
+            "foo~bar/baz",
+        ] {
+            assert_eq!(
+                find_host_path_fragment(clean),
+                None,
+                "unexpected false positive for portable string '{clean}'"
+            );
+        }
     }
 }

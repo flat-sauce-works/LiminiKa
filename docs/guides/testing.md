@@ -123,6 +123,7 @@ cargo test --locked -p liminika-runtime --test zero_alloc
 cargo test --locked -p liminika-runtime --test shadow_cas_properties
 cargo test --locked -p liminika-runtime --test multi_parent_window_recall
 cargo test --locked -p liminika-runtime --test trace_verify_replay
+cargo test --locked -p liminika-runtime --test chained_segment_replay
 
 # Dynamic Verification Envelope: whole-view deterministic simulation + 22-category Hit-Count Guard + ddmin shrinker
 # (override seed/count with LMNK_DST_SEED / LMNK_DST_SEEDS; runs < 1 s in CI)
@@ -140,9 +141,12 @@ cargo test --locked --release -p liminika-platform-fs --lib
 cargo test --locked --release -p liminika-platform-net --lib
 cargo test --locked --release -p liminika-llm --lib json_event
 cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay
-cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e
+cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test app_sandbox_runtime_e2e
 cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
 cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
+
+# Standalone --release integrity conformance suite (also covered in debug by `cargo test --workspace`)
+cargo test --locked --release -p liminika-kit --test integrity_verify_conformance
 
 # AVX2 + FMA SIMD auto-vectorization check (x86_64; unset RUSTFLAGS immediately after)
 RUSTFLAGS="-C target-feature=+avx2,+fma" \
@@ -211,11 +215,11 @@ done
 `fuzz/` is an isolated Cargo workspace defining seven `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
 
 - `lmnk_spec`: Structure-aware `.lmnk 1.0` multi-parent DAG lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyGraph::from_blueprint()`.
-- `lmnkc_container`: Structure-aware untrusted unified `LMNK` Container (`0x0000_0A00`) binary container parsing (`ContainerView::parse`), `.lmnkc` v1 calibration decoding, Level-1 `LMNK` (`profile = 3`) traces, and Level-2 `LMR2` AEAD replay snapshots (including `LMSL <-> LMR2` cross-format transplant rejection).
+- `lmnkc_container`: Structure-aware untrusted unified `LMNK` Container (`0x0000_0200`) binary container parsing (`ContainerView::parse`), standalone `.lmnkb` + `ArtifactProvenance` decoding and admission policy evaluation, `.lmnkc` v1 calibration decoding, Level-1 `LMNK` (`profile = 3`) traces, and Level-2 `LMR2` AEAD replay snapshots (including `LMSL <-> LMR2` cross-format transplant rejection).
 - `lmnkl_state`: Structure-aware untrusted `LMSL` Per-File Slot Seal and inner `.lmnkl` dormant state decoding, self-framing, downgrade, and 3-section epoch parity checks.
-- `lmnkp_package`: Structure-aware untrusted `.lmnkp` Store-ZIP parsing (`integrity.lmnkhash` / `signature.lmnksig` framing and legacy rejection) and three-stage validation check.
+- `lmnkp_package`: Structure-aware untrusted 4-element `.lmnkp` Store-ZIP parsing (`source.lmnk`, optional 64 B-aligned `base.lmnkb`, `resources/*.bin`, `integrity.lmnkhash` / `signature.lmnksig` framing and legacy rejection) and three-stage validation check (including Stage 1 `.lmnkl`/`.lmnkc` rejection).
 - `kernel_taint_diff`: Differential `Lv.1` kernel taint & confinement verification against an independent naive set model (`INV-08`).
-- `ffi_abi_diff`: Differential `0x0000_0A00` 18-export C-ABI parity verification against safe Rust (`INV-17`).
+- `ffi_abi_diff`: Differential `0x0000_0B00` 18-export C-ABI parity verification against safe Rust (`INV-17`).
 - `llama_wire_parser`: Untrusted HTTP/1.1 + SSE + JSON stream parsing for `adapters/llm` / `apps/liminika/llama`.
 
 Run on Linux/macOS with nightly `cargo-fuzz`:

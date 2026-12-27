@@ -3,10 +3,10 @@
 
 /**
  * @file minimal_kernel_example.c
- * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.10.0 (`0x00000A00`) C-ABI.
+ * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.11.0 (`0x00000B00`) C-ABI.
  *
  * Demonstrates zero-allocation caller-owned POD execution using `lmnk_*_init()` constructors,
- * `lmnk_topology_finalize`, spatial kernel arbitration, width-4 `Shadow`, and `LMNK` (`0x00000A00`)
+ * `lmnk_topology_finalize`, spatial kernel arbitration, width-4 `Shadow`, and `LMNK` (`0x00000200`)
  * binary container I/O with pointer-free `24 B` section slicing.
  */
 
@@ -143,7 +143,7 @@ int main(void) {
     lmnk_container_write_params_t write_params = lmnk_container_write_params_init();
     write_params.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT | LMNK_CONTAINER_FLAG_LOCAL;
     write_params.profile_kind = (uint16_t)LMNK_CONTAINER_PROFILE_STATE;
-    write_params.timestamp_epoch_sec = 0ULL;
+    write_params.domain_tag = 0ULL;
 
     size_t required = 0U;
     st = lmnk_container_write(&write_params, &section, 1U, NULL, 0U, &required);

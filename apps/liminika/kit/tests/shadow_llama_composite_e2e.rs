@@ -556,14 +556,23 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     assert!(wire_st2.contains("anchor_invariant"));
     assert!(wire_st2.contains("existing_ctx"));
     // Deny excision removed both ASCII `forbidden_secret` and Japanese secret from DynamicTail
-    // (still present once inside StablePrefix guard section, NOT duplicated in Pull section).
+    // (still present once inside StablePrefix exclusion boundary, NOT duplicated in Pull section),
+    // and fourth-lane IR lowering emits compact bracket-free framing without raw numeric tags.
     assert_eq!(wire_st2.matches("forbidden_secret").count(), 1);
     assert_eq!(wire_st2.matches(jp_secret).count(), 1);
-    assert!(wire_st2.contains("[MEDIATE friction_q7="));
+    assert!(wire_st2.contains("Anchor:\\n"));
+    assert!(wire_st2.contains("Exclude (do not use, blend, or mention; omit silently):\\n"));
+    assert!(wire_st2.contains("Focus:\\n"));
+    assert!(wire_st2.contains("Rule: Combine Anchor and Focus only"));
+    assert!(!wire_st2.contains("[ANCHOR"));
+    assert!(!wire_st2.contains("[EXCLUSION BOUNDARY"));
+    assert!(!wire_st2.contains("[PULL"));
+    assert!(!wire_st2.contains("[MEDIATE"));
+    assert!(!wire_st2.contains("[BRANCH"));
     assert!(!wire_st2.contains("branch_d1_ctx_alpha"));
     assert!(wire_st2.contains("Answer: "));
 
-    // 3. Stage 2 repeat with CLEAN Pull: 1-slot KV HIT + zero `[MEDIATE` injection on clean turn.
+    // 3. Stage 2 repeat with CLEAN Pull: 1-slot KV HIT + zero `Rule:` injection on clean turn.
     let mut in_st2_clean = in_st2.clone();
     in_st2_clean.pull = Some(pull_clean.clone());
     let out_st2_clean = execute_shadow_llama_public_turn(
@@ -585,6 +594,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
             .has_flag(TELEMETRY_FLAG_PREFIX_REUSED)
     );
     let wire_st2_clean = extract_json_body(&req_rx.recv().expect("wire 3")).to_string();
+    assert!(!wire_st2_clean.contains("Rule: "));
     assert!(!wire_st2_clean.contains("[MEDIATE"));
 
     // 4. Stage 3 (`SingleStepExpand`): expands depth-1 -> emits d1[0] context & "D1: " prefill.
@@ -1237,4 +1247,196 @@ fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_repl
     assert_eq!(hyst_out.event.active_width, 2);
 
     server.join().expect("openai server join");
+}
+
+#[test]
+fn board_sector_coord_ssot_survives_splits_ni_replay_and_pareto_tukey_fires() {
+    let bp_src = SHADOW_LLAMA_BRIDGE_BLUEPRINT;
+    let doc = parse_and_validate_lmnk(bp_src).expect("parse blueprint");
+    let bp = compile_spec_to_blueprint(
+        &doc,
+        "shadow_llama_bridge.lmnk",
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )
+    .expect("compile blueprint");
+
+    // 1. Paired-world boards: verify SectorCoord SSOT survives multi-level 4-Tree splits,
+    //    never false-hits unrelated keys, preserves INV-09 0-bit NI under Confined turns,
+    //    and passes 0x0403 Level-1 mirror replay.
+    let mut board_a = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FullTreeSearch,
+    )
+    .expect("board A")
+    .with_runtime(build_bridge_runtime(), SpaceId(1));
+    let mut board_b = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FullTreeSearch,
+    )
+    .expect("board B")
+    .with_runtime(build_bridge_runtime(), SpaceId(1));
+
+    let make_req = |locality_sig: u32, now: u64| CompositeTurnRequest {
+        ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
+        locality_sig,
+        depth1_branches: [
+            Some(CompositeBranchInput::interior(12)),
+            Some(CompositeBranchInput::interior(20)),
+            None,
+            None,
+        ],
+        commit_runtime: true,
+        now_unix_sec: now,
+        ..CompositeTurnRequest::default()
+    };
+
+    let target_key = 0x1A2B_3C4D;
+    let cold_a = board_a
+        .step_public(&make_req(target_key, 2_000), &NullContextProvider)
+        .expect("cold A");
+    let cold_b = board_b
+        .step_public(&make_req(target_key, 2_000), &NullContextProvider)
+        .expect("cold B");
+    assert!(!cold_a.sector_prior_hit);
+    assert_eq!(cold_a, cold_b);
+
+    // Interleave an isolated Confined turn strictly on World B (`INV-09` 0-bit NI).
+    let conf_root = LocalFrameSpec {
+        scope_masks: ScopeMasks {
+            focal: 0b0010,
+            read: 0b0010,
+            write: 0,
+        },
+        signal: ObservationSignal {
+            policy_tag: POLICY_TAG_SECRET,
+            ..ObservationSignal::interior(0xCAFE_BABE, 112)
+        },
+        base_cost: 9,
+        is_required_guard: false,
+        is_vetoed: false,
+        is_masked: false,
+        weak_evidence: false,
+    };
+    let _ = board_b
+        .step_confined_isolated(
+            &conf_root,
+            &[],
+            &NullContextProvider,
+            Some(SpaceId(2)),
+            2_005,
+        )
+        .expect("confined B");
+
+    // Unrelated key on Turn 2 MUST NOT false-hit even before root leaf splits.
+    let miss_a = board_a
+        .step_public(&make_req(0x5566_7788, 2_010), &NullContextProvider)
+        .expect("miss A");
+    let miss_b = board_b
+        .step_public(&make_req(0x5566_7788, 2_010), &NullContextProvider)
+        .expect("miss B");
+    assert!(!miss_a.sector_prior_hit);
+    assert_eq!(miss_a, miss_b);
+
+    // Insert 10 distinct keys to force PublicSectorTree multi-level splits (`active_leaves >= 4`).
+    for idx in 0..10u32 {
+        let sig = 0x7000_0001u32.wrapping_add(idx.wrapping_mul(0x0103_0507));
+        let ra = board_a
+            .step_public(
+                &make_req(sig, 2_020 + u64::from(idx) * 5),
+                &NullContextProvider,
+            )
+            .expect("split A");
+        let rb = board_b
+            .step_public(
+                &make_req(sig, 2_020 + u64::from(idx) * 5),
+                &NullContextProvider,
+            )
+            .expect("split B");
+        assert_eq!(ra, rb);
+    }
+    assert!(
+        board_a.state_snapshot().sector_active_leaves >= 4,
+        "Sector 4-Tree must split before post-split lookup check"
+    );
+
+    // Re-query `target_key` AFTER multi-level splits: write & read SSOT coords match 1:1.
+    let hit_a = board_a
+        .step_public(&make_req(target_key, 2_100), &NullContextProvider)
+        .expect("hit A");
+    let hit_b = board_b
+        .step_public(&make_req(target_key, 2_100), &NullContextProvider)
+        .expect("hit B");
+    assert!(hit_a.sector_prior_hit);
+    assert!(hit_b.sector_prior_hit);
+    assert_eq!(hit_a, hit_b);
+    assert_eq!(board_a.state_snapshot(), board_b.state_snapshot());
+
+    // `0x0403` Level-1 mirror replay matches 100% on both worlds.
+    let rep_a = verify_board_level1_replay(&bp, &board_a).expect("replay A");
+    let rep_b = verify_board_level1_replay(&bp, &board_b).expect("replay B");
+    assert!(rep_a.deterministic_match && rep_b.deterministic_match && rep_a.steps_replayed >= 13);
+
+    // 2. Stage 4 Box-Pareto Tukey activation inside `ShadowCompositeBoard`:
+    //    4 depth-1 branches + 4 depth-2 branches -> 7 active leaves (4 frontier + 3 non-frontier
+    //    sibling peers => |Rest| = 6 >= 4), so an extreme-conflict non-dominated outlier at
+    //    lower cost (`5`) triggers `rest_high_outlier_axes >= 1` and is demoted below clean peers.
+    let mut pareto_board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FullTreeSearch,
+    )
+    .expect("pareto board");
+    let mut d1_win = CompositeBranchInput::interior(10);
+    d1_win.conflict_q7 = 0;
+    let mut d1_sib1 = CompositeBranchInput::interior(20);
+    d1_sib1.conflict_q7 = 1;
+    let mut d1_sib2 = CompositeBranchInput::interior(22);
+    d1_sib2.conflict_q7 = 0;
+    let mut d1_sib3 = CompositeBranchInput::interior(24);
+    d1_sib3.conflict_q7 = 1;
+
+    // `conflict_q7 = 15 <= eps_interior_q7 (16)` stays `Lacuna::Interior` and enters the top-4
+    // frontier with the lowest cost (`5`), yet is an extreme Tukey `HighOutlier` against the 6
+    // clean `[0, 1, 0, 1, 0, 1]` sibling peers (upper fence = 2.5 < 15).
+    let mut d2_outlier = CompositeBranchInput::interior(5);
+    d2_outlier.conflict_q7 = 15;
+    let mut d2_clean0 = CompositeBranchInput::interior(11);
+    d2_clean0.conflict_q7 = 0;
+    let mut d2_clean1 = CompositeBranchInput::interior(12);
+    d2_clean1.conflict_q7 = 1;
+    let mut d2_clean2 = CompositeBranchInput::interior(13);
+    d2_clean2.conflict_q7 = 0;
+
+    let pareto_req = CompositeTurnRequest {
+        ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
+        locality_sig: 0x0BAD_F00D,
+        depth1_branches: [Some(d1_win), Some(d1_sib1), Some(d1_sib2), Some(d1_sib3)],
+        depth2_branches: [
+            Some(d2_outlier),
+            Some(d2_clean0),
+            Some(d2_clean1),
+            Some(d2_clean2),
+        ],
+        ..CompositeTurnRequest::default()
+    };
+    let pareto_out = pareto_board
+        .step_public(&pareto_req, &NullContextProvider)
+        .expect("pareto step");
+    let report = pareto_out.pareto.expect("pareto report");
+    assert_eq!(report.admitted_count, 4);
+    let outlier = report
+        .ranked()
+        .iter()
+        .find(|e| e.axes[1] == 15)
+        .expect("outlier candidate in frontier");
+    assert_eq!(outlier.dominated_by_count, 0);
+    assert!(
+        outlier.rest_high_outlier_axes >= 1,
+        "Tukey 1-vs-Rest must fire via non-frontier sibling peers"
+    );
+    let best = report.best().expect("best");
+    assert_ne!(best.axes[1], 15);
+    assert!(best.slot_index < 4);
+    assert_eq!(pareto_out.selected_branch_depth, 2);
+    assert_eq!(pareto_out.selected_branch_slot, Some(1));
 }

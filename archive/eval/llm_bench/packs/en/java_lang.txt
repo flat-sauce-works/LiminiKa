@@ -1,0 +1,1 @@
+Java is an object-oriented programming language running on the JVM with bytecode execution. Its enterprise engineering toolchain includes the JDK compiler, Maven, Gradle, Spring Boot, and garbage-collected server runtimes.

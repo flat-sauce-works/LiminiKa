@@ -21,6 +21,10 @@ pub mod verify;
 
 #[cfg(feature = "llama")]
 pub use self::control::llama_bridge::*;
+#[cfg(feature = "llama")]
+pub use self::control::llm_lowering::*;
+#[cfg(feature = "llama")]
+pub use self::control::mediation_ir::*;
 #[cfg(feature = "serve")]
 pub use self::control::serve_runner::*;
 pub use self::control::{ablation::*, board::*, handler::*};
@@ -32,6 +36,7 @@ pub use self::telemetry::native::*;
 pub use self::verify::app_sandbox::*;
 pub use self::verify::format::*;
 pub use self::verify::gateway_target::*;
+pub use self::verify::integrity_target::*;
 #[cfg(feature = "llama")]
 pub use self::verify::llama_target::*;
 pub use self::verify::shadow_target::*;

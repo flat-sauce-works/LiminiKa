@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(feature = "native")]
-use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource, verify_lmnkp_bytes};
+use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
 #[cfg(feature = "native")]
 use liminika_platform_fs::FsSlotStore;
 #[cfg(feature = "native")]
@@ -19,7 +19,7 @@ use liminika_runtime::{
     ConfinedReplaySnapshot, GraphBlueprint, IntegrityPolicy, Level1ReplayReport,
     Level2ReplayPayload, Runtime, SlotKek, VerifiedPackage, encode_level1_shadow_trace_container,
     replay_level1_skeleton, replay_level2_sealed_snapshot, simulate_lmnk_source_with_graph,
-    simulate_verified_package, store_level2_replay_blob,
+    simulate_verified_package, store_level2_replay_blob, verify_lmnkp_bytes_with_port,
 };
 use liminika_runtime::{
     SimulationReport, TelemetryScope, TopologyGraph, format_ddmin_map_json,
@@ -95,7 +95,12 @@ pub fn simulate_package_file(
         Some(pk_path) => IntegrityPolicy::RequireSignature(load_verifying_key_file(pk_path)?),
         None => IntegrityPolicy::RequireContentHash,
     };
-    let verified = verify_lmnkp_bytes(&bytes, &policy)?;
+    let verified = verify_lmnkp_bytes_with_port(
+        &bytes,
+        &policy,
+        &AuditedCryptoProvider,
+        &AuditedCryptoProvider,
+    )?;
     let (graph, report) = simulate_verified_package(&verified, steps)?;
     Ok(SimulatedPackageOutcome {
         target_label: sanitized_logical_name(input, "package.lmnkp"),

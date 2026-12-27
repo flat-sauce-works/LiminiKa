@@ -17,6 +17,12 @@ pub mod app_sandbox;
 pub mod format;
 /// Built-in WASM `MemoryGatewayPort` conformance target (`VerifyTargetPort`).
 pub mod gateway_target;
+mod integrity_backends;
+mod integrity_base_checks;
+/// Port-injected WASM-compatible cryptographic integrity and tamper-evidence conformance target
+/// (`VerifyTargetPort`, `0` float, `0` OS I/O; supports live `AuditedCryptoProvider` under
+/// `feature = "native"`).
+pub mod integrity_target;
 #[cfg(feature = "llama")]
 mod llama_matrix;
 /// Upward `feature = "llama"` `Shadow` x `LlamaSidecarClient` conformance target
@@ -41,6 +47,7 @@ pub use liminika_shadow::{
 pub use self::app_sandbox::*;
 pub use self::format::*;
 pub use self::gateway_target::*;
+pub use self::integrity_target::*;
 #[cfg(feature = "llama")]
 pub use self::llama_target::*;
 pub use self::shadow_target::*;
@@ -536,6 +543,37 @@ pub fn run_builtin_conformance_suite(
     let seed_count = cfg.seed_count.clamp(1, MAX_CONFORMANCE_SEEDS);
     let steps = cfg.steps_per_seed.clamp(1, MAX_PROBE_SCHEDULE_STEPS);
     let target_kinds = selector.targets();
+    if target_kinds.is_empty() {
+        return VerifySuiteReport {
+            passed: false,
+            selector,
+            targets_evaluated: 0,
+            start_seed: cfg.start_seed,
+            seeds_evaluated: 0,
+            steps_per_seed: steps,
+            total_ops_executed: 0,
+            hit_counts: VerifyHitCounts::default(),
+            failure_report: Some(VerifyFailureReport {
+                schema_version: VERIFY_REPORT_SCHEMA_VERSION,
+                seed: cfg.start_seed,
+                target_kind: VerifyTargetKind::Custom,
+                violated_invariant: InvariantCheckKind::FailClosedConfinement,
+                first_divergence_cell: VerifyDivergenceCell::synthetic(0, 0, 901),
+                ddmin: VerifyDdminSummary {
+                    original_len: 0,
+                    minimal_len: 0,
+                    probes_executed: 0,
+                    truncated: false,
+                },
+                minimal_ops: Vec::new(),
+                repro_command: build_verified_repro_command(
+                    VerifyTargetKind::Custom,
+                    cfg.start_seed,
+                    steps,
+                ),
+            }),
+        };
+    }
 
     let runtime_target = RuntimeMirrorTarget::new();
     let shadow_target = ShadowBoardTarget::new();

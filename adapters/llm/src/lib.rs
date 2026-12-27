@@ -17,14 +17,17 @@
 //! - `runtime` *(enabled by default)*: Enables `runtime_adapter` (`LlmSlotCache`,
 //!   `LlmBrokerClient`, single-SSOT `PagedLlmRuntime` over `liminika_runtime::Runtime`) and
 //!   re-exports `runtime` and `spec`.
-//! - `--no-default-features`: Builds the pure zero-runtime contour/steerer/math/calibration core
-//!   strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, and `Lv.2 liminika-core`.
+//! - `--no-default-features`: Builds the pure zero-runtime contour, steerer, math, calibration,
+//!   confinement, sketcher, packer, pure `R1` wire/HTTP/SSE framing, and 3-stage `StreamArbiter`
+//!   core strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, `Lv.2 liminika-core`,
+//!   and `liminika-projection`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 /// Disposable compiled calibration cache codec (`.lmnkc`) and deterministic calibrate routine.
 pub mod calibration;
+mod calibration_io;
 /// Type-level secret text confinement (`PublicText`, `ConfinedText`, `BoundaryTextItem`, `PackScope`).
 pub mod confinement;
 /// Pure `.lmnkc`-free contour projection (`LlmContourProjector`, `LlmContourDirective`).

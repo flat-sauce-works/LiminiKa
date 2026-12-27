@@ -1,0 +1,516 @@
+// name: substrate/interpretation/runtime/tests/chained_segment_replay.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Integration proofs for 256-slot hash-chained Level-1 (`0x0400..=0x0404`) segment replay,
+//! two-level `ddmin` shrinking beyond `MAX_DDMIN_STEPS = 256`, `CriticalChannel` saturation
+//! fail-closed enforcement, `INV-09` zero-touch non-interference, `INV-11` drain atomicity, and
+//! explicit `lru_capacity` parity on `> 8`-space graphs.
+
+use liminika_core::{CoreCryptoError, DigestPort, HashScheme, compute_crc32_ieee};
+use liminika_kernel::{
+    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
+    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, StepBudget,
+    TOPOLOGY_FLAG_ALLOW_BYPASS,
+};
+use liminika_liminal::{
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    PORT_OBS_FLAG_VETOED, PolicyTag, RESTRICT_LOCAL_ONLY, ScopeFrame, ScopeMasks, ShadowStatus,
+    TemporalKind,
+};
+use liminika_runtime::{
+    DEFAULT_LRU_CAPACITY, DecayUnitSec, GraphBlueprint, INGRESS_RING_DEFAULT_CAPACITY,
+    NoopStateStore, PageLocator, Runtime, ShadowBranchRequest, ShadowStepRequest, SpaceBlueprint,
+    SpaceId, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY, TRACE_ROUTINE_CAPACITY,
+    VerifyError, WallClockSec, ddmin_minimize_level1_segments,
+    encode_level1_shadow_trace_container, replay_level1_segments, replay_level1_skeleton_with_lru,
+};
+
+#[derive(Clone, Copy)]
+struct DeterministicDigestPort;
+
+impl DigestPort for DeterministicDigestPort {
+    fn digest_chunks(
+        &self,
+        scheme: HashScheme,
+        chunks: &[&[u8]],
+        out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let need = scheme.digest_len();
+        if out.len() < need {
+            return Err(CoreCryptoError::BufferTooSmall);
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&scheme.code_u16().to_le_bytes());
+        for c in chunks {
+            buf.extend_from_slice(&(c.len() as u64).to_le_bytes());
+            buf.extend_from_slice(c);
+        }
+        for i in 0..8usize {
+            buf.push(i as u8);
+            let crc = compute_crc32_ieee(&buf);
+            out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
+        }
+        Ok(need)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FailingDigestPort;
+
+impl DigestPort for FailingDigestPort {
+    fn digest_chunks(
+        &self,
+        _scheme: HashScheme,
+        _chunks: &[&[u8]],
+        _out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        Err(CoreCryptoError::BufferTooSmall)
+    }
+}
+
+fn build_multi_space_blueprint(public_count: usize, include_confined: bool) -> GraphBlueprint {
+    let mut topo = SpaceTopology::empty();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.port_count = 2;
+    topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+
+    let mut spaces = Vec::with_capacity(public_count + usize::from(include_confined));
+    for i in 0..public_count {
+        spaces.push(SpaceBlueprint {
+            name: format!("pub_{i:02}"),
+            parents: Vec::new(),
+            required_parent_mask: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: 0x1000_0000 + (i as u32),
+            space_tag: (i as u16) + 1,
+            topology: topo,
+            bound_specs: [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); 2],
+            residual: ResidualPolicy::new(KernelMode::Residual, 1, 8, 0),
+            page_locator: PageLocator {
+                blueprint_rel: format!("pub_{i:02}.lmnk"),
+                state_rel: None,
+            },
+            executor_slot: None,
+            absence_mode: None,
+            root_domain: None,
+        });
+    }
+
+    if include_confined {
+        let mut ctopo = SpaceTopology::empty();
+        ctopo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        ctopo.port_count = 1;
+        ctopo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY,
+            PORT_ROLE_ANCHOR,
+        );
+        ctopo.recompute_masks();
+        ctopo.lane_count = 1;
+        ctopo.lanes[0] = LaneSpec::new(0b0001, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+        spaces.push(SpaceBlueprint {
+            name: "conf_leaf".to_string(),
+            parents: Vec::new(),
+            required_parent_mask: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: true,
+            locality_sig_hint: 0x9000_0001,
+            space_tag: 0x9001,
+            topology: ctopo,
+            bound_specs: [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); 2],
+            residual: ResidualPolicy::new(KernelMode::Residual, 1, 8, 0),
+            page_locator: PageLocator {
+                blueprint_rel: "conf_leaf.lmnk".to_string(),
+                state_rel: Some("state/conf_leaf.lmnkl".to_string()),
+            },
+            executor_slot: None,
+            absence_mode: None,
+            root_domain: None,
+        });
+    }
+
+    GraphBlueprint {
+        spaces,
+        cross_links: Vec::new(),
+    }
+}
+
+fn make_exterior_input(sig: u32, conflict_q7: u8, vetoed: bool) -> KernelInput {
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0001,
+        read: 0b0001,
+        write: 0,
+    });
+    input.observations[0].locality_sig = sig;
+    input.observations[0].lacuna_code = if vetoed {
+        LACUNA_CODE_INTERIOR
+    } else {
+        LACUNA_CODE_EXTERIOR
+    };
+    input.observations[0].conflict_q7 = conflict_q7;
+    input.observations[0].confidence_q7 = 100;
+    if vetoed {
+        input.observations[0].obs_flags = PORT_OBS_FLAG_VETOED;
+    }
+    input
+}
+
+#[test]
+fn chained_1024_turn_replay_tamper_reject_two_level_ddmin_ni_and_atomicity() {
+    assert_eq!(TRACE_ROUTINE_CAPACITY, INGRESS_RING_DEFAULT_CAPACITY);
+    assert_eq!(TRACE_ROUTINE_CAPACITY, 256);
+
+    let bp = build_multi_space_blueprint(2, true);
+    let origin = WallClockSec::new(1_770_000_000);
+    let tel = StaticTelemetrySource::new([1_024, 1_024]);
+    let digest = DeterministicDigestPort;
+    let confined_sid = SpaceId(2);
+
+    // Run paired worlds across 1,024 public turns (4 x 256-slot chained segments):
+    // World A = pure public; World B = identical public turns interleaved with Confined turns.
+    // Inject one intentional required-guard veto at global step 600 (inside segment 2).
+    let mut rt_a = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        DEFAULT_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_a");
+    let mut rt_b = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        DEFAULT_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_b");
+
+    let mut segs_a = Vec::with_capacity(4);
+    let mut segs_b = Vec::with_capacity(4);
+    let mut global_step = 0u64;
+
+    for seg_idx in 0..4usize {
+        for local_i in 0..256usize {
+            let is_fault_step = global_step == 600;
+            let focus = SpaceId((global_step & 1) as u32);
+            let sig = 0x1000_0000 + focus.0;
+            let inp = make_exterior_input(sig, 24 + ((local_i % 32) as u8), is_fault_step);
+            let req_mask = if is_fault_step { 0b0001 } else { 0 };
+            let now = origin.saturating_add_sec(10 + global_step);
+
+            for rt in [&mut rt_a, &mut rt_b] {
+                let mut hb = StepBudget::new(4);
+                let _ = rt
+                    .step_shadow_public(
+                        ShadowStepRequest {
+                            branches: [
+                                Some(ShadowBranchRequest {
+                                    focus_id: focus,
+                                    base_input: &inp,
+                                    query_sig: sig,
+                                    cost: 10 + (local_i as u32),
+                                    branch_tag: (global_step as u32) + 1,
+                                    masked: false,
+                                }),
+                                Some(ShadowBranchRequest {
+                                    focus_id: focus,
+                                    base_input: &inp,
+                                    query_sig: sig,
+                                    cost: 500 + (local_i as u32),
+                                    branch_tag: (global_step as u32) + 2000,
+                                    masked: false,
+                                }),
+                                None,
+                                None,
+                            ],
+                            required_mask: req_mask,
+                            telemetry: &tel,
+                            hop_budget: &mut hb,
+                            now_unix_sec: now,
+                        },
+                        None,
+                    )
+                    .expect("public shadow step");
+            }
+
+            // Interleave confined activity strictly in World B every 16th turn.
+            if local_i % 16 == 0 {
+                let mut conf_in = make_exterior_input(0x9000_0001, 40, false);
+                conf_in.observations[0].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+                let mut chb = StepBudget::new(4);
+                let _ = rt_b.step_space(
+                    StepRequest {
+                        focus_id: confined_sid,
+                        base_input: &conf_in,
+                        query_sig: 0x9000_0001,
+                        telemetry: &tel,
+                        hop_budget: &mut chb,
+                        now_unix_sec: now,
+                    },
+                    None,
+                );
+            }
+
+            global_step += 1;
+        }
+
+        // INV-11 Atomicity check on segment 1: failing DigestPort must leave public buffers intact.
+        if seg_idx == 1 {
+            let pre_len = rt_a.public_ingress_ring().len();
+            let pre_recs = rt_a.public_trace_store().routine_len();
+            assert!(
+                rt_a.drain_public_trace_segment(&FailingDigestPort, None)
+                    .is_err()
+            );
+            assert_eq!(rt_a.public_ingress_ring().len(), pre_len);
+            assert_eq!(rt_a.public_trace_store().routine_len(), pre_recs);
+        }
+
+        let drained_a = rt_a
+            .drain_public_trace_segment(&digest, None)
+            .expect("drain A");
+        let drained_b = rt_b
+            .drain_public_trace_segment(&digest, None)
+            .expect("drain B");
+
+        // INV-09 Zero-Touch NI: World A and World B drained segments and BLAKE3 chain digests are
+        // strictly bit-identical across all 1,024 turns.
+        assert_eq!(drained_a.chain.segment_index, seg_idx as u32);
+        assert_eq!(drained_a.chain.start_step_index, (seg_idx * 256) as u64);
+        assert_eq!(drained_a.steps_drained, 256);
+        assert_eq!(drained_a.records_drained, 256);
+        assert_eq!(drained_a.container_bytes, drained_b.container_bytes);
+        assert_eq!(drained_a.segment_blake3, drained_b.segment_blake3);
+
+        segs_a.push(drained_a);
+        segs_b.push(drained_b);
+    }
+
+    // 1. Continuous 1,024-turn 4-segment replay passes with exact determinism and zero loss.
+    let seg_refs: Vec<&[u8]> = segs_a
+        .iter()
+        .map(|s| s.container_bytes.as_slice())
+        .collect();
+    let rep = replay_level1_segments(&bp, &seg_refs, DEFAULT_LRU_CAPACITY, &digest)
+        .expect("1024-turn replay");
+    assert!(rep.deterministic_match);
+    assert_eq!(rep.segments_replayed, 4);
+    assert_eq!(rep.total_steps_replayed, 1_024);
+    assert_eq!(rep.lru_capacity, DEFAULT_LRU_CAPACITY);
+    assert!(!rep.ingress_history_wrapped);
+    assert!(!rep.critical_overflow_detected);
+    assert!(!rep.routine_coalescing_detected);
+    assert_eq!(rep.first_divergence, None);
+    assert_eq!(rep.first_diverging_segment, None);
+    assert_eq!(rep.final_segment_blake3, segs_a[3].segment_blake3);
+
+    // 2. Fail-closed chain integrity checks: reorder, missing middle segment, missing genesis,
+    //    1-bit tamper, and lru_capacity == 0.
+    let reordered = [seg_refs[0], seg_refs[2], seg_refs[1], seg_refs[3]];
+    assert_eq!(
+        replay_level1_segments(&bp, &reordered, DEFAULT_LRU_CAPACITY, &digest),
+        Err(VerifyError::SegmentChainBroken)
+    );
+    let missing_mid = [seg_refs[0], seg_refs[2], seg_refs[3]];
+    assert_eq!(
+        replay_level1_segments(&bp, &missing_mid, DEFAULT_LRU_CAPACITY, &digest),
+        Err(VerifyError::SegmentChainBroken)
+    );
+    let missing_genesis = [seg_refs[1], seg_refs[2]];
+    assert_eq!(
+        replay_level1_segments(&bp, &missing_genesis, DEFAULT_LRU_CAPACITY, &digest),
+        Err(VerifyError::SegmentChainBroken)
+    );
+    assert_eq!(
+        replay_level1_segments(&bp, &seg_refs, 0, &digest),
+        Err(VerifyError::SegmentChainBroken)
+    );
+    let mut tampered_seg = segs_a[2].container_bytes.clone();
+    tampered_seg[128] ^= 0x01;
+    let tampered_chain = [
+        seg_refs[0],
+        seg_refs[1],
+        tampered_seg.as_slice(),
+        seg_refs[3],
+    ];
+    assert!(matches!(
+        replay_level1_segments(&bp, &tampered_chain, DEFAULT_LRU_CAPACITY, &digest),
+        Err(VerifyError::TraceCodec(_))
+    ));
+
+    // 3. Two-level ddmin positive control shrinks the Step 600 fault (beyond MAX_DDMIN_STEPS=256)
+    //    across 1,024 turns to segment [2] and 1-minimal single step 600.
+    let dd = ddmin_minimize_level1_segments(
+        &bp,
+        &seg_refs,
+        DEFAULT_LRU_CAPACITY,
+        256,
+        &digest,
+        |records, _derivs| {
+            records
+                .iter()
+                .any(|r| r.shadow_status == ShadowStatus::Undefined.code())
+        },
+    )
+    .expect("two-level ddmin");
+    assert_eq!(dd.original_segment_count, 4);
+    assert_eq!(dd.original_total_steps, 1_024);
+    assert_eq!(dd.minimal_segment_indices, vec![2]);
+    assert_eq!(dd.minimal_steps.len(), 1);
+    assert_eq!(dd.minimal_steps[0].ingress.step_index, 600);
+    assert!(!dd.truncated);
+    assert!(dd.stage1_probes > 0 && dd.stage2_probes > 0);
+}
+
+#[test]
+fn lru_capacity_parity_on_more_than_eight_spaces_and_critical_overflow_fail_closed() {
+    let bp = build_multi_space_blueprint(12, false);
+    let origin = WallClockSec::new(1_770_000_000);
+    let tel = StaticTelemetrySource::new([1_024, 1_024]);
+    let digest = DeterministicDigestPort;
+
+    // 1. Live Runtime uses DEFAULT_LRU_CAPACITY = 8 across 12 public spaces under NoopStateStore
+    //    with DecayUnitSec(1): Round 0 steps spaces 0..12 (evicting 0..4 from the 8-slot LRU).
+    //    Round 1 advances the clock past MAX_ABSENCE_TICKS so spaces that remained resident in
+    //    an oversized replay (lru_capacity = 32) trigger Temporal ClockDrift (`facet_mask`), while
+    //    evicted spaces under live lru_capacity = 8 reload fresh without ClockDrift.
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        DEFAULT_LRU_CAPACITY,
+        DecayUnitSec::new(1),
+        origin,
+    )
+    .expect("rt 12-space");
+    for round in 0..2u64 {
+        for idx in 0..12u32 {
+            let sig = 0x1000_0000 + idx;
+            let inp = make_exterior_input(sig, 40, false);
+            let mut hb = StepBudget::new(4);
+            let now = if round == 0 {
+                origin.saturating_add_sec(10 + u64::from(idx))
+            } else {
+                origin.saturating_add_sec(100_000 + u64::from(idx))
+            };
+            let _ = rt
+                .step_shadow_public(
+                    ShadowStepRequest {
+                        branches: [
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(idx),
+                                base_input: &inp,
+                                query_sig: sig,
+                                cost: 10 + idx,
+                                branch_tag: (round as u32) * 100 + idx + 1,
+                                masked: false,
+                            }),
+                            Some(ShadowBranchRequest {
+                                focus_id: SpaceId(idx),
+                                base_input: &inp,
+                                query_sig: sig,
+                                cost: 20 + idx,
+                                branch_tag: (round as u32) * 100 + idx + 50,
+                                masked: false,
+                            }),
+                            None,
+                            None,
+                        ],
+                        required_mask: 0,
+                        telemetry: &tel,
+                        hop_budget: &mut hb,
+                        now_unix_sec: now,
+                    },
+                    None,
+                )
+                .expect("shadow 12-space step");
+        }
+    }
+    let drained = rt
+        .drain_public_trace_segment(&digest, None)
+        .expect("drain 12-space");
+    assert_eq!(drained.records_drained, 24);
+    let seg_slice = [drained.container_bytes.as_slice()];
+
+    let matched = replay_level1_segments(&bp, &seg_slice, DEFAULT_LRU_CAPACITY, &digest)
+        .expect("replay lru=8");
+    assert!(matched.deterministic_match);
+    assert_eq!(matched.lru_capacity, DEFAULT_LRU_CAPACITY);
+
+    let mismatched = replay_level1_segments(&bp, &seg_slice, 32, &digest).expect("replay lru=32");
+    assert!(
+        !mismatched.deterministic_match,
+        "mismatched lru_capacity (32 vs live 8) on 12 spaces must expose eviction divergence"
+    );
+    assert!(mismatched.first_divergence.is_some());
+
+    // 2. CriticalChannel saturation (> 32 critical records) fails closed on both single-segment
+    //    and chained-segment replay instead of returning false deterministic_match = true.
+    let mut rt_crit = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        DEFAULT_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt crit");
+    for i in 0..(TRACE_CRITICAL_CAPACITY + 5) {
+        let inp = make_exterior_input(0x1000_0000, 16, true);
+        let mut hb = StepBudget::new(4);
+        let _ = rt_crit
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &inp,
+                            query_sig: 0x1000_0000,
+                            cost: 10,
+                            branch_tag: (i as u32) + 1,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    required_mask: 0b0001,
+                    telemetry: &tel,
+                    hop_budget: &mut hb,
+                    now_unix_sec: origin.saturating_add_sec(10 + i as u64),
+                },
+                None,
+            )
+            .expect("vetoed critical step");
+    }
+    assert!(rt_crit.public_trace_store().critical_overflow_count() > 0);
+
+    let single_bundle = rt_crit.to_level1_shadow_trace_bundle();
+    let single_bytes =
+        encode_level1_shadow_trace_container(&single_bundle, &digest).expect("encode single");
+    let single_rep =
+        replay_level1_skeleton_with_lru(&bp, &single_bytes, DEFAULT_LRU_CAPACITY, &digest)
+            .expect("single replay");
+    assert!(single_rep.critical_overflow_detected);
+    assert!(!single_rep.deterministic_match);
+
+    let drained_crit = rt_crit
+        .drain_public_trace_segment(&digest, None)
+        .expect("drain crit");
+    let crit_rep = replay_level1_segments(
+        &bp,
+        &[drained_crit.container_bytes.as_slice()],
+        DEFAULT_LRU_CAPACITY,
+        &digest,
+    )
+    .expect("chained crit replay");
+    assert!(crit_rep.critical_overflow_detected);
+    assert!(!crit_rep.deterministic_match);
+}

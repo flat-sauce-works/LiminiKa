@@ -9,8 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    AbstractionFamily, BoundaryRole, CrateSpec, LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
-    RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
+    AbstractionFamily, BoundaryRole, CrateSpec, RuntimeFeatureIsolation, WORKSPACE_CRATES,
+    WorkspaceTier,
 };
 use crate::scanner::{ParsedRustFile, RepoTree, iter_idents, line_number_at, parse_manifest_deps};
 
@@ -608,12 +608,11 @@ pub struct RelativeTopologyNode<'a> {
 /// Pure verifier checking Relative Topology Laws R1 and R3 across an arbitrary crate graph:
 /// - **Law R1**: `Rank 0 -> Rank 0` edges are allowed strictly within the same `AbstractionFamily`
 ///   (cross-domain abstraction coupling must pass through a `Rank 1` Interpretation gateway).
-/// - **Law R3**: `Rank(u) < Rank(v)` upward rank inversions are forbidden unless explicitly
-///   ratcheted in `legacy_r3_exceptions`.
+/// - **Law R3**: `Rank(u) < Rank(v)` upward rank inversions are unconditionally forbidden (`0`
+///   exceptions across the workspace).
 pub fn validate_relative_topology_edges(
     nodes: &[RelativeTopologyNode<'_>],
     edges: &[(&str, &str)],
-    legacy_r3_exceptions: &[(&str, &str)],
 ) -> Vec<String> {
     let by_pkg: BTreeMap<&str, RelativeTopologyNode<'_>> =
         nodes.iter().copied().map(|n| (n.pkg_name, n)).collect();
@@ -646,7 +645,7 @@ pub fn validate_relative_topology_edges(
                 u.abstraction_family, v.abstraction_family
             ));
         }
-        if u.rank < v.rank && !legacy_r3_exceptions.contains(&(src, dst)) {
+        if u.rank < v.rank {
             violations.push(format!(
                 "Relative topology Law R3: upward rank inversion `{src}` (Rank {}) -> `{dst}` \
                  (Rank {}) is forbidden",
@@ -735,8 +734,7 @@ pub fn check_single_crate_relative_topology(
         }
     }
 
-    let mut violations =
-        validate_relative_topology_edges(&nodes, &edges, LEGACY_R3_RANK_INVERSION_EXCEPTIONS);
+    let mut violations = validate_relative_topology_edges(&nodes, &edges);
 
     // Law R2: Rank 2 thin-shell files must not cut directly into Rank 0 abstraction crates
     // (0 exceptions across the entire workspace).

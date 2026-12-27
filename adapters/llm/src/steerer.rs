@@ -150,7 +150,7 @@ mod tests {
         AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
         POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
         PortObservation, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-        ScopeFrame,
+        ScopeFrame, ScopeMasks,
     };
     use liminika_projection::base_prior::BasePriorProfile;
     use liminika_projection::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
@@ -218,7 +218,11 @@ mod tests {
         // 1. Authorized non-nominal turn with verified Actual x Actual junction -> phase deltas.
         let mut st_auth = KernelState::new(4_000, 0);
         let mut in_auth = KernelInput::empty();
-        in_auth.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
+        in_auth.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 1,
+            read: (1 << 0) | (1 << 1) | (1 << 4),
+            write: 0,
+        });
         in_auth.observations[0] = PortObservation {
             locality_sig: sig,
             pressure_q15: 0,
@@ -272,7 +276,11 @@ mod tests {
         // 2. Nominal turn -> zero clearance -> steer_decision returns None.
         let mut st_nominal = KernelState::new(4_000, 0);
         let mut in_nominal = KernelInput::empty();
-        in_nominal.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
+        in_nominal.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 1,
+            read: (1 << 0) | (1 << 1),
+            write: 0,
+        });
         in_nominal.observations[0] = in_auth.observations[0];
         in_nominal.observations[1] = in_auth.observations[1];
         let dec_nominal = step_kernel(&topo, &policy, &mut st_nominal, &in_nominal);
@@ -285,7 +293,11 @@ mod tests {
         // 3. PolicyVeto (TAINTED_EGRESS_TRIAD) -> zero clearance -> steer_decision returns None.
         let mut st_veto = KernelState::new(4_000, 0);
         let mut in_veto = in_auth;
-        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3);
+        in_veto.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 1,
+            read: (1 << 0) | (1 << 1) | (1 << 2),
+            write: 1 << 3,
+        });
         in_veto.observations[2] = PortObservation {
             locality_sig: sig,
             pressure_q15: 0,

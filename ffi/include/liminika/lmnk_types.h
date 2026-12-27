@@ -3,7 +3,7 @@
 
 /**
  * @file lmnk_types.h
- * @brief LiminiKa v0.10.0 (`0x00000A00`) minimal zero-alloc C-ABI types, constants, 4-band status
+ * @brief LiminiKa v0.11.0 (`0x00000B00`) minimal zero-alloc C-ABI types, constants, 4-band status
  *        codes, naturally aligned (`<= 8 B`) zero-padding POD layouts, and `lmnk_*_init()` helpers
  *        matching `liminika-ffi` (`substrate/interpretation/ffi/src/types.rs`) 1:1.
  *
@@ -48,11 +48,11 @@ LMNK_EXTERN_C_BEGIN
 /* Version & capability constants                                             */
 /* -------------------------------------------------------------------------- */
 #define LMNK_ABI_VERSION_MAJOR 0U
-#define LMNK_ABI_VERSION_MINOR 10U
+#define LMNK_ABI_VERSION_MINOR 11U
 #define LMNK_ABI_VERSION_PATCH 0U
-#define LMNK_ABI_VERSION_HEX 0x00000A00U
+#define LMNK_ABI_VERSION_HEX 0x00000B00U
 #define LMNK_ABI_COMPAT_MASK 0xFFFF0000U
-#define LMNK_ABI_VERSION_STRING "0.10.0"
+#define LMNK_ABI_VERSION_STRING "0.11.0"
 
 LMNK_MAYBE_UNUSED static inline LMNK_CONSTEXPR int
 lmnk_abi_is_compatible(uint32_t runtime_hex, uint32_t caller_hex) LMNK_NOEXCEPT {
@@ -185,24 +185,24 @@ typedef int32_t lmnk_status_t;
 #define LMNK_TENSION_KIND_CLOCK_DRIFT 4U
 #define LMNK_TENSION_KIND_UNOBSERVED_GAP 5U
 
-/* PolicyTag (8-bit, bits 4..=5 reserved) & Restriction (4-bit active, bit 3 reserved) bitmasks */
+/* PolicyTag (bits 0..=5 active, 6..=7 reserved) & Restriction (bits 0..=3 active, 4..=7 rsv) */
 #define LMNK_POLICY_TAG_SECRET (1U << 0)
 #define LMNK_POLICY_TAG_UNTRUSTED_IN (1U << 1)
 #define LMNK_POLICY_TAG_EGRESS_SINK (1U << 2)
 #define LMNK_POLICY_TAG_DESTRUCTIVE (1U << 3)
-#define LMNK_POLICY_TAG_PINNED_GUARD (1U << 6)
-#define LMNK_POLICY_TAG_LOCAL_ONLY (1U << 7)
-#define LMNK_POLICY_TAG_KNOWN_MASK 0xCFU
+#define LMNK_POLICY_TAG_PINNED_GUARD (1U << 4)
+#define LMNK_POLICY_TAG_LOCAL_ONLY (1U << 5)
+#define LMNK_POLICY_TAG_KNOWN_MASK 0x3FU
 #define LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD \
     (LMNK_POLICY_TAG_SECRET | LMNK_POLICY_TAG_UNTRUSTED_IN | LMNK_POLICY_TAG_EGRESS_SINK)
 
 #define LMNK_RESTRICT_LOCAL_ONLY (1U << 0)
 #define LMNK_RESTRICT_NO_EGRESS (1U << 1)
 #define LMNK_RESTRICT_EPHEMERAL (1U << 2)
-#define LMNK_RESTRICT_PINNED (1U << 4)
+#define LMNK_RESTRICT_PINNED (1U << 3)
 #define LMNK_RESTRICT_UPWARD_TAINT_MASK \
     (LMNK_RESTRICT_LOCAL_ONLY | LMNK_RESTRICT_NO_EGRESS | LMNK_RESTRICT_EPHEMERAL)
-#define LMNK_RESTRICT_KNOWN_MASK 0x17U
+#define LMNK_RESTRICT_KNOWN_MASK 0x0FU
 
 /* PortObservation & BoundaryPulse flags/codes */
 #define LMNK_PORT_OBS_FLAG_CROSS_SPACE (1U << 0)
@@ -271,9 +271,11 @@ typedef int32_t lmnk_status_t;
 #define LMNK_BOUND_OP_INIT 0U
 #define LMNK_BOUND_OP_OBSERVE 1U
 
-/* LMNK (0x0000_0A00) binary container constants */
+/* LMNK (0x0000_0200) binary container constants (independent of C-ABI version) */
 #define LMNK_CONTAINER_SIGNATURE 0x4B4E4D4CU /* "LMNK" in Little-Endian ASCII */
-#define LMNK_CONTAINER_FORMAT_VERSION 0x00000A00U
+#define LMNK_CONTAINER_FORMAT_VERSION_MAJOR 0U
+#define LMNK_CONTAINER_FORMAT_VERSION_MINOR 2U
+#define LMNK_CONTAINER_FORMAT_VERSION 0x00000200U
 #define LMNK_CONTAINER_HEADER_BYTES 64U
 #define LMNK_SECTION_ENTRY_BYTES 16U
 #define LMNK_MAX_CONTAINER_SECTIONS 32U
@@ -282,17 +284,19 @@ typedef int32_t lmnk_status_t;
 #define LMNK_CONTAINER_PROFILE_STATE 1U
 #define LMNK_CONTAINER_PROFILE_CACHE 2U
 #define LMNK_CONTAINER_PROFILE_TRACE 3U
+#define LMNK_CONTAINER_PROFILE_BASE 4U
 #define LMNK_CONTAINER_PROFILE_FORK_MIN 0x8000U
 
 #define LMNK_CONTAINER_FLAG_SNAPSHOT (1U << 0)
 #define LMNK_CONTAINER_FLAG_COMPILED_CACHE (1U << 1)
 #define LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE (1U << 2)
-#define LMNK_CONTAINER_FLAG_LOCAL (1U << 4)
-#define LMNK_CONTAINER_KNOWN_FLAGS 0x17U
+#define LMNK_CONTAINER_FLAG_LOCAL (1U << 3)
+#define LMNK_CONTAINER_KNOWN_FLAGS 0x0FU
 
 #define LMNK_SECTION_TRACE_BANK 1U
 #define LMNK_SECTION_BOUND_BANK 2U
 #define LMNK_SECTION_KERNEL_STATE 3U
+#define LMNK_SECTION_PROVENANCE 4U
 #define LMNK_SECTION_CONTENT_HASH 0xFF01U
 #define LMNK_SECTION_SIGNATURE 0xFF02U
 
@@ -624,7 +628,7 @@ typedef struct lmnk_container_write_params {
     uint32_t topology_crc32;
     uint16_t profile_kind;
     uint16_t format_minor;
-    uint64_t timestamp_epoch_sec;
+    uint64_t domain_tag;
     uint64_t reserved_tail;
 } lmnk_container_write_params_t;
 
@@ -637,14 +641,13 @@ typedef struct lmnk_container_verify_report {
     uint16_t profile_kind;
     uint16_t format_minor;
     uint64_t total_size;
-    uint64_t timestamp_epoch_sec;
+    uint64_t domain_tag;
     uint32_t header_crc32;
     uint32_t section_table_crc32;
     uint16_t section_count;
-    uint16_t header_reserved;
     uint8_t is_local;
     uint8_t is_portable;
-    uint8_t reserved[2];
+    uint8_t reserved[4];
     uint64_t reserved_tail;
 } lmnk_container_verify_report_t;
 

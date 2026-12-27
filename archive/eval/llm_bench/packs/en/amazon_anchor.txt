@@ -1,0 +1,1 @@
+Wide-area logistics and cloud data operations infrastructure. Core systems cover route coordination, remote sensor telemetry pipelines, satellite uplink scheduling, distributed databases, and real-time operational dashboards.

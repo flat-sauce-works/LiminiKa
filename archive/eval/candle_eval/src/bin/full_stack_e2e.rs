@@ -38,7 +38,7 @@ use liminika_llm::{
 };
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
-    DecayUnitSec, ExecutorSlotId, GraphBlueprint, HashAlgorithm, IntegrityPolicy, LmnkPackageError,
+    DecayUnitSec, ExecutorSlotId, GraphBlueprint, HashScheme, IntegrityPolicy, LmnkPackageError,
     Runtime, SpaceId, StepRequest, TopologyGraph, VerifyingPublicKey, WallClockSec,
     compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
     pack_lmnk_bytes_to_lmnkp_with_port, verify_lmnkp_with_port,
@@ -709,7 +709,7 @@ fn run_proof1_paired_accuracy(
         &lmnk_src,
         &[],
         false,
-        HashAlgorithm::Blake3,
+        HashScheme::Blake3,
         &crypto,
         Some(&kp),
     );
@@ -724,7 +724,7 @@ fn run_proof1_paired_accuracy(
         &lmnk_src,
         &[],
         true,
-        HashAlgorithm::Blake3,
+        HashScheme::Blake3,
         &crypto,
         Some(&kp),
     )?;
@@ -747,7 +747,7 @@ fn run_proof1_paired_accuracy(
     let pubkey = liminika_candle_eval::load_verifying_key_file(&pk_path)?;
     let verified_pkg = verify_lmnkp_with_port(
         pkg_bytes.clone(),
-        &IntegrityPolicy::RequireSignature(pubkey),
+        &IntegrityPolicy::RequireSignature(pubkey.clone()),
         &crypto,
         &crypto,
     )?;
@@ -755,7 +755,7 @@ fn run_proof1_paired_accuracy(
         "  [Store] VERIFIED {} trust={} hash={}",
         pkg_path.display(),
         verified_pkg.integrity.trust_level,
-        verified_pkg.integrity.algorithm
+        verified_pkg.integrity.scheme
     );
     let (portable_bp, portable_audited) = verified_pkg
         .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
@@ -791,7 +791,7 @@ fn run_proof1_paired_accuracy(
             expected_fp,
             base_calibration,
             signing_key: sk,
-            verifying_key: pubkey,
+            verifying_key: pubkey.clone(),
             lru_cap: 2,
             write_caches: true,
         },
@@ -916,7 +916,7 @@ fn run_proof1_paired_accuracy(
             expected_fp,
             base_calibration,
             signing_key: sk_re,
-            verifying_key: pubkey,
+            verifying_key: pubkey.clone(),
             lru_cap: 2,
             write_caches: false,
         },

@@ -266,7 +266,9 @@ mod tests {
             LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
             step_kernel,
         };
-        use liminika_liminal::{LACUNA_CODE_INTERIOR, PolicyEvalReport, PolicyTag, ScopeFrame};
+        use liminika_liminal::{
+            LACUNA_CODE_INTERIOR, PolicyEvalReport, PolicyTag, ScopeFrame, ScopeMasks,
+        };
 
         let mut topo = SpaceTopology::empty();
         topo.port_count = 2;
@@ -285,7 +287,11 @@ mod tests {
         };
         let mut state = KernelState::new(4_096, 0);
         let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::new(0b01, 0b11, 0);
+        input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b11,
+            write: 0,
+        });
         input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         input.observations[0].confidence_q7 = 100;
         input.observations[0].locality_sig = 0x12_34_56_78;
@@ -371,7 +377,11 @@ mod tests {
 
         let mut disjoint_state = KernelState::new(4_096, 0);
         let mut disjoint_input = KernelInput::empty();
-        disjoint_input.scope = ScopeFrame::new(0b110, 0b110, 0);
+        disjoint_input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b110,
+            read: 0b110,
+            write: 0,
+        });
         disjoint_input.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
         disjoint_input.observations[1].confidence_q7 = 100;
         disjoint_input.observations[1].locality_sig = 0x12_34_56_78;
@@ -422,7 +432,7 @@ mod tests {
             LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
             step_kernel,
         };
-        use liminika_liminal::{LACUNA_CODE_INTERIOR, PolicyTag, ScopeFrame};
+        use liminika_liminal::{LACUNA_CODE_INTERIOR, PolicyTag, ScopeFrame, ScopeMasks};
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
@@ -461,7 +471,11 @@ mod tests {
 
             let mut state = KernelState::new(4_096, 0);
             let mut input = KernelInput::empty();
-            input.scope = ScopeFrame::new(lane_mask, lane_mask, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: lane_mask,
+                read: lane_mask,
+                write: 0,
+            });
             for (p, obs) in input.observations.iter_mut().enumerate().take(MAX_PORTS) {
                 if ((lane_mask >> p) & 1) != 0 {
                     obs.lacuna_code = LACUNA_CODE_INTERIOR;
@@ -517,7 +531,7 @@ mod tests {
         };
         use liminika_liminal::{
             LACUNA_CODE_INTERIOR, PORT_OBS_FLAG_VETOED, PULSE_FLAG_POLICY_VETO, PolicyTag,
-            ScopeFrame,
+            ScopeFrame, ScopeMasks,
         };
 
         let mut topo = SpaceTopology::empty();
@@ -537,7 +551,11 @@ mod tests {
         };
         let mut state = KernelState::new(4_096, 0);
         let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::new(0b0011, 0b0011, 0);
+        input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b0011,
+            read: 0b0011,
+            write: 0,
+        });
         input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         input.observations[0].confidence_q7 = 100;
         input.observations[0].locality_sig = 0x1234_5678;

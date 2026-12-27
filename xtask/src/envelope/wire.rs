@@ -60,7 +60,7 @@ pub const MONITORED_FLAG_PREFIXES: &[&str] = &[
 
 /// Bit-flag constants intentionally exposed for caller-defined TCAM clauses or `.lmnk` spec
 /// declarations (checked bidirectionally: if a listed flag gains a direct runtime reader, the
-/// allowlist entry fails as stale). Empty (`0` exceptions) in ABI `0x0000_0A00`.
+/// allowlist entry fails as stale). Empty (`0` exceptions) in ABI `0x0000_0B00`.
 pub const CALLER_OR_SPEC_ONLY_FLAGS: &[(&str, &str)] = &[];
 
 /// Rust source files whose `pub const` bit-flag definitions are audited by Wire Contract 1a.
@@ -82,11 +82,6 @@ pub const C_ABI_SMOKE_TEST_REL_PATH: &str = "ffi/tests/test_c_abi_smoke.cpp";
 
 /// Auto-generated static C-ABI contract IR derived strictly from C headers and layout proofs.
 pub const ABI_MANIFEST_REL_PATH: &str = "ffi/abi_manifest.json";
-
-/// `(rust_name, field_name)` pairs whose name contains `"reserved"` yet carry live diagnostic
-/// output data rather than caller-zeroed padding.
-pub const LIVE_RESERVED_NAMED_OUTPUT_FIELDS: &[(&str, &str)] =
-    &[("LmnkContainerVerifyReport", "header_reserved")];
 
 macro_rules! pods {
     { $( $rust:literal, $c:expr, $file:expr, $dir:ident $(, $res:ident)? ; )* } => {

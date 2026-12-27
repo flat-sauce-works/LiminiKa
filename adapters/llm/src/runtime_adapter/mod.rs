@@ -134,7 +134,7 @@ pub const MAX_FOCUS_FLOOR_SLOTS: usize = 2;
 
 /// Structured fail-closed error returned by [`LlmSlotCache`] and [`PagedLlmRuntime`].
 #[non_exhaustive]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmRuntimeError {
     /// Underlying `liminika-runtime` [`Runtime`] failure.
     Runtime(RuntimeError),

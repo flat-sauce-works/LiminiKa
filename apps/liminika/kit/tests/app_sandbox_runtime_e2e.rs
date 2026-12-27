@@ -549,13 +549,13 @@ impl LiveLlamaAppSandboxTarget {
 
         // Scripted responses for the 4 lifecycle phases:
         // 1. Nominal (instant) -> primes moderate latency on turn 2 via next call
-        // 2. Moderate: first primes client latency (~24ms delay), then turn 2 reads it -> moderate!
+        // 2. Moderate: first primes client latency (~24ms delay), then turn 2 reads it -> moderate.
         //    Wait: `execute_shadow_llama_public_turn` reads `client.latest_latency_sample()` BEFORE
         //    the HTTP call, and records the new sample AFTER the HTTP call.
         //    So to observe Moderate on phase 2, phase 1 runs instant (nominal) and phase 2 runs
         //    with host_axis/measured pressure AND returns a 65ms delayed response so phase 3
-        //    observes severe ceiling pressure from real `TcpLoopbackTransport` `Instant` timing!
-        //    Then phase 3 returns an instant response, and phase 4 runs after clean recovery!
+        //    observes severe ceiling pressure from real `TcpLoopbackTransport` `Instant` timing.
+        //    Then phase 3 returns an instant response, and phase 4 runs after clean recovery.
         let replies = vec![
             // Phase 0 (Nominal): fast response (0 ms), id_slot 0.
             ScriptedTcpReply::instant(openai_sse_body(
@@ -581,7 +581,7 @@ impl LiveLlamaAppSandboxTarget {
                     ),
                 )],
             ),
-            // Phase 2 (Severe): runs under real ceiling_or_fault -> severe_pressure (1x1)!
+            // Phase 2 (Severe): runs under real ceiling_or_fault -> severe_pressure (1x1).
             // Responds instantly (0 ms) so client filter immediately recovers (`alpha=1/1, hold=1`).
             ScriptedTcpReply::instant(openai_sse_body(
                 Some(0),
@@ -591,7 +591,7 @@ impl LiveLlamaAppSandboxTarget {
                     "\"timings\":{\"prompt_ms\":2.0,\"predicted_ms\":3.0,\"cache_n\":8,\"predicted_n\":2}",
                 ),
             )),
-            // Phase 3 (Recovered): observes clean recovered filter -> uncontracted 4x4!
+            // Phase 3 (Recovered): observes clean recovered filter -> uncontracted 4x4.
             ScriptedTcpReply::instant(openai_sse_body(
                 Some(0),
                 &["ok-", "rec"],
@@ -697,7 +697,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
                 host_temp_c: Some(72),
                 ..PublicHostAxisSnapshot::default()
             }),
-            // Severe phase relies on REAL measured TCP `ceiling_or_fault` latched by Phase 1!
+            // Severe phase relies on REAL measured TCP `ceiling_or_fault` latched by Phase 1.
             SandboxPressurePhase::Severe => {
                 if !self.client.latest_latency_sample().ceiling_or_fault {
                     return Err(KitError::Llama(LlamaClientError::FailClosedAborted));
@@ -840,7 +840,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             &mut sink,
         )?;
 
-        // Public session reset MUST clear public latency + prefix, NEVER confined taint!
+        // Public session reset MUST clear public latency + prefix, NEVER confined taint.
         reset_shadow_llama_public_session(&mut board, &mut client, None);
         let reset_clean = !client.latest_latency_sample().pressured
             && !client.latest_latency_sample().ceiling_or_fault
@@ -1123,7 +1123,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     let replies = vec![
         // 1. OpenAI: -1 -> 0 slot convergence + null prompt_ms + split timings merge + split UTF-8.
         split_reply,
-        // 2. OpenAI: repeat same prefix with omitted id_slot + positive cache_n -> kv_prefix_reused == true!
+        // 2. OpenAI: repeat same prefix with omitted id_slot + positive cache_n -> kv_prefix_reused == true.
         ScriptedTcpReply::instant(openai_sse_body(
             None,
             &["hit"],

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! SQLite-style byte-level fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation) for the
-//! `Lv.2` `.lmnkc` / `LMNK` Container v3 (`0x0000_0A00`) format plus an independent `i64`
+//! `Lv.2` `.lmnkc` / `LMNK` Container (`0x0000_0200`) format plus an independent `i64`
 //! arithmetic reference differential check for `scale_vector_64_q7` / `scale_authorized`
 //! (`0 unsafe`, Miri-safe).
 
@@ -28,7 +28,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD,
     POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, RESTRICT_LOCAL_ONLY,
-    RESTRICT_PINNED, ScopeFrame, TagClause,
+    RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +97,11 @@ fn build_sample_lmnkc() -> Vec<u8> {
     let sec2 = [0x3Cu8; 48];
     let sections = [
         SectionInput {
+            kind: SECTION_KIND_TRACE_BANK,
+            flags: 0,
+            payload: &sec2,
+        },
+        SectionInput {
             kind: SECTION_KIND_KERNEL_STATE,
             flags: 0,
             payload: &sec0,
@@ -105,11 +110,6 @@ fn build_sample_lmnkc() -> Vec<u8> {
             kind: SECTION_KIND_CONTENT_HASH,
             flags: 0,
             payload: &sec1,
-        },
-        SectionInput {
-            kind: SECTION_KIND_TRACE_BANK,
-            flags: 0,
-            payload: &sec2,
         },
     ];
     let flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
@@ -351,7 +351,11 @@ fn scale_vector_and_scale_authorized_match_independent_i64_reference() {
 
     // Mint a legitimate Action clearance on a non-egress exterior turn.
     let mut active_in = KernelInput::empty();
-    active_in.scope = ScopeFrame::new(0b011, 0b011, 0);
+    active_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b011,
+        read: 0b011,
+        write: 0,
+    });
     active_in.observations[0] = PortObservation {
         locality_sig: 0xAA_BB_CC_DD,
         lacuna_code: LACUNA_CODE_INTERIOR,
@@ -383,7 +387,11 @@ fn scale_vector_and_scale_authorized_match_independent_i64_reference() {
 
     // Cross-decision replay against a Triad-vetoed turn MUST fail closed (`None`).
     let mut veto_in = active_in;
-    veto_in.scope = ScopeFrame::new(0b001, 0b111, 0b100);
+    veto_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b001,
+        read: 0b111,
+        write: 0b100,
+    });
     veto_in.observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
     veto_in.observations[2].lacuna_code = LACUNA_CODE_EXTERIOR;
     let veto_dec = step_kernel(&topo, &policy, &mut state, &veto_in);

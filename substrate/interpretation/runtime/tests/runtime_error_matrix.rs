@@ -17,8 +17,8 @@ use liminika_liminal::{
     BoundaryPath, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
     Lacuna, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT, PathBound, PolicyTag, PortObservation,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
-    pack_pulse_state,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
+    TemporalKind, pack_pulse_state,
 };
 use liminika_runtime::{
     BrokerPolicy, ChildFrame, CrossBoundaryLinkBlueprint, DecayUnitSec, FrameBoundary,
@@ -278,7 +278,11 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
     };
     let mut kstate = KernelState::new(4_096, 0);
     let mut kinput = KernelInput::empty();
-    kinput.scope = ScopeFrame::new(0b011, 0b011, 0);
+    kinput.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b011,
+        read: 0b011,
+        write: 0,
+    });
     kinput.observations[0] = PortObservation {
         locality_sig: 0xAA_BB_CC_DD,
         lacuna_code: LACUNA_CODE_INTERIOR,
@@ -414,7 +418,11 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
 
     // 10b. RuntimeError::ConfidentialInputInPortableSpace (step_space)
     let mut secret_in = KernelInput::empty();
-    secret_in.scope = ScopeFrame::new(0b11, 0b11, 0);
+    secret_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     secret_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     secret_in.observations[0].confidence_q7 = 100;
     secret_in.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
@@ -470,7 +478,11 @@ fn graph_pager_and_runtime_fire_all_boundary_error_variants() {
     )
     .expect("slotted runtime");
     let mut ex_in = KernelInput::empty();
-    ex_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    ex_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     ex_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     ex_in.observations[0].confidence_q7 = 100;
     let mut ex_hook = ExhaustedSlotHook;
@@ -528,7 +540,11 @@ fn residency_vs_persistent_release_frame_boundary_and_public_in_memory_facade() 
 
     let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
 

@@ -74,16 +74,15 @@ pub use self::policy::{
 };
 pub use self::wire::{
     ABI_MANIFEST_REL_PATH, C_ABI_HEADER_REL_PATH, C_ABI_SMOKE_TEST_REL_PATH,
-    C_TYPES_HEADER_REL_PATH, CALLER_OR_SPEC_ONLY_FLAGS, LIVE_RESERVED_NAMED_OUTPUT_FIELDS,
-    MONITORED_FLAG_PREFIXES, MONITORED_WIRE_PODS, MonitoredWirePod, PodDirection,
-    WIRE_FLAG_LEDGER_FILES,
+    C_TYPES_HEADER_REL_PATH, CALLER_OR_SPEC_ONLY_FLAGS, MONITORED_FLAG_PREFIXES,
+    MONITORED_WIRE_PODS, MonitoredWirePod, PodDirection, WIRE_FLAG_LEDGER_FILES,
 };
 #[cfg(test)]
 pub use self::workspace::LLM_RUNTIME_ISOLATION;
 pub use self::workspace::{
     ARCHITECTURE_MAP_REL_PATH, AbstractionFamily, BOUNDARY_CELL_MAP_REL_PATH, BoundaryRole,
     CircularLayer, CrateRole, CrateSpec, EXCISION_MAP_REL_PATH, EnvelopeProfile,
-    LEGACY_R3_RANK_INVERSION_EXCEPTIONS, RuntimeFeatureIsolation, SUB_MANIFESTS, SubManifestKind,
-    SubManifestSpec, UnsafePolicy, VERIFICATION_MAP_REL_PATH, VocabPolicy, WIRE_SSOT_REL_PATH,
-    WORKSPACE_CRATES, WorkspaceTier, circular_layer_for_crate, classify_circular_path,
+    RuntimeFeatureIsolation, SUB_MANIFESTS, SubManifestKind, SubManifestSpec, UnsafePolicy,
+    VERIFICATION_MAP_REL_PATH, VocabPolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier,
+    circular_layer_for_crate, classify_circular_path,
 };

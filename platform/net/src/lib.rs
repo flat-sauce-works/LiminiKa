@@ -3,9 +3,9 @@
 
 //! Frozen physical loopback-only network capability layer (`liminika-platform-net`, `Rank 2`).
 //!
-//! Confines numeric loopback endpoint validation (`127.0.0.0/8` / `[::1]`) and physical
-//! `std::net::TcpStream` connections into one zero-dependency crate strictly over
-//! `R1 liminika-codec`:
+//! Confines numeric loopback endpoint validation (`127.0.0.0/8` / `[::1]`), physical
+//! `std::net::TcpStream` connections, and zero-dependency `TcpLoopbackListener` servers into one
+//! zero-dependency crate strictly over `R1 liminika-codec`:
 //! - `0` external dependencies.
 //! - `0` `std::fs`, `0` `std::process`, `0` `std::env`.
 //! - `0` `Rank 0` imports (`Law R2 = 0`).

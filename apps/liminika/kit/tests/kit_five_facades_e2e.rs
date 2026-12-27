@@ -55,14 +55,14 @@ use liminika_runtime::{
     Runtime, StepRequest,
 };
 use liminika_runtime::{
-    DecayUnitSec, HashAlgorithm, HumanExportWitness, IntegrityPolicy, KernelInput,
+    DecayUnitSec, DigestPort, HashScheme, HumanExportWitness, IntegrityPolicy, KernelInput,
     LACUNA_CODE_INTERIOR, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore,
     MapFilter, PersistenceMode, RawSlotStore, RootDomain, SEAL_SCHEME_XCHACHA20_POLY1305,
     ScopeFrame, ScopeMasks, ShadowBranchRequest, ShadowStepRequest, SimulationProbe, SlotHealth,
     SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceId, StateLoadExpectation,
-    StateSealCipher, StaticTelemetrySource, StepBudget, TelemetryScope, TraceCodecError,
-    VerifyError, WallClockSec, compute_space_binding_blake3, seal_slot_bytes,
-    unseal_level2_replay_snapshot, unseal_slot_bytes,
+    StaticTelemetrySource, StepBudget, TelemetryScope, TraceCodecError, VerifyError, WallClockSec,
+    compute_space_binding_blake3, seal_slot_bytes, unseal_level2_replay_snapshot,
+    unseal_slot_bytes,
 };
 
 const KIT_TEST_BLUEPRINT: &str = r#"// name: kit_e2e.lmnk
@@ -291,7 +291,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         input: &lmnk_path,
         output: &pkg_path,
         detach_local: true,
-        hash: HashAlgorithm::Blake3,
+        hash: HashScheme::Blake3,
         sign_key_path: Some(&secret_path),
         asset_root_override: None,
     })
@@ -479,8 +479,14 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         &l2_kek,
     )
     .expect("replay L2 snapshot");
-    let expected_opaque_digest = AuditedCryptoProvider
-        .digest_chunks(HashAlgorithm::Blake3, &[b"kit-e2e-confined-replay-payload"]);
+    let mut expected_opaque_digest = [0u8; 32];
+    AuditedCryptoProvider
+        .digest_chunks(
+            HashScheme::Blake3,
+            &[b"kit-e2e-confined-replay-payload"],
+            &mut expected_opaque_digest,
+        )
+        .expect("digest opaque payload");
     assert_eq!(l2_l1.level1_blake3, l1_rep.level1_blake3);
     assert_eq!(
         l2_snap.opaque_payload_len(),
@@ -779,7 +785,11 @@ fn full_key_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e2
     //    verify epoch parity -> real-OS owner-only ACL negative control -> quarantine + orphan temp
     //    sweep + crash-safe persistent_release_space.
     let lease = pipe
-        .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, expect)
+        .export_sealed_capsule(
+            HumanExportWitness::for_human_export(bind).expect("bound export witness"),
+            rel,
+            expect,
+        )
         .expect("export sealed capsule");
     let fresh_root = dir.join("slots_migrated");
     let fresh_pipe = open_sealed_pipeline(

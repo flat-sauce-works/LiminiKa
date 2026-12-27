@@ -131,7 +131,11 @@ impl fmt::Display for KitError {
                 f.write_str("secret and public output paths must refer to distinct files")
             }
             Self::InvalidBlueprintExtension => {
-                f.write_str("blueprint output path must use `.lmnk` extension")
+                write!(
+                    f,
+                    "blueprint output path must use `.{}` extension",
+                    liminika_runtime::EXT_BLUEPRINT
+                )
             }
             Self::Compile(e) => write!(f, "{e}"),
             Self::Package(e) => write!(f, "{e}"),

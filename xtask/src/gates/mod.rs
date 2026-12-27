@@ -105,8 +105,7 @@ mod tests {
     use std::path::Path;
 
     use crate::envelope::{
-        AbstractionFamily, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, LLM_RUNTIME_ISOLATION,
-        WORKSPACE_CRATES, WorkspaceTier,
+        AbstractionFamily, LLM_RUNTIME_ISOLATION, WORKSPACE_CRATES, WorkspaceTier,
     };
     use crate::render::{check_architecture_map_freshness, check_verification_map_freshness};
     use crate::scanner::{is_test_path, parse_workspace_version};
@@ -1033,26 +1032,19 @@ liminika-bridge-llama = { path = "../../apps/liminika/llama", version = "0.8.0" 
                     ("liminika-llm", "liminika-projection"),
                     ("liminika-platform-fs", "liminika-runtime"),
                 ],
-                LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
             )
             .is_empty()
         );
 
-        let r3_hits = validate_relative_topology_edges(
-            &nodes,
-            &[("liminika-llm", "liminika-platform-fs")],
-            LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
-        );
+        let r3_hits =
+            validate_relative_topology_edges(&nodes, &[("liminika-llm", "liminika-platform-fs")]);
         assert!(
             r3_hits.iter().any(|v| v.contains("Law R3")),
             "expected Law R3 rank-inversion violation with zero exceptions, got: {r3_hits:?}"
         );
 
-        let r1_hits = validate_relative_topology_edges(
-            &nodes,
-            &[("liminika-projection", "liminika-kernel")],
-            LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
-        );
+        let r1_hits =
+            validate_relative_topology_edges(&nodes, &[("liminika-projection", "liminika-kernel")]);
         assert!(
             r1_hits.iter().any(|v| v.contains("Law R1")),
             "expected Law R1 orthogonal Rank 0 violation, got: {r1_hits:?}"
@@ -1091,7 +1083,6 @@ liminika-bridge-llama = { path = "../../apps/liminika/llama", version = "0.8.0" 
         let r3_hits = validate_relative_topology_edges(
             &nodes,
             &[("liminika-runtime", "liminika-platform-fs")],
-            LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
         );
         assert!(
             r3_hits

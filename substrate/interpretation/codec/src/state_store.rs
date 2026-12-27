@@ -190,8 +190,7 @@ pub struct SpaceStateMeta {
     /// Logical epoch identifier mirrored from [`KernelState::epoch_id`].
     pub logical_epoch_id: LogicalEpoch,
     /// Wall-clock timestamp in Unix seconds when this state was last active (sole SSOT; outer
-    /// container header `timestamp_epoch_sec` stays `0` and outer `LMSL` header carries zero wall
-    /// clock).
+    /// container header carries zero wall clock and outer `LMSL` header carries zero wall clock).
     pub last_active_unix_sec: WallClockSec,
     /// Seconds per absence decay tick (`DecayUnitSec::DISABLED` disables decay).
     pub decay_unit_sec: DecayUnitSec,

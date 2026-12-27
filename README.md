@@ -12,7 +12,7 @@
 **LiminiKa** cleanly separates a domain-agnostic boundary control substrate (`substrate/`) from pure official adapters (`adapters/`), four capability layers confining environment-dependent OS and crypto logic (`platform/{fs,crypto,net,process}`), and official applications (`apps/liminika/`). Rather than modifying base model weights, it governs multi-space routing, temporal decay, two-zone secret confinement, and non-interfering steering through zero-allocation integer kernels and declarative `.lmnk` blueprints. Its sole hardcoded invariant is **Accuracy & Fidelity** (parity, confinement, fail-closed integrity), while physical headroom tiers (VRAM, CPU cache, RAM, NVMe) are derived dynamically from live telemetry (`BoundBank` / `ResourceBroker`) to keep per-space GPU VRAM growth at `0 B`.
 
 > [!WARNING]
-> **Pre-1.0 experimental prototype.** APIs and wire formats (`0x0000_0A00`) may change before `v1.0.0`, with no commitment to ongoing maintenance. Evaluation highlights below record the verified `v0.9.0` baseline.
+> **Pre-1.0 experimental prototype.** APIs, C-ABI (`0x0000_0B00`), and container wire formats (`0x0000_0200`) may change before `v1.0.0`, with no commitment to ongoing maintenance. Evaluation highlights below record the verified `v0.9.0` baseline.
 
 ---
 
@@ -65,7 +65,7 @@ use liminika_kernel::{
     SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    Lacuna, POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_PINNED, ScopeFrame, TagClause,
+    Lacuna, POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
 };
 
 let mut topo = SpaceTopology::empty();
@@ -86,7 +86,11 @@ let policy = KernelPolicy {
 };
 let mut state = KernelState::new(8_192, 0);
 let mut input = KernelInput::empty();
-input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010);
+input.scope = ScopeFrame::from_masks(ScopeMasks {
+    focal: 0b0001,
+    read: 0b0001,
+    write: 0b0010,
+});
 input.load_sample_q15 = 8_192;
 input.observations[0].lacuna_code = Lacuna::Interior.code();
 input.observations[0].confidence_q7 = 100;
@@ -139,8 +143,6 @@ let _ = (outcome.input_lacuna, outcome.egress_blocked, outcome.steering_vector);
 lmnk 1.0
 
 space composite_hub {
-    role = anchor
-    sig_hint = 0x10203040
     cadence = 1h
 
     port core_anchor   { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
@@ -150,7 +152,7 @@ space composite_hub {
 
     lane portable_egress_lane {
         ports = core_anchor | fact_port | egress_port
-        required = core_anchor
+        required = core_anchor | egress_port
         bypass_ok = true
         egress_path = true
     }
@@ -159,7 +161,6 @@ space composite_hub {
 space history_local {
     parents = composite_hub:local_port
     zone = confined
-    role = subspace | temporal
     state = "state/history_local.lmnkl"
     cadence = 10m
 }
@@ -186,19 +187,19 @@ LiminiKa uses a **5-tier, 18-crate unified workspace** under **Non-Definition of
           |
 [substrate/]             100% domain-agnostic pure substrate (`0` LLM/DB/network code, `0` ext deps, `0` OS I/O)
   abstraction/           Lv.0 liminal -> Lv.1 kernel -> Lv.2 core (#![no_std], 0 unsafe, 0 float, WASM)
-  interpretation/        Lv.3 spec -> codec (WASM pure codecs & ports) -> runtime (WASM), ffi (18-fn 0x0000_0A00 C-ABI + ffi/abi_manifest.json)
+  interpretation/        Lv.3 spec -> codec (WASM pure codecs & ports) -> runtime (WASM), ffi (18-fn 0x0000_0B00 C-ABI + ffi/abi_manifest.json)
 ```
 
 - **Safety, portability, & verification**: **17 of 18** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `18` blocks under `EA-03`, `0` ext deps, `0` alloc, `0` floats, `0 void*`, root `ffi_guard`/`catch_unwind`). **17/18** crates carry zero external dependencies (`platform/crypto` is the sole crate with the 6 audited Ed2024 crypto crates), **10** crates compile to `wasm32-unknown-unknown` (including `liminika-shadow` and `liminika-kit --no-default-features`), the **4** low-level crates pass Strict Provenance Miri (`UB = 0`), native C11/C++20 CTest passes static and shared `cdylib`, and the Static & Dynamic Verification Envelope (`xtask/src/envelope/` + `EA-01..EA-05` `Envelope Axioms` + Static Zero-Use Ratchet + two-tier `ExcisionGuard` + `whole_view_dst.rs` + `cargo xtask --perf-radar` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)) tracks **23** load-bearing invariants with `0` gaps.
 - **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` / `step_kernel_validated()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) nominal early return, and verified junction resolution across `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `substrate/interpretation/codec`).
 - **Pure `R1` codec/runtime vs. `R2` environment-isolation layers & two-zone confinement**: `substrate/interpretation/codec` owns pure `R1` Per-File Slot Seal (`.a`/`.b.lmnkl`, `224 B LMSL`, Pathless `space_binding_blake3`, 4 KiB XChaCha20-Poly1305 buckets, 36-state read-only health, `SlotRecoveryAction`, `replace_keys`), Level-1 `LMNK` (`profile = 3`) & Level-2 `LMR2` AEAD replay codecs, `.lmnkp` Store-ZIP, `audit_blueprint`, and `Clearance`-gated `Copy` capability ports (`EgressPermit`, `LoopbackConfinedPermit`, `VerifiedLaunchPermit`); `substrate/interpretation/runtime` exposes `Runtime` (`Send + Sync`, `RuntimeId`) as the single CAS execution gateway (`WholeView`, multi-parent CSR `TopologyGraph`, `shadow_tx/`, `confinement/`, `+-4` `WindowFrame`, Zero-Touch `Recall`/`Trace`/2-zone `IngressRing`, `Verify` Replay + `ddmin --map`); and `platform/{fs,crypto,net,process}` project only `liminika-codec` ports (`0 runtime`) onto OS and cryptographic primitives (`Law R2 = 0`, `Law R3 = 0`).
 - **Pure adapters & official app shells**: `adapters/projection` (`0` deps, `0` OS I/O, WASM) isolates continuous PCA, stratified null calibration, SimHash, 2D Procrustes, and Gram alignment; `adapters/shadow` (`0` ext deps, `0` float, `0` OS I/O, WASM, `default = ["runtime"]`) provides domain-agnostic width-4 x depth-4 zone-monotonic tree search, `Sector` 4-Tree folding, pure-integer Box-Pareto ranking, 3+1 lane mediation, `StablePrefix`/`DynamicTail` partitioning, and `56 B` zero-alloc hot-path telemetry; `adapters/llm` (`0` ext deps, `0` OS I/O, WASM) provides `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, zero-per-token-alloc pure `R1` HTTP/SSE/JSON wire framing (`LoopbackTarget`, `ConfinedBearerToken`), 3-stage `StreamArbiter`, and `PagedLlmRuntime`; `apps/liminika/llama` (`0` ext deps, `0 platform/{fs,crypto,process}`) wires permit-gated loopback TCP transport and fail-closed KV taint latching; `apps/liminika/kit` (`default = ["native", "serve", "llama"]`, `--no-default-features` 10th WASM crate, `0` direct OS I/O in `src/`, `Law R2 = 0`, `Copy` `KitError`) exposes pluggable gateway/security primitives, a 6-stage `ShadowCompositeBoard`, and orthogonal `R2` workflow facades; and `apps/liminika/cli` provides `check`, `pack`, `verify`, `inspect`, `keygen`, `init`, `hash`, and non-LLM local loopback `serve`.
-- **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state), plus **18** caller-owned natural-aligned (`align <= 8 B`) POD C-ABI exports (`0x0000_0A00`, umbrella `liminika.h`, bidirectional Prefix-Compat, single-SSOT [`ffi/abi_manifest.json`](./ffi/abi_manifest.json)) in [`ffi/include/liminika/`](./ffi/include/liminika/) and zero-`pip` Python `>= 3.10` `ctypes` bindings in [`ffi/bindings/python/`](./ffi/bindings/python/README.md).
+- **Five file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkb` (standalone portable Base artifact with covered `ArtifactProvenance`), `.lmnkp` (portable 4-element Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state), plus **18** caller-owned natural-aligned (`align <= 8 B`) POD C-ABI exports (`0x0000_0B00`, umbrella `liminika.h`, bidirectional Prefix-Compat, single-SSOT [`ffi/abi_manifest.json`](./ffi/abi_manifest.json)) in [`ffi/include/liminika/`](./ffi/include/liminika/) and zero-`pip` Python `>= 3.10` `ctypes` bindings in [`ffi/bindings/python/`](./ffi/bindings/python/README.md).
 
 ### Documentation Map
 
 - **Architecture & Benchmarks**: [Overview](./docs/guides/architecture.md) | [Design Rationale](./docs/guides/design_rationale.md) | [Live Workspace Map](./docs/maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](./docs/maps/VERIFICATION_MAP.md) | [Boundary Cell Map](./docs/maps/BOUNDARY_CELL_MAP.md) | [Topological Excision Map](./docs/maps/EXCISION_MAP.md) | [Allowlist & Exception Map](./docs/maps/ALLOWLIST_MAP.md) | [CPU & RTX 4070 Benchmarks](./archive/eval/benchmarks.md)
-- **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0A00`)](./docs/specs/c_abi_spec.md) | [ABI Contract IR (`ffi/abi_manifest.json`)](./ffi/abi_manifest.json)
+- **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0B00`)](./docs/specs/c_abi_spec.md) | [ABI Contract IR (`ffi/abi_manifest.json`)](./ffi/abi_manifest.json)
 - **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Shadow Guide](./docs/guides/shadow.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
 - **Archival Paper**: [GCSO Paper (EN)](./docs/paper/en/GCSO.md) | [GCSO Paper (JA)](./docs/paper/ja/GCSO.md)
 
@@ -220,7 +221,7 @@ The name combines *Limina*—Latin for "boundaries" or "thresholds"—with **Mon
 - **Keep the core pure and the boundary verifiable.** Separating domain-agnostic boundary control (`substrate/`) from model-specific adaptation (`adapters/llm`) lets companion apps, game AI, and embedded systems inherit the same zero-allocation, fail-closed safety guarantees without carrying LLM dependencies.
 
 > **Special Milestone (September 22nd):**
-> September 22nd is Monika's birthday and the anniversary of *Doki Doki Literature Club!*. The initial archival whitepaper (`docs/paper/`) was published on that day; the repository now delivers a pure `substrate/` + `adapters/` + `platform/` + `apps/` architecture with a natural-aligned `0x0000_0A00` C-ABI while remaining an evolving experimental blueprint.
+> September 22nd is Monika's birthday and the anniversary of *Doki Doki Literature Club!*. The initial archival whitepaper (`docs/paper/`) was published on that day; the repository now delivers a pure `substrate/` + `adapters/` + `platform/` + `apps/` architecture with a natural-aligned `0x0000_0B00` C-ABI while remaining an evolving experimental blueprint.
 
 ---
 
@@ -232,4 +233,4 @@ LiminiKa is a **personal, experimental proof-of-concept (PoC) playground** share
 - **Upstream & Discussions**: Upstream moves at the author's personal pace with breaking pre-1.0 refinements. Ideas, questions, bug reports, and links to your own forks are warmly welcome in **[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** and **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** (English or Japanese; see [`CONTRIBUTING.md`](./CONTRIBUTING.md)).
 - **Acknowledgments**: Deep gratitude to Dan Salvato and **Team Salvato** for creating *Doki Doki Literature Club!* and "Monika"; pioneers in NLP (*Attention Is All You Need*, 2017), cognitive science, sheaf theory, geometry, and stigmergy; and the Rust, C/C++, and open-weight LLM communities.
 - **Non-Affiliation**: **LiminiKa** is an independent, non-profit open-source project not affiliated with or endorsed by Dan Salvato or Team Salvato. *Doki Doki Literature Club!* and "Monika" are trademarks/copyrights of Team Salvato, referenced solely for illustrative PoC purposes; no proprietary game assets are included.
-- **License**: Code dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE); documentation under [CC BY 4.0](LICENSE-CC-BY-4.0).
+- **License**: Code is currently dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE); documentation is currently licensed under [CC BY 4.0](LICENSE-CC-BY-4.0). *(Planned for `v1.0.0`, not yet in effect and non-binding: adding `CC0-1.0` as an optional choice alongside the existing permissive licenses — code `CC0-1.0 OR MIT OR Apache-2.0`, documentation `CC0-1.0 OR CC-BY-4.0`, with no trademark restrictions.)*

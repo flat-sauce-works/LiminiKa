@@ -215,6 +215,53 @@ pub struct PublicHostAxisSnapshot {
     pub ram_total_mib: Option<u32>,
 }
 
+/// Physical safety-margin free-memory floor (`2,048 MiB`) at or above which accelerator memory
+/// headroom reports nominal `Q7_UNIT` (`128`), avoiding false contraction on healthy loaded
+/// workloads while staying independent of hardware model names.
+pub const VRAM_NOMINAL_FREE_MIB: u32 = 2_048;
+
+/// Physical safety-margin critical free-memory floor (`512 MiB`) at or below which accelerator
+/// memory headroom drops to `0` to prevent driver/WDDM spill thrashing.
+pub const VRAM_CRITICAL_FREE_MIB: u32 = 512;
+
+/// Pure-integer physical safety-margin projection mapping anonymous free/total accelerator memory
+/// in MiB onto Q0.7 headroom (`0..=128`) without hardware-specific model tiers.
+///
+/// Uses `nominal_free = min(VRAM_NOMINAL_FREE_MIB, total_mib / 2)` and
+/// `critical_free = min(VRAM_CRITICAL_FREE_MIB, nominal_free / 2)` so large and small devices
+/// alike stay nominal while sufficient spill margin remains (`>= 2,048 MiB`) and contract cleanly
+/// when free memory enters the spill danger band (`< ~1.1 GiB` for `tight_headroom_q7 = 48`).
+#[inline]
+#[must_use]
+pub const fn derive_vram_headroom_q7(vram_free_mib: u32, vram_total_mib: u32) -> u8 {
+    if vram_total_mib == 0 {
+        return 0;
+    }
+    let half_total = vram_total_mib / 2;
+    let nominal_raw = if half_total < VRAM_NOMINAL_FREE_MIB {
+        half_total
+    } else {
+        VRAM_NOMINAL_FREE_MIB
+    };
+    let nominal_free = if nominal_raw == 0 { 1 } else { nominal_raw };
+    let half_nominal = nominal_free / 2;
+    let critical_free = if half_nominal < VRAM_CRITICAL_FREE_MIB {
+        half_nominal
+    } else {
+        VRAM_CRITICAL_FREE_MIB
+    };
+    if vram_free_mib >= nominal_free {
+        return 128;
+    }
+    if vram_free_mib <= critical_free {
+        return 0;
+    }
+    let span = nominal_free - critical_free;
+    let above = vram_free_mib - critical_free;
+    let scaled = ((above as u64) * 128) / (span as u64);
+    if scaled > 128 { 128 } else { scaled as u8 }
+}
+
 impl PublicHostAxisSnapshot {
     /// Validates all bounded Q0.7 members fail-closed (`0..=128`).
     ///
@@ -235,8 +282,30 @@ impl PublicHostAxisSnapshot {
         Ok(())
     }
 
-    /// Returns `true` when at least one headroom, pressure, ceiling, or `BoundSummary` control
-    /// input is populated.
+    /// Resolves the authoritative Q0.7 headroom reading from this snapshot:
+    /// - `ceiling_or_fault == true` -> `Some(0)`
+    /// - Explicit `observed_headroom_q7` -> `Some(hr)`
+    /// - Otherwise, if `(vram_used_mib, vram_total_mib)` are populated with `total > 0` ->
+    ///   [`derive_vram_headroom_q7`] over `total.saturating_sub(used)`.
+    #[inline]
+    #[must_use]
+    pub const fn effective_headroom_q7(&self) -> Option<u8> {
+        if self.ceiling_or_fault {
+            return Some(0);
+        }
+        if let Some(hr) = self.observed_headroom_q7 {
+            return Some(hr);
+        }
+        if let (Some(used), Some(total)) = (self.vram_used_mib, self.vram_total_mib)
+            && total > 0
+        {
+            return Some(derive_vram_headroom_q7(total.saturating_sub(used), total));
+        }
+        None
+    }
+
+    /// Returns `true` when at least one headroom, pressure, ceiling, VRAM margin, or
+    /// `BoundSummary` control input is populated.
     #[inline]
     #[must_use]
     pub const fn has_control_signal(&self) -> bool {
@@ -244,6 +313,11 @@ impl PublicHostAxisSnapshot {
             || self.any_observed_pressure
             || self.ceiling_or_fault
             || self.bound_summary.is_some()
+            || (self.vram_used_mib.is_some()
+                && match self.vram_total_mib {
+                    Some(total) => total > 0,
+                    None => false,
+                })
     }
 }
 
@@ -591,3 +665,86 @@ const _: () = {
     assert_send_sync::<CompositeTurnOutcome>();
     assert_send_sync::<BoardStateSnapshot>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shadow::control::ShadowCompositeBoard;
+    use liminika_shadow::NullContextProvider;
+
+    #[test]
+    fn vram_headroom_curve_keeps_healthy_margin_nominal_and_contracts_on_real_crunch() {
+        assert_eq!(derive_vram_headroom_q7(3_600, 12_282), 128);
+        assert_eq!(derive_vram_headroom_q7(2_048, 12_282), 128);
+        assert!(
+            derive_vram_headroom_q7(1_536, 12_282) > ExpansionPolicy::DEFAULT.tight_headroom_q7
+        );
+        assert!(
+            derive_vram_headroom_q7(1_024, 12_282) <= ExpansionPolicy::DEFAULT.tight_headroom_q7
+        );
+        assert!(
+            derive_vram_headroom_q7(768, 12_282) <= ExpansionPolicy::DEFAULT.tight_headroom_q7 / 2
+        );
+        assert_eq!(derive_vram_headroom_q7(512, 12_282), 0);
+        assert_eq!(derive_vram_headroom_q7(0, 12_282), 0);
+        assert_eq!(derive_vram_headroom_q7(1_024, 2_048), 128);
+        assert_eq!(derive_vram_headroom_q7(512, 2_048), 0);
+
+        // Board budget derivation via VRAM MiB alone (without explicit observed_headroom_q7):
+        // healthy 8.4/12.3 GiB workload stays nominal (0% contraction), while 11.3/12.3 GiB
+        // (~1.0 GiB free) contracts cleanly and 11.8/12.3 GiB (<=512 MiB free) hits severe 1x1.
+        let mut board = ShadowCompositeBoard::new(
+            ExpansionPolicy::DEFAULT,
+            ShadowAblationStage::FullTreeSearch,
+        )
+        .expect("board");
+
+        let nominal_req = CompositeTurnRequest {
+            ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
+            host_axis: Some(PublicHostAxisSnapshot {
+                vram_used_mib: Some(8_400),
+                vram_total_mib: Some(12_282),
+                ..PublicHostAxisSnapshot::default()
+            }),
+            ..CompositeTurnRequest::default()
+        };
+        let out_nom = board
+            .step_public(&nominal_req, &NullContextProvider)
+            .expect("nominal");
+        assert!(!out_nom.pressure_contracted());
+        assert!(!out_nom.budget_contracted());
+        assert_eq!(out_nom.effective_plan.expand_width_cap(), 4);
+
+        let crunch_req = CompositeTurnRequest {
+            ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
+            host_axis: Some(PublicHostAxisSnapshot {
+                vram_used_mib: Some(11_258),
+                vram_total_mib: Some(12_282),
+                ..PublicHostAxisSnapshot::default()
+            }),
+            ..CompositeTurnRequest::default()
+        };
+        let out_crunch = board
+            .step_public(&crunch_req, &NullContextProvider)
+            .expect("crunch");
+        assert!(out_crunch.pressure_contracted());
+        assert!(out_crunch.budget_contracted());
+        assert_eq!(out_crunch.effective_plan.expand_width_cap(), 2);
+
+        let spill_req = CompositeTurnRequest {
+            ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
+            host_axis: Some(PublicHostAxisSnapshot {
+                vram_used_mib: Some(11_800),
+                vram_total_mib: Some(12_282),
+                ..PublicHostAxisSnapshot::default()
+            }),
+            ..CompositeTurnRequest::default()
+        };
+        let out_spill = board
+            .step_public(&spill_req, &NullContextProvider)
+            .expect("spill");
+        assert!(out_spill.pressure_contracted());
+        assert_eq!(out_spill.effective_plan.expand_width_cap(), 1);
+        assert_eq!(out_spill.effective_plan.expand_depth_cap(), 1);
+    }
+}

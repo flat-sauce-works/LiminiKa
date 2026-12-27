@@ -18,7 +18,7 @@
 //! - [`framing`]: Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`)
 //!   unifying `integrity.lmnkhash`, `signature.lmnksig`, `LMNK 0xFF01`/`0xFF02`, `LMSL`, and `LMR2`.
 //! - [`integrity_codec`]: Pure `R1` canonical cryptographic integrity transcript framing over
-//!   [`StateSealCipher`], [`SignatureVerifier`], and [`SigningKeyPort`].
+//!   [`DigestPort`], [`SignatureVerifierPort`], and [`SigningKeyPort`].
 //! - [`state_io`]: Pure `R1` inner `.lmnkl` container codec (`encode_lmnkl_with_port` /
 //!   `decode_lmnkl_for_space_with_port`).
 //! - [`seal`]: Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, `KeyWrap[2]`, 4 KiB
@@ -27,13 +27,21 @@
 //!   predicate, and fail-closed [`audit_blueprint`] SSOT producing [`AuditedBlueprint`].
 //! - [`spec_compiler`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
 //!   [`AuditedBlueprint`].
-//! - [`package`]: Pure `R1` PKZIP Store-only `.lmnkp` package builder and verifier.
-//! - [`trace_codec`]: Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`) trace codec.
+//! - [`base_artifact`]: Domain-agnostic standalone `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`)
+//!   portable container codec and two-axis verification.
+//! - [`provenance`]: Policy-neutral covered [`ArtifactProvenance`] (`SECTION_KIND_PROVENANCE = 4`)
+//!   and caller admission policy traits.
+//! - [`package`]: Pure `R1` PKZIP Store-only 4-element `.lmnkp` package builder and verifier.
+//! - [`trace_codec`]: Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`,
+//!   `0x0400..=0x0404`) trace and chained-segment codec.
+//! - [`trace_shadow_codec`]: Pure `R1` `0x0403` width-4 public shadow ingress skeleton codec.
 //! - [`replay_codec`]: Pure `R1` independent-magic `LMR2` AEAD Level-2 replay snapshot codec.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Domain-agnostic standalone `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`) container codec.
+pub mod base_artifact;
 /// Static graph blueprint types, CRC32 digests, and fail-closed `audit_blueprint` SSOT.
 pub mod blueprint;
 /// Runtime wall-clock, two-axis absence clock, and broker duration primitives.
@@ -48,6 +56,8 @@ pub mod package;
 pub mod path_policy;
 /// Pure `R1` abstract capability ports, affine permits, and `Copy` zero-`String` error types.
 pub mod ports;
+/// Policy-neutral `SECTION_KIND_PROVENANCE = 4` descriptor and caller admission policy boundary.
+pub mod provenance;
 /// Pure `R1` independent-magic `LMR2` two-tier DEK-wrap AEAD Level-2 replay snapshot codec.
 pub mod replay_codec;
 /// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, 36-state `SealedSlotPipeline`).
@@ -69,17 +79,20 @@ mod zip_codec;
 /// memory/capacity utilization and latency/compute utilization).
 pub const RUNTIME_BOUND_AXES: usize = 2;
 
-/// Universal 4-extension model: portable UTF-8 boundary blueprint extension (`"lmnk"`).
+/// Universal storage matrix: portable UTF-8 boundary blueprint extension (`"lmnk"`).
 pub const EXT_BLUEPRINT: &str = "lmnk";
-/// Universal 4-extension model: local-only dormant state extension (`"lmnkl"`).
+/// Universal storage matrix: local-only dormant state extension (`"lmnkl"`).
 pub const EXT_LOCAL_STATE: &str = "lmnkl";
-/// Universal 4-extension model: local disposable executor cache extension (`"lmnkc"`).
+/// Universal storage matrix: local disposable executor cache extension (`"lmnkc"`).
 pub const EXT_CACHE: &str = "lmnkc";
-/// Universal 4-extension model: portable boundary-validated package extension (`"lmnkp"`).
+/// Universal storage matrix: portable boundary-validated package extension (`"lmnkp"`).
 pub const EXT_PACKAGE: &str = "lmnkp";
+/// Universal storage matrix: portable domain-agnostic standalone base artifact extension (`"lmnkb"`).
+pub const EXT_BASE: &str = "lmnkb";
 
-pub use liminika_spec::SpecDocument;
+pub use liminika_spec::{LMNK_SPEC_MAX_IDENT_LEN, SpecDocument};
 
+pub use self::base_artifact::*;
 pub use self::blueprint::*;
 pub use self::clock::*;
 pub use self::framing::*;
@@ -87,6 +100,7 @@ pub use self::integrity_codec::*;
 pub use self::package::*;
 pub use self::path_policy::*;
 pub use self::ports::*;
+pub use self::provenance::*;
 pub use self::seal::*;
 pub use self::spec_compiler::*;
 pub use self::state_io::*;

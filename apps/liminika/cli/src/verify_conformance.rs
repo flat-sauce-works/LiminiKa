@@ -148,7 +148,14 @@ pub fn parse_verify_conformance_args(raw_args: &[String]) -> Result<CliCommand, 
                 }
                 steps = Some(parsed);
             }
-            "--json" => json = true,
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `verify --conformance`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             "--pubkey" | "--simulate" | "--map" => {
                 return Err(CliError::Usage(format!(

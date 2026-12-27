@@ -151,7 +151,7 @@ pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, String> {
 
 /// Writes a 32-byte raw Ed25519 verifying public key to `path`.
 pub fn save_verifying_key_file(vk: VerifyingPublicKey, path: &Path) -> Result<(), String> {
-    write_atomic_local_file(path, vk.as_bytes(), true, &OsNonceSource)
+    write_atomic_local_file(path, vk.as_slice(), true, &OsNonceSource)
         .map_err(|e| format!("save verifying key: {e}"))
 }
 

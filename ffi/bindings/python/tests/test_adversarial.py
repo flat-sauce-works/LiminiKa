@@ -259,17 +259,17 @@ class TestPythonFfiAdversarial(unittest.TestCase):
     # Pillar 1: Cross-version Prefix-Compat & asymmetric handshake
     # -----------------------------------------------------------------------
     def test_pillar1_prefix_compat_and_asymmetric_handshake(self) -> None:
-        self.assertTrue(_abi.is_abi_compatible(0x00000A00, 0x00000A00))
-        self.assertTrue(_abi.is_abi_compatible(0x00000A00, 0x00000A99))
-        self.assertFalse(_abi.is_abi_compatible(0x00000A00, 0x00000900))
-        self.assertFalse(_abi.is_abi_compatible(0x00000A00, 0x00000B00))
+        self.assertTrue(_abi.is_abi_compatible(0x00000B00, 0x00000B00))
+        self.assertTrue(_abi.is_abi_compatible(0x00000B00, 0x00000B99))
+        self.assertFalse(_abi.is_abi_compatible(0x00000B00, 0x00000A00))
+        self.assertFalse(_abi.is_abi_compatible(0x00000B00, 0x00000C00))
         self.assertTrue(_abi.is_abi_compatible(0x00010100, 0x00010000))
         self.assertFalse(_abi.is_abi_compatible(0x00010000, 0x00010100))
         self.assertFalse(_abi.is_abi_compatible(0x00020000, 0x00010000))
         self.assertFalse(_abi.is_abi_compatible(0x00010000, 0x00020000))
 
         self.assertEqual(self.lib.lmnk_abi_version_hex(), _abi.LMNK_ABI_VERSION_HEX)
-        self.assertEqual(self.lib.lmnk_abi_version_string(), b"0.10.0")
+        self.assertEqual(self.lib.lmnk_abi_version_string(), b"0.11.0")
 
         # Output Prefix-Compat on lmnk_abi_info_t (min-1, exact, +1, +64, +256, +257)
         ExtOut = _make_extended_type(_abi.LmnkAbiInfo, 264)
@@ -348,7 +348,7 @@ class TestPythonFfiAdversarial(unittest.TestCase):
         # 1..3: Handshake + status_to_string incl. PANIC_CAUGHT and unknown codes
         self.assertEqual(self.lib.lmnk_abi_version_hex(), _abi.LMNK_ABI_VERSION_HEX)
         tested.add("lmnk_abi_version_hex")
-        self.assertEqual(self.lib.lmnk_abi_version_string(), b"0.10.0")
+        self.assertEqual(self.lib.lmnk_abi_version_string(), b"0.11.0")
         tested.add("lmnk_abi_version_string")
         self.assertEqual(
             self.lib.lmnk_status_to_string(_abi.LMNK_ERR_PANIC_CAUGHT),
@@ -712,11 +712,21 @@ class TestPythonFfiAdversarial(unittest.TestCase):
             LMNK_CONTAINER_PROFILE_STATE,
             LMNK_CONTAINER_FLAG_SNAPSHOT,
             [
-                (LMNK_SECTION_KERNEL_STATE, nul_payload),
                 (LMNK_SECTION_TRACE_BANK, b"\x00" * 24),
+                (LMNK_SECTION_KERNEL_STATE, nul_payload),
                 (LMNK_SECTION_CONTENT_HASH, bytes(range(32))),
             ],
         )
+        # Strict ascending section ordering rejects descending kind pairs fail-closed.
+        with self.assertRaises(LmnkBoundaryError):
+            self.codec.write(
+                LMNK_CONTAINER_PROFILE_STATE,
+                LMNK_CONTAINER_FLAG_SNAPSHOT,
+                [
+                    (LMNK_SECTION_KERNEL_STATE, nul_payload),
+                    (LMNK_SECTION_TRACE_BANK, b"\x00" * 24),
+                ],
+            )
         rep = self.codec.verify(blob)
         self.assertEqual(rep.section_count, 3)
         sec = self.codec.find_section(blob, LMNK_SECTION_KERNEL_STATE)
@@ -979,7 +989,7 @@ class TestPythonFfiAdversarial(unittest.TestCase):
             ShadowBranch(Lacuna.INTERIOR, cost="10")  # type: ignore[arg-type]
         with self.assertRaises(OverflowError):
             self.codec.write(
-                LMNK_CONTAINER_PROFILE_STATE, 0, [], timestamp_epoch_sec=1 << 64
+                LMNK_CONTAINER_PROFILE_STATE, 0, [], domain_tag=1 << 64
             )
         with self.assertRaises(ValueError):
             self.arbiter.select_public([ShadowBranch(Lacuna.INTERIOR)] * 5)
@@ -1025,8 +1035,8 @@ class TestPythonFfiAdversarial(unittest.TestCase):
                     LMNK_CONTAINER_PROFILE_STATE,
                     LMNK_CONTAINER_FLAG_SNAPSHOT,
                     [
-                        (LMNK_SECTION_KERNEL_STATE, ephemeral_a),
                         (LMNK_SECTION_TRACE_BANK, ephemeral_b),
+                        (LMNK_SECTION_KERNEL_STATE, ephemeral_a),
                     ],
                 )
                 self.assertEqual(self.codec.find_section(blob, LMNK_SECTION_TRACE_BANK).payload, ephemeral_b)

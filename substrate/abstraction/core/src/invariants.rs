@@ -11,15 +11,17 @@
 
 use liminika_liminal::ATOMIC_FRAME_BYTES;
 pub use liminika_liminal::{
-    CONTAINER_ALIGN, CONTAINER_ALIGN_MASK, CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL,
+    CONTAINER_ALIGN, CONTAINER_ALIGN_MASK, CONTAINER_DOMAIN_TAG_CORE,
+    CONTAINER_DOMAIN_TAG_FORK_MIN, CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL,
     CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_FORMAT_VERSION,
-    CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS,
+    CONTAINER_FORMAT_VERSION_MAJOR, CONTAINER_FORMAT_VERSION_MINOR, CONTAINER_HEADER_BYTES,
+    CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS, CONTAINER_PROFILE_BASE,
     CONTAINER_PROFILE_CACHE, CONTAINER_PROFILE_FORK_MIN, CONTAINER_PROFILE_STATE,
     CONTAINER_PROFILE_TRACE, CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE,
     CONTAINER_SIGNATURE_BYTES, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SECTION_ENTRY_BYTES,
     SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, SECTION_NS_SECURITY_MIN,
-    SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES, VECTOR_LEN,
+    SECTION_KIND_PROVENANCE, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK,
+    SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES, VECTOR_LEN,
 };
 
 // ===================================================================
@@ -80,8 +82,8 @@ pub const HDR_OFF_FLAGS: usize = 12;
 /// Header byte offset of `total_size` (`16`).
 pub const HDR_OFF_TOTAL_SIZE: usize = 16;
 
-/// Header byte offset of `timestamp_epoch_sec` (`24`).
-pub const HDR_OFF_TIMESTAMP: usize = 24;
+/// Header byte offset of `domain_tag` (`24`).
+pub const HDR_OFF_DOMAIN_TAG: usize = 24;
 
 /// Header byte offset of `profile_kind` (`32`).
 pub const HDR_OFF_PROFILE_KIND: usize = 32;
@@ -158,3 +160,99 @@ pub const POD_SIZE_BOUND_SUMMARY: usize = 8;
 
 /// Sentinel slot index indicating no trace slot matched (`0xFFFF`).
 pub const NO_SLOT_INDEX: u16 = u16::MAX;
+
+// ===================================================================
+// 5. PQ-Bounded Verification Port & Canonical Transcript Invariants
+// ===================================================================
+
+/// Canonical wire scheme code for BLAKE3 (`1`; `2..=0x7F` future official, `0x80..=0xFF` fork).
+pub const HASH_SCHEME_BLAKE3: u8 = 1;
+
+/// Canonical wire scheme code for Ed25519 (`1`; `2..=0x7F` future official, `0x80..=0xFF` fork).
+pub const SIG_SCHEME_ED25519: u8 = 1;
+
+/// Canonical wire scheme code for XChaCha20-Poly1305 (`1`; `2..=0x7FFF` future official,
+/// `0x8000..=0xFFFF` fork).
+pub const AEAD_SCHEME_XCHACHA20_POLY1305: u16 = 1;
+
+/// Exact raw digest payload byte length for BLAKE3 (`32`).
+pub const BLAKE3_DIGEST_BYTES: usize = 32;
+
+/// Exact verifying public key byte length for Ed25519 (`32`).
+pub const ED25519_PUBLIC_KEY_BYTES: usize = 32;
+
+/// Exact detached signature byte length for Ed25519 (`64`).
+pub const ED25519_SIGNATURE_BYTES: usize = 64;
+
+/// Exact symmetric key byte length for XChaCha20-Poly1305 (`32`).
+pub const XCHACHA20_KEY_BYTES: usize = 32;
+
+/// Exact nonce byte length for XChaCha20-Poly1305 (`24`).
+pub const XCHACHA20_NONCE_BYTES: usize = 24;
+
+/// Exact detached authentication tag byte length for XChaCha20-Poly1305 (`16`).
+pub const XCHACHA20_TAG_BYTES: usize = 16;
+
+/// Hard upper bound on any hash digest payload (`128 B`, post-quantum ready).
+pub const MAX_HASH_BYTES: usize = 128;
+
+/// Hard upper bound on any verifying public key payload (`2,592 B`, post-quantum ML-DSA-87 ready).
+pub const MAX_PUBLIC_KEY_BYTES: usize = 2_592;
+
+/// Hard upper bound on any detached signature payload (`4,691 B`, post-quantum ML-DSA-87 ready).
+pub const MAX_SIGNATURE_BYTES: usize = 4_691;
+
+/// Hard upper bound on any symmetric AEAD key payload (`64 B`).
+pub const MAX_AEAD_KEY_BYTES: usize = 64;
+
+/// Hard upper bound on any symmetric AEAD nonce payload (`32 B`).
+pub const MAX_AEAD_NONCE_BYTES: usize = 32;
+
+/// Hard upper bound on any symmetric AEAD authentication tag payload (`64 B`).
+pub const MAX_AEAD_TAG_BYTES: usize = 64;
+
+/// Domain separation prefix for canonical `LMNK-V2` container content hashes (`13 B`).
+pub const CANONICAL_CONTAINER_HASH_DOMAIN: &[u8] = b"LMNK-V2-HASH\0";
+
+/// Domain separation prefix for canonical `LMNK-V2` container signature transcripts (`12 B`).
+pub const CANONICAL_CONTAINER_SIG_DOMAIN: &[u8] = b"LMNK-V2-SIG\0";
+
+/// Byte width of one canonical per-section transcript header `(kind: u16, flags: u16, len: u64)`.
+pub const CANONICAL_SEC_HDR_BYTES: usize = U16_BYTES + U16_BYTES + U64_BYTES;
+
+/// Byte width of the canonical container hash transcript prefix (`domain || scheme_u16 || hdr[0..60]`).
+pub const CANONICAL_HASH_PREFIX_BYTES: usize =
+    CANONICAL_CONTAINER_HASH_DOMAIN.len() + U16_BYTES + CONTAINER_HEADER_CRC_SPAN;
+
+/// Number of chunks emitted per non-security section (`header + payload = 2`).
+pub const CANONICAL_CHUNKS_PER_SECTION: usize = 2;
+
+/// Maximum stack-allocated chunk slice length for canonical container hashing (`1 + 32 * 2 = 65`).
+pub const CANONICAL_MAX_NON_SECURITY_CHUNKS: usize =
+    1 + (MAX_CONTAINER_SECTIONS as usize) * CANONICAL_CHUNKS_PER_SECTION;
+
+/// Fixed prefix byte length of a canonical `LMNK-V2` signature transcript before `digest`.
+pub const CANONICAL_SIG_TRANSCRIPT_FIXED_BYTES: usize = CANONICAL_CONTAINER_SIG_DOMAIN.len()
+    + U32_BYTES
+    + U64_BYTES
+    + U16_BYTES
+    + U32_BYTES
+    + U16_BYTES
+    + U16_BYTES
+    + U32_BYTES;
+
+/// Maximum encoded byte length of a canonical `LMNK-V2` signature transcript (`192 B`, sized for
+/// up to [`MAX_HASH_BYTES`] = `128 B` digests with zero heap allocation).
+pub const CANONICAL_SIG_TRANSCRIPT_MAX_BYTES: usize = 192;
+
+const _: () = {
+    assert!(
+        CANONICAL_SIG_TRANSCRIPT_FIXED_BYTES + MAX_HASH_BYTES <= CANONICAL_SIG_TRANSCRIPT_MAX_BYTES
+    );
+    assert!(MAX_HASH_BYTES >= BLAKE3_DIGEST_BYTES);
+    assert!(MAX_PUBLIC_KEY_BYTES >= ED25519_PUBLIC_KEY_BYTES);
+    assert!(MAX_SIGNATURE_BYTES >= ED25519_SIGNATURE_BYTES);
+    assert!(MAX_AEAD_KEY_BYTES >= XCHACHA20_KEY_BYTES);
+    assert!(MAX_AEAD_NONCE_BYTES >= XCHACHA20_NONCE_BYTES);
+    assert!(MAX_AEAD_TAG_BYTES >= XCHACHA20_TAG_BYTES);
+};

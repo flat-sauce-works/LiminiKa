@@ -30,7 +30,8 @@ use liminika_kit::{
     verify_board_level1_replay,
 };
 use liminika_llama::{
-    LlamaSidecarClient, LoopbackTarget, SidecarClientConfig, TcpLoopbackTransport, WireDialect,
+    LlamaSidecarClient, LoopbackTarget, SidecarClientConfig, StopSequences, TcpLoopbackTransport,
+    WireDialect,
 };
 use liminika_llm::confinement::PublicText;
 use liminika_llm::diagnostics::{CoalescingEventRing, LatencyPressureConfig};
@@ -41,7 +42,7 @@ use liminika_runtime::{
     StaticTelemetrySource, StepBudget, StepRequest, WallClockSec, compile_spec_to_blueprint,
     default_runtime_bounds, default_runtime_residual, escape_json,
 };
-use liminika_shadow::{ExpansionPolicy, NullContextProvider};
+use liminika_shadow::{ExpansionPolicy, ExternalScoreSlot, NullContextProvider};
 use liminika_spec::parse_and_validate_lmnk;
 
 const DRIVER_BLUEPRINT: &str = r#"// name: bench_driver.lmnk
@@ -160,9 +161,23 @@ impl JVal {
         }
     }
 
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     fn as_arr(&self) -> Option<&[JVal]> {
         match self {
             Self::Arr(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_obj(&self) -> Option<&BTreeMap<String, JVal>> {
+        match self {
+            Self::Obj(m) => Some(m),
             _ => None,
         }
     }
@@ -572,6 +587,9 @@ impl DriverSession {
         if let Some(seed) = opt_u32(obj, "seed")? {
             input.request.seed = Some(seed);
         }
+        if let Some(stops) = parse_stop_sequences(obj, "stop")? {
+            input.request.stop = stops;
+        }
         if let Some(code) = opt_u64(obj, "ablation_stage")? {
             let stage = u8::try_from(code)
                 .ok()
@@ -599,8 +617,23 @@ impl DriverSession {
         if let Some(ts) = opt_u64(obj, "now_unix_sec")? {
             input.now_unix_sec = ts;
         }
+        if let Some(score) = parse_external_score(obj, "root_external_score")? {
+            input.root_external_score = score;
+        }
         parse_branch_costs(obj, "depth1_costs", &mut input.depth1_branches)?;
         parse_branch_costs(obj, "depth2_costs", &mut input.depth2_branches)?;
+        parse_branch_external_deltas(obj, "depth1_external_deltas", &mut input.depth1_branches)?;
+        parse_branch_external_deltas(obj, "depth2_external_deltas", &mut input.depth2_branches)?;
+        parse_branch_contexts(
+            obj,
+            "depth1_branch_contexts",
+            &mut input.depth1_branch_contexts,
+        )?;
+        parse_branch_contexts(
+            obj,
+            "depth2_branch_contexts",
+            &mut input.depth2_branch_contexts,
+        )?;
 
         let host_axis = parse_host_axis(obj)?;
         input.host_axis = host_axis;
@@ -784,11 +817,109 @@ fn parse_branch_costs(
         return Err(format!("too_many_{key}"));
     }
     for (idx, item) in arr.iter().enumerate() {
+        if matches!(item, JVal::Null) {
+            continue;
+        }
         let n = item.as_u64().ok_or_else(|| format!("invalid_{key}"))?;
         let cost = u32::try_from(n).map_err(|_| format!("overflow_{key}"))?;
         dst[idx] = Some(CompositeBranchInput::interior(cost));
     }
     Ok(())
+}
+
+fn parse_branch_external_deltas(
+    obj: &BTreeMap<String, JVal>,
+    key: &str,
+    dst: &mut [Option<CompositeBranchInput>; 4],
+) -> Result<(), String> {
+    let arr = match obj.get(key) {
+        None | Some(JVal::Null) => return Ok(()),
+        Some(v) => v.as_arr().ok_or_else(|| format!("invalid_{key}"))?,
+    };
+    if arr.len() > 4 {
+        return Err(format!("too_many_{key}"));
+    }
+    for (idx, item) in arr.iter().enumerate() {
+        if matches!(item, JVal::Null) {
+            continue;
+        }
+        let delta_i64 = item.as_i64().ok_or_else(|| format!("invalid_{key}"))?;
+        let delta = i32::try_from(delta_i64).map_err(|_| format!("overflow_{key}"))?;
+        let branch = dst[idx]
+            .as_mut()
+            .ok_or_else(|| format!("missing_branch_for_{key}"))?;
+        branch.external_score = ExternalScoreSlot {
+            delta_cost: delta,
+            confidence_q7: 128,
+            signal_tag: (idx as u16) + 1,
+        };
+    }
+    Ok(())
+}
+
+fn parse_branch_contexts(
+    obj: &BTreeMap<String, JVal>,
+    key: &str,
+    dst: &mut [Option<ShadowLaneFragment>; 4],
+) -> Result<(), String> {
+    let arr = match obj.get(key) {
+        None | Some(JVal::Null) => return Ok(()),
+        Some(v) => v.as_arr().ok_or_else(|| format!("invalid_{key}"))?,
+    };
+    if arr.len() > 4 {
+        return Err(format!("too_many_{key}"));
+    }
+    for (idx, item) in arr.iter().enumerate() {
+        if matches!(item, JVal::Null) {
+            continue;
+        }
+        let raw = item.as_str().ok_or_else(|| format!("invalid_{key}"))?;
+        dst[idx] = Some(ShadowLaneFragment::parse_public(raw).map_err(|e| format!("{e:?}"))?);
+    }
+    Ok(())
+}
+
+fn parse_external_score(
+    obj: &BTreeMap<String, JVal>,
+    key: &str,
+) -> Result<Option<ExternalScoreSlot>, String> {
+    let map = match obj.get(key) {
+        None | Some(JVal::Null) => return Ok(None),
+        Some(v) => v.as_obj().ok_or_else(|| format!("invalid_{key}"))?,
+    };
+    let delta_i64 = match map.get("delta_cost") {
+        None | Some(JVal::Null) => 0i64,
+        Some(v) => v.as_i64().ok_or_else(|| format!("invalid_{key}"))?,
+    };
+    let delta_cost = i32::try_from(delta_i64).map_err(|_| format!("overflow_{key}"))?;
+    let confidence_q7 = opt_u8(map, "confidence_q7")?.unwrap_or(128);
+    if confidence_q7 > 128 {
+        return Err(format!("overflow_{key}_confidence"));
+    }
+    let signal_tag = opt_u16(map, "signal_tag")?.unwrap_or(1);
+    Ok(Some(ExternalScoreSlot {
+        delta_cost,
+        confidence_q7,
+        signal_tag,
+    }))
+}
+
+fn parse_stop_sequences(
+    obj: &BTreeMap<String, JVal>,
+    key: &str,
+) -> Result<Option<StopSequences>, String> {
+    let arr = match obj.get(key) {
+        None | Some(JVal::Null) => return Ok(None),
+        Some(v) => v.as_arr().ok_or_else(|| format!("invalid_{key}"))?,
+    };
+    let mut seqs = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| format!("invalid_{key}"))?;
+        seqs.push(s.to_string());
+    }
+    StopSequences::try_new(seqs)
+        .map(Some)
+        .map_err(|e| format!("{e:?}"))
 }
 
 fn parse_host_axis(obj: &BTreeMap<String, JVal>) -> Result<Option<PublicHostAxisSnapshot>, String> {

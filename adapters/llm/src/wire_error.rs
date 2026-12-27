@@ -239,13 +239,75 @@ impl WireDialect {
     }
 }
 
-/// Validated numeric loopback IP address (`0 std::net` value representation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LoopbackHostAddr {
-    /// IPv4 loopback address (`octets[0] == 127`).
+enum LoopbackHostAddrInner {
     V4([u8; 4]),
-    /// IPv6 loopback address (`::1`).
-    V6([u8; 16]),
+    V6,
+}
+
+/// Sealed, validated numeric loopback IP address (`0 std::net` value representation).
+///
+/// External callers cannot construct non-loopback IPv4 or IPv6 addresses:
+///
+/// ```compile_fail,E0599
+/// use liminika_llm::wire_error::LoopbackHostAddr;
+///
+/// let _bad = LoopbackHostAddr::V4([8, 8, 8, 8]);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LoopbackHostAddr {
+    inner: LoopbackHostAddrInner,
+}
+
+impl LoopbackHostAddr {
+    /// Constructs a validated `127.x.y.z` loopback host address (`octets[0] == 127`).
+    ///
+    /// # Errors
+    /// Returns [`WireProtocolError::InvalidTarget`] when `octets[0] != 127`.
+    #[inline]
+    pub const fn from_ipv4_octets(octets: [u8; 4]) -> Result<Self, WireProtocolError> {
+        if octets[0] != 127 {
+            return Err(WireProtocolError::InvalidTarget);
+        }
+        Ok(Self {
+            inner: LoopbackHostAddrInner::V4(octets),
+        })
+    }
+
+    /// Constructs the canonical `127.0.0.1` IPv4 loopback address.
+    #[inline]
+    #[must_use]
+    pub const fn ipv4_localhost() -> Self {
+        Self {
+            inner: LoopbackHostAddrInner::V4([127, 0, 0, 1]),
+        }
+    }
+
+    /// Constructs the canonical `::1` IPv6 loopback address.
+    #[inline]
+    #[must_use]
+    pub const fn ipv6_loopback() -> Self {
+        Self {
+            inner: LoopbackHostAddrInner::V6,
+        }
+    }
+
+    /// Returns the IPv4 octets when this host is `127.x.y.z`, or `None` for `::1`.
+    #[inline]
+    #[must_use]
+    pub const fn ipv4_octets(self) -> Option<[u8; 4]> {
+        match self.inner {
+            LoopbackHostAddrInner::V4(octets) => Some(octets),
+            LoopbackHostAddrInner::V6 => None,
+        }
+    }
+
+    /// Returns `true` when this host is IPv6 loopback (`::1`).
+    #[inline]
+    #[must_use]
+    pub const fn is_ipv6(self) -> bool {
+        matches!(self.inner, LoopbackHostAddrInner::V6)
+    }
 }
 
 /// Pure `R1` verified numeric loopback target (`127.0.0.0/8` or `[::1]` with non-zero port).
@@ -275,13 +337,13 @@ impl LoopbackTarget {
     /// Returns [`WireProtocolError::InvalidTarget`] when `octets[0] != 127` or `port == 0`.
     #[inline]
     pub const fn from_ipv4_octets(octets: [u8; 4], port: u16) -> Result<Self, WireProtocolError> {
-        if octets[0] != 127 || port == 0 {
+        if port == 0 {
             return Err(WireProtocolError::InvalidTarget);
         }
-        Ok(Self {
-            host: LoopbackHostAddr::V4(octets),
-            port,
-        })
+        let Ok(host) = LoopbackHostAddr::from_ipv4_octets(octets) else {
+            return Err(WireProtocolError::InvalidTarget);
+        };
+        Ok(Self { host, port })
     }
 
     /// Constructs a validated `[::1]:<port>` target (`port != 0`).
@@ -294,7 +356,7 @@ impl LoopbackTarget {
             return Err(WireProtocolError::InvalidTarget);
         }
         Ok(Self {
-            host: LoopbackHostAddr::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            host: LoopbackHostAddr::ipv6_loopback(),
             port,
         })
     }
@@ -321,9 +383,9 @@ impl LoopbackTarget {
                 return Err(WireProtocolError::InvalidTarget);
             };
             let port = parse_nonzero_port(port_part)?;
-            let v6 = parse_ipv6_loopback_literal(ip_part)?;
+            let _ = parse_ipv6_loopback_literal(ip_part)?;
             return Ok(Self {
-                host: LoopbackHostAddr::V6(v6),
+                host: LoopbackHostAddr::ipv6_loopback(),
                 port,
             });
         }
@@ -336,10 +398,8 @@ impl LoopbackTarget {
         }
         let port = parse_nonzero_port(port_part)?;
         let v4 = parse_ipv4_loopback_literal(ip_part)?;
-        Ok(Self {
-            host: LoopbackHostAddr::V4(v4),
-            port,
-        })
+        let host = LoopbackHostAddr::from_ipv4_octets(v4)?;
+        Ok(Self { host, port })
     }
 
     /// Returns the validated numeric loopback host address.
@@ -359,9 +419,9 @@ impl LoopbackTarget {
     /// Formats the canonical HTTP/1.1 `Host` header value (`127.0.0.1:8080` or `[::1]:8080`).
     #[must_use]
     pub fn host_header_value(self) -> String {
-        match self.host {
-            LoopbackHostAddr::V4([a, b, c, d]) => format!("{a}.{b}.{c}.{d}:{}", self.port),
-            LoopbackHostAddr::V6(_) => format!("[::1]:{}", self.port),
+        match self.host.ipv4_octets() {
+            Some([a, b, c, d]) => format!("{a}.{b}.{c}.{d}:{}", self.port),
+            None => format!("[::1]:{}", self.port),
         }
     }
 }
@@ -432,12 +492,20 @@ mod tests {
     #[test]
     fn loopback_target_validates_strict_numeric_loopback_and_formats_all_wire_errors() {
         let v4 = LoopbackTarget::parse_numeric_loopback("127.0.0.1:8080").expect("v4");
-        assert_eq!(v4.host(), LoopbackHostAddr::V4([127, 0, 0, 1]));
+        assert_eq!(v4.host(), LoopbackHostAddr::ipv4_localhost());
+        assert_eq!(v4.host().ipv4_octets(), Some([127, 0, 0, 1]));
+        assert!(!v4.host().is_ipv6());
+        assert_eq!(
+            LoopbackHostAddr::from_ipv4_octets([8, 8, 8, 8]),
+            Err(WireProtocolError::InvalidTarget)
+        );
         assert_eq!(v4.port(), 8080);
         assert_eq!(v4.host_header_value(), "127.0.0.1:8080");
         assert_eq!(format!("{v4}"), "127.0.0.1:8080");
 
         let v6 = LoopbackTarget::parse_numeric_loopback("[::1]:9090").expect("v6");
+        assert!(v6.host().is_ipv6());
+        assert_eq!(v6.host().ipv4_octets(), None);
         assert_eq!(v6.port(), 9090);
         assert_eq!(v6.host_header_value(), "[::1]:9090");
 

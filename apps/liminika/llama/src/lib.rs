@@ -6,9 +6,9 @@
 //!
 //! Pure HTTP/SSE/JSON framing, request confinement, and 3-stage `StreamArbiter` live in
 //! `adapters/llm` (`liminika-llm`, `--no-default-features`, WASM-compatible) and are re-exported
-//! here alongside thin `R2` loopback TCP transport (`platform/net`), verified process launch
-//! (`platform/process`), and KV taint-latched sidecar orchestration (`0 std::net`, `0 std::fs`,
-//! `0 platform/fs`, `0 platform/crypto`, `0 unsafe`).
+//! here alongside thin `R2` loopback TCP transport (`platform/net`) and KV taint-latched sidecar
+//! orchestration (`0 std::net`, `0 std::fs`, `0 platform/fs`, `0 platform/crypto`,
+//! `0 platform/process`, `0 unsafe`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -85,24 +85,24 @@ pub const fn loopback_endpoint_to_target(
     }
 }
 
-/// Safe projection from a pure `R1` [`LoopbackTarget`] to a physical [`LoopbackEndpoint`].
+/// Zero-allocation `const fn` projection from a pure `R1` [`LoopbackTarget`] to a physical
+/// [`LoopbackEndpoint`] without re-parsing or intermediate heap strings.
 ///
 /// # Errors
 /// Returns [`LlamaClientError::DisallowedEndpoint`] if physical endpoint validation rejects it.
 #[inline]
-pub fn loopback_target_to_endpoint(
+pub const fn loopback_target_to_endpoint(
     target: LoopbackTarget,
 ) -> Result<LoopbackEndpoint, LlamaClientError> {
-    match target.host() {
-        LoopbackHostAddr::V4([127, 0, 0, 1]) => {
-            LoopbackEndpoint::ipv4_loopback(target.port()).map_err(LlamaClientError::from)
-        }
-        LoopbackHostAddr::V6(_) => {
-            LoopbackEndpoint::ipv6_loopback(target.port()).map_err(LlamaClientError::from)
-        }
-        LoopbackHostAddr::V4(_) => {
-            LoopbackEndpoint::parse_numeric_loopback(&target.host_header_value())
-                .map_err(LlamaClientError::from)
-        }
+    let host = match target.host().ipv4_octets() {
+        Some(octets) => match LoopbackHost::from_ipv4_octets(octets) {
+            Ok(h) => h,
+            Err(_) => return Err(LlamaClientError::DisallowedEndpoint),
+        },
+        None => LoopbackHost::ipv6_loopback(),
+    };
+    match LoopbackEndpoint::from_host_and_port(host, target.port()) {
+        Ok(ep) => Ok(ep),
+        Err(_) => Err(LlamaClientError::DisallowedEndpoint),
     }
 }

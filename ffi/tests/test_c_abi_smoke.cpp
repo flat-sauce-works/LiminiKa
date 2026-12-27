@@ -4,7 +4,7 @@
 /**
  * @file test_c_abi_smoke.cpp
  * @brief End-to-end C++20 ABI layout, parity, natural-alignment, Prefix-Compat, and adversarial
- *        verification for LiminiKa v0.10.0 (`0x00000A00`, 18 `extern "C"` exports, 36 PODs, 100%
+ *        verification for LiminiKa v0.11.0 (`0x00000B00`, 18 `extern "C"` exports, 36 PODs, 100%
  *        sizeof/alignof/offsetof coverage).
  */
 
@@ -19,18 +19,24 @@
 // ---------------------------------------------------------------------------
 // Compile-time layout, alignment & offsetof parity assertions (all 36 PODs)
 // ---------------------------------------------------------------------------
-static_assert(LMNK_ABI_VERSION_HEX == 0x00000A00U);
+static_assert(LMNK_ABI_VERSION_HEX == 0x00000B00U);
 static_assert(LMNK_ABI_COMPAT_MASK == 0xFFFF0000U);
-static_assert(LMNK_ABI_IS_COMPATIBLE(0x00000A00U, 0x00000A00U));
-static_assert(LMNK_ABI_IS_COMPATIBLE(0x00000A00U, 0x00000A05U));
-static_assert(!LMNK_ABI_IS_COMPATIBLE(0x00000A00U, 0x00000900U));
-static_assert(!LMNK_ABI_IS_COMPATIBLE(0x00000A00U, 0x00000B00U));
+static_assert(LMNK_ABI_IS_COMPATIBLE(0x00000B00U, 0x00000B00U));
+static_assert(LMNK_ABI_IS_COMPATIBLE(0x00000B00U, 0x00000B05U));
+static_assert(!LMNK_ABI_IS_COMPATIBLE(0x00000B00U, 0x00000A00U));
+static_assert(!LMNK_ABI_IS_COMPATIBLE(0x00000B00U, 0x00000C00U));
 static_assert(LMNK_ABI_IS_COMPATIBLE(0x00010302U, 0x00010000U));
 static_assert(LMNK_ABI_IS_COMPATIBLE(0x00010302U, 0x000103FFU));
 static_assert(!LMNK_ABI_IS_COMPATIBLE(0x00010302U, 0x00010400U));
 static_assert(!LMNK_ABI_IS_COMPATIBLE(0x00010302U, 0x00020000U));
-static_assert(LMNK_CONTAINER_FORMAT_VERSION == 0x00000A00U);
+static_assert(LMNK_CONTAINER_FORMAT_VERSION_MAJOR == 0U);
+static_assert(LMNK_CONTAINER_FORMAT_VERSION_MINOR == 2U);
+static_assert(LMNK_CONTAINER_FORMAT_VERSION == 0x00000200U);
+static_assert(LMNK_CONTAINER_FORMAT_VERSION < 0x00010000U);
+static_assert(LMNK_ABI_VERSION_HEX < 0x00010000U);
 static_assert(LMNK_CONTAINER_PROFILE_TRACE == 3U);
+static_assert(LMNK_CONTAINER_PROFILE_BASE == 4U);
+static_assert(LMNK_SECTION_PROVENANCE == 4U);
 static_assert(LMNK_CPLUSPLUS >= 202002L);
 static_assert(noexcept(lmnk_abi_version_hex()));
 static_assert(lmnk_abi_info_init().struct_size == 64U);
@@ -380,7 +386,7 @@ static_assert(offsetof(lmnk_container_write_params_t, container_flags) == 4U);
 static_assert(offsetof(lmnk_container_write_params_t, topology_crc32) == 8U);
 static_assert(offsetof(lmnk_container_write_params_t, profile_kind) == 12U);
 static_assert(offsetof(lmnk_container_write_params_t, format_minor) == 14U);
-static_assert(offsetof(lmnk_container_write_params_t, timestamp_epoch_sec) == 16U);
+static_assert(offsetof(lmnk_container_write_params_t, domain_tag) == 16U);
 static_assert(offsetof(lmnk_container_write_params_t, reserved_tail) == 24U);
 
 // 32. lmnk_container_verify_report_t
@@ -394,14 +400,13 @@ static_assert(offsetof(lmnk_container_verify_report_t, container_flags) == 16U);
 static_assert(offsetof(lmnk_container_verify_report_t, profile_kind) == 20U);
 static_assert(offsetof(lmnk_container_verify_report_t, format_minor) == 22U);
 static_assert(offsetof(lmnk_container_verify_report_t, total_size) == 24U);
-static_assert(offsetof(lmnk_container_verify_report_t, timestamp_epoch_sec) == 32U);
+static_assert(offsetof(lmnk_container_verify_report_t, domain_tag) == 32U);
 static_assert(offsetof(lmnk_container_verify_report_t, header_crc32) == 40U);
 static_assert(offsetof(lmnk_container_verify_report_t, section_table_crc32) == 44U);
 static_assert(offsetof(lmnk_container_verify_report_t, section_count) == 48U);
-static_assert(offsetof(lmnk_container_verify_report_t, header_reserved) == 50U);
-static_assert(offsetof(lmnk_container_verify_report_t, is_local) == 52U);
-static_assert(offsetof(lmnk_container_verify_report_t, is_portable) == 53U);
-static_assert(offsetof(lmnk_container_verify_report_t, reserved) == 54U);
+static_assert(offsetof(lmnk_container_verify_report_t, is_local) == 50U);
+static_assert(offsetof(lmnk_container_verify_report_t, is_portable) == 51U);
+static_assert(offsetof(lmnk_container_verify_report_t, reserved) == 52U);
 static_assert(offsetof(lmnk_container_verify_report_t, reserved_tail) == 56U);
 
 // 33. lmnk_container_section_view_t (pointer-free fixed 24 B across 32-bit and 64-bit)
@@ -846,13 +851,13 @@ void test_container() {
     wp.topology_crc32 = 0x12345678U;
     wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_STATE);
     wp.format_minor = 0U;
-    wp.timestamp_epoch_sec = 1700000000ULL;
+    wp.domain_tag = 0ULL;
 
-    // profile_kind == 0, undefined upstream 4..=0x7FFF fail closed; format_minor != 0 returns
+    // profile_kind == 0, undefined upstream 5..=0x7FFF fail closed; format_minor != 0 returns
     // VERSION_MISMATCH.
     lmnk_container_write_params_t bad_wp = wp;
     size_t required = 0U;
-    const uint16_t bad_profiles[4] = {0U, 4U, 5U, 0x7FFFU};
+    const uint16_t bad_profiles[4] = {0U, 5U, 6U, 0x7FFFU};
     for (size_t i = 0U; i < 4U; ++i) {
         bad_wp.profile_kind = bad_profiles[i];
         LMNK_CHECK(lmnk_container_write(&bad_wp, sections, 2U, nullptr, 0U, &required) ==
@@ -897,11 +902,12 @@ void test_container() {
     LMNK_CHECK(rep.version == LMNK_CONTAINER_FORMAT_VERSION);
     LMNK_CHECK(rep.profile_kind == LMNK_CONTAINER_PROFILE_STATE);
     LMNK_CHECK(rep.format_minor == 0U);
-    LMNK_CHECK(rep.header_reserved == 0U);
+    LMNK_CHECK(rep.domain_tag == 0ULL);
     LMNK_CHECK(rep.section_count == 2U);
     LMNK_CHECK(rep.section_table_crc32 != 0U);
     LMNK_CHECK(rep.total_size == written);
-    LMNK_CHECK(rep.reserved[0] == 0U && rep.reserved[1] == 0U && rep.reserved_tail == 0ULL);
+    LMNK_CHECK(rep.reserved[0] == 0U && rep.reserved[1] == 0U && rep.reserved[2] == 0U &&
+               rep.reserved[3] == 0U && rep.reserved_tail == 0ULL);
 
     lmnk_container_section_view_t view = lmnk_container_section_view_init();
     LMNK_CHECK(lmnk_container_find_section(buf, written,
@@ -935,13 +941,17 @@ void test_container() {
     LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, buf, sizeof(buf), &written) ==
                LMNK_ERR_LOCAL_CONTAMINATION);
 
-    // Trace profile (3) round-trips cleanly; undefined profile 4 fails closed.
+    // Trace (3) and Base (4) profiles round-trip cleanly; undefined profile 5 fails closed.
     wp.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT;
     wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_TRACE);
     LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, buf, sizeof(buf), &written) == LMNK_OK);
     LMNK_CHECK(lmnk_container_verify(buf, written, &rep) == LMNK_OK);
     LMNK_CHECK(rep.profile_kind == static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_TRACE));
-    wp.profile_kind = 4U;
+    wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_BASE);
+    LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, buf, sizeof(buf), &written) == LMNK_OK);
+    LMNK_CHECK(lmnk_container_verify(buf, written, &rep) == LMNK_OK);
+    LMNK_CHECK(rep.profile_kind == static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_BASE));
+    wp.profile_kind = 5U;
     LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, buf, sizeof(buf), &written) ==
                LMNK_ERR_INVALID_ARGUMENT);
 }
@@ -1066,6 +1076,6 @@ int main() {
     test_shadow_select_best();
     test_state_banks();
     test_container();
-    std::printf("All LiminiKa v0.10.0 C++20 C-ABI smoke tests passed (18 exports, 36 PODs).\n");
+    std::printf("All LiminiKa v0.11.0 C++20 C-ABI smoke tests passed (18 exports, 36 PODs).\n");
     return 0;
 }

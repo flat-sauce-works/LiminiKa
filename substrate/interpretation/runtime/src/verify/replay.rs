@@ -16,12 +16,13 @@
 //!   [`liminika_codec::ConfinedReplaySnapshot`].
 
 use liminika_codec::{
-    ConfinedReplaySnapshot, GraphBlueprint, IngressEventKind, IngressSkeletonEntry,
-    Level1ShadowTraceBundle, Level1TraceBundle, LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES,
-    RootDomain, ShadowIngressSkeletonEntry, ShadowTraceRecord, SlotKek, StateSealCipher,
-    TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
-    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT,
-    TraceCodecError, TraceProvenanceStatus, decode_level1_shadow_trace_container,
+    AeadCipherPort, ConfinedReplaySnapshot, DigestPort, GraphBlueprint, IngressEventKind,
+    IngressSkeletonEntry, Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle,
+    LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES, RootDomain, ShadowIngressSkeletonEntry,
+    ShadowTraceRecord, SlotKek, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED,
+    TRACE_FLAG_FAULT_ISOLATED, TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE,
+    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT, TraceCodecError, TraceProvenanceStatus,
+    decode_level1_chained_segment_container, decode_level1_shadow_trace_container,
     load_level2_replay_blob, root_domain_from_code, shadow_status_from_code,
 };
 use liminika_kernel::{KernelInput, StepBudget};
@@ -40,12 +41,16 @@ const REPLAY_LRU_CAPACITY: usize = 32;
 /// Outcome of a deterministic Level-1 skeleton replay run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Level1ReplayReport {
-    /// `true` iff every replayed [`ShadowTraceRecord`] matched the baseline container bit-for-bit
-    /// and the recorded ingress history was complete from genesis (`!ingress_history_wrapped`).
+    /// `true` iff every replayed [`ShadowTraceRecord`] matched the baseline container bit-for-bit,
+    /// the recorded ingress history was complete from genesis (`!ingress_history_wrapped`), and no
+    /// `CriticalChannel` overflow or `RoutineChannel` coalescing discrepancy occurred.
     pub deterministic_match: bool,
     /// `true` iff the source `TraceHeader` signaled `TRACE_HEADER_FLAG_INGRESS_WRAPPED`, meaning
     /// earliest ingress steps were evicted by ring wrap-around before export.
     pub ingress_history_wrapped: bool,
+    /// `true` iff either baseline or replay saturated `CriticalChannel` (`> 32` critical records),
+    /// preventing complete bit-exact verification of dropped critical records (fail-closed).
+    pub critical_overflow_detected: bool,
     /// Verified structural `public_base_crc32` of the replayed topology.
     pub public_base_crc32: u32,
     /// Authenticated BLAKE3 digest of the Level-1 `LMNK` trace container.
@@ -58,6 +63,36 @@ pub struct Level1ReplayReport {
     pub derivations: Vec<DerivationStep>,
     /// First divergence coordinate between baseline and replayed records (or first anomalous
     /// parent provenance cell when comparing against a clean baseline).
+    pub first_divergence: Option<FirstDivergenceCell>,
+}
+
+/// Outcome of a continuous multi-segment hash-chained Level-1 replay run across `N` segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainedSegmentReplayReport {
+    /// `true` iff every segment matched bit-for-bit over one continuous [`Runtime`] with zero
+    /// ring wrap, zero `CriticalChannel` overflow, and zero `RoutineChannel` coalescing loss.
+    pub deterministic_match: bool,
+    /// Total number of chained segments verified and replayed.
+    pub segments_replayed: usize,
+    /// Total number of ingress steps replayed across all segments.
+    pub total_steps_replayed: usize,
+    /// Explicit `lru_capacity` used on the continuous replay [`Runtime`].
+    pub lru_capacity: usize,
+    /// `true` iff any segment signaled `TRACE_HEADER_FLAG_INGRESS_WRAPPED`.
+    pub ingress_history_wrapped: bool,
+    /// `true` iff any baseline or replayed segment saturated `CriticalChannel`.
+    pub critical_overflow_detected: bool,
+    /// `true` iff any baseline or replayed segment dropped `RoutineChannel` records.
+    pub routine_coalescing_detected: bool,
+    /// Verified structural `public_base_crc32` common across all segments.
+    pub public_base_crc32: u32,
+    /// Canonical `0xFF01` BLAKE3 digest of the final segment in the chain.
+    pub final_segment_blake3: [u8; 32],
+    /// Verified per-segment canonical `0xFF01` BLAKE3 digests in sequential order.
+    pub segment_digests: Vec<[u8; 32]>,
+    /// First diverging segment index, if any.
+    pub first_diverging_segment: Option<usize>,
+    /// First divergence coordinate across all replayed segments, if any.
     pub first_divergence: Option<FirstDivergenceCell>,
 }
 
@@ -412,22 +447,42 @@ fn execute_replay_step(
     execute_ingress_entry(rt, &step.ingress, telemetry)
 }
 
+pub(crate) struct ReplayStepsOutput {
+    pub(crate) records: Vec<ShadowTraceRecord>,
+    pub(crate) derivations: Vec<DerivationStep>,
+    pub(crate) critical_overflow_count: u64,
+    pub(crate) routine_coalesced_count: u64,
+}
+
 pub(crate) fn replay_level1_steps_internal(
     bp: &GraphBlueprint,
     steps: &[Level1ReplayStep],
     decay_unit_sec: DecayUnitSec,
 ) -> Result<(Vec<ShadowTraceRecord>, Vec<DerivationStep>), VerifyError> {
+    let out = replay_level1_steps_with_lru(bp, steps, decay_unit_sec, REPLAY_LRU_CAPACITY)?;
+    Ok((out.records, out.derivations))
+}
+
+pub(crate) fn replay_level1_steps_with_lru(
+    bp: &GraphBlueprint,
+    steps: &[Level1ReplayStep],
+    decay_unit_sec: DecayUnitSec,
+    lru_capacity: usize,
+) -> Result<ReplayStepsOutput, VerifyError> {
     if steps.is_empty() {
         return Err(VerifyError::EmptyIngress);
     }
     if steps.len() > MAX_LEVEL1_INGRESS_ENTRIES {
         return Err(VerifyError::StepLimitExceeded);
     }
+    if lru_capacity == 0 {
+        return Err(VerifyError::SegmentChainBroken);
+    }
     let origin = WallClockSec::new(steps[0].ingress.now_unix_sec.saturating_sub(5));
     let mut rt = Runtime::new(
         bp,
         Box::new(NoopStateStore::new()),
-        REPLAY_LRU_CAPACITY,
+        lru_capacity,
         decay_unit_sec,
         origin,
     )?;
@@ -436,12 +491,51 @@ pub(crate) fn replay_level1_steps_internal(
     for step in steps {
         derivations.push(execute_replay_step(&mut rt, step, &telemetry));
     }
-    Ok((rt.public_trace_store().snapshot_records(), derivations))
+    Ok(ReplayStepsOutput {
+        records: rt.public_trace_store().snapshot_records(),
+        derivations,
+        critical_overflow_count: rt.public_trace_store().critical_overflow_count(),
+        routine_coalesced_count: rt.public_trace_store().routine_coalesced_count(),
+    })
+}
+
+pub(crate) fn replay_step_segments_continuous(
+    bp: &GraphBlueprint,
+    segment_steps: &[&[Level1ReplayStep]],
+    decay_unit_sec: DecayUnitSec,
+    lru_capacity: usize,
+) -> Result<(Vec<ShadowTraceRecord>, Vec<DerivationStep>), VerifyError> {
+    let first_step = segment_steps
+        .iter()
+        .find_map(|seg| seg.first())
+        .ok_or(VerifyError::EmptyIngress)?;
+    if lru_capacity == 0 {
+        return Err(VerifyError::SegmentChainBroken);
+    }
+    let origin = WallClockSec::new(first_step.ingress.now_unix_sec.saturating_sub(5));
+    let mut rt = Runtime::new(
+        bp,
+        Box::new(NoopStateStore::new()),
+        lru_capacity,
+        decay_unit_sec,
+        origin,
+    )?;
+    let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
+    let mut all_records = Vec::new();
+    let mut all_derivations = Vec::new();
+    for seg in segment_steps {
+        for step in *seg {
+            all_derivations.push(execute_replay_step(&mut rt, step, &telemetry));
+        }
+        all_records.extend(rt.public_trace_store().snapshot_records());
+        rt.clear_public_segment_window_for_replay();
+    }
+    Ok((all_records, all_derivations))
 }
 
 /// Decodes a BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container and replays
 /// its ingress skeleton (`0x0402` and optional `0x0403` width-4 public shadow ingress)
-/// deterministically offline over `bp`.
+/// deterministically offline over `bp` using the default replay LRU capacity (`32`).
 ///
 /// # Errors
 /// Returns [`VerifyError`] on integrity/container failure, `public_base_crc32` mismatch, empty
@@ -449,10 +543,29 @@ pub(crate) fn replay_level1_steps_internal(
 pub fn replay_level1_skeleton(
     bp: &GraphBlueprint,
     l1_bytes: &[u8],
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
+) -> Result<Level1ReplayReport, VerifyError> {
+    replay_level1_skeleton_with_lru(bp, l1_bytes, REPLAY_LRU_CAPACITY, digest_port)
+}
+
+/// Decodes a BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container and replays
+/// its ingress skeleton offline over `bp` with an explicit `lru_capacity`.
+///
+/// Fails closed (`deterministic_match = false`, `critical_overflow_detected = true`) whenever
+/// either baseline or replay saturates `CriticalChannel` (`> 32` critical records), sealing the
+/// silent drop blind spot.
+///
+/// # Errors
+/// Returns [`VerifyError`] on integrity/container failure, invalid `lru_capacity`,
+/// `public_base_crc32` mismatch, empty ingress, step ceiling overflow, or runtime error.
+pub fn replay_level1_skeleton_with_lru(
+    bp: &GraphBlueprint,
+    l1_bytes: &[u8],
+    lru_capacity: usize,
+    digest_port: &dyn DigestPort,
 ) -> Result<Level1ReplayReport, VerifyError> {
     let (bundle, l1_digest) =
-        decode_level1_shadow_trace_container(l1_bytes, cipher).map_err(|e| match e {
+        decode_level1_shadow_trace_container(l1_bytes, digest_port).map_err(|e| match e {
             TraceCodecError::LimitExceeded => VerifyError::StepLimitExceeded,
             other => VerifyError::TraceCodec(other),
         })?;
@@ -475,18 +588,199 @@ pub fn replay_level1_skeleton(
     let steps = Level1ReplayStep::from_bundle(&bundle)?;
     let decay_unit = DecayUnitSec::new(bundle.decay_unit_sec);
     let ingress_history_wrapped = (bundle.header_flags & TRACE_HEADER_FLAG_INGRESS_WRAPPED) != 0;
-    let (replayed_records, derivations) = replay_level1_steps_internal(bp, &steps, decay_unit)?;
-    let first_divergence = find_first_divergence_cell(&bundle.base.records, &replayed_records);
-    let deterministic_match = first_divergence.is_none() && !ingress_history_wrapped;
+    let run = replay_level1_steps_with_lru(bp, &steps, decay_unit, lru_capacity)?;
+    let first_divergence = find_first_divergence_cell(&bundle.base.records, &run.records);
+    let critical_overflow_detected =
+        bundle.base.critical_overflow_count > 0 || run.critical_overflow_count > 0;
+    let routine_count_mismatch = bundle.base.routine_coalesced_count != run.routine_coalesced_count;
+    let deterministic_match = first_divergence.is_none()
+        && !ingress_history_wrapped
+        && !critical_overflow_detected
+        && !routine_count_mismatch;
 
     Ok(Level1ReplayReport {
         deterministic_match,
         ingress_history_wrapped,
+        critical_overflow_detected,
         public_base_crc32: observed_crc,
         level1_blake3: l1_digest,
         steps_replayed: steps.len(),
-        replayed_records,
-        derivations,
+        replayed_records: run.records,
+        derivations: run.derivations,
+        first_divergence,
+    })
+}
+
+pub(crate) struct DecodedChainedSegment {
+    pub(crate) bundle: Level1ChainedSegmentBundle,
+    pub(crate) steps: Vec<Level1ReplayStep>,
+    pub(crate) digest: [u8; 32],
+}
+
+pub(crate) fn decode_and_verify_segment_chain(
+    bp: &GraphBlueprint,
+    segments: &[&[u8]],
+    digest_port: &dyn DigestPort,
+) -> Result<(u32, DecayUnitSec, Vec<DecodedChainedSegment>), VerifyError> {
+    if segments.is_empty() {
+        return Err(VerifyError::EmptyIngress);
+    }
+    let graph = TopologyGraph::from_blueprint(bp).map_err(RuntimeError::from)?;
+    let observed_crc = graph.public_base_crc32();
+
+    let mut decoded = Vec::with_capacity(segments.len());
+    let mut expected_step = 0u64;
+    let mut prev_digest = [0u8; 32];
+    let mut expected_decay: Option<u32> = None;
+
+    for (idx, seg_bytes) in segments.iter().enumerate() {
+        let (bundle, seg_digest) = decode_level1_chained_segment_container(seg_bytes, digest_port)
+            .map_err(|e| match e {
+                TraceCodecError::LimitExceeded => VerifyError::StepLimitExceeded,
+                other => VerifyError::TraceCodec(other),
+            })?;
+        if bundle.shadow.base.ingress.is_empty() {
+            return Err(VerifyError::EmptyIngress);
+        }
+        if bundle.shadow.base.public_base_crc32 != observed_crc {
+            return Err(VerifyError::TopologyBaseMismatch {
+                expected_crc32: bundle.shadow.base.public_base_crc32,
+                observed_crc32: observed_crc,
+            });
+        }
+        let expected_seg_idx = u32::try_from(idx).map_err(|_| VerifyError::SegmentChainBroken)?;
+        if bundle.chain.segment_index != expected_seg_idx
+            || bundle.chain.start_step_index != expected_step
+            || bundle.chain.prev_segment_blake3 != prev_digest
+        {
+            return Err(VerifyError::SegmentChainBroken);
+        }
+        match expected_decay {
+            None => expected_decay = Some(bundle.shadow.decay_unit_sec),
+            Some(d) if d == bundle.shadow.decay_unit_sec => {}
+            Some(_) => return Err(VerifyError::SegmentChainBroken),
+        }
+
+        let steps = Level1ReplayStep::from_bundle(&bundle.shadow)?;
+        for (local_i, step) in steps.iter().enumerate() {
+            let want_step = expected_step
+                .checked_add(local_i as u64)
+                .ok_or(VerifyError::SegmentChainBroken)?;
+            if step.ingress.step_index != want_step {
+                return Err(VerifyError::SegmentChainBroken);
+            }
+        }
+        expected_step = expected_step
+            .checked_add(steps.len() as u64)
+            .ok_or(VerifyError::SegmentChainBroken)?;
+        prev_digest = seg_digest;
+        decoded.push(DecodedChainedSegment {
+            bundle,
+            steps,
+            digest: seg_digest,
+        });
+    }
+
+    Ok((
+        observed_crc,
+        DecayUnitSec::new(expected_decay.unwrap_or(0)),
+        decoded,
+    ))
+}
+
+/// Verifies hash-chain continuity across `segments` (`0x0400..=0x0404`, `0xFF01`) and replays the
+/// entire multi-segment sequence continuously over a single [`Runtime`] configured with explicit
+/// `lru_capacity`.
+///
+/// Fails closed on any segment tamper, missing segment, reorder, truncation, `start_step_index`
+/// discontinuity, `prev_segment_blake3` mismatch, `public_base_crc32` mismatch, `lru_capacity == 0`,
+/// ingress wrap, `CriticalChannel` saturation, or `RoutineChannel` coalescing loss.
+///
+/// # Errors
+/// Returns [`VerifyError`] on decode, chain continuity, topology mismatch, or runtime error.
+pub fn replay_level1_segments(
+    bp: &GraphBlueprint,
+    segments: &[&[u8]],
+    lru_capacity: usize,
+    digest_port: &dyn DigestPort,
+) -> Result<ChainedSegmentReplayReport, VerifyError> {
+    if lru_capacity == 0 {
+        return Err(VerifyError::SegmentChainBroken);
+    }
+    let (observed_crc, decay_unit, decoded) =
+        decode_and_verify_segment_chain(bp, segments, digest_port)?;
+
+    let first_step = decoded
+        .first()
+        .and_then(|s| s.steps.first())
+        .ok_or(VerifyError::EmptyIngress)?;
+    let origin = WallClockSec::new(first_step.ingress.now_unix_sec.saturating_sub(5));
+    let mut rt = Runtime::new(
+        bp,
+        Box::new(NoopStateStore::new()),
+        lru_capacity,
+        decay_unit,
+        origin,
+    )?;
+    let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
+
+    let mut total_steps = 0usize;
+    let mut any_wrapped = false;
+    let mut any_crit_ovf = false;
+    let mut any_rout_coal = false;
+    let mut first_divergence: Option<FirstDivergenceCell> = None;
+    let mut first_diverging_segment: Option<usize> = None;
+    let mut segment_digests = Vec::with_capacity(decoded.len());
+
+    for (seg_idx, seg) in decoded.iter().enumerate() {
+        segment_digests.push(seg.digest);
+        for step in &seg.steps {
+            let _ = execute_replay_step(&mut rt, step, &telemetry);
+        }
+        total_steps = total_steps.saturating_add(seg.steps.len());
+
+        let replayed_records = rt.public_trace_store().snapshot_records();
+        let replayed_crit_ovf = rt.public_trace_store().critical_overflow_count();
+        let replayed_rout_coal = rt.public_trace_store().routine_coalesced_count();
+
+        let seg_wrapped = (seg.bundle.shadow.header_flags & TRACE_HEADER_FLAG_INGRESS_WRAPPED) != 0;
+        let seg_crit_ovf =
+            seg.bundle.shadow.base.critical_overflow_count > 0 || replayed_crit_ovf > 0;
+        let seg_rout_coal = seg.bundle.shadow.base.routine_coalesced_count > 0
+            || replayed_rout_coal > 0
+            || seg.bundle.shadow.base.routine_coalesced_count != replayed_rout_coal;
+
+        any_wrapped |= seg_wrapped;
+        any_crit_ovf |= seg_crit_ovf;
+        any_rout_coal |= seg_rout_coal;
+
+        if first_divergence.is_none()
+            && let Some(cell) =
+                find_first_divergence_cell(&seg.bundle.shadow.base.records, &replayed_records)
+        {
+            first_divergence = Some(cell);
+            first_diverging_segment = Some(seg_idx);
+        }
+
+        rt.clear_public_segment_window_for_replay();
+    }
+
+    let final_segment_blake3 = segment_digests.last().copied().unwrap_or([0u8; 32]);
+    let deterministic_match =
+        first_divergence.is_none() && !any_wrapped && !any_crit_ovf && !any_rout_coal;
+
+    Ok(ChainedSegmentReplayReport {
+        deterministic_match,
+        segments_replayed: decoded.len(),
+        total_steps_replayed: total_steps,
+        lru_capacity,
+        ingress_history_wrapped: any_wrapped,
+        critical_overflow_detected: any_crit_ovf,
+        routine_coalescing_detected: any_rout_coal,
+        public_base_crc32: observed_crc,
+        final_segment_blake3,
+        segment_digests,
+        first_diverging_segment,
         first_divergence,
     })
 }
@@ -500,22 +794,25 @@ pub fn replay_level1_skeleton(
 /// # Errors
 /// Returns [`VerifyError`] on Level-1 failure, missing/corrupt Level-2 blob, wrong `SlotKek`,
 /// cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` binding mismatch.
-pub fn replay_level2_sealed_snapshot(
+pub fn replay_level2_sealed_snapshot<C>(
     bp: &GraphBlueprint,
     l1_bytes: &[u8],
     blob_store: &dyn LocalBlobStore,
     blob_key: &str,
     kek: &SlotKek,
-    cipher: &dyn StateSealCipher,
-) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), VerifyError> {
-    let l1_report = replay_level1_skeleton(bp, l1_bytes, cipher)?;
+    crypto: &C,
+) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), VerifyError>
+where
+    C: DigestPort + AeadCipherPort,
+{
+    let l1_report = replay_level1_skeleton(bp, l1_bytes, crypto)?;
     let snap = load_level2_replay_blob(
         blob_store,
         blob_key,
         l1_report.public_base_crc32,
         l1_report.level1_blake3,
         kek,
-        cipher,
+        crypto,
     )
     .map_err(|e| match e {
         liminika_codec::TraceCodecError::BindingMismatch => VerifyError::Level2BindingMismatch,
@@ -528,7 +825,7 @@ pub fn replay_level2_sealed_snapshot(
 mod tests {
     use super::*;
     use liminika_codec::{
-        CryptoError, HashAlgorithm, PageLocator, SpaceBlueprint,
+        CoreCryptoError, HashScheme, PageLocator, SpaceBlueprint,
         encode_level1_shadow_trace_container,
     };
     use liminika_kernel::{
@@ -542,12 +839,17 @@ mod tests {
 
     struct UnitReplayCipher;
 
-    impl StateSealCipher for UnitReplayCipher {
-        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-            self.digest_chunks(algo, &[data])
-        }
-
-        fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+    impl DigestPort for UnitReplayCipher {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             for chunk in chunks {
                 for &b in *chunk {
@@ -555,32 +857,10 @@ mod tests {
                     h = h.wrapping_mul(0x0000_0100_0000_01B3);
                 }
             }
-            let mut out = [0u8; 32];
-            for (i, w) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            for (i, w) in out[..32].as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 w.copy_from_slice(&h.wrapping_add(i as u64).to_le_bytes());
             }
-            out
-        }
-
-        fn seal_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-        ) -> Result<[u8; 16], CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
-        }
-
-        fn open_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-            _tag: &[u8; 16],
-        ) -> Result<(), CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
+            Ok(need)
         }
     }
 

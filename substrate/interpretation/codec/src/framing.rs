@@ -26,7 +26,15 @@
 
 use std::fmt;
 
-use liminika_core::{SECTION_KIND_CONTENT_HASH, SECTION_KIND_SIGNATURE};
+pub use liminika_core::{
+    AEAD_SCHEME_XCHACHA20_POLY1305, AeadCipherPort, AeadScheme, BLAKE3_DIGEST_BYTES,
+    CANONICAL_SIG_TRANSCRIPT_MAX_BYTES, CoreCryptoError, DigestPort, ED25519_PUBLIC_KEY_BYTES,
+    ED25519_SIGNATURE_BYTES, HASH_SCHEME_BLAKE3, HashScheme, MAX_AEAD_KEY_BYTES,
+    MAX_AEAD_NONCE_BYTES, MAX_AEAD_TAG_BYTES, MAX_HASH_BYTES, MAX_PUBLIC_KEY_BYTES,
+    MAX_SIGNATURE_BYTES, SIG_SCHEME_ED25519, SigScheme, SignatureVerifierPort, XCHACHA20_KEY_BYTES,
+    XCHACHA20_NONCE_BYTES, XCHACHA20_TAG_BYTES, digest_canonical_container,
+    digest_canonical_container_parts, encode_canonical_sig_transcript,
+};
 use liminika_liminal::{Clearance, Lacuna, Observed, Unclassified};
 
 /// Fixed byte size of the canonical [`CryptoEnvelopeHeader`] (`8 B`).
@@ -34,21 +42,6 @@ pub const CRYPTO_ENVELOPE_HEADER_BYTES: usize = 8;
 
 /// Active [`CryptoEnvelopeHeader`] wire version (`1`).
 pub const CRYPTO_ENVELOPE_VERSION_V1: u8 = 1;
-
-/// Canonical hash scheme code for BLAKE3 (`1`; `2..=0x7F` future official, `0x80..=0xFF` fork).
-pub const HASH_SCHEME_BLAKE3: u8 = 1;
-
-/// Canonical signature scheme code for Ed25519 (`1`; `2..=0x7F` future official, `0x80..=0xFF` fork).
-pub const SIG_SCHEME_ED25519: u8 = 1;
-
-/// Hard upper bound on any hash digest payload carried in [`CryptoEnvelopeHeader`] (`128 B`).
-pub const MAX_HASH_BYTES: usize = 128;
-
-/// Hard upper bound on any detached signature payload (`4,691 B`, post-quantum ML-DSA-87 ready).
-pub const MAX_SIGNATURE_BYTES: usize = 4_691;
-
-/// Hard upper bound on any verifying public key payload (`2,592 B`, post-quantum ML-DSA-87 ready).
-pub const MAX_PUBLIC_KEY_BYTES: usize = 2_592;
 
 /// Hard upper bound on self-framed sealed AEAD outer headers (`LMSL` / `LMR2`, `8,192 B`).
 pub const MAX_SEAL_HEADER_BYTES: usize = 8_192;
@@ -60,155 +53,18 @@ pub const BLAKE3_ENVELOPE_BYTES: usize = CRYPTO_ENVELOPE_HEADER_BYTES + 32;
 #[cfg(test)]
 const ED25519_ENVELOPE_BYTES: usize = CRYPTO_ENVELOPE_HEADER_BYTES + 64;
 
+/// Minimum detached AEAD tag byte length accepted for structurally valid unknown future PQ
+/// schemes (`16 B`).
+const MIN_SEAL_TAG_BYTES: usize = 16;
+
 /// Canonical `.lmnkp` archive entry name carrying the `8 B`-enveloped content hash (`40 B` BLAKE3).
 pub const ARCHIVE_ENTRY_HASH: &str = "integrity.lmnkhash";
 
 /// Canonical `.lmnkp` archive entry name carrying the `8 B`-enveloped signature (`72 B` Ed25519).
 pub const ARCHIVE_ENTRY_SIGNATURE: &str = "signature.lmnksig";
 
-/// Audited cryptographic hash scheme identifier (`Copy`, `#[repr(u8)]`).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum HashScheme {
-    /// Canonical BLAKE3 256-bit digest (`scheme_id = 1`, `32 B` payload, `40 B` envelope).
-    #[default]
-    Blake3 = HASH_SCHEME_BLAKE3,
-}
-
-impl HashScheme {
-    /// Returns the wire `scheme_id` byte (`1`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-
-    /// Maps a wire `scheme_id` byte to an active audited [`HashScheme`] (`1` only).
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            HASH_SCHEME_BLAKE3 => Some(Self::Blake3),
-            _ => None,
-        }
-    }
-
-    /// Exact raw digest payload byte length for this scheme (`32`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn digest_len(self) -> usize {
-        match self {
-            Self::Blake3 => 32,
-        }
-    }
-
-    /// Returns the paired `Lv.2` security section ID (`0xFF01`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn section_kind(self) -> u16 {
-        match self {
-            Self::Blake3 => SECTION_KIND_CONTENT_HASH,
-        }
-    }
-
-    /// Returns the canonical `.lmnkp` archive integrity entry name (`"integrity.lmnkhash"`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn archive_entry_name(self) -> &'static str {
-        match self {
-            Self::Blake3 => ARCHIVE_ENTRY_HASH,
-        }
-    }
-}
-
-impl fmt::Display for HashScheme {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Blake3 => f.write_str("blake3"),
-        }
-    }
-}
-
-/// Audited cryptographic signature scheme identifier (`Copy`, `#[repr(u8)]`).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SigScheme {
-    /// Canonical strict Ed25519 signature (`scheme_id = 1`, `64 B` signature, `32 B` public key).
-    #[default]
-    Ed25519 = SIG_SCHEME_ED25519,
-}
-
-impl SigScheme {
-    /// Returns the wire `scheme_id` byte (`1`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-
-    /// Returns the wire `scheme_id` promoted to `u16` for transcript binding.
-    #[inline(always)]
-    #[must_use]
-    pub const fn code_u16(self) -> u16 {
-        self as u16
-    }
-
-    /// Maps a wire `scheme_id` byte to an active audited [`SigScheme`] (`1` only).
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            SIG_SCHEME_ED25519 => Some(Self::Ed25519),
-            _ => None,
-        }
-    }
-
-    /// Exact raw signature byte length for this scheme (`64`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn signature_len(self) -> usize {
-        match self {
-            Self::Ed25519 => 64,
-        }
-    }
-
-    /// Exact raw verifying public key byte length for this scheme (`32`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn public_key_len(self) -> usize {
-        match self {
-            Self::Ed25519 => 32,
-        }
-    }
-
-    /// Returns the paired `Lv.2` security section ID (`0xFF02`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn section_kind(self) -> u16 {
-        match self {
-            Self::Ed25519 => SECTION_KIND_SIGNATURE,
-        }
-    }
-
-    /// Returns the canonical `.lmnkp` archive signature entry name (`"signature.lmnksig"`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn archive_entry_name(self) -> &'static str {
-        match self {
-            Self::Ed25519 => ARCHIVE_ENTRY_SIGNATURE,
-        }
-    }
-}
-
-impl fmt::Display for SigScheme {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ed25519 => f.write_str("ed25519"),
-        }
-    }
-}
-
 /// Discriminator selecting hash vs. signature rules in [`classify_crypto_envelope`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CryptoEnvelopeKind {
     /// Content hash envelope (`0xFF01` / `integrity.lmnkhash`, `<= MAX_HASH_BYTES`).
@@ -251,20 +107,26 @@ impl CryptoEnvelopeHeader {
     }
 }
 
-/// Encodes a `32 B` BLAKE3 digest into its canonical `40 B` [`CryptoEnvelopeHeader`] wire frame.
-#[inline]
-#[must_use]
-pub fn encode_hash_envelope(scheme: HashScheme, digest: &[u8; 32]) -> [u8; BLAKE3_ENVELOPE_BYTES] {
+/// Encodes a cryptographic digest slice into its canonical `8 + N` byte [`CryptoEnvelopeHeader`]
+/// wire frame (`40 B` for BLAKE3, up to `8 + MAX_HASH_BYTES` for PQ digests).
+///
+/// # Errors
+/// Returns [`FramingReject::Malformed`] if `digest.len()` disagrees with `scheme.digest_len()` or
+/// exceeds [`MAX_HASH_BYTES`].
+pub fn encode_hash_envelope(scheme: HashScheme, digest: &[u8]) -> Result<Vec<u8>, FramingReject> {
+    if digest.len() != scheme.digest_len() || digest.len() > MAX_HASH_BYTES {
+        return Err(FramingReject::Malformed);
+    }
     let hdr = CryptoEnvelopeHeader {
         envelope_version: CRYPTO_ENVELOPE_VERSION_V1,
         scheme_id: scheme.code(),
         reserved: 0,
-        payload_len: scheme.digest_len() as u32,
+        payload_len: digest.len() as u32,
     };
-    let mut out = [0u8; BLAKE3_ENVELOPE_BYTES];
-    out[0..CRYPTO_ENVELOPE_HEADER_BYTES].copy_from_slice(&hdr.encode());
-    out[CRYPTO_ENVELOPE_HEADER_BYTES..BLAKE3_ENVELOPE_BYTES].copy_from_slice(digest);
-    out
+    let mut out = Vec::with_capacity(CRYPTO_ENVELOPE_HEADER_BYTES + digest.len());
+    out.extend_from_slice(&hdr.encode());
+    out.extend_from_slice(digest);
+    Ok(out)
 }
 
 /// Encodes a detached signature slice into its canonical `8 + N` byte [`CryptoEnvelopeHeader`]
@@ -380,6 +242,7 @@ pub struct CryptoEnvelopePolicy {
 }
 
 /// Validated `Lacuna::Interior` cryptographic envelope slice unlocked via `Clearance<Observed, _>`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidatedCryptoEnvelope<'a> {
     /// Authenticated `8 B` envelope header.
@@ -389,6 +252,7 @@ pub struct ValidatedCryptoEnvelope<'a> {
 }
 
 /// Successful classification output of [`classify_crypto_envelope`].
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum CryptoEnvelopeOutcome<'a> {
     /// Optional envelope was absent (`Lacuna::Unobserved`).
@@ -525,6 +389,14 @@ pub fn classify_crypto_envelope<'a>(
 
 /// Caller policy for self-framed AEAD envelopes (`LMSL` and `LMR2`) passed to
 /// [`classify_seal_frame`].
+///
+/// Both `LMSL` and `LMR2` share an identical canonical first 16-byte wire prefix:
+/// - `@0..4`: `magic`
+/// - `@4..6`: `format_version: u16`
+/// - `@6..8`: `seal_scheme_id: u16`
+/// - `@8..10`: `header_bytes: u16` (`% 8 == 0`, `16..=MAX_SEAL_HEADER_BYTES`)
+/// - `@10..12`: flags / slot-metadata member (enforced `== 0` when `require_zero_flags == true`)
+/// - `@12..16`: `bucket_len: u32`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealFramePolicy {
     /// Expected 4-byte outer envelope magic (`b"LMSL"` or `b"LMR2"`).
@@ -535,22 +407,21 @@ pub struct SealFramePolicy {
     pub active_scheme: u16,
     /// Exact outer header byte length required for `active_scheme` (`224` for `LMSL`, `160` for `LMR2`).
     pub active_header_bytes: usize,
-    /// Byte offset of `header_bytes: u16` (`10` for `LMSL`, `8` for `LMR2`).
-    pub header_bytes_offset: usize,
-    /// Optional byte offset of `flags: u16` enforced `== 0` (`Some(10)` for `LMR2`, `None` for `LMSL`).
-    pub flags_offset: Option<usize>,
+    /// When `true`, enforces `@10..12` (`flags: u16`) strictly equal to `0` (`LMR2`).
+    pub require_zero_flags: bool,
     /// Minimum acceptable `seal_scheme_id` enforced before scheme support check.
     pub min_seal_scheme: u16,
     /// Mandatory ciphertext bucket alignment granularity (`4,096 B`).
     pub bucket_alignment: usize,
     /// Hard upper bound on ciphertext bucket bytes (`64 MiB` for `LMSL`, `4 MiB` for `LMR2`).
     pub max_bucket_bytes: usize,
-    /// Detached AEAD authentication tag byte length (`16 B`).
+    /// Detached AEAD authentication tag byte length for `active_scheme` (`16 B`).
     pub tag_bytes: usize,
 }
 
 /// Validated `Lacuna::Interior` self-framed AEAD envelope slices unlocked via
 /// `Clearance<Observed, _>`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidatedSealFrame<'a> {
     /// Verified `format_version` (`1`).
@@ -598,32 +469,16 @@ fn inspect_seal_bytes(raw: &[u8], policy: SealFramePolicy) -> SealInspect {
             found: seal_scheme_id,
         });
     }
-    let Some(hb_end) = policy.header_bytes_offset.checked_add(2) else {
-        return SealInspect::Undefined(FramingReject::Malformed);
-    };
-    let Some(hb_slice) = raw.get(policy.header_bytes_offset..hb_end) else {
-        return SealInspect::Undefined(FramingReject::Malformed);
-    };
-    let header_bytes = u16::from_le_bytes([hb_slice[0], hb_slice[1]]);
+    let header_bytes = u16::from_le_bytes([raw[8], raw[9]]);
     let header_usize = usize::from(header_bytes);
     if !(16..=MAX_SEAL_HEADER_BYTES).contains(&header_usize)
         || !header_usize.is_multiple_of(8)
-        || hb_end > header_usize
         || raw.len() < header_usize
     {
         return SealInspect::Undefined(FramingReject::Malformed);
     }
-    if let Some(flags_off) = policy.flags_offset {
-        let Some(flags_end) = flags_off.checked_add(2) else {
-            return SealInspect::Undefined(FramingReject::Malformed);
-        };
-        if flags_end > header_usize {
-            return SealInspect::Undefined(FramingReject::Malformed);
-        }
-        let Some(flags_slice) = raw.get(flags_off..flags_end) else {
-            return SealInspect::Undefined(FramingReject::Malformed);
-        };
-        let flags = u16::from_le_bytes([flags_slice[0], flags_slice[1]]);
+    if policy.require_zero_flags {
+        let flags = u16::from_le_bytes([raw[10], raw[11]]);
         if flags != 0 {
             return SealInspect::Undefined(FramingReject::Malformed);
         }
@@ -636,16 +491,22 @@ fn inspect_seal_bytes(raw: &[u8], policy: SealFramePolicy) -> SealInspect {
     {
         return SealInspect::Undefined(FramingReject::Malformed);
     }
-    let expected_total = header_usize
-        .checked_add(bucket_usize)
-        .and_then(|n| n.checked_add(policy.tag_bytes));
-    if expected_total != Some(raw.len()) {
+    let Some(payload_end) = header_usize.checked_add(bucket_usize) else {
+        return SealInspect::Undefined(FramingReject::Malformed);
+    };
+    let Some(observed_tag_len) = raw.len().checked_sub(payload_end) else {
+        return SealInspect::Undefined(FramingReject::Malformed);
+    };
+    if !(MIN_SEAL_TAG_BYTES..=MAX_AEAD_TAG_BYTES).contains(&observed_tag_len) {
         return SealInspect::Undefined(FramingReject::Malformed);
     }
+    // Classify unknown future PQ or fork-band AEAD schemes as `Lacuna::Exterior` strictly BEFORE
+    // checking active-scheme `header_bytes` and `tag_bytes` (`16 B`) so PQ schemes with 32 B / 64 B
+    // authentication tags are never misclassified as `Malformed (Undefined)`.
     if seal_scheme_id != policy.active_scheme {
         return SealInspect::Exterior(seal_scheme_id);
     }
-    if header_usize != policy.active_header_bytes {
+    if header_usize != policy.active_header_bytes || observed_tag_len != policy.tag_bytes {
         return SealInspect::Undefined(FramingReject::Malformed);
     }
     SealInspect::Interior {
@@ -723,8 +584,12 @@ mod tests {
     #[test]
     fn crypto_envelope_gate_classifies_all_four_lacuna_states() {
         let digest = [0x42u8; 32];
-        let env = encode_hash_envelope(HashScheme::Blake3, &digest);
+        let env = encode_hash_envelope(HashScheme::Blake3, &digest).expect("hash env");
         assert_eq!(env.len(), BLAKE3_ENVELOPE_BYTES);
+        assert_eq!(
+            encode_hash_envelope(HashScheme::Blake3, &[0x42u8; 16]).unwrap_err(),
+            FramingReject::Malformed
+        );
 
         let opt_policy = CryptoEnvelopePolicy {
             kind: CryptoEnvelopeKind::Hash,
@@ -818,14 +683,14 @@ mod tests {
         );
         assert_eq!(km.lacuna(), Lacuna::Undefined);
 
-        let mut bad_ver = env;
+        let mut bad_ver = env.clone();
         bad_ver[0] = 2;
         let uv =
             classify_crypto_envelope(Some(Unclassified::new(&bad_ver)), req_policy).unwrap_err();
         assert_eq!(uv, FramingReject::UnsupportedVersion(2));
         assert_eq!(uv.lacuna(), Lacuna::Undefined);
 
-        let mut trailing = env.to_vec();
+        let mut trailing = env.clone();
         trailing.push(0x00);
         assert_eq!(
             classify_crypto_envelope(Some(Unclassified::new(&trailing)), req_policy).unwrap_err(),
@@ -853,35 +718,54 @@ mod tests {
             expected_version: 1,
             active_scheme: 1,
             active_header_bytes: 160,
-            header_bytes_offset: 8,
-            flags_offset: Some(10),
+            require_zero_flags: true,
             min_seal_scheme: 1,
             bucket_alignment: 4_096,
             max_bucket_bytes: 4 * 1024 * 1024,
             tag_bytes: 16,
         };
 
-        // Future PQ expanded header (scheme=2, header_bytes=2048) -> Exterior.
-        let mut future_pq = vec![0u8; 2048 + 4096 + 16];
-        future_pq[0..4].copy_from_slice(b"LMR2");
-        future_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
-        future_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
-        future_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
-        future_pq[12..16].copy_from_slice(&4096u32.to_le_bytes());
-        let pq_err = classify_seal_frame(Unclassified::new(&future_pq), policy).unwrap_err();
-        assert_eq!(pq_err, FramingReject::UnsupportedScheme(2));
-        assert_eq!(pq_err.lacuna(), Lacuna::Exterior);
+        // Future PQ expanded header with 16 B, 32 B, and 64 B tags -> Exterior (never Malformed).
+        for pq_tag_len in [16usize, 32, MAX_AEAD_TAG_BYTES] {
+            let mut future_pq = vec![0u8; 2048 + 4096 + pq_tag_len];
+            future_pq[0..4].copy_from_slice(b"LMR2");
+            future_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
+            future_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
+            future_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
+            future_pq[12..16].copy_from_slice(&4096u32.to_le_bytes());
+            let pq_err = classify_seal_frame(Unclassified::new(&future_pq), policy).unwrap_err();
+            assert_eq!(pq_err, FramingReject::UnsupportedScheme(2));
+            assert_eq!(pq_err.lacuna(), Lacuna::Exterior);
 
-        // Fork band 0x8001 -> Exterior.
-        future_pq[6..8].copy_from_slice(&0x8001u16.to_le_bytes());
-        let fork_err = classify_seal_frame(Unclassified::new(&future_pq), policy).unwrap_err();
-        assert_eq!(fork_err, FramingReject::UnsupportedScheme(0x8001));
-        assert_eq!(fork_err.lacuna(), Lacuna::Exterior);
+            // Fork band 0x8001 -> Exterior.
+            future_pq[6..8].copy_from_slice(&0x8001u16.to_le_bytes());
+            let fork_err = classify_seal_frame(Unclassified::new(&future_pq), policy).unwrap_err();
+            assert_eq!(fork_err, FramingReject::UnsupportedScheme(0x8001));
+            assert_eq!(fork_err.lacuna(), Lacuna::Exterior);
+        }
+
+        // Future PQ with zero tag or oversized tag (> MAX_AEAD_TAG_BYTES) -> Undefined Malformed.
+        for bad_tag_len in [0usize, 15, MAX_AEAD_TAG_BYTES + 1] {
+            let mut bad_pq = vec![0u8; 2048 + 4096 + bad_tag_len];
+            bad_pq[0..4].copy_from_slice(b"LMR2");
+            bad_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
+            bad_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
+            bad_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
+            bad_pq[12..16].copy_from_slice(&4096u32.to_le_bytes());
+            let err = classify_seal_frame(Unclassified::new(&bad_pq), policy).unwrap_err();
+            assert_eq!(err, FramingReject::Malformed);
+            assert_eq!(err.lacuna(), Lacuna::Undefined);
+        }
 
         // Unaligned header_bytes (2050 % 8 != 0) -> Undefined Malformed.
-        future_pq[8..10].copy_from_slice(&2050u16.to_le_bytes());
+        let mut unaligned = vec![0u8; 2050 + 4096 + 16];
+        unaligned[0..4].copy_from_slice(b"LMR2");
+        unaligned[4..6].copy_from_slice(&1u16.to_le_bytes());
+        unaligned[6..8].copy_from_slice(&2u16.to_le_bytes());
+        unaligned[8..10].copy_from_slice(&2050u16.to_le_bytes());
+        unaligned[12..16].copy_from_slice(&4096u32.to_le_bytes());
         assert_eq!(
-            classify_seal_frame(Unclassified::new(&future_pq), policy).unwrap_err(),
+            classify_seal_frame(Unclassified::new(&unaligned), policy).unwrap_err(),
             FramingReject::Malformed
         );
 
@@ -916,34 +800,31 @@ mod tests {
         assert_eq!(frame.bucket.len(), 4096);
         assert_eq!(frame.tag.len(), 16);
 
-        // Overflowing or out-of-bounds policy offsets and zero bucket alignment fail closed
-        // without panicking.
-        for bad_policy in [
-            SealFramePolicy {
-                header_bytes_offset: usize::MAX,
-                ..policy
-            },
-            SealFramePolicy {
-                header_bytes_offset: active.len(),
-                ..policy
-            },
-            SealFramePolicy {
-                flags_offset: Some(usize::MAX),
-                ..policy
-            },
-            SealFramePolicy {
-                flags_offset: Some(160),
-                ..policy
-            },
-            SealFramePolicy {
-                bucket_alignment: 0,
-                ..policy
-            },
-        ] {
-            assert_eq!(
-                classify_seal_frame(Unclassified::new(&active), bad_policy).unwrap_err(),
-                FramingReject::Malformed
-            );
-        }
+        // Active scheme with 32 B tag (wrong for scheme 1) fails closed as Malformed.
+        let mut active_bad_tag = vec![0u8; 160 + 4096 + 32];
+        active_bad_tag[..16].copy_from_slice(&active[..16]);
+        assert_eq!(
+            classify_seal_frame(Unclassified::new(&active_bad_tag), policy).unwrap_err(),
+            FramingReject::Malformed
+        );
+
+        // Non-zero flags when require_zero_flags is true and zero bucket alignment fail closed.
+        let mut bad_flags = active.clone();
+        bad_flags[10] = 1;
+        assert_eq!(
+            classify_seal_frame(Unclassified::new(&bad_flags), policy).unwrap_err(),
+            FramingReject::Malformed
+        );
+        assert_eq!(
+            classify_seal_frame(
+                Unclassified::new(&active),
+                SealFramePolicy {
+                    bucket_alignment: 0,
+                    ..policy
+                },
+            )
+            .unwrap_err(),
+            FramingReject::Malformed
+        );
     }
 }

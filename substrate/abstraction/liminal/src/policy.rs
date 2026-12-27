@@ -32,8 +32,8 @@ pub const fn restrict_blocks_egress(restrict_mask: u8) -> bool {
 /// Compact 1-byte (`#[repr(transparent)]`) policy tag bitset attached to each port.
 ///
 /// Bits `0..4` classify dataflow and mutation hazards (`SECRET`, `UNTRUSTED_IN`, `EGRESS_SINK`,
-/// `DESTRUCTIVE`); bits `6, 7` classify protective qualifiers (`PINNED_GUARD`, `LOCAL_ONLY`), and
-/// bits `4..=5` are reserved.
+/// `DESTRUCTIVE`); bits `4..=5` classify protective qualifiers (`PINNED_GUARD`, `LOCAL_ONLY`), and
+/// bits `6..=7` are reserved.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PolicyTag(u8);
@@ -456,9 +456,9 @@ mod tests {
         assert!(rep_dest.is_vetoed() && rep_dest.tag_violation_mask() == 2);
         let guarded = destructive.union(PolicyTag::new(POLICY_TAG_PINNED_GUARD));
         assert!(eval_tag_clauses(guarded, &clauses).is_clear());
-        // Reserved PolicyTag bits (4..=5) fail TagClause::is_valid().
-        assert!(!TagClause::forbid_all(1 << 4).is_valid());
-        assert!(!TagClause::forbid_all(1 << 5).is_valid());
+        // Reserved PolicyTag bits (6..=7) fail TagClause::is_valid().
+        assert!(!TagClause::forbid_all(1 << 6).is_valid());
+        assert!(!TagClause::forbid_all(1 << 7).is_valid());
         assert!(PolicyClause::forbid_all(0b101).matches(0b111));
         assert!(!PolicyClause::disabled().matches(u16::MAX));
         assert!(PolicyClause::forbid_all(0b101).is_valid());

@@ -12,13 +12,13 @@
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(feature = "native"))]
-use liminika_runtime::{CryptoError, HashAlgorithm};
+use liminika_runtime::{CoreCryptoError, HashScheme};
 use liminika_runtime::{
-    DecayUnitSec, GraphBlueprint, MapFilter, NoopStateStore, POLICY_TAG_LOCAL_ONLY,
+    DecayUnitSec, DigestPort, GraphBlueprint, MapFilter, NoopStateStore, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_SECRET, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, Runtime, ScopeMasks, SpaceId,
-    StateSealCipher, StaticTelemetrySource, StepBudget, TxLifecycleState, WallClockSec,
-    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
-    encode_level1_shadow_trace_container, find_host_path_fragment, replay_level1_skeleton,
+    StaticTelemetrySource, StepBudget, TxLifecycleState, WallClockSec, compile_spec_to_blueprint,
+    default_runtime_bounds, default_runtime_residual, encode_level1_shadow_trace_container,
+    find_host_path_fragment, replay_level1_skeleton,
 };
 use liminika_shadow::{
     ConfinedFoldLog, ConfinedSectorTree, ConfinedShadowTree, ExpansionPolicy, ExternalScoreSlot,
@@ -155,16 +155,20 @@ impl ColdTelemetrySink for SharedMemorySink {
 struct WasmInMemoryDigestCipher;
 
 #[cfg(not(feature = "native"))]
-impl StateSealCipher for WasmInMemoryDigestCipher {
-    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-        self.digest_chunks(algo, &[data])
-    }
-
-    fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+impl DigestPort for WasmInMemoryDigestCipher {
+    fn digest_chunks(
+        &self,
+        scheme: HashScheme,
+        chunks: &[&[u8]],
+        out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let need = scheme.digest_len();
+        if out.len() < need {
+            return Err(CoreCryptoError::BufferTooSmall);
+        }
         // Pure streaming byte-fold over the concatenated chunk stream so `digest_chunks(&[a, b])`
-        // matches `digest(&[a, b].concat())` identically to BLAKE3.
-        let mut out = [0u8; 32];
-        for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        // matches `digest_chunks(&[&[a, b].concat()])` identically to BLAKE3.
+        for (lane, dst) in out[..32].as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let mut h = 0x517C_C1B7_2722_0A95u64.wrapping_add((lane as u64).wrapping_mul(0x9E37));
             for c in chunks {
                 for &b in *c {
@@ -174,32 +178,11 @@ impl StateSealCipher for WasmInMemoryDigestCipher {
             }
             dst.copy_from_slice(&h.to_le_bytes());
         }
-        out
-    }
-
-    fn seal_aead_in_place(
-        &self,
-        _key: &[u8; 32],
-        _nonce: &[u8; 24],
-        _aad: &[u8],
-        _buffer: &mut [u8],
-    ) -> Result<[u8; 16], CryptoError> {
-        Err(CryptoError::AeadAuthFailed)
-    }
-
-    fn open_aead_in_place(
-        &self,
-        _key: &[u8; 32],
-        _nonce: &[u8; 24],
-        _aad: &[u8],
-        _buffer: &mut [u8],
-        _tag: &[u8; 16],
-    ) -> Result<(), CryptoError> {
-        Err(CryptoError::AeadAuthFailed)
+        Ok(need)
     }
 }
 
-pub(super) fn level1_cipher() -> &'static dyn StateSealCipher {
+pub(super) fn level1_cipher() -> &'static dyn DigestPort {
     #[cfg(feature = "native")]
     {
         &liminika_platform_crypto::AuditedCryptoProvider
@@ -789,8 +772,20 @@ mod tests {
     fn wasm_digest_cipher_is_chunk_boundary_invariant() {
         let cipher = WasmInMemoryDigestCipher;
         let full = b"abcdef0123456789";
-        let d_one = cipher.digest(HashAlgorithm::Blake3, full);
-        let d_split = cipher.digest_chunks(HashAlgorithm::Blake3, &[b"abc", b"def0123", b"456789"]);
+        let mut d_one = [0u8; 32];
+        let mut d_split = [0u8; 32];
+        assert_eq!(
+            cipher.digest_chunks(HashScheme::Blake3, &[full], &mut d_one),
+            Ok(32)
+        );
+        assert_eq!(
+            cipher.digest_chunks(
+                HashScheme::Blake3,
+                &[b"abc", b"def0123", b"456789"],
+                &mut d_split
+            ),
+            Ok(32)
+        );
         assert_eq!(d_one, d_split);
     }
 }

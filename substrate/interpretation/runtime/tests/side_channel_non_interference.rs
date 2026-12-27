@@ -13,7 +13,7 @@ use liminika_liminal::{
     AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED,
-    ScopeFrame, TagClause, TemporalKind,
+    ScopeFrame, ScopeMasks, TagClause, TemporalKind,
 };
 use liminika_runtime::{
     AxisId, AxisReading, AxisTelemetrySource, BrokerClient, ClientId, DecayUnitSec, GraphBlueprint,
@@ -123,7 +123,11 @@ fn make_space(
 
 fn nominal_portable_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b0010, 0b0011, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0010,
+        read: 0b0011,
+        write: 0,
+    });
     inp.observations[0] = PortObservation {
         locality_sig: sig,
         pressure_q15: 0,
@@ -155,7 +159,11 @@ fn nominal_portable_input(sig: u32) -> KernelInput {
 
 fn secret_tension_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b0001, 0b0011, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0001,
+        read: 0b0011,
+        write: 0,
+    });
     inp.observations[0] = PortObservation {
         locality_sig: sig,
         pressure_q15: 0,
@@ -352,7 +360,11 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
     // (port 1) while requesting write to EGRESS_SINK (port 3). Because port 2 receives secret
     // telemetry from local_latch, TAINTED_EGRESS_TRIAD and RESTRICT_NO_EGRESS must veto egress.
     let mut egress_inp = nominal_portable_input(0x1122_3344);
-    egress_inp.scope = ScopeFrame::new(0b0010, 0b0011, 0b1000);
+    egress_inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0010,
+        read: 0b0011,
+        write: 0b1000,
+    });
     egress_inp.observations[3] = PortObservation {
         locality_sig: 0x1122_3344,
         pressure_q15: 0,

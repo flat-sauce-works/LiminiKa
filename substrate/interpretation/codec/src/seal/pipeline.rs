@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
+use crate::framing::{AeadCipherPort, DigestPort, SignatureVerifierPort};
 use crate::integrity_codec::IntegrityPolicy;
 use crate::path_policy::{MAX_ARCHIVE_PATH_BYTES, derive_physical_slot_paths};
 use crate::ports::{
-    AclEnforceError, KeyProvider, RawSlotStore, SignatureVerifier, SigningKeyPort, SlotKeyRing,
-    StateSealCipher, StorageError, TempNonceSource,
+    AclEnforceError, KeyProvider, RawSlotStore, SigningKeyPort, SlotKeyRing, StorageError,
+    TempNonceSource,
 };
 use crate::seal::envelope::{LmslHeader, seal_slot_bytes, unseal_slot_bytes};
 use crate::seal::{
@@ -259,7 +260,7 @@ impl<S, C, N> fmt::Debug for SealedSlotPipeline<S, C, N> {
 impl<S, C, N> SealedSlotPipeline<S, C, N>
 where
     S: RawSlotStore,
-    C: StateSealCipher + SignatureVerifier,
+    C: DigestPort + AeadCipherPort + SignatureVerifierPort,
     N: TempNonceSource,
 {
     /// Creates a [`SealedSlotPipeline`] over `slots`, `crypto`, `nonce_source`, and `keys`.
@@ -871,10 +872,13 @@ where
     /// [`SlotSealError::NotFound`] when no slot exists, or any load/sealing error.
     pub fn export_sealed_capsule(
         &self,
-        _witness: HumanExportWitness,
+        witness: HumanExportWitness,
         rel_path: &str,
         expect: StateLoadExpectation,
     ) -> Result<SealedExportLease, SlotSealError> {
+        if !witness.matches_binding(&expect.space_binding_blake3) {
+            return Err(SlotSealError::SpaceBindingMismatch);
+        }
         let mut st = self.lock_state()?;
         if st.keys.recovery_kek().is_none() {
             return Err(SlotSealError::RecoveryKekRequired);
@@ -1069,7 +1073,7 @@ where
 impl<S, C, N> SpaceStateStore for SealedSlotPipeline<S, C, N>
 where
     S: RawSlotStore,
-    C: StateSealCipher + SignatureVerifier,
+    C: DigestPort + AeadCipherPort + SignatureVerifierPort,
     N: TempNonceSource,
 {
     #[inline(always)]
@@ -1122,13 +1126,12 @@ mod tests {
     use super::*;
     use crate::blueprint::RootDomain;
     use crate::clock::{DecayUnitSec, WallClockSec};
+    use crate::framing::{AeadScheme, CoreCryptoError, HashScheme, SigScheme};
     use crate::ports::{
-        CounterNonceSource, CryptoError, HashAlgorithm, MemorySlotStore, SlotKek, SlotKeyRing,
-        ct_is_zero_32,
+        CounterNonceSource, CryptoError, MemorySlotStore, SlotKek, SlotKeyRing, ct_is_zero_32,
     };
     use crate::seal::{
-        LMSL_BUCKET_ALIGNMENT, LMSL_FORMAT_VERSION_V1, LMSL_MAGIC, LMSL_TAG_BYTES, LmslHeader,
-        SlotRecoveryAction,
+        LMSL_BUCKET_ALIGNMENT, LMSL_FORMAT_VERSION_V1, LMSL_MAGIC, LmslHeader, SlotRecoveryAction,
     };
     use crate::state_store::{
         LMNKL_SCHEMA_VERSION, RUNTIME_TRACE_CAP, STATE_META_FLAG_EVER_CONFIDENTIAL,
@@ -1176,81 +1179,115 @@ mod tests {
             }
         }
 
-        fn check_kn(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) -> Result<(), CryptoError> {
-            if ct_is_zero_32(key) {
+        fn check_kn(
+            key: &[u8],
+            nonce: &[u8],
+            buf: &mut [u8],
+        ) -> Result<([u8; 32], [u8; 24]), CoreCryptoError> {
+            let Ok(k) = <[u8; 32]>::try_from(key) else {
                 scrub_bytes(buf);
-                return Err(CryptoError::InvalidKey);
-            }
-            if *nonce == [0u8; 24] {
+                return Err(CoreCryptoError::InvalidKey);
+            };
+            let Ok(n) = <[u8; 24]>::try_from(nonce) else {
                 scrub_bytes(buf);
-                return Err(CryptoError::InvalidNonce);
+                return Err(CoreCryptoError::InvalidNonce);
+            };
+            if ct_is_zero_32(&k) {
+                scrub_bytes(buf);
+                return Err(CoreCryptoError::InvalidKey);
             }
-            Ok(())
+            if n == [0u8; 24] {
+                scrub_bytes(buf);
+                return Err(CoreCryptoError::InvalidNonce);
+            }
+            Ok((k, n))
         }
     }
 
-    impl StateSealCipher for TestAuthCipher {
-        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-            self.digest_chunks(algo, &[data])
-        }
-        fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+    impl DigestPort for TestAuthCipher {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
             let mut acc = Vec::new();
-            acc.extend_from_slice(&algo.section_kind().to_le_bytes());
+            acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
             for c in chunks {
                 acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
                 acc.extend_from_slice(c);
             }
-            Self::crc_out(&mut acc)
+            let d: [u8; 32] = Self::crc_out(&mut acc);
+            out[..32].copy_from_slice(&d);
+            Ok(need)
         }
-        fn seal_aead_in_place(
+    }
+
+    impl AeadCipherPort for TestAuthCipher {
+        fn seal_in_place(
             &self,
-            k: &[u8; 32],
-            n: &[u8; 24],
+            scheme: AeadScheme,
+            k: &[u8],
+            n: &[u8],
             aad: &[u8],
             buf: &mut [u8],
-        ) -> Result<[u8; 16], CryptoError> {
-            Self::check_kn(k, n, buf)?;
-            Self::apply_keystream(k, n, buf);
-            Ok(Self::keyed_tag(k, n, aad, buf))
-        }
-        fn open_aead_in_place(
-            &self,
-            k: &[u8; 32],
-            n: &[u8; 24],
-            aad: &[u8],
-            buf: &mut [u8],
-            tag: &[u8; 16],
-        ) -> Result<(), CryptoError> {
-            Self::check_kn(k, n, buf)?;
-            if Self::keyed_tag(k, n, aad, buf) != *tag {
+            tag_out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let (k_arr, n_arr) = Self::check_kn(k, n, buf)?;
+            let tlen = scheme.tag_len();
+            if tag_out.len() < tlen {
                 scrub_bytes(buf);
-                return Err(CryptoError::AeadAuthFailed);
+                return Err(CoreCryptoError::BufferTooSmall);
             }
-            Self::apply_keystream(k, n, buf);
+            Self::apply_keystream(&k_arr, &n_arr, buf);
+            let tag = Self::keyed_tag(&k_arr, &n_arr, aad, buf);
+            tag_out[..16].copy_from_slice(&tag);
+            Ok(16)
+        }
+
+        fn open_in_place(
+            &self,
+            scheme: AeadScheme,
+            k: &[u8],
+            n: &[u8],
+            aad: &[u8],
+            buf: &mut [u8],
+            tag: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            let (k_arr, n_arr) = Self::check_kn(k, n, buf)?;
+            if tag.len() != scheme.tag_len() {
+                scrub_bytes(buf);
+                return Err(CoreCryptoError::InvalidLength);
+            }
+            if Self::keyed_tag(&k_arr, &n_arr, aad, buf).as_slice() != tag {
+                scrub_bytes(buf);
+                return Err(CoreCryptoError::AuthenticationFailed);
+            }
+            Self::apply_keystream(&k_arr, &n_arr, buf);
             Ok(())
         }
     }
 
-    impl SignatureVerifier for TestAuthCipher {
-        fn validate_public_key(
-            &self,
-            scheme: crate::framing::SigScheme,
-            pk: &[u8],
-        ) -> Result<(), CryptoError> {
-            let arr: &[u8; 32] = pk.try_into().map_err(|_| CryptoError::InvalidKey)?;
+    impl SignatureVerifierPort for TestAuthCipher {
+        fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
+            let arr: &[u8; 32] = pk.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
             if pk.len() != scheme.public_key_len() || ct_is_zero_32(arr) {
-                return Err(CryptoError::InvalidKey);
+                return Err(CoreCryptoError::InvalidKey);
             }
             Ok(())
         }
         fn verify_strict(
             &self,
-            _: crate::framing::SigScheme,
+            _: SigScheme,
             _: &[u8],
             _: &[u8],
             _: &[u8],
-        ) -> Result<(), CryptoError> {
-            Err(CryptoError::SignatureVerificationFailed)
+        ) -> Result<(), CoreCryptoError> {
+            Err(CoreCryptoError::SignatureVerificationFailed)
         }
     }
 
@@ -1603,7 +1640,11 @@ mod tests {
         );
         let e_eph = eph.save("s.lmnkl", bind, &st).unwrap_err();
         assert_eq!(e_eph, E::EphemeralPersistDenied);
-        let hw = HumanExportWitness::for_human_export();
+        assert_eq!(
+            HumanExportWitness::for_human_export([0u8; 32]).unwrap_err(),
+            SlotSealError::SpaceBindingMismatch
+        );
+        let hw = HumanExportWitness::for_human_export(bind).expect("witness");
         let e_rk = eph.export_sealed_capsule(hw, "s.lmnkl", exp).err().unwrap();
         assert_eq!(e_rk, SlotSealError::RecoveryKekRequired);
 
@@ -1612,7 +1653,16 @@ mod tests {
             pipe.save("bad.a.lmnkl", bind, &st),
             Err(E::PathGuard(_))
         ));
-        let hw2 = HumanExportWitness::for_human_export();
+        let mut wrong_hw_bind = bind;
+        wrong_hw_bind[0] ^= 0x55;
+        let wrong_hw = HumanExportWitness::for_human_export(wrong_hw_bind).expect("wrong hw");
+        assert_eq!(
+            pipe.export_sealed_capsule(wrong_hw, "missing.lmnkl", exp)
+                .err()
+                .unwrap(),
+            SlotSealError::SpaceBindingMismatch
+        );
+        let hw2 = HumanExportWitness::for_human_export(bind).expect("witness 2");
         let e_nf = pipe.export_sealed_capsule(hw2, "missing.lmnkl", exp).err();
         assert_eq!(e_nf.unwrap(), SlotSealError::NotFound);
 
@@ -1630,20 +1680,30 @@ mod tests {
 
         let ring = mk_ring(0x11, Some(0x22));
         for ext_scheme in [2u16, 0x8001u16] {
-            let mut pq = vec![0u8; 2048 + LMSL_BUCKET_ALIGNMENT + LMSL_TAG_BYTES];
+            let mut pq = vec![0u8; 2048 + LMSL_BUCKET_ALIGNMENT + 32];
             pq[0..4].copy_from_slice(&LMSL_MAGIC);
             pq[4..6].copy_from_slice(&LMSL_FORMAT_VERSION_V1.to_le_bytes());
             pq[6..8].copy_from_slice(&ext_scheme.to_le_bytes());
-            pq[10..12].copy_from_slice(&2048u16.to_le_bytes());
+            pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
             pq[12..16].copy_from_slice(&(LMSL_BUCKET_ALIGNMENT as u32).to_le_bytes());
             let e_ext = uns_e(&pq, S::SlotA, bind, 1, &ring);
             assert_eq!(e_ext, SlotSealError::UnsupportedSealScheme(ext_scheme));
         }
         let mut tamper_hb = a_raw.clone();
-        tamper_hb[10] ^= 0x08;
+        tamper_hb[8] ^= 0x08;
         assert_eq!(
             uns_e(&tamper_hb, S::SlotA, bind, 1, &ring),
             E::MalformedEnvelope
+        );
+        let mut tamper_tag = a_raw.clone();
+        *tamper_tag.last_mut().unwrap() ^= 0x01;
+        assert_eq!(
+            uns_e(&tamper_tag, S::SlotA, bind, 1, &ring),
+            E::AuthenticationFailed
+        );
+        assert_eq!(
+            E::AuthenticationFailed.recovery_action(),
+            SlotRecoveryAction::TamperOrCorrupt
         );
         let e_dg = uns_e(&a_raw, S::SlotA, bind, 2, &ring);
         assert_eq!(

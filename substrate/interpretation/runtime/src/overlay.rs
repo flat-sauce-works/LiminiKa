@@ -1038,7 +1038,7 @@ mod tests {
     };
     use liminika_liminal::{
         LACUNA_CODE_EXTERIOR, POLICY_TAG_PINNED_GUARD, PortObservation, Q7_MAX, RESTRICT_PINNED,
-        ScopeFrame, TemporalKind,
+        ScopeFrame, ScopeMasks, TemporalKind,
     };
 
     fn step_commit_clearance_at(epoch: LogicalEpoch) -> Clearance<Commit, JunctionMatchInfo> {
@@ -1059,7 +1059,11 @@ mod tests {
         let mut state = KernelState::new(0, 0);
         state.epoch_id = LogicalEpoch::new(epoch.raw().wrapping_sub(1));
         let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::new(0b11, 0b11, 0);
+        input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b11,
+            read: 0b11,
+            write: 0,
+        });
         input.observations[0] = PortObservation {
             locality_sig: 0x1122_3344,
             lacuna_code: LACUNA_CODE_EXTERIOR,

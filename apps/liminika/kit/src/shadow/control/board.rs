@@ -11,6 +11,7 @@ use liminika_runtime::{
     LACUNA_CODE_EXTERIOR, Runtime, ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget,
     TelemetryScope, TxLifecycleState, WallClockSec,
 };
+use liminika_shadow::pareto::evaluate_public_box_pareto_with_peers;
 use liminika_shadow::{
     ConfinedContinuationPlan, ConfinedFoldLog, ConfinedSectorTree, ConfinedShadowTree,
     ContextProvider, ContinuationAction, EffectiveLaneKind, ExpansionPolicy, ExternalScoreSlot,
@@ -18,10 +19,10 @@ use liminika_shadow::{
     MediationVerdict, MountLaneKind, NodeId, ObservationSignal, PartitionBudget, PartitionItem,
     PublicContinuationPlan, PublicFoldLog, PublicParetoCandidate, PublicParetoReport,
     PublicSectorTree, PublicShadowTelemetryEvent, PublicShadowTelemetryRing, PublicShadowTree,
-    PublicTelemetrySink, PublicTelemetryTurnInput, SHADOW_TREE_MAX_WIDTH, SectorCoord, SectorEntry,
-    SlotStrategy, TelemetryHeadroomInput, UndirectedFragment, commit_confined_frontier,
-    commit_public_frontier, decide_confined_continuation, decide_public_continuation,
-    derive_budget_from_whole_view, derive_expansion_budget, evaluate_public_box_pareto,
+    PublicTelemetrySink, PublicTelemetryTurnInput, SECTOR_MAX_DEPTH, SHADOW_TREE_MAX_WIDTH,
+    SectorCoord, SectorEntry, SlotStrategy, TelemetryHeadroomInput, UndirectedFragment,
+    commit_confined_frontier, commit_public_frontier, decide_confined_continuation,
+    decide_public_continuation, derive_budget_from_whole_view, derive_expansion_budget,
     plan_partition,
 };
 
@@ -301,6 +302,7 @@ impl ShadowCompositeBoard {
         let mut tree = PublicShadowTree::try_new(budget, &root_spec, None)?;
 
         let mut d1_ids: [Option<NodeId>; SHADOW_TREE_MAX_WIDTH as usize] = [None; 4];
+        let mut d2_ids: [Option<NodeId>; SHADOW_TREE_MAX_WIDTH as usize] = [None; 4];
         if effective_plan.allows_depth(1) {
             for (slot_idx, branch_opt) in req
                 .depth1_branches
@@ -345,8 +347,9 @@ impl ShadowCompositeBoard {
                                 profile.use_external_score,
                                 req.untrusted_ingress,
                             );
-                            let _ =
+                            let cid =
                                 tree.expand_child(parent_id, slot_idx as u8, &spec, provider)?;
+                            d2_ids[slot_idx] = Some(cid);
                         }
                     }
                 }
@@ -356,6 +359,7 @@ impl ShadowCompositeBoard {
         let frontier = tree.extract_frontier();
         let pareto = if profile.use_box_pareto && frontier.count() > 0 {
             let mut cands = [PublicParetoCandidate::new_public(0, 0, [0; 4], true); 4];
+            let mut frontier_node_ids = [None; 4];
             let mut count = 0usize;
             for (slot_idx, cand_opt) in frontier.slots().iter().enumerate() {
                 if let Some(cand) = cand_opt {
@@ -367,11 +371,48 @@ impl ShadowCompositeBoard {
                         cand.lacuna,
                         cand.is_vetoed,
                     )?;
+                    frontier_node_ids[count] = Some(cand.node_id);
                     count += 1;
                 }
             }
+            let mut peer_cands = [PublicParetoCandidate::new_public(0, 0, [0; 4], true); 8];
+            let mut peer_count = 0usize;
+            for &id_opt in d1_ids.iter().chain(d2_ids.iter()) {
+                let Some(nid) = id_opt else {
+                    continue;
+                };
+                if frontier_node_ids
+                    .iter()
+                    .take(count)
+                    .any(|&f| f == Some(nid))
+                {
+                    continue;
+                }
+                let Some(rec) = tree.node(nid) else {
+                    continue;
+                };
+                if rec.child_count == 0
+                    && rec.prune_reason.is_active()
+                    && !rec.is_vetoed
+                    && !rec.is_masked
+                    && peer_count < peer_cands.len()
+                {
+                    peer_cands[peer_count] = PublicParetoCandidate::try_from_signal(
+                        u32::from(rec.id.raw()) + 1,
+                        0,
+                        rec.effective_cost,
+                        &rec.signal,
+                        rec.lacuna,
+                        rec.is_vetoed,
+                    )?;
+                    peer_count += 1;
+                }
+            }
             if count > 0 {
-                Some(evaluate_public_box_pareto(&cands[..count])?)
+                Some(evaluate_public_box_pareto_with_peers(
+                    &cands[..count],
+                    &peer_cands[..peer_count],
+                )?)
             } else {
                 None
             }
@@ -389,10 +430,11 @@ impl ShadowCompositeBoard {
                 .or_else(|| plan.verdict.selected_slot())
             && let Some(cand) = frontier.slots()[usize::from(lead_slot)]
         {
-            let coord = SectorCoord::from_lineage(cand.lineage);
+            let (sector_key, coord) =
+                derive_public_sector_key_and_coord(req.locality_sig, mediation.as_ref());
             let fold_epoch = self.next_step_seq.min(u64::from(u32::MAX)) as u32;
             let entry = SectorEntry {
-                key_digest: cand.branch_tag ^ cand.signal.locality_sig,
+                key_digest: sector_key,
                 routing_bits: coord.routing_bits(),
                 cost: cand.effective_cost,
                 lacuna: cand.lacuna,
@@ -668,13 +710,7 @@ fn derive_board_budget(
     } else {
         None
     };
-    let host_headroom = host_axis.and_then(|a| {
-        if a.ceiling_or_fault {
-            Some(0)
-        } else {
-            a.observed_headroom_q7
-        }
-    });
+    let host_headroom = host_axis.and_then(|a| a.effective_headroom_q7());
     let combined_req_headroom = merge_optional_headroom(req_headroom, host_headroom);
     let host_bound_summary = host_axis.and_then(|a| a.bound_summary);
     let host_observed = host_axis.is_some_and(|a| a.has_control_signal());
@@ -709,33 +745,44 @@ fn derive_board_budget(
     Ok(derive_expansion_budget(policy, tel, false)?)
 }
 
+/// Single-source-of-truth public `Sector` key and full depth-4 [`SectorCoord`] shared identically
+/// by `Sector` 4-Tree writes and `InExecution` reads so routing stays invariant across splits.
+#[inline]
+fn derive_public_sector_key_and_coord(
+    locality_sig: u32,
+    mediation: Option<&MediationVerdict>,
+) -> (u32, SectorCoord) {
+    let raw_key = mediation.map_or(locality_sig, |m| locality_sig ^ m.locality_sig);
+    let key = if raw_key == 0 { 1 } else { raw_key };
+    let coord = SectorCoord::from_digest(key, SECTOR_MAX_DEPTH).unwrap_or(SectorCoord::ROOT);
+    (key, coord)
+}
+
 fn query_public_sector_prior(
     sector_tree: &PublicSectorTree,
     fold_log: &PublicFoldLog,
     locality_sig: u32,
     mediation: Option<&MediationVerdict>,
 ) -> (bool, u8) {
-    let key = mediation.map_or(locality_sig, |m| locality_sig ^ m.locality_sig);
-    let Ok(coord) = SectorCoord::from_digest(key, 2) else {
-        return (false, 0);
-    };
+    let (sector_key, coord) = derive_public_sector_key_and_coord(locality_sig, mediation);
     let leaf = sector_tree.in_execution_view().lookup_leaf(coord);
     let mut hit = false;
     let mut max_friction = 0u8;
     for entry in leaf.entries.iter().take(usize::from(leaf.entry_count)) {
-        if entry.key_digest != 0 {
+        if entry.key_digest == sector_key {
             hit = true;
             if entry.lacuna.code() == LACUNA_CODE_EXTERIOR {
                 max_friction = max_friction.max(24);
             }
         }
     }
-    let mut ring_buf = [FoldRecord::ZEROED; FOLD_RING_CAPACITY];
-    let n = fold_log.copy_chronological(&mut ring_buf);
-    for rec in ring_buf.iter().take(n) {
-        if rec.sector_coord.routing_bits() == coord.routing_bits() || rec.branch_tag == key {
-            hit = true;
-            max_friction = max_friction.max(rec.friction_q7);
+    if hit {
+        let mut ring_buf = [FoldRecord::ZEROED; FOLD_RING_CAPACITY];
+        let n = fold_log.copy_chronological(&mut ring_buf);
+        for rec in ring_buf.iter().take(n) {
+            if rec.sector_coord == coord {
+                max_friction = max_friction.max(rec.friction_q7);
+            }
         }
     }
     (hit, max_friction)

@@ -15,8 +15,8 @@
 use std::fmt;
 
 use liminika_core::{
-    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
-    ContainerError, ContainerView, POD_SIZE_TRACE_SLOT, SECTION_KIND_BOUND_BANK,
+    BoundBank, CONTAINER_DOMAIN_TAG_CORE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT,
+    CONTAINER_PROFILE_STATE, ContainerError, POD_SIZE_TRACE_SLOT, SECTION_KIND_BOUND_BANK,
     SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE,
     SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceSlot,
 };
@@ -25,16 +25,18 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     AgeEpochs, BOUND_BANK_MAX_AXES, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag,
+    Unclassified,
 };
 
 use crate::RUNTIME_BOUND_AXES;
 use crate::blueprint::MAX_LAYER_PARENTS;
 use crate::clock::{DecayUnitSec, WallClockSec};
+use crate::framing::{DigestPort, SignatureVerifierPort};
 use crate::integrity_codec::{
-    IntegrityError, IntegrityPolicy, seal_container_sections_with_port,
-    verify_container_integrity_with_port,
+    IntegrityError, IntegrityPolicy, parse_and_verify_container_with_port,
+    seal_container_sections_with_port,
 };
-use crate::ports::{SignatureVerifier, SigningKeyPort, StateSealCipher};
+use crate::ports::SigningKeyPort;
 use crate::state_store::{
     DormantSpaceState, LMNKL_SCHEMA_VERSION, RUNTIME_TRACE_CAP, SECTION_DORMANT_PULSE,
     SECTION_SPACE_STATE_META, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_KNOWN_FLAGS,
@@ -187,7 +189,7 @@ impl From<StateIoError> for StateStoreError {
 
 /// Encodes [`DormantSpaceState`] into canonical Little-Endian inner `.lmnkl` container bytes sealed
 /// with `CONTAINER_PROFILE_STATE`, `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, zero outer
-/// `timestamp_epoch_sec` (`last_active_unix_sec` lives solely inside `0x0100 SpaceStateMeta`),
+/// `domain_tag == 0` (`last_active_unix_sec` lives solely inside `0x0100 SpaceStateMeta`),
 /// BLAKE3 (`0xFF01`), and optional Ed25519 signature (`0xFF02`) via `cipher` and `signing_key`.
 ///
 /// Monotonically latches `STATE_META_FLAG_EVER_CONFIDENTIAL` whenever `state` carries any
@@ -197,7 +199,7 @@ impl From<StateIoError> for StateStoreError {
 /// Returns [`StateIoError`] if `origin_flags` carries reserved bits or sealing/framing fails.
 pub fn encode_lmnkl_with_port(
     state: &DormantSpaceState,
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
     signing_key: Option<&dyn SigningKeyPort>,
 ) -> Result<Vec<u8>, StateIoError> {
     if (state.meta.origin_flags & !STATE_META_KNOWN_FLAGS) != 0 {
@@ -220,21 +222,6 @@ pub fn encode_lmnkl_with_port(
 
     let sections = [
         SectionInput {
-            kind: SECTION_SPACE_STATE_META,
-            flags: 0,
-            payload: meta_bytes.as_slice(),
-        },
-        SectionInput {
-            kind: SECTION_DORMANT_PULSE,
-            flags: 0,
-            payload: pulse_bytes.as_slice(),
-        },
-        SectionInput {
-            kind: SECTION_KIND_KERNEL_STATE,
-            flags: 0,
-            payload: kstate_bytes.as_slice(),
-        },
-        SectionInput {
             kind: SECTION_KIND_TRACE_BANK,
             flags: 0,
             payload: trace_bytes.as_slice(),
@@ -244,15 +231,30 @@ pub fn encode_lmnkl_with_port(
             flags: 0,
             payload: bound_bytes.as_slice(),
         },
+        SectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            payload: kstate_bytes.as_slice(),
+        },
+        SectionInput {
+            kind: SECTION_SPACE_STATE_META,
+            flags: 0,
+            payload: meta_bytes.as_slice(),
+        },
+        SectionInput {
+            kind: SECTION_DORMANT_PULSE,
+            flags: 0,
+            payload: pulse_bytes.as_slice(),
+        },
     ];
     let flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
     let sealed = seal_container_sections_with_port(
         CONTAINER_PROFILE_STATE,
         flags,
         state.meta.topology_crc32,
-        WallClockSec::ZERO,
+        CONTAINER_DOMAIN_TAG_CORE,
         &sections,
-        cipher,
+        digest_port,
         signing_key,
     )?;
     Ok(sealed)
@@ -265,13 +267,18 @@ pub fn encode_lmnkl_with_port(
 pub(crate) fn decode_lmnkl_structural_with_port(
     bytes: &[u8],
     policy: &IntegrityPolicy,
-    cipher: &dyn StateSealCipher,
-    sig_port: &dyn SignatureVerifier,
+    digest_port: &dyn DigestPort,
+    sig_port: &dyn SignatureVerifierPort,
 ) -> Result<DormantSpaceState, StateIoError> {
-    let _report = verify_container_integrity_with_port(bytes, policy, cipher, sig_port)?;
-    let view = ContainerView::parse(bytes)?;
+    let (obs_view, _report) = parse_and_verify_container_with_port(
+        Unclassified::new(bytes),
+        policy,
+        digest_port,
+        sig_port,
+    )?;
+    let view = obs_view.into_inner();
     let hdr = view.header();
-    if hdr.profile_kind != CONTAINER_PROFILE_STATE || hdr.timestamp_epoch_sec != 0 {
+    if hdr.profile_kind != CONTAINER_PROFILE_STATE || hdr.domain_tag != 0 {
         return Err(StateIoError::Container(ContainerError::Corrupted));
     }
     let req_flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
@@ -381,7 +388,7 @@ pub(crate) fn validate_state_load_expectation(
 }
 
 /// Parses and fail-closed verifies an inner `.lmnkl` byte buffer against [`StateLoadExpectation`],
-/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `timestamp_epoch_sec`, schema v1 (`64 B`
+/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `domain_tag`, schema v1 (`64 B`
 /// `0x0100 SpaceStateMeta` with `[u32; 4]` parent epochs + `bound_axis_count` + `15 B` zero
 /// reserved + `64 B` `0x0101 DormantPulse`), 3-section state parity (`KernelState`, `TraceBank`,
 /// `BoundBank`), `topology_crc32`, unused parent-slot zeroes, and irreversible confidential-to-public
@@ -397,10 +404,10 @@ pub fn decode_lmnkl_for_space_with_port(
     bytes: &[u8],
     expect: StateLoadExpectation,
     policy: &IntegrityPolicy,
-    cipher: &dyn StateSealCipher,
-    sig_port: &dyn SignatureVerifier,
+    digest_port: &dyn DigestPort,
+    sig_port: &dyn SignatureVerifierPort,
 ) -> Result<DormantSpaceState, StateIoError> {
-    let state = decode_lmnkl_structural_with_port(bytes, policy, cipher, sig_port)?;
+    let state = decode_lmnkl_structural_with_port(bytes, policy, digest_port, sig_port)?;
     validate_state_load_expectation(&state, expect)?;
     Ok(state)
 }
@@ -711,8 +718,7 @@ fn decode_bound_bank(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::framing::SigScheme;
-    use crate::ports::{CryptoError, HashAlgorithm};
+    use crate::framing::{CoreCryptoError, HashScheme, SigScheme};
     use crate::state_store::STATE_META_FLAG_LOCAL_ONLY;
     use liminika_core::compute_crc32_ieee;
     use liminika_liminal::{
@@ -723,54 +729,40 @@ mod tests {
     #[derive(Clone, Copy)]
     struct StubCrypto;
 
-    impl StateSealCipher for StubCrypto {
-        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-            self.digest_chunks(algo, &[data])
-        }
-
-        fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+    impl DigestPort for StubCrypto {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
             let mut acc = Vec::new();
-            acc.extend_from_slice(&algo.section_kind().to_le_bytes());
+            acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
             for c in chunks {
                 acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
                 acc.extend_from_slice(c);
             }
-            let mut out = [0u8; 32];
             for i in 0..8usize {
                 acc.push(i as u8);
                 let crc = compute_crc32_ieee(&acc);
                 out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
             }
-            out
-        }
-
-        fn seal_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-        ) -> Result<[u8; 16], CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
-        }
-
-        fn open_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            buffer: &mut [u8],
-            _tag: &[u8; 16],
-        ) -> Result<(), CryptoError> {
-            crate::state_store::scrub_bytes(buffer);
-            Err(CryptoError::AeadAuthFailed)
+            Ok(need)
         }
     }
 
-    impl SignatureVerifier for StubCrypto {
-        fn validate_public_key(&self, scheme: SigScheme, pubkey: &[u8]) -> Result<(), CryptoError> {
+    impl SignatureVerifierPort for StubCrypto {
+        fn validate_public_key(
+            &self,
+            scheme: SigScheme,
+            pubkey: &[u8],
+        ) -> Result<(), CoreCryptoError> {
             if pubkey.len() != scheme.public_key_len() || pubkey.iter().all(|&b| b == 0) {
-                return Err(CryptoError::InvalidKey);
+                return Err(CoreCryptoError::InvalidKey);
             }
             Ok(())
         }
@@ -781,8 +773,8 @@ mod tests {
             _pubkey: &[u8],
             _message: &[u8],
             _signature: &[u8],
-        ) -> Result<(), CryptoError> {
-            Err(CryptoError::SignatureVerificationFailed)
+        ) -> Result<(), CoreCryptoError> {
+            Err(CoreCryptoError::SignatureVerificationFailed)
         }
     }
 
@@ -991,21 +983,6 @@ mod tests {
         let valid_bound = encode_bound_bank(&state.bound_bank);
         let smuggled_sections = [
             SectionInput {
-                kind: SECTION_SPACE_STATE_META,
-                flags: 0,
-                payload: &valid_meta,
-            },
-            SectionInput {
-                kind: SECTION_DORMANT_PULSE,
-                flags: 0,
-                payload: &valid_pulse,
-            },
-            SectionInput {
-                kind: SECTION_KIND_KERNEL_STATE,
-                flags: 0,
-                payload: &valid_kstate,
-            },
-            SectionInput {
                 kind: SECTION_KIND_TRACE_BANK,
                 flags: 0,
                 payload: &valid_trace,
@@ -1014,6 +991,21 @@ mod tests {
                 kind: SECTION_KIND_BOUND_BANK,
                 flags: 0,
                 payload: &valid_bound,
+            },
+            SectionInput {
+                kind: SECTION_KIND_KERNEL_STATE,
+                flags: 0,
+                payload: &valid_kstate,
+            },
+            SectionInput {
+                kind: SECTION_SPACE_STATE_META,
+                flags: 0,
+                payload: &valid_meta,
+            },
+            SectionInput {
+                kind: SECTION_DORMANT_PULSE,
+                flags: 0,
+                payload: &valid_pulse,
             },
             SectionInput {
                 kind: 0x0102,
@@ -1025,7 +1017,7 @@ mod tests {
             CONTAINER_PROFILE_STATE,
             CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
             state.meta.topology_crc32,
-            WallClockSec::ZERO,
+            CONTAINER_DOMAIN_TAG_CORE,
             &smuggled_sections,
             &crypto,
             None,
@@ -1048,7 +1040,7 @@ mod tests {
             CONTAINER_PROFILE_STATE,
             CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
             state.meta.topology_crc32,
-            WallClockSec::ZERO,
+            CONTAINER_DOMAIN_TAG_CORE,
             &[SectionInput {
                 kind: SECTION_DORMANT_PULSE,
                 flags: 0,
@@ -1091,23 +1083,8 @@ mod tests {
             CONTAINER_PROFILE_STATE,
             CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
             state.meta.topology_crc32,
-            WallClockSec::ZERO,
+            CONTAINER_DOMAIN_TAG_CORE,
             &[
-                SectionInput {
-                    kind: SECTION_SPACE_STATE_META,
-                    flags: 0,
-                    payload: &valid_meta,
-                },
-                SectionInput {
-                    kind: SECTION_DORMANT_PULSE,
-                    flags: 0,
-                    payload: &valid_pulse,
-                },
-                SectionInput {
-                    kind: SECTION_KIND_KERNEL_STATE,
-                    flags: 0,
-                    payload: &mismatch_kstate_bytes,
-                },
                 SectionInput {
                     kind: SECTION_KIND_TRACE_BANK,
                     flags: 0,
@@ -1117,6 +1094,21 @@ mod tests {
                     kind: SECTION_KIND_BOUND_BANK,
                     flags: 0,
                     payload: &valid_bound,
+                },
+                SectionInput {
+                    kind: SECTION_KIND_KERNEL_STATE,
+                    flags: 0,
+                    payload: &mismatch_kstate_bytes,
+                },
+                SectionInput {
+                    kind: SECTION_SPACE_STATE_META,
+                    flags: 0,
+                    payload: &valid_meta,
+                },
+                SectionInput {
+                    kind: SECTION_DORMANT_PULSE,
+                    flags: 0,
+                    payload: &valid_pulse,
                 },
             ],
             &crypto,

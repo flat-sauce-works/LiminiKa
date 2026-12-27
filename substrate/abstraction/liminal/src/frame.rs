@@ -135,6 +135,8 @@ impl fmt::Display for LacunaTableError {
     }
 }
 
+impl core::error::Error for LacunaTableError {}
+
 /// Computes the dominant (`max`) 2-bit [`Lacuna`] code across all 4 packed lanes of `raw_lanes4`.
 #[inline(always)]
 #[must_use]

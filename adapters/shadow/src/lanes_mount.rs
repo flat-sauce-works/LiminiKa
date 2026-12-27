@@ -301,6 +301,38 @@ fn emit_bounded_bigrams<const N: usize>(
     }
 }
 
+#[inline(always)]
+fn is_substantive_unit(seg: &str, class: ScriptClass) -> bool {
+    match class {
+        ScriptClass::Hiragana => seg.chars().count() >= 4,
+        ScriptClass::AsciiAlnum => seg.len() >= 4 || seg.bytes().any(|b| !b.is_ascii_lowercase()),
+        ScriptClass::Han | ScriptClass::Katakana | ScriptClass::Other => true,
+    }
+}
+
+fn for_each_script_segment(text: &str, mut f: impl FnMut(&str, ScriptClass)) {
+    for span in text.split(is_unit_delimiter) {
+        if span.is_empty() {
+            continue;
+        }
+        let mut seg_start = 0usize;
+        let mut cur_class: Option<ScriptClass> = None;
+        for (byte_idx, ch) in span.char_indices() {
+            let next_class = classify_script(ch);
+            if let Some(prev_class) = cur_class
+                && prev_class != next_class
+            {
+                f(&span[seg_start..byte_idx], prev_class);
+                seg_start = byte_idx;
+            }
+            cur_class = Some(next_class);
+        }
+        if let Some(last_class) = cur_class {
+            f(&span[seg_start..], last_class);
+        }
+    }
+}
+
 fn hash_normalized_lf(raw: &[u8]) -> (u64, u16) {
     let mut h = FNV_OFFSET_64;
     let mut norm_len = 0u16;
@@ -371,69 +403,42 @@ impl UndirectedFragment {
         let mut overflow_bits = [0u64; OVERFLOW_WORDS];
         let mut unit_count = 0u16;
 
-        for span in text.split(is_unit_delimiter) {
-            if span.is_empty() {
-                continue;
+        // Pass 1: check whether the fragment carries substantive content units (Han/Katakana,
+        // >=4-char Hiragana, or >=4-char / uppercase-or-digit ASCII). When present, skip short
+        // lowercase ASCII / short Hiragana structural glue without any natural-language lexicon;
+        // when absent (micro-fragments), retain all segments so `unit_count >= 1`.
+        let mut has_substantive = false;
+        for_each_script_segment(text, |seg, class| {
+            if is_substantive_unit(seg, class) {
+                has_substantive = true;
             }
-            // Split each non-delimiter span at script-class transitions (ASCII/Hiragana/Katakana/
-            // Han/Other) to avoid unit explosion on natural Japanese/multilingual prose, then add
-            // bounded bigrams on long continuous Han (>=3) or Katakana (>=5) runs.
-            let mut seg_start = 0usize;
-            let mut cur_class: Option<ScriptClass> = None;
-            for (byte_idx, ch) in span.char_indices() {
-                let next_class = classify_script(ch);
-                if let Some(prev_class) = cur_class
-                    && prev_class != next_class
-                {
-                    let seg = &span[seg_start..byte_idx];
-                    unit_count = unit_count.saturating_add(1);
-                    let h = fnv1a_64_casefold_unicode(seg);
-                    insert_sorted_unique(&mut exact_units, &mut exact_len, &mut overflow_bits, h);
-                    match prev_class {
-                        ScriptClass::Han => emit_bounded_bigrams(
-                            seg,
-                            MAX_HAN_BIGRAMS_PER_RUN,
-                            &mut exact_units,
-                            &mut exact_len,
-                            &mut overflow_bits,
-                        ),
-                        ScriptClass::Katakana if seg.chars().count() >= 5 => emit_bounded_bigrams(
-                            seg,
-                            MAX_KATAKANA_BIGRAMS_PER_RUN,
-                            &mut exact_units,
-                            &mut exact_len,
-                            &mut overflow_bits,
-                        ),
-                        _ => {}
-                    }
-                    seg_start = byte_idx;
-                }
-                cur_class = Some(next_class);
+        });
+
+        for_each_script_segment(text, |seg, class| {
+            if has_substantive && !is_substantive_unit(seg, class) {
+                return;
             }
-            if let Some(last_class) = cur_class {
-                let seg = &span[seg_start..];
-                unit_count = unit_count.saturating_add(1);
-                let h = fnv1a_64_casefold_unicode(seg);
-                insert_sorted_unique(&mut exact_units, &mut exact_len, &mut overflow_bits, h);
-                match last_class {
-                    ScriptClass::Han => emit_bounded_bigrams(
-                        seg,
-                        MAX_HAN_BIGRAMS_PER_RUN,
-                        &mut exact_units,
-                        &mut exact_len,
-                        &mut overflow_bits,
-                    ),
-                    ScriptClass::Katakana if seg.chars().count() >= 5 => emit_bounded_bigrams(
-                        seg,
-                        MAX_KATAKANA_BIGRAMS_PER_RUN,
-                        &mut exact_units,
-                        &mut exact_len,
-                        &mut overflow_bits,
-                    ),
-                    _ => {}
-                }
+            unit_count = unit_count.saturating_add(1);
+            let h = fnv1a_64_casefold_unicode(seg);
+            insert_sorted_unique(&mut exact_units, &mut exact_len, &mut overflow_bits, h);
+            match class {
+                ScriptClass::Han => emit_bounded_bigrams(
+                    seg,
+                    MAX_HAN_BIGRAMS_PER_RUN,
+                    &mut exact_units,
+                    &mut exact_len,
+                    &mut overflow_bits,
+                ),
+                ScriptClass::Katakana if seg.chars().count() >= 5 => emit_bounded_bigrams(
+                    seg,
+                    MAX_KATAKANA_BIGRAMS_PER_RUN,
+                    &mut exact_units,
+                    &mut exact_len,
+                    &mut overflow_bits,
+                ),
+                _ => {}
             }
-        }
+        });
         if unit_count == 0 {
             return Err(ShadowSearchError::InvalidFragmentInput);
         }
@@ -815,17 +820,27 @@ impl LaneMountTable {
         let surviving_pull_units = surviving_pull.total_feature_mass();
         let mediate_mass = mediate_friction_set.total_feature_mass();
 
+        // Weight direct `Pull ∩ Deny` and `Anchor ∩ Deny` constraint collisions across the upper
+        // Q0.7 band while bounding benign cross-domain orthogonality (`outside_anchor_units`) to
+        // `<= 32` so orthogonal three-lane synthesis never saturates `friction_q7` at `127`.
         let friction_q7 = if self.pull.is_mounted() {
             let pull_total = self.pull.total_feature_mass();
             if pull_total == 0 {
                 if anchor_denied_mass > 0 { 1 } else { 0 }
             } else {
-                let scaled = (u32::from(mediate_mass) * u32::from(Q7_MAX)) / u32::from(pull_total);
-                let clamped = if scaled > u32::from(Q7_MAX) {
-                    u32::from(Q7_MAX)
+                let deny_ratio =
+                    (u32::from(denied_overlap_units) * u32::from(Q7_MAX)) / u32::from(pull_total);
+                let outside_ratio = (u32::from(outside_anchor_units) * 32) / u32::from(pull_total);
+                let anchor_deny_ratio = if anchor_denied_mass > 0 {
+                    let anchor_total = self.anchor.total_feature_mass().max(1);
+                    (u32::from(anchor_denied_mass) * 64) / u32::from(anchor_total)
                 } else {
-                    scaled
+                    0
                 };
+                let clamped = deny_ratio
+                    .saturating_add(outside_ratio)
+                    .saturating_add(anchor_deny_ratio)
+                    .min(u32::from(Q7_MAX));
                 // Any non-zero misalignment or Anchor∩Deny overlap reports friction >= 1.
                 if (mediate_mass > 0 || anchor_denied_mass > 0) && clamped == 0 {
                     1
@@ -981,5 +996,72 @@ mod tests {
         assert_eq!(b1, b3);
         assert_eq!(v1, v2);
         assert_eq!(v1, v3);
+    }
+
+    #[test]
+    fn friction_dynamic_range_separates_aligned_orthogonal_and_direct_collision() {
+        // 1. Disjoint natural-language prose sharing only short lowercase ASCII glue
+        //    (`is`, `a`, `in`, `the`, `and`, `of`, `on`) must not fabricate false Deny overlaps
+        //    and must stay in the low-to-mid orthogonal synthesis band (< 48).
+        let anchor_en = UndirectedFragment::parse_bytes(
+            b"Commercial software planning in a cloud workflow and inventory pricing.",
+        )
+        .expect("anchor en");
+        let pull_en = UndirectedFragment::parse_bytes(
+            b"Orchard harvest grading is a fresh agricultural produce workflow in farms.",
+        )
+        .expect("pull en");
+        let deny_en = UndirectedFragment::parse_bytes(
+            b"Electronics hardware is a smartphone platform in a retail ecosystem.",
+        )
+        .expect("deny en");
+        let mut t_ortho = LaneMountTable::new();
+        t_ortho.mount(MountLaneKind::Anchor, anchor_en).expect("a");
+        t_ortho.mount(MountLaneKind::Pull, pull_en).expect("p");
+        t_ortho.mount(MountLaneKind::Deny, deny_en).expect("d");
+        let v_ortho = t_ortho.derive_mediation(0).expect("ortho");
+        assert_eq!(v_ortho.denied_overlap_units, 0);
+        assert!(v_ortho.friction_q7 > 0 && v_ortho.friction_q7 <= 32);
+
+        // 2. Direct Pull∩Deny heavy collision climbs clearly into the upper friction band (> 64).
+        let pull_clash = UndirectedFragment::parse_bytes(
+            b"Electronics hardware smartphone platform orchard harvest grading.",
+        )
+        .expect("pull clash");
+        let mut t_clash = LaneMountTable::new();
+        t_clash.mount(MountLaneKind::Anchor, anchor_en).expect("a");
+        t_clash.mount(MountLaneKind::Pull, pull_clash).expect("p");
+        t_clash.mount(MountLaneKind::Deny, deny_en).expect("d");
+        let v_clash = t_clash.derive_mediation(0).expect("clash");
+        assert!(v_clash.denied_overlap_units >= 4);
+        assert!(v_clash.friction_q7 > v_ortho.friction_q7 + 32);
+        assert!(v_clash.friction_q7 >= 64);
+
+        // 3. Disjoint Japanese prose sharing only short Hiragana particles produces 0 false Deny
+        //    overlap while still detecting genuine Han compound overlap.
+        let jp_pull = UndirectedFragment::parse_bytes(
+            concat!(
+                "\u{679C}\u{6A39}\u{5712}\u{306E}\u{53CE}\u{7A6B}\u{306F}",
+                "\u{51B7}\u{8535}\u{8CAF}\u{8535}\u{3067}\u{7BA1}\u{7406}",
+                "\u{3055}\u{308C}\u{308B}\u{3002}"
+            )
+            .as_bytes(),
+        )
+        .expect("jp pull");
+        let jp_deny = UndirectedFragment::parse_bytes(
+            concat!(
+                "\u{5BB6}\u{96FB}\u{4F01}\u{696D}\u{306E}\u{88FD}\u{54C1}",
+                "\u{306F}\u{6A5F}\u{5668}\u{3067}\u{5C55}\u{958B}\u{3055}",
+                "\u{308C}\u{308B}\u{3002}"
+            )
+            .as_bytes(),
+        )
+        .expect("jp deny");
+        let mut t_jp = LaneMountTable::new();
+        t_jp.mount(MountLaneKind::Pull, jp_pull).expect("jp p");
+        t_jp.mount(MountLaneKind::Deny, jp_deny).expect("jp d");
+        let v_jp = t_jp.derive_mediation(0).expect("jp clean");
+        assert_eq!(v_jp.denied_overlap_units, 0);
+        assert_eq!(v_jp.friction_q7, 0);
     }
 }

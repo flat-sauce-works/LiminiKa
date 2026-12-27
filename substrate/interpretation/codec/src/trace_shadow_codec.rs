@@ -585,7 +585,6 @@ pub(crate) fn validate_shadow_ingress_bijection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{CryptoError, HashAlgorithm, StateSealCipher};
     use crate::trace_codec::{
         decode_level1_shadow_trace_container, decode_level1_trace_container,
         encode_level1_shadow_trace_container, encode_level1_trace_container,
@@ -595,16 +594,22 @@ mod tests {
         RESTRICT_NO_EGRESS,
     };
 
+    use crate::framing::{CoreCryptoError, DigestPort, HashScheme};
+
     struct UnitDigestCipher;
 
-    impl StateSealCipher for UnitDigestCipher {
-        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-            self.digest_chunks(algo, &[data])
-        }
-
-        fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
-            let mut out = [0u8; 32];
-            for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+    impl DigestPort for UnitDigestCipher {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
+            for (lane, dst) in out[..32].as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let mut h =
                     0x517c_c1b7_2722_0a95u64.wrapping_add((lane as u64).wrapping_mul(0x9e37_79b9));
                 for c in chunks {
@@ -616,28 +621,7 @@ mod tests {
                 }
                 dst.copy_from_slice(&h.to_le_bytes());
             }
-            out
-        }
-
-        fn seal_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-        ) -> Result<[u8; 16], CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
-        }
-
-        fn open_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-            _tag: &[u8; 16],
-        ) -> Result<(), CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
+            Ok(need)
         }
     }
 
@@ -754,7 +738,7 @@ mod tests {
                 ..base_ok
             },
             PortObservation {
-                policy_tag: 1 << 4,
+                policy_tag: 1 << 6,
                 ..base_ok
             },
             PortObservation {

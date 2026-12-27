@@ -15,7 +15,7 @@ use liminika_llm::{
 };
 use liminika_platform_crypto::AuditedCryptoProvider;
 use liminika_runtime::{
-    ExecutorSlotId, HashAlgorithm, IntegrityPolicy, LmnkPackageError, SpaceId, StepRequest,
+    ExecutorSlotId, HashScheme, IntegrityPolicy, LmnkPackageError, SpaceId, StepRequest,
     TopologyGraph, WallClockSec, compile_spec_to_blueprint, default_runtime_bounds,
     default_runtime_residual, pack_lmnk_bytes_to_lmnkp_with_port, verify_lmnkp_with_port,
 };
@@ -174,7 +174,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
                 expected_fp,
                 base_calibration,
                 signing_key: sk,
-                verifying_key: pubkey,
+                verifying_key: pubkey.clone(),
                 lru_cap,
                 write_caches: true,
             },
@@ -463,7 +463,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
             expected_fp,
             base_calibration,
             signing_key: sk,
-            verifying_key: pk,
+            verifying_key: pk.clone(),
             lru_cap: 4,
             write_caches: true,
         },
@@ -595,7 +595,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         &raw_lmnk,
         &[],
         false,
-        HashAlgorithm::Blake3,
+        HashScheme::Blake3,
         &crypto,
         Some(&sk2),
     );
@@ -605,7 +605,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         &raw_lmnk,
         &[],
         true,
-        HashAlgorithm::Blake3,
+        HashScheme::Blake3,
         &crypto,
         Some(&sk2),
     )?;

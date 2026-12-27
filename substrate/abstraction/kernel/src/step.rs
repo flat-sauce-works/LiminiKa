@@ -1128,7 +1128,7 @@ mod tests {
     use liminika_liminal::{
         AgeEpochs, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
         POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyClause, RESTRICT_LOCAL_ONLY,
-        RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause,
+        RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeMasks, TagClause,
     };
 
     fn mk_topo(flags: u8, ports: &[PortSpec], lanes: &[LaneSpec]) -> SpaceTopology {
@@ -1168,7 +1168,11 @@ mod tests {
 
     fn mk_in(focus: u16, obs: u16, wr: u16) -> KernelInput {
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(focus, obs, wr);
+        inp.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: focus,
+            read: obs,
+            write: wr,
+        });
         inp
     }
 
@@ -1244,7 +1248,11 @@ mod tests {
         assert_eq!(d2.pulse.locality_sig, 0xAA_BB_CC_DD);
 
         let mut three = two;
-        three.scope = ScopeFrame::new(0b001, 0b111, 0);
+        three.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b001,
+            read: 0b111,
+            write: 0,
+        });
         set_obs(&mut three, 2, Lacuna::Interior, 80, 0x55_44_33_22);
         let d3 = step_kernel(&topo, &policy, &mut state, &three);
         assert_eq!(d3.pulse.locality_sig, 0xAA_BB_CC_DD);
@@ -1341,7 +1349,11 @@ mod tests {
 
         // 3. InterTimeless.
         let mut it_in = tt_in;
-        it_in.scope = ScopeFrame::new(0b00_0001, 0b00_0111, 0);
+        it_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b00_0001,
+            read: 0b00_0111,
+            write: 0,
+        });
         it_in.observations[0].lacuna_code = Lacuna::Interior.code();
         it_in.observations[1].conflict_q7 = 60;
         set_obs(&mut it_in, 2, Lacuna::Interior, 80, 0x12_34_56_78);
@@ -1424,7 +1436,11 @@ mod tests {
         let mut state = KernelState::new(4_096, 0);
 
         let mut anc_only = KernelInput::empty();
-        anc_only.scope = ScopeFrame::new(0b01, 0b01, 0);
+        anc_only.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0,
+        });
         set_obs(&mut anc_only, 0, Lacuna::Interior, Q7_MAX, 0xAA_BB_CC_DD);
         assert_eq!(
             step_kernel(&topo, &policy, &mut state, &anc_only)
@@ -1434,7 +1450,11 @@ mod tests {
         );
 
         let mut with_dyn = anc_only;
-        with_dyn.scope = ScopeFrame::new(0b10, 0b11, 0);
+        with_dyn.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b10,
+            read: 0b11,
+            write: 0,
+        });
         set_obs(&mut with_dyn, 1, Lacuna::Exterior, 12, 0x11_22_33_44);
         assert_eq!(
             step_kernel(&topo, &policy, &mut state, &with_dyn)

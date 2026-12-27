@@ -11,7 +11,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     Action, Clearance, LACUNA_CODE_EXTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag,
-    PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, ScopeFrame,
+    PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, ScopeFrame, ScopeMasks,
 };
 use liminika_runtime::{EgressPermit, LoopbackConfinedPermit};
 
@@ -41,7 +41,11 @@ pub fn step_for_action_clearance(
     };
     let mut state = KernelState::new(0, 0);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     input.observations[0] = PortObservation {
         locality_sig: 0x5566_7788,
         lacuna_code: LACUNA_CODE_EXTERIOR,

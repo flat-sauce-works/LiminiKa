@@ -248,7 +248,7 @@ pub enum SpecPolicyTag {
     EgressSink,
     /// Destructive action marker (`POLICY_TAG_DESTRUCTIVE`, bit 3).
     Destructive,
-    /// Host-pinned guard anchor (`POLICY_TAG_PINNED_GUARD`, bit 6).
+    /// Host-pinned guard anchor (`POLICY_TAG_PINNED_GUARD`, bit 4).
     PinnedGuard,
 }
 
@@ -273,7 +273,7 @@ impl SpecPolicyTag {
             Self::UntrustedIn => 1 << 1,
             Self::EgressSink => 1 << 2,
             Self::Destructive => 1 << 3,
-            Self::PinnedGuard => 1 << 6,
+            Self::PinnedGuard => 1 << 4,
         }
     }
 }
@@ -286,7 +286,7 @@ pub enum SpecRestrict {
     NoEgress,
     /// Ephemeral non-committing state (`RESTRICT_EPHEMERAL`, bit 2).
     Ephemeral,
-    /// Host-pinned immune to decay/eviction (`RESTRICT_PINNED`, bit 4; bit 3 reserved).
+    /// Host-pinned immune to decay/eviction (`RESTRICT_PINNED`, bit 3).
     Pinned,
 }
 
@@ -307,7 +307,7 @@ impl SpecRestrict {
         match self {
             Self::NoEgress => 1 << 1,
             Self::Ephemeral => 1 << 2,
-            Self::Pinned => 1 << 4,
+            Self::Pinned => 1 << 3,
         }
     }
 }

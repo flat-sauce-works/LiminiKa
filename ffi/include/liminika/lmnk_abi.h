@@ -3,7 +3,7 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.10.0 (`0x00000A00`) Public Interface (18 exports).
+ * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.11.0 (`0x00000B00`) Public Interface (18 exports).
  *
  * Exposes a zero-allocation, zero-external-dependency, zero-`void*`, 100% reentrant and
  * thread-safe C11/C++20 surface over `liminika-ffi` (`substrate/interpretation/ffi`, depending
@@ -12,7 +12,7 @@
  * 2. Single-path spatial kernel arbitration, topology finalization & public default (5 functions)
  * 3. Universal 64-byte `LacunaRuleTable`, `RejectFilter` & width-4 `Shadow` (4 functions)
  * 4. In-place fixed-capacity state banks: `TraceBank`, `BoundBank` (2 functions)
- * 5. Generic 64B-aligned `LMNK` (`0x00000A00`) binary container I/O & verification (3 functions)
+ * 5. Generic 64B-aligned `LMNK` (`0x00000200`) binary container I/O & verification (3 functions)
  *
  * Uniform Error-Atomicity, Alignment & Reentrancy Contract:
  * - Every function is 100% reentrant and thread-safe (zero global mutable state).
@@ -42,10 +42,10 @@ LMNK_EXTERN_C_BEGIN
 /* 1. Version Handshake & Diagnostics (4 functions)                           */
 /* -------------------------------------------------------------------------- */
 
-/** Returns the packed hexadecimal ABI version (`0x00000A00`). */
+/** Returns the packed hexadecimal ABI version (`0x00000B00`). */
 LMNK_NODISCARD LMNK_API uint32_t LMNK_CALL lmnk_abi_version_hex(void) LMNK_NOEXCEPT;
 
-/** Returns a static NUL-terminated UTF-8 ABI version string (`"0.10.0"`). */
+/** Returns a static NUL-terminated UTF-8 ABI version string (`"0.11.0"`). */
 LMNK_NODISCARD LMNK_API const char* LMNK_CALL lmnk_abi_version_string(void) LMNK_NOEXCEPT;
 
 /** Returns a static NUL-terminated symbolic name for `status`. */
@@ -171,34 +171,34 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_bound_bank_observe(
     lmnk_bound_summary_t* summary_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 5. Generic `LMNK` (`0x00000A00`) Binary Container I/O (3 functions)        */
+/* 5. Generic `LMNK` (`0x00000200`) Binary Container I/O (3 functions)        */
 /* -------------------------------------------------------------------------- */
 
 /**
- * Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` (`0x00000A00`) binary
- * container inside `buf_out` (`0 alloc`, `0 void*`). `params` supports bidirectional Prefix-Compat.
- * Passing `buf_out == NULL` with `out_capacity == 0` validates all inputs, writes the exact
- * required byte count into `*written_out`, and returns `LMNK_OK`. On `LMNK_ERR_BUFFER_TOO_SMALL`
- * (`buf_out != NULL && out_capacity < required`) or any other error, BOTH `buf_out` AND
- * `*written_out` remain completely unchanged.
+ * Encodes `section_count` strictly ascending typed payload slices into a 64B-aligned `LMNK`
+ * (`0x00000200`) binary container inside `buf_out` (`0 alloc`, `0 void*`). `params` supports
+ * bidirectional Prefix-Compat. Passing `buf_out == NULL` with `out_capacity == 0` validates all
+ * inputs, writes the exact required byte count into `*written_out`, and returns `LMNK_OK`. On
+ * `LMNK_ERR_BUFFER_TOO_SMALL` (`buf_out != NULL && out_capacity < required`) or any other error,
+ * BOTH `buf_out` AND `*written_out` remain completely unchanged.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_container_write(
     const lmnk_container_write_params_t* params, const lmnk_section_input_t* sections,
     size_t section_count, uint8_t* buf_out, size_t out_capacity, size_t* written_out) LMNK_NOEXCEPT;
 
 /**
- * Exhaustively verifies a `LMNK` (`0x00000A00`) binary container buffer (signature, version,
- * profile_kind, format_minor == 0, flags, local vs. portable isolation, 64B alignment, namespaces,
- * and all header, section-table, and payload CRC32s) (`0 alloc`). `report_out` supports
- * bidirectional Prefix-Compat. Passing `byte_len > LMNK_MAX_CONTAINER_BYTES` returns
- * `LMNK_ERR_INVALID_ARGUMENT`.
+ * Exhaustively verifies a `LMNK` (`0x00000200`) binary container buffer (signature, version,
+ * profile_kind, format_minor == 0, flags, local vs. portable isolation, 64B alignment, strict
+ * ascending section kinds, namespaces, and all header, section-table, and payload CRC32s)
+ * (`0 alloc`). `report_out` supports bidirectional Prefix-Compat. Passing
+ * `byte_len > LMNK_MAX_CONTAINER_BYTES` returns `LMNK_ERR_INVALID_ARGUMENT`.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_container_verify(const uint8_t* bytes, size_t byte_len,
                       lmnk_container_verify_report_t* report_out) LMNK_NOEXCEPT;
 
 /**
- * Verifies a `LMNK` (`0x00000A00`) binary container buffer and writes a pointer-free 24-byte
+ * Verifies a `LMNK` (`0x00000200`) binary container buffer and writes a pointer-free 24-byte
  * `lmnk_container_section_view_t` (`offset`, `payload_len`) for section `kind` (`0 alloc`,
  * `0 void*`). `view_out` supports bidirectional Prefix-Compat; callers slice `bytes` via
  * `(offset, payload_len)` with guaranteed postconditions `offset % 64 == 0`, `payload_len > 0`,

@@ -3,7 +3,7 @@
 
 /**
  * @file test_c_abi_adversarial.cpp
- * @brief Six-pillar adversarial C++20 verification suite over the LiminiKa v0.10.0 (`0x00000A00`)
+ * @brief Six-pillar adversarial C++20 verification suite over the LiminiKa v0.11.0 (`0x00000B00`)
  *        18-export C-ABI (static and shared `cdylib` linkage):
  *        1. Cross-version Prefix-Compat (min-1, exact, +1, +64, +256, +257) & asymmetric handshake
  *        2. 0xA5 sentinel 100% Error Atomicity & 7-stage canonical precedence across all 18 exports
@@ -153,8 +153,8 @@ std::vector<uint8_t> build_three_section_container() {
                                           9,    10,   11,   12,   13,   14,   15,   16};
 
     lmnk_section_input_t secs[3]{};
-    secs[0] = {kSec1, sizeof(kSec1), static_cast<uint16_t>(LMNK_SECTION_KERNEL_STATE), 0U, 0U};
-    secs[1] = {kSec2, sizeof(kSec2), static_cast<uint16_t>(LMNK_SECTION_TRACE_BANK), 0U, 0U};
+    secs[0] = {kSec2, sizeof(kSec2), static_cast<uint16_t>(LMNK_SECTION_TRACE_BANK), 0U, 0U};
+    secs[1] = {kSec1, sizeof(kSec1), static_cast<uint16_t>(LMNK_SECTION_KERNEL_STATE), 0U, 0U};
     secs[2] = {kSec3, sizeof(kSec3), static_cast<uint16_t>(LMNK_SECTION_CONTENT_HASH), 0U, 0U};
 
     lmnk_container_write_params_t wp = lmnk_container_write_params_init();
@@ -162,7 +162,7 @@ std::vector<uint8_t> build_three_section_container() {
     wp.topology_crc32 = 0x55AA1234U;
     wp.profile_kind = static_cast<uint16_t>(LMNK_CONTAINER_PROFILE_STATE);
     wp.format_minor = 0U;
-    wp.timestamp_epoch_sec = 0ULL;
+    wp.domain_tag = 0ULL;
 
     size_t req = 0U;
     LMNK_CHECK(lmnk_container_write(&wp, secs, 3U, nullptr, 0U, &req) == LMNK_OK);
@@ -263,10 +263,10 @@ void verify_output_prefix_compat(Fn&& invoke_out) {
 // ===========================================================================
 void test_pillar1_prefix_compat_and_handshake() {
     // Asymmetric SemVer handshake checks.
-    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00000A00U, 0x00000A00U) != 0);
-    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00000A00U, 0x00000A99U) != 0);
-    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00000A00U, 0x00000900U) == 0);
-    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00000A00U, 0x00000B00U) == 0);
+    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00000B00U, 0x00000B00U) != 0);
+    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00000B00U, 0x00000B99U) != 0);
+    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00000B00U, 0x00000A00U) == 0);
+    LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00000B00U, 0x00000C00U) == 0);
     LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00010100U, 0x00010000U) != 0);
     LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00010000U, 0x00010100U) == 0);
     LMNK_CHECK(LMNK_ABI_IS_COMPATIBLE(0x00020000U, 0x00010000U) == 0);
@@ -736,14 +736,23 @@ void test_pillar2_error_atomicity_and_precedence() {
 
         // Positive control: shared read-only payload[0] == payload[1] succeeds cleanly
         lmnk_section_input_t shared_secs[2] = {
+            {payload_a, sizeof(payload_a), static_cast<uint16_t>(LMNK_SECTION_TRACE_BANK), 0U, 0U},
             {payload_a, sizeof(payload_a), static_cast<uint16_t>(LMNK_SECTION_KERNEL_STATE), 0U,
              0U},
-            {payload_a, sizeof(payload_a), static_cast<uint16_t>(LMNK_SECTION_TRACE_BANK), 0U, 0U},
         };
         size_t wr_shared = 0U;
         LMNK_CHECK(lmnk_container_write(&wp, shared_secs, 2U, ok_buf, sizeof(ok_buf), &wr_shared) ==
                    LMNK_OK);
         LMNK_CHECK(wr_shared == 256U);
+
+        // Negative control: descending section kind order is rejected fail-closed.
+        lmnk_section_input_t unsorted_secs[2] = {
+            {payload_a, sizeof(payload_a), static_cast<uint16_t>(LMNK_SECTION_KERNEL_STATE), 0U,
+             0U},
+            {payload_a, sizeof(payload_a), static_cast<uint16_t>(LMNK_SECTION_TRACE_BANK), 0U, 0U},
+        };
+        LMNK_CHECK(lmnk_container_write(&wp, unsorted_secs, 2U, ok_buf, sizeof(ok_buf),
+                                        &wr_shared) == LMNK_ERR_INVALID_ARGUMENT);
         tested[15] = true;
     }
 
@@ -987,8 +996,8 @@ void test_pillar4_container_bitflip_toctou_dos() {
         wp.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT;
 
         lmnk_section_input_t secs[2] = {
-            {p1, sizeof(p1), static_cast<uint16_t>(LMNK_SECTION_KERNEL_STATE), 0U, 0U},
             {p1, sizeof(p1), static_cast<uint16_t>(LMNK_SECTION_TRACE_BANK), 0U, 0U},
+            {p1, sizeof(p1), static_cast<uint16_t>(LMNK_SECTION_KERNEL_STATE), 0U, 0U},
         };
         size_t req = 0U;
         LMNK_CHECK(lmnk_container_write(&wp, secs, 2U, nullptr, 0U, &req) == LMNK_OK);
@@ -1022,7 +1031,7 @@ void test_pillar4_container_bitflip_toctou_dos() {
         // (c) Duplicate kind TOCTOU -> -1, BOTH buf_out AND *written_out untouched
         std::fill(buf.begin(), buf.end(), kSentinel);
         wr = 0xA5A5A5A5U;
-        secs[1].kind = static_cast<uint16_t>(LMNK_SECTION_KERNEL_STATE);
+        secs[1].kind = static_cast<uint16_t>(LMNK_SECTION_TRACE_BANK);
         LMNK_CHECK(lmnk_container_write(&wp, secs, 2U, buf.data(), buf.size(), &wr) ==
                    LMNK_ERR_INVALID_ARGUMENT);
         LMNK_CHECK(wr == 0xA5A5A5A5U);
@@ -1349,6 +1358,6 @@ int main() {
     test_pillar4_container_bitflip_toctou_dos();
     test_pillar5_algebra_and_error_storm_survival();
     test_pillar6_concurrency_and_uninit_garbage();
-    std::printf("All LiminiKa v0.10.0 6-pillar C++20 adversarial FFI tests passed.\n");
+    std::printf("All LiminiKa v0.11.0 6-pillar C++20 adversarial FFI tests passed.\n");
     return 0;
 }

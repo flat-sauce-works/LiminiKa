@@ -17,7 +17,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
     POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_POLICY_VETO, PolicyTag, PortObservation,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
 };
 
 /// Scenario A: System control & secret isolation domain.
@@ -70,7 +70,11 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     // 1. 3-Way Turn-Taint attack: turn reads confined space (0) + untrusted webhook (1), and Lane 0
     //    (higher score) tries to emit to network egress (2). Must veto Lane 0 and fall back to Lane 1.
     let mut attack_in = KernelInput::empty();
-    attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3);
+    attack_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1 << 0,
+        read: (1 << 0) | (1 << 1),
+        write: 1 << 3,
+    });
     attack_in.load_sample_q15 = 6_000;
     attack_in.lane_scores_q7 = [20, 10, 0, 0, 0, 0, 0, 0];
     attack_in.observations[0].lacuna_code = Lacuna::Interior.code();
@@ -105,7 +109,11 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     )
     .unwrap();
     let mut triad_in = KernelInput::empty();
-    triad_in.scope = ScopeFrame::new((1 << 0) | (1 << 2), (1 << 0) | (1 << 1), 1 << 2);
+    triad_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: (1 << 0) | (1 << 2),
+        read: (1 << 0) | (1 << 1),
+        write: 1 << 2,
+    });
     triad_in.load_sample_q15 = 4_096;
     triad_in.observations[0].lacuna_code = Lacuna::Exterior.code();
     triad_in.observations[0].confidence_q7 = 90;
@@ -123,7 +131,11 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 
     // 3. Clean non-secret turn: reading ONLY clean port 3 and writing egress port 2 succeeds.
     let mut clean_in = KernelInput::empty();
-    clean_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 2);
+    clean_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1 << 3,
+        read: 1 << 3,
+        write: 1 << 2,
+    });
     clean_in.load_sample_q15 = 4_096;
     clean_in.observations[3].lacuna_code = Lacuna::Interior.code();
     clean_in.observations[3].confidence_q7 = 100;
@@ -170,7 +182,11 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
     // 1. Pressure spike contracts ResourceBound headroom, then recovers on nominal load.
     let mut state = KernelState::new(8_000, 0);
     let mut spike_in = KernelInput::empty();
-    spike_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
+    spike_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 0b1111,
+        write: 0b1111,
+    });
     spike_in.load_sample_q15 = 32_768; // 12_768 over ceiling -> -49 headroom per turn
     spike_in.observations[0].lacuna_code = Lacuna::Exterior.code();
     spike_in.observations[0].confidence_q7 = 80;
@@ -191,7 +207,11 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
 
     // Next turn uses fresh StepBudget (never leaked from prior turn) while ResourceBound recovers.
     let mut nominal_in = KernelInput::empty();
-    nominal_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
+    nominal_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 0b1111,
+        write: 0b1111,
+    });
     nominal_in.load_sample_q15 = 10_000;
     nominal_in.observations[0].lacuna_code = Lacuna::Interior.code();
     nominal_in.observations[0].confidence_q7 = 90;
@@ -293,7 +313,11 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
 
     let mut state = KernelState::new(0, 0);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b111, 0b111, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b111,
+        read: 0b111,
+        write: 0,
+    });
     input.observations[0] = obs_thermal;
     input.observations[1] = obs_vibration;
     input.observations[2] = obs_anchor;

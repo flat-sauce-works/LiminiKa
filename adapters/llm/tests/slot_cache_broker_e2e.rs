@@ -15,7 +15,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     LACUNA_CODE_INTERIOR, LogicalEpoch, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
-    PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
+    PortObservation, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause, TemporalKind,
 };
 use liminika_llm::runtime_adapter::{DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES};
 use liminika_llm::{
@@ -682,7 +682,11 @@ fn paged_llm_runtime_arbitrates_llm_broker_client_via_recency_view_without_borro
         (0, 0x1111_0001, 3),
     ] {
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+        inp.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0,
+        });
         inp.observations[0] = PortObservation {
             locality_sig: sig,
             lacuna_code: LACUNA_CODE_INTERIOR,

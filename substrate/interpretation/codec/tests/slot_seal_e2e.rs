@@ -8,14 +8,15 @@
 use std::sync::{Arc, Barrier};
 
 use liminika_codec::{
-    CounterNonceSource, CryptoError, DecayUnitSec, DormantSpaceState, HashAlgorithm,
-    HumanExportWitness, IntegrityPolicy, KEYWRAP_FLAG_RECOVERY, KeyProvider, KeyWrapEntry,
-    LMNKL_SCHEMA_VERSION, LMSL_HEADER_BYTES, LMSL_MAX_ENVELOPE_BYTES, LmslHeader, MemorySlotStore,
-    PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RawSlotStore, RootDomain,
-    STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SealedSlotPipeline,
-    SigScheme, SignatureVerifier, SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction,
-    SlotSealError, SpaceStateMeta, SpaceStateStore, StateIoError, StateLoadExpectation,
-    StateSealCipher, WallClockSec, compute_space_binding_blake3, scrub_bytes, unseal_slot_bytes,
+    AeadCipherPort, AeadScheme, CoreCryptoError, CounterNonceSource, DecayUnitSec, DigestPort,
+    DormantSpaceState, HashScheme, HumanExportWitness, IntegrityPolicy, KEYWRAP_FLAG_RECOVERY,
+    KeyProvider, KeyWrapEntry, LMNKL_SCHEMA_VERSION, LMSL_HEADER_BYTES, LMSL_MAX_ENVELOPE_BYTES,
+    LmslHeader, MemorySlotStore, PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP,
+    RawSlotStore, RootDomain, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY,
+    SealedSlotPipeline, SigScheme, SignatureVerifierPort, SlotHealth, SlotId, SlotKek, SlotKeyRing,
+    SlotRecoveryAction, SlotSealError, SpaceStateMeta, SpaceStateStore, StateIoError,
+    StateLoadExpectation, WallClockSec, compute_space_binding_blake3, scrub_bytes,
+    unseal_slot_bytes,
 };
 use liminika_core::{BoundBank, TraceBank, compute_crc32_ieee};
 use liminika_kernel::{KernelState, PhysicalBoundSpec};
@@ -63,71 +64,113 @@ impl TestAuthCipher {
         }
     }
 
-    fn check_kn(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) -> Result<(), CryptoError> {
-        if key.iter().all(|&b| b == 0) {
+    fn check_kn(
+        key: &[u8],
+        nonce: &[u8],
+        buf: &mut [u8],
+    ) -> Result<([u8; 32], [u8; 24]), CoreCryptoError> {
+        let Ok(k) = <[u8; 32]>::try_from(key) else {
             scrub_bytes(buf);
-            return Err(CryptoError::InvalidKey);
-        }
-        if *nonce == [0u8; 24] {
+            return Err(CoreCryptoError::InvalidKey);
+        };
+        let Ok(n) = <[u8; 24]>::try_from(nonce) else {
             scrub_bytes(buf);
-            return Err(CryptoError::InvalidNonce);
+            return Err(CoreCryptoError::InvalidNonce);
+        };
+        if k.iter().all(|&b| b == 0) {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::InvalidKey);
         }
-        Ok(())
+        if n == [0u8; 24] {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::InvalidNonce);
+        }
+        Ok((k, n))
     }
 }
 
-impl StateSealCipher for TestAuthCipher {
-    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-        self.digest_chunks(algo, &[data])
-    }
-    fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+impl DigestPort for TestAuthCipher {
+    fn digest_chunks(
+        &self,
+        scheme: HashScheme,
+        chunks: &[&[u8]],
+        out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let need = scheme.digest_len();
+        if out.len() < need {
+            return Err(CoreCryptoError::BufferTooSmall);
+        }
         let mut acc = Vec::new();
-        acc.extend_from_slice(&algo.section_kind().to_le_bytes());
+        acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
         for c in chunks {
             acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
             acc.extend_from_slice(c);
         }
-        Self::crc_out(&mut acc)
+        let d: [u8; 32] = Self::crc_out(&mut acc);
+        out[..32].copy_from_slice(&d);
+        Ok(need)
     }
-    fn seal_aead_in_place(
+}
+
+impl AeadCipherPort for TestAuthCipher {
+    fn seal_in_place(
         &self,
-        k: &[u8; 32],
-        n: &[u8; 24],
+        scheme: AeadScheme,
+        k: &[u8],
+        n: &[u8],
         aad: &[u8],
         buf: &mut [u8],
-    ) -> Result<[u8; 16], CryptoError> {
-        Self::check_kn(k, n, buf)?;
-        Self::apply_keystream(k, n, buf);
-        Ok(Self::keyed_tag(k, n, aad, buf))
-    }
-    fn open_aead_in_place(
-        &self,
-        k: &[u8; 32],
-        n: &[u8; 24],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Result<(), CryptoError> {
-        Self::check_kn(k, n, buf)?;
-        if Self::keyed_tag(k, n, aad, buf) != *tag {
+        tag_out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let (k_arr, n_arr) = Self::check_kn(k, n, buf)?;
+        if tag_out.len() < scheme.tag_len() {
             scrub_bytes(buf);
-            return Err(CryptoError::AeadAuthFailed);
+            return Err(CoreCryptoError::BufferTooSmall);
         }
-        Self::apply_keystream(k, n, buf);
+        Self::apply_keystream(&k_arr, &n_arr, buf);
+        let tag = Self::keyed_tag(&k_arr, &n_arr, aad, buf);
+        tag_out[..16].copy_from_slice(&tag);
+        Ok(16)
+    }
+    fn open_in_place(
+        &self,
+        scheme: AeadScheme,
+        k: &[u8],
+        n: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), CoreCryptoError> {
+        let (k_arr, n_arr) = Self::check_kn(k, n, buf)?;
+        if tag.len() != scheme.tag_len() {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::InvalidLength);
+        }
+        if Self::keyed_tag(&k_arr, &n_arr, aad, buf).as_slice() != tag {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::AuthenticationFailed);
+        }
+        Self::apply_keystream(&k_arr, &n_arr, buf);
         Ok(())
     }
 }
 
-impl SignatureVerifier for TestAuthCipher {
-    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CryptoError> {
-        let arr: &[u8; 32] = pk.try_into().map_err(|_| CryptoError::InvalidKey)?;
+impl SignatureVerifierPort for TestAuthCipher {
+    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
+        let arr: &[u8; 32] = pk.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
         if pk.len() != scheme.public_key_len() || arr.iter().all(|&b| b == 0) {
-            return Err(CryptoError::InvalidKey);
+            return Err(CoreCryptoError::InvalidKey);
         }
         Ok(())
     }
-    fn verify_strict(&self, _: SigScheme, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), CryptoError> {
-        Err(CryptoError::SignatureVerificationFailed)
+    fn verify_strict(
+        &self,
+        _: SigScheme,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<(), CoreCryptoError> {
+        Err(CoreCryptoError::SignatureVerificationFailed)
     }
 }
 
@@ -279,13 +322,8 @@ fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recov
 
     wr(pipe.raw_store(), fa, b"corrupt-peer");
     wr(pipe.raw_store(), fb, &b4);
-    assert_eq!(
-        pipe.heal_degraded_slot(rel, exp).unwrap(),
-        SaveReceipt {
-            slot: S::SlotA,
-            save_seq: 5
-        }
-    );
+    let heal_r = pipe.heal_degraded_slot(rel, exp).unwrap();
+    assert_eq!((heal_r.slot, heal_r.save_seq), (S::SlotA, 5));
     assert!(!a3.is_empty());
 
     assert_eq!(
@@ -332,7 +370,11 @@ fn high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
         1
     );
     let lease1 = pipe
-        .export_sealed_capsule(HumanExportWitness::for_human_export(), rel, exp1)
+        .export_sealed_capsule(
+            HumanExportWitness::for_human_export(bind).unwrap(),
+            rel,
+            exp1,
+        )
         .unwrap();
     assert_eq!(
         pipe.save(rel, bind, &make_state(0x9999_8888, 2))
@@ -506,13 +548,8 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     assert_eq!(rd(pipe.raw_store(), fa), corrupt_a);
 
     // 2. Explicit N+1 heal re-seals ONLY SlotA with save_seq=3.
-    assert_eq!(
-        pipe.heal_degraded_slot(rel, exp).unwrap(),
-        SaveReceipt {
-            slot: S::SlotA,
-            save_seq: 3,
-        }
-    );
+    let heal2 = pipe.heal_degraded_slot(rel, exp).unwrap();
+    assert_eq!((heal2.slot, heal2.save_seq), (S::SlotA, 3));
     assert_eq!(
         pipe.load_with_health(rel, exp).unwrap().unwrap().1,
         SlotHealth::Healthy {
@@ -536,8 +573,15 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
         Err(E::StateIo(StateIoError::TopologyCrcMismatch { .. }))
     ));
 
-    // 4. Swapping .a/.b filenames fails closed.
+    // 4. Payload ciphertext 1-bit flip returns SlotSealError::AuthenticationFailed, and
+    //    swapping .a/.b filenames fails closed.
     let b_bytes = rd(pipe.raw_store(), fb);
+    let mut bad_payload = b_bytes.clone();
+    bad_payload[LMSL_HEADER_BYTES + 8] ^= 0x01;
+    assert_eq!(
+        unseal_slot_bytes(&bad_payload, S::SlotB, bind, 1, &ring, &TestAuthCipher).err(),
+        Some(SlotSealError::AuthenticationFailed)
+    );
     wr(pipe.raw_store(), fa, &b_bytes);
     wr(pipe.raw_store(), fb, &a_bytes);
     assert_eq!(
@@ -548,7 +592,7 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     wr(pipe.raw_store(), fb, &b_bytes);
 
     // 5. Export -> SealedExportLease & Import chimera rejection.
-    let hw = HumanExportWitness::for_human_export();
+    let hw = HumanExportWitness::for_human_export(bind).unwrap();
     let lease = pipe.export_sealed_capsule(hw, rel, exp).unwrap();
     let eh = LmslHeader::decode(lease.as_bytes()).unwrap();
     assert_eq!(
@@ -568,14 +612,10 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
             .unwrap_err(),
         E::AlreadyExists
     );
-    assert_eq!(
-        pipe.import_sealed_export("local/imported.lmnkl", lb, exp)
-            .unwrap(),
-        SaveReceipt {
-            slot: S::SlotA,
-            save_seq: 3,
-        }
-    );
+    let imp_r = pipe
+        .import_sealed_export("local/imported.lmnkl", lb, exp)
+        .unwrap();
+    assert_eq!((imp_r.slot, imp_r.save_seq), (S::SlotA, 3));
     assert_eq!(
         pipe.load_with_health("local/imported.lmnkl", exp)
             .unwrap()

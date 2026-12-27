@@ -13,12 +13,7 @@
 //! schema mismatch, CRC32 corruption, truncation, or any non-finite float yields an error so the
 //! caller can safely fall back to a fresh calibrate.
 
-use liminika_core::{
-    CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_CACHE, ContainerError, ContainerView,
-    SECTION_NS_SECURITY_MIN, SectionInput, VECTOR_LEN, compute_crc32_ieee, encode_container,
-    required_container_len,
-};
+use liminika_core::{ContainerError, CoreCryptoError, VECTOR_LEN, compute_crc32_ieee};
 use liminika_kernel::MAX_LANES;
 use liminika_projection::alignment::select_stages_by_alignment;
 use liminika_projection::base_prior::BasePriorProfile;
@@ -26,10 +21,12 @@ use liminika_projection::geometry::cosine_similarity;
 use liminika_projection::null_calibration::NullCalibrationEnvelope;
 use liminika_projection::procrustes::quantize_phase_deltas_q7;
 use liminika_projection::simhash::{
-    DEFAULT_SIMHASH_SEED, SIMHASH_BITS, SigMatchPolicy, SimHashMode, SimHashProjection,
+    DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashMode, SimHashProjection,
     build_orthogonal_simhash_axes, pack_axes_to_rademacher_signs,
 };
 
+pub use crate::calibration_io::CalibrationIntegrityPolicy;
+use crate::calibration_io::Reader;
 use crate::kernel_adapter::LANE_MEMORY_STEER;
 use crate::math::{RopeGeometry, compute_procrustes_phase_deltas_rad};
 use crate::pooling::{NullProbeSample, classify_script_group, fit_null_envelope_from_probes};
@@ -121,7 +118,7 @@ impl CalibrationFingerprint {
         }
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.model_hash.to_le_bytes());
         out.extend_from_slice(&self.tokenizer_hash);
         out.extend_from_slice(&self.probe_set_hash.to_le_bytes());
@@ -133,7 +130,7 @@ impl CalibrationFingerprint {
         out.extend_from_slice(&self.schema_version.to_le_bytes());
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Self, CalibrationError> {
+    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, CalibrationError> {
         let model_hash = r.u64()?;
         let mut tokenizer_hash = [0u8; 32];
         tokenizer_hash.copy_from_slice(r.take(32)?);
@@ -185,11 +182,38 @@ pub enum CalibrationError {
     Malformed,
     /// A float payload contains `NaN` or infinity.
     NonFinite,
+    /// Container carries `0xFF01`/`0xFF02` security sections but was passed to CRC-only `decode`
+    /// instead of `decode_verified`.
+    IntegrityVerificationRequired,
+    /// Embedded `0xFF01` digest disagreed with the recomputed canonical `LMNK-V2-HASH` digest.
+    ContentHashMismatch,
+    /// Embedded `0xFF02` signature failed strict cryptographic verification.
+    SignatureVerificationFailed,
+    /// Embedded `0xFF02` signature appeared without a paired `0xFF01` content hash.
+    SignatureWithoutContentHash,
+    /// Container did not satisfy the caller's [`CalibrationIntegrityPolicy`].
+    PolicyRequirementUnmet,
+    /// Security envelope carried a structurally sound unknown PQ or fork-band scheme
+    /// (`Lacuna::Exterior`).
+    UnsupportedCryptoScheme(u8),
+    /// Caller supplied an invalid or weak verifying public key.
+    InvalidKey,
 }
 
 impl From<ContainerError> for CalibrationError {
     fn from(e: ContainerError) -> Self {
         Self::Container(e)
+    }
+}
+
+impl From<CoreCryptoError> for CalibrationError {
+    fn from(e: CoreCryptoError) -> Self {
+        match e {
+            CoreCryptoError::InvalidKey => Self::InvalidKey,
+            CoreCryptoError::SignatureVerificationFailed => Self::SignatureVerificationFailed,
+            CoreCryptoError::Container(ce) => Self::Container(ce),
+            _ => Self::Malformed,
+        }
     }
 }
 
@@ -202,6 +226,23 @@ impl std::fmt::Display for CalibrationError {
             Self::MissingSection => write!(f, "missing required calibration section"),
             Self::Malformed => write!(f, "malformed calibration payload"),
             Self::NonFinite => write!(f, "non-finite float in calibration payload"),
+            Self::IntegrityVerificationRequired => f.write_str(
+                "calibration container carries security sections and requires decode_verified",
+            ),
+            Self::ContentHashMismatch => f.write_str("calibration content hash mismatch"),
+            Self::SignatureVerificationFailed => {
+                f.write_str("calibration signature verification failed")
+            }
+            Self::SignatureWithoutContentHash => {
+                f.write_str("calibration signature present without paired content hash")
+            }
+            Self::PolicyRequirementUnmet => {
+                f.write_str("calibration integrity policy requirement unmet")
+            }
+            Self::UnsupportedCryptoScheme(s) => {
+                write!(f, "unsupported calibration cryptographic scheme {s}")
+            }
+            Self::InvalidKey => f.write_str("invalid or weak calibration verifying key"),
         }
     }
 }
@@ -233,85 +274,6 @@ pub struct CalibrationProfile {
     pub simhash_projection: SimHashProjection,
 }
 
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], CalibrationError> {
-        let end = self.pos.checked_add(n).ok_or(CalibrationError::Malformed)?;
-        let s = self
-            .buf
-            .get(self.pos..end)
-            .ok_or(CalibrationError::Malformed)?;
-        self.pos = end;
-        Ok(s)
-    }
-
-    fn u16(&mut self) -> Result<u16, CalibrationError> {
-        let mut a = [0u8; 2];
-        a.copy_from_slice(self.take(2)?);
-        Ok(u16::from_le_bytes(a))
-    }
-
-    fn u32(&mut self) -> Result<u32, CalibrationError> {
-        let mut a = [0u8; 4];
-        a.copy_from_slice(self.take(4)?);
-        Ok(u32::from_le_bytes(a))
-    }
-
-    fn u64(&mut self) -> Result<u64, CalibrationError> {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(self.take(8)?);
-        Ok(u64::from_le_bytes(a))
-    }
-
-    fn f32(&mut self) -> Result<f32, CalibrationError> {
-        let v = f32::from_bits(self.u32()?);
-        if v.is_finite() {
-            Ok(v)
-        } else {
-            Err(CalibrationError::NonFinite)
-        }
-    }
-
-    fn f32_vec(&mut self, n: usize) -> Result<Vec<f32>, CalibrationError> {
-        let bytes = self.take(n.checked_mul(4).ok_or(CalibrationError::Malformed)?)?;
-        let mut out = Vec::with_capacity(n);
-        for c in bytes.as_chunks::<4>().0 {
-            let v = f32::from_le_bytes(*c);
-            if !v.is_finite() {
-                return Err(CalibrationError::NonFinite);
-            }
-            out.push(v);
-        }
-        Ok(out)
-    }
-
-    fn finished(&self) -> bool {
-        self.pos == self.buf.len()
-    }
-}
-
-fn push_f32_slice(out: &mut Vec<u8>, v: &[f32]) -> Result<(), CalibrationError> {
-    for &x in v {
-        if !x.is_finite() {
-            return Err(CalibrationError::NonFinite);
-        }
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    Ok(())
-}
-
-fn push_f32(out: &mut Vec<u8>, x: f32) -> Result<(), CalibrationError> {
-    push_f32_slice(out, &[x])
-}
-
 impl CalibrationProfile {
     /// Estimates the heap + struct CPU RAM bytes occupied by this immutable model artifact
     /// (`BasePriorProfile`, `neutral_refs`, and `SimHashProjection`).
@@ -340,351 +302,6 @@ impl CalibrationProfile {
                 .sum(),
         };
         core::mem::size_of::<Self>() + prior_bytes + refs_bytes + simhash_bytes
-    }
-
-    /// Encodes this artifact into a 64-byte aligned `.lmnkc` container.
-    ///
-    /// # Errors
-    /// Returns [`CalibrationError::NonFinite`] for non-finite floats, [`CalibrationError::Malformed`] for
-    /// inconsistent dimensions, or a [`CalibrationError::Container`] framing fault.
-    pub fn encode(&self) -> Result<Vec<u8>, CalibrationError> {
-        let dim = self.fingerprint.activation_dim as usize;
-        if dim == 0
-            || self.sig_policy.min_bands > 4
-            || self.sig_policy.max_hamming > 32
-            || self.base_prior.mean.len() != dim
-            || self.base_prior.common_basis.iter().any(|b| b.len() != dim)
-            || self.neutral_refs.iter().any(|r| r.len() != dim)
-            || self.neutral_refs.is_empty()
-            || self
-                .lane_steering
-                .iter()
-                .any(|lane| lane.contains(&i8::MIN))
-        {
-            return Err(CalibrationError::Malformed);
-        }
-        if !self.steer_max_rad.is_finite() {
-            return Err(CalibrationError::NonFinite);
-        }
-        if self.steer_max_rad < 0.0 {
-            return Err(CalibrationError::Malformed);
-        }
-
-        let mut meta = Vec::new();
-        self.fingerprint.write(&mut meta);
-        meta.extend_from_slice(&self.layer_mask.to_le_bytes());
-        meta.extend_from_slice(&self.simhash_seed.to_le_bytes());
-        meta.extend_from_slice(&self.sig_policy.band_mask.to_le_bytes());
-        meta.push(self.sig_policy.min_bands);
-        meta.push(self.sig_policy.max_hamming);
-        meta.extend_from_slice(&[0u8; 2]);
-        push_f32(&mut meta, self.steer_max_rad)?;
-
-        let mut prior = Vec::new();
-        prior.extend_from_slice(&(self.base_prior.sample_count as u32).to_le_bytes());
-        prior.extend_from_slice(&(self.base_prior.common_basis.len() as u32).to_le_bytes());
-        push_f32_slice(&mut prior, &self.base_prior.mean)?;
-        for b in &self.base_prior.common_basis {
-            push_f32_slice(&mut prior, b)?;
-        }
-
-        let e = &self.envelope;
-        let mut env = Vec::new();
-        env.extend_from_slice(&(e.sample_count as u32).to_le_bytes());
-        for v in [
-            e.ood_coh_median,
-            e.ood_coh_mad,
-            e.calibrated_min_coherence,
-            e.ood_unexp_median,
-            e.ood_unexp_mad,
-            e.calibrated_max_unexplained,
-            e.guard_margin_median,
-            e.guard_margin_mad,
-            e.calibrated_max_guard_margin,
-        ] {
-            push_f32(&mut env, v)?;
-        }
-
-        let mut refs = Vec::new();
-        refs.extend_from_slice(&(self.neutral_refs.len() as u32).to_le_bytes());
-        for r in &self.neutral_refs {
-            push_f32_slice(&mut refs, r)?;
-        }
-
-        let mut steer = Vec::with_capacity(MAX_LANES * VECTOR_LEN);
-        for lane in &self.lane_steering {
-            steer.extend(lane.iter().map(|&v| v as u8));
-        }
-
-        let mut simhash_sec = Vec::new();
-        match &self.simhash_projection {
-            SimHashProjection::RandomRademacher { seed } => {
-                simhash_sec.push(SimHashMode::RandomRademacher as u8);
-                simhash_sec.extend_from_slice(&[0u8; 3]);
-                simhash_sec.extend_from_slice(&seed.to_le_bytes());
-            }
-            SimHashProjection::AlignedRademacher { packed_signs } => {
-                if packed_signs.len() != dim {
-                    return Err(CalibrationError::Malformed);
-                }
-                simhash_sec.push(SimHashMode::AlignedRademacher as u8);
-                simhash_sec.extend_from_slice(&[0u8; 3]);
-                simhash_sec.extend_from_slice(&(packed_signs.len() as u32).to_le_bytes());
-                for &word in packed_signs {
-                    simhash_sec.extend_from_slice(&word.to_le_bytes());
-                }
-            }
-            SimHashProjection::ContinuousOrthogonal { axes } => {
-                if axes.len() != SIMHASH_BITS || axes.iter().any(|a| a.len() != dim) {
-                    return Err(CalibrationError::Malformed);
-                }
-                simhash_sec.push(SimHashMode::ContinuousOrthogonal as u8);
-                simhash_sec.extend_from_slice(&[0u8; 3]);
-                simhash_sec.extend_from_slice(&(axes.len() as u32).to_le_bytes());
-                for axis in axes {
-                    push_f32_slice(&mut simhash_sec, axis)?;
-                }
-            }
-        }
-
-        let sections = [
-            SectionInput {
-                kind: SECTION_CALIBRATION_META,
-                flags: 0,
-                payload: &meta,
-            },
-            SectionInput {
-                kind: SECTION_CALIBRATION_PRIOR,
-                flags: 0,
-                payload: &prior,
-            },
-            SectionInput {
-                kind: SECTION_CALIBRATION_ENVELOPE,
-                flags: 0,
-                payload: &env,
-            },
-            SectionInput {
-                kind: SECTION_CALIBRATION_REFS,
-                flags: 0,
-                payload: &refs,
-            },
-            SectionInput {
-                kind: SECTION_CALIBRATION_STEER,
-                flags: 0,
-                payload: &steer,
-            },
-            SectionInput {
-                kind: SECTION_CALIBRATION_SIMHASH,
-                flags: 0,
-                payload: &simhash_sec,
-            },
-        ];
-        let flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
-        let total = required_container_len(&sections)?;
-        let mut out = vec![0u8; total];
-        let written = encode_container(
-            CONTAINER_PROFILE_CACHE,
-            flags,
-            self.fingerprint.crc32(),
-            0,
-            &sections,
-            &mut out,
-        )?;
-        out.truncate(written);
-        Ok(out)
-    }
-
-    /// Decodes and fully validates a `.lmnkc` byte slice against the `expected` fingerprint.
-    ///
-    /// # Errors
-    /// Returns a [`CalibrationError`] on any container, fingerprint, schema, size, or float fault.
-    pub fn decode(
-        bytes: &[u8],
-        expected: &CalibrationFingerprint,
-    ) -> Result<Self, CalibrationError> {
-        let view = ContainerView::parse(bytes)?;
-        let hdr = view.header();
-        if hdr.profile_kind != CONTAINER_PROFILE_CACHE || hdr.timestamp_epoch_sec != 0 {
-            return Err(CalibrationError::Malformed);
-        }
-        let required_flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
-        let forbidden_flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_PORTABLE_PACKAGE;
-        if (hdr.container_flags & required_flags) != required_flags
-            || (hdr.container_flags & forbidden_flags) != 0
-        {
-            return Err(CalibrationError::Malformed);
-        }
-        for idx in 0..view.section_count() {
-            let (entry, _) = view.section_at(idx).ok_or(CalibrationError::Malformed)?;
-            let is_known_calib = matches!(
-                entry.kind,
-                SECTION_CALIBRATION_META
-                    | SECTION_CALIBRATION_PRIOR
-                    | SECTION_CALIBRATION_ENVELOPE
-                    | SECTION_CALIBRATION_REFS
-                    | SECTION_CALIBRATION_STEER
-                    | SECTION_CALIBRATION_SIMHASH
-            );
-            if !is_known_calib && entry.kind < SECTION_NS_SECURITY_MIN {
-                return Err(CalibrationError::Malformed);
-            }
-        }
-        if hdr.topology_crc32 != expected.crc32() {
-            return Err(CalibrationError::FingerprintMismatch);
-        }
-        let section = |kind: u16| {
-            view.find_section(kind)
-                .map(|(_, payload)| payload)
-                .ok_or(CalibrationError::MissingSection)
-        };
-
-        let mut meta = Reader::new(section(SECTION_CALIBRATION_META)?);
-        let fingerprint = CalibrationFingerprint::read(&mut meta)?;
-        if fingerprint.schema_version != CALIBRATION_SCHEMA_VERSION {
-            return Err(CalibrationError::SchemaMismatch);
-        }
-        if fingerprint != *expected {
-            return Err(CalibrationError::FingerprintMismatch);
-        }
-        let layer_mask = meta.u64()?;
-        let simhash_seed = meta.u64()?;
-        let band_mask = meta.u32()?;
-        let min_bands = meta.take(1)?[0];
-        let max_hamming = meta.take(1)?[0];
-        if meta.u16()? != 0 {
-            return Err(CalibrationError::Malformed);
-        }
-        let steer_max_rad = meta.f32()?;
-        if !meta.finished()
-            || min_bands > 4
-            || max_hamming > 32
-            || steer_max_rad < 0.0
-            || fingerprint.activation_dim == 0
-        {
-            return Err(CalibrationError::Malformed);
-        }
-        let dim = fingerprint.activation_dim as usize;
-
-        let mut prior = Reader::new(section(SECTION_CALIBRATION_PRIOR)?);
-        let sample_count = prior.u32()? as usize;
-        let basis_len = prior.u32()? as usize;
-        if basis_len > 64 {
-            return Err(CalibrationError::Malformed);
-        }
-        let mean = prior.f32_vec(dim)?;
-        let mut common_basis = Vec::with_capacity(basis_len);
-        for _ in 0..basis_len {
-            common_basis.push(prior.f32_vec(dim)?);
-        }
-        if !prior.finished() {
-            return Err(CalibrationError::Malformed);
-        }
-
-        let mut env = Reader::new(section(SECTION_CALIBRATION_ENVELOPE)?);
-        let env_samples = env.u32()? as usize;
-        let envelope = NullCalibrationEnvelope {
-            sample_count: env_samples,
-            ood_coh_median: env.f32()?,
-            ood_coh_mad: env.f32()?,
-            calibrated_min_coherence: env.f32()?,
-            ood_unexp_median: env.f32()?,
-            ood_unexp_mad: env.f32()?,
-            calibrated_max_unexplained: env.f32()?,
-            guard_margin_median: env.f32()?,
-            guard_margin_mad: env.f32()?,
-            calibrated_max_guard_margin: env.f32()?,
-        };
-        if !env.finished() {
-            return Err(CalibrationError::Malformed);
-        }
-
-        let mut refs = Reader::new(section(SECTION_CALIBRATION_REFS)?);
-        let n_refs = refs.u32()? as usize;
-        if n_refs == 0 || n_refs > 4096 {
-            return Err(CalibrationError::Malformed);
-        }
-        let mut neutral_refs = Vec::with_capacity(n_refs);
-        for _ in 0..n_refs {
-            neutral_refs.push(refs.f32_vec(dim)?);
-        }
-        if !refs.finished() {
-            return Err(CalibrationError::Malformed);
-        }
-
-        let steer_bytes = section(SECTION_CALIBRATION_STEER)?;
-        if steer_bytes.len() != MAX_LANES * VECTOR_LEN {
-            return Err(CalibrationError::Malformed);
-        }
-        let mut lane_steering = [[0i8; VECTOR_LEN]; MAX_LANES];
-        for (lane, chunk) in lane_steering
-            .iter_mut()
-            .zip(steer_bytes.as_chunks::<VECTOR_LEN>().0)
-        {
-            for (dst, &b) in lane.iter_mut().zip(chunk.iter()) {
-                let v = b as i8;
-                if v == i8::MIN {
-                    return Err(CalibrationError::Malformed);
-                }
-                *dst = v;
-            }
-        }
-
-        let mut sh = Reader::new(section(SECTION_CALIBRATION_SIMHASH)?);
-        let sh_tag = sh.take(1)?[0];
-        if sh.take(3)? != [0, 0, 0] {
-            return Err(CalibrationError::Malformed);
-        }
-        let simhash_projection = match sh_tag {
-            0 => SimHashProjection::RandomRademacher { seed: sh.u64()? },
-            1 => {
-                let count = sh.u32()? as usize;
-                if count != dim {
-                    return Err(CalibrationError::Malformed);
-                }
-                let raw = sh.take(count.checked_mul(4).ok_or(CalibrationError::Malformed)?)?;
-                let mut packed_signs = Vec::with_capacity(count);
-                for c in raw.as_chunks::<4>().0 {
-                    packed_signs.push(u32::from_le_bytes(*c));
-                }
-                SimHashProjection::AlignedRademacher { packed_signs }
-            }
-            2 => {
-                let count = sh.u32()? as usize;
-                if count != SIMHASH_BITS {
-                    return Err(CalibrationError::Malformed);
-                }
-                let mut axes = Vec::with_capacity(count);
-                for _ in 0..count {
-                    axes.push(sh.f32_vec(dim)?);
-                }
-                SimHashProjection::ContinuousOrthogonal { axes }
-            }
-            _ => return Err(CalibrationError::Malformed),
-        };
-        if !sh.finished() {
-            return Err(CalibrationError::Malformed);
-        }
-
-        Ok(Self {
-            fingerprint,
-            layer_mask,
-            simhash_seed,
-            sig_policy: SigMatchPolicy {
-                band_mask,
-                min_bands,
-                max_hamming,
-            },
-            steer_max_rad,
-            base_prior: BasePriorProfile {
-                sample_count,
-                mean,
-                common_basis,
-            },
-            envelope,
-            neutral_refs,
-            lane_steering,
-            simhash_projection,
-        })
     }
 }
 
@@ -891,7 +508,16 @@ pub fn calibrate_from_probes_with_layer_mask(
 
 #[cfg(test)]
 mod tests {
+    use liminika_core::{
+        CONTAINER_DOMAIN_TAG_CORE, CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL,
+        CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_CACHE,
+        ContainerView, DigestPort, HashScheme, SECTION_KIND_CONTENT_HASH, SECTION_KIND_SIGNATURE,
+        SectionInput, SigScheme, SignatureVerifierPort, encode_container, required_container_len,
+    };
+    use liminika_liminal::Unclassified;
+
     use super::*;
+    use crate::calibration_io::encode_v1_crypto_envelope;
     use crate::math::RopeLayout;
 
     fn geom() -> RopeGeometry {
@@ -1286,7 +912,7 @@ mod tests {
             Err(CalibrationError::MissingSection)
         );
 
-        // Non-zero timestamp_epoch_sec and wrong profile_kind rejected fail-closed.
+        // Non-zero domain_tag and wrong profile_kind rejected fail-closed.
         let mut ts_out = vec![0u8; required_container_len(&inputs).unwrap()];
         let tsn = encode_container(
             CONTAINER_PROFILE_CACHE,
@@ -1413,8 +1039,250 @@ mod tests {
         let mut bad_art = good.clone();
         bad_art.lane_steering[0][0] = i8::MIN;
         assert_eq!(bad_art.encode(), Err(CalibrationError::Malformed));
-        let mut bad_art = good;
+        let mut bad_art = good.clone();
         bad_art.fingerprint.activation_dim = 0;
         assert_eq!(bad_art.encode(), Err(CalibrationError::Malformed));
+
+        // Security section hole closure: CRC-only decode MUST reject 0xFF01/0xFF02 fail-closed,
+        // while decode_verified validates hash, signature, PQ Exterior, weak key, and policy.
+        struct CalibTestPort;
+        impl DigestPort for CalibTestPort {
+            fn digest_chunks(
+                &self,
+                scheme: HashScheme,
+                chunks: &[&[u8]],
+                out: &mut [u8],
+            ) -> Result<usize, CoreCryptoError> {
+                let need = scheme.digest_len();
+                if out.len() < need {
+                    return Err(CoreCryptoError::BufferTooSmall);
+                }
+                let mut acc = 0xCAFE_BABEu32;
+                for &c in chunks {
+                    acc ^= compute_crc32_ieee(c);
+                }
+                out[..need].fill(0);
+                out[..4].copy_from_slice(&acc.to_le_bytes());
+                out[4] = scheme.code();
+                Ok(need)
+            }
+        }
+        impl SignatureVerifierPort for CalibTestPort {
+            fn validate_public_key(
+                &self,
+                scheme: SigScheme,
+                public_key: &[u8],
+            ) -> Result<(), CoreCryptoError> {
+                if public_key.len() != scheme.public_key_len() || public_key.iter().all(|&b| b == 0)
+                {
+                    return Err(CoreCryptoError::InvalidKey);
+                }
+                Ok(())
+            }
+            fn verify_strict(
+                &self,
+                scheme: SigScheme,
+                public_key: &[u8],
+                message: &[u8],
+                signature: &[u8],
+            ) -> Result<(), CoreCryptoError> {
+                self.validate_public_key(scheme, public_key)?;
+                if signature.len() != scheme.signature_len() {
+                    return Err(CoreCryptoError::InvalidLength);
+                }
+                let expected = compute_crc32_ieee(message).to_le_bytes();
+                if signature[..4] != expected || signature[4] != public_key[0] {
+                    return Err(CoreCryptoError::SignatureVerificationFailed);
+                }
+                Ok(())
+            }
+        }
+
+        let pk = [0x33u8; 32];
+        let signed_bytes = good
+            .encode_sealed(
+                &CalibTestPort,
+                Some((SigScheme::Ed25519, |msg: &[u8]| {
+                    let mut sig = vec![0u8; 64];
+                    sig[..4].copy_from_slice(&compute_crc32_ieee(msg).to_le_bytes());
+                    sig[4] = pk[0];
+                    Ok(sig)
+                })),
+            )
+            .expect("encode_sealed signed");
+
+        // 1. CRC-only decode MUST NOT silently accept 0xFF01/0xFF02.
+        assert_eq!(
+            CalibrationProfile::decode(&signed_bytes, &fp),
+            Err(CalibrationError::IntegrityVerificationRequired)
+        );
+
+        // 2. Verified decode succeeds under RequireSignature and RequireContentHash.
+        let dec_signed = CalibrationProfile::decode_verified(
+            Unclassified::new(&signed_bytes),
+            &fp,
+            CalibrationIntegrityPolicy::RequireSignature {
+                scheme: SigScheme::Ed25519,
+                public_key: &pk,
+            },
+            &CalibTestPort,
+            Some(&CalibTestPort),
+        )
+        .expect("decode_verified signed");
+        assert_eq!(dec_signed, good);
+
+        // 3. Wrong key / weak key / missing sig verifier fail closed.
+        let wrong_pk = [0x44u8; 32];
+        assert_eq!(
+            CalibrationProfile::decode_verified(
+                Unclassified::new(&signed_bytes),
+                &fp,
+                CalibrationIntegrityPolicy::RequireSignature {
+                    scheme: SigScheme::Ed25519,
+                    public_key: &wrong_pk,
+                },
+                &CalibTestPort,
+                Some(&CalibTestPort),
+            ),
+            Err(CalibrationError::SignatureVerificationFailed)
+        );
+        assert_eq!(
+            CalibrationProfile::decode_verified(
+                Unclassified::new(&signed_bytes),
+                &fp,
+                CalibrationIntegrityPolicy::RequireSignature {
+                    scheme: SigScheme::Ed25519,
+                    public_key: &[0u8; 32],
+                },
+                &CalibTestPort,
+                Some(&CalibTestPort),
+            ),
+            Err(CalibrationError::InvalidKey)
+        );
+
+        // 4. Unsigned container fails RequireContentHash with PolicyRequirementUnmet.
+        let unsigned = good.encode().expect("unsigned");
+        assert_eq!(
+            CalibrationProfile::decode_verified(
+                Unclassified::new(&unsigned),
+                &fp,
+                CalibrationIntegrityPolicy::RequireContentHash,
+                &CalibTestPort,
+                None,
+            ),
+            Err(CalibrationError::PolicyRequirementUnmet)
+        );
+
+        // 5. Tampered 0xFF01 digest with recomputed CRC32 fails with ContentHashMismatch.
+        let bad_hash_env = encode_v1_crypto_envelope(HashScheme::Blake3.code(), &[0xEEu8; 32]);
+        let mut bad_hash_secs: Vec<SectionInput<'_>> = payloads
+            .iter()
+            .map(|(k, p)| SectionInput {
+                kind: *k,
+                flags: 0,
+                payload: p,
+            })
+            .collect();
+        bad_hash_secs.push(SectionInput {
+            kind: SECTION_KIND_CONTENT_HASH,
+            flags: 0,
+            payload: &bad_hash_env,
+        });
+        let mut bh_buf = vec![0u8; required_container_len(&bad_hash_secs).unwrap()];
+        let bh_n = encode_container(
+            CONTAINER_PROFILE_CACHE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            CONTAINER_DOMAIN_TAG_CORE,
+            &bad_hash_secs,
+            &mut bh_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            CalibrationProfile::decode(&bh_buf[..bh_n], &fp),
+            Err(CalibrationError::IntegrityVerificationRequired)
+        );
+        assert_eq!(
+            CalibrationProfile::decode_verified(
+                Unclassified::new(&bh_buf[..bh_n]),
+                &fp,
+                CalibrationIntegrityPolicy::AllowUnsigned,
+                &CalibTestPort,
+                None,
+            ),
+            Err(CalibrationError::ContentHashMismatch)
+        );
+
+        // 6. Standalone 0xFF02 without 0xFF01 -> SignatureWithoutContentHash.
+        let standalone_sig = encode_v1_crypto_envelope(SigScheme::Ed25519.code(), &[0xAAu8; 64]);
+        let mut sig_only_secs: Vec<SectionInput<'_>> = payloads
+            .iter()
+            .map(|(k, p)| SectionInput {
+                kind: *k,
+                flags: 0,
+                payload: p,
+            })
+            .collect();
+        sig_only_secs.push(SectionInput {
+            kind: SECTION_KIND_SIGNATURE,
+            flags: 0,
+            payload: &standalone_sig,
+        });
+        let mut so_buf = vec![0u8; required_container_len(&sig_only_secs).unwrap()];
+        let so_n = encode_container(
+            CONTAINER_PROFILE_CACHE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            CONTAINER_DOMAIN_TAG_CORE,
+            &sig_only_secs,
+            &mut so_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            CalibrationProfile::decode_verified(
+                Unclassified::new(&so_buf[..so_n]),
+                &fp,
+                CalibrationIntegrityPolicy::AllowUnsigned,
+                &CalibTestPort,
+                None,
+            ),
+            Err(CalibrationError::SignatureWithoutContentHash)
+        );
+
+        // 7. Unknown future PQ hash scheme (0x81) -> UnsupportedCryptoScheme(0x81).
+        let pq_hash = encode_v1_crypto_envelope(0x81, &[0x55u8; 48]);
+        let mut pq_secs: Vec<SectionInput<'_>> = payloads
+            .iter()
+            .map(|(k, p)| SectionInput {
+                kind: *k,
+                flags: 0,
+                payload: p,
+            })
+            .collect();
+        pq_secs.push(SectionInput {
+            kind: SECTION_KIND_CONTENT_HASH,
+            flags: 0,
+            payload: &pq_hash,
+        });
+        let mut pq_buf = vec![0u8; required_container_len(&pq_secs).unwrap()];
+        let pq_n = encode_container(
+            CONTAINER_PROFILE_CACHE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            CONTAINER_DOMAIN_TAG_CORE,
+            &pq_secs,
+            &mut pq_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            CalibrationProfile::decode_verified(
+                Unclassified::new(&pq_buf[..pq_n]),
+                &fp,
+                CalibrationIntegrityPolicy::RequireContentHash,
+                &CalibTestPort,
+                None,
+            ),
+            Err(CalibrationError::UnsupportedCryptoScheme(0x81))
+        );
     }
 }

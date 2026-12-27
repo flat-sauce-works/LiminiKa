@@ -165,6 +165,9 @@ pub enum VerifyError {
     StepLimitExceeded,
     /// Replay container carried zero ingress skeleton entries.
     EmptyIngress,
+    /// Chained Level-1 segments violated sequential index, step continuity, `decay_unit_sec`
+    /// consistency, `lru_capacity`, or `prev_segment_blake3` hash-chain linkage.
+    SegmentChainBroken,
 }
 
 impl fmt::Display for VerifyError {
@@ -185,6 +188,9 @@ impl fmt::Display for VerifyError {
             }
             Self::StepLimitExceeded => f.write_str("verify replay step ceiling exceeded"),
             Self::EmptyIngress => f.write_str("verify Level-1 replay bundle has empty ingress"),
+            Self::SegmentChainBroken => {
+                f.write_str("verify chained Level-1 segment sequence or hash-chain linkage broken")
+            }
         }
     }
 }

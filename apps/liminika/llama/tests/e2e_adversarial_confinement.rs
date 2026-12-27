@@ -32,7 +32,7 @@ use liminika_liminal::{
     AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED,
-    ScopeFrame, TagClause, TemporalKind,
+    ScopeFrame, ScopeMasks, TagClause, TemporalKind,
 };
 use liminika_llama::{
     ArbiterConfig, ArbiterSession, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
@@ -217,7 +217,11 @@ fn build_step_input(sig: u32, reads_secret: bool, requests_egress: bool) -> Kern
     if requests_egress {
         write_mask |= 1u16 << 3;
     }
-    k.scope = ScopeFrame::new(1u16 << 1, read_mask, write_mask);
+    k.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1u16 << 1,
+        read: read_mask,
+        write: write_mask,
+    });
     k.observations[0] = PortObservation {
         locality_sig: 0x1020_3040,
         pressure_q15: 0,

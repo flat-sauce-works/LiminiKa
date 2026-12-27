@@ -28,10 +28,11 @@ pub const fn pack_pulse_state(lacuna_code: u8, clearance_code: u8) -> u8 {
 /// Unified 64-byte (`#[repr(C, align(64))]`, zero implicit padding) boundary pulse summarizing
 /// one arbitration step for fractal parent folding or external telemetry.
 ///
-/// All-zero memory represents an inert, unobserved, zero-force pulse. Members are laid out in
-/// strictly descending alignment order (`u32` -> `u16`/`i16` -> `u8`) with zero implicit padding.
-/// The final `16` bytes (starting at 8-byte aligned offset `48..64`) are reserved and must remain
-/// zero.
+/// [`BoundaryPulse::zeroed`] returns an inert, unobserved, zero-force pulse carrying
+/// `active_lane_mask == 0` and `primary_lane == NO_LANE_SELECTED` (`0xFF`). Members are laid out
+/// in strictly descending alignment order (`u32` -> `u16`/`i16` -> `u8`) with zero implicit
+/// padding. The final `16` bytes (starting at 8-byte aligned offset `48..64`) are reserved and
+/// must remain zero.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryPulse {
@@ -105,7 +106,8 @@ impl Default for BoundaryPulse {
 }
 
 impl BoundaryPulse {
-    /// Returns an all-zero inert [`BoundaryPulse`].
+    /// Returns an inert, unobserved [`BoundaryPulse`] (`active_lane_mask == 0`,
+    /// `primary_lane == NO_LANE_SELECTED`).
     #[inline(always)]
     #[must_use]
     pub const fn zeroed() -> Self {
@@ -124,7 +126,7 @@ impl BoundaryPulse {
             tension_port_mask: 0,
             space_tag: 0,
             active_lane_mask: 0,
-            primary_lane: 0,
+            primary_lane: NO_LANE_SELECTED,
             tag_violation_mask: 0,
             active_tag_mask: 0,
             taint_restrict_mask: 0,
@@ -206,12 +208,12 @@ impl BoundaryPulse {
         let taint_ok = (self.taint_restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) == 0;
         let state_ok = (self.state_code & !PULSE_STATE_MASK) == 0;
         let trigger_ok = self.trigger_code <= PULSE_TRIGGER_FAULT;
-        let primary_ok =
-            ((self.primary_lane as usize) < MAX_LANES) || (self.primary_lane == NO_LANE_SELECTED);
-        let lane_count_ok = (self.active_lane_mask.count_ones() <= 1)
-            && (self.active_lane_mask == 0
-                || (((self.primary_lane as usize) < MAX_LANES)
-                    && (self.active_lane_mask == (1u8 << self.primary_lane))));
+        let lane_ok = if self.active_lane_mask == 0 {
+            self.primary_lane == NO_LANE_SELECTED
+        } else {
+            ((self.primary_lane as usize) < MAX_LANES)
+                && (self.active_lane_mask == (1u8 << self.primary_lane))
+        };
         reserved_zero
             & flags_ok
             & pressure_ok
@@ -222,8 +224,7 @@ impl BoundaryPulse {
             & taint_ok
             & state_ok
             & trigger_ok
-            & primary_ok
-            & lane_count_ok
+            & lane_ok
     }
 }
 
@@ -274,6 +275,8 @@ mod tests {
     #[test]
     fn pulse_state_packing_fault_detection_and_invariants() {
         let mut p = BoundaryPulse::zeroed();
+        assert_eq!(p.active_lane_mask, 0);
+        assert_eq!(p.primary_lane, NO_LANE_SELECTED);
         assert!(p.is_inert() && p.validate_invariants() && !p.is_fault());
         p.state_code = pack_pulse_state(LACUNA_CODE_INTERIOR, CLEARANCE_CODE_COMMIT);
         assert_eq!(p.lacuna(), Lacuna::Interior);
@@ -292,6 +295,10 @@ mod tests {
         let mut bad_lane = BoundaryPulse::zeroed();
         bad_lane.primary_lane = MAX_LANES as u8;
         assert!(!bad_lane.validate_invariants());
+        // Ambiguous no-lane representation (`active_lane_mask == 0` with `primary_lane == 0`) fails closed.
+        let mut bad_ambiguous_lane = BoundaryPulse::zeroed();
+        bad_ambiguous_lane.primary_lane = 0;
+        assert!(!bad_ambiguous_lane.validate_invariants());
         let mut bad_lane_mask = BoundaryPulse::zeroed();
         bad_lane_mask.primary_lane = 0;
         bad_lane_mask.active_lane_mask = 1 << 1;
@@ -300,12 +307,16 @@ mod tests {
         bad_multi_lane.primary_lane = 0;
         bad_multi_lane.active_lane_mask = 0b11;
         assert!(!bad_multi_lane.validate_invariants());
+        let mut ok_selected_lane = BoundaryPulse::zeroed();
+        ok_selected_lane.primary_lane = 0;
+        ok_selected_lane.active_lane_mask = 1 << 0;
+        assert!(ok_selected_lane.validate_invariants());
 
-        // Undefined active_tag_mask bits outside POLICY_TAG_KNOWN_MASK (0x30) must fail closed.
+        // Undefined active_tag_mask bits outside POLICY_TAG_KNOWN_MASK (0xC0) must fail closed.
         let mut ok_tags = BoundaryPulse::zeroed();
         ok_tags.active_tag_mask = POLICY_TAG_KNOWN_MASK;
         assert!(ok_tags.validate_invariants());
-        for bit in [0x10u8, 0x20u8, !POLICY_TAG_KNOWN_MASK] {
+        for bit in [0x40u8, 0x80u8, !POLICY_TAG_KNOWN_MASK] {
             let mut bad_tag = BoundaryPulse::zeroed();
             bad_tag.active_tag_mask = bit;
             assert!(!bad_tag.validate_invariants());

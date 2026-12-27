@@ -18,7 +18,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED,
-    ScopeFrame, TagClause,
+    ScopeFrame, ScopeMasks, TagClause,
 };
 
 thread_local! {
@@ -123,14 +123,22 @@ fn scenario_d_step_kernel_performs_strictly_zero_heap_allocations() {
     let mut state = KernelState::new(8_192, 0);
 
     let mut nominal_in = KernelInput::empty();
-    nominal_in.scope = ScopeFrame::new(1, 0b0011, 0b0011);
+    nominal_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 0b0011,
+        write: 0b0011,
+    });
     nominal_in.load_sample_q15 = 8_192;
     nominal_in.observations[0].lacuna_code = Lacuna::Interior.code();
     nominal_in.observations[0].confidence_q7 = 100;
     nominal_in.observations[0].locality_sig = 0x12_34_56_78;
 
     let mut dynamic_in = nominal_in;
-    dynamic_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
+    dynamic_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 0b1111,
+        write: 0b1111,
+    });
     dynamic_in.observations[1].lacuna_code = Lacuna::Interior.code();
     dynamic_in.observations[1].confidence_q7 = 96;
     dynamic_in.observations[1].locality_sig = 0x12_34_56_78;
@@ -200,14 +208,22 @@ fn release_single_path_latency_probe() {
     let mut dyn_state = KernelState::new(8_192, 0);
 
     let mut nominal_in = KernelInput::empty();
-    nominal_in.scope = ScopeFrame::new(1, 0b0011, 0b0011);
+    nominal_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 0b0011,
+        write: 0b0011,
+    });
     nominal_in.load_sample_q15 = 8_192;
     nominal_in.observations[0].lacuna_code = Lacuna::Interior.code();
     nominal_in.observations[0].confidence_q7 = 100;
     nominal_in.observations[0].locality_sig = 0x12_34_56_78;
 
     let mut dyn_in = nominal_in;
-    dyn_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
+    dyn_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 0b1111,
+        write: 0b1111,
+    });
     dyn_in.observations[1].lacuna_code = Lacuna::Interior.code();
     dyn_in.observations[1].confidence_q7 = 96;
     dyn_in.observations[1].locality_sig = 0x12_34_56_78;

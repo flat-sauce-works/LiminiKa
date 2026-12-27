@@ -612,6 +612,7 @@ impl<T> Clearance<Commit, T> {
 pub fn scrub_bytes_in_place(buf: &mut [u8]) {
     buf.fill(0);
     let _ = core::hint::black_box(buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 const _: () = {

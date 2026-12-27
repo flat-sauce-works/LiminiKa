@@ -369,6 +369,38 @@ fn integer_tukey_exact_fences_zero_iqr_and_box_pareto_total_order() {
         evaluate_public_box_pareto(&too_many),
         Err(ShadowSearchError::CapacityExceeded)
     );
+
+    // 9. Width-4 frontier augmented with non-frontier sibling peers activates Tukey fences
+    //    (|Rest| = 3 + 2 = 5 >= 4) while strictly ranking only the 4 frontier slots (0..4).
+    let f0 = PublicParetoCandidate::new_public(101, 0, [5, 110, 0, 0], false); // non-dominated outlier
+    let f1 = PublicParetoCandidate::new_public(102, 1, [10, 1, 0, 0], false);
+    let f2 = PublicParetoCandidate::new_public(103, 2, [11, 2, 0, 0], false);
+    let f3 = PublicParetoCandidate::new_public(104, 3, [12, 1, 0, 0], false);
+    let peer_a = PublicParetoCandidate::new_public(201, 0, [14, 2, 0, 0], false);
+    let peer_b = PublicParetoCandidate::new_public(202, 0, [15, 1, 0, 0], false);
+    let peer_denied = PublicParetoCandidate::new_public(203, 0, [0, 999, 0, 0], true);
+    let peer_rep = liminika_shadow::pareto::evaluate_public_box_pareto_with_peers(
+        &[f0, f1, f2, f3],
+        &[peer_a, peer_b, peer_denied],
+    )
+    .expect("pareto with peers");
+    assert_eq!(peer_rep.admitted_count, 4);
+    assert_eq!(peer_rep.hard_excluded_count, 0);
+    for e in peer_rep.ranked() {
+        assert!(e.slot_index < 4);
+    }
+    let outlier_entry = peer_rep
+        .ranked()
+        .iter()
+        .find(|e| e.candidate_id == 101)
+        .expect("outlier entry");
+    assert_eq!(outlier_entry.dominated_by_count, 0);
+    assert!(outlier_entry.rest_high_outlier_axes >= 1);
+    assert_ne!(peer_rep.best().expect("best").candidate_id, 101);
+    assert_eq!(
+        liminika_shadow::pareto::evaluate_public_box_pareto_with_peers(&[f1], &too_many),
+        Err(ShadowSearchError::CapacityExceeded)
+    );
 }
 
 #[test]

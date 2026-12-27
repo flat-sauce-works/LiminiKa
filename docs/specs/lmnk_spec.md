@@ -98,8 +98,8 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 | **Axis 5: `temporal`** | `temporal` (default), `timeless` | `TemporalKind::{Temporal, Timeless}` / `TOPOLOGY_FLAG_TIMELESS` |
 | **Axis 6: `cadence`** | `<u32><s\|m\|h\|d>` (depth `<= 1` only; canonical renderer normalizes to `<u32>s`; forbidden at depth `>= 2`, on `temporal = timeless`, or combined with `parent_decay_epochs` — including `0s` / `0`) | `DecayUnitSec` |
 | **`role`** | `anchor`, `subspace`, `residual`, `temporal`, `timeless`, `topology_view` | `PORT_ROLE_*` (`0x3F`) |
-| **`tags`** | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard` | `POLICY_TAG_*` (`0xCF`; `local_only` is controlled exclusively by `zone = confined`) |
-| **`restrict`** | `no_egress`, `ephemeral`, `pinned` | `RESTRICT_*` (`0x17`; `local_only` is controlled exclusively by `zone = confined`) |
+| **`tags`** | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard` | `POLICY_TAG_*` (`0x3F` known mask; `0x1F` explicit bits, `local_only` is controlled exclusively by `zone = confined`) |
+| **`restrict`** | `no_egress`, `ephemeral`, `pinned` | `RESTRICT_*` (`0x0F` known mask; `0x0E` explicit bits, `local_only` is controlled exclusively by `zone = confined`) |
 | **Resource digest** | `blake3` (64 hex chars, normalized to lowercase) | `0xFF01` / `integrity.lmnkhash` |
 
 ---
@@ -150,7 +150,7 @@ Four canonical `.lmnk 1.0` specifications live in [`examples/spec/`](../../examp
 
 ### CLI Workflow (`liminika-cli`)
 
-`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control. Every subcommand (`init`, `check`, `inspect`, `hash`, `keygen`, `pack`, `verify`) supports deterministic exit codes (`0` success, `1` runtime/IO/parse, `2` usage, `3` policy/confinement/integrity/simulation), and all subcommands except raw `hash` support host-path-free `--json` output:
+`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control. Every subcommand (`init`, `check`, `inspect`, `hash`, `keygen`, `pack`, `verify`, `serve`) supports deterministic exit codes (`0` success, `1` runtime/IO/parse/conformance error, `2` usage, `3` policy/confinement/integrity/simulation), and all subcommands (including `hash --json`) support host-path-free `--json` output:
 
 ```bash
 # 0. Scaffold a starter public + confined .lmnk 1.0 blueprint (requires --force to overwrite)

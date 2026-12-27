@@ -25,26 +25,30 @@ use liminika_liminal::{
     ShadowBranch, ShadowStatus, TagClause, TemporalKind,
 };
 use liminika_runtime::{
-    CounterNonceSource, CryptoError, DDMIN_MAP_JSON_SCHEMA_VERSION, DecayUnitSec,
-    FirstDivergenceCell, GraphBlueprint, GraphError, HashAlgorithm, IngressEventKind,
-    IngressSkeletonEntry, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1ReplayStep,
+    AeadCipherPort, AeadScheme, CoreCryptoError, CounterNonceSource, DDMIN_MAP_JSON_SCHEMA_VERSION,
+    DecayUnitSec, DigestPort, FirstDivergenceCell, GraphBlueprint, GraphError, HashScheme,
+    IngressEventKind, IngressSkeletonEntry, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1ReplayStep,
     Level2ReplayPayload, MAX_LEVEL1_INGRESS_ENTRIES, MemoryBlobStore, NoopStateStore, PageLocator,
     PagerError, ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
     SECTION_TRACE_HEADER, ShadowBranchRequest, ShadowStepRequest, ShadowTraceRecord, SimEvent,
     SimEventKind, SimulationProbe, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceBlueprint,
-    SpaceId, StateSealCipher, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY,
-    TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
-    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_HEADER_BYTES, TRACE_HEADER_SCHEMA_V1,
-    TRACE_ROUTINE_CAPACITY, TelemetryScope, TopologyGraph, TraceChannel, TraceCodecError,
-    TraceProvenanceStatus, TxLifecycleState, VerifyError, WallClockSec,
-    canonicalize_public_observation, ddmin_minimize_bounded, ddmin_minimize_level1_trace,
-    decode_level1_shadow_trace_container, decode_level1_trace_container,
-    encode_level1_shadow_trace_container, encode_level1_trace_container,
-    find_first_divergence_cell, first_divergence_from_trace, format_ddmin_map_json,
-    format_ddmin_map_mermaid, replay_level1_skeleton, replay_level2_sealed_snapshot, scrub_bytes,
-    seal_container_sections_with_port, seal_slot_bytes, simulate_blueprint_events,
-    store_level2_replay_blob, unseal_level2_replay_snapshot, unseal_slot_bytes,
+    SpaceId, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY, TRACE_FLAG_CUTOFF,
+    TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED, TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE,
+    TRACE_HEADER_BYTES, TRACE_HEADER_SCHEMA_V1, TRACE_ROUTINE_CAPACITY, TelemetryScope,
+    TopologyGraph, TraceChannel, TraceCodecError, TraceProvenanceStatus, TxLifecycleState,
+    VerifyError, WallClockSec, canonicalize_public_observation, ddmin_minimize_bounded,
+    ddmin_minimize_level1_trace, decode_level1_shadow_trace_container,
+    decode_level1_trace_container, encode_level1_shadow_trace_container,
+    encode_level1_trace_container, find_first_divergence_cell, first_divergence_from_trace,
+    format_ddmin_map_json, format_ddmin_map_mermaid, replay_level1_skeleton,
+    replay_level2_sealed_snapshot, scrub_bytes, seal_container_sections_with_port, seal_slot_bytes,
+    simulate_blueprint_events, store_level2_replay_blob, unseal_level2_replay_snapshot,
+    unseal_slot_bytes,
 };
+
+fn test_scope(focal: u16, read: u16, write: u16) -> ScopeFrame {
+    ScopeFrame::from_masks(ScopeMasks { focal, read, write })
+}
 
 struct DeterministicTestCipher;
 
@@ -57,12 +61,8 @@ fn fnv_mix(seed: u64, data: &[u8]) -> u64 {
     h
 }
 
-impl StateSealCipher for DeterministicTestCipher {
-    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-        self.digest_chunks(algo, &[data])
-    }
-
-    fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+impl DeterministicTestCipher {
+    fn digest_32(&self, chunks: &[&[u8]]) -> [u8; 32] {
         let mut out = [0u8; 32];
         for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let mut h = 0x517c_c1b7_2722_0a95u64.wrapping_add((lane as u64).wrapping_mul(0x9e37));
@@ -74,38 +74,58 @@ impl StateSealCipher for DeterministicTestCipher {
         }
         out
     }
+}
 
-    fn seal_aead_in_place(
+impl DigestPort for DeterministicTestCipher {
+    fn digest_chunks(
         &self,
-        key: &[u8; 32],
-        nonce: &[u8; 24],
+        scheme: HashScheme,
+        chunks: &[&[u8]],
+        out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let need = scheme.digest_len();
+        if out.len() < need {
+            return Err(CoreCryptoError::BufferTooSmall);
+        }
+        out[..32].copy_from_slice(&self.digest_32(chunks));
+        Ok(need)
+    }
+}
+
+impl AeadCipherPort for DeterministicTestCipher {
+    fn seal_in_place(
+        &self,
+        _scheme: AeadScheme,
+        key: &[u8],
+        nonce: &[u8],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> Result<[u8; 16], CryptoError> {
-        let ks = self.digest_chunks(HashAlgorithm::Blake3, &[b"KS", key, nonce]);
+        tag_out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let ks = self.digest_32(&[b"KS", key, nonce]);
         for (i, b) in buffer.iter_mut().enumerate() {
             *b ^= ks[i % 32] ^ (i.wrapping_mul(31) as u8);
         }
-        let mac = self.digest_chunks(HashAlgorithm::Blake3, &[b"MAC", key, nonce, aad, buffer]);
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&mac[..16]);
-        Ok(tag)
+        let mac = self.digest_32(&[b"MAC", key, nonce, aad, buffer]);
+        tag_out[..16].copy_from_slice(&mac[..16]);
+        Ok(16)
     }
 
-    fn open_aead_in_place(
+    fn open_in_place(
         &self,
-        key: &[u8; 32],
-        nonce: &[u8; 24],
+        _scheme: AeadScheme,
+        key: &[u8],
+        nonce: &[u8],
         aad: &[u8],
         buffer: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Result<(), CryptoError> {
-        let mac = self.digest_chunks(HashAlgorithm::Blake3, &[b"MAC", key, nonce, aad, buffer]);
+        tag: &[u8],
+    ) -> Result<(), CoreCryptoError> {
+        let mac = self.digest_32(&[b"MAC", key, nonce, aad, buffer]);
         if mac[..16] != *tag {
             scrub_bytes(buffer);
-            return Err(CryptoError::AeadAuthFailed);
+            return Err(CoreCryptoError::AuthenticationFailed);
         }
-        let ks = self.digest_chunks(HashAlgorithm::Blake3, &[b"KS", key, nonce]);
+        let ks = self.digest_32(&[b"KS", key, nonce]);
         for (i, b) in buffer.iter_mut().enumerate() {
             *b ^= ks[i % 32] ^ (i.wrapping_mul(31) as u8);
         }
@@ -250,7 +270,7 @@ fn trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub() {
 
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut pub_nom = KernelInput::empty();
-    pub_nom.scope = ScopeFrame::new(0b01, 0b01, 0);
+    pub_nom.scope = test_scope(0b01, 0b01, 0);
     pub_nom.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     pub_nom.observations[0].confidence_q7 = 100;
     pub_nom.observations[0].locality_sig = 0x10_10_10_10;
@@ -488,7 +508,7 @@ fn trace_critical_pinning_saturation_routine_coalescing_and_shadow_eval_emission
     .expect("rt");
     let tel = StaticTelemetrySource::new([1_024, 1_024]);
     let mut bad_inp = KernelInput::empty();
-    bad_inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    bad_inp.scope = test_scope(0b01, 0b01, 0);
     bad_inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     bad_inp.observations[0].confidence_q7 = 100;
     bad_inp.observations[0].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
@@ -547,7 +567,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     .expect("rt");
     let tel = StaticTelemetrySource::new([1_024, 1_024]);
     let mut fault_in = KernelInput::empty();
-    fault_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    fault_in.scope = test_scope(0b01, 0b01, 0);
     fault_in.observations[0].lacuna_code = LACUNA_CODE_UNDEFINED;
     fault_in.observations[0].confidence_q7 = 100;
     let mut b1 = StepBudget::new(4);
@@ -567,7 +587,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     assert!(fault_out.pulse.is_fault());
 
     let mut nom_in = KernelInput::empty();
-    nom_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    nom_in.scope = test_scope(0b01, 0b01, 0);
     nom_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     nom_in.observations[0].confidence_q7 = 100;
     let mut b2 = StepBudget::new(4);
@@ -701,7 +721,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     assert!(rep2.deterministic_match);
     assert_eq!(snap.confined_record_count(), 1);
     assert_eq!(snap.confined_record_at(0), Some(conf_rec));
-    let expected_hash = cipher.digest(HashAlgorithm::Blake3, secret_payload);
+    let expected_hash = cipher.digest_32(&[secret_payload]);
     assert!(snap.verify_opaque_payload_digest(&cipher, &expected_hash));
 
     // Same-KEK LMSL <-> LMR2 cross-format transplant fails closed.
@@ -799,7 +819,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
         liminika_core::CONTAINER_PROFILE_TRACE,
         liminika_core::CONTAINER_FLAG_SNAPSHOT,
         graph.public_base_crc32(),
-        WallClockSec::new(0),
+        liminika_core::CONTAINER_DOMAIN_TAG_CORE,
         &[liminika_core::SectionInput {
             kind: SECTION_TRACE_HEADER,
             flags: 0,
@@ -1069,7 +1089,7 @@ fn runtime_auto_ingress_ring_single_point_wraparound_ni_and_inv11_rollback() {
     // 1. Single recording point: step_public_pathless and step_probe each record strictly 1 entry
     //    (zero double recording).
     let mut pub_nom = KernelInput::empty();
-    pub_nom.scope = ScopeFrame::new(0b01, 0, 0);
+    pub_nom.scope = test_scope(0b01, 0, 0);
     pub_nom.observations[0].locality_sig = 0x10_10_10_10;
     pub_nom.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     pub_nom.observations[0].confidence_q7 = 100;
@@ -1195,7 +1215,7 @@ fn level1_public_shadow_replay_active_disabled_divergence_ddmin_and_ni() {
     let cipher = DeterministicTestCipher;
 
     let mut clean0 = KernelInput::empty();
-    clean0.scope = ScopeFrame::new(0b01, 0, 0);
+    clean0.scope = test_scope(0b01, 0, 0);
     clean0.observations[0].locality_sig = 0x10_10_10_10;
     clean0.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     clean0.observations[0].confidence_q7 = 100;
@@ -1760,14 +1780,7 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         PolicyTag::new(POLICY_TAG_EGRESS_SINK),
     );
-    assert!(
-        ScopeFrame::from_masks(ScopeMasks {
-            focal: 0b0001,
-            read: 0b0011,
-            write: 0b0100,
-        })
-        .blocks_write_egress(&ref_restricts, &ref_tags)
-    );
+    assert!(test_scope(0b0001, 0b0011, 0b0100).blocks_write_egress(&ref_restricts, &ref_tags));
     let probe_sec = new_rt()
         .step_probe(&mk_probe(3, 0x5555_6666, 20, true, 6), &tel)
         .expect("secret egress probe");
@@ -1781,20 +1794,12 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
         inp.observations[p].conflict_q7 = cfl;
     };
     let mut asym_ext = KernelInput::empty();
-    asym_ext.scope = ScopeFrame::from_masks(ScopeMasks {
-        focal: 0b0001,
-        read: 0b1000,
-        write: 0b0100,
-    });
+    asym_ext.scope = test_scope(0b0001, 0b1000, 0b0100);
     set_obs(&mut asym_ext, 0, 0x1111_2222, LACUNA_CODE_INTERIOR, 100, 0);
     set_obs(&mut asym_ext, 3, 0x1111_2222, LACUNA_CODE_EXTERIOR, 100, 36);
 
     let mut asym_int = KernelInput::empty();
-    asym_int.scope = ScopeFrame::from_masks(ScopeMasks {
-        focal: 0b1000,
-        read: 0b0001,
-        write: 0b0010,
-    });
+    asym_int.scope = test_scope(0b1000, 0b0001, 0b0010);
     set_obs(&mut asym_int, 0, 0x3333_4444, LACUNA_CODE_INTERIOR, 110, 0);
     set_obs(&mut asym_int, 3, 0x3333_4444, LACUNA_CODE_INTERIOR, 110, 0);
 
@@ -1856,11 +1861,7 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
 
     // Step 3: Asymmetric public egress-tag veto on required branch 0 -> Disabled + EGRESS_BLOCKED.
     let mut veto_in = KernelInput::empty();
-    veto_in.scope = ScopeFrame::from_masks(ScopeMasks {
-        focal: 0b0001,
-        read: 0b0110,
-        write: 0b1000,
-    });
+    veto_in.scope = test_scope(0b0001, 0b0110, 0b1000);
     set_obs(&mut veto_in, 0, 0x1111_2222, LACUNA_CODE_INTERIOR, 100, 0);
     let out3 = run_sh(
         &mut rt_live,

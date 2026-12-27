@@ -15,7 +15,9 @@
 //!    [`PolicyTag`], monotonic upward restrictions, directed [`ScopeFrame`], 16-byte
 //!    [`PortObservation`], and downward-only [`Clearance`] witnesses (`Observed` <= `Action` <=
 //!    `Commit`).
-//! 5. **Boundary summary** ([`pulse`]): fixed 64-byte [`BoundaryPulse`] frame, backed by the
+//! 5. **Boundary summary, facets & width-4 framing** ([`pulse`], [`facet`], [`frame`],
+//!    [`shadow`]): fixed 64-byte [`BoundaryPulse`] frame, prefix-ordered [`BoundaryFacet`],
+//!    `64 B` [`LacunaRuleTable`] / [`Lanes4`], and width-4 zone-typed `Shadow`, backed by the
 //!    power-of-four wire-layout hierarchy (`16 B -> 64 B -> 256 B -> 1 KiB -> 4 KiB`) in
 //!    [`invariants`].
 

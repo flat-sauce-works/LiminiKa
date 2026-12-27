@@ -6,8 +6,11 @@
 
 use liminika_liminal::Unclassified;
 
-use crate::framing::{FramingReject, MAX_SEAL_HEADER_BYTES, SealFramePolicy, classify_seal_frame};
-use crate::ports::{KeyProvider, StateSealCipher, TempNonceSource, ct_eq_32, ct_is_zero_32};
+use crate::framing::{
+    AeadCipherPort, AeadScheme, FramingReject, MAX_SEAL_HEADER_BYTES, SealFramePolicy,
+    classify_seal_frame,
+};
+use crate::ports::{CryptoError, KeyProvider, TempNonceSource, ct_eq_32, ct_is_zero_32};
 use crate::seal::{
     DOMAIN_KEYWRAP_AAD, DOMAIN_SEAL_PAYLOAD_AAD, KEYWRAP_FLAG_PRIMARY, KEYWRAP_FLAG_RECOVERY,
     KEYWRAP_KNOWN_FLAGS, LMSL_BUCKET_ALIGNMENT, LMSL_FORMAT_VERSION_V1, LMSL_HEADER_BYTES,
@@ -89,11 +92,11 @@ pub struct LmslHeader {
     pub format_version: u16,
     /// AEAD seal scheme (`1 = XChaCha20-Poly1305`).
     pub seal_scheme_id: u16,
-    /// Physical slot role (`SlotA`, `SlotB`, or `Export`).
+    /// Physical slot role (`SlotA`, `SlotB`, or `Export`, `@10`).
     pub slot_id: SlotId,
-    /// Presence bitmask (`bit 0 = KeyWrap[0]`, `bit 1 = KeyWrap[1]`).
+    /// Presence bitmask (`bit 0 = KeyWrap[0]`, `bit 1 = KeyWrap[1]`, `@11`).
     pub keywrap_flags: u8,
-    /// Self-framed plaintext header byte length (`224 B` for `seal_scheme_id == 1`, `@10..12`).
+    /// Self-framed plaintext header byte length (`224 B` for `seal_scheme_id == 1`, `@8..10`).
     pub header_bytes: u16,
     /// Ciphertext bucket byte length (positive multiple of `4,096 B`).
     pub bucket_len: u32,
@@ -115,9 +118,9 @@ impl LmslHeader {
         out[0..4].copy_from_slice(&LMSL_MAGIC);
         out[4..6].copy_from_slice(&self.format_version.to_le_bytes());
         out[6..8].copy_from_slice(&self.seal_scheme_id.to_le_bytes());
-        out[8] = self.slot_id.code();
-        out[9] = self.keywrap_flags;
-        out[10..12].copy_from_slice(&self.header_bytes.to_le_bytes());
+        out[8..10].copy_from_slice(&self.header_bytes.to_le_bytes());
+        out[10] = self.slot_id.code();
+        out[11] = self.keywrap_flags;
         out[12..16].copy_from_slice(&self.bucket_len.to_le_bytes());
         out[16..24].copy_from_slice(&self.save_seq.to_le_bytes());
         out[24..56].copy_from_slice(&self.space_binding_blake3);
@@ -147,7 +150,7 @@ impl LmslHeader {
         if seal_scheme_id == 0 {
             return Err(SlotSealError::MalformedEnvelope);
         }
-        let header_bytes = u16::from_le_bytes([raw[10], raw[11]]);
+        let header_bytes = u16::from_le_bytes([raw[8], raw[9]]);
         let header_usize = usize::from(header_bytes);
         if !(16..=MAX_SEAL_HEADER_BYTES).contains(&header_usize)
             || !header_usize.is_multiple_of(8)
@@ -161,8 +164,8 @@ impl LmslHeader {
         if header_usize != LMSL_HEADER_BYTES {
             return Err(SlotSealError::MalformedEnvelope);
         }
-        let slot_id = SlotId::from_code(raw[8]).ok_or(SlotSealError::MalformedEnvelope)?;
-        let keywrap_flags = raw[9];
+        let slot_id = SlotId::from_code(raw[10]).ok_or(SlotSealError::MalformedEnvelope)?;
+        let keywrap_flags = raw[11];
         if keywrap_flags == 0 || (keywrap_flags & !KEYWRAP_KNOWN_FLAGS) != 0 {
             return Err(SlotSealError::MalformedEnvelope);
         }
@@ -275,7 +278,7 @@ struct KeyWrapContext<'a> {
 }
 
 fn wrap_dek(
-    cipher: &dyn StateSealCipher,
+    aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
     kek_bytes: &[u8; 32],
     dek: &DataEncryptionKey,
@@ -283,6 +286,9 @@ fn wrap_dek(
     ctx: KeyWrapContext<'_>,
 ) -> Result<KeyWrapEntry, SlotSealError> {
     let nonce = nonce_source.next_nonce_24()?;
+    if nonce == [0u8; 24] {
+        return Err(SlotSealError::Crypto(CryptoError::RngFailed));
+    }
     let aad = build_keywrap_aad(
         LMSL_FORMAT_VERSION_V1,
         SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -292,9 +298,20 @@ fn wrap_dek(
         ctx.space_binding_blake3,
     );
     let mut wrapped = ScrubBytesGuard::new(*dek.as_bytes());
-    let tag = cipher
-        .seal_aead_in_place(kek_bytes, &nonce, &aad, wrapped.as_mut_array())
-        .map_err(SlotSealError::Crypto)?;
+    let mut tag = [0u8; LMSL_TAG_BYTES];
+    let tag_len = aead
+        .seal_in_place(
+            AeadScheme::XChaCha20Poly1305,
+            kek_bytes,
+            &nonce,
+            &aad,
+            wrapped.as_mut_array(),
+            &mut tag,
+        )
+        .map_err(|e| SlotSealError::Crypto(CryptoError::from(e)))?;
+    if tag_len != LMSL_TAG_BYTES {
+        return Err(SlotSealError::Crypto(CryptoError::MalformedPayload));
+    }
     let mut ct_and_tag = [0u8; 48];
     ct_and_tag[0..32].copy_from_slice(wrapped.as_slice());
     ct_and_tag[32..48].copy_from_slice(&tag);
@@ -302,7 +319,7 @@ fn wrap_dek(
 }
 
 fn try_unwrap_dek(
-    cipher: &dyn StateSealCipher,
+    aead: &dyn AeadCipherPort,
     kek_bytes: &[u8; 32],
     entry: &KeyWrapEntry,
     wrap_index: u8,
@@ -320,8 +337,15 @@ fn try_unwrap_dek(
     buf.as_mut_array().copy_from_slice(&entry.ct_and_tag[0..32]);
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&entry.ct_and_tag[32..48]);
-    if cipher
-        .open_aead_in_place(kek_bytes, &entry.nonce, &aad, buf.as_mut_array(), &tag)
+    if aead
+        .open_in_place(
+            AeadScheme::XChaCha20Poly1305,
+            kek_bytes,
+            &entry.nonce,
+            &aad,
+            buf.as_mut_array(),
+            &tag,
+        )
         .is_err()
     {
         return Err(SlotSealError::KeyUnwrapFailed);
@@ -346,7 +370,7 @@ pub fn seal_slot_bytes(
     save_seq: u64,
     space_binding_blake3: [u8; 32],
     keys: &dyn KeyProvider,
-    cipher: &dyn StateSealCipher,
+    aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<Vec<u8>, SlotSealError> {
     if save_seq == 0 {
@@ -379,7 +403,7 @@ pub fn seal_slot_bytes(
                 .primary_kek()
                 .ok_or(SlotSealError::PrimaryKekRequired)?;
             let w0 = wrap_dek(
-                cipher,
+                aead,
                 nonce_source,
                 primary.as_bytes(),
                 &dek,
@@ -388,7 +412,7 @@ pub fn seal_slot_bytes(
             )?;
             if let Some(rec) = keys.recovery_kek() {
                 let w1 = wrap_dek(
-                    cipher,
+                    aead,
                     nonce_source,
                     rec.as_bytes(),
                     &dek,
@@ -405,7 +429,7 @@ pub fn seal_slot_bytes(
                 .recovery_kek()
                 .ok_or(SlotSealError::RecoveryKekRequired)?;
             let w1 = wrap_dek(
-                cipher,
+                aead,
                 nonce_source,
                 rec.as_bytes(),
                 &dek,
@@ -420,6 +444,9 @@ pub fn seal_slot_bytes(
     };
 
     let payload_nonce = nonce_source.next_nonce_24()?;
+    if payload_nonce == [0u8; 24] {
+        return Err(SlotSealError::Crypto(CryptoError::RngFailed));
+    }
     let header = LmslHeader {
         format_version: LMSL_FORMAT_VERSION_V1,
         seal_scheme_id: SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -439,9 +466,20 @@ pub fn seal_slot_bytes(
     bucket[0..4].copy_from_slice(&(inner_lmnk.len() as u32).to_le_bytes());
     bucket[4..4 + inner_lmnk.len()].copy_from_slice(inner_lmnk);
 
-    let tag = cipher
-        .seal_aead_in_place(dek.as_bytes(), &payload_nonce, &payload_aad, &mut bucket)
-        .map_err(SlotSealError::Crypto)?;
+    let mut tag = [0u8; LMSL_TAG_BYTES];
+    let tag_len = aead
+        .seal_in_place(
+            AeadScheme::XChaCha20Poly1305,
+            dek.as_bytes(),
+            &payload_nonce,
+            &payload_aad,
+            &mut bucket,
+            &mut tag,
+        )
+        .map_err(|e| SlotSealError::Crypto(CryptoError::from(e)))?;
+    if tag_len != LMSL_TAG_BYTES {
+        return Err(SlotSealError::Crypto(CryptoError::MalformedPayload));
+    }
 
     let mut envelope = Vec::with_capacity(LMSL_HEADER_BYTES + bucket_len + LMSL_TAG_BYTES);
     envelope.extend_from_slice(&header_raw);
@@ -463,7 +501,7 @@ pub fn unseal_slot_bytes(
     expected_space_binding: [u8; 32],
     min_seal_scheme: u16,
     keys: &dyn KeyProvider,
-    cipher: &dyn StateSealCipher,
+    aead: &dyn AeadCipherPort,
 ) -> Result<UnsealedSlot, SlotSealError> {
     let frame = classify_seal_frame(
         Unclassified::new(envelope),
@@ -472,8 +510,7 @@ pub fn unseal_slot_bytes(
             expected_version: LMSL_FORMAT_VERSION_V1,
             active_scheme: SEAL_SCHEME_XCHACHA20_POLY1305,
             active_header_bytes: LMSL_HEADER_BYTES,
-            header_bytes_offset: 10,
-            flags_offset: None,
+            require_zero_flags: false,
             min_seal_scheme,
             bucket_alignment: LMSL_BUCKET_ALIGNMENT,
             max_bucket_bytes: LMSL_MAX_BUCKET_BYTES,
@@ -519,14 +556,14 @@ pub fn unseal_slot_bytes(
     if expected_slot != SlotId::Export
         && has_kw0
         && let Some(primary) = keys.primary_kek()
-        && let Ok(dek) = try_unwrap_dek(cipher, primary.as_bytes(), &header.key_wrap[0], 0, &header)
+        && let Ok(dek) = try_unwrap_dek(aead, primary.as_bytes(), &header.key_wrap[0], 0, &header)
     {
         unwrapped = Some((dek, false));
     }
     if unwrapped.is_none()
         && has_kw1
         && let Some(rec) = keys.recovery_kek()
-        && let Ok(dek) = try_unwrap_dek(cipher, rec.as_bytes(), &header.key_wrap[1], 1, &header)
+        && let Ok(dek) = try_unwrap_dek(aead, rec.as_bytes(), &header.key_wrap[1], 1, &header)
     {
         unwrapped = Some((dek, true));
     }
@@ -542,8 +579,9 @@ pub fn unseal_slot_bytes(
     let mut tag = [0u8; LMSL_TAG_BYTES];
     tag.copy_from_slice(frame.tag);
 
-    if cipher
-        .open_aead_in_place(
+    if aead
+        .open_in_place(
+            AeadScheme::XChaCha20Poly1305,
             dek.as_bytes(),
             &header.payload_nonce,
             &payload_aad,
@@ -552,15 +590,15 @@ pub fn unseal_slot_bytes(
         )
         .is_err()
     {
-        return Err(SlotSealError::MalformedEnvelope);
+        return Err(SlotSealError::AuthenticationFailed);
     }
 
     let inner_len = u32::from_le_bytes([bucket[0], bucket[1], bucket[2], bucket[3]]) as usize;
     if inner_len == 0 || inner_len > bucket_len - 4 {
-        return Err(SlotSealError::MalformedEnvelope);
+        return Err(SlotSealError::AuthenticationFailed);
     }
     if bucket[4 + inner_len..].iter().any(|&b| b != 0) {
-        return Err(SlotSealError::MalformedEnvelope);
+        return Err(SlotSealError::AuthenticationFailed);
     }
     // In-place shift avoids a second multi-MiB copy while scrubbing trailing bytes immediately.
     bucket.copy_within(4..4 + inner_len, 0);
@@ -576,4 +614,97 @@ pub fn unseal_slot_bytes(
         inner_lmnk,
         used_recovery_only,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::{KeyProvider, SlotKek};
+    use liminika_core::{AeadCipherPort, AeadScheme, CoreCryptoError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StaticKeys(SlotKek);
+    impl KeyProvider for StaticKeys {
+        fn primary_kek(&self) -> Option<&SlotKek> {
+            Some(&self.0)
+        }
+        fn recovery_kek(&self) -> Option<&SlotKek> {
+            None
+        }
+    }
+
+    struct PermissiveAead;
+    impl AeadCipherPort for PermissiveAead {
+        fn seal_in_place(
+            &self,
+            _scheme: AeadScheme,
+            _key: &[u8],
+            nonce: &[u8],
+            _aad: &[u8],
+            _in_out: &mut [u8],
+            out_tag: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            if nonce.len() != 24 || out_tag.len() < 16 {
+                return Err(CoreCryptoError::InvalidLength);
+            }
+            out_tag[..16].fill(0xA5);
+            Ok(16)
+        }
+        fn open_in_place(
+            &self,
+            _scheme: AeadScheme,
+            _key: &[u8],
+            _nonce: &[u8],
+            _aad: &[u8],
+            _in_out: &mut [u8],
+            _tag: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            Ok(())
+        }
+    }
+
+    struct ZeroAtCallNonceSource {
+        zero_call_idx: usize,
+        calls: AtomicUsize,
+    }
+    impl TempNonceSource for ZeroAtCallNonceSource {
+        fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError> {
+            Ok([0x33; 16])
+        }
+        fn next_nonce_24(&self) -> Result<[u8; 24], CryptoError> {
+            let idx = self.calls.fetch_add(1, Ordering::Relaxed);
+            if idx == self.zero_call_idx {
+                Ok([0u8; 24])
+            } else {
+                Ok([(idx as u8).wrapping_add(1); 24])
+            }
+        }
+        fn next_random_32(&self) -> Result<[u8; 32], CryptoError> {
+            Ok([0x44; 32])
+        }
+    }
+
+    #[test]
+    fn seal_slot_bytes_rejects_all_zero_wrap_and_payload_nonces() {
+        let mut raw_kek = [0x11; 32];
+        let keys = StaticKeys(SlotKek::from_bytes_zeroizing(&mut raw_kek).expect("valid kek"));
+        // Call 0: wrap_dek nonce, call 1: payload nonce.
+        for zero_idx in [0usize, 1usize] {
+            let rng = ZeroAtCallNonceSource {
+                zero_call_idx: zero_idx,
+                calls: AtomicUsize::new(0),
+            };
+            let err = seal_slot_bytes(
+                b"inner-lmnk-bytes",
+                SlotId::SlotA,
+                1,
+                [0x22; 32],
+                &keys,
+                &PermissiveAead,
+                &rng,
+            )
+            .unwrap_err();
+            assert_eq!(err, SlotSealError::Crypto(CryptoError::RngFailed));
+        }
+    }
 }

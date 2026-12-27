@@ -26,7 +26,7 @@ use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
     PortObservation, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    RESTRICT_PINNED, ScopeFrame, TemporalKind,
+    RESTRICT_PINNED, ScopeFrame, ScopeMasks, TemporalKind,
 };
 use liminika_runtime::{
     AbsenceClockMode, BOUNDARY_STRAIN_MAX, BOUNDARY_STRAIN_OVERLAY_THRESHOLD, BoundaryStrain,
@@ -232,7 +232,11 @@ fn build_test_blueprint() -> GraphBlueprint {
 
 fn nominal_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b011, 0b011, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b011,
+        read: 0b011,
+        write: 0,
+    });
     inp.observations[0].locality_sig = sig;
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
@@ -281,7 +285,11 @@ fn mint_commit(
     let mut state = KernelState::new(0, 0);
     state.epoch_id = LogicalEpoch::new(epoch.raw().wrapping_sub(1));
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     input.observations[0] = PortObservation {
         locality_sig: 0x1122_3344,
         lacuna_code: LACUNA_CODE_EXTERIOR,
@@ -754,7 +762,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     hit_capacity_rejected += 1;
 
     // 4. Step handle[0], verify read-only t-1 observation & immutable graph CRC32, then expire via
-    //    decay and delete remaining slots -> zero residue & zero disk writes!
+    //    decay and delete remaining slots -> zero residue & zero disk writes.
     let graph_pub_crc_before = rt_b.graph().public_base_crc32();
     let graph_act_crc_before = rt_b.graph().map_crc32(TelemetryScope::LocalInclusive);
     let step_out = rt_b
@@ -820,7 +828,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     }
 
     // 5. Quarantined `Clearance<Commit>` promotion checks on `new_h0`:
-    //    (a) Wrong epoch clearance -> fail closed & error-atomic (overlay stays intact!)
+    //    (a) Wrong epoch clearance -> fail closed & error-atomic (overlay stays intact)
     let current_ep = rt_b
         .whole_view(TelemetryScope::LocalInclusive)
         .effective_macro_epoch();
@@ -865,7 +873,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
         Err(OverlayError::StaleHandle(new_h0))
     );
 
-    // Zero disk writes occurred during the entire overlay lifecycle!
+    // Zero disk writes occurred during the entire overlay lifecycle.
     assert_eq!(
         *store_b.saves.lock().unwrap_or_else(|e| e.into_inner()),
         saves_before_overlays

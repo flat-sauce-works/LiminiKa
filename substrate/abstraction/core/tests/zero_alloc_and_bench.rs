@@ -22,7 +22,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED,
-    ScopeFrame, TagClause,
+    ScopeFrame, ScopeMasks, TagClause,
 };
 
 thread_local! {
@@ -124,7 +124,11 @@ fn build_pipeline_fixture() -> (
     };
 
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(1, 0b1111, 0b1111);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 0b1111,
+        write: 0b1111,
+    });
     input.load_sample_q15 = 8_192;
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;

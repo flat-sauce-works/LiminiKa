@@ -20,8 +20,8 @@ use liminika_liminal::{
     ScopeMasks, ShadowBranch, ShadowStatus, TagClause, TemporalKind,
 };
 use liminika_runtime::{
-    CryptoError, DecayUnitSec, GraphBlueprint, HashAlgorithm, NoopStateStore, PageLocator,
-    RootDomain, Runtime, SpaceBlueprint, SpaceId, StateSealCipher, StaticTelemetrySource,
+    CoreCryptoError, DecayUnitSec, DigestPort, GraphBlueprint, HashScheme, NoopStateStore,
+    PageLocator, RootDomain, Runtime, SpaceBlueprint, SpaceId, StaticTelemetrySource,
     TelemetryScope, TxLifecycleState, WallClockSec, decode_level1_shadow_trace_container,
     encode_level1_shadow_trace_container, replay_level1_skeleton,
 };
@@ -47,14 +47,18 @@ fn fnv64(seed: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-impl StateSealCipher for MirrorTestCipher {
-    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-        self.digest_chunks(algo, &[data])
-    }
-
-    fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+impl DigestPort for MirrorTestCipher {
+    fn digest_chunks(
+        &self,
+        scheme: HashScheme,
+        chunks: &[&[u8]],
+        out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let need = scheme.digest_len();
+        if out.len() < need {
+            return Err(CoreCryptoError::BufferTooSmall);
+        }
+        for (lane, dst) in out[..32].as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let mut h = 0x517c_c1b7_2722_0a95u64.wrapping_add((lane as u64).wrapping_mul(0x9e37));
             for c in chunks {
                 h = fnv64(h, c);
@@ -62,28 +66,7 @@ impl StateSealCipher for MirrorTestCipher {
             }
             dst.copy_from_slice(&h.to_le_bytes());
         }
-        out
-    }
-
-    fn seal_aead_in_place(
-        &self,
-        _key: &[u8; 32],
-        _nonce: &[u8; 24],
-        _aad: &[u8],
-        _buffer: &mut [u8],
-    ) -> Result<[u8; 16], CryptoError> {
-        Ok([0u8; 16])
-    }
-
-    fn open_aead_in_place(
-        &self,
-        _key: &[u8; 32],
-        _nonce: &[u8; 24],
-        _aad: &[u8],
-        _buffer: &mut [u8],
-        _tag: &[u8; 16],
-    ) -> Result<(), CryptoError> {
-        Ok(())
+        Ok(need)
     }
 }
 

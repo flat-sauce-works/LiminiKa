@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! SQLite-style real-byte fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation, and
-//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` v3 (`TestSealedStore`) and
-//! `.lmnkp` (`pack_lmnk_to_lmnkp` / `verify_lmnkp`), plus full error-variant boundary matrices for
-//! `IntegrityError`, `LmnkPackageError`, `SpecCompileError`, `StateIoError`, and
-//! `PathGuardError::InvalidUtf8`.
+//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` (`TestSealedStore`) and
+//! `.lmnkp` (`pack_lmnk_to_lmnkp` / `verify_lmnkp_bytes_with_port`), plus full error-variant
+//! boundary matrices for `IntegrityError`, `LmnkPackageError`, `SpecCompileError`, `StateIoError`,
+//! and `PathGuardError::InvalidUtf8`.
 
 #![forbid(unsafe_code)]
 
@@ -30,19 +30,19 @@ use liminika_liminal::{
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause,
 };
 use liminika_platform_crypto::{
-    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, compute_blake3_bytes, verify_lmnkp,
+    AuditedCryptoProvider, OsNonceSource, SigningKeyPair, compute_blake3_bytes,
 };
 use liminika_platform_fs::validate_local_output_path;
 use liminika_runtime::{
-    DecayUnitSec, DormantSpaceState, HashAlgorithm, IntegrityError, IntegrityPolicy,
+    DecayUnitSec, DormantSpaceState, HashScheme, IntegrityError, IntegrityPolicy,
     LMNKL_SCHEMA_VERSION, LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, PathGuardError,
     PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RootDomain, STATE_META_FLAG_LOCAL_ONLY,
     SealedSlotPipeline, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceStateMeta,
     SpaceStateStore, SpecCompileError, StateIoError, StateLoadExpectation, StateStoreError,
-    WallClockSec, compile_lmnk_source_to_graph, compile_spec_to_blueprint,
+    Unclassified, WallClockSec, compile_lmnk_source_to_graph, compile_spec_to_blueprint,
     compute_space_binding_blake3, compute_topology_crc32, decode_lmnkl_for_space_with_port,
     default_runtime_bounds, default_runtime_residual, digest_to_hex, encode_lmnkl_with_port,
-    unseal_slot_bytes, verify_container_integrity_with_port,
+    unseal_slot_bytes, verify_container_integrity_with_port, verify_lmnkp_with_port,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -180,8 +180,8 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         is_local_only: true,
         parent_count: 1,
     };
-    let store =
-        TestSealedStore::new(dir.clone(), PersistenceMode::Persistent, policy).with_signing_key(kp);
+    let store = TestSealedStore::new(dir.clone(), PersistenceMode::Persistent, policy.clone())
+        .with_signing_key(kp);
     let rel = "state/space_a.lmnkl";
     store
         .save_state(rel, bind, &state)
@@ -328,16 +328,16 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         hits.lmnkl_bitrot_all_bytes += 1;
     }
 
-    // 5. Non-zero outer `timestamp_epoch_sec` and wrong `profile_kind` on inner `.lmnkl` fail closed.
+    // 5. Non-zero outer `domain_tag` and wrong `profile_kind` on inner `.lmnkl` fail closed.
     let bad_ts_lmnkl = seal_container_sections(
         CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
         topo_crc,
-        WallClockSec::new(1_760_000_000),
+        1_760_000_000,
         &[],
         None,
     )
-    .expect("seal non-zero timestamp .lmnkl");
+    .expect("seal non-zero domain_tag .lmnkl");
     assert_eq!(
         decode_lmnkl_for_space_with_port(
             &bad_ts_lmnkl,
@@ -352,7 +352,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         CONTAINER_PROFILE_CACHE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
         topo_crc,
-        WallClockSec::ZERO,
+        0,
         &[],
         None,
     )
@@ -402,20 +402,30 @@ fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
     let vk = kp.verifying_key();
     let policy = IntegrityPolicy::RequireSignature(vk);
 
-    let pkg = pack_lmnk_to_lmnkp(
-        &spec_src,
-        Some(&dir),
-        true,
-        HashAlgorithm::Blake3,
-        Some(&kp),
-    )
-    .expect("pack signed .lmnkp");
-    assert!(verify_lmnkp(pkg.clone(), &policy).is_ok());
+    let pkg = pack_lmnk_to_lmnkp(&spec_src, Some(&dir), true, HashScheme::Blake3, Some(&kp))
+        .expect("pack signed .lmnkp");
+    assert!(
+        verify_lmnkp_with_port(
+            pkg.clone(),
+            &policy,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        )
+        .is_ok()
+    );
 
     let mut hits = StoreFaultHits::default();
 
     // 1. 0-byte truncation.
-    assert!(verify_lmnkp(Vec::new(), &policy).is_err());
+    assert!(
+        verify_lmnkp_with_port(
+            Vec::new(),
+            &policy,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        )
+        .is_err()
+    );
     hits.lmnkp_zero_trunc += 1;
 
     // 2. Torn-Write across LFH, payloads, CDH, and EOCD.
@@ -423,7 +433,13 @@ fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
     let mut cut = 1usize;
     while cut < pkg.len() {
         assert!(
-            verify_lmnkp(pkg[..cut].to_vec(), &policy).is_err(),
+            verify_lmnkp_with_port(
+                pkg[..cut].to_vec(),
+                &policy,
+                &AuditedCryptoProvider,
+                &AuditedCryptoProvider,
+            )
+            .is_err(),
             ".lmnkp torn-write cut at {cut}/{} must fail closed",
             pkg.len()
         );
@@ -437,7 +453,13 @@ fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
         let mut flipped = pkg.clone();
         flipped[off] ^= 1u8 << ((off % 8) as u8);
         assert!(
-            verify_lmnkp(flipped, &policy).is_err(),
+            verify_lmnkp_with_port(
+                flipped,
+                &policy,
+                &AuditedCryptoProvider,
+                &AuditedCryptoProvider,
+            )
+            .is_err(),
             ".lmnkp 1-bit flip at offset {off}/{} must fail closed",
             pkg.len()
         );
@@ -490,15 +512,15 @@ fn store_error_boundary_matrix_covers_all_variants() {
         CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
         0,
-        WallClockSec::ZERO,
+        0,
         &unsigned_sec,
         None,
     )
     .expect("seal hash-only container");
     assert!(matches!(
         verify_container_integrity_with_port(
-            &unsigned_hash,
-            &IntegrityPolicy::RequireSignature(vk),
+            Unclassified::new(unsigned_hash.as_slice()),
+            &IntegrityPolicy::RequireSignature(vk.clone()),
             &AuditedCryptoProvider,
             &AuditedCryptoProvider,
         ),
@@ -548,7 +570,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
         decode_lmnkl_for_space_with_port(
             &unsigned_lmnkl,
             expect_local,
-            &IntegrityPolicy::RequireSignature(vk),
+            &IntegrityPolicy::RequireSignature(vk.clone()),
             &AuditedCryptoProvider,
             &AuditedCryptoProvider,
         ),
@@ -748,7 +770,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
             "lmnk 1.0\nspace broken {",
             None,
             true,
-            HashAlgorithm::Blake3,
+            HashScheme::Blake3,
             None
         ),
         Err(LmnkPackageError::Compile(_))

@@ -1,7 +1,7 @@
 # name: ffi/bindings/python/liminika_ffi/_abi.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Low-level 1:1 ctypes contract mirror of the LiminiKa v0.10.0 (0x00000A00) C-ABI.
+"""Low-level 1:1 ctypes contract mirror of the LiminiKa v0.11.0 (0x00000B00) C-ABI.
 
 Uses strictly CPython standard library modules (`ctypes`, `os`, `pathlib`, `sys`) with
 native `ctypes.Structure` layouts, fixed-width scalar types only (never `c_long` / `c_ulong`),
@@ -37,11 +37,11 @@ if sys.byteorder != "little":
 # ABI version, compatibility mask, and capability flags
 # ---------------------------------------------------------------------------
 LMNK_ABI_VERSION_MAJOR = 0
-LMNK_ABI_VERSION_MINOR = 10
+LMNK_ABI_VERSION_MINOR = 11
 LMNK_ABI_VERSION_PATCH = 0
-LMNK_ABI_VERSION_HEX = 0x00000A00
+LMNK_ABI_VERSION_HEX = 0x00000B00
 LMNK_ABI_COMPAT_MASK = 0xFFFF0000
-LMNK_ABI_VERSION_STRING = "0.10.0"
+LMNK_ABI_VERSION_STRING = "0.11.0"
 LMNK_MAX_PREFIX_TAIL_SLACK = 256
 
 LMNK_CAP_SWAR_BASELINE = 1 << 0
@@ -167,9 +167,9 @@ LMNK_POLICY_TAG_SECRET = 1 << 0
 LMNK_POLICY_TAG_UNTRUSTED_IN = 1 << 1
 LMNK_POLICY_TAG_EGRESS_SINK = 1 << 2
 LMNK_POLICY_TAG_DESTRUCTIVE = 1 << 3
-LMNK_POLICY_TAG_PINNED_GUARD = 1 << 6
-LMNK_POLICY_TAG_LOCAL_ONLY = 1 << 7
-LMNK_POLICY_TAG_KNOWN_MASK = 0xCF
+LMNK_POLICY_TAG_PINNED_GUARD = 1 << 4
+LMNK_POLICY_TAG_LOCAL_ONLY = 1 << 5
+LMNK_POLICY_TAG_KNOWN_MASK = 0x3F
 LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD = (
     LMNK_POLICY_TAG_SECRET | LMNK_POLICY_TAG_UNTRUSTED_IN | LMNK_POLICY_TAG_EGRESS_SINK
 )
@@ -177,11 +177,11 @@ LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD = (
 LMNK_RESTRICT_LOCAL_ONLY = 1 << 0
 LMNK_RESTRICT_NO_EGRESS = 1 << 1
 LMNK_RESTRICT_EPHEMERAL = 1 << 2
-LMNK_RESTRICT_PINNED = 1 << 4
+LMNK_RESTRICT_PINNED = 1 << 3
 LMNK_RESTRICT_UPWARD_TAINT_MASK = (
     LMNK_RESTRICT_LOCAL_ONLY | LMNK_RESTRICT_NO_EGRESS | LMNK_RESTRICT_EPHEMERAL
 )
-LMNK_RESTRICT_KNOWN_MASK = 0x17
+LMNK_RESTRICT_KNOWN_MASK = 0x0F
 
 LMNK_PORT_OBS_FLAG_CROSS_SPACE = 1 << 0
 LMNK_PORT_OBS_FLAG_FAULT = 1 << 1
@@ -248,7 +248,9 @@ LMNK_BOUND_OP_INIT = 0
 LMNK_BOUND_OP_OBSERVE = 1
 
 LMNK_CONTAINER_SIGNATURE = 0x4B4E4D4C
-LMNK_CONTAINER_FORMAT_VERSION = 0x00000A00
+LMNK_CONTAINER_FORMAT_VERSION_MAJOR = 0
+LMNK_CONTAINER_FORMAT_VERSION_MINOR = 2
+LMNK_CONTAINER_FORMAT_VERSION = 0x00000200
 LMNK_CONTAINER_HEADER_BYTES = 64
 LMNK_SECTION_ENTRY_BYTES = 16
 LMNK_MAX_CONTAINER_SECTIONS = 32
@@ -257,17 +259,19 @@ LMNK_MAX_CONTAINER_BYTES = 64 * 1024 * 1024
 LMNK_CONTAINER_PROFILE_STATE = 1
 LMNK_CONTAINER_PROFILE_CACHE = 2
 LMNK_CONTAINER_PROFILE_TRACE = 3
+LMNK_CONTAINER_PROFILE_BASE = 4
 LMNK_CONTAINER_PROFILE_FORK_MIN = 0x8000
 
 LMNK_CONTAINER_FLAG_SNAPSHOT = 1 << 0
 LMNK_CONTAINER_FLAG_COMPILED_CACHE = 1 << 1
 LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE = 1 << 2
-LMNK_CONTAINER_FLAG_LOCAL = 1 << 4
-LMNK_CONTAINER_KNOWN_FLAGS = 0x17
+LMNK_CONTAINER_FLAG_LOCAL = 1 << 3
+LMNK_CONTAINER_KNOWN_FLAGS = 0x0F
 
 LMNK_SECTION_TRACE_BANK = 1
 LMNK_SECTION_BOUND_BANK = 2
 LMNK_SECTION_KERNEL_STATE = 3
+LMNK_SECTION_PROVENANCE = 4
 LMNK_SECTION_CONTENT_HASH = 0xFF01
 LMNK_SECTION_SIGNATURE = 0xFF02
 
@@ -727,7 +731,7 @@ class LmnkContainerWriteParams(Structure):
         ("topology_crc32", c_uint32),
         ("profile_kind", c_uint16),
         ("format_minor", c_uint16),
-        ("timestamp_epoch_sec", c_uint64),
+        ("domain_tag", c_uint64),
         ("reserved_tail", c_uint64),
     ]
 
@@ -748,14 +752,13 @@ class LmnkContainerVerifyReport(Structure):
         ("profile_kind", c_uint16),
         ("format_minor", c_uint16),
         ("total_size", c_uint64),
-        ("timestamp_epoch_sec", c_uint64),
+        ("domain_tag", c_uint64),
         ("header_crc32", c_uint32),
         ("section_table_crc32", c_uint32),
         ("section_count", c_uint16),
-        ("header_reserved", c_uint16),
         ("is_local", c_uint8),
         ("is_portable", c_uint8),
-        ("reserved", c_uint8 * 2),
+        ("reserved", c_uint8 * 4),
         ("reserved_tail", c_uint64),
     ]
 

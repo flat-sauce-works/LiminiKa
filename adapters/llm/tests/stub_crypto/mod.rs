@@ -1,13 +1,14 @@
 // name: adapters/llm/tests/stub_crypto/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic zero-dependency `StateSealCipher` and `SignatureVerifier` test stub shared by
-//! `liminika-llm` runtime integration tests.
+//! Deterministic zero-dependency `DigestPort`, `AeadCipherPort`, and `SignatureVerifierPort` test
+//! stub shared by `liminika-llm` runtime integration tests.
 
-use liminika_core::compute_crc32_ieee;
-use liminika_runtime::{
-    CryptoError, HashAlgorithm, SigScheme, SignatureVerifier, StateSealCipher, scrub_bytes,
+use liminika_core::{
+    AeadCipherPort, AeadScheme, CoreCryptoError, DigestPort, HashScheme, SigScheme,
+    SignatureVerifierPort, compute_crc32_ieee,
 };
+use liminika_runtime::scrub_bytes;
 
 #[derive(Clone, Copy)]
 pub struct TestStubCrypto;
@@ -47,58 +48,102 @@ impl TestStubCrypto {
     }
 }
 
-impl StateSealCipher for TestStubCrypto {
-    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-        self.digest_chunks(algo, &[data])
-    }
-
-    fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+impl DigestPort for TestStubCrypto {
+    fn digest_chunks(
+        &self,
+        scheme: HashScheme,
+        chunks: &[&[u8]],
+        out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let need = scheme.digest_len();
+        if out.len() < need {
+            return Err(CoreCryptoError::BufferTooSmall);
+        }
         let mut acc = Vec::new();
-        acc.extend_from_slice(&algo.section_kind().to_le_bytes());
+        acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
         for c in chunks {
             acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
             acc.extend_from_slice(c);
         }
-        Self::crc_out(&mut acc)
+        let d: [u8; 32] = Self::crc_out(&mut acc);
+        out[..32].copy_from_slice(&d);
+        Ok(need)
     }
+}
 
-    fn seal_aead_in_place(
+impl AeadCipherPort for TestStubCrypto {
+    fn seal_in_place(
         &self,
-        k: &[u8; 32],
-        n: &[u8; 24],
+        scheme: AeadScheme,
+        k: &[u8],
+        n: &[u8],
         aad: &[u8],
         buf: &mut [u8],
-    ) -> Result<[u8; 16], CryptoError> {
-        Self::keystream(k, n, buf);
-        Ok(Self::tag(k, n, aad, buf))
-    }
-
-    fn open_aead_in_place(
-        &self,
-        k: &[u8; 32],
-        n: &[u8; 24],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Result<(), CryptoError> {
-        if Self::tag(k, n, aad, buf) != *tag {
+        tag_out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let Ok(k_arr) = <&[u8; 32]>::try_from(k) else {
             scrub_bytes(buf);
-            return Err(CryptoError::AeadAuthFailed);
+            return Err(CoreCryptoError::InvalidKey);
+        };
+        let Ok(n_arr) = <&[u8; 24]>::try_from(n) else {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::InvalidNonce);
+        };
+        if tag_out.len() < scheme.tag_len() {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::BufferTooSmall);
         }
-        Self::keystream(k, n, buf);
+        Self::keystream(k_arr, n_arr, buf);
+        let tag = Self::tag(k_arr, n_arr, aad, buf);
+        tag_out[..16].copy_from_slice(&tag);
+        Ok(16)
+    }
+
+    fn open_in_place(
+        &self,
+        scheme: AeadScheme,
+        k: &[u8],
+        n: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), CoreCryptoError> {
+        let Ok(k_arr) = <&[u8; 32]>::try_from(k) else {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::InvalidKey);
+        };
+        let Ok(n_arr) = <&[u8; 24]>::try_from(n) else {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::InvalidNonce);
+        };
+        if tag.len() != scheme.tag_len() {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::InvalidLength);
+        }
+        if Self::tag(k_arr, n_arr, aad, buf).as_slice() != tag {
+            scrub_bytes(buf);
+            return Err(CoreCryptoError::AuthenticationFailed);
+        }
+        Self::keystream(k_arr, n_arr, buf);
         Ok(())
     }
 }
 
-impl SignatureVerifier for TestStubCrypto {
-    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CryptoError> {
+impl SignatureVerifierPort for TestStubCrypto {
+    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
         if scheme != SigScheme::Ed25519 || pk.len() != 32 || pk.iter().all(|&b| b == 0) {
-            return Err(CryptoError::InvalidKey);
+            return Err(CoreCryptoError::InvalidKey);
         }
         Ok(())
     }
 
-    fn verify_strict(&self, _: SigScheme, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), CryptoError> {
-        Err(CryptoError::SignatureVerificationFailed)
+    fn verify_strict(
+        &self,
+        _: SigScheme,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<(), CoreCryptoError> {
+        Err(CoreCryptoError::SignatureVerificationFailed)
     }
 }

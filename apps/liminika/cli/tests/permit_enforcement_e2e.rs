@@ -17,7 +17,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     Clearance, Commit, LACUNA_CODE_EXTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks,
 };
 use liminika_platform_process::VerifiedProcessLauncher;
 use liminika_runtime::{ProcessError, VerifiedLaunchPermit};
@@ -52,7 +52,11 @@ fn step_for_commit_clearance(
     };
     let mut state = KernelState::new(0, 0);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     input.observations[0] = PortObservation {
         locality_sig: 0x1122_3344,
         lacuna_code: LACUNA_CODE_EXTERIOR,

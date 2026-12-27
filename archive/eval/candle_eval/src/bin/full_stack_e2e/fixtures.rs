@@ -13,7 +13,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     AgeEpochs, LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
-    PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
+    PortObservation, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
 };
 use liminika_runtime::{
     AxisTelemetrySource, DecayUnitSec, ExecutorSlotId, GraphBlueprint, PageLocator, SpaceBlueprint,
@@ -534,7 +534,11 @@ pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         reserved: 0,
     };
     input.load_sample_q15 = vram_q15;
-    input.scope = ScopeFrame::new(1, 1, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 1,
+        write: 0,
+    });
     input
 }
 
@@ -555,6 +559,10 @@ pub fn active_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         age_epochs: AgeEpochs::ZERO,
         reserved: 0,
     };
-    input.scope = ScopeFrame::new(0b11, 1, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 1,
+        write: 0,
+    });
     input
 }

@@ -7,9 +7,9 @@ use core::mem::size_of;
 
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
-    Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
-    ContainerView, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, TraceDeposit,
-    encode_container, required_container_len,
+    Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_SNAPSHOT, CONTAINER_FORMAT_VERSION,
+    CONTAINER_PROFILE_STATE, ContainerView, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank,
+    TraceDeposit, encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -24,7 +24,7 @@ use liminika_liminal::{
     PortObservation, PublicShadowFrame, Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK, RESTRICT_PINNED,
     SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
     SHADOW_BRANCH_KNOWN_FLAGS, SHADOW_NO_SELECTION, SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY,
-    ScopeFrame, ShadowBranch, TagClause,
+    ScopeFrame, ScopeMasks, ShadowBranch, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -80,6 +80,7 @@ fuzz_target!(|data: &[u8]| {
     };
     // SAFETY: `info` is valid, aligned, and has exact `struct_size`.
     assert_eq!(unsafe { lmnk_abi_info(&mut info) }, LMNK_OK);
+    assert_eq!(info.container_version_hex, CONTAINER_FORMAT_VERSION);
 
     // 2. Kernel exports: Rust vs FFI bit-exact parity.
     let mut topo = SpaceTopology::empty();
@@ -144,11 +145,11 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let mut rust_input = KernelInput::empty();
-    rust_input.scope = ScopeFrame::new(
-        (cur.next_u8() & 0x03) as u16,
-        (cur.next_u8() & 0x03) as u16,
-        (cur.next_u8() & 0x03) as u16,
-    );
+    rust_input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: (cur.next_u8() & 0x03) as u16,
+        read: (cur.next_u8() & 0x03) as u16,
+        write: (cur.next_u8() & 0x03) as u16,
+    });
     rust_input.load_sample_q15 = cur.next_u16() % (Q15_UNIT + 1);
     rust_input.external_fault = (cur.next_u8() & 1) != 0;
     for p in 0..2 {
@@ -424,7 +425,7 @@ fuzz_target!(|data: &[u8]| {
         topology_crc32: sig,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
-        timestamp_epoch_sec: 1,
+        domain_tag: 1,
         reserved_tail: 0,
     };
     let mut ffi_buf = vec![0u8; req_len];
