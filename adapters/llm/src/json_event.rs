@@ -90,6 +90,8 @@ pub struct ServerTimings {
     pub predicted_per_second: Option<f64>,
     /// Number of prompt tokens served from the server KV cache (`"tokens_cached"` / `"cache_n"`).
     pub tokens_cached: Option<u32>,
+    /// Number of prompt tokens evaluated on this turn (`"tokens_evaluated"` / `"prompt_n"`).
+    pub tokens_evaluated: Option<u32>,
     /// Number of generated tokens reported by the server (`"tokens_predicted"` / `"predicted_n"`).
     pub tokens_predicted: Option<u32>,
     /// `true` when the server flagged context truncation (`"truncated"`).
@@ -139,6 +141,9 @@ impl ServerTimings {
         }
         if incoming.tokens_cached.is_some() {
             self.tokens_cached = incoming.tokens_cached;
+        }
+        if incoming.tokens_evaluated.is_some() {
+            self.tokens_evaluated = incoming.tokens_evaluated;
         }
         if incoming.tokens_predicted.is_some() {
             self.tokens_predicted = incoming.tokens_predicted;
@@ -394,10 +399,12 @@ mod tests {
             predicted_ms: Some(45.6),
             predicted_per_token_ms: Some(15.2),
             predicted_per_second: Some(65.789),
+            tokens_evaluated: Some(19),
             tokens_predicted: Some(3),
             ..ServerTimings::default()
         });
         assert_eq!(merged.tokens_cached, Some(128));
+        assert_eq!(merged.tokens_evaluated, Some(19));
         assert_eq!(merged.truncated, Some(false));
         assert_eq!(merged.tokens_predicted, Some(3));
         assert_eq!(merged.prompt_us(), Some(12_345));

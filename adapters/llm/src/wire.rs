@@ -665,9 +665,7 @@ fn encode_request_json_exact(
             out.push_str("\"model\":");
             push_json_escaped_str(out, p.model);
             out.push_str(",\"messages\":[");
-            if let Some(sys) = p.system_text
-                && !sys.is_empty()
-            {
+            if let Some(sys) = p.system_text {
                 out.push_str("{\"role\":\"system\",\"content\":");
                 push_json_escaped_str(out, sys);
                 out.push_str("},");
@@ -796,9 +794,7 @@ fn compute_exact_json_len(p: &EncodeRequestParams<'_>, s: &EncodedScalars) -> us
             let effective_ctx = p.context_text.filter(|ctx| !ctx.trim().is_empty());
             len += "\"model\":".len() + 2 + json_escaped_inner_len(p.model);
             len += ",\"messages\":[".len();
-            if let Some(sys) = p.system_text
-                && !sys.is_empty()
-            {
+            if let Some(sys) = p.system_text {
                 len += "{\"role\":\"system\",\"content\":".len()
                     + 2
                     + json_escaped_inner_len(sys)
@@ -1148,6 +1144,27 @@ mod tests {
         assert!(
             oai_blank_json.contains("\"messages\":[{\"role\":\"user\",\"content\":\"only_user\"}]")
         );
+
+        // Explicit empty `Some("")` system prompt on OpenAI preserves `{"role":"system","content":""}`
+        // transparently (zero reallocation, zero silent drop) so callers can suppress server-side
+        // default template injection without hardcoding model branches.
+        let mut oai_empty_sys = PublicCompletionRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            PublicText::new("only_user"),
+        );
+        oai_empty_sys.system_prompt = Some(PublicText::new(""));
+        let oai_empty_wire = oai_empty_sys
+            .encode_confined_wire_body(false)
+            .expect("empty sys ok");
+        assert!(oai_empty_wire.zero_realloc_verified());
+        let oai_empty_json = std::str::from_utf8(oai_empty_wire.as_wire_bytes()).expect("utf8");
+        assert_eq!(oai_empty_json.matches("\"role\":\"system\"").count(), 1);
+        assert!(oai_empty_json.contains(concat!(
+            "\"messages\":[{\"role\":\"system\",\"content\":\"\"},",
+            "{\"role\":\"user\",\"content\":\"only_user\"}]"
+        )));
 
         oai_req.n_keep = Some(16);
         assert_eq!(

@@ -352,7 +352,19 @@ fn verify_openai_chat_mild_latency_and_pareto_winner(
         40,
     ));
     transport.push_response(QueuedResponse::public(
-        openai_settled_sse("chat-", "noslot", None),
+        openai_settled_sse("chat-", "noslot-prime", None),
+        17,
+    ));
+    transport.push_response(QueuedResponse::public(
+        openai_settled_sse("chat-", "noslot-hit", None),
+        17,
+    ));
+    transport.push_response(QueuedResponse::public(
+        openai_settled_sse("chat-", "noslot-switch", None),
+        17,
+    ));
+    transport.push_response(QueuedResponse::public(
+        openai_settled_sse("chat-", "unres-neg1", Some(-1)),
         17,
     ));
 
@@ -452,7 +464,9 @@ fn verify_openai_chat_mild_latency_and_pareto_winner(
         return Err(det_err(13, 1, 305));
     }
 
-    // 3. Symmetric public session reset + OpenAI response omitting `id_slot` fails closed.
+    // 3. Symmetric public session reset + OpenAI SSE omitting `id_slot`: cold prime tracks
+    //    prefix digest, warm repeat with `cache_n > 0` confirms `kv_prefix_reused == true`,
+    //    different prefix fires `cache_prompt: false`, and unresolved `id_slot: -1` fails closed.
     let fresh_rt = new_bridge_runtime(bp).ok_or(det_err(14, 1, 306))?;
     reset_shadow_llama_public_session(&mut board, &mut client, Some((fresh_rt, PUBLIC_SPACE)));
     if board.state_snapshot().telemetry_total_recorded != 0
@@ -465,8 +479,45 @@ fn verify_openai_chat_mild_latency_and_pareto_winner(
         .run_public(&mut board, &mut client, &chat_in, &mut sink)
         .map_err(|()| det_err(14, 1, 308))?
         .map_err(|_| det_err(14, 1, 309))?;
-    if o3.inference.text != "chat-noslot"
+    if o3.inference.text != "chat-noslot-prime"
         || o3.inference.kv_prefix_reused
+        || client.active_public_prefix_digest().is_none()
+    {
+        return Err(conf_err(14, 1, 386));
+    }
+    let o3_hit = drv
+        .run_public(&mut board, &mut client, &chat_in, &mut sink)
+        .map_err(|()| det_err(14, 1, 308))?
+        .map_err(|_| det_err(14, 1, 309))?;
+    if o3_hit.inference.text != "chat-noslot-hit"
+        || !o3_hit.inference.kv_prefix_reused
+        || client.active_public_prefix_digest().is_none()
+    {
+        return Err(conf_err(14, 1, 386));
+    }
+    let mut chat_prefix_b = chat_in.clone();
+    chat_prefix_b.anchor = Some(
+        ShadowLaneFragment::parse_public("different_anchor_rule_b")
+            .map_err(|_| det_err(14, 1, 308))?,
+    );
+    let o3_sw = drv
+        .run_public(&mut board, &mut client, &chat_prefix_b, &mut sink)
+        .map_err(|()| det_err(14, 1, 308))?
+        .map_err(|_| det_err(14, 1, 309))?;
+    if o3_sw.inference.text != "chat-noslot-switch"
+        || !o3_sw.inference.cache_prompt_forced_off
+        || o3_sw.inference.kv_prefix_reused
+        || !client.transport().last_public_cache_false
+        || client.active_public_prefix_digest().is_some()
+    {
+        return Err(conf_err(14, 1, 386));
+    }
+    let o3_neg1 = drv
+        .run_public(&mut board, &mut client, &chat_in, &mut sink)
+        .map_err(|()| det_err(14, 1, 308))?
+        .map_err(|_| det_err(14, 1, 309))?;
+    if o3_neg1.inference.text != "chat-unres-neg1"
+        || o3_neg1.inference.kv_prefix_reused
         || client.active_public_prefix_digest().is_some()
     {
         return Err(conf_err(14, 1, 386));

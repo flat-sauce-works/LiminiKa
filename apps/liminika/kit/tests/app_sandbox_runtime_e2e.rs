@@ -1100,7 +1100,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\u{6771}\u{4EAC}\"}}],",
-        "\"id_slot\":-1,\"timings\":{\"cache_n\":12}}\n\n",
+        "\"id_slot\":-1,\"timings\":{\"cache_n\":12,\"prompt_n\":19}}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"}},",
         "{\"index\":0,\"delta\":{}}],\"id_slot\":0}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
@@ -1123,10 +1123,24 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     let replies = vec![
         // 1. OpenAI: -1 -> 0 slot convergence + null prompt_ms + split timings merge + split UTF-8.
         split_reply,
-        // 2. OpenAI: repeat same prefix with slot 0 -> kv_prefix_reused == true!
-        ScriptedTcpReply::instant(openai_sse_body(Some(0), &["hit"], "stop", None)),
-        // 3. OpenAI: omitted id_slot -> fail-closed invalidates active prefix tracker!
-        ScriptedTcpReply::instant(openai_sse_body(None, &["no-slot"], "stop", None)),
+        // 2. OpenAI: repeat same prefix with omitted id_slot + positive cache_n -> kv_prefix_reused == true!
+        ScriptedTcpReply::instant(openai_sse_body(
+            None,
+            &["hit"],
+            "stop",
+            Some("\"timings\":{\"cache_n\":24,\"prompt_n\":6,\"predicted_n\":1}"),
+        )),
+        // 3. OpenAI: omitted id_slot with zero cache evidence -> kv_prefix_reused == false (anti-false-positive).
+        ScriptedTcpReply::instant(openai_sse_body(None, &["no-cache-ev"], "stop", None)),
+        // 3b. OpenAI: prefix B switch without erase_slot -> client fires cache_prompt:false.
+        ScriptedTcpReply::instant(openai_sse_body(
+            None,
+            &["prefix-b"],
+            "stop",
+            Some("\"timings\":{\"cache_n\":0,\"prompt_n\":21,\"predicted_n\":1}"),
+        )),
+        // 3c. OpenAI: unresolved id_slot:-1 -> fail-closed invalidates active prefix tracker.
+        ScriptedTcpReply::instant(openai_sse_body(Some(-1), &["unres"], "stop", None)),
         // 4. OpenAI: HTTP 503 transient retry followed by 200 OK.
         ScriptedTcpReply::instant(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"),
         ScriptedTcpReply::instant(openai_sse_body(Some(0), &["recovered"], "stop", None)),
@@ -1142,7 +1156,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
             true,
             Some(concat!(
                 "\"timings\":{\"prompt_ms\":4.2,\"predicted_ms\":11.8,",
-                "\"predicted_per_second\":84.7,\"cache_n\":16,\"predicted_n\":2}"
+                "\"predicted_per_second\":84.7,\"cache_n\":16,\"prompt_n\":14,\"predicted_n\":2}"
             )),
         )),
         // 7. Public slot erase when `--slots` disabled -> HTTP 404 fail-closed.
@@ -1197,12 +1211,13 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     assert!(out1.inference.transport.mean_itl_ms.is_some());
     let timings1 = out1.inference.server_timings.expect("merged timings");
     assert_eq!(timings1.tokens_cached, Some(12));
+    assert_eq!(timings1.tokens_evaluated, Some(19));
     assert_eq!(timings1.tokens_predicted, Some(2));
     assert_eq!(timings1.prompt_us(), None);
     assert_eq!(timings1.predicted_us(), Some(9_500));
     assert_eq!(client.active_public_kv_slot(), Some(0));
 
-    // 2. Same StablePrefix -> KV prefix hit!
+    // 2. Same StablePrefix with SSE-omitted `id_slot` + `cache_n = 24` -> confirmed KV hit.
     let out2 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
@@ -1214,9 +1229,17 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     )
     .expect("turn 2");
     assert!(out2.inference.kv_prefix_reused);
+    assert_eq!(
+        out2.inference
+            .server_timings
+            .and_then(|t| t.tokens_evaluated),
+        Some(6)
+    );
+    assert!(client.active_public_prefix_digest().is_some());
 
-    // 3. Omitted `id_slot` -> fail-closed clears active prefix tracker.
-    let _out3 = execute_shadow_llama_public_turn(
+    // 3. Omitted `id_slot` without cache evidence -> suppresses false-positive reuse while
+    //    keeping prefix tracking armed for cross-prefix switches.
+    let out3 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
         &in1,
@@ -1226,6 +1249,38 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &mut llm_sink,
     )
     .expect("turn 3");
+    assert!(!out3.inference.kv_prefix_reused);
+    assert!(client.active_public_prefix_digest().is_some());
+
+    // 3b. Different StablePrefix (Prefix B) without erase_slot -> fires `cache_prompt: false`.
+    let mut in_b = in1.clone();
+    in_b.anchor = Some(ShadowLaneFragment::parse_public("Different OpenAI Anchor B").expect("b"));
+    let out3b = execute_shadow_llama_public_turn(
+        &mut board,
+        &mut client,
+        &in_b,
+        &NullContextProvider,
+        mint.mint_public(),
+        mint.topology_crc32,
+        &mut llm_sink,
+    )
+    .expect("turn 3b prefix switch");
+    assert!(out3b.inference.cache_prompt_forced_off);
+    assert!(!out3b.inference.kv_prefix_reused);
+    assert_eq!(client.active_public_prefix_digest(), None);
+
+    // 3c. Unresolved `id_slot: -1` -> fail-closed invalidates active prefix tracker.
+    let out3c = execute_shadow_llama_public_turn(
+        &mut board,
+        &mut client,
+        &in1,
+        &NullContextProvider,
+        mint.mint_public(),
+        mint.topology_crc32,
+        &mut llm_sink,
+    )
+    .expect("turn 3c unresolved slot");
+    assert!(!out3c.inference.kv_prefix_reused);
     assert_eq!(client.active_public_prefix_digest(), None);
 
     // 4. HTTP 503 transient retry -> succeeds on attempt 2.
@@ -1297,6 +1352,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     assert_eq!(snap.len(), 1);
     assert!(snap[0].contains("\"finish_reason\":\"length\""));
     assert!(snap[0].contains("\"server_tokens_cached\":16"));
+    assert!(snap[0].contains("\"server_tokens_evaluated\":14"));
     assert!(snap[0].contains("\"server_predicted_per_second_milli\":84700"));
 
     // 7. Public slot erase -> 404 fail-closed.
@@ -1332,20 +1388,21 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     assert_eq!(client.active_public_prefix_digest(), None);
 
     let captured = server.finish();
-    assert_eq!(captured.len(), 9);
+    assert_eq!(captured.len(), 11);
+    assert!(captured[3].body.contains("\"cache_prompt\":false"));
     // Verify NativeCompletion wire body preserved Japanese particle `\u{306E}` in benign phrase
     // while excising nested CJK `Deny` phrase and keeping `"n_keep"` and `"Answer: "`.
-    let native_body = &captured[6].body;
+    let native_body = &captured[8].body;
     assert!(native_body.contains("\u{4ECA}\u{65E5}\u{306E}\u{5929}\u{6C17}"));
     assert!(!native_body.contains("\u{79D8}\u{5BC6}\u{79D8}\u{5BC6}"));
     assert!(native_body.contains("\"n_keep\":"));
     assert!(native_body.contains("Answer: "));
     assert_eq!(
-        captured[7].request_line,
+        captured[9].request_line,
         "POST /slots/0?action=erase HTTP/1.1"
     );
     assert_eq!(
-        captured[8].request_line,
+        captured[10].request_line,
         "POST /slots/0?action=erase HTTP/1.1"
     );
 }

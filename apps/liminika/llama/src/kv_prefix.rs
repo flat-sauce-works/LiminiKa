@@ -55,12 +55,19 @@ impl PublicStablePrefixHint {
     }
 }
 
+/// `Copy` post-turn commit plan carried from [`PublicKvPrefixState::prepare_public_request`] to
+/// [`PublicKvPrefixState::commit_public_turn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublicPrefixCommitPlan {
+    pub(crate) hint: Option<PublicStablePrefixHint>,
+    pub(crate) planned_reuse: bool,
+}
+
 /// Prepared public completion request annotated with KV-prefix sharing decisions.
 pub(crate) struct PreparedPublicPrefixRequest {
     pub(crate) request: PublicCompletionRequest,
     pub(crate) force_no_cache: bool,
-    pub(crate) kv_prefix_reused: bool,
-    pub(crate) commit_on_success: Option<PublicStablePrefixHint>,
+    pub(crate) commit_plan: PublicPrefixCommitPlan,
 }
 
 /// Client-side state machine governing Public-only 1-slot `StablePrefix` KV sharing.
@@ -118,8 +125,10 @@ impl PublicKvPrefixState {
             return Ok(PreparedPublicPrefixRequest {
                 request: base.clone(),
                 force_no_cache: kv_tainted,
-                kv_prefix_reused: false,
-                commit_on_success: None,
+                commit_plan: PublicPrefixCommitPlan {
+                    hint: None,
+                    planned_reuse: false,
+                },
             });
         };
         if h.stable_prefix_digest == 0 {
@@ -145,8 +154,10 @@ impl PublicKvPrefixState {
             return Ok(PreparedPublicPrefixRequest {
                 request: req,
                 force_no_cache: true,
-                kv_prefix_reused: false,
-                commit_on_success: None,
+                commit_plan: PublicPrefixCommitPlan {
+                    hint: None,
+                    planned_reuse: false,
+                },
             });
         }
 
@@ -163,8 +174,10 @@ impl PublicKvPrefixState {
                 Ok(PreparedPublicPrefixRequest {
                     request: req,
                     force_no_cache: false,
-                    kv_prefix_reused: true,
-                    commit_on_success: Some(normalized_hint),
+                    commit_plan: PublicPrefixCommitPlan {
+                        hint: Some(normalized_hint),
+                        planned_reuse: true,
+                    },
                 })
             }
             (_, Some(_), _) => {
@@ -176,8 +189,10 @@ impl PublicKvPrefixState {
                 Ok(PreparedPublicPrefixRequest {
                     request: req,
                     force_no_cache: true,
-                    kv_prefix_reused: false,
-                    commit_on_success: None,
+                    commit_plan: PublicPrefixCommitPlan {
+                        hint: None,
+                        planned_reuse: false,
+                    },
                 })
             }
             (_, None, _) => {
@@ -188,37 +203,70 @@ impl PublicKvPrefixState {
                 Ok(PreparedPublicPrefixRequest {
                     request: req,
                     force_no_cache: false,
-                    kv_prefix_reused: false,
-                    commit_on_success: Some(normalized_hint),
+                    commit_plan: PublicPrefixCommitPlan {
+                        hint: Some(normalized_hint),
+                        planned_reuse: false,
+                    },
                 })
             }
         }
     }
 
-    /// Commits or invalidates tracked prefix state after a public turn completes.
+    /// Commits or invalidates tracked prefix state after a public turn completes and returns
+    /// whether KV prefix reuse was confirmed on this turn without false positives:
+    /// - Always invalidates and returns `false` when `kv_tainted || !slot_consistent` (covering
+    ///   confined taint, unresolved `id_slot: -1`, invalid negative slots, or mid-stream drift).
+    /// - For [`WireDialect::NativeCompletion`], strictly requires `observed_slot == Some(expected)`
+    ///   and confirms reuse unless the server explicitly reported `server_tokens_cached == Some(0)`.
+    /// - For [`WireDialect::OpenAiChatCompletions`], invalidates fail-closed on explicit slot
+    ///   mismatch (`Some(other)`), retains client prefix tracking when SSE omits `id_slot`
+    ///   (`None` with `slot_consistent == true`) so cross-prefix switches fire `cache_prompt: false`,
+    ///   and gates `kv_prefix_reused` on positive server cache evidence (`server_tokens_cached > 0`)
+    ///   when `id_slot` was omitted.
     pub(crate) fn commit_public_turn(
         &mut self,
         dialect: WireDialect,
-        committed: Option<PublicStablePrefixHint>,
+        plan: PublicPrefixCommitPlan,
         observed_slot: Option<u32>,
         slot_consistent: bool,
+        server_tokens_cached: Option<u32>,
         kv_tainted: bool,
-    ) {
+    ) -> bool {
         if kv_tainted || !slot_consistent {
             self.invalidate();
-            return;
+            return false;
         }
-        if let Some(h) = committed {
-            // Fail closed whenever the server omits `id_slot`, returns only `-1`, or reports a
-            // different slot than requested.
-            if observed_slot != Some(h.shared_slot_id) {
-                self.invalidate();
-                return;
+        let Some(h) = plan.hint else {
+            return false;
+        };
+        let slot_confirmed = match dialect {
+            WireDialect::NativeCompletion => {
+                if observed_slot != Some(h.shared_slot_id) {
+                    self.invalidate();
+                    return false;
+                }
+                true
             }
-            self.active_dialect = Some(dialect);
-            self.active_slot_id = Some(h.shared_slot_id);
-            self.active_digest = Some(h.stable_prefix_digest);
-            self.active_n_keep = h.n_keep;
+            WireDialect::OpenAiChatCompletions => match observed_slot {
+                Some(s) if s == h.shared_slot_id => true,
+                Some(_) => {
+                    self.invalidate();
+                    return false;
+                }
+                None => false,
+            },
+        };
+        self.active_dialect = Some(dialect);
+        self.active_slot_id = Some(h.shared_slot_id);
+        self.active_digest = Some(h.stable_prefix_digest);
+        self.active_n_keep = h.n_keep;
+        if !plan.planned_reuse {
+            return false;
+        }
+        if slot_confirmed {
+            server_tokens_cached != Some(0)
+        } else {
+            matches!(server_tokens_cached, Some(n) if n > 0)
         }
     }
 }
@@ -251,46 +299,61 @@ mod tests {
         let base = base_native_req();
         let mut st = PublicKvPrefixState::new();
 
-        // 1. Cold prime -> cache_prompt:true, n_keep:48, kv_prefix_reused:false.
+        // 1. Cold prime -> cache_prompt:true, n_keep:48, planned_reuse:false.
         let p1 = st
             .prepare_public_request(&base, Some(hint_a), false)
             .expect("prime");
         assert!(!p1.force_no_cache);
-        assert!(!p1.kv_prefix_reused);
+        assert!(!p1.commit_plan.planned_reuse);
         assert_eq!(p1.request.slot_id, Some(0));
         assert_eq!(p1.request.n_keep, Some(48));
-        st.commit_public_turn(
+        assert!(!st.commit_public_turn(
             WireDialect::NativeCompletion,
-            p1.commit_on_success,
+            p1.commit_plan,
             Some(0),
             true,
+            Some(0),
             false,
-        );
+        ));
         assert_eq!(st.active_digest(), Some(0xAAAA_1111));
         assert_eq!(st.active_slot_id(), Some(0));
         assert_eq!(st.active_n_keep, 48);
 
-        // 2. Same digest -> HIT (kv_prefix_reused:true).
+        // 2. Same digest -> HIT (confirmed when server echoes slot and does not report cache_n=0).
         let p2 = st
             .prepare_public_request(&base, Some(hint_a), false)
             .expect("hit");
         assert!(!p2.force_no_cache);
-        assert!(p2.kv_prefix_reused);
+        assert!(p2.commit_plan.planned_reuse);
         assert_eq!(p2.request.n_keep, Some(48));
-        st.commit_public_turn(
+        assert!(st.commit_public_turn(
             WireDialect::NativeCompletion,
-            p2.commit_on_success,
+            p2.commit_plan,
             Some(0),
             true,
+            Some(48),
             false,
-        );
+        ));
+        // Explicit server `tokens_cached == Some(0)` suppresses false-positive reuse reporting.
+        let p2_zero = st
+            .prepare_public_request(&base, Some(hint_a), false)
+            .expect("hit zero cache");
+        assert!(p2_zero.commit_plan.planned_reuse);
+        assert!(!st.commit_public_turn(
+            WireDialect::NativeCompletion,
+            p2_zero.commit_plan,
+            Some(0),
+            true,
+            Some(0),
+            false,
+        ));
 
         // 3. Mismatched digest -> safe reset (cache_prompt:false, n_keep:None, state cleared).
         let p3 = st
             .prepare_public_request(&base, Some(hint_b), false)
             .expect("mismatch");
         assert!(p3.force_no_cache);
-        assert!(!p3.kv_prefix_reused);
+        assert!(!p3.commit_plan.planned_reuse);
         assert!(!p3.request.cache_prompt);
         assert_eq!(p3.request.n_keep, None);
         assert_eq!(st.active_digest(), None);
@@ -300,73 +363,79 @@ mod tests {
             .prepare_public_request(&base, Some(hint_b), true)
             .expect("tainted");
         assert!(p4.force_no_cache);
-        assert!(!p4.kv_prefix_reused);
+        assert!(!p4.commit_plan.planned_reuse);
         assert_eq!(p4.request.n_keep, None);
 
-        // 5. Server slot drift or omitted/unassigned `id_slot` invalidates state fail-closed.
+        // 5. Server slot drift or omitted/unassigned `id_slot` on Native fails closed.
         let p5 = st
             .prepare_public_request(&base, Some(hint_b), false)
             .expect("prime b");
-        st.commit_public_turn(
+        assert!(!st.commit_public_turn(
             WireDialect::NativeCompletion,
-            p5.commit_on_success,
+            p5.commit_plan,
             Some(3),
             true,
+            Some(16),
             false,
-        );
+        ));
         assert_eq!(st.active_digest(), None);
 
         let p5b = st
             .prepare_public_request(&base, Some(hint_b), false)
             .expect("prime b none slot");
-        st.commit_public_turn(
+        assert!(!st.commit_public_turn(
             WireDialect::NativeCompletion,
-            p5b.commit_on_success,
+            p5b.commit_plan,
             None,
             true,
+            Some(16),
             false,
-        );
+        ));
         assert_eq!(st.active_digest(), None);
 
         // 5c. Matching digest with altered `n_keep` or unhinted turn (`None`) resets fail-closed.
         let p5c = st
             .prepare_public_request(&base, Some(hint_b), false)
             .expect("prime b ok");
-        st.commit_public_turn(
+        assert!(!st.commit_public_turn(
             WireDialect::NativeCompletion,
-            p5c.commit_on_success,
+            p5c.commit_plan,
             Some(0),
             true,
+            None,
             false,
-        );
+        ));
         assert_eq!(st.active_digest(), Some(0xBBBB_2222));
         let hint_b_alt_nkeep = PublicStablePrefixHint::new(0xBBBB_2222, 96, 0).expect("alt nkeep");
         let p5d = st
             .prepare_public_request(&base, Some(hint_b_alt_nkeep), false)
             .expect("nkeep mismatch resets");
         assert!(p5d.force_no_cache);
-        assert!(!p5d.kv_prefix_reused);
+        assert!(!p5d.commit_plan.planned_reuse);
         assert_eq!(st.active_digest(), None);
 
         let p5e = st
             .prepare_public_request(&base, Some(hint_b), false)
             .expect("reprime b");
-        st.commit_public_turn(
+        assert!(!st.commit_public_turn(
             WireDialect::NativeCompletion,
-            p5e.commit_on_success,
+            p5e.commit_plan,
             Some(0),
             true,
+            None,
             false,
-        );
+        ));
         let p5f = st
             .prepare_public_request(&base, None, false)
             .expect("none hint invalidates");
-        assert!(!p5f.kv_prefix_reused);
+        assert!(!p5f.commit_plan.planned_reuse);
         assert_eq!(st.active_digest(), None);
 
         // 6. OpenAI `/v1/chat/completions` dialect supports `cache_prompt` + `id_slot` with
-        //    `n_keep == None`, hits on repeat when server echoes `id_slot`, resets on dialect
-        //    switch, and rejects explicit `n_keep` fail-closed.
+        //    `n_keep == None`: explicit slot confirms reuse, SSE-omitted `id_slot` retains
+        //    tracking while gating `kv_prefix_reused` on positive `server_tokens_cached > 0`,
+        //    prefix/dialect switches fire `cache_prompt: false`, and explicit mismatch or
+        //    unresolved `id_slot: -1` (`slot_consistent == false`) invalidates fail-closed.
         let oai = PublicCompletionRequest::new(
             LoopbackTarget::ipv4_loopback(8080).expect("target"),
             WireDialect::OpenAiChatCompletions,
@@ -377,25 +446,34 @@ mod tests {
             .prepare_public_request(&oai, Some(hint_a), false)
             .expect("oai prime");
         assert!(!p6a.force_no_cache);
-        assert!(!p6a.kv_prefix_reused);
+        assert!(!p6a.commit_plan.planned_reuse);
         assert!(p6a.request.cache_prompt);
         assert_eq!(p6a.request.slot_id, Some(0));
         assert_eq!(p6a.request.n_keep, None);
-        st.commit_public_turn(
+        assert!(!st.commit_public_turn(
             WireDialect::OpenAiChatCompletions,
-            p6a.commit_on_success,
+            p6a.commit_plan,
             Some(0),
             true,
+            Some(0),
             false,
-        );
+        ));
         assert_eq!(st.active_digest(), Some(0xAAAA_1111));
 
         let p6b = st
             .prepare_public_request(&oai, Some(hint_a), false)
             .expect("oai reuse");
-        assert!(p6b.kv_prefix_reused);
+        assert!(p6b.commit_plan.planned_reuse);
         assert_eq!(p6b.request.n_keep, None);
         assert_eq!(p6b.request.slot_id, Some(0));
+        assert!(st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            p6b.commit_plan,
+            Some(0),
+            true,
+            None,
+            false,
+        ));
 
         // Switching from OpenAI back to Native with the same digest must reset fail-closed
         // because chat-template wrapping alters the server KV prefix bytes.
@@ -403,20 +481,95 @@ mod tests {
             .prepare_public_request(&base, Some(hint_a), false)
             .expect("dialect switch resets");
         assert!(p6c.force_no_cache);
-        assert!(!p6c.kv_prefix_reused);
+        assert!(!p6c.commit_plan.planned_reuse);
         assert_eq!(st.active_digest(), None);
 
-        // Server omitting `id_slot` on OpenAI SSE fails closed without falsely latching reuse.
+        // Real OpenAI SSE omitting `id_slot`: cold prime tracks digest, warm hit with
+        // `tokens_cached > 0` confirms reuse, warm turn with `None`/`Some(0)` suppresses false
+        // positive, prefix switch fires `cache_prompt: false`, and mismatch/`slot_consistent=false`
+        // invalidates fail-closed.
         let p6d = st
             .prepare_public_request(&oai, Some(hint_a), false)
-            .expect("oai re-prime");
-        st.commit_public_turn(
+            .expect("oai omitted-slot prime");
+        assert!(!st.commit_public_turn(
             WireDialect::OpenAiChatCompletions,
-            p6d.commit_on_success,
+            p6d.commit_plan,
             None,
             true,
+            Some(0),
             false,
-        );
+        ));
+        assert_eq!(st.active_digest(), Some(0xAAAA_1111));
+
+        let p6e = st
+            .prepare_public_request(&oai, Some(hint_a), false)
+            .expect("oai omitted-slot warm hit");
+        assert!(p6e.commit_plan.planned_reuse);
+        assert!(st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            p6e.commit_plan,
+            None,
+            true,
+            Some(147),
+            false,
+        ));
+
+        let p6f = st
+            .prepare_public_request(&oai, Some(hint_a), false)
+            .expect("oai omitted-slot no-evidence");
+        assert!(!st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            p6f.commit_plan,
+            None,
+            true,
+            None,
+            false,
+        ));
+        let p6g = st
+            .prepare_public_request(&oai, Some(hint_a), false)
+            .expect("oai omitted-slot zero-cache");
+        assert!(!st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            p6g.commit_plan,
+            None,
+            true,
+            Some(0),
+            false,
+        ));
+
+        // Prefix B switch fires `cache_prompt: false` cleanly.
+        let p6h = st
+            .prepare_public_request(&oai, Some(hint_b), false)
+            .expect("oai prefix switch");
+        assert!(p6h.force_no_cache);
+        assert!(!p6h.request.cache_prompt);
+        assert_eq!(st.active_digest(), None);
+
+        // Explicit wrong slot or unresolved `id_slot: -1` (`slot_consistent == false`) fails closed.
+        let p6i = st
+            .prepare_public_request(&oai, Some(hint_b), false)
+            .expect("oai wrong slot");
+        assert!(!st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            p6i.commit_plan,
+            Some(2),
+            true,
+            Some(64),
+            false,
+        ));
+        assert_eq!(st.active_digest(), None);
+
+        let p6j = st
+            .prepare_public_request(&oai, Some(hint_b), false)
+            .expect("oai unresolved -1");
+        assert!(!st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            p6j.commit_plan,
+            None,
+            false,
+            Some(64),
+            false,
+        ));
         assert_eq!(st.active_digest(), None);
 
         // Explicit `n_keep` on OpenAI request is rejected fail-closed.

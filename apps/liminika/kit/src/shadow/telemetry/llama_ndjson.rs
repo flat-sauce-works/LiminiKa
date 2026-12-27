@@ -255,6 +255,8 @@ pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -
     push_opt_u64(&mut out, srv.and_then(|s| s.predicted_per_second_milli()));
     out.push_str(",\"server_tokens_cached\":");
     push_opt_u32(&mut out, srv.and_then(|s| s.tokens_cached));
+    out.push_str(",\"server_tokens_evaluated\":");
+    push_opt_u32(&mut out, srv.and_then(|s| s.tokens_evaluated));
     out.push_str(",\"server_tokens_predicted\":");
     push_opt_u32(&mut out, srv.and_then(|s| s.tokens_predicted));
     out.push_str(",\"server_truncated\":");

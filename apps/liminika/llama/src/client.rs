@@ -368,6 +368,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         )?;
         let effective_req = prepared.request;
         let force_no_cache = prepared.force_no_cache;
+        let commit_plan = prepared.commit_plan;
         let permit_slot = LoopbackAttemptPermit::Public(permit);
         let outcome = if self.auth_token.is_some() {
             let wire_body = match effective_req.encode_confined_wire_body(force_no_cache) {
@@ -417,11 +418,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 return Err(err);
             }
         };
-        self.public_session.kv_prefix.commit_public_turn(
+        let kv_prefix_reused = self.public_session.kv_prefix.commit_public_turn(
             effective_req.dialect,
-            prepared.commit_on_success,
+            commit_plan,
             timing.stream.observed_id_slot,
             timing.stream.id_slot_consistent,
+            server_timings.and_then(|t| t.tokens_cached),
             kv_tainted,
         );
         let sample = self.record_latency(
@@ -438,7 +440,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             latency_sample: sample,
             kv_tainted_by_confined: kv_tainted,
             cache_prompt_forced_off: force_no_cache || !effective_req.cache_prompt,
-            kv_prefix_reused: prepared.kv_prefix_reused,
+            kv_prefix_reused,
             top_candidates_observed,
             server_timings,
             last_token_logprob_milli,
@@ -625,6 +627,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         )?;
         let mut active_req = prepared.request;
         let force_no_cache = prepared.force_no_cache;
+        let commit_plan = prepared.commit_plan;
         let mut accepted_prefix = String::new();
         let mut permit_slot = Some(LoopbackAttemptPermit::Public(permit));
         let mut total_attempts = 0u8;
@@ -820,11 +823,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 continue;
             }
 
-            self.public_session.kv_prefix.commit_public_turn(
+            let kv_prefix_reused = self.public_session.kv_prefix.commit_public_turn(
                 active_req.dialect,
-                prepared.commit_on_success,
+                commit_plan,
                 timing.stream.observed_id_slot,
                 timing.stream.id_slot_consistent,
+                server_timings.and_then(|t| t.tokens_cached),
                 kv_tainted,
             );
             let final_text = if self.config.resume_mode == CompletionResumeMode::AppendPartialPrefix
@@ -842,7 +846,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 latency_sample: sample,
                 kv_tainted_by_confined: kv_tainted,
                 cache_prompt_forced_off: force_no_cache || !active_req.cache_prompt,
-                kv_prefix_reused: prepared.kv_prefix_reused,
+                kv_prefix_reused,
                 top_candidates_observed,
                 server_timings,
                 last_token_logprob_milli,
@@ -1147,10 +1151,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
 }
 
 fn merge_server_timings(slot: &mut Option<ServerTimings>, incoming: ServerTimings) {
-    match slot {
-        Some(existing) => existing.merge_from(incoming),
-        None => *slot = Some(incoming),
-    }
+    slot.get_or_insert_with(ServerTimings::default)
+        .merge_from(incoming);
 }
 
 type PublicRetryCapture = (

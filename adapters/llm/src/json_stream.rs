@@ -393,6 +393,7 @@ impl<'a> JsonCursor<'a> {
         let mut stop_type_reason: Option<FinishReason> = None;
         let mut saw_id_slot = false;
         let mut root_tokens_cached: Option<u32> = None;
+        let mut root_tokens_evaluated: Option<u32> = None;
         let mut root_tokens_predicted: Option<u32> = None;
         let mut root_truncated: Option<bool> = None;
 
@@ -412,6 +413,10 @@ impl<'a> JsonCursor<'a> {
             }
             "tokens_cached" => {
                 root_tokens_cached = cur.parse_optional_u32()?;
+                Ok(())
+            }
+            "tokens_evaluated" => {
+                root_tokens_evaluated = cur.parse_optional_u32()?;
                 Ok(())
             }
             "tokens_predicted" => {
@@ -467,12 +472,16 @@ impl<'a> JsonCursor<'a> {
         })?;
 
         if root_tokens_cached.is_some()
+            || root_tokens_evaluated.is_some()
             || root_tokens_predicted.is_some()
             || root_truncated.is_some()
         {
             let mut t = ev.timings.unwrap_or_default();
             if t.tokens_cached.is_none() {
                 t.tokens_cached = root_tokens_cached;
+            }
+            if t.tokens_evaluated.is_none() {
+                t.tokens_evaluated = root_tokens_evaluated;
             }
             if t.tokens_predicted.is_none() {
                 t.tokens_predicted = root_tokens_predicted;
@@ -518,6 +527,10 @@ impl<'a> JsonCursor<'a> {
             }
             "cache_n" | "tokens_cached" => {
                 timings.tokens_cached = cur.parse_optional_u32()?;
+                Ok(())
+            }
+            "prompt_n" | "tokens_evaluated" => {
+                timings.tokens_evaluated = cur.parse_optional_u32()?;
                 Ok(())
             }
             "predicted_n" | "tokens_predicted" => {
@@ -1091,9 +1104,9 @@ mod tests {
         // truncated flag, null logprob, and post_sampling_probs top_probs + prob > 1.0 tolerance.
         let golden = concat!(
             r#"{"content":"\u6771","stop":true,"id_slot":0,"truncated":false,"#,
-            r#""tokens_cached":24,"tokens_predicted":5,"#,
+            r#""tokens_cached":24,"tokens_evaluated":17,"tokens_predicted":5,"#,
             r#""timings":{"prompt_ms":null,"predicted_ms":18.5,"predicted_per_token_ms":null,"#,
-            r#""predicted_per_second":-0.0,"cache_n":24,"predicted_n":5},"#,
+            r#""predicted_per_second":-0.0,"cache_n":24,"prompt_n":17,"predicted_n":5},"#,
             r#""completion_probabilities":[{"content":"\u6771","prob":1.0000001,"logprob":null,"#,
             r#""top_probs":[{"content":"\u6771","prob":1.0000001},{"content":"\u897F","prob":0.25}]}, "#,
             r#"{"content":"","logprob":-0.5,"top_logprobs":[{"token":"b1","logprob":-0.70},"#,
@@ -1110,8 +1123,28 @@ mod tests {
         assert_eq!(t.predicted_per_second, Some(0.0));
         assert!(t.predicted_per_second.unwrap().is_sign_positive());
         assert_eq!(t.tokens_cached, Some(24));
+        assert_eq!(t.tokens_evaluated, Some(17));
         assert_eq!(t.tokens_predicted, Some(5));
         assert_eq!(t.truncated, Some(false));
+
+        // OpenAI timings with `prompt_n` + `cache_n` + `predicted_n` and root-only native fallback.
+        let oai_timings = concat!(
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"#,
+            r#""timings":{"cache_n":147,"prompt_n":15,"prompt_ms":13.3,"predicted_n":23}}"#,
+        );
+        let oai_t_ev =
+            parse_sse_json_event(WireDialect::OpenAiChatCompletions, oai_timings.as_bytes())
+                .expect("openai timings prompt_n");
+        let oai_t = oai_t_ev.timings.expect("oai timings");
+        assert_eq!(oai_t.tokens_cached, Some(147));
+        assert_eq!(oai_t.tokens_evaluated, Some(15));
+        assert_eq!(oai_t.tokens_predicted, Some(23));
+
+        let root_only_native =
+            br#"{"content":"x","stop":true,"tokens_evaluated":42,"tokens_predicted":1}"#;
+        let rn_ev = parse_sse_json_event(WireDialect::NativeCompletion, root_only_native)
+            .expect("native root tokens_evaluated");
+        assert_eq!(rn_ev.timings.and_then(|x| x.tokens_evaluated), Some(42));
         // Multi-subtoken joint logprob = 0.0 + (-0.5) = -0.5, and more-uncertain 2nd
         // sub-token distribution (margin 0.02 vs 1.38) wins for StreamArbiter sensitivity.
         assert_eq!(ev.logprob, Some(-0.5));
