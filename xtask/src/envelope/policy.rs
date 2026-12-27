@@ -129,9 +129,9 @@ pub const FIX_EXCLUDED_DIRS: &[&str] = words! {
 
 /// Binary or platform-CRLF extensions skipped during LF and text scans.
 pub const BINARY_OR_NON_LF_EXTS: &[&str] = words! {
-    "lmnkc", "lmnkl", "lmnkp", "safetensors", "gguf", "bin", "spv", "png", "jpg", "jpeg", "gif",
-    "ico", "pdf", "zip", "tar", "gz", "wasm", "a", "lib", "so", "dll", "dylib", "exe", "o", "obj",
-    "pdb", "bat", "cmd",
+    "lmnkb", "lmnkc", "lmnkl", "lmnkp", "safetensors", "gguf", "bin", "spv", "png", "jpg", "jpeg",
+    "gif", "ico", "pdf", "zip", "tar", "gz", "wasm", "a", "lib", "so", "dll", "dylib", "exe", "o",
+    "obj", "pdb", "bat", "cmd",
 };
 
 /// File extensions requiring `// name: <rel>` + `// SPDX-License-Identifier:` headers.
@@ -620,7 +620,7 @@ pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
 /// segments such as `.lmnkl.corrupt`, `.tmp.1234`, or `.rs.bk`).
 pub const FORBIDDEN_REPO_EXTENSIONS: &[&str] = words! {
     "a", "bak", "bearer", "bin", "bk", "ckpt", "corrupt", "crt", "dll", "dylib", "exe", "ggml",
-    "gguf", "gz", "jsonl", "key", "lcov", "lib", "lmnkc", "lmnkl", "lmnkp", "lmr2", "log",
+    "gguf", "gz", "jsonl", "key", "lcov", "lib", "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmr2", "log",
     "ndjson", "o", "obj", "onnx", "p12", "pdb", "pem", "pfx", "profdata", "profraw", "pt", "pth",
     "pub", "safetensors", "sec", "secret", "secrets", "so", "swo", "swp", "tar", "tmp", "token",
     "zip",
@@ -706,6 +706,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("substrate/abstraction/core/src/crypto_port.rs", "CoreCryptoError");
     allow_str("substrate/interpretation/spec/src/parser.rs", "SpecErrorKind");
     allow_str("substrate/interpretation/spec/src/validate.rs", "SpecDiagnosticKind");
+    strict("substrate/interpretation/codec/src/base_artifact.rs", "BaseArtifactError");
     strict("substrate/interpretation/codec/src/path_policy.rs", "PathGuardError");
     strict("substrate/interpretation/codec/src/state_store.rs", "StateStoreError");
     strict("substrate/interpretation/codec/src/state_store.rs", "StateVerificationFailure");

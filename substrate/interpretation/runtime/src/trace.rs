@@ -7,8 +7,9 @@
 //!
 //! Enforces the passive `Trace` root-domain laws:
 //! - **Zero per-record heap allocation**: both `CriticalChannel` (`32` pinned slots) and
-//!   `RoutineChannel` (`64` ring slots) are fixed-capacity buffers allocated once at store
-//!   construction; recording on `Disabled` aborts allocates strictly `0 B`.
+//!   `RoutineChannel` (`256` ring slots, matching `INGRESS_RING_DEFAULT_CAPACITY`) are
+//!   fixed-capacity buffers allocated once at store construction; recording on `Disabled` aborts
+//!   allocates strictly `0 B`.
 //! - **Zero emission on `Skip` / `Nominal`**: clean `Skip` and `Nominal` hops emit `0` records.
 //! - **Non-dropping `CriticalChannel`**: critical records are pinned without silent overwrite;
 //!   saturation increments `critical_overflow_count` explicitly.
@@ -29,8 +30,9 @@ use liminika_liminal::{ShadowStatus, scrub_bytes_in_place};
 /// Fixed non-dropping pinned slot capacity of `CriticalChannel` (`32 * 64 B = 2,048 B`).
 pub const TRACE_CRITICAL_CAPACITY: usize = 32;
 
-/// Fixed bounded coalescing ring capacity of `RoutineChannel` (`64 * 64 B = 4,096 B`).
-pub const TRACE_ROUTINE_CAPACITY: usize = 64;
+/// Fixed bounded coalescing ring capacity of `RoutineChannel` (`256 * 64 B = 16,384 B`, aligned
+/// with [`INGRESS_RING_DEFAULT_CAPACITY`] so a full 256-step segment retains every Routine record).
+pub const TRACE_ROUTINE_CAPACITY: usize = 256;
 
 /// Default fixed ring capacity for [`PublicIngressRing`] and [`ConfinedIngressRing`]
 /// (`256 * 32 B = 8,192 B` allocated once on the heap; `0` stack array staging).
@@ -239,6 +241,16 @@ impl PublicTraceStore {
             self.routine_len,
             self.routine_head,
         )
+    }
+
+    /// Clears the active public segment window (`0` heap allocations; retains backing slices and
+    /// cumulative `total_emitted` across segments).
+    pub(crate) fn clear_segment_window(&mut self) {
+        self.critical_len = 0;
+        self.routine_len = 0;
+        self.routine_head = 0;
+        self.critical_overflow_count = 0;
+        self.routine_coalesced_count = 0;
     }
 
     /// Packages retained public trace records with an optional Level-1 ingress skeleton into a
@@ -600,6 +612,12 @@ impl PublicShadowIngressRing {
         self.dropped_count
     }
 
+    pub(crate) fn clear_segment_window(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.dropped_count = 0;
+    }
+
     /// Exports retained shadow entries with `step_index >= min_step_index` in chronological order.
     #[must_use]
     pub fn snapshot_from_step(&self, min_step_index: u64) -> Vec<ShadowIngressSkeletonEntry> {
@@ -785,6 +803,15 @@ impl PublicIngressRing {
     #[must_use]
     pub const fn is_complete_from_genesis(&self) -> bool {
         self.dropped_count == 0
+    }
+
+    /// Clears the active public ingress segment window (`0` heap allocations; retains backing
+    /// slices and monotonic `total_recorded` so `step_index` remains continuous across segments).
+    pub(crate) fn clear_segment_window(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.dropped_count = 0;
+        self.shadow.clear_segment_window();
     }
 
     /// Exports all retained public ingress entries in strict oldest-to-newest chronological order.

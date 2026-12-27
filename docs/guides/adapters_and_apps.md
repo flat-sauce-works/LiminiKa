@@ -65,7 +65,7 @@ Non-LLM applications—such as game AI agents, real-time control loops, browser/
 | :--- | :--- | :--- |
 | Minimal `#![no_std]` kernel arbitration | `liminika-liminal`, `liminika-kernel`, `liminika-core` | `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, `0 alloc`, WASM |
 | Declarative `.lmnk` parsing & detachment | `+ liminika-spec` | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `0 ext`, WASM |
-| Multi-space paging, observers, broker & pure codecs | `+ liminika-codec`, `+ liminika-runtime` | `std`, `0 unsafe`, `0 std::fs`, `0 ext`, WASM |
+| Multi-space paging, observers, broker, `.lmnkb`/`.lmnkp` & chained replay codecs | `+ liminika-codec`, `+ liminika-runtime` | `std`, `0 unsafe`, `0 std::fs`, `0 ext`, WASM |
 | Domain-agnostic autonomous `Shadow` search & composite board | `+ liminika-shadow`, `+ liminika-kit` (`--no-default-features`) | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `0 ext`, WASM |
 | Atomic `.lmnkl` persistence, `.lmnkp` signing & loopback serving | `+ liminika-platform-{fs,crypto,net,process}` | `std`, `0 unsafe`, 6 audited Ed2024 crypto crates confined to `platform/crypto` |
 

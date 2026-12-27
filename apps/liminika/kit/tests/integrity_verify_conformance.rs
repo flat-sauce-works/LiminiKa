@@ -154,6 +154,32 @@ fn wasm_integrity_target_four_pillars_and_custom_selector_fail_closed() {
     );
     assert_1_minimal(&broken_ni, 11, &r3);
 
+    // Stage 2 positive controls: stripped provenance (code 460) and unaligned base.lmnkb in .lmnkp (code 470).
+    let broken_strip =
+        IntegrityVerifyTarget::with_mock_fault(IntegrityMockFault::AcceptStrippedProvenance);
+    let r4 = run_conformance_for_target(&broken_strip, 11, 24, DEFAULT_CONFORMANCE_DDMIN_EVALS)
+        .expect("stripped provenance control must fail");
+    assert_eq!(
+        r4.violated_invariant,
+        InvariantCheckKind::FailClosedConfinement
+    );
+    assert_eq!(r4.first_divergence_cell.failure_code, 460);
+    assert_eq!(r4.ddmin.minimal_len, 1);
+    assert_eq!(r4.minimal_ops[0].kind, ProbeOpKind::PublicShadowCommit);
+    assert_1_minimal(&broken_strip, 11, &r4);
+
+    let broken_align =
+        IntegrityVerifyTarget::with_mock_fault(IntegrityMockFault::AcceptUnalignedBaseInPackage);
+    let r5 = run_conformance_for_target(&broken_align, 11, 24, DEFAULT_CONFORMANCE_DDMIN_EVALS)
+        .expect("unaligned base.lmnkb control must fail");
+    assert_eq!(
+        r5.violated_invariant,
+        InvariantCheckKind::FailClosedConfinement
+    );
+    assert_eq!(r5.first_divergence_cell.failure_code, 470);
+    assert_eq!(r5.ddmin.minimal_len, 1);
+    assert_1_minimal(&broken_align, 11, &r5);
+
     // PQ LMSL 64-byte tag future scheme classifies as Exterior (not Undefined).
     let mut pq_64_tag = vec![0u8; LMSL_HEADER_BYTES + 4_096 + 64];
     pq_64_tag[0..4].copy_from_slice(&LMSL_MAGIC);

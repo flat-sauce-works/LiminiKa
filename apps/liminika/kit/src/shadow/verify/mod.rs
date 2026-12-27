@@ -18,6 +18,7 @@ pub mod format;
 /// Built-in WASM `MemoryGatewayPort` conformance target (`VerifyTargetPort`).
 pub mod gateway_target;
 mod integrity_backends;
+mod integrity_base_checks;
 /// Port-injected WASM-compatible cryptographic integrity and tamper-evidence conformance target
 /// (`VerifyTargetPort`, `0` float, `0` OS I/O; supports live `AuditedCryptoProvider` under
 /// `feature = "native"`).

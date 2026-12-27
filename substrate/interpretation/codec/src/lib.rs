@@ -34,6 +34,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Domain-agnostic standalone `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`) container codec.
+pub mod base_artifact;
 /// Static graph blueprint types, CRC32 digests, and fail-closed `audit_blueprint` SSOT.
 pub mod blueprint;
 /// Runtime wall-clock, two-axis absence clock, and broker duration primitives.
@@ -48,6 +50,8 @@ pub mod package;
 pub mod path_policy;
 /// Pure `R1` abstract capability ports, affine permits, and `Copy` zero-`String` error types.
 pub mod ports;
+/// Policy-neutral `SECTION_KIND_PROVENANCE = 4` descriptor and caller admission policy boundary.
+pub mod provenance;
 /// Pure `R1` independent-magic `LMR2` two-tier DEK-wrap AEAD Level-2 replay snapshot codec.
 pub mod replay_codec;
 /// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, 36-state `SealedSlotPipeline`).
@@ -69,17 +73,20 @@ mod zip_codec;
 /// memory/capacity utilization and latency/compute utilization).
 pub const RUNTIME_BOUND_AXES: usize = 2;
 
-/// Universal 4-extension model: portable UTF-8 boundary blueprint extension (`"lmnk"`).
+/// Universal storage matrix: portable UTF-8 boundary blueprint extension (`"lmnk"`).
 pub const EXT_BLUEPRINT: &str = "lmnk";
-/// Universal 4-extension model: local-only dormant state extension (`"lmnkl"`).
+/// Universal storage matrix: local-only dormant state extension (`"lmnkl"`).
 pub const EXT_LOCAL_STATE: &str = "lmnkl";
-/// Universal 4-extension model: local disposable executor cache extension (`"lmnkc"`).
+/// Universal storage matrix: local disposable executor cache extension (`"lmnkc"`).
 pub const EXT_CACHE: &str = "lmnkc";
-/// Universal 4-extension model: portable boundary-validated package extension (`"lmnkp"`).
+/// Universal storage matrix: portable boundary-validated package extension (`"lmnkp"`).
 pub const EXT_PACKAGE: &str = "lmnkp";
+/// Universal storage matrix: portable domain-agnostic standalone base artifact extension (`"lmnkb"`).
+pub const EXT_BASE: &str = "lmnkb";
 
 pub use liminika_spec::{LMNK_SPEC_MAX_IDENT_LEN, SpecDocument};
 
+pub use self::base_artifact::*;
 pub use self::blueprint::*;
 pub use self::clock::*;
 pub use self::framing::*;
@@ -87,6 +94,7 @@ pub use self::integrity_codec::*;
 pub use self::package::*;
 pub use self::path_policy::*;
 pub use self::ports::*;
+pub use self::provenance::*;
 pub use self::seal::*;
 pub use self::spec_compiler::*;
 pub use self::state_io::*;

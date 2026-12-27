@@ -271,7 +271,10 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
         }
         let is_whitelisted_entry = matches!(
             entry.name.as_str(),
-            LMNKP_ENTRY_SOURCE | ARCHIVE_ENTRY_HASH | ARCHIVE_ENTRY_SIGNATURE
+            LMNKP_ENTRY_SOURCE
+                | liminika_codec::LMNKP_ENTRY_BASE
+                | ARCHIVE_ENTRY_HASH
+                | ARCHIVE_ENTRY_SIGNATURE
         ) || allowed_resources.contains(&entry.name);
         if !is_whitelisted_entry {
             return fail(format!(
@@ -308,55 +311,7 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
     }
 }
 
-/// Scans `text` for host absolute path or UNC fragments (`0 std::fs`).
-#[must_use]
-pub fn find_host_path_fragment(text: &str) -> Option<&'static str> {
-    const LITERAL_LOWER_FRAGMENTS: &[&str] = &[
-        "/users/",
-        "/home/",
-        "/etc/",
-        "/var/",
-        "/tmp/",
-        "/root/",
-        "/opt/",
-        "~/",
-        "\\\\?\\",
-        "\\\\.\\",
-        "file:///",
-        "c:\\users\\",
-        "c:/users/",
-    ];
-    let lower = text.to_ascii_lowercase();
-    for &frag in LITERAL_LOWER_FRAGMENTS {
-        if lower.contains(frag) {
-            return Some(frag);
-        }
-    }
-    let bytes = lower.as_bytes();
-    for idx in 0..bytes.len().saturating_sub(2) {
-        let drive = bytes[idx];
-        let colon = bytes[idx + 1];
-        let sep = bytes[idx + 2];
-        if drive.is_ascii_alphabetic() && colon == b':' && (sep == b'\\' || sep == b'/') {
-            let preceded_by_ident =
-                idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
-            if !preceded_by_ident {
-                return Some("<drive>:/");
-            }
-        }
-        if (bytes[idx] == b'\\'
-            && bytes[idx + 1] == b'\\'
-            && bytes[idx + 2].is_ascii_alphanumeric())
-            || (bytes[idx] == b'/'
-                && bytes[idx + 1] == b'/'
-                && bytes[idx + 2].is_ascii_alphanumeric()
-                && (idx == 0 || bytes[idx - 1] != b':'))
-        {
-            return Some("<unc>://");
-        }
-    }
-    None
-}
+use liminika_codec::find_host_path_fragment;
 
 /// Builds a deterministic, bounded simulation event schedule covering every public and
 /// `local_only` space in `graph`, plus adversarial secret-egress and ephemeral-overlay probes.

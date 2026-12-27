@@ -13,8 +13,8 @@
 use std::fmt::Write as _;
 
 use liminika_codec::{
-    GraphBlueprint, Level1ShadowTraceBundle, RootDomain, ShadowTraceRecord, TRACE_NO_SLOT,
-    TraceProvenanceStatus,
+    DigestPort, GraphBlueprint, Level1ShadowTraceBundle, RootDomain, ShadowTraceRecord,
+    TRACE_NO_SLOT, TraceProvenanceStatus,
 };
 use liminika_liminal::{Lacuna, ShadowStatus};
 
@@ -93,11 +93,15 @@ use crate::telemetry_map::{TelemetryScope, is_space_public_eligible};
 use crate::topology_graph::{SpaceId, TopologyGraph};
 use crate::verify::{
     DerivationStep, FirstDivergenceCell, Level1ReplayStep, SimulationReport, VerifyError,
-    escape_json, replay_level1_steps_internal,
+    decode_and_verify_segment_chain, escape_json, replay_level1_steps_internal,
+    replay_step_segments_continuous,
 };
 
 /// Hard upper bound on input events accepted by bounded single-run `ddmin --map`.
 pub const MAX_DDMIN_STEPS: usize = 256;
+
+/// Hard upper bound on chained segments accepted by two-level `ddmin` (`64 * 256 = 16,384` steps).
+pub const MAX_DDMIN_SEGMENTS: usize = 64;
 
 /// Hard upper bound on predicate evaluations performed by bounded `ddmin` shrinking.
 pub const MAX_DDMIN_EVALUATIONS: usize = 256;
@@ -267,6 +271,133 @@ where
             Err(_) => false,
         },
     ))
+}
+
+/// Report emitted by two-level chained-segment `ddmin` shrinking ([`ddmin_minimize_level1_segments`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoLevelDdminReport {
+    /// Total number of chained segments supplied before Stage 1 coarse shrinking.
+    pub original_segment_count: usize,
+    /// Total number of steps across all supplied segments before shrinking.
+    pub original_total_steps: usize,
+    /// Stage 1 minimal failing segment indices (subset of `0..original_segment_count`).
+    pub minimal_segment_indices: Vec<usize>,
+    /// Stage 2 fine-minimized failing [`Level1ReplayStep`] sequence (`1`-minimal within the
+    /// failing segment window).
+    pub minimal_steps: Vec<Level1ReplayStep>,
+    /// Predicate probes executed during Stage 1 coarse segment shrinking.
+    pub stage1_probes: u32,
+    /// Predicate probes executed during Stage 2 fine step shrinking.
+    pub stage2_probes: u32,
+    /// `true` iff either Stage 1 or Stage 2 hit its evaluation or size ceiling before converging.
+    pub truncated: bool,
+}
+
+/// Runs two-level bounded `ddmin` shrinking over hash-chained 256-slot Level-1 segments so
+/// failures occurring beyond `MAX_DDMIN_STEPS = 256` (e.g., at step `600` inside a `1,024`-turn
+/// trace) shrink cleanly to a `1`-minimal reproducing step sequence:
+/// 1. **Stage 1 (Coarse Segment Shrinking)**: shrinks segment indices `0..segments.len()`
+///    (up to `MAX_DDMIN_SEGMENTS = 64`) to the minimal failing segment subset.
+/// 2. **Stage 2 (Fine Step Shrinking)**: shrinks the steps inside the failing segment window
+///    (`<= 256` steps) to a `1`-minimal [`Level1ReplayStep`] sequence using `lru_capacity`.
+///
+/// # Errors
+/// Returns [`VerifyError`] if segment decoding, hash-chain continuity, topology CRC32, or
+/// `lru_capacity` validation fails.
+pub fn ddmin_minimize_level1_segments<F>(
+    bp: &GraphBlueprint,
+    segments: &[&[u8]],
+    lru_capacity: usize,
+    max_evals_per_stage: usize,
+    digest_port: &dyn DigestPort,
+    mut predicate: F,
+) -> Result<TwoLevelDdminReport, VerifyError>
+where
+    F: FnMut(&[ShadowTraceRecord], &[DerivationStep]) -> bool,
+{
+    if lru_capacity == 0 {
+        return Err(VerifyError::SegmentChainBroken);
+    }
+    let (_crc, decay_unit, decoded) = decode_and_verify_segment_chain(bp, segments, digest_port)?;
+    let original_segment_count = decoded.len();
+    let original_total_steps: usize = decoded.iter().map(|s| s.steps.len()).sum();
+    let eval_cap = max_evals_per_stage.min(MAX_DDMIN_EVALUATIONS);
+
+    let seg_indices: Vec<usize> = (0..original_segment_count).collect();
+    let stage1 = ddmin_minimize_bounded(
+        &seg_indices,
+        MAX_DDMIN_SEGMENTS,
+        eval_cap,
+        |candidate_indices| {
+            let slices: Vec<&[Level1ReplayStep]> = candidate_indices
+                .iter()
+                .map(|&idx| decoded[idx].steps.as_slice())
+                .collect();
+            match replay_step_segments_continuous(bp, &slices, decay_unit, lru_capacity) {
+                Ok((records, derivations)) => predicate(&records, &derivations),
+                Err(_) => false,
+            }
+        },
+    );
+
+    let minimal_segment_indices = stage1.minimal_events;
+    let combined_len: usize = minimal_segment_indices
+        .iter()
+        .map(|&idx| decoded[idx].steps.len())
+        .sum();
+
+    let (minimal_steps, stage2_probes, stage2_truncated) = if combined_len <= MAX_DDMIN_STEPS {
+        let mut combined_steps = Vec::with_capacity(combined_len);
+        for &idx in &minimal_segment_indices {
+            combined_steps.extend_from_slice(&decoded[idx].steps);
+        }
+        let stage2 = ddmin_minimize_bounded(&combined_steps, MAX_DDMIN_STEPS, eval_cap, |sub| {
+            let slices = [sub];
+            match replay_step_segments_continuous(bp, &slices, decay_unit, lru_capacity) {
+                Ok((records, derivations)) => predicate(&records, &derivations),
+                Err(_) => false,
+            }
+        });
+        (
+            stage2.minimal_events,
+            stage2.probes_executed,
+            stage2.truncated,
+        )
+    } else {
+        // Multi-segment cross-dependency exceeding 256 total steps: hold prefix segments fixed
+        // and shrink the final failing segment's <= 256 steps.
+        let (&tail_idx, prefix_indices) = minimal_segment_indices
+            .split_last()
+            .ok_or(VerifyError::EmptyIngress)?;
+        let tail_steps = &decoded[tail_idx].steps;
+        let stage2 = ddmin_minimize_bounded(tail_steps, MAX_DDMIN_STEPS, eval_cap, |sub_tail| {
+            let mut slices: Vec<&[Level1ReplayStep]> = Vec::with_capacity(prefix_indices.len() + 1);
+            for &idx in prefix_indices {
+                slices.push(decoded[idx].steps.as_slice());
+            }
+            slices.push(sub_tail);
+            match replay_step_segments_continuous(bp, &slices, decay_unit, lru_capacity) {
+                Ok((records, derivations)) => predicate(&records, &derivations),
+                Err(_) => false,
+            }
+        });
+        let mut full_minimal = Vec::new();
+        for &idx in prefix_indices {
+            full_minimal.extend_from_slice(&decoded[idx].steps);
+        }
+        full_minimal.extend(stage2.minimal_events);
+        (full_minimal, stage2.probes_executed, stage2.truncated)
+    };
+
+    Ok(TwoLevelDdminReport {
+        original_segment_count,
+        original_total_steps,
+        minimal_segment_indices,
+        minimal_steps,
+        stage1_probes: stage1.probes_executed,
+        stage2_probes,
+        truncated: stage1.truncated || stage2_truncated,
+    })
 }
 
 fn write_first_divergence_json(out: &mut String, cell: &FirstDivergenceCell, indent: &str) {

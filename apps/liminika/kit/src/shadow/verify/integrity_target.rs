@@ -36,6 +36,10 @@ pub use crate::shadow::verify::integrity_backends::NativeAuditedCryptoBackend;
 pub use crate::shadow::verify::integrity_backends::{
     IntegrityTargetBackend, WasmDeterministicCryptoBackend,
 };
+use crate::shadow::verify::integrity_base_checks::{
+    check_base_artifact_tamper_and_stripping, check_base_pq_exterior_and_smuggling,
+    check_base_two_axis_and_policies, check_package_four_element_and_cache_reject,
+};
 use crate::shadow::verify::{
     InvariantCheckKind, MAX_CONFORMANCE_SEEDS, MAX_PROBE_SCHEDULE_STEPS, VerifyDivergenceCell,
     VerifyHitCounts, VerifySuiteConfig, VerifySuiteReport, VerifyTargetKind, VerifyTargetPort,
@@ -66,6 +70,10 @@ pub enum IntegrityMockFault {
     ConflateExteriorAsUndefined,
     /// Simulates a 1-bit `Confined` tamper leak into `Public` World B bytes.
     LeakConfinedTamperBitToPublic,
+    /// Simulates accepting a `.lmnkb` artifact whose `SECTION_KIND_PROVENANCE` was stripped.
+    AcceptStrippedProvenance,
+    /// Simulates accepting an unaligned embedded `base.lmnkb` inside `.lmnkp`.
+    AcceptUnalignedBaseInPackage,
 }
 
 #[inline]
@@ -852,18 +860,50 @@ impl<B: IntegrityTargetBackend> VerifyTargetPort for IntegrityVerifyTarget<B> {
             match op.kind {
                 ProbeOpKind::PublicShadowCommit => {
                     self.check_container_and_trace_tamper(seed, op, hits)?;
+                    let step = u64::from(op.step_index);
+                    let (signer, vk) = self.signer_and_vk(seed ^ step ^ 0xB45E, step, 461)?;
+                    check_base_artifact_tamper_and_stripping(
+                        &self.backend,
+                        signer.as_ref(),
+                        &vk,
+                        self.mock_fault,
+                        seed,
+                        op,
+                        hits,
+                    )?;
                 }
                 ProbeOpKind::RequiredGuardVeto => {
                     self.check_cross_profile_swap_and_weak_keys(seed, op, hits)?;
+                    let step = u64::from(op.step_index);
+                    let (signer, vk) = self.signer_and_vk(seed ^ step ^ 0xA215, step, 467)?;
+                    check_base_two_axis_and_policies(
+                        &self.backend,
+                        signer.as_ref(),
+                        &vk,
+                        seed,
+                        op,
+                        hits,
+                    )?;
                 }
                 ProbeOpKind::DenseDenyOverflow | ProbeOpKind::MultilingualCrlfFragment => {
                     self.check_pq_exterior_and_lv0_separation(op, hits)?;
+                    check_base_pq_exterior_and_smuggling(&self.backend, op, hits)?;
                 }
                 ProbeOpKind::SyntheticConfinedIntervention => {
                     self.check_confined_tamper_public_ni(seed, op, hits)?;
                 }
                 _ => {
                     self.check_package_and_legacy_reject(seed, op, hits)?;
+                    let step = u64::from(op.step_index);
+                    let (signer, vk) = self.signer_and_vk(seed ^ step ^ 0x4E1E, step, 474)?;
+                    check_package_four_element_and_cache_reject(
+                        &self.backend,
+                        signer.as_ref(),
+                        &vk,
+                        self.mock_fault,
+                        op,
+                        hits,
+                    )?;
                 }
             }
         }

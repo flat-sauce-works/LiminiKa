@@ -30,8 +30,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_codec::{
-    Level1ShadowTraceBundle, Level1TraceBundle, ShadowTraceRecord, TRACE_FLAG_RESIDENCY_RELEASE,
-    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT, TraceChannel, TraceProvenanceStatus,
+    DigestPort, Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle,
+    ShadowTraceRecord, SigningKeyPort, TRACE_FLAG_RESIDENCY_RELEASE,
+    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT, TraceChannel, TraceCodecError,
+    TraceProvenanceStatus, TraceSegmentChainMeta,
+    encode_level1_chained_segment_container_signed_with_digest,
 };
 use liminika_kernel::{
     CrossKindTension, JunctionMatchInfo, KernelDecision, KernelInput, StepBudget,
@@ -308,6 +311,23 @@ impl From<GraphError> for RuntimeError {
 
 const MAX_CRITICAL_FAULT_EVENTS: usize = 64;
 
+/// Result of atomically draining one 256-slot hash-chained public Level-1 trace segment from
+/// [`Runtime::drain_public_trace_segment`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainedTraceSegment {
+    /// Sealed `LMNK` (`CONTAINER_PROFILE_TRACE = 3`, `0x0400..=0x0404`, `0xFF01`, optional
+    /// `0xFF02`) segment container bytes.
+    pub container_bytes: Vec<u8>,
+    /// Canonical `0xFF01` BLAKE3 digest of `container_bytes` (chaining into the next segment).
+    pub segment_blake3: [u8; 32],
+    /// Covered `0x0404` chain continuity metadata embedded in this segment.
+    pub chain: TraceSegmentChainMeta,
+    /// Number of public ingress steps drained into this segment.
+    pub steps_drained: usize,
+    /// Number of public trace records drained into this segment.
+    pub records_drained: usize,
+}
+
 /// Read-only observable runtime state bundle referenced by [`WholeView`].
 ///
 /// Strictly enforces `INV-09` type-level physical separation: `confined_trace_store`,
@@ -322,6 +342,9 @@ pub(crate) struct RuntimeObservableState {
     pub(crate) macro_epoch: LogicalEpoch,
     pub(crate) public_trace_store: PublicTraceStore,
     pub(crate) public_ingress_ring: PublicIngressRing,
+    pub(crate) public_segment_index: u32,
+    pub(crate) public_segment_start_step: u64,
+    pub(crate) public_prev_segment_blake3: [u8; 32],
 }
 
 /// Single authoritative runtime gateway integrating paging, epoch clocks, resource arbitration,
@@ -452,6 +475,9 @@ impl Runtime {
                 macro_epoch: LogicalEpoch::ZERO,
                 public_trace_store: PublicTraceStore::new(),
                 public_ingress_ring: PublicIngressRing::new(),
+                public_segment_index: 0,
+                public_segment_start_step: 0,
+                public_prev_segment_blake3: [0u8; 32],
             },
             overlay_pool,
             session_lease_epoch: 0,
@@ -985,6 +1011,9 @@ impl Runtime {
         self.obs.telemetry_index = MapTelemetryIndex::new(space_count);
         self.obs.public_trace_store = PublicTraceStore::new();
         self.obs.public_ingress_ring = PublicIngressRing::new();
+        self.obs.public_segment_index = 0;
+        self.obs.public_segment_start_step = 0;
+        self.obs.public_prev_segment_blake3 = [0u8; 32];
         self.fault_isolated.clear();
         self.critical_fault_log.clear();
         self.public_shadow_arena.clear_all();
@@ -1517,6 +1546,74 @@ impl Runtime {
             self.obs.pager.decay_unit_sec().raw(),
             header_flags,
         )
+    }
+
+    /// Atomically encodes and drains the current public trace + ingress window into a sealed
+    /// hash-chained Level-1 segment (`0x0400..=0x0404`, `0xFF01`, optional `0xFF02`).
+    ///
+    /// Enforces:
+    /// - **`INV-09` Zero-Touch**: reads and clears strictly public trace/ingress buffers; confined
+    ///   rings are never inspected or modified, and confined interleaving leaves drained bytes and
+    ///   hash chains bit-identical.
+    /// - **`INV-11` Atomicity**: encoding, hashing, and optional signing execute before any ring
+    ///   reset or chain advancement; on error, all public buffers remain completely intact.
+    /// - **Continuous State**: execution state, epochs, and [`PageManager`] residency continue
+    ///   uninterrupted across segments (`0` wrap loss when drained every `<= 256` steps).
+    ///
+    /// # Errors
+    /// Returns [`TraceCodecError::InvalidContainer`] if zero public ingress steps are buffered,
+    /// [`TraceCodecError::LimitExceeded`] if `segment_index` would overflow `u32::MAX`, or any
+    /// underlying sealing/signing [`TraceCodecError`] with zero state mutation.
+    pub fn drain_public_trace_segment(
+        &mut self,
+        digest_port: &dyn DigestPort,
+        signing_key: Option<&dyn SigningKeyPort>,
+    ) -> Result<DrainedTraceSegment, TraceCodecError> {
+        if self.obs.public_ingress_ring.is_empty() {
+            return Err(TraceCodecError::InvalidContainer);
+        }
+        let next_segment_index = self
+            .obs
+            .public_segment_index
+            .checked_add(1)
+            .ok_or(TraceCodecError::LimitExceeded)?;
+
+        let shadow = self.to_level1_shadow_trace_bundle();
+        let steps_drained = shadow.base.ingress.len();
+        let records_drained = shadow.base.records.len();
+        let chain = TraceSegmentChainMeta {
+            segment_index: self.obs.public_segment_index,
+            start_step_index: self.obs.public_segment_start_step,
+            prev_segment_blake3: self.obs.public_prev_segment_blake3,
+        };
+        let chained_bundle = Level1ChainedSegmentBundle { shadow, chain };
+
+        let (container_bytes, segment_blake3) =
+            encode_level1_chained_segment_container_signed_with_digest(
+                &chained_bundle,
+                digest_port,
+                signing_key,
+            )?;
+
+        // Commit ring drain and hash-chain advance strictly after encoding & hashing succeed.
+        self.obs.public_segment_index = next_segment_index;
+        self.obs.public_segment_start_step = self.obs.public_ingress_ring.total_recorded();
+        self.obs.public_prev_segment_blake3 = segment_blake3;
+        self.obs.public_trace_store.clear_segment_window();
+        self.obs.public_ingress_ring.clear_segment_window();
+
+        Ok(DrainedTraceSegment {
+            container_bytes,
+            segment_blake3,
+            chain,
+            steps_drained,
+            records_drained,
+        })
+    }
+
+    pub(crate) fn clear_public_segment_window_for_replay(&mut self) {
+        self.obs.public_trace_store.clear_segment_window();
+        self.obs.public_ingress_ring.clear_segment_window();
     }
 
     /// Snapshots retained confined-zone ingress entries in oldest-to-newest chronological order

@@ -641,6 +641,56 @@ pub fn is_orphan_temp_for_target(candidate_name: &str, target_file_name: &str) -
         .is_some_and(|rest| !rest.is_empty())
 }
 
+/// Scans `text` for host absolute path or UNC fragments (`0 std::fs`, WASM-compatible).
+#[must_use]
+pub fn find_host_path_fragment(text: &str) -> Option<&'static str> {
+    const LITERAL_LOWER_FRAGMENTS: &[&str] = &[
+        "/users/",
+        "/home/",
+        "/etc/",
+        "/var/",
+        "/tmp/",
+        "/root/",
+        "/opt/",
+        "~/",
+        "\\\\?\\",
+        "\\\\.\\",
+        "file:///",
+        "c:\\users\\",
+        "c:/users/",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for &frag in LITERAL_LOWER_FRAGMENTS {
+        if lower.contains(frag) {
+            return Some(frag);
+        }
+    }
+    let bytes = lower.as_bytes();
+    for idx in 0..bytes.len().saturating_sub(2) {
+        let drive = bytes[idx];
+        let colon = bytes[idx + 1];
+        let sep = bytes[idx + 2];
+        if drive.is_ascii_alphabetic() && colon == b':' && (sep == b'\\' || sep == b'/') {
+            let preceded_by_ident =
+                idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            if !preceded_by_ident {
+                return Some("<drive>:/");
+            }
+        }
+        if (bytes[idx] == b'\\'
+            && bytes[idx + 1] == b'\\'
+            && bytes[idx + 2].is_ascii_alphanumeric())
+            || (bytes[idx] == b'/'
+                && bytes[idx + 1] == b'/'
+                && bytes[idx + 2].is_ascii_alphanumeric()
+                && (idx == 0 || bytes[idx - 1] != b':'))
+        {
+            return Some("<unc>://");
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

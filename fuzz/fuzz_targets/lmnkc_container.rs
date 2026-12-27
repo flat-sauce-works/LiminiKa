@@ -22,12 +22,14 @@ use liminika_projection::{
     extract_principal_components, linear_gram_alignment, normalize_in_place,
 };
 use liminika_runtime::{
+    ArtifactOriginKind, ArtifactProvenance, BaseArtifactPolicy, CallerDecidedPolicy,
     CounterNonceSource, IngressEventKind, IngressSkeletonEntry, IntegrityPolicy,
-    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1TraceBundle, Level2ReplayPayload, ShadowTraceRecord,
-    SigningKeyPort, SlotId, SlotKek, SlotKeyRing, TraceChannel, Unclassified, VerifyingPublicKey,
-    decode_level1_trace_container, encode_level1_trace_container,
-    seal_container_sections_with_port, seal_level2_replay_snapshot, seal_slot_bytes,
-    unseal_level2_replay_snapshot, unseal_slot_bytes, verify_container_integrity_with_port,
+    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1TraceBundle, Level2ReplayPayload,
+    OfficialPermissivePolicy, ShadowTraceRecord, SigningKeyPort, SlotId, SlotKek, SlotKeyRing,
+    TraceChannel, Unclassified, VerifyingPublicKey, decode_level1_trace_container,
+    encode_level1_trace_container, encode_lmnkb_with_port, seal_container_sections_with_port,
+    seal_level2_replay_snapshot, seal_slot_bytes, unseal_level2_replay_snapshot, unseal_slot_bytes,
+    verify_container_integrity_with_port, verify_lmnkb_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
@@ -116,6 +118,21 @@ fuzz_target!(|data: &[u8]| {
     let fp = CalibrationFingerprint::new(0x4C4D_4E4B_4655_5A5A, [0x5Au8; 32], &["probe"], geom);
     let _ = CalibrationProfile::decode(data, &fp);
     let _ = decode_level1_trace_container(data, &crypto);
+    let _ = ArtifactProvenance::from_le_bytes(data, true);
+    let _ = verify_lmnkb_with_port(
+        Unclassified::new(data),
+        &BaseArtifactPolicy::AllowUnsigned,
+        None,
+        &crypto,
+        &crypto,
+    );
+    let _ = verify_lmnkb_with_port(
+        Unclassified::new(data),
+        &BaseArtifactPolicy::RequireTrustedSigner(TEST_VERIFYING_KEY.clone()),
+        None,
+        &crypto,
+        &crypto,
+    );
     let mut fuzz_kek_raw = [0x3Cu8; 32];
     if let Ok(fuzz_kek) = SlotKek::from_bytes_zeroizing(&mut fuzz_kek_raw) {
         let _ = unseal_level2_replay_snapshot(data, 1, &fuzz_kek, &crypto);
@@ -237,6 +254,57 @@ fuzz_target!(|data: &[u8]| {
             &crypto,
         );
         let _ = CalibrationProfile::decode(&sealed, &fp);
+    }
+
+    // 2a. Structure-aware standalone .lmnkb + ArtifactProvenance + policy separation fuzzing.
+    if (mode & 0x10) != 0 {
+        let domain_tag = u64::from_le_bytes(take_fixed::<8>(body, &mut 0usize));
+        let origin = ArtifactOriginKind::from_code((mode & 0x03) + 1)
+            .unwrap_or(ArtifactOriginKind::Authored);
+        let spdx = if (mode & 0x20) != 0 {
+            "MIT OR Apache-2.0"
+        } else {
+            "Proprietary-Internal-1.0"
+        };
+        if let Ok(prov) = ArtifactProvenance::new_root(origin, domain_tag, spdx, "fuzz-producer") {
+            let base_secs = [SectionInput {
+                kind: 0x0500,
+                flags: 0,
+                payload: &body[..body.len().min(128)],
+            }];
+            if let Ok(lmnkb) =
+                encode_lmnkb_with_port(domain_tag, fp.crc32(), &prov, &base_secs, &crypto, signer)
+            {
+                let policy = if signer.is_some() {
+                    BaseArtifactPolicy::RequireTrustedSigner(TEST_VERIFYING_KEY.clone())
+                } else {
+                    BaseArtifactPolicy::RequireContentHash
+                };
+                if let Ok(verified) = verify_lmnkb_with_port(
+                    Unclassified::new(&lmnkb),
+                    &policy,
+                    None,
+                    &crypto,
+                    &crypto,
+                ) {
+                    let _ = verified.evaluate_admission(&OfficialPermissivePolicy::new());
+                    let _ = verified.evaluate_admission(&CallerDecidedPolicy::allow_all());
+                }
+                let mut flipped = lmnkb;
+                let idx = usize::from(body[0]) % flipped.len();
+                flipped[idx] ^= 0x01;
+                assert!(
+                    verify_lmnkb_with_port(
+                        Unclassified::new(&flipped),
+                        &BaseArtifactPolicy::RequireContentHash,
+                        None,
+                        &crypto,
+                        &crypto,
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 
     // 2b. Structure-aware Level-1 LMNK (profile=3) & Level-2 LMR2 self-framing / cross-format

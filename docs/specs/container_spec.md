@@ -1,12 +1,12 @@
 # LiminiKa Container & Package Specification
 
-## 1. Universal 4-Extension Storage Matrix
+## 1. Universal Storage Matrix
 
-LiminiKa organizes blueprints, portable packages, disposable executor caches, and local dormant states along two orthogonal axes (**Portability** x **Source of Truth**):
+LiminiKa organizes blueprints, portable standalone base artifacts, portable distribution packages, disposable executor caches, and local dormant states along two orthogonal axes (**Portability** x **Source of Truth**):
 
 | | **Truth (Durable / Authoritative)** | **Transport / Disposable (Derived)** |
 | :--- | :--- | :--- |
-| **Portable (Shareable)** | **`.lmnk`** — UTF-8 declarative structure-only boundary blueprint ([`.lmnk 1.0` Spec](./lmnk_spec.md)) | **`.lmnkp`** — 64 B-aligned Store-ZIP package (`source.lmnk` SSOT, raw `resources/*.bin`, three-stage validation, BLAKE3 + Ed25519) |
+| **Portable (Shareable)** | **`.lmnk`** — UTF-8 declarative structure-only boundary blueprint ([`.lmnk 1.0` Spec](./lmnk_spec.md))<br>**`.lmnkb`** — Domain-agnostic standalone `Base` (`profile_kind = 4`, `CONTAINER_FLAG_LOCAL == 0`) binary container carrying covered `ArtifactProvenance` (`SECTION_KIND_PROVENANCE = 4`) | **`.lmnkp`** — 64 B-aligned Store-ZIP 4-element package (`source.lmnk` SSOT, optional 64 B-aligned `base.lmnkb`, raw `resources/*.bin`, three-stage validation rejecting `.lmnkl`/`.lmnkc`, BLAKE3 + Ed25519) |
 | **Local-Only (Never Exported)** | **`.lmnkl`** — Per-File Slot Seal (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`, `224 B` `LMSL` XChaCha20-Poly1305 + 4 KiB bucket + inner `State` `LMNK`, 3-section epoch parity) | **`.lmnkc`** — Local disposable executor/calibration cache (`Cache` profile, `COMPILED_CACHE \| LOCAL`, fingerprint-guarded) |
 
 Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`) and custom section IDs (`0x0100..=0xFEFF`) regardless of filename, allowing upper-layer applications to inherit the format with custom extensions while retaining identical confinement guarantees.
@@ -57,11 +57,11 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 | `1` | `SECTION_KIND_TRACE_BANK` | `Lv.2 core` | Serialized `TraceBank` slots |
 | `2` | `SECTION_KIND_BOUND_BANK` | `Lv.2 core` | Serialized `BoundBank` axes & specs |
 | `3` | `SECTION_KIND_KERNEL_STATE` | `Lv.2 core` | Serialized `KernelState` (`20 B`) |
-| `4` | `SECTION_KIND_PROVENANCE` | `Lv.2 core` | Covered core provenance descriptor section (`< 0xFF00`, authenticated by `0xFF01`/`0xFF02`) |
+| `4` | `SECTION_KIND_PROVENANCE` | `Lv.2 core` / `Lv.3 codec` | Covered `align(8)` policy-neutral `ArtifactProvenance` (`< 0xFF00`, authenticated by `0xFF01`/`0xFF02`: `schema_version = 1`, `parent_hash_scheme: u16` [unknown non-zero -> `Lacuna::Exterior`], `origin_kind: u8`, `parent_count: u8 (0..=4)`, `domain_tag: u64`, printable ASCII `declared_license_spdx` & `producer_tag` `<= 64 B` with portable host-path rejection, and `parent_digests: [[u8; 32]; 4]` with zero-enforced unused slots) |
 | `0x0100` | `SECTION_SPACE_STATE_META` | `Lv.3 codec` | Inner `.lmnkl` `SpaceStateMeta` (`64 B`, schema v1, naturally 8 B aligned: `last_seen_parent_epochs: [u32; 4]` `@32..48`, `bound_axis_count: u8` `@48`, `15 B` zero-enforced reserved `@49..64`) |
 | `0x0101` | `SECTION_DORMANT_PULSE` | `Lv.3 codec` | `.lmnkl` dormant `BoundaryPulse` snapshot (`64 B`) |
 | `0x0300..=0x0305` | `SECTION_CALIBRATION_*` | `adapters/llm` | `.lmnkc` Calibration v1 (`CONTAINER_PROFILE_CACHE`, `COMPILED_CACHE \| LOCAL`, `domain_tag == 0`): metadata + `tokenizer_hash`, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0305` SimHash hyperplanes |
-| `0x0400..=0x0403` | `SECTION_TRACE_*` | `Lv.3 codec` | Level-1 `Trace` (`CONTAINER_PROFILE_TRACE = 3`, `SNAPSHOT`, `domain_tag == 0`): `64 B` `TraceHeader` (`shadow_ing_count: u32` `@32..36`, `decay_unit_sec: u32` `@36..40` [`0` = `DISABLED`], `header_flags: u8` `@40` [bit `0` = `INGRESS_WRAPPED`], `23 B` zero reserve `@41..64`), `64 B` `ShadowTraceRecord`s (`0x0401`), `32 B` `IngressSkeletonEntry` array (`0x0402`), and optional `1,216 B` `ShadowIngressSkeletonEntry` array (`0x0403`, omitted when `shadow_ing_count == 0`, strict 1:1 `step_index` bijection with `IngressEventKind::PublicShadow`) (opt-in Level-2 snapshots use independent PQ-self-framed `160 B` `LMR2` 2-tier DEK-wrap AEAD with `min_seal_scheme` over `LocalBlobStore`) |
+| `0x0400..=0x0404` | `SECTION_TRACE_*` | `Lv.3 codec` | Level-1 `Trace` (`CONTAINER_PROFILE_TRACE = 3`, `SNAPSHOT`, `domain_tag == 0`): `64 B` `TraceHeader` (`shadow_ing_count: u32` `@32..36`, `decay_unit_sec: u32` `@36..40` [`0` = `DISABLED`], `header_flags: u8` `@40` [bit `0` = `INGRESS_WRAPPED`], `23 B` zero reserve `@41..64`), `64 B` `ShadowTraceRecord`s (`0x0401`), `32 B` `IngressSkeletonEntry` array (`0x0402`), optional `1,216 B` `ShadowIngressSkeletonEntry` array (`0x0403`, omitted when `shadow_ing_count == 0`, strict 1:1 `step_index` bijection with `IngressEventKind::PublicShadow`), and optional `48 B` `align(8)` `TraceSegmentChainMeta` (`0x0404`: `schema_version = 1`, `segment_index: u32`, `start_step_index: u64`, `prev_segment_blake3: [u8; 32]`) for hash-chained 256-slot continuous replay (opt-in Level-2 snapshots use independent PQ-self-framed `160 B` `LMR2` 2-tier DEK-wrap AEAD with `min_seal_scheme` over `LocalBlobStore`) |
 | `0xFF01` | `SECTION_KIND_CONTENT_HASH` | `Lv.0 / Lv.3 codec` | `40 B` `CryptoEnvelopeHeader` (`8 B`, `HashScheme::Blake3 = 1`) + `32 B` BLAKE3 content digest |
 | `0xFF02` | `SECTION_KIND_SIGNATURE` | `Lv.0 / Lv.3 codec` | `72 B` `CryptoEnvelopeHeader` (`8 B`, `SigScheme::Ed25519 = 1`) + `64 B` Ed25519 signature (`verify_strict`), bound to `0xFF01` and `sig_scheme_id` |
 
@@ -88,23 +88,28 @@ All cryptographic envelopes and self-framed seals (`integrity.lmnkhash`, `signat
   - `RequireSignature(VerifyingPublicKey)`: Requires both a verified BLAKE3 digest and a strict Ed25519 signature (`IntegrityTrustLevel::SignatureVerified`).
 - **Key Hygiene**: Secret 32-byte Ed25519 signing seeds are wrapped in `Zeroizing` buffers inside `platform/crypto` (rejecting all-zero seeds), never leave `platform/crypto` unzeroized, and are written via scoped `SigningKeyPair::save_via` into `platform/fs` atomic same-directory create/rename from a pre-restricted temporary file (Unix `0o600` + parent-dir `fsync`; Windows owner-only `*<SID>:(F)` ACL via `platform/process` `WindowsSystem32AclEnforcer`, locale-independent SDDL verification, and exclusive `share_mode(0)`).
 
+- **Standalone `.lmnkb` Base Artifacts & Mechanism vs. Policy Separation (`codec/src/{base_artifact,provenance}.rs`)**:
+  - `.lmnkb` containers (`CONTAINER_PROFILE_BASE = 4`, `CONTAINER_FLAG_PORTABLE_PACKAGE`, `CONTAINER_FLAG_LOCAL == 0`) accept any caller `domain_tag: u64` (`0` core neutral or `>= 0x8000_0000_0000_0000` fork/companion band) and require a covered `SECTION_KIND_PROVENANCE = 4` (`< 0xFF00`) whose `domain_tag` matches the container header and whose strings contain zero host path fragments.
+  - Verification reports two orthogonal factual axes—**Axis 1 (`IntegrityState`)**: `UnsignedSelfDeclared`, `ContentHashMatched`, or `SignedByKey { key_fingerprint, scheme, key_trust: UnverifiedSigner | TrustedByCallerPolicy }`; **Axis 2 (`ParentChainState`)**: `NoParents`, `DeclaredUnresolved`, or `AllParentsDigestMatched`. Cryptographic verification establishes solely post-creation **Integrity** (zero tampering, substitution, or stripping) and never certifies the **Legal Truth** of initial self-declarations.
+  - Acceptance decisions stay cleanly decoupled inside caller-supplied `ArtifactAdmissionPolicy` implementations (`OfficialPermissivePolicy` positive-only SPDX allowlist vs. `CallerDecidedPolicy`).
+
 ---
 
-## 4. Portable `.lmnkp` Store-ZIP Package & Three-Stage Validation
+## 4. Portable `.lmnkp` 4-Element Store-ZIP Package & Three-Stage Validation
 
 Implemented in pure `R1` (`substrate/interpretation/codec/src/{zip_codec,package}.rs`) using pure Rust `std` (zero third-party archive dependencies, strictly `Copy` 0-`String` `LmnkPackageError` sealed under `EA-04`) with physical disk I/O delegated to `platform/fs`:
 
 - **Archive Rules**: Method 0 (**Store-only**, uncompressed), `LMNKP_MAX_PACKAGE_BYTES = 64 MiB`, `LMNKP_MAX_ENTRIES = 64`, `LMNKP_MAX_NAME_BYTES = 256`, 3-OS deterministic fixed DOS epoch `1980-01-01 00:00:00`, OS-independent `version_made_by = 20`, zero attributes/comments. Rejects compression, encryption, data descriptors, multi-disk archives, ZIP64 sentinels, trailing bytes, duplicate or case-colliding names, span overlaps/gaps, LFH-vs-CD mismatches, and CRC32 mismatches.
-- **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `resources/<name>.bin` entry payload directly to a 64-byte archive offset without nested container wrapping.
-- **Canonical Entry Set (Single-SSOT, Zero JSON)**:
+- **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `resources/<name>.bin` entry and optional `base.lmnkb` entry directly to a 64-byte archive offset without nested container wrapping.
+- **Canonical 4-Element Entry Set (Single-SSOT, Zero JSON)**:
   1. `source.lmnk`: Canonical `detach_local()` + `render_canonical()` `.lmnk 1.0` blueprint (single SSOT; zero comments, zero local paths, zero `zone = confined` subtrees).
-  2. `resources/<name>.bin`: Raw 64 B-aligned resource bytes in exact 1:1 correspondence with `source.lmnk` `resource` declarations; every payload's BLAKE3 must match its `source.lmnk` digest.
-  3. `integrity.lmnkhash`: `40 B` `CryptoEnvelopeHeader` (`8 B`) + `32 B` BLAKE3 transcript (`LMNK-V2-PKG-HASH\0`) authenticating `source.lmnk` and every `resources/*.bin`.
-  4. `signature.lmnksig` (optional): `72 B` `CryptoEnvelopeHeader` (`8 B`) + `64 B` strict Ed25519 signature (`LMNK-V2-PKG-SIG\0`) over `integrity.lmnkhash` and `sig_scheme_id`.
+  2. `base.lmnkb` (optional): 64 B-aligned portable `CONTAINER_PROFILE_BASE = 4` container (`CONTAINER_FLAG_LOCAL == 0`) verified on load through the unified `Lv.2` `.lmnkb` tamper-evidence and `ArtifactProvenance` validator (`VerifiedPackage::base_artifact`).
+  3. `resources/<name>.bin`: Raw 64 B-aligned resource bytes in exact 1:1 correspondence with `source.lmnk` `resource` declarations; every payload's BLAKE3 must match its `source.lmnk` digest.
+  4. `integrity.lmnkhash` + optional `signature.lmnksig`: `40 B` `CryptoEnvelopeHeader` (`8 B`) + `32 B` BLAKE3 transcript (`LMNK-V2-PKG-HASH\0`) authenticating `source.lmnk`, optional `base.lmnkb`, and every `resources/*.bin`, optionally signed by a `72 B` strict Ed25519 signature (`LMNK-V2-PKG-SIG\0`).
   Any missing, duplicate, legacy (`integrity.blake3` / `signature.ed25519`), or undeclared surplus entry fails closed immediately.
 - **Three-Stage Validation Check** (enforced on both packing and loading):
-  1. **Extension check**: Rejects any `.lmnkl` entry name (case-insensitive).
-  2. **Binary flag check**: Inspects every entry beginning with the `"LMNK"` format signature regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
+  1. **Extension check**: Rejects any `.lmnkl` or `.lmnkc` entry name (case-insensitive) as `LocalContamination`, and rejects nested `.lmnkp` archives fail-closed.
+  2. **Binary flag check**: Inspects every entry beginning with the `"LMNK"` format signature regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed (and enforcing `CONTAINER_PROFILE_BASE` on `.lmnkb`).
   3. **Source-spec check**: Parses every `.lmnk` entry fail-closed via `liminika-spec`, rejecting `zone = confined` spaces, `.lmnkl` state bindings, and `ephemeral` restrictions.
 - **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `zone = confined` subtrees and `.lmnkl` paths via `SpecDocument::detach_local()` before packing, preserving `TopologyGraph::public_base_crc32()` and every public child's parent port bindings bit-for-bit between the full local graph and the portable package.
 

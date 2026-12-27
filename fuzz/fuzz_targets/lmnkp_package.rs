@@ -8,10 +8,11 @@ use std::sync::LazyLock;
 use libfuzzer_sys::fuzz_target;
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, compute_blake3_bytes};
 use liminika_runtime::{
-    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, HashScheme, IntegrityPolicy, LMNKP_ENTRY_SOURCE,
-    LmnkPackageBuilder, VerifyingPublicKey, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port,
-    validate_archive_relative_path, verify_archive_entries_integrity_with_port,
-    verify_lmnkp_with_port,
+    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, ArtifactOriginKind, ArtifactProvenance,
+    HashScheme, IntegrityPolicy, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder, SectionInput,
+    VerifyingPublicKey, digest_to_hex, encode_lmnkb_with_port, pack_lmnk_bytes_to_lmnkp_with_port,
+    pack_lmnk_bytes_with_base_to_lmnkp_with_port, validate_archive_relative_path,
+    verify_archive_entries_integrity_with_port, verify_lmnkp_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
@@ -194,5 +195,44 @@ fuzz_target!(|data: &[u8]| {
         )
         .expect("packed multi-parent .lmnkp must verify");
         assert!(!verified.document.has_local_elements());
+    }
+    if (mode & 0x40) != 0 {
+        // 4-element .lmnkp bundle with 64B-aligned base.lmnkb + Stage 1 .lmnkc rejection.
+        let mut cache_probe = LmnkPackageBuilder::new();
+        assert!(
+            cache_probe
+                .add_entry("cache/probe.lmnkc", body.to_vec(), false)
+                .is_err()
+        );
+        if let Ok(prov) =
+            ArtifactProvenance::new_root(ArtifactOriginKind::Authored, 0, "MIT", "fuzz-pkg")
+        {
+            let secs = [SectionInput {
+                kind: 0x0500,
+                flags: 0,
+                payload: &body[..body.len().min(64)],
+            }];
+            if let Ok(base_bytes) =
+                encode_lmnkb_with_port(0, 0, &prov, &secs, &crypto, Some(&*TEST_SIGNING_KEY))
+                && let Ok(pkg4) = pack_lmnk_bytes_with_base_to_lmnkp_with_port(
+                    MINIMAL_PORTABLE_SPEC,
+                    Some(&base_bytes),
+                    &[],
+                    true,
+                    HashScheme::Blake3,
+                    &crypto,
+                    Some(&*TEST_SIGNING_KEY),
+                )
+            {
+                let v4 = verify_lmnkp_with_port(
+                    pkg4,
+                    &IntegrityPolicy::RequireSignature(TEST_VERIFYING_KEY.clone()),
+                    &crypto,
+                    &crypto,
+                )
+                .expect("4-element .lmnkp with base.lmnkb must verify");
+                assert!(v4.base_artifact.is_some());
+            }
+        }
     }
 });
