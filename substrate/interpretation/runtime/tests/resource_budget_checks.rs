@@ -18,7 +18,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     BoundaryPulse, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag,
-    PortObservation, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame, TemporalKind,
+    PortObservation, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TemporalKind,
 };
 use liminika_runtime::{
     AbsenceClockMode, AxisTelemetryEntry, AxisTelemetrySnapshot, AxisTelemetrySource,
@@ -236,7 +236,11 @@ fn scale_4096_spaces_graph_and_observer_index_ram_budgets() {
     .expect("4096-space runtime");
 
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b10, 0b11, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b10,
+        read: 0b11,
+        write: 0,
+    });
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
     inp.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;

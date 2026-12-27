@@ -121,7 +121,7 @@ fn lacuna_four_way_classification_lineage_packing_and_sealed_constraint_guard() 
         Err(ShadowSearchError::UntrustedConstraintSource)
     );
     assert_eq!(
-        SealedConstraintHandle::try_mint_internal(1, 0x1234, 1 << 4),
+        SealedConstraintHandle::try_mint_internal(1, 0x1234, 1 << 6),
         Err(ShadowSearchError::UntrustedConstraintSource)
     );
     let pub_handle = SealedConstraintHandle::try_mint_internal(99, 0xABCD_1234, 0).expect("pub");

@@ -703,6 +703,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("substrate/abstraction/liminal/src/shadow.rs", "ShadowError");
     strict("substrate/abstraction/kernel/src/topology.rs", "TopologyError");
     strict("substrate/abstraction/core/src/container.rs", "ContainerError");
+    strict("substrate/abstraction/core/src/crypto_port.rs", "CoreCryptoError");
     allow_str("substrate/interpretation/spec/src/parser.rs", "SpecErrorKind");
     allow_str("substrate/interpretation/spec/src/validate.rs", "SpecDiagnosticKind");
     strict("substrate/interpretation/codec/src/path_policy.rs", "PathGuardError");
@@ -786,7 +787,7 @@ pub struct MonitoredCErrExclusion {
     pub reason: &'static str,
 }
 
-/// Intentionally reserved C-ABI `0x0000_0A00` error macros not directly returned by any export
+/// Intentionally reserved C-ABI `0x0000_0B00` error macros not directly returned by any export
 /// (empty: every live `LMNK_ERR_*` macro is returned and asserted in tests).
 pub const MONITORED_C_ERR_EXCLUSIONS: &[MonitoredCErrExclusion] = &[];
 

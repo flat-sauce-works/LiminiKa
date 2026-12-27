@@ -1,14 +1,14 @@
 // name: substrate/interpretation/ffi/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0A00`) over the pure LiminiKa
+//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0B00`) over the pure LiminiKa
 //! kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 //!
 //! Design guarantees:
 //! - **18 `extern "C"` exports** covering handshake, single-path spatial kernel + topology
 //!   finalization + minimal public default evaluation, 64-byte universal `LacunaRuleTable` /
 //!   `RejectFilter` frame evaluation + strict width-4 zone-typed `Shadow` selection, two in-place
-//!   fixed-capacity state banks, and `LMNK` (`0x0000_0A00`) binary container I/O.
+//!   fixed-capacity state banks, and `LMNK` (`0x0002_0000`) binary container I/O.
 //! - **Zero heap allocation**, **zero opaque handles**, **100% reentrant / thread-safe** (zero
 //!   global mutable state), and **natural alignment (`<= 8 B`) across all 36 PODs** (with all 13
 //!   versioned PODs unified to `size % 8 == 0`, `align_of::<u64>()`, and an 8-byte `reserved_tail`).
@@ -32,7 +32,7 @@ use liminika_core::BoundSummary;
 use liminika_kernel::{KernelState, SpaceTopology};
 use liminika_liminal::{CONTAINER_FORMAT_VERSION, CONTAINER_SIGNATURE, PortObservation};
 
-/// Generic `LMNK` (`0x0000_0A00`) 64B-aligned binary container FFI exports.
+/// Generic `LMNK` (`0x0002_0000`) 64B-aligned binary container FFI exports.
 pub mod container;
 /// Audited raw-pointer thin shell confining all pointer dereferences and Prefix-Compat byte copies.
 pub(crate) mod ffi_ptr;
@@ -44,7 +44,7 @@ pub mod lacuna_table;
 pub mod shadow;
 /// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`).
 pub mod state_banks;
-/// Canonical `0x0000_0A00` C-ABI constants, status codes, and natural-aligned zero-padding PODs.
+/// Canonical `0x0000_0B00` C-ABI constants, status codes, and natural-aligned zero-padding PODs.
 pub mod types;
 
 pub use self::container::{
@@ -61,7 +61,7 @@ pub use self::shadow::lmnk_shadow_select_best;
 pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_trace_bank_step};
 pub use self::types::*;
 
-const ABI_VERSION_CSTR: &CStr = c"0.10.0";
+const ABI_VERSION_CSTR: &CStr = c"0.11.0";
 
 /// Wraps an FFI body returning [`LmnkStatus`] in `std::panic::catch_unwind`, converting any panic
 /// into [`LMNK_ERR_PANIC_CAUGHT`] without unwinding across the `extern "C"` boundary.
@@ -115,7 +115,7 @@ pub const fn is_abi_version_compatible_against(runtime_abi_hex: u32, caller_abi_
 /// use liminika_ffi::{LMNK_ABI_VERSION_HEX, validate_abi_version};
 ///
 /// assert!(validate_abi_version(LMNK_ABI_VERSION_HEX));
-/// assert!(!validate_abi_version(0x0000_0900));
+/// assert!(!validate_abi_version(0x0000_0A00));
 /// ```
 #[inline]
 #[must_use]
@@ -146,14 +146,14 @@ const fn compiled_capability_flags() -> u64 {
 // Category 1: Version Handshake & Diagnostics (4 exports)
 // ===================================================================
 
-/// Returns the packed hexadecimal ABI version (`0x0000_0A00`).
+/// Returns the packed hexadecimal ABI version (`0x0000_0B00`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
     ffi_guard_val(LMNK_ABI_VERSION_HEX, || LMNK_ABI_VERSION_HEX)
 }
 
-/// Returns a static NUL-terminated UTF-8 version string (`"0.10.0"`).
+/// Returns a static NUL-terminated UTF-8 version string (`"0.11.0"`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_string() -> *const c_char {
@@ -278,11 +278,11 @@ mod tests {
 
     #[test]
     fn semver_abi_compatibility_is_exact_pre_1_0_and_minor_backward_compatible_post_1_0() {
-        // Pre-1.0 (0.10.x): exact (major, minor) required; patch ignored.
+        // Pre-1.0 (0.11.x): exact (major, minor) required; patch ignored.
         assert!(validate_abi_version(LMNK_ABI_VERSION_HEX));
-        assert!(validate_abi_version(0x0000_0A05));
-        assert!(!validate_abi_version(0x0000_0900));
-        assert!(!validate_abi_version(0x0000_0B00));
+        assert!(validate_abi_version(0x0000_0B05));
+        assert!(!validate_abi_version(0x0000_0A00));
+        assert!(!validate_abi_version(0x0000_0C00));
         assert!(!validate_abi_version(0x0001_0000));
 
         // 1.x asymmetric check matching C `lmnk_abi_is_compatible(runtime_hex, caller_hex)`:

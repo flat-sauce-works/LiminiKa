@@ -22,12 +22,26 @@ use liminika_kernel::{
     SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
-    MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause, TemporalKind,
+    MAX_PORTS, POLICY_TAG_DESTRUCTIVE, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause,
+    TemporalKind,
 };
 use liminika_spec::{
     ParentPortRef, SpaceDecl, Span, SpecDocument, SpecError, SpecErrorKind, SpecKernelMode,
-    SpecTemporalKind, parse_and_validate_lmnk,
+    SpecPolicyTag, SpecRestrict, SpecTemporalKind, parse_and_validate_lmnk,
+};
+
+// Compile-time parity between dependency-free `liminika-spec` bit mirrors and `Lv.0 liminika-liminal`.
+const _: () = {
+    assert!(SpecPolicyTag::Secret.bit() == POLICY_TAG_SECRET);
+    assert!(SpecPolicyTag::UntrustedIn.bit() == POLICY_TAG_UNTRUSTED_IN);
+    assert!(SpecPolicyTag::EgressSink.bit() == POLICY_TAG_EGRESS_SINK);
+    assert!(SpecPolicyTag::Destructive.bit() == POLICY_TAG_DESTRUCTIVE);
+    assert!(SpecPolicyTag::PinnedGuard.bit() == POLICY_TAG_PINNED_GUARD);
+    assert!(SpecRestrict::NoEgress.bit() == RESTRICT_NO_EGRESS);
+    assert!(SpecRestrict::Ephemeral.bit() == RESTRICT_EPHEMERAL);
+    assert!(SpecRestrict::Pinned.bit() == RESTRICT_PINNED);
 };
 
 /// Default lane capacity budget when compiling declarative `.lmnk 1.0` lanes without tuning

@@ -22,7 +22,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     BoundaryPath, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LogicalEpoch,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PathBound, PolicyTag, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, ScopeFrame, ShadowError, ShadowStatus, TemporalKind,
+    RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, ShadowError, ShadowStatus, TemporalKind,
 };
 use liminika_runtime::{
     AbsenceClockMode, ChildFrame, CrossBoundaryLinkBlueprint, DecayUnitSec, DormantSpaceState,
@@ -266,7 +266,11 @@ fn build_test_blueprint() -> GraphBlueprint {
 
 fn input_with(lacuna: u8, sig: u32, conflict_q7: u8, secret: bool) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     inp.observations[0].locality_sig = sig;
     inp.observations[0].lacuna_code = lacuna;
     inp.observations[0].conflict_q7 = conflict_q7;

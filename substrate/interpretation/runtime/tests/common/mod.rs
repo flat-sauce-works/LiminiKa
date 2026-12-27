@@ -11,7 +11,7 @@ use liminika_kernel::{
     KernelInput, KernelMode, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PhysicalBoundSpec,
     ResidualPolicy, SpaceTopology, StepBudget,
 };
-use liminika_liminal::{LACUNA_CODE_INTERIOR, ScopeFrame, TemporalKind};
+use liminika_liminal::{LACUNA_CODE_INTERIOR, ScopeFrame, ScopeMasks, TemporalKind};
 use liminika_runtime::{
     AxisTelemetrySource, DecayUnitSec, DormantSpaceState, ExecutorSlotHook, GraphBlueprint,
     NoopStateStore, PageLocator, ParentBinding, PersistenceMode, RUNTIME_BOUND_AXES, Runtime,
@@ -206,7 +206,11 @@ pub fn space_bp(
 
 pub fn interior_input(sig: u32) -> KernelInput {
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     input.observations[0].locality_sig = sig;
     input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     input.observations[0].confidence_q7 = 100;

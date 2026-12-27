@@ -29,7 +29,7 @@ use liminika_runtime::{
     LmnkPackageOwned, PageLocator, SpaceBlueprint, TopologyGraph, WallClockSec,
     compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_runtime_bounds,
     default_runtime_residual, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port,
-    verify_archive_entries_integrity_with_port, verify_container_integrity_with_port,
+    verify_archive_entries_integrity_with_port,
 };
 use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
 
@@ -640,7 +640,7 @@ fn all_example_lmnk_specs_execute_inside_runtime_and_verify_hierarchy_timescale(
     use liminika_kernel::{KernelInput, StepBudget};
     use liminika_liminal::{
         LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, PULSE_FLAG_NOMINAL_RETURN,
-        ScopeFrame, TemporalKind,
+        ScopeFrame, ScopeMasks, TemporalKind,
     };
     use liminika_runtime::{
         AbsenceClockMode, DecayUnitSec, MapFilter, NoopStateStore, Runtime, SpaceId,
@@ -680,7 +680,11 @@ fn all_example_lmnk_specs_execute_inside_runtime_and_verify_hierarchy_timescale(
         .expect("build Runtime from example .lmnk");
 
         let mut nominal_in = KernelInput::empty();
-        nominal_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+        nominal_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0,
+        });
         nominal_in.observations[0].locality_sig = 0x0A0B_0C0D;
         nominal_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         nominal_in.observations[0].confidence_q7 = 100;
@@ -741,7 +745,11 @@ fn all_example_lmnk_specs_execute_inside_runtime_and_verify_hierarchy_timescale(
             // Problem turn on fast_monitor -> consults stable_baseline once, local_epoch += 1,
             // and stable_baseline stays at epoch 0.
             let mut prob_in = nominal_in;
-            prob_in.scope = ScopeFrame::new(0b11, 0b11, 0);
+            prob_in.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b11,
+                read: 0b11,
+                write: 0,
+            });
             prob_in.observations[1].locality_sig = 0x3A3B_3C3D;
             prob_in.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
             prob_in.observations[1].conflict_q7 = 48;
@@ -785,7 +793,7 @@ fn all_example_lmnk_specs_execute_inside_runtime_and_verify_hierarchy_timescale(
 #[test]
 fn real_disk_lmnkl_v1_epoch_reload_matches_ram_lru_hit_bit_exact() {
     use liminika_kernel::{KernelInput, StepBudget};
-    use liminika_liminal::{LACUNA_CODE_INTERIOR, LogicalEpoch, ScopeFrame};
+    use liminika_liminal::{LACUNA_CODE_INTERIOR, LogicalEpoch, ScopeFrame, ScopeMasks};
     use liminika_runtime::{
         DecayUnitSec, PersistenceMode, Runtime, SpaceId, StaticTelemetrySource, StepRequest,
         WallClockSec,
@@ -831,7 +839,11 @@ space leaf {
 
     let make_in = |sig: u32| {
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+        inp.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0,
+        });
         inp.observations[0].locality_sig = sig;
         inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         inp.observations[0].confidence_q7 = 100;
@@ -1077,38 +1089,31 @@ fn container_and_archive_security_section_framing_fails_closed() {
         Err(ContainerError::InvalidArgument)
     );
 
-    // Non-security sections placed after security sections fail closed.
+    // Non-security sections placed after security sections fail closed directly at Lv.2 encode
+    // under strict ascending section ordering (`prev_kind < cur_kind`).
     let mut bad_order = vec![0u8; 512];
-    let n2 = encode_container(
-        CONTAINER_PROFILE_STATE,
-        CONTAINER_FLAG_SNAPSHOT,
-        0x1234_5678,
-        0,
-        &[
-            SectionInput {
-                kind: SECTION_KIND_CONTENT_HASH,
-                flags: 0,
-                payload: &digest,
-            },
-            SectionInput {
-                kind: SECTION_KIND_KERNEL_STATE,
-                flags: 0,
-                payload: &payload,
-            },
-        ],
-        &mut bad_order,
-    )
-    .expect("write misordered container");
-    bad_order.truncate(n2);
-    assert!(matches!(
-        verify_container_integrity_with_port(
-            &bad_order,
-            &IntegrityPolicy::RequireContentHash,
-            &AuditedCryptoProvider,
-            &AuditedCryptoProvider,
+    assert_eq!(
+        encode_container(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_SNAPSHOT,
+            0x1234_5678,
+            0,
+            &[
+                SectionInput {
+                    kind: SECTION_KIND_CONTENT_HASH,
+                    flags: 0,
+                    payload: &digest,
+                },
+                SectionInput {
+                    kind: SECTION_KIND_KERNEL_STATE,
+                    flags: 0,
+                    payload: &payload,
+                },
+            ],
+            &mut bad_order,
         ),
-        Err(IntegrityError::MalformedPayload)
-    ));
+        Err(ContainerError::InvalidArgument)
+    );
 
     // Non-canonical case variant of reserved integrity entry (`INTEGRITY.BLAKE3`) rejected.
     let case_entries: [(&str, &[u8]); 1] = [("INTEGRITY.BLAKE3", &[0u8; 32])];

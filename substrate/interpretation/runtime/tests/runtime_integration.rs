@@ -28,7 +28,7 @@ use liminika_liminal::{
     BoundaryPulse, Clearance, Commit, LACUNA_CODE_EXTERIOR, Lacuna, LogicalEpoch,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_CROSS_SPACE, PolicyTag, PortObservation, Q7_MAX,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
 };
 use liminika_runtime::{
     AbsenceClockMode, DecayUnitSec, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId,
@@ -63,7 +63,11 @@ fn step_test_commit_clearance(tag_b: PolicyTag) -> Option<Clearance<Commit, Junc
     };
     let mut state = KernelState::new(0, 0);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     let obs = PortObservation {
         locality_sig: 0x1122_3344,
         lacuna_code: LACUNA_CODE_EXTERIOR,
@@ -334,7 +338,11 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     assert_eq!(touched, 3);
 
     let mut input_ext = KernelInput::empty();
-    input_ext.scope = ScopeFrame::new(0b10, 0b11, 0);
+    input_ext.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b10,
+        read: 0b11,
+        write: 0,
+    });
     input_ext.observations[0].lacuna_code = Lacuna::Interior.code();
     input_ext.observations[0].confidence_q7 = 80;
     input_ext.observations[1].lacuna_code = Lacuna::Exterior.code();

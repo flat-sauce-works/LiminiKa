@@ -211,11 +211,11 @@ done
 `fuzz/` is an isolated Cargo workspace defining seven `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
 
 - `lmnk_spec`: Structure-aware `.lmnk 1.0` multi-parent DAG lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyGraph::from_blueprint()`.
-- `lmnkc_container`: Structure-aware untrusted unified `LMNK` Container (`0x0000_0A00`) binary container parsing (`ContainerView::parse`), `.lmnkc` v1 calibration decoding, Level-1 `LMNK` (`profile = 3`) traces, and Level-2 `LMR2` AEAD replay snapshots (including `LMSL <-> LMR2` cross-format transplant rejection).
+- `lmnkc_container`: Structure-aware untrusted unified `LMNK` Container (`0x0002_0000`) binary container parsing (`ContainerView::parse`), `.lmnkc` v1 calibration decoding, Level-1 `LMNK` (`profile = 3`) traces, and Level-2 `LMR2` AEAD replay snapshots (including `LMSL <-> LMR2` cross-format transplant rejection).
 - `lmnkl_state`: Structure-aware untrusted `LMSL` Per-File Slot Seal and inner `.lmnkl` dormant state decoding, self-framing, downgrade, and 3-section epoch parity checks.
 - `lmnkp_package`: Structure-aware untrusted `.lmnkp` Store-ZIP parsing (`integrity.lmnkhash` / `signature.lmnksig` framing and legacy rejection) and three-stage validation check.
 - `kernel_taint_diff`: Differential `Lv.1` kernel taint & confinement verification against an independent naive set model (`INV-08`).
-- `ffi_abi_diff`: Differential `0x0000_0A00` 18-export C-ABI parity verification against safe Rust (`INV-17`).
+- `ffi_abi_diff`: Differential `0x0000_0B00` 18-export C-ABI parity verification against safe Rust (`INV-17`).
 - `llama_wire_parser`: Untrusted HTTP/1.1 + SSE + JSON stream parsing for `adapters/llm` / `apps/liminika/llama`.
 
 Run on Linux/macOS with nightly `cargo-fuzz`:

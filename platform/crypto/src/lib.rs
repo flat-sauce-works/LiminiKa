@@ -187,6 +187,7 @@ impl SignatureVerifier for AuditedCryptoProvider {
                 }
                 Ok(())
             }
+            _ => Err(CryptoError::InvalidKey),
         }
     }
 
@@ -218,6 +219,7 @@ impl SignatureVerifier for AuditedCryptoProvider {
                 vk.verify_strict(message, &sig)
                     .map_err(|_| CryptoError::SignatureVerificationFailed)
             }
+            _ => Err(CryptoError::InvalidKey),
         }
     }
 }

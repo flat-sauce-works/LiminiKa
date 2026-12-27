@@ -147,6 +147,7 @@ fuzz_target!(|data: &[u8]| {
         meta_buf[49..64].fill(0);
         if (mode & 0x02) != 0 {
             pulse_buf.fill(0);
+            pulse_buf[33] = liminika_liminal::NO_LANE_SELECTED;
         }
         kstate_buf[0..4].copy_from_slice(&meta_buf[4..8]);
         if (mode & 0x02) != 0 {
@@ -156,21 +157,6 @@ fuzz_target!(|data: &[u8]| {
 
     let sections = [
         SectionInput {
-            kind: SECTION_SPACE_STATE_META,
-            flags: 0,
-            payload: &meta_buf,
-        },
-        SectionInput {
-            kind: SECTION_DORMANT_PULSE,
-            flags: 0,
-            payload: &pulse_buf,
-        },
-        SectionInput {
-            kind: SECTION_KIND_KERNEL_STATE,
-            flags: 0,
-            payload: &kstate_buf,
-        },
-        SectionInput {
             kind: SECTION_KIND_TRACE_BANK,
             flags: 0,
             payload: &trace_buf,
@@ -179,6 +165,21 @@ fuzz_target!(|data: &[u8]| {
             kind: SECTION_KIND_BOUND_BANK,
             flags: 0,
             payload: &bound_buf,
+        },
+        SectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            payload: &kstate_buf,
+        },
+        SectionInput {
+            kind: SECTION_SPACE_STATE_META,
+            flags: 0,
+            payload: &meta_buf,
+        },
+        SectionInput {
+            kind: SECTION_DORMANT_PULSE,
+            flags: 0,
+            payload: &pulse_buf,
         },
     ];
 

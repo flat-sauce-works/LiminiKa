@@ -1,7 +1,7 @@
 # LiminiKa Python FFI Bindings (`liminika_ffi`)
 
 Zero-`pip`, standard-library-only (`ctypes`, Python `>= 3.10`) bindings over the LiminiKa
-`v0.10.0` (`0x00000A00`) pure-kernel C-ABI (`liminika_ffi` shared library, 18 exports, 36 PODs).
+`v0.11.0` (`0x00000B00`) pure-kernel C-ABI (`liminika_ffi` shared library, 18 exports, 36 PODs).
 
 > [!IMPORTANT]
 > **Scope and Confinement Boundaries**

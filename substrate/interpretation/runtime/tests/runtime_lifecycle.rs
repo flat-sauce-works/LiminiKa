@@ -32,8 +32,8 @@ use liminika_liminal::{
     POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_BOUND_CEILING, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_FAULT,
     PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS,
     PULSE_FLAG_TOPOLOGY_VIEW, PathBound, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    RESTRICT_PINNED, ScopeFrame, TENSION_KIND_TEMPORAL_TIMELESS, TagClause, TemporalKind,
-    TensionKind, pack_pulse_state,
+    RESTRICT_PINNED, ScopeFrame, ScopeMasks, TENSION_KIND_TEMPORAL_TIMELESS, TagClause,
+    TemporalKind, TensionKind, pack_pulse_state,
 };
 use liminika_runtime::{
     AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySource, BrokerAction, BrokerClient,
@@ -293,7 +293,11 @@ fn record_pub_pulse(
 
 fn exterior_problem_input(sig: u32) -> KernelInput {
     let mut input = interior_input(sig);
-    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     input.observations[1].locality_sig = sig;
     input.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     input.observations[1].conflict_q7 = 64;
@@ -1168,7 +1172,11 @@ fn wall_clock_drift_respects_fault_and_policy_veto_and_clears_nominal_flag() {
     );
 
     let mut veto_in = interior_input(0);
-    veto_in.scope = ScopeFrame::new(0b010, 0b111, 0b100);
+    veto_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b010,
+        read: 0b111,
+        write: 0b100,
+    });
     veto_in.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     veto_in.observations[1].confidence_q7 = 100;
     veto_in.observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
@@ -1223,7 +1231,11 @@ fn timeless_cross_link_preserves_focal_sig_and_cold_temporal_link_skips_zero_pul
     let mut rt = eph_rt(&bp, 4, DecayUnitSec::DISABLED, origin);
 
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1 << 1,
+        read: (1 << 0) | (1 << 1),
+        write: 0,
+    });
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 127;
     inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
@@ -1464,7 +1476,11 @@ fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_t
     );
 
     let mut inp = interior_input(0x1122_3344);
-    inp.scope = ScopeFrame::new(0b00_0001, 0b01_0001, 0b00_1000);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b00_0001,
+        read: 0b01_0001,
+        write: 0b00_1000,
+    });
     inp.observations[4].lacuna_code = LACUNA_CODE_EXTERIOR;
     inp.observations[4].confidence_q7 = 100;
     inp.observations[4].policy_tag = POLICY_TAG_SECRET;
@@ -1565,7 +1581,11 @@ fn fault_isolated_blocks_unfolded_child_cross_link_and_overlays_preserving_inv09
     fb.adapter_undefined_fault(&mut rt, make_fault_bound(3, false), SpaceId(3), SpaceId(0))
         .unwrap();
     let mut alert_inp = KernelInput::empty();
-    alert_inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    alert_inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     alert_inp.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
     alert_inp.observations[0].confidence_q7 = 100;
     alert_inp.observations[0].conflict_q7 = 64;

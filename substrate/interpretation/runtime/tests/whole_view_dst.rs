@@ -30,7 +30,7 @@ use liminika_liminal::{
     BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
     POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_NOMINAL_RETURN, PolicyTag, Q7_UNIT, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
+    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause, TemporalKind,
 };
 use liminika_runtime::{
     AbsenceClockMode, AxisId, AxisReading, AxisTelemetrySnapshot, BoundaryStrain, BroadcastError,
@@ -357,7 +357,11 @@ fn build_mixed_blueprint() -> GraphBlueprint {
 
 fn pub_in(sig: u32, exterior: bool, conflict_q7: u8) -> KernelInput {
     let mut inp = interior_input(sig);
-    inp.scope = ScopeFrame::new(0b0011, 0b0111, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0011,
+        read: 0b0111,
+        write: 0,
+    });
     let o1 = &mut inp.observations[1];
     o1.locality_sig = sig ^ 0x00FF_00FF;
     o1.lacuna_code = [LACUNA_CODE_INTERIOR, LACUNA_CODE_EXTERIOR][usize::from(exterior)];
@@ -367,7 +371,11 @@ fn pub_in(sig: u32, exterior: bool, conflict_q7: u8) -> KernelInput {
 
 fn conf_in(sig: u32, conflict_q7: u8) -> KernelInput {
     let mut inp = interior_input(sig);
-    inp.scope = ScopeFrame::new(0b0011, 0b0111, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0011,
+        read: 0b0111,
+        write: 0,
+    });
     let (o0, rest) = inp.observations.split_first_mut().unwrap();
     (o0.confidence_q7, o0.policy_tag, o0.restrict_mask) = (110, SEC_TAG, SEC_RES);
     let o1 = &mut rest[0];

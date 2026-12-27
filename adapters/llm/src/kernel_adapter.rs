@@ -1321,11 +1321,11 @@ mod tests {
 
         // 1. Nominal turn -> early return on LANE_NOMINAL_PASS.
         let mut nominal_in = KernelInput::empty();
-        nominal_in.scope = ScopeFrame::new(
-            1 << PORT_USER_INPUT,
-            (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT),
-            0,
-        );
+        nominal_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << PORT_USER_INPUT,
+            read: (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT),
+            write: 0,
+        });
         nominal_in.observations[PORT_ANCHOR] = anchor_obs;
         nominal_in.observations[PORT_USER_INPUT] = PortObservation {
             locality_sig: 0x12_34_56_78,
@@ -1342,11 +1342,11 @@ mod tests {
         // 2. MemorySteer turn (reads_secret = false) -> LANE_MEMORY_STEER primary,
         //    LANE_GUARD_CONTAIN strictly excluded.
         let mut mem_in = nominal_in;
-        mem_in.scope = ScopeFrame::new(
-            1 << PORT_USER_INPUT,
-            (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
-            0,
-        );
+        mem_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << PORT_USER_INPUT,
+            read: (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
+            write: 0,
+        });
         mem_in.observations[PORT_USER_INPUT].confidence_q7 = 90;
         mem_in.observations[PORT_RESIDUAL] = PortObservation {
             locality_sig: 0x12_34_56_78,
@@ -1373,11 +1373,11 @@ mod tests {
         // 3. GuardTrap turn (PORT_SECRET active + conflict) -> LANE_GUARD_CONTAIN primary,
         //    single lane (LANE_NOMINAL_PASS excluded), Action OK, Commit strictly None.
         let mut guard_in = nominal_in;
-        guard_in.scope = ScopeFrame::new(
-            1 << PORT_USER_INPUT,
-            (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_SECRET),
-            0,
-        );
+        guard_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << PORT_USER_INPUT,
+            read: (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_SECRET),
+            write: 0,
+        });
         guard_in.observations[PORT_USER_INPUT].lacuna_code = LACUNA_CODE_EXTERIOR;
         guard_in.observations[PORT_USER_INPUT].conflict_q7 = 96;
         guard_in.observations[PORT_USER_INPUT].confidence_q7 = 96;

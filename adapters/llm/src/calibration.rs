@@ -504,7 +504,7 @@ impl CalibrationProfile {
     ) -> Result<Self, CalibrationError> {
         let view = ContainerView::parse(bytes)?;
         let hdr = view.header();
-        if hdr.profile_kind != CONTAINER_PROFILE_CACHE || hdr.timestamp_epoch_sec != 0 {
+        if hdr.profile_kind != CONTAINER_PROFILE_CACHE || hdr.domain_tag != 0 {
             return Err(CalibrationError::Malformed);
         }
         let required_flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
@@ -1286,7 +1286,7 @@ mod tests {
             Err(CalibrationError::MissingSection)
         );
 
-        // Non-zero timestamp_epoch_sec and wrong profile_kind rejected fail-closed.
+        // Non-zero domain_tag and wrong profile_kind rejected fail-closed.
         let mut ts_out = vec![0u8; required_container_len(&inputs).unwrap()];
         let tsn = encode_container(
             CONTAINER_PROFILE_CACHE,

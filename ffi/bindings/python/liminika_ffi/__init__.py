@@ -1,7 +1,7 @@
 # name: ffi/bindings/python/liminika_ffi/__init__.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Zero-pip, zero-logic, fail-closed Python wrapper over the LiminiKa v0.10.0 C-ABI.
+"""Zero-pip, zero-logic, fail-closed Python wrapper over the LiminiKa v0.11.0 C-ABI.
 
 Delegates all state-space, Shadow, and container logic directly to the Rust `liminika_ffi`
 shared library while enforcing strict Python-side type/range/buffer hygiene and preserving
@@ -25,6 +25,7 @@ from ._abi import (
     LMNK_CONTAINER_FLAG_LOCAL,
     LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE,
     LMNK_CONTAINER_FLAG_SNAPSHOT,
+    LMNK_CONTAINER_PROFILE_BASE,
     LMNK_CONTAINER_PROFILE_CACHE,
     LMNK_CONTAINER_PROFILE_STATE,
     LMNK_CONTAINER_PROFILE_TRACE,
@@ -42,6 +43,7 @@ from ._abi import (
     LMNK_SECTION_BOUND_BANK,
     LMNK_SECTION_CONTENT_HASH,
     LMNK_SECTION_KERNEL_STATE,
+    LMNK_SECTION_PROVENANCE,
     LMNK_SECTION_SIGNATURE,
     LMNK_SECTION_TRACE_BANK,
     LMNK_SHADOW_BRANCH_FLAG_BYPASS_OK,
@@ -73,12 +75,14 @@ __all__ = [
     "LMNK_CONTAINER_FLAG_LOCAL",
     "LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE",
     "LMNK_CONTAINER_FLAG_SNAPSHOT",
+    "LMNK_CONTAINER_PROFILE_BASE",
     "LMNK_CONTAINER_PROFILE_CACHE",
     "LMNK_CONTAINER_PROFILE_STATE",
     "LMNK_CONTAINER_PROFILE_TRACE",
     "LMNK_SECTION_BOUND_BANK",
     "LMNK_SECTION_CONTENT_HASH",
     "LMNK_SECTION_KERNEL_STATE",
+    "LMNK_SECTION_PROVENANCE",
     "LMNK_SECTION_SIGNATURE",
     "LMNK_SECTION_TRACE_BANK",
     "LMNK_SHADOW_BRANCH_FLAG_BYPASS_OK",
@@ -344,11 +348,10 @@ class ContainerVerifyReport:
     profile_kind: int
     format_minor: int
     total_size: int
-    timestamp_epoch_sec: int
+    domain_tag: int
     header_crc32: int
     section_table_crc32: int
     section_count: int
-    header_reserved: int
     is_local: bool
     is_portable: bool
 
@@ -507,7 +510,7 @@ class ContainerCodec:
         *,
         topology_crc32: int = 0,
         format_minor: int = 0,
-        timestamp_epoch_sec: int = 0,
+        domain_tag: int = 0,
     ) -> bytes:
         """Encodes typed payload sections into a verified 64B-aligned `LMNK` container."""
         if not isinstance(sections, Sequence) or isinstance(sections, (str, bytes, bytearray)):
@@ -518,9 +521,7 @@ class ContainerCodec:
         wp.topology_crc32 = _require_uint(topology_crc32, "topology_crc32", 0xFFFFFFFF)
         wp.profile_kind = _require_uint(profile_kind, "profile_kind", 0xFFFF)
         wp.format_minor = _require_uint(format_minor, "format_minor", 0xFFFF)
-        wp.timestamp_epoch_sec = _require_uint(
-            timestamp_epoch_sec, "timestamp_epoch_sec", 0xFFFFFFFFFFFFFFFF
-        )
+        wp.domain_tag = _require_uint(domain_tag, "domain_tag", 0xFFFFFFFFFFFFFFFF)
         wp.reserved_tail = 0
 
         count = len(sections)
@@ -593,11 +594,10 @@ class ContainerCodec:
             profile_kind=int(report.profile_kind),
             format_minor=int(report.format_minor),
             total_size=int(report.total_size),
-            timestamp_epoch_sec=int(report.timestamp_epoch_sec),
+            domain_tag=int(report.domain_tag),
             header_crc32=int(report.header_crc32),
             section_table_crc32=int(report.section_table_crc32),
             section_count=int(report.section_count),
-            header_reserved=int(report.header_reserved),
             is_local=bool(report.is_local),
             is_portable=bool(report.is_portable),
         )

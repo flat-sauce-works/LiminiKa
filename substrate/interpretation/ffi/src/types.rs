@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/src/types.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Canonical `0x0000_0A00` C-ABI constants, 4-band status codes, and natural-alignment (`<= 8 B`)
+//! Canonical `0x0000_0B00` C-ABI constants, 4-band status codes, and natural-alignment (`<= 8 B`)
 //! zero-padding `#[repr(C)]` POD structures shared 1:1 with `ffi/include/liminika/lmnk_types.h`.
 //!
 //! Every C-facing struct in this module uses fixed-width integer primitives only (zero Rust enums,
@@ -28,16 +28,16 @@ use liminika_liminal::{
 // 1. ABI Version & Capability Constants
 // ===================================================================
 
-/// Major version of the LiminiKa `0x0000_0A00` C-ABI.
+/// Major version of the LiminiKa `0x0000_0B00` C-ABI.
 pub const LMNK_ABI_VERSION_MAJOR: u32 = ABI_VERSION_MAJOR;
 
-/// Minor version of the LiminiKa `0x0000_0A00` C-ABI.
+/// Minor version of the LiminiKa `0x0000_0B00` C-ABI.
 pub const LMNK_ABI_VERSION_MINOR: u32 = ABI_VERSION_MINOR;
 
-/// Patch version of the LiminiKa `0x0000_0A00` C-ABI.
+/// Patch version of the LiminiKa `0x0000_0B00` C-ABI.
 pub const LMNK_ABI_VERSION_PATCH: u32 = ABI_VERSION_PATCH;
 
-/// Packed hexadecimal ABI version (`0x0000_0A00`).
+/// Packed hexadecimal ABI version (`0x0000_0B00`).
 pub const LMNK_ABI_VERSION_HEX: u32 = ABI_VERSION_HEX;
 
 /// Compatibility mask selecting the major ABI version bytes (`0xFFFF_0000`).
@@ -249,7 +249,8 @@ impl Default for LmnkBoundaryPulse {
 }
 
 impl LmnkBoundaryPulse {
-    /// Returns an all-zero inert [`LmnkBoundaryPulse`].
+    /// Returns an inert, unobserved [`LmnkBoundaryPulse`] (`active_lane_mask == 0`,
+    /// `primary_lane == NO_LANE_SELECTED`).
     #[inline(always)]
     #[must_use]
     pub const fn zeroed() -> Self {
@@ -427,13 +428,13 @@ pub struct LmnkPublicEvalParams {
 pub struct LmnkAbiInfo {
     /// Caller must initialize to `sizeof(lmnk_abi_info_t)` (`64`, offset `0`).
     pub struct_size: u32,
-    /// Packed hexadecimal ABI version (`0x0000_0A00`, offset `4`).
+    /// Packed hexadecimal ABI version (`0x0000_0B00`, offset `4`).
     pub abi_version_hex: u32,
     /// Bitwise OR of `LMNK_CAP_*` compile-time and architectural capability flags (offset `8`).
     pub capability_flags: u64,
     /// Binary container format signature (`0x4B4E_4D4C`, ASCII `"LMNK"` little-endian, offset `16`).
     pub container_signature: u32,
-    /// Binary container format version (`0x0000_0A00`, offset `20`).
+    /// Independent binary container format version (`0x0002_0000`, offset `20`).
     pub container_version_hex: u32,
     /// Exact byte size of `PortObservation` (`16`, offset `24`).
     pub size_port_observation: u32,
@@ -587,7 +588,7 @@ pub struct LmnkTraceBankStepParams {
     pub sig_band_mask: u32,
     /// Effective 8-bit `PolicyTag` for `DEPOSIT` (offset `20`).
     pub policy_tag: u8,
-    /// 5-bit `RESTRICT_*` mask for `DEPOSIT` (offset `21`).
+    /// 4-bit `RESTRICT_*` mask for `DEPOSIT` (offset `21`).
     pub restrict_mask: u8,
     /// Energy increment in Q0.7 (`0..=127`) for `DEPOSIT` (offset `22`).
     pub amount_q7: u8,
@@ -690,7 +691,7 @@ pub struct LmnkSectionInput {
     pub payload: *const u8,
     /// Non-zero payload byte length.
     pub payload_len: usize,
-    /// Section kind identifier obeying `0x0000_0A00` namespace rules.
+    /// Section kind identifier obeying `LMNK` (`0x0002_0000`) namespace and ascending rules.
     pub kind: u16,
     /// Per-section auxiliary flags.
     pub flags: u16,
@@ -709,12 +710,13 @@ pub struct LmnkContainerWriteParams {
     pub container_flags: u32,
     /// Bound topology integrity CRC32 (`0` if unbound, offset `8`).
     pub topology_crc32: u32,
-    /// Container profile discriminator (`1=State`, `2=Cache`, `3=Trace`, or `0x8000..=0xFFFF`, offset `12`).
+    /// Container profile discriminator (`1=State`, `2=Cache`, `3=Trace`, `4=Base`, or
+    /// `0x8000..=0xFFFF`, offset `12`).
     pub profile_kind: u16,
     /// Container minor format revision (currently `0`; non-zero fails with `VERSION_MISMATCH`, offset `14`).
     pub format_minor: u16,
-    /// Logical or wall-clock epoch timestamp in seconds (offset `16`).
-    pub timestamp_epoch_sec: u64,
+    /// Domain-neutral caller discriminator (`0` = core, `0x8000_0000_0000_0000..` = fork band, offset `16`).
+    pub domain_tag: u64,
     /// Explicit zero-initialized `v1.x` forward-extension reserve (must be zero, offset `24..32`).
     pub reserved_tail: u64,
 }
@@ -728,7 +730,7 @@ pub struct LmnkContainerVerifyReport {
     pub struct_size: u32,
     /// Validated container format signature (`0x4B4E_4D4C`, offset `4`).
     pub signature: u32,
-    /// Validated container format version (`0x0000_0A00`, offset `8`).
+    /// Validated independent container format version (`0x0002_0000`, offset `8`).
     pub version: u32,
     /// Bound topology integrity CRC32 (`0` if unbound, offset `12`).
     pub topology_crc32: u32,
@@ -740,22 +742,20 @@ pub struct LmnkContainerVerifyReport {
     pub format_minor: u16,
     /// Exact validated container byte length (offset `24`).
     pub total_size: u64,
-    /// Header timestamp in epoch seconds (offset `32`).
-    pub timestamp_epoch_sec: u64,
+    /// Validated header domain discriminator (`0` = core, offset `32`).
+    pub domain_tag: u64,
     /// Validated header IEEE 802.3 CRC32 (offset `40`).
     pub header_crc32: u32,
     /// Validated section-table IEEE 802.3 CRC32 (`0` when `section_count == 0`, offset `44`).
     pub section_table_crc32: u32,
     /// Number of validated sections (`0..=32`, offset `48`).
     pub section_count: u16,
-    /// Validated header reserved word (`0`, offset `50`).
-    pub header_reserved: u16,
-    /// `1` if `CONTAINER_FLAG_LOCAL` is set, else `0` (offset `52`).
+    /// `1` if `CONTAINER_FLAG_LOCAL` is set, else `0` (offset `50`).
     pub is_local: u8,
-    /// `1` if `CONTAINER_FLAG_PORTABLE_PACKAGE` is set, else `0` (offset `53`).
+    /// `1` if `CONTAINER_FLAG_PORTABLE_PACKAGE` is set, else `0` (offset `51`).
     pub is_portable: u8,
-    /// Explicit zero-initialized reserved bytes (offset `54..56`).
-    pub reserved: [u8; 2],
+    /// Explicit zero-initialized reserved bytes (offset `52..56`).
+    pub reserved: [u8; 4],
     /// Zero-initialized `v1.x` forward-extension reserve (offset `56..64`).
     pub reserved_tail: u64,
 }
@@ -1268,7 +1268,7 @@ impl PrefixPod for LmnkContainerWriteParams {
             topology_crc32: rd_u32(b, 8),
             profile_kind: rd_u16(b, 12),
             format_minor: rd_u16(b, 14),
-            timestamp_epoch_sec: rd_u64(b, 16),
+            domain_tag: rd_u64(b, 16),
             reserved_tail: rd_u64(b, 24),
         }
     }
@@ -1285,14 +1285,13 @@ impl PrefixPod for LmnkContainerVerifyReport {
             profile_kind: rd_u16(b, 20),
             format_minor: rd_u16(b, 22),
             total_size: rd_u64(b, 24),
-            timestamp_epoch_sec: rd_u64(b, 32),
+            domain_tag: rd_u64(b, 32),
             header_crc32: rd_u32(b, 40),
             section_table_crc32: rd_u32(b, 44),
             section_count: rd_u16(b, 48),
-            header_reserved: rd_u16(b, 50),
-            is_local: b[52],
-            is_portable: b[53],
-            reserved: [b[54], b[55]],
+            is_local: b[50],
+            is_portable: b[51],
+            reserved: [b[52], b[53], b[54], b[55]],
             reserved_tail: rd_u64(b, 56),
         }
     }
@@ -1313,14 +1312,13 @@ impl OutSlotWrite for LmnkContainerVerifyReport {
         wr_u16(&mut buf, 20, self.profile_kind);
         wr_u16(&mut buf, 22, self.format_minor);
         wr_u64(&mut buf, 24, self.total_size);
-        wr_u64(&mut buf, 32, self.timestamp_epoch_sec);
+        wr_u64(&mut buf, 32, self.domain_tag);
         wr_u32(&mut buf, 40, self.header_crc32);
         wr_u32(&mut buf, 44, self.section_table_crc32);
         wr_u16(&mut buf, 48, self.section_count);
-        wr_u16(&mut buf, 50, self.header_reserved);
-        buf[52] = self.is_local;
-        buf[53] = self.is_portable;
-        buf[54..56].copy_from_slice(&self.reserved);
+        buf[50] = self.is_local;
+        buf[51] = self.is_portable;
+        buf[52..56].copy_from_slice(&self.reserved);
         wr_u64(&mut buf, 56, self.reserved_tail);
         dst.write_copy_of_slice(&buf[..dst.len()]);
     }
@@ -1813,7 +1811,7 @@ const _: () = {
     assert!(align_of::<LmnkContainerWriteParams>() == align_of::<u64>());
     assert!(offset_of!(LmnkContainerWriteParams, profile_kind) == 12);
     assert!(offset_of!(LmnkContainerWriteParams, format_minor) == 14);
-    assert!(offset_of!(LmnkContainerWriteParams, timestamp_epoch_sec) == 16);
+    assert!(offset_of!(LmnkContainerWriteParams, domain_tag) == 16);
     assert!(offset_of!(LmnkContainerWriteParams, reserved_tail) == 24);
 
     assert!(size_of::<LmnkContainerVerifyReport>() == 64);
@@ -1822,12 +1820,13 @@ const _: () = {
     assert!(offset_of!(LmnkContainerVerifyReport, profile_kind) == 20);
     assert!(offset_of!(LmnkContainerVerifyReport, format_minor) == 22);
     assert!(offset_of!(LmnkContainerVerifyReport, total_size) == 24);
+    assert!(offset_of!(LmnkContainerVerifyReport, domain_tag) == 32);
     assert!(offset_of!(LmnkContainerVerifyReport, header_crc32) == 40);
     assert!(offset_of!(LmnkContainerVerifyReport, section_table_crc32) == 44);
     assert!(offset_of!(LmnkContainerVerifyReport, section_count) == 48);
-    assert!(offset_of!(LmnkContainerVerifyReport, header_reserved) == 50);
-    assert!(offset_of!(LmnkContainerVerifyReport, is_local) == 52);
-    assert!(offset_of!(LmnkContainerVerifyReport, reserved) == 54);
+    assert!(offset_of!(LmnkContainerVerifyReport, is_local) == 50);
+    assert!(offset_of!(LmnkContainerVerifyReport, is_portable) == 51);
+    assert!(offset_of!(LmnkContainerVerifyReport, reserved) == 52);
     assert!(offset_of!(LmnkContainerVerifyReport, reserved_tail) == 56);
 
     assert!(size_of::<LmnkContainerSectionView>() == 24);

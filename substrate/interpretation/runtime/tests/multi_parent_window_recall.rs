@@ -22,7 +22,8 @@ use liminika_liminal::{
     BoundaryPath, BoundaryPulse, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_SECRET, PULSE_FLAG_FAULT, PathBound, PolicyTag, PortObservation, Q7_MAX,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, TemporalKind, pack_pulse_state,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, TemporalKind,
+    pack_pulse_state,
 };
 use liminika_runtime::{
     ChildFrame, ConfinedRecallIndex, DecayUnitSec, FrameBoundary, GraphBlueprint, GraphError,
@@ -75,7 +76,11 @@ fn make_topo(ports: u8, local_only: bool) -> SpaceTopology {
 
 fn nominal_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     inp.observations[0] = PortObservation {
         locality_sig: sig,
         lacuna_code: LACUNA_CODE_INTERIOR,
@@ -87,7 +92,11 @@ fn nominal_input(sig: u32) -> KernelInput {
 
 fn confined_deviating_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     inp.observations[0] = PortObservation {
         locality_sig: sig,
         lacuna_code: LACUNA_CODE_EXTERIOR,
@@ -102,7 +111,11 @@ fn confined_deviating_input(sig: u32) -> KernelInput {
 
 fn fault_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     inp.external_fault = true;
     inp.observations[0] = PortObservation {
         locality_sig: sig,

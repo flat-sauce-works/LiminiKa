@@ -754,7 +754,7 @@ mod tests {
                 ..base_ok
             },
             PortObservation {
-                policy_tag: 1 << 4,
+                policy_tag: 1 << 6,
                 ..base_ok
             },
             PortObservation {

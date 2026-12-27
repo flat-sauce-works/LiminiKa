@@ -17,7 +17,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, ScopeFrame, TemporalKind,
+    RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, TemporalKind,
 };
 use liminika_runtime::{
     DecayUnitSec, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint, NoopStateStore, PageLocator,
@@ -218,7 +218,11 @@ fn nominal_single_space_resident_turn_and_disabled_abort_allocate_zero_bytes() {
     let tel = StaticTelemetrySource::new([4_000, 4_000]);
 
     let mut nominal = KernelInput::empty();
-    nominal.scope = ScopeFrame::new(0b01, 0b01, 0);
+    nominal.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     nominal.observations[0].locality_sig = 0x11_22_33_44;
     nominal.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     nominal.observations[0].confidence_q7 = 100;
@@ -557,7 +561,11 @@ fn multi_parent_diamond_dag_resident_nominal_turn_allocates_zero_bytes() {
     let tel = StaticTelemetrySource::new([4_000, 4_000]);
 
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
 

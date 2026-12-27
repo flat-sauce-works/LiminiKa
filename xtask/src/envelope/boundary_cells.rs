@@ -588,7 +588,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     ),
     cell!(
         "CELL-27", "cell-ffi-prefix-compat-atomicity",
-        "C-ABI 0x0000_0A00 Bidirectional Prefix-Compat & Error Atomicity",
+        "C-ABI 0x0000_0B00 Bidirectional Prefix-Compat & Error Atomicity",
         R2Physical / Physical @ (SystemR1, 2, 0), "Interpret (R1)", "Contact", "liminika-ffi",
         "align <= 8, Case A/B Miri 0 UB, 0 B error delta",
         concat!(

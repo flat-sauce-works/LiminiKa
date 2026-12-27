@@ -46,6 +46,10 @@ use liminika_runtime::{
     store_level2_replay_blob, unseal_level2_replay_snapshot, unseal_slot_bytes,
 };
 
+fn test_scope(focal: u16, read: u16, write: u16) -> ScopeFrame {
+    ScopeFrame::from_masks(ScopeMasks { focal, read, write })
+}
+
 struct DeterministicTestCipher;
 
 fn fnv_mix(seed: u64, data: &[u8]) -> u64 {
@@ -250,7 +254,7 @@ fn trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub() {
 
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut pub_nom = KernelInput::empty();
-    pub_nom.scope = ScopeFrame::new(0b01, 0b01, 0);
+    pub_nom.scope = test_scope(0b01, 0b01, 0);
     pub_nom.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     pub_nom.observations[0].confidence_q7 = 100;
     pub_nom.observations[0].locality_sig = 0x10_10_10_10;
@@ -488,7 +492,7 @@ fn trace_critical_pinning_saturation_routine_coalescing_and_shadow_eval_emission
     .expect("rt");
     let tel = StaticTelemetrySource::new([1_024, 1_024]);
     let mut bad_inp = KernelInput::empty();
-    bad_inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    bad_inp.scope = test_scope(0b01, 0b01, 0);
     bad_inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     bad_inp.observations[0].confidence_q7 = 100;
     bad_inp.observations[0].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
@@ -547,7 +551,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     .expect("rt");
     let tel = StaticTelemetrySource::new([1_024, 1_024]);
     let mut fault_in = KernelInput::empty();
-    fault_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    fault_in.scope = test_scope(0b01, 0b01, 0);
     fault_in.observations[0].lacuna_code = LACUNA_CODE_UNDEFINED;
     fault_in.observations[0].confidence_q7 = 100;
     let mut b1 = StepBudget::new(4);
@@ -567,7 +571,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     assert!(fault_out.pulse.is_fault());
 
     let mut nom_in = KernelInput::empty();
-    nom_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    nom_in.scope = test_scope(0b01, 0b01, 0);
     nom_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     nom_in.observations[0].confidence_q7 = 100;
     let mut b2 = StepBudget::new(4);
@@ -1069,7 +1073,7 @@ fn runtime_auto_ingress_ring_single_point_wraparound_ni_and_inv11_rollback() {
     // 1. Single recording point: step_public_pathless and step_probe each record strictly 1 entry
     //    (zero double recording).
     let mut pub_nom = KernelInput::empty();
-    pub_nom.scope = ScopeFrame::new(0b01, 0, 0);
+    pub_nom.scope = test_scope(0b01, 0, 0);
     pub_nom.observations[0].locality_sig = 0x10_10_10_10;
     pub_nom.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     pub_nom.observations[0].confidence_q7 = 100;
@@ -1195,7 +1199,7 @@ fn level1_public_shadow_replay_active_disabled_divergence_ddmin_and_ni() {
     let cipher = DeterministicTestCipher;
 
     let mut clean0 = KernelInput::empty();
-    clean0.scope = ScopeFrame::new(0b01, 0, 0);
+    clean0.scope = test_scope(0b01, 0, 0);
     clean0.observations[0].locality_sig = 0x10_10_10_10;
     clean0.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     clean0.observations[0].confidence_q7 = 100;
@@ -1760,14 +1764,7 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         PolicyTag::new(POLICY_TAG_EGRESS_SINK),
     );
-    assert!(
-        ScopeFrame::from_masks(ScopeMasks {
-            focal: 0b0001,
-            read: 0b0011,
-            write: 0b0100,
-        })
-        .blocks_write_egress(&ref_restricts, &ref_tags)
-    );
+    assert!(test_scope(0b0001, 0b0011, 0b0100).blocks_write_egress(&ref_restricts, &ref_tags));
     let probe_sec = new_rt()
         .step_probe(&mk_probe(3, 0x5555_6666, 20, true, 6), &tel)
         .expect("secret egress probe");
@@ -1781,20 +1778,12 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
         inp.observations[p].conflict_q7 = cfl;
     };
     let mut asym_ext = KernelInput::empty();
-    asym_ext.scope = ScopeFrame::from_masks(ScopeMasks {
-        focal: 0b0001,
-        read: 0b1000,
-        write: 0b0100,
-    });
+    asym_ext.scope = test_scope(0b0001, 0b1000, 0b0100);
     set_obs(&mut asym_ext, 0, 0x1111_2222, LACUNA_CODE_INTERIOR, 100, 0);
     set_obs(&mut asym_ext, 3, 0x1111_2222, LACUNA_CODE_EXTERIOR, 100, 36);
 
     let mut asym_int = KernelInput::empty();
-    asym_int.scope = ScopeFrame::from_masks(ScopeMasks {
-        focal: 0b1000,
-        read: 0b0001,
-        write: 0b0010,
-    });
+    asym_int.scope = test_scope(0b1000, 0b0001, 0b0010);
     set_obs(&mut asym_int, 0, 0x3333_4444, LACUNA_CODE_INTERIOR, 110, 0);
     set_obs(&mut asym_int, 3, 0x3333_4444, LACUNA_CODE_INTERIOR, 110, 0);
 
@@ -1856,11 +1845,7 @@ fn asymmetric_shadow_mirror_differential_and_broken_mirror_controls() {
 
     // Step 3: Asymmetric public egress-tag veto on required branch 0 -> Disabled + EGRESS_BLOCKED.
     let mut veto_in = KernelInput::empty();
-    veto_in.scope = ScopeFrame::from_masks(ScopeMasks {
-        focal: 0b0001,
-        read: 0b0110,
-        write: 0b1000,
-    });
+    veto_in.scope = test_scope(0b0001, 0b0110, 0b1000);
     set_obs(&mut veto_in, 0, 0x1111_2222, LACUNA_CODE_INTERIOR, 100, 0);
     let out3 = run_sh(
         &mut rt_live,

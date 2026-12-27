@@ -999,7 +999,7 @@ mod tests {
     };
     use liminika_liminal::{
         LACUNA_CODE_EXTERIOR, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX,
-        RESTRICT_PINNED, ScopeFrame,
+        RESTRICT_PINNED, ScopeFrame, ScopeMasks,
     };
 
     #[test]
@@ -1199,7 +1199,11 @@ mod tests {
         };
         let mut state = KernelState::new(0, 0);
         let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::new(0b11, 0b11, 0);
+        input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b11,
+            read: 0b11,
+            write: 0,
+        });
         input.observations[0] = PortObservation {
             locality_sig: 0x1122_3344,
             lacuna_code: LACUNA_CODE_EXTERIOR,

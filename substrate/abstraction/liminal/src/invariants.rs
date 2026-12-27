@@ -227,8 +227,23 @@ pub const CONTAINER_SIGNATURE_BYTES: [u8; 4] = *b"LMNK";
 /// Binary container format signature constant (`0x4B4E_4D4C` = ASCII `"LMNK"` in little-endian).
 pub const CONTAINER_SIGNATURE: u32 = u32::from_le_bytes(CONTAINER_SIGNATURE_BYTES);
 
-/// Current generic container format version (`0x0000_0A00`, unified with C-ABI `0x0000_0A00`).
-pub const CONTAINER_FORMAT_VERSION: u32 = 0x0000_0A00;
+/// Independent major version of the `LMNK` binary container format (`2`).
+pub const CONTAINER_FORMAT_VERSION_MAJOR: u32 = 2;
+
+/// Independent minor version of the `LMNK` binary container format (`0`).
+pub const CONTAINER_FORMAT_VERSION_MINOR: u32 = 0;
+
+/// Packed `LMNK` binary container format version (`0x0002_0000`, decoupled from C-ABI and crate
+/// versions so wire storage formats evolve on their own compatibility axis).
+pub const CONTAINER_FORMAT_VERSION: u32 =
+    (CONTAINER_FORMAT_VERSION_MAJOR << 16) | (CONTAINER_FORMAT_VERSION_MINOR << 8);
+
+/// Domain-neutral core `domain_tag` value (`0`) for `LMNK` container headers.
+pub const CONTAINER_DOMAIN_TAG_CORE: u64 = 0;
+
+/// Lower bound of the open fork and companion-application `domain_tag` band
+/// (`0x8000_0000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF`).
+pub const CONTAINER_DOMAIN_TAG_FORK_MIN: u64 = 0x8000_0000_0000_0000;
 
 /// Fixed byte size of `ContainerHeader` (`ATOMIC_FRAME_BYTES = 64` bytes = 1 cache line).
 pub const CONTAINER_HEADER_BYTES: usize = ATOMIC_FRAME_BYTES;
@@ -263,10 +278,10 @@ pub const CONTAINER_FLAG_COMPILED_CACHE: u32 = 1 << 1;
 /// Container flag bit `2`: portable package container (`0x04`).
 pub const CONTAINER_FLAG_PORTABLE_PACKAGE: u32 = 1 << 2;
 
-/// Container flag bit `4`: strictly local/private differential container (`0x10`; bit `3` reserved).
-pub const CONTAINER_FLAG_LOCAL: u32 = 1 << 4;
+/// Container flag bit `3`: strictly local/private differential container (`0x08`).
+pub const CONTAINER_FLAG_LOCAL: u32 = 1 << 3;
 
-/// Bitmask of all defined `CONTAINER_FLAG_*` bits (`0x17`; bit `3` reserved).
+/// Bitmask of all defined `CONTAINER_FLAG_*` bits (`0x0F`; bits `4..=31` reserved).
 pub const CONTAINER_KNOWN_FLAGS: u32 = CONTAINER_FLAG_SNAPSHOT
     | CONTAINER_FLAG_COMPILED_CACHE
     | CONTAINER_FLAG_PORTABLE_PACKAGE
@@ -280,6 +295,9 @@ pub const CONTAINER_PROFILE_CACHE: u16 = 2;
 
 /// Container profile ID `3`: deterministic shadow-trace and skeleton replay container.
 pub const CONTAINER_PROFILE_TRACE: u16 = 3;
+
+/// Container profile ID `4`: domain-agnostic portable base artifact container (`.lmnkb`).
+pub const CONTAINER_PROFILE_BASE: u16 = 4;
 
 /// Lower bound of the open fork-extension container profile range (`0x8000..=0xFFFF`).
 pub const CONTAINER_PROFILE_FORK_MIN: u16 = 0x8000;
@@ -299,22 +317,28 @@ pub const SECTION_KIND_BOUND_BANK: u16 = 2;
 /// Canonical `LMNK` core section ID `3`: serialized `Lv.1` `KernelState` (`20` bytes LE).
 pub const SECTION_KIND_KERNEL_STATE: u16 = 3;
 
-/// Reserved security section ID `0xFF01`: cryptographic content hash envelope (`40` B for BLAKE3).
+/// Canonical `LMNK` core section ID `4`: policy-neutral artifact provenance record (inside the
+/// hash-covered core namespace `0x0000..=0x00FF`).
+pub const SECTION_KIND_PROVENANCE: u16 = 4;
+
+/// Reserved security section ID `0xFF01`: cryptographic content hash envelope (`8 B` header +
+/// variable-length digest up to `128 B`; `40 B` for BLAKE3).
 pub const SECTION_KIND_CONTENT_HASH: u16 = 0xFF01;
 
-/// Reserved security section ID `0xFF02`: detached Ed25519 container signature (`64` bytes).
+/// Reserved security section ID `0xFF02`: cryptographic signature envelope (`8 B` header +
+/// variable-length signature up to `4,691 B`; `72 B` for Ed25519).
 pub const SECTION_KIND_SIGNATURE: u16 = 0xFF02;
 
-/// Major version of the LiminiKa `0x0000_0A00` C-ABI (`0`).
+/// Major version of the LiminiKa `0x0000_0B00` C-ABI (`0`).
 pub const ABI_VERSION_MAJOR: u32 = 0;
 
-/// Minor version of the LiminiKa `0x0000_0A00` C-ABI (`10`).
-pub const ABI_VERSION_MINOR: u32 = 10;
+/// Minor version of the LiminiKa `0x0000_0B00` C-ABI (`11`).
+pub const ABI_VERSION_MINOR: u32 = 11;
 
-/// Patch version of the LiminiKa `0x0000_0A00` C-ABI (`0`).
+/// Patch version of the LiminiKa `0x0000_0B00` C-ABI (`0`).
 pub const ABI_VERSION_PATCH: u32 = 0;
 
-/// Packed hexadecimal C-ABI version (`0x0000_0A00`).
+/// Packed hexadecimal C-ABI version (`0x0000_0B00`).
 pub const ABI_VERSION_HEX: u32 =
     (ABI_VERSION_MAJOR << 16) | (ABI_VERSION_MINOR << 8) | ABI_VERSION_PATCH;
 
@@ -335,8 +359,14 @@ const _: () = {
     assert!(MAX_POLICY_CLAUSES == u16::BITS as usize);
     assert!(MAX_TAG_CLAUSES == u8::BITS as usize);
     assert!(CONTAINER_SIGNATURE == 0x4B4E_4D4C);
-    assert!(CONTAINER_FORMAT_VERSION == 0x0000_0A00);
-    assert!(ABI_VERSION_HEX == 0x0000_0A00);
+    assert!(CONTAINER_FORMAT_VERSION == 0x0002_0000);
+    assert!(ABI_VERSION_HEX == 0x0000_0B00);
+    assert!(CONTAINER_FORMAT_VERSION != ABI_VERSION_HEX);
+    assert!(CONTAINER_KNOWN_FLAGS == 0x0F);
+    assert!(POLICY_TAG_KNOWN_MASK == 0x3F);
+    assert!(RESTRICT_KNOWN_MASK == 0x0F);
+    assert!(SECTION_KIND_PROVENANCE <= SECTION_NS_STRICT_MAX);
+    assert!(SECTION_KIND_PROVENANCE < SECTION_NS_SECURITY_MIN);
     assert!(MAX_RULES_PER_CELL <= 4);
     assert!(MAX_LAYER_PARENTS <= 4);
     assert!(SLIDING_WINDOW_RADIUS <= 4);
@@ -433,13 +463,13 @@ pub const POLICY_TAG_EGRESS_SINK: u8 = 1 << 2;
 /// Hazard policy tag bit `3`: member performs irreversible mutation (`0x08`).
 pub const POLICY_TAG_DESTRUCTIVE: u8 = 1 << 3;
 
-/// Guard policy tag bit `6`: member enforces a host-pinned guard (`0x40`; bits `4..=5` reserved).
-pub const POLICY_TAG_PINNED_GUARD: u8 = 1 << 6;
+/// Guard policy tag bit `4`: member enforces a host-pinned guard (`0x10`).
+pub const POLICY_TAG_PINNED_GUARD: u8 = 1 << 4;
 
-/// Guard policy tag bit `7`: member is confined to local-only execution (`0x80`).
-pub const POLICY_TAG_LOCAL_ONLY: u8 = 1 << 7;
+/// Guard policy tag bit `5`: member is confined to local-only execution (`0x20`).
+pub const POLICY_TAG_LOCAL_ONLY: u8 = 1 << 5;
 
-/// Complete bitmask of all defined `POLICY_TAG_*` bits (`0xCF`; bits `4..=5` reserved).
+/// Complete bitmask of all defined `POLICY_TAG_*` bits (`0x3F`; bits `6..=7` reserved).
 pub const POLICY_TAG_KNOWN_MASK: u8 = POLICY_TAG_SECRET
     | POLICY_TAG_UNTRUSTED_IN
     | POLICY_TAG_EGRESS_SINK
@@ -467,14 +497,14 @@ pub const RESTRICT_NO_EGRESS: u8 = 1 << 1;
 /// Restriction bit `2`: member state is ephemeral and must not be committed (`0x04`).
 pub const RESTRICT_EPHEMERAL: u8 = 1 << 2;
 
-/// Restriction bit `4`: member is host-pinned and immune to attenuation or rejection (`0x10`; bit `3` reserved).
-pub const RESTRICT_PINNED: u8 = 1 << 4;
+/// Restriction bit `3`: member is host-pinned and immune to attenuation or rejection (`0x08`).
+pub const RESTRICT_PINNED: u8 = 1 << 3;
 
 /// Upward-taintable subset of restriction bits (`LOCAL_ONLY | NO_EGRESS | EPHEMERAL = 0x07`).
 pub const RESTRICT_UPWARD_TAINT_MASK: u8 =
     RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL;
 
-/// Complete bitmask of all defined restriction flags (`0x17`; bit `3` and bits `5..=7` reserved).
+/// Complete bitmask of all defined restriction flags (`0x0F`; bits `4..=7` reserved).
 pub const RESTRICT_KNOWN_MASK: u8 = RESTRICT_UPWARD_TAINT_MASK | RESTRICT_PINNED;
 
 // ===================================================================

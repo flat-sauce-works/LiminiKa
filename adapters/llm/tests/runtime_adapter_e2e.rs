@@ -30,7 +30,7 @@ use liminika_liminal::{
     BoundaryPulse, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna,
     LogicalEpoch, MAX_PORTS, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_OBSERVED,
     PULSE_FLAG_TIMELESS, PolicyTag, PortObservation, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_PINNED,
-    ScopeFrame, TagClause, TemporalKind, TensionKind, pack_pulse_state,
+    ScopeFrame, ScopeMasks, TagClause, TemporalKind, TensionKind, pack_pulse_state,
 };
 use liminika_llm::{
     CalibrationConfig, CalibrationError, CalibrationFingerprint, CalibrationProfile,
@@ -311,7 +311,11 @@ fn nominal_kernel_input(query_sig: u32) -> KernelInput {
         RESTRICT_PINNED,
         120,
     );
-    input.scope = ScopeFrame::new(1, 1, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1,
+        read: 1,
+        write: 0,
+    });
     input
 }
 
@@ -669,7 +673,11 @@ fn single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_st
 
     // 1. Sidecar space (`SpaceId(1)`, `executor_slot = None`) consults Timeless with 0 disk loads.
     let mut sidecar_in = KernelInput::empty();
-    sidecar_in.scope = ScopeFrame::new(1 << 1, 0b11, 0);
+    sidecar_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1 << 1,
+        read: 0b11,
+        write: 0,
+    });
     sidecar_in.observations[0] = obs_port(
         0x5566_7788,
         LACUNA_CODE_INTERIOR,
@@ -713,7 +721,11 @@ fn single_ssot_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_st
 
     // 2. `.lmnkc`-backed space (`SpaceId(0)`) produces DeepRopeSteerer output + TraceBank deposit.
     let mut deep_in = KernelInput::empty();
-    deep_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
+    deep_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1 << 1,
+        read: (1 << 0) | (1 << 1) | (1 << 4),
+        write: 0,
+    });
     deep_in.observations[0] = obs_port(
         0x1122_3344,
         LACUNA_CODE_INTERIOR,
@@ -1194,7 +1206,11 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
     let _ = paged.flush_all().unwrap();
 
     let mut nom_in = KernelInput::empty();
-    nom_in.scope = ScopeFrame::new(0b01, 0b01, 0);
+    nom_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     nom_in.observations[0] = PortObservation {
         lacuna_code: LACUNA_CODE_INTERIOR,
         confidence_q7: 100,
@@ -1609,7 +1625,11 @@ fn commit_topology_mutation_unconditionally_clears_sidecar_memories_on_reused_sp
         step_budget_limit: 8,
     };
     let mut c_in = KernelInput::empty();
-    c_in.scope = ScopeFrame::new(0b11, 0b11, 0);
+    c_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     for obs in c_in.observations.iter_mut().take(2) {
         *obs = obs_port(0x5566_7788, LACUNA_CODE_EXTERIOR, 0, 0, Q7_MAX);
         obs.conflict_q7 = 64;

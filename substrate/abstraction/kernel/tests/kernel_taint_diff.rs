@@ -27,7 +27,8 @@ use liminika_liminal::{
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PORT_OBS_FLAG_VETOED, PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO,
     PolicyClause, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TensionKind,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
+    TensionKind,
 };
 
 #[cfg(miri)]
@@ -668,7 +669,11 @@ fn gen_case(
             topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
             topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
             topo.recompute_masks();
-            input.scope = ScopeFrame::new(0b00001, 0b00001, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00001,
+                read: 0b00001,
+                write: 0,
+            });
             input.observations[0] = PortObservation {
                 locality_sig: 0x1111_0001 ^ rng.next_u32(),
                 pressure_q15: 4_096,
@@ -680,7 +685,11 @@ fn gen_case(
         }
         1 => {
             // Guaranteed TAINTED_EGRESS_TRIAD veto.
-            input.scope = ScopeFrame::new(0b00001, 0b00111, 0b00100);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00001,
+                read: 0b00111,
+                write: 0b00100,
+            });
             for obs in input.observations.iter_mut().take(3) {
                 obs.lacuna_code = LACUNA_CODE_EXTERIOR;
                 obs.confidence_q7 = 96;
@@ -691,7 +700,11 @@ fn gen_case(
         }
         2 => {
             // Guaranteed LOCAL_ONLY / NO_EGRESS + EGRESS_SINK egress block.
-            input.scope = ScopeFrame::new(0b00001, 0b00011, 0b00100);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00001,
+                read: 0b00011,
+                write: 0b00100,
+            });
             input.lane_scores_q7[1] = 120;
             input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
             input.observations[0].confidence_q7 = 100;
@@ -702,20 +715,32 @@ fn gen_case(
         }
         3 => {
             // Guaranteed UnobservedGap on focal temporal port.
-            input.scope = ScopeFrame::new(0b00011, 0b00011, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00011,
+                read: 0b00011,
+                write: 0,
+            });
             input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
             input.observations[0].confidence_q7 = 90;
             input.observations[1].lacuna_code = LACUNA_CODE_UNOBSERVED;
         }
         4 => {
             // Guaranteed Timeless freeze.
-            input.scope = ScopeFrame::new(0b00001, 0b00001, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00001,
+                read: 0b00001,
+                write: 0,
+            });
             input.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
             input.observations[0].conflict_q7 = 64;
         }
         5 => {
             // Guaranteed fail-closed fault rejection.
-            input.scope = ScopeFrame::new(0b00001, 0b00001, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00001,
+                read: 0b00001,
+                write: 0,
+            });
             if rng.chance(1, 2) {
                 input.external_fault = true;
             } else {
@@ -732,7 +757,11 @@ fn gen_case(
                 watch_mask: 0b00011,
                 bad_pattern: 0,
             };
-            input.scope = ScopeFrame::new(0b00011, 0b00011, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00011,
+                read: 0b00011,
+                write: 0,
+            });
             for obs in input.observations.iter_mut().take(2) {
                 obs.lacuna_code = LACUNA_CODE_EXTERIOR;
                 obs.confidence_q7 = 100;
@@ -752,7 +781,11 @@ fn gen_case(
                 watch_mask: 0b10000,
                 bad_pattern: 0,
             };
-            input.scope = ScopeFrame::new(0b00011, 0b00011, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00011,
+                read: 0b00011,
+                write: 0,
+            });
             for obs in input.observations.iter_mut().take(2) {
                 obs.lacuna_code = LACUNA_CODE_EXTERIOR;
                 obs.confidence_q7 = 100;
@@ -769,7 +802,11 @@ fn gen_case(
                 watch_mask: 0b00011,
                 bad_pattern: 0b00011,
             };
-            input.scope = ScopeFrame::new(0b00011, 0b00011, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00011,
+                read: 0b00011,
+                write: 0,
+            });
             for obs in input.observations.iter_mut().take(2) {
                 obs.lacuna_code = LACUNA_CODE_EXTERIOR;
                 obs.confidence_q7 = 100;
@@ -782,7 +819,11 @@ fn gen_case(
             topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
             topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
             topo.recompute_masks();
-            input.scope = ScopeFrame::new(0b00001, 0b00001, 0);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b00001,
+                read: 0b00001,
+                write: 0,
+            });
             input.observations[0] = PortObservation {
                 locality_sig: 0x2222_0001 ^ rng.next_u32(),
                 pressure_q15: 4_096,
@@ -819,7 +860,11 @@ fn gen_case(
             let raw_f = (rng.next_u32() & 0x1F) as u16;
             let raw_r = (rng.next_u32() & 0x1F) as u16;
             let raw_w = (rng.next_u32() & 0x1F) as u16;
-            input.scope = ScopeFrame::new(raw_f, raw_r, raw_w);
+            input.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: raw_f,
+                read: raw_r,
+                write: raw_w,
+            });
             for obs in input.observations.iter_mut().take(5) {
                 let lac = match rng.next_u32() % 5 {
                     0 => LACUNA_CODE_UNOBSERVED,
@@ -831,7 +876,7 @@ fn gen_case(
                     locality_sig: rng.next_u32(),
                     pressure_q15: (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16,
                     lacuna_code: lac,
-                    policy_tag: (rng.next_u32() & 0x1F) as u8,
+                    policy_tag: (rng.next_u32() & 0x7F) as u8,
                     restrict_mask: (rng.next_u32() & 0x1F) as u8,
                     conflict_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
                     confidence_q7: (rng.next_u32() % (u32::from(Q7_MAX) + 1)) as u8,
@@ -1050,7 +1095,11 @@ fn regime_hit_count_convergence_and_idle_recovery_properties() {
         let mut st = KernelState::new(8_000, floor);
         st.residual_trace.deposit(60);
         let mut nominal_in = KernelInput::empty();
-        nominal_in.scope = ScopeFrame::new(0b1, 0b1, 0);
+        nominal_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b1,
+            read: 0b1,
+            write: 0,
+        });
         nominal_in.load_sample_q15 = 8_000;
         nominal_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         nominal_in.observations[0].confidence_q7 = 100;
@@ -1092,7 +1141,11 @@ fn regime_hit_count_convergence_and_idle_recovery_properties() {
         };
         let mut st = KernelState::new(8_000, 0);
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0b10);
+        inp.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0b10,
+        });
         inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         inp.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
         let dec = step_kernel(&topo, &policy, &mut st, &inp);

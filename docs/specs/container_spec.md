@@ -13,39 +13,40 @@ Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`)
 
 ---
 
-## 2. Unified `LMNK` Container (`0x0000_0A00`) Binary Format
+## 2. Unified `LMNK` Container (`0x0002_0000`) Binary Format
 
-Implemented in `substrate/abstraction/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0A00` (`CONTAINER_FORMAT_VERSION`, unified with C-ABI `0x0000_0A00`; older container versions are rejected unconditionally with `ContainerError::VersionMismatch`).
+Implemented in `substrate/abstraction/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0002_0000` (`CONTAINER_FORMAT_VERSION`, major `2`, minor `0`, strictly decoupled from C-ABI `0x0000_0B00` and crate SemVer; older container versions are rejected unconditionally with `ContainerError::VersionMismatch`).
 
 ### 2.1 Header (`ContainerHeader`, 64 B, `align(64)`)
 
 | Offset | Type | Member | Invariant |
 | ---: | :--- | :--- | :--- |
 | `0..4` | `u32` | `signature` | `0x4B4E_4D4C` (`"LMNK"` Little-Endian, `CONTAINER_SIGNATURE`) |
-| `4..8` | `u32` | `version` | `0x0000_0A00` (`CONTAINER_FORMAT_VERSION`) |
+| `4..8` | `u32` | `version` | `0x0002_0000` (`CONTAINER_FORMAT_VERSION`, major `2`, minor `0`) |
 | `8..12` | `u32` | `topology_crc32` | Bound topology or fingerprint CRC32 (`0` when unbound) |
-| `12..16` | `u32` | `container_flags` | Known mask `0x17` (bit `3` reserved): `SNAPSHOT (1<<0)`, `COMPILED_CACHE (1<<1)`, `PORTABLE_PACKAGE (1<<2)`, `LOCAL (1<<4)` |
+| `12..16` | `u32` | `container_flags` | Known mask `0x0F` (compacted, zero holes): `SNAPSHOT (1<<0)`, `COMPILED_CACHE (1<<1)`, `PORTABLE_PACKAGE (1<<2)`, `LOCAL (1<<3)` |
 | `16..24` | `u64` | `total_size` | Exact container byte length (`<= 64 MiB`, `MAX_CONTAINER_BYTES`) |
-| `24..32` | `u64` | `timestamp_epoch_sec` | Logical timestamp (preserved verbatim by `Lv.2` `ContainerView`; `0` strictly enforced by `R1`/adapter codecs on `State`, `Cache`, and `Trace` profiles) |
-| `32..34` | `u16` | `profile_kind` | Active upstream profiles: `1=State`, `2=Cache`, `3=Trace`; open fork band `0x8000..=0xFFFF` (`0` and `4..=0x7FFF` fail closed) |
+| `24..32` | `u64` | `domain_tag` | Optional caller/application domain tag (`CONTAINER_DOMAIN_TAG_CORE = 0` for official profiles; open fork band `>= 0x8000_0000_0000_0000`; `0` strictly enforced by `R1`/adapter codecs on `State`, `Cache`, and `Trace` profiles) |
+| `32..34` | `u16` | `profile_kind` | Active upstream profiles: `1=State`, `2=Cache`, `3=Trace`, `4=Base` (`.lmnkb`); open fork band `0x8000..=0xFFFF` (`0` and `5..=0x7FFF` fail closed) |
 | `34..36` | `u16` | `format_minor` | Minor profile version (must be `0`; non-zero fails closed with `VersionMismatch`) |
 | `36..38` | `u16` | `section_count` | `0..=32` (`MAX_CONTAINER_SECTIONS`) |
-| `38..40` | `u16` | `header_reserved` | Must be `0` (`ReservedBitsNonZero` otherwise) |
+| `38..40` | `u16` | `header_reserved` | Must be `0` (`ContainerError::Corrupted` otherwise) |
 | `40..44` | `u32` | `section_table_crc32` | IEEE 802.3 CRC32 over the raw section directory bytes (`16 * section_count` bytes at fixed offset `64`; `0` when `section_count == 0`) |
 | `44..60` | `[u8; 16]` | `reserved_future` | Must be all-zero (`CONTAINER_RESERVED_LEN = 16`) |
 | `60..64` | `u32` | `header_crc32` | IEEE 802.3 CRC32 over canonical bytes `0..60` |
 
-**Fail-closed header checks**: Any invalid `profile_kind`, non-zero `format_minor`, unknown flag bit (`container_flags & !0x17 != 0`), non-zero `header_reserved` or `reserved_future` bytes, header or section-table CRC32 mismatch (100% 1-bit flip coverage across header, section directory `kind`/`flags`/`offset`/`length`/`payload_crc32`, alignment padding, and payloads), or simultaneous `PORTABLE_PACKAGE | LOCAL` (`ContainerError::LocalContamination`) is rejected immediately.
+**Fail-closed header checks**: Any invalid `profile_kind`, non-zero `format_minor`, unknown flag bit (`container_flags & !0x0F != 0`), non-zero `header_reserved` or `reserved_future` bytes, header or section-table CRC32 mismatch (100% 1-bit flip coverage across header, section directory `kind`/`flags`/`offset`/`length`/`payload_crc32`, alignment padding, and payloads), or simultaneous `PORTABLE_PACKAGE | LOCAL` (`ContainerError::LocalContamination`) is rejected immediately.
 
 ### 2.2 Section Directory (`SectionEntry`, 16 B) & Namespace Policy
 
 Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: u32, payload_crc32: u32)`:
 
 - `flags` MUST be `0` (enforced fail-closed on both encode and parse).
+- **Strict ascending canonical `kind` order (`prev_kind < cur_kind`)**: Both `required_container_len`/`encode_container*` (`ContainerError::InvalidArgument`) and `ContainerView::parse` (`ContainerError::Corrupted`) reject duplicate or non-ascending section kinds unconditionally, guaranteeing deterministic serialization and unique canonical hash transcripts.
 - Every `offset` is 64-byte aligned (`offset % 64 == 0`), monotonic, contiguous (with 64 B zero padding), and bounded within `total_size` using checked arithmetic.
-- Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`. Duplicate `kind` IDs are unconditionally rejected.
+- Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`.
 - **Namespace Policy (`is_valid_section_kind`)**:
-  - `0x0000..=0x00FF` (Core registry): zero-gap IDs `1`, `2`, and `3` only (`0` and `4..=0x00FF` fail closed).
+  - `0x0000..=0x00FF` (Core registry): zero-gap IDs `1`, `2`, `3`, and `4` only (`0` and `5..=0x00FF` fail closed).
   - `0x0100..=0xFEFF` (Layer-local extension bands): `0x0100..` (`.lmnkl` state), `0x0300..` (`.lmnkc` calibration cache), and `0x0400..=0x0403` (`Trace` Level-1 skeleton, records, and optional width-4 public shadow ingress).
   - `0xFF00..=0xFFFF` (Reserved security): `0xFF01` (content hash) and `0xFF02` (signature) only (`0xFF03` reserved for future AEAD; all unknown `>= 0xFF00` IDs fail closed).
 
@@ -56,12 +57,17 @@ Each entry at fixed offset `64 + 16 * i` holds `(kind: u16, flags: u16, offset: 
 | `1` | `SECTION_KIND_TRACE_BANK` | `Lv.2 core` | Serialized `TraceBank` slots |
 | `2` | `SECTION_KIND_BOUND_BANK` | `Lv.2 core` | Serialized `BoundBank` axes & specs |
 | `3` | `SECTION_KIND_KERNEL_STATE` | `Lv.2 core` | Serialized `KernelState` (`20 B`) |
+| `4` | `SECTION_KIND_PROVENANCE` | `Lv.2 core` | Covered core provenance descriptor section (`< 0xFF00`, authenticated by `0xFF01`/`0xFF02`) |
 | `0x0100` | `SECTION_SPACE_STATE_META` | `Lv.3 codec` | Inner `.lmnkl` `SpaceStateMeta` (`64 B`, schema v1, naturally 8 B aligned: `last_seen_parent_epochs: [u32; 4]` `@32..48`, `bound_axis_count: u8` `@48`, `15 B` zero-enforced reserved `@49..64`) |
 | `0x0101` | `SECTION_DORMANT_PULSE` | `Lv.3 codec` | `.lmnkl` dormant `BoundaryPulse` snapshot (`64 B`) |
-| `0x0300..=0x0305` | `SECTION_CALIBRATION_*` | `adapters/llm` | `.lmnkc` Calibration v1 (`CONTAINER_PROFILE_CACHE`, `COMPILED_CACHE \| LOCAL`, `timestamp_epoch_sec == 0`): metadata + `tokenizer_hash`, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0305` SimHash hyperplanes |
-| `0x0400..=0x0403` | `SECTION_TRACE_*` | `Lv.3 codec` | Level-1 `Trace` (`CONTAINER_PROFILE_TRACE = 3`, `SNAPSHOT`, `timestamp_epoch_sec == 0`): `64 B` `TraceHeader` (`shadow_ing_count: u32` `@32..36`, `decay_unit_sec: u32` `@36..40` [`0` = `DISABLED`], `header_flags: u8` `@40` [bit `0` = `INGRESS_WRAPPED`], `23 B` zero reserve `@41..64`), `64 B` `ShadowTraceRecord`s (`0x0401`), `32 B` `IngressSkeletonEntry` array (`0x0402`), and optional `1,216 B` `ShadowIngressSkeletonEntry` array (`0x0403`, omitted when `shadow_ing_count == 0`, strict 1:1 `step_index` bijection with `IngressEventKind::PublicShadow`) (opt-in Level-2 snapshots use independent PQ-self-framed `160 B` `LMR2` 2-tier DEK-wrap AEAD with `min_seal_scheme` over `LocalBlobStore`) |
+| `0x0300..=0x0305` | `SECTION_CALIBRATION_*` | `adapters/llm` | `.lmnkc` Calibration v1 (`CONTAINER_PROFILE_CACHE`, `COMPILED_CACHE \| LOCAL`, `domain_tag == 0`): metadata + `tokenizer_hash`, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0305` SimHash hyperplanes |
+| `0x0400..=0x0403` | `SECTION_TRACE_*` | `Lv.3 codec` | Level-1 `Trace` (`CONTAINER_PROFILE_TRACE = 3`, `SNAPSHOT`, `domain_tag == 0`): `64 B` `TraceHeader` (`shadow_ing_count: u32` `@32..36`, `decay_unit_sec: u32` `@36..40` [`0` = `DISABLED`], `header_flags: u8` `@40` [bit `0` = `INGRESS_WRAPPED`], `23 B` zero reserve `@41..64`), `64 B` `ShadowTraceRecord`s (`0x0401`), `32 B` `IngressSkeletonEntry` array (`0x0402`), and optional `1,216 B` `ShadowIngressSkeletonEntry` array (`0x0403`, omitted when `shadow_ing_count == 0`, strict 1:1 `step_index` bijection with `IngressEventKind::PublicShadow`) (opt-in Level-2 snapshots use independent PQ-self-framed `160 B` `LMR2` 2-tier DEK-wrap AEAD with `min_seal_scheme` over `LocalBlobStore`) |
 | `0xFF01` | `SECTION_KIND_CONTENT_HASH` | `Lv.0 / Lv.3 codec` | `40 B` `CryptoEnvelopeHeader` (`8 B`, `HashScheme::Blake3 = 1`) + `32 B` BLAKE3 content digest |
 | `0xFF02` | `SECTION_KIND_SIGNATURE` | `Lv.0 / Lv.3 codec` | `72 B` `CryptoEnvelopeHeader` (`8 B`, `SigScheme::Ed25519 = 1`) + `64 B` Ed25519 signature (`verify_strict`), bound to `0xFF01` and `sig_scheme_id` |
+
+### 2.4 Zero-Dependency `Lv.2` Verification Ports (`core/src/crypto_port.rs`)
+
+`substrate/abstraction/core/src/crypto_port.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`, `0` external deps) defines the PQ-bounded, slice-based cryptographic verification ports (`DigestPort`, `SignatureVerifierPort`, `AeadCipherPort`), `#[non_exhaustive]` scheme identifiers (`HashScheme`, `SigScheme`, `AeadScheme`), `CoreCryptoError`, and zero-allocation `LMNK-V2-*` canonical transcript helpers (`digest_canonical_container`, `digest_canonical_container_parts`, `encode_canonical_sig_transcript`) directly over `ContainerView::parse_unclassified`. Concrete implementations remain isolated in `platform/crypto`.
 
 ---
 

@@ -1244,7 +1244,11 @@ mod tests {
         .expect("rt");
 
         let mut clean = KernelInput::empty();
-        clean.scope = ScopeFrame::new(0b01, 0, 0);
+        clean.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0,
+            write: 0,
+        });
         clean.observations[0].locality_sig = 0x11_11_11_11;
         clean.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         clean.observations[0].confidence_q7 = 100;

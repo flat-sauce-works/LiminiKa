@@ -12,6 +12,8 @@
 //! - [`vector_scale`]: Single-vector 64-element signed Q0.7/Q0.15 headroom scaler and
 //!   clearance-gated `KernelDecision` bridge (`scale_authorized`).
 //! - [`container`]: Fail-closed 64B-aligned generic binary container codec.
+//! - [`crypto_port`]: Zero-dependency `#![no_std]` slice-based verification ports and canonical
+//!   `LMNK-V2-*` container transcript feeders.
 //! - [`trace_bank`]: Long-term consumptive decay memory bank [`TraceBank`].
 //! - [`bound_bank`]: Multi-axis turn-cadence physical bound bank [`BoundBank`].
 
@@ -29,6 +31,8 @@ pub mod container;
 pub mod crc32;
 /// Pure mathematical 16 KB Slice-by-16 CRC32 lookup table (zero executable functions).
 mod crc32_lut;
+/// Zero-dependency `#![no_std]` slice-based verification ports and canonical transcript feeders.
+pub mod crypto_port;
 /// Single ledger of irreducible `Lv.2` mathematical, structural, and framing invariants.
 pub mod invariants;
 /// Long-term consumptive decay memory bank.
@@ -40,6 +44,7 @@ pub use self::aligned::*;
 pub use self::bound_bank::*;
 pub use self::container::*;
 pub use self::crc32::*;
+pub use self::crypto_port::*;
 pub use self::invariants::*;
 pub use self::trace_bank::*;
 pub use self::vector_scale::*;

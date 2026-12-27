@@ -187,7 +187,7 @@ impl From<StateIoError> for StateStoreError {
 
 /// Encodes [`DormantSpaceState`] into canonical Little-Endian inner `.lmnkl` container bytes sealed
 /// with `CONTAINER_PROFILE_STATE`, `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, zero outer
-/// `timestamp_epoch_sec` (`last_active_unix_sec` lives solely inside `0x0100 SpaceStateMeta`),
+/// `domain_tag == 0` (`last_active_unix_sec` lives solely inside `0x0100 SpaceStateMeta`),
 /// BLAKE3 (`0xFF01`), and optional Ed25519 signature (`0xFF02`) via `cipher` and `signing_key`.
 ///
 /// Monotonically latches `STATE_META_FLAG_EVER_CONFIDENTIAL` whenever `state` carries any
@@ -220,21 +220,6 @@ pub fn encode_lmnkl_with_port(
 
     let sections = [
         SectionInput {
-            kind: SECTION_SPACE_STATE_META,
-            flags: 0,
-            payload: meta_bytes.as_slice(),
-        },
-        SectionInput {
-            kind: SECTION_DORMANT_PULSE,
-            flags: 0,
-            payload: pulse_bytes.as_slice(),
-        },
-        SectionInput {
-            kind: SECTION_KIND_KERNEL_STATE,
-            flags: 0,
-            payload: kstate_bytes.as_slice(),
-        },
-        SectionInput {
             kind: SECTION_KIND_TRACE_BANK,
             flags: 0,
             payload: trace_bytes.as_slice(),
@@ -243,6 +228,21 @@ pub fn encode_lmnkl_with_port(
             kind: SECTION_KIND_BOUND_BANK,
             flags: 0,
             payload: bound_bytes.as_slice(),
+        },
+        SectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            payload: kstate_bytes.as_slice(),
+        },
+        SectionInput {
+            kind: SECTION_SPACE_STATE_META,
+            flags: 0,
+            payload: meta_bytes.as_slice(),
+        },
+        SectionInput {
+            kind: SECTION_DORMANT_PULSE,
+            flags: 0,
+            payload: pulse_bytes.as_slice(),
         },
     ];
     let flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
@@ -271,7 +271,7 @@ pub(crate) fn decode_lmnkl_structural_with_port(
     let _report = verify_container_integrity_with_port(bytes, policy, cipher, sig_port)?;
     let view = ContainerView::parse(bytes)?;
     let hdr = view.header();
-    if hdr.profile_kind != CONTAINER_PROFILE_STATE || hdr.timestamp_epoch_sec != 0 {
+    if hdr.profile_kind != CONTAINER_PROFILE_STATE || hdr.domain_tag != 0 {
         return Err(StateIoError::Container(ContainerError::Corrupted));
     }
     let req_flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
@@ -381,7 +381,7 @@ pub(crate) fn validate_state_load_expectation(
 }
 
 /// Parses and fail-closed verifies an inner `.lmnkl` byte buffer against [`StateLoadExpectation`],
-/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `timestamp_epoch_sec`, schema v1 (`64 B`
+/// enforcing `CONTAINER_PROFILE_STATE`, zero outer `domain_tag`, schema v1 (`64 B`
 /// `0x0100 SpaceStateMeta` with `[u32; 4]` parent epochs + `bound_axis_count` + `15 B` zero
 /// reserved + `64 B` `0x0101 DormantPulse`), 3-section state parity (`KernelState`, `TraceBank`,
 /// `BoundBank`), `topology_crc32`, unused parent-slot zeroes, and irreversible confidential-to-public
@@ -991,21 +991,6 @@ mod tests {
         let valid_bound = encode_bound_bank(&state.bound_bank);
         let smuggled_sections = [
             SectionInput {
-                kind: SECTION_SPACE_STATE_META,
-                flags: 0,
-                payload: &valid_meta,
-            },
-            SectionInput {
-                kind: SECTION_DORMANT_PULSE,
-                flags: 0,
-                payload: &valid_pulse,
-            },
-            SectionInput {
-                kind: SECTION_KIND_KERNEL_STATE,
-                flags: 0,
-                payload: &valid_kstate,
-            },
-            SectionInput {
                 kind: SECTION_KIND_TRACE_BANK,
                 flags: 0,
                 payload: &valid_trace,
@@ -1014,6 +999,21 @@ mod tests {
                 kind: SECTION_KIND_BOUND_BANK,
                 flags: 0,
                 payload: &valid_bound,
+            },
+            SectionInput {
+                kind: SECTION_KIND_KERNEL_STATE,
+                flags: 0,
+                payload: &valid_kstate,
+            },
+            SectionInput {
+                kind: SECTION_SPACE_STATE_META,
+                flags: 0,
+                payload: &valid_meta,
+            },
+            SectionInput {
+                kind: SECTION_DORMANT_PULSE,
+                flags: 0,
+                payload: &valid_pulse,
             },
             SectionInput {
                 kind: 0x0102,
@@ -1094,21 +1094,6 @@ mod tests {
             WallClockSec::ZERO,
             &[
                 SectionInput {
-                    kind: SECTION_SPACE_STATE_META,
-                    flags: 0,
-                    payload: &valid_meta,
-                },
-                SectionInput {
-                    kind: SECTION_DORMANT_PULSE,
-                    flags: 0,
-                    payload: &valid_pulse,
-                },
-                SectionInput {
-                    kind: SECTION_KIND_KERNEL_STATE,
-                    flags: 0,
-                    payload: &mismatch_kstate_bytes,
-                },
-                SectionInput {
                     kind: SECTION_KIND_TRACE_BANK,
                     flags: 0,
                     payload: &valid_trace,
@@ -1117,6 +1102,21 @@ mod tests {
                     kind: SECTION_KIND_BOUND_BANK,
                     flags: 0,
                     payload: &valid_bound,
+                },
+                SectionInput {
+                    kind: SECTION_KIND_KERNEL_STATE,
+                    flags: 0,
+                    payload: &mismatch_kstate_bytes,
+                },
+                SectionInput {
+                    kind: SECTION_SPACE_STATE_META,
+                    flags: 0,
+                    payload: &valid_meta,
+                },
+                SectionInput {
+                    kind: SECTION_DORMANT_PULSE,
+                    flags: 0,
+                    payload: &valid_pulse,
                 },
             ],
             &crypto,

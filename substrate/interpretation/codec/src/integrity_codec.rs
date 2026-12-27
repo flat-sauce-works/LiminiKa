@@ -536,14 +536,14 @@ pub fn seal_container_sections_with_port(
         }
     }
     let algo = HashAlgorithm::Blake3;
-    let timestamp_epoch_sec = timestamp.raw();
+    let domain_tag = timestamp.raw();
     let pseudo_header = ContainerHeader {
         signature: CONTAINER_SIGNATURE,
         version: CONTAINER_FORMAT_VERSION,
         topology_crc32,
         container_flags,
         total_size: 0,
-        timestamp_epoch_sec,
+        domain_tag,
         profile_kind,
         format_minor: 0,
         section_count: sections.len() as u16,
@@ -587,7 +587,7 @@ pub fn seal_container_sections_with_port(
         profile_kind,
         container_flags,
         topology_crc32,
-        timestamp_epoch_sec,
+        domain_tag,
         &all_sections,
         &mut out,
     )?;

@@ -33,7 +33,7 @@ use liminika_liminal::{
     LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, PULSE_FLAG_FAULT, PathBound, PolicyTag,
     PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
-    TemporalKind, pack_pulse_state,
+    ScopeMasks, TemporalKind, pack_pulse_state,
 };
 use liminika_runtime::{
     AxisTelemetrySource, ChildFrame, FrameBoundary, OverlaySpawnRequest, ParentFrame, RecallQuery,
@@ -271,7 +271,11 @@ fn mint_real_commit_clearance_at(
     let mut st = KernelState::new(0, 0);
     st.epoch_id = LogicalEpoch::new(target_epoch.raw().saturating_sub(1));
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b11, 0b11, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     for obs in inp.observations.iter_mut().take(2) {
         *obs = PortObservation {
             locality_sig: 0x5566_7788,
@@ -288,7 +292,11 @@ fn mint_real_commit_clearance_at(
 
 fn make_exterior_input(sig: u32, confined: bool) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b11, 0b11, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     inp.load_sample_q15 = 4_096;
     inp.observations[0] = PortObservation {
         locality_sig: sig,

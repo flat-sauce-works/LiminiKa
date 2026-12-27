@@ -256,7 +256,7 @@ mod tests {
         AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
         POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
         PORT_OBS_FLAG_TIMELESS_SOURCE, PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY,
-        RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+        RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
     };
 
     fn sidecar_topology() -> SpaceTopology {
@@ -326,7 +326,11 @@ mod tests {
         // 1. Nominal stationary turn -> nominal_bypass = true, minimal context, no deep steering.
         let mut st_nom = KernelState::new(4_000, 0);
         let mut in_nom = KernelInput::empty();
-        in_nom.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
+        in_nom.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 1,
+            read: (1 << 0) | (1 << 1),
+            write: 0,
+        });
         in_nom.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_nom.observations[1] = obs(LACUNA_CODE_INTERIOR, sig, 64, 0);
         let dec_nom = step_kernel(&topo, &sidecar_policy(sig, 0), &mut st_nom, &in_nom);
@@ -342,7 +346,11 @@ mod tests {
         // 2. UnobservedGap -> focal temporal port unobserved -> non-nominal + UnobservedGap.
         let mut st_gap = KernelState::new(4_000, 0);
         let mut in_gap = KernelInput::empty();
-        in_gap.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
+        in_gap.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 1,
+            read: (1 << 0) | (1 << 1),
+            write: 0,
+        });
         in_gap.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         let single_lane_policy = sidecar_policy(sig, 0);
         let dec_gap = step_kernel(&topo, &single_lane_policy, &mut st_gap, &in_gap);
@@ -367,7 +375,11 @@ mod tests {
         // 4. TemporalTimeless tension -> temporal exterior conflicts with timeless anchor.
         let mut st_tt = KernelState::new(4_000, 0);
         let mut in_tt = KernelInput::empty();
-        in_tt.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
+        in_tt.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 1,
+            read: (1 << 0) | (1 << 1) | (1 << 4),
+            write: 0,
+        });
         in_tt.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_tt.observations[1] = obs(LACUNA_CODE_EXTERIOR, 0xAAAA_BBBB, 90, 48);
         let mut tl4 = obs(LACUNA_CODE_INTERIOR, 0x5555_CCCC, Q7_MAX, 0);
@@ -382,7 +394,11 @@ mod tests {
         // 5. InterTimeless tension -> two opposing timeless anchors mismatch.
         let mut st_it = KernelState::new(4_000, 0);
         let mut in_it = in_tt;
-        in_it.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5), 0);
+        in_it.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 1,
+            read: (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5),
+            write: 0,
+        });
         let mut tl5 = obs(LACUNA_CODE_EXTERIOR, 0x9999_DDDD, Q7_MAX, 64);
         tl5.obs_flags = PORT_OBS_FLAG_TIMELESS_SOURCE;
         in_it.observations[5] = tl5;
@@ -396,7 +412,11 @@ mod tests {
         // 6. PolicyVeto (TAINTED_EGRESS_TRIAD) -> containment_required = true, steering forbidden.
         let mut st_veto = KernelState::new(4_000, 0);
         let mut in_veto = KernelInput::empty();
-        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3);
+        in_veto.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1 << 1,
+            read: (1 << 0) | (1 << 1) | (1 << 2),
+            write: 1 << 3,
+        });
         in_veto.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_veto.observations[1] = obs(LACUNA_CODE_EXTERIOR, sig, 90, 20);
         in_veto.observations[2] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);

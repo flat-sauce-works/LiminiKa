@@ -1537,7 +1537,11 @@ mod tests {
             let mut state = liminika_kernel::KernelState::new(0, 0);
             state.epoch_id = liminika_liminal::LogicalEpoch::new(epoch.wrapping_sub(1));
             let mut input = liminika_kernel::KernelInput::empty();
-            input.scope = liminika_liminal::ScopeFrame::new(0b11, 0b11, 0);
+            input.scope = liminika_liminal::ScopeFrame::from_masks(liminika_liminal::ScopeMasks {
+                focal: 0b11,
+                read: 0b11,
+                write: 0,
+            });
             input.observations[0] = liminika_liminal::PortObservation {
                 locality_sig: 0x1122_3344,
                 lacuna_code: liminika_liminal::LACUNA_CODE_EXTERIOR,

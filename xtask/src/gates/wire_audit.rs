@@ -24,9 +24,9 @@ use std::path::Path;
 
 use crate::envelope::{
     C_ABI_HEADER_REL_PATH, C_ABI_SMOKE_TEST_REL_PATH, C_TYPES_HEADER_REL_PATH,
-    CALLER_OR_SPEC_ONLY_FLAGS, LIVE_RESERVED_NAMED_OUTPUT_FIELDS, MONITORED_C_ERR_EXCLUSIONS,
-    MONITORED_FLAG_PREFIXES, MONITORED_WIRE_PODS, MonitoredCErrExclusion, MonitoredWirePod,
-    PodDirection, WIRE_FLAG_LEDGER_FILES,
+    CALLER_OR_SPEC_ONLY_FLAGS, MONITORED_C_ERR_EXCLUSIONS, MONITORED_FLAG_PREFIXES,
+    MONITORED_WIRE_PODS, MonitoredCErrExclusion, MonitoredWirePod, PodDirection,
+    WIRE_FLAG_LEDGER_FILES,
 };
 #[cfg(test)]
 use crate::scanner::ParsedRustFile;
@@ -377,10 +377,7 @@ pub fn classify_pod_fields(spec: MonitoredWirePod, raw_fields: Vec<String>) -> R
         if field == "struct_size" {
             continue;
         }
-        let is_live_reserved_output = LIVE_RESERVED_NAMED_OUTPUT_FIELDS
-            .iter()
-            .any(|&(s, f)| s == spec.rust_name && f == field.as_str());
-        if !is_live_reserved_output && field.contains("reserved") {
+        if field.contains("reserved") {
             if spec.check_reserved_tests {
                 reserved_fields.push(field);
             }

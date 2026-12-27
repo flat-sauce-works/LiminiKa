@@ -26,7 +26,8 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
-    PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks,
+    TagClause,
 };
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
@@ -358,7 +359,11 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     .expect("runtime1");
     let telemetry = StaticTelemetrySource::new([5_000, 4_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
     let mut budget = StepBudget::new(2);

@@ -73,18 +73,6 @@ impl ScopeFrame {
         }
     }
 
-    /// Legacy positional constructor retained for compatibility; production workspace code must
-    /// construct [`ScopeFrame`] via [`Self::from_masks`] with named [`ScopeMasks`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn new(focal_mask: u16, read_mask: u16, write_mask: u16) -> Self {
-        Self::from_masks(ScopeMasks {
-            focal: focal_mask,
-            read: read_mask,
-            write: write_mask,
-        })
-    }
-
     /// Returns the union of all participating ports (`focal_mask | read_mask | write_mask`).
     #[inline(always)]
     #[must_use]
@@ -454,13 +442,13 @@ mod tests {
         let mut bad_restrict = obs;
         bad_restrict.restrict_mask = 0x80;
         assert!(bad_restrict.is_fault());
-        // Excised bit 3 (former immutable) and policy_tag bits 4..=5 fail closed.
-        let mut bad_res_b3 = obs;
-        bad_res_b3.restrict_mask = 1 << 3;
-        assert!(bad_res_b3.is_fault());
-        let mut bad_tag_b4 = obs;
-        bad_tag_b4.policy_tag = 1 << 4;
-        assert!(bad_tag_b4.is_fault());
+        // Reserved restrict_mask bit 4 and policy_tag bits 6..=7 fail closed.
+        let mut bad_res_b4 = obs;
+        bad_res_b4.restrict_mask = 1 << 4;
+        assert!(bad_res_b4.is_fault());
+        let mut bad_tag_b6 = obs;
+        bad_tag_b6.policy_tag = 1 << 6;
+        assert!(bad_tag_b6.is_fault());
 
         pulse.taint_restrict_mask |= RESTRICT_PINNED;
         pulse.pulse_flags |= PULSE_FLAG_FAULT;
@@ -516,7 +504,11 @@ mod tests {
         let mut tags = [PolicyTag::NONE; MAX_PORTS];
         tags[0] = PolicyTag::new(POLICY_TAG_LOCAL_ONLY);
         tags[2] = PolicyTag::new(POLICY_TAG_EGRESS_SINK);
-        let scope = ScopeFrame::new(1, 0b01, 0b100);
+        let scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 1,
+            read: 0b01,
+            write: 0b100,
+        });
         assert!(scope.blocks_write_egress(&restricts, &tags));
     }
 }

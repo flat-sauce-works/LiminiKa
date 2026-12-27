@@ -328,7 +328,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         hits.lmnkl_bitrot_all_bytes += 1;
     }
 
-    // 5. Non-zero outer `timestamp_epoch_sec` and wrong `profile_kind` on inner `.lmnkl` fail closed.
+    // 5. Non-zero outer `domain_tag` and wrong `profile_kind` on inner `.lmnkl` fail closed.
     let bad_ts_lmnkl = seal_container_sections(
         CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,

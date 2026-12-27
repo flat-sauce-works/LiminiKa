@@ -193,6 +193,8 @@ impl fmt::Display for ShadowError {
     }
 }
 
+impl core::error::Error for ShadowError {}
+
 /// Outcome status of a strict width-4 `Shadow` convergence step.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

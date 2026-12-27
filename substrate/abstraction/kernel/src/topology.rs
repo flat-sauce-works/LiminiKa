@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+use core::fmt;
 use core::mem::{align_of, size_of};
 
 use liminika_liminal::{
@@ -93,13 +94,37 @@ pub enum TopologyError {
     PinnedMaskMismatch = TOPOLOGY_ERR_PINNED_MISMATCH,
 }
 
+impl fmt::Display for TopologyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match *self {
+            Self::InvalidPortCount => {
+                "topology port_count exceeded MAX_PORTS or mismatched valid_port_mask"
+            }
+            Self::InvalidLaneCount => "topology lane_count exceeded MAX_LANES",
+            Self::UnknownFlags => {
+                "topology carries unknown flag, role, restriction, or non-zero reserved bits"
+            }
+            Self::InvalidClause => "topology policy or tag TCAM clause is invalid",
+            Self::InvalidLaneMask => {
+                "topology lane mask references invalid ports or required_mask outside port_mask"
+            }
+            Self::PinnedMaskMismatch => {
+                "topology pinned_port_mask disagreed with port RESTRICT_PINNED flags"
+            }
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for TopologyError {}
+
 /// Compact 4-byte (`#[repr(C)]`) immutable descriptor for one port in a 16-port flat topology.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PortSpec {
     /// Static 8-bit [`PolicyTag`] bitset attached to this port.
     pub policy_tag: PolicyTag,
-    /// Static 5-bit `RESTRICT_*` confinement mask.
+    /// Static 4-bit `RESTRICT_*` confinement mask.
     pub restrict_mask: u8,
     /// Bitwise OR of `PORT_ROLE_*` structural roles.
     pub role_flags: u8,

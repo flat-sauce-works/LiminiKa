@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/tests/ffi_abi_diff.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic differential verifier for `INV-17` (all 18 `0x0000_0A00` C-ABI exports vs safe
+//! Deterministic differential verifier for `INV-17` (all 18 `0x0000_0B00` C-ABI exports vs safe
 //! Rust bit-exact parity + adversarial pointer/size/alignment/overlap/uninit Miri stress).
 //!
 //! Supports `LMNK_DIFF_SEED=0x...` for single-seed counterexample replay and `LMNK_DIFF_ITERS=<n>`
@@ -33,7 +33,7 @@ use liminika_liminal::{
     REJECT_CODE_VETO_UNDEFINED, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, RejectFilter,
     SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
     SHADOW_BRANCH_KNOWN_FLAGS, SHADOW_NO_SELECTION, SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY,
-    ScopeFrame, ShadowBranch, TagClause,
+    ScopeFrame, ScopeMasks, ShadowBranch, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -274,11 +274,11 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     };
 
     let mut rust_input = KernelInput::empty();
-    rust_input.scope = ScopeFrame::new(
-        ((rng.next_u32() & 0x07) | 1) as u16,
-        ((rng.next_u32() & 0x07) | 1) as u16,
-        (rng.next_u32() & 0x07) as u16,
-    );
+    rust_input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: ((rng.next_u32() & 0x07) | 1) as u16,
+        read: ((rng.next_u32() & 0x07) | 1) as u16,
+        write: (rng.next_u32() & 0x07) as u16,
+    });
     rust_input.load_sample_q15 = (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16;
     rust_input.external_fault = rng.next_u32().is_multiple_of(11);
     for obs in rust_input.observations.iter_mut().take(3) {
@@ -393,7 +393,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(ffi_dec.reserved_tail, 0);
     hits.kernel_step_ok += 1;
 
-    // 2b. Default public evaluation + 64B Lacuna rule-table exports (4 new 0x0000_0A00 exports).
+    // 2b. Default public evaluation + 64B Lacuna rule-table exports (`0x0000_0B00` exports).
     let lanes4 = Lanes4::from_all_lanes([
         Lacuna::from_code((rng.next_u32() & 0x03) as u8),
         Lacuna::from_code((rng.next_u32() & 0x03) as u8),
@@ -696,7 +696,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         topology_crc32: sig,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
-        timestamp_epoch_sec: 1_700_000_000 + iter as u64,
+        domain_tag: 1_700_000_000 + iter as u64,
         reserved_tail: 0,
     };
     let req_len = required_container_len(&rust_secs).unwrap();
@@ -705,7 +705,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         wp.profile_kind,
         cflags,
         wp.topology_crc32,
-        wp.timestamp_epoch_sec,
+        wp.domain_tag,
         &rust_secs,
         &mut rust_buf,
     )
@@ -743,11 +743,10 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(rep.profile_kind, rh.profile_kind);
     assert_eq!(rep.format_minor, rh.format_minor);
     assert_eq!(rep.total_size, rh.total_size);
-    assert_eq!(rep.timestamp_epoch_sec, rh.timestamp_epoch_sec);
+    assert_eq!(rep.domain_tag, rh.domain_tag);
     assert_eq!(rep.header_crc32, rh.header_crc32);
     assert_eq!(rep.section_table_crc32, rh.section_table_crc32);
     assert_eq!(rep.section_count, rh.section_count);
-    assert_eq!(rep.header_reserved, rh.header_reserved);
     assert_eq!(
         rep.is_local,
         u8::from((rh.container_flags & CONTAINER_FLAG_LOCAL) != 0)
@@ -756,7 +755,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         rep.is_portable,
         u8::from((rh.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0)
     );
-    assert_eq!(rep.reserved, [0; 2]);
+    assert_eq!(rep.reserved, [0; 4]);
     assert_eq!(rep.reserved_tail, 0);
 
     let mut view = LmnkContainerSectionView {

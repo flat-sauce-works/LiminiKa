@@ -12,7 +12,7 @@ mod common;
 use liminika_kernel::{KernelInput, StepBudget};
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks,
 };
 use liminika_platform_crypto::{SigningKeyPair, verify_lmnkp};
 use liminika_runtime::{
@@ -87,7 +87,11 @@ space portable_branch {
 
     // World B drives heavy confined deviation turns + spawns & steps unpromoted ephemeral overlays.
     let mut sec_inp = KernelInput::empty();
-    sec_inp.scope = ScopeFrame::new(0b011, 0b011, 0);
+    sec_inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b011,
+        read: 0b011,
+        write: 0,
+    });
     sec_inp.observations[0].locality_sig = OVERLAY_SECRET_CANARY_SIG;
     sec_inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     sec_inp.observations[0].confidence_q7 = 100;

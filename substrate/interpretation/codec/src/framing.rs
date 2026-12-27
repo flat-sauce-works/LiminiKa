@@ -26,7 +26,10 @@
 
 use std::fmt;
 
-use liminika_core::{SECTION_KIND_CONTENT_HASH, SECTION_KIND_SIGNATURE};
+pub use liminika_core::{
+    HASH_SCHEME_BLAKE3, HashScheme, MAX_HASH_BYTES, MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES,
+    SIG_SCHEME_ED25519, SigScheme,
+};
 use liminika_liminal::{Clearance, Lacuna, Observed, Unclassified};
 
 /// Fixed byte size of the canonical [`CryptoEnvelopeHeader`] (`8 B`).
@@ -34,21 +37,6 @@ pub const CRYPTO_ENVELOPE_HEADER_BYTES: usize = 8;
 
 /// Active [`CryptoEnvelopeHeader`] wire version (`1`).
 pub const CRYPTO_ENVELOPE_VERSION_V1: u8 = 1;
-
-/// Canonical hash scheme code for BLAKE3 (`1`; `2..=0x7F` future official, `0x80..=0xFF` fork).
-pub const HASH_SCHEME_BLAKE3: u8 = 1;
-
-/// Canonical signature scheme code for Ed25519 (`1`; `2..=0x7F` future official, `0x80..=0xFF` fork).
-pub const SIG_SCHEME_ED25519: u8 = 1;
-
-/// Hard upper bound on any hash digest payload carried in [`CryptoEnvelopeHeader`] (`128 B`).
-pub const MAX_HASH_BYTES: usize = 128;
-
-/// Hard upper bound on any detached signature payload (`4,691 B`, post-quantum ML-DSA-87 ready).
-pub const MAX_SIGNATURE_BYTES: usize = 4_691;
-
-/// Hard upper bound on any verifying public key payload (`2,592 B`, post-quantum ML-DSA-87 ready).
-pub const MAX_PUBLIC_KEY_BYTES: usize = 2_592;
 
 /// Hard upper bound on self-framed sealed AEAD outer headers (`LMSL` / `LMR2`, `8,192 B`).
 pub const MAX_SEAL_HEADER_BYTES: usize = 8_192;
@@ -65,148 +53,6 @@ pub const ARCHIVE_ENTRY_HASH: &str = "integrity.lmnkhash";
 
 /// Canonical `.lmnkp` archive entry name carrying the `8 B`-enveloped signature (`72 B` Ed25519).
 pub const ARCHIVE_ENTRY_SIGNATURE: &str = "signature.lmnksig";
-
-/// Audited cryptographic hash scheme identifier (`Copy`, `#[repr(u8)]`).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum HashScheme {
-    /// Canonical BLAKE3 256-bit digest (`scheme_id = 1`, `32 B` payload, `40 B` envelope).
-    #[default]
-    Blake3 = HASH_SCHEME_BLAKE3,
-}
-
-impl HashScheme {
-    /// Returns the wire `scheme_id` byte (`1`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-
-    /// Maps a wire `scheme_id` byte to an active audited [`HashScheme`] (`1` only).
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            HASH_SCHEME_BLAKE3 => Some(Self::Blake3),
-            _ => None,
-        }
-    }
-
-    /// Exact raw digest payload byte length for this scheme (`32`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn digest_len(self) -> usize {
-        match self {
-            Self::Blake3 => 32,
-        }
-    }
-
-    /// Returns the paired `Lv.2` security section ID (`0xFF01`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn section_kind(self) -> u16 {
-        match self {
-            Self::Blake3 => SECTION_KIND_CONTENT_HASH,
-        }
-    }
-
-    /// Returns the canonical `.lmnkp` archive integrity entry name (`"integrity.lmnkhash"`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn archive_entry_name(self) -> &'static str {
-        match self {
-            Self::Blake3 => ARCHIVE_ENTRY_HASH,
-        }
-    }
-}
-
-impl fmt::Display for HashScheme {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Blake3 => f.write_str("blake3"),
-        }
-    }
-}
-
-/// Audited cryptographic signature scheme identifier (`Copy`, `#[repr(u8)]`).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SigScheme {
-    /// Canonical strict Ed25519 signature (`scheme_id = 1`, `64 B` signature, `32 B` public key).
-    #[default]
-    Ed25519 = SIG_SCHEME_ED25519,
-}
-
-impl SigScheme {
-    /// Returns the wire `scheme_id` byte (`1`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-
-    /// Returns the wire `scheme_id` promoted to `u16` for transcript binding.
-    #[inline(always)]
-    #[must_use]
-    pub const fn code_u16(self) -> u16 {
-        self as u16
-    }
-
-    /// Maps a wire `scheme_id` byte to an active audited [`SigScheme`] (`1` only).
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            SIG_SCHEME_ED25519 => Some(Self::Ed25519),
-            _ => None,
-        }
-    }
-
-    /// Exact raw signature byte length for this scheme (`64`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn signature_len(self) -> usize {
-        match self {
-            Self::Ed25519 => 64,
-        }
-    }
-
-    /// Exact raw verifying public key byte length for this scheme (`32`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn public_key_len(self) -> usize {
-        match self {
-            Self::Ed25519 => 32,
-        }
-    }
-
-    /// Returns the paired `Lv.2` security section ID (`0xFF02`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn section_kind(self) -> u16 {
-        match self {
-            Self::Ed25519 => SECTION_KIND_SIGNATURE,
-        }
-    }
-
-    /// Returns the canonical `.lmnkp` archive signature entry name (`"signature.lmnksig"`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn archive_entry_name(self) -> &'static str {
-        match self {
-            Self::Ed25519 => ARCHIVE_ENTRY_SIGNATURE,
-        }
-    }
-}
-
-impl fmt::Display for SigScheme {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ed25519 => f.write_str("ed25519"),
-        }
-    }
-}
 
 /// Discriminator selecting hash vs. signature rules in [`classify_crypto_envelope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

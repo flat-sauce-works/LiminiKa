@@ -568,7 +568,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     inv! {
         "INV-17", "ffi-c-abi-parity",
-        "C11/C++20 C-ABI (0x0000_0A00) Rust Parity & UB Freedom", "Lv.3 FFI + C/C++",
+        "C11/C++20 C-ABI (0x0000_0B00) Rust Parity & UB Freedom", "Lv.3 FFI + C/C++",
         Physical / R2Physical, CiAndFuzz, [C, NA, C, C, C, C],
         "C/C++ header layout drifts from Rust ABI, FFI decision diverges from Rust kernel, or sanitizer/CTest fails.",
         [

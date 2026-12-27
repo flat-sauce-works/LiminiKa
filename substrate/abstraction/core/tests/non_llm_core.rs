@@ -21,7 +21,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
     POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    RESTRICT_PINNED, ScopeFrame, TagClause,
+    RESTRICT_PINNED, ScopeFrame, ScopeMasks, TagClause,
 };
 
 #[test]
@@ -73,7 +73,11 @@ fn test1_kernel_to_scaler_nominal_skip_zero_veto_leakage_and_monotonic_scaling()
     // 1. Nominal turn triggers early return -> composer skips completely (`None`).
     let mut nominal_state = KernelState::new(4_096, 0);
     let mut nominal_in = KernelInput::empty();
-    nominal_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 3);
+    nominal_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1 << 3,
+        read: 1 << 3,
+        write: 1 << 3,
+    });
     nominal_in.load_sample_q15 = 4_096;
     nominal_in.lane_scores_q7 = [80, 0, 0, 0, 0, 0, 0, 0];
     nominal_in.observations[3].lacuna_code = Lacuna::Interior.code();
@@ -86,7 +90,11 @@ fn test1_kernel_to_scaler_nominal_skip_zero_veto_leakage_and_monotonic_scaling()
     //    is legally adopted as the single best safe lane -> composed output must equal +40 (0-bit leak).
     let mut state = KernelState::new(4_096, 0);
     let mut attack_in = KernelInput::empty();
-    attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3);
+    attack_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1 << 0,
+        read: (1 << 0) | (1 << 1),
+        write: 1 << 3,
+    });
     attack_in.load_sample_q15 = 6_000;
     attack_in.lane_scores_q7 = [30, 15, 20, 0, 0, 0, 0, 0];
     attack_in.observations[0].lacuna_code = Lacuna::Interior.code();
@@ -116,7 +124,11 @@ fn test1_kernel_to_scaler_nominal_skip_zero_veto_leakage_and_monotonic_scaling()
     // 2B. Clean verified junction turn mints Action clearance and authorizes `scale_authorized`.
     let mut clean_state = KernelState::new(4_096, 0);
     let mut clean_in = KernelInput::empty();
-    clean_in.scope = ScopeFrame::new(1 << 3, (1 << 0) | (1 << 3), 1 << 3);
+    clean_in.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 1 << 3,
+        read: (1 << 0) | (1 << 3),
+        write: 1 << 3,
+    });
     clean_in.load_sample_q15 = 4_096;
     clean_in.observations[0].lacuna_code = Lacuna::Exterior.code();
     clean_in.observations[0].confidence_q7 = 90;
@@ -273,7 +285,7 @@ fn test3_reserved_section_kinds_rejected_and_three_section_reversible_paging() {
     assert!(is_valid_section_kind(1));
     assert!(is_valid_section_kind(2));
     assert!(is_valid_section_kind(3));
-    assert!(!is_valid_section_kind(4));
+    assert!(is_valid_section_kind(4));
     assert!(!is_valid_section_kind(5));
     assert!(!is_valid_section_kind(6));
 
@@ -306,7 +318,11 @@ fn test3_reserved_section_kinds_rejected_and_three_section_reversible_paging() {
     // 1. Run all three state sections into non-trivial active states.
     let mut kstate_live = KernelState::new(8_000, 2);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b10, 0b11, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b10,
+        read: 0b11,
+        write: 0,
+    });
     input.load_sample_q15 = 30_000;
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;

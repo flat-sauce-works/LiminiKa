@@ -5,7 +5,7 @@
 //! `0` external deps, WASM-compatible):
 //! - Naturally 8-byte-aligned `64 B` [`ShadowTraceRecord`] (zero implicit padding, strict
 //!   `diverged_parent_slot` discriminator preventing `SpaceId(0)` ambiguity).
-//! - Layer-local `LMNK` (`CONTAINER_PROFILE_TRACE = 3`, `timestamp_epoch_sec == 0`, BLAKE3
+//! - Layer-local `LMNK` (`CONTAINER_PROFILE_TRACE = 3`, `domain_tag == 0`, BLAKE3
 //!   `0xFF01`) Level-1 skeleton trace & ingress codec (`0x0400` / `0x0401` / `0x0402` / optional
 //!   `0x0403`).
 //!
@@ -680,7 +680,7 @@ pub struct Level1TraceBundle {
 
 /// Encodes a public [`Level1TraceBundle`] (`0x0400..=0x0402`, zero `PublicShadow` entries) into
 /// a BLAKE3-sealed `LMNK` container (`CONTAINER_PROFILE_TRACE = 3`, `CONTAINER_FLAG_SNAPSHOT`,
-/// `timestamp_epoch_sec == 0`).
+/// `domain_tag == 0`).
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] if ceilings, record validation, or `0x0402`<->`0x0403` bijection
@@ -837,7 +837,7 @@ pub fn decode_level1_shadow_trace_container(
     let view = ContainerView::parse(bytes).map_err(|_| TraceCodecError::InvalidContainer)?;
     let ch = view.header();
     if ch.profile_kind != CONTAINER_PROFILE_TRACE
-        || ch.timestamp_epoch_sec != 0
+        || ch.domain_tag != 0
         || (ch.container_flags & CONTAINER_FLAG_LOCAL) != 0
         || (ch.container_flags & CONTAINER_FLAG_SNAPSHOT) == 0
     {

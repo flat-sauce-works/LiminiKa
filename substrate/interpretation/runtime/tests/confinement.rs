@@ -18,7 +18,8 @@ use liminika_kernel::{
 use liminika_liminal::{
     BoundaryPulse, Clearance, Commit, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_OBSERVED, PULSE_FLAG_TIMELESS, PolicyTag,
-    PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, TemporalKind,
+    PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks,
+    TemporalKind,
 };
 use liminika_runtime::{
     AbsenceClockMode, AxisTelemetrySource, BroadcastError, BroadcastProfile, DecayUnitSec,
@@ -138,7 +139,11 @@ fn build_blueprint(root_name: &str, include_confined: bool) -> GraphBlueprint {
 
 fn public_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     inp.observations[0] = PortObservation {
         locality_sig: sig,
         lacuna_code: LACUNA_CODE_INTERIOR,
@@ -150,7 +155,11 @@ fn public_input(sig: u32) -> KernelInput {
 
 fn confined_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b01,
+        read: 0b01,
+        write: 0,
+    });
     inp.observations[0] = PortObservation {
         locality_sig: sig,
         lacuna_code: LACUNA_CODE_EXTERIOR,
@@ -181,7 +190,11 @@ fn mint_commit(epoch: LogicalEpoch) -> Clearance<Commit, JunctionMatchInfo> {
     let mut state = KernelState::new(0, 0);
     state.epoch_id = LogicalEpoch::new(epoch.raw().wrapping_sub(1));
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
     input.observations[0] = PortObservation {
         locality_sig: 0x1122_3344,
         lacuna_code: LACUNA_CODE_EXTERIOR,

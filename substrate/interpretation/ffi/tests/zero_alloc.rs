@@ -25,7 +25,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LacunaRuleTable, POLICY_TAG_PINNED_GUARD,
     PolicyTag, PortObservation, RESTRICT_PINNED, SHADOW_BRANCH_FLAG_CONFINED,
-    SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, TagClause,
+    SHADOW_ZONE_PUBLIC_ONLY, ScopeFrame, ScopeMasks, TagClause,
 };
 
 thread_local! {
@@ -122,7 +122,11 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     obs[0].confidence_q7 = 100;
     let step_params = LmnkKernelStepParams {
         struct_size: size_of::<LmnkKernelStepParams>() as u32,
-        scope: ScopeFrame::new(0b01, 0b01, 0b10),
+        scope: ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0b10,
+        }),
         observations: obs,
         load_sample_q15: 8_192,
         external_fault: 0,
@@ -262,7 +266,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         topology_crc32: 0x1234_5678,
         profile_kind: CONTAINER_PROFILE_STATE,
         format_minor: 0,
-        timestamp_epoch_sec: 1_700_000_000,
+        domain_tag: 1_700_000_000,
         reserved_tail: 0,
     };
     let mut cbuf = [0u8; 512];
@@ -400,7 +404,7 @@ fn all_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
             &mut written,
         )
     };
-    // SAFETY: Testing fail-closed NULL on new `0x0000_0A00` exports.
+    // SAFETY: Testing fail-closed NULL on `0x0000_0B00` exports.
     let e_pub = unsafe { lmnk_eval_public_default(ptr::null(), &mut pub_pulse) };
     // SAFETY: Testing fail-closed inactive-lane rejection.
     let e_te = unsafe {

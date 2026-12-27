@@ -376,7 +376,7 @@ mod tests {
     use crate::topology::{LaneSpec, PortSpec};
     use liminika_liminal::{
         POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-        TagClause,
+        ScopeMasks, TagClause,
     };
 
     fn build_ctx<'a>(
@@ -427,7 +427,11 @@ mod tests {
         let zero_boost = [0u8; MAX_LANES];
         let clauses = ActiveClauseMasks::scan(&topo);
         let ctx = build_ctx(
-            ScopeFrame::new(1, 0b11, 0),
+            ScopeFrame::from_masks(ScopeMasks {
+                focal: 1,
+                read: 0b11,
+                write: 0,
+            }),
             0b111,
             &tags,
             &restricts,
@@ -464,7 +468,11 @@ mod tests {
         let zero = [0u8; MAX_LANES];
         let clauses = ActiveClauseMasks::scan(&topo);
         let ctx = build_ctx(
-            ScopeFrame::new(1 << 0, 1 << 0, 1 << 1),
+            ScopeFrame::from_masks(ScopeMasks {
+                focal: 1 << 0,
+                read: 1 << 0,
+                write: 1 << 1,
+            }),
             0b11,
             &tags,
             &restricts,
@@ -496,7 +504,11 @@ mod tests {
         let zero = [0u8; MAX_LANES];
         let clauses = ActiveClauseMasks::scan(&topo);
         let ctx = build_ctx(
-            ScopeFrame::new(1 << 0, 0b11, 0),
+            ScopeFrame::from_masks(ScopeMasks {
+                focal: 1 << 0,
+                read: 0b11,
+                write: 0,
+            }),
             0b11,
             &tags,
             &restricts,
@@ -530,7 +542,11 @@ mod tests {
 
         let boost_bypass_wins = [127, 0, 0, 0, 0, 0, 0, 0];
         let ctx1 = build_ctx(
-            ScopeFrame::new(0b001, 0b011, 0),
+            ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b001,
+                read: 0b011,
+                write: 0,
+            }),
             0b011,
             &tags,
             &restricts,
@@ -545,7 +561,11 @@ mod tests {
 
         let boost_tie = [16, 0, 0, 0, 0, 0, 0, 0];
         let ctx2 = build_ctx(
-            ScopeFrame::new(0b001, 0b011, 0),
+            ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b001,
+                read: 0b011,
+                write: 0,
+            }),
             0b011,
             &tags,
             &restricts,
