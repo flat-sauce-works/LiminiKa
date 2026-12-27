@@ -22,6 +22,7 @@
   "whitebear_negation_markers": {
     "en": [
       "not ",
+      "no ",
       "without ",
       "excluding ",
       "exclude ",
@@ -561,7 +562,7 @@
               "脱皮",
               "変温動物",
               "テラリウム",
-              "飼育",
+              "飼育管理",
               "野生個体",
               "生態保全"
             ],

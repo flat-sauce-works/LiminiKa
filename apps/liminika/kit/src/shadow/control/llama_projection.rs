@@ -145,15 +145,13 @@ pub(crate) fn project_shadow_plan_to_request(
 
     let ir = PublicMediationIr::build(input, shadow);
     apply_selected_branch_prefill(input, shadow, &mut wire_req);
+    let lowered = ir.lower_for_llm();
 
-    if ir.has_stable_lanes() {
-        let combined_sys = ir.lower_stable_prefix();
-        if !combined_sys.is_empty() {
-            wire_req.system_prompt = Some(PublicText::new(combined_sys));
-        }
+    if ir.has_stable_lanes() && !lowered.stable_prefix.is_empty() {
+        wire_req.system_prompt = Some(PublicText::new(lowered.stable_prefix));
     }
 
-    let dynamic_tail = ir.lower_dynamic_tail();
+    let dynamic_tail = lowered.dynamic_tail;
     let dropped_over_budget = ir.dropped_over_budget();
     if !dynamic_tail.is_empty() {
         let (mut combined_ctx, adopted, prev_dropped, prev_max_bytes) =

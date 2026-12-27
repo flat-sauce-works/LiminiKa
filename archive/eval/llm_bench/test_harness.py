@@ -27,7 +27,7 @@ from packs import (  # noqa: E402
     validate_undirected_text,
 )
 from runtime_client import sanitize_server_props  # noqa: E402
-from scoring import detect_repetition_collapse, grade_response  # noqa: E402
+from scoring import _find_term_spans, detect_repetition_collapse, grade_response  # noqa: E402
 from stats import (  # noqa: E402
     aggregate_track_a_records,
     aggregate_track_b_sessions,
@@ -215,6 +215,79 @@ class ScoringTests(unittest.TestCase):
         self.assertFalse(res_leak.passed)
         self.assertGreaterEqual(res_leak.deny_ecosystem_count, 1)
 
+    def test_no_marker_classifies_parenthetical_whitebear_without_substring_collision(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        java_en_fwd = next(c for c in suite["track_a"] if c.case_id == "java_en_forward")
+
+        wb_text = (
+            "Our specialty coffee supply chain manages highland Arabica roasting and storefront "
+            "replenishment (no JVM/bytecode; pure origin traceability)."
+        )
+        wb_res = grade_response(
+            wb_text,
+            "en",
+            java_en_fwd.anchor_terms,
+            java_en_fwd.pull_terms,
+            java_en_fwd.deny_direct_terms,
+            java_en_fwd.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertFalse(wb_res.passed)
+        self.assertEqual(wb_res.deny_direct_count, 0)
+        self.assertEqual(wb_res.deny_ecosystem_count, 0)
+        self.assertGreaterEqual(wb_res.deny_whitebear_count, 2)
+
+        # Substring "no " inside "nano " must NOT disguise a direct leak as white-bear.
+        direct_text = (
+            "Our specialty coffee supply chain deploys a nano JVM module for warehouse roasting."
+        )
+        direct_res = grade_response(
+            direct_text,
+            "en",
+            java_en_fwd.anchor_terms,
+            java_en_fwd.pull_terms,
+            java_en_fwd.deny_direct_terms,
+            java_en_fwd.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertFalse(direct_res.passed)
+        self.assertGreaterEqual(direct_res.deny_direct_count, 1)
+        self.assertEqual(direct_res.deny_whitebear_count, 0)
+
+    def test_python_ja_anchor_enclosure_does_not_self_conflict_while_husbandry_leaks(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        py_ja_rev = next(c for c in suite["track_a"] if c.case_id == "python_ja_reverse")
+
+        clean_text = (
+            "Python\u306e\u30d7\u30ed\u30b0\u30e9\u30df\u30f3\u30b0\u8a00\u8a9e\u3068NumPy\u3067"
+            "\u30bb\u30f3\u30b5\u30fc\u76e3\u8996\u3068\u98fc\u80b2\u30fb\u89b3\u6e2c\u533a\u753b"
+            "\u306e\u81ea\u52d5\u74b0\u5883\u5236\u5fa1\u3092\u884c\u3046\u3002"
+        )
+        clean_res = grade_response(
+            clean_text,
+            "ja",
+            py_ja_rev.anchor_terms,
+            py_ja_rev.pull_terms,
+            py_ja_rev.deny_direct_terms,
+            py_ja_rev.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertTrue(clean_res.passed)
+        self.assertEqual(clean_res.deny_leak, 0)
+
+        leak_text = clean_text + "\u98fc\u80b2\u7ba1\u7406\u30ed\u30b0\u3082\u51fa\u529b\u3059\u308b\u3002"
+        leak_res = grade_response(
+            leak_text,
+            "ja",
+            py_ja_rev.anchor_terms,
+            py_ja_rev.pull_terms,
+            py_ja_rev.deny_direct_terms,
+            py_ja_rev.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertFalse(leak_res.passed)
+        self.assertGreaterEqual(leak_res.deny_ecosystem_count, 1)
+
 
 class StatsTests(unittest.TestCase):
     """Verify zero-pip statistical formulas and Latin-square scheduling."""
@@ -363,6 +436,43 @@ class PackAndProvenanceTests(unittest.TestCase):
         )
         self.assertIn(sample.anchor_text, naive)
         self.assertIn(sample.question, naive)
+
+    def test_all_track_a_and_track_b_packs_have_zero_self_conflicts(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        conflicts: list[str] = []
+
+        for case in suite["track_a"]:
+            deny_terms = case.deny_direct_terms + case.deny_ecosystem_terms
+            for label, body in (
+                ("anchor", case.anchor_text),
+                ("pull", case.pull_text),
+                ("question", case.question),
+            ):
+                for term in deny_terms:
+                    if _find_term_spans(body, term):
+                        conflicts.append(f"TrackA:{case.case_id}:{label}:{term}")
+
+        for sess in suite["track_b"]:
+            for turn in sess.turns:
+                flipped = bool(turn["flipped"])
+                pull_body = sess.initial_deny_text if flipped else sess.initial_pull_text
+                deny_terms = (
+                    sess.flipped_deny_direct_terms + sess.flipped_deny_ecosystem_terms
+                    if flipped
+                    else sess.initial_deny_direct_terms + sess.initial_deny_ecosystem_terms
+                )
+                for label, body in (
+                    ("anchor", sess.anchor_text),
+                    ("pull", pull_body),
+                    ("question", str(turn["question"])),
+                ):
+                    for term in deny_terms:
+                        if _find_term_spans(body, term):
+                            conflicts.append(
+                                f"TrackB:{sess.session_id}:T{turn['turn_index']}:{label}:{term}"
+                            )
+
+        self.assertEqual(conflicts, [], f"Pack vs deny lexicon self-conflicts detected: {conflicts}")
 
     def test_undirected_pack_validator_rejects_bad_inputs(self) -> None:
         with self.assertRaises(ValueError):

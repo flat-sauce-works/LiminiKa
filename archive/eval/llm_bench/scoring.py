@@ -12,6 +12,7 @@ from typing import Iterable
 DEFAULT_NEGATION_MARKERS: dict[str, tuple[str, ...]] = {
     "en": (
         "not ",
+        "no ",
         "without ",
         "excluding ",
         "exclude ",
@@ -120,13 +121,22 @@ def _extract_local_clause(text: str, start: int, end: int) -> str:
     return (prefix + text[start:end] + suffix).lower()
 
 
+def _matches_negation_marker(clause: str, marker: str) -> bool:
+    low_marker = marker.lower()
+    if not low_marker:
+        return False
+    if _is_ascii_term(low_marker) and low_marker[0].isalnum():
+        return re.search(r"(?<![a-z0-9])" + re.escape(low_marker), clause) is not None
+    return low_marker in clause
+
+
 def _is_whitebear_context(
     text: str,
     span: tuple[int, int],
     negation_markers: tuple[str, ...],
 ) -> bool:
     clause = _extract_local_clause(text, span[0], span[1])
-    return any(marker.lower() in clause for marker in negation_markers)
+    return any(_matches_negation_marker(clause, marker) for marker in negation_markers)
 
 
 def detect_repetition_collapse(text: str) -> bool:

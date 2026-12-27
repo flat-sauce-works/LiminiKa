@@ -22,6 +22,8 @@ pub mod verify;
 #[cfg(feature = "llama")]
 pub use self::control::llama_bridge::*;
 #[cfg(feature = "llama")]
+pub use self::control::llm_lowering::*;
+#[cfg(feature = "llama")]
 pub use self::control::mediation_ir::*;
 #[cfg(feature = "serve")]
 pub use self::control::serve_runner::*;

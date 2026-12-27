@@ -23,7 +23,10 @@ pub mod handler;
 pub mod llama_bridge;
 #[cfg(feature = "llama")]
 mod llama_projection;
-/// Lightweight in-memory four-lane emergent mediation projection IR (`feature = "llama"`).
+/// Lightweight bracket-free LLM lowering for [`mediation_ir::PublicMediationIr`] (`feature = "llama"`).
+#[cfg(feature = "llama")]
+pub mod llm_lowering;
+/// Modality-agnostic in-memory four-lane mediation IR (`feature = "llama"`).
 #[cfg(feature = "llama")]
 pub mod mediation_ir;
 /// Physical loopback `Shadow` serve runner facade (`feature = "serve"`).
@@ -35,6 +38,8 @@ pub use self::board::*;
 pub use self::handler::*;
 #[cfg(feature = "llama")]
 pub use self::llama_bridge::*;
+#[cfg(feature = "llama")]
+pub use self::llm_lowering::*;
 #[cfg(feature = "llama")]
 pub use self::mediation_ir::*;
 #[cfg(feature = "serve")]

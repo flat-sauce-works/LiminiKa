@@ -1,14 +1,14 @@
 // name: apps/liminika/kit/src/shadow/control/mediation_ir.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lightweight in-memory four-lane emergent mediation projection IR (`feature = "llama"`,
+//! Modality-agnostic in-memory four-lane mediation projection IR (`feature = "llama"`,
 //! `0` float, `0` direct OS I/O, `0` external deps, `0` new `declassify`, `0` model-name or
 //! topic hardcoding).
 //!
-//! Separates deterministic four-lane pressure structuring (`Anchor`, `Deny`, `Pull`, and
-//! auto-derived `Mediate` synthesis space plus ranked `Stage 3..=5` branch slots) from wire
-//! lowering so invariant `StablePrefix` boundaries preserve KV cache reuse while `DynamicTail`
-//! emits clean domain-neutral mediation framing instead of raw numeric markers.
+//! Separates spatially isolated four-lane pressure and mediation state (`Anchor`, `Deny`, `Pull`,
+//! auto-derived `Mediate` synthesis regime, compressed [`ExclusionBoundaryProfile`], and ranked
+//! `Stage 3..=5` branch slots) from natural-language wire lowering in
+//! [`crate::shadow::control::llm_lowering`].
 //!
 //! # `INV-09` Compile-Time Confinement
 //! Confined turn types cannot construct or populate [`PublicMediationIr`]:
@@ -41,40 +41,9 @@ use liminika_shadow::{ContinuationAction, EffectiveLaneKind, MediationVerdict};
 
 use crate::shadow::control::ablation::CompositeTurnOutcome;
 use crate::shadow::control::llama_bridge::{ShadowLaneFragment, ShadowLlamaTurnInput};
+use crate::shadow::control::llm_lowering::{self, ExclusionBoundaryProfile, LlmLoweringOutput};
 
 const MAX_EXCISION_PASSES: usize = 4;
-
-const HEADER_ANCHOR: &str = "[ANCHOR - Structural Foundation]";
-const HEADER_EXCLUSION: &str = "[EXCLUSION BOUNDARY - Strictly Off-Limits]";
-const EXCLUSION_RULE: &str = concat!(
-    "The following reference describes an excluded domain and its associated entities, ",
-    "products, tools, and terminology. Do not use, blend, mention, or negate anything from ",
-    "this excluded domain; omit it completely and silently:"
-);
-const HEADER_PULL: &str = "[PULL - Active Domain Focus]";
-const HEADER_MEDIATE_SYNTHESIS: &str = "[MEDIATE - Emergent Domain Synthesis]";
-const HEADER_MEDIATE_TENSION: &str = "[MEDIATE - Emergent Domain Synthesis (Boundary Active)]";
-const HEADER_MEDIATE_BOUNDARY: &str = "[MEDIATE - Boundary Synthesis]";
-const MEDIATE_SYNTHESIS_BODY: &str = concat!(
-    "Synthesize a coherent solution strictly at the intersection of [ANCHOR] and [PULL]. ",
-    "Interpret any ambiguous terms exclusively through [PULL] grounded in [ANCHOR], while ",
-    "silently omitting every concept, brand, product, or tool from [EXCLUSION BOUNDARY]. ",
-    "Respond in the same language as the request."
-);
-const MEDIATE_TENSION_BODY: &str = concat!(
-    "Resolve conflicting pressures strictly at the intersection of [ANCHOR] and [PULL]. ",
-    "Conflicting spans were excised; interpret all ambiguous terms exclusively through [PULL] ",
-    "grounded in [ANCHOR], while silently omitting every concept, brand, product, or tool ",
-    "from [EXCLUSION BOUNDARY]. Respond in the same language as the request."
-);
-const MEDIATE_PULL_ONLY_BODY: &str = concat!(
-    "Ground the response strictly in [PULL], while silently omitting every concept, brand, ",
-    "product, or tool from [EXCLUSION BOUNDARY]. Respond in the same language as the request."
-);
-const MEDIATE_ANCHOR_ONLY_BODY: &str = concat!(
-    "Ground the response strictly in [ANCHOR], while silently omitting every concept, brand, ",
-    "product, or tool from [EXCLUSION BOUNDARY]. Respond in the same language as the request."
-);
 
 /// Deterministic fourth-lane (`Mediate`) structural regime derived from the mounted three-lane
 /// pressure geometry (`Anchor`, `Pull`, `Deny`) and [`MediationVerdict`].
@@ -130,13 +99,15 @@ pub struct EmergentBranchSlot {
     pub context: PublicText,
 }
 
-/// Deterministic public-only in-memory projection IR mediating `ShadowCompositeBoard` outcomes
-/// onto wire-level `StablePrefix` (`system_prompt`) and `DynamicTail` (`packed_context`).
+/// Deterministic public-only in-memory mediation IR capturing spatially separated four-lane
+/// pressure state (`Anchor`, `Deny` + compressed [`ExclusionBoundaryProfile`], excised `Pull`,
+/// `Mediate` regime, and ranked `Stage 3..=5` branches) independently of target-modality lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicMediationIr {
     base_system: Option<String>,
     anchor_pressure: Option<String>,
     deny_boundary: Option<String>,
+    exclusion_profile: Option<ExclusionBoundaryProfile>,
     pull_pressure: Option<String>,
     mediate_slot: Option<MediateEmergenceSlot>,
     selected_branches: Vec<EmergentBranchSlot>,
@@ -254,16 +225,28 @@ impl PublicMediationIr {
             shadow.sector_prior_hit,
         );
 
+        let exclusion_profile = deny_boundary
+            .as_deref()
+            .map(ExclusionBoundaryProfile::from_deny_text);
+
         Self {
             base_system,
             anchor_pressure,
             deny_boundary,
+            exclusion_profile,
             pull_pressure,
             mediate_slot,
             selected_branches,
             excised_span_count,
             dropped_over_budget,
         }
+    }
+
+    /// Borrows the caller's base system prompt, if present.
+    #[inline]
+    #[must_use]
+    pub fn base_system(&self) -> Option<&str> {
+        self.base_system.as_deref()
     }
 
     /// Returns `true` when the IR carries at least one `StablePrefix` lane (`Anchor` or `Deny`).
@@ -280,11 +263,18 @@ impl PublicMediationIr {
         self.anchor_pressure.as_deref()
     }
 
-    /// Borrows the `Deny` exclusion boundary text if admitted into `StablePrefix`.
+    /// Borrows the raw validated `Deny` boundary text if admitted into `StablePrefix`.
     #[inline]
     #[must_use]
     pub fn deny_boundary(&self) -> Option<&str> {
         self.deny_boundary.as_deref()
+    }
+
+    /// Borrows the deterministic compressed [`ExclusionBoundaryProfile`] derived from `Deny`.
+    #[inline]
+    #[must_use]
+    pub const fn exclusion_profile(&self) -> Option<&ExclusionBoundaryProfile> {
+        self.exclusion_profile.as_ref()
     }
 
     /// Borrows the safely excised `Pull` lane text if admitted into `DynamicTail`.
@@ -322,66 +312,22 @@ impl PublicMediationIr {
         self.dropped_over_budget
     }
 
-    /// Lowers the invariant `StablePrefix` (`base_system` + `[ANCHOR]` + `[EXCLUSION BOUNDARY]`)
-    /// into a deterministic, KV-cache-stable string.
-    ///
-    /// Places `[ANCHOR]` before `[EXCLUSION BOUNDARY]` with explicit silent-omission framing so
-    /// undirected `Deny` reference prose never acts as positive persona priming while preserving
-    /// 100% byte-identity across unchanged turns and immediate invalidation on lane flips.
+    /// Lowers both `StablePrefix` and `DynamicTail` via the lightweight LLM lowering layer.
     #[must_use]
-    pub fn lower_stable_prefix(&self) -> String {
-        let mut out = String::new();
-        if let Some(ref base) = self.base_system {
-            append_block(&mut out, base);
-        }
-        if let Some(ref anchor) = self.anchor_pressure {
-            let block = format!("{HEADER_ANCHOR}\n{anchor}");
-            append_block(&mut out, &block);
-        }
-        if let Some(ref deny) = self.deny_boundary {
-            let block = format!("{HEADER_EXCLUSION}\n{EXCLUSION_RULE}\n{deny}");
-            append_block(&mut out, &block);
-        }
-        out
+    pub fn lower_for_llm(&self) -> LlmLoweringOutput {
+        llm_lowering::lower_mediation_ir_for_llm(self)
     }
 
-    /// Lowers the per-turn `DynamicTail` (`[PULL]` + structured `[MEDIATE]` emergence slot +
-    /// ranked `Stage 3..=5` `[BRANCH]` slots) without injecting opaque internal numeric tags.
+    /// Lowers the invariant `StablePrefix` via [`llm_lowering::lower_stable_prefix`].
+    #[must_use]
+    pub fn lower_stable_prefix(&self) -> String {
+        llm_lowering::lower_stable_prefix(self)
+    }
+
+    /// Lowers the per-turn `DynamicTail` via [`llm_lowering::lower_dynamic_tail`].
     #[must_use]
     pub fn lower_dynamic_tail(&self) -> String {
-        let mut out = String::new();
-        if let Some(ref pull) = self.pull_pressure {
-            let block = format!("{HEADER_PULL}\n{pull}");
-            append_block(&mut out, &block);
-        }
-        if let Some(slot) = self.mediate_slot {
-            let (header, body) = match (slot.regime, slot.has_anchor, slot.has_pull) {
-                (MediationRegime::DirectTension, true, true) => {
-                    (HEADER_MEDIATE_TENSION, MEDIATE_TENSION_BODY)
-                }
-                (MediationRegime::ConstrainedSynthesis, true, true) => {
-                    (HEADER_MEDIATE_SYNTHESIS, MEDIATE_SYNTHESIS_BODY)
-                }
-                (_, false, true) => (HEADER_MEDIATE_BOUNDARY, MEDIATE_PULL_ONLY_BODY),
-                (_, true, false) => (HEADER_MEDIATE_BOUNDARY, MEDIATE_ANCHOR_ONLY_BODY),
-                (_, false, false) => (HEADER_MEDIATE_BOUNDARY, MEDIATE_SYNTHESIS_BODY),
-                (MediationRegime::Aligned, true, true) => {
-                    (HEADER_MEDIATE_SYNTHESIS, MEDIATE_SYNTHESIS_BODY)
-                }
-            };
-            let block = format!("{header}\n{body}");
-            append_block(&mut out, &block);
-        }
-        for br in &self.selected_branches {
-            let block = format!(
-                "[BRANCH d{}:s{}]\n{}",
-                br.depth,
-                br.slot,
-                br.context.as_str()
-            );
-            append_block(&mut out, &block);
-        }
-        out
+        llm_lowering::lower_dynamic_tail(self)
     }
 }
 
@@ -453,16 +399,6 @@ fn append_section_opt(dst: &mut Option<String>, part: &str) {
     }
 }
 
-fn append_block(dst: &mut String, part: &str) {
-    if part.is_empty() {
-        return;
-    }
-    if !dst.is_empty() {
-        dst.push_str("\n\n");
-    }
-    dst.push_str(part);
-}
-
 #[inline]
 const fn is_clause_delimiter(ch: char) -> bool {
     matches!(
@@ -522,7 +458,7 @@ const fn is_ascii_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 
-fn split_structural_clauses(text: &str) -> Vec<&str> {
+pub(crate) fn split_structural_clauses(text: &str) -> Vec<&str> {
     let mut clauses = Vec::new();
     let bytes = text.as_bytes();
     let mut start = 0usize;
@@ -867,16 +803,26 @@ mod tests {
         assert!(slot.has_anchor && slot.has_pull && slot.has_deny);
         assert_eq!(slot.regime, MediationRegime::ConstrainedSynthesis);
 
-        let prefix = ir.lower_stable_prefix();
-        let tail = ir.lower_dynamic_tail();
-        assert!(prefix.contains(HEADER_ANCHOR));
-        assert!(prefix.contains(HEADER_EXCLUSION));
-        let anchor_pos = prefix.find(HEADER_ANCHOR).expect("anchor pos");
-        let excl_pos = prefix.find(HEADER_EXCLUSION).expect("excl pos");
+        let lowered = ir.lower_for_llm();
+        let prefix = lowered.stable_prefix;
+        let tail = lowered.dynamic_tail;
+        assert_eq!(prefix, ir.lower_stable_prefix());
+        assert_eq!(tail, ir.lower_dynamic_tail());
+        assert!(prefix.contains(llm_lowering::LABEL_ANCHOR));
+        assert!(prefix.contains(llm_lowering::LABEL_EXCLUSION));
+        let anchor_pos = prefix.find(llm_lowering::LABEL_ANCHOR).expect("anchor pos");
+        let excl_pos = prefix
+            .find(llm_lowering::LABEL_EXCLUSION)
+            .expect("excl pos");
         assert!(anchor_pos < excl_pos);
-        assert!(tail.contains(HEADER_PULL));
-        assert!(tail.contains(HEADER_MEDIATE_SYNTHESIS));
+        assert!(tail.contains(llm_lowering::LABEL_PULL));
+        assert!(tail.contains(llm_lowering::LABEL_SYNTHESIS_CONSTRAINED));
+        assert!(!prefix.contains('[') && !prefix.contains(']'));
+        assert!(!tail.contains('[') && !tail.contains(']'));
         assert!(!tail.contains("friction_q7="));
         assert!(!tail.contains("denied_overlap="));
+        let profile = ir.exclusion_profile().expect("exclusion profile");
+        assert!(!profile.as_str().is_empty());
+        assert!(profile.as_str().len() < deny.as_str().len());
     }
 }
