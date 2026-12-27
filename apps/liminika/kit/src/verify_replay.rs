@@ -139,6 +139,40 @@ pub fn replay_level1_container(
     )?)
 }
 
+/// Runs an `OutOfExecution` Level-1 `0x0403` trace seal and deterministic skeleton replay
+/// verification directly over `runtime` against `blueprint`.
+///
+/// Intended for off-timer post-run verification after `commit_runtime: true` turns complete so
+/// verification stays strictly off timed execution paths.
+///
+/// # Errors
+/// Returns [`KitError::TraceCodec`] or [`KitError::Verify`] if sealing or replay fails.
+#[cfg(feature = "native")]
+pub fn verify_runtime_level1_replay(
+    blueprint: &GraphBlueprint,
+    runtime: &Runtime,
+) -> Result<Level1ReplayReport, KitError> {
+    let l1_bytes = seal_level1_trace_from_runtime(runtime)?;
+    replay_level1_container(blueprint, &l1_bytes)
+}
+
+/// Runs an `OutOfExecution` Level-1 `0x0403` trace seal and deterministic skeleton replay
+/// verification over the [`Runtime`] attached to `board` against `blueprint`.
+///
+/// # Errors
+/// Returns [`KitError::Verify`] (`EmptyIngress`) if no [`Runtime`] is attached to `board` or if
+/// replay fails, or [`KitError::TraceCodec`] if sealing fails.
+#[cfg(feature = "native")]
+pub fn verify_board_level1_replay(
+    blueprint: &GraphBlueprint,
+    board: &crate::shadow::ShadowCompositeBoard,
+) -> Result<Level1ReplayReport, KitError> {
+    let rt = board.runtime().ok_or(KitError::Verify(
+        liminika_runtime::VerifyError::EmptyIngress,
+    ))?;
+    verify_runtime_level1_replay(blueprint, rt)
+}
+
 /// Seals and persists an opt-in Level-2 `LMR2` two-tier DEK-wrap AEAD replay snapshot into a
 /// confined [`FsSlotStore`] via `AuditedCryptoProvider` and `OsNonceSource`.
 ///

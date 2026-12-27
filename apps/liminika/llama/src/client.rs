@@ -425,10 +425,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     /// Executes a strictly public streaming turn with optional Public-only 1-slot `StablePrefix`
     /// KV-cache sharing ([`PublicStablePrefixHint`]).
     ///
-    /// When `prefix_hint` is `Some` on native `/completion`:
-    /// - Matching `(stable_prefix_digest, shared_slot_id)` reuses the slot with
-    ///   `cache_prompt: true` and `n_keep`,
-    /// - Mismatched digest resets slot reuse fail-closed (`cache_prompt: false`, `n_keep: None`),
+    /// When `prefix_hint` is `Some` on `/completion` or `/v1/chat/completions`:
+    /// - Matching `(dialect, stable_prefix_digest, shared_slot_id)` reuses the slot with
+    ///   `cache_prompt: true` (and `n_keep` on native `/completion`),
+    /// - Mismatched digest or dialect resets slot reuse fail-closed (`cache_prompt: false`,
+    ///   `n_keep: None`),
     /// - Any active `kv_tainted_by_confined` latch forces `cache_prompt: false` and clears state.
     pub fn run_public_turn_with_prefix<S: EventSink>(
         &mut self,
@@ -497,6 +498,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             }
         };
         self.public_kv_prefix.commit_public_turn(
+            effective_req.dialect,
             prepared.commit_on_success,
             timing.stream.observed_id_slot,
             timing.stream.id_slot_consistent,
@@ -890,6 +892,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             }
 
             self.public_kv_prefix.commit_public_turn(
+                active_req.dialect,
                 prepared.commit_on_success,
                 timing.stream.observed_id_slot,
                 timing.stream.id_slot_consistent,

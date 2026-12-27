@@ -163,6 +163,8 @@ fn rich_ablation_request(stage: ShadowAblationStage) -> CompositeTurnRequest {
         root_conflict_q7: 4,
         root_deficit_q7: 0,
         root_pressure_q15: 0,
+        root_observed_pressure: false,
+        root_ceiling_or_fault: false,
         root_confidence_q7: 112,
         root_external_score: ExternalScoreSlot::NEUTRAL,
         anchor_fragment: Some(

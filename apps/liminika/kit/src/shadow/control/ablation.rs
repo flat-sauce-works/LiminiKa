@@ -244,6 +244,10 @@ pub struct CompositeTurnRequest {
     pub root_deficit_q7: u8,
     /// Root pressure excess in Q0.15 (`0..=32,768`).
     pub root_pressure_q15: u16,
+    /// Hysteresis-confirmed pressure latch forwarded from an external telemetry filter.
+    pub root_observed_pressure: bool,
+    /// Ceiling-breach or external-fault pressure latch forwarded from an external telemetry filter.
+    pub root_ceiling_or_fault: bool,
     /// Root observation confidence in Q0.7 (`0..=128`).
     pub root_confidence_q7: u8,
     /// Root colorless external integer score slot.
@@ -275,6 +279,8 @@ impl Default for CompositeTurnRequest {
             root_conflict_q7: 0,
             root_deficit_q7: 0,
             root_pressure_q15: 0,
+            root_observed_pressure: false,
+            root_ceiling_or_fault: false,
             root_confidence_q7: 112,
             root_external_score: ExternalScoreSlot::NEUTRAL,
             anchor_fragment: None,

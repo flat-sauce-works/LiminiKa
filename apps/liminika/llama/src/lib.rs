@@ -56,7 +56,7 @@ pub use liminika_llm::stream_arbiter::{
 pub use liminika_llm::wire::{
     ConfinedBearerToken, ConfinedWireBody, GbnfGrammar, GuidedPrefill, LoopbackConfinedRequest,
     MAX_GRAMMAR_BYTES, MAX_GUIDED_PREFILL_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES,
-    PublicCompletionRequest, StopSequences,
+    MAX_TEMPERATURE_MILLI, PublicCompletionRequest, StopSequences,
 };
 pub use liminika_llm::wire_error::{LoopbackHostAddr, LoopbackTarget, WireDialect};
 pub use liminika_platform_net::{LoopbackEndpoint, LoopbackHost, LoopbackTransportConfig};

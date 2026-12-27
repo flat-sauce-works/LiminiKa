@@ -12,9 +12,7 @@ use liminika_llm::packer::PublicPackedContext;
 use liminika_llm::wire::{GuidedPrefill, PublicCompletionRequest};
 use liminika_llm::wire_error::WireDialect;
 use liminika_runtime::LACUNA_CODE_EXTERIOR;
-use liminika_shadow::{
-    ContinuationAction, EffectiveLaneKind, MediationVerdict, PartitionPlan, SlotStrategy,
-};
+use liminika_shadow::{ContinuationAction, EffectiveLaneKind, MediationVerdict, PartitionPlan};
 
 use crate::error::KitError;
 use crate::shadow::control::ablation::{CompositeTurnOutcome, ShadowAblationStage};
@@ -26,7 +24,7 @@ const FNV_PRIME_64: u64 = 0x0000_0100_0000_01B3;
 const MAX_EXCISION_PASSES: usize = 4;
 
 #[inline]
-const fn is_excision_delimiter(ch: char) -> bool {
+const fn is_coarse_delimiter(ch: char) -> bool {
     ch.is_whitespace()
         || matches!(
             ch,
@@ -59,8 +57,6 @@ const fn is_excision_delimiter(ch: char) -> bool {
                 | '&'
                 | '%'
                 | '$'
-                | '-'
-                | '_'
                 | '\u{3000}'
                 | '\u{3001}'
                 | '\u{3002}'
@@ -81,41 +77,8 @@ const fn is_excision_delimiter(ch: char) -> bool {
 }
 
 #[inline]
-const fn is_coarse_delimiter(ch: char) -> bool {
-    is_excision_delimiter(ch) && ch != '_' && ch != '-'
-}
-
-#[inline]
 const fn is_ascii_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExcisionScriptClass {
-    AsciiAlnum,
-    Hiragana,
-    Katakana,
-    Han,
-    Other,
-}
-
-#[inline]
-const fn classify_excision_script(ch: char) -> ExcisionScriptClass {
-    let cp = ch as u32;
-    if ch.is_ascii_alphanumeric() {
-        ExcisionScriptClass::AsciiAlnum
-    } else if matches!(cp, 0x3040..=0x309F) {
-        ExcisionScriptClass::Hiragana
-    } else if matches!(cp, 0x30A0..=0x30FF | 0xFF66..=0xFF9F) {
-        ExcisionScriptClass::Katakana
-    } else if matches!(
-        cp,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
-    ) {
-        ExcisionScriptClass::Han
-    } else {
-        ExcisionScriptClass::Other
-    }
 }
 
 fn push_unique_term<'a>(terms: &mut Vec<&'a str>, term: &'a str) {
@@ -125,53 +88,28 @@ fn push_unique_term<'a>(terms: &mut Vec<&'a str>, term: &'a str) {
     }
 }
 
+/// Extracts complete delimiter-bounded `Deny` phrases without decomposing multi-script phrases
+/// at script-class transitions (keeping natural-language particles and compound tokens intact).
 fn collect_deny_terms(deny_text: &str) -> Vec<&str> {
     let mut terms: Vec<&str> = Vec::new();
-    for coarse in deny_text.split(is_coarse_delimiter) {
-        push_unique_term(&mut terms, coarse);
-        for fine in coarse.split(is_excision_delimiter) {
-            let trimmed = fine.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            push_unique_term(&mut terms, trimmed);
-            let mut seg_start = 0usize;
-            let mut prev_class: Option<ExcisionScriptClass> = None;
-            for (idx, ch) in trimmed.char_indices() {
-                let cls = classify_excision_script(ch);
-                if let Some(prev) = prev_class
-                    && prev != cls
-                {
-                    push_unique_term(&mut terms, &trimmed[seg_start..idx]);
-                    seg_start = idx;
-                }
-                prev_class = Some(cls);
-            }
-            if seg_start > 0 && seg_start < trimmed.len() {
-                push_unique_term(&mut terms, &trimmed[seg_start..]);
-            }
-        }
+    for phrase in deny_text.split(is_coarse_delimiter) {
+        push_unique_term(&mut terms, phrase);
     }
     terms.sort_by_key(|t| core::cmp::Reverse(t.len()));
     terms
 }
 
-fn starts_with_mixed_case_folded(rem: &str, term: &str) -> bool {
-    if rem.len() < term.len() {
-        return false;
-    }
-    let rb = rem.as_bytes();
-    let tb = term.as_bytes();
-    for i in 0..tb.len() {
-        if tb[i].is_ascii() {
-            if !rb[i].is_ascii() || !rb[i].eq_ignore_ascii_case(&tb[i]) {
-                return false;
-            }
-        } else if rb[i] != tb[i] {
-            return false;
+fn starts_with_case_folded(rem: &str, term: &str) -> Option<usize> {
+    let mut rem_chars = rem.char_indices();
+    let mut end_byte = 0usize;
+    for tc in term.chars() {
+        let (idx, rc) = rem_chars.next()?;
+        if !rc.to_lowercase().eq(tc.to_lowercase()) {
+            return None;
         }
+        end_byte = idx + rc.len_utf8();
     }
-    true
+    Some(end_byte)
 }
 
 fn excise_single_pass(src: &str, deny_terms: &[&str]) -> (String, usize) {
@@ -185,10 +123,10 @@ fn excise_single_pass(src: &str, deny_terms: &[&str]) -> (String, usize) {
         let mut matched_len: Option<usize> = None;
 
         for &term in deny_terms {
-            if rem.len() < term.len() {
-                continue;
-            }
             if term.is_ascii() {
+                if rem.len() < term.len() {
+                    continue;
+                }
                 let prev_ok = pos == 0 || !is_ascii_word_byte(bytes[pos - 1]);
                 let next_pos = pos + term.len();
                 let next_ok = next_pos == bytes.len() || !is_ascii_word_byte(bytes[next_pos]);
@@ -199,8 +137,8 @@ fn excise_single_pass(src: &str, deny_terms: &[&str]) -> (String, usize) {
                     matched_len = Some(term.len());
                     break;
                 }
-            } else if starts_with_mixed_case_folded(rem, term) {
-                matched_len = Some(term.len());
+            } else if let Some(mlen) = starts_with_case_folded(rem, term) {
+                matched_len = Some(mlen);
                 break;
             }
         }
@@ -229,9 +167,9 @@ fn excise_single_pass(src: &str, deny_terms: &[&str]) -> (String, usize) {
     (out.trim().to_string(), excised)
 }
 
-/// UTF-8 char-boundary-safe `Deny` excision over `pull_text` aligned with `lanes_mount`
-/// delimiters and script-class boundaries, using bounded fixed-point iteration (`<= 4` passes)
-/// to defeat nested CJK/mixed span reconstruction.
+/// UTF-8 char-boundary-safe `Deny` excision over `pull_text` targeting complete
+/// delimiter-bounded phrases with bounded fixed-point iteration (`<= 4` passes) to defeat nested
+/// CJK/mixed span reconstruction without shredding natural-language particles.
 pub(crate) fn excise_denied_spans(pull_text: &str, deny_text: &str) -> (String, usize) {
     if pull_text.is_empty() || deny_text.is_empty() {
         return (pull_text.to_string(), 0);
@@ -526,26 +464,32 @@ pub(crate) fn project_shadow_plan_to_request(
         .as_ref()
         .map_or("", PublicText::as_str);
 
-    // Emit a Public `StablePrefix` KV hint strictly when a non-empty `system_prompt` exists so
-    // `n_keep` never pins user-prompt tokens when only persistently mounted digests exist.
+    // Emit a Public `StablePrefix` KV hint strictly when a non-empty `system_prompt` exists and
+    // the partition plan admits shared prefix caching (single SSOT shared with telemetry).
     let prefix_hint = if let Some(ref plan) = shadow.partition
-        && wire_req.dialect == WireDialect::NativeCompletion
         && !full_sys_str.is_empty()
-        && matches!(plan.slot_strategy, SlotStrategy::SharedSingleSlot)
+        && plan.allows_shared_prefix_cache()
     {
         let effective_digest = fold_prefix_digest(plan.stable_prefix_digest, full_sys_str);
-        let derived_n_keep = wire_req
-            .n_keep
-            .or(input.system_prompt_token_estimate)
-            .or_else(|| Some(estimate_prompt_tokens(full_sys_str)));
-        if effective_digest != 0
-            && let Some(n_keep) = derived_n_keep
-        {
-            Some(PublicStablePrefixHint::new(
-                effective_digest,
-                n_keep,
-                input.shared_kv_slot_id,
-            )?)
+        if effective_digest != 0 {
+            match wire_req.dialect {
+                WireDialect::NativeCompletion => {
+                    let derived_n_keep = wire_req
+                        .n_keep
+                        .or(input.system_prompt_token_estimate)
+                        .unwrap_or_else(|| estimate_prompt_tokens(full_sys_str));
+                    Some(PublicStablePrefixHint::new(
+                        effective_digest,
+                        derived_n_keep,
+                        input.shared_kv_slot_id,
+                    )?)
+                }
+                WireDialect::OpenAiChatCompletions => Some(PublicStablePrefixHint::new(
+                    effective_digest,
+                    0,
+                    input.shared_kv_slot_id,
+                )?),
+            }
         } else {
             None
         }
@@ -597,6 +541,37 @@ mod tests {
         let (cleaned_nested, n_nested) = excise_denied_spans(nested_cjk, jp_deny);
         assert_eq!(n_nested, 2);
         assert!(cleaned_nested.is_empty());
+
+        // Japanese particle preservation: phrase Deny (`\u{79D8}\u{5BC6}\u{306E}\u{9375}`) MUST NOT
+        // shred natural prose particles (`\u{306E}`) while still excising direct & nested matches.
+        let jp_phrase_deny = "\u{79D8}\u{5BC6}\u{306E}\u{9375}";
+        let jp_benign = "\u{4ECA}\u{65E5}\u{306E}\u{5929}\u{6C17}\u{306E}\u{78BA}\u{8A8D}";
+        let (cleaned_benign, n_benign) = excise_denied_spans(jp_benign, jp_phrase_deny);
+        assert_eq!(n_benign, 0);
+        assert_eq!(cleaned_benign, jp_benign);
+
+        let jp_mixed_with_phrase = concat!(
+            "\u{4ECA}\u{65E5}\u{306E}\u{79D8}\u{5BC6}\u{306E}\u{9375}",
+            "\u{3068}\u{5929}\u{6C17}\u{306E}\u{78BA}\u{8A8D}"
+        );
+        let (cleaned_mixed_phrase, n_mp) =
+            excise_denied_spans(jp_mixed_with_phrase, jp_phrase_deny);
+        assert_eq!(n_mp, 1);
+        assert!(!cleaned_mixed_phrase.contains(jp_phrase_deny));
+        assert_eq!(
+            cleaned_mixed_phrase,
+            "\u{4ECA}\u{65E5}\u{306E}\u{3068}\u{5929}\u{6C17}\u{306E}\u{78BA}\u{8A8D}"
+        );
+
+        let jp_nested_phrase = "\u{79D8}\u{5BC6}\u{79D8}\u{5BC6}\u{306E}\u{9375}\u{306E}\u{9375}";
+        let (cleaned_nested_phrase, n_np) = excise_denied_spans(jp_nested_phrase, jp_phrase_deny);
+        assert_eq!(n_np, 2);
+        assert!(cleaned_nested_phrase.is_empty());
+
+        // Unicode case folding parity (`\u{00C9}` vs `\u{00E9}`).
+        let (cleaned_uni, n_uni) = excise_denied_spans("cafe \u{00C9}cole ok", "\u{00E9}cole");
+        assert_eq!(n_uni, 1);
+        assert_eq!(cleaned_uni, "cafe ok");
     }
 
     #[test]

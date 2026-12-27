@@ -24,6 +24,22 @@ pub enum SlotStrategy {
     },
 }
 
+impl SlotStrategy {
+    /// Returns `true` when this slot allocation strategy admits reusing a non-empty invariant
+    /// `StablePrefix` boundary across public turns.
+    ///
+    /// Both [`Self::SharedSingleSlot`] (single shared slot) and [`Self::MultiSlotParallel`]
+    /// (parallel slot capacity under healthy observed headroom) permit `StablePrefix` sharing
+    /// so mild healthy latency transitions never self-invalidate cached prefixes.
+    #[inline(always)]
+    #[must_use]
+    pub const fn allows_shared_prefix(self) -> bool {
+        match self {
+            Self::SharedSingleSlot | Self::MultiSlotParallel { .. } => true,
+        }
+    }
+}
+
 /// Configurable pure-integer expansion policy (`0` hardcoded hardware or model tiers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExpansionPolicy {
@@ -166,6 +182,30 @@ impl ExpansionBudget {
             return Err(ShadowSearchError::InvalidBudget);
         }
         Ok(())
+    }
+
+    /// Clamps `width` and `depth` to `(max_width, max_depth)` while keeping `slot_strategy`
+    /// structurally valid (`MultiSlotParallel` downgrades to `SharedSingleSlot` when `width < 2`
+    /// and clamps `max_slots <= width`).
+    #[inline]
+    #[must_use]
+    pub const fn clamp_dimensions(mut self, max_width: u8, max_depth: u8) -> Self {
+        if max_width > 0 && self.width > max_width {
+            self.width = max_width;
+        }
+        if max_depth > 0 && self.depth > max_depth {
+            self.depth = max_depth;
+        }
+        if let SlotStrategy::MultiSlotParallel { max_slots } = self.slot_strategy {
+            if self.width < 2 {
+                self.slot_strategy = SlotStrategy::SharedSingleSlot;
+            } else if max_slots > self.width {
+                self.slot_strategy = SlotStrategy::MultiSlotParallel {
+                    max_slots: self.width,
+                };
+            }
+        }
+        self
     }
 
     /// Returns a conservative `Confined`-zone downgrade of `self` enforcing

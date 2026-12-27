@@ -244,6 +244,29 @@ pub(super) fn confined_slot_sse(slot_id: u32, payload: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+pub(super) fn openai_settled_sse(head: &str, tail: &str, id_slot: Option<i64>) -> Vec<u8> {
+    let slot_kv = match id_slot {
+        Some(s) => format!(",\"id_slot\":{s}"),
+        None => String::new(),
+    };
+    format!(
+        concat!(
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{head}\"}},",
+            "\"finish_reason\":null}}]{slot_kv}}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{tail}\"}},",
+            "\"finish_reason\":\"stop\"}}]{slot_kv},",
+            "\"timings\":{{\"prompt_ms\":12.0,\"predicted_ms\":18.0,",
+            "\"cache_n\":20,\"predicted_n\":2}}}}\n\n",
+            "data: [DONE]\n\n"
+        ),
+        head = head,
+        tail = tail,
+        slot_kv = slot_kv,
+    )
+    .into_bytes()
+}
+
 #[derive(Clone)]
 pub(super) struct QueuedResponse {
     raw: Vec<u8>,
@@ -254,11 +277,20 @@ pub(super) struct QueuedResponse {
 
 impl QueuedResponse {
     pub(super) fn public(raw: Vec<u8>, read_chunk: usize) -> Self {
+        Self::public_with_latency(raw, read_chunk, 12, 4)
+    }
+
+    pub(super) fn public_with_latency(
+        raw: Vec<u8>,
+        read_chunk: usize,
+        ttft_ms: u32,
+        mean_itl_ms: u32,
+    ) -> Self {
         Self {
             raw,
             read_chunk,
-            ttft_ms: 12,
-            mean_itl_ms: 4,
+            ttft_ms,
+            mean_itl_ms,
         }
     }
 
@@ -320,6 +352,11 @@ impl StreamTransport for DeterministicLlamaTransport {
     ) -> Result<TransportTurnTiming, LlamaClientError> {
         self.total_posts = self.total_posts.saturating_add(1);
         if params.dialect == WireDialect::NativeCompletion && params.path != "/completion" {
+            self.path_ok = false;
+        }
+        if params.dialect == WireDialect::OpenAiChatCompletions
+            && params.path != "/v1/chat/completions"
+        {
             self.path_ok = false;
         }
         match params.permit {

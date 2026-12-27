@@ -222,9 +222,9 @@ impl StopSequences {
     }
 }
 
-/// Bounded, validated GBNF grammar payload for native `/completion` constrained decoding
-/// (`1..=MAX_GRAMMAR_BYTES`, non-blank, rejecting NUL, disallowed ASCII/C1 controls, invisible
-/// controls, BiDi, and BOM).
+/// Bounded, validated GBNF grammar payload for `/completion` or `/v1/chat/completions`
+/// constrained decoding (`1..=MAX_GRAMMAR_BYTES`, non-blank, rejecting NUL, disallowed ASCII/C1
+/// controls, invisible controls, BiDi, and BOM).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GbnfGrammar {
     source: String,

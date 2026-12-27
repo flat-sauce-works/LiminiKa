@@ -7,28 +7,30 @@
 //! schedule shrinking via `ddmin` stays strictly 1-minimal and zero-overhead.
 
 use liminika_llama::{
-    GuidedPrefill, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackTarget,
-    PublicCompletionRequest, SidecarClientConfig, TokenEvent, WireDialect,
+    GbnfGrammar, GuidedPrefill, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest,
+    LoopbackTarget, PublicCompletionRequest, SidecarClientConfig, TokenEvent, WireDialect,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText};
 use liminika_llm::diagnostics::CoalescingEventRing;
 use liminika_runtime::AxisId;
 use liminika_shadow::{
-    ContinuationAction, ExpansionPolicy, ProbeOp, ProbeOpKind, SYNTHETIC_CONFINED_CANARY_ASCII,
-    TELEMETRY_FLAG_DENY_PRUNED, TELEMETRY_FLAG_EXTERNAL_SCORE_ACTIVE, TELEMETRY_FLAG_PARETO_ACTIVE,
+    ContinuationAction, ExpansionPolicy, NullContextProvider, ProbeOp, ProbeOpKind,
+    SYNTHETIC_CONFINED_CANARY_ASCII, SlotStrategy, TELEMETRY_FLAG_DENY_PRUNED,
+    TELEMETRY_FLAG_EXTERNAL_SCORE_ACTIVE, TELEMETRY_FLAG_PARETO_ACTIVE,
     TELEMETRY_FLAG_PREFIX_REUSED,
 };
 
 use crate::error::KitError;
 use crate::shadow::control::{
-    CompositeBranchInput, ShadowAblationStage, ShadowCompositeBoard, ShadowLaneFragment,
-    ShadowLlamaConfinedInput, ShadowLlamaTurnInput,
+    CompositeBranchInput, CompositeTurnRequest, ShadowAblationStage, ShadowCompositeBoard,
+    ShadowLaneFragment, ShadowLlamaConfinedInput, ShadowLlamaTurnInput,
+    reset_shadow_llama_public_session,
 };
 use crate::shadow::verify::llama_target::{
     BridgeClearanceDriver, CONFINED_SPACE, DeterministicLlamaTransport, JP_DENY_RESIDUAL,
     JP_DENY_WORD, PUBLIC_SPACE, QueuedResponse, build_rich_template, compile_bridge_blueprint,
     conf_err, confined_slot_sse, det_err, golden_settled_sse, new_bridge_runtime, ni_err,
-    null_timings_chunked_sse, unresolved_slot_sse,
+    null_timings_chunked_sse, openai_settled_sse, unresolved_slot_sse,
 };
 use crate::shadow::verify::targets::synthetic_confined_root_spec;
 use crate::shadow::verify::{VerifyHitCounts, VerifyViolation};
@@ -306,6 +308,217 @@ pub fn verify_llama_bridge_static_matrix(
 
     if !client.transport().path_ok || !client.transport().confined_wire_ok {
         return Err(conf_err(11, 1, 377));
+    }
+
+    verify_openai_chat_mild_latency_and_pareto_winner(&bp, target, hits)?;
+    Ok(())
+}
+
+fn verify_openai_chat_mild_latency_and_pareto_winner(
+    bp: &liminika_runtime::GraphBlueprint,
+    target: LoopbackTarget,
+    hits: &mut VerifyHitCounts,
+) -> Result<(), VerifyViolation> {
+    let mut drv = BridgeClearanceDriver::new(bp).ok_or(det_err(12, 1, 294))?;
+    let rt = new_bridge_runtime(bp).ok_or(det_err(12, 1, 295))?;
+    let mut board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FramePartition,
+    )
+    .map_err(|_| det_err(12, 1, 296))?
+    .with_runtime(rt, PUBLIC_SPACE);
+
+    let axis = AxisId::new(0).ok_or(det_err(12, 1, 297))?;
+    let mut transport = DeterministicLlamaTransport::new();
+    // Turn 1 returns mild healthy latency (ttft=500ms, itl=40ms -> pressure_q15 > 0,
+    // headroom_q7 >= 96, pressured=false), testing both Stage 2 clamp_dimensions(1, 1) and
+    // Stage 3 MultiSlotParallel KV prefix continuity.
+    transport.push_response(QueuedResponse::public_with_latency(
+        openai_settled_sse("chat-", "prime", Some(0)),
+        17,
+        500,
+        40,
+    ));
+    transport.push_response(QueuedResponse::public_with_latency(
+        openai_settled_sse("chat-", "reuse-s2", Some(0)),
+        17,
+        500,
+        40,
+    ));
+    transport.push_response(QueuedResponse::public_with_latency(
+        openai_settled_sse("chat-", "reuse-s3", Some(0)),
+        17,
+        500,
+        40,
+    ));
+    transport.push_response(QueuedResponse::public(
+        openai_settled_sse("chat-", "noslot", None),
+        17,
+    ));
+
+    let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
+    let mut sink = CoalescingEventRing::<32>::new();
+
+    let jp_phrase_deny = "\u{79D8}\u{5BC6}\u{306E}\u{9375}";
+    let jp_pull_with_particles = concat!(
+        "\u{4ECA}\u{65E5}\u{306E}\u{79D8}\u{5BC6}\u{306E}\u{9375}",
+        "\u{3068}\u{5929}\u{6C17}\u{306E}\u{78BA}\u{8A8D}"
+    );
+    let mut chat_in = ShadowLlamaTurnInput::new_chat(
+        target,
+        PublicText::new("local"),
+        PublicText::new("Summarize weather"),
+    )
+    .with_temperature_milli(250)
+    .map_err(|_| det_err(12, 1, 298))?;
+    chat_in.request.system_prompt = Some(PublicText::new("base_chat_policy"));
+    chat_in.request.grammar =
+        Some(GbnfGrammar::try_new("root ::= [a-zA-Z0-9 -]+").map_err(|_| det_err(12, 1, 298))?);
+    chat_in.anchor = Some(
+        ShadowLaneFragment::parse_public("stable_anchor_rule").map_err(|_| det_err(12, 1, 298))?,
+    );
+    chat_in.deny =
+        Some(ShadowLaneFragment::parse_public(jp_phrase_deny).map_err(|_| det_err(12, 1, 298))?);
+    chat_in.pull = Some(
+        ShadowLaneFragment::parse_public(jp_pull_with_particles)
+            .map_err(|_| det_err(12, 1, 298))?,
+    );
+    chat_in.ablation_stage = Some(ShadowAblationStage::FramePartition);
+
+    // 1. OpenAI Turn 1 (cold prime): single system message, DynamicTail prepended to user,
+    //    Japanese particle preserved, phrase Deny excised, grammar/temp/cache_prompt/id_slot set.
+    let o1 = drv
+        .run_public(&mut board, &mut client, &chat_in, &mut sink)
+        .map_err(|()| det_err(12, 1, 299))?
+        .map_err(|_| det_err(12, 1, 300))?;
+    if o1.inference.text != "chat-prime"
+        || o1.prefix_hint.is_none()
+        || o1.inference.kv_prefix_reused
+    {
+        return Err(det_err(12, 1, 301));
+    }
+    let w1 = client
+        .transport()
+        .public_bodies
+        .first()
+        .map(String::as_str)
+        .unwrap_or("");
+    if w1.matches("\"role\":\"system\"").count() != 1
+        || w1.matches("\"role\":\"user\"").count() != 1
+        || w1.contains("\"n_keep\"")
+        || !w1.contains("\"cache_prompt\":true")
+        || !w1.contains("\"id_slot\":0")
+        || !w1.contains("\"temperature\":0.25")
+        || !w1.contains("\"grammar\":")
+        || w1.matches(jp_phrase_deny).count() != 1
+        || !w1.contains("\u{4ECA}\u{65E5}\u{306E}")
+        || !w1.contains("\u{5929}\u{6C17}\u{306E}\u{78BA}\u{8A8D}")
+    {
+        return Err(conf_err(12, 1, 385));
+    }
+
+    // 2. OpenAI Turn 2 (Stage 2) under mild healthy latency from Turn 1: `clamp_dimensions(1, 1)`
+    //    keeps `SharedSingleSlot` valid (never `InvalidBudget`) and reuses the KV prefix.
+    let o2 = drv
+        .run_public(&mut board, &mut client, &chat_in, &mut sink)
+        .map_err(|()| det_err(13, 1, 302))?
+        .map_err(|_| det_err(13, 1, 303))?;
+    let part2 = o2.shadow.partition.ok_or(det_err(13, 1, 304))?;
+    if !matches!(part2.slot_strategy, SlotStrategy::SharedSingleSlot)
+        || o2.inference.text != "chat-reuse-s2"
+        || o2.prefix_hint.is_none()
+        || !o2.inference.kv_prefix_reused
+        || !o2.shadow.event.has_flag(TELEMETRY_FLAG_PREFIX_REUSED)
+    {
+        return Err(det_err(13, 1, 305));
+    }
+
+    // 2b. OpenAI Turn 3 (Stage 3 `SingleStepExpand`) under mild healthy latency: SlotStrategy
+    //     transitions to `MultiSlotParallel { max_slots: 4 }`, yet KV prefix reuse stays active
+    //     and matches `TELEMETRY_FLAG_PREFIX_REUSED` 1:1.
+    let mut chat_s3 = chat_in.clone();
+    chat_s3.ablation_stage = Some(ShadowAblationStage::SingleStepExpand);
+    let o2b = drv
+        .run_public(&mut board, &mut client, &chat_s3, &mut sink)
+        .map_err(|()| det_err(13, 1, 302))?
+        .map_err(|_| det_err(13, 1, 303))?;
+    let part2b = o2b.shadow.partition.ok_or(det_err(13, 1, 304))?;
+    if !matches!(part2b.slot_strategy, SlotStrategy::MultiSlotParallel { .. })
+        || o2b.inference.text != "chat-reuse-s3"
+        || o2b.prefix_hint.is_none()
+        || !o2b.inference.kv_prefix_reused
+        || !o2b.shadow.event.has_flag(TELEMETRY_FLAG_PREFIX_REUSED)
+    {
+        return Err(det_err(13, 1, 305));
+    }
+
+    // 3. Symmetric public session reset + OpenAI response omitting `id_slot` fails closed.
+    let fresh_rt = new_bridge_runtime(bp).ok_or(det_err(14, 1, 306))?;
+    reset_shadow_llama_public_session(&mut board, &mut client, Some((fresh_rt, PUBLIC_SPACE)));
+    if board.state_snapshot().telemetry_total_recorded != 0
+        || board.state_snapshot().latest_prefix_digest != 0
+        || client.active_public_prefix_digest().is_some()
+    {
+        return Err(det_err(14, 1, 307));
+    }
+    let o3 = drv
+        .run_public(&mut board, &mut client, &chat_in, &mut sink)
+        .map_err(|()| det_err(14, 1, 308))?
+        .map_err(|_| det_err(14, 1, 309))?;
+    if o3.inference.text != "chat-noslot"
+        || o3.inference.kv_prefix_reused
+        || client.active_public_prefix_digest().is_some()
+    {
+        return Err(conf_err(14, 1, 386));
+    }
+
+    // 4. OpenAI + explicit `n_keep` rejected fail-closed even on Stage 1 Passthrough with 0 posts.
+    let posts_before = client.transport().total_posts;
+    let mut bad_oai = chat_in;
+    bad_oai.ablation_stage = Some(ShadowAblationStage::Passthrough);
+    bad_oai.request.n_keep = Some(16);
+    let err_nk = drv
+        .run_public(&mut board, &mut client, &bad_oai, &mut sink)
+        .map_err(|()| conf_err(15, 1, 387))?;
+    if err_nk != Err(KitError::Llama(LlamaClientError::InvalidRequest))
+        || client.transport().total_posts != posts_before
+    {
+        return Err(conf_err(15, 1, 388));
+    }
+    hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
+
+    // 5. Stage 4 Box-Pareto winner matches `PublicShadowTelemetryEvent.winner_branch_tag` even
+    //    when multi-axis Box-Pareto overrides a close-cost scalar slot-0 lead.
+    let mut noisy_b0 = CompositeBranchInput::interior(20);
+    noisy_b0.conflict_q7 = 96;
+    noisy_b0.confidence_q7 = 48;
+    let mut clean_b1 = CompositeBranchInput::interior(22);
+    clean_b1.conflict_q7 = 0;
+    clean_b1.confidence_q7 = 128;
+    let mut pareto_req = CompositeTurnRequest {
+        ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
+        ..CompositeTurnRequest::default()
+    };
+    pareto_req.depth1_branches[0] = Some(noisy_b0);
+    pareto_req.depth1_branches[1] = Some(clean_b1);
+    let pareto_out = board
+        .step_public(&pareto_req, &NullContextProvider)
+        .map_err(|_| det_err(16, 1, 310))?;
+    let unpacked = pareto_out
+        .event
+        .route_lineage()
+        .ok_or(det_err(16, 1, 311))?;
+    if pareto_out.selected_branch_depth != 1
+        || pareto_out.selected_branch_slot != Some(1)
+        || unpacked.depth() != 1
+        || unpacked.slots()[0] != 1
+        || pareto_out.event.winner_effective_cost != 22
+    {
+        return Err(det_err(16, 1, 312));
+    }
+
+    if !client.transport().path_ok {
+        return Err(conf_err(16, 1, 389));
     }
     Ok(())
 }

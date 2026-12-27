@@ -150,6 +150,28 @@ impl ShadowCompositeBoard {
         self.prev_prefix_digest = None;
     }
 
+    /// Resets per-session public search history (`Sector` 4-Tree, `FoldRecord` log, hot-path
+    /// telemetry ring, sequence counter, cost baseline, and `StablePrefix` digest) between
+    /// independent problems while preserving configured `policy`, `ablation_profile`, persistent
+    /// mounted lanes, attached `cold_sink`, and attached `Runtime`.
+    pub fn reset_session(&mut self) {
+        self.sector_tree = PublicSectorTree::new();
+        self.fold_log = PublicFoldLog::new();
+        self.telemetry_ring.clear();
+        self.next_step_seq = 0;
+        self.prev_effective_cost = None;
+        self.prev_prefix_digest = None;
+    }
+
+    /// Replaces or detaches the attached [`Runtime`] and focus [`SpaceId`], returning the prior
+    /// binding if one was present.
+    pub fn replace_runtime(
+        &mut self,
+        runtime: Option<(Runtime, SpaceId)>,
+    ) -> Option<(Runtime, SpaceId)> {
+        core::mem::replace(&mut self.runtime, runtime)
+    }
+
     /// Borrows the zero-allocation hot-path public telemetry ring.
     #[inline]
     #[must_use]
@@ -243,10 +265,9 @@ impl ShadowCompositeBoard {
 
         let mut budget = derive_board_budget(&self.policy, self.runtime.as_ref(), req)?;
         if profile.max_expand_depth == 0 {
-            budget.width = 1;
-            budget.depth = 1;
+            budget = budget.clamp_dimensions(1, 1);
         } else if budget.depth > profile.max_expand_depth {
-            budget.depth = profile.max_expand_depth;
+            budget = budget.clamp_dimensions(budget.width, profile.max_expand_depth);
         }
 
         let partition = if profile.use_frame_partition {
@@ -391,11 +412,15 @@ impl ShadowCompositeBoard {
             None
         };
 
-        let next_cost = plan
-            .verdict
-            .selected_slot()
-            .and_then(|s| frontier.slots()[usize::from(s)])
-            .map_or(0, |c| c.effective_cost);
+        let next_cost = if matches!(plan.action, ContinuationAction::HaltFailClosed { .. }) {
+            0
+        } else {
+            pareto
+                .and_then(|rep| rep.best().map(|b| b.slot_index))
+                .or_else(|| plan.verdict.selected_slot())
+                .and_then(|s| frontier.slots()[usize::from(s)])
+                .map_or(0, |c| c.effective_cost)
+        };
         let tukey_class = self.telemetry_ring.classify_next_cost_spike(next_cost);
 
         let build_event =
@@ -492,9 +517,11 @@ impl ShadowCompositeBoard {
             self.prev_effective_cost = Some(event.winner_effective_cost);
         }
         if let Some(ref part) = partition
-            && part.stable_prefix_digest != 0
+            && part.allows_shared_prefix_cache()
         {
             self.prev_prefix_digest = Some(part.stable_prefix_digest);
+        } else {
+            self.prev_prefix_digest = None;
         }
 
         sink_res?;
@@ -609,15 +636,22 @@ fn derive_board_budget(
     runtime: Option<&(Runtime, SpaceId)>,
     req: &CompositeTurnRequest,
 ) -> Result<liminika_shadow::ExpansionBudget, KitError> {
-    let req_observed = req.root_pressure_q15 > 0 || req.root_deficit_q7 > 0;
-    let req_headroom = if req_observed {
+    let req_observed = req.root_pressure_q15 > 0
+        || req.root_deficit_q7 > 0
+        || req.root_observed_pressure
+        || req.root_ceiling_or_fault;
+    let req_headroom = if req.root_ceiling_or_fault {
+        Some(0)
+    } else if req_observed {
         let p_q7 = (req.root_pressure_q15.min(32_768) >> 8) as u8;
         let worst_load = p_q7.max(req.root_deficit_q7.min(128));
         Some(128u8.saturating_sub(worst_load))
     } else {
         None
     };
-    let req_pressured = req.root_pressure_q15 >= 22_000
+    let req_pressured = req.root_observed_pressure
+        || req.root_ceiling_or_fault
+        || req.root_pressure_q15 >= 22_000
         || req_headroom.is_some_and(|h| h <= policy.tight_headroom_q7);
 
     if let Some((rt, _)) = runtime {

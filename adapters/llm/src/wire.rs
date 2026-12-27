@@ -28,6 +28,9 @@ pub use crate::wire_controls::{
     MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, StopSequences,
 };
 
+/// Hard upper bound for integer milli-unit sampling temperature (`2_000` = `2.000`).
+pub const MAX_TEMPERATURE_MILLI: u32 = 2_000;
+
 /// Strictly public completion request accepting only [`PublicText`] and [`PublicPackedContext`].
 ///
 /// A [`ConfinedText`] value cannot be supplied to [`PublicCompletionRequest::new`] at compile time:
@@ -76,7 +79,8 @@ pub struct PublicCompletionRequest {
     pub stop: StopSequences,
     /// Optional deterministic sampling seed for reproducible A/B evaluation.
     pub seed: Option<u32>,
-    /// Optional validated GBNF grammar for native `/completion` constrained decoding.
+    /// Optional validated GBNF grammar for `/completion` or `/v1/chat/completions` constrained
+    /// decoding.
     pub grammar: Option<GbnfGrammar>,
     /// Optional sealed internal-origin guided prefill appended to native `/completion` prompts.
     pub guided_prefill: Option<GuidedPrefill>,
@@ -111,6 +115,31 @@ impl PublicCompletionRequest {
         }
     }
 
+    /// Sets sampling temperature from a bounded integer in thousandths
+    /// (`0..=MAX_TEMPERATURE_MILLI`, e.g., `0` -> `0.0`, `200` -> `0.2`, `700` -> `0.7`) so
+    /// `zero_float` callers can configure temperature without floating-point literals.
+    ///
+    /// # Errors
+    /// Returns [`WireProtocolError::InvalidRequest`] when `milli > MAX_TEMPERATURE_MILLI`.
+    #[inline]
+    pub fn set_temperature_milli(&mut self, milli: u32) -> Result<(), WireProtocolError> {
+        if milli > MAX_TEMPERATURE_MILLI {
+            return Err(WireProtocolError::InvalidRequest);
+        }
+        self.temperature = f64::from(milli) / 1_000.0;
+        Ok(())
+    }
+
+    /// Builder variant of [`Self::set_temperature_milli`].
+    ///
+    /// # Errors
+    /// Returns [`WireProtocolError::InvalidRequest`] when `milli > MAX_TEMPERATURE_MILLI`.
+    #[inline]
+    pub fn with_temperature_milli(mut self, milli: u32) -> Result<Self, WireProtocolError> {
+        self.set_temperature_milli(milli)?;
+        Ok(self)
+    }
+
     fn encode_json_exact(
         &self,
         force_disable_cache: bool,
@@ -121,7 +150,7 @@ impl PublicCompletionRequest {
         // Reject native-only controls on OpenAI dialect strictly BEFORE `force_disable_cache`
         // masks `n_keep`.
         if self.dialect == WireDialect::OpenAiChatCompletions
-            && (self.n_keep.is_some() || self.grammar.is_some() || self.guided_prefill.is_some())
+            && (self.n_keep.is_some() || self.guided_prefill.is_some())
         {
             return Err(WireProtocolError::InvalidRequest);
         }
@@ -373,7 +402,8 @@ pub struct LoopbackConfinedRequest {
     pub stop: StopSequences,
     /// Optional deterministic sampling seed.
     pub seed: Option<u32>,
-    /// Optional validated GBNF grammar for native `/completion` constrained decoding.
+    /// Optional validated GBNF grammar for `/completion` or `/v1/chat/completions` constrained
+    /// decoding.
     pub grammar: Option<GbnfGrammar>,
     /// Optional sealed internal-origin guided prefill appended to native `/completion` prompts.
     pub guided_prefill: Option<GuidedPrefill>,
@@ -426,6 +456,31 @@ impl LoopbackConfinedRequest {
         );
         req.allow_unverified_openai_dialect = true;
         req
+    }
+
+    /// Sets sampling temperature from a bounded integer in thousandths
+    /// (`0..=MAX_TEMPERATURE_MILLI`) so `zero_float` callers can configure temperature without
+    /// floating-point literals.
+    ///
+    /// # Errors
+    /// Returns [`WireProtocolError::InvalidRequest`] when `milli > MAX_TEMPERATURE_MILLI`.
+    #[inline]
+    pub fn set_temperature_milli(&mut self, milli: u32) -> Result<(), WireProtocolError> {
+        if milli > MAX_TEMPERATURE_MILLI {
+            return Err(WireProtocolError::InvalidRequest);
+        }
+        self.temperature = f64::from(milli) / 1_000.0;
+        Ok(())
+    }
+
+    /// Builder variant of [`Self::set_temperature_milli`].
+    ///
+    /// # Errors
+    /// Returns [`WireProtocolError::InvalidRequest`] when `milli > MAX_TEMPERATURE_MILLI`.
+    #[inline]
+    pub fn with_temperature_milli(mut self, milli: u32) -> Result<Self, WireProtocolError> {
+        self.set_temperature_milli(milli)?;
+        Ok(self)
     }
 
     /// Encodes the confined JSON wire body with `"cache_prompt": false` unconditionally enforced
@@ -530,7 +585,7 @@ fn encode_request_json_exact(
         return Err(WireProtocolError::Json(JsonError::NonFiniteFloat));
     }
     if p.dialect == WireDialect::OpenAiChatCompletions
-        && (p.n_keep.is_some() || p.grammar.is_some() || p.guided_prefill.is_some())
+        && (p.n_keep.is_some() || p.guided_prefill.is_some())
     {
         return Err(WireProtocolError::InvalidRequest);
     }
@@ -606,35 +661,26 @@ fn encode_request_json_exact(
             }
         }
         WireDialect::OpenAiChatCompletions => {
+            let effective_ctx = p.context_text.filter(|ctx| !ctx.trim().is_empty());
             out.push_str("\"model\":");
             push_json_escaped_str(out, p.model);
             out.push_str(",\"messages\":[");
-            let mut need_comma = false;
             if let Some(sys) = p.system_text
                 && !sys.is_empty()
             {
                 out.push_str("{\"role\":\"system\",\"content\":");
                 push_json_escaped_str(out, sys);
-                out.push('}');
-                need_comma = true;
+                out.push_str("},");
             }
-            if let Some(ctx) = p.context_text
-                && !ctx.is_empty()
-            {
-                if need_comma {
-                    out.push(',');
+            out.push_str("{\"role\":\"user\",\"content\":\"");
+            if let Some(ctx) = effective_ctx {
+                push_json_escaped_inner(out, ctx);
+                if !p.user_text.is_empty() {
+                    out.push_str("\\n\\n");
                 }
-                out.push_str("{\"role\":\"system\",\"content\":");
-                push_json_escaped_str(out, ctx);
-                out.push('}');
-                need_comma = true;
             }
-            if need_comma {
-                out.push(',');
-            }
-            out.push_str("{\"role\":\"user\",\"content\":");
-            push_json_escaped_str(out, p.user_text);
-            out.push_str("}]");
+            push_json_escaped_inner(out, p.user_text);
+            out.push_str("\"}]");
             out.push_str(",\"max_tokens\":");
             out.push_str(&scalars.max_tok);
             out.push_str(",\"temperature\":");
@@ -651,6 +697,10 @@ fn encode_request_json_exact(
                 out.push_str(slot);
             }
             push_optional_stop_and_seed(out, p.stop, scalars.seed.as_deref());
+            if let Some(grammar) = p.grammar {
+                out.push_str(",\"grammar\":");
+                push_json_escaped_str(out, grammar);
+            }
         }
     }
     out.push('}');
@@ -743,33 +793,25 @@ fn compute_exact_json_len(p: &EncodeRequestParams<'_>, s: &EncodedScalars) -> us
             }
         }
         WireDialect::OpenAiChatCompletions => {
+            let effective_ctx = p.context_text.filter(|ctx| !ctx.trim().is_empty());
             len += "\"model\":".len() + 2 + json_escaped_inner_len(p.model);
             len += ",\"messages\":[".len();
-            let mut need_comma = false;
             if let Some(sys) = p.system_text
                 && !sys.is_empty()
             {
-                len +=
-                    "{\"role\":\"system\",\"content\":".len() + 2 + json_escaped_inner_len(sys) + 1;
-                need_comma = true;
+                len += "{\"role\":\"system\",\"content\":".len()
+                    + 2
+                    + json_escaped_inner_len(sys)
+                    + "},".len();
             }
-            if let Some(ctx) = p.context_text
-                && !ctx.is_empty()
-            {
-                if need_comma {
-                    len += 1;
+            len += "{\"role\":\"user\",\"content\":\"".len();
+            if let Some(ctx) = effective_ctx {
+                len += json_escaped_inner_len(ctx);
+                if !p.user_text.is_empty() {
+                    len += "\\n\\n".len();
                 }
-                len +=
-                    "{\"role\":\"system\",\"content\":".len() + 2 + json_escaped_inner_len(ctx) + 1;
-                need_comma = true;
             }
-            if need_comma {
-                len += 1;
-            }
-            len += "{\"role\":\"user\",\"content\":".len()
-                + 2
-                + json_escaped_inner_len(p.user_text)
-                + "}]".len();
+            len += json_escaped_inner_len(p.user_text) + "\"}]".len();
             len += ",\"max_tokens\":".len() + s.max_tok.len();
             len += ",\"temperature\":".len() + s.temp.len();
             len += ",\"stream\":true".len();
@@ -781,6 +823,9 @@ fn compute_exact_json_len(p: &EncodeRequestParams<'_>, s: &EncodedScalars) -> us
                 len += ",\"id_slot\":".len() + slot.len();
             }
             len += stop_and_seed_json_len(p.stop, s.seed.as_deref());
+            if let Some(grammar) = p.grammar {
+                len += ",\"grammar\":".len() + 2 + json_escaped_inner_len(grammar);
+            }
         }
     }
     len
@@ -1040,20 +1085,69 @@ mod tests {
         assert!(conf_json.contains("\"grammar\":"));
         assert!(conf_json.contains("secret-bodyResult: \""));
 
-        // OpenAI dialect accepts stop/seed and rejects native-only n_keep/grammar/guided_prefill.
+        // OpenAI dialect accepts stop/seed/grammar/cache_prompt/id_slot with strictly single
+        // system message + context prepended to user message, and rejects native-only
+        // n_keep/guided_prefill.
         let mut oai_req = PublicCompletionRequest::new(
             target,
             WireDialect::OpenAiChatCompletions,
             PublicText::new("local"),
             PublicText::new("hi"),
         );
+        oai_req.system_prompt = Some(PublicText::new("stable_sys"));
+        oai_req.packed_context = Some(PublicPackedContext {
+            text: PublicText::new("dynamic_ctx"),
+            adopted: Vec::new(),
+            used_bytes: 11,
+            used_chars: 11,
+            used_tokens: 1,
+            dropped_over_budget: 0,
+            effective_max_bytes: 64,
+        });
+        oai_req.slot_id = Some(0);
         oai_req.stop = stops;
         oai_req.seed = Some(99);
+        oai_req.grammar = Some(grammar);
         let oai_wire = oai_req.encode_confined_wire_body(false).expect("oai ok");
         assert!(oai_wire.zero_realloc_verified());
         let oai_json = std::str::from_utf8(oai_wire.as_wire_bytes()).expect("utf8");
+        assert_eq!(oai_json.matches("\"role\":\"system\"").count(), 1);
+        assert_eq!(oai_json.matches("\"role\":\"user\"").count(), 1);
+        assert!(oai_json.contains(concat!(
+            "\"messages\":[{\"role\":\"system\",\"content\":\"stable_sys\"},",
+            "{\"role\":\"user\",\"content\":\"dynamic_ctx\\n\\nhi\"}]"
+        )));
+        assert!(oai_json.contains("\"cache_prompt\":true"));
+        assert!(oai_json.contains("\"id_slot\":0"));
         assert!(oai_json.contains("\"stop\":[\"\\nUser:\",\"###\"]"));
         assert!(oai_json.contains("\"seed\":99"));
+        assert!(oai_json.contains("\"grammar\":\"root ::= \\\"yes\\\" | \\\"no\\\"\\n\""));
+
+        // Blank context_text and absent system_prompt emit user-only message with zero system role.
+        let mut oai_blank_ctx = PublicCompletionRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            PublicText::new("only_user"),
+        );
+        oai_blank_ctx.packed_context = Some(PublicPackedContext {
+            text: PublicText::new("   \n\t "),
+            adopted: Vec::new(),
+            used_bytes: 6,
+            used_chars: 6,
+            used_tokens: 0,
+            dropped_over_budget: 0,
+            effective_max_bytes: 64,
+        });
+        let oai_blank_wire = oai_blank_ctx
+            .encode_confined_wire_body(false)
+            .expect("blank ctx ok");
+        assert!(oai_blank_wire.zero_realloc_verified());
+        let oai_blank_json = std::str::from_utf8(oai_blank_wire.as_wire_bytes()).expect("utf8");
+        assert_eq!(oai_blank_json.matches("\"role\":\"system\"").count(), 0);
+        assert!(
+            oai_blank_json.contains("\"messages\":[{\"role\":\"user\",\"content\":\"only_user\"}]")
+        );
 
         oai_req.n_keep = Some(16);
         assert_eq!(
@@ -1066,15 +1160,50 @@ mod tests {
             Err(WireProtocolError::InvalidRequest)
         );
         oai_req.n_keep = None;
-        oai_req.grammar = Some(grammar);
+        oai_req.guided_prefill = Some(prefill);
         assert_eq!(
             oai_req.encode_json_body(false),
             Err(WireProtocolError::InvalidRequest)
         );
-        oai_req.grammar = None;
-        oai_req.guided_prefill = Some(prefill);
+
+        // Integer milli-unit temperature setters validate bounds fail-closed and encode exact JSON.
+        let t_pub = PublicCompletionRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            PublicText::new("temp"),
+        )
+        .with_temperature_milli(200)
+        .expect("0.2 temperature");
+        let t_json = String::from_utf8(t_pub.encode_json_body(false).expect("encode")).expect("u8");
+        assert!(t_json.contains("\"temperature\":0.2"));
         assert_eq!(
-            oai_req.encode_json_body(false),
+            PublicCompletionRequest::new(
+                target,
+                WireDialect::OpenAiChatCompletions,
+                PublicText::new("local"),
+                PublicText::new("temp"),
+            )
+            .with_temperature_milli(MAX_TEMPERATURE_MILLI + 1),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        let mut t_conf = LoopbackConfinedRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("secret"),
+        )
+        .with_temperature_milli(700)
+        .expect("0.7 confined temperature");
+        let tc_wire = t_conf.encode_confined_body().expect("encode confined temp");
+        assert!(tc_wire.zero_realloc_verified());
+        assert!(
+            std::str::from_utf8(tc_wire.as_wire_bytes())
+                .expect("utf8")
+                .contains("\"temperature\":0.7")
+        );
+        assert_eq!(
+            t_conf.set_temperature_milli(MAX_TEMPERATURE_MILLI + 1),
             Err(WireProtocolError::InvalidRequest)
         );
 

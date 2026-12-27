@@ -195,14 +195,23 @@ impl PartitionPlan {
             && self.prefix_len == other.prefix_len
     }
 
-    /// Returns `true` iff both plans use [`SlotStrategy::SharedSingleSlot`] and share a non-empty,
-    /// identical `StablePrefix` boundary for direct single-slot prefix reuse.
+    /// Returns `true` iff this plan carries a non-empty `StablePrefix` eligible for shared
+    /// prefix caching under its active [`SlotStrategy`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn allows_shared_prefix_cache(&self) -> bool {
+        self.prefix_len > 0
+            && self.stable_prefix_digest != 0
+            && self.slot_strategy.allows_shared_prefix()
+    }
+
+    /// Returns `true` iff both plans admit shared prefix caching under their active
+    /// [`SlotStrategy`] and share a non-empty, identical `StablePrefix` boundary.
     #[inline(always)]
     #[must_use]
     pub const fn shared_slot_reusable(&self, other: &Self) -> bool {
-        self.prefix_len > 0
-            && matches!(self.slot_strategy, SlotStrategy::SharedSingleSlot)
-            && matches!(other.slot_strategy, SlotStrategy::SharedSingleSlot)
+        self.allows_shared_prefix_cache()
+            && other.allows_shared_prefix_cache()
             && self.prefix_matches(other)
     }
 }
@@ -501,6 +510,17 @@ mod tests {
         let p1 = plan_partition(&with_anchor, budget).expect("anchored plan 1");
         let p2 = plan_partition(&with_anchor, budget).expect("anchored plan 2");
         assert_eq!(p1.prefix_len, 1);
+        assert!(p1.allows_shared_prefix_cache());
         assert!(p1.shared_slot_reusable(&p2));
+
+        // Transitioning from SharedSingleSlot to MultiSlotParallel on mild healthy latency
+        // preserves shared prefix cache eligibility across turns.
+        let multi_budget = PartitionBudget {
+            slot_strategy: SlotStrategy::MultiSlotParallel { max_slots: 4 },
+            ..budget
+        };
+        let p_multi = plan_partition(&with_anchor, multi_budget).expect("multi-slot plan");
+        assert!(p_multi.allows_shared_prefix_cache());
+        assert!(p1.shared_slot_reusable(&p_multi));
     }
 }

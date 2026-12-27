@@ -24,10 +24,11 @@ use std::thread;
 use std::time::Duration;
 
 use liminika_kit::{
-    ColdTelemetrySink, CompositeBranchInput, KitError, MemoryNdjsonTelemetrySink,
-    ShadowAblationStage, ShadowCompositeBoard, ShadowLaneFragment, ShadowLlamaConfinedInput,
-    ShadowLlamaTurnInput, execute_shadow_llama_confined_turn, execute_shadow_llama_public_turn,
-    open_loopback_llama_client,
+    ColdTelemetrySink, CompositeBranchInput, CompositeTurnRequest, KitError,
+    MemoryNdjsonTelemetrySink, ShadowAblationStage, ShadowCompositeBoard, ShadowLaneFragment,
+    ShadowLlamaConfinedInput, ShadowLlamaTurnInput, execute_shadow_llama_confined_turn,
+    execute_shadow_llama_public_turn, open_loopback_llama_client,
+    reset_shadow_llama_public_session, verify_board_level1_replay,
 };
 use liminika_llama::{
     GbnfGrammar, GuidedPrefill, LlamaClientError, LoopbackConfinedRequest, LoopbackTarget,
@@ -1004,4 +1005,235 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
 
     srv_a.join().expect("srv_a join");
     srv_b.join().expect("srv_b join");
+}
+
+#[test]
+fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_replay() {
+    let openai_ok = |tag: &str| {
+        format!(
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{tag}\"}},",
+                "\"finish_reason\":\"stop\"}}],\"id_slot\":0,",
+                "\"timings\":{{\"prompt_ms\":10.0,\"predicted_ms\":15.0,\"cache_n\":18,\"predicted_n\":1}}}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            tag = tag,
+        )
+    };
+    let canary = "OPENAI_CONFINED_CANARY_77AA11";
+    let responses = vec![
+        openai_ok("turn1-chat"),
+        openai_ok("turn2-chat"),
+        format!(
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"sec-{canary}\"}},",
+                "\"finish_reason\":\"stop\"}}],\"id_slot\":1}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            canary = canary,
+        ),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
+        openai_ok("turn3-post-reset"),
+    ];
+    let (target, req_rx, server) = spawn_scripted_loopback_server(responses);
+
+    let ast = parse_and_validate_lmnk(SHADOW_LLAMA_BRIDGE_BLUEPRINT).expect("parse bp");
+    let bp = compile_spec_to_blueprint(
+        &ast,
+        "shadow_llama_bridge.lmnk",
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )
+    .expect("compile bp");
+
+    let mut minter = ClearanceMintContext::new();
+    let ndjson_sink = SharedNdjsonSink::new();
+    let mut board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FramePartition,
+    )
+    .expect("board")
+    .with_runtime(build_bridge_runtime(), SpaceId(1))
+    .with_cold_sink(Box::new(ndjson_sink.clone()));
+
+    let axis = AxisId::new(0).expect("axis");
+    let mut client = open_loopback_llama_client(
+        LoopbackTransportConfig::default(),
+        SidecarClientConfig::new(axis),
+        None,
+    );
+    let mut llm_sink = CoalescingEventRing::<32>::new();
+
+    let jp_phrase_deny = "\u{79D8}\u{5BC6}\u{306E}\u{9375}";
+    let jp_pull = concat!(
+        "\u{4ECA}\u{65E5}\u{306E}\u{5929}\u{6C17}\u{306E}\u{78BA}\u{8A8D} ",
+        "\u{79D8}\u{5BC6}\u{306E}\u{9375}"
+    );
+    let mut chat_in = ShadowLlamaTurnInput::new_chat(
+        target,
+        PublicText::new("local"),
+        PublicText::new("Status summary"),
+    )
+    .with_temperature_milli(200)
+    .expect("milli temp");
+    chat_in.request.system_prompt = Some(PublicText::new("base_sys_chat"));
+    chat_in.anchor = Some(ShadowLaneFragment::parse_public("anchor_stable_chat").expect("anchor"));
+    chat_in.deny = Some(ShadowLaneFragment::parse_public(jp_phrase_deny).expect("deny"));
+    chat_in.pull = Some(ShadowLaneFragment::parse_public(jp_pull).expect("pull"));
+    chat_in.commit_runtime = true;
+
+    let out1 = execute_shadow_llama_public_turn(
+        &mut board,
+        &mut client,
+        &chat_in,
+        &NullContextProvider,
+        minter.mint_public(),
+        minter.topology_crc32,
+        &mut llm_sink,
+    )
+    .expect("chat turn 1");
+    assert_eq!(out1.inference.text, "turn1-chat");
+    assert!(out1.prefix_hint.is_some());
+    assert!(!out1.inference.kv_prefix_reused);
+    assert!(out1.shadow.runtime_committed);
+    let raw1 = req_rx.recv().expect("raw 1");
+    assert!(raw1.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+    let body1 = extract_json_body(&raw1);
+    assert_eq!(body1.matches("\"role\":\"system\"").count(), 1);
+    assert_eq!(body1.matches("\"role\":\"user\"").count(), 1);
+    assert!(body1.contains("\"temperature\":0.2"));
+    assert!(body1.contains("\"cache_prompt\":true"));
+    assert!(body1.contains("\"id_slot\":0"));
+    assert!(!body1.contains("\"n_keep\""));
+    assert!(body1.contains("\u{4ECA}\u{65E5}\u{306E}\u{5929}\u{6C17}\u{306E}\u{78BA}\u{8A8D}"));
+    assert_eq!(body1.matches(jp_phrase_deny).count(), 1);
+
+    let out2 = execute_shadow_llama_public_turn(
+        &mut board,
+        &mut client,
+        &chat_in,
+        &NullContextProvider,
+        minter.mint_public(),
+        minter.topology_crc32,
+        &mut llm_sink,
+    )
+    .expect("chat turn 2");
+    assert_eq!(out2.inference.text, "turn2-chat");
+    assert!(out2.inference.kv_prefix_reused);
+    assert!(out2.shadow.event.has_flag(TELEMETRY_FLAG_PREFIX_REUSED));
+    let _ = req_rx.recv().expect("raw 2");
+
+    // Off-timer OutOfExecution 0x0403 replay verification over attached board Runtime.
+    let replay_report = verify_board_level1_replay(&bp, &board).expect("0x0403 replay");
+    assert!(replay_report.deterministic_match);
+    assert_eq!(replay_report.first_divergence, None);
+    assert!(replay_report.steps_replayed >= 2);
+
+    // Explicit OpenAI confined opt-in: single system + user, cache_prompt:false, permanent taint,
+    // immediate public prefix invalidation, zero canary in public NDJSON.
+    let mut conf_oai = LoopbackConfinedRequest::new_openai_permanent_taint(
+        target,
+        PublicText::new("local"),
+        ConfinedText::new(format!("private-user-{canary}")),
+    );
+    conf_oai.system_prompt = Some(PublicText::new("conf_sys"));
+    conf_oai.confined_context = Some(ConfinedText::new(format!("private-ctx-{canary}")));
+    conf_oai.dedicated_slot_id = Some(1);
+    let conf_root = LocalFrameSpec {
+        scope_masks: ScopeMasks {
+            focal: 1,
+            read: 1,
+            write: 0,
+        },
+        signal: ObservationSignal {
+            policy_tag: POLICY_TAG_SECRET,
+            ..ObservationSignal::interior(0x1122_3344, 112)
+        },
+        base_cost: 16,
+        is_required_guard: false,
+        is_vetoed: false,
+        is_masked: false,
+        weak_evidence: false,
+    };
+    let (_cplan, cres) = execute_shadow_llama_confined_turn(
+        &mut board,
+        &mut client,
+        ShadowLlamaConfinedInput {
+            root_spec: &conf_root,
+            children: &[],
+            request: &conf_oai,
+            commit_target: Some(SpaceId(2)),
+            now_unix_sec: 1_050,
+        },
+        &NullContextProvider,
+        minter.mint_confined(),
+        minter.topology_crc32,
+        &mut llm_sink,
+    )
+    .expect("openai confined opt-in");
+    assert!(cres.kv_tainted_by_confined && client.is_kv_taint_permanent());
+    assert_eq!(client.active_public_prefix_digest(), None);
+    let raw_conf = req_rx.recv().expect("conf wire");
+    let body_conf = extract_json_body(&raw_conf);
+    assert_eq!(body_conf.matches("\"role\":\"system\"").count(), 1);
+    assert_eq!(body_conf.matches("\"role\":\"user\"").count(), 1);
+    assert!(body_conf.contains("\"cache_prompt\":false"));
+    let raw_erase = req_rx.recv().expect("erase wire");
+    assert!(raw_erase.starts_with("POST /slots/1?action=erase HTTP/1.1\r\n"));
+
+    // Public session reset clears board history and client prefix cache while keeping permanent
+    // confined KV taint intact fail-closed.
+    reset_shadow_llama_public_session(
+        &mut board,
+        &mut client,
+        Some((build_bridge_runtime(), SpaceId(1))),
+    );
+    assert_eq!(board.state_snapshot().telemetry_total_recorded, 0);
+    assert_eq!(board.state_snapshot().latest_prefix_digest, 0);
+    assert!(client.is_kv_tainted() && client.is_kv_taint_permanent());
+
+    let out3 = execute_shadow_llama_public_turn(
+        &mut board,
+        &mut client,
+        &chat_in,
+        &NullContextProvider,
+        minter.mint_public(),
+        minter.topology_crc32,
+        &mut llm_sink,
+    )
+    .expect("post-reset tainted public turn");
+    assert_eq!(out3.inference.text, "turn3-post-reset");
+    assert!(out3.inference.cache_prompt_forced_off);
+    assert!(!out3.inference.kv_prefix_reused);
+    let raw3 = req_rx.recv().expect("raw 3");
+    assert!(extract_json_body(&raw3).contains("\"cache_prompt\":false"));
+    for line in ndjson_sink.snapshot() {
+        assert!(!line.contains(canary));
+    }
+
+    // Hysteresis preservation: `root_observed_pressure: true` at moderate headroom (`70 > 48`)
+    // contracts expansion width from 4 -> 2 instead of ignoring the filter latch.
+    let mut hyst_board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::SingleStepExpand,
+    )
+    .expect("hyst board");
+    let mut hyst_req = CompositeTurnRequest {
+        ablation_stage: Some(ShadowAblationStage::SingleStepExpand),
+        root_pressure_q15: 15_000,
+        root_deficit_q7: 58,
+        root_observed_pressure: true,
+        ..CompositeTurnRequest::default()
+    };
+    for (idx, slot) in hyst_req.depth1_branches.iter_mut().enumerate() {
+        *slot = Some(CompositeBranchInput::interior(20 + idx as u32));
+    }
+    let hyst_out = hyst_board
+        .step_public(&hyst_req, &NullContextProvider)
+        .expect("hyst step");
+    assert_eq!(hyst_out.event.active_width, 2);
+
+    server.join().expect("openai server join");
 }

@@ -8,13 +8,13 @@
 //! partitioner or LLM-specific telemetry schema).
 
 use liminika_llama::{
-    ConfinedTurnResult, LlamaClientError, LlamaSidecarClient, PublicStablePrefixHint,
-    PublicTurnResult, StreamTransport,
+    ConfinedTurnResult, LlamaClientError, LlamaSidecarClient, LoopbackTarget,
+    PublicStablePrefixHint, PublicTurnResult, StreamTransport, WireDialect,
 };
 use liminika_llm::confinement::PublicText;
 use liminika_llm::diagnostics::EventSink;
 use liminika_llm::wire::{GuidedPrefill, LoopbackConfinedRequest, PublicCompletionRequest};
-use liminika_runtime::{Action, Clearance, JunctionMatchInfo, SpaceId};
+use liminika_runtime::{Action, Clearance, JunctionMatchInfo, Runtime, SpaceId};
 use liminika_shadow::{
     ConfinedContinuationPlan, ContextProvider, ExternalScoreSlot, LocalFrameSpec,
     SHADOW_TREE_MAX_WIDTH, TelemetryDecisionKind, UndirectedFragment,
@@ -141,6 +141,49 @@ impl ShadowLlamaTurnInput {
             commit_runtime: false,
         }
     }
+
+    /// Constructs a public Shadow x Llama turn input configured for the model-agnostic
+    /// OpenAI-compatible `/v1/chat/completions` dialect (`WireDialect::OpenAiChatCompletions`).
+    #[must_use]
+    pub fn new_chat(target: LoopbackTarget, model: PublicText, user_prompt: PublicText) -> Self {
+        Self::new(PublicCompletionRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletions,
+            model,
+            user_prompt,
+        ))
+    }
+
+    /// Constructs a public Shadow x Llama turn input configured for the native `/completion`
+    /// dialect (`WireDialect::NativeCompletion`).
+    #[must_use]
+    pub fn new_native(target: LoopbackTarget, model: PublicText, user_prompt: PublicText) -> Self {
+        Self::new(PublicCompletionRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            model,
+            user_prompt,
+        ))
+    }
+
+    /// Overrides the target wire dialect (`OpenAiChatCompletions` or `NativeCompletion`).
+    #[must_use]
+    pub const fn with_dialect(mut self, dialect: WireDialect) -> Self {
+        self.request.dialect = dialect;
+        self
+    }
+
+    /// Configures sampling temperature from a bounded integer in thousandths
+    /// (`0..=MAX_TEMPERATURE_MILLI`) for `zero_float` callers.
+    ///
+    /// # Errors
+    /// Returns [`KitError::Llama`] (`InvalidRequest`) when `milli > MAX_TEMPERATURE_MILLI`.
+    pub fn with_temperature_milli(mut self, milli: u32) -> Result<Self, KitError> {
+        self.request
+            .set_temperature_milli(milli)
+            .map_err(LlamaClientError::from)?;
+        Ok(self)
+    }
 }
 
 /// Combined outcome of one public Shadow x Llama composite turn.
@@ -152,8 +195,27 @@ pub struct ShadowLlamaTurnOutcome {
     /// Loopback inference turn outcome (response text, attempts, latency sample, KV reuse flag,
     /// server timings, and last selected-token logprob).
     pub inference: PublicTurnResult,
-    /// Derived Public-only 1-slot `StablePrefix` KV sharing hint applied on `/completion`.
+    /// Derived Public-only 1-slot `StablePrefix` KV sharing hint applied on `/completion` or
+    /// `/v1/chat/completions`.
     pub prefix_hint: Option<PublicStablePrefixHint>,
+}
+
+/// Resets public session state symmetrically across `board` and `client` between independent
+/// problems (`Sector`, `FoldLog`, telemetry ring, sequence counter, `StablePrefix` digest, and
+/// client prefix tracking) without ever clearing `Confined` KV taint latches (`INV-09`).
+///
+/// When `fresh_runtime` is `Some`, replaces the `Runtime` attached to `board` so subsequent
+/// `commit_runtime: true` turns record a clean `0x0403` trace for the new session.
+pub fn reset_shadow_llama_public_session<T: StreamTransport>(
+    board: &mut ShadowCompositeBoard,
+    client: &mut LlamaSidecarClient<T>,
+    fresh_runtime: Option<(Runtime, SpaceId)>,
+) {
+    board.reset_session();
+    if let Some(rt_binding) = fresh_runtime {
+        let _ = board.replace_runtime(Some(rt_binding));
+    }
+    client.invalidate_public_prefix_cache();
 }
 
 /// Borrowed input bundle for [`execute_shadow_llama_confined_turn`].
@@ -213,13 +275,15 @@ where
     let mut base_probe = input.request.clone();
     if effective_stage == ShadowAblationStage::Passthrough {
         base_probe.cache_prompt = false;
-        base_probe.n_keep = None;
+        if base_probe.dialect == WireDialect::NativeCompletion {
+            base_probe.n_keep = None;
+        }
     }
     let _ = base_probe
         .encode_json_body(false)
         .map_err(LlamaClientError::from)?;
     if effective_stage != ShadowAblationStage::Passthrough
-        && input.request.dialect == liminika_llm::wire_error::WireDialect::NativeCompletion
+        && input.request.dialect == WireDialect::NativeCompletion
     {
         for pf in input
             .depth1_branch_prefills
@@ -239,6 +303,8 @@ where
         ablation_stage: Some(effective_stage),
         locality_sig: derive_public_locality_sig(input),
         root_pressure_q15: prev_sample.pressure_q15,
+        root_observed_pressure: prev_sample.pressured,
+        root_ceiling_or_fault: prev_sample.ceiling_or_fault,
         root_deficit_q7: 128u8.saturating_sub(prev_sample.headroom_q7),
         root_external_score: input.root_external_score,
         anchor_fragment: input.anchor.as_ref().map(ShadowLaneFragment::fragment),

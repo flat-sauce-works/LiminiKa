@@ -267,52 +267,78 @@ impl PublicShadowTelemetryEvent {
         let active_width = input.frontier.count();
         let why_rejected_mask = input.plan.verdict.why_rejected_mask();
 
-        let (decision_kind, decision_detail, winner_slot_opt, winner_branch_tag, cost_margin) =
-            match input.plan.action {
-                ContinuationAction::SpeculativeContinue {
-                    winner_slot,
-                    branch_tag,
-                    cost_margin,
-                    ..
-                } => (
-                    TelemetryDecisionKind::SpeculativeContinue,
-                    winner_slot,
-                    Some(winner_slot),
-                    branch_tag,
-                    cost_margin,
-                ),
-                ContinuationAction::BoundedSynthesis {
-                    input_slots,
-                    reason,
-                    ..
-                } => {
-                    let lead = input_slots[0];
-                    let tag = lead
-                        .and_then(|s| {
-                            input
-                                .frontier
-                                .slots()
-                                .get(usize::from(s))
-                                .copied()
-                                .flatten()
-                        })
-                        .map_or(0, |c| c.branch_tag);
-                    (
-                        TelemetryDecisionKind::BoundedSynthesis,
-                        reason as u8,
-                        lead,
-                        tag,
-                        0,
-                    )
-                }
-                ContinuationAction::HaltFailClosed { reason } => (
-                    TelemetryDecisionKind::HaltFailClosed,
+        let (
+            decision_kind,
+            mut decision_detail,
+            mut winner_slot_opt,
+            mut winner_branch_tag,
+            mut cost_margin,
+        ) = match input.plan.action {
+            ContinuationAction::SpeculativeContinue {
+                winner_slot,
+                branch_tag,
+                cost_margin,
+                ..
+            } => (
+                TelemetryDecisionKind::SpeculativeContinue,
+                winner_slot,
+                Some(winner_slot),
+                branch_tag,
+                cost_margin,
+            ),
+            ContinuationAction::BoundedSynthesis {
+                input_slots,
+                reason,
+                ..
+            } => {
+                let lead = input_slots[0];
+                let tag = lead
+                    .and_then(|s| {
+                        input
+                            .frontier
+                            .slots()
+                            .get(usize::from(s))
+                            .copied()
+                            .flatten()
+                    })
+                    .map_or(0, |c| c.branch_tag);
+                (
+                    TelemetryDecisionKind::BoundedSynthesis,
                     reason as u8,
-                    None,
+                    lead,
+                    tag,
                     0,
-                    0,
-                ),
-            };
+                )
+            }
+            ContinuationAction::HaltFailClosed { reason } => (
+                TelemetryDecisionKind::HaltFailClosed,
+                reason as u8,
+                None,
+                0,
+                0,
+            ),
+        };
+
+        // Keep `winner_branch_tag` and effective winner metrics aligned with Box-Pareto when
+        // multi-axis ranking is active on a non-halted turn.
+        if decision_kind != TelemetryDecisionKind::HaltFailClosed
+            && let Some(pareto_best) = input.pareto.and_then(|rep| rep.best())
+            && let Some(pareto_cand) = input
+                .frontier
+                .slots()
+                .get(usize::from(pareto_best.slot_index))
+                .copied()
+                .flatten()
+        {
+            if decision_kind == TelemetryDecisionKind::SpeculativeContinue
+                && winner_slot_opt != Some(pareto_best.slot_index)
+            {
+                decision_detail = pareto_best.slot_index;
+                cost_margin = 0;
+            }
+            winner_slot_opt = Some(pareto_best.slot_index);
+            winner_branch_tag = pareto_cand.branch_tag;
+        }
 
         let winner_cand = winner_slot_opt.and_then(|s| {
             input
@@ -374,8 +400,7 @@ impl PublicShadowTelemetryEvent {
         let (stable_prefix_digest, prefix_reused) = match input.partition {
             Some(part) => (
                 part.stable_prefix_digest,
-                part.prefix_len > 0
-                    && part.stable_prefix_digest != 0
+                part.allows_shared_prefix_cache()
                     && input.prev_prefix_digest == Some(part.stable_prefix_digest),
             ),
             None => (0, false),

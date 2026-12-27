@@ -554,9 +554,10 @@ mod upward_llama_bridge_conformance {
     #[test]
     fn upward_llama_bridge_target_hit_counts_and_suite_determinism() {
         let mut static_hits = VerifyHitCounts::default();
-        verify_llama_bridge_static_matrix(0, &mut static_hits)
-            .expect("static stage 0..=5 matrix and cold id_slot:-1 checks must pass");
-        assert!(static_hits.fail_closed_veto_checks >= 5);
+        verify_llama_bridge_static_matrix(0, &mut static_hits).expect(
+            "static stage 0..=5, OpenAI chat, mild-latency KV, and Pareto checks must pass",
+        );
+        assert!(static_hits.fail_closed_veto_checks >= 6);
 
         let mut hits = VerifyHitCounts::default();
         let target = ShadowLlamaBridgeTarget::default();
