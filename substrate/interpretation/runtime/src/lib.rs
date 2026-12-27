@@ -66,6 +66,7 @@ pub use liminika_codec::{
     state_store, trace_codec,
 };
 
+pub use liminika_codec::LMNK_SPEC_MAX_IDENT_LEN;
 pub use liminika_codec::blueprint::*;
 pub use liminika_codec::clock::*;
 pub use liminika_codec::framing::*;
@@ -79,11 +80,17 @@ pub use liminika_codec::state_io::*;
 pub use liminika_codec::state_store::*;
 pub use liminika_codec::trace_codec::*;
 
+pub use liminika_core::{
+    CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_CACHE,
+    CONTAINER_PROFILE_STATE, CONTAINER_PROFILE_TRACE, ContainerError, ContainerView,
+    SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
+    SECTION_KIND_SIGNATURE, SectionInput, encode_container, required_container_len,
+};
 pub use liminika_kernel::{KernelInput, StepBudget};
 pub use liminika_liminal::{
-    AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_SECRET, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    ScopeFrame, ScopeMasks,
+    AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY,
+    RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, Unclassified,
 };
 
 pub use self::broker::*;

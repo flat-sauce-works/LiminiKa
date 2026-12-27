@@ -14,7 +14,7 @@
 //! - `inspect <file.lmnk> [--mermaid] [--detach-local] [--json]`
 //! - `keygen --secret <secret.key> --public <public.pub> [--force] [--json]`
 //! - `init <out.lmnk> [--force] [--json]`
-//! - `hash <file>`
+//! - `hash <file> [--json]`
 //! - `serve [--shadow] [--bind <127.x.y.z:port|[::1]:port>]`
 //!   `(--bearer-file <path> | --generate-bearer-file <path> [--force])`
 //!   `[--ablation <stage>] [--telemetry-log <path>] [--max-requests <N>] [--json]`
@@ -30,7 +30,7 @@ use liminika_kit::{
     simulate_package_file, verify_package_file, write_starter_blueprint_file,
 };
 use liminika_runtime::{
-    DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashAlgorithm, IntegrityError,
+    DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashScheme, IntegrityError,
     LmnkPackageError, MAX_SIMULATION_STEPS, NetError, PagerError, PathGuardError, ProcessError,
     RuleTablePartitionSummary, RuntimeError, SlotHookErrorKind, SlotRecoveryAction, SlotSealError,
     SpecCompileFailure, StateStoreError, StorageError, TelemetryScope,
@@ -69,8 +69,8 @@ pub enum CliCommand {
         output: PathBuf,
         /// Strip `local_only` subtrees before packing.
         detach_local: bool,
-        /// Cryptographic content digest algorithm (`blake3`).
-        hash: HashAlgorithm,
+        /// Cryptographic content digest scheme (`blake3`).
+        hash: HashScheme,
         /// Optional path to a raw 32-byte Ed25519 signing seed file.
         sign_key: Option<PathBuf>,
         /// Optional directory root for resolving relative `resource` paths (defaults to input dir).
@@ -133,6 +133,8 @@ pub enum CliCommand {
     Hash {
         /// Path to the regular file to hash (`<= LMNKP_MAX_PACKAGE_BYTES`).
         input: PathBuf,
+        /// Emit canonical machine-readable JSON output with zero host paths.
+        json: bool,
     },
     /// Serve the domain-agnostic `Shadow` local loopback gateway.
     Serve(ServeOptions),
@@ -405,26 +407,40 @@ fn parse_check_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand,
     let mut json = false;
     for arg in it.by_ref() {
         match arg.as_str() {
-            "--detach-local" => detach_local = true,
-            "--json" => json = true,
+            "--detach-local" => {
+                if detach_local {
+                    return Err(CliError::Usage(
+                        "duplicate `--detach-local` flag on `check`".to_string(),
+                    ));
+                }
+                detach_local = true;
+            }
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `check`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `check`")));
             }
             path => {
                 if input.is_some() {
-                    return Err(CliError::Usage(
-                        "`check` accepts exactly one <file.lmnk> argument".to_string(),
-                    ));
+                    return Err(CliError::Usage(format!(
+                        "`check` accepts exactly one <file.{EXT_BLUEPRINT}> argument"
+                    )));
                 }
                 input = Some(PathBuf::from(path));
             }
         }
     }
     let Some(input) = input else {
-        return Err(CliError::Usage(
-            "liminika check <file.lmnk> [--detach-local] [--json]".to_string(),
-        ));
+        return Err(CliError::Usage(format!(
+            "liminika check <file.{EXT_BLUEPRINT}> [--detach-local] [--json]"
+        )));
     };
     Ok(CliCommand::Check {
         input,
@@ -437,7 +453,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut detach_local = false;
-    let mut hash = HashAlgorithm::default();
+    let mut hash: Option<HashScheme> = None;
     let mut sign_key: Option<PathBuf> = None;
     let mut asset_root: Option<PathBuf> = None;
     let mut json = false;
@@ -445,41 +461,75 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--out" | "-o" => {
+                if output.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--out` flag on `pack`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
-                    CliError::Usage("missing value for `--out <out.lmnkp>`".to_string())
+                    CliError::Usage(format!("missing value for `--out <out.{EXT_PACKAGE}>`"))
                 })?;
                 output = Some(PathBuf::from(val));
             }
-            "--detach-local" => detach_local = true,
+            "--detach-local" => {
+                if detach_local {
+                    return Err(CliError::Usage(
+                        "duplicate `--detach-local` flag on `pack`".to_string(),
+                    ));
+                }
+                detach_local = true;
+            }
             "--hash" => {
+                if hash.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--hash` flag on `pack`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--hash blake3`".to_string())
                 })?;
-                hash = parse_hash_algorithm(&val)?;
+                hash = Some(parse_hash_scheme(&val)?);
             }
             "--sign-key" => {
+                if sign_key.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--sign-key` flag on `pack`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--sign-key <key>`".to_string())
                 })?;
                 sign_key = Some(PathBuf::from(val));
             }
             "--asset-root" => {
+                if asset_root.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--asset-root` flag on `pack`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--asset-root <dir>`".to_string())
                 })?;
                 asset_root = Some(PathBuf::from(val));
             }
-            "--json" => json = true,
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `pack`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `pack`")));
             }
             path => {
                 if input.is_some() {
-                    return Err(CliError::Usage(
-                        "`pack` accepts one positional <file.lmnk>; use `--out <out.lmnkp>`"
-                            .to_string(),
-                    ));
+                    return Err(CliError::Usage(format!(
+                        "`pack` accepts one positional <file.{EXT_BLUEPRINT}>; \
+                         use `--out <out.{EXT_PACKAGE}>`"
+                    )));
                 }
                 input = Some(PathBuf::from(path));
             }
@@ -487,26 +537,41 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     }
 
     let (Some(input), Some(output)) = (input, output) else {
-        return Err(CliError::Usage(
-            "liminika pack <file.lmnk> --out <out.lmnkp> [--detach-local] \
+        return Err(CliError::Usage(format!(
+            "liminika pack <file.{EXT_BLUEPRINT}> --out <out.{EXT_PACKAGE}> [--detach-local] \
              [--hash blake3] [--sign-key <key>] [--asset-root <dir>] [--json]"
-                .to_string(),
-        ));
+        )));
     };
     Ok(CliCommand::Pack {
         input,
         output,
         detach_local,
-        hash,
+        hash: hash.unwrap_or_default(),
         sign_key,
         asset_root,
         json,
     })
 }
 
+fn has_verify_conformance_flag(raw_args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        match raw_args[idx].as_str() {
+            "--conformance" => return true,
+            "--pubkey" | "--steps" | "--target" | "--seed" | "--seeds" => {
+                idx += 2;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    false
+}
+
 fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let raw_args: Vec<String> = it.collect();
-    if raw_args.iter().any(|a| a == "--conformance") {
+    if has_verify_conformance_flag(&raw_args) {
         return parse_verify_conformance_args(&raw_args);
     }
     let mut it = raw_args.into_iter();
@@ -521,12 +586,24 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--pubkey" => {
+                if pubkey.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--pubkey` flag on `verify`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--pubkey <pub>`".to_string())
                 })?;
                 pubkey = Some(PathBuf::from(val));
             }
-            "--simulate" => simulate = true,
+            "--simulate" => {
+                if simulate {
+                    return Err(CliError::Usage(
+                        "duplicate `--simulate` flag on `verify`".to_string(),
+                    ));
+                }
+                simulate = true;
+            }
             "--map" => {
                 if map {
                     return Err(CliError::Usage(
@@ -536,6 +613,11 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
                 map = true;
             }
             "--steps" => {
+                if steps_explicit {
+                    return Err(CliError::Usage(
+                        "duplicate `--steps` flag on `verify`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--steps <N>`".to_string())
                 })?;
@@ -552,16 +634,24 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
                 steps = parsed;
                 steps_explicit = true;
             }
-            "--json" => json = true,
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `verify`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `verify`")));
             }
             path => {
                 if input.is_some() {
-                    return Err(CliError::Usage(
-                        "`verify` accepts exactly one <file.lmnkp|file.lmnk> argument".to_string(),
-                    ));
+                    return Err(CliError::Usage(format!(
+                        "`verify` accepts exactly one <file.{EXT_PACKAGE}|file.{EXT_BLUEPRINT}> \
+                         argument"
+                    )));
                 }
                 input = Some(PathBuf::from(path));
             }
@@ -569,11 +659,10 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
     }
 
     let Some(input) = input else {
-        return Err(CliError::Usage(
-            "liminika verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] \
-             [--map] [--steps N] [--json]"
-                .to_string(),
-        ));
+        return Err(CliError::Usage(format!(
+            "liminika verify <file.{EXT_PACKAGE}|file.{EXT_BLUEPRINT}> [--pubkey <pub>] \
+             [--simulate] [--map] [--steps N] [--json]"
+        )));
     };
     if steps_explicit && !simulate {
         return Err(CliError::Usage(
@@ -602,17 +691,31 @@ fn parse_init_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
 
     for arg in it.by_ref() {
         match arg.as_str() {
-            "--force" => force = true,
-            "--json" => json = true,
+            "--force" => {
+                if force {
+                    return Err(CliError::Usage(
+                        "duplicate `--force` flag on `init`".to_string(),
+                    ));
+                }
+                force = true;
+            }
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `init`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `init`")));
             }
             path => {
                 if output.is_some() {
-                    return Err(CliError::Usage(
-                        "`init` accepts exactly one <out.lmnk> argument".to_string(),
-                    ));
+                    return Err(CliError::Usage(format!(
+                        "`init` accepts exactly one <out.{EXT_BLUEPRINT}> argument"
+                    )));
                 }
                 output = Some(PathBuf::from(path));
             }
@@ -620,9 +723,9 @@ fn parse_init_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     }
 
     let Some(output) = output else {
-        return Err(CliError::Usage(
-            "liminika init <out.lmnk> [--force] [--json]".to_string(),
-        ));
+        return Err(CliError::Usage(format!(
+            "liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]"
+        )));
     };
     Ok(CliCommand::Init {
         output,
@@ -633,8 +736,17 @@ fn parse_init_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
 
 fn parse_hash_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut input: Option<PathBuf> = None;
+    let mut json = false;
     for arg in it.by_ref() {
         match arg.as_str() {
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `hash`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `hash`")));
@@ -650,9 +762,9 @@ fn parse_hash_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
         }
     }
     let Some(input) = input else {
-        return Err(CliError::Usage("liminika hash <file>".to_string()));
+        return Err(CliError::Usage("liminika hash <file> [--json]".to_string()));
     };
-    Ok(CliCommand::Hash { input })
+    Ok(CliCommand::Hash { input, json })
 }
 
 fn parse_inspect_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
@@ -663,18 +775,39 @@ fn parse_inspect_args(it: &mut impl Iterator<Item = String>) -> Result<CliComman
 
     for arg in it.by_ref() {
         match arg.as_str() {
-            "--mermaid" => mermaid = true,
-            "--detach-local" => detach_local = true,
-            "--json" => json = true,
+            "--mermaid" => {
+                if mermaid {
+                    return Err(CliError::Usage(
+                        "duplicate `--mermaid` flag on `inspect`".to_string(),
+                    ));
+                }
+                mermaid = true;
+            }
+            "--detach-local" => {
+                if detach_local {
+                    return Err(CliError::Usage(
+                        "duplicate `--detach-local` flag on `inspect`".to_string(),
+                    ));
+                }
+                detach_local = true;
+            }
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `inspect`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `inspect`")));
             }
             path => {
                 if input.is_some() {
-                    return Err(CliError::Usage(
-                        "`inspect` accepts exactly one <file.lmnk> argument".to_string(),
-                    ));
+                    return Err(CliError::Usage(format!(
+                        "`inspect` accepts exactly one <file.{EXT_BLUEPRINT}> argument"
+                    )));
                 }
                 input = Some(PathBuf::from(path));
             }
@@ -682,9 +815,9 @@ fn parse_inspect_args(it: &mut impl Iterator<Item = String>) -> Result<CliComman
     }
 
     let Some(input) = input else {
-        return Err(CliError::Usage(
-            "liminika inspect <file.lmnk> [--mermaid] [--detach-local] [--json]".to_string(),
-        ));
+        return Err(CliError::Usage(format!(
+            "liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local] [--json]"
+        )));
     };
     Ok(CliCommand::Inspect {
         input,
@@ -704,19 +837,43 @@ fn parse_keygen_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--secret" => {
+                if secret_out.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--secret` flag on `keygen`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--secret <secret.key>`".to_string())
                 })?;
                 secret_out = Some(PathBuf::from(val));
             }
             "--public" => {
+                if public_out.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--public` flag on `keygen`".to_string(),
+                    ));
+                }
                 let val = it.next().ok_or_else(|| {
                     CliError::Usage("missing value for `--public <public.pub>`".to_string())
                 })?;
                 public_out = Some(PathBuf::from(val));
             }
-            "--force" => force = true,
-            "--json" => json = true,
+            "--force" => {
+                if force {
+                    return Err(CliError::Usage(
+                        "duplicate `--force` flag on `keygen`".to_string(),
+                    ));
+                }
+                force = true;
+            }
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `keygen`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `keygen`")));
@@ -754,11 +911,11 @@ fn parse_keygen_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
     })
 }
 
-fn parse_hash_algorithm(raw: &str) -> Result<HashAlgorithm, CliError> {
+fn parse_hash_scheme(raw: &str) -> Result<HashScheme, CliError> {
     match raw.to_ascii_lowercase().as_str() {
-        "blake3" => Ok(HashAlgorithm::Blake3),
+        "blake3" => Ok(HashScheme::Blake3),
         other => Err(CliError::Usage(format!(
-            "unsupported hash algorithm '{other}' (expected `blake3`)"
+            "unsupported hash scheme '{other}' (expected `blake3`)"
         ))),
     }
 }
@@ -847,7 +1004,7 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             force,
             json,
         } => cmd_init(output, *force, *json, out),
-        CliCommand::Hash { input } => cmd_hash(input, out),
+        CliCommand::Hash { input, json } => cmd_hash(input, *json, out),
         CliCommand::Serve(opts) => cmd_serve(opts, out),
         CliCommand::VerifyConformance(opts) => cmd_verify_conformance(opts, out),
     }
@@ -870,7 +1027,7 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
                liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local] [--json]\n\
                liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]\n\
                liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]\n\
-               liminika hash <file>\n\
+               liminika hash <file> [--json]\n\
                liminika serve [--shadow] [--bind <127.x.y.z:port|[::1]:port>] \
              (--bearer-file <path> | --generate-bearer-file <path> [--force]) \
              [--ablation <stage>] [--telemetry-log <path>] [--telemetry-max-bytes <N>] \
@@ -930,7 +1087,7 @@ struct PackArgs<'a> {
     input: &'a Path,
     output: &'a Path,
     detach_local: bool,
-    hash: HashAlgorithm,
+    hash: HashScheme,
     sign_key_path: Option<&'a Path>,
     asset_root_override: Option<&'a Path>,
     json: bool,
@@ -1061,7 +1218,7 @@ fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliErr
             )?;
         } else {
             let target_label = input.display().to_string();
-            let digest_hex = digest_to_hex(&outcome.verified.integrity.computed_hash);
+            let digest_hex = digest_to_hex(outcome.verified.integrity.computed_hash.as_slice());
             write_line(
                 out,
                 &format!(
@@ -1069,7 +1226,7 @@ fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliErr
                      public_base_crc32=0x{:08X}",
                     input.display(),
                     outcome.verified.integrity.trust_level,
-                    outcome.verified.integrity.algorithm,
+                    outcome.verified.integrity.scheme,
                     digest_hex,
                     outcome.report.spaces_total,
                     outcome.verified.document.resources.len(),
@@ -1100,7 +1257,7 @@ fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliErr
              \"spaces\": {},\n  \"resources\": {},\n  \"public_base_crc32\": \"0x{:08x}\"\n}}",
             escape_json(&summary.target_label),
             summary.verified.integrity.trust_level,
-            summary.verified.integrity.algorithm,
+            summary.verified.integrity.scheme,
             summary.digest_hex,
             summary.spaces_count,
             summary.verified.document.resources.len(),
@@ -1116,7 +1273,7 @@ fn cmd_verify<W: Write>(args: &VerifyArgs<'_>, out: &mut W) -> Result<(), CliErr
              public_base_crc32=0x{:08X}",
             input.display(),
             summary.verified.integrity.trust_level,
-            summary.verified.integrity.algorithm,
+            summary.verified.integrity.scheme,
             summary.digest_hex,
             summary.spaces_count,
             summary.verified.document.resources.len(),
@@ -1334,9 +1491,19 @@ fn cmd_init<W: Write>(output: &Path, force: bool, json: bool, out: &mut W) -> Re
     )
 }
 
-fn cmd_hash<W: Write>(input: &Path, out: &mut W) -> Result<(), CliError> {
+fn cmd_hash<W: Write>(input: &Path, json: bool, out: &mut W) -> Result<(), CliError> {
     let digest = hash_bounded_file_blake3(input)?;
     let hex = digest_to_hex(&digest);
+    if json {
+        let label = blueprint_rel_label(input);
+        let payload = format!(
+            "{{\n  \"ok\": true,\n  \"command\": \"hash\",\n  \"target\": \"{}\",\n  \
+             \"hash\": \"blake3\",\n  \"digest\": \"{}\"\n}}",
+            escape_json(&label),
+            hex,
+        );
+        return write_line(out, &payload);
+    }
     out.write_all(format!("{hex}\n").as_bytes())
         .map_err(|e| CliError::Io(e.to_string()))
 }
@@ -1371,7 +1538,7 @@ mod tests {
                 input: PathBuf::from("a.lmnk"),
                 output: PathBuf::from("a.lmnkp"),
                 detach_local: false,
-                hash: HashAlgorithm::Blake3,
+                hash: HashScheme::Blake3,
                 sign_key: None,
                 asset_root: None,
                 json: false,
@@ -1395,7 +1562,7 @@ mod tests {
                 input: PathBuf::from("a.lmnk"),
                 output: PathBuf::from("a.lmnkp"),
                 detach_local: true,
-                hash: HashAlgorithm::Blake3,
+                hash: HashScheme::Blake3,
                 sign_key: Some(PathBuf::from("k.key")),
                 asset_root: None,
                 json: true,
@@ -1473,11 +1640,23 @@ mod tests {
             parse_cli_args(["hash", "assets/table.bin"]).unwrap(),
             CliCommand::Hash {
                 input: PathBuf::from("assets/table.bin"),
+                json: false,
             }
         );
+        assert_eq!(
+            parse_cli_args(["hash", "assets/table.bin", "--json"]).unwrap(),
+            CliCommand::Hash {
+                input: PathBuf::from("assets/table.bin"),
+                json: true,
+            }
+        );
+        assert!(parse_cli_args(["hash", "assets/table.bin", "--json", "--json"]).is_err());
         assert!(parse_cli_args(["hash"]).is_err());
         assert!(parse_cli_args(["hash", "a.bin", "b.bin"]).is_err());
         assert!(parse_cli_args(["hash", "--unknown", "a.bin"]).is_err());
+        assert!(parse_cli_args(["check", "a.lmnk", "--json", "--json"]).is_err());
+        assert!(parse_cli_args(["init", "a.lmnk", "--force", "--force"]).is_err());
+        assert!(parse_cli_args(["verify", "--pubkey", "k.pub", "--conformance"]).is_err());
 
         assert!(parse_cli_args(["pack", "a.lmnk", "--out", "b.lmnkp", "--hash", "md5"]).is_err());
         assert!(
@@ -1566,7 +1745,7 @@ mod tests {
                 input: valid_lmnk,
                 output: valid_pkg.clone(),
                 detach_local: false,
-                hash: HashAlgorithm::Blake3,
+                hash: HashScheme::Blake3,
                 sign_key: None,
                 asset_root: None,
                 json: false,

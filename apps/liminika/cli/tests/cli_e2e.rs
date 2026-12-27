@@ -18,8 +18,8 @@ use liminika_cli::{
 use liminika_kit::verify_package_public_seal_bytes;
 use liminika_platform_crypto::{AuditedCryptoProvider, compute_blake3_bytes};
 use liminika_runtime::{
-    HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder,
-    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
+    HashScheme, IntegrityPolicy, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder, compile_spec_to_blueprint,
+    default_runtime_bounds, default_runtime_residual, digest_to_hex,
     pack_lmnk_bytes_to_lmnkp_with_port,
 };
 use liminika_spec::parse_and_validate_lmnk;
@@ -488,7 +488,7 @@ fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
     assert_no_host_path("keygen --json", &kg1);
     let sk_bytes_1 = fs::read(&sk).unwrap();
     assert_eq!(sk_bytes_1.len(), 32);
-    let sk_hex_1 = digest_to_hex(&sk_bytes_1.as_slice().try_into().unwrap());
+    let sk_hex_1 = digest_to_hex(sk_bytes_1.as_slice());
     let kg1_stdout = String::from_utf8(kg1.stdout.clone()).unwrap();
     let kg1_stderr = String::from_utf8(kg1.stderr.clone()).unwrap();
     assert!(!kg1_stdout.contains(&sk_hex_1) && !kg1_stderr.contains(&sk_hex_1));
@@ -658,7 +658,7 @@ fn cli_hash_computes_exact_blake3_and_rejects_missing_dir_and_symlink() {
     fs::write(&asset, bytes).expect("write payload");
     let expected = format!("{}\n", digest_to_hex(&compute_blake3_bytes(bytes)));
 
-    // 1. Happy path: exact 64 lowercase hex chars + LF only.
+    // 1. Happy path: exact 64 lowercase hex chars + LF only, plus `--json` structured mode.
     let ok = run_bin(&["hash", asset.to_str().unwrap()]);
     assert_exit_code("hash payload", &ok, 0);
     let stdout = String::from_utf8(ok.stdout).expect("utf8 stdout");
@@ -666,6 +666,26 @@ fn cli_hash_computes_exact_blake3_and_rejects_missing_dir_and_symlink() {
     assert_eq!(stdout.len(), 65);
     assert!(stdout.ends_with('\n'));
     assert!(!stdout.ends_with("\r\n"));
+
+    let ok_json = run_bin(&["hash", asset.to_str().unwrap(), "--json"]);
+    assert_exit_code("hash payload --json", &ok_json, 0);
+    let json_stdout = String::from_utf8(ok_json.stdout).expect("utf8 json stdout");
+    assert!(json_stdout.contains("\"ok\": true"));
+    assert!(json_stdout.contains("\"hash\": \"blake3\""));
+    assert!(json_stdout.contains(&format!("\"digest\": \"{}\"", expected.trim())));
+    assert!(!json_stdout.contains(":\\") && !json_stdout.contains(":/"));
+
+    // Duplicate --json flag and duplicate verify flags must fail closed with usage exit code 2.
+    let dup_hash = run_bin(&["hash", asset.to_str().unwrap(), "--json", "--json"]);
+    assert_exit_code("hash duplicate --json", &dup_hash, 2);
+    let conf_pubkey = run_bin(&[
+        "verify",
+        "--pubkey",
+        asset.to_str().unwrap(),
+        "--conformance",
+        "--json",
+    ]);
+    assert_exit_code("verify --pubkey --conformance", &conf_pubkey, 2);
 
     // 2. Missing file -> non-zero exit code 1.
     let missing = run_bin(&["hash", tmp.join("does_not_exist.bin").to_str().unwrap()]);
@@ -894,7 +914,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         clean_spec,
         &[],
         false,
-        HashAlgorithm::Blake3,
+        HashScheme::Blake3,
         &AuditedCryptoProvider,
         None,
     )
@@ -914,7 +934,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         .add_entry(LMNKP_ENTRY_SOURCE, tainted_spec.as_bytes().to_vec(), false)
         .expect("add source");
     let tainted_bytes = builder
-        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+        .build_sealed_with_port(HashScheme::Blake3, &AuditedCryptoProvider, None)
         .expect("build tainted package");
 
     let tainted_seal =
@@ -951,7 +971,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         .add_entry("notes/extra_blob.txt", b"unexpected".to_vec(), false)
         .expect("extra entry");
     let extra_bytes = extra_builder
-        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+        .build_sealed_with_port(HashScheme::Blake3, &AuditedCryptoProvider, None)
         .expect("build extra pkg");
     let extra_res =
         verify_package_public_seal_bytes(&extra_bytes, &IntegrityPolicy::RequireContentHash);
@@ -971,7 +991,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         b.add_entry(LMNKP_ENTRY_SOURCE, spec.into_bytes(), false)
             .expect("source");
         let pkg = b
-            .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+            .build_sealed_with_port(HashScheme::Blake3, &AuditedCryptoProvider, None)
             .expect("build");
         let seal = verify_package_public_seal_bytes(&pkg, &IntegrityPolicy::RequireContentHash)
             .expect("seal check");
@@ -986,7 +1006,7 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         .add_entry(LMNKP_ENTRY_SOURCE, clean_spec.as_bytes().to_vec(), false)
         .expect("source");
     let legacy_pkg = legacy_builder
-        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+        .build_sealed_with_port(HashScheme::Blake3, &AuditedCryptoProvider, None)
         .expect("build");
     assert!(
         verify_package_public_seal_bytes(&legacy_pkg, &IntegrityPolicy::RequireContentHash)

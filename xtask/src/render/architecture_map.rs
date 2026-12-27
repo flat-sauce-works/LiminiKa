@@ -11,10 +11,10 @@ use std::process::Command;
 
 use crate::envelope::{
     ADVISORY_FILE_PROD_CODE_LINES, ARCHITECTURE_MAP_REL_PATH, AbstractionFamily, BoundaryRole,
-    CircularLayer, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, MAX_INTEGRATION_TEST_LINES_PCT,
-    MAX_XTASK_PROD_LOC_PCT, MIN_INTEGRATION_TEST_LINES_FLOOR, MIN_XTASK_PROD_LOC_FLOOR,
-    UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier, classify_circular_path,
-    effective_integration_test_lines_cap, effective_xtask_prod_loc_cap, ratio_basis_points,
+    CircularLayer, MAX_INTEGRATION_TEST_LINES_PCT, MAX_XTASK_PROD_LOC_PCT,
+    MIN_INTEGRATION_TEST_LINES_FLOOR, MIN_XTASK_PROD_LOC_FLOOR, UnsafePolicy, WIRE_SSOT_REL_PATH,
+    WORKSPACE_CRATES, WorkspaceTier, classify_circular_path, effective_integration_test_lines_cap,
+    effective_xtask_prod_loc_cap, ratio_basis_points,
 };
 use crate::scanner::{
     RepoTree, parse_manifest_deps_classified, read_abi_version_hex, read_workspace_version,
@@ -464,15 +464,14 @@ pub fn render_architecture_map_md(repo_root: &Path, tree: &RepoTree) -> String {
          - **Law R2** (Realization Thin-Shell Cut): `Rank 2` thin-shell files must not directly \
          reference `Rank 0` crates (legacy ratchet: `",
     );
-    out.push_str(&format!(
+    out.push_str(
         "0` exceptions across the workspace).\n\
          - **Law R3** (Monotonic Rank Direction): `Rank(u) >= Rank(v)` across `System` crates \
-         (legacy ratchet: `{}` edges).\n\n\
+         (`0` exceptions across the workspace).\n\n\
          | Crate | Rank | Domain | Thin-Shell | `unsafe` | `std::net` | `std::fs` \
          | `std::time` (clock) | `std::process` |\n\
          | :--- | :---: | :--- | ---: | :--- | ---: | ---: | ---: | ---: |\n",
-        LEGACY_R3_RANK_INVERSION_EXCEPTIONS.len()
-    ));
+    );
     for s in &summaries {
         let rank_str = match s.crate_rank {
             Some(r) => format!("`R{r}`"),

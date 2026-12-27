@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! SQLite-style byte-level fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation) for the
-//! `Lv.2` `.lmnkc` / `LMNK` Container (`0x0002_0000`) format plus an independent `i64`
+//! `Lv.2` `.lmnkc` / `LMNK` Container (`0x0000_0200`) format plus an independent `i64`
 //! arithmetic reference differential check for `scale_vector_64_q7` / `scale_authorized`
 //! (`0 unsafe`, Miri-safe).
 

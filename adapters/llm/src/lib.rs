@@ -25,6 +25,7 @@
 
 /// Disposable compiled calibration cache codec (`.lmnkc`) and deterministic calibrate routine.
 pub mod calibration;
+mod calibration_io;
 /// Type-level secret text confinement (`PublicText`, `ConfinedText`, `BoundaryTextItem`, `PackScope`).
 pub mod confinement;
 /// Pure `.lmnkc`-free contour projection (`LlmContourProjector`, `LlmContourDirective`).

@@ -4,17 +4,20 @@
 //! Pure `R1` independent-magic `LMR2` two-tier DEK-wrap AEAD Level-2 replay snapshot codec
 //! (`0 unsafe`, `0 float`, `0 std::fs`, `0` external deps, WASM-compatible).
 //!
-//! Operates over [`StateSealCipher`], [`TempNonceSource`], [`SlotKek`], and [`LocalBlobStore`],
-//! strictly isolated from Per-File Slot Seal (`LMSL`) even under an identical [`SlotKek`].
+//! Operates over [`DigestPort`], [`AeadCipherPort`], [`TempNonceSource`], [`SlotKek`], and
+//! [`LocalBlobStore`], strictly isolated from Per-File Slot Seal (`LMSL`) even under an identical
+//! [`SlotKek`].
 
 use std::fmt;
 
 use liminika_liminal::Unclassified;
 
-use crate::framing::{FramingReject, MAX_SEAL_HEADER_BYTES, SealFramePolicy, classify_seal_frame};
+use crate::framing::{
+    AeadCipherPort, AeadScheme, DigestPort, FramingReject, HashScheme, MAX_SEAL_HEADER_BYTES,
+    SealFramePolicy, classify_seal_frame,
+};
 use crate::ports::{
-    CryptoError, HashAlgorithm, LocalBlobStore, SlotKek, StateSealCipher, TempNonceSource,
-    ct_eq_32, ct_is_zero_32,
+    CryptoError, LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32, ct_is_zero_32,
 };
 use crate::state_store::{ScrubBytesGuard, ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
 use crate::trace_codec::{
@@ -283,10 +286,15 @@ impl ConfinedReplaySnapshot {
     #[must_use]
     pub fn verify_opaque_payload_digest(
         &self,
-        cipher: &dyn StateSealCipher,
+        digest_port: &dyn DigestPort,
         expected_blake3: &[u8; 32],
     ) -> bool {
-        let actual = cipher.digest_chunks(HashAlgorithm::Blake3, &[&self.opaque_payload]);
+        let mut actual = [0u8; 32];
+        if digest_port.digest_chunks(HashScheme::Blake3, &[&self.opaque_payload], &mut actual)
+            != Ok(32)
+        {
+            return false;
+        }
         ct_eq_32(&actual, expected_blake3)
     }
 
@@ -358,7 +366,7 @@ pub struct Level2ReplayPayload<'a> {
 pub fn seal_level2_replay_snapshot(
     payload: &Level2ReplayPayload<'_>,
     kek: &SlotKek,
-    cipher: &dyn StateSealCipher,
+    aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<Vec<u8>, TraceCodecError> {
     let public_base_crc32 = payload.public_base_crc32;
@@ -401,9 +409,20 @@ pub fn seal_level2_replay_snapshot(
         &level1_blake3,
     );
     let mut kw_ct = ScrubBytesGuard::new(*dek.as_bytes());
-    let kw_tag = cipher
-        .seal_aead_in_place(kek.as_bytes(), &kw_nonce, &kw_aad, kw_ct.as_mut_array())
-        .map_err(TraceCodecError::Crypto)?;
+    let mut kw_tag = [0u8; LMR2_TAG_BYTES];
+    let kw_tag_len = aead
+        .seal_in_place(
+            AeadScheme::XChaCha20Poly1305,
+            kek.as_bytes(),
+            &kw_nonce,
+            &kw_aad,
+            kw_ct.as_mut_array(),
+            &mut kw_tag,
+        )
+        .map_err(|e| TraceCodecError::Crypto(CryptoError::from(e)))?;
+    if kw_tag_len != LMR2_TAG_BYTES {
+        return Err(TraceCodecError::Crypto(CryptoError::MalformedPayload));
+    }
     let mut kw_ct_and_tag = [0u8; 48];
     kw_ct_and_tag[0..32].copy_from_slice(kw_ct.as_slice());
     kw_ct_and_tag[32..48].copy_from_slice(&kw_tag);
@@ -438,9 +457,20 @@ pub fn seal_level2_replay_snapshot(
     }
     bucket[cursor..cursor + opaque_payload.len()].copy_from_slice(opaque_payload);
 
-    let tag = cipher
-        .seal_aead_in_place(dek.as_bytes(), &payload_nonce, &payload_aad, &mut bucket)
-        .map_err(TraceCodecError::Crypto)?;
+    let mut tag = [0u8; LMR2_TAG_BYTES];
+    let tag_len = aead
+        .seal_in_place(
+            AeadScheme::XChaCha20Poly1305,
+            dek.as_bytes(),
+            &payload_nonce,
+            &payload_aad,
+            &mut bucket,
+            &mut tag,
+        )
+        .map_err(|e| TraceCodecError::Crypto(CryptoError::from(e)))?;
+    if tag_len != LMR2_TAG_BYTES {
+        return Err(TraceCodecError::Crypto(CryptoError::MalformedPayload));
+    }
 
     let mut out = Vec::with_capacity(LMR2_HEADER_BYTES + bucket_len + LMR2_TAG_BYTES);
     out.extend_from_slice(&header_raw);
@@ -461,7 +491,7 @@ pub fn unseal_level2_replay_snapshot(
     envelope_bytes: &[u8],
     min_seal_scheme: u16,
     kek: &SlotKek,
-    cipher: &dyn StateSealCipher,
+    aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
     if (envelope_bytes.len() as u64) > LMR2_MAX_ENVELOPE_BYTES {
         return Err(TraceCodecError::LimitExceeded);
@@ -473,8 +503,7 @@ pub fn unseal_level2_replay_snapshot(
             expected_version: LMR2_FORMAT_VERSION_V1,
             active_scheme: LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
             active_header_bytes: LMR2_HEADER_BYTES,
-            header_bytes_offset: 8,
-            flags_offset: Some(10),
+            require_zero_flags: true,
             min_seal_scheme,
             bucket_alignment: LMR2_BUCKET_ALIGNMENT,
             max_bucket_bytes: LMR2_MAX_BUCKET_BYTES,
@@ -510,8 +539,9 @@ pub fn unseal_level2_replay_snapshot(
         .copy_from_slice(&header.kw_ct_and_tag[0..32]);
     let mut kw_tag = [0u8; 16];
     kw_tag.copy_from_slice(&header.kw_ct_and_tag[32..48]);
-    if cipher
-        .open_aead_in_place(
+    if aead
+        .open_in_place(
+            AeadScheme::XChaCha20Poly1305,
             kek.as_bytes(),
             &header.kw_nonce,
             &kw_aad,
@@ -532,8 +562,9 @@ pub fn unseal_level2_replay_snapshot(
     let mut payload_tag = [0u8; 16];
     payload_tag.copy_from_slice(frame.tag);
 
-    if cipher
-        .open_aead_in_place(
+    if aead
+        .open_in_place(
+            AeadScheme::XChaCha20Poly1305,
             dek.as_bytes(),
             &header.payload_nonce,
             &payload_aad,
@@ -618,10 +649,10 @@ pub fn store_level2_replay_blob(
     key: &str,
     payload: &Level2ReplayPayload<'_>,
     kek: &SlotKek,
-    cipher: &dyn StateSealCipher,
+    aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<usize, TraceCodecError> {
-    let sealed = seal_level2_replay_snapshot(payload, kek, cipher, nonce_source)?;
+    let sealed = seal_level2_replay_snapshot(payload, kek, aead, nonce_source)?;
     let len = sealed.len();
     store.put_blob(key, &sealed)?;
     Ok(len)
@@ -639,14 +670,13 @@ pub fn load_level2_replay_blob(
     expected_public_base_crc32: u32,
     expected_level1_blake3: [u8; 32],
     kek: &SlotKek,
-    cipher: &dyn StateSealCipher,
+    aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
     let Some(raw_bytes) = store.get_blob(key, LMR2_MAX_ENVELOPE_BYTES)? else {
         return Err(TraceCodecError::MissingBlob);
     };
     let raw = ScrubVecGuard::new(raw_bytes);
-    let snap =
-        unseal_level2_replay_snapshot(&raw, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, kek, cipher)?;
+    let snap = unseal_level2_replay_snapshot(&raw, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, kek, aead)?;
     drop(raw);
     if snap.public_base_crc32 != expected_public_base_crc32
         || !ct_eq_32(&snap.level1_blake3, &expected_level1_blake3)
@@ -666,8 +696,11 @@ mod tests {
     use crate::seal::{SlotId, seal_slot_bytes, unseal_slot_bytes};
     use crate::trace_codec::TraceChannel;
 
-    /// Pure deterministic test-only cipher implementing `StateSealCipher` for `R1` replay codec
-    /// unit tests (real XChaCha20-Poly1305 + BLAKE3 E2E lives in `apps/liminika/cli/tests/`).
+    use crate::framing::CoreCryptoError;
+
+    /// Pure deterministic test-only cipher implementing `DigestPort` + `AeadCipherPort` for `R1`
+    /// replay codec unit tests (real XChaCha20-Poly1305 + BLAKE3 E2E lives in
+    /// `apps/liminika/cli/tests/`).
     struct TestReplayCipher;
 
     fn fnv_mix(seed: u64, data: &[u8]) -> u64 {
@@ -679,12 +712,8 @@ mod tests {
         h
     }
 
-    impl StateSealCipher for TestReplayCipher {
-        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-            self.digest_chunks(algo, &[data])
-        }
-
-        fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+    impl TestReplayCipher {
+        fn digest_32(&self, chunks: &[&[u8]]) -> [u8; 32] {
             let mut out = [0u8; 32];
             for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let mut h =
@@ -697,39 +726,77 @@ mod tests {
             }
             out
         }
+    }
 
-        fn seal_aead_in_place(
+    impl DigestPort for TestReplayCipher {
+        fn digest_chunks(
             &self,
-            key: &[u8; 32],
-            nonce: &[u8; 24],
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
+            out[..32].copy_from_slice(&self.digest_32(chunks));
+            Ok(need)
+        }
+    }
+
+    impl AeadCipherPort for TestReplayCipher {
+        fn seal_in_place(
+            &self,
+            scheme: AeadScheme,
+            key: &[u8],
+            nonce: &[u8],
             aad: &[u8],
             buffer: &mut [u8],
-        ) -> Result<[u8; 16], CryptoError> {
-            let ks_seed = self.digest_chunks(HashAlgorithm::Blake3, &[b"KS", key, nonce]);
+            tag_out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            if key.len() != scheme.key_len() {
+                return Err(CoreCryptoError::InvalidKey);
+            }
+            if nonce.len() != scheme.nonce_len() {
+                return Err(CoreCryptoError::InvalidNonce);
+            }
+            if tag_out.len() < scheme.tag_len() {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
+            let ks_seed = self.digest_32(&[b"KS", key, nonce]);
             for (i, b) in buffer.iter_mut().enumerate() {
                 let mask = ks_seed[i % 32] ^ ((i.wrapping_mul(31)) as u8);
                 *b ^= mask;
             }
-            let mac = self.digest_chunks(HashAlgorithm::Blake3, &[b"MAC", key, nonce, aad, buffer]);
-            let mut tag = [0u8; 16];
-            tag.copy_from_slice(&mac[..16]);
-            Ok(tag)
+            let mac = self.digest_32(&[b"MAC", key, nonce, aad, buffer]);
+            tag_out[..16].copy_from_slice(&mac[..16]);
+            Ok(16)
         }
 
-        fn open_aead_in_place(
+        fn open_in_place(
             &self,
-            key: &[u8; 32],
-            nonce: &[u8; 24],
+            scheme: AeadScheme,
+            key: &[u8],
+            nonce: &[u8],
             aad: &[u8],
             buffer: &mut [u8],
-            tag: &[u8; 16],
-        ) -> Result<(), CryptoError> {
-            let mac = self.digest_chunks(HashAlgorithm::Blake3, &[b"MAC", key, nonce, aad, buffer]);
+            tag: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            if key.len() != scheme.key_len() {
+                return Err(CoreCryptoError::InvalidKey);
+            }
+            if nonce.len() != scheme.nonce_len() {
+                return Err(CoreCryptoError::InvalidNonce);
+            }
+            if tag.len() != scheme.tag_len() {
+                return Err(CoreCryptoError::InvalidLength);
+            }
+            let mac = self.digest_32(&[b"MAC", key, nonce, aad, buffer]);
             if mac[..16] != *tag {
                 scrub_bytes(buffer);
-                return Err(CryptoError::AeadAuthFailed);
+                return Err(CoreCryptoError::AuthenticationFailed);
             }
-            let ks_seed = self.digest_chunks(HashAlgorithm::Blake3, &[b"KS", key, nonce]);
+            let ks_seed = self.digest_32(&[b"KS", key, nonce]);
             for (i, b) in buffer.iter_mut().enumerate() {
                 let mask = ks_seed[i % 32] ^ ((i.wrapping_mul(31)) as u8);
                 *b ^= mask;
@@ -823,7 +890,15 @@ mod tests {
         assert_eq!(snap.confined_record_count(), 1);
         assert_eq!(snap.confined_record_at(0), Some(rec));
         assert_eq!(snap.opaque_payload_len(), secret_payload.len());
-        let expected_opaque_hash = cipher.digest_chunks(HashAlgorithm::Blake3, &[secret_payload]);
+        let mut expected_opaque_hash = [0u8; 32];
+        assert_eq!(
+            cipher.digest_chunks(
+                HashScheme::Blake3,
+                &[secret_payload],
+                &mut expected_opaque_hash
+            ),
+            Ok(32)
+        );
         assert!(snap.verify_opaque_payload_digest(&cipher, &expected_opaque_hash));
 
         // Scheme downgrade (min_seal_scheme = 2 vs active 1) -> SealSchemeDowngrade.

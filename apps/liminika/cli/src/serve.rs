@@ -74,6 +74,8 @@ pub struct ServeOptions {
     pub max_concurrent_connections: usize,
     /// Maximum authenticated request body bytes (`<= HARD_MAX_BODY_BYTES`).
     pub max_body_bytes: usize,
+    /// `true` when the caller explicitly passed `--shadow` on the command line.
+    pub explicit_shadow_flag: bool,
     /// Emit single-line machine-readable JSON lifecycle events (`0` host paths, `0` secrets).
     pub json: bool,
 }
@@ -95,11 +97,19 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
     let mut max_requests: Option<u64> = None;
     let mut max_concurrent_connections: Option<usize> = None;
     let mut max_body_bytes: Option<usize> = None;
+    let mut explicit_shadow_flag = false;
     let mut json = false;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--shadow" => {}
+            "--shadow" => {
+                if explicit_shadow_flag {
+                    return Err(CliError::Usage(
+                        "duplicate `--shadow` flag on `serve`".to_string(),
+                    ));
+                }
+                explicit_shadow_flag = true;
+            }
             "--bind" => {
                 if bind.is_some() {
                     return Err(CliError::Usage(
@@ -135,7 +145,14 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
                 })?;
                 generate_bearer_file = Some(PathBuf::from(val));
             }
-            "--force" => force = true,
+            "--force" => {
+                if force {
+                    return Err(CliError::Usage(
+                        "duplicate `--force` flag on `serve`".to_string(),
+                    ));
+                }
+                force = true;
+            }
             "--ablation" => {
                 if ablation_stage.is_some() {
                     return Err(CliError::Usage(
@@ -247,7 +264,14 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
                 }
                 max_body_bytes = Some(parsed);
             }
-            "--json" => json = true,
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage(
+                        "duplicate `--json` flag on `serve`".to_string(),
+                    ));
+                }
+                json = true;
+            }
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `serve`")));
@@ -300,6 +324,7 @@ pub fn parse_serve_args(it: &mut impl Iterator<Item = String>) -> Result<CliComm
         max_concurrent_connections: max_concurrent_connections
             .unwrap_or(defaults.max_concurrent_connections),
         max_body_bytes: max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES),
+        explicit_shadow_flag,
         json,
     }))
 }
@@ -504,6 +529,7 @@ mod tests {
                 max_requests: Some(5),
                 max_concurrent_connections: 4,
                 max_body_bytes: 2_048,
+                explicit_shadow_flag: true,
                 json: true,
             })
         );

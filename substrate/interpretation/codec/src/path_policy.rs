@@ -564,13 +564,17 @@ pub fn validate_logical_state_locator(path: &str) -> Result<(), PathGuardError> 
             max: MAX_ARCHIVE_PATH_BYTES,
         });
     }
-    let Some(ext_start) = path.len().checked_sub(6) else {
+    let dot_ext_len = 1 + crate::EXT_LOCAL_STATE.len();
+    let Some(ext_start) = path.len().checked_sub(dot_ext_len) else {
         return Err(PathGuardError::DisallowedPathSyntax(
             PathSyntaxReason::ReservedSlotSuffix,
         ));
     };
     let (stem, ext) = path.split_at(ext_start);
-    if !ext.eq_ignore_ascii_case(".lmnkl") || stem.is_empty() || stem.ends_with('/') {
+    let matches_local_ext = ext
+        .strip_prefix('.')
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(crate::EXT_LOCAL_STATE));
+    if !matches_local_ext || stem.is_empty() || stem.ends_with('/') {
         return Err(PathGuardError::DisallowedPathSyntax(
             PathSyntaxReason::ReservedSlotSuffix,
         ));
@@ -599,9 +603,11 @@ pub fn validate_logical_state_locator(path: &str) -> Result<(), PathGuardError> 
 /// derived physical path fails [`validate_archive_relative_path`].
 pub fn derive_physical_slot_paths(logical_rel: &str) -> Result<(String, String), PathGuardError> {
     validate_logical_state_locator(logical_rel)?;
-    let stem = &logical_rel[..logical_rel.len() - 6];
-    let slot_a = format!("{stem}.a.lmnkl");
-    let slot_b = format!("{stem}.b.lmnkl");
+    let dot_ext_len = 1 + crate::EXT_LOCAL_STATE.len();
+    let stem = &logical_rel[..logical_rel.len() - dot_ext_len];
+    let ext = crate::EXT_LOCAL_STATE;
+    let slot_a = format!("{stem}.a.{ext}");
+    let slot_b = format!("{stem}.b.{ext}");
     validate_archive_relative_path(&slot_a)?;
     validate_archive_relative_path(&slot_b)?;
     Ok((slot_a, slot_b))

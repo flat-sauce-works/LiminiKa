@@ -227,14 +227,15 @@ pub const CONTAINER_SIGNATURE_BYTES: [u8; 4] = *b"LMNK";
 /// Binary container format signature constant (`0x4B4E_4D4C` = ASCII `"LMNK"` in little-endian).
 pub const CONTAINER_SIGNATURE: u32 = u32::from_le_bytes(CONTAINER_SIGNATURE_BYTES);
 
-/// Independent major version of the `LMNK` binary container format (`2`).
-pub const CONTAINER_FORMAT_VERSION_MAJOR: u32 = 2;
+/// Independent major version of the `LMNK` binary container format (`0`; pre-1.0 draft axis
+/// converging monotonically toward `0x0001_0000` at `v1.0.0`).
+pub const CONTAINER_FORMAT_VERSION_MAJOR: u32 = 0;
 
-/// Independent minor version of the `LMNK` binary container format (`0`).
-pub const CONTAINER_FORMAT_VERSION_MINOR: u32 = 0;
+/// Independent minor version of the `LMNK` binary container format (`2`).
+pub const CONTAINER_FORMAT_VERSION_MINOR: u32 = 2;
 
-/// Packed `LMNK` binary container format version (`0x0002_0000`, decoupled from C-ABI and crate
-/// versions so wire storage formats evolve on their own compatibility axis).
+/// Packed `LMNK` binary container format version (`0x0000_0200`, decoupled from C-ABI and crate
+/// versions so wire storage formats evolve on their own compatibility axis toward `0x0001_0000`).
 pub const CONTAINER_FORMAT_VERSION: u32 =
     (CONTAINER_FORMAT_VERSION_MAJOR << 16) | (CONTAINER_FORMAT_VERSION_MINOR << 8);
 
@@ -359,9 +360,10 @@ const _: () = {
     assert!(MAX_POLICY_CLAUSES == u16::BITS as usize);
     assert!(MAX_TAG_CLAUSES == u8::BITS as usize);
     assert!(CONTAINER_SIGNATURE == 0x4B4E_4D4C);
-    assert!(CONTAINER_FORMAT_VERSION == 0x0002_0000);
+    assert!(CONTAINER_FORMAT_VERSION == 0x0000_0200);
     assert!(ABI_VERSION_HEX == 0x0000_0B00);
-    assert!(CONTAINER_FORMAT_VERSION != ABI_VERSION_HEX);
+    assert!(CONTAINER_FORMAT_VERSION < 0x0001_0000);
+    assert!(ABI_VERSION_HEX < 0x0001_0000);
     assert!(CONTAINER_KNOWN_FLAGS == 0x0F);
     assert!(POLICY_TAG_KNOWN_MASK == 0x3F);
     assert!(RESTRICT_KNOWN_MASK == 0x0F);

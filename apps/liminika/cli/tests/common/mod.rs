@@ -18,12 +18,12 @@ use liminika_platform_fs::{
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    DormantSpaceState, HashAlgorithm, HumanExportWitness, IntegrityError, IntegrityFailureKind,
+    DormantSpaceState, HashScheme, HumanExportWitness, IntegrityError, IntegrityFailureKind,
     IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, LmnkPackageOwned, PersistenceMode,
     SaveReceipt, SealedExportLease, SealedSlotPipeline, SigningKeyPort, SlotHealth, SlotId,
     SlotKek, SlotKeyRing, SlotSealError, SpaceBindingSpec, SpaceStateStore, StateLoadExpectation,
-    StateStoreError, StorageError, VerifyingPublicKey, WallClockSec,
-    pack_lmnk_with_loader_and_port, seal_container_sections_with_port,
+    StateStoreError, StorageError, VerifyingPublicKey, pack_lmnk_with_loader_and_port,
+    seal_container_sections_with_port,
 };
 
 #[derive(Debug)]
@@ -188,14 +188,14 @@ pub fn pack_lmnk_to_lmnkp(
     spec_src: &str,
     asset_root: Option<&Path>,
     detach_local: bool,
-    hash_algo: HashAlgorithm,
+    hash_scheme: HashScheme,
     signing_key: Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, LmnkPackageError> {
     let kp: Option<&dyn SigningKeyPort> = signing_key.map(|k| k as &dyn SigningKeyPort);
     pack_lmnk_with_loader_and_port(
         spec_src,
         detach_local,
-        hash_algo,
+        hash_scheme,
         &AuditedCryptoProvider,
         kp,
         |_res_name, res_path, remaining_budget| {
@@ -224,7 +224,7 @@ pub fn seal_container_sections(
     profile_kind: u16,
     container_flags: u32,
     topology_crc32: u32,
-    timestamp: WallClockSec,
+    domain_tag: u64,
     sections: &[SectionInput<'_>],
     signing_key: Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, IntegrityError> {
@@ -233,7 +233,7 @@ pub fn seal_container_sections(
         profile_kind,
         container_flags,
         topology_crc32,
-        timestamp,
+        domain_tag,
         sections,
         &AuditedCryptoProvider,
         kp,
@@ -295,14 +295,14 @@ type PackLmnkFn = fn(
     &str,
     Option<&Path>,
     bool,
-    HashAlgorithm,
+    HashScheme,
     Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, LmnkPackageError>;
 type SealSectionsFn = fn(
     u16,
     u32,
     u32,
-    WallClockSec,
+    u64,
     &[SectionInput<'_>],
     Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, IntegrityError>;

@@ -458,6 +458,9 @@ pub(crate) fn parse_and_validate_zip_bytes(
             .get(lfh_name_end..data_offset)
             .ok_or(LmnkPackageError::MalformedArchive)?;
         validate_lfh_extra_tlv(&name, lfh_name_end, lfh_extra)?;
+        if name.starts_with(crate::package::LMNKP_RESOURCE_PREFIX) && (data_offset & 63) != 0 {
+            return Err(LmnkPackageError::AlignmentViolation);
+        }
 
         let payload = bytes
             .get(data_offset..data_end)

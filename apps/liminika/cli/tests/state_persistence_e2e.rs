@@ -33,7 +33,7 @@ use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
     DecayUnitSec, DormantSpaceState, GraphBlueprint, IntegrityPolicy, LMNKL_SCHEMA_VERSION,
     PageLocator, PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RootDomain, Runtime,
-    STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SaveReceipt, SlotHealth, SlotId,
+    STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SlotHealth, SlotId,
     SlotSealError, SpaceBlueprint, SpaceId, SpaceStateMeta, StateIoError, StateLoadExpectation,
     StaticTelemetrySource, StepRequest, WallClockSec, compute_space_binding_blake3,
     compute_topology_crc32, decode_lmnkl_for_space_with_port, encode_lmnkl_with_port,
@@ -186,13 +186,7 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     let (saved_a, r1) = store
         .save_state_file("local/space0.lmnkl", bind, &live)
         .expect("save signed slot A");
-    assert_eq!(
-        r1,
-        SaveReceipt {
-            slot: SlotId::SlotA,
-            save_seq: 1,
-        }
-    );
+    assert_eq!((r1.slot, r1.save_seq), (SlotId::SlotA, 1));
     assert!(saved_a.ends_with("space0.a.lmnkl"));
     assert!(saved_a.exists());
 
@@ -200,13 +194,7 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     let (saved_b, r2) = store
         .save_state_file("local/space0.lmnkl", bind, &live)
         .expect("save signed slot B");
-    assert_eq!(
-        r2,
-        SaveReceipt {
-            slot: SlotId::SlotB,
-            save_seq: 2,
-        }
-    );
+    assert_eq!((r2.slot, r2.save_seq), (SlotId::SlotB, 2));
     assert!(saved_b.ends_with("space0.b.lmnkl"));
     assert!(saved_b.exists());
 
@@ -346,7 +334,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     let store1 = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Persistent,
-        IntegrityPolicy::RequireSignature(vk),
+        IntegrityPolicy::RequireSignature(vk.clone()),
     )
     .with_signing_key(kp);
     let mut runtime1 = Runtime::new(
@@ -386,7 +374,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     let store2 = TestSealedStore::new(
         root_dir.clone(),
         PersistenceMode::Persistent,
-        IntegrityPolicy::RequireSignature(vk),
+        IntegrityPolicy::RequireSignature(vk.clone()),
     );
     let mut runtime2 = Runtime::new(
         &bp,

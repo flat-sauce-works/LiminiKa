@@ -20,16 +20,14 @@ use liminika_kernel::{
     PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_PINNED, TagClause};
-use liminika_platform_crypto::{
-    AuditedCryptoProvider, SigningKeyPair, compute_digest_bytes, verify_lmnkp,
-};
+use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, compute_blake3_bytes};
 use liminika_runtime::{
-    GraphBlueprint, GraphError, HashAlgorithm, IntegrityError, IntegrityPolicy,
+    DigestPort, GraphBlueprint, GraphError, HashScheme, IntegrityError, IntegrityPolicy,
     IntegrityTrustLevel, LMNKP_ENTRY_SOURCE, LmnkPackageBuilder, LmnkPackageError,
-    LmnkPackageOwned, PageLocator, SpaceBlueprint, TopologyGraph, WallClockSec,
-    compile_lmnk_source_to_graph, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port,
-    verify_archive_entries_integrity_with_port,
+    LmnkPackageOwned, PageLocator, SpaceBlueprint, TopologyGraph, compile_lmnk_source_to_graph,
+    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
+    pack_lmnk_bytes_to_lmnkp_with_port, verify_archive_entries_integrity_with_port,
+    verify_lmnkp_with_port,
 };
 use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
 
@@ -59,8 +57,8 @@ fn test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resou
     fs::write(assets_dir.join("anchor_tbl.bin"), anchor_payload).expect("write anchor asset");
     fs::write(assets_dir.join("proj_blake.bin"), blake_payload).expect("write blake asset");
 
-    let anchor_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Blake3, anchor_payload));
-    let blake_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Blake3, blake_payload));
+    let anchor_hex = digest_to_hex(&compute_blake3_bytes(anchor_payload));
+    let blake_hex = digest_to_hex(&compute_blake3_bytes(blake_payload));
 
     // Deliberately place the `local_only` sibling BEFORE the portable sibling so index shifting
     // would break `public_base_crc32` if public digests depended on raw mixed SpaceId numbers.
@@ -117,19 +115,25 @@ space portable_branch {{
 
     // 1. Packing with `detach_local = false` must hard-reject local contamination.
     assert_eq!(
-        pack_lmnk_to_lmnkp(&src, Some(&dir), false, HashAlgorithm::Blake3, Some(&kp)),
+        pack_lmnk_to_lmnkp(&src, Some(&dir), false, HashScheme::Blake3, Some(&kp)),
         Err(LmnkPackageError::LocalContamination)
     );
 
     // 2. Packing with `detach_local = true` succeeds for BLAKE3 + Ed25519.
-    let algo = HashAlgorithm::Blake3;
+    let algo = HashScheme::Blake3;
     {
         let pkg_bytes = pack_lmnk_to_lmnkp(&src, Some(&dir), true, algo, Some(&kp))
             .expect("pack detached .lmnkp");
 
         let policy = IntegrityPolicy::RequireSignature(kp.verifying_key());
-        let verified = verify_lmnkp(pkg_bytes.clone(), &policy).expect("verify .lmnkp");
-        assert_eq!(verified.integrity.algorithm, algo);
+        let verified = verify_lmnkp_with_port(
+            pkg_bytes.clone(),
+            &policy,
+            &AuditedCryptoProvider,
+            &AuditedCryptoProvider,
+        )
+        .expect("verify .lmnkp");
+        assert_eq!(verified.integrity.scheme, algo);
         assert_eq!(
             verified.integrity.trust_level,
             IntegrityTrustLevel::SignatureVerified
@@ -138,7 +142,12 @@ space portable_branch {{
         // Wrong Ed25519 verifying key MUST fail closed.
         let wrong_policy = IntegrityPolicy::RequireSignature(wrong_kp.verifying_key());
         assert!(matches!(
-            verify_lmnkp(pkg_bytes.clone(), &wrong_policy),
+            verify_lmnkp_with_port(
+                pkg_bytes.clone(),
+                &wrong_policy,
+                &AuditedCryptoProvider,
+                &AuditedCryptoProvider,
+            ),
             Err(LmnkPackageError::Integrity(
                 IntegrityError::SignatureVerificationFailed
             ))
@@ -176,7 +185,12 @@ space portable_branch {{
         let mid = tampered.len() / 2;
         tampered[mid] ^= 0x01;
         assert!(matches!(
-            verify_lmnkp(tampered, &policy),
+            verify_lmnkp_with_port(
+                tampered,
+                &policy,
+                &AuditedCryptoProvider,
+                &AuditedCryptoProvider,
+            ),
             Err(LmnkPackageError::ChecksumMismatch { .. }
                 | LmnkPackageError::Integrity(_)
                 | LmnkPackageError::MalformedArchive)
@@ -186,7 +200,12 @@ space portable_branch {{
         let mut polyglot = pkg_bytes;
         polyglot.extend_from_slice(b"POLYGLOT");
         assert!(matches!(
-            verify_lmnkp(polyglot, &policy),
+            verify_lmnkp_with_port(
+                polyglot,
+                &policy,
+                &AuditedCryptoProvider,
+                &AuditedCryptoProvider,
+            ),
             Err(LmnkPackageError::MalformedArchive)
         ));
     }
@@ -194,7 +213,7 @@ space portable_branch {{
     // 3. Mismatched immutable resource digest fails closed during pack.
     fs::write(assets_dir.join("anchor_tbl.bin"), b"corrupted-asset-bytes").expect("corrupt asset");
     assert_eq!(
-        pack_lmnk_to_lmnkp(&src, Some(&dir), true, HashAlgorithm::Blake3, Some(&kp)),
+        pack_lmnk_to_lmnkp(&src, Some(&dir), true, HashScheme::Blake3, Some(&kp)),
         Err(LmnkPackageError::ResourceDigestMismatch)
     );
 
@@ -306,7 +325,7 @@ fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
         CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
         0x1122_3344,
-        WallClockSec::ZERO,
+        0,
         &[sec],
         None,
     )
@@ -349,7 +368,7 @@ fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
     let pkg_path = dir.join("valid.lmnkp");
     let kp = SigningKeyPair::generate().expect("keygen");
     let clean_spec = "lmnk 1.0\nspace root { role = anchor }\n";
-    let pkg_bytes = pack_lmnk_to_lmnkp(clean_spec, None, false, HashAlgorithm::Blake3, Some(&kp))
+    let pkg_bytes = pack_lmnk_to_lmnkp(clean_spec, None, false, HashScheme::Blake3, Some(&kp))
         .expect("pack clean");
     fs::write(&pkg_path, &pkg_bytes).expect("write pkg");
     let loaded = load_lmnkp_from_path(&pkg_path).expect("load from path");
@@ -360,7 +379,7 @@ fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
             &AuditedCryptoProvider,
         )
         .expect("verify loaded");
-    assert_eq!(rep.algorithm, HashAlgorithm::Blake3);
+    assert_eq!(rep.scheme, HashScheme::Blake3);
     assert_eq!(rep.trust_level, IntegrityTrustLevel::SignatureVerified);
 
     let _ = fs::remove_dir_all(&dir);
@@ -372,7 +391,7 @@ fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
         CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_PORTABLE_PACKAGE,
         0x1122_3344,
-        WallClockSec::ZERO,
+        0,
         &[SectionInput {
             kind: SECTION_KIND_TRACE_BANK,
             flags: 0,
@@ -385,7 +404,7 @@ fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
         CONTAINER_PROFILE_STATE,
         CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
         0x1122_3344,
-        WallClockSec::ZERO,
+        0,
         &[SectionInput {
             kind: 0x0001,
             flags: 0,
@@ -572,9 +591,6 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
 
 #[test]
 fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
-    use liminika_platform_crypto::AuditedCryptoProvider;
-    use liminika_runtime::StateSealCipher;
-
     let spec = concat!(
         "lmnk 1.0\n",
         "space root {\n",
@@ -590,7 +606,7 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
         spec,
         &[],
         false,
-        HashAlgorithm::Blake3,
+        HashScheme::Blake3,
         &AuditedCryptoProvider,
         None,
     )
@@ -603,15 +619,15 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
             spec,
             &[],
             false,
-            HashAlgorithm::Blake3,
+            HashScheme::Blake3,
             &AuditedCryptoProvider,
             None,
         )
         .expect("second blake3 pack")
     );
 
-    // Verify Option A-1 canonical sorted order, 1980-01-01 DOS date (0x0021), 00:00:00 time
-    // (0x0000), OS-independent version_made_by (20), and zero file attributes/comments.
+    // Verify canonical sorted order, 1980-01-01 DOS date (0x0021), 00:00:00 time (0x0000),
+    // OS-independent version_made_by (20), and zero file attributes/comments.
     let owned_b3 = LmnkPackageOwned::from_bytes(pkg_blake3.clone()).expect("parse b3");
     let names_b3: Vec<&str> = owned_b3.entries().iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names_b3, vec!["integrity.lmnkhash", "source.lmnk"]);
@@ -624,12 +640,16 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
     assert_eq!(&pkg_blake3[eocd + 20..eocd + 22], &0u16.to_le_bytes());
 
     let crypto = AuditedCryptoProvider;
-    let b3_hex = digest_to_hex(&crypto.digest(HashAlgorithm::Blake3, &pkg_blake3));
+    let mut b3_out = [0u8; 32];
+    crypto
+        .digest_chunks(HashScheme::Blake3, &[&pkg_blake3], &mut b3_out)
+        .expect("digest pkg");
+    let b3_hex = digest_to_hex(&b3_out);
     assert_eq!(
         (pkg_blake3.len(), b3_hex.as_str()),
         (
             371,
-            "ae1288a4de8ae64e0a6e5ad7048ef9fe951b6bc67d9ebb35c98a1c615d510a9e",
+            "3262adc45c91c8a63644e7b24b761a60f26b576f845a63911d328445faa64eb6",
         ),
         "3-OS deterministic reference blake3 .lmnkp length & BLAKE3 diverged"
     );
@@ -1064,7 +1084,7 @@ fn container_and_archive_security_section_framing_fails_closed() {
 
     // Security section (`0xFF01`) with `flags != 0` fails closed at Lv.2 encode.
     let payload = [0x11u8; 16];
-    let digest = compute_digest_bytes(HashAlgorithm::Blake3, &payload);
+    let digest = compute_blake3_bytes(&payload);
     let mut bad_sec_flags = vec![0u8; 512];
     assert_eq!(
         encode_container(

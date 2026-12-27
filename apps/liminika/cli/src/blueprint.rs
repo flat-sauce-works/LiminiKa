@@ -17,6 +17,7 @@ pub const DEFAULT_STARTER_ROOT_NAME: &str = "starter_hub";
 pub fn render_starter_blueprint(file_label: &str, root_name: &str) -> String {
     let safe_root = sanitize_ident(root_name);
     let safe_label = sanitize_header_label(file_label);
+    let local_ext = liminika_runtime::EXT_LOCAL_STATE;
     format!(
         "// name: {safe_label}\n\
 // SPDX-License-Identifier: MIT OR Apache-2.0\n\
@@ -74,14 +75,14 @@ space local_confined {{\n\
     parents = {safe_root}:confined_port\n\
     zone = confined\n\
     tags = secret\n\
-    state = \"state/local_confined.lmnkl\"\n\
+    state = \"state/local_confined.{local_ext}\"\n\
     cadence = 10m\n\
 }}\n"
     )
 }
 
-/// Maximum `.lmnk 1.0` identifier byte length (`LMNK_SPEC_MAX_IDENT_LEN`).
-const MAX_IDENT_BYTES: usize = 64;
+/// Maximum `.lmnk 1.0` identifier byte length (`LMNK_SPEC_MAX_IDENT_LEN` single SSOT).
+const MAX_IDENT_BYTES: usize = liminika_runtime::LMNK_SPEC_MAX_IDENT_LEN;
 
 /// Reserved keywords and sibling starter space names avoided by [`sanitize_ident`].
 const RESERVED_STARTER_IDENTS: &[&str] = &[
@@ -124,7 +125,7 @@ fn sanitize_header_label(raw: &str) -> String {
         .filter(|ch| ch.is_ascii_graphic() && *ch != '\\' && *ch != ':')
         .collect();
     if clean.is_empty() {
-        "starter.lmnk".to_string()
+        format!("starter.{}", liminika_runtime::EXT_BLUEPRINT)
     } else {
         clean
     }

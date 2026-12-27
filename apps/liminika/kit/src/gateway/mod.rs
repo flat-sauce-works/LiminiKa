@@ -675,10 +675,7 @@ mod tests {
             cbuf.push_byte(b, 64).expect("push");
         }
         assert_eq!(cbuf.len(), 25);
-        assert_eq!(
-            format!("{cbuf:?}"),
-            "ConfinedByteBuffer([REDACTED; len=25])"
-        );
+        assert_eq!(format!("{cbuf:?}"), "ConfinedByteBuffer([REDACTED])");
         cbuf.scrub_and_reset();
         assert!(cbuf.is_empty());
     }

@@ -6,12 +6,12 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, compute_digest_bytes};
+use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, compute_blake3_bytes};
 use liminika_runtime::{
-    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, HashAlgorithm, IntegrityPolicy,
-    LMNKP_ENTRY_SOURCE, LmnkPackageBuilder, VerifyingPublicKey, digest_to_hex,
-    pack_lmnk_bytes_to_lmnkp_with_port, validate_archive_relative_path,
-    verify_archive_entries_integrity_with_port, verify_lmnkp_with_port,
+    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, HashScheme, IntegrityPolicy, LMNKP_ENTRY_SOURCE,
+    LmnkPackageBuilder, VerifyingPublicKey, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port,
+    validate_archive_relative_path, verify_archive_entries_integrity_with_port,
+    verify_lmnkp_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
@@ -41,33 +41,33 @@ fuzz_target!(|data: &[u8]| {
     );
     let _ = verify_lmnkp_with_port(
         data.to_vec(),
-        &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        &IntegrityPolicy::RequireSignature(TEST_VERIFYING_KEY.clone()),
         &crypto,
         &crypto,
     );
     if let Ok(path) = core::str::from_utf8(data) {
         let _ = validate_archive_relative_path(path);
 
-        // 2. End-to-end .lmnk 1.0 -> .lmnkp Option A-1 pack & verify round-trip.
+        // 2. End-to-end .lmnk 1.0 -> .lmnkp canonical Store-only pack & verify round-trip.
         let detach_local = data.first().is_some_and(|b| (b & 0x02) != 0);
         if let Ok(pkg) = pack_lmnk_bytes_to_lmnkp_with_port(
             path,
             &[],
             detach_local,
-            HashAlgorithm::Blake3,
+            HashScheme::Blake3,
             &crypto,
             Some(&*TEST_SIGNING_KEY),
         ) {
             let _ = verify_lmnkp_with_port(
                 pkg,
-                &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+                &IntegrityPolicy::RequireSignature(TEST_VERIFYING_KEY.clone()),
                 &crypto,
                 &crypto,
             );
         }
     }
 
-    // 3. Structure-aware Store-only PKZIP Option A-1 + BLAKE3 + Ed25519 re-sealing path.
+    // 3. Structure-aware Store-only PKZIP + BLAKE3 + Ed25519 re-sealing path.
     let Some((&mode, body)) = data.split_first() else {
         return;
     };
@@ -75,7 +75,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let algo = HashAlgorithm::Blake3;
+    let algo = HashScheme::Blake3;
     let signer: Option<&dyn liminika_runtime::SigningKeyPort> = if (mode & 0x02) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
@@ -84,7 +84,7 @@ fuzz_target!(|data: &[u8]| {
 
     let mut builder = LmnkPackageBuilder::new();
     let source_spec = if (mode & 0x08) != 0 {
-        let digest_hex = digest_to_hex(&compute_digest_bytes(algo, body));
+        let digest_hex = digest_to_hex(&compute_blake3_bytes(body));
         format!(
             "lmnk 1.0\nresource fuzz_res {{\n    path = \"assets/fuzz_res.bin\"\n    blake3 = \
              \"{digest_hex}\"\n}}\n\nspace root {{\n    uses = fuzz_res\n    port p0 {{\n        \
@@ -118,7 +118,7 @@ fuzz_target!(|data: &[u8]| {
         );
         let _ = verify_lmnkp_with_port(
             sealed.clone(),
-            &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+            &IntegrityPolicy::RequireSignature(TEST_VERIFYING_KEY.clone()),
             &crypto,
             &crypto,
         );
@@ -144,7 +144,7 @@ fuzz_target!(|data: &[u8]| {
     ];
     let _ = verify_archive_entries_integrity_with_port(
         &framed_entries,
-        &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        &IntegrityPolicy::RequireSignature(TEST_VERIFYING_KEY.clone()),
         &crypto,
         &crypto,
     );
@@ -181,14 +181,14 @@ fuzz_target!(|data: &[u8]| {
             dag_spec,
             &[],
             true,
-            HashAlgorithm::Blake3,
+            HashScheme::Blake3,
             &crypto,
             Some(&*TEST_SIGNING_KEY),
         )
         .expect("multi-parent detached .lmnk 1.0 must pack");
         let verified = verify_lmnkp_with_port(
             packed,
-            &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+            &IntegrityPolicy::RequireSignature(TEST_VERIFYING_KEY.clone()),
             &crypto,
             &crypto,
         )

@@ -6,7 +6,7 @@
  * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.11.0 (`0x00000B00`) C-ABI.
  *
  * Demonstrates zero-allocation caller-owned POD execution using `lmnk_*_init()` constructors,
- * `lmnk_topology_finalize`, spatial kernel arbitration, width-4 `Shadow`, and `LMNK` (`0x00020000`)
+ * `lmnk_topology_finalize`, spatial kernel arbitration, width-4 `Shadow`, and `LMNK` (`0x00000200`)
  * binary container I/O with pointer-free `24 B` section slicing.
  */
 

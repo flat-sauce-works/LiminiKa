@@ -57,9 +57,9 @@ pub enum SpecCompileError {
     Spec(SpecError),
     /// Downstream [`audit_blueprint`] DAG or static taint audit error.
     Graph(GraphError),
-    /// Space referenced an invalid or unresolvable parent port binding.
+    /// Space referenced an invalid or unresolvable `parents = a:port` binding.
     InvalidParentPortBinding {
-        /// Space whose `parent_port` failed resolution.
+        /// Space whose `parents` port binding failed resolution.
         space: String,
         /// Human-readable diagnostic message.
         detail: String,
@@ -88,7 +88,7 @@ pub enum SpecCompileFailure {
     },
     /// Downstream [`audit_blueprint`] DAG, domain, or static taint audit error.
     Graph(GraphError),
-    /// Space referenced an invalid or colliding `parent_port` or `observes` binding.
+    /// Space referenced an invalid or colliding `parents = a:port` or `observes` binding.
     InvalidParentPortBinding,
     /// Space port/lane mapping exceeded `Lv.1` fixed limits or lacked a non-egress lane.
     TopologyLimit,
@@ -99,7 +99,9 @@ impl fmt::Display for SpecCompileFailure {
         match self {
             Self::Spec { kind, span } => write!(f, "spec error at {span}: {kind:?}"),
             Self::Graph(e) => write!(f, "graph error: {e}"),
-            Self::InvalidParentPortBinding => write!(f, "invalid parent_port or observes binding"),
+            Self::InvalidParentPortBinding => {
+                write!(f, "invalid parents port or observes binding")
+            }
             Self::TopologyLimit => write!(f, "space topology limit exceeded"),
         }
     }
@@ -148,7 +150,7 @@ impl fmt::Display for SpecCompileError {
             Self::Spec(e) => write!(f, "spec error: {e}"),
             Self::Graph(e) => write!(f, "graph error: {e}"),
             Self::InvalidParentPortBinding { space, detail } => {
-                write!(f, "space '{space}' parent_port binding error: {detail}")
+                write!(f, "space '{space}' parent port binding error: {detail}")
             }
             Self::TopologyLimit { space, detail } => {
                 write!(f, "space '{space}' topology limit error: {detail}")
@@ -205,7 +207,7 @@ fn derive_deterministic_sig_hint(sp: &SpaceDecl) -> u32 {
 ///
 /// Each space's compiled [`SpaceTopology`] and derived `locality_sig_hint` depend strictly on that
 /// space's own declaration (never on attached child nodes or siblings), and all portable child
-/// `parent_port` and portable `observes` slots are allocated strictly before confined ones,
+/// `parents = a:port` and portable `observes` slots are allocated strictly before confined ones,
 /// guaranteeing bit-for-bit [`AuditedBlueprint::public_base_crc32`] invariance when
 /// [`SpecDocument::detach_local`] strips confined subtrees in any declaration order.
 ///
@@ -234,7 +236,7 @@ pub fn compile_spec_to_blueprint(
 
     // Second pass: reserve all explicitly bound ports on parents and explicit port `observes`.
     // Track portable-only reservations separately from all reservations so `detach_local()`
-    // preserves every portable space's `parent_port` and `observes` slot bit-for-bit.
+    // preserves every portable space's `parents = a:port` and `observes` slot bit-for-bit.
     let mut used_public_slots: Vec<[bool; MAX_PORTS]> = vec![[false; MAX_PORTS]; doc.spaces.len()];
     let mut used_all_slots: Vec<[bool; MAX_PORTS]> = vec![[false; MAX_PORTS]; doc.spaces.len()];
     let mut cross_links: Vec<CrossBoundaryLinkBlueprint> = Vec::new();

@@ -17,19 +17,18 @@ use core::mem::{align_of, offset_of, size_of};
 use std::fmt;
 
 use liminika_core::{
-    CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_TRACE, ContainerView,
-    SECTION_KIND_CONTENT_HASH, SectionInput,
+    CONTAINER_DOMAIN_TAG_CORE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT,
+    CONTAINER_PROFILE_TRACE, SECTION_KIND_CONTENT_HASH, SECTION_KIND_SIGNATURE, SectionInput,
 };
-use liminika_liminal::{BoundaryFacet, LACUNA_CODE_UNDEFINED, ShadowStatus};
+use liminika_liminal::{BoundaryFacet, LACUNA_CODE_UNDEFINED, ShadowStatus, Unclassified};
 
 use crate::blueprint::RootDomain;
-use crate::clock::WallClockSec;
-use crate::framing::SigScheme;
+use crate::framing::{CoreCryptoError, DigestPort, SigScheme, SignatureVerifierPort};
 use crate::integrity_codec::{
-    IntegrityError, IntegrityPolicy, seal_container_sections_with_port,
-    verify_container_integrity_with_port,
+    IntegrityError, IntegrityPolicy, parse_and_verify_container_with_port,
+    seal_container_sections_with_port,
 };
-use crate::ports::{CryptoError, SignatureVerifier, StateSealCipher, StorageError};
+use crate::ports::{CryptoError, SigningKeyPort, StorageError};
 
 pub use crate::replay_codec::*;
 pub use crate::trace_shadow_codec::*;
@@ -341,11 +340,17 @@ pub const fn root_domain_from_code(code: u8) -> Option<RootDomain> {
     }
 }
 
-struct HashOnlySigVerifier;
+/// Fail-closed [`SignatureVerifierPort`] rejecting every key and signature (used by hash-only
+/// Level-1 trace decode convenience helpers).
+pub struct RejectAllSignatureVerifier;
 
-impl SignatureVerifier for HashOnlySigVerifier {
-    fn validate_public_key(&self, _scheme: SigScheme, _pubkey: &[u8]) -> Result<(), CryptoError> {
-        Err(CryptoError::InvalidKey)
+impl SignatureVerifierPort for RejectAllSignatureVerifier {
+    fn validate_public_key(
+        &self,
+        _scheme: SigScheme,
+        _pubkey: &[u8],
+    ) -> Result<(), CoreCryptoError> {
+        Err(CoreCryptoError::InvalidKey)
     }
 
     fn verify_strict(
@@ -354,8 +359,8 @@ impl SignatureVerifier for HashOnlySigVerifier {
         _pubkey: &[u8],
         _message: &[u8],
         _signature: &[u8],
-    ) -> Result<(), CryptoError> {
-        Err(CryptoError::SignatureVerificationFailed)
+    ) -> Result<(), CoreCryptoError> {
+        Err(CoreCryptoError::SignatureVerificationFailed)
     }
 }
 
@@ -687,9 +692,22 @@ pub struct Level1TraceBundle {
 /// fail, or if sealing errors.
 pub fn encode_level1_trace_container(
     bundle: &Level1TraceBundle,
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
 ) -> Result<Vec<u8>, TraceCodecError> {
-    encode_level1_sections(bundle, &[], 0, 0, cipher)
+    encode_level1_sections(bundle, &[], 0, 0, digest_port, None)
+}
+
+/// Encodes and optionally signs (`0xFF02`) a public [`Level1TraceBundle`] into a sealed `LMNK`
+/// (`CONTAINER_PROFILE_TRACE = 3`) container.
+///
+/// # Errors
+/// Returns [`TraceCodecError`] on ceiling, validation, or signing error.
+pub fn encode_level1_trace_container_signed(
+    bundle: &Level1TraceBundle,
+    digest_port: &dyn DigestPort,
+    signing_key: Option<&dyn SigningKeyPort>,
+) -> Result<Vec<u8>, TraceCodecError> {
+    encode_level1_sections(bundle, &[], 0, 0, digest_port, signing_key)
 }
 
 /// Encodes a complete [`Level1ShadowTraceBundle`] (`0x0400..=0x0402` plus optional `0x0403`
@@ -704,14 +722,36 @@ pub fn encode_level1_trace_container(
 /// `0x0402`<->`0x0403` bijection, or sealing error.
 pub fn encode_level1_shadow_trace_container(
     bundle: &Level1ShadowTraceBundle,
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
 ) -> Result<Vec<u8>, TraceCodecError> {
     encode_level1_sections(
         &bundle.base,
         &bundle.shadow_ingress,
         bundle.decay_unit_sec,
         bundle.header_flags,
-        cipher,
+        digest_port,
+        None,
+    )
+}
+
+/// Encodes and optionally signs (`0xFF02`) a complete [`Level1ShadowTraceBundle`] into a sealed
+/// `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container.
+///
+/// # Errors
+/// Returns [`TraceCodecError`] on ceiling overflow, invalid header flags, invalid records, broken
+/// `0x0402`<->`0x0403` bijection, or signing/sealing error.
+pub fn encode_level1_shadow_trace_container_signed(
+    bundle: &Level1ShadowTraceBundle,
+    digest_port: &dyn DigestPort,
+    signing_key: Option<&dyn SigningKeyPort>,
+) -> Result<Vec<u8>, TraceCodecError> {
+    encode_level1_sections(
+        &bundle.base,
+        &bundle.shadow_ingress,
+        bundle.decay_unit_sec,
+        bundle.header_flags,
+        digest_port,
+        signing_key,
     )
 }
 
@@ -720,7 +760,8 @@ fn encode_level1_sections(
     shadow_ingress: &[ShadowIngressSkeletonEntry],
     decay_unit_sec: u32,
     header_flags: u8,
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
+    signing_key: Option<&dyn SigningKeyPort>,
 ) -> Result<Vec<u8>, TraceCodecError> {
     if (header_flags & !TRACE_HEADER_KNOWN_FLAGS) != 0 {
         return Err(TraceCodecError::InvalidContainer);
@@ -792,10 +833,10 @@ fn encode_level1_sections(
         CONTAINER_PROFILE_TRACE,
         CONTAINER_FLAG_SNAPSHOT,
         bundle.public_base_crc32,
-        WallClockSec::new(0),
+        CONTAINER_DOMAIN_TAG_CORE,
         &sections,
-        cipher,
-        None,
+        digest_port,
+        signing_key,
     )?;
     Ok(sealed)
 }
@@ -805,13 +846,34 @@ fn encode_level1_sections(
 /// `0x0403` is present; use [`decode_level1_shadow_trace_container`] for shadow-bearing bundles).
 ///
 /// # Errors
-/// Returns [`TraceCodecError`] on integrity failure, profile/flag/timestamp mismatch, unknown or
+/// Returns [`TraceCodecError`] on integrity failure, profile/flag/domain_tag mismatch, unknown or
 /// shadow section, or malformed record/header payload.
 pub fn decode_level1_trace_container(
     bytes: &[u8],
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
 ) -> Result<(Level1TraceBundle, [u8; 32]), TraceCodecError> {
-    let (decoded, digest) = decode_level1_shadow_trace_container(bytes, cipher)?;
+    decode_level1_trace_container_with_policy(
+        bytes,
+        &IntegrityPolicy::RequireContentHash,
+        digest_port,
+        &RejectAllSignatureVerifier,
+    )
+}
+
+/// Verifies under `policy` (including `0xFF02` signatures) and decodes a Level-1 `LMNK`
+/// (`CONTAINER_PROFILE_TRACE = 3`) container without `0x0403` shadow ingress.
+///
+/// # Errors
+/// Returns [`TraceCodecError`] on integrity/signature failure, policy violation, profile/flag
+/// mismatch, unknown or shadow section, or malformed payload.
+pub fn decode_level1_trace_container_with_policy(
+    bytes: &[u8],
+    policy: &IntegrityPolicy,
+    digest_port: &dyn DigestPort,
+    sig_port: &dyn SignatureVerifierPort,
+) -> Result<(Level1TraceBundle, [u8; 32]), TraceCodecError> {
+    let (decoded, digest) =
+        decode_level1_shadow_trace_container_with_policy(bytes, policy, digest_port, sig_port)?;
     if !decoded.shadow_ingress.is_empty() {
         return Err(TraceCodecError::InvalidContainer);
     }
@@ -819,22 +881,43 @@ pub fn decode_level1_trace_container(
 }
 
 /// Verifies and decodes a BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container
-/// supporting both legacy `0x0400..=0x0402` containers and `0x0403` width-4 shadow bundles.
+/// supporting both `0x0400..=0x0402` containers and `0x0403` width-4 shadow bundles.
 ///
 /// # Errors
-/// Returns [`TraceCodecError`] on integrity failure, profile/flag/timestamp mismatch, unknown
+/// Returns [`TraceCodecError`] on integrity failure, profile/flag/domain_tag mismatch, unknown
 /// section, malformed record/header payload, or broken `0x0402`<->`0x0403` bijection.
 pub fn decode_level1_shadow_trace_container(
     bytes: &[u8],
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
 ) -> Result<(Level1ShadowTraceBundle, [u8; 32]), TraceCodecError> {
-    let report = verify_container_integrity_with_port(
+    decode_level1_shadow_trace_container_with_policy(
         bytes,
         &IntegrityPolicy::RequireContentHash,
-        cipher,
-        &HashOnlySigVerifier,
+        digest_port,
+        &RejectAllSignatureVerifier,
+    )
+}
+
+/// Verifies under `policy` (including `0xFF02` signatures) and decodes a Level-1 `LMNK`
+/// (`CONTAINER_PROFILE_TRACE = 3`) container in a single container parse pass.
+///
+/// # Errors
+/// Returns [`TraceCodecError`] on integrity/signature failure, policy violation, profile/flag
+/// mismatch, unknown section, malformed record/header payload, or broken `0x0402`<->`0x0403`
+/// bijection.
+pub fn decode_level1_shadow_trace_container_with_policy(
+    bytes: &[u8],
+    policy: &IntegrityPolicy,
+    digest_port: &dyn DigestPort,
+    sig_port: &dyn SignatureVerifierPort,
+) -> Result<(Level1ShadowTraceBundle, [u8; 32]), TraceCodecError> {
+    let (obs_view, report) = parse_and_verify_container_with_port(
+        Unclassified::new(bytes),
+        policy,
+        digest_port,
+        sig_port,
     )?;
-    let view = ContainerView::parse(bytes).map_err(|_| TraceCodecError::InvalidContainer)?;
+    let view = obs_view.into_inner();
     let ch = view.header();
     if ch.profile_kind != CONTAINER_PROFILE_TRACE
         || ch.domain_tag != 0
@@ -857,7 +940,7 @@ pub fn decode_level1_shadow_trace_container(
             SECTION_TRACE_RECORDS => rec_slice = Some(payload),
             SECTION_TRACE_INGRESS_SKELETON => ing_slice = Some(payload),
             SECTION_TRACE_SHADOW_INGRESS => shadow_slice = Some(payload),
-            SECTION_KIND_CONTENT_HASH => {}
+            SECTION_KIND_CONTENT_HASH | SECTION_KIND_SIGNATURE => {}
             _ => return Err(TraceCodecError::InvalidContainer),
         }
     }
@@ -952,14 +1035,16 @@ pub fn decode_level1_shadow_trace_container(
             decay_unit_sec,
             header_flags,
         },
-        report.computed_hash,
+        report
+            .computed_blake3()
+            .ok_or(TraceCodecError::InvalidContainer)?,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::HashAlgorithm;
+    use crate::framing::HashScheme;
 
     /// Pure deterministic test-only digest provider for `R1` Level-1 trace codec unit tests
     /// (real XChaCha20-Poly1305 + BLAKE3 E2E lives in `apps/liminika/cli/tests/`).
@@ -974,14 +1059,18 @@ mod tests {
         h
     }
 
-    impl StateSealCipher for TestTraceCipher {
-        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-            self.digest_chunks(algo, &[data])
-        }
-
-        fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
-            let mut out = [0u8; 32];
-            for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+    impl DigestPort for TestTraceCipher {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
+            for (lane, dst) in out[..32].as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let mut h =
                     0x517c_c1b7_2722_0a95u64.wrapping_add((lane as u64).wrapping_mul(0x9e37));
                 for c in chunks {
@@ -990,28 +1079,7 @@ mod tests {
                 }
                 dst.copy_from_slice(&h.to_le_bytes());
             }
-            out
-        }
-
-        fn seal_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-        ) -> Result<[u8; 16], CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
-        }
-
-        fn open_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-            _tag: &[u8; 16],
-        ) -> Result<(), CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
+            Ok(need)
         }
     }
 
@@ -1152,7 +1220,7 @@ mod tests {
             CONTAINER_PROFILE_TRACE,
             CONTAINER_FLAG_SNAPSHOT,
             0x1234_5678,
-            WallClockSec::new(0),
+            CONTAINER_DOMAIN_TAG_CORE,
             &[SectionInput {
                 kind: SECTION_TRACE_HEADER,
                 flags: 0,
@@ -1176,7 +1244,7 @@ mod tests {
             CONTAINER_PROFILE_TRACE,
             CONTAINER_FLAG_SNAPSHOT,
             0x1234_5678,
-            WallClockSec::new(0),
+            CONTAINER_DOMAIN_TAG_CORE,
             &[SectionInput {
                 kind: SECTION_TRACE_HEADER,
                 flags: 0,
@@ -1190,5 +1258,84 @@ mod tests {
             decode_level1_trace_container(&bad_res_l1, &cipher).unwrap_err(),
             TraceCodecError::InvalidContainer
         );
+
+        // Level-1 Trace 0xFF02 signed roundtrip + wrong-key rejection.
+        struct TraceTestSigVerifier;
+        impl SignatureVerifierPort for TraceTestSigVerifier {
+            fn validate_public_key(
+                &self,
+                scheme: SigScheme,
+                pubkey: &[u8],
+            ) -> Result<(), CoreCryptoError> {
+                if pubkey.len() != scheme.public_key_len() || pubkey.iter().all(|&b| b == 0) {
+                    return Err(CoreCryptoError::InvalidKey);
+                }
+                Ok(())
+            }
+            fn verify_strict(
+                &self,
+                scheme: SigScheme,
+                pubkey: &[u8],
+                message: &[u8],
+                signature: &[u8],
+            ) -> Result<(), CoreCryptoError> {
+                self.validate_public_key(scheme, pubkey)?;
+                if signature.len() != scheme.signature_len() {
+                    return Err(CoreCryptoError::InvalidLength);
+                }
+                let expected = liminika_core::compute_crc32_ieee(message).to_le_bytes();
+                if signature[..4] != expected || signature[4] != pubkey[0] {
+                    return Err(CoreCryptoError::SignatureVerificationFailed);
+                }
+                Ok(())
+            }
+        }
+        struct TraceTestSigner([u8; 32]);
+        impl SigningKeyPort for TraceTestSigner {
+            fn scheme(&self) -> SigScheme {
+                SigScheme::Ed25519
+            }
+            fn verifying_key_bytes(&self) -> &[u8] {
+                &self.0
+            }
+            fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                let mut sig = vec![0u8; 64];
+                sig[..4].copy_from_slice(&liminika_core::compute_crc32_ieee(message).to_le_bytes());
+                sig[4] = self.0[0];
+                Ok(sig)
+            }
+        }
+        let signer = TraceTestSigner([0x55u8; 32]);
+        let pk = crate::integrity_codec::VerifyingPublicKey::from_bytes_with_port(
+            signer.0,
+            &TraceTestSigVerifier,
+        )
+        .expect("pk");
+        let wrong_pk = crate::integrity_codec::VerifyingPublicKey::from_bytes_with_port(
+            [0x66u8; 32],
+            &TraceTestSigVerifier,
+        )
+        .expect("wrong pk");
+        let signed = encode_level1_trace_container_signed(&bundle, &cipher, Some(&signer))
+            .expect("signed L1");
+        let (dec_signed, _) = decode_level1_trace_container_with_policy(
+            &signed,
+            &IntegrityPolicy::RequireSignature(pk),
+            &cipher,
+            &TraceTestSigVerifier,
+        )
+        .expect("verify signed L1");
+        assert_eq!(dec_signed, bundle);
+        assert!(matches!(
+            decode_level1_trace_container_with_policy(
+                &signed,
+                &IntegrityPolicy::RequireSignature(wrong_pk),
+                &cipher,
+                &TraceTestSigVerifier,
+            ),
+            Err(TraceCodecError::Integrity(
+                IntegrityError::SignatureVerificationFailed
+            ))
+        ));
     }
 }

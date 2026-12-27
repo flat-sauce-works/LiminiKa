@@ -11,9 +11,10 @@
 //!   concept list with guaranteed non-empty fallback across proper-noun English, lowercase
 //!   common-noun English, short Japanese, and shared-homograph inputs (distinct from `Pull` span
 //!   excision).
-//! - Emits compact, bracket-free structural headings (`Anchor:`, `Exclude (omit silently):`,
-//!   `Focus:`, `Synthesis:`, `Branch d.s:`) reducing static framing overhead by `> 60%` while
-//!   eliminating bracket meta-tag echo and cross-language instruction drift.
+//! - Emits compact, bracket-free structural headings (`Anchor:`,
+//!   `Exclude (do not use, blend, or mention; omit silently):`, `Focus:`, `Rule:`, `Branch d.s:`)
+//!   reducing static framing overhead by `> 60%` while eliminating bracket meta-tag echo and
+//!   cross-language instruction drift.
 
 use crate::shadow::control::mediation_ir::{
     MediateEmergenceSlot, MediationRegime, PublicMediationIr, split_structural_clauses,
@@ -281,9 +282,9 @@ impl ExclusionBoundaryProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmLoweringOutput {
     /// Deterministic KV-cache-stable system prefix (`base_system` + `Anchor:` + compressed
-    /// `Exclude (omit silently):`).
+    /// `Exclude (do not use, blend, or mention; omit silently):`).
     pub stable_prefix: String,
-    /// Per-turn dynamic tail (`Focus:` + concise `Synthesis:` directive + `Branch d.s:` slots).
+    /// Per-turn dynamic tail (`Focus:` + concise `Rule:` directive + `Branch d.s:` slots).
     pub dynamic_tail: String,
 }
 

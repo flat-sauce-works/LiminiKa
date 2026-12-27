@@ -606,9 +606,6 @@ pub const SHADOW_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsol
     ],
 };
 
-/// Retired Law R3 rank-inversion ratchet (`0` exceptions across the entire workspace).
-pub const LEGACY_R3_RANK_INVERSION_EXCEPTIONS: &[(&str, &str)] = &[];
-
 macro_rules! crate_entry {
     {
         $dir:literal, $pkg:literal, $ident:literal, $node:literal, $level:literal,

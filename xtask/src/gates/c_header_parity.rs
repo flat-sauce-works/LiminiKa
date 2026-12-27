@@ -173,15 +173,21 @@ pub fn audit_c_header_against_rust_consts(
         }
     }
 
-    if let (Some(&abi_hex), Some(&container_ver)) = (
-        c_consts.get("LMNK_ABI_VERSION_HEX"),
-        c_consts.get("LMNK_CONTAINER_FORMAT_VERSION"),
-    ) && abi_hex == container_ver
-    {
-        violations.push(format!(
-            "C-header parity gate: `LMNK_CONTAINER_FORMAT_VERSION` (0x{container_ver:08X}) \
-             must remain decoupled from `LMNK_ABI_VERSION_HEX` (0x{abi_hex:08X})"
-        ));
+    for req_axis in [
+        "LMNK_ABI_VERSION_MAJOR",
+        "LMNK_ABI_VERSION_MINOR",
+        "LMNK_ABI_VERSION_PATCH",
+        "LMNK_ABI_VERSION_HEX",
+        "LMNK_CONTAINER_FORMAT_VERSION_MAJOR",
+        "LMNK_CONTAINER_FORMAT_VERSION_MINOR",
+        "LMNK_CONTAINER_FORMAT_VERSION",
+    ] {
+        if !c_consts.contains_key(req_axis) {
+            violations.push(format!(
+                "C-header parity gate: independent version axis macro `{req_axis}` missing in \
+                 {C_TYPES_HEADER_REL_PATH}"
+            ));
+        }
     }
 
     violations

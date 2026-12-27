@@ -434,7 +434,7 @@ pub struct LmnkAbiInfo {
     pub capability_flags: u64,
     /// Binary container format signature (`0x4B4E_4D4C`, ASCII `"LMNK"` little-endian, offset `16`).
     pub container_signature: u32,
-    /// Independent binary container format version (`0x0002_0000`, offset `20`).
+    /// Independent binary container format version (`0x0000_0200`, offset `20`).
     pub container_version_hex: u32,
     /// Exact byte size of `PortObservation` (`16`, offset `24`).
     pub size_port_observation: u32,
@@ -691,7 +691,7 @@ pub struct LmnkSectionInput {
     pub payload: *const u8,
     /// Non-zero payload byte length.
     pub payload_len: usize,
-    /// Section kind identifier obeying `LMNK` (`0x0002_0000`) namespace and ascending rules.
+    /// Section kind identifier obeying `LMNK` (`0x0000_0200`) namespace and ascending rules.
     pub kind: u16,
     /// Per-section auxiliary flags.
     pub flags: u16,
@@ -730,7 +730,7 @@ pub struct LmnkContainerVerifyReport {
     pub struct_size: u32,
     /// Validated container format signature (`0x4B4E_4D4C`, offset `4`).
     pub signature: u32,
-    /// Validated independent container format version (`0x0002_0000`, offset `8`).
+    /// Validated independent container format version (`0x0000_0200`, offset `8`).
     pub version: u32,
     /// Bound topology integrity CRC32 (`0` if unbound, offset `12`).
     pub topology_crc32: u32,

@@ -10,10 +10,10 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use liminika_codec::{
-    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, EXT_CACHE, EXT_LOCAL_STATE, GraphBlueprint,
-    LMNKP_ENTRY_SOURCE, LmnkPackageError, RootDomain, SpecCompileError, TRACE_NO_SLOT,
-    TraceProvenanceStatus, VerifiedPackage, compile_lmnk_source_to_audited_blueprint,
-    default_runtime_bounds, default_runtime_residual,
+    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE,
+    GraphBlueprint, LMNKP_ENTRY_SOURCE, LmnkPackageError, RootDomain, SpecCompileError,
+    TRACE_NO_SLOT, TraceProvenanceStatus, VerifiedPackage,
+    compile_lmnk_source_to_audited_blueprint, default_runtime_bounds, default_runtime_residual,
 };
 use liminika_liminal::{BoundaryFacet, Lacuna, ShadowStatus};
 
@@ -255,6 +255,7 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
         .iter()
         .map(|r| format!("resources/{}.bin", r.name))
         .collect();
+    let blueprint_ext = format!(".{EXT_BLUEPRINT}");
     let local_ext = format!(".{EXT_LOCAL_STATE}");
     let cache_ext = format!(".{EXT_CACHE}");
     for entry in entries {
@@ -286,7 +287,7 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
         }
 
         let is_text_metadata = entry.name == LMNKP_ENTRY_SOURCE
-            || lower_name.ends_with(".lmnk")
+            || lower_name.ends_with(&blueprint_ext)
             || lower_name.ends_with(".txt");
         if is_text_metadata
             && let Some(raw) = verified.archive.entry_bytes(&entry.name)

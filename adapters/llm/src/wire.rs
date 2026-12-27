@@ -232,30 +232,85 @@ impl PublicCompletionRequest {
 ///     log_token(&tok);
 /// }
 /// ```
+/// Maximum permitted byte length of a [`ConfinedBearerToken`] (`256 B`, matching gateway parity).
+pub const MAX_BEARER_TOKEN_BYTES: usize = 256;
+
+/// Fixed-stack sealed bearer authentication token (`<= 256 B`, `0` heap copy, `EA-04` scrubbed).
 pub struct ConfinedBearerToken {
-    token: String,
+    bytes: [u8; MAX_BEARER_TOKEN_BYTES],
+    len: usize,
 }
 
 impl ConfinedBearerToken {
-    /// Validates and seals a bearer authentication token.
+    /// Validates and seals a bearer authentication token (`1..=MAX_BEARER_TOKEN_BYTES` visible
+    /// ASCII bytes `0x21..=0x7E`), scrubbing any caller-owned `String` buffer unconditionally.
     ///
     /// # Errors
     /// Returns [`WireProtocolError::Http`] with [`HttpError::HeaderInjection`] if the token is
-    /// empty or contains any byte outside visible ASCII `0x21..=0x7E` (rejecting `\r`, `\n`, `\0`,
-    /// spaces, control characters, and non-ASCII bytes).
+    /// empty, exceeds [`MAX_BEARER_TOKEN_BYTES`], or contains any byte outside `0x21..=0x7E`.
     pub fn new(raw: impl Into<String>) -> Result<Self, WireProtocolError> {
         let mut token = raw.into();
-        if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
-            scrub_string_capacity(&mut token);
+        let res = Self::from_str_checked(&token);
+        scrub_string_capacity(&mut token);
+        res
+    }
+
+    /// Validates and seals a bearer token directly from a `&str` without allocating a temporary
+    /// heap `String` copy.
+    ///
+    /// # Errors
+    /// Returns [`WireProtocolError::Http`] with [`HttpError::HeaderInjection`] if the token is
+    /// empty, exceeds [`MAX_BEARER_TOKEN_BYTES`], or contains any byte outside `0x21..=0x7E`.
+    pub fn from_str_checked(raw: &str) -> Result<Self, WireProtocolError> {
+        let raw_bytes = raw.as_bytes();
+        if raw_bytes.is_empty()
+            || raw_bytes.len() > MAX_BEARER_TOKEN_BYTES
+            || !raw_bytes.iter().all(|&b| (0x21..=0x7E).contains(&b))
+        {
             return Err(WireProtocolError::Http(HttpError::HeaderInjection));
         }
-        Ok(Self { token })
+        let mut bytes = [0u8; MAX_BEARER_TOKEN_BYTES];
+        bytes[..raw_bytes.len()].copy_from_slice(raw_bytes);
+        Ok(Self {
+            bytes,
+            len: raw_bytes.len(),
+        })
+    }
+
+    /// Constant-time verification of a raw candidate token slice over fixed
+    /// [`MAX_BEARER_TOKEN_BYTES`] iterations (no early-exit timing side channel).
+    #[must_use]
+    pub fn verify_raw_token(&self, candidate: &[u8]) -> bool {
+        let mut diff = usize::from(candidate.len() != self.len);
+        let mut i = 0usize;
+        while i < MAX_BEARER_TOKEN_BYTES {
+            let expected_byte = self.bytes[i];
+            let cand_byte = if i < candidate.len() { candidate[i] } else { 0 };
+            let in_range = usize::from(i < self.len);
+            let xor = usize::from(expected_byte ^ cand_byte) & in_range.wrapping_neg();
+            diff |= core::hint::black_box(xor);
+            i += 1;
+        }
+        core::hint::black_box(diff) == 0
+    }
+
+    #[inline]
+    const fn auth_header_line_len(&self) -> usize {
+        "Authorization: Bearer ".len() + self.len + "\r\n".len()
+    }
+
+    #[inline]
+    fn write_auth_header_line(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"Authorization: Bearer ");
+        out.extend_from_slice(&self.bytes[..self.len]);
+        out.extend_from_slice(b"\r\n");
     }
 }
 
 impl Drop for ConfinedBearerToken {
     fn drop(&mut self) {
-        scrub_string_capacity(&mut self.token);
+        liminika_liminal::scrub_bytes_in_place(&mut self.bytes);
+        self.len = core::hint::black_box(0);
     }
 }
 
@@ -885,10 +940,7 @@ pub(crate) fn encode_http_post_frame(
         return Err(WireProtocolError::Http(HttpError::HeaderInjection));
     }
     let len_str = body.len().to_string();
-    let auth_bytes = auth.map(|tok| tok.token.as_bytes());
-    let auth_len = auth_bytes.map_or(0, |b| {
-        "Authorization: Bearer ".len() + b.len() + "\r\n".len()
-    });
+    let auth_len = auth.map_or(0, ConfinedBearerToken::auth_header_line_len);
     let exact_len = "POST ".len()
         + path.len()
         + " HTTP/1.1\r\nHost: ".len()
@@ -911,10 +963,8 @@ pub(crate) fn encode_http_post_frame(
     buf.extend_from_slice(b"\r\nContent-Type: ");
     buf.extend_from_slice(content_type.as_bytes());
     buf.extend_from_slice(b"\r\nAccept: text/event-stream\r\n");
-    if let Some(tok_bytes) = auth_bytes {
-        buf.extend_from_slice(b"Authorization: Bearer ");
-        buf.extend_from_slice(tok_bytes);
-        buf.extend_from_slice(b"\r\n");
+    if let Some(tok) = auth {
+        tok.write_auth_header_line(&mut buf);
     }
     buf.extend_from_slice(b"Content-Length: ");
     buf.extend_from_slice(len_str.as_bytes());

@@ -7,8 +7,9 @@
 //! `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`):
 //! - `0` `std::fs`, `0` `std::net`, `0` `std::process`, `0` `std::env`.
 //! - `0` `Rank 0` imports (`Law R2 = 0`).
-//! - Implements [`liminika_codec::TempNonceSource`], [`liminika_codec::StateSealCipher`],
-//!   [`liminika_codec::SignatureVerifier`], and [`liminika_codec::SigningKeyPort`].
+//! - Implements the unified `Lv.2` cryptographic realization ports ([`DigestPort`],
+//!   [`SignatureVerifierPort`], [`AeadCipherPort`]) plus `R1` [`TempNonceSource`] and
+//!   [`SigningKeyPort`] with zero custom wire or archive formatting helpers.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -19,12 +20,11 @@ use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use liminika_codec::{
-    CONTENT_HASH_BYTES, CryptoError, HashAlgorithm, IntegrityError, IntegrityPolicy,
-    LmnkPackageError, MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES, PUBLIC_KEY_BYTES,
-    SECRET_KEY_SEED_BYTES, SIGNATURE_BYTES, SigScheme, SignatureVerifier, SigningKeyPort, SlotKek,
-    StateSealCipher, TempNonceSource, VerifiedPackage, VerifyingPublicKey,
-    build_archive_sig_message, build_container_sig_message, verify_lmnkp_bytes_with_port,
-    verify_lmnkp_with_port,
+    AeadCipherPort, AeadScheme, CONTENT_HASH_BYTES, CoreCryptoError, CryptoError, DigestPort,
+    HashScheme, IntegrityError, MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES, PUBLIC_KEY_BYTES,
+    SECRET_KEY_SEED_BYTES, SIGNATURE_BYTES, SigScheme, SignatureVerifierPort, SigningKeyPort,
+    SlotKek, TempNonceSource, VerifyingPublicKey, XCHACHA20_KEY_BYTES, XCHACHA20_NONCE_BYTES,
+    XCHACHA20_TAG_BYTES,
 };
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -84,8 +84,9 @@ pub fn generate_slot_kek() -> Result<SlotKek, CryptoError> {
     SlotKek::from_bytes_zeroizing(&mut raw)
 }
 
-/// Audited physical cryptographic provider implementing [`StateSealCipher`] (BLAKE3 +
-/// XChaCha20-Poly1305) and [`SignatureVerifier`] (Ed25519 `verify_strict`).
+/// Audited physical cryptographic provider implementing [`DigestPort`] (BLAKE3),
+/// [`AeadCipherPort`] (XChaCha20-Poly1305), and [`SignatureVerifierPort`] (Ed25519
+/// `verify_strict`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AuditedCryptoProvider;
 
@@ -97,97 +98,149 @@ impl AuditedCryptoProvider {
     }
 }
 
-impl StateSealCipher for AuditedCryptoProvider {
-    fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-        compute_digest_bytes(algo, data)
-    }
-
-    fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
-        match algo {
-            HashAlgorithm::Blake3 => {
+impl DigestPort for AuditedCryptoProvider {
+    fn digest_chunks(
+        &self,
+        scheme: HashScheme,
+        chunks: &[&[u8]],
+        out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        let need = scheme.digest_len();
+        if out.len() < need {
+            return Err(CoreCryptoError::BufferTooSmall);
+        }
+        match scheme {
+            HashScheme::Blake3 => {
                 let mut hasher = Box::new(blake3::Hasher::new());
                 for chunk in chunks {
                     hasher.update(chunk);
                 }
-                *hasher.finalize().as_bytes()
+                out[..need].copy_from_slice(hasher.finalize().as_bytes());
+                Ok(need)
+            }
+            _ => Err(CoreCryptoError::UnsupportedScheme),
+        }
+    }
+}
+
+impl AeadCipherPort for AuditedCryptoProvider {
+    fn seal_in_place(
+        &self,
+        scheme: AeadScheme,
+        key: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag_out: &mut [u8],
+    ) -> Result<usize, CoreCryptoError> {
+        match scheme {
+            AeadScheme::XChaCha20Poly1305 => {
+                let Ok(key_arr) = <&[u8; XCHACHA20_KEY_BYTES]>::try_from(key) else {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidKey);
+                };
+                if bool::from(key_arr.ct_eq(&[0u8; XCHACHA20_KEY_BYTES])) {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidKey);
+                }
+                let Ok(nonce_arr) = <&[u8; XCHACHA20_NONCE_BYTES]>::try_from(nonce) else {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidNonce);
+                };
+                if bool::from(nonce_arr.ct_eq(&[0u8; XCHACHA20_NONCE_BYTES])) {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidNonce);
+                }
+                if tag_out.len() < XCHACHA20_TAG_BYTES {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::BufferTooSmall);
+                }
+                let cipher = XChaCha20Poly1305::new(key_arr.into());
+                let xnonce = XNonce::from(*nonce_arr);
+                let tag = cipher
+                    .encrypt_inout_detached(&xnonce, aad, buffer.into())
+                    .map_err(|_| {
+                        buffer.zeroize();
+                        CoreCryptoError::AuthenticationFailed
+                    })?;
+                tag_out[..XCHACHA20_TAG_BYTES].copy_from_slice(tag.as_slice());
+                Ok(XCHACHA20_TAG_BYTES)
+            }
+            _ => {
+                buffer.zeroize();
+                Err(CoreCryptoError::UnsupportedScheme)
             }
         }
     }
 
-    fn seal_aead_in_place(
+    fn open_in_place(
         &self,
-        key: &[u8; 32],
-        nonce: &[u8; 24],
+        scheme: AeadScheme,
+        key: &[u8],
+        nonce: &[u8],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> Result<[u8; 16], CryptoError> {
-        if bool::from(key.ct_eq(&[0u8; 32])) {
-            buffer.zeroize();
-            return Err(CryptoError::InvalidKey);
-        }
-        if bool::from(nonce.ct_eq(&[0u8; 24])) {
-            buffer.zeroize();
-            return Err(CryptoError::InvalidNonce);
-        }
-        let cipher = XChaCha20Poly1305::new(key.into());
-        let xnonce = XNonce::from(*nonce);
-        let tag = cipher
-            .encrypt_inout_detached(&xnonce, aad, buffer.into())
-            .map_err(|_| {
+        tag: &[u8],
+    ) -> Result<(), CoreCryptoError> {
+        match scheme {
+            AeadScheme::XChaCha20Poly1305 => {
+                let Ok(key_arr) = <&[u8; XCHACHA20_KEY_BYTES]>::try_from(key) else {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidKey);
+                };
+                if bool::from(key_arr.ct_eq(&[0u8; XCHACHA20_KEY_BYTES])) {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidKey);
+                }
+                let Ok(nonce_arr) = <&[u8; XCHACHA20_NONCE_BYTES]>::try_from(nonce) else {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidNonce);
+                };
+                if bool::from(nonce_arr.ct_eq(&[0u8; XCHACHA20_NONCE_BYTES])) {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidNonce);
+                }
+                let Ok(tag_arr_ref) = <&[u8; XCHACHA20_TAG_BYTES]>::try_from(tag) else {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::InvalidLength);
+                };
+                let cipher = XChaCha20Poly1305::new(key_arr.into());
+                let xnonce = XNonce::from(*nonce_arr);
+                let tag_arr = chacha20poly1305::Tag::from(*tag_arr_ref);
+                if cipher
+                    .decrypt_inout_detached(&xnonce, aad, buffer.into(), &tag_arr)
+                    .is_err()
+                {
+                    buffer.zeroize();
+                    return Err(CoreCryptoError::AuthenticationFailed);
+                }
+                Ok(())
+            }
+            _ => {
                 buffer.zeroize();
-                CryptoError::AeadAuthFailed
-            })?;
-        let mut out_tag = [0u8; 16];
-        out_tag.copy_from_slice(tag.as_slice());
-        Ok(out_tag)
-    }
-
-    fn open_aead_in_place(
-        &self,
-        key: &[u8; 32],
-        nonce: &[u8; 24],
-        aad: &[u8],
-        buffer: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Result<(), CryptoError> {
-        if bool::from(key.ct_eq(&[0u8; 32])) {
-            buffer.zeroize();
-            return Err(CryptoError::InvalidKey);
+                Err(CoreCryptoError::UnsupportedScheme)
+            }
         }
-        if bool::from(nonce.ct_eq(&[0u8; 24])) {
-            buffer.zeroize();
-            return Err(CryptoError::InvalidNonce);
-        }
-        let cipher = XChaCha20Poly1305::new(key.into());
-        let xnonce = XNonce::from(*nonce);
-        let tag_arr = chacha20poly1305::Tag::from(*tag);
-        if cipher
-            .decrypt_inout_detached(&xnonce, aad, buffer.into(), &tag_arr)
-            .is_err()
-        {
-            buffer.zeroize();
-            return Err(CryptoError::AeadAuthFailed);
-        }
-        Ok(())
     }
 }
 
-impl SignatureVerifier for AuditedCryptoProvider {
-    fn validate_public_key(&self, scheme: SigScheme, pubkey: &[u8]) -> Result<(), CryptoError> {
+impl SignatureVerifierPort for AuditedCryptoProvider {
+    fn validate_public_key(&self, scheme: SigScheme, pubkey: &[u8]) -> Result<(), CoreCryptoError> {
         if pubkey.len() > MAX_PUBLIC_KEY_BYTES {
-            return Err(CryptoError::InvalidKey);
+            return Err(CoreCryptoError::InvalidKey);
         }
         match scheme {
             SigScheme::Ed25519 => {
                 let key_arr: &[u8; PUBLIC_KEY_BYTES] =
-                    pubkey.try_into().map_err(|_| CryptoError::InvalidKey)?;
-                let vk = VerifyingKey::from_bytes(key_arr).map_err(|_| CryptoError::InvalidKey)?;
+                    pubkey.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
+                let vk =
+                    VerifyingKey::from_bytes(key_arr).map_err(|_| CoreCryptoError::InvalidKey)?;
                 if vk.is_weak() {
-                    return Err(CryptoError::InvalidKey);
+                    return Err(CoreCryptoError::InvalidKey);
                 }
                 Ok(())
             }
-            _ => Err(CryptoError::InvalidKey),
+            _ => Err(CoreCryptoError::UnsupportedScheme),
         }
     }
 
@@ -197,29 +250,30 @@ impl SignatureVerifier for AuditedCryptoProvider {
         pubkey: &[u8],
         message: &[u8],
         signature: &[u8],
-    ) -> Result<(), CryptoError> {
+    ) -> Result<(), CoreCryptoError> {
         if pubkey.len() > MAX_PUBLIC_KEY_BYTES {
-            return Err(CryptoError::InvalidKey);
+            return Err(CoreCryptoError::InvalidKey);
         }
         if signature.len() > MAX_SIGNATURE_BYTES {
-            return Err(CryptoError::MalformedPayload);
+            return Err(CoreCryptoError::InvalidLength);
         }
         match scheme {
             SigScheme::Ed25519 => {
                 let key_arr: &[u8; PUBLIC_KEY_BYTES] =
-                    pubkey.try_into().map_err(|_| CryptoError::InvalidKey)?;
-                let vk = VerifyingKey::from_bytes(key_arr).map_err(|_| CryptoError::InvalidKey)?;
+                    pubkey.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
+                let vk =
+                    VerifyingKey::from_bytes(key_arr).map_err(|_| CoreCryptoError::InvalidKey)?;
                 if vk.is_weak() {
-                    return Err(CryptoError::InvalidKey);
+                    return Err(CoreCryptoError::InvalidKey);
                 }
                 let sig_arr: &[u8; SIGNATURE_BYTES] = signature
                     .try_into()
-                    .map_err(|_| CryptoError::MalformedPayload)?;
+                    .map_err(|_| CoreCryptoError::InvalidLength)?;
                 let sig = Signature::from_bytes(sig_arr);
                 vk.verify_strict(message, &sig)
-                    .map_err(|_| CryptoError::SignatureVerificationFailed)
+                    .map_err(|_| CoreCryptoError::SignatureVerificationFailed)
             }
-            _ => Err(CryptoError::InvalidKey),
+            _ => Err(CoreCryptoError::UnsupportedScheme),
         }
     }
 }
@@ -251,16 +305,17 @@ impl SigningKeyPair {
         if bool::from(seed.ct_eq(&[0u8; SECRET_KEY_SEED_BYTES])) {
             return Err(IntegrityError::RngFailed);
         }
-        Ok(Self::from_zeroizing_seed(seed))
+        Self::from_zeroizing_seed(seed).map_err(|_| IntegrityError::RngFailed)
     }
 
-    fn from_zeroizing_seed(seed: Zeroizing<[u8; SECRET_KEY_SEED_BYTES]>) -> Self {
+    fn from_zeroizing_seed(
+        seed: Zeroizing<[u8; SECRET_KEY_SEED_BYTES]>,
+    ) -> Result<Self, CryptoError> {
         let signing = SigningKey::from_bytes(&seed);
         let pub_bytes = signing.verifying_key().to_bytes();
-        Self {
-            seed,
-            public: VerifyingPublicKey::from_validated_raw(pub_bytes),
-        }
+        let public = VerifyingPublicKey::from_bytes_with_port(pub_bytes, &AuditedCryptoProvider)
+            .map_err(|_| CryptoError::InvalidKey)?;
+        Ok(Self { seed, public })
     }
 
     /// Validates and constructs a [`SigningKeyPair`] deterministically from a 32-byte seed and
@@ -268,7 +323,7 @@ impl SigningKeyPair {
     /// paths (preventing stack residue).
     ///
     /// # Errors
-    /// Returns [`CryptoError::InvalidKey`] if all 32 bytes are zero.
+    /// Returns [`CryptoError::InvalidKey`] if all 32 bytes are zero or key derivation fails.
     pub fn from_seed_zeroizing(
         seed: &mut [u8; SECRET_KEY_SEED_BYTES],
     ) -> Result<Self, CryptoError> {
@@ -277,7 +332,7 @@ impl SigningKeyPair {
         if bool::from(owned.ct_eq(&[0u8; SECRET_KEY_SEED_BYTES])) {
             return Err(CryptoError::InvalidKey);
         }
-        Ok(Self::from_zeroizing_seed(owned))
+        Self::from_zeroizing_seed(owned)
     }
 
     /// Validates and constructs a [`SigningKeyPair`] from a raw seed byte slice, rejecting
@@ -293,14 +348,14 @@ impl SigningKeyPair {
         }
         let mut seed = Zeroizing::new([0u8; SECRET_KEY_SEED_BYTES]);
         seed.copy_from_slice(bytes);
-        Ok(Self::from_zeroizing_seed(seed))
+        Self::from_zeroizing_seed(seed).map_err(IntegrityError::from)
     }
 
     /// Returns the paired [`VerifyingPublicKey`].
     #[inline(always)]
     #[must_use]
-    pub const fn verifying_key(&self) -> VerifyingPublicKey {
-        self.public
+    pub fn verifying_key(&self) -> VerifyingPublicKey {
+        self.public.clone()
     }
 
     /// Passes the 32-byte seed temporarily to a scoped persistence sink without exposing a raw
@@ -313,30 +368,6 @@ impl SigningKeyPair {
         F: FnOnce(&[u8]) -> Result<(), E>,
     {
         sink(self.seed.as_slice())
-    }
-
-    /// Signs a 32-byte container digest bound to `algo.section_kind()` (`0xFF01`) and `Ed25519`.
-    #[must_use]
-    pub fn sign_container_digest(
-        &self,
-        algo: HashAlgorithm,
-        content_hash: &[u8; CONTENT_HASH_BYTES],
-    ) -> [u8; SIGNATURE_BYTES] {
-        let msg = build_container_sig_message(algo, SigScheme::Ed25519, content_hash);
-        let signing = SigningKey::from_bytes(&self.seed);
-        signing.sign(msg.as_bytes()).to_bytes()
-    }
-
-    /// Signs a 32-byte `.lmnkp` archive digest bound to `algo.section_kind()` and `Ed25519`.
-    #[must_use]
-    pub fn sign_archive_digest(
-        &self,
-        algo: HashAlgorithm,
-        content_hash: &[u8; CONTENT_HASH_BYTES],
-    ) -> [u8; SIGNATURE_BYTES] {
-        let msg = build_archive_sig_message(algo, SigScheme::Ed25519, content_hash);
-        let signing = SigningKey::from_bytes(&self.seed);
-        signing.sign(msg.as_bytes()).to_bytes()
     }
 }
 
@@ -356,18 +387,10 @@ impl SigningKeyPort for SigningKeyPair {
     }
 }
 
-/// Computes a raw 32-byte digest over `data` using the selected audited [`HashAlgorithm`].
-#[must_use]
-pub fn compute_digest_bytes(algo: HashAlgorithm, data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
-    match algo {
-        HashAlgorithm::Blake3 => *blake3::hash(data).as_bytes(),
-    }
-}
-
-/// Computes a raw BLAKE3 digest over `data`.
+/// Computes a raw 32-byte BLAKE3 digest over `data`.
 #[must_use]
 pub fn compute_blake3_bytes(data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
-    compute_digest_bytes(HashAlgorithm::Blake3, data)
+    *blake3::hash(data).as_bytes()
 }
 
 /// Parses and validates a 32-byte Ed25519 verifying public key slice using
@@ -379,44 +402,13 @@ pub fn validate_verifying_key_slice(bytes: &[u8]) -> Result<VerifyingPublicKey, 
     VerifyingPublicKey::from_slice_with_port(bytes, &AuditedCryptoProvider)
 }
 
-/// Verifies an owned `.lmnkp` byte buffer via [`AuditedCryptoProvider`].
-///
-/// # Errors
-/// Returns [`LmnkPackageError`] on framing, integrity, manifest, or resource failure.
-pub fn verify_lmnkp(
-    bytes: Vec<u8>,
-    policy: &IntegrityPolicy,
-) -> Result<VerifiedPackage, LmnkPackageError> {
-    verify_lmnkp_with_port(
-        bytes,
-        policy,
-        &AuditedCryptoProvider,
-        &AuditedCryptoProvider,
-    )
-}
-
-/// Verifies a `.lmnkp` byte slice via [`AuditedCryptoProvider`].
-///
-/// # Errors
-/// Returns [`LmnkPackageError`] on framing, integrity, manifest, or resource failure.
-pub fn verify_lmnkp_bytes(
-    bytes: &[u8],
-    policy: &IntegrityPolicy,
-) -> Result<VerifiedPackage, LmnkPackageError> {
-    verify_lmnkp_bytes_with_port(
-        bytes,
-        policy,
-        &AuditedCryptoProvider,
-        &AuditedCryptoProvider,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use liminika_codec::{
-        ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, HashScheme, IntegrityTrustLevel,
-        digest_to_hex, encode_hash_envelope, encode_signature_envelope, parse_hex_digest,
+        ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, IntegrityPolicy, IntegrityTrustLevel,
+        SignatureStatus, digest_to_hex, encode_hash_envelope, encode_signature_envelope,
+        parse_hex_digest, verify_lmnkp_with_port,
     };
 
     #[test]
@@ -484,14 +476,14 @@ mod tests {
                     &sig,
                 )
                 .unwrap_err(),
-            CryptoError::SignatureVerificationFailed
+            CoreCryptoError::SignatureVerificationFailed
         );
         // Truncated/oversized key and signature slices fail closed.
         assert_eq!(
             provider
                 .validate_public_key(SigScheme::Ed25519, &[1u8; 16])
                 .unwrap_err(),
-            CryptoError::InvalidKey
+            CoreCryptoError::InvalidKey
         );
         assert_eq!(
             provider
@@ -502,7 +494,7 @@ mod tests {
                     &[0u8; 32],
                 )
                 .unwrap_err(),
-            CryptoError::MalformedPayload
+            CoreCryptoError::InvalidLength
         );
 
         // Streaming chunk digest must match single-buffer reference for BLAKE3.
@@ -513,24 +505,27 @@ mod tests {
         let mut concat = Vec::with_capacity(big_a.len() + big_b.len());
         concat.extend_from_slice(&big_a);
         concat.extend_from_slice(&big_b);
+        let mut chunked_out = [0u8; 32];
         assert_eq!(
-            provider.digest_chunks(HashAlgorithm::Blake3, &[&big_a, &big_b]),
-            compute_digest_bytes(HashAlgorithm::Blake3, &concat)
+            provider.digest_chunks(HashScheme::Blake3, &[&big_a, &big_b], &mut chunked_out),
+            Ok(32)
         );
+        assert_eq!(chunked_out, compute_blake3_bytes(&concat));
 
         // Duplicate archive integrity entries fail closed.
-        let fake_hash = encode_hash_envelope(HashScheme::Blake3, &[0xAAu8; CONTENT_HASH_BYTES]);
+        let fake_hash =
+            encode_hash_envelope(HashScheme::Blake3, &[0xAAu8; CONTENT_HASH_BYTES]).unwrap();
         let fake_sig =
             encode_signature_envelope(SigScheme::Ed25519, &[0xBBu8; SIGNATURE_BYTES]).unwrap();
         for dup_entries in [
             vec![
                 ("source.lmnk", b"lmnk 1.0\nspace r {}\n" as &[u8]),
-                (ARCHIVE_ENTRY_HASH, &fake_hash[..]),
-                (ARCHIVE_ENTRY_HASH, &fake_hash[..]),
+                (ARCHIVE_ENTRY_HASH, fake_hash.as_slice()),
+                (ARCHIVE_ENTRY_HASH, fake_hash.as_slice()),
             ],
             vec![
                 ("source.lmnk", b"lmnk 1.0\nspace r {}\n" as &[u8]),
-                (ARCHIVE_ENTRY_HASH, &fake_hash[..]),
+                (ARCHIVE_ENTRY_HASH, fake_hash.as_slice()),
                 (ARCHIVE_ENTRY_SIGNATURE, fake_sig.as_slice()),
                 (ARCHIVE_ENTRY_SIGNATURE, fake_sig.as_slice()),
             ],
@@ -547,24 +542,35 @@ mod tests {
             );
         }
 
-        // Signed .lmnkp roundtrip with BLAKE3.
+        // Signed .lmnkp roundtrip with BLAKE3 via unified Lv.2 ports.
         let src = "lmnk 1.0\nspace root { role = anchor }\n";
         let pkg = liminika_codec::pack_lmnk_bytes_to_lmnkp_with_port(
             src,
             &[],
             false,
-            HashAlgorithm::Blake3,
+            HashScheme::Blake3,
             &provider,
             Some(&kp),
         )
         .expect("pack");
-        let verified = verify_lmnkp(pkg, &IntegrityPolicy::RequireSignature(kp.verifying_key()))
-            .expect("verify");
+        let verified = verify_lmnkp_with_port(
+            pkg,
+            &IntegrityPolicy::RequireSignature(kp.verifying_key()),
+            &provider,
+            &provider,
+        )
+        .expect("verify");
         assert_eq!(
             verified.integrity.trust_level,
             IntegrityTrustLevel::SignatureVerified
         );
-        assert_eq!(verified.integrity.algorithm, HashAlgorithm::Blake3);
+        assert_eq!(verified.integrity.scheme, HashScheme::Blake3);
+        assert_eq!(
+            verified.integrity.signature_status,
+            SignatureStatus::Verified {
+                scheme: SigScheme::Ed25519,
+            }
+        );
     }
 
     fn decode_hex(hex: &str) -> Vec<u8> {
@@ -613,14 +619,30 @@ mod tests {
             .unwrap();
 
         let mut buf = plaintext.to_vec();
-        let tag = provider
-            .seal_aead_in_place(&key, &nonce, &aad, &mut buf)
-            .expect("seal draft-irtf-cfrg-xchacha-03 A.3.1");
+        let mut tag = [0u8; 16];
+        assert_eq!(
+            provider.seal_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &key,
+                &nonce,
+                &aad,
+                &mut buf,
+                &mut tag,
+            ),
+            Ok(16)
+        );
         assert_eq!(buf, expected_ct);
         assert_eq!(tag, expected_tag);
 
         provider
-            .open_aead_in_place(&key, &nonce, &aad, &mut buf, &tag)
+            .open_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &key,
+                &nonce,
+                &aad,
+                &mut buf,
+                &tag,
+            )
             .expect("open draft-irtf-cfrg-xchacha-03 A.3.1");
         assert_eq!(buf.as_slice(), plaintext.as_slice());
 
@@ -650,8 +672,15 @@ mod tests {
             bad_tag[bit_byte] ^= 1u8 << (bit_byte % 8);
             let mut attempt = expected_ct.clone();
             assert_eq!(
-                provider.open_aead_in_place(&key, &nonce, &aad, &mut attempt, &bad_tag),
-                Err(CryptoError::AeadAuthFailed)
+                provider.open_in_place(
+                    AeadScheme::XChaCha20Poly1305,
+                    &key,
+                    &nonce,
+                    &aad,
+                    &mut attempt,
+                    &bad_tag,
+                ),
+                Err(CoreCryptoError::AuthenticationFailed)
             );
             assert!(
                 attempt.iter().all(|&b| b == 0),
@@ -663,8 +692,15 @@ mod tests {
             bad_aad[bit_byte] ^= 0x80;
             let mut attempt = expected_ct.clone();
             assert_eq!(
-                provider.open_aead_in_place(&key, &nonce, &bad_aad, &mut attempt, &expected_tag),
-                Err(CryptoError::AeadAuthFailed)
+                provider.open_in_place(
+                    AeadScheme::XChaCha20Poly1305,
+                    &key,
+                    &nonce,
+                    &bad_aad,
+                    &mut attempt,
+                    &expected_tag,
+                ),
+                Err(CoreCryptoError::AuthenticationFailed)
             );
             assert!(attempt.iter().all(|&b| b == 0));
         }
@@ -673,8 +709,15 @@ mod tests {
             bad_nonce[bit_byte] ^= 0x01;
             let mut attempt = expected_ct.clone();
             assert_eq!(
-                provider.open_aead_in_place(&key, &bad_nonce, &aad, &mut attempt, &expected_tag),
-                Err(CryptoError::AeadAuthFailed)
+                provider.open_in_place(
+                    AeadScheme::XChaCha20Poly1305,
+                    &key,
+                    &bad_nonce,
+                    &aad,
+                    &mut attempt,
+                    &expected_tag,
+                ),
+                Err(CoreCryptoError::AuthenticationFailed)
             );
             assert!(attempt.iter().all(|&b| b == 0));
         }
@@ -683,8 +726,15 @@ mod tests {
             bad_key[bit_byte] ^= 0x04;
             let mut attempt = expected_ct.clone();
             assert_eq!(
-                provider.open_aead_in_place(&bad_key, &nonce, &aad, &mut attempt, &expected_tag),
-                Err(CryptoError::AeadAuthFailed)
+                provider.open_in_place(
+                    AeadScheme::XChaCha20Poly1305,
+                    &bad_key,
+                    &nonce,
+                    &aad,
+                    &mut attempt,
+                    &expected_tag,
+                ),
+                Err(CoreCryptoError::AuthenticationFailed)
             );
             assert!(attempt.iter().all(|&b| b == 0));
         }
@@ -692,8 +742,15 @@ mod tests {
             let mut bad_ct = expected_ct.clone();
             bad_ct[pos] ^= 0x10;
             assert_eq!(
-                provider.open_aead_in_place(&key, &nonce, &aad, &mut bad_ct, &expected_tag),
-                Err(CryptoError::AeadAuthFailed)
+                provider.open_in_place(
+                    AeadScheme::XChaCha20Poly1305,
+                    &key,
+                    &nonce,
+                    &aad,
+                    &mut bad_ct,
+                    &expected_tag,
+                ),
+                Err(CoreCryptoError::AuthenticationFailed)
             );
             assert!(bad_ct.iter().all(|&b| b == 0));
         }
@@ -703,11 +760,27 @@ mod tests {
             for case_aad in [&[][..], b"LMNK-V1-SEAL-AAD\0"[..].as_ref()] {
                 let orig: Vec<u8> = (0..len).map(|i| ((i * 37) ^ 0xA5) as u8).collect();
                 let mut work = orig.clone();
-                let t = provider
-                    .seal_aead_in_place(&key, &nonce, case_aad, &mut work)
-                    .expect("seal boundary len");
+                let mut t = [0u8; 16];
+                assert_eq!(
+                    provider.seal_in_place(
+                        AeadScheme::XChaCha20Poly1305,
+                        &key,
+                        &nonce,
+                        case_aad,
+                        &mut work,
+                        &mut t,
+                    ),
+                    Ok(16)
+                );
                 provider
-                    .open_aead_in_place(&key, &nonce, case_aad, &mut work, &t)
+                    .open_in_place(
+                        AeadScheme::XChaCha20Poly1305,
+                        &key,
+                        &nonce,
+                        case_aad,
+                        &mut work,
+                        &t,
+                    )
                     .expect("open boundary len");
                 assert_eq!(work, orig);
             }
@@ -715,27 +788,56 @@ mod tests {
 
         // 5. Degenerate all-zero key/nonce rejection + OS CSPRNG 24B/32B & generate_slot_kek.
         let mut scratch = vec![0xAAu8; 32];
+        let mut dummy_tag = [0u8; 16];
         assert_eq!(
-            provider.seal_aead_in_place(&[0u8; 32], &nonce, &aad, &mut scratch),
-            Err(CryptoError::InvalidKey)
+            provider.seal_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &[0u8; 32],
+                &nonce,
+                &aad,
+                &mut scratch,
+                &mut dummy_tag,
+            ),
+            Err(CoreCryptoError::InvalidKey)
         );
         assert!(scratch.iter().all(|&b| b == 0));
         let mut scratch2 = vec![0xBBu8; 32];
         assert_eq!(
-            provider.seal_aead_in_place(&key, &[0u8; 24], &aad, &mut scratch2),
-            Err(CryptoError::InvalidNonce)
+            provider.seal_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &key,
+                &[0u8; 24],
+                &aad,
+                &mut scratch2,
+                &mut dummy_tag,
+            ),
+            Err(CoreCryptoError::InvalidNonce)
         );
         assert!(scratch2.iter().all(|&b| b == 0));
         let mut scratch3 = vec![0xCCu8; 32];
         assert_eq!(
-            provider.open_aead_in_place(&[0u8; 32], &nonce, &aad, &mut scratch3, &expected_tag),
-            Err(CryptoError::InvalidKey)
+            provider.open_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &[0u8; 32],
+                &nonce,
+                &aad,
+                &mut scratch3,
+                &expected_tag,
+            ),
+            Err(CoreCryptoError::InvalidKey)
         );
         assert!(scratch3.iter().all(|&b| b == 0));
         let mut scratch4 = vec![0xDDu8; 32];
         assert_eq!(
-            provider.open_aead_in_place(&key, &[0u8; 24], &aad, &mut scratch4, &expected_tag),
-            Err(CryptoError::InvalidNonce)
+            provider.open_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &key,
+                &[0u8; 24],
+                &aad,
+                &mut scratch4,
+                &expected_tag,
+            ),
+            Err(CoreCryptoError::InvalidNonce)
         );
         assert!(scratch4.iter().all(|&b| b == 0));
 

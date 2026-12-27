@@ -311,12 +311,23 @@ impl ConfinedBearerToken {
         Ok(Self { bytes: fixed, len })
     }
 
-    /// Constructs a validated [`ConfinedBearerToken`] from a `&str` slice.
+    /// Constructs a validated [`ConfinedBearerToken`] directly from a `&str` slice with zero
+    /// intermediate heap copy of the secret.
     ///
     /// # Errors
     /// Returns [`GatewayError::InvalidBearerToken`] on invalid token syntax or length.
     pub fn from_str_checked(raw: &str) -> Result<Self, GatewayError> {
-        Self::from_bytes(raw.as_bytes().to_vec())
+        let bytes = raw.as_bytes();
+        let valid = !bytes.is_empty()
+            && bytes.len() <= MAX_BEARER_TOKEN_BYTES
+            && bytes.iter().all(|&b| (0x21..=0x7E).contains(&b));
+        if !valid {
+            return Err(GatewayError::InvalidBearerToken);
+        }
+        let mut fixed = [0u8; MAX_BEARER_TOKEN_BYTES];
+        let len = bytes.len();
+        fixed[..len].copy_from_slice(bytes);
+        Ok(Self { bytes: fixed, len })
     }
 
     /// Compares `candidate` against the stored secret in fixed-iteration constant time without
@@ -465,18 +476,13 @@ impl ConfinedByteBuffer {
     /// Zero-scrubs the ENTIRE allocated capacity (`0..capacity`) without releasing the allocation,
     /// then resets length to `0` for safe Keep-Alive buffer reuse.
     pub fn scrub_and_reset(&mut self) {
-        let cap = self.buf.capacity();
-        if cap > 0 {
-            self.buf.resize(cap, 0);
-            scrub_bytes(&mut self.buf);
-        }
-        self.buf.clear();
+        scrub_vec_capacity(&mut self.buf);
     }
 }
 
 impl fmt::Debug for ConfinedByteBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ConfinedByteBuffer([REDACTED; len={}])", self.buf.len())
+        f.write_str("ConfinedByteBuffer([REDACTED])")
     }
 }
 

@@ -18,7 +18,7 @@
 //! - [`framing`]: Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`)
 //!   unifying `integrity.lmnkhash`, `signature.lmnksig`, `LMNK 0xFF01`/`0xFF02`, `LMSL`, and `LMR2`.
 //! - [`integrity_codec`]: Pure `R1` canonical cryptographic integrity transcript framing over
-//!   [`StateSealCipher`], [`SignatureVerifier`], and [`SigningKeyPort`].
+//!   [`DigestPort`], [`SignatureVerifierPort`], and [`SigningKeyPort`].
 //! - [`state_io`]: Pure `R1` inner `.lmnkl` container codec (`encode_lmnkl_with_port` /
 //!   `decode_lmnkl_for_space_with_port`).
 //! - [`seal`]: Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, `KeyWrap[2]`, 4 KiB
@@ -78,7 +78,7 @@ pub const EXT_CACHE: &str = "lmnkc";
 /// Universal 4-extension model: portable boundary-validated package extension (`"lmnkp"`).
 pub const EXT_PACKAGE: &str = "lmnkp";
 
-pub use liminika_spec::SpecDocument;
+pub use liminika_spec::{LMNK_SPEC_MAX_IDENT_LEN, SpecDocument};
 
 pub use self::blueprint::*;
 pub use self::clock::*;

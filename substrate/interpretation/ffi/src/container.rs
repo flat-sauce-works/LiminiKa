@@ -1,7 +1,7 @@
 // name: substrate/interpretation/ffi/src/container.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Category 5: Generic `LMNK` (`0x0002_0000`) 64B-aligned binary container C-ABI
+//! Category 5: Generic `LMNK` (`0x0000_0200`) 64B-aligned binary container C-ABI
 //! exports (`lmnk_container_write`, `lmnk_container_verify`, `lmnk_container_find_section`).
 
 use core::mem::size_of;
@@ -32,7 +32,7 @@ fn map_container_err(err: ContainerError) -> LmnkStatus {
 }
 
 /// Encodes `section_count` strictly ascending typed payload slices into a 64B-aligned `LMNK`
-/// (`0x0002_0000`) binary container inside caller-owned `buf_out` (`0 alloc`, `0 void*`). `params`
+/// (`0x0000_0200`) binary container inside caller-owned `buf_out` (`0 alloc`, `0 void*`). `params`
 /// supports bidirectional Prefix-Compat.
 ///
 /// Size-query mode (zero exceptions to Error Atomicity):
@@ -258,7 +258,7 @@ pub unsafe extern "C" fn lmnk_container_write(
     })
 }
 
-/// Exhaustively verifies a `LMNK` (`0x0002_0000`) binary container buffer (format signature,
+/// Exhaustively verifies a `LMNK` (`0x0000_0200`) binary container buffer (format signature,
 /// version, `format_minor == 0`, flags, `LOCAL`/`PORTABLE` isolation, 64B alignment, strict
 /// ascending section kinds, namespaces, and all header, section-table, and payload CRC32s) and
 /// populates `report_out` (`0 alloc`, `0 void*`). `report_out` supports bidirectional
@@ -364,7 +364,7 @@ pub unsafe extern "C" fn lmnk_container_verify(
     })
 }
 
-/// Verifies a `LMNK` (`0x0002_0000`) binary container buffer and writes a pointer-free 24-byte
+/// Verifies a `LMNK` (`0x0000_0200`) binary container buffer and writes a pointer-free 24-byte
 /// [`LmnkContainerSectionView`] (`offset`, `payload_len`) for section `kind` (`0 alloc`, `0 void*`).
 /// `view_out` supports bidirectional Prefix-Compat; every language slices `bytes` via
 /// `(offset, payload_len)` with guaranteed postconditions `offset % 64 == 0`, `payload_len > 0`,

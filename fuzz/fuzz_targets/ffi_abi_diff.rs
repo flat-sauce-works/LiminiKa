@@ -7,9 +7,9 @@ use core::mem::size_of;
 
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
-    Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
-    ContainerView, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, TraceDeposit,
-    encode_container, required_container_len,
+    Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_SNAPSHOT, CONTAINER_FORMAT_VERSION,
+    CONTAINER_PROFILE_STATE, ContainerView, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank,
+    TraceDeposit, encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
@@ -80,6 +80,7 @@ fuzz_target!(|data: &[u8]| {
     };
     // SAFETY: `info` is valid, aligned, and has exact `struct_size`.
     assert_eq!(unsafe { lmnk_abi_info(&mut info) }, LMNK_OK);
+    assert_eq!(info.container_version_hex, CONTAINER_FORMAT_VERSION);
 
     // 2. Kernel exports: Rust vs FFI bit-exact parity.
     let mut topo = SpaceTopology::empty();

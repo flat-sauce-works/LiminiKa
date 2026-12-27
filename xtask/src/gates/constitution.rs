@@ -896,7 +896,6 @@ pub fn scan_ffi_unsafe_constitution(raw_source: &str, rel_path: &str) -> (Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::LEGACY_R3_RANK_INVERSION_EXCEPTIONS;
 
     fn scan_disallowed_allow_or_expect(
         raw_source: &str,
@@ -1131,7 +1130,6 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(LEGACY_R3_RANK_INVERSION_EXCEPTIONS.is_empty());
 
         assert!(audit_numeric_security_exact_cap("Gate", "blocks", 18, 18).is_none());
         let slack_err = audit_numeric_security_exact_cap("Gate", "blocks", 18, 19)

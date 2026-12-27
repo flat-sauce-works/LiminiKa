@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use liminika_platform_crypto::{
     AuditedCryptoProvider, OsNonceSource, SigningKeyPair, validate_verifying_key_slice,
-    verify_lmnkp, verify_lmnkp_bytes,
 };
 use liminika_platform_fs::{
     are_distinct_output_paths, ensure_local_output_creatable, read_bounded_file,
@@ -20,12 +19,13 @@ use liminika_platform_fs::{
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    DecayUnitSec, EXT_BLUEPRINT, GraphBlueprint, HashAlgorithm, IntegrityPolicy,
-    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, PersistenceMode, PublicSealReport, Runtime,
-    SigningKeyPort, SlotKeyRing, SpaceId, SpecCompileError, StateSealCipher, StorageError,
-    TopologyGraph, VerifiedPackage, VerifyingPublicKey, WallClockSec, compile_spec_to_blueprint,
-    default_runtime_bounds, default_runtime_residual, digest_to_hex, find_host_path_fragment,
-    pack_lmnk_with_loader_and_port, scrub_vec_capacity, verify_lmnkp_public_seal,
+    DecayUnitSec, DigestPort, EXT_BLUEPRINT, GraphBlueprint, HashScheme, IntegrityPolicy,
+    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, MAX_PUBLIC_KEY_BYTES, PersistenceMode,
+    PublicSealReport, Runtime, SigningKeyPort, SlotKeyRing, SpaceId, SpecCompileError,
+    StorageError, TopologyGraph, VerifiedPackage, VerifyingPublicKey, WallClockSec,
+    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
+    find_host_path_fragment, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
+    verify_lmnkp_bytes_with_port, verify_lmnkp_public_seal, verify_lmnkp_with_port,
 };
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 
@@ -35,8 +35,12 @@ use crate::slot_seal::open_sealed_pipeline;
 /// Upper byte bound enforced when reading a `.lmnk` source file (`1 MiB`).
 const MAX_LMNK_READ_BYTES: u64 = LMNK_SPEC_MAX_INPUT_BYTES as u64;
 
-/// Upper byte bound enforced when reading raw 32-byte key files (`1 KiB`).
-const MAX_KEY_FILE_BYTES: u64 = 1024;
+/// Upper byte bound enforced when reading key files (`4 KiB`, PQ-ready `>= MAX_PUBLIC_KEY_BYTES`).
+const MAX_KEY_FILE_BYTES: u64 = 4_096;
+
+const _: () = {
+    assert!(MAX_KEY_FILE_BYTES >= MAX_PUBLIC_KEY_BYTES as u64);
+};
 
 /// Result of checking and auditing a `.lmnk 1.0` blueprint file.
 #[derive(Debug)]
@@ -63,8 +67,8 @@ pub struct PackBlueprintOptions<'a> {
     pub output: &'a Path,
     /// Strip `local_only` subtrees and `.lmnkl` bindings before packing.
     pub detach_local: bool,
-    /// Cryptographic digest algorithm (`HashAlgorithm::Blake3`).
-    pub hash: HashAlgorithm,
+    /// Cryptographic digest scheme (`HashScheme::Blake3`).
+    pub hash: HashScheme,
     /// Optional raw 32-byte Ed25519 signing seed path.
     pub sign_key_path: Option<&'a Path>,
     /// Optional resource resolution root directory (defaults to input parent directory).
@@ -80,8 +84,8 @@ pub struct PackSummary {
     pub output_label: String,
     /// Number of bytes written to the output `.lmnkp` file.
     pub bytes_written: usize,
-    /// Digest algorithm recorded in `integrity.lmnkhash`.
-    pub hash: HashAlgorithm,
+    /// Digest scheme recorded in `integrity.lmnkhash`.
+    pub hash: HashScheme,
     /// Whether an Ed25519 signature was attached.
     pub signed: bool,
     /// Whether local/confined subtrees were detached.
@@ -323,10 +327,15 @@ pub fn verify_package_file(
         Some(pk_path) => IntegrityPolicy::RequireSignature(load_verifying_key_file(pk_path)?),
         None => IntegrityPolicy::RequireContentHash,
     };
-    let verified = verify_lmnkp(bytes, &policy)?;
+    let verified = verify_lmnkp_with_port(
+        bytes,
+        &policy,
+        &AuditedCryptoProvider,
+        &AuditedCryptoProvider,
+    )?;
     let (_bp, audited) =
         verified.rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())?;
-    let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
+    let digest_hex = digest_to_hex(verified.integrity.computed_hash.as_slice());
 
     Ok(VerifiedPackageSummary {
         target_label: sanitized_logical_name(input, "package.lmnkp"),
@@ -346,7 +355,12 @@ pub fn verify_package_public_seal_bytes(
     bytes: &[u8],
     policy: &IntegrityPolicy,
 ) -> Result<PublicSealReport, KitError> {
-    let verified = verify_lmnkp_bytes(bytes, policy)?;
+    let verified = verify_lmnkp_bytes_with_port(
+        bytes,
+        policy,
+        &AuditedCryptoProvider,
+        &AuditedCryptoProvider,
+    )?;
     Ok(verify_lmnkp_public_seal(&verified))
 }
 
@@ -387,13 +401,13 @@ pub fn generate_signing_keypair_files(
     })?;
 
     let pk = kp.verifying_key();
-    write_atomic_local_file(public_out, pk.as_bytes(), force, &nonce_src)
+    write_atomic_local_file(public_out, pk.as_slice(), force, &nonce_src)
         .map_err(KitError::map_storage_for_key)?;
 
     Ok(KeygenSummary {
         secret_label: sanitized_logical_name(secret_out, "secret.key"),
         public_label: sanitized_logical_name(public_out, "public.pub"),
-        pubkey_hex: digest_to_hex(pk.as_bytes()),
+        pubkey_hex: digest_to_hex(pk.as_slice()),
         overwritten: force,
     })
 }
@@ -434,7 +448,11 @@ pub fn write_starter_blueprint_file(
 /// Returns [`KitError::PathGuard`], [`KitError::FileLimitExceeded`], or [`KitError::Io`].
 pub fn hash_bounded_file_blake3(input: &Path) -> Result<[u8; 32], KitError> {
     let bytes = read_bounded_file(input, LMNKP_MAX_PACKAGE_BYTES as u64)?;
-    Ok(AuditedCryptoProvider.digest(HashAlgorithm::Blake3, &bytes))
+    let mut out = [0u8; 32];
+    AuditedCryptoProvider
+        .digest_chunks(HashScheme::Blake3, &[&bytes], &mut out)
+        .map_err(|_| KitError::Io(std::io::ErrorKind::InvalidData))?;
+    Ok(out)
 }
 
 /// Compiles a `.lmnk 1.0` blueprint file and opens a persistent Per-File Slot Seal [`Runtime`]

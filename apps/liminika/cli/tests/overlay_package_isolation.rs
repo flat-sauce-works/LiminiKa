@@ -14,12 +14,12 @@ use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks,
 };
-use liminika_platform_crypto::{SigningKeyPair, verify_lmnkp};
+use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
-    DecayUnitSec, HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_SOURCE, NoopStateStore,
+    DecayUnitSec, HashScheme, IntegrityPolicy, LMNKP_ENTRY_SOURCE, NoopStateStore,
     OverlaySpawnRequest, Runtime, SpaceId, StaticTelemetrySource, StepRequest, TelemetryScope,
     TopologyGraph, WallClockSec, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual,
+    default_runtime_residual, verify_lmnkp_with_port,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -158,13 +158,25 @@ space portable_branch {
     let kp = SigningKeyPair::generate().expect("keygen");
     let policy = IntegrityPolicy::RequireSignature(kp.verifying_key());
 
-    let bytes_a = pack_lmnk_to_lmnkp(src, None, true, HashAlgorithm::Blake3, Some(&kp))
-        .expect("pack world A");
-    let bytes_b = pack_lmnk_to_lmnkp(src, None, true, HashAlgorithm::Blake3, Some(&kp))
-        .expect("pack world B");
+    let bytes_a =
+        pack_lmnk_to_lmnkp(src, None, true, HashScheme::Blake3, Some(&kp)).expect("pack world A");
+    let bytes_b =
+        pack_lmnk_to_lmnkp(src, None, true, HashScheme::Blake3, Some(&kp)).expect("pack world B");
 
-    let loaded_a = verify_lmnkp(bytes_a.clone(), &policy).expect("verify world A .lmnkp");
-    let loaded_b = verify_lmnkp(bytes_b.clone(), &policy).expect("verify world B .lmnkp");
+    let loaded_a = verify_lmnkp_with_port(
+        bytes_a.clone(),
+        &policy,
+        &AuditedCryptoProvider,
+        &AuditedCryptoProvider,
+    )
+    .expect("verify world A .lmnkp");
+    let loaded_b = verify_lmnkp_with_port(
+        bytes_b.clone(),
+        &policy,
+        &AuditedCryptoProvider,
+        &AuditedCryptoProvider,
+    )
+    .expect("verify world B .lmnkp");
 
     let (_bp_a, audited_a) = loaded_a
         .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())

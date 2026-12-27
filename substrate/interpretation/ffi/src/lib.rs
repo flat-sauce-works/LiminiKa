@@ -8,7 +8,7 @@
 //! - **18 `extern "C"` exports** covering handshake, single-path spatial kernel + topology
 //!   finalization + minimal public default evaluation, 64-byte universal `LacunaRuleTable` /
 //!   `RejectFilter` frame evaluation + strict width-4 zone-typed `Shadow` selection, two in-place
-//!   fixed-capacity state banks, and `LMNK` (`0x0002_0000`) binary container I/O.
+//!   fixed-capacity state banks, and `LMNK` (`0x0000_0200`) binary container I/O.
 //! - **Zero heap allocation**, **zero opaque handles**, **100% reentrant / thread-safe** (zero
 //!   global mutable state), and **natural alignment (`<= 8 B`) across all 36 PODs** (with all 13
 //!   versioned PODs unified to `size % 8 == 0`, `align_of::<u64>()`, and an 8-byte `reserved_tail`).
@@ -32,7 +32,7 @@ use liminika_core::BoundSummary;
 use liminika_kernel::{KernelState, SpaceTopology};
 use liminika_liminal::{CONTAINER_FORMAT_VERSION, CONTAINER_SIGNATURE, PortObservation};
 
-/// Generic `LMNK` (`0x0002_0000`) 64B-aligned binary container FFI exports.
+/// Generic `LMNK` (`0x0000_0200`) 64B-aligned binary container FFI exports.
 pub mod container;
 /// Audited raw-pointer thin shell confining all pointer dereferences and Prefix-Compat byte copies.
 pub(crate) mod ffi_ptr;

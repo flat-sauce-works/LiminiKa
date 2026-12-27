@@ -16,9 +16,9 @@
 //!   [`liminika_codec::ConfinedReplaySnapshot`].
 
 use liminika_codec::{
-    ConfinedReplaySnapshot, GraphBlueprint, IngressEventKind, IngressSkeletonEntry,
-    Level1ShadowTraceBundle, Level1TraceBundle, LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES,
-    RootDomain, ShadowIngressSkeletonEntry, ShadowTraceRecord, SlotKek, StateSealCipher,
+    AeadCipherPort, ConfinedReplaySnapshot, DigestPort, GraphBlueprint, IngressEventKind,
+    IngressSkeletonEntry, Level1ShadowTraceBundle, Level1TraceBundle, LocalBlobStore,
+    MAX_LEVEL1_INGRESS_ENTRIES, RootDomain, ShadowIngressSkeletonEntry, ShadowTraceRecord, SlotKek,
     TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
     TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT,
     TraceCodecError, TraceProvenanceStatus, decode_level1_shadow_trace_container,
@@ -449,10 +449,10 @@ pub(crate) fn replay_level1_steps_internal(
 pub fn replay_level1_skeleton(
     bp: &GraphBlueprint,
     l1_bytes: &[u8],
-    cipher: &dyn StateSealCipher,
+    digest_port: &dyn DigestPort,
 ) -> Result<Level1ReplayReport, VerifyError> {
     let (bundle, l1_digest) =
-        decode_level1_shadow_trace_container(l1_bytes, cipher).map_err(|e| match e {
+        decode_level1_shadow_trace_container(l1_bytes, digest_port).map_err(|e| match e {
             TraceCodecError::LimitExceeded => VerifyError::StepLimitExceeded,
             other => VerifyError::TraceCodec(other),
         })?;
@@ -500,22 +500,25 @@ pub fn replay_level1_skeleton(
 /// # Errors
 /// Returns [`VerifyError`] on Level-1 failure, missing/corrupt Level-2 blob, wrong `SlotKek`,
 /// cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` binding mismatch.
-pub fn replay_level2_sealed_snapshot(
+pub fn replay_level2_sealed_snapshot<C>(
     bp: &GraphBlueprint,
     l1_bytes: &[u8],
     blob_store: &dyn LocalBlobStore,
     blob_key: &str,
     kek: &SlotKek,
-    cipher: &dyn StateSealCipher,
-) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), VerifyError> {
-    let l1_report = replay_level1_skeleton(bp, l1_bytes, cipher)?;
+    crypto: &C,
+) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), VerifyError>
+where
+    C: DigestPort + AeadCipherPort,
+{
+    let l1_report = replay_level1_skeleton(bp, l1_bytes, crypto)?;
     let snap = load_level2_replay_blob(
         blob_store,
         blob_key,
         l1_report.public_base_crc32,
         l1_report.level1_blake3,
         kek,
-        cipher,
+        crypto,
     )
     .map_err(|e| match e {
         liminika_codec::TraceCodecError::BindingMismatch => VerifyError::Level2BindingMismatch,
@@ -528,7 +531,7 @@ pub fn replay_level2_sealed_snapshot(
 mod tests {
     use super::*;
     use liminika_codec::{
-        CryptoError, HashAlgorithm, PageLocator, SpaceBlueprint,
+        CoreCryptoError, HashScheme, PageLocator, SpaceBlueprint,
         encode_level1_shadow_trace_container,
     };
     use liminika_kernel::{
@@ -542,12 +545,17 @@ mod tests {
 
     struct UnitReplayCipher;
 
-    impl StateSealCipher for UnitReplayCipher {
-        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-            self.digest_chunks(algo, &[data])
-        }
-
-        fn digest_chunks(&self, _alg: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+    impl DigestPort for UnitReplayCipher {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             for chunk in chunks {
                 for &b in *chunk {
@@ -555,32 +563,10 @@ mod tests {
                     h = h.wrapping_mul(0x0000_0100_0000_01B3);
                 }
             }
-            let mut out = [0u8; 32];
-            for (i, w) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            for (i, w) in out[..32].as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 w.copy_from_slice(&h.wrapping_add(i as u64).to_le_bytes());
             }
-            out
-        }
-
-        fn seal_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-        ) -> Result<[u8; 16], CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
-        }
-
-        fn open_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-            _tag: &[u8; 16],
-        ) -> Result<(), CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
+            Ok(need)
         }
     }
 

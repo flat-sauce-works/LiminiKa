@@ -6,7 +6,7 @@
 //! [`encode_container`]).
 //!
 //! Preserves canonical `LMNK` container security and framing invariants:
-//! - Format signature `"LMNK"`, independent container version `0x0002_0000` (decoupled from C-ABI
+//! - Format signature `"LMNK"`, independent container version `0x0000_0200` (decoupled from C-ABI
 //!   and crate versions; older versions fail closed with [`ContainerError::VersionMismatch`]),
 //!   `profile_kind` (`1=State`, `2=Cache`, `3=Trace`, `4=Base`, or `0x8000..=0xFFFF` fork band;
 //!   `0` and `5..=0x7FFF` fail closed), `format_minor == 0`, `header_reserved == 0`, 64-byte header
@@ -93,7 +93,7 @@ impl core::error::Error for ContainerError {}
 pub struct ContainerHeader {
     /// Format signature (`CONTAINER_SIGNATURE` = `"LMNK"` little-endian, offset `0`).
     pub signature: u32,
-    /// Independent container format version (`CONTAINER_FORMAT_VERSION` = `0x0002_0000`, offset `4`).
+    /// Independent container format version (`CONTAINER_FORMAT_VERSION` = `0x0000_0200`, offset `4`).
     pub version: u32,
     /// Bound topology integrity CRC32 (`0` if unbound, offset `8`).
     pub topology_crc32: u32,

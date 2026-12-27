@@ -24,7 +24,7 @@ use liminika_projection::{
 use liminika_runtime::{
     CounterNonceSource, IngressEventKind, IngressSkeletonEntry, IntegrityPolicy,
     LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1TraceBundle, Level2ReplayPayload, ShadowTraceRecord,
-    SigningKeyPort, SlotId, SlotKek, SlotKeyRing, TraceChannel, VerifyingPublicKey, WallClockSec,
+    SigningKeyPort, SlotId, SlotKek, SlotKeyRing, TraceChannel, Unclassified, VerifyingPublicKey,
     decode_level1_trace_container, encode_level1_trace_container,
     seal_container_sections_with_port, seal_level2_replay_snapshot, seal_slot_bytes,
     unseal_level2_replay_snapshot, unseal_slot_bytes, verify_container_integrity_with_port,
@@ -87,20 +87,20 @@ fuzz_target!(|data: &[u8]| {
     let crypto = AuditedCryptoProvider::new();
     let _ = ContainerView::parse(data);
     let _ = verify_container_integrity_with_port(
-        data,
+        Unclassified::new(data),
         &IntegrityPolicy::AllowUnsigned,
         &crypto,
         &crypto,
     );
     let _ = verify_container_integrity_with_port(
-        data,
+        Unclassified::new(data),
         &IntegrityPolicy::RequireContentHash,
         &crypto,
         &crypto,
     );
     let _ = verify_container_integrity_with_port(
-        data,
-        &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        Unclassified::new(data),
+        &IntegrityPolicy::RequireSignature(TEST_VERIFYING_KEY.clone()),
         &crypto,
         &crypto,
     );
@@ -212,27 +212,27 @@ fuzz_target!(|data: &[u8]| {
         CONTAINER_PROFILE_CACHE,
         cache_flags,
         fp.crc32(),
-        WallClockSec::ZERO,
+        0,
         &sections,
         &crypto,
         signer,
     ) {
         let _ = ContainerView::parse(&sealed);
         let _ = verify_container_integrity_with_port(
-            &sealed,
+            Unclassified::new(sealed.as_slice()),
             &IntegrityPolicy::AllowUnsigned,
             &crypto,
             &crypto,
         );
         let _ = verify_container_integrity_with_port(
-            &sealed,
+            Unclassified::new(sealed.as_slice()),
             &IntegrityPolicy::RequireContentHash,
             &crypto,
             &crypto,
         );
         let _ = verify_container_integrity_with_port(
-            &sealed,
-            &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+            Unclassified::new(sealed.as_slice()),
+            &IntegrityPolicy::RequireSignature(TEST_VERIFYING_KEY.clone()),
             &crypto,
             &crypto,
         );

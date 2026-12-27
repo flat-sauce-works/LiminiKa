@@ -6,13 +6,13 @@
 //! validation against local/ephemeral contamination, raw content-addressed resources, and
 //! port-backed BLAKE3 + Ed25519 integrity verification.
 //!
-//! Option A-1 canonical archive entry set:
+//! Canonical archive entry set:
 //! - `source.lmnk`: detached canonical `.lmnk 1.0` portable blueprint SSOT
 //! - `resources/<name>.bin`: 64B-aligned raw immutable binaries matching `source.lmnk` `blake3`
-//! - `integrity.lmnkhash`: `8 B CryptoEnvelopeHeader` + `32 B` `LMNK-V1-PKG-HASH\0` transcript
-//!   digest over `source.lmnk` and all `resources/*.bin` (`40 B` total)
-//! - `signature.lmnksig` (optional): `8 B CryptoEnvelopeHeader` + `64 B` `LMNK-V1-PKG-SIG\0`
-//!   Ed25519 signature over `integrity.lmnkhash` (`72 B` total)
+//! - `integrity.lmnkhash`: `8 B CryptoEnvelopeHeader` + `LMNK-V2-PKG-HASH\0` scheme-bound
+//!   transcript digest over `source.lmnk` and all `resources/*.bin` (`40 B` for BLAKE3)
+//! - `signature.lmnksig` (optional): `8 B CryptoEnvelopeHeader` + `LMNK-V2-PKG-SIG\0` signature
+//!   over `integrity.lmnkhash` (`72 B` for Ed25519)
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -27,7 +27,8 @@ use liminika_spec::{SpecDocument, SpecHash, parse_and_validate_lmnk};
 use crate::RUNTIME_BOUND_AXES;
 use crate::blueprint::{AuditedBlueprint, GraphBlueprint, audit_blueprint};
 use crate::framing::{
-    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, encode_hash_envelope, encode_signature_envelope,
+    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, DigestPort, HashScheme, SignatureVerifierPort,
+    encode_hash_envelope, encode_signature_envelope,
 };
 use crate::integrity_codec::{
     IntegrityError, IntegrityPolicy, IntegrityReport, build_archive_sig_message,
@@ -35,7 +36,7 @@ use crate::integrity_codec::{
     verify_archive_entries_integrity_with_port,
 };
 use crate::path_policy::{PathCollisionIndex, PathGuardError, validate_archive_relative_path};
-use crate::ports::{HashAlgorithm, SignatureVerifier, SigningKeyPort, StateSealCipher, ct_eq_32};
+use crate::ports::{SigningKeyPort, ct_eq_32};
 use crate::spec_compiler::{
     SpecCompileError, SpecCompileFailure, compile_spec_to_blueprint, default_runtime_bounds,
     default_runtime_residual,
@@ -328,14 +329,14 @@ impl LmnkPackageBuilder {
     }
 
     /// Builds a cryptographically sealed `.lmnkp` byte buffer with `integrity.lmnkhash` (`40 B`)
-    /// plus optional scheme-bound `signature.lmnksig` (`72 B`) via `cipher` and `signing_key`.
+    /// plus optional scheme-bound `signature.lmnksig` (`72 B`) via `digest_port` and `signing_key`.
     ///
     /// # Errors
     /// Returns [`LmnkPackageError`] on duplicate integrity entries or size/alignment overflow.
     pub fn build_sealed_with_port(
         &self,
-        hash_algo: HashAlgorithm,
-        cipher: &dyn StateSealCipher,
+        hash_scheme: HashScheme,
+        digest_port: &dyn DigestPort,
         signing_key: Option<&dyn SigningKeyPort>,
     ) -> Result<Vec<u8>, LmnkPackageError> {
         for forbidden in [
@@ -358,18 +359,19 @@ impl LmnkPackageBuilder {
             .iter()
             .map(|e| (e.name.as_str(), e.payload.as_slice()))
             .collect();
-        let digest = compute_archive_entries_digest_with_port(hash_algo, &refs, cipher);
-        let hash_env = encode_hash_envelope(hash_algo.scheme(), &digest);
+        let digest = compute_archive_entries_digest_with_port(hash_scheme, &refs, digest_port)?;
+        let hash_env = encode_hash_envelope(hash_scheme, digest.as_slice())
+            .map_err(|_| IntegrityError::MalformedPayload)?;
 
         let mut extra = Vec::with_capacity(extra_entries);
         extra.push(StagedZipEntry {
-            name: hash_algo.archive_entry_name().to_string(),
-            payload: hash_env.to_vec(),
+            name: ARCHIVE_ENTRY_HASH.to_string(),
+            payload: hash_env,
             align_64: false,
         });
         if let Some(kp) = signing_key {
             let sig_scheme = kp.scheme();
-            let msg = build_archive_sig_message(hash_algo, sig_scheme, &digest);
+            let msg = build_archive_sig_message(hash_scheme, sig_scheme, digest.as_slice())?;
             let sig = kp
                 .sign_message(msg.as_bytes())
                 .map_err(IntegrityError::from)?;
@@ -430,15 +432,15 @@ impl LmnkPackageOwned {
     }
 
     /// Verifies cryptographic archive integrity (`integrity.lmnkhash` + optional `signature.lmnksig`)
-    /// under `policy` via `cipher` and `sig_port`.
+    /// under `policy` via `digest_port` and `sig_port`.
     ///
     /// # Errors
     /// Returns [`LmnkPackageError::Integrity`] if digest or signature verification fails.
     pub fn verify_integrity_with_port(
         &self,
         policy: &IntegrityPolicy,
-        cipher: &dyn StateSealCipher,
-        sig_port: &dyn SignatureVerifier,
+        digest_port: &dyn DigestPort,
+        sig_port: &dyn SignatureVerifierPort,
     ) -> Result<IntegrityReport, LmnkPackageError> {
         let mut pairs: Vec<(&str, &[u8])> = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
@@ -449,13 +451,17 @@ impl LmnkPackageOwned {
             pairs.push((entry.name.as_str(), payload));
         }
         Ok(verify_archive_entries_integrity_with_port(
-            &pairs, policy, cipher, sig_port,
+            &pairs,
+            policy,
+            digest_port,
+            sig_port,
         )?)
     }
 }
 
 /// Verified `.lmnkp` package together with its cryptographic [`IntegrityReport`] and parsed
 /// portable [`SpecDocument`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct VerifiedPackage {
     /// Verified owned package archive.
@@ -511,8 +517,8 @@ impl VerifiedPackage {
     }
 }
 
-/// Pure `R1` `.lmnkp` Option A-1 packer taking a caller-supplied resource loader closure and
-/// cryptographic ports (`cipher`, `signing_key`).
+/// Pure `R1` canonical `.lmnkp` packer taking a caller-supplied resource loader closure and
+/// cryptographic ports (`digest_port`, `signing_key`).
 ///
 /// Emits `source.lmnk`, 64B-aligned raw `resources/<name>.bin`, `integrity.lmnkhash`, and optional
 /// `signature.lmnksig` with zero JSON metadata and zero nested container wrapping.
@@ -523,8 +529,8 @@ impl VerifiedPackage {
 pub fn pack_lmnk_with_loader_and_port<F>(
     spec_src: &str,
     detach_local: bool,
-    hash_algo: HashAlgorithm,
-    cipher: &dyn StateSealCipher,
+    hash_scheme: HashScheme,
+    digest_port: &dyn DigestPort,
     signing_key: Option<&dyn SigningKeyPort>,
     mut load_resource: F,
 ) -> Result<Vec<u8>, LmnkPackageError>
@@ -564,19 +570,22 @@ where
         let remaining_budget = builder.remaining_payload_budget();
         let raw_bytes = load_resource(&res.name, &res.path, remaining_budget)?;
 
-        let (res_algo, expected_hex) = match &res.digest {
-            SpecHash::Blake3(h) => (HashAlgorithm::Blake3, h.as_str()),
+        let (res_scheme, expected_hex) = match &res.digest {
+            SpecHash::Blake3(h) => (HashScheme::Blake3, h.as_str()),
         };
         let expected_bytes = parse_hex_digest(expected_hex)?;
-        let actual_bytes = cipher.digest(res_algo, &raw_bytes);
-        if !ct_eq_32(&actual_bytes, &expected_bytes) {
+        let mut actual_bytes = [0u8; 32];
+        let written = digest_port
+            .digest_chunks(res_scheme, &[&raw_bytes], &mut actual_bytes)
+            .map_err(IntegrityError::from)?;
+        if written != 32 || !ct_eq_32(&actual_bytes, &expected_bytes) {
             return Err(LmnkPackageError::ResourceDigestMismatch);
         }
 
         builder.add_resource_bytes(&res.name, raw_bytes)?;
     }
 
-    builder.build_sealed_with_port(hash_algo, cipher, signing_key)
+    builder.build_sealed_with_port(hash_scheme, digest_port, signing_key)
 }
 
 /// Pure in-memory `.lmnkp` packer turning a `.lmnk 1.0` blueprint + in-memory resource slices
@@ -589,15 +598,15 @@ pub fn pack_lmnk_bytes_to_lmnkp_with_port(
     spec_src: &str,
     resources: &[(&str, &[u8])],
     detach_local: bool,
-    hash_algo: HashAlgorithm,
-    cipher: &dyn StateSealCipher,
+    hash_scheme: HashScheme,
+    digest_port: &dyn DigestPort,
     signing_key: Option<&dyn SigningKeyPort>,
 ) -> Result<Vec<u8>, LmnkPackageError> {
     pack_lmnk_with_loader_and_port(
         spec_src,
         detach_local,
-        hash_algo,
-        cipher,
+        hash_scheme,
+        digest_port,
         signing_key,
         |res_name, res_path, remaining_budget| {
             let Some(&(_, raw)) = resources
@@ -614,8 +623,9 @@ pub fn pack_lmnk_bytes_to_lmnkp_with_port(
     )
 }
 
-/// Verifies an untrusted `.lmnkp` Option A-1 byte buffer fail-closed via `cipher` and `sig_port`:
-/// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, and three-stage validation.
+/// Verifies an untrusted `.lmnkp` byte buffer fail-closed via `digest_port` and `sig_port`:
+/// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, 64B alignment on resource
+///    entries, and three-stage validation.
 /// 2. Verifies archive-wide BLAKE3 transcript (`integrity.lmnkhash`) + optional/required Ed25519
 ///    signature (`signature.lmnksig`) under `policy`.
 /// 3. Parses `source.lmnk`, compiles and audits its blueprint, enforces exact entry-set equality
@@ -628,11 +638,11 @@ pub fn pack_lmnk_bytes_to_lmnkp_with_port(
 pub fn verify_lmnkp_with_port(
     bytes: Vec<u8>,
     policy: &IntegrityPolicy,
-    cipher: &dyn StateSealCipher,
-    sig_port: &dyn SignatureVerifier,
+    digest_port: &dyn DigestPort,
+    sig_port: &dyn SignatureVerifierPort,
 ) -> Result<VerifiedPackage, LmnkPackageError> {
     let archive = LmnkPackageOwned::from_bytes(bytes)?;
-    let integrity = archive.verify_integrity_with_port(policy, cipher, sig_port)?;
+    let integrity = archive.verify_integrity_with_port(policy, digest_port, sig_port)?;
 
     let src_bytes = archive
         .entry_bytes(LMNKP_ENTRY_SOURCE)
@@ -657,9 +667,7 @@ pub fn verify_lmnkp_with_port(
 
     let mut allowed_entries: BTreeSet<String> = BTreeSet::new();
     allowed_entries.insert(LMNKP_ENTRY_SOURCE.to_string());
-    allowed_entries.insert(match verified.integrity.algorithm {
-        HashAlgorithm::Blake3 => ARCHIVE_ENTRY_HASH.to_string(),
-    });
+    allowed_entries.insert(ARCHIVE_ENTRY_HASH.to_string());
     if verified
         .archive
         .entry_bytes(ARCHIVE_ENTRY_SIGNATURE)
@@ -678,12 +686,15 @@ pub fn verify_lmnkp_with_port(
 
     for res in &verified.document.resources {
         let payload = verified.extract_resource(&res.name)?;
-        let (res_algo, expected_hex) = match &res.digest {
-            SpecHash::Blake3(h) => (HashAlgorithm::Blake3, h.as_str()),
+        let (res_scheme, expected_hex) = match &res.digest {
+            SpecHash::Blake3(h) => (HashScheme::Blake3, h.as_str()),
         };
         let expected_bytes = parse_hex_digest(expected_hex)?;
-        let actual_bytes = cipher.digest(res_algo, payload);
-        if !ct_eq_32(&actual_bytes, &expected_bytes) {
+        let mut actual_bytes = [0u8; 32];
+        let written = digest_port
+            .digest_chunks(res_scheme, &[payload], &mut actual_bytes)
+            .map_err(IntegrityError::from)?;
+        if written != 32 || !ct_eq_32(&actual_bytes, &expected_bytes) {
             return Err(LmnkPackageError::ResourceDigestMismatch);
         }
     }
@@ -699,71 +710,65 @@ pub fn verify_lmnkp_with_port(
 pub fn verify_lmnkp_bytes_with_port(
     bytes: &[u8],
     policy: &IntegrityPolicy,
-    cipher: &dyn StateSealCipher,
-    sig_port: &dyn SignatureVerifier,
+    digest_port: &dyn DigestPort,
+    sig_port: &dyn SignatureVerifierPort,
 ) -> Result<VerifiedPackage, LmnkPackageError> {
-    verify_lmnkp_with_port(bytes.to_vec(), policy, cipher, sig_port)
+    verify_lmnkp_with_port(bytes.to_vec(), policy, digest_port, sig_port)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::framing::SigScheme;
+    use crate::framing::{CoreCryptoError, SigScheme};
     use crate::integrity_codec::digest_to_hex;
-    use crate::ports::CryptoError;
     use liminika_core::compute_crc32_ieee;
 
     #[derive(Clone, Copy)]
     struct StubCrypto;
 
-    impl StateSealCipher for StubCrypto {
-        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
-            self.digest_chunks(algo, &[data])
+    impl StubCrypto {
+        fn digest_bytes(&self, data: &[u8]) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            self.digest_chunks(HashScheme::Blake3, &[data], &mut out)
+                .expect("digest");
+            out
         }
+    }
 
-        fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+    impl DigestPort for StubCrypto {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
             let mut acc = Vec::new();
-            acc.extend_from_slice(&algo.section_kind().to_le_bytes());
+            acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
             for c in chunks {
                 acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
                 acc.extend_from_slice(c);
             }
-            let mut out = [0u8; 32];
             for i in 0..8usize {
                 acc.push(i as u8);
                 let crc = compute_crc32_ieee(&acc);
                 out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
             }
-            out
-        }
-
-        fn seal_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            _buffer: &mut [u8],
-        ) -> Result<[u8; 16], CryptoError> {
-            Err(CryptoError::AeadAuthFailed)
-        }
-
-        fn open_aead_in_place(
-            &self,
-            _key: &[u8; 32],
-            _nonce: &[u8; 24],
-            _aad: &[u8],
-            buffer: &mut [u8],
-            _tag: &[u8; 16],
-        ) -> Result<(), CryptoError> {
-            crate::state_store::scrub_bytes(buffer);
-            Err(CryptoError::AeadAuthFailed)
+            Ok(need)
         }
     }
 
-    impl SignatureVerifier for StubCrypto {
-        fn validate_public_key(&self, scheme: SigScheme, pubkey: &[u8]) -> Result<(), CryptoError> {
+    impl SignatureVerifierPort for StubCrypto {
+        fn validate_public_key(
+            &self,
+            scheme: SigScheme,
+            pubkey: &[u8],
+        ) -> Result<(), CoreCryptoError> {
             if pubkey.len() != scheme.public_key_len() || pubkey.iter().all(|&b| b == 0) {
-                return Err(CryptoError::InvalidKey);
+                return Err(CoreCryptoError::InvalidKey);
             }
             Ok(())
         }
@@ -774,8 +779,8 @@ mod tests {
             _pubkey: &[u8],
             _message: &[u8],
             _signature: &[u8],
-        ) -> Result<(), CryptoError> {
-            Err(CryptoError::SignatureVerificationFailed)
+        ) -> Result<(), CoreCryptoError> {
+            Err(CoreCryptoError::SignatureVerificationFailed)
         }
     }
 
@@ -783,7 +788,7 @@ mod tests {
     fn pack_and_verify_lmnkp_option_a1_bytes_in_memory_roundtrip() {
         let crypto = StubCrypto;
         let payload = b"pure-in-memory-raw-immutable-asset-bytes";
-        let blake_hex = digest_to_hex(&crypto.digest(HashAlgorithm::Blake3, payload));
+        let blake_hex = digest_to_hex(&crypto.digest_bytes(payload));
         let src = format!(
             "lmnk 1.0\n\
              resource r_mem {{\n    path = \"assets/mem.bin\"\n    blake3 = \"{blake_hex}\"\n}}\n\
@@ -793,7 +798,7 @@ mod tests {
             &src,
             &[("assets/mem.bin", payload.as_slice())],
             true,
-            HashAlgorithm::Blake3,
+            HashScheme::Blake3,
             &crypto,
             None,
         )
@@ -827,15 +832,9 @@ mod tests {
     fn canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts() {
         let crypto = StubCrypto;
         let src = "lmnk 1.0\nspace root {}\n";
-        let valid = pack_lmnk_bytes_to_lmnkp_with_port(
-            src,
-            &[],
-            false,
-            HashAlgorithm::Blake3,
-            &crypto,
-            None,
-        )
-        .expect("pack valid");
+        let valid =
+            pack_lmnk_bytes_to_lmnkp_with_port(src, &[], false, HashScheme::Blake3, &crypto, None)
+                .expect("pack valid");
 
         // 1a. Non-canonical DOS mod_time in first LFH + CD must be rejected fail-closed.
         let mut bad_time = valid.clone();
@@ -897,7 +896,7 @@ mod tests {
         b2.add_entry("surplus/hidden.txt", b"extra".to_vec(), false)
             .unwrap();
         let surplus_zip = b2
-            .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
+            .build_sealed_with_port(HashScheme::Blake3, &crypto, None)
             .unwrap();
         assert_eq!(
             verify_lmnkp_with_port(
@@ -910,9 +909,10 @@ mod tests {
             LmnkPackageError::MalformedArchive
         );
 
-        // 3. Unaligned resource entry (`align_64 = false`) fails with AlignmentViolation.
+        // 3. Unaligned resource entry (`align_64 = false`) fails with AlignmentViolation
+        //    at both ZIP parse time and full verification.
         let raw_payload = b"unaligned-resource-bytes";
-        let hex = digest_to_hex(&crypto.digest(HashAlgorithm::Blake3, raw_payload));
+        let hex = digest_to_hex(&crypto.digest_bytes(raw_payload));
         let res_src = format!(
             "lmnk 1.0\nresource r0 {{\n    path = \"r0.bin\"\n    blake3 = \"{hex}\"\n}}\nspace root {{ uses = r0 }}\n"
         );
@@ -924,8 +924,12 @@ mod tests {
             .add_entry("resources/r0.bin", raw_payload.to_vec(), false)
             .unwrap();
         let unaligned_zip = b_unaligned
-            .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
+            .build_sealed_with_port(HashScheme::Blake3, &crypto, None)
             .unwrap();
+        assert_eq!(
+            LmnkPackageOwned::from_bytes(unaligned_zip.clone()).unwrap_err(),
+            LmnkPackageError::AlignmentViolation
+        );
         assert_eq!(
             verify_lmnkp_with_port(
                 unaligned_zip,
@@ -968,10 +972,10 @@ mod tests {
         assert_eq!(raw_a, raw_b, "unsigned ZIP bytes must be order-invariant");
 
         let sealed_a = ba
-            .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
+            .build_sealed_with_port(HashScheme::Blake3, &crypto, None)
             .expect("sealed A");
         let sealed_b = bb
-            .build_sealed_with_port(HashAlgorithm::Blake3, &crypto, None)
+            .build_sealed_with_port(HashScheme::Blake3, &crypto, None)
             .expect("sealed B");
         assert_eq!(
             sealed_a, sealed_b,
